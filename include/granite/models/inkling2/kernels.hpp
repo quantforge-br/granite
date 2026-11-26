@@ -34,6 +34,58 @@ constexpr int kOffQ = 0, kOffR = 3072, kOffGate = 3456, kOffSink = 6528, kProjQ 
 constexpr int kOffTaps = 1024, kProjKV = 1056;
 constexpr int kRowK = kProjQ, kRowV = kProjQ + kProjKV, kProj = kProjQ + 2 * kProjKV;   ///< first rows of the ranges
 
+/// Under tensor parallelism a prompt chunk's projection runs the card's rows as one product per range, each output where
+/// the whole product writes it: rows [row0, row0 + rows), all read from the query input (or the one input).
+struct ProjRange {
+    int row0 = 0, rows = 0;
+};
+constexpr int kMaxProjRanges = 6;
+/// Ranges at most this many rows apart run as one product (the rows between are the other card's: written, not read).
+constexpr int kProjMergeGap = 192;
+/// The ranges of the card holding key/value groups [g0, g0 + ng) (query heads 3 g0 ..), in row order: its heads' q, r,
+/// gate and sink rows and, with `one` (a layer whose three inputs are one), its groups' k and v rows; returns the count.
+/// Without `one` the keys and values take their whole products.
+inline int proj_ranges(int g0, int ng, bool one, ProjRange* out) {
+    const int h0 = g0 * (kHeads / kKvHeads), nh = ng * (kHeads / kKvHeads);
+    const ProjRange all[kMaxProjRanges] = {{kOffQ + h0 * kHeadDim, nh * kHeadDim}, {kOffR + h0 * kRel, nh * kRel},
+                                           {kOffGate + h0 * kHeadDim, nh * kHeadDim}, {kOffSink + h0, nh},
+                                           {kRowK + g0 * kHeadDim, ng * kHeadDim}, {kRowV + g0 * kHeadDim, ng * kHeadDim}};
+    int n = 0;
+    for (int i = 0; i < (one ? 6 : 4); ++i) {
+        const ProjRange& r = all[i];
+        if (n > 0 && r.row0 - (out[n - 1].row0 + out[n - 1].rows) <= kProjMergeGap)
+            out[n - 1].rows = r.row0 + r.rows - out[n - 1].row0;
+        else
+            out[n++] = r;
+    }
+    return n;
+}
+
+/// A prompt product's MMQ grid in whole tiles, for `w_rows` weight rows over `rows` activation rows on `n_sm`
+/// multiprocessors: the column tile `j` (the product's opt_rows; of 8, 16, 32, 64 and 128, the narrowest of the fewest
+/// tiles, as MMQ picks) and the columns the grid covers (`max_rows`; past `rows`, empty tiles MMQ skips). MMQ's launch
+/// (prefill/mmq/mmq.cuh launch_mul_mat_q, 128-row tiles) splits a tile's K loop over blocks and adds the parts unless
+/// it runs one block per tile, which it does when the tiles fill their waves to 90%; the grid widens until they do.
+/// Every output then sums its K in one order whatever the rows or the matrix's rows: a range of a matrix gives the
+/// whole matrix's bits wherever the whole product's own launch runs one block per tile.
+struct ProjTiles {
+    int64_t j = 0, max_rows = 0;
+};
+inline ProjTiles proj_tiles(int64_t w_rows, int64_t rows, int n_sm) {
+    int64_t j = 8;
+    while (j < 128 && j < rows) j *= 2;
+    const int64_t nty = (w_rows + 127) / 128;
+    for (int64_t ntx = (rows + j - 1) / j;; ++ntx) {
+        const int64_t nt = nty * ntx, waves = (nt + n_sm - 1) / n_sm;
+        if (100 * nt / (n_sm * waves) >= 90) return {j, ntx * j};
+    }
+}
+/// Whether MMQ's own launch of the product runs one block per tile (the grid proj_tiles gives covers no empty tile).
+inline bool proj_unsplit(int64_t w_rows, int64_t rows, int n_sm) {
+    const ProjTiles t = proj_tiles(w_rows, rows, n_sm);
+    return t.max_rows == (rows + t.j - 1) / t.j * t.j;
+}
+
 // ---- block residuals -------------------------------------------------------------------------------------------------
 
 /// The states one mix reads: n of them, state i's row r at s[i] + r * kWidth.

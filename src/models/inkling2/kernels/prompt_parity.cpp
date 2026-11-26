@@ -1020,6 +1020,162 @@ void test_dense() {
         cudaFree(o2);
     }
 }
+
+// ---- the projection's ranges (tensor parallelism) -------------------------------------------------------------------------
+
+// Each card's products of the fused projection by range (proj_ranges, in whole tiles by proj_tiles), as the prompt path
+// runs them on a layer of one input (the whole [kProj] matrix) and of three (the query input's [kProjQ] rows), against
+// the whole product: the card's own columns bit for bit, both cards, rows below and above a tile. Against the whole
+// product in whole tiles always; against the whole product's own launch (the one-card path's) where proj_unsplit, the
+// rows the path runs the ranges at (elsewhere it runs the whole product; the ranges' differences are reported). A
+// range's rows read alone give the same bits.
+void test_proj_ranges() {
+    int device = 0, n_sm = 0;
+    cudaGetDevice(&device);
+    cudaDeviceGetAttribute(&n_sm, cudaDevAttrMultiProcessorCount, device);
+    const auto* tr = ggml_get_type_traits(GGML_TYPE_Q8_0);
+    const size_t rb = mmq::matrix_bytes(8, 1, E);
+    std::vector<uint8_t> wq((size_t) kProj * rb);
+    {
+        const std::vector<float> w = randn((size_t) kProj * E, 0.03f);
+        for (int r = 0; r < kProj; ++r) tr->from_float_ref(&w[(size_t) r * E], wq.data() + (size_t) r * rb, E);
+    }
+    constexpr int kRmax = 2016, kSub0 = 37, kSubRows = 64;
+    const std::vector<float> x = randn((size_t) kRmax * E, 1.0f);
+    uint8_t* dw = dev(wq);
+    float* dx = dev(x);
+    void* xq = zeros<uint8_t>(mmq::q8_bytes(kRmax, E));
+    int32_t *ident = zeros<int32_t>(kRmax + 256), *bounds = zeros<int32_t>(2);
+    mmq::iota(ident, kRmax + 256, S);
+    float *yw = zeros<float>((size_t) kRmax * kProj), *yr = zeros<float>((size_t) kRmax * kProj);
+    mmq::Context ctx;
+    const auto rows_of = [&](int off, int R) {
+        const int32_t bh[2] = {0, R};
+        cudaMemcpy(bounds, bh, sizeof bh, cudaMemcpyHostToDevice);
+        mmq::quantize(dx + (size_t) off * E, nullptr, xq, 8, E, E, R, S);
+    };
+    // rows [row0, row0 + n) of the matrix for the rows rows_of quantized, at column row0 of dst; whole_tiles: proj_tiles'
+    // grid, else MMQ's own launch
+    const auto run = [&](int row0, int n, int R, float* dst, int ld, bool whole_tiles) {
+        mmq::Product p;
+        p.w = dw + (size_t) row0 * rb;
+        p.type = 8;
+        p.w_rows = n;
+        p.w_cols = E;
+        p.expert_bytes = mmq::matrix_bytes(8, n, E);
+        p.n = 1;
+        p.xq = xq;
+        p.bounds = bounds;
+        p.ids = ident;
+        p.total_rows = R;
+        p.max_rows = R;
+        p.dst = dst + row0;
+        p.ld_dst = ld;
+        if (whole_tiles) {
+            const ProjTiles t = proj_tiles(n, R, n_sm);
+            p.max_rows = t.max_rows;
+            p.opt_rows = t.j;
+        }
+        ctx.run(p, S);
+    };
+    const auto ranges = [&](int card, bool one, int R, int ld, bool whole_tiles) {
+        ProjRange pr[kMaxProjRanges];
+        const int n = proj_ranges(card * (kKvHeads / 2), kKvHeads / 2, one, pr);
+        for (int i = 0; i < n; ++i) run(pr[i].row0, pr[i].rows, R, yr, ld, whole_tiles);
+    };
+    // the card's own columns (the layout, independently of proj_ranges): q, r, gate, sink, and with one input k and v
+    struct Seg {
+        int col0, n;
+    };
+    const auto own = [](int card, bool one) {
+        const int g0 = card * (kKvHeads / 2), h0 = g0 * (kHeads / kKvHeads), nh = kHeads / 2;
+        std::vector<Seg> s = {{kOffQ + h0 * kHeadDim, nh * kHeadDim}, {kOffR + h0 * kRel, nh * kRel},
+                              {kOffGate + h0 * kHeadDim, nh * kHeadDim}, {kOffSink + h0, nh}};
+        if (one) {
+            s.push_back({kRowK + g0 * kHeadDim, (kKvHeads / 2) * kHeadDim});
+            s.push_back({kRowV + g0 * kHeadDim, (kKvHeads / 2) * kHeadDim});
+        }
+        return s;
+    };
+    // values of the segments that differ between rows [a0, a0 + n) of a and [b0, b0 + n) of b (ld floats a row)
+    const auto differ = [](const std::vector<float>& a, int a0, const std::vector<float>& b, int b0, int n, int ld,
+                           const std::vector<Seg>& segs, size_t& total) {
+        size_t bad = 0;
+        total = 0;
+        for (int r = 0; r < n; ++r)
+            for (const Seg& s : segs)
+                for (int k = 0; k < s.n; ++k) {
+                    ++total;
+                    bad += std::memcmp(&a[(size_t) (a0 + r) * ld + s.col0 + k], &b[(size_t) (b0 + r) * ld + s.col0 + k], 4) != 0;
+                }
+        return bad;
+    };
+    const auto check = [&](const char* what, size_t bad) {
+        std::printf("%-64s %s\n", what, bad == 0 ? "bitwise" : "FAIL");
+        failures += bad != 0;
+    };
+    for (const bool one : {true, false}) {
+        const int w_rows = one ? kProj : kProjQ, ld = w_rows;
+        mmq::load(8, w_rows);
+        for (int card = 0; card < 2; ++card) {
+            ProjRange pr[kMaxProjRanges];
+            const int n = proj_ranges(card * (kKvHeads / 2), kKvHeads / 2, one, pr);
+            for (int i = 0; i < n; ++i) mmq::load(8, pr[i].rows);
+        }
+        for (const int R : {40, 300, 1806, kRmax}) {
+            rows_of(0, R);
+            run(0, w_rows, R, yw, ld, true);
+            const std::vector<float> whole_tiles = host(yw, (size_t) R * ld);
+            run(0, w_rows, R, yw, ld, false);
+            const std::vector<float> whole_own = host(yw, (size_t) R * ld);
+            const bool own_whole = proj_unsplit(w_rows, R, n_sm);
+            std::vector<std::vector<float>> got(2);
+            for (int card = 0; card < 2; ++card) {
+                cudaMemset(yr, 0xff, (size_t) R * ld * 4);   // NaN where a range writes nothing
+                ranges(card, one, R, ld, true);
+                got[card] = host(yr, (size_t) R * ld);
+                const std::vector<Seg> segs = own(card, one);
+                char name[128];
+                size_t total = 0;
+                std::snprintf(name, sizeof name, "proj ranges, %s, card %d, %d rows: vs whole, whole tiles",
+                              one ? "one input" : "three inputs", card, R);
+                check(name, differ(got[card], 0, whole_tiles, 0, R, ld, segs, total));
+                const size_t bad = differ(got[card], 0, whole_own, 0, R, ld, segs, total);
+                std::snprintf(name, sizeof name, "  vs the whole product's own launch (%s)",
+                              own_whole ? "the path's ranges" : "splits K, the path's whole product");
+                if (own_whole) check(name, bad);
+                else std::printf("%-64s %zu of %zu values differ\n", name, bad, total);
+            }
+            if (R == 300) {   // rows 37..100 alone
+                rows_of(kSub0, kSubRows);
+                for (int card = 0; card < 2; ++card) {
+                    cudaMemset(yr, 0xff, (size_t) kSubRows * ld * 4);
+                    ranges(card, one, kSubRows, ld, true);
+                    size_t total = 0;
+                    char name[128];
+                    std::snprintf(name, sizeof name, "  card %d, rows %d..%d alone", card, kSub0, kSub0 + kSubRows - 1);
+                    check(name, differ(host(yr, (size_t) kSubRows * ld), 0, got[card], kSub0, kSubRows, ld, own(card, one), total));
+                }
+            }
+            if (R == kRmax) {   // a card's ranges against the whole product, MMQ's own launch for both
+                rows_of(0, R);
+                const double t_whole = time_us([&] { run(0, w_rows, R, yw, ld, false); });
+                double rows_c[2] = {}, t_c[2] = {}, t_split[2] = {};
+                for (int card = 0; card < 2; ++card) {
+                    ProjRange pr[kMaxProjRanges];
+                    const int n = proj_ranges(card * (kKvHeads / 2), kKvHeads / 2, one, pr);
+                    for (int i = 0; i < n; ++i) rows_c[card] += pr[i].rows;
+                    t_c[card] = time_us([&] { ranges(card, one, R, ld, true); });
+                    t_split[card] = time_us([&] { ranges(card, one, R, ld, false); });
+                }
+                std::printf("  %d rows: whole %d x %d %.1f us (%.0f TOP/s); ranges card 0 %.0f rows %.1f us, card 1 %.0f rows %.1f us"
+                            " (own launches: %.1f / %.1f us)\n", R, w_rows, E, t_whole, 2.0 * R * w_rows * E / t_whole / 1e6,
+                            rows_c[0], t_c[0], rows_c[1], t_c[1], t_split[0], t_split[1]);
+            }
+        }
+    }
+    for (void* p : {(void*) dw, (void*) dx, xq, (void*) ident, (void*) bounds, (void*) yw, (void*) yr}) cudaFree(p);
+}
 }  // namespace
 
 void test_p2p_f16_symmetric() {
@@ -1163,6 +1319,7 @@ int main() {
     test_swiglu();
     test_experts(40);
     test_experts(8);
+    test_proj_ranges();
     std::printf("inkling2_prompt_parity: %d failures\n", failures);
     return failures ? 1 : 0;
 }
