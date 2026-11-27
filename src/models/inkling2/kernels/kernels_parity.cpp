@@ -1651,8 +1651,8 @@ std::vector<double> attention_full_row_ref(const float* q, const float* rs, cons
 // Rows p0 .. p0 + 7 of a full cache of `cap` cells (keys past cap wrap around it; the reference reads them the same
 // way), for FP16, E4M3 and KvInt8 g64: each row's bits the same at T = 1..8 as alone; KvInt8 bitwise equal to FP16 over
 // its dequantized cells; the TP2 KV shard (two 4-group slabs, kv_stride 4) bitwise equal to the 8-group rows. With
-// `cpu_rows` > 0, the FP16 output of the last cpu_rows rows against attention_full_row_ref; with `timed`, a KvInt8 row's
-// microseconds. `chunks` names the rows' chunk counts in the labels (nullptr: the 3k-key case, labelled "far").
+// `cpu_rows` > 0, the FP16 and KvInt8 outputs of the last cpu_rows rows against attention_full_row_ref; with `timed`, a
+// KvInt8 row's microseconds. `chunks` names the rows' chunk counts in the labels (nullptr: the 3k-key case, "far").
 void attention_invariance_at(int p0, int64_t cap, const char* chunks, std::mt19937& gen, int cpu_rows, bool timed) {
     const int maxR = 8;
     std::vector<int> pos(maxR);
@@ -1739,12 +1739,15 @@ void attention_invariance_at(int p0, int64_t cap, const char* chunks, std::mt199
         std::snprintf(label, sizeof label, "attention T=1..8 (%s, %s)", fmt, where);
         std::printf("%-34s %s\n", label, all_ok ? "bitwise" : "FAIL");
         failures += !all_ok;
-        if (!fp8 && !i8 && cpu_rows > 0) {
+        if (!fp8 && cpu_rows > 0) {
             // the last cpu_rows rows against the CPU in double, over the cache's fp16 values as the kernel reads them
+            // (KvInt8: each cell's half(code * scale), the value its dequant produces)
+            const std::vector<uint16_t>& kc = i8 ? kh_deq : kh;
+            const std::vector<uint16_t>& vc = i8 ? vh_deq : vh;
             std::vector<double> kd(n), vd(n);
             for (size_t i = 0; i < n; ++i) {
-                kd[i] = h2d(kh[i]);
-                vd[i] = h2d(vh[i]);
+                kd[i] = h2d(kc[i]);
+                vd[i] = h2d(vc[i]);
             }
             const int r0 = maxR - cpu_rows;
             std::vector<double> ref;
@@ -1755,7 +1758,7 @@ void attention_invariance_at(int p0, int64_t cap, const char* chunks, std::mt199
                 ref.insert(ref.end(), o.begin(), o.end());
             }
             const std::vector<float> got(ref_alone.begin() + (size_t) r0 * kHeads * kHeadDim, ref_alone.end());
-            std::snprintf(label, sizeof label, "  FP16 vs CPU, %d row%s", cpu_rows, cpu_rows > 1 ? "s" : "");
+            std::snprintf(label, sizeof label, "  %s vs CPU, %d row%s", fmt, cpu_rows, cpu_rows > 1 ? "s" : "");
             report(label, got, ref, 2e-3);
         }
         if (i8) {
