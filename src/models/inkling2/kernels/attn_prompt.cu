@@ -9,6 +9,12 @@
 // tensor cores with fp32 accumulation, and the sink joins the denominator at the end. A key at or after the chunk's first
 // position comes from the chunk's own buffer (a full layer's cache, a sliding-window layer's stage), an earlier one from
 // the cache (a window ring or the full cache).
+//
+// On a full layer, a row whose keys span kSplitTiles tiles or more splits them into kParts parts (part j of its t tiles:
+// [j t / kParts, (j + 1) t / kParts)), each a block of its own along the grid's third dimension. A block walks the union
+// of its rows' parts, masks every row to its own, and stores its split rows' unnormalized output, running max and sum;
+// a merge then takes the parts in order with the sink. A row's parts depend on its position alone, so its result depends
+// on neither the chunk nor the block it falls in, and a row that does not split keeps the unsplit kernel's bits.
 #include "e4m3_fast.cuh"
 #include "granite/models/inkling2/prompt_kernels.hpp"
 
@@ -16,6 +22,7 @@
 #include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
+#include <climits>
 #include <cmath>
 #include <stdexcept>
 #include <string>
@@ -34,6 +41,8 @@ constexpr int kBandLd = kRel + 8;         // padded band row (halves)
 constexpr int kGCols = 48;                // distances a warp's rows span against a tile (16 + kKeys - 1), whole n-tiles
 constexpr int kGLd = 55;                  // padded row of the exchanged bias (floats): two-way bank conflicts at most
 constexpr float kLog2e = 1.4426950408889634f;
+constexpr int kParts = 5;                 // the parts of a split row's keys
+constexpr int kSplitTiles = 128;          // a full layer's row splits once its keys span this many tiles
 static_assert(kBand >= kPos + kKeys - 1 && kGCols >= 16 + kKeys - 1 && kGCols % 8 == 0 && kGLd >= kGCols, "band sizes");
 
 struct KvTile {
@@ -62,6 +71,18 @@ struct Smem {
 };
 static_assert(sizeof(Smem::u.far_buf) <= sizeof(float) * kWarps * 16 * kGLd,
               "the second tile and raw 8-bit staging fit in the exchange");
+// Past Smem in a split block: each thread's two rows' parts, and the block's tiles (their union).
+struct SplitSmem {
+    int4 part[kThreads];
+    int tile_lo, tile_hi;
+};
+
+// The parts of the row at p on a full layer, and its part z: [z t / n, (z + 1) t / n) of its t tiles (empty past n).
+__host__ __device__ __forceinline__ int row_parts(int64_t p) { return p / kKeys + 1 >= kSplitTiles ? kParts : 1; }
+__device__ __forceinline__ int2 row_part(int64_t p, int z) {
+    const int t = (int) (p / kKeys) + 1, n = row_parts(p);
+    return z < n ? make_int2(z * t / n, (z + 1) * t / n) : make_int2(0, 0);
+}
 
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
@@ -237,8 +258,10 @@ __device__ __forceinline__ void load_tile(const AttnPromptArgs& a, KvTile& sm, i
     }
 }
 
-template <int kMode>
-__global__ void __launch_bounds__(kThreads, 1) attn_prompt_kernel(const AttnPromptArgs a, const int rows, float* __restrict__ out) {
+// kSplit: the parts of grid row blockIdx.z (a full layer), part 0 of the split rows into out, the others into part_o.
+template <int kMode, bool kSplit>
+__global__ void __launch_bounds__(kThreads, 1) attn_prompt_kernel(const AttnPromptArgs a, const int rows, float* __restrict__ out,
+                                                                  float* __restrict__ part_o, float2* __restrict__ part_ml) {
     extern __shared__ __align__(16) unsigned char smem_raw[];
     Smem& sm = *reinterpret_cast<Smem*>(smem_raw);
     const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5;
@@ -254,6 +277,22 @@ __global__ void __launch_bounds__(kThreads, 1) attn_prompt_kernel(const AttnProm
     const bool va = ia < rows, vb = ib < rows;
     const int64_t hi = a.pos0 + min(rows, i0 + kPos) - 1;        // the block's last position: its last key
     const int64_t lo = a.window > 0 ? max((int64_t) 0, q0 - a.window + 1) : 0;   // its first key
+    // the tiles the block walks: from its first key's to its last key's, or the union of its rows' parts
+    int64_t k_first = lo / kKeys * kKeys, k_last = hi;
+    if constexpr (kSplit) {
+        SplitSmem& ps = *reinterpret_cast<SplitSmem*>(smem_raw + sizeof(Smem));
+        if (tid == 0) ps.tile_lo = INT_MAX, ps.tile_hi = 0;
+        const int2 pa = va ? row_part(pw + g, (int) blockIdx.z) : make_int2(0, 0);
+        const int2 pb = vb ? row_part(pw + g + 8, (int) blockIdx.z) : make_int2(0, 0);
+        ps.part[tid] = make_int4(pa.x, pa.y, pb.x, pb.y);
+        __syncthreads();
+        if (pa.x < pa.y) atomicMin(&ps.tile_lo, pa.x), atomicMax(&ps.tile_hi, pa.y);
+        if (pb.x < pb.y) atomicMin(&ps.tile_lo, pb.x), atomicMax(&ps.tile_hi, pb.y);
+        __syncthreads();
+        if (ps.tile_lo >= ps.tile_hi) return;   // none of the block's rows has keys in this part
+        k_first = (int64_t) ps.tile_lo * kKeys;
+        k_last = min((int64_t) ps.tile_hi * kKeys, hi + 1) - 1;
+    }
 
     // the rows' queries and relative states as fp16 fragments (rows past the chunk read row 0 and are never stored)
     uint32_t qf[kHeadDim / 16][4], rf[4];
@@ -290,7 +329,7 @@ __global__ void __launch_bounds__(kThreads, 1) attn_prompt_kernel(const AttnProm
     const auto far = [&](int64_t k0) { return q0 - k0 - (kKeys - 1) >= kExtent; };
     int cur = 0;          // the room the current tile is in (1: the exchange's, FP16 only)
     bool ready = false;   // FP16: current tile prefetched; FP8: current far tile staged in u.far_buf.raw_fp8
-    for (int64_t k0 = lo / kKeys * kKeys; k0 <= hi; k0 += kKeys) {
+    for (int64_t k0 = k_first; k0 <= k_last; k0 += kKeys) {
         const KvTile* kt_ptr = &sm.t0;
         if constexpr (kMode == 0) {
             __syncthreads();   // every warp is done with the previous tile
@@ -300,7 +339,7 @@ __global__ void __launch_bounds__(kThreads, 1) attn_prompt_kernel(const AttnProm
                 asm volatile("cp.async.commit_group;\n" ::: "memory");
             }
             // a far tile followed by a far tile: the next one is requested into the other room before this one is used
-            const bool next = far(k0) && k0 + kKeys <= hi && far(k0 + kKeys);
+            const bool next = far(k0) && k0 + kKeys <= k_last && far(k0 + kKeys);
             if (next) {
                 load_tile<0>(a, cur ? sm.t0 : sm.u.far_buf.t1, lkvh, k0 + kKeys, lo, hi, tid);
                 asm volatile("cp.async.commit_group;\ncp.async.wait_group 1;\n" ::: "memory");
@@ -324,7 +363,7 @@ __global__ void __launch_bounds__(kThreads, 1) attn_prompt_kernel(const AttnProm
                 }
                 unpack_raw_8_to_tile<kMode>(sm.u.far_buf.raw_8, sm.t0, tid);
                 __syncthreads();   // t0 populated and raw_8 completely read
-                const bool next_far = k0 + kKeys <= hi && far(k0 + kKeys);
+                const bool next_far = k0 + kKeys <= k_last && far(k0 + kKeys);
                 if (next_far) {
                     stage_raw_8<kMode>(a, sm.u.far_buf.raw_8, lkvh, k0 + kKeys, lo, hi, tid);
                     asm volatile("cp.async.commit_group;\n" ::: "memory");
@@ -348,10 +387,18 @@ __global__ void __launch_bounds__(kThreads, 1) attn_prompt_kernel(const AttnProm
         if constexpr (kMode == 0) __syncthreads();
         else if (!far(k0)) __syncthreads();
 
-        // a warp none of whose rows sees a key of the tile skips it; one whose rows see every key needs no mask
+        // a warp none of whose rows sees a key of the tile (in its part) skips it; one whose rows see every key needs no mask
         const int64_t p_first = pw, p_last = pw + 15;
-        if (k0 > p_last || (a.window > 0 && k0 + kKeys - 1 <= p_first - a.window)) continue;
-        const bool whole = k0 + kKeys - 1 <= p_first && (a.window <= 0 || k0 > p_last - a.window);
+        bool any_part = true, all_part = true;   // split: the tile in some / every one of the warp's rows' parts
+        if constexpr (kSplit) {
+            const int4 rp = reinterpret_cast<const SplitSmem*>(smem_raw + sizeof(Smem))->part[tid];
+            const int kt = (int) (k0 / kKeys);
+            const bool in_a = kt >= rp.x && kt < rp.y, in_b = kt >= rp.z && kt < rp.w;
+            any_part = __any_sync(0xffffffffu, in_a || in_b);
+            all_part = __all_sync(0xffffffffu, in_a && in_b);
+        }
+        if (k0 > p_last || (a.window > 0 && k0 + kKeys - 1 <= p_first - a.window) || !any_part) continue;
+        const bool whole = k0 + kKeys - 1 <= p_first && (a.window <= 0 || k0 > p_last - a.window) && all_part;
 
         // S = Q K^T
         float s[kKeys / 8][4];
@@ -401,12 +448,19 @@ __global__ void __launch_bounds__(kThreads, 1) attn_prompt_kernel(const AttnProm
                 for (int e = 0; e < 4; ++e) s[n][e] *= scale2;
         }
         if (!whole) {
+            bool out_a = false, out_b = false;   // split: the tile outside row a's / row b's part
+            if constexpr (kSplit) {
+                const int4 rp = reinterpret_cast<const SplitSmem*>(smem_raw + sizeof(Smem))->part[tid];
+                const int kt = (int) (k0 / kKeys);
+                out_a = kt < rp.x || kt >= rp.y;
+                out_b = kt < rp.z || kt >= rp.w;
+            }
 #pragma unroll
             for (int n = 0; n < kKeys / 8; ++n)
 #pragma unroll
                 for (int e = 0; e < 4; ++e) {
                     const int64_t key = k0 + n * 8 + 2 * tq + (e & 1), p = pw + g + (e >> 1) * 8;
-                    if (key > p || (a.window > 0 && key <= p - a.window)) s[n][e] = -INFINITY;
+                    if (key > p || (a.window > 0 && key <= p - a.window) || (e >> 1 ? out_b : out_a)) s[n][e] = -INFINITY;
                 }
         }
         // the online softmax: rows a (s[n][0..1]) and b (s[n][2..3])
@@ -463,38 +517,126 @@ __global__ void __launch_bounds__(kThreads, 1) attn_prompt_kernel(const AttnProm
     // the sink beside the keys, then the rows out
     l_a = quad_sum(l_a);
     l_b = quad_sum(l_b);
-    const float sa = va ? a.sink[(size_t) ia * kHeads + head] * kLog2e : 0.f;
-    const float sb = vb ? a.sink[(size_t) ib * kHeads + head] * kLog2e : 0.f;
+    bool end_a = va, end_b = vb;   // the rows this block ends
+    if constexpr (kSplit) {
+        // a split row's part: its unnormalized output, running max and sum for the merge; a row that does not split has
+        // its one part in grid row 0 and ends below
+        const int z = (int) blockIdx.z, hl = a.ng * 3, lh = head - a.g0 * 3;
+        const bool split_a = va && row_parts(pw + g) > 1, split_b = vb && row_parts(pw + g + 8) > 1;
+        float* const da = z == 0 ? out + ((size_t) ia * kHeads + head) * kHeadDim
+                                 : part_o + (((size_t) (z - 1) * rows + ia) * hl + lh) * kHeadDim;
+        float* const db = z == 0 ? out + ((size_t) ib * kHeads + head) * kHeadDim
+                                 : part_o + (((size_t) (z - 1) * rows + ib) * hl + lh) * kHeadDim;
+#pragma unroll
+        for (int n = 0; n < kHeadDim / 8; ++n) {
+            const int col = n * 8 + 2 * tq;
+            if (split_a) *reinterpret_cast<float2*>(da + col) = make_float2(o[n][0], o[n][1]);
+            if (split_b) *reinterpret_cast<float2*>(db + col) = make_float2(o[n][2], o[n][3]);
+        }
+        if (tq == 0) {
+            if (split_a) part_ml[((size_t) z * rows + ia) * hl + lh] = make_float2(m_a, l_a);
+            if (split_b) part_ml[((size_t) z * rows + ib) * hl + lh] = make_float2(m_b, l_b);
+        }
+        if (z > 0) return;
+        end_a = va && !split_a;
+        end_b = vb && !split_b;
+    }
+    const float sa = end_a ? a.sink[(size_t) ia * kHeads + head] * kLog2e : 0.f;
+    const float sb = end_b ? a.sink[(size_t) ib * kHeads + head] * kLog2e : 0.f;
     const float ma = fmaxf(m_a, sa), mb = fmaxf(m_b, sb);
     const float fa = exp2f(m_a - ma), fb = exp2f(m_b - mb);
     const float inv_a = fa / (l_a * fa + exp2f(sa - ma)), inv_b = fb / (l_b * fb + exp2f(sb - mb));
 #pragma unroll
     for (int n = 0; n < kHeadDim / 8; ++n) {
         const int col = n * 8 + 2 * tq;
-        if (va) *reinterpret_cast<float2*>(out + ((size_t) ia * kHeads + head) * kHeadDim + col) = make_float2(o[n][0] * inv_a, o[n][1] * inv_a);
-        if (vb) *reinterpret_cast<float2*>(out + ((size_t) ib * kHeads + head) * kHeadDim + col) = make_float2(o[n][2] * inv_b, o[n][3] * inv_b);
+        if (end_a) *reinterpret_cast<float2*>(out + ((size_t) ia * kHeads + head) * kHeadDim + col) = make_float2(o[n][0] * inv_a, o[n][1] * inv_a);
+        if (end_b) *reinterpret_cast<float2*>(out + ((size_t) ib * kHeads + head) * kHeadDim + col) = make_float2(o[n][2] * inv_b, o[n][3] * inv_b);
     }
+}
+
+// A warp per (row, head) of the split rows from row i0 on, four channels a lane: the parts merged in order (their max,
+// then the sum and the output scaled to it), then the unsplit kernel's ending with the sink.
+__global__ void __launch_bounds__(256) attn_prompt_merge_kernel(const AttnPromptArgs a, const int rows, const int i0,
+                                                                const float* __restrict__ part_o,
+                                                                const float2* __restrict__ part_ml, float* __restrict__ out) {
+    const int hl = a.ng * 3;
+    const int wid = (int) ((blockIdx.x * blockDim.x + threadIdx.x) >> 5), lane = threadIdx.x & 31;
+    const int i = i0 + wid / hl, lh = wid % hl, head = a.g0 * 3 + lh;
+    if (i >= rows || row_parts(a.pos0 + i) == 1) return;
+    float m = -INFINITY;
+#pragma unroll
+    for (int z = 0; z < kParts; ++z) m = fmaxf(m, part_ml[((size_t) z * rows + i) * hl + lh].x);
+    float l = 0.f;
+    float4 acc = make_float4(0.f, 0.f, 0.f, 0.f);
+    float* const dst = out + ((size_t) i * kHeads + head) * kHeadDim;
+#pragma unroll
+    for (int z = 0; z < kParts; ++z) {
+        const float2 ml = part_ml[((size_t) z * rows + i) * hl + lh];
+        const float f = exp2f(ml.x - m);
+        const float* src = z == 0 ? dst : part_o + (((size_t) (z - 1) * rows + i) * hl + lh) * kHeadDim;
+        const float4 v = reinterpret_cast<const float4*>(src)[lane];
+        l = fmaf(ml.y, f, l);
+        acc.x = fmaf(v.x, f, acc.x);
+        acc.y = fmaf(v.y, f, acc.y);
+        acc.z = fmaf(v.z, f, acc.z);
+        acc.w = fmaf(v.w, f, acc.w);
+    }
+    const float s = a.sink[(size_t) i * kHeads + head] * kLog2e;
+    const float ms = fmaxf(m, s), fm = exp2f(m - ms);
+    const float inv = fm / (l * fm + exp2f(s - ms));
+    reinterpret_cast<float4*>(dst)[lane] = make_float4(acc.x * inv, acc.y * inv, acc.z * inv, acc.w * inv);
+}
+
+template <bool kSplit>
+void launch_prompt(const AttnPromptArgs& a, int rows, dim3 grid, size_t smem, float* out, float* part_o, float2* part_ml,
+                   cudaStream_t s) {
+    if (a.k_scale) attn_prompt_kernel<2, kSplit><<<grid, kThreads, smem, s>>>(a, rows, out, part_o, part_ml);
+    else if (a.fp8) attn_prompt_kernel<1, kSplit><<<grid, kThreads, smem, s>>>(a, rows, out, part_o, part_ml);
+    else attn_prompt_kernel<0, kSplit><<<grid, kThreads, smem, s>>>(a, rows, out, part_o, part_ml);
 }
 
 }  // namespace
 
-void attention_prompt(const AttnPromptArgs& a, int rows, float* out, void* stream) {
+size_t attention_prompt_scratch(int rows, int ng) {
+    const size_t n = (size_t) (rows > 0 ? rows : 0) * (size_t) ng * 3;   // (row, head) pairs
+    return n * (kParts - 1) * kHeadDim * sizeof(float) + n * kParts * sizeof(float2);
+}
+
+void attention_prompt(const AttnPromptArgs& a, int rows, void* scratch, float* out, void* stream) {
     if (rows <= 0) return;
     if (a.g0 < 0 || a.ng < 1 || a.g0 + a.ng > kKvHeads) throw std::runtime_error("inkling2 attention_prompt: groups");
     if (a.kv_stride != kKvHeads && a.kv_stride != a.ng) throw std::runtime_error("inkling2 attention_prompt: kv_stride");
-    const dim3 grid((unsigned) ((rows + kPos - 1) / kPos), (unsigned) a.ng);
+    // a full layer's chunk whose last row splits: every row's parts, then the split rows' merge
+    const bool split = a.window <= 0 && row_parts(a.pos0 + rows - 1) > 1;
+    if (split && !scratch) throw std::runtime_error("inkling2 attention_prompt: no scratch");
+    const dim3 grid((unsigned) ((rows + kPos - 1) / kPos), (unsigned) a.ng, split ? (unsigned) kParts : 1u);
     cudaStream_t s = (cudaStream_t) stream;
+    constexpr size_t kSmemSplit = sizeof(Smem) + sizeof(SplitSmem);
     static bool sized[kOptInDevices] = {};   // the opt-in is per device
     if (bool& z = sized[opt_in_device()]; !z) {
-        cudaFuncSetAttribute(attn_prompt_kernel<0>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(Smem));
-        cudaFuncSetAttribute(attn_prompt_kernel<1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(Smem));
-        cudaFuncSetAttribute(attn_prompt_kernel<2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(Smem));
+        cudaFuncSetAttribute(attn_prompt_kernel<0, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(Smem));
+        cudaFuncSetAttribute(attn_prompt_kernel<1, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(Smem));
+        cudaFuncSetAttribute(attn_prompt_kernel<2, false>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(Smem));
+        cudaFuncSetAttribute(attn_prompt_kernel<0, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kSmemSplit);
+        cudaFuncSetAttribute(attn_prompt_kernel<1, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kSmemSplit);
+        cudaFuncSetAttribute(attn_prompt_kernel<2, true>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kSmemSplit);
         z = true;
     }
-    if (a.k_scale) attn_prompt_kernel<2><<<grid, kThreads, sizeof(Smem), s>>>(a, rows, out);
-    else if (a.fp8) attn_prompt_kernel<1><<<grid, kThreads, sizeof(Smem), s>>>(a, rows, out);
-    else attn_prompt_kernel<0><<<grid, kThreads, sizeof(Smem), s>>>(a, rows, out);
+    if (!split) {
+        launch_prompt<false>(a, rows, grid, sizeof(Smem), out, nullptr, nullptr, s);
+        check("attention_prompt");
+        return;
+    }
+    const size_t pairs = (size_t) rows * a.ng * 3;
+    float* const part_o = static_cast<float*>(scratch);
+    float2* const part_ml = reinterpret_cast<float2*>(part_o + pairs * (kParts - 1) * kHeadDim);
+    launch_prompt<true>(a, rows, grid, kSmemSplit, out, part_o, part_ml, s);
     check("attention_prompt");
+    const int64_t first = (int64_t) (kSplitTiles - 1) * kKeys;   // the first position that splits
+    const int i0 = (int) (a.pos0 >= first ? 0 : first - a.pos0);
+    const int warps = (rows - i0) * a.ng * 3;
+    attn_prompt_merge_kernel<<<(unsigned) ((warps + 7) / 8), 256, 0, s>>>(a, rows, i0, part_o, part_ml, out);
+    check("attention_prompt merge");
 }
 
 }  // namespace granite::models::inkling2

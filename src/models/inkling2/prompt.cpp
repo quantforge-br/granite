@@ -60,6 +60,7 @@ struct Bufs {
     float* resid = nullptr;
     float *msg = nullptr, *mix = nullptr, *hid = nullptr, *nrm = nullptr;
     float *yq = nullptr, *yk = nullptr, *yv = nullptr, *q = nullptr, *r = nullptr, *sink = nullptr, *attn = nullptr, *o = nullptr;
+    void* part = nullptr;        // the prompt attention's parts (over mix, hid and nrm)
     void* xq = nullptr;          // the experts' q8_1 rows (their input, then H)
     float *gu = nullptr, *h = nullptr, *moe = nullptr;   // gu also holds the experts' outputs, h the sum
     uint16_t* p2p_loc = nullptr;                         // TP2 symmetric FP16 local buffer (moe)
@@ -95,6 +96,11 @@ void carve(Carve& c, Bufs& b, const Geometry& g, int64_t F, bool tp) {
     b.hid = c.take<float>(R * (size_t) g.gate_rank);
     b.nrm = c.take<float>(3 * R * E);
     b.yq = c.take<float>(R * kProjQ);
+    // the prompt attention's parts take mix, hid and nrm: the attention phase reads none of them once its projections ran
+    b.part = b.mix;
+    const int ng = tp ? kKvHeads / 2 : kKvHeads;
+    if (c.base && (uint8_t*) b.part + attention_prompt_scratch((int) R, ng) > (uint8_t*) b.yq)
+        throw std::logic_error("inkling2 prompt: the attention's parts overlap its live buffers");
     b.yk = c.take<float>(R * kProjKV);
     b.yv = c.take<float>(R * kProjKV);
     b.q = c.take<float>(R * kOut);
@@ -640,7 +646,7 @@ private:
         aa.g0 = g0;
         aa.ng = ng;
         aa.kv_stride = ng;
-        attention_prompt(aa, rows, B.attn, strm(c));
+        attention_prompt(aa, rows, B.part, B.attn, strm(c));
         if (vc.ring)
             stage_to_ring(B.k_stage, B.v_stage, kChunk, vc.k, vc.v, vc.cap, pos0, rows, g_.window, (fp8 || i8) ? 1 : 2, strm(c),
                           i8 ? B.ks_stage : nullptr, i8 ? B.vs_stage : nullptr, vc.ks, vc.vs, ng);

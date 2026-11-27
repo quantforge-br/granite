@@ -39,8 +39,12 @@ struct AttnPromptArgs {
 
 /// out[i][h] = sum_j softmax_j(scale q.k_j + bias(p_i - p_j)) v_j over the keys at positions p_j <= p_i (and within the
 /// window), exp(sink[i][h]) beside them in the denominator: attention_decode's result for each row, on the tensor cores
-/// (q, the relative states and the bias table rounded to fp16 for the products, fp32 accumulation and softmax).
-void attention_prompt(const AttnPromptArgs& a, int rows, float* out, void* stream);
+/// (q, the relative states and the bias table rounded to fp16 for the products, fp32 accumulation and softmax). On a
+/// full layer a row far enough into the context splits its keys into parts merged at the end, by its position alone;
+/// `scratch` holds the parts (attention_prompt_scratch bytes for at least `rows` rows and a.ng groups).
+void attention_prompt(const AttnPromptArgs& a, int rows, void* scratch, float* out, void* stream);
+/// Bytes of scratch attention_prompt needs for `rows` rows of `ng` key/value groups.
+size_t attention_prompt_scratch(int rows, int ng);
 
 /// Bytes of scratch moe_sort needs for `pairs` (row, slot) pairs.
 size_t moe_sort_scratch(int pairs, int n_expert);
