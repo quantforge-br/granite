@@ -37,7 +37,8 @@ constexpr int kWarps = 4;
 constexpr int kThreads = kWarps * 32;        // 128 threads/block
 constexpr int kChunk = 32;                   // 32 keys per HMMA tile
 constexpr int kGroup = kHeads / kKvHeads;    // 3 query heads per KV head
-constexpr int kMaxSplits = 64;
+constexpr int kMaxSplits = 61;               // one value for every width (a row's slices may not depend on T); a
+                                             // card's four groups of splits fit one resident wave of the 5-row kernel
 constexpr int kLd = kHeadDim + 8;            // 136 halves: ldmatrix without bank conflicts
 constexpr float kLog2e = 1.4426950408889634f;
 
