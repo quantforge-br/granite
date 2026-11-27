@@ -416,7 +416,8 @@ public:
         if (ok) cudaMemsetAsync(ex_tally_, 0, (size_t) expert_pairs() * 4, stream_);
         if (ok) cudaMemsetAsync(rec_n_, 0, (size_t) g_.visits.size() * 4, stream_);
         cudaStreamSynchronize(stream_);
-        return dspark_.init(m_.dspark(), g_, m_.context(), std::max(kMaxRows, kPromptChunk), sh_->tap, m_.flags().diag_dump, err);   // DSPARK HOOK
+        return dspark_.init(m_.dspark(), g_, m_.context(), std::max(kMaxRows, kPromptChunk), sh_->tap, m_.flags().diag_dump,
+                            m_.cards() > 1 ? m_.card_device(1) : -1, err);   // DSPARK HOOK
     }
 
     model::Result decode_window(const model::DecodeRequest& r) override {
@@ -785,30 +786,7 @@ public:
             });
         };
         const auto down_gather = [&](const void* d0, const void* d1, size_t cell_b, core::ConversationBuffer& to) {
-            const size_t half_total = (size_t) positions * cell_b;
-            h0.resize(half_total);
-            h1.resize(half_total);
-            if (cudaMemcpy(h0.data(), d0, half_total, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
-            {
-                OnCard on(m_.card_device(1));
-                if (cudaMemcpy(h1.data(), d1, half_total, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
-            }
-            const size_t full_cell = 2 * cell_b;
-            return to.visit(0, to.size(), [&](uint8_t* p, size_t n, size_t at) {
-                size_t done = 0;
-                while (done < n) {
-                    const size_t pos_b = at + done;
-                    const size_t cell = pos_b / full_cell;
-                    const size_t in_cell = pos_b % full_cell;
-                    const bool hi = in_cell >= cell_b;
-                    const size_t sub = hi ? (in_cell - cell_b) : in_cell;
-                    const size_t take = std::min(n - done, cell_b - sub);
-                    const uint8_t* src = (hi ? h1.data() : h0.data()) + cell * cell_b + sub;
-                    std::memcpy(p + done, src, take);
-                    done += take;
-                }
-                return true;
-            });
+            return split_cells_down(d0, d1, m_.card_device(1), cell_b, positions, to, h0, h1);
         };
         for (size_t slot = 0; slot < vc_.size(); ++slot) {
             const VisitCache& c = vc_[slot];
@@ -861,29 +839,7 @@ public:
             });
         };
         const auto up_scatter = [&](void* d0, void* d1, size_t cell_b, const core::ConversationBuffer& from, size_t nbytes) {
-            const size_t half_total = (size_t) positions * cell_b;
-            const size_t full_cell = 2 * cell_b;
-            h0.resize(half_total);
-            h1.resize(half_total);
-            if (!from.visit(0, nbytes, [&](const uint8_t* p, size_t n, size_t at) {
-                    size_t done = 0;
-                    while (done < n) {
-                        const size_t pos_b = at + done;
-                        const size_t cell = pos_b / full_cell;
-                        const size_t in_cell = pos_b % full_cell;
-                        const bool hi = in_cell >= cell_b;
-                        const size_t sub = hi ? (in_cell - cell_b) : in_cell;
-                        const size_t take = std::min(n - done, cell_b - sub);
-                        uint8_t* dst = (hi ? h1.data() : h0.data()) + cell * cell_b + sub;
-                        std::memcpy(dst, p + done, take);
-                        done += take;
-                    }
-                    return true;
-                }))
-                return false;
-            if (cudaMemcpy(d0, h0.data(), half_total, cudaMemcpyHostToDevice) != cudaSuccess) return false;
-            OnCard on(m_.card_device(1));
-            return cudaMemcpy(d1, h1.data(), half_total, cudaMemcpyHostToDevice) == cudaSuccess;
+            return split_cells_up(d0, d1, m_.card_device(1), cell_b, positions, from, nbytes, h0, h1);
         };
         size_t i = 0;
         for (size_t slot = 0; slot < vc_.size(); ++slot) {

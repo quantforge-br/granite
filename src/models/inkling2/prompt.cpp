@@ -470,6 +470,7 @@ private:
             ps.mix = b(0).mix;
             ps.kb = b(0).yk;
             ps.vb = b(0).yv;
+            ps.halves = b(0).q;   // the attention's, free once the walk is done
             ps.xq = b(0).xqd;
             ps.pos3 = reinterpret_cast<int32_t*>(b(0).rlog);
             ps.bounds = b(0).dbounds;

@@ -1,7 +1,7 @@
 // src/models/inkling2/kernels/dspark_parity.cpp - the DSpark drafter's kernels against plain CPU references (double
 // accumulation) at the drafter's geometry: the target features' mixes (and a row's bits alone), the block's inputs, the
-// Markov recurrence, the screened head over the whole vocabulary (against its exact rows, its tie rule), the head folds and
-// the recurrence's split. Each is timed. Exit 77 without a GPU.
+// Markov recurrence, the screened head over the whole vocabulary (against its exact rows, its tie rule), the head folds,
+// the recurrence's split and a full layer's halves between two cards. Each is timed. Exit 77 without a GPU.
 #include "granite/models/inkling2/dspark_kernels.hpp"
 #include "granite/models/inkling2/kernels.hpp"
 
@@ -571,6 +571,75 @@ void test_split() {
     check("recurrence split", ok);
 }
 
+// A full layer's halves between the cards: bitwise copies of each matrix's column halves, split then joined back, at the
+// block's, a commit's and a prompt chunk's shapes; the back halves on the second card too when it is a peer.
+void test_halves() {
+    int n_dev = 0, peer_ok = 0;
+    cudaGetDeviceCount(&n_dev);
+    if (n_dev > 1) cudaDeviceCanAccessPeer(&peer_ok, 0, 1);
+    if (peer_ok) {
+        cudaSetDevice(0);
+        const cudaError_t e = cudaDeviceEnablePeerAccess(1, 0);
+        if (e != cudaSuccess && e != cudaErrorPeerAccessAlreadyEnabled) peer_ok = 0;
+        (void) cudaGetLastError();
+    }
+    struct Shape {
+        const char* what;
+        int rows, n, width[kDsHalvesMax];
+    };
+    const Shape shapes[] = {
+        {"block q, k, v", kBlock, 3, {3072, 1024, 1024}},
+        {"commit k, v, 5 rows", 5, 2, {1024, 1024, 0}},
+        {"prompt k, v, 4096 rows", 4096, 2, {1024, 1024, 0}},
+        {"block output", kBlock, 1, {3072, 0, 0}},
+    };
+    for (int peer = 0; peer <= peer_ok; ++peer) {
+        for (const Shape& sh : shapes) {
+            DsHalves h;
+            h.n = sh.n;
+            std::vector<std::vector<float>> whole((size_t) sh.n);
+            for (int m = 0; m < sh.n; ++m) {
+                const size_t n = (size_t) sh.rows * sh.width[m];
+                whole[(size_t) m] = randn(n);
+                h.whole[m] = dev(whole[(size_t) m]);
+                h.front[m] = zeros<float>(n / 2);
+                if (peer) cudaSetDevice(1);
+                h.back[m] = zeros<float>(n / 2);
+                cudaSetDevice(0);
+                h.width[m] = sh.width[m];
+            }
+            dspark_halves_split(h, sh.rows, nullptr);
+            bool ok = true;
+            for (int m = 0; m < sh.n && ok; ++m) {
+                const size_t w = (size_t) sh.width[m], half = w / 2, n = (size_t) sh.rows * w;
+                const auto front = host(h.front[m], n / 2), back = host(h.back[m], n / 2);
+                for (int r = 0; r < sh.rows && ok; ++r)
+                    ok = std::memcmp(&front[r * half], &whole[(size_t) m][r * w], half * 4) == 0 &&
+                         std::memcmp(&back[r * half], &whole[(size_t) m][r * w + half], half * 4) == 0;
+                cudaMemset(h.whole[m], 0, n * 4);
+            }
+            dspark_halves_join(h, sh.rows, nullptr);
+            for (int m = 0; m < sh.n && ok; ++m)
+                ok = host(h.whole[m], whole[(size_t) m].size()) == whole[(size_t) m];
+            char what[96];
+            std::snprintf(what, sizeof(what), "halves: %s%s", sh.what, peer ? ", peer" : "");
+            check(what, ok && cudaGetLastError() == cudaSuccess);
+            if (!peer) {
+                double bytes = 0;
+                for (int m = 0; m < sh.n; ++m) bytes += 2.0 * sh.rows * sh.width[m] * 4;
+                std::snprintf(what, sizeof(what), "halves split: %s", sh.what);
+                timing(what, time_us([&] { dspark_halves_split(h, sh.rows, nullptr); }), bytes);
+            }
+            for (int m = 0; m < sh.n; ++m) {
+                cudaFree(h.whole[m]);
+                cudaFree(h.front[m]);
+                cudaFree(h.back[m]);
+            }
+        }
+    }
+    if (!peer_ok) std::printf("%-34s skipped (no peer card)\n", "halves: peer");
+}
+
 }  // namespace
 
 int main() {
@@ -585,6 +654,7 @@ int main() {
     test_head();
     test_fold();
     test_split();
+    test_halves();
     std::printf("inkling2_dspark_parity: %d failures\n", failures);
     return failures ? 1 : 0;
 }
