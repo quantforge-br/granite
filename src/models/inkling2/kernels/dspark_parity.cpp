@@ -571,6 +571,19 @@ void test_split() {
     check("recurrence split", ok);
 }
 
+// Waits for every card's queued work. A memset queued on the second card is not ordered with the first card's stream,
+// where the split runs and writes the back halves over P2P, so it can land after the split and zero them.
+void sync_devices() {
+    int cur = 0, n = 0;
+    cudaGetDevice(&cur);
+    cudaGetDeviceCount(&n);
+    for (int d = 0; d < n; ++d) {
+        cudaSetDevice(d);
+        cudaDeviceSynchronize();
+    }
+    cudaSetDevice(cur);
+}
+
 // Rows [r0, r0 + n) of `whole` (on the device in `h`, rows of h.width[m] floats) split, then joined back, each into zeroed
 // matrices: those rows equal `whole`'s halves and `whole` bitwise and every other row stays zero.
 bool halves_rows(const DsHalves& h, int rows, int r0, int n, const std::vector<std::vector<float>>& whole) {
@@ -584,6 +597,7 @@ bool halves_rows(const DsHalves& h, int rows, int r0, int n, const std::vector<s
         s.front[m] = h.front[m] + (size_t) r0 * w / 2;
         s.back[m] = h.back[m] + (size_t) r0 * w / 2;
     }
+    sync_devices();
     dspark_halves_split(s, n, nullptr);
     bool ok = true;
     const auto in = [&](int r) { return r >= r0 && r < r0 + n; };
@@ -646,6 +660,7 @@ void test_halves() {
                 cudaSetDevice(0);
                 h.width[m] = sh.width[m];
             }
+            sync_devices();
             dspark_halves_split(h, sh.rows, nullptr);
             bool ok = true;
             for (int m = 0; m < sh.n && ok; ++m) {
