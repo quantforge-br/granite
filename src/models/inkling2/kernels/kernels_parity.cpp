@@ -1851,6 +1851,70 @@ void test_attention_krows_invariance() {
     attention_invariance_at(242992, 2048, "7594 chunks", gen, 1, false);
 }
 
+// The KvInt8 g64 dequant over its whole domain: every int8 code times every fp16 scale whose products stay finite
+// (|scale| <= 511.75), a scale's 256 codes in four 64-dim groups. A one-key window reads each row's own cell alone (its
+// probability 1, the sink -inf: the output is the cell's dequantized V), 5 rows a call (the 1-tile kernel) and 8 (the
+// 2-tile one), the rows straddling chunks; against the fp32 product rounded to half on the CPU (+0 and -0 alike: P V
+// sums them the same).
+void test_attention_int8_dequant() {
+    std::vector<uint16_t> scales;
+    for (uint32_t b = 0; b <= 0xffffu; ++b)
+        if ((b & 0x7fffu) <= 0x5fffu) scales.push_back((uint16_t) b);
+    const int groups_cell = kKvHeads * (kHeadDim / 64);
+    const size_t n_groups = scales.size() * 4;
+    const int64_t cap = (int64_t) (n_groups / groups_cell);   // 12288 cells, n_groups divides evenly
+    const size_t n = (size_t) cap * kKvHeads * kHeadDim;
+    std::vector<int8_t> v8(n);
+    std::vector<uint16_t> vs(n_groups);
+    std::vector<float> want(n);
+    for (size_t gi = 0; gi < n_groups; ++gi) {
+        vs[gi] = scales[gi / 4];
+        const float s = (float) h2d(vs[gi]);
+        for (int i = 0; i < 64; ++i) {
+            const int8_t code = (int8_t) (uint8_t) ((gi % 4) * 64 + i);
+            v8[gi * 64 + i] = code;
+            want[gi * 64 + i] = (float) h2d(f2h((float) code * s));
+        }
+    }
+    std::vector<int> pos((size_t) cap);
+    for (int64_t p = 0; p < cap; ++p) pos[(size_t) p] = (int) p;
+    const std::vector<float> sink((size_t) 8 * kHeads, -INFINITY);
+    int8_t* dk = zeros<int8_t>(n);
+    uint16_t* dks = zeros<uint16_t>(n_groups);
+    AttnArgs a;
+    a.q = zeros<float>((size_t) 8 * kHeads * kHeadDim); a.r = zeros<float>((size_t) 8 * kHeads * kRel);
+    a.sink = dev(sink); a.rel_table = zeros<float>((size_t) kRel * kExtent);
+    a.k_cache = dk; a.v_cache = dev(v8); a.k_scale = dks; a.v_scale = dev(vs);
+    a.cap = cap; a.window = 1;
+    int* dpos = dev(pos);
+    void* scr = zeros<uint8_t>(attention_decode_scratch(8, 1));
+    const size_t out_n = (size_t) cap * kHeads * kHeadDim;
+    float* out = zeros<float>(out_n);
+    for (int T : {5, 8}) {
+        cudaMemset(out, 0xff, out_n * 4);   // NaN: a row left unwritten fails
+        for (int64_t c0 = 0; c0 < cap; c0 += T) {
+            AttnArgs o = a;
+            o.pos = dpos + c0;
+            attention_decode(o, (int) std::min<int64_t>(T, cap - c0), 1, scr, out + (size_t) c0 * kHeads * kHeadDim, nullptr);
+        }
+        const std::vector<float> got = host(out, out_n);
+        size_t bad = 0;
+        for (int64_t p = 0; p < cap; ++p)
+            for (int h = 0; h < kHeads; ++h)
+                for (int d = 0; d < kHeadDim; ++d)
+                    bad += !(got[((size_t) p * kHeads + h) * kHeadDim + d] ==
+                             want[((size_t) p * kKvHeads + h / (kHeads / kKvHeads)) * kHeadDim + d]);
+        char label[64];
+        std::snprintf(label, sizeof label, "attention KvInt8 dequant (T=%d)", T);
+        std::printf("%-34s %s (%zu codes x scales, %zu of %zu outputs wrong)\n", label, bad ? "FAIL" : "exact",
+                    256 * scales.size(), bad, out_n);
+        failures += bad != 0;
+    }
+    cudaFree((void*) a.q); cudaFree((void*) a.r); cudaFree((void*) a.sink); cudaFree((void*) a.rel_table);
+    cudaFree(dk); cudaFree(dks); cudaFree((void*) a.v_cache); cudaFree((void*) a.v_scale);
+    cudaFree(dpos); cudaFree(scr); cudaFree(out);
+}
+
 // P1.5b: bit-exact parity of router_plan_fused vs standalone bk::router + moe_plan, plus Section 7.1
 // >= 1,200 CUDA Graph replay stress test for BOTH fused controllers() and router_plan_fused() with concurrent side stream.
 void test_p15_fusions_and_graph_replay() {
@@ -2092,6 +2156,7 @@ int main() {
     test_prepare();
     test_attention();
     test_attention_krows_invariance();
+    test_attention_int8_dequant();
     test_post_conv();
     test_experts();
     test_expert_halves(40);
