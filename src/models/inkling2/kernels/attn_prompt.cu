@@ -523,15 +523,16 @@ __global__ void __launch_bounds__(kThreads, 1) attn_prompt_kernel(const AttnProm
         // its one part in grid row 0 and ends below
         const int z = (int) blockIdx.z, hl = a.ng * 3, lh = head - a.g0 * 3;
         const bool split_a = va && row_parts(pw + g) > 1, split_b = vb && row_parts(pw + g + 8) > 1;
-        float* const da = z == 0 ? out + ((size_t) ia * kHeads + head) * kHeadDim
-                                 : part_o + (((size_t) (z - 1) * rows + ia) * hl + lh) * kHeadDim;
-        float* const db = z == 0 ? out + ((size_t) ib * kHeads + head) * kHeadDim
-                                 : part_o + (((size_t) (z - 1) * rows + ib) * hl + lh) * kHeadDim;
+        // addresses as integers: a block's rows past the chunk have none in the buffers, and a pointer forms only to store
+        const uintptr_t da = z == 0 ? (uintptr_t) out + ((size_t) ia * kHeads + head) * kHeadDim * sizeof(float)
+                                    : (uintptr_t) part_o + (((size_t) (z - 1) * rows + ia) * hl + lh) * kHeadDim * sizeof(float);
+        const uintptr_t db = z == 0 ? (uintptr_t) out + ((size_t) ib * kHeads + head) * kHeadDim * sizeof(float)
+                                    : (uintptr_t) part_o + (((size_t) (z - 1) * rows + ib) * hl + lh) * kHeadDim * sizeof(float);
 #pragma unroll
         for (int n = 0; n < kHeadDim / 8; ++n) {
             const int col = n * 8 + 2 * tq;
-            if (split_a) *reinterpret_cast<float2*>(da + col) = make_float2(o[n][0], o[n][1]);
-            if (split_b) *reinterpret_cast<float2*>(db + col) = make_float2(o[n][2], o[n][3]);
+            if (split_a) *reinterpret_cast<float2*>(da + col * sizeof(float)) = make_float2(o[n][0], o[n][1]);
+            if (split_b) *reinterpret_cast<float2*>(db + col * sizeof(float)) = make_float2(o[n][2], o[n][3]);
         }
         if (tq == 0) {
             if (split_a) part_ml[((size_t) z * rows + ia) * hl + lh] = make_float2(m_a, l_a);
