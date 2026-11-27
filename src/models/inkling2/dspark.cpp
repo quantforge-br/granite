@@ -315,6 +315,18 @@ template<class F> void split_pieces(size_t cell_b, size_t at, size_t n, F f) {
     }
 }
 
+constexpr uint64_t kPeerSpare = 1024ull << 20;   // what a split leaves the peer beyond `peer_keep`: the card spare the
+                                                 // model's memory check keeps
+
+// the peer's device bytes of a split drafter: each full layer's second half and that half's attention
+uint64_t split_peer_bytes(const DsparkGeometry& d, int64_t context) {
+    uint64_t n = (uint64_t) kDsBlock * kQh * 4 +
+                 bk::gqa_decode_scratch_floats(std::max(ring_cells(d), full_cells(context)), kDsBlock, kHalfHeads, kHeadDim) * 4;
+    for (int l = 0; l < d.n_layers; ++l)
+        if (!d.swa[(size_t) l]) n += 2ull * (uint64_t) full_cells(context) * (kKVh + (kKVh / 64) * 2);
+    return n;
+}
+
 // waits for both streams whatever either returns, so no copy that touches a step's staging outlives the step
 bool sync_both(int dev1, cudaStream_t s0, cudaStream_t s1) {
     const bool ok0 = cudaStreamSynchronize(s0) == cudaSuccess;
@@ -448,10 +460,24 @@ void* DsparkHook::peer_dev(size_t bytes, bool& ok) {
 }
 
 bool DsparkHook::init(const DsparkWeights* w, const Geometry& g, int64_t context, int tap_rows, float* tap, const std::string& dump,
-                      int peer, std::string& err) {
+                      int peer, uint64_t peer_keep, std::string& err) {
     if (!w) return true;
-    peer_ = peer;
     const DsparkGeometry& d = w->geo;
+    if (peer >= 0) {   // the peer's half only out of what the model's memory check did not set aside on that card
+        const uint64_t need = split_peer_bytes(d, context);
+        size_t fb = 0, tb = 0;
+        {
+            core::OnDevice on(peer);
+            if (cudaMemGetInfo(&fb, &tb) != cudaSuccess) fb = 0;
+        }
+        if (need + peer_keep + kPeerSpare > fb) {
+            granite::log::info("granite inkling2", "drafter: its full layer stays whole on the first card (the second card has %llu MiB "
+                              "free, its half needs %llu MiB beside %llu MiB kept)", (unsigned long long) (fb >> 20),
+                              (unsigned long long) (need >> 20), (unsigned long long) ((peer_keep + kPeerSpare) >> 20));
+            peer = -1;
+        }
+    }
+    peer_ = peer;
     const size_t E = kE, V = (size_t) w->n_vocab, ff = (size_t) d.n_ff, R = kDsBlock;
     bool ok = true;
     auto f = [&](size_t n) { return (float*) dev(n * 4, ok); };

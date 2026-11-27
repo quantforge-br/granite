@@ -135,9 +135,11 @@ public:
     /// `dump` (--diag-dump's directory, may be empty): every committed run's features and the first blocks' outputs (their
     /// final rows, every draft's logits, the drafts) go to dspark.bin there in order, to replay against a reference.
     /// `tap`: the shared tap of `tap_rows` rows (dspark_tap_bytes). `peer` (two cards: the second card's device, else -1):
-    /// each full layer's cache is split by key/value group, its second half and that half's attention on the peer.
+    /// each full layer's cache is split by key/value group, its second half and that half's attention on the peer, when
+    /// the peer's free memory holds that half beside `peer_keep` bytes (what later sessions take there) and the card's
+    /// spare; else the cache stays whole on the main card.
     bool init(const DsparkWeights* w, const Geometry& g, int64_t context, int tap_rows, float* tap, const std::string& dump, int peer,
-              std::string& err);
+              uint64_t peer_keep, std::string& err);
     bool on() const { return w_ != nullptr; }
     /// The tap slot visit `visit` fills with its input rows, or -1.
     int slot_of_visit(int visit) const;

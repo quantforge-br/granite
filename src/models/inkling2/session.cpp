@@ -112,6 +112,7 @@ struct Shared {
     model::BatchShared batch;
     std::vector<std::pair<int, void*>> bufs;   // (device, allocation)
     uint32_t* xch_abort = nullptr;          // tensor parallelism: the exchange's abort word (Exchange), mapped host memory
+    int sessions = 0;                       // the sessions made so far
     ~Shared() {
         prompt.reset();
         cpu.reset();
@@ -394,6 +395,7 @@ public:
             if (!sh_->init(m_, st, err)) return false;
             m_.shared() = sh_;
         }
+        const int made = sh_->sessions++;
         static_cast<Scratch&>(*this) = sh_->x;
         lane_[0] = Lane{m_.device(), &sh_->x, stream_, ra_st_, pf_st_, ra_ev_, ra_join_, gs_ev_, pf_ev_, pf_join_, ex_tally_, rec_blobs_, rec_n_};
         lane_[0].vc = &vc_;
@@ -416,8 +418,11 @@ public:
         if (ok) cudaMemsetAsync(ex_tally_, 0, (size_t) expert_pairs() * 4, stream_);
         if (ok) cudaMemsetAsync(rec_n_, 0, (size_t) g_.visits.size() * 4, stream_);
         cudaStreamSynchronize(stream_);
+        // DSPARK HOOK: a split drafter leaves the second card what the later sessions' caches take there
+        const uint64_t later =
+            tp ? (uint64_t) std::max(m_.sessions() - made - 1, 0) * session_bytes(g_, m_.context(), m_.cache_kv(), m_.cards()) : 0;
         return dspark_.init(m_.dspark(), g_, m_.context(), std::max(kMaxRows, kPromptChunk), sh_->tap, m_.flags().diag_dump,
-                            m_.cards() > 1 ? m_.card_device(1) : -1, err);   // DSPARK HOOK
+                            tp ? m_.card_device(1) : -1, later, err);
     }
 
     model::Result decode_window(const model::DecodeRequest& r) override {
