@@ -4,8 +4,8 @@
 // experts' sort by expert, the softcapped SwiGLU of the MMQ path, and the routed experts as MMQ products (NVFP4 and Q8_0)
 // against native_expert_grouped, and the NVFP4 experts on the FP4 tensor cores (moe_fp4, activations as two FP4 terms)
 // against a CPU reference that rounds the activations the same way. Rows are checked for not depending on the chunk's width or their place in it, and timed.
-// The prompt attention's split rows (a full layer's rows far enough into the context) are checked the same way, beside
-// the rows that do not split, which keep the unsplit kernel's bits.
+// The prompt attention's split rows (a full layer's rows far enough into the context) are checked the same way and
+// against the unsplit walk they replace, beside the rows that do not split, which keep the unsplit kernel's bits.
 // Exit 77 without a GPU.
 #include "granite/ggml/ggml.h"
 #include "granite/kernels/bf16_gemv.hpp"
@@ -70,13 +70,16 @@ template <class T> T* zeros(size_t n) {
 // max |a - b| over max |b|, a and b over the same entries
 void report(const char* what, const std::vector<float>& got, const std::vector<double>& ref, double tol) {
     double max_abs = 0, max_ref = 0;
+    bool finite = true;   // std::max drops a NaN difference, so a NaN or an infinity fails on its own
     for (size_t i = 0; i < got.size(); ++i) {
-        max_abs = std::max(max_abs, std::fabs(got[i] - ref[i]));
+        const double d = std::fabs(got[i] - ref[i]);
+        finite = finite && std::isfinite(d);
+        max_abs = std::max(max_abs, d);
         max_ref = std::max(max_ref, std::fabs(ref[i]));
     }
     const double rel = max_abs / std::max(max_ref, 1e-30);
-    const bool ok = rel <= tol && std::isfinite(max_abs);
-    std::printf("%-44s max abs %.3e  max rel %.3e  %s\n", what, max_abs, rel, ok ? "ok" : "FAIL");
+    const bool ok = finite && rel <= tol;
+    std::printf("%-44s max abs %.3e  max rel %.3e  %s\n", what, max_abs, rel, ok ? "ok" : finite ? "FAIL" : "FAIL (not finite)");
     failures += !ok;
 }
 void report(const char* what, const std::vector<float>& got, const std::vector<float>& ref, double tol) {
@@ -428,8 +431,9 @@ std::vector<double> prompt_row_ref(const std::vector<float>& kd, const std::vect
 }
 
 // A full layer's chunk of R rows at pos0 (fp16 or E4M3 cache): against the CPU on `cpu_rows` and on every 13th row,
-// against attention_decode on every row; rows [cut, R) and [0, head) as chunks of their own, and the TP2 halves, bitwise
-// equal to the whole chunk. `head_label` names the [0, head) check.
+// against attention_decode on every row, against the unsplit walk (the rows before the first split bitwise, the split
+// rows within tolerance); rows [cut, R) and [0, head) as chunks of their own, and the TP2 halves, bitwise equal to the
+// whole chunk. `head_label` names the [0, head) check.
 void split_case(std::mt19937& gen, bool fp8, int64_t pos0, int R, int head, const char* head_label, std::vector<int> cpu_rows) {
     const int cut = 37;
     KeyBank kb;
@@ -475,6 +479,26 @@ void split_case(std::mt19937& gen, bool fp8, int64_t pos0, int R, int head, cons
         }
         std::snprintf(name, sizeof name, "attention_prompt split %s at %lld+%d vs CPU", fp8 ? "e4m3" : "fp16", (long long) pos0, R);
         report(name, gsub, ref, 4e-3);
+    }
+    {   // the walk the split replaces: a window wider than every distance masks nothing and never splits, so it runs
+        // the unsplit kernel over each row's keys as a full layer did
+        const int64_t first_split = 127 * 32;   // the first position whose keys split
+        AttnPromptArgs w = a;
+        w.window = (int) (pos0 + R + 1);
+        float* o1 = zeros<float>((size_t) R * O);
+        attention_prompt(w, R, scr, o1, S);
+        const std::vector<float> whole = host(o1, (size_t) R * O);
+        const int first = (int) std::clamp<int64_t>(first_split - pos0, 0, R);
+        if (first > 0) {
+            std::snprintf(name, sizeof name, "  rows ..%d (no split) vs the unsplit walk", first - 1);
+            same_bits(name, got.data(), whole.data(), (size_t) first * O * 4);
+        }
+        if (first < R) {
+            std::snprintf(name, sizeof name, "  split rows %d.. vs the unsplit walk", first);
+            report(name, std::vector<float>(got.begin() + (ptrdiff_t) ((size_t) first * O), got.end()),
+                   std::vector<float>(whole.begin() + (ptrdiff_t) ((size_t) first * O), whole.end()), 2e-3);
+        }
+        cudaFree(o1);
     }
     {   // the decode kernel on the same rows
         std::vector<int32_t> pos(R);
