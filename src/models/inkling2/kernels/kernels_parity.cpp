@@ -62,12 +62,14 @@ template <class T> T* zeros(size_t n) {
 
 void report(const char* what, const std::vector<float>& got, const std::vector<double>& ref, double tol) {
     double max_abs = 0, max_ref = 0;
+    bool finite = true;   // std::max drops a NaN difference, so every value is checked on its own
     for (size_t i = 0; i < got.size(); ++i) {
+        finite = finite && std::isfinite(got[i]) && std::isfinite(ref[i]);
         max_abs = std::max(max_abs, std::fabs(got[i] - ref[i]));
         max_ref = std::max(max_ref, std::fabs(ref[i]));
     }
     const double rel = max_abs / std::max(max_ref, 1e-30);
-    const bool ok = rel <= tol && std::isfinite(max_abs);
+    const bool ok = rel <= tol && finite && std::isfinite(max_abs);
     std::printf("%-34s max abs %.3e  max rel %.3e  %s\n", what, max_abs, rel, ok ? "ok" : "FAIL");
     failures += !ok;
 }
@@ -1728,7 +1730,7 @@ void attention_invariance_at(int p0, int64_t cap, const char* chunks, std::mt199
         }
         bool all_ok = true;
         float* outR = zeros<float>((size_t) maxR * kHeads * kHeadDim);
-        for (int R : {2, 3, 4, 5, 7, 8}) {
+        for (int R : {2, 3, 4, 5, 6, 7, 8}) {
             attention_decode(base, R, max_keys, scr, outR, nullptr);
             const std::vector<float> got = host(outR, (size_t) R * kHeads * kHeadDim);
             if (std::memcmp(got.data(), ref_alone.data(), (size_t) R * kHeads * kHeadDim * 4) != 0) all_ok = false;
