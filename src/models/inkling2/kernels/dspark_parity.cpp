@@ -571,8 +571,46 @@ void test_split() {
     check("recurrence split", ok);
 }
 
+// Rows [r0, r0 + n) of `whole` (on the device in `h`, rows of h.width[m] floats) split, then joined back, each into zeroed
+// matrices: those rows equal `whole`'s halves and `whole` bitwise and every other row stays zero.
+bool halves_rows(const DsHalves& h, int rows, int r0, int n, const std::vector<std::vector<float>>& whole) {
+    DsHalves s = h;
+    for (int m = 0; m < h.n; ++m) {
+        const size_t w = (size_t) h.width[m], cells = (size_t) rows * w;
+        cudaMemcpy(h.whole[m], whole[(size_t) m].data(), cells * 4, cudaMemcpyHostToDevice);
+        cudaMemset(h.front[m], 0, cells / 2 * 4);
+        cudaMemset(h.back[m], 0, cells / 2 * 4);
+        s.whole[m] = h.whole[m] + (size_t) r0 * w;
+        s.front[m] = h.front[m] + (size_t) r0 * w / 2;
+        s.back[m] = h.back[m] + (size_t) r0 * w / 2;
+    }
+    dspark_halves_split(s, n, nullptr);
+    bool ok = true;
+    const auto in = [&](int r) { return r >= r0 && r < r0 + n; };
+    for (int m = 0; m < h.n && ok; ++m) {
+        const size_t w = (size_t) h.width[m], half = w / 2;
+        const auto front = host(h.front[m], (size_t) rows * half), back = host(h.back[m], (size_t) rows * half);
+        const std::vector<float> zero(half, 0.0f);
+        for (int r = 0; r < rows && ok; ++r) {
+            const float* f0 = in(r) ? &whole[(size_t) m][r * w] : zero.data();
+            const float* f1 = in(r) ? &whole[(size_t) m][r * w + half] : zero.data();
+            ok = std::memcmp(&front[r * half], f0, half * 4) == 0 && std::memcmp(&back[r * half], f1, half * 4) == 0;
+        }
+        cudaMemset(h.whole[m], 0, (size_t) rows * w * 4);
+    }
+    dspark_halves_join(s, n, nullptr);
+    for (int m = 0; m < h.n && ok; ++m) {
+        const size_t w = (size_t) h.width[m];
+        const auto got = host(h.whole[m], (size_t) rows * w);
+        for (int r = 0; r < rows && ok; ++r)
+            for (size_t c = 0; c < w && ok; ++c) ok = got[r * w + c] == (in(r) ? whole[(size_t) m][r * w + c] : 0.0f);
+    }
+    return ok;
+}
+
 // A full layer's halves between the cards: bitwise copies of each matrix's column halves, split then joined back, at the
-// block's, a commit's and a prompt chunk's shapes; the back halves on the second card too when it is a peer.
+// block's, a commit's and a prompt chunk's shapes; the back halves on the second card too when it is a peer. Then any
+// window of rows at any first row (a commit's widths, a prompt chunk's kept rows) gives the same bits as the whole call.
 void test_halves() {
     int n_dev = 0, peer_ok = 0;
     cudaGetDeviceCount(&n_dev);
@@ -624,6 +662,19 @@ void test_halves() {
             char what[96];
             std::snprintf(what, sizeof(what), "halves: %s%s", sh.what, peer ? ", peer" : "");
             check(what, ok && cudaGetLastError() == cudaSuccess);
+            {
+                static constexpr int kRanges[][2] = {{0, 1}, {1, 2}, {2, 3}, {3, 5}, {7, 1}, {0, 7}, {1, 7}, {4, 4},
+                                                     {17, 300}, {513, 1000}, {1, 4095}, {3583, 513}, {4095, 1}};
+                int tried = 0;
+                bool inv = true;
+                for (const auto& rg : kRanges) {
+                    if (rg[0] + rg[1] > sh.rows || (rg[0] == 0 && rg[1] == sh.rows)) continue;
+                    inv = inv && halves_rows(h, sh.rows, rg[0], rg[1], whole);
+                    ++tried;
+                }
+                std::snprintf(what, sizeof(what), "halves rows: %s, %d windows%s", sh.what, tried, peer ? ", peer" : "");
+                check(what, inv && cudaGetLastError() == cudaSuccess);
+            }
             if (!peer) {
                 double bytes = 0;
                 for (int m = 0; m < sh.n; ++m) bytes += 2.0 * sh.rows * sh.width[m] * 4;
