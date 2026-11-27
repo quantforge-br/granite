@@ -295,6 +295,10 @@ __global__ void __launch_bounds__(kThreads, kMinBlocks)
             const int m = M_act + idx / kChunk, cc = idx - (m - M_act) * kChunk;
             sm.ps[m][cc] = __float2half_rn(0.f);
         }
+    } else {
+        // commit() never writes a K row's 8 pad halves, and some padding rows' probability slots lie on them: zero
+        // them once so every byte the PV ldmatrix reads is defined (compute-sanitizer initcheck on shared memory).
+        if (tid < kChunk) *reinterpret_cast<uint4*>(&sm.ks[tid][kHeadDim]) = make_uint4(0u, 0u, 0u, 0u);
     }
     // Packed, the padding rows' probabilities are whatever the K tile holds: an MMA row only feeds its own output row,
     // and padding rows are never written out.
