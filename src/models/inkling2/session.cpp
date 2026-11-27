@@ -779,14 +779,13 @@ public:
         const size_t srun = m_.cache_int8() ? (size_t) positions * kKvHeads * (kHeadDim / 64) * 2 : 0;
         const size_t half_cell = (size_t) kv_heads_local() * kHeadDim * elem();
         const size_t half_scell = (size_t) scale_cell_bytes();
-        std::vector<uint8_t> h0, h1;
         const auto down_single = [](const void* dev, core::ConversationBuffer& to) {
             return to.visit(0, to.size(), [&](uint8_t* p, size_t n, size_t at) {
                 return cudaMemcpy(p, (const uint8_t*) dev + at, n, cudaMemcpyDeviceToHost) == cudaSuccess;
             });
         };
         const auto down_gather = [&](const void* d0, const void* d1, size_t cell_b, core::ConversationBuffer& to) {
-            return split_cells_down(d0, d1, m_.card_device(1), cell_b, positions, to, h0, h1);
+            return split_cells_down(d0, d1, m_.card_device(1), stream_, stream1_, cell_b, positions, to);
         };
         for (size_t slot = 0; slot < vc_.size(); ++slot) {
             const VisitCache& c = vc_[slot];
@@ -832,14 +831,13 @@ public:
         const size_t srun = m_.cache_int8() ? (size_t) positions * kKvHeads * (kHeadDim / 64) * 2 : 0;
         const size_t half_cell = (size_t) kv_heads_local() * kHeadDim * elem();
         const size_t half_scell = (size_t) scale_cell_bytes();
-        std::vector<uint8_t> h0, h1;
         const auto up_single = [&](void* dev, const core::ConversationBuffer& from, size_t nbytes, cudaStream_t st) {
             return from.visit(0, nbytes, [&](const uint8_t* p, size_t n, size_t at) {
                 return cudaMemcpyAsync((uint8_t*) dev + at, p, n, cudaMemcpyHostToDevice, st) == cudaSuccess;
             });
         };
-        const auto up_scatter = [&](void* d0, void* d1, size_t cell_b, const core::ConversationBuffer& from, size_t nbytes) {
-            return split_cells_up(d0, d1, m_.card_device(1), cell_b, positions, from, nbytes, h0, h1);
+        const auto up_scatter = [&](void* d0, void* d1, size_t cell_b, const core::ConversationBuffer& from) {
+            return split_cells_up(d0, d1, m_.card_device(1), stream_, stream1_, cell_b, positions, from);
         };
         size_t i = 0;
         for (size_t slot = 0; slot < vc_.size(); ++slot) {
@@ -854,9 +852,9 @@ public:
                     return {model::Status::Error, "inkling2: writing a cache back failed"};
             } else {
                 const VisitCache& c1 = vc1_[slot];
-                if (!up_scatter(c.k, c1.k, half_cell, kv[i].k, run) || !up_scatter(c.v, c1.v, half_cell, kv[i].v, run) ||
-                    (srun && (!up_scatter(c.ks, c1.ks, half_scell, kv[i].k_scale, srun) ||
-                              !up_scatter(c.vs, c1.vs, half_scell, kv[i].v_scale, srun))))
+                if (!up_scatter(c.k, c1.k, half_cell, kv[i].k) || !up_scatter(c.v, c1.v, half_cell, kv[i].v) ||
+                    (srun && (!up_scatter(c.ks, c1.ks, half_scell, kv[i].k_scale) ||
+                              !up_scatter(c.vs, c1.vs, half_scell, kv[i].v_scale))))
                     return {model::Status::Error, "inkling2: writing sharded caches back failed"};
             }
             ++i;

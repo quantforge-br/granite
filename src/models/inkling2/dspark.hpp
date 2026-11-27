@@ -118,12 +118,13 @@ uint64_t dspark_session_bytes(const Pack& pack, int64_t context);
 uint64_t dspark_tap_bytes(int tap_rows);
 
 /// A cache split by heads between two cards, each holding `cell_b` bytes of every one of `cells` cells (cell-major): its
-/// conversation cells in the canonical layout, a cell's main-card part then its peer-card part (`dev1` the peer's device;
-/// h0 and h1 stage the two parts). down reads `to.size()` bytes, up writes back `nbytes` of `from`.
-bool split_cells_down(const void* d0, const void* d1, int dev1, size_t cell_b, int64_t cells, core::ConversationBuffer& to,
-                      std::vector<uint8_t>& h0, std::vector<uint8_t>& h1);
-bool split_cells_up(void* d0, void* d1, int dev1, size_t cell_b, int64_t cells, const core::ConversationBuffer& from, size_t nbytes,
-                    std::vector<uint8_t>& h0, std::vector<uint8_t>& h1);
+/// conversation cells in the canonical layout, a cell's main-card part then its peer-card part (`dev1` the peer's device,
+/// `s0` and `s1` a stream on each card). down fills the first cells x 2 cell_b bytes of `to`, up writes them back from
+/// `from`; both stage a few MiB of host memory at a time and return once the copies are done.
+bool split_cells_down(const void* d0, const void* d1, int dev1, void* s0, void* s1, size_t cell_b, int64_t cells,
+                      core::ConversationBuffer& to);
+bool split_cells_up(void* d0, void* d1, int dev1, void* s0, void* s1, size_t cell_b, int64_t cells,
+                    const core::ConversationBuffer& from);
 
 /// What a session holds of the drafter: the tap the target fills, the drafter's caches and scratch, and the calls the session
 /// forwards. Without a drafter every call does nothing and draft_begin says the model has none.

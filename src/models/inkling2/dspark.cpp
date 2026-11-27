@@ -290,59 +290,92 @@ DsHead DsparkWeights::head_args() const {
     return h;
 }
 
-bool split_cells_down(const void* d0, const void* d1, int dev1, size_t cell_b, int64_t cells, core::ConversationBuffer& to,
-                      std::vector<uint8_t>& h0, std::vector<uint8_t>& h1) {
-    const size_t half_total = (size_t) cells * cell_b;
-    h0.resize(half_total);
-    h1.resize(half_total);
-    if (cudaMemcpy(h0.data(), d0, half_total, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
-    {
-        core::OnDevice on(dev1);
-        if (cudaMemcpy(h1.data(), d1, half_total, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
+namespace {
+
+constexpr size_t kSplitStepBytes = 4u << 20;   // the bytes of each half a step of split_cells_down/up stages in host memory
+
+// [0, cells) in steps of at most kSplitStepBytes of a half: f(first cell, cells) until one fails
+template<class F> bool split_steps(size_t cell_b, int64_t cells, F f) {
+    const int64_t step = (int64_t) std::max<size_t>(1, kSplitStepBytes / cell_b);
+    for (int64_t c = 0; c < cells; c += step)
+        if (!f(c, std::min(step, cells - c))) return false;
+    return true;
+}
+
+// The canonical bytes [at, at + n) of cells laid out as a cell_b-byte main-card part then a cell_b-byte peer part, in
+// pieces: f(offset into the n bytes, peer part, offset into that part's run, bytes)
+template<class F> void split_pieces(size_t cell_b, size_t at, size_t n, F f) {
+    for (size_t done = 0; done < n;) {
+        const size_t in_cell = (at + done) % (2 * cell_b);
+        const bool hi = in_cell >= cell_b;
+        const size_t sub = hi ? in_cell - cell_b : in_cell;
+        const size_t take = std::min(n - done, cell_b - sub);
+        f(done, hi, (at + done) / (2 * cell_b) * cell_b + sub, take);
+        done += take;
     }
-    const size_t full_cell = 2 * cell_b;
-    return to.visit(0, to.size(), [&](uint8_t* p, size_t n, size_t at) {
-        size_t done = 0;
-        while (done < n) {
-            const size_t pos_b = at + done;
-            const size_t cell = pos_b / full_cell;
-            const size_t in_cell = pos_b % full_cell;
-            const bool hi = in_cell >= cell_b;
-            const size_t sub = hi ? (in_cell - cell_b) : in_cell;
-            const size_t take = std::min(n - done, cell_b - sub);
-            const uint8_t* src = (hi ? h1.data() : h0.data()) + cell * cell_b + sub;
-            std::memcpy(p + done, src, take);
-            done += take;
+}
+
+// waits for both streams whatever either returns, so no copy that touches a step's staging outlives the step
+bool sync_both(int dev1, cudaStream_t s0, cudaStream_t s1) {
+    const bool ok0 = cudaStreamSynchronize(s0) == cudaSuccess;
+    core::OnDevice on(dev1);
+    const bool ok1 = cudaStreamSynchronize(s1) == cudaSuccess;
+    return ok0 && ok1;
+}
+
+}  // namespace
+
+bool split_cells_down(const void* d0, const void* d1, int dev1, void* s0, void* s1, size_t cell_b, int64_t cells,
+                      core::ConversationBuffer& to) {
+    const cudaStream_t st0 = (cudaStream_t) s0, st1 = (cudaStream_t) s1;
+    std::vector<uint8_t> h0, h1;
+    return split_steps(cell_b, cells, [&](int64_t c0, int64_t nc) {
+        const size_t off = (size_t) c0 * cell_b, len = (size_t) nc * cell_b;
+        h0.resize(len);
+        h1.resize(len);
+        bool queued = cudaMemcpyAsync(h0.data(), static_cast<const uint8_t*>(d0) + off, len, cudaMemcpyDeviceToHost, st0) == cudaSuccess;
+        if (queued) {
+            core::OnDevice on(dev1);
+            queued = cudaMemcpyAsync(h1.data(), static_cast<const uint8_t*>(d1) + off, len, cudaMemcpyDeviceToHost, st1) == cudaSuccess;
         }
-        return true;
+        // both streams drained even when a copy failed to queue: none may outlive the staging
+        const bool done = sync_both(dev1, st0, st1);
+        if (!queued || !done) return false;
+        return to.visit(2 * off, 2 * len, [&](uint8_t* p, size_t n, size_t at) {
+            split_pieces(cell_b, at - 2 * off, n, [&](size_t done, bool hi, size_t from, size_t take) {
+                std::memcpy(p + done, (hi ? h1.data() : h0.data()) + from, take);
+            });
+            return true;
+        });
     });
 }
 
-bool split_cells_up(void* d0, void* d1, int dev1, size_t cell_b, int64_t cells, const core::ConversationBuffer& from, size_t nbytes,
-                    std::vector<uint8_t>& h0, std::vector<uint8_t>& h1) {
-    const size_t half_total = (size_t) cells * cell_b;
-    const size_t full_cell = 2 * cell_b;
-    h0.resize(half_total);
-    h1.resize(half_total);
-    if (!from.visit(0, nbytes, [&](const uint8_t* p, size_t n, size_t at) {
-            size_t done = 0;
-            while (done < n) {
-                const size_t pos_b = at + done;
-                const size_t cell = pos_b / full_cell;
-                const size_t in_cell = pos_b % full_cell;
-                const bool hi = in_cell >= cell_b;
-                const size_t sub = hi ? (in_cell - cell_b) : in_cell;
-                const size_t take = std::min(n - done, cell_b - sub);
-                uint8_t* dst = (hi ? h1.data() : h0.data()) + cell * cell_b + sub;
-                std::memcpy(dst, p + done, take);
-                done += take;
-            }
-            return true;
-        }))
-        return false;
-    if (cudaMemcpy(d0, h0.data(), half_total, cudaMemcpyHostToDevice) != cudaSuccess) return false;
-    core::OnDevice on(dev1);
-    return cudaMemcpy(d1, h1.data(), half_total, cudaMemcpyHostToDevice) == cudaSuccess;
+bool split_cells_up(void* d0, void* d1, int dev1, void* s0, void* s1, size_t cell_b, int64_t cells,
+                    const core::ConversationBuffer& from) {
+    const cudaStream_t st0 = (cudaStream_t) s0, st1 = (cudaStream_t) s1;
+    std::vector<uint8_t> h0, h1;
+    return split_steps(cell_b, cells, [&](int64_t c0, int64_t nc) {
+        const size_t off = (size_t) c0 * cell_b, len = (size_t) nc * cell_b;
+        h0.resize(len);
+        h1.resize(len);
+        if (!from.visit(2 * off, 2 * len, [&](const uint8_t* p, size_t n, size_t at) {
+                split_pieces(cell_b, at - 2 * off, n, [&](size_t done, bool hi, size_t to, size_t take) {
+                    std::memcpy((hi ? h1.data() : h0.data()) + to, p + done, take);
+                });
+                return true;
+            }))
+            return false;
+        // a copy from pageable memory may return before its bytes land: each half on its card's stream, both synced
+        // before the staging is reused or the caller reads the cells
+        bool queued = cudaMemcpyAsync(static_cast<uint8_t*>(d0) + off, h0.data(), len, cudaMemcpyHostToDevice, st0) == cudaSuccess;
+        if (queued) {
+            core::OnDevice on(dev1);
+            queued = cudaMemcpyAsync(static_cast<uint8_t*>(d1) + off, h1.data(), len, cudaMemcpyHostToDevice, st1) == cudaSuccess;
+        }
+        // both streams drained even when a copy failed to queue: none may outlive the staging or land after the call
+        const bool done = sync_both(dev1, st0, st1);
+        return queued && done;
+    });
 }
 
 uint64_t dspark_tap_bytes(int tap_rows) { return 4ull * (uint64_t) std::max(tap_rows, kSlice) * kE * 4; }
@@ -908,7 +941,6 @@ size_t DsparkHook::cells_bytes(int64_t positions) const {
 
 bool DsparkHook::save_cells(std::vector<core::ConversationKv>& kv, int64_t positions, void* stream) const {
     cudaStreamSynchronize((cudaStream_t) stream);
-    std::vector<uint8_t> h0, h1;   // a split cache's two halves, staged
     for (const Cache& c : cache_) {
         if (c.ring) continue;
         core::ConversationKv k;
@@ -922,7 +954,7 @@ bool DsparkHook::save_cells(std::vector<core::ConversationKv>& kv, int64_t posit
         k.k_scale.resize_for_overwrite((size_t) positions * (kKV / 64) * 2);
         k.v_scale.resize_for_overwrite((size_t) positions * (kKV / 64) * 2);
         const auto down = [&](const void* d0, const void* d1, size_t cell_b, core::ConversationBuffer& to) {
-            if (split(c)) return split_cells_down(d0, d1, peer_, cell_b / 2, positions, to, h0, h1);
+            if (split(c)) return split_cells_down(d0, d1, peer_, stream, peer_st_, cell_b / 2, positions, to);
             return to.visit(0, to.size(), [&](uint8_t* p, size_t n, size_t at) {
                 return cudaMemcpy(p, static_cast<const uint8_t*>(d0) + at, n, cudaMemcpyDeviceToHost) == cudaSuccess;
             });
@@ -938,7 +970,6 @@ bool DsparkHook::save_cells(std::vector<core::ConversationKv>& kv, int64_t posit
 
 bool DsparkHook::restore_cells(const std::vector<core::ConversationKv>& kv, size_t& at, int64_t positions, void* stream) {
     cudaStreamSynchronize((cudaStream_t) stream);
-    std::vector<uint8_t> h0, h1;   // a split cache's two halves, staged
     for (const Cache& c : cache_) {
         if (c.ring) continue;
         if (at >= kv.size()) return false;
@@ -950,7 +981,7 @@ bool DsparkHook::restore_cells(const std::vector<core::ConversationKv>& kv, size
             return false;
         // on the session's stream: a copy from pageable memory may return before its bytes land
         const auto up = [&](void* d0, void* d1, size_t cell_b, const core::ConversationBuffer& from) {
-            if (split(c)) return split_cells_up(d0, d1, peer_, cell_b / 2, positions, from, from.size(), h0, h1);
+            if (split(c)) return split_cells_up(d0, d1, peer_, stream, peer_st_, cell_b / 2, positions, from);
             return from.visit(0, from.size(), [&](const uint8_t* p, size_t n, size_t off) {
                 return cudaMemcpyAsync(static_cast<uint8_t*>(d0) + off, p, n, cudaMemcpyHostToDevice, (cudaStream_t) stream) == cudaSuccess;
             });
