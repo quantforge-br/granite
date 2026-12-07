@@ -1,6 +1,7 @@
 // tests/kernels/p2p_exchange_test.cu - the exchange a two-card tensor-parallel decode makes after every visit, measured
-// and checked on the first two cards.  Each card holds a partial [rows][2304] FP32 sum (rows 1..8: 9 to 72 KiB) and needs
-// the other's; both add them in card order (card 0's + card 1's), so the two cards hold the same bits.
+// and checked on the first two cards.  Each card holds a partial [rows][width] FP32 sum (width 2304 by default, the first
+// argument sets another model's hidden width; rows 1..8) and needs the other's; both add them in card order (card 0's +
+// card 1's), so the two cards hold the same bits.
 //
 // Reported: the copy engines' peer bandwidth (each direction, both at once, and both at once while a memory-bound kernel
 // runs on each card), then per exchange, from CUDA graphs of kIters exchanges replayed kReplays times, the time over a
@@ -21,12 +22,13 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
 namespace {
 
-constexpr int kWidth = 2304;          // Inkling 2 Mini's hidden width
+int kWidth = 2304;                    // the hidden width: Inkling 2 Mini's unless the first argument sets one
 constexpr int kMaxRows = 8;
 constexpr int kIters = 32;            // exchanges in one graph
 constexpr int kReplays = 300;
@@ -214,7 +216,15 @@ void bandwidth(Card (&cd)[2], size_t bytes, int reps, const char* label) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc > 1) {
+        kWidth = std::atoi(argv[1]);
+        if (kWidth <= 0 || kWidth % 4) {
+            std::printf("p2p_exchange_test: width must be a positive multiple of 4, got %s\n", argv[1]);
+            return 2;
+        }
+    }
+    std::printf("hidden width %d\n", kWidth);
     int ndev = 0;
     if (cudaGetDeviceCount(&ndev) != cudaSuccess || ndev < 2) {
         std::printf("p2p_exchange_test: needs two GPUs, skipped\n");
