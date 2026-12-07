@@ -10,6 +10,11 @@ table's `GRANITH8`, `meta` says `"format": "granite"` and the file is a `.granit
 Basalt pack (`.basalt`, magic `BASALTMF`) and names [tools/migrations/pack_to_granite.py](../tools/migrations/README.md),
 which writes the `.granite` pack from it: every other section byte for byte, nothing downloaded or re-quantized.
 
+- **Optional sections, no version change:** `hc_fp8` (the hyper-connection matrices as E4M3 rows, a BF16 scale each),
+  `dense_i8` (int8 projections, an FP32 scale per row), `head_i8` (the output head in the same form) and `dflash2` (a block
+  drafter's safetensors, whole), each mapped by the `meta` record of its name with section-relative offsets. A pack with
+  `hc_fp8` carries no `hc8`: `hc8` is required only without it.
+
 ## Basalt version 2
 
 Upstream's last version. granite reads no version 1 file: every Inkling 2 Mini pack is version 2.
