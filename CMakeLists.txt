@@ -274,7 +274,7 @@ endif()
 # Defined in cmake/platform.cmake, included above with `warnings`.
 
 # ---- core (GPU runtime) ---------------------------------------------
-add_library(core STATIC src/core/device.cu src/core/ram_load.cpp src/core/vmm.cpp src/core/elastic_array.cpp src/core/graph.cpp src/core/loader.cpp
+add_library(core STATIC src/core/device.cu src/core/ram_load.cpp src/core/vmm.cpp src/core/elastic_array.cpp src/core/graph.cpp src/core/loader.cpp src/core/weights.cpp
                              src/core/checkpoint_transfer.cpp)
 target_include_directories(core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 # The selected runtime is PUBLIC because graph.cpp is a HOST translation unit that calls cudaGraphLaunch and
@@ -715,6 +715,12 @@ target_link_libraries(model_file_test PRIVATE model_file)
 granite_embed_manifest(model_file_test)
 granite_cpu_test(NAME model_file_test COMMAND model_file_test)
 set_tests_properties(model_file_test PROPERTIES TIMEOUT 60)
+
+# the dense pool and the hc_fp8 table of the Qwen4-35B-A3B pack against the file's bytes (skipped without it or a GPU)
+add_executable(pack_sections_test tests/core/pack_sections_test.cpp)
+target_link_libraries(pack_sections_test PRIVATE core)
+granite_gpu_test(NAME pack_sections_test COMMAND pack_sections_test ${CMAKE_CURRENT_SOURCE_DIR}/models/Qwen4-35B-A3B-NVFP4.granite)
+set_tests_properties(pack_sections_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 
 add_executable(log_test tests/core/log_test.cpp)
 target_include_directories(log_test PRIVATE include)
