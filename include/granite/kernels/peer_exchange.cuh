@@ -40,4 +40,12 @@ static __device__ __noinline__ void exchange_wait(Exchange x, uint32_t want) {
     }
 }
 
+// The receiving side of a share the kernel before sent (pair_send): with `tell` (one thread of the grid), the other card
+// learns this card's count; the calling thread then waits until the other card's share of the same exchange is in.
+static __device__ __forceinline__ void exchange_receive(Exchange x, bool tell) {
+    const uint32_t want = *(volatile const uint32_t*) x.sent;
+    if (tell) st_release_sys(x.peer_box, want);
+    exchange_wait(x, want);
+}
+
 }  // namespace granite::kernels

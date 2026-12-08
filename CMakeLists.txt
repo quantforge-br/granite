@@ -343,7 +343,8 @@ add_library(kernels STATIC src/kernels/cuda/sampler.cu
                         src/kernels/cuda/row_norm.cu
                         src/kernels/cuda/gdn_window.cu
                         src/kernels/cuda/gdn_commit.cu
-                        src/kernels/cuda/expert_halves.cpp)
+                        src/kernels/cuda/expert_halves.cpp
+                        src/kernels/cuda/pair_sum.cu)
 target_link_libraries(kernels PUBLIC core artifact)
 # Match the pinned llama.cpp CUDA arithmetic contract for these kernels only.
 set_source_files_properties(src/kernels/cuda/native_mmvq.cu src/kernels/cuda/native_bf16.cu
@@ -587,6 +588,11 @@ add_executable(p2p_exchange_test tests/kernels/p2p_exchange_test.cu)
 target_link_libraries(p2p_exchange_test PRIVATE ${_gpu_runtime_target})
 granite_gpu_test(NAME p2p_exchange_test COMMAND p2p_exchange_test)
 set_tests_properties(p2p_exchange_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+# the two cards' sum (pair_sum): every sum bit for bit on both cards, launched and from a graph, and the abort word
+add_executable(pair_sum_test tests/kernels/pair_sum_test.cu)
+target_link_libraries(pair_sum_test PRIVATE kernels ${_gpu_runtime_target})
+granite_gpu_test(NAME pair_sum_test COMMAND pair_sum_test)
+set_tests_properties(pair_sum_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 # the int8-row matrices (codes, then a scale per row) against a CPU dot, and every column count, the multi-matrix and
 # the segment launches bitwise their own calls
 add_executable(native_i8row_parity tests/kernels/native_i8row_parity.cpp)
