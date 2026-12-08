@@ -245,6 +245,8 @@ struct Lane {
     cudaEvent_t slot_ev[kStageSlots] = {};
     cudaEvent_t head_ev = nullptr;   // the second card's rows of the logits are on the first
     cudaEvent_t turn_ev = nullptr;   // the other card's stream waits for this one around a window
+    cudaStream_t side = nullptr;     // work beside the window's stream: it forks at fork_ev and joins at join_ev
+    cudaEvent_t fork_ev = nullptr, join_ev = nullptr;
     int commit_blocks = 32;  // the GDN commit's persistent blocks
 };
 
@@ -267,6 +269,9 @@ public:
                 if (e) cudaEventDestroy(e);
             if (k.head_ev) cudaEventDestroy(k.head_ev);
             if (k.turn_ev) cudaEventDestroy(k.turn_ev);
+            if (k.fork_ev) cudaEventDestroy(k.fork_ev);
+            if (k.join_ev) cudaEventDestroy(k.join_ev);
+            if (k.side) cudaStreamDestroy(k.side);
             if (k.arena) cudaFree(k.arena);
             if (k.s) cudaStreamDestroy(k.s);
         }
@@ -309,7 +314,8 @@ public:
             int sms = 0;
             cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, k.device);
             k.commit_blocks = 2 * std::max(sms, 1);   // the commit alone on the stream: two blocks an SM
-            if (cudaStreamCreateWithFlags(&k.s, cudaStreamNonBlocking) != cudaSuccess) {
+            if (cudaStreamCreateWithFlags(&k.s, cudaStreamNonBlocking) != cudaSuccess ||
+                cudaStreamCreateWithFlags(&k.side, cudaStreamNonBlocking) != cudaSuccess) {
                 err = "cannot create a stream" + at;
                 return false;
             }
@@ -333,7 +339,9 @@ public:
                     return false;
                 }
             if (cudaEventCreateWithFlags(&k.head_ev, cudaEventDisableTiming) != cudaSuccess ||
-                cudaEventCreateWithFlags(&k.turn_ev, cudaEventDisableTiming) != cudaSuccess) {
+                cudaEventCreateWithFlags(&k.turn_ev, cudaEventDisableTiming) != cudaSuccess ||
+                cudaEventCreateWithFlags(&k.fork_ev, cudaEventDisableTiming) != cudaSuccess ||
+                cudaEventCreateWithFlags(&k.join_ev, cudaEventDisableTiming) != cudaSuccess) {
                 err = "cannot create the session's events" + at;
                 return false;
             }
@@ -778,10 +786,13 @@ private:
         const int qi = of_[(size_t) l], N = g.n_embd, ID = g.idx_dim, IQ = g.idx_heads * ID;
         const int Q = g.n_head * g.head_dim * 2, KVW = g.n_head_kv * g.head_dim;
         const int32_t* steps = k.b.stage + kStStep;
+        // the indexer's projections run beside q, k and v
+        float* raw = b.idx_raw + (size_t) qi * kMaxRows * ID;
+        fork(k);
+        bk::bf16_gemv_fp32_mmvf_pair(b.mixed, N, w.idx_q, b.qidx, IQ, IQ, w.idx_k, raw, ID, ID, N, T, k.side);
         const bk::I8RowMat mats[3] = {{w.q.codes, b.qfull, Q}, {w.k.codes, b.kcur, KVW}, {w.v.codes, b.vcur, KVW}};
         bk::native_i8row_mmvq_multi(mats, 3, b.xq, N, T, s);
-        float* raw = b.idx_raw + (size_t) qi * kMaxRows * ID;
-        bk::bf16_gemv_fp32_mmvf_pair(b.mixed, N, w.idx_q, b.qidx, IQ, IQ, w.idx_k, raw, ID, ID, N, T, s);
+        join(k);
         qk::QsaDecQPost qp;
         qp.q_full = b.qfull;
         qp.qcur = b.qcur;
@@ -831,6 +842,16 @@ private:
         const Geometry& g = g_;
         const LayerWeights& w = m_.layer(l, c);
         const int N = g.n_embd;
+        // the shared expert runs beside the router and the routed experts; its gate is applied in the combine
+        qk::NativeSharedWeights nw;
+        nw.gate_type = nw.up_type = nw.down_type = bk::kNativeI8Row;
+        nw.gate_data = w.sh_gate.codes;
+        nw.up_data = w.sh_up.codes;
+        nw.down_data = w.sh_down.codes;
+        nw.q8_1 = b.sh_xq;
+        fork(k);
+        bk::native_quantize_q8_1(b.mixed, nw.q8_1, N, T, k.side);
+        qk::shared_expert_multi_rows(T, nw, b.sh_gate, b.sh_up, b.shared, N, g.n_ff, k.side);
         bk::bf16_gemv_fp32_mmvf_pair(b.mixed, N, w.router, b.rlog, g.n_expert, g.n_expert, w.sh_gate_inp, b.sh_g, 1, 1, N, T, s);
         qk::ResidentPlanArgs pa;
         pa.res = b.res;
@@ -840,20 +861,12 @@ private:
         pa.plan = b.plan;
         pa.capx = kPlanEntries;
         qk::native_router_plan(b.rlog, b.ids, b.w, T, g.n_expert, g.n_used, g.norm_topk, pa, s);
-        qk::NativeSharedWeights nw;
-        nw.gate_type = nw.up_type = nw.down_type = bk::kNativeI8Row;
-        nw.gate_data = w.sh_gate.codes;
-        nw.up_data = w.sh_up.codes;
-        nw.down_data = w.sh_down.codes;
-        nw.q8_1 = b.sh_xq;
-        // the shared expert's gate is applied in the combine
-        bk::native_quantize_q8_1(b.mixed, nw.q8_1, N, T, s);
-        qk::shared_expert_multi_rows(T, nw, b.sh_gate, b.sh_up, b.shared, N, g.n_ff, s);
         const PlanLayout pl{kPlanEntries};
         bk::native_expert_grouped(L_, (const unsigned long long*) (b.plan + pl.ptr()), b.plan + pl.start(), b.plan,
                                   b.plan + pl.dst(), b.plan + pl.tok(), kPlanEntries, kPlanEntries, b.xq, b.ex_scr, b.parts, s);
         // the sum goes to the other card from the combine itself, unless no read folds it next
         const bool whole = l + 1 == g.ple_layer || (l + 1 == g.n_layers && !head);
+        join(k);
         qk::CombineMore more;
         more.shared_gate = b.sh_g;
         if (n_ > 1 && !whole) {
@@ -897,6 +910,17 @@ private:
         }
         if (it != graphs_.end() && !it->second.launch(s, err)) throw std::runtime_error(err);
         order(0, 1);   // the second card's next work follows the window
+    }
+
+    /// The card's side stream starts after what its stream has queued (in a capture: it joins the capture).
+    static void fork(const Lane& k) {
+        if (cudaEventRecord(k.fork_ev, k.s) != cudaSuccess || cudaStreamWaitEvent(k.side, k.fork_ev, 0) != cudaSuccess)
+            throw std::runtime_error("the side stream's fork failed");
+    }
+    /// The card's stream waits for what its side stream has queued.
+    static void join(const Lane& k) {
+        if (cudaEventRecord(k.join_ev, k.side) != cudaSuccess || cudaStreamWaitEvent(k.s, k.join_ev, 0) != cudaSuccess)
+            throw std::runtime_error("the side stream's join failed");
     }
 
     /// Card `to`'s stream waits for what card `from`'s has queued (two cards only).
