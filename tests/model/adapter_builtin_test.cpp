@@ -28,7 +28,7 @@ int main() {
         }
     };
     // upstream's other models are not granite's: unknown architectures, refused as such
-    for (const char* arch : {"qwen4exp", "deepseek41", "qwen35", "hy4flash", "hy_v4_flash"}) {
+    for (const char* arch : {"deepseek41", "qwen35", "hy4flash", "hy_v4_flash"}) {
         check(model::find_adapter(arch) == nullptr, "a model granite does not ship is not registered");
         check(model::unavailable_architecture(arch).find("no model adapter is registered") != std::string::npos,
               "a model granite does not ship is refused as unknown");
@@ -37,6 +37,11 @@ int main() {
     expect("inkling2", true);
 #else
     expect("inkling2", false);
+#endif
+#ifdef GRANITE_MODEL_QWEN4EXP
+    expect("qwen4exp", true);
+#else
+    expect("qwen4exp", false);
 #endif
     check(model::adapter_names().size() == built, "registering twice keeps one adapter per name");
     return failures ? 1 : 0;
