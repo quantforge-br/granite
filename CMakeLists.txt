@@ -316,7 +316,7 @@ endif()
 # Defined in cmake/platform.cmake, included above with `warnings`.
 
 # ---- core (GPU runtime) ---------------------------------------------
-add_library(core STATIC src/core/device.cu src/core/card_pair.cpp src/core/ram_load.cpp src/core/vmm.cpp src/core/elastic_array.cpp src/core/graph.cpp src/core/loader.cpp src/core/weights.cpp
+add_library(core STATIC src/core/device.cu src/core/stage_clock.cu src/core/card_pair.cpp src/core/ram_load.cpp src/core/vmm.cpp src/core/elastic_array.cpp src/core/graph.cpp src/core/loader.cpp src/core/weights.cpp
                              src/core/checkpoint_transfer.cpp)
 target_include_directories(core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 # The selected runtime is PUBLIC because graph.cpp is a HOST translation unit that calls cudaGraphLaunch and
@@ -806,6 +806,12 @@ target_link_libraries(log_test PRIVATE warnings)
 granite_embed_manifest(log_test)
 granite_cpu_test(NAME log_test COMMAND log_test)
 set_tests_properties(log_test PROPERTIES TIMEOUT 60)
+add_executable(stage_totals_test tests/core/stage_totals_test.cpp)
+target_include_directories(stage_totals_test PRIVATE include)
+target_link_libraries(stage_totals_test PRIVATE warnings)
+granite_embed_manifest(stage_totals_test)
+granite_cpu_test(NAME stage_totals_test COMMAND stage_totals_test)
+set_tests_properties(stage_totals_test PROPERTIES TIMEOUT 60)
 
 # granite-probe's report: rates block and layout (CPU only)
 add_executable(probe_report_test tests/program/probe_report_test.cpp)
