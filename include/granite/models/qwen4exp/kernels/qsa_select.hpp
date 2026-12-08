@@ -1,0 +1,40 @@
+// include/granite/models/qwen4exp/kernels/qsa_select.hpp - the QSA indexer's block scores and top-k selection, for the
+// rows of a window (or many prompt rows) at once and at long context.
+//
+//   qsa_block_scores : one warp per (query, block), fp32; relu per indexer head, summed over the heads; block n_bid
+//                      (the incomplete tail) scores the `dead` key and gets +1e9 when it has cells, so a query always
+//                      keeps its own newest cells.
+//   qsa_block_topk   : one CTA per query; a 4-pass radix select over the query's n_bid + 1 blocks, each weighted by
+//                      its cell count, then the cells emitted in ascending order with ties to the lowest index.
+//
+// Queries carry their own step record (pos, n_kv, n_bid, width) as everywhere else in QSA.
+#pragma once
+
+#include "granite/models/qwen4exp/kernels/qsa.hpp"
+
+#include <cstdint>
+
+namespace granite::models::qwen4exp::kernels {
+
+/// scores [nq][max_blocks]; q_idx [nq][idx_n_head][idx_dim] (normed and rotated); steps [nq][kStepCount]. Pooled row
+/// b is read at pooled + b * pooled_stride.
+void qsa_block_scores(const float* pooled, int64_t pooled_stride, const float* dead, const float* q_idx,
+                      const int32_t* steps, int64_t nq, int64_t max_blocks, const QsaShapes& s, float* scores,
+                      void* stream,
+                      int64_t active_blocks = -1,    ///< > 0 launches only this many blocks (the batch's largest
+                                                     ///< n_bid + 1; not for a captured graph)
+                      bool skip_identity = false);   ///< nothing written when every query's selection is the
+                                                     ///< identity (n_kv <= width: the top-k reads no score)
+
+/// ids [nq][cap] (cells, ascending); `cap` >= qsa_selection_width(kTopkMaxCells, s).
+void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
+                    const QsaShapes& s, int32_t* ids, void* stream,
+                    int64_t active_blocks = -1);   ///< > 0: no query of the call has more than this many blocks
+                                                   ///< (n_bid + 1). Omit it for captured graphs whose context can
+                                                   ///< grow after capture.
+
+/// The plain kernel (256 threads, one shared histogram, keys read from memory on every radix pass): the same ids.
+void qsa_block_topk_ref(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
+                        const QsaShapes& s, int32_t* ids, void* stream);
+
+}  // namespace granite::models::qwen4exp::kernels
