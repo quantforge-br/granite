@@ -19,6 +19,10 @@ std::size_t w8a8_plane_bytes(long long n_out, int n_in);
 /// the row's scale, every row and every column of the window (full logits). The integer dot is exact, so a token's
 /// logits are the same bits in a window of any width. `plane` 16-byte aligned (w8a8_plane_bytes layout).
 void w8a8_head(const void* plane, int n_in, int n_out, const void* x_q8_1, int ncols, float* y, void* stream);
+/// w8a8_head over the plane's first n_rows rows of its n_out, into y[t * ld + r] (ld >= n_rows): one card's part of the
+/// logits. The same bits as those rows of w8a8_head.
+void w8a8_head_part(const void* plane, int n_in, int n_out, int n_rows, const void* x_q8_1, int ncols, float* y, int64_t ld,
+                    void* stream);
 /// w8a8_head over the rows ids[0, n_rows) of the plane's n_out (y[t * n_rows + i] scores row ids[i]; a negative id
 /// scores row 0), read in place: the same bits as those rows of w8a8_head.
 void w8a8_head_rows(const void* plane, int n_in, int n_out, const int32_t* ids, int n_rows, const void* x_q8_1, int ncols,

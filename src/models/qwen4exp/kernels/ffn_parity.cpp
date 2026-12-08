@@ -696,6 +696,28 @@ void test_head(cudaStream_t st) {
         failures += !same;
         cudaFree(di); cudaFree(yr);
     }
+    {   // two cards' parts: the whole plane's first rows, then a plane of the rest, each at the full row stride
+        const int split = V / 2 + 8, rest = V - split;
+        const size_t rest_bytes = w8a8_plane_bytes(rest, E);
+        std::vector<uint8_t> tail(rest_bytes, 0);
+        std::memcpy(tail.data(), codes + (size_t) split * E, (size_t) rest * E);
+        std::memcpy(tail.data() + (rest_bytes - 4 * (size_t) rest), wsc + split, 4 * (size_t) rest);
+        uint8_t* dtail = dev(tail);
+        bool same = true;
+        for (const auto& [wi, nc] : {std::pair{0, 1}, std::pair{4, 8}, std::pair{6, TMAX}}) {
+            cudaMemsetAsync(y, 0xff, 4 * (size_t) nc * V, st);
+            w8a8_head_part(dplane, E, V, split, &keys[wi], nc, y, V, st);
+            w8a8_head_part(dtail, E, rest, rest, &keys[wi], nc, y + split, V, st);
+            cudaStreamSynchronize(st);
+            const std::vector<float> got = host(y, (size_t) nc * V);
+            w8a8_head(dplane, E, V, &keys[wi], nc, y, st);
+            cudaStreamSynchronize(st);
+            same = same && std::memcmp(got.data(), host(y, (size_t) nc * V).data(), 4 * got.size()) == 0;
+        }
+        std::printf("%-44s %s\n", "head_part: two parts = the whole (1, 8, 100)", same ? "bitwise" : "FAIL");
+        failures += !same;
+        cudaFree(dtail);
+    }
     for (const auto& [wi, nc] : {std::pair{0, 1}, std::pair{4, 8}, std::pair{6, TMAX}}) {
         const double us = time_us([&] { w8a8_head(dplane, E, V, &keys[wi], nc, y, st); }, 20);
         std::printf("  head %d x %d, %d token%s: %.1f us, %.0f GB/s\n", V, E, nc, nc > 1 ? "s" : "", us,
