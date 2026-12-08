@@ -133,7 +133,7 @@ __device__ __forceinline__ void rec_split_block(const DecRecArgs& a, int T, int 
     const int col = rank * 32 + lane;
     const int qh = head % a.h_k;
     const int qk = S * a.h_k, value_dim = S * a.h_v, C = a.C;
-    // ---- constants (the state too: the window does not write it)
+    // ---- constants (the state too: only a one-row single_in_place window writes it, at its end, each block its own slice)
     float s[RPG];
     const float* base = a.state + ((size_t) (rg * RPG) * a.h_v + head) * S + col;
     const size_t row_stride = (size_t) a.h_v * S;
@@ -238,6 +238,11 @@ __device__ __forceinline__ void rec_split_block(const DecRecArgs& a, int T, int 
         if (rg == 0)
             a.o[(size_t) t * value_dim + head * S + col] =
                 (sm.red_o[0][lane] + sm.red_o[1][lane] + sm.red_o[2][lane] + sm.red_o[3][lane]) * rsqrtf((float) S);
+    }
+    if (a.single_in_place && T == 1) {   // this block's slice of the state after the row, where it was read
+        float* sb = const_cast<float*>(base);
+#pragma unroll
+        for (int r = 0; r < RPG; ++r) sb[r * row_stride] = s[r];
     }
 }
 

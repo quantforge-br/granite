@@ -2,8 +2,9 @@
 // reference (double accumulation) at the model's geometry: the conv (kernel 4) and SiLU, the q/k L2 norm, the alpha/beta
 // gates, the delta-rule recurrence and the gated RMS norm with its q8_1 blocks, over windows of 1 to 8 rows whose
 // accepted rows the commit replays into the state the next window starts from.  The scheduled commits (claimed items,
-// the finisher, the lazy layers, layers written in place) against the plain one, bit for bit; a row's outputs against
-// the same row in windows of other widths, bit for bit; then the kernels timed.  Exit 77 without a GPU.
+// the finisher, the lazy layers, layers written in place) against the plain one, bit for bit; a one-row window that
+// writes its state in place, then the conv-only commit, against the window and the replay, bit for bit; a row's outputs
+// against the same row in windows of other widths, bit for bit; then the kernels timed.  Exit 77 without a GPU.
 #include "granite/kernels/bf16_bits.hpp"
 #include "granite/kernels/f16_bits.hpp"
 #include "granite/kernels/gdn_window.hpp"
@@ -695,6 +696,52 @@ void test_in_place() {
     net.release();
 }
 
+// A one-row window with single_in_place, then the conv-only commit: its outputs, and the state and conv history after
+// it, against the plain window and the replay, over a run of rows (each window starting from the last one's state).
+void test_single_in_place() {
+    constexpr int L = 2, steps = 6;
+    std::vector<Consts> ks(L);
+    for (auto& k : ks) k = make_consts();
+    const Net net(L, ks);
+    const Outs plain_out(L), own_out(L);
+    put(net.st, make_state(L));
+    float* own = zeros<float>((size_t) L * SST);
+    cudaMemcpy(own, net.st, (size_t) L * SST * 4, cudaMemcpyDeviceToDevice);
+    net.set_keep(1);
+    Same outs, state;
+    for (int step = 0; step < steps; ++step) {
+        for (int l = 0; l < L; ++l) net.put_rows(l, make_rows(1));
+        plain_out.poison(L);
+        own_out.poison(L);
+        net.window(plain_out, 1, nullptr);
+        bk::gdn_commit_layers(net.commit(plain_out, net.st), nullptr);
+        for (int l = 0; l < L; ++l) {
+            bk::DecRecArgs a = net.args(l, own_out, 0, own);
+            a.single_in_place = true;
+            bk::dec_gdn_rec_split(a, 1, nullptr);
+            bk::dec_gdn_rec_norm(a, 1, nullptr);
+        }
+        bk::GdnCommitLayers c = net.commit(own_out, own);
+        c.conv_only = 1;
+        bk::gdn_commit_layers(c, nullptr);
+        if (!cuda_ok("gdn single in place")) return;
+        const HostOuts a(plain_out, L), b(own_out, L);
+        for (int l = 0; l < L; ++l) {
+            outs.add(&b.o[(size_t) l * MT * ZV], &a.o[(size_t) l * MT * ZV], (size_t) ZV * 4);
+            outs.add(&b.yq[(size_t) l * MT * Q8ROW], &a.yq[(size_t) l * MT * Q8ROW], Q8ROW);
+        }
+        const std::vector<float> want = host(net.st, (size_t) L * SST), got = host(own, (size_t) L * SST);
+        state.add(got.data(), want.data(), (size_t) L * SST * 4);
+    }
+    std::printf("gdn one-row window written in place, then the conv-only commit (%d rows):\n", steps);
+    report("  outputs as the plain window's", outs);
+    report("  state and conv history as the replay's", state);
+    cudaFree(own);
+    plain_out.release();
+    own_out.release();
+    net.release();
+}
+
 // ---- timing ------------------------------------------------------------------------------------------------------------
 
 // microseconds a call over `n` calls after a warm-up, the calls cycling `layers` layers' buffers
@@ -714,8 +761,8 @@ double time_us(cudaStream_t s, int n, const std::function<void(int)>& f) {
     return 1000.0 * ms / n;
 }
 
-// Eight layers' buffers (more than the L2 holds), cycled: the window's two kernels at 1, 4 and 8 rows, the gates alone,
-// and the plain commit of eight layers.
+// Eight layers' buffers (more than the L2 holds), cycled: the window's two kernels at 1, 4 and 8 rows (and one row
+// written in place), the gates alone, and the commit of eight layers (the replay, and the conv history alone).
 void bench() {
     constexpr int L = 8, n = 400;
     std::vector<Consts> ks(L);
@@ -735,6 +782,13 @@ void bench() {
         std::printf("  T=%d  dec_gdn_rec_split %6.2f us (%4.0f GB/s of state and weights)  dec_gdn_rec_norm %5.2f us\n", T,
                     split, fixed / split * 1e-3, norm);
     }
+    const double own = time_us(s, n, [&](int i) {
+        bk::DecRecArgs a = net.args(i % L, out);
+        a.single_in_place = true;
+        bk::dec_gdn_rec_split(a, 1, s);
+    });
+    std::printf("  T=1  dec_gdn_rec_split in place %6.2f us (%4.0f GB/s of state and weights, the state written back too)\n", own,
+                (fixed + (double) SS * 4) / own * 1e-3);
     const double gates = time_us(s, n, [&](int i) {
         bk::dec_gdn_gates(net.args(i % L, out), MT, out.gates + (size_t) (i % L) * 2 * MT * HV, s);
     });
@@ -745,6 +799,11 @@ void bench() {
         std::printf("  gdn_commit_layers, 8 layers, 8 rows, %3d blocks: %6.2f us a layer (%4.0f GB/s of state)\n", blocks,
                     us / L, 2.0 * SS * 4 * L / us * 1e-3);
     }
+    net.set_keep(1);
+    bk::GdnCommitLayers conv = net.commit(out, net.st);
+    conv.conv_only = 1;
+    const double cus = time_us(s, 20, [&](int) { bk::gdn_commit_layers(conv, s, 164); });
+    std::printf("  gdn_commit_layers conv_only, 8 layers, 1 row, 164 blocks: %5.2f us a layer\n", cus / L);
     cuda_ok("gdn timing");
     cudaStreamDestroy(s);
     out.release();
@@ -763,6 +822,7 @@ int main() {
     test_width();
     test_gates_batch();
     test_in_place();
+    test_single_in_place();
     bench();
     std::printf("qwen4exp_gdn_parity: %d failures\n", failures);
     return failures ? 1 : 0;

@@ -565,6 +565,9 @@ private:
         if (k < 0 || k > rows_)
             return fail("position " + std::to_string(pos) + " is outside the last window (" + std::to_string(win_pos_) + " + " +
                         std::to_string(rows_) + " rows): the recurrent state does not rewind");
+        if (rows_ == 1 && k == 0)
+            return fail("position " + std::to_string(pos) + " drops the last window's one row, which it wrote into the recurrent "
+                        "state: the state does not rewind");
         try {
             commit((int) k);
         } catch (const std::exception& e) {
@@ -632,6 +635,7 @@ private:
                 gc.h_v = HV;
                 gc.n_layers = d_.n_gdn;
                 gc.n_keep = dev + kStKeep;
+                gc.conv_only = rows_ == 1;   // a one-row window wrote its state (gdn)
                 bk::gdn_commit_layers(gc, s, ln.commit_blocks);
             }
             if (k < rows_) {
@@ -776,6 +780,7 @@ private:
         a.h_k = g.ssm_k_heads;
         a.h_v = HV;
         a.eps = g.eps;
+        a.single_in_place = T == 1;   // the row of a one-row window is kept (settle refuses to drop it)
         bk::dec_gdn_rec_split(a, T, s);
         bk::dec_gdn_rec_norm(a, T, s);
         bk::native_i8row_mmvq(w.ssm_out.codes, b.xq, b.bo, V, N, T, s);

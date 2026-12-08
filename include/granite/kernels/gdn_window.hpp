@@ -6,7 +6,9 @@
 //   dec_gdn_gates      the alpha/beta gates of a window's rows alone, the values the recurrence computes
 //   gdn_commit_layers  once acceptance is known: the first n_keep rows replayed into the state and conv history
 //
-// A window never writes the recurrent state, so a rejected draft never touches it and nothing is snapshotted.  Each row
+// A window never writes the recurrent state, so a rejected draft never touches it and nothing is snapshotted.  The one
+// exception is a one-row window told its row is kept (single_in_place): it writes the state after the row where it read
+// it, and its commit is the conv history alone (conv_only), the same bits as the replay.  Each row
 // runs the same operations on the same values in the same order whatever the window's width, so a row's outputs do not
 // depend on T or its column, and the commit leaves the state the window's recurrence reached after the kept rows.
 //
@@ -41,6 +43,9 @@ struct DecRecArgs {
     void* yq = nullptr;              // q8_1 of the norm's output, token t at block t * h_v * S / 32
     int C = 0, n_embd = 0, h_k = 0, h_v = 0;
     float eps = 0.0f;
+    // a window of one row whose row is kept writes the state after it back where it read it (dec_gdn_rec_split; wider
+    // windows ignore it): the commit of that row, bitwise, then GdnCommitLayers::conv_only
+    bool single_in_place = false;
 };
 
 /// The block widths the window kernels are built for.
@@ -49,8 +54,8 @@ bool dec_gdn_rec_supported(int n_embd);
 /// a.w_beta, a.dt, a.ssm_a only.
 void dec_gdn_gates(const DecRecArgs& a, int n_tok, float* gates, void* stream);
 /// The recurrence of tokens [0, n_tok) from the untouched state (n_tok <= kDecMaxT); four blocks per value head, each a
-/// quarter of the state's columns.  Writes a.h, a.gate, a.beta (the commit's inputs) and a.o; never reads z, so the z
-/// projection can run beside it.
+/// quarter of the state's columns.  Writes a.h, a.gate, a.beta (the commit's inputs) and a.o, and with a.single_in_place
+/// and one row the state after it; never reads z, so the z projection can run beside it.
 void dec_gdn_rec_split(const DecRecArgs& a, int n_tok, void* stream);
 /// The gated RMS norm of a.o with a.z and a.gamma: writes a.yq (and a.y when set).  a.o may alias a.y.
 void dec_gdn_rec_norm(const DecRecArgs& a, int n_tok, void* stream);
@@ -64,6 +69,7 @@ struct GdnCommitLayers {
     size_t state_stride = 0, h_stride = 0, gb_stride = 0;
     int C = 0, h_k = 0, h_v = 0, n_layers = 0;
     const int32_t* n_keep = nullptr;
+    int conv_only = 0;   // the conv history alone: the state was written in place by its window (single_in_place)
     // the scheduled commits (claimed items): layer l's word at in_place[l], nonzero when its window already wrote the
     // state and conv history after its rows, its items then passing; null: none did
     const int32_t* in_place = nullptr;
