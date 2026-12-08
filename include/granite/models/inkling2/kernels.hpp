@@ -7,6 +7,7 @@
 // depends on how many rows share its call or where it sits among them. `stream` may be null (the call then synchronises).
 #pragma once
 
+#include "granite/kernels/peer_exchange.hpp"
 #include "granite/kernels/window_segs.hpp"
 
 #include <cstddef>
@@ -336,18 +337,10 @@ void decode_prepare(const AttnPrep& a, int rows, void* stream);
 /// set; a's q, r and sink are pa's outputs).
 void attention_window(const AttnPrep& pa, const AttnArgs& a, int rows, int64_t max_keys, void* scratch, void* stream);
 
-/// Tensor parallelism: the words of the cards' exchanges of a visit's sums, its heads' output projections and then its
-/// experts'. Each card counts the shares it sends (attn_combine before the projection, moe_combine) and tells the other
-/// card its count in that card's box; a card's wait (post_attn, moe_finish) passes once its box holds its own count, so
-/// the other card's share of the same exchange is in. A wait that passes its bound sets `abort` (mapped host memory, read
-/// by the host after each call) and falls through, as does every wait that has waited a moment once the word is set: the
-/// call ends with garbage rows and the host fails it.
-struct Exchange {
-    const uint32_t* sent = nullptr;   ///< the card's count of shares sent
-    const uint32_t* box = nullptr;    ///< the other card's count, written by it
-    uint32_t* peer_box = nullptr;     ///< the other card's box (a peer address)
-    uint32_t* abort = nullptr;
-};
+/// Tensor parallelism: the cards' exchanges of a visit's sums, its heads' output projections and then its experts'. Each
+/// card counts the shares it sends (attn_combine before the projection, moe_combine); post_attn and moe_finish wait for
+/// the other card's (granite/kernels/peer_exchange.hpp).
+using granite::kernels::Exchange;
 
 /// After the attention's output projection: its convolution over `o` (the ring for the positions before the window) plus
 /// the residual (the layer's input `hid`, unless the layer starts a block) into `resid`; then the MLP's input, the mix of
