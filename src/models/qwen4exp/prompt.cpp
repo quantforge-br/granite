@@ -596,8 +596,12 @@ private:
             const int64_t n = std::min<int64_t>(nb, T - t0);
             const int32_t* st0 = steps + t0 * qk::kStepCount;
             // the batch's last query reaches the most blocks (they rise with the position)
-            const int64_t active = (int64_t) host_[S.steps + (r.off + t0 + n - 1) * qk::kStepCount + qk::kStepNBid] + 1;
-            qk::qsa_block_scores(x.pooled, ID, x.dead, b.qidx + t0 * IQ, st0, n, d_.max_blocks, shapes, b.scores, s, active, true);
+            const int32_t* last_step = &host_[S.steps + (r.off + t0 + n - 1) * qk::kStepCount];
+            const int64_t active = (int64_t) last_step[qk::kStepNBid] + 1;
+            // the top-k reads no score while the batch's widest query still selects every cell
+            if (last_step[qk::kStepNKv] > last_step[qk::kStepWidth])
+                qk::qsa_block_scores_bf16(x.pooled, ID, x.dead, b.qidx + t0 * IQ, st0, n, d_.max_blocks, shapes,
+                                          b.scores, s, active);
             qk::qsa_block_topk(b.scores, st0, n, d_.max_blocks, d_.cap, shapes, b.sel, s, active);
             qk::qsa_dec_attn(b.qcur + t0 * HD, pools, b.sel, st0, d_.cap, shapes, b.attn_scr, b.attn + t0 * HD, n, s,
                              b.qfull + t0 * Q, b.attn32 + t0 * HD);

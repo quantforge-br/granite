@@ -392,6 +392,10 @@ ring, the warp-local state with movmatrix transposes) and recurrence/rtx5090/pla
 and its per key head prepare follows recurrence/rtx5090/chunk_prepare.cuh. Licensed under the Apache License,
 Version 2.0, reproduced above.
 
+The Qwen4 prompt path's BF16 indexer block scorer (block_scores_bf16_kernel in
+src/models/qwen4exp/kernels/qsa_select.cu) adapts ninfer's src/ops/softmax_attention/qsa/indexer/score.cuh
+(indexer_score_tile). Licensed under the Apache License, Version 2.0, reproduced above.
+
 ================================================================================
 Qwen4 chat encoding (https://huggingface.co/Qwen/Qwen4-35B-A3B), Apache License 2.0
 By the Qwen team.

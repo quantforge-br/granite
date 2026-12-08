@@ -512,6 +512,152 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_rg_kernel(const
     }
 }
 
+// ---- prompt rows' block scores on the BF16 tensor cores, adapted from NInfer (Apache-2.0, see THIRD_PARTY_LICENSES),
+// src/ops/softmax_attention/qsa/indexer/score.cuh (indexer_score_tile). A CTA holds a tile of 32 queries' indexer heads
+// as A fragments (rows (query, head), BF16) and walks a stripe of 64-block key stages, converted to BF16 as they are
+// staged and double-buffered through registers; relu per head, the heads summed by two shuffles. Blocks below each
+// query's n_bid only; the tail block is block_scores_tail_kernel's.
+constexpr int BF_QT = 32;                    // queries per CTA (8 warps x 4 queries x 4 heads)
+constexpr int BF_NB = 64;                    // blocks per key stage
+constexpr int BF_KS = IDX_DIM + 8;           // key row stride in BF16 values (conflict-free fragment reads)
+constexpr int BF_SMEM = 2 * BF_NB * BF_KS * (int) sizeof(uint16_t);
+static_assert(BF_SMEM <= 48 * 1024, "the key stages fit the default shared memory");
+
+__device__ __forceinline__ uint32_t bf2(float lo, float hi) {
+    uint32_t r;
+    asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(hi), "f"(lo));
+    return r;
+}
+
+__device__ __forceinline__ void mma_bf16(float* c, const uint32_t* a, uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+                 "{%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+__global__ void __launch_bounds__(256, 2) block_scores_bf16_kernel(const float* __restrict__ pooled, int64_t ps,
+                                                                   const float* __restrict__ q_idx,
+                                                                   const int32_t* __restrict__ steps, int64_t nq,
+                                                                   int64_t max_blocks, int64_t reach,
+                                                                   float* __restrict__ out) {
+    extern __shared__ __align__(16) uint16_t ksm[];
+    __shared__ int s_hi;
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5, gid = lane >> 2, lid = lane & 3;
+    const int64_t q0 = (int64_t) blockIdx.y * BF_QT;
+    // the key range: blocks below the tile's largest n_bid (each query writes below its own)
+    if (t == 0) s_hi = 0;
+    __syncthreads();
+    if (t < BF_QT && q0 + t < nq) atomicMax(&s_hi, steps[(q0 + t) * kStepCount + kStepNBid]);
+    __syncthreads();
+    const int64_t hi = s_hi < reach ? s_hi : reach;
+    const int64_t first = (int64_t) blockIdx.x * BF_NB, stride = (int64_t) gridDim.x * BF_NB;
+    if (first >= hi) return;
+    // A fragments: rows r = warp * 16 + gid (+ 8): query q0 + r / 4, indexer head r % 4
+    uint32_t qa[IDX_DIM / 16][4];
+    int nbid[2];
+    int64_t qrow[2];
+#pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        const int r = warp * 16 + gid + half * 8;
+        qrow[half] = q0 + r / 4;
+        nbid[half] = qrow[half] < nq ? steps[qrow[half] * kStepCount + kStepNBid] : 0;
+        const float* qp = q_idx + (qrow[half] < nq ? qrow[half] : 0) * IDX_HEADS * IDX_DIM + (r % 4) * IDX_DIM;
+#pragma unroll
+        for (int k = 0; k < IDX_DIM / 16; ++k)
+#pragma unroll
+            for (int col = 0; col < 2; ++col) {
+                float2 v = make_float2(0.f, 0.f);
+                if (qrow[half] < nq) v = *reinterpret_cast<const float2*>(qp + k * 16 + lid * 2 + col * 8);
+                qa[k][half + 2 * col] = bf2(v.x, v.y);
+            }
+    }
+    // the next stage's rows load into registers under this stage's products, then go to the other buffer
+    constexpr int PF = BF_NB * IDX_DIM / 4 / 256;   // float4 a thread a stage
+    float4 pf[PF];
+    auto load = [&](int64_t b0) {
+#pragma unroll
+        for (int i = 0; i < PF; ++i) {
+            const int e = i * 256 + t, row = e / (IDX_DIM / 4), c = (e % (IDX_DIM / 4)) * 4;
+            pf[i] = b0 + row < hi ? __ldg(reinterpret_cast<const float4*>(pooled + (b0 + row) * ps + c))
+                                  : make_float4(0.f, 0.f, 0.f, 0.f);
+        }
+    };
+    auto store = [&](int buf) {
+        uint16_t* dst = ksm + buf * BF_NB * BF_KS;
+#pragma unroll
+        for (int i = 0; i < PF; ++i) {
+            const int e = i * 256 + t, row = e / (IDX_DIM / 4), c = (e % (IDX_DIM / 4)) * 4;
+            *reinterpret_cast<uint2*>(dst + row * BF_KS + c) = make_uint2(bf2(pf[i].x, pf[i].y), bf2(pf[i].z, pf[i].w));
+        }
+    };
+    load(first);
+    store(0);
+    __syncthreads();
+    int buf = 0;
+    for (int64_t b0 = first; b0 < hi; b0 += stride) {
+        const bool more = b0 + stride < hi;
+        if (more) load(b0 + stride);
+        const uint16_t* keys = ksm + buf * BF_NB * BF_KS;
+        float acc[BF_NB / 8][4];
+#pragma unroll
+        for (int n = 0; n < BF_NB / 8; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.f;
+#pragma unroll
+        for (int k = 0; k < IDX_DIM / 16; ++k) {
+#pragma unroll
+            for (int n = 0; n < BF_NB / 8; ++n) {
+                const uint16_t* kr = keys + (n * 8 + gid) * BF_KS + k * 16 + lid * 2;
+                mma_bf16(acc[n], qa[k], *reinterpret_cast<const uint32_t*>(kr),
+                         *reinterpret_cast<const uint32_t*>(kr + 8));
+            }
+        }
+        // acc[n][j]: row gid + 8 (j / 2) (head gid % 4), block b0 + 8 n + 2 lid + j % 2
+#pragma unroll
+        for (int n = 0; n < BF_NB / 8; ++n) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float v = fmaxf(acc[n][j], 0.f);
+                v += __shfl_xor_sync(0xffffffffu, v, 4);
+                v += __shfl_xor_sync(0xffffffffu, v, 8);
+                const int half = j / 2;
+                const int64_t b = b0 + n * 8 + lid * 2 + (j & 1);
+                if ((gid & 3) == 0 && qrow[half] < nq && b < nbid[half] && b < max_blocks)
+                    out[qrow[half] * max_blocks + b] = v;
+            }
+        }
+        if (more) store(1 - buf);
+        __syncthreads();
+        buf = 1 - buf;
+    }
+}
+
+// the tail block n_bid of each query: block_scores_kernel's arithmetic for that block, one warp a query
+__global__ void __launch_bounds__(32) block_scores_tail_kernel(const float* __restrict__ dead,
+                                                               const float* __restrict__ q_idx,
+                                                               const int32_t* __restrict__ steps,
+                                                               int64_t max_blocks, float* __restrict__ out) {
+    const int64_t qi = blockIdx.x;
+    const int32_t* st = steps + qi * kStepCount;
+    const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid];
+    if (n_bid >= max_blocks) return;
+    const int lane = threadIdx.x & 31;
+    const float4 k4 = *reinterpret_cast<const float4*>(dead + lane * 4);
+    const float* q = q_idx + qi * IDX_HEADS * IDX_DIM + lane * 4;
+    float score = 0.0f;
+#pragma unroll
+    for (int h = 0; h < IDX_HEADS; ++h) {
+        const float4 q4 = *reinterpret_cast<const float4*>(q + h * IDX_DIM);
+        float d = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
+        score += d > 0.0f ? d : 0.0f;
+    }
+    if (lane == 0) {
+        if (n_kv % R != 0) score += 1e9f;
+        out[qi * max_blocks + n_bid] = score;
+    }
+}
+
 void fail(const char* what, cudaError_t e) {
     granite::log::error("granite", "%s: %s", what, cudaGetErrorString(e));
     std::exit(1);
@@ -564,6 +710,39 @@ void qsa_block_scores(const float* pooled, int64_t pooled_stride, const float* d
                                                                               steps, max_blocks, scores);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) fail("qsa_block_scores", e);
+}
+
+void qsa_block_scores_bf16(const float* pooled, int64_t pooled_stride, const float* dead, const float* q_idx,
+                           const int32_t* steps, int64_t nq, int64_t max_blocks, const QsaShapes& s, float* scores,
+                           void* stream, int64_t active_blocks) {
+    if (nq <= 0) return;
+    if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R || nq > 65535 * BF_QT ||
+        pooled_stride < IDX_DIM || pooled_stride % 4 != 0) {
+        granite::log::error("granite", "qsa_block_scores_bf16: unsupported indexer geometry or pooled row stride");
+        std::exit(1);
+    }
+    static std::atomic<int> sms_of[64];
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); dev = 0; }
+    int sms = sms_of[dev].load(std::memory_order_acquire);
+    if (sms == 0) {
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+        if (sms <= 0) sms = 82;
+        sms_of[dev].store(sms, std::memory_order_release);
+    }
+    const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
+    // stripes of key stages per query tile: about four CTAs an SM over the call, and at least eight stages a CTA so
+    // its queries' fragments are amortized
+    const int64_t tiles = (nq + BF_QT - 1) / BF_QT, stages = (reach + BF_NB - 1) / BF_NB;
+    int64_t stripes = (4 * (int64_t) sms + tiles - 1) / tiles;
+    if (stripes > stages / 8) stripes = stages / 8;
+    if (stripes < 1) stripes = 1;
+    const cudaStream_t st = (cudaStream_t) stream;
+    block_scores_bf16_kernel<<<dim3((unsigned) stripes, (unsigned) tiles), 256, BF_SMEM, st>>>(
+        pooled, pooled_stride, q_idx, steps, nq, max_blocks, reach, scores);
+    block_scores_tail_kernel<<<(unsigned) nq, 32, 0, st>>>(dead, q_idx, steps, max_blocks, scores);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) fail("qsa_block_scores_bf16", e);
 }
 
 void qsa_block_topk_ref(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,

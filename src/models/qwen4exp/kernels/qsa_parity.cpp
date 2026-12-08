@@ -26,6 +26,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <numeric>
 #include <random>
 #include <string>
@@ -1242,6 +1243,81 @@ void test_card_share() {
 
 }  // namespace
 
+// the prompt rows' BF16 scorer: within BF16 rounding of the double scores, the tail block the FP32 kernel's bits, nothing
+// written past a query's tail; and how far its selections move from the FP32 scores' (reported, not judged)
+void test_select_bf16() {
+    cudaStream_t st;
+    ck(cudaStreamCreate(&st), "stream");
+    const int NQB = 70, MAXC = 20480, MB = MAXC / R + 2;
+    const auto pooled = randn((size_t) MB * ID), dead = randn(ID);
+    float *dpl = dev(pooled), *ddead = dev(dead);
+    float *sf = alloc<float>((size_t) NQB * MB, 0xff), *sb = alloc<float>((size_t) NQB * MB, 0xff);
+    int32_t *idf = alloc<int32_t>((size_t) NQB * CAP), *idb = alloc<int32_t>((size_t) NQB * CAP);
+    int32_t* dsteps = alloc<int32_t>((size_t) NQB * kStepCount);
+    float* dq = alloc<float>((size_t) NQB * IQ * ID);
+    for (int p0 : {92, 2992, 19992}) {
+        std::vector<int32_t> steps((size_t) NQB * kStepCount);
+        for (int t = 0; t < NQB; ++t) qsa_step_fill(&steps[(size_t) t * kStepCount], p0 + t, S);
+        const auto q = randn((size_t) NQB * IQ * ID);
+        up(dsteps, steps);
+        up(dq, q);
+        const int64_t active = steps[(size_t) (NQB - 1) * kStepCount + kStepNBid] + 1;
+        qsa_block_scores(dpl, ID, ddead, dq, dsteps, NQB, MB, S, sf, st, active);
+        qsa_block_scores_bf16(dpl, ID, ddead, dq, dsteps, NQB, MB, S, sb, st, active);
+        qsa_block_topk(sf, dsteps, NQB, MB, CAP, S, idf, st, active);
+        qsa_block_topk(sb, dsteps, NQB, MB, CAP, S, idb, st, active);
+        sync("bf16 scores");
+        const auto hf = host(sf, (size_t) NQB * MB), hb = host(sb, (size_t) NQB * MB);
+        const auto gf = host(idf, (size_t) NQB * CAP), gb = host(idb, (size_t) NQB * CAP);
+        double worst = 0, worst_abs = 0;
+        size_t bad_tail = 0, bad_past = 0, moved = 0, picked = 0;
+        for (int t = 0; t < NQB; ++t) {
+            const int32_t* s = &steps[(size_t) t * kStepCount];
+            for (int b = 0; b < MB; ++b) {
+                const size_t i = (size_t) t * MB + b;
+                if (b > s[kStepNBid]) {
+                    uint32_t bits;
+                    std::memcpy(&bits, &hb[i], 4);
+                    bad_past += bits != 0xffffffffu;
+                    continue;
+                }
+                if (b == s[kStepNBid]) {
+                    bad_tail += std::memcmp(&hb[i], &hf[i], 4) != 0;
+                    continue;
+                }
+                double score = 0, terms = 0;
+                for (int h = 0; h < IQ; ++h) {
+                    double dot = 0;
+                    for (int d = 0; d < ID; ++d) {
+                        const double v = (double) pooled[(size_t) b * ID + d] * q[((size_t) t * IQ + h) * ID + d];
+                        dot += v;
+                        terms += std::fabs(v);
+                    }
+                    score += std::max(dot, 0.0);
+                }
+                worst_abs = std::max(worst_abs, std::fabs(hb[i] - score));
+                worst = std::max(worst, std::fabs(hb[i] - score) / terms);
+            }
+            if (s[kStepNKv] > s[kStepWidth]) {
+                const int w = s[kStepWidth];
+                std::vector<int32_t> a(gf.begin() + (size_t) t * CAP, gf.begin() + (size_t) t * CAP + w);
+                std::vector<int32_t> c(gb.begin() + (size_t) t * CAP, gb.begin() + (size_t) t * CAP + w);
+                std::vector<int32_t> common;
+                std::set_intersection(a.begin(), a.end(), c.begin(), c.end(), std::back_inserter(common));
+                moved += (size_t) w - common.size();
+                picked += (size_t) w;
+            }
+        }
+        const std::string at = " (cells " + std::to_string(p0 + 1) + "..)";
+        line("bf16 block scores" + at + ", rel to the terms", worst_abs, worst, 4.5e-3);
+        verdict("  tail block bits, nothing past it", bad_tail + bad_past == 0,
+                std::to_string(bad_tail) + " tails differ, " + std::to_string(bad_past) + " written past");
+        std::printf("  selected cells moved from the fp32 scores' : %zu of %zu\n", moved, picked);
+    }
+    release();
+    ck(cudaStreamDestroy(st), "stream");
+}
+
 int main() {
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) {
@@ -1254,6 +1330,7 @@ int main() {
     test_q_post();
     test_kv_post();
     test_select();
+    test_select_bf16();
     test_attention();
     test_card_share();
     std::printf("qwen4exp_qsa_parity: %d failures\n", failures);

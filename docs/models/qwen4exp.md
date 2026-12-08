@@ -65,13 +65,15 @@ hyper-connection reads keep the decode arithmetic (the encode bit for bit, the l
 from the exact E4M3 values); the dense int8-row matrices run on the int8 tensor cores against int8 activations a row,
 the BF16 matrices (router, indexer, n-gram value and key) as two BF16 terms of each FP32 activation; the Gated DeltaNet
 takes its 16-row chunks on the tensor cores; the routed experts run as MMQ products over the chunk's (row, expert) pairs
-sorted by expert, on a grid of only the tiles that hold rows; the attention and the indexer append are the decode
-kernels over the chunk's queries. With two cards each layer half ends in a peer copy of each card's part and an FP32
-add, so both cards hold the same bits; a chunk of 1,024 rows or more runs each half as two slices in row order, one
-slice's copy on a copy stream while the other slice is computed (the same bits as one call). The state a chunk leaves
-differs from the windows' only by those products' rounding: teacher-forced perplexity after a 4,500-token prompt read
-either way agrees within 0.2% (17,988 rows), and the rows' log probabilities differ as much as one card's from two
-cards'. The drafter's context takes only the request's rows its window still reads once the last is read.
+sorted by expert, on a grid of only the tiles that hold rows; the indexer's block scores run on the BF16 tensor cores
+(queries and keys rounded to BF16, so a near-tie can select differently); the attention, the top-k and the indexer
+append are the decode kernels over the chunk's queries. With two cards each layer half ends in a peer copy of each
+card's part and an FP32 add, so both cards hold the same bits; a chunk of 1,024 rows or more runs each half as two
+slices in row order, one slice's copy on a copy stream while the other slice is computed (the same bits as one call).
+The state a chunk leaves differs from the windows' only by those products' rounding: teacher-forced perplexity after a
+4,500-token prompt read either way agrees within 0.2% (17,988 rows), and the rows' log probabilities differ as much as
+one card's from two cards'. The drafter's context takes only the request's rows its window still reads once the last is
+read.
 
 ## Drafting
 
@@ -121,4 +123,4 @@ RTX 3090s at 270 W, the pack `gptq_pack.py` writes (Q4_0 experts, int4 head), `-
 short chat prompt: 169 tok/s decode on one card with `--spec 0` (5.9 ms a token) and 224 on two (4.5 ms). With the drafter
 in fixed windows of eight (the CLI's), 220 tok/s on one card (2.86 tokens a window: 11.9 ms to verify, 1.1 ms to draft)
 and 328 on two (3.35 tokens a window: 9.1 ms and 1.1 ms). A 6k prompt reads at about 6,000 tok/s on one card and 7,700
-on two.
+on two; a 32k prompt at 7,600 on two.
