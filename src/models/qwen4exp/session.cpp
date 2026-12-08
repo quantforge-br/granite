@@ -18,6 +18,7 @@
 
 #include "models/qwen4exp/carve.hpp"
 #include "models/qwen4exp/dims.hpp"
+#include "models/qwen4exp/prompt.hpp"
 
 #include "granite/core/card_pair.hpp"
 #include "granite/core/graph.hpp"
@@ -378,6 +379,14 @@ public:
         try {
             while (done < r.n_tokens) {
                 if (r.stop && r.stop()) break;
+                // more rows than a window: the prompt path's chunks, the rest a window at a time
+                if (PromptPath* pp = m_.prompt(); pp && r.n_tokens - done > kMaxRows) {
+                    const int T = std::min(kPromptChunk, r.n_tokens - done);
+                    prompt_rows(*pp, r.tokens + done, T, r.pos + done);
+                    done += T;
+                    if (r.progress) r.progress(done);
+                    continue;
+                }
                 const int T = std::min(kMaxRows, r.n_tokens - done);
                 stage(r.tokens + done, T, r.pos + done);
                 forward(T, false);
@@ -540,6 +549,38 @@ private:
         win_pos_ = pos;
         rows_ = T;
         std::copy(tokens, tokens + T, win_tok_);
+    }
+
+    /// T rows at pos through the prompt path, into the conversation's state on every card: the state and the n-gram
+    /// predecessors as T committed window rows leave them.
+    void prompt_rows(PromptPath& pp, const int32_t* tokens, int T, int64_t pos) {
+        PromptTarget t;
+        for (int c = 0; c < n_; ++c) {
+            const Lane& k = lane_[c];
+            const Bufs& b = k.b;
+            PromptCard& pc = t.card[c];
+            pc.stream = k.s;
+            pc.gdn = b.gdn;
+            pc.kq = b.kq;
+            pc.vq = b.vq;
+            pc.ks = b.ks;
+            pc.vs = b.vs;
+            pc.pages = b.pages;
+            pc.tail = b.tail;
+            pc.dead = b.dead;
+            pc.pooled = b.pooled;
+            pc.block_pos = b.block_pos;
+            pc.ple_hist = b.ple_hist;
+        }
+        t.drafter = df_.get();
+        pp.read(t, tokens, T, pos, prev_);
+        for (int i = std::max(0, T - 2); i < T; ++i) {
+            prev_[0] = prev_[1];
+            prev_[1] = tokens[i];
+        }
+        pos0_ = pos + T;
+        rows_ = 0;
+        head_rows_ = 0;
     }
 
     /// The call at `pos` keeps the last window's first pos - start rows; position 0 starts a new conversation.

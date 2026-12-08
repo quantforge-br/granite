@@ -2,7 +2,7 @@
 
 Qwen's Qwen4-35B-A3B (architecture id `qwen4exp`), built with `-DGRANITE_MODELS=qwen4exp` or `all`
 ([building](../building.md#models-in-the-build)). It is experimental: one card or two in tensor parallel, the pack's
-DFlash 2 drafter on the first card, the prompt read in windows of 8 rows. What granite supports: [models](index.md).
+DFlash 2 drafter on the first card, the prompt read in chunks of 2,048 rows. What granite supports: [models](index.md).
 
 ## Pack
 
@@ -40,7 +40,9 @@ The weights take 19.4 GiB of the card. The n-gram table stays in RAM (10.7 GiB, 
 mapping, 16 rows a token a layer. `--max-context` defaults to 8,192. With the int4 head an RTX 3090 that drives no display
 holds the full 262,144 the model takes with `--spec 0`, and one that drives a desktop 253,952. With `head_i8` (0.2 GiB
 more) the full context needs 70 MiB more than an RTX 3090 leaves. The drafter takes 0.5 GiB of weights and its session's
-rings and scratch on the first card: with it, one RTX 3090 that drives no display holds 221,184.
+rings and scratch on the first card. The [prompt path](#prompts) takes 0.62 GiB of each card (0.77 with the drafter's tap)
+on one card, 0.52 and 0.45 on two. One RTX 3090 that drives no display holds 217,088 with `--spec 0` and 151,552 with
+the drafter.
 
 `--kv` takes `int8` only, the form the attention kernels read.
 
@@ -54,6 +56,20 @@ layer's mixer and after every FFN each card sends its part of the block's output
 hyper-connection read adds the two parts, so both cards hold the same bits of the residual streams. Each card scores its
 half of the vocabulary; the second card's logits are copied to the first, which draws. The weights take 10.2 GiB of each
 card and the full 262,144 context fits, drafter included (it holds a copy of the second card's head rows).
+
+## Prompts
+
+A prompt longer than a window is read in chunks of 2,048 rows, each through every layer at once on every card
+(`src/models/qwen4exp/prompt.cpp`, shared by the sessions); what is left over, at most 8 rows, runs as a window. The
+hyper-connection reads keep the decode arithmetic (the encode bit for bit, the low-rank products on the f16 tensor cores
+from the exact E4M3 values); the dense int8-row matrices run on the int8 tensor cores against int8 activations a row,
+the BF16 matrices (router, indexer, n-gram value and key) as two BF16 terms of each FP32 activation; the Gated DeltaNet
+takes its 16-row chunks on the tensor cores; the routed experts run as MMQ products over the chunk's (row, expert) pairs
+sorted by expert; the attention and the indexer append are the decode kernels over the chunk's queries. With two cards
+each layer half ends in a peer copy of each card's part and an FP32 add, so both cards hold the same bits. The state a chunk
+leaves differs from the windows' only by those products' rounding: teacher-forced perplexity after a 4,500-token prompt
+read either way agrees within 0.2% (17,988 rows), and the rows' log probabilities differ as much as one card's from two
+cards'. The drafter's context takes each chunk's last 2,048 rows.
 
 ## Drafting
 
@@ -95,12 +111,12 @@ markup quoted in a message stays text.
 
 - The MTP drafter, prompt skip, conversation checkpoints and images are not built. A sampled window keeps a draft only
   when its own draw is the draft's token.
-- The prompt runs through the decode kernels, 8 rows a window.
+- On two cards a layer half's parts cross in FP32 and the next work waits for them.
 
 ## Speed
 
 RTX 3090s at 270 W, the pack `gptq_pack.py` writes (Q4_0 experts, int4 head), `--kv int8`, 512 greedy tokens after a
 short chat prompt: 169 tok/s decode on one card with `--spec 0` (5.9 ms a token) and 224 on two (4.5 ms). With the drafter
 in fixed windows of eight (the CLI's), 220 tok/s on one card (2.86 tokens a window: 11.9 ms to verify, 1.1 ms to draft)
-and 328 on two (3.35 tokens a window: 9.1 ms and 1.1 ms). A 4k prompt reads at about 700 tok/s on one card and 930 on
-two.
+and 328 on two (3.35 tokens a window: 9.1 ms and 1.1 ms). A 6k prompt reads at about 4,800 tok/s on one card and 5,200
+on two.

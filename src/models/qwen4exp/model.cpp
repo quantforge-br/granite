@@ -3,6 +3,8 @@
 // through its index on each card, the token embedding on each card and the n-gram table in page-locked host memory.
 #include "models/qwen4exp/model.hpp"
 
+#include "models/qwen4exp/prompt.hpp"
+
 #include "granite/core/card_pair.hpp"
 #include "granite/core/loader.hpp"
 #include "granite/core/on_device.hpp"
@@ -104,6 +106,7 @@ Ranges share(int64_t count, int card, int n) {
 QwenModel::QwenModel() = default;
 
 QwenModel::~QwenModel() {
+    prompt_.reset();
     for (void* p : dev_) cudaFree(p);
     ple_table_.close();
     if (fd_ >= 0) platform::close_fd(fd_);
@@ -222,7 +225,7 @@ model::Result QwenModel::plan(const model::LoadRequest& req, core::LoadPlan& rea
     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
     for (int c = 0; c < cards_; ++c) {
         const uint64_t drafter = c == 0 && drafter_ ? dflash2_session_bytes(*drafter_) : 0;
-        const uint64_t need = (session_bytes(card_geo_, want) + drafter) * n_sess + kCardSpare;
+        const uint64_t need = (session_bytes(card_geo_, want) + drafter) * n_sess + prompt_bytes(*this, c, want) + kCardSpare;
         size_t free_b = 0, total_b = 0;
         cudaSetDevice(card_dev_[c]);
         cudaMemGetInfo(&free_b, &total_b);
@@ -237,6 +240,12 @@ model::Result QwenModel::plan(const model::LoadRequest& req, core::LoadPlan& rea
     for (int c = 0; c < cards_; ++c)
         granite::log::info("granite qwen4exp", "weights on CUDA%d: %.2f GiB", card_dev_[c], (double) on_card[c] / (double) kGiB);
     granite::log::info("granite qwen4exp", "the n-gram table in host memory (%.2f GiB)", (double) pack_.ple_table.bytes / (double) kGiB);
+    prompt_ = make_prompt(*this, err);
+    if (!prompt_) granite::log::warn("granite qwen4exp", "prompts read a window at a time: %s", err.c_str());
+    else
+        for (int c = 0; c < cards_; ++c)
+            granite::log::info("granite qwen4exp", "the prompt path: chunks of %d rows, %.2f GiB on CUDA%d", kPromptChunk,
+                               (double) prompt_bytes(*this, c, ctx_) / (double) kGiB, card_dev_[c]);
     for (uint64_t i = 0; i < n_sess; ++i) {
         std::unique_ptr<model::ModelSession> s = make_session(*this, err);
         if (!s) return fail(err);

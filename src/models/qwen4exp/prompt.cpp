@@ -1,0 +1,659 @@
+// src/models/qwen4exp/prompt.cpp - the prompt path (prompt.hpp): a chunk's rows through every layer at once.
+#include "models/qwen4exp/prompt.hpp"
+
+#include "models/qwen4exp/carve.hpp"
+#include "models/qwen4exp/dflash2.hpp"
+#include "models/qwen4exp/dims.hpp"
+
+#include "granite/core/on_device.hpp"
+#include "granite/kernels/elementwise.hpp"
+#include "granite/kernels/gdn_prompt.hpp"
+#include "granite/kernels/iq_kernels.hpp"
+#include "granite/kernels/rope_scaling.hpp"
+#include "granite/models/qwen4exp/kernels/bf16_gemm.hpp"
+#include "granite/models/qwen4exp/kernels/gr.hpp"
+#include "granite/models/qwen4exp/kernels/hc_prompt.hpp"
+#include "granite/models/qwen4exp/kernels/kv_q8.hpp"
+#include "granite/models/qwen4exp/kernels/native_moe.hpp"
+#include "granite/models/qwen4exp/kernels/native_ple_postops.hpp"
+#include "granite/models/qwen4exp/kernels/native_qsa_indexer.hpp"
+#include "granite/models/qwen4exp/kernels/native_router.hpp"
+#include "granite/models/qwen4exp/kernels/ple_dev.hpp"
+#include "granite/models/qwen4exp/kernels/qsa_dec_attn.hpp"
+#include "granite/models/qwen4exp/kernels/qsa_dec_fused.hpp"
+#include "granite/models/qwen4exp/kernels/qsa_select.hpp"
+#include "granite/models/qwen4exp/kernels/window_inputs.hpp"
+#include "granite/prefill/i8_gemm.hpp"
+#include "granite/prefill/moe_mmq.hpp"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace granite::models::qwen4exp {
+namespace {
+
+namespace bk = granite::kernels;
+namespace qk = granite::models::qwen4exp::kernels;
+namespace i8 = granite::prefill::i8;
+namespace mmq = granite::prefill::mmq;
+
+constexpr int P = kPromptChunk;
+constexpr int kTypeQ8_0 = 8;
+constexpr uint64_t kScoreBytes = 64ull << 20;   // the block scores of one batch of the attention's queries
+constexpr uint64_t kMmqSpare = 32ull << 20;     // MMQ's stream-k fixup pool
+
+/// The chunk's device inputs, written by the host in one copy (word offsets).
+struct Stage {
+    int tok, steps, pos_q, pos_k, pos_i, prev, pos3, words;
+};
+Stage stage_of(const Geometry& g) {
+    Stage s;
+    s.tok = 0;
+    s.steps = s.tok + P;
+    s.pos_q = s.steps + P * qk::kStepCount;
+    s.pos_k = s.pos_q + P * g.n_head;
+    s.pos_i = s.pos_k + P * g.n_head_kv;
+    s.prev = s.pos_i + P * g.idx_heads;
+    s.pos3 = s.prev + 2;
+    s.words = s.pos3 + 3 * P;
+    return s;
+}
+
+/// A card's buffers: what lives across the chunk, then one region each layer phase reuses.
+struct Bufs {
+    int32_t* stage = nullptr;
+    float *R = nullptr, *mixed = nullptr, *bo = nullptr, *inj = nullptr, *inj2 = nullptr;
+    float* recv[2] = {};
+    void *hc = nullptr, *plane = nullptr, *plane2 = nullptr;
+    float* tap = nullptr;   // the drafter's rows of the chunk (the first card's, with a drafter)
+    // the n-gram embedding (the embedding rows before the first layer)
+    float *emb = nullptr, *ple_rows = nullptr, *ple_val = nullptr, *ple_key = nullptr, *ple_qn = nullptr, *ple_gate = nullptr;
+    // Gated DeltaNet
+    uint16_t *qkv = nullptr, *z = nullptr;
+    float *ab = nullptr, *gate = nullptr, *beta = nullptr;
+    void* gdn_work = nullptr;
+    // sparse attention
+    float *qfull = nullptr, *qcur = nullptr, *kcur = nullptr, *vcur = nullptr, *qidx = nullptr, *raw = nullptr;
+    float *attn = nullptr, *attn32 = nullptr, *scores = nullptr, *attn_scr = nullptr;
+    int32_t* sel = nullptr;
+    // feed-forward
+    float *rlog = nullptr, *shg = nullptr, *w = nullptr, *gu = nullptr, *h = nullptr, *parts = nullptr;
+    float *sgu = nullptr, *hsh = nullptr, *shared = nullptr;
+    int32_t *ids = nullptr, *bounds = nullptr, *tok = nullptr, *dst = nullptr, *exp = nullptr, *ident = nullptr;
+    void *sort = nullptr, *xq = nullptr;
+};
+
+/// The sizes the buffers follow from.
+struct Shape {
+    Geometry g;
+    Dims d;
+    int64_t batch = 0;      // queries a score batch takes
+    int64_t tap_rows = 0;   // the drafter's rows of a chunk (0: no drafter on this card)
+    int64_t tap_ld = 0;
+};
+
+void lay(Bufs& b, uint8_t* base, const Shape& sh, uint64_t& total) {
+    const Geometry& g = sh.g;
+    const Dims& d = sh.d;
+    const qk::QsaShapes s = card_shapes(g);
+    const uint64_t N = (uint64_t) g.n_embd, HN = (uint64_t) g.hc * N, C = (uint64_t) g.conv_channels(), V = (uint64_t) g.value_dim();
+    const uint64_t HV = (uint64_t) g.ssm_v_heads, HD = (uint64_t) g.n_head * g.head_dim, KVW = (uint64_t) g.n_head_kv * g.head_dim;
+    const uint64_t IQ = (uint64_t) g.idx_heads * g.idx_dim, F = (uint64_t) g.n_ff, E = (uint64_t) g.n_expert, K = (uint64_t) g.n_used;
+    const uint64_t R = P, pairs = R * K, nb = (uint64_t) sh.batch;
+    Carve c(base);
+    b.stage = c.take<int32_t>((uint64_t) stage_of(g).words);
+    b.R = c.take<float>(R * HN);
+    b.mixed = c.take<float>(R * N);
+    b.bo = c.take<float>(R * N);
+    for (float*& r : b.recv) r = c.take<float>(R * N);
+    b.inj = c.take<float>(R * (uint64_t) g.hc);
+    b.inj2 = c.take<float>(R * (uint64_t) g.hc);
+    b.hc = c.take<uint8_t>(hc_prompt_scratch_bytes(P));
+    b.plane = c.take<uint8_t>(i8::plane_bytes(P, (int64_t) std::max({N, V, HD, F})));
+    b.plane2 = c.take<uint8_t>(i8::plane_bytes(P, (int64_t) std::max({V, HD, F})));
+    b.tap = c.take<float>((uint64_t) sh.tap_rows * (uint64_t) sh.tap_ld);
+    b.ident = c.take<int32_t>(pairs);   // written once, at the start
+    const uint64_t at = (c.bytes() - 255 + 255) & ~uint64_t(255);
+    uint64_t work = 0;
+    const auto phase = [&](auto&& f) {
+        Carve w(base ? base + at : nullptr);
+        f(w);
+        work = std::max(work, w.bytes());
+    };
+    phase([&](Carve& w) {
+        b.emb = w.take<float>(R * N);
+        b.ple_rows = w.take<float>(R * N);
+        b.ple_val = w.take<float>(R * N);
+        b.ple_key = w.take<float>(R * HN);
+        b.ple_qn = w.take<float>(R * HN);
+        b.ple_gate = w.take<float>(R * (uint64_t) g.hc);
+    });
+    phase([&](Carve& w) {
+        b.qkv = w.take<uint16_t>(R * C);
+        b.z = w.take<uint16_t>(R * V);
+        b.ab = w.take<float>(R * 2 * HV);
+        b.gate = w.take<float>(R * HV);
+        b.beta = w.take<float>(R * HV);
+        b.gdn_work = w.take<uint8_t>(bk::gdn_work_bytes(P, g.ssm_k_heads, g.ssm_v_heads));
+    });
+    phase([&](Carve& w) {
+        b.qfull = w.take<float>(R * HD * 2);
+        b.qcur = w.take<float>(R * HD);
+        b.kcur = w.take<float>(R * KVW);
+        b.vcur = w.take<float>(R * KVW);
+        b.qidx = w.take<float>(R * IQ);
+        b.raw = w.take<float>(R * (uint64_t) g.idx_dim);
+        b.attn = w.take<float>(R * HD);
+        b.attn32 = w.take<float>(R * HD);
+        b.scores = w.take<float>(nb * (uint64_t) d.max_blocks);
+        b.sel = w.take<int32_t>(nb * (uint64_t) d.cap);
+        b.attn_scr = w.take<float>(nb * qk::qsa_decode_attn_scratch_floats(d.cap, s));
+    });
+    phase([&](Carve& w) {
+        b.rlog = w.take<float>(R * E);
+        b.shg = w.take<float>(R);
+        b.w = w.take<float>(R * K);
+        b.ids = w.take<int32_t>(R * K);
+        b.bounds = w.take<int32_t>(E + 1);
+        b.tok = w.take<int32_t>(pairs);
+        b.dst = w.take<int32_t>(pairs);
+        b.exp = w.take<int32_t>(pairs);
+        b.sort = w.take<uint8_t>(mmq::sort_scratch((int) pairs, (int) E));
+        b.xq = w.take<uint8_t>(mmq::q8_bytes((int64_t) pairs, (int64_t) std::max(N, F)));
+        b.gu = w.take<float>(pairs * 2 * F);
+        b.h = w.take<float>(pairs * F);
+        b.parts = w.take<float>(pairs * N);
+        b.sgu = w.take<float>(R * 2 * F);
+        b.hsh = w.take<float>(R * F);
+        b.shared = w.take<float>(R * N);
+    });
+    total = at + work;
+}
+
+bk::NativeExpertLayout layout_of(const QwenModel& m) {
+    const ExpertLayer& e = m.pack().experts[0];
+    return bk::native_expert_layout(e.gu_type, e.d_type, m.card_geo().n_embd, m.card_geo().n_ff);
+}
+
+/// Whether the prompt path takes m's layers; why not in `err`.
+bool supported(const QwenModel& m, std::string& err) {
+    const Geometry& g = m.card_geo();
+    const bk::NativeExpertLayout L = layout_of(m);
+    const auto rows128 = [](int64_t n) { return n > 0 && n % 128 == 0; };
+    if (!bk::gdn_prompt_supported(g.ssm_state, g.ssm_k_heads, g.ssm_v_heads, g.ssm_conv) || !mmq::built() ||
+        !mmq::supported(L.gu_type) || !mmq::supported(L.d_type) || L.up_type != L.gu_type || L.gate_softcap > 0.f ||
+        L.swiglu_limit > 0.f || !qk::native_router_supported(g.n_expert, g.n_used) || !g.norm_topk ||
+        !rows128(g.conv_channels()) || !rows128(g.value_dim()) || !rows128(g.n_head * g.head_dim) ||
+        !rows128(g.n_head_kv * g.head_dim) || !rows128(g.n_ff) || !rows128(g.n_embd)) {
+        err = "the prompt path does not take this pack's layers";
+        return false;
+    }
+    for (int l = 0; l < g.n_layers; ++l)
+        if (m.layer(l).blob_bytes != L.bytes) {
+            err = "the prompt path takes one expert layout";
+            return false;
+        }
+    return true;
+}
+
+Shape shape_of(const QwenModel& m, int card, int64_t context) {
+    Shape sh;
+    sh.g = m.card_geo();
+    sh.d = dims_of(sh.g, context);
+    sh.batch = std::clamp<int64_t>((int64_t) (kScoreBytes / ((uint64_t) sh.d.max_blocks * 4)), 1, P);
+    if (card == 0 && m.drafter()) {
+        const Dflash2Weights& w = *m.drafter();
+        sh.tap_rows = std::min<int64_t>(P, w.meta.window);
+        sh.tap_ld = (int64_t) w.meta.targets.size() * w.n_embd;
+    }
+    return sh;
+}
+
+class Prompt final : public PromptPath {
+public:
+    explicit Prompt(QwenModel& m) : m_(m), g_(m.card_geo()), d_(dims_of(m.card_geo(), m.context())), n_(m.cards()) {}
+
+    ~Prompt() override {
+        for (int c = 0; c < n_; ++c) {
+            Card& k = card_[c];
+            core::OnDevice on(k.device);
+            k.mmq.reset();
+            if (k.sent) cudaEventDestroy(k.sent);
+            if (k.arena) cudaFree(k.arena);
+        }
+        if (host_) cudaFreeHost(host_);
+    }
+
+    bool init(std::string& err) {
+        const Geometry& g = g_;
+        if (!supported(m_, err)) return false;
+        L_ = layout_of(m_);
+        if (cudaHostAlloc((void**) &host_, (size_t) stage_of(g).words * 4, cudaHostAllocPortable) != cudaSuccess) {
+            err = "cannot pin the prompt's staging memory";
+            return false;
+        }
+        for (int c = 0; c < n_; ++c) {
+            Card& k = card_[c];
+            k.device = m_.card_device(c);
+            core::OnDevice on(k.device);
+            const std::string at = " on CUDA" + std::to_string(k.device);
+            if (!mmq::fits(L_.gu_type, 2 * g.n_ff) || !mmq::fits(L_.d_type, g.n_embd)) {
+                err = "MMQ has no tile for the experts" + at;
+                return false;
+            }
+            k.shape = shape_of(m_, c, m_.context());
+            uint64_t bytes = 0;
+            lay(k.b, nullptr, k.shape, bytes);
+            if (cudaMalloc(&k.arena, bytes + 256) != cudaSuccess) {
+                cudaGetLastError();
+                err = "out of device memory for the prompt path (" + std::to_string(bytes >> 20) + " MiB)" + at;
+                return false;
+            }
+            lay(k.b, (uint8_t*) (((uintptr_t) k.arena + 255) & ~(uintptr_t) 255), k.shape, bytes);
+            if (cudaEventCreateWithFlags(&k.sent, cudaEventDisableTiming) != cudaSuccess) {
+                err = "cannot create the prompt's events" + at;
+                return false;
+            }
+            k.mmq = std::make_unique<mmq::Context>();
+            mmq::load(L_.gu_type, 2 * g.n_ff);
+            mmq::load(L_.d_type, g.n_embd);
+            bk::gdn_prompt_warm();
+            mmq::iota(k.b.ident, (int64_t) P * g.n_used, nullptr);
+            if (cudaDeviceSynchronize() != cudaSuccess) {
+                err = "the prompt path's setup failed" + at;
+                return false;
+            }
+        }
+        rope_.freq_base = g.rope_base;
+        for (int l = 0, gi = 0, qi = 0; l < g.n_layers; ++l) of_.push_back(g.is_qsa(l) ? qi++ : gi++);
+        return true;
+    }
+
+    void read(const PromptTarget& t, const int32_t* tokens, int rows, int64_t pos, const int32_t prev[2]) override {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (rows < 1 || rows > P || tokens == nullptr) throw std::runtime_error("a prompt chunk holds 1 to " + std::to_string(P) + " rows");
+        t_ = &t;
+        T_ = rows;
+        pos_ = pos;
+        stage(tokens, prev);
+        embed();
+        const Geometry& g = g_;
+        bool pending = false;
+        for (int l = 0; l < g.n_layers; ++l) {
+            const bool last = l + 1 == g.n_layers;
+            if (l == g.ple_layer) {
+                for (int c = 0; c < n_; ++c) ple(c, pending);
+                pending = false;
+            }
+            for (int c = 0; c < n_; ++c) read_hc(c, l, 0, pending);
+            tap(l);
+            for (int c = 0; c < n_; ++c) g.is_qsa(l) ? attention(c, l, last) : gdn(c, l, last);
+            // the last layer's output and its feed-forward are read by nothing: the state is what the chunk leaves
+            if (last) break;
+            exchange();
+            for (int c = 0; c < n_; ++c) read_hc(c, l, 1, true);
+            for (int c = 0; c < n_; ++c) ffn(c, l);
+            exchange();
+            pending = true;
+        }
+        commit_drafter();
+        for (int c = n_ - 1; c >= 0; --c) {
+            core::OnDevice on(card_[c].device);
+            if (cudaError_t e = cudaStreamSynchronize(strm(c)); e != cudaSuccess)
+                throw std::runtime_error(std::string("the prompt chunk failed on CUDA") + std::to_string(card_[c].device) + ": " +
+                                         cudaGetErrorString(e));
+        }
+        if (cudaError_t e = cudaGetLastError(); e != cudaSuccess) throw std::runtime_error(std::string("a prompt launch failed: ") + cudaGetErrorString(e));
+    }
+
+private:
+    struct Card {
+        int device = 0;
+        void* arena = nullptr;
+        Shape shape;
+        Bufs b;
+        cudaEvent_t sent = nullptr;   // the card's part of a half is on the other card
+        std::unique_ptr<mmq::Context> mmq;
+    };
+
+    cudaStream_t strm(int c) const { return static_cast<cudaStream_t>(t_->card[c].stream); }
+    const PromptCard& st(int c) const { return t_->card[c]; }
+
+    /// The chunk's tokens, attention steps, rotary positions and the first row's n-gram predecessors on every card.
+    void stage(const int32_t* tokens, const int32_t prev[2]) {
+        const Geometry& g = g_;
+        const Stage S = stage_of(g);
+        const qk::QsaShapes s = card_shapes(g);
+        int32_t* h = host_;
+        for (int t = 0; t < T_; ++t) {
+            const int64_t p = pos_ + t;
+            h[S.tok + t] = tokens[t];
+            qk::qsa_step_fill(h + S.steps + t * qk::kStepCount, p, s);
+            for (int j = 0; j < g.n_head; ++j) h[S.pos_q + t * g.n_head + j] = (int32_t) p;
+            for (int j = 0; j < g.n_head_kv; ++j) h[S.pos_k + t * g.n_head_kv + j] = (int32_t) p;
+            for (int j = 0; j < g.idx_heads; ++j) h[S.pos_i + t * g.idx_heads + j] = (int32_t) p;
+            for (int j = 0; j < 3; ++j) h[S.pos3 + 3 * t + j] = (int32_t) p;
+        }
+        h[S.prev] = prev[0];
+        h[S.prev + 1] = prev[1];
+        for (int c = 0; c < n_; ++c) {
+            core::OnDevice on(card_[c].device);
+            if (cudaMemcpyAsync(card_[c].b.stage, h, (size_t) S.words * 4, cudaMemcpyHostToDevice, strm(c)) != cudaSuccess)
+                throw std::runtime_error("the prompt's inputs did not reach the card");
+        }
+    }
+
+    void embed() {
+        const int N = g_.n_embd;
+        const Stage S = stage_of(g_);
+        for (int c = 0; c < n_; ++c) {
+            const Bufs& b = card_[c].b;
+            core::OnDevice on(card_[c].device);
+            bk::iq_embed_rows(kTypeQ8_0, m_.embedding(c), (size_t) N / 32 * 34, b.stage + S.tok, T_, N, b.emb, strm(c));
+            broadcast_streams(b.emb, b.R, N, g_.hc, T_, strm(c));
+        }
+    }
+
+    /// The n-gram embedding of layer ple_layer, after the pending write of the layer before.
+    void ple(int c, bool pending) {
+        const Bufs& b = card_[c].b;
+        const PleWeights& w = m_.ple(c);
+        const cudaStream_t s = strm(c);
+        const int N = g_.n_embd, HN = g_.hc * N;
+        const Stage S = stage_of(g_);
+        core::OnDevice on(card_[c].device);
+        if (pending) gr_write(b.R, b.bo, b.inj2, T_, b.R, s);
+        ple_dev_gather(m_.ple_dev(), b.stage + S.tok, b.stage + S.prev, T_, b.ple_rows, s);
+        qk::bf16_gemm(b.ple_rows, N, w.value_bf16, N, N, b.ple_val, N, T_, s);
+        qk::bf16_gemm(b.ple_rows, N, w.key_bf16, HN, N, b.ple_key, HN, T_, s);
+        native_ple_postops_batch(b.ple_key, b.R, b.ple_val, st(c).ple_hist, w, b.ple_qn, b.ple_gate, T_, s);
+    }
+
+    /// Layer l's hyper-connection read before its mixer (half 0) or its feed-forward (half 1), folding the pending write.
+    void read_hc(int c, int l, int half, bool apply) {
+        const Bufs& b = card_[c].b;
+        const HcWeights& w = m_.layer(l, c).hc[half];
+        core::OnDevice on(card_[c].device);
+        HcPromptArgs a;
+        a.T = T_;
+        a.R = b.R;
+        a.apply = apply;
+        a.bo = b.bo;
+        a.inj_prev = half == 0 ? b.inj2 : b.inj;
+        a.w_norm = w.norm;
+        a.down_codes = w.down.codes;
+        a.down_scales = w.down.scales;
+        a.up_codes = w.up.codes;
+        a.up_scales = w.up.scales;
+        a.w_inject = w.inject;
+        a.eps = g_.eps;
+        a.inject_out = half == 0 ? b.inj : b.inj2;
+        a.mixed = b.mixed;
+        a.scratch = b.hc;
+        hc_prompt_read(a, strm(c));
+    }
+
+    /// The drafter's rows of layer l's first read: the chunk's last tap_rows rows.
+    void tap(int l) {
+        Dflash2Hook* df = t_->drafter;
+        if (!df) return;
+        const int slot = df->slot_of_layer(l);
+        if (slot < 0) return;
+        const Card& k = card_[0];
+        const int64_t rows = std::min<int64_t>(T_, k.shape.tap_rows);
+        const size_t row = (size_t) g_.n_embd * 4;
+        core::OnDevice on(k.device);
+        if (cudaMemcpy2DAsync(k.b.tap + (size_t) slot * g_.n_embd, (size_t) k.shape.tap_ld * 4, k.b.mixed + (size_t) (T_ - rows) * g_.n_embd,
+                              row, row, (size_t) rows, cudaMemcpyDeviceToDevice, strm(0)) != cudaSuccess)
+            throw std::runtime_error("the drafter's tap failed");
+    }
+
+    /// The tapped rows into the drafter's context, a window's rows at a time.
+    void commit_drafter() {
+        Dflash2Hook* df = t_->drafter;
+        if (!df) return;
+        const Card& k = card_[0];
+        const Stage S = stage_of(g_);
+        const int rows = (int) std::min<int64_t>(T_, k.shape.tap_rows), first = T_ - rows;
+        const cudaStream_t s = strm(0);
+        core::OnDevice on(k.device);
+        for (int i = 0; i < rows; i += kDfTapRows) {
+            const int n = std::min(kDfTapRows, rows - i);
+            if (cudaMemcpyAsync(df->tap(), k.b.tap + (size_t) i * k.shape.tap_ld, (size_t) n * k.shape.tap_ld * 4, cudaMemcpyDeviceToDevice,
+                                s) != cudaSuccess)
+                throw std::runtime_error("the drafter's rows did not reach its tap");
+            df->commit(k.b.stage + S.pos3 + 3 * (first + i), n, s);
+            df->join(s);
+            df->note(pos_ + first + i, n);
+        }
+    }
+
+    /// Each card's part of bo to the other, then the two added: both cards hold the same bits of the sum.
+    void exchange() {
+        if (n_ < 2) return;
+        const int parity = (int) (xc_++ & 1);
+        const size_t bytes = (size_t) T_ * g_.n_embd * 4;
+        for (int c = 0; c < n_; ++c) {
+            Card& k = card_[c];
+            core::OnDevice on(k.device);
+            if (cudaMemcpyPeerAsync(card_[1 - c].b.recv[parity], card_[1 - c].device, k.b.bo, k.device, bytes, strm(c)) != cudaSuccess ||
+                cudaEventRecord(k.sent, strm(c)) != cudaSuccess)
+                throw std::runtime_error("the prompt's exchange failed");
+        }
+        for (int c = 0; c < n_; ++c) {
+            Card& k = card_[c];
+            core::OnDevice on(k.device);
+            if (cudaStreamWaitEvent(strm(c), card_[1 - c].sent, 0) != cudaSuccess) throw std::runtime_error("the prompt's exchange failed");
+            bk::add_inplace(k.b.bo, k.b.recv[parity], (int64_t) T_ * g_.n_embd, strm(c));
+        }
+    }
+
+    void gdn(int c, int l, bool last) {
+        const Bufs& b = card_[c].b;
+        const LayerWeights& w = m_.layer(l, c);
+        const Geometry& g = g_;
+        const cudaStream_t s = strm(c);
+        const int N = g.n_embd, C = g.conv_channels(), V = g.value_dim(), HV = g.ssm_v_heads;
+        core::OnDevice on(card_[c].device);
+        i8::quantize(b.mixed, i8::In::F32, T_, N, N, b.plane, s);
+        const i8::Segment proj[2] = {{w.qkv.codes, C, b.qkv, C, w.qkv.scales}, {w.z.codes, V, b.z, V, w.z.scales}};
+        i8::gemm_segmented(proj, 2, N, b.plane, T_, i8::Epilogue::StoreBF16, s);
+        qk::bf16_gemm_pair(b.mixed, N, w.alpha, HV, b.ab, 2 * HV, w.beta, HV, b.ab + HV, 2 * HV, N, T_, s);
+        bk::gdn_gates(b.ab, w.dt_bias, w.ssm_a, b.gate, b.beta, T_, HV, s);
+        bk::GdnPromptArgs a;
+        a.state = st(c).gdn + (size_t) of_[(size_t) l] * d_.gdn_floats;
+        a.qkv = b.qkv;
+        a.conv_w = w.conv1d;
+        a.gate = b.gate;
+        a.beta = b.beta;
+        a.z = b.z;
+        a.gamma = w.ssm_norm;
+        a.work = b.gdn_work;
+        a.yq = static_cast<int8_t*>(b.plane2);
+        a.yq_scale = i8::plane_scales(b.plane2, T_, V);
+        a.h_k = g.ssm_k_heads;
+        a.h_v = HV;
+        a.eps = g.eps;
+        bk::gdn_recurrence_bf16(a, T_, s);
+        if (last) return;
+        const i8::Segment out{w.ssm_out.codes, N, b.bo, N, w.ssm_out.scales};
+        i8::gemm_segmented(&out, 1, V, b.plane2, T_, i8::Epilogue::Store, s);
+    }
+
+    void attention(int c, int l, bool last) {
+        const Bufs& b = card_[c].b;
+        const LayerWeights& w = m_.layer(l, c);
+        const Geometry& g = g_;
+        const PromptCard& sc = st(c);
+        const cudaStream_t s = strm(c);
+        const qk::QsaShapes shapes = card_shapes(g);
+        const Stage S = stage_of(g);
+        const int qi = of_[(size_t) l], N = g.n_embd, ID = g.idx_dim, IQ = g.idx_heads * ID;
+        const int HD = g.n_head * g.head_dim, Q = 2 * HD, KVW = g.n_head_kv * g.head_dim;
+        const int32_t* steps = b.stage + S.steps;
+        core::OnDevice on(card_[c].device);
+        i8::quantize(b.mixed, i8::In::F32, T_, N, N, b.plane, s);
+        const i8::Segment proj[3] = {{w.q.codes, Q, b.qfull, Q, w.q.scales},
+                                     {w.k.codes, KVW, b.kcur, KVW, w.k.scales},
+                                     {w.v.codes, KVW, b.vcur, KVW, w.v.scales}};
+        i8::gemm_segmented(proj, 3, N, b.plane, T_, i8::Epilogue::Store, s);
+        qk::bf16_gemm_pair(b.mixed, N, w.idx_q, IQ, b.qidx, IQ, w.idx_k, ID, b.raw, ID, N, T_, s);
+        // the chunk's keys and values into their cells, its indexer keys appended: every query below reads them
+        const uint64_t KVc = (uint64_t) d_.cells * KVW;
+        qk::QsaDecKvPost kp;
+        kp.kcur = b.kcur;
+        kp.vcur = b.vcur;
+        kp.pos_k = b.stage + S.pos_k;
+        kp.k_norm = w.k_norm;
+        kp.steps = steps;
+        kp.k_q = sc.kq + qi * KVc;
+        kp.v_q = sc.vq + qi * KVc;
+        kp.k_scale = sc.ks + qi * KVc / qk::KV_Q8_GROUP;
+        kp.v_scale = sc.vs + qi * KVc / qk::KV_Q8_GROUP;
+        kp.page_table = sc.pages;
+        kp.max_cells = (int) d_.cells;
+        kp.pooled_stride = ID;
+        kp.eps = g.eps;
+        kp.part = 1;
+        qk::qsa_dec_kv_post(kp, T_, shapes, rope_, s);
+        const qk::QsaIndexerBuffers x = indexer_of(c, qi);
+        qk::native_qsa_indexer_append_batch(b.raw, T_, pos_, 0, w.idx_k_norm, g.eps, x, shapes, d_.cells, rope_, s);
+        if (last) return;
+        qk::QsaDecQPost qp;
+        qp.q_full = b.qfull;
+        qp.qcur = b.qcur;
+        qp.pos_q = b.stage + S.pos_q;
+        qp.q_norm = w.q_norm;
+        qp.q_idx = b.qidx;
+        qp.pos_i = b.stage + S.pos_i;
+        qp.idx_q_norm = w.idx_q_norm;
+        qp.eps = g.eps;
+        qk::qsa_dec_q_post(qp, T_, shapes, rope_, s);
+        qk::QsaAttnPools pools;
+        pools.k_q = kp.k_q;
+        pools.v_q = kp.v_q;
+        pools.k_scale = kp.k_scale;
+        pools.v_scale = kp.v_scale;
+        pools.page_table = sc.pages;
+        const int64_t nb = card_[c].shape.batch;
+        for (int64_t t0 = 0; t0 < T_; t0 += nb) {
+            const int64_t n = std::min<int64_t>(nb, T_ - t0);
+            const int32_t* st0 = steps + t0 * qk::kStepCount;
+            // the batch's last query reaches the most blocks (they rise with the position)
+            const int64_t active = (int64_t) host_[S.steps + (t0 + n - 1) * qk::kStepCount + qk::kStepNBid] + 1;
+            qk::qsa_block_scores(x.pooled, ID, x.dead, b.qidx + t0 * IQ, st0, n, d_.max_blocks, shapes, b.scores, s, active, true);
+            qk::qsa_block_topk(b.scores, st0, n, d_.max_blocks, d_.cap, shapes, b.sel, s, active);
+            qk::qsa_dec_attn(b.qcur + t0 * HD, pools, b.sel, st0, d_.cap, shapes, b.attn_scr, b.attn + t0 * HD, n, s,
+                             b.qfull + t0 * Q, b.attn32 + t0 * HD);
+        }
+        i8::quantize(b.attn32, i8::In::F32, T_, HD, HD, b.plane2, s);
+        const i8::Segment out{w.o.codes, N, b.bo, N, w.o.scales};
+        i8::gemm_segmented(&out, 1, HD, b.plane2, T_, i8::Epilogue::Store, s);
+    }
+
+    void ffn(int c, int l) {
+        Card& k = card_[c];
+        const Bufs& b = k.b;
+        const LayerWeights& w = m_.layer(l, c);
+        const Geometry& g = g_;
+        const cudaStream_t s = strm(c);
+        const int N = g.n_embd, F = g.n_ff, E = g.n_expert, K = g.n_used, pairs = T_ * K;
+        core::OnDevice on(k.device);
+        // the routed experts: the chunk's pairs by expert, gate and up in one product, SwiGLU, down into each pair's row
+        qk::bf16_gemm_pair(b.mixed, N, w.router, E, b.rlog, E, w.sh_gate_inp, 1, b.shg, 1, N, T_, s);
+        qk::native_router_multi(b.rlog, b.ids, b.w, T_, E, K, s, true);
+        mmq::sort(b.ids, T_, K, E, b.sort, b.bounds, b.tok, b.dst, b.exp, s);
+        mmq::quantize(b.mixed, b.tok, b.xq, L_.gu_type, N, N, pairs, s);
+        mmq::Product p;
+        p.w = w.experts;
+        p.type = L_.gu_type;
+        p.w_rows = 2 * F;
+        p.w_cols = N;
+        p.expert_bytes = w.blob_bytes;
+        p.n = E;
+        p.xq = b.xq;
+        p.bounds = b.bounds;
+        p.ids = b.ident;
+        p.total_rows = pairs;
+        p.max_rows = T_;
+        p.opt_rows = (pairs + E - 1) / E;
+        p.dst = b.gu;
+        p.ld_dst = 2 * F;
+        k.mmq->run(p, s);
+        mmq::swiglu(b.gu, b.h, pairs, F, false, s);
+        mmq::quantize(b.h, nullptr, b.xq, L_.d_type, F, F, pairs, s);
+        mmq::Product d = p;
+        d.w = w.experts + L_.down_off;
+        d.type = L_.d_type;
+        d.w_rows = N;
+        d.w_cols = F;
+        d.ids = b.dst;
+        d.dst = b.parts;
+        d.ld_dst = N;
+        k.mmq->run(d, s);
+        // the shared expert on the int8 tensor cores; its gate is applied in the combine
+        i8::quantize(b.mixed, i8::In::F32, T_, N, N, b.plane, s);
+        const i8::Segment gu[2] = {{w.sh_gate.codes, F, b.sgu, 2 * F, w.sh_gate.scales}, {w.sh_up.codes, F, b.sgu + F, 2 * F, w.sh_up.scales}};
+        i8::gemm_segmented(gu, 2, N, b.plane, T_, i8::Epilogue::Store, s);
+        mmq::swiglu(b.sgu, b.hsh, T_, F, false, s);
+        i8::quantize(b.hsh, i8::In::F32, T_, F, F, b.plane2, s);
+        const i8::Segment down{w.sh_down.codes, N, b.shared, N, w.sh_down.scales};
+        i8::gemm_segmented(&down, 1, F, b.plane2, T_, i8::Epilogue::Store, s);
+        qk::CombineMore more;
+        more.shared_gate = b.shg;
+        qk::native_moe_combine_multi(b.parts, b.w, b.shared, b.bo, N, K, T_, s, more);
+    }
+
+    qk::QsaIndexerBuffers indexer_of(int c, int qi) const {
+        const qk::QsaShapes s = card_shapes(g_);
+        const uint64_t ID = (uint64_t) g_.idx_dim;
+        const PromptCard& sc = st(c);
+        qk::QsaIndexerBuffers x;
+        x.tail = sc.tail + qi * (uint64_t) (s.idx_block - 1) * ID;
+        x.dead = sc.dead + qi * ID;
+        x.pooled = sc.pooled + qi * (uint64_t) d_.pooled_rows * ID;
+        x.pooled_stride = (int64_t) ID;
+        x.block_pos = sc.block_pos + qi * 4;
+        return x;
+    }
+
+    QwenModel& m_;
+    const Geometry& g_;
+    const Dims d_;
+    const int n_;
+    bk::NativeExpertLayout L_;
+    bk::RopeScaling rope_;
+    std::vector<int> of_;   // layer -> its index among the GDN or the sparse-attention layers
+    Card card_[2];
+    int32_t* host_ = nullptr;   // pinned: the chunk's inputs
+    uint64_t xc_ = 0;           // exchanges queued: their parity picks the receive buffers
+    std::mutex mu_;
+    // the read in progress
+    const PromptTarget* t_ = nullptr;
+    int T_ = 0;
+    int64_t pos_ = 0;
+};
+
+}  // namespace
+
+std::unique_ptr<PromptPath> make_prompt(QwenModel& m, std::string& err) {
+    auto p = std::make_unique<Prompt>(m);
+    if (!p->init(err)) return nullptr;
+    return p;
+}
+
+uint64_t prompt_bytes(const QwenModel& m, int card, int64_t context) {
+    std::string why;
+    if (!supported(m, why)) return 0;
+    Bufs b;
+    uint64_t bytes = 0;
+    lay(b, nullptr, shape_of(m, card, context), bytes);
+    return bytes + 256 + kMmqSpare;
+}
+
+}  // namespace granite::models::qwen4exp

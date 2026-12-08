@@ -82,6 +82,8 @@ struct LayerWeights {
     uint64_t blob_bytes = 0;
 };
 
+class PromptPath;
+
 class QwenModel final : public model::LoadedModel {
 public:
     QwenModel();
@@ -113,6 +115,8 @@ public:
     const Dflash2Weights* drafter() const { return drafter_.get(); }
     int sessions() const { return flags_.sessions > 0 ? flags_.sessions : 1; }
     const model::LoadRequest& flags() const { return flags_; }
+    /// The prompt path the sessions share (prompt.hpp), or null when the pack's layers have none.
+    PromptPath* prompt() const { return prompt_.get(); }
 
 private:
     /// A copy the load leaves for after its reads: a card's rows of a matrix that the file holds side by side.
@@ -160,6 +164,7 @@ private:
     HeadDev draft_head_;                ///< with a drafter on two cards: the second card's head rows, on the first
     std::unique_ptr<Dflash2Weights> drafter_;
     PleWeights ple_[2];
+    std::unique_ptr<PromptPath> prompt_;
 };
 
 /// A session over `model`; null with `err` set.
