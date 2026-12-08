@@ -706,7 +706,7 @@ void InklingModel::plan_cards(const model::LoadRequest& req) {
     std::string why = core::pair_cards(device_, peer);
     if (why.empty() && req.expert_cache > 0) why = "--expert-cache is a one-card diagnostic";
     if (!why.empty()) {
-        granite::log::info("granite inkling2", "CUDA%d idles (%s): CUDA%d runs alone", peer, why.c_str(), device_);
+        granite::log::warn("granite inkling2", "CUDA%d idles (%s): CUDA%d runs alone", peer, why.c_str(), device_);
         return;
     }
     second_ = peer;

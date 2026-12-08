@@ -31,9 +31,9 @@ The start prints a `gpus:` line with the cards, then Inkling 2 Mini's own line s
   encoder. The first card also runs the drafter, except its full layer's attention: that layer's cache and attention are
   split by key/value group, the second half on the second card (about 0.27 GiB there at 262,144 positions). When the
   second card lacks room for it, the start logs `drafter: its full layer stays whole on the first card (...)`.
-- **Runs alone:** `CUDA1 idles (...): CUDA0 runs alone`, with the reason: no peer access both ways, SM counts or shared
-  memory per block that differ, or `--expert-cache` given (a one-card diagnostic). Qwen4-35B-A3B stops the start
-  instead ([Qwen4](../models/qwen4exp.md#two-cards)).
+- **Runs alone:** a warning, `CUDA1 idles (...): CUDA0 runs alone`, with the reason: no peer access both ways, SM counts
+  or shared memory per block that differ, or `--expert-cache` given (a one-card diagnostic). Qwen4-35B-A3B stops the
+  start instead ([Qwen4](../models/qwen4exp.md#two-cards)).
 - **Context:** it must fit beside the weights on both cards. Two cards keep no experts in RAM; the start says how much is
   missing when the context does not fit.
 - **More cards:** Inkling 2 Mini uses at most two. A third card listed stays idle.
