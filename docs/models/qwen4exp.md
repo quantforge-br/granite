@@ -57,7 +57,9 @@ the hyper-connections, the router and the embeddings run whole on both, so both 
 layer's mixer and after every FFN each card sends its part of the block's output to the other, and the next
 hyper-connection read adds the two parts, so both cards hold the same bits of the residual streams. Each card scores its
 half of the vocabulary; the second card's logits are copied to the first, which draws. The weights take 10.2 GiB of each
-card and the full 262,144 context fits, drafter included (it holds a copy of the second card's head rows).
+card and the full 262,144 context fits, drafter included (it holds a copy of the second card's head rows). Two named
+cards without peer access both ways, or with unlike SM counts or shared memory, stop the start with the reason: the
+model never runs on one of them alone.
 
 ## Prompts
 

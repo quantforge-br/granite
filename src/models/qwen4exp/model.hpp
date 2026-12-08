@@ -128,7 +128,8 @@ private:
     };
 
     uint8_t* device_buf(uint64_t bytes);
-    void plan_cards(const model::LoadRequest& req);
+    // the cards the request names; why two named cards cannot run the model together, empty when they can (or one is named)
+    std::string plan_cards(const model::LoadRequest& req);
     /// The vocabulary row the second card's half of the head starts at (the vocabulary on one card).
     int head_split() const;
     model::Result place_head(int dev, int file, core::LoadPlan& reads, int first, int rows, HeadDev& out, uint64_t& on_card);

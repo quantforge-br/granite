@@ -122,10 +122,10 @@ uint8_t* QwenModel::device_buf(uint64_t bytes) {
     return static_cast<uint8_t*>(p);
 }
 
-void QwenModel::plan_cards(const model::LoadRequest& req) {
+std::string QwenModel::plan_cards(const model::LoadRequest& req) {
     cards_ = 1;
     card_dev_[0] = card_dev_[1] = device_;
-    if (req.peer_devices.empty()) return;
+    if (req.peer_devices.empty()) return {};
     const int peer = req.peer_devices[0];
     const Geometry& g = pack_.geo;
     // each card stores into the other's receive buffers, and both must reach the same bits
@@ -133,15 +133,13 @@ void QwenModel::plan_cards(const model::LoadRequest& req) {
     if (why.empty() && (g.ssm_k_heads % 2 != 0 || g.ssm_v_heads % g.ssm_k_heads != 0 || g.n_head_kv % 2 != 0 ||
                         (g.n_ff / 2) % 256 != 0))
         why = "the GDN heads, the attention heads or the FFN rows do not split in two";
-    if (!why.empty()) {
-        granite::log::info("granite qwen4exp", "CUDA%d idles (%s): CUDA%d runs alone", peer, why.c_str(), device_);
-        return;
-    }
+    if (!why.empty()) return "CUDA" + std::to_string(device_) + " and CUDA" + std::to_string(peer) + " cannot run together: " + why;
     cards_ = 2;
     card_dev_[1] = peer;
     granite::log::info("granite qwen4exp",
                        "tensor parallelism on CUDA%d and CUDA%d: each holds half of every GDN layer, attention layer and FFN",
                        device_, peer);
+    return {};
 }
 
 model::Result QwenModel::plan(const model::LoadRequest& req, core::LoadPlan& reads,
@@ -167,7 +165,8 @@ model::Result QwenModel::plan(const model::LoadRequest& req, core::LoadPlan& rea
         desc_.expert_gate_up_type.push_back(e.gu_type);
         desc_.expert_down_type.push_back(e.d_type);
     }
-    plan_cards(req);
+    // two named cards that cannot pair stop the start: the model never runs on one card in their place
+    if (std::string why = plan_cards(req); !why.empty()) return fail(why);
     card_geo_ = g;
     card_geo_.ssm_k_heads /= cards_;
     card_geo_.ssm_v_heads /= cards_;
