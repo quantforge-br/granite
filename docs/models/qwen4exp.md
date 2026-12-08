@@ -29,6 +29,9 @@ section is copied byte for byte. This is the pack to run, written from the AutoR
 `Qwen4-35B-A3B-AutoRound-W4G32-SM86-Fast`: against that checkpoint served by vLLM, the NVFP4 experts read Danish prose
 about 1.9% worse in perplexity, the GPTQ pack within noise in English, Danish and code.
 
+The engine does not hash a pack when it loads it. `python3 tools/model_file.py verify FILE.granite` reads every section
+and checks it against the SHA-256 in the file's table.
+
 ## Architecture
 
 40 layers: 30 Gated DeltaNet layers and 10 sparse-attention (QSA) layers, each QSA layer's lightning indexer picking the
