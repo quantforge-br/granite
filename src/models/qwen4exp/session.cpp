@@ -16,6 +16,8 @@
 // are the first card's.
 #include "models/qwen4exp/model.hpp"
 
+#include "models/qwen4exp/carve.hpp"
+
 #include "granite/core/card_pair.hpp"
 #include "granite/core/graph.hpp"
 #include "granite/core/on_device.hpp"
@@ -116,24 +118,6 @@ Dims dims_of(const Geometry& g, int64_t context) {
     d.hist_floats = (uint64_t) NG_HIST * NG_HC_DIM;
     return d;
 }
-
-/// Hands out 256-byte aligned pieces of one allocation; with no base it only counts.
-class Carve {
-public:
-    explicit Carve(uint8_t* base) : base_(base) {}
-    template <class T>
-    T* take(uint64_t n) {
-        off_ = (off_ + 255) & ~uint64_t(255);
-        T* p = base_ ? reinterpret_cast<T*>(base_ + off_) : nullptr;
-        off_ += n * sizeof(T);
-        return p;
-    }
-    uint64_t bytes() const { return off_ + 255; }
-
-private:
-    uint8_t* base_;
-    uint64_t off_ = 0;
-};
 
 /// A session's device memory: the conversation's state, then a window's scratch.
 struct Bufs {
