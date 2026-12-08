@@ -17,7 +17,8 @@ struct HcPromptArgs {
     int T = 0;                            ///< rows, >= 1
     float* R = nullptr;                   ///< [T][4][2048]; R' written back in place when apply
     bool apply = false;                   ///< fold the previous half's write
-    const float* bo = nullptr;            ///< [T][2048] (when apply): the whole write, both cards' parts summed
+    const float* bo = nullptr;            ///< [T][2048] (when apply): the write, or this card's part of it
+    const float* bo_peer = nullptr;       ///< [T][2048], or null: the other card's part, added to bo's in FP32
     const float* inj_prev = nullptr;      ///< [T][4], raw (the gate is taken here)
     const float* w_norm = nullptr;        ///< [4 * 2048] f32
     const uint8_t* down_codes = nullptr;  ///< E4M3 [256][4 * 2048]

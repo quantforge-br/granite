@@ -332,6 +332,7 @@ void hc_prompt_read(const HcPromptArgs& a, void* stream) {
          "the matrices");
     need(!a.w_inject || (aligned(a.w_inject, 16) && a.inject_out), "the injection");
     need(!a.apply || (a.inj_prev && a.bo && aligned(a.bo, 16)), "the fold's write and gate");
+    need(!a.bo_peer || (a.apply && aligned(a.bo_peer, 16)), "the other card's part of the write");
     const cudaStream_t s = static_cast<cudaStream_t>(stream);
     const PromptScratch ps = prompt_scratch(a.scratch, a.T);
     HcReadArgs e;
@@ -340,6 +341,7 @@ void hc_prompt_read(const HcPromptArgs& a, void* stream) {
     e.R_out = a.R;
     e.apply = a.apply;
     e.bo_prev = a.bo;
+    e.bo_peer = a.bo_peer;
     e.inj_prev = a.inj_prev;
     e.w_norm = a.w_norm;
     e.w_inject = a.w_inject;

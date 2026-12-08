@@ -34,6 +34,7 @@ struct HcReadArgs {
     float* R_out = nullptr;               ///< [T][4][2048]; == R for the in-place update
     bool apply = false;                   ///< fold the previous half's write
     const float* bo_prev = nullptr;       ///< [T][2048], or null when c_parts
+    const float* bo_peer = nullptr;       ///< [T][2048], or null: the other card's part of b, added to bo_prev's
     /// The card's LL receive buffers [T][2048] (peer_exchange.hpp), or null: the other card's share of b, which its
     /// send wrote into the buffer of the flag's parity. The read takes the flag as *seq + 1, adds the share once its
     /// words hold it, and then counts the exchange in seq.

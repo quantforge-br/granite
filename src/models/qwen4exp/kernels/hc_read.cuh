@@ -210,6 +210,12 @@ __device__ __forceinline__ void encode_stage(const HcReadArgs& a, const Scratch&
             }
         } else {
             load8(a.bo_prev + (size_t) t * kH + d, b);
+            if (a.bo_peer != nullptr) {
+                float p[8];
+                load8(a.bo_peer + (size_t) t * kH + d, p);
+#pragma unroll
+                for (int k = 0; k < 8; ++k) b[k] += p[k];
+            }
             if (a.peer_ll[0] != nullptr) {   // the other card's share, its words polled until they hold the flag
                 const uint32_t flag = *(volatile const uint32_t*) a.seq + 1;
                 float p[8];

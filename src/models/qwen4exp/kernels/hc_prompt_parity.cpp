@@ -1,8 +1,9 @@
 // src/models/qwen4exp/kernels/hc_prompt_parity.cpp - the prompt chunk's hyper-connection read (hc_prompt.hpp) against
 // the decode window's (hc_read.hpp) on the same rows: R' and the injections bit for bit (the same encode stage), mixed to
 // the FP32 order of the products' sums inside a segment. With a write folded from bo, with the routed experts' combine
-// (folded by the window read, given as bo to the prompt read), and without a fold or injection (the head's read), over chunks of 1 to 2048 rows. Then timed against the decode
-// windows. Exit 77 without a GPU.
+// (folded by the window read, given as bo to the prompt read), and without a fold or injection (the head's read), over
+// chunks of 1 to 2048 rows; a write in two cards' parts against the read of their sum, bit for bit. Then timed against
+// the decode windows. Exit 77 without a GPU.
 #include "granite/kernels/bf16_bits.hpp"
 #include "granite/models/qwen4exp/kernels/hc_prompt.hpp"
 #include "granite/models/qwen4exp/kernels/hc_read.hpp"
@@ -232,6 +233,28 @@ void compare(const Weights& w, int T, Fold f, void* win_scratch, void* scratch, 
     release(b);
 }
 
+/// The write in two cards' parts, the other's added in the read: the read of their sum, bit for bit.
+void compare_peer(const Weights& w, int T, void* scratch, cudaStream_t st) {
+    Inputs in = make_inputs(T);
+    const std::vector<float> part = randn((size_t) T * H, 0.5f);
+    Inputs sum = in;
+    for (size_t i = 0; i < part.size(); ++i) sum.bo[i] = in.bo[i] + part[i];
+    Dev a = upload(sum, T), b = upload(in, T);
+    float* peer = dev(part);
+    qm::hc_prompt_read(prompt_args(w, a, T, Fold::Bo, scratch), st);
+    qm::HcPromptArgs pa = prompt_args(w, b, T, Fold::Bo, scratch);
+    pa.bo_peer = peer;
+    qm::hc_prompt_read(pa, st);
+    cudaStreamSynchronize(st);
+    const Out so = fetch(a, T), po = fetch(b, T);
+    std::printf("%d rows, bo and the other card's part:\n", T);
+    check("R', injections and mixed bit for bit", same_bits(so.R, po.R) && same_bits(so.inj, po.inj) &&
+                                                     same_bits(so.mixed, po.mixed));
+    cudaFree(peer);
+    release(a);
+    release(b);
+}
+
 void timing(const Weights& w, void* win_scratch, void* scratch, cudaStream_t st) {
     constexpr int T = 2048, reps = 20;
     const Inputs in = make_inputs(T);
@@ -275,6 +298,7 @@ int main() {
     void* scratch = dev<uint8_t>(qm::hc_prompt_scratch_bytes(2048));
     for (int T : {1, 7, 64, 100, 2048})
         for (Fold f : {Fold::Bo, Fold::Combine, Fold::None}) compare(w, T, f, win_scratch, scratch, st);
+    for (int T : {7, 2048}) compare_peer(w, T, scratch, st);
     timing(w, win_scratch, scratch, st);
     std::printf("qwen4exp_hc_prompt_parity: %d failures\n", failures);
     return failures == 0 ? 0 : 1;

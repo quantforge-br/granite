@@ -319,7 +319,7 @@ public:
                 const bool fold = h == 1 || pending, fold_whole = h == 0 ? l <= pl : whole;
                 const auto pre = [&](int s) {
                     const Rows& r = slice[s];
-                    if (fold) receive(1 - h, s, r, fold_whole);
+                    if (fold) receive(1 - h, s, r, fold_whole, h == 0 && l == pl);
                     bool apply = fold;
                     if (h == 0 && l == pl) {
                         for (int c = 0; c < n_; ++c) ple(c, r, apply);
@@ -437,7 +437,7 @@ private:
     }
 
     /// Layer l's hyper-connection read of rows r before its mixer (half 0) or its feed-forward (half 1), folding the
-    /// pending write.
+    /// pending write (with two cards, this card's part plus the other's from the receive buffer).
     void read_hc(int c, int l, int half, const Rows& r, bool apply) {
         if (r.n == 0) return;
         const Bufs& b = card_[c].b;
@@ -449,6 +449,7 @@ private:
         a.R = b.R + at * H * N;
         a.apply = apply;
         a.bo = b.bo + at * N;
+        if (apply && n_ > 1) a.bo_peer = b.recv[1 - half] + at * N;
         a.inj_prev = (half == 0 ? b.inj2 : b.inj) + at * H;
         a.w_norm = w.norm;
         a.down_codes = w.down.codes;
@@ -549,11 +550,12 @@ private:
         }
     }
 
-    /// The other card's part of slice r added to this card's (every row when `whole`, else this card's own rows) once
-    /// both copies are done: both cards hold the same bits of a row's sum. The other card next writes these rows of
+    /// Waits until the other card's part of slice r (every row when `whole`, else this card's own rows) is in half h's
+    /// receive buffer; the read that folds the write adds it to this card's part, or with `add` (the n-gram embedding's
+    /// write) it is added here. Both cards hold the same bits of a row's sum. The other card next writes these rows of
     /// half h's receive buffer after it has waited for this card's part of the other half, which this card sends after
-    /// this add.
-    void receive(int h, int s, const Rows& r, bool whole) {
+    /// that read.
+    void receive(int h, int s, const Rows& r, bool whole, bool add) {
         if (n_ < 2) return;
         for (int c = 0; c < n_; ++c) {
             Card& k = card_[c];
