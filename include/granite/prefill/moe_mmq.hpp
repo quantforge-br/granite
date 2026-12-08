@@ -61,6 +61,10 @@ struct Product {
     int64_t ld_dst = 0;
     /// The rows MMQ sizes its tile against (it takes its smallest tile of at least this many); 0: max_rows.
     int64_t opt_rows = 0;
+    /// The grid covers only the column tiles that hold rows, a block each: at most total_rows / tile + n of them, mapped
+    /// from `bounds` on the device (one more launch), so experts with few rows cost no empty blocks; max_rows then sizes
+    /// nothing but the tile (when opt_rows is 0). Each output's sum is the one a grid of one block per tile gives.
+    bool compact = false;
 };
 
 /// Readies on the current device every tile `Context::run` may launch for weights of `ggml_type` with `w_rows` rows (its

@@ -4,9 +4,11 @@
 // [2048, n_ff] for a whole expert (n_ff 512) and a card's half under tensor parallelism (256). Four experts in one
 // launch. Random codes with FP16 scales over 2^-10 .. 2^-5. Checked against double-precision math on MMQ's own
 // activation rounding (x rounded to int8 per 32 values the way the quantizer does): only fp32 accumulation order
-// differs. Tolerance: RMS 1e-5, worst row 1e-4. Then a microbench line: one layer of a card's half at a 2048-token
-// chunk (256 experts, top 8, the rows spread evenly) - gate+up, then down - in us and TOP/s. --no-bench. Exit 77
-// without a CUDA device.
+// differs. Tolerance: RMS 1e-5, worst row 1e-4; the compact grid (Product::compact) the same. Then a chunk's routing
+// skewed as a prompt's is (2,048 tokens, top 8 of 256 experts, one expert taking every token, a few taking none): the
+// compact grid's outputs are the bits of the full grid's, a block per tile. Then microbench lines: one layer of a card's
+// half at a 2048-token chunk - gate+up, then down - in us and TOP/s, the rows spread evenly, then skewed on the full grid
+// and the compact one. --no-bench. Exit 77 without a CUDA device.
 #include "granite/prefill/moe_mmq.hpp"
 
 #include "granite/ggml/ggml.h"
@@ -63,6 +65,9 @@ void fill_q4_0(uint8_t* m, size_t bytes, std::mt19937& rng) {
     }
 }
 
+int compare(const char* what, bool compact, const std::vector<float>& got, const std::vector<float>& ref, int rows, int cols,
+            int total);
+
 // One product over NE experts whose matrices start `off` into blobs `blob` bytes apart: rows x cols in the matrix.
 int check(const char* what, const std::vector<uint8_t>& w, size_t blob, size_t off, int rows, int cols, std::mt19937& rng,
           cudaStream_t s) {
@@ -112,10 +117,21 @@ int check(const char* what, const std::vector<uint8_t>& w, size_t blob, size_t o
     p.dst = dd.as<float>();
     p.ld_dst = rows;
     mmq::Context ctx;
-    ctx.run(p, s);
-    ck(cudaStreamSynchronize(s), "run");
-    std::vector<float> got((size_t) total * rows);
-    ck(cudaMemcpy(got.data(), dd.p, got.size() * 4, cudaMemcpyDeviceToHost), "got");
+    int failures = 0;
+    for (bool compact : {false, true}) {
+        p.compact = compact;
+        ck(cudaMemset(dd.p, 0xFF, (size_t) total * rows * 4), "dst");
+        ctx.run(p, s);
+        ck(cudaStreamSynchronize(s), "run");
+        std::vector<float> got((size_t) total * rows);
+        ck(cudaMemcpy(got.data(), dd.p, got.size() * 4, cudaMemcpyDeviceToHost), "got");
+        failures += compare(what, compact, got, ref, rows, cols, total);
+    }
+    return failures;
+}
+
+int compare(const char* what, bool compact, const std::vector<float>& got, const std::vector<float>& ref, int rows, int cols,
+            int total) {
 
     double e2 = 0, r2 = 0, worst = 0;
     bool finite = true;
@@ -134,9 +150,122 @@ int check(const char* what, const std::vector<uint8_t>& w, size_t blob, size_t o
     }
     const double rms = r2 > 0 ? std::sqrt(e2 / r2) : 0;
     const bool ok = finite && rms <= 1e-5 && worst <= 1e-4;
-    std::printf("Q4_0 %s [%d, %d], %d experts, %d rows: RMS %.2e, worst row %.2e%s  %s\n", what, rows, cols, NE, total, rms,
-                worst, finite ? "" : ", non-finite outputs", ok ? "ok" : "FAIL");
+    std::printf("Q4_0 %s [%d, %d], %d experts, %d rows%s: RMS %.2e, worst row %.2e%s  %s\n", what, rows, cols, NE, total,
+                compact ? ", compact grid" : "", rms, worst, finite ? "" : ", non-finite outputs", ok ? "ok" : "FAIL");
     return ok ? 0 : 1;
+}
+
+// A 2,048-token chunk's expert bounds, top 8 of 256: expert 0 takes every token, the other seven fall on experts 1 ..
+// 249 with weight 1 / e (experts 250 .. 255 take none).
+std::vector<int32_t> skewed_bounds(int tokens, int top, int ne, std::mt19937& rng) {
+    std::vector<double> wt(249);
+    for (int e = 1; e <= 249; ++e) wt[(size_t) e - 1] = 1.0 / e;
+    std::discrete_distribution<int> pick(wt.begin(), wt.end());
+    std::vector<int> count((size_t) ne, 0);
+    for (int t = 0; t < tokens; ++t) {
+        std::vector<int> mine{0};
+        while ((int) mine.size() < top) {
+            const int e = 1 + pick(rng);
+            if (std::find(mine.begin(), mine.end(), e) == mine.end()) mine.push_back(e);
+        }
+        for (int e : mine) ++count[(size_t) e];
+    }
+    std::vector<int32_t> bounds(1, 0);
+    for (int e = 0; e < ne; ++e) bounds.push_back(bounds.back() + count[(size_t) e]);
+    return bounds;
+}
+
+/// The layer half's two products over `bounds`, on the full grid (a block per tile) and on the compact one: the same bits;
+/// with `reps`, each timed.
+int skewed(cudaStream_t s, int reps) {
+    const int t = GGML_TYPE_Q4_0, ff = 256, ne = 256, tokens = 2048, top = 8, rows = tokens * top;
+    const size_t gu = mmq::matrix_bytes(t, 2 * ff, N), down = mmq::matrix_bytes(t, N, ff), blob = gu + down;
+    std::mt19937 rng(7);
+    std::vector<uint8_t> w(blob * ne + mmq::read_past_bytes(t, ff));
+    for (int e = 0; e < ne; ++e) fill_q4_0(w.data() + (size_t) e * blob, blob, rng);
+    const std::vector<int32_t> bounds = skewed_bounds(tokens, top, ne, rng);
+    int most = 0, empty = 0;
+    for (int e = 0; e < ne; ++e) {
+        most = std::max(most, bounds[(size_t) e + 1] - bounds[(size_t) e]);
+        empty += bounds[(size_t) e + 1] == bounds[(size_t) e];
+    }
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<float> x((size_t) rows * N), h((size_t) rows * ff);
+    for (float& v : x) v = nd(rng);
+    for (float& v : h) v = nd(rng);
+    Dev dw(w.size()), dx(x.size() * 4), dh(h.size() * 4), dxq(mmq::q8_bytes(rows, N)), dhq(mmq::q8_bytes(rows, ff)),
+        db(bounds.size() * 4), di((size_t) rows * 4), dgu((size_t) rows * 2 * ff * 4), dd((size_t) rows * N * 4);
+    ck(cudaMemcpy(dw.p, w.data(), w.size(), cudaMemcpyHostToDevice), "w");
+    ck(cudaMemcpy(dx.p, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "x");
+    ck(cudaMemcpy(dh.p, h.data(), h.size() * 4, cudaMemcpyHostToDevice), "h");
+    ck(cudaMemcpy(db.p, bounds.data(), bounds.size() * 4, cudaMemcpyHostToDevice), "bounds");
+    mmq::iota(di.as<int32_t>(), rows, s);
+    mmq::load(t, 2 * ff);
+    mmq::load(t, N);
+    mmq::quantize(dx.as<float>(), nullptr, dxq.p, t, N, N, rows, s);
+    mmq::quantize(dh.as<float>(), nullptr, dhq.p, t, ff, ff, rows, s);
+    mmq::Product a;
+    a.w = dw.p;
+    a.type = t;
+    a.w_rows = 2 * ff;
+    a.w_cols = N;
+    a.expert_bytes = blob;
+    a.n = ne;
+    a.xq = dxq.p;
+    a.bounds = db.as<int32_t>();
+    a.ids = di.as<int32_t>();
+    a.total_rows = rows;
+    a.max_rows = most;
+    a.opt_rows = rows / ne;
+    a.dst = dgu.as<float>();
+    a.ld_dst = 2 * ff;
+    mmq::Product b = a;
+    b.w = dw.as<uint8_t>() + gu;
+    b.w_rows = N;
+    b.w_cols = ff;
+    b.xq = dhq.p;
+    b.dst = dd.as<float>();
+    b.ld_dst = N;
+    mmq::Context ctx;
+    std::vector<float> out[2][2];
+    for (int compact = 0; compact < 2; ++compact) {
+        a.compact = b.compact = compact != 0;
+        ck(cudaMemset(dgu.p, 0xFF, (size_t) rows * 2 * ff * 4), "gu");
+        ck(cudaMemset(dd.p, 0xFF, (size_t) rows * N * 4), "d");
+        ctx.run(a, s);
+        ctx.run(b, s);
+        ck(cudaStreamSynchronize(s), "skewed");
+        out[compact][0].resize((size_t) rows * 2 * ff);
+        out[compact][1].resize((size_t) rows * N);
+        ck(cudaMemcpy(out[compact][0].data(), dgu.p, out[compact][0].size() * 4, cudaMemcpyDeviceToHost), "gu");
+        ck(cudaMemcpy(out[compact][1].data(), dd.p, out[compact][1].size() * 4, cudaMemcpyDeviceToHost), "d");
+    }
+    const bool same = std::memcmp(out[0][0].data(), out[1][0].data(), out[0][0].size() * 4) == 0 &&
+                      std::memcmp(out[0][1].data(), out[1][1].data(), out[0][1].size() * 4) == 0;
+    std::printf("Q4_0 skewed chunk (%d tokens x top %d, the most rows %d, %d experts empty): compact grid = full grid bits  %s\n",
+                tokens, top, most, empty, same ? "ok" : "FAIL");
+    if (reps > 0) {
+        cudaEvent_t e0, e1;
+        cudaEventCreate(&e0);
+        cudaEventCreate(&e1);
+        const double ops = 2.0 * rows * (2.0 * ff * N + (double) N * ff);
+        for (int compact = 0; compact < 2; ++compact) {
+            a.compact = b.compact = compact != 0;
+            for (int i = 0; i < 3; ++i) ctx.run(a, s), ctx.run(b, s);
+            cudaEventRecord(e0, s);
+            for (int i = 0; i < reps; ++i) ctx.run(a, s), ctx.run(b, s);
+            cudaEventRecord(e1, s);
+            ck(cudaEventSynchronize(e1), "bench");
+            float ms = 0;
+            cudaEventElapsedTime(&ms, e0, e1);
+            const double us = 1e3 * ms / reps;
+            std::printf("bench: Q4_0 MMQ layer half, skewed, %s grid: %.1f us, %.1f TOP/s\n", compact ? "compact" : "full", us,
+                        ops / us * 1e-6);
+        }
+        cudaEventDestroy(e0);
+        cudaEventDestroy(e1);
+    }
+    return same ? 0 : 1;
 }
 
 void bench(cudaStream_t s) {
@@ -223,6 +352,7 @@ int main(int argc, char** argv) {
             failures += check("gate+up", w, blob, 0, 2 * ff, N, rng, s);
             failures += check("down", w, blob, gu, N, ff, rng, s);
         }
+        failures += skewed(s, do_bench ? 20 : 0);
         if (do_bench) bench(s);
         cudaStreamDestroy(s);
         std::printf("prefill_mmq_q4_0_test: %d failures\n", failures);

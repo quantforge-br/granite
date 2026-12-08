@@ -449,13 +449,55 @@ static __device__ __forceinline__ void mul_mat_q_process_tile(
     }
 }
 
+// A compact MoE grid (granite): its column tile c is the tiles[c]-th entry (expert << 16 | the expert's column tile),
+// or none when tiles[c] < 0; mmq_tile_map writes the map from the expert bounds.
+static __device__ __forceinline__ bool mmq_map_tile(const int32_t * __restrict__ tiles, int & jt, int & zt) {
+    const int m = tiles[jt];
+    if (m < 0) {
+        return false;
+    }
+    zt = m >> 16;
+    jt = m & 0xffff;
+    return true;
+}
+
+// One block: the column tiles of J rows each expert's rows take, in expert order, into map[0 .. ncomp); -1 after them.
+static __global__ void mmq_tile_map(const int32_t * __restrict__ expert_bounds, const int n_expert, const int J,
+                                    const int ncomp, int32_t * __restrict__ map) {
+    __shared__ int scan[1024];
+    const int t = threadIdx.x;
+    int base = 0;
+    for (int e0 = 0; e0 < n_expert; e0 += blockDim.x) {
+        const int e  = e0 + t;
+        const int nt = e < n_expert ? (expert_bounds[e + 1] - expert_bounds[e] + J - 1) / J : 0;
+        scan[t] = nt;
+        __syncthreads();
+        for (int off = 1; off < (int) blockDim.x; off <<= 1) {
+            const int v = t >= off ? scan[t - off] : 0;
+            __syncthreads();
+            scan[t] += v;
+            __syncthreads();
+        }
+        const int start = base + scan[t] - nt;
+        for (int j = 0; j < nt && start + j < ncomp; ++j) {
+            map[start + j] = (e << 16) | j;
+        }
+        base += scan[blockDim.x - 1];
+        __syncthreads();
+    }
+    for (int i = base + t; i < ncomp; i += blockDim.x) {
+        map[i] = -1;
+    }
+}
+
 // The mul_mat_q kernel implements "stream-k" work partitioning as described in https://arxiv.org/abs/2301.03598
 
 template <ggml_type type, int J, bool fallback>
 __launch_bounds__(ggml_cuda_mmq_get_nthreads(type, J, fallback), ggml_cuda_mmq_get_occupancy(type, J, fallback))
 static __global__ void mul_mat_q(
         const char * __restrict__ x, const int * __restrict__ y, const int32_t * __restrict__ ids_dst,
-        const int32_t * __restrict__ expert_bounds, float * __restrict__ dst, float * __restrict__ tmp_fixup,
+        const int32_t * __restrict__ expert_bounds, const int32_t * __restrict__ tiles, float * __restrict__ dst,
+        float * __restrict__ tmp_fixup,
         const uint3 blocks_per_ne00, const int nrows_x, const int ncols_dst, const int stride_row_x, const int ncols_y, const int stride_col_dst,
         const uint3 channel_ratio, const uint3 nchannels_y, const int stride_channel_x, const int stride_channel_y, const int stride_channel_dst,
         const uint3 sample_ratio, const uint3 nsamples_y, const int stride_sample_x, const int stride_sample_y, const int stride_sample_dst,
@@ -562,14 +604,24 @@ static __global__ void mul_mat_q(
     while (kbc < kbc_stop && kb0_stop == int(blocks_per_ne00.z)) {
         int tmp = fastdiv(kbc, blocks_per_ne00);
         uint2 tmp2 = fast_div_modulo(tmp, ntx);
-        const int jt = tmp2.y;
+        int jt = tmp2.y;
         tmp = tmp2.x;
         tmp2 = fast_div_modulo(tmp, nchannels_y);
-        const int zt = tmp2.y;
+        int zt = tmp2.y;
         tmp = tmp2.x;
         tmp2 = fast_div_modulo(tmp, nsamples_y);
         const int wt = tmp2.y;
         const int it = tmp2.x;
+
+        if (tiles && !mmq_map_tile(tiles, jt, zt)) {   // a compact grid's column past the tiles that hold rows
+            kbc += blocks_per_ne00.z;
+            kbc -= fastmodulo(kbc, blocks_per_ne00);
+
+            kb0_start = 0;
+            kb0_stop  = min(blocks_per_ne00.z, uint32_t(kbc_stop - kbc));
+
+            continue;
+        }
 
         // Defaults for regular matrix multiplication:
         int col_low    = 0;
@@ -637,14 +689,18 @@ static __global__ void mul_mat_q(
 
     int tmp = fastdiv(kbc, blocks_per_ne00);
     uint2 tmp2 = fast_div_modulo(tmp, ntx);
-    const int jt = tmp2.y;
+    int jt = tmp2.y;
     tmp = tmp2.x;
     tmp2 = fast_div_modulo(tmp, nchannels_y);
-    const int zt = tmp2.y;
+    int zt = tmp2.y;
     tmp = tmp2.x;
     tmp2 = fast_div_modulo(tmp, nsamples_y);
     const int wt = tmp2.y;
     const int it = tmp2.x;
+
+    if (tiles && !mmq_map_tile(tiles, jt, zt)) {
+        return;
+    }
 
     // Defaults for regular matrix multiplication:
     int col_low    = 0;
@@ -839,6 +895,7 @@ struct mmq_args {
     int64_t nsamples_x; int64_t nsamples_y; int64_t stride_sample_x; int64_t stride_sample_y; int64_t stride_sample_dst;
     int64_t ncols_max;
     int64_t ncols_opt; // value to optimize the tile size against, launch grid still uses ncols_max
+    bool compact;      // MoE: the grid covers only the column tiles that hold rows (granite)
 };
 
 static size_t mmq_get_nbytes_shared(const ggml_cuda_mmq_config & config) {
@@ -889,11 +946,28 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
 
     if (!ggml_cuda_mmq_get_stream_k(type, J, fallback)) {
         mul_mat_q<type, J, fallback><<<block_nums_xy_tiling, block_dims, nbytes_shared, stream>>>
-            (args.x, args.y, args.ids_dst, args.expert_bounds, args.dst, nullptr, 
+            (args.x, args.y, args.ids_dst, args.expert_bounds, nullptr, args.dst, nullptr, 
              blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
              channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
              sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
              ntx_fd);
+        return;
+    }
+
+    if (args.compact && args.ids_dst) {
+        // granite: a block per tile that holds rows (at most ncols_y / J + nchannels_y column tiles), none for the rest
+        const int ncomp = (int) ((args.ncols_y + config.J - 1) / config.J + args.nchannels_y);
+        GGML_ASSERT(args.nchannels_y < (1 << 15) && (args.ncols_y + config.J - 1) / config.J <= 0xffff);
+        GGML_ASSERT((int64_t) ncomp * nty * blocks_per_ne00_fd.z < (1 << 30));
+        ggml_cuda_pool_alloc<int32_t> map(ctx.pool(id), ncomp);
+        mmq_tile_map<<<1, 1024, 0, stream>>>(args.expert_bounds, (int) args.nchannels_y, config.J, ncomp, map.ptr);
+        const uint3 one_fd = init_fastdiv_values(1);
+        mul_mat_q<type, J, fallback><<<dim3(ncomp * nty, 1, 1), block_dims, nbytes_shared, stream>>>
+            (args.x, args.y, args.ids_dst, args.expert_bounds, map.ptr, args.dst, nullptr, 
+             blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
+             channel_ratio_fd, one_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
+             sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
+             init_fastdiv_values(ncomp));
         return;
     }
 
@@ -918,7 +992,7 @@ static void launch_mul_mat_q(ggml_backend_cuda_context & ctx, const mmq_args & a
     const dim3 block_dims_fixup(block_dims.x, block_dims.y/2, block_dims.z);
 
     mul_mat_q<type, J, fallback><<<block_nums_stream_k, block_dims, nbytes_shared, stream>>>
-        (args.x, args.y, args.ids_dst, args.expert_bounds, args.dst, tmp_fixup.ptr, 
+        (args.x, args.y, args.ids_dst, args.expert_bounds, nullptr, args.dst, tmp_fixup.ptr, 
          blocks_per_ne00_fd, args.nrows_x, args.ncols_dst, args.stride_row_x, args.ncols_y, args.nrows_dst,
          channel_ratio_fd, nchannels_y_fd, args.stride_channel_x, args.stride_channel_y, args.stride_channel_dst,
          sample_ratio_fd, nsamples_y_fd, args.stride_sample_x, args.stride_sample_y, args.stride_sample_dst,
