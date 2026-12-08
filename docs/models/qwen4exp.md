@@ -21,6 +21,11 @@ One file, `Qwen4-35B-A3B-NVFP4.granite` (34.4 GB), Basalt's `Qwen4-35B-A3B-NVFP4
 | `dflash2`, `mtp/*` | 0.8 | the DFlash 2 and MTP drafters (not run yet) |
 | `vision/*` | 0.9 | vision encoder (not run) |
 
+`tools/convert/gptq_experts.py --pack IN.granite --checkpoint DIR --out OUT.granite` writes the pack again with the routed
+experts of a GPTQ checkpoint (int4, symmetric, group 32, no act-order) as Q4_0: each group's codes and fp16 scale moved into
+a block unchanged, so the experts are the checkpoint's values exactly, at NVFP4's size. Every other section is copied byte
+for byte.
+
 ## Architecture
 
 40 layers: 30 Gated DeltaNet layers and 10 sparse-attention (QSA) layers, each QSA layer's lightning indexer picking the
