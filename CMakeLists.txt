@@ -343,6 +343,7 @@ add_library(kernels STATIC src/kernels/cuda/sampler.cu
                         src/kernels/cuda/row_norm.cu
                         src/kernels/cuda/gdn_window.cu
                         src/kernels/cuda/gdn_commit.cu
+                        src/kernels/cuda/gdn_prompt.cu
                         src/kernels/cuda/expert_halves.cpp
                         src/kernels/cuda/pair_sum.cu)
 target_link_libraries(kernels PUBLIC core artifact)
@@ -609,6 +610,12 @@ add_executable(gqa_far_parity tests/kernels/gqa_far_parity.cpp)
 target_link_libraries(gqa_far_parity PRIVATE kernels ${_gpu_runtime_target})
 granite_gpu_test(NAME gqa_far_parity COMMAND gqa_far_parity)
 set_tests_properties(gqa_far_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+# the prompt path's GDN at both card geometries against the decode windows and a double CPU reference, its plane
+# against i8::quantize, a token's rows across call lengths and two calls on the chunk grid against one, bitwise
+add_executable(gdn_prompt_parity tests/kernels/gdn_prompt_parity.cpp)
+target_link_libraries(gdn_prompt_parity PRIVATE kernels i8_gemm ${_gpu_runtime_target})
+granite_gpu_test(NAME gdn_prompt_parity COMMAND gdn_prompt_parity)
+set_tests_properties(gdn_prompt_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
 add_executable(iq_parity tests/kernels/iq_parity.cpp)
 target_include_directories(iq_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(iq_parity PRIVATE kernels ${_gpu_runtime_target})
