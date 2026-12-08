@@ -342,7 +342,8 @@ add_library(kernels STATIC src/kernels/cuda/sampler.cu
                         src/kernels/cuda/router.cu
                         src/kernels/cuda/row_norm.cu
                         src/kernels/cuda/gdn_window.cu
-                        src/kernels/cuda/gdn_commit.cu)
+                        src/kernels/cuda/gdn_commit.cu
+                        src/kernels/cuda/expert_halves.cpp)
 target_link_libraries(kernels PUBLIC core artifact)
 # Match the pinned llama.cpp CUDA arithmetic contract for these kernels only.
 set_source_files_properties(src/kernels/cuda/native_mmvq.cu src/kernels/cuda/native_bf16.cu
