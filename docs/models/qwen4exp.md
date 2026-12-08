@@ -74,5 +74,5 @@ markup quoted in a message stays text.
 
 ## Speed
 
-RTX 3090s at 270 W, the Q4_0 pack, `--kv int8`, no drafter, 512 tokens after a short prompt: 139 tok/s decode on one card
-(7.2 ms a token) and 170 tok/s on two (5.9 ms). The prompt reads at about 490 tok/s on one card.
+RTX 3090s at 270 W, the Q4_0 pack, `--kv int8`, no drafter, 512 tokens after a short prompt: 151 tok/s decode on one card
+(6.6 ms a token) and 194 tok/s on two (5.2 ms). A 4k prompt reads at about 670 tok/s on one card and 890 on two.

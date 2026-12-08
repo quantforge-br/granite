@@ -16,6 +16,7 @@
 #include "models/qwen4exp/model.hpp"
 
 #include "granite/core/card_pair.hpp"
+#include "granite/core/graph.hpp"
 #include "granite/core/on_device.hpp"
 #include "granite/kernels/pair_sum.hpp"
 
@@ -47,6 +48,8 @@
 
 #include <algorithm>
 #include <cstring>
+#include <map>
+#include <set>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -138,8 +141,8 @@ struct Bufs {
     float *tail = nullptr, *dead = nullptr, *pooled = nullptr;
     int32_t* block_pos = nullptr;
     float* ple_hist = nullptr;
-    // window inputs (staging slots)
-    int32_t* stage = nullptr;             // [kStageSlots][kStWords]
+    // window inputs, at one address (a replayed window reads them there)
+    int32_t* stage = nullptr;             // [kStWords]
     // the residual streams and the halves between them; the other card's parts of bo, by exchange parity
     float *emb = nullptr, *R = nullptr, *mixed = nullptr, *bo = nullptr, *inj = nullptr, *inj2 = nullptr;
     float* recv[2] = {};
@@ -179,7 +182,7 @@ void lay(Bufs& b, Carve& c, const Geometry& g, const Dims& d) {
     b.pooled = c.take<float>(nq * (uint64_t) d.pooled_rows * ID);
     b.block_pos = c.take<int32_t>(nq * 4);
     b.ple_hist = c.take<float>(d.hist_floats);
-    b.stage = c.take<int32_t>((uint64_t) kStageSlots * kStWords);
+    b.stage = c.take<int32_t>((uint64_t) kStWords);
     b.emb = c.take<float>(R * N);
     b.R = c.take<float>(R * HN);
     b.mixed = c.take<float>(R * N);
@@ -233,7 +236,7 @@ void lay(Bufs& b, Carve& c, const Geometry& g, const Dims& d) {
     b.pick = c.take<int32_t>(32);
 }
 
-/// A card's side of a session: its stream, its state and scratch, the events of its staging slots.
+/// A card's side of a session: its stream, its state and scratch, the events of the host's staging slots.
 struct Lane {
     int device = 0;
     cudaStream_t s = nullptr;
@@ -241,7 +244,7 @@ struct Lane {
     Bufs b;
     cudaEvent_t slot_ev[kStageSlots] = {};
     cudaEvent_t head_ev = nullptr;   // the second card's rows of the logits are on the first
-    int32_t* st = nullptr;   // the current window's staging slot on the card
+    cudaEvent_t turn_ev = nullptr;   // the other card's stream waits for this one around a window
     int commit_blocks = 32;  // the GDN commit's persistent blocks
 };
 
@@ -252,12 +255,18 @@ public:
 
     ~Session() override {
         for (int c = 0; c < n_; ++c) {
+            core::OnDevice on(lane_[c].device);
+            if (lane_[c].s) cudaStreamSynchronize(lane_[c].s);
+        }
+        graphs_.clear();
+        for (int c = 0; c < n_; ++c) {
             Lane& k = lane_[c];
             core::OnDevice on(k.device);
             if (k.s) cudaStreamSynchronize(k.s);
             for (cudaEvent_t e : k.slot_ev)
                 if (e) cudaEventDestroy(e);
             if (k.head_ev) cudaEventDestroy(k.head_ev);
+            if (k.turn_ev) cudaEventDestroy(k.turn_ev);
             if (k.arena) cudaFree(k.arena);
             if (k.s) cudaStreamDestroy(k.s);
         }
@@ -323,8 +332,9 @@ public:
                     err = "cannot create the staging events" + at;
                     return false;
                 }
-            if (cudaEventCreateWithFlags(&k.head_ev, cudaEventDisableTiming) != cudaSuccess) {
-                err = "cannot create the head's event" + at;
+            if (cudaEventCreateWithFlags(&k.head_ev, cudaEventDisableTiming) != cudaSuccess ||
+                cudaEventCreateWithFlags(&k.turn_ev, cudaEventDisableTiming) != cudaSuccess) {
+                err = "cannot create the session's events" + at;
                 return false;
             }
             if (cudaMemcpyAsync(k.b.pages, ident.data(), (size_t) (d_.cells / shapes_.page_size) * 4, cudaMemcpyHostToDevice, k.s) != cudaSuccess ||
@@ -353,7 +363,7 @@ public:
         if (model::Result e = settle(r.pos); !e.ok()) return e;
         try {
             stage(r.tokens, T, r.pos);
-            body(T, true);
+            forward(T, true);
         } catch (const std::exception& e) {
             return fail(e.what());
         }
@@ -385,7 +395,7 @@ public:
                 if (r.stop && r.stop()) break;
                 const int T = std::min(kMaxRows, r.n_tokens - done);
                 stage(r.tokens + done, T, r.pos + done);
-                body(T, false);
+                forward(T, false);
                 hold(r.tokens + done, T, r.pos + done);
                 commit(T);
                 done += T;
@@ -513,14 +523,12 @@ private:
             for (int j = 0; j < g_.n_head_kv; ++j) h[kStPosK + t * g_.n_head_kv + j] = (int32_t) (pos + t);
             for (int j = 0; j < g_.idx_heads; ++j) h[kStPosI + t * g_.idx_heads + j] = (int32_t) (pos + t);
         }
-        win_end_ = pos + T - 1;
         h[kStPrev] = prev_[0];
         h[kStPrev + 1] = prev_[1];
         for (int c = 0; c < n_; ++c) {
             Lane& k = lane_[c];
             core::OnDevice on(k.device);
-            k.st = k.b.stage + (size_t) i * kStWords;
-            if (cudaMemcpyAsync(k.st, h, (size_t) kStKeep * 4, cudaMemcpyHostToDevice, k.s) != cudaSuccess ||
+            if (cudaMemcpyAsync(k.b.stage, h, (size_t) kStKeep * 4, cudaMemcpyHostToDevice, k.s) != cudaSuccess ||
                 cudaEventRecord(k.slot_ev[i], k.s) != cudaSuccess)
                 throw std::runtime_error("the window's inputs did not reach the card");
         }
@@ -594,7 +602,7 @@ private:
             const Bufs& b = ln.b;
             cudaStream_t s = ln.s;
             core::OnDevice on(ln.device);
-            int32_t* dev = b.stage + (size_t) i * kStWords;
+            int32_t* dev = b.stage;
             if (cudaMemcpyAsync(dev + kStKeep, h + kStKeep, (size_t) (kStWords - kStKeep) * 4, cudaMemcpyHostToDevice, s) != cudaSuccess ||
                 cudaEventRecord(ln.slot_ev[i], s) != cudaSuccess)
                 throw std::runtime_error("the commit's inputs did not reach the card");
@@ -708,7 +716,7 @@ private:
         cudaStream_t s = k.s;
         const int N = g_.n_embd;
         cudaMemcpyAsync(b.hist_pre, b.ple_hist, d_.hist_floats * 4, cudaMemcpyDeviceToDevice, s);
-        ple_dev_gather(m_.ple_dev(), k.st + kStTok, k.st + kStPrev, T, b.ple_rows, s);
+        ple_dev_gather(m_.ple_dev(), k.b.stage + kStTok, k.b.stage + kStPrev, T, b.ple_rows, s);
         bk::bf16_gemv_fp32_mmvf_multi(b.ple_rows, N, m_.ple(c).value_bf16, b.ple_val, N, N, N, T, s);
         ple_key_rows(b.ple_rows, T, m_.ple(c), b.ple_key, s);
         PleWindowArgs a;
@@ -769,7 +777,7 @@ private:
         const LayerWeights& w = m_.layer(l, c);
         const int qi = of_[(size_t) l], N = g.n_embd, ID = g.idx_dim, IQ = g.idx_heads * ID;
         const int Q = g.n_head * g.head_dim * 2, KVW = g.n_head_kv * g.head_dim;
-        const int32_t* steps = k.st + kStStep;
+        const int32_t* steps = k.b.stage + kStStep;
         const bk::I8RowMat mats[3] = {{w.q.codes, b.qfull, Q}, {w.k.codes, b.kcur, KVW}, {w.v.codes, b.vcur, KVW}};
         bk::native_i8row_mmvq_multi(mats, 3, b.xq, N, T, s);
         float* raw = b.idx_raw + (size_t) qi * kMaxRows * ID;
@@ -777,10 +785,10 @@ private:
         qk::QsaDecQPost qp;
         qp.q_full = b.qfull;
         qp.qcur = b.qcur;
-        qp.pos_q = k.st + kStPosQ;
+        qp.pos_q = k.b.stage + kStPosQ;
         qp.q_norm = w.q_norm;
         qp.q_idx = b.qidx;
-        qp.pos_i = k.st + kStPosI;
+        qp.pos_i = k.b.stage + kStPosI;
         qp.idx_q_norm = w.idx_q_norm;
         qp.eps = g.eps;
         qk::qsa_dec_q_post(qp, T, shapes_, rope_, s);
@@ -789,7 +797,7 @@ private:
         qk::QsaDecKvPost kp;
         kp.kcur = b.kcur;
         kp.vcur = b.vcur;
-        kp.pos_k = k.st + kStPosK;
+        kp.pos_k = k.b.stage + kStPosK;
         kp.k_norm = w.k_norm;
         kp.steps = steps;
         const uint64_t KVc = (uint64_t) d_.cells * KVW;
@@ -809,10 +817,9 @@ private:
         kp.pooled_stride = ID;
         kp.eps = g.eps;
         qk::qsa_dec_kv_post(kp, T, shapes_, rope_, s);
-        // only the blocks the window's last row reaches: its n_bid and the spare
-        const int64_t active = (win_end_ + 1) / shapes_.idx_block + 1;
-        qk::qsa_block_scores(x.pooled, ID, x.dead, b.qidx, steps, T, d_.max_blocks, shapes_, b.scores, s, active, true);
-        qk::qsa_block_topk(b.scores, steps, T, d_.max_blocks, d_.cap, shapes_, b.sel, s, active);
+        // no active count: a replayed window's context grows past its capture's
+        qk::qsa_block_scores(x.pooled, ID, x.dead, b.qidx, steps, T, d_.max_blocks, shapes_, b.scores, s, -1, true);
+        qk::qsa_block_topk(b.scores, steps, T, d_.max_blocks, d_.cap, shapes_, b.sel, s);
         qk::qsa_dec_attn(b.qcur, pools, b.sel, steps, d_.cap, shapes_, b.attn_scr, b.attn, T, s, b.qfull, b.attn32, b.xq);
         bk::native_i8row_mmvq(w.o.codes, b.xq, b.bo, g.n_head * g.head_dim, N, T, s);
     }
@@ -858,6 +865,51 @@ private:
         else exchange(c, T, parity, true);
     }
 
+    /// body() replayed from its shape's graph, captured on the shape's second window (its first runs direct). What a
+    /// replay reads that changes from window to window is data at fixed addresses, and a window queues an even number of
+    /// exchanges, so the receive buffers' parities repeat.
+    void forward(int T, bool head) {
+        const int key = 2 * T + (head ? 1 : 0);
+        auto it = graphs_.find(key);
+        const bool capture = it == graphs_.end() && !direct_.insert(key).second;
+        const cudaStream_t s = lane_[0].s;
+        std::string err;
+        order(1, 0);   // the second card's inputs are there
+        if (it == graphs_.end()) {
+            core::CapturedGraph graph;
+            if (capture && !graph.begin(s, err)) throw std::runtime_error(err);
+            try {
+                order(0, 1);   // the second card's stream joins the window (in a capture: the capture)
+                body(T, head);
+                order(1, 0);   // and the first card's stream waits for it
+            } catch (...) {
+                if (capture) {
+                    cudaGraph_t dropped = nullptr;
+                    cudaStreamEndCapture(s, &dropped);
+                    if (dropped) cudaGraphDestroy(dropped);
+                }
+                throw;
+            }
+            if (capture) {
+                if (!graph.end(s, err)) throw std::runtime_error(err);
+                it = graphs_.emplace(key, std::move(graph)).first;
+            }
+        }
+        if (it != graphs_.end() && !it->second.launch(s, err)) throw std::runtime_error(err);
+        order(0, 1);   // the second card's next work follows the window
+    }
+
+    /// Card `to`'s stream waits for what card `from`'s has queued (two cards only).
+    void order(int from, int to) {
+        if (n_ < 2) return;
+        {
+            core::OnDevice on(lane_[from].device);
+            if (cudaEventRecord(lane_[from].turn_ev, lane_[from].s) != cudaSuccess) throw std::runtime_error("the cards' order failed");
+        }
+        core::OnDevice on(lane_[to].device);
+        if (cudaStreamWaitEvent(lane_[to].s, lane_[from].turn_ev, 0) != cudaSuccess) throw std::runtime_error("the cards' order failed");
+    }
+
     /// The window's T rows through every layer on every card; with `head`, the logits of each row on the first (each card
     /// scores its share of the vocabulary). A read waits for the other card's share of the write it folds, so the host
     /// queues both cards' reads before either card's next kernels: a launch that stalls the host on one card then never
@@ -868,7 +920,7 @@ private:
         for (int c = 0; c < n_; ++c) {
             const Lane& k = lane_[c];
             core::OnDevice on(k.device);
-            bk::iq_embed_rows(kTypeQ8_0, m_.embedding(c), (size_t) N / 32 * 34, k.st + kStTok, T, N, k.b.emb, k.s);
+            bk::iq_embed_rows(kTypeQ8_0, m_.embedding(c), (size_t) N / 32 * 34, k.b.stage + kStTok, T, N, k.b.emb, k.s);
             broadcast_streams(k.b.emb, k.b.R, N, g.hc, T, k.s);
         }
         // each half's write waits in (bo, its inject) until the next read folds it in
@@ -980,6 +1032,8 @@ private:
     Lane lane_[2];
     core::PairWords words_;
     uint64_t xc_ = 0;                      // exchanges queued: their parity picks the receive buffers
+    std::map<int, core::CapturedGraph> graphs_;   // the forward by window shape (rows, head)
+    std::set<int> direct_;                 // shapes whose first window ran outside a capture
     const float* peer_bo_[2] = {};         // per card: the receive buffer of a share sent that the next read adds
     int32_t* host_ = nullptr;              // pinned: the staging slots, then the picks
     int32_t* pick_h_ = nullptr;
@@ -990,7 +1044,6 @@ private:
     int rows_ = 0;
     int32_t win_tok_[kMaxRows] = {};
     int32_t prev_[2] = {TOKEN_NULL, TOKEN_NULL};   // the two tokens before pos0_, oldest first
-    int64_t win_end_ = 0;                  // the running window's last position
     int head_rows_ = 0;                    // rows of logits the last window left
     // draws
     bk::SamplerParams sampling_;
