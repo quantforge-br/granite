@@ -90,10 +90,12 @@ GdnShare gdn_share(const Geometry& g, int card, int n) {
     return s;
 }
 
-/// Card `card` of `n`'s FFN rows.
-Ranges ffn_share(const Geometry& g, int card, int n) {
+/// Card `card` of `n`'s share of `count` rows (or columns): the `card`th of n equal runs. A card's FFN rows; its sparse
+/// attention's key/value heads and the query heads that read them (a query head's rows are its query, then its gate), and
+/// the output's columns those query heads write.
+Ranges share(int64_t count, int card, int n) {
     Ranges r;
-    r.add((int64_t) card * (g.n_ff / n), g.n_ff / n);
+    r.add((int64_t) card * (count / n), count / n);
     return r;
 }
 
@@ -125,8 +127,9 @@ void QwenModel::plan_cards(const model::LoadRequest& req) {
     const Geometry& g = pack_.geo;
     // each card stores into the other's receive buffers, and both must reach the same bits
     std::string why = core::pair_cards(device_, peer);
-    if (why.empty() && (g.ssm_k_heads % 2 != 0 || g.ssm_v_heads % g.ssm_k_heads != 0 || (g.n_ff / 2) % 256 != 0))
-        why = "the GDN heads or the FFN rows do not split in two";
+    if (why.empty() && (g.ssm_k_heads % 2 != 0 || g.ssm_v_heads % g.ssm_k_heads != 0 || g.n_head_kv % 2 != 0 ||
+                        (g.n_ff / 2) % 256 != 0))
+        why = "the GDN heads, the attention heads or the FFN rows do not split in two";
     if (!why.empty()) {
         granite::log::info("granite qwen4exp", "CUDA%d idles (%s): CUDA%d runs alone", peer, why.c_str(), device_);
         return;
@@ -134,7 +137,7 @@ void QwenModel::plan_cards(const model::LoadRequest& req) {
     cards_ = 2;
     card_dev_[1] = peer;
     granite::log::info("granite qwen4exp",
-                       "tensor parallelism on CUDA%d and CUDA%d: each holds half of every GDN layer and FFN, the attention whole",
+                       "tensor parallelism on CUDA%d and CUDA%d: each holds half of every GDN layer, attention layer and FFN",
                        device_, peer);
 }
 
@@ -165,6 +168,8 @@ model::Result QwenModel::plan(const model::LoadRequest& req, core::LoadPlan& rea
     card_geo_ = g;
     card_geo_.ssm_k_heads /= cards_;
     card_geo_.ssm_v_heads /= cards_;
+    card_geo_.n_head /= cards_;
+    card_geo_.n_head_kv /= cards_;
     card_geo_.n_ff /= cards_;
     fd_ = platform::open_fd_utf8(path);
     if (fd_ < 0) return fail("cannot open " + path);
@@ -330,10 +335,10 @@ model::Result QwenModel::place_i8(int file, core::LoadPlan& reads, uint64_t (&on
             if (g.is_qsa(l)) {
                 const int Q = g.n_head * g.head_dim * 2, KV = g.n_head_kv * g.head_dim, O = g.n_head * g.head_dim;
                 const int IQ = g.idx_heads * g.idx_dim;
-                add(blk(l, "attn_q.weight"), N, Q, all_of(Q), all_of(N), w.q);
-                add(blk(l, "attn_k.weight"), N, KV, all_of(KV), all_of(N), w.k);
-                add(blk(l, "attn_v.weight"), N, KV, all_of(KV), all_of(N), w.v);
-                add(blk(l, "attn_output.weight"), O, N, all_of(N), all_of(O), w.o);
+                add(blk(l, "attn_q.weight"), N, Q, share(Q, c, cards_), all_of(N), w.q);
+                add(blk(l, "attn_k.weight"), N, KV, share(KV, c, cards_), all_of(N), w.k);
+                add(blk(l, "attn_v.weight"), N, KV, share(KV, c, cards_), all_of(N), w.v);
+                add(blk(l, "attn_output.weight"), O, N, all_of(N), share(O, c, cards_), w.o);
                 add(blk(l, "indexer.q_proj.weight"), N, IQ, all_of(IQ), all_of(N), w.idx_q_i8);
                 add(blk(l, "indexer.k_proj.weight"), N, g.idx_dim, all_of(g.idx_dim), all_of(N), w.idx_k_i8);
             } else {
@@ -343,7 +348,7 @@ model::Result QwenModel::place_i8(int file, core::LoadPlan& reads, uint64_t (&on
                 add(blk(l, "attn_gate.weight"), N, V, s.values, all_of(N), w.z);
                 add(blk(l, "ssm_out.weight"), V, N, all_of(N), s.values, w.ssm_out);
             }
-            const Ranges f = ffn_share(g, c, cards_);
+            const Ranges f = share(g.n_ff, c, cards_);
             add(blk(l, "ffn_gate_shexp.weight"), N, g.n_ff, f, all_of(N), w.sh_gate);
             add(blk(l, "ffn_up_shexp.weight"), N, g.n_ff, f, all_of(N), w.sh_up);
             add(blk(l, "ffn_down_shexp.weight"), g.n_ff, N, all_of(N), f, w.sh_down);

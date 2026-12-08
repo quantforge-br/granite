@@ -4,7 +4,8 @@
 // post-processing against the references and against the separate kernels they replace; the block scores and the
 // top-k selection (every dispatch, with ties); and the attention over the selected cells with its gate and q8_1 rows,
 // for windows of 1..8 rows at short, mid and long contexts, and the draft layer's wide window. Every kernel that takes
-// several rows is checked for a row's bits not depending on the rows beside it. Exit 77 without a GPU.
+// several rows is checked for a row's bits not depending on the rows beside it, and one card's share of the heads
+// (qsa_shapes(2)) for the whole's bits of those heads. Exit 77 without a GPU.
 #include "granite/kernels/f16_bits.hpp"
 #include "granite/kernels/native_mmvq.hpp"
 #include "granite/kernels/rope_scaling.hpp"
@@ -936,6 +937,25 @@ void ref_attn(const HostPools& P, const float* q, const float* qfull, const int3
     }
 }
 
+// a row's selection: the identity under the width, else the tail block's cells and whole blocks at random
+void pick_cells(int pos, int32_t* step, int32_t* out) {
+    qsa_step_fill(step, pos, S);
+    const int n_kv = pos + 1, width = step[kStepWidth];
+    if (width == n_kv) {
+        for (int i = 0; i < width; ++i) out[i] = i;
+        return;
+    }
+    std::vector<int> cells;
+    for (int c = n_kv / R * R; c < n_kv; ++c) cells.push_back(c);
+    std::vector<int> blocks(n_kv / R);
+    std::iota(blocks.begin(), blocks.end(), 0);
+    std::shuffle(blocks.begin(), blocks.end(), rng);
+    for (int b : blocks)
+        for (int c = 0; c < R && (int) cells.size() < width; ++c) cells.push_back(4 * b + c);
+    std::sort(cells.begin(), cells.end());
+    std::copy(cells.begin(), cells.end(), out);
+}
+
 void test_attention() {
     cudaStream_t st;
     ck(cudaStreamCreate(&st), "stream");
@@ -968,24 +988,6 @@ void test_attention() {
     uint8_t *x1 = alloc<uint8_t>(MT * Q8ROW), *xw = alloc<uint8_t>(MT * Q8ROW), *xr = alloc<uint8_t>(MT * Q8ROW);
     cudaEvent_t ev;
     ck(cudaEventCreateWithFlags(&ev, cudaEventDisableTiming), "event");
-    // a row's selection: the identity under the width, else the tail block's cells and whole blocks at random
-    auto select = [&](int pos, int32_t* step, int32_t* out) {
-        qsa_step_fill(step, pos, S);
-        const int n_kv = pos + 1, width = step[kStepWidth];
-        if (width == n_kv) {
-            for (int i = 0; i < width; ++i) out[i] = i;
-            return;
-        }
-        std::vector<int> cells;
-        for (int c = n_kv / R * R; c < n_kv; ++c) cells.push_back(c);
-        std::vector<int> blocks(n_kv / R);
-        std::iota(blocks.begin(), blocks.end(), 0);
-        std::shuffle(blocks.begin(), blocks.end(), rng);
-        for (int b : blocks)
-            for (int c = 0; c < R && (int) cells.size() < width; ++c) cells.push_back(4 * b + c);
-        std::sort(cells.begin(), cells.end());
-        std::copy(cells.begin(), cells.end(), out);
-    };
     auto run = [&](int n, int r0, int cap, float* attn, float* gated, uint8_t* xq, cudaEvent_t after = nullptr) {
         qsa_dec_attn(dq + (size_t) r0 * NH * HD, pools, dids + (size_t) r0 * cap, dsteps + r0 * kStepCount, cap, S,
                      scr + (size_t) r0 * qsa_decode_attn_scratch_floats(cap, S), attn + (size_t) r0 * NH * HD, n, st,
@@ -993,7 +995,7 @@ void test_attention() {
     };
     for (int p0 : {92, 2044, 2992, 19992}) {
         std::vector<int32_t> steps((size_t) MT * kStepCount), ids((size_t) MT * CAP);
-        for (int t = 0; t < MT; ++t) select(p0 + t, &steps[(size_t) t * kStepCount], &ids[(size_t) t * CAP]);
+        for (int t = 0; t < MT; ++t) pick_cells(p0 + t, &steps[(size_t) t * kStepCount], &ids[(size_t) t * CAP]);
         const auto q = randn((size_t) MT * NH * HD, 1.5f), qf = randn((size_t) MT * NH * 2 * HD, 1.5f);
         up(dsteps, steps);
         up(dids, ids);
@@ -1067,6 +1069,177 @@ void test_attention() {
     release();
 }
 
+// ---- one card's share (qsa_shapes(2)): its key/value head and the query heads that read it
+
+/// `per` values of each of n records of `heads` heads, the heads [h0, h0 + nh) of each.
+template <class T> std::vector<T> heads_of(const std::vector<T>& x, int n, int heads, int h0, int nh, size_t per) {
+    std::vector<T> y;
+    for (int t = 0; t < n; ++t) {
+        const auto at = x.begin() + (std::ptrdiff_t) (((size_t) t * heads + h0) * per);
+        y.insert(y.end(), at, at + (std::ptrdiff_t) (nh * per));
+    }
+    return y;
+}
+
+void test_card_share() {
+    cudaStream_t st;
+    ck(cudaStreamCreate(&st), "stream");
+    const auto sc = scaling();
+    const QsaShapes C2 = qsa_shapes(2);
+    constexpr int CH = NH / 2;   // a card's query heads
+    verdict("qsa_shapes(2): one key/value head and its query heads", qsa_is_model_shape(C2) && C2.n_head == CH &&
+                                                                           C2.n_head_kv == 1 && C2.idx_n_head == IQ,
+            "");
+    // the query and key post-processing of a window: each card's heads are the whole's heads
+    const int CELLS = 64, PAGES_S = CELLS / PS;
+    std::vector<int32_t> tbl(PAGES_S);
+    std::iota(tbl.begin(), tbl.end(), 0);
+    std::shuffle(tbl.begin(), tbl.end(), rng);
+    int32_t* dtbl = dev(tbl);
+    const auto qn = randn(HD, 0.2f, 1.0f), kn = randn(HD, 0.2f, 1.0f);
+    float *dqn = dev(qn), *dkn = dev(kn);
+    const size_t WROWS = (size_t) PAGES_S * NKV * PS, CROWS = (size_t) PAGES_S * PS;
+    int8_t *wk = alloc<int8_t>(WROWS * HD, 0x5a), *wv = alloc<int8_t>(WROWS * HD, 0x5a);
+    uint16_t *wks = alloc<uint16_t>(WROWS * HD / 64, 0x5a), *wvs = alloc<uint16_t>(WROWS * HD / 64, 0x5a);
+    int8_t *ck_[2], *cv_[2];
+    uint16_t *cks[2], *cvs[2];
+    for (int c = 0; c < 2; ++c) {
+        ck_[c] = alloc<int8_t>(CROWS * HD, 0x5a); cv_[c] = alloc<int8_t>(CROWS * HD, 0x5a);
+        cks[c] = alloc<uint16_t>(CROWS * HD / 64, 0x5a); cvs[c] = alloc<uint16_t>(CROWS * HD / 64, 0x5a);
+    }
+    size_t bad_q = 0, bad_k = 0;
+    for (int p0 = 0; p0 < CELLS; p0 += MT) {
+        std::vector<int32_t> steps((size_t) MT * kStepCount), pq((size_t) MT * NH), pk((size_t) MT * NKV);
+        for (int t = 0; t < MT; ++t) {
+            qsa_step_fill(&steps[(size_t) t * kStepCount], p0 + t, S);
+            for (int h = 0; h < NH; ++h) pq[(size_t) t * NH + h] = p0 + t + 11;
+            for (int h = 0; h < NKV; ++h) pk[(size_t) t * NKV + h] = p0 + t + 11;
+        }
+        const auto qf = randn((size_t) MT * NH * 2 * HD, 1.2f);
+        const auto k0 = randn((size_t) MT * NKV * HD, 1.5f), v = randn(k0.size(), 1.0f);
+        int32_t* dst = dev(steps);
+        QsaDecQPost qa;
+        qa.q_full = dev(qf); qa.qcur = alloc<float>((size_t) MT * NH * HD); qa.pos_q = dev(pq); qa.q_norm = dqn;
+        qa.eps = EPS;
+        qsa_dec_q_post(qa, MT, S, sc, st);
+        QsaDecKvPost ka;
+        ka.kcur = dev(k0); ka.vcur = dev(v); ka.pos_k = dev(pk); ka.k_norm = dkn; ka.steps = dst; ka.k_q = wk;
+        ka.v_q = wv; ka.k_scale = wks; ka.v_scale = wvs; ka.page_table = dtbl; ka.max_cells = CELLS; ka.eps = EPS;
+        ka.part = 1;
+        qsa_dec_kv_post(ka, MT, S, sc, st);
+        sync("whole post");
+        const auto wq = host(qa.qcur, (size_t) MT * NH * HD), wkc = host(ka.kcur, k0.size());
+        for (int c = 0; c < 2; ++c) {
+            QsaDecQPost cq = qa;
+            cq.q_full = dev(heads_of(qf, MT, NH, c * CH, CH, 2 * HD));
+            cq.qcur = alloc<float>((size_t) MT * CH * HD);
+            cq.pos_q = dev(heads_of(pq, MT, NH, c * CH, CH, 1));
+            qsa_dec_q_post(cq, MT, C2, sc, st);
+            QsaDecKvPost ck2 = ka;
+            ck2.kcur = dev(heads_of(k0, MT, NKV, c, 1, HD));
+            ck2.vcur = dev(heads_of(v, MT, NKV, c, 1, HD));
+            ck2.pos_k = dev(heads_of(pk, MT, NKV, c, 1, 1));
+            ck2.k_q = ck_[c]; ck2.v_q = cv_[c]; ck2.k_scale = cks[c]; ck2.v_scale = cvs[c];
+            qsa_dec_kv_post(ck2, MT, C2, sc, st);
+            sync("card post");
+            bad_q += differ(host(cq.qcur, (size_t) MT * CH * HD), heads_of(wq, MT, NH, c * CH, CH, HD));
+            bad_k += differ(host(ck2.kcur, (size_t) MT * HD), heads_of(wkc, MT, NKV, c, 1, HD));
+        }
+    }
+    verdict("card q_post = the whole's query heads", bad_q == 0, std::to_string(bad_q) + " values differ");
+    verdict("card kv_post K rows = the whole's", bad_k == 0, std::to_string(bad_k) + " values differ");
+    // the cache rows: whole row (page NKV + h) PS + cell mod PS is card h's row page PS + cell mod PS
+    {
+        const auto hk = host(wk, WROWS * HD), hv = host(wv, WROWS * HD);
+        const auto hks = host(wks, WROWS * HD / 64), hvs = host(wvs, WROWS * HD / 64);
+        size_t bad = 0;
+        for (int c = 0; c < 2; ++c) {
+            const auto gk = host(ck_[c], CROWS * HD), gv = host(cv_[c], CROWS * HD);
+            const auto gks = host(cks[c], CROWS * HD / 64), gvs = host(cvs[c], CROWS * HD / 64);
+            for (size_t page = 0; page < (size_t) PAGES_S; ++page)
+                for (size_t r = 0; r < (size_t) PS; ++r) {
+                    const size_t w = (page * NKV + c) * PS + r, o = page * PS + r;
+                    bad += !std::equal(gk.begin() + o * HD, gk.begin() + (o + 1) * HD, hk.begin() + w * HD) +
+                           !std::equal(gv.begin() + o * HD, gv.begin() + (o + 1) * HD, hv.begin() + w * HD) +
+                           !std::equal(gks.begin() + o * 4, gks.begin() + (o + 1) * 4, hks.begin() + w * 4) +
+                           !std::equal(gvs.begin() + o * 4, gvs.begin() + (o + 1) * 4, hvs.begin() + w * 4);
+                }
+        }
+        verdict("card cache rows = the whole's rows of its head", bad == 0, std::to_string(bad) + " rows differ");
+    }
+    release();
+    // the attention: each card over its head's cells = the whole's heads, windows of MT rows and the draft row
+    const int MAXC = 20544, PAGES = MAXC / PS, BIG = 20480;
+    HostPools P;
+    const size_t ROWS = (size_t) PAGES * NKV * PS;
+    P.kq.resize(ROWS * HD);
+    P.vq.resize(ROWS * HD);
+    P.ks.resize(ROWS * HD / 64);
+    P.vs.resize(ROWS * HD / 64);
+    std::uniform_real_distribution<float> ud(0.002f, 0.05f);
+    for (auto* x : {&P.kq, &P.vq})
+        for (auto& v : *x) v = (int8_t) ((int) (rng() % 255) - 127);
+    for (auto* x : {&P.ks, &P.vs})
+        for (auto& v : *x) v = bk::f16_from_f32(ud(rng));
+    P.table.resize(PAGES);
+    std::iota(P.table.begin(), P.table.end(), 0);
+    std::shuffle(P.table.begin(), P.table.end(), rng);
+    for (int p = 7; p < PAGES; p += 97) P.table[p] = -1;
+    QsaAttnPools whole, part[2];
+    whole.k_q = dev(P.kq); whole.v_q = dev(P.vq); whole.k_scale = dev(P.ks); whole.v_scale = dev(P.vs);
+    whole.page_table = dev(P.table);
+    for (int c = 0; c < 2; ++c) {   // a page's rows of head c: rows (page NKV + c) PS .. + PS
+        part[c].k_q = dev(heads_of(P.kq, PAGES, NKV, c, 1, (size_t) PS * HD));
+        part[c].v_q = dev(heads_of(P.vq, PAGES, NKV, c, 1, (size_t) PS * HD));
+        part[c].k_scale = dev(heads_of(P.ks, PAGES, NKV, c, 1, (size_t) PS * HD / 64));
+        part[c].v_scale = dev(heads_of(P.vs, PAGES, NKV, c, 1, (size_t) PS * HD / 64));
+        part[c].page_table = whole.page_table;
+    }
+    verdict("qsa_dec_attn_supported(card)", qsa_dec_attn_supported(part[0], C2), "");
+    constexpr size_t CQ8 = (size_t) CH * HD / 32 * 36;
+    struct Case { int pos, n, cap; const char* what; };
+    const Case cases[] = {{2044, MT, CAP, "8 rows across the width"}, {19992, MT, CAP, "8 rows at 20k cells"},
+                          {8999, 1, BIG, "the draft row (9000 cells)"}};
+    for (const Case& k : cases) {
+        std::vector<int32_t> steps((size_t) k.n * kStepCount), ids((size_t) k.n * k.cap);
+        for (int t = 0; t < k.n; ++t) {
+            const int p = k.pos + t;
+            if (k.cap == CAP) {
+                pick_cells(p, &steps[(size_t) t * kStepCount], &ids[(size_t) t * k.cap]);
+                continue;
+            }
+            int32_t* s = &steps[(size_t) t * kStepCount];
+            s[kStepPos] = p; s[kStepNKv] = p + 1; s[kStepNBid] = (p + 1) / R; s[kStepWidth] = p + 1;
+            for (int i = 0; i <= p; ++i) ids[(size_t) t * k.cap + i] = i;
+        }
+        const auto q = randn((size_t) k.n * NH * HD, 1.5f), qf = randn((size_t) k.n * NH * 2 * HD, 1.5f);
+        int32_t *dsteps = dev(steps), *dids = dev(ids);
+        float* scr = alloc<float>((size_t) k.n * qsa_decode_attn_scratch_floats(k.cap, S));
+        float *wa = alloc<float>((size_t) k.n * NH * HD), *wg = alloc<float>((size_t) k.n * NH * HD);
+        uint8_t* wx = alloc<uint8_t>(k.n * Q8ROW);
+        qsa_dec_attn(dev(q), whole, dids, dsteps, k.cap, S, scr, wa, k.n, st, dev(qf), wg, wx);
+        sync("whole attention");
+        const auto ha = host(wa, (size_t) k.n * NH * HD), hg = host(wg, (size_t) k.n * NH * HD);
+        size_t bad = 0;
+        for (int c = 0; c < 2; ++c) {
+            float* cs = alloc<float>((size_t) k.n * qsa_decode_attn_scratch_floats(k.cap, C2));
+            float *ca = alloc<float>((size_t) k.n * CH * HD), *cg = alloc<float>((size_t) k.n * CH * HD);
+            uint8_t *cx = alloc<uint8_t>(k.n * CQ8), *cr = alloc<uint8_t>(k.n * CQ8);
+            qsa_dec_attn(dev(heads_of(q, k.n, NH, c * CH, CH, HD)), part[c], dids, dsteps, k.cap, C2, cs, ca, k.n, st,
+                         dev(heads_of(qf, k.n, NH, c * CH, CH, 2 * HD)), cg, cx);
+            bk::native_quantize_q8_1(cg, cr, CH * HD, k.n, st);
+            sync("card attention");
+            const auto gg = host(cg, (size_t) k.n * CH * HD);
+            bad += differ(host(ca, (size_t) k.n * CH * HD), heads_of(ha, k.n, NH, c * CH, CH, HD)) +
+                   differ(gg, heads_of(hg, k.n, NH, c * CH, CH, HD)) + differ(host(cx, k.n * CQ8), host(cr, k.n * CQ8));
+        }
+        verdict(std::string("card attention = the whole's heads, ") + k.what, bad == 0,
+                std::to_string(bad) + " values differ");
+    }
+    ck(cudaStreamDestroy(st), "stream");
+    release();
+}
+
 }  // namespace
 
 int main() {
@@ -1082,6 +1255,7 @@ int main() {
     test_kv_post();
     test_select();
     test_attention();
+    test_card_share();
     std::printf("qwen4exp_qsa_parity: %d failures\n", failures);
     return failures ? 1 : 0;
 }

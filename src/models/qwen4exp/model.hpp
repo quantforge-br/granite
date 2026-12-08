@@ -5,8 +5,9 @@
 // through its mapping.
 //
 // Tensor parallelism on two cards (cards()): each card holds its share (card_geo()): half the GDN key heads and the value
-// heads that read them, half the rows of every expert's and the shared expert's FFN; the sparse-attention layers, the
-// hyper-connections, the router, the n-gram embedding and the token embedding whole. The head is the first card's.
+// heads that read them, one sparse-attention key/value head and the query heads that read it, half the rows of every
+// expert's and the shared expert's FFN, half the head's vocabulary; the indexer, the hyper-connections, the router, the
+// n-gram embedding and the token embedding whole.
 #pragma once
 
 #include "granite/core/weights.hpp"
@@ -92,7 +93,8 @@ public:
 
     const Pack& pack() const { return pack_; }
     const Geometry& geo() const { return pack_.geo; }
-    /// What one card holds: the GDN heads and the FFN rows of its share (the whole geometry on one card).
+    /// What one card holds: the GDN heads, the attention heads and the FFN rows of its share (the whole geometry on one
+    /// card).
     const Geometry& card_geo() const { return card_geo_; }
     int cards() const { return cards_; }
     int card_device(int card) const { return card_dev_[card]; }

@@ -45,12 +45,13 @@ model takes need 60 MiB more than an RTX 3090 leaves.
 ## Two cards
 
 `--gpu 0,1` on two alike cards with peer-to-peer access runs the model tensor parallel. Each card holds half the heads of
-every Gated DeltaNet layer, half the rows of every expert and of the shared expert, and half the vocabulary of the head;
-the sparse-attention layers, the hyper-connections, the router and the embeddings run whole on both. After a delta-net
-layer and after an FFN each card sends its part of the block's output to the other, and the next hyper-connection read
-adds the two parts, so both cards hold the same bits of the residual streams. Each card scores its half of the vocabulary;
-the second card's logits are copied to the first, which draws. The weights take 10.4 GiB of each card and the full
-262,144 context fits.
+every Gated DeltaNet layer, one key/value head of every sparse-attention layer with the query heads that read it (and that
+head's cache), half the rows of every expert and of the shared expert, and half the vocabulary of the head; the indexer,
+the hyper-connections, the router and the embeddings run whole on both, so both cards select the same cells. After every
+layer's mixer and after every FFN each card sends its part of the block's output to the other, and the next
+hyper-connection read adds the two parts, so both cards hold the same bits of the residual streams. Each card scores its
+half of the vocabulary; the second card's logits are copied to the first, which draws. The weights take 10.2 GiB of each
+card and the full 262,144 context fits.
 
 ## Chat, thinking and tools
 
@@ -75,5 +76,6 @@ markup quoted in a message stays text.
 
 ## Speed
 
-RTX 3090s at 270 W, the Q4_0 pack, `--kv int8`, no drafter, 512 tokens after a short prompt: 157 tok/s decode on one card
-(6.4 ms a token) and 207 tok/s on two (4.8 ms). A 4k prompt reads at about 700 tok/s on one card and 930 on two.
+RTX 3090s at 270 W, the pack `gptq_pack.py` writes (Q4_0 experts, int4 head), `--kv int8`, no drafter, 512 tokens after
+a short prompt: 167 tok/s decode on one card (6.0 ms a token) and 223 tok/s on two (4.5 ms). A 4k prompt reads at about
+700 tok/s on one card and 930 on two.

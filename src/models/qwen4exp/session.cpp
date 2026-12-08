@@ -8,11 +8,12 @@
 // where the kept rows left them. A prompt reads as windows whose rows are all kept.
 //
 // Tensor parallelism (model.hpp cards()): each card runs every layer on the same rows with its own state, for its share
-// of the GDN heads and FFN rows. A GDN layer's output projection and an FFN's sum are each card's part of the rows:
-// each card sends its part to the other as LL words (pair_send, or the FFN's combine as it writes the sum) and the next
-// hyper-connection read polls them and adds the two (pair_sum where the n-gram embedding folds the write instead), so
-// both hold the same bits of the residual streams. The sparse-attention layers run whole on both cards. Each card
-// scores its share of the vocabulary into the first card's logits; the draws are the first card's.
+// of the GDN heads, the attention heads and the FFN rows (the indexer runs whole on both, so both select the same cells).
+// A GDN or attention layer's output projection and an FFN's sum are each card's part of the rows: each card sends its
+// part to the other as LL words (pair_send, or the FFN's combine as it writes the sum) and the next hyper-connection
+// read polls them and adds the two (pair_sum where the n-gram embedding folds the write instead), so both hold the same
+// bits of the residual streams. Each card scores its share of the vocabulary into the first card's logits; the draws
+// are the first card's.
 #include "models/qwen4exp/model.hpp"
 
 #include "granite/core/card_pair.hpp"
@@ -100,8 +101,11 @@ struct Dims {
     uint64_t hist_floats = 0;  // the n-gram history
 };
 
+/// The sparse attention's shapes of a card that holds `g`: its key/value heads and the query heads that read them.
+qk::QsaShapes card_shapes(const Geometry& g) { return qk::qsa_shapes(kKvHeads / g.n_head_kv); }
+
 Dims dims_of(const Geometry& g, int64_t context) {
-    const qk::QsaShapes s = qk::qsa_shapes();
+    const qk::QsaShapes s = card_shapes(g);
     Dims d;
     d.cells = (context + s.page_size - 1) / s.page_size * s.page_size;
     d.pooled_rows = d.cells / s.idx_block + 2;
@@ -169,7 +173,7 @@ struct Bufs {
 };
 
 void lay(Bufs& b, Carve& c, const Geometry& g, const Dims& d) {
-    const qk::QsaShapes s = qk::qsa_shapes();
+    const qk::QsaShapes s = card_shapes(g);
     const uint64_t N = (uint64_t) g.n_embd, HN = (uint64_t) g.hc * N, C = (uint64_t) g.conv_channels(), V = (uint64_t) g.value_dim();
     const uint64_t HV = (uint64_t) g.ssm_v_heads, R = kMaxRows, KVW = (uint64_t) g.n_head_kv * g.head_dim, ID = (uint64_t) g.idx_dim;
     const uint64_t cells = (uint64_t) d.cells, nq = (uint64_t) d.n_qsa, ng = (uint64_t) d.n_gdn;
@@ -787,7 +791,7 @@ private:
         exchange(c, T, parity);
     }
 
-    void attention(int c, int l, int T) {
+    void attention(int c, int l, int T, int parity) {
         const Lane& k = lane_[c];
         const Bufs& b = k.b;
         cudaStream_t s = k.s;
@@ -843,6 +847,7 @@ private:
         qk::qsa_block_topk(b.scores, steps, T, d_.max_blocks, d_.cap, shapes_, b.sel, s);
         qk::qsa_dec_attn(b.qcur, pools, b.sel, steps, d_.cap, shapes_, b.attn_scr, b.attn, T, s, b.qfull, b.attn32, b.xq);
         bk::native_i8row_mmvq(w.o.codes, b.xq, b.bo, g.n_head * g.head_dim, N, T, s);
+        exchange(c, T, parity);
     }
 
     void ffn(int c, int l, int T, int parity, bool head) {
@@ -979,7 +984,7 @@ private:
                 for (int c = 0; c < n_; ++c) {
                     core::OnDevice on(lane_[c].device);
                     if (half == 1) ffn(c, l, T, parity, head);
-                    else if (g.is_qsa(l)) attention(c, l, T);
+                    else if (g.is_qsa(l)) attention(c, l, T, parity);
                     else gdn(c, l, T, parity);
                 }
             }
@@ -1062,7 +1067,7 @@ private:
     const int64_t ctx_;
     const Dims d_;
     const int n_;                          // cards
-    const qk::QsaShapes shapes_ = qk::qsa_shapes();
+    const qk::QsaShapes shapes_ = card_shapes(g_);
     bk::RopeScaling rope_;
     bk::NativeExpertLayout L_;
     std::vector<int> of_;                  // layer -> its index among the GDN or the sparse-attention layers

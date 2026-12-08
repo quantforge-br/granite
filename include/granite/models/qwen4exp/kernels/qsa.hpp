@@ -25,11 +25,12 @@ struct QsaShapes {
     int64_t page_size = 0;  ///< KV page granule in cells
 };
 
-/// The model's geometry: every kernel here is built for it and refuses another.
-inline constexpr QsaShapes qsa_shapes() {
+/// The model's geometry, or with `cards` = 2 one card's share of it: half the key/value heads and the query heads that
+/// read them (the indexer stays whole). Every kernel here is built for these and refuses another.
+inline constexpr QsaShapes qsa_shapes(int cards = 1) {
     QsaShapes s;
-    s.n_head = kA3b.heads;
-    s.n_head_kv = kKvHeads;
+    s.n_head = kA3b.heads / cards;
+    s.n_head_kv = kKvHeads / cards;
     s.head_dim = kHeadDim;
     s.n_rot = 64;
     s.idx_n_head = kIdxHeads;
@@ -39,11 +40,16 @@ inline constexpr QsaShapes qsa_shapes() {
     s.page_size = 4;   // one page per indexer block
     return s;
 }
+/// s is qsa_shapes(1) or qsa_shapes(2).
 inline constexpr bool qsa_is_model_shape(const QsaShapes& s) {
-    const QsaShapes m = qsa_shapes();
-    return s.n_head == m.n_head && s.n_head_kv == m.n_head_kv && s.head_dim == m.head_dim && s.n_rot == m.n_rot &&
-           s.idx_n_head == m.idx_n_head && s.idx_dim == m.idx_dim && s.idx_block == m.idx_block &&
-           s.idx_top_k == m.idx_top_k && s.page_size == m.page_size;
+    for (int cards = 1; cards <= 2; ++cards) {
+        const QsaShapes m = qsa_shapes(cards);
+        if (s.n_head == m.n_head && s.n_head_kv == m.n_head_kv && s.head_dim == m.head_dim && s.n_rot == m.n_rot &&
+            s.idx_n_head == m.idx_n_head && s.idx_dim == m.idx_dim && s.idx_block == m.idx_block &&
+            s.idx_top_k == m.idx_top_k && s.page_size == m.page_size)
+            return true;
+    }
+    return false;
 }
 
 inline constexpr float qsa_rms_eps() { return 1e-6f; }
