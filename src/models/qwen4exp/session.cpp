@@ -994,9 +994,12 @@ private:
             const Lane& k = lane_[c];
             core::OnDevice on(k.device);
             qk::w8a8_quantize(k.b.head_mixed, k.b.xq, N, T, k.s);
-            const I8Dev& h = m_.head(c);
+            const HeadDev& h = m_.head(c);
             const int first = m_.head_first(c);
-            qk::w8a8_head_part(h.codes, N, h.out, h.out, k.b.xq, T, k.b.logits + first, g.n_vocab, k.s);
+            if (h.bits == 4)
+                qk::w4a8_head_part(h.plane, N, h.out, h.out, k.b.xq, T, k.b.logits + first, g.n_vocab, k.s);
+            else
+                qk::w8a8_head_part(h.plane, N, h.out, h.out, k.b.xq, T, k.b.logits + first, g.n_vocab, k.s);
             if (c > 0) {
                 const size_t row = (size_t) g.n_vocab * 4;
                 if (cudaMemcpy2DAsync(lane_[0].b.logits + first, row, k.b.logits + first, row, (size_t) h.out * 4, (size_t) T,

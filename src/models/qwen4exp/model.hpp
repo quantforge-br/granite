@@ -1,7 +1,8 @@
 // src/models/qwen4exp/model.hpp - a loaded Qwen4-35B-A3B pack: every weight on the card in the form the pack ships it
-// (the dense pool's norms, gates and small BF16 matrices; the int8-row projections and head; the E4M3 hyper-connection
-// matrices; the NVFP4 or Q4_0 experts, each layer's 256 blobs in one run), the Q8_0 token embedding on the card, and the
-// IQ4_NL n-gram table of the per-layer embeddings in page-locked host memory, which the card reads through its mapping.
+// (the dense pool's norms, gates and small BF16 matrices; the int8-row projections; the int8 or int4 head; the E4M3
+// hyper-connection matrices; the NVFP4 or Q4_0 experts, each layer's 256 blobs in one run), the Q8_0 token embedding on
+// the card, and the IQ4_NL n-gram table of the per-layer embeddings in page-locked host memory, which the card reads
+// through its mapping.
 //
 // Tensor parallelism on two cards (cards()): each card holds its share (card_geo()): half the GDN key heads and the value
 // heads that read them, half the rows of every expert's and the shared expert's FFN; the sparse-attention layers, the
@@ -31,6 +32,13 @@ struct I8Dev {
     const float* scales = nullptr;
     int in = 0, out = 0;
     explicit operator bool() const { return codes != nullptr; }
+};
+
+/// A card's rows of the output head: a w8a8 plane (bits 8: int8 rows, FP32 row scales) or a w4a8 plane (bits 4: int4
+/// groups of 32 with FP16 scales, the rows in blocks of 32), `out` rows of `in`.
+struct HeadDev {
+    const void* plane = nullptr;
+    int in = 0, out = 0, bits = 8;
 };
 
 /// An E4M3 matrix on the card: codes [rows][cols], one BF16 scale per row.
@@ -90,9 +98,8 @@ public:
     int card_device(int card) const { return card_dev_[card]; }
     const LayerWeights& layer(int l, int card = 0) const { return layers_[card][(size_t) l]; }
     const HcWeights& head_hc(int card = 0) const { return head_hc_[card]; }
-    /// A card's rows of the head: a plane of `out` rows (codes, then scales at the next 16-byte boundary), vocabulary
-    /// rows [head_first(card), head_first(card) + out).
-    const I8Dev& head(int card = 0) const { return head_[card]; }
+    /// A card's rows of the head, vocabulary rows [head_first(card), head_first(card) + out).
+    const HeadDev& head(int card = 0) const { return head_[card]; }
     int head_first(int card) const { return card == 0 ? 0 : head_[0].out; }
     const uint8_t* embedding(int card = 0) const { return embd_[card]; }   ///< Q8_0 [n_vocab] rows of n_embd
     const PleWeights& ple(int card = 0) const { return ple_[card]; }
@@ -141,7 +148,7 @@ private:
     PleDev ple_dev_;
     std::vector<LayerWeights> layers_[2];
     HcWeights head_hc_[2];
-    I8Dev head_[2];
+    HeadDev head_[2];
     PleWeights ple_[2];
 };
 

@@ -74,8 +74,9 @@ int main(int argc, char** argv) {
         CHECK(e.offset + e.blob_bytes * (uint64_t) g.n_expert <= file_bytes);
         if (l > 0) CHECK(e.offset >= p.experts[(size_t) l - 1].offset + p.experts[(size_t) l - 1].blob_bytes * g.n_expert);
     }
-    CHECK(p.head.in == N && p.head.out == g.n_vocab);
-    CHECK(p.head.scales + (uint64_t) g.n_vocab * 4 <= file_bytes);
+    CHECK(p.head.in == N && p.head.out == g.n_vocab && (p.head.bits == 8 || p.head.bits == 4));
+    CHECK(p.head.scales == p.head.codes + (uint64_t) N * g.n_vocab / (p.head.bits == 4 ? 2 : 1));
+    CHECK(p.head.scales + p.head.scale_bytes() <= file_bytes);
     CHECK(p.token_embd.bytes == (uint64_t) g.n_vocab * N / 32 * 34);
     CHECK(p.token_embd.offset + p.token_embd.bytes <= file_bytes);
     uint64_t rows = 0;

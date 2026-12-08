@@ -1,5 +1,5 @@
-// src/models/qwen4exp/model.cpp - places a Qwen4-35B-A3B pack: the E4M3 hyper-connection matrices and the int8 head
-// as the file lays them out, each card's int8 projections and experts (its share's rows, model.hpp), the dense pool
+// src/models/qwen4exp/model.cpp - places a Qwen4-35B-A3B pack: the E4M3 hyper-connection matrices and the head as
+// the file lays them out, each card's int8 projections and experts (its share's rows, model.hpp), the dense pool
 // through its index on each card, the token embedding on each card and the n-gram table in page-locked host memory.
 #include "models/qwen4exp/model.hpp"
 
@@ -252,16 +252,22 @@ model::Result QwenModel::place_card(int c, int file, core::LoadPlan& reads, cons
     };
     if (model::Result r = section("hc_fp8", fp8_base_[c]); !r.ok()) return r;
 
-    // the head: each card scores half the vocabulary from a plane of its rows
+    // the head: each card scores half the vocabulary from a plane of its rows (codes, then scales)
     {
-        const int N = pack_.head.in, V = pack_.head.out;
+        const HeadMatrix& h = pack_.head;
+        const int N = h.in, V = h.out;
         const int split = cards_ == 1 ? V : (V / 2 + 255) / 256 * 256;
         const int first = c == 0 ? 0 : split, rows = c == 0 ? split : V - split;
-        const uint64_t codes = (uint64_t) rows * N, scales_at = (codes + 15) & ~uint64_t(15);
-        uint8_t* plane = device_buf(qk::w8a8_plane_bytes(rows, N));
+        // a row's bytes; the int4 plane keeps its rows in blocks of 32, and the split (a multiple of 256) falls between
+        const bool i4 = h.bits == 4;
+        const uint64_t row_codes = i4 ? (uint64_t) N / 2 : (uint64_t) N, row_scales = i4 ? (uint64_t) N / 32 * 2 : 4;
+        const uint64_t codes = rows * row_codes, scales = rows * row_scales;
+        const uint64_t scales_at = i4 ? codes : (codes + 15) & ~uint64_t(15);
+        const size_t plane_bytes = i4 ? qk::w4a8_plane_bytes(rows, N) : qk::w8a8_plane_bytes(rows, N);
+        uint8_t* plane = device_buf(plane_bytes);
         if (!plane) return fail("out of device memory for the head" + on);
-        const std::pair<uint64_t, uint64_t> parts[2] = {{pack_.head.codes + (uint64_t) first * N, codes},
-                                                        {pack_.head.scales + (uint64_t) first * 4, (uint64_t) rows * 4}};
+        const std::pair<uint64_t, uint64_t> parts[2] = {{h.codes + first * row_codes, codes},
+                                                        {h.scales + first * row_scales, scales}};
         for (int i = 0; i < 2; ++i) {
             core::LoadItem it;
             it.file = file;
@@ -271,11 +277,11 @@ model::Result QwenModel::place_card(int c, int file, core::LoadPlan& reads, cons
             it.device = dev;
             reads.add(it);
         }
-        on_card += qk::w8a8_plane_bytes(rows, N);
-        head_[c].codes = (const int8_t*) plane;
-        head_[c].scales = (const float*) (plane + scales_at);
+        on_card += plane_bytes;
+        head_[c].plane = plane;
         head_[c].in = N;
         head_[c].out = rows;
+        head_[c].bits = h.bits;
     }
 
     // the dense pool: every row its index places (the projections' rows are their int8 copies')

@@ -1,7 +1,7 @@
 // src/models/qwen4exp/pack.hpp - the Qwen4-35B-A3B pack as the loader sees it: the geometry from the meta's gguf_kv
 // (checked against the one shape the kernels are built for), where each weight form lives (the dense pool and its index,
-// the int8-row projections, the int8 head, the E4M3 hyper-connection matrices, the NVFP4 experts, the Q8_0 token
-// embedding and the IQ4_NL n-gram table) and the drafters' sections.
+// the int8-row projections, the int8 or int4 head, the E4M3 hyper-connection matrices, the NVFP4 or Q4_0 experts, the
+// Q8_0 token embedding and the IQ4_NL n-gram table) and the drafters' sections.
 #pragma once
 
 #include "granite/core/model_file.hpp"
@@ -46,6 +46,15 @@ struct I8Matrix {
     uint64_t bytes() const { return (uint64_t) in * out + (uint64_t) out * 4; }
 };
 
+/// The output head in the file, absolute offsets: int8 rows with an FP32 scale each (head_i8, bits 8: codes [out][in],
+/// scales [out]) or int4 codes with an FP16 scale a group of 32 (head_i4, bits 4: the rows in blocks of 32,
+/// w4a8_plane_bytes' layout).
+struct HeadMatrix {
+    uint64_t codes = 0, scales = 0;
+    int in = 0, out = 0, bits = 8;
+    uint64_t scale_bytes() const { return bits == 4 ? (uint64_t) out * (in / 32) * 2 : (uint64_t) out * 4; }
+};
+
 /// A tensor of the gguf section: its ggml type, its shape (innermost first) and its absolute range.
 struct GgufTensor {
     int type = 0;
@@ -66,7 +75,7 @@ struct Pack {
     core::ModelSources src;
     Geometry geo;
     std::map<std::string, I8Matrix> dense_i8;   ///< by tensor name
-    I8Matrix head;                              ///< output.weight as int8 rows
+    HeadMatrix head;                            ///< output.weight: head_i4 when the pack has it, else head_i8
     GgufTensor token_embd;                      ///< Q8_0 [n_vocab][n_embd]
     GgufTensor ple_table;                       ///< IQ4_NL [rows][ple_dim]
     std::vector<ExpertLayer> experts;           ///< per layer

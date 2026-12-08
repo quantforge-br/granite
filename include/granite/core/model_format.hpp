@@ -31,6 +31,8 @@
 //   hc_fp8                   the hyper-connection matrices as E4M3 rows with a BF16 scale each; meta.hc_fp8 maps them
 //   dense_i8                 int8 [out][in] projections with an FP32 scale per row; meta.dense_i8 maps them
 //   head_i8                  the output head as int8 rows with an FP32 scale per row; meta.head_i8 maps it
+//   head_i4                  the output head as int4 codes with an FP16 scale a group of 32, its rows in blocks of 32, in
+//                            place of head_i8; meta.head_i4 maps it
 //   dflash2                  a block drafter's safetensors, whole; meta.dflash2 maps it
 //   vision/mmproj            the vision projector GGUF, whole
 //   vision/<name>            anything else the vision sidecar reads

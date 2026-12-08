@@ -241,18 +241,22 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         }
         p.dense_i8.emplace(name, x);
     }
-    const Json* hi = m.get("head_i8");
-    const core::ModelFile::Section* hsec = p.file.find("head_i8");
+    const char* hname = p.file.find("head_i4") ? "head_i4" : "head_i8";
+    const Json* hi = m.get(hname);
+    const core::ModelFile::Section* hsec = p.file.find(hname);
     if (!hi || !hsec) {
-        err = path + ": no head_i8 section";
+        err = path + ": no head_i8 or head_i4 section";
         return false;
     }
+    p.head.bits = hname[6] == '4' ? 4 : 8;
     p.head.codes = hsec->offset;
     p.head.scales = hsec->offset + (hi->get("scales_offset") ? hi->get("scales_offset")->u64() : 0);
     p.head.in = hi->get("in") ? (int) hi->get("in")->u64() : 0;
     p.head.out = hi->get("out") ? (int) hi->get("out")->u64() : 0;
-    if (p.head.in != p.geo.n_embd || p.head.out != (int) kVocab || p.head.scales + (uint64_t) p.head.out * 4 > hsec->offset + hsec->bytes) {
-        err = path + ": head_i8 is not [" + std::to_string(kVocab) + "][" + std::to_string(p.geo.n_embd) + "]";
+    const uint64_t code_bytes = (uint64_t) p.head.in * p.head.out / (p.head.bits == 4 ? 2 : 1);
+    if (p.head.in != p.geo.n_embd || p.head.out != (int) kVocab || p.head.scales < p.head.codes + code_bytes ||
+        p.head.scales + p.head.scale_bytes() > hsec->offset + hsec->bytes) {
+        err = path + ": " + hname + " is not [" + std::to_string(kVocab) + "][" + std::to_string(p.geo.n_embd) + "]";
         return false;
     }
     p.geo.n_vocab = p.head.out;
