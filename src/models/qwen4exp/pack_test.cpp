@@ -69,7 +69,8 @@ int main(int argc, char** argv) {
         want_i8(p, file_bytes, blk(l, "ffn_up_shexp.weight"), N, g.n_ff);
         want_i8(p, file_bytes, blk(l, "ffn_down_shexp.weight"), g.n_ff, N);
         const ExpertLayer& e = p.experts[(size_t) l];
-        CHECK(e.blob_bytes == 3ull * N * g.n_ff / 16 * 9 + 16);
+        CHECK(e.gu_type == e.d_type && e.gu_type == p.experts[0].gu_type);
+        CHECK(e.blob_bytes == (e.gu_type == 40 ? 3ull * N * g.n_ff / 16 * 9 + 16 : 3ull * N * g.n_ff / 32 * 18));
         CHECK(e.offset + e.blob_bytes * (uint64_t) g.n_expert <= file_bytes);
         if (l > 0) CHECK(e.offset >= p.experts[(size_t) l - 1].offset + p.experts[(size_t) l - 1].blob_bytes * g.n_expert);
     }

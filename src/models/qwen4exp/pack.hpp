@@ -53,8 +53,9 @@ struct GgufTensor {
     uint64_t offset = 0, bytes = 0;
 };
 
-/// A layer's experts: n_expert blobs of `blob_bytes` from `offset` (absolute), each its gate rows, its up rows, its
-/// down rows and a 16-byte FP32 tail {s_gate, s_up, s_down, 0} (native_expert_layout).
+/// A layer's experts: n_expert blobs of `blob_bytes` from `offset` (absolute), each its gate rows, its up rows and its
+/// down rows, all NVFP4 (40) or all Q4_0 (2); NVFP4's end in a 16-byte FP32 tail {s_gate, s_up, s_down, 0}
+/// (native_expert_layout).
 struct ExpertLayer {
     int gu_type = 0, d_type = 0;
     uint64_t offset = 0, blob_bytes = 0;

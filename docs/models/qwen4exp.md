@@ -12,7 +12,7 @@ One file, `Qwen4-35B-A3B-NVFP4.granite` (34.4 GB), Basalt's `Qwen4-35B-A3B-NVFP4
 
 | Section | GiB | Form |
 | --- | ---: | --- |
-| `experts` | 16.9 | routed experts, NVFP4, 256 a layer |
+| `experts` | 16.9 | routed experts, NVFP4 or Q4_0 (all three projections one format), 256 a layer |
 | `gguf` | 11.2 | the n-gram table (IQ4_NL, 160 M rows) and the Q8_0 token embedding |
 | `dense_i8` | 1.3 | attention, delta-net, shared-expert and indexer projections, int8 rows with FP32 row scales |
 | `head_i8` | 0.5 | output head, int8 rows |

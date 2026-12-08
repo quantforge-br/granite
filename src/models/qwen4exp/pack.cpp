@@ -13,6 +13,7 @@ using core::Json;
 constexpr int kTypeQ8_0 = 8;
 constexpr int kTypeIq4Nl = 20;
 constexpr int kTypeNvfp4 = 40;
+constexpr int kTypeQ4_0 = 2;
 
 void add(std::string& out, const std::string& what) { out += (out.empty() ? "" : "; ") + what; }
 
@@ -73,12 +74,13 @@ bool read_experts(const core::ModelFile& f, const Geometry& g, std::vector<Exper
             return false;
         }
         e.offset += sec->offset;
-        if (e.gu_type != kTypeNvfp4 || e.d_type != kTypeNvfp4) {
-            err = "experts.layout: layer " + std::to_string(l) + " is not NVFP4";
+        if (e.gu_type != e.d_type || (e.gu_type != kTypeNvfp4 && e.gu_type != kTypeQ4_0)) {
+            err = "experts.layout: layer " + std::to_string(l) + " is neither NVFP4 nor Q4_0 in all three projections";
             return false;
         }
-        // NVFP4: 9 bytes per 16 values (8 of codes, one E4M3 scale), plus the tail
-        const uint64_t want = 3ull * g.n_embd * g.n_ff / 16 * 9 + 16;
+        // NVFP4: 9 bytes per 16 values (8 of codes, one E4M3 scale), plus the tail; Q4_0: 18 bytes per 32 values
+        const uint64_t values = 3ull * g.n_embd * g.n_ff;
+        const uint64_t want = e.gu_type == kTypeNvfp4 ? values / 16 * 9 + 16 : values / 32 * 18;
         if (e.blob_bytes != want || e.offset + (uint64_t) g.n_expert * e.blob_bytes > sec->offset + sec->bytes) {
             err = "experts.layout: layer " + std::to_string(l) + " blobs of " + std::to_string(e.blob_bytes) +
                   " bytes, the kernels read " + std::to_string(want);

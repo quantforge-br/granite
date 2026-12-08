@@ -62,7 +62,7 @@ struct LayerWeights {
     const uint16_t* router = nullptr;   ///< BF16 [n_expert][n_embd]
     const uint16_t* sh_gate_inp = nullptr;   ///< BF16 [n_embd]: the shared expert's sigmoid gate
     I8Dev sh_gate, sh_up, sh_down;
-    const uint8_t* experts = nullptr;   ///< n_expert NVFP4 blobs of blob_bytes
+    const uint8_t* experts = nullptr;   ///< n_expert blobs of blob_bytes (NVFP4 or Q4_0)
     uint64_t blob_bytes = 0;
 };
 
