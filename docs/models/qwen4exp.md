@@ -29,6 +29,15 @@ other section is copied byte for byte. This is the pack to run, written from the
 `Qwen4-35B-A3B-AutoRound-W4G32-SM86-Fast`: against that checkpoint served by vLLM, the NVFP4 experts read Danish prose
 about 1.9% worse in perplexity, the GPTQ pack within noise in English, Danish and code.
 
+`tools/convert/residual_edit.py --pack IN.granite --edit EDIT.safetensors --out OUT.granite` adds a residual edit: a
+weight edit `W' = W - s B B^T W` on the output side of a layer's writers (OpenUncensored's `edit.safetensors`), its
+mixer's output projection and both down projections sharing one basis B (2048 x 2) and one scale s. Section
+`residual_edit` holds each listed layer's B and `meta.residual_edit` its scale. The engine applies the edit where the
+write enters the streams: the hyper-connection read that folds a listed layer's mixer or FFN output first maps it to
+`y - s (y B) B^T`, after both cards' parts are added, in FP32, on the decode and the prompt paths alike. That is the
+edited weights' output without rounding them again, the same bits on every card. The converter refuses writers of one
+layer with different edits; the loader refuses an edit of layer 0, whose FFN output the n-gram embedding's step folds.
+
 The engine does not hash a pack when it loads it. `python3 tools/model_file.py verify FILE.granite` reads every section
 and checks it against the SHA-256 in the file's table.
 

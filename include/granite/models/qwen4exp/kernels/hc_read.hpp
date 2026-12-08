@@ -5,7 +5,8 @@
 //
 //   R'[c] = R[c] + b * 2 sigmoid(inj_prev[c] / 4)            (when apply; b = bo_prev, bo_prev + the other card's part,
 //                                                             or the routed experts' combine
-//                                                             sum_j c_w[j] * c_parts[j] + c_shared)
+//                                                             sum_j c_w[j] * c_parts[j] + c_shared;
+//                                                             with edit, b - edit_scale (b . E) E^T in its place)
 //   xn[c] = bf16(R'[c] * rsqrt(mean(R'[c]^2) + eps) * w_norm[c])
 //   inject[j] = w_inject[j] . xn                             (when w_inject)
 //   lo = silu((w_down . e4m3(xn)) / 4)                       xn rounded to E4M3, one scale (amax / 448) per 512 values
@@ -17,6 +18,7 @@
 #pragma once
 
 #include "granite/kernels/peer_exchange.hpp"
+#include "granite/models/qwen4exp/shape.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -45,6 +47,10 @@ struct HcReadArgs {
     const float* c_w = nullptr;           ///< [T][c_k]
     const float* c_shared = nullptr;      ///< [T][2048], or null (no shared expert term)
     int c_k = 0;
+    /// With apply: the write's edit, or null. E [2048][kEditRank] f32 with orthonormal columns, 16-byte aligned; it
+    /// takes the whole write (both cards' parts added), its two dots summed in one order on every card.
+    const float* edit = nullptr;
+    float edit_scale = 0.f;
     const float* inj_prev = nullptr;      ///< [T][4], raw (the gate is taken here)
     const float* w_norm = nullptr;        ///< [4 * 2048] f32, the stored (1 + w)
     const uint8_t* down_codes = nullptr;  ///< E4M3 [256][4 * 2048]

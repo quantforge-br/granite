@@ -1,9 +1,9 @@
 // src/models/qwen4exp/kernels/hc_prompt_parity.cpp - the prompt chunk's hyper-connection read (hc_prompt.hpp) against
 // the decode window's (hc_read.hpp) on the same rows: R' and the injections bit for bit (the same encode stage), mixed to
 // the FP32 order of the products' sums inside a segment. With a write folded from bo, with the routed experts' combine
-// (folded by the window read, given as bo to the prompt read), and without a fold or injection (the head's read), over
-// chunks of 1 to 2048 rows; a write in two cards' parts against the read of their sum, bit for bit. Then timed against
-// the decode windows. Exit 77 without a GPU.
+// (folded by the window read, given as bo to the prompt read), with the write's edit, and without a fold or injection
+// (the head's read), over chunks of 1 to 2048 rows; a write in two cards' parts against the read of their sum, bit for
+// bit, edited or not. Then timed against the decode windows. Exit 77 without a GPU.
 #include "granite/kernels/bf16_bits.hpp"
 #include "granite/models/qwen4exp/kernels/hc_prompt.hpp"
 #include "granite/models/qwen4exp/kernels/hc_read.hpp"
@@ -80,7 +80,9 @@ struct Weights {
     float* norm;
     uint8_t *down, *up;
     uint16_t *down_s, *up_s, *inject;
+    float* edit;   ///< a write's edit basis [H][2], scale kEditScale (orthonormality does not matter to bit equality)
 };
+constexpr float kEditScale = 1.5f;
 
 Weights make_weights() {
     Weights w;
@@ -91,10 +93,11 @@ Weights make_weights() {
     w.down_s = dev(bf16_of(randn(LR, 2e-5f, 4e-5f)));
     w.up_s = dev(bf16_of(randn(D, 2e-5f, 4e-5f)));
     w.inject = dev(bf16_of(randn((size_t) S * D, 0.02f)));
+    w.edit = dev(randn((size_t) H * 2, 1.f / std::sqrt((float) H)));
     return w;
 }
 
-enum class Fold { Bo, Combine, None };
+enum class Fold { Bo, Combine, None, Edited };
 
 struct Inputs {
     std::vector<float> R, bo, inj, parts, cw, shared;
@@ -166,13 +169,17 @@ qm::HcReadArgs window_args(const Weights& w, const Dev& d, int T, Fold f, void* 
         a.inject_out = d.inj_out;
         a.apply = true;
         a.inj_prev = d.inj;
-        if (f == Fold::Bo) {
+        if (f == Fold::Bo || f == Fold::Edited) {
             a.bo_prev = d.bo;
         } else {
             a.c_parts = d.parts;
             a.c_w = d.cw;
             a.c_shared = d.shared;
             a.c_k = K;
+        }
+        if (f == Fold::Edited) {
+            a.edit = w.edit;
+            a.edit_scale = kEditScale;
         }
     }
     return a;
@@ -195,6 +202,10 @@ qm::HcPromptArgs prompt_args(const Weights& w, const Dev& d, int T, Fold f, void
         a.apply = true;
         a.inj_prev = d.inj;
         a.bo = d.bo;
+        if (f == Fold::Edited) {
+            a.edit = w.edit;
+            a.edit_scale = kEditScale;
+        }
     }
     return a;
 }
@@ -204,7 +215,7 @@ Out fetch(const Dev& d, int T) {
 }
 
 void compare(const Weights& w, int T, Fold f, void* win_scratch, void* scratch, cudaStream_t st) {
-    static const char* names[] = {"bo", "combine", "no fold"};
+    static const char* names[] = {"bo", "combine", "no fold", "bo, edited"};
     Inputs in = make_inputs(T);
     if (f == Fold::Combine) in.bo = combine(in, T);
     Dev a = upload(in, T), b = upload(in, T);
@@ -234,20 +245,20 @@ void compare(const Weights& w, int T, Fold f, void* win_scratch, void* scratch, 
 }
 
 /// The write in two cards' parts, the other's added in the read: the read of their sum, bit for bit.
-void compare_peer(const Weights& w, int T, void* scratch, cudaStream_t st) {
+void compare_peer(const Weights& w, int T, Fold f, void* scratch, cudaStream_t st) {
     Inputs in = make_inputs(T);
     const std::vector<float> part = randn((size_t) T * H, 0.5f);
     Inputs sum = in;
     for (size_t i = 0; i < part.size(); ++i) sum.bo[i] = in.bo[i] + part[i];
     Dev a = upload(sum, T), b = upload(in, T);
     float* peer = dev(part);
-    qm::hc_prompt_read(prompt_args(w, a, T, Fold::Bo, scratch), st);
-    qm::HcPromptArgs pa = prompt_args(w, b, T, Fold::Bo, scratch);
+    qm::hc_prompt_read(prompt_args(w, a, T, f, scratch), st);
+    qm::HcPromptArgs pa = prompt_args(w, b, T, f, scratch);
     pa.bo_peer = peer;
     qm::hc_prompt_read(pa, st);
     cudaStreamSynchronize(st);
     const Out so = fetch(a, T), po = fetch(b, T);
-    std::printf("%d rows, bo and the other card's part:\n", T);
+    std::printf("%d rows, bo and the other card's part%s:\n", T, f == Fold::Edited ? ", edited" : "");
     check("R', injections and mixed bit for bit", same_bits(so.R, po.R) && same_bits(so.inj, po.inj) &&
                                                      same_bits(so.mixed, po.mixed));
     cudaFree(peer);
@@ -297,8 +308,9 @@ int main() {
     cudaMemset(win_scratch, 0, qm::hc_read_scratch_bytes());
     void* scratch = dev<uint8_t>(qm::hc_prompt_scratch_bytes(2048));
     for (int T : {1, 7, 64, 100, 2048})
-        for (Fold f : {Fold::Bo, Fold::Combine, Fold::None}) compare(w, T, f, win_scratch, scratch, st);
-    for (int T : {7, 2048}) compare_peer(w, T, scratch, st);
+        for (Fold f : {Fold::Bo, Fold::Combine, Fold::None, Fold::Edited}) compare(w, T, f, win_scratch, scratch, st);
+    for (int T : {7, 2048})
+        for (Fold f : {Fold::Bo, Fold::Edited}) compare_peer(w, T, f, scratch, st);
     timing(w, win_scratch, scratch, st);
     std::printf("qwen4exp_hc_prompt_parity: %d failures\n", failures);
     return failures == 0 ? 0 : 1;

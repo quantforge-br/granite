@@ -845,7 +845,9 @@ private:
 
     // ---- the forward of a window ------------------------------------------------------------------------------------
 
-    void read(int c, const HcWeights& w, int T, bool apply, const float* inj_prev, float* inj_out, float* mixed, void* xq) {
+    /// `from`: the layer whose write the read folds (with apply), for its residual edit.
+    void read(int c, const HcWeights& w, int T, bool apply, const LayerWeights* from, const float* inj_prev, float* inj_out,
+              float* mixed, void* xq) {
         const Lane& k = lane_[c];
         HcReadArgs a;
         a.T = T;
@@ -853,6 +855,10 @@ private:
         a.R_out = k.b.R;
         a.apply = apply;
         a.bo_prev = k.b.bo;
+        if (apply && from) {
+            a.edit = from->edit;
+            a.edit_scale = from->edit_scale;
+        }
         if (apply && peer_ll_[c]) {   // the other card's share of the write: the read adds it
             for (int p = 0; p < 2; ++p) a.peer_ll[p] = k.b.ll[p];
             a.seq = words_.sent(c);
@@ -1148,8 +1154,8 @@ private:
                     const Bufs& b = lane_[c].b;
                     const LayerWeights& w = m_.layer(l, c);
                     core::OnDevice on(lane_[c].device);
-                    if (half == 0) read(c, w.hc[0], T, pending, b.inj2, b.inj, b.mixed, b.xq);
-                    else read(c, w.hc[1], T, true, b.inj, b.inj2, b.mixed, b.xq);
+                    if (half == 0) read(c, w.hc[0], T, pending, l > 0 ? &m_.layer(l - 1, c) : nullptr, b.inj2, b.inj, b.mixed, b.xq);
+                    else read(c, w.hc[1], T, true, &w, b.inj, b.inj2, b.mixed, b.xq);
                     mark(c, half == 0 ? kProfReadMixer : kProfReadFfn);
                 }
                 if (half == 0 && df_) tap(l, T);
@@ -1174,7 +1180,7 @@ private:
             core::OnDevice on(k.device);
             HcWeights hh = m_.head_hc(c);
             hh.inject = nullptr;
-            read(c, hh, T, true, k.b.inj2, nullptr, k.b.head_mixed, nullptr);
+            read(c, hh, T, true, &m_.layer(g.n_layers - 1, c), k.b.inj2, nullptr, k.b.head_mixed, nullptr);
             mark(c, kProfReadHead);
         }
         for (int c = n_ - 1; c >= 0; --c) {

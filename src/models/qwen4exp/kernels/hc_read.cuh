@@ -3,7 +3,8 @@
 //
 // The read is one launch of 2T + 64 blocks of 512 threads. Each block takes the next item from a ticket counter, in
 // dependency order: 2T encode items (a row's two streams each: R', the norms, xn, its E4M3 codes and segment scales, the
-// injection partials; on two cards they wait for the other card's share of the write first), 32 down items (8 rank rows each, all 16 segments: lo), 32 up items (64 features of all four
+// injection partials; on two cards they wait for the other card's share of the write first, and an edit takes the whole
+// write), 32 down items (8 rank rows each, all 16 segments: lo), 32 up items (64 features of all four
 // streams each: the gates, mixed and its q8_1 blocks). An item issues its weight loads first and then waits on the
 // counter of the items it reads; it only waits on items with smaller tickets, already taken by running blocks, so the
 // read finishes whatever else holds the SMs. The block that leaves last zeroes the counters for the next read.
@@ -172,6 +173,45 @@ __device__ __forceinline__ void wait_for(const unsigned* ctr, unsigned target) {
 
 // ---- stages ----------------------------------------------------------------------------------------------------------
 
+// The write's edit on one row's b, a half block of 8 warps over its 2048 values, 8 from d a thread: b - scale (b . E) E^T.
+// The dots are summed per warp, then over the half's warps in warp order, so both halves and both cards hold the same
+// bits.
+__device__ __forceinline__ void edit_stage(float (&b)[8], const float* __restrict__ basis, float scale, int d, int half,
+                                           int hw, int lane) {
+    static_assert(kEditRank == 2, "the edit takes two dots");
+    __shared__ float s_dot[2][8][kEditRank];
+    float e[16];
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const float4 x = reinterpret_cast<const float4*>(basis + (size_t) d * kEditRank)[j];
+        e[4 * j] = x.x; e[4 * j + 1] = x.y; e[4 * j + 2] = x.z; e[4 * j + 3] = x.w;
+    }
+    float p0 = 0.f, p1 = 0.f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        p0 = fmaf(b[k], e[2 * k], p0);
+        p1 = fmaf(b[k], e[2 * k + 1], p1);
+    }
+    p0 = sum_xor(p0);
+    p1 = sum_xor(p1);
+    if (lane == 0) {
+        s_dot[half][hw][0] = p0;
+        s_dot[half][hw][1] = p1;
+    }
+    __syncthreads();
+    p0 = 0.f;
+    p1 = 0.f;
+#pragma unroll
+    for (int w = 0; w < 8; ++w) {
+        p0 += s_dot[half][w][0];
+        p1 += s_dot[half][w][1];
+    }
+    p0 *= scale;
+    p1 *= scale;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) b[k] = fmaf(-p1, e[2 * k + 1], fmaf(-p0, e[2 * k], b[k]));
+}
+
 // Encode item e: row e / 2, streams 2 (e % 2) and 2 (e % 2) + 1, one per half block, 8 features a thread.
 __device__ __forceinline__ void encode_stage(const HcReadArgs& a, const Scratch& sc, int item) {
     __shared__ float s_sums[2][8], s_inv[2], s_max[16], s_dots[4][16], s_scale[8];
@@ -224,6 +264,7 @@ __device__ __forceinline__ void encode_stage(const HcReadArgs& a, const Scratch&
                 for (int k = 0; k < 8; ++k) b[k] += p[k];
             }
         }
+        if (a.edit != nullptr) edit_stage(b, a.edit, a.edit_scale, d, half, hw, lane);
         const float gate = hc_gate(inj_prev);
 #pragma unroll
         for (int k = 0; k < 8; ++k) v[k] = fmaf(b[k], gate, v[k]);

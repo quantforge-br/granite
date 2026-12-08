@@ -1,10 +1,11 @@
 // src/models/qwen4exp/pack.hpp - the Qwen4-35B-A3B pack as the loader sees it: the geometry from the meta's gguf_kv
 // (checked against the one shape the kernels are built for), where each weight form lives (the dense pool and its index,
 // the int8-row projections, the int8 or int4 head, the E4M3 hyper-connection matrices, the NVFP4 or Q4_0 experts, the
-// Q8_0 token embedding and the IQ4_NL n-gram table) and the DFlash 2 drafter's section.
+// Q8_0 token embedding and the IQ4_NL n-gram table), the DFlash 2 drafter's section and the optional residual edit.
 #pragma once
 
 #include "granite/core/model_file.hpp"
+#include "granite/models/qwen4exp/shape.hpp"
 
 #include <array>
 #include <cstdint>
@@ -94,6 +95,15 @@ struct Dflash2Meta {
     }
 };
 
+/// A layer's residual edit (meta.residual_edit): each block output y of the layer, its mixer's and its feed-forward's,
+/// becomes y - scale (y B) B^T before a hyper-connection takes it. B: f32 [n_embd][kEditRank] at `basis` (absolute), its
+/// columns orthonormal.
+struct ResidualEdit {
+    int layer = 0;
+    float scale = 0.f;
+    uint64_t basis = 0;
+};
+
 struct Pack {
     core::ModelFile file;
     core::ModelSources src;
@@ -104,6 +114,7 @@ struct Pack {
     GgufTensor ple_table;                       ///< IQ4_NL [rows][ple_dim]
     std::vector<ExpertLayer> experts;           ///< per layer
     Dflash2Meta dflash2;
+    std::vector<ResidualEdit> edits;            ///< by layer, ascending; none without a residual_edit section
 
     const I8Matrix* i8(const std::string& name) const {
         auto it = dense_i8.find(name);
