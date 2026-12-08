@@ -8,12 +8,16 @@
 
     m = ModelFile(path)                               # version 2 only; a Basalt pack is refused, naming MIGRATION
     m.names(); m.section("meta") -> (offset, bytes); m.read("meta") -> bytes; m.verify("dense") -> bool
+
+    python3 tools/model_file.py verify FILE.granite   # every section against the SHA-256 in the table: exit 0 when all
+                                                      # match, 1 when one does not, 2 when FILE is not a .granite file
 """
 from __future__ import annotations
 
 import hashlib
 import os
 import struct
+import sys
 
 MAGIC = b"GRANITMF"
 BASALT_MAGIC = b"BASALTMF"                     # upstream Basalt's packs: this container, converted once with MIGRATION
@@ -190,3 +194,26 @@ class ModelFile:
                 h.update(b)
                 left -= len(b)
         return h.digest() == digest
+
+
+def main(argv: list[str]) -> int:
+    if len(argv) != 2 or argv[0] != "verify":
+        print("usage: model_file.py verify FILE.granite", file=sys.stderr)
+        return 2
+    try:
+        m = ModelFile(argv[1])
+    except (OSError, ValueError) as e:
+        print(f"model_file: {e}", file=sys.stderr)
+        return 2
+    bad = []
+    for name in m.names():
+        ok = m.verify(name)
+        print(f"{'ok ' if ok else 'BAD'} {name} ({m.section(name)[1]:,} bytes)", flush=True)
+        if not ok:
+            bad.append(name)
+    print(f"{len(m.names())} sections, " + (f"{len(bad)} do not match their SHA-256: {', '.join(bad)}" if bad else "all match"))
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

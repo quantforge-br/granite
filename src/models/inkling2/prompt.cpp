@@ -6,9 +6,10 @@
 // the decode forward leaves them: a full visit's cells, a sliding-window visit's ring (the chunk's keys are staged, then
 // its last positions moved in) and the convolution rings' last kConvRing positions.
 //
-// Tensor parallelism (model.hpp cards()): each card runs every visit over the chunk with its half of the experts; each
-// writes its experts' sum into the other's receive buffer as it writes its own, and adds the two (IEEE addition commutes,
-// so both cards hold the same bits).
+// Tensor parallelism (model.hpp cards()): each card runs every visit over the chunk with its half of the key/value groups
+// (their projection rows, attention and caches) and its half of the experts; each writes its share of the attention's
+// output projection and its experts' sum into the other's receive buffer, and adds the two (IEEE addition commutes, so
+// both cards hold the same bits).
 #include "models/inkling2/prompt.hpp"
 
 #include "granite/kernels/dense_ops.hpp"
@@ -59,6 +60,7 @@ struct Bufs {
     float* resid = nullptr;
     float *msg = nullptr, *mix = nullptr, *hid = nullptr, *nrm = nullptr;
     float *yq = nullptr, *yk = nullptr, *yv = nullptr, *q = nullptr, *r = nullptr, *sink = nullptr, *attn = nullptr, *o = nullptr;
+    void* part = nullptr;        // the prompt attention's parts (over mix, hid and nrm)
     void* xq = nullptr;          // the experts' q8_1 rows (their input, then H)
     float *gu = nullptr, *h = nullptr, *moe = nullptr;   // gu also holds the experts' outputs, h the sum
     uint16_t* p2p_loc = nullptr;                         // TP2 symmetric FP16 local buffer (moe)
@@ -94,6 +96,11 @@ void carve(Carve& c, Bufs& b, const Geometry& g, int64_t F, bool tp) {
     b.hid = c.take<float>(R * (size_t) g.gate_rank);
     b.nrm = c.take<float>(3 * R * E);
     b.yq = c.take<float>(R * kProjQ);
+    // the prompt attention's parts take mix, hid and nrm: the attention phase reads none of them once its projections ran
+    b.part = b.mix;
+    const int ng = tp ? kKvHeads / 2 : kKvHeads;
+    if (c.base && (uint8_t*) b.part + attention_prompt_scratch((int) R, ng) > (uint8_t*) b.yq)
+        throw std::logic_error("inkling2 prompt: the attention's parts overlap its live buffers");
     b.yk = c.take<float>(R * kProjKV);
     b.yv = c.take<float>(R * kProjKV);
     b.q = c.take<float>(R * kOut);
@@ -129,7 +136,7 @@ void carve(Carve& c, Bufs& b, const Geometry& g, int64_t F, bool tp) {
     b.tok = c.take<int32_t>(P);
     b.dst = c.take<int32_t>(P);
     b.exp = c.take<int32_t>(P);
-    b.sort_scr = c.take<uint8_t>(moe_sort_scratch((int) P, g.n_expert));
+    b.sort_scr = c.take<uint8_t>(mmq::sort_scratch((int) P, g.n_expert));
     const size_t kv_h = tp ? (size_t) (kKvHeads / 2) : (size_t) kKvHeads;
     const size_t stage = kv_h * R * kHeadDim * 2;   // fp16 at most
     b.k_stage = c.take<uint8_t>(stage);
@@ -147,6 +154,7 @@ void carve(Carve& c, Bufs& b, const Geometry& g, int64_t F, bool tp) {
 // caches there, and the P2P copy stream + events (tensor parallelism).
 struct Lane {
     int device = 0;
+    int n_sm = 0;   // the card's multiprocessors (proj_tiles)
     Bufs b;
     void* mem = nullptr;
     std::unique_ptr<mmq::Context> mmq;
@@ -228,6 +236,11 @@ public:
         const int E = g_.n_embd, F = (int) m_.layer(0, card).n_ff;
         Carve c;
         carve(c, ln.b, g_, F, nc_ > 1);
+        if (cudaDeviceGetAttribute(&ln.n_sm, cudaDevAttrMultiProcessorCount, ln.device) != cudaSuccess || ln.n_sm < 1) {
+            cudaGetLastError();
+            err = "cannot read CUDA" + std::to_string(ln.device) + "'s multiprocessor count";
+            return false;
+        }
         bool ok = cudaMalloc(&ln.mem, c.at) == cudaSuccess;
         if (ok && nc_ > 1) {
             ok = cudaStreamCreateWithFlags(&ln.copy_st, cudaStreamNonBlocking) == cudaSuccess;
@@ -263,6 +276,13 @@ public:
             !ready(8, (kHeads / 2) * kHeadDim) || !ready(8, kHeads * kRel) || !ready(8, kHeads) ||
             !ready(8, kKvHeads * kHeadDim) || !ready(8, E))
             return false;
+        if (nc_ > 1)   // the card's ranges of the projection
+            for (const bool one : {false, true}) {
+                ProjRange pr[kMaxProjRanges];
+                const int ng = kKvHeads / nc_, n = proj_ranges(card * ng, ng, one, pr);
+                for (int i = 0; i < n; ++i)
+                    if (!ready(8, pr[i].rows)) return false;
+            }
         for (int l = 0; l < g_.n_layers; ++l) {
             const LayerWeights& w = m_.layer(l, card);
             if (!ready(w.gu_type, 2 * w.n_ff) || !ready(w.d_type, E)) return false;
@@ -450,6 +470,7 @@ private:
             ps.mix = b(0).mix;
             ps.kb = b(0).yk;
             ps.vb = b(0).yv;
+            ps.halves = b(0).q;   // the attention's, free once the walk is done
             ps.xq = b(0).xqd;
             ps.pos3 = reinterpret_cast<int32_t*>(b(0).rlog);
             ps.bounds = b(0).dbounds;
@@ -466,8 +487,8 @@ private:
 
     // x (rows of `cols` values) as MMQ's q8_1 rows for products of `type`
     void quant(int c, const float* x, int cols, int rows, int type) { mmq::quantize(x, nullptr, b(c).xqd, type, cols, cols, rows, strm(c)); }
-    // y[rows][n_out] = W x for the rows quant() rounded: one Q8_0 matrix [n_out][cols] at w
-    void product(int c, const uint8_t* w, int n_out, int cols, int rows, float* y, int bounds_idx = 0) {
+    // W x for the rows quant() rounded, row r's outputs at y + r * ld: one Q8_0 matrix [n_out][cols] at w
+    mmq::Product dense(int c, const uint8_t* w, int n_out, int cols, int rows, float* y, int ld, int bounds_idx) {
         mmq::Product p;
         p.w = w;
         p.type = 8;
@@ -481,7 +502,21 @@ private:
         p.total_rows = rows;
         p.max_rows = rows;
         p.dst = y;
-        p.ld_dst = n_out;
+        p.ld_dst = ld;
+        return p;
+    }
+    // y[rows][n_out] = W x for the rows quant() rounded: one Q8_0 matrix [n_out][cols] at w
+    void product(int c, const uint8_t* w, int n_out, int cols, int rows, float* y, int bounds_idx = 0) {
+        lane_[c].mmq->run(dense(c, w, n_out, cols, rows, y, n_out, bounds_idx), strm(c));
+    }
+    // Range r of w.proj for the rows quant() rounded, each output where the whole product writes it (y[rows][ld], from
+    // the matrix's first row), in whole tiles (proj_tiles)
+    void proj_range(int c, const uint8_t* proj, const ProjRange& r, int ld, int rows, float* y, int bounds_idx) {
+        const int E = g_.n_embd;
+        mmq::Product p = dense(c, proj + mmq::matrix_bytes(8, r.row0, E), r.rows, E, rows, y + r.row0, ld, bounds_idx);
+        const ProjTiles t = proj_tiles(r.rows, rows, lane_[c].n_sm);
+        p.max_rows = t.max_rows;
+        p.opt_rows = t.j;
         lane_[c].mmq->run(p, strm(c));
     }
 
@@ -501,9 +536,12 @@ private:
         attnres_mix(st, w.msg_query, 4, rows, 1e-6f, dst_msg, (int64_t) ((size_t) rows * E), strm(c));
     }
 
-    // Card c's attention phase of step s for rows [off, off + rows): w.proj stays unsharded (single MMQ launch),
-    // while attn_prepare (Q/R/sink), attention_prompt, attn_gate_q8_1_prompt and w.out_part are sharded under TP2
-    // (KV caches stay replicated across cards so persistence/cards_agree are untouched).
+    // Card c's attention phase of step s for rows [off, off + rows). Under TP2 the card's key/value groups [g0, g0 + ng):
+    // w.proj computes its heads' query-side rows and, on a layer whose three inputs are one, its groups' key and value
+    // rows (proj_ranges, where proj_unsplit; the other card's columns are left as they are: the convolution rings copy
+    // them along, nothing reads them back); the keys and values of three inputs take their whole products.
+    // attn_prepare, attention_prompt, attn_gate_q8_1_prompt and w.out_part run the card's heads, and the caches hold its
+    // groups only (kv_stride = ng).
     void layer_attn(int c, const Step& s, int off, int rows, int64_t pos0, int parity, int bounds_idx, int slice, bool async_p2p) {
         const Visit& v = g_.visits[(size_t) s.visit];
         const int l = v.layer;
@@ -537,18 +575,21 @@ private:
         const bool one = !full && in[0] == in[1] && in[1] == in[2];
         const int ng = kKvHeads / nc_, g0 = c * ng;
         const int nh = ng * (kHeads / kKvHeads);
-        const size_t row_bytes = (size_t) E / 32 * 34;
-        if (one) {
-            rms_norm_q8_1_prompt(in[0], w.attn_norm, rows, g_.rms_eps, B.xqd, strm(c));
-            product(c, w.proj, kProj, E, rows, B.yq, bounds_idx);
-        } else {
-            const float* wn[3] = {full ? w.q_norm : w.attn_norm, full ? w.k_norm : w.attn_norm, full ? w.v_norm : w.attn_norm};
-            rms_norm_q8_1_prompt(in[0], wn[0], rows, g_.rms_eps, B.xqd, strm(c));
-            product(c, w.proj, kProjQ, E, rows, B.yq, bounds_idx);
-            rms_norm_q8_1_prompt(in[1], wn[1], rows, g_.rms_eps, B.xqd, strm(c));
-            product(c, w.proj + (size_t) kRowK * row_bytes, kProjKV, E, rows, B.yk, bounds_idx);
-            rms_norm_q8_1_prompt(in[2], wn[2], rows, g_.rms_eps, B.xqd, strm(c));
-            product(c, w.proj + (size_t) kRowV * row_bytes, kProjKV, E, rows, B.yv, bounds_idx);
+        // the projections, an input's rounding before its products: one product over every row of the fused matrix when
+        // the three inputs are one, else q, k and v; under TP2 the query input's products are the card's ranges where the
+        // whole product runs a block per tile (the ranges then give its bits), else the whole product
+        const float* wn[3] = {full ? w.q_norm : w.attn_norm, full ? w.k_norm : w.attn_norm, full ? w.v_norm : w.attn_norm};
+        ProjRange pr[kMaxProjRanges];
+        const int n_pr = nc_ > 1 && proj_unsplit(one ? kProj : kProjQ, rows, lane_[c].n_sm) ? proj_ranges(g0, ng, one, pr) : 0;
+        for (int j = 0; j < (one ? 1 : 3); ++j) {
+            const int row0 = j == 0 ? 0 : j == 1 ? kRowK : kRowV;
+            const int n_out = one ? kProj : j == 0 ? kProjQ : kProjKV;
+            float* const y = j == 0 ? B.yq : j == 1 ? B.yk : B.yv;
+            rms_norm_q8_1_prompt(in[j], wn[j], rows, g_.rms_eps, B.xqd, strm(c));
+            if (j == 0 && n_pr > 0)
+                for (int i = 0; i < n_pr; ++i) proj_range(c, w.proj, pr[i], n_out, rows, y, bounds_idx);
+            else
+                product(c, w.proj + mmq::matrix_bytes(8, row0, E), n_out, E, rows, y, bounds_idx);
         }
         // convolutions, clips and the keys: a sliding-window visit stages the slice's own, a full visit writes its cells
         const bool fp8 = m_.cache_fp8();
@@ -606,7 +647,7 @@ private:
         aa.g0 = g0;
         aa.ng = ng;
         aa.kv_stride = ng;
-        attention_prompt(aa, rows, B.attn, strm(c));
+        attention_prompt(aa, rows, B.part, B.attn, strm(c));
         if (vc.ring)
             stage_to_ring(B.k_stage, B.v_stage, kChunk, vc.k, vc.v, vc.cap, pos0, rows, g_.window, (fp8 || i8) ? 1 : 2, strm(c),
                           i8 ? B.ks_stage : nullptr, i8 ? B.vs_stage : nullptr, vc.ks, vc.vs, ng);
@@ -704,7 +745,7 @@ private:
                 cudaMemcpyAsync(w.experts + kept, w.spill_host, (size_t) w.n_spill * w.expert_stride, cudaMemcpyHostToDevice, st);
             cudaMemsetAsync(w.experts + (uint64_t) g_.n_expert * w.expert_stride, 0, kSlotGuard, st);   // spill.hpp
         }
-        moe_sort(B.ids, rows, k, g_.n_expert, B.sort_scr, B.bounds, B.tok, B.dst, B.exp, st);
+        mmq::sort(B.ids, rows, k, g_.n_expert, B.sort_scr, B.bounds, B.tok, B.dst, B.exp, st);
         mmq::quantize(B.nrm, B.tok, B.xq, w.gu_type, E, E, pairs, st);
         mmq::Product p;
         p.w = w.experts;

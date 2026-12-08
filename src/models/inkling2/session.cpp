@@ -15,6 +15,7 @@
 // the experts. At each visit each card writes its experts' sum into the other's receive buffer as it writes its own, and
 // both add the two in card order (MoeFinish::part), so both hold the same bits. The head, the draws and the drafter are
 // the first card's; a window's graph forks the second card's stream from the first's and joins it back.
+#include "granite/core/card_pair.hpp"
 #include "granite/core/conversation_cache.hpp"
 #include "granite/core/elastic_array.hpp"
 #include "granite/core/elastic_kv.hpp"
@@ -95,7 +96,6 @@ struct Scratch {
     float* part_ = nullptr;                     // tensor parallelism: the card's experts' sum [rows][E]
     float* recv_[2] = {};                       // and the other card's, by the exchange's parity
     float* o_recv_ = nullptr;                   // and the other card's heads' output projection [rows][E]
-    uint32_t* xch_ = nullptr;                   // and the exchange's words: [0] the sums sent, [1] the box (Exchange)
     float* hlog_ = nullptr;                     // and the card's head rows of a window, [rows][its rows] (split_head)
     static constexpr int kGuessExperts = 8;     // the experts a window's guess requests a visit (rows x kGuessExperts / rows)
     static constexpr int kGuessRows = 2;        // the widest window guessed (wider ones keep the read-ahead)
@@ -111,11 +111,11 @@ struct Shared {
     float* tap = nullptr;                   // DSPARK HOOK: the drafter's features of a call's rows (dspark_tap_bytes)
     model::BatchShared batch;
     std::vector<std::pair<int, void*>> bufs;   // (device, allocation)
-    uint32_t* xch_abort = nullptr;          // tensor parallelism: the exchange's abort word (Exchange), mapped host memory
+    core::PairWords words;                  // tensor parallelism: the cards' exchange words
+    int sessions = 0;                       // the sessions made so far
     ~Shared() {
         prompt.reset();
         cpu.reset();
-        if (xch_abort) cudaFreeHost(xch_abort);
         int dev = 0;
         cudaGetDevice(&dev);
         for (auto [d, p] : bufs) {
@@ -131,14 +131,8 @@ struct Shared {
             const bool ok = alloc_scratch(m, x1, m.card_device(1), false, err);
             cudaSetDevice(m.device());
             if (!ok) return false;
-            void* p = nullptr;
-            if (cudaHostAlloc(&p, 4, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
-                cudaGetLastError();
-                err = "cannot allocate the cards' exchange word";
-                return false;
-            }
-            xch_abort = static_cast<uint32_t*>(p);
-            *(volatile uint32_t*) xch_abort = 0;
+            const int devs[2] = {m.device(), m.card_device(1)};
+            if (!words.init(devs, err)) return false;
         }
         if (!(cpu = CpuExperts::make(m, err)) && !err.empty()) return false;
         void* const st[2] = {streams[0], streams[1]};
@@ -205,8 +199,6 @@ struct Shared {
             x.part_ = f(R * E);
             for (float*& p : x.recv_) p = f(R * E);
             x.o_recv_ = f(R * E);
-            x.xch_ = (uint32_t*) alloc(2 * 4);   // the counts start at 0, as the controllers' counters
-            if (ok && (cudaMemset(x.xch_, 0, 2 * 4) != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess)) ok = false;
             x.hlog_ = f(R * (g.n_vocab - m.head_first(first ? 0 : 1)));
         }
         if (first && m.dspark()) tap = (float*) alloc(dspark_tap_bytes(std::max(kMaxRows, kPromptChunk)));   // DSPARK HOOK
@@ -394,6 +386,7 @@ public:
             if (!sh_->init(m_, st, err)) return false;
             m_.shared() = sh_;
         }
+        const int made = sh_->sessions++;
         static_cast<Scratch&>(*this) = sh_->x;
         lane_[0] = Lane{m_.device(), &sh_->x, stream_, ra_st_, pf_st_, ra_ev_, ra_join_, gs_ev_, pf_ev_, pf_join_, ex_tally_, rec_blobs_, rec_n_};
         lane_[0].vc = &vc_;
@@ -416,7 +409,11 @@ public:
         if (ok) cudaMemsetAsync(ex_tally_, 0, (size_t) expert_pairs() * 4, stream_);
         if (ok) cudaMemsetAsync(rec_n_, 0, (size_t) g_.visits.size() * 4, stream_);
         cudaStreamSynchronize(stream_);
-        return dspark_.init(m_.dspark(), g_, m_.context(), std::max(kMaxRows, kPromptChunk), sh_->tap, m_.flags().diag_dump, err);   // DSPARK HOOK
+        // DSPARK HOOK: a split drafter leaves the second card what the later sessions' caches take there
+        const uint64_t later =
+            tp ? (uint64_t) std::max(m_.sessions() - made - 1, 0) * session_bytes(g_, m_.context(), m_.cache_kv(), m_.cards()) : 0;
+        return dspark_.init(m_.dspark(), g_, m_.context(), std::max(kMaxRows, kPromptChunk), sh_->tap, m_.flags().diag_dump,
+                            tp ? m_.card_device(1) : -1, later, err);
     }
 
     model::Result decode_window(const model::DecodeRequest& r) override {
@@ -778,37 +775,13 @@ public:
         const size_t srun = m_.cache_int8() ? (size_t) positions * kKvHeads * (kHeadDim / 64) * 2 : 0;
         const size_t half_cell = (size_t) kv_heads_local() * kHeadDim * elem();
         const size_t half_scell = (size_t) scale_cell_bytes();
-        std::vector<uint8_t> h0, h1;
         const auto down_single = [](const void* dev, core::ConversationBuffer& to) {
             return to.visit(0, to.size(), [&](uint8_t* p, size_t n, size_t at) {
                 return cudaMemcpy(p, (const uint8_t*) dev + at, n, cudaMemcpyDeviceToHost) == cudaSuccess;
             });
         };
         const auto down_gather = [&](const void* d0, const void* d1, size_t cell_b, core::ConversationBuffer& to) {
-            const size_t half_total = (size_t) positions * cell_b;
-            h0.resize(half_total);
-            h1.resize(half_total);
-            if (cudaMemcpy(h0.data(), d0, half_total, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
-            {
-                OnCard on(m_.card_device(1));
-                if (cudaMemcpy(h1.data(), d1, half_total, cudaMemcpyDeviceToHost) != cudaSuccess) return false;
-            }
-            const size_t full_cell = 2 * cell_b;
-            return to.visit(0, to.size(), [&](uint8_t* p, size_t n, size_t at) {
-                size_t done = 0;
-                while (done < n) {
-                    const size_t pos_b = at + done;
-                    const size_t cell = pos_b / full_cell;
-                    const size_t in_cell = pos_b % full_cell;
-                    const bool hi = in_cell >= cell_b;
-                    const size_t sub = hi ? (in_cell - cell_b) : in_cell;
-                    const size_t take = std::min(n - done, cell_b - sub);
-                    const uint8_t* src = (hi ? h1.data() : h0.data()) + cell * cell_b + sub;
-                    std::memcpy(p + done, src, take);
-                    done += take;
-                }
-                return true;
-            });
+            return split_cells_down(d0, d1, m_.card_device(1), stream_, stream1_, cell_b, positions, to);
         };
         for (size_t slot = 0; slot < vc_.size(); ++slot) {
             const VisitCache& c = vc_[slot];
@@ -854,36 +827,13 @@ public:
         const size_t srun = m_.cache_int8() ? (size_t) positions * kKvHeads * (kHeadDim / 64) * 2 : 0;
         const size_t half_cell = (size_t) kv_heads_local() * kHeadDim * elem();
         const size_t half_scell = (size_t) scale_cell_bytes();
-        std::vector<uint8_t> h0, h1;
         const auto up_single = [&](void* dev, const core::ConversationBuffer& from, size_t nbytes, cudaStream_t st) {
             return from.visit(0, nbytes, [&](const uint8_t* p, size_t n, size_t at) {
                 return cudaMemcpyAsync((uint8_t*) dev + at, p, n, cudaMemcpyHostToDevice, st) == cudaSuccess;
             });
         };
-        const auto up_scatter = [&](void* d0, void* d1, size_t cell_b, const core::ConversationBuffer& from, size_t nbytes) {
-            const size_t half_total = (size_t) positions * cell_b;
-            const size_t full_cell = 2 * cell_b;
-            h0.resize(half_total);
-            h1.resize(half_total);
-            if (!from.visit(0, nbytes, [&](const uint8_t* p, size_t n, size_t at) {
-                    size_t done = 0;
-                    while (done < n) {
-                        const size_t pos_b = at + done;
-                        const size_t cell = pos_b / full_cell;
-                        const size_t in_cell = pos_b % full_cell;
-                        const bool hi = in_cell >= cell_b;
-                        const size_t sub = hi ? (in_cell - cell_b) : in_cell;
-                        const size_t take = std::min(n - done, cell_b - sub);
-                        uint8_t* dst = (hi ? h1.data() : h0.data()) + cell * cell_b + sub;
-                        std::memcpy(dst, p + done, take);
-                        done += take;
-                    }
-                    return true;
-                }))
-                return false;
-            if (cudaMemcpy(d0, h0.data(), half_total, cudaMemcpyHostToDevice) != cudaSuccess) return false;
-            OnCard on(m_.card_device(1));
-            return cudaMemcpy(d1, h1.data(), half_total, cudaMemcpyHostToDevice) == cudaSuccess;
+        const auto up_scatter = [&](void* d0, void* d1, size_t cell_b, const core::ConversationBuffer& from) {
+            return split_cells_up(d0, d1, m_.card_device(1), stream_, stream1_, cell_b, positions, from);
         };
         size_t i = 0;
         for (size_t slot = 0; slot < vc_.size(); ++slot) {
@@ -898,9 +848,9 @@ public:
                     return {model::Status::Error, "inkling2: writing a cache back failed"};
             } else {
                 const VisitCache& c1 = vc1_[slot];
-                if (!up_scatter(c.k, c1.k, half_cell, kv[i].k, run) || !up_scatter(c.v, c1.v, half_cell, kv[i].v, run) ||
-                    (srun && (!up_scatter(c.ks, c1.ks, half_scell, kv[i].k_scale, srun) ||
-                              !up_scatter(c.vs, c1.vs, half_scell, kv[i].v_scale, srun))))
+                if (!up_scatter(c.k, c1.k, half_cell, kv[i].k) || !up_scatter(c.v, c1.v, half_cell, kv[i].v) ||
+                    (srun && (!up_scatter(c.ks, c1.ks, half_scell, kv[i].k_scale) ||
+                              !up_scatter(c.vs, c1.vs, half_scell, kv[i].v_scale))))
                     return {model::Status::Error, "inkling2: writing sharded caches back failed"};
             }
             ++i;
@@ -965,7 +915,7 @@ private:
     // k_ring/v_ring slices and KV slabs are verified finite and readable on both cards.
     model::Result cards_agree(model::Result r) {
         if (!r.ok() || m_.cards() < 2) return r;
-        if (*(volatile const uint32_t*) sh_->xch_abort != 0)
+        if (sh_->words.aborted())
             return {model::Status::Error, "inkling2: tensor parallelism: a card waited too long for the other card's experts' sum"};
         if (!m_.flags().diag_tp_check) return r;
         if (cudaStreamSynchronize(stream1_) != cudaSuccess || cudaStreamSynchronize(stream_) != cudaSuccess)
@@ -1235,7 +1185,7 @@ private:
         ap.g0 = aa.g0 = g0;
         ap.ng = aa.ng = ng;
         ap.kv_stride = aa.kv_stride = ng;
-        if (m_.cards() > 1) aa.sent = x.xch_;   // the output projection below sends the card's share
+        if (m_.cards() > 1) aa.sent = sh_->words.sent(card);   // the output projection below sends the card's share
         const Segments seg = segments(card, v.slot);   // a batch window's: each conversation's caches of this visit
         ap.seg = aa.seg = seg;
         attention_window(ap, aa, rows, c.ring ? (int64_t) g_.window : full_keys, x.att_scr_, k.stream);
@@ -1359,19 +1309,11 @@ private:
                                   x.ex_rows_, k.stream);
         if (on_cpu) sh_->cpu->finish(l, rows, x.ids_, x.ex_rows_, k.ex_tally + (size_t) l * g_.n_expert, k.stream);
         if (m_.cards() > 1)   // the card's experts' sum, here and into the other card's receive buffer, counted as sent
-            moe_combine(x.ex_rows_, x.rw_, rows, g_.n_used, x.part_, k.stream, lane_[1 - card].x->recv_[parity], x.xch_);
+            moe_combine(x.ex_rows_, x.rw_, rows, g_.n_used, x.part_, k.stream, lane_[1 - card].x->recv_[parity], sh_->words.sent(card));
     }
 
     // Tensor parallelism: card `card`'s words of the cards' exchanges (one count of both a visit's exchanges).
-    Exchange exchange_of(int card) const {
-        const Scratch& x = *lane_[card].x;
-        Exchange e;
-        e.sent = x.xch_;
-        e.box = x.xch_ + 1;
-        e.peer_box = lane_[1 - card].x->xch_ + 1;
-        e.abort = sh_->xch_abort;
-        return e;
-    }
+    Exchange exchange_of(int card) const { return sh_->words.of(card); }
 
     // Visit `v`'s end on card `card`: the experts' sum (tensor parallelism: both cards' sums, card 0's first, once the other
     // card's is in: the kernel waits for it, Exchange), the MLP's convolution and the residual into `out`, and into `tap`

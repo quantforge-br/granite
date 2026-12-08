@@ -14,7 +14,7 @@ namespace granite::kernels {
 //
 // Shapes use GGUF order: n_in is the contiguous reduction dimension, n_out is
 // the weight row count, and ncols is the activation column/token count, 1..8
-//. Columns are contiguous: activation column j is x + j * n_in
+// (1..320 for the q8_1 quantizers, native_q8_1_bytes and kNativeI8Row). Columns are contiguous: activation column j is x + j * n_in
 // (its Q8_1 blocks at j * n_in / 32) and output column j is y + j * n_out. See
 // native_mmvq_set_multi_exact for how ncols > 1 relates to ncols == 1.
 // n_in must be a positive multiple of 32 for quantization/Q4_0/Q5_0/Q8_0/IQ4_NL,
@@ -70,6 +70,31 @@ struct Q80Segments {
 };
 void native_q8_0_mmvq_segments(const void* weights, const Q80Segments& seg, int n_in, int ncols, void* stream);
 
+// The int8-row form (kNativeI8Row as a native type): int8 codes [n_out][n_in], then one FP32 scale per row. Each output
+// is the four chains of block dots (blocks kb = c, c + 4, .. for chain c, every block's integer dot times its q8_1
+// scale, accumulated in order) summed as (c0 + c1) + (c2 + c3), then times the row's scale: bitwise the same at every
+// column count, and segments the same as their own calls. n_in a multiple of 256, 1 to 320 columns; past 3 columns
+// the rows and the q8_1 columns 16-byte aligned.
+constexpr int kNativeI8Row = 1001;
+void native_i8row_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
+/// native_swiglu_quantize_q8_1 of gate/up and then native_i8row_mmvq of it in one launch (each block quantizes the
+/// input into its shared memory): the same bits as the two.  1 to 3 columns, n_in a multiple of 512 up to 8192.
+bool native_i8row_swiglu_down_supported(int n_in, int ncols, const void* weights);
+void native_i8row_swiglu_down(const float* gate, const float* up, const void* weights, float* y, int n_in, int n_out,
+                              int ncols, void* stream);
+/// Up to 3 int8-row matrices of one input (each its own allocation, 16-byte aligned) in one launch where the columns are
+/// at most 3 and n_in a multiple of 512, else a native_i8row_mmvq each: the same bits as native_i8row_mmvq either way.
+struct I8RowMat {
+    const void* w;
+    float* y;
+    int n_out;
+};
+void native_i8row_mmvq_multi(const I8RowMat* mats, int n, const void* x_q8_1, int n_in, int ncols, void* stream);
+/// Up to 3 row ranges of one int8-row matrix of `total_rows` rows (its scales after all of them), each with its own
+/// input and output (ld 0 or n_out, no y2): the same bits as each range's own native_i8row_mmvq.
+void native_i8row_mmvq_segments(const void* weights, int total_rows, const Q80Segments& seg, int n_in, int ncols,
+                                void* stream);
+
 // native_q8_0_mmvq at one column with the weights read cache-streaming (first in line for L2 eviction): for a
 // matrix read once per use, so it does not push out what the kernels around it read again. The same bits.
 void native_q8_0_mmvq_stream(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, void* stream);
@@ -117,7 +142,7 @@ void native_iq4_nl_mmvq(const void* weights, const void* x_q8_1, float* y,
 
 // Storage/dispatch helpers take stable GGML type IDs, avoiding a ggml runtime
 // dependency in the engine: Q4_0=2, Q5_0=6, Q8_0=8, Q3_K=11, Q4_K=12, Q5_K=13,
-// Q6_K=14, IQ4_NL=20, IQ4_XS=23, Q2_0=42. Unsupported IDs throw in the byte-count
+// Q6_K=14, IQ4_NL=20, IQ4_XS=23, Q2_0=42, and kNativeI8Row. Unsupported IDs throw in the byte-count
 // and launch helpers; only the
 // capability query returns false.
 bool native_mmvq_supported(int ggml_type) noexcept;

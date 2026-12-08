@@ -6,7 +6,7 @@ The build commands are in the [README](../README.md). Requirements: [platforms](
 
 - `src/`, `include/`: the engine (`granite`, `granite-bench`, `granite-probe`, `granite-vision`).
 - `serve/`: the Python server with the OpenAI and Anthropic API and the stats page.
-- `tools/`: the converter (`tools/convert/convert.py`), the `.granite` reader (`model_file.py`), the gate-row report and diff
+- `tools/`: the converter (`tools/convert/convert.py`; `gptq_pack.py` swaps a pack's experts and head for a GPTQ checkpoint's), the `.granite` reader (`model_file.py`; `model_file.py verify FILE` checks every section against its SHA-256), the gate-row report and diff
   (`ppl_gate.py --report`, `--diff`) and the tokenizer.
 - `tests/`: parity and unit tests. `data/`: expert profiles (`data/profiles`) and benchmark fixtures (`data/bench`).
 
@@ -17,9 +17,10 @@ The build fetches nothing. The ggml and llama.cpp parts granite uses (quantizati
 
 ## Models in the build
 
-granite builds one model, Inkling 2 Mini (architecture id `inkling2`). `-DGRANITE_MODELS` is a semicolon list of architecture ids,
-or `all`; the default is `inkling2`. An unknown id or an empty list stops the configure and names the valid ids. A pack of any
-other architecture fails at load: no model adapter is registered for it.
+granite builds Inkling 2 Mini (architecture id `inkling2`) and, experimental, Qwen4-35B-A3B (`qwen4exp`). `-DGRANITE_MODELS`
+is a semicolon list of architecture ids, or `all`; the default is `inkling2`. An unknown id or an empty list stops the
+configure and names the valid ids. A pack of an architecture the build left out fails at load: no model adapter is
+registered for it.
 
 ## Tests
 

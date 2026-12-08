@@ -11,7 +11,8 @@
 //   - Register prefetch of next 32-key chunk overlapped with current chunk's HMMA compute
 //   - S = Q K^T on mma.sync.m16n8k16 (FP16 in, FP32 acc), O = O * alpha + P V on mma.sync.m16n8k16 (FP16 P/V, FP32 acc)
 //   - Branchless E4M3 FP8 unpack via bit-shift + non-FTZ HMUL2 (2^8)
-//   - KvInt8 g64 dequant (int8 * per-64-dim FP16 scale) ready for --kv int8
+//   - KvInt8 g64 dequant (int8 * per-64-dim FP16 scale) in fp16 arithmetic, the halves of the fp32 product rounded once
+//   - KvInt8 keeps a chunk's scores and probabilities in the K tile: 4 blocks/SM at up to 5 rows, 3 at up to 8
 //   - Combine kernel merges slices with per-query sink, sigmoid gate, and q8_1 epilogue.
 #include "e4m3_fast.cuh"
 #include "granite/kernels/pdl.hpp"
@@ -37,7 +38,8 @@ constexpr int kWarps = 4;
 constexpr int kThreads = kWarps * 32;        // 128 threads/block
 constexpr int kChunk = 32;                   // 32 keys per HMMA tile
 constexpr int kGroup = kHeads / kKvHeads;    // 3 query heads per KV head
-constexpr int kMaxSplits = 64;
+constexpr int kMaxSplits = 61;               // one value for every width (a row's slices may not depend on T); a
+                                             // card's four groups of splits fit one resident wave of the 5-row kernel
 constexpr int kLd = kHeadDim + 8;            // 136 halves: ldmatrix without bank conflicts
 constexpr float kLog2e = 1.4426950408889634f;
 
@@ -113,15 +115,32 @@ struct StageGroup {
     const uint16_t* vsb;
 };
 
-template <int kMTiles>
+// Scores packed into the K tile (KvInt8): S = Q K^T has warp w read only K rows [8w, 8w + 8), so the warp overwrites
+// them with its own scores once its products are done, and the next commit() comes after a barrier. Warp w's region
+// holds a 48-byte slot per query row: the fp32 scores of keys [8w, 8w + 8), then their fp16 probabilities (one ldmatrix
+// row). The 12-word slot stride keeps ldmatrix conflict free, the 8-word skew between regions a row's 32 score reads.
+constexpr int kKeysWarp = kChunk / kWarps;
+constexpr int kSlotBytes = 48;
+constexpr int kRegionSkew = 32;
+constexpr int kRegionStride = kKeysWarp * kLd * 2 + kRegionSkew;
+static_assert((kWarps - 1) * kRegionSkew + 32 * kSlotBytes <= kKeysWarp * kLd * 2,
+              "a warp's slots for 32 query rows stay inside its own 8 K rows");
+
+// A tile the block owns, or an empty member when it lives elsewhere.
+template <int kId>
+struct NoTile {};
+template <bool kOwn, class T, int kId>
+using TileIf = std::conditional_t<kOwn, T, NoTile<kId>>;
+
+template <int kMTiles, bool kPacked>
 struct SmemMma {
     static constexpr int M = kMTiles * 16;
     static constexpr int R = kMaxRowsBlock<kMTiles>;
     __half qs[M][kLd];
     __half ks[kChunk][kLd];
     __half vs[kChunk][kLd];
-    float ss[M][kChunk + 1];
-    __half ps[M][kChunk + 8];
+    [[no_unique_address]] TileIf<!kPacked, float[M][kChunk + 1], 0> ss;
+    [[no_unique_address]] TileIf<!kPacked, __half[M][kChunk + 8], 1> ps;
     float rs[M][kRel];
     float rm[M], rl[M], ra[M];
     RowSlice rk[R];
@@ -175,15 +194,22 @@ __device__ __forceinline__ uint4 e4m3x8_to_h2x4(uint2 u) {
     return out;
 }
 
-// Dequantize 8 int8 codes (uint2) * fp16 scale into 8 fp16 values (uint4).
+// Two int8 codes of x (bytes picked by sel, sign bit already flipped) times a fp16 scale, as a half2: code + 128 in the
+// low mantissa of 1024.0 is 1152 + code exactly, minus 1152 is the code, and one HMUL2 rounds code * scale once.
+__device__ __forceinline__ uint32_t i8x2_scaled(uint32_t x, uint32_t sel, __half2 sc) {
+    const uint32_t w = __byte_perm(x, 0x64646464u, sel);
+    const __half2 v = __hsub2(*reinterpret_cast<const __half2*>(&w), __half2half2(__ushort_as_half((unsigned short) 0x6480u)));
+    const __half2 r = __hmul2(v, sc);
+    return *reinterpret_cast<const uint32_t*>(&r);
+}
+
+// Dequantize 8 int8 codes (uint2) * fp16 scale into 8 fp16 values (uint4), in fp16 arithmetic: the same halves as
+// rounding the fp32 product (exact: 8 x 11 significant bits), checked for every code and every scale bit pattern.
 __device__ __forceinline__ uint4 i8x8_to_h2x4(uint2 u, uint16_t sc_h16) {
-    const float sc = __half2float(__ushort_as_half(sc_h16));
-    int8_t b[8];
-    *reinterpret_cast<uint2*>(b) = u;
-    __half2 h[4];
-#pragma unroll
-    for (int e = 0; e < 4; ++e) h[e] = __floats2half2_rn((float) b[2 * e] * sc, (float) b[2 * e + 1] * sc);
-    return *reinterpret_cast<const uint4*>(h);
+    const __half2 sc = __half2half2(__ushort_as_half(sc_h16));
+    const uint32_t x0 = u.x ^ 0x80808080u, x1 = u.y ^ 0x80808080u;
+    return make_uint4(i8x2_scaled(x0, 0x4140u, sc), i8x2_scaled(x0, 0x4342u, sc), i8x2_scaled(x1, 0x4140u, sc),
+                      i8x2_scaled(x1, 0x4342u, sc));
 }
 
 // kMode: 0 = FP16, 1 = FP8 E4M3, 2 = KvInt8 g64.
@@ -191,13 +217,14 @@ template <int kMode, int kMTiles, int kMinBlocks>
 __global__ void __launch_bounds__(kThreads, kMinBlocks)
     attn_split_mma_kernel(AttnArgs a, int rows, int z, float* __restrict__ part_ml, float* __restrict__ part_acc) {
     constexpr bool kEightBit = (kMode != 0);
+    constexpr bool kPacked = (kMode == 2);
     constexpr int R = kMaxRowsBlock<kMTiles>;
     constexpr int M = kMTiles * 16;
     constexpr int NT = kHeadDim / 32;   // 4 N-tiles of 8 dims per warp
     constexpr int NI = (kChunk * kHeadDim / 8) / kThreads;   // 4 x 8-element groups per thread
     static_assert(NI == 4, "kChunk=32, kHeadDim=128, kThreads=128 -> 4 loads per thread");
 
-    __shared__ __align__(16) SmemMma<kMTiles> sm;
+    __shared__ __align__(16) SmemMma<kMTiles, kPacked> sm;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, c = lane & 3;
     const int r0 = (int) blockIdx.x * R;
     const int n_rows = min(R, rows - r0);
@@ -263,10 +290,28 @@ __global__ void __launch_bounds__(kThreads, kMinBlocks)
         sm.rl[tid] = 0.f;
         sm.ra[tid] = 1.f;
     }
-    for (int idx = tid; idx < (M - M_act) * kChunk; idx += kThreads) {
-        const int m = M_act + idx / kChunk, cc = idx - (m - M_act) * kChunk;
-        sm.ps[m][cc] = __float2half_rn(0.f);
+    if constexpr (!kPacked) {
+        for (int idx = tid; idx < (M - M_act) * kChunk; idx += kThreads) {
+            const int m = M_act + idx / kChunk, cc = idx - (m - M_act) * kChunk;
+            sm.ps[m][cc] = __float2half_rn(0.f);
+        }
+    } else {
+        // commit() never writes a K row's 8 pad halves, and some padding rows' probability slots lie on them: zero
+        // them once so every byte the PV ldmatrix reads is defined (compute-sanitizer initcheck on shared memory).
+        if (tid < kChunk) *reinterpret_cast<uint4*>(&sm.ks[tid][kHeadDim]) = make_uint4(0u, 0u, 0u, 0u);
     }
+    // Packed, the padding rows' probabilities are whatever the K tile holds: an MMA row only feeds its own output row,
+    // and padding rows are never written out.
+    unsigned char* const slots = reinterpret_cast<unsigned char*>(&sm.ks[0][0]);
+    const auto score_slot = [&](int m, int w) { return slots + w * kRegionStride + m * kSlotBytes; };
+    const auto score_at = [&](int m, int key) -> float& {
+        if constexpr (kPacked) return *reinterpret_cast<float*>(score_slot(m, key >> 3) + 4 * (key & 7));
+        else return sm.ss[m][key];
+    };
+    const auto prob_at = [&](int m, int key) -> __half* {
+        if constexpr (kPacked) return reinterpret_cast<__half*>(score_slot(m, key >> 3) + 32) + (key & 7);
+        else return &sm.ps[m][key];
+    };
 
     float acc[kMTiles][NT][4];
 #pragma unroll
@@ -340,20 +385,41 @@ __global__ void __launch_bounds__(kThreads, kMinBlocks)
             if (t + 1 < st.passes) fetch(st, (chunk_id + 1) * kChunk, key_hi_g);
 
             // S = Q K^T: warp w computes keys [8*w .. 8*w + 7] for all kMTiles.
+            if constexpr (kPacked) {
+                float s4[kMTiles][4];
 #pragma unroll
-            for (int mt = 0; mt < kMTiles; ++mt) {
-                float s4[4] = {0.f, 0.f, 0.f, 0.f};
+                for (int mt = 0; mt < kMTiles; ++mt) {
+                    s4[mt][0] = s4[mt][1] = s4[mt][2] = s4[mt][3] = 0.f;
 #pragma unroll
-                for (int k = 0; k < kHeadDim; k += 16) {
-                    unsigned a0, a1, a2, a3, b0, b1;
-                    ldsm_x4(a0, a1, a2, a3, &sm.qs[mt * 16 + (lane & 15)][k + (lane >> 4) * 8]);
-                    ldsm_x2(b0, b1, &sm.ks[warp * 8 + (lane & 7)][k + ((lane >> 3) & 1) * 8]);
-                    mma16816(s4, a0, a1, a2, a3, b0, b1);
+                    for (int k = 0; k < kHeadDim; k += 16) {
+                        unsigned a0, a1, a2, a3, b0, b1;
+                        ldsm_x4(a0, a1, a2, a3, &sm.qs[mt * 16 + (lane & 15)][k + (lane >> 4) * 8]);
+                        ldsm_x2(b0, b1, &sm.ks[warp * 8 + (lane & 7)][k + ((lane >> 3) & 1) * 8]);
+                        mma16816(s4[mt], a0, a1, a2, a3, b0, b1);
+                    }
                 }
-                sm.ss[mt * 16 + g][warp * 8 + 2 * c] = s4[0];
-                sm.ss[mt * 16 + g][warp * 8 + 2 * c + 1] = s4[1];
-                sm.ss[mt * 16 + g + 8][warp * 8 + 2 * c] = s4[2];
-                sm.ss[mt * 16 + g + 8][warp * 8 + 2 * c + 1] = s4[3];
+                __syncwarp();   // the warp's K rows are read; its slots take their place
+#pragma unroll
+                for (int mt = 0; mt < kMTiles; ++mt) {
+                    *reinterpret_cast<float2*>(score_slot(mt * 16 + g, warp) + 8 * c) = make_float2(s4[mt][0], s4[mt][1]);
+                    *reinterpret_cast<float2*>(score_slot(mt * 16 + g + 8, warp) + 8 * c) = make_float2(s4[mt][2], s4[mt][3]);
+                }
+            } else {
+#pragma unroll
+                for (int mt = 0; mt < kMTiles; ++mt) {
+                    float s4[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+                    for (int k = 0; k < kHeadDim; k += 16) {
+                        unsigned a0, a1, a2, a3, b0, b1;
+                        ldsm_x4(a0, a1, a2, a3, &sm.qs[mt * 16 + (lane & 15)][k + (lane >> 4) * 8]);
+                        ldsm_x2(b0, b1, &sm.ks[warp * 8 + (lane & 7)][k + ((lane >> 3) & 1) * 8]);
+                        mma16816(s4, a0, a1, a2, a3, b0, b1);
+                    }
+                    sm.ss[mt * 16 + g][warp * 8 + 2 * c] = s4[0];
+                    sm.ss[mt * 16 + g][warp * 8 + 2 * c + 1] = s4[1];
+                    sm.ss[mt * 16 + g + 8][warp * 8 + 2 * c] = s4[2];
+                    sm.ss[mt * 16 + g + 8][warp * 8 + 2 * c + 1] = s4[3];
+                }
             }
             __syncthreads();
 
@@ -363,7 +429,7 @@ __global__ void __launch_bounds__(kThreads, kMinBlocks)
                 const int slot = m / kGroup;
                 const bool active = sm.grp[slot] == qg && chunk_id < sm.rk[slot].sc_hi;
                 if (!active) {
-                    sm.ps[m][lane] = __float2half_rn(0.f);
+                    *prob_at(m, lane) = __float2half_rn(0.f);
                     if (lane == 0) sm.ra[m] = 1.f;
                     continue;
                 }
@@ -373,7 +439,7 @@ __global__ void __launch_bounds__(kThreads, kMinBlocks)
                 const bool valid = pos >= rlo && pos <= rp;
                 float sc = -INFINITY;
                 if (valid) {
-                    sc = sm.ss[m][lane] * a.scale;
+                    sc = score_at(m, lane) * a.scale;
                     if (near) {
                         const int dist = rp - pos;
                         if (dist < kExtent) {
@@ -388,7 +454,7 @@ __global__ void __launch_bounds__(kThreads, kMinBlocks)
                 const float mold = sm.rm[m];
                 const float mnew = fmaxf(mold, mx);
                 const float p = (sc == -INFINITY) ? 0.f : exp2f((sc - mnew) * kLog2e);
-                sm.ps[m][lane] = __float2half_rn(p);
+                *prob_at(m, lane) = __float2half_rn(p);
                 const float lsum = warp_sum(p);
                 if (lane == 0) {
                     const float alpha = (mold == -INFINITY) ? 0.f : exp2f((mold - mnew) * kLog2e);
@@ -413,7 +479,8 @@ __global__ void __launch_bounds__(kThreads, kMinBlocks)
 #pragma unroll
                 for (int kk = 0; kk < kChunk; kk += 16) {
                     unsigned a0, a1, a2, a3;
-                    ldsm_x4(a0, a1, a2, a3, &sm.ps[mt * 16 + (lane & 15)][kk + (lane >> 4) * 8]);
+                    if constexpr (kPacked) ldsm_x4(a0, a1, a2, a3, prob_at(mt * 16 + (lane & 15), kk + (lane >> 4) * 8));
+                    else ldsm_x4(a0, a1, a2, a3, &sm.ps[mt * 16 + (lane & 15)][kk + (lane >> 4) * 8]);
 #pragma unroll
                     for (int n = 0; n < NT; ++n) {
                         unsigned b0, b1;
@@ -538,8 +605,8 @@ void attention_decode(const AttnArgs& a, int rows, int64_t max_keys, void* scrat
         throw std::runtime_error("inkling2 attention_decode: rows > kDecodeRows with batch segments");
     const bool i8 = a.seg.at.n > 0 ? (a.seg.c[0].k_scale != nullptr) : (a.k_scale != nullptr);
     if (i8) {
-        if (rows <= 5) launch_split_mma<2, 1, 3>(a, rows, z, part_ml, part_acc, s);
-        else launch_split_mma<2, 2, 2>(a, rows, z, part_ml, part_acc, s);
+        if (rows <= 5) launch_split_mma<2, 1, 4>(a, rows, z, part_ml, part_acc, s);
+        else launch_split_mma<2, 2, 3>(a, rows, z, part_ml, part_acc, s);
     } else if (a.fp8) {
         if (rows <= 5) launch_split_mma<1, 1, 3>(a, rows, z, part_ml, part_acc, s);
         else launch_split_mma<1, 2, 2>(a, rows, z, part_ml, part_acc, s);

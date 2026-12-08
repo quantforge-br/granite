@@ -108,6 +108,10 @@ class Budget(unittest.TestCase):
         self.assertEqual(self.kw(reasoning_budget=-1, chat_template_kwargs={"enable_thinking": False}),
                          {"enable_thinking": False})
         self.assertEqual(self.kw(reasoning_budget=-1, reasoning_effort="none"), {"enable_thinking": False})
+        # the top-level switch, and chat_template_kwargs.thinking over chat_template_kwargs.enable_thinking
+        self.assertEqual(self.kw(enable_thinking=False, reasoning_effort="high"), {"enable_thinking": False})
+        self.assertEqual(self.kw(chat_template_kwargs={"thinking": False}), {"enable_thinking": False})
+        self.assertEqual(self.kw(chat_template_kwargs={"thinking": True, "enable_thinking": False}), {})
         # a named level beats the one a budget implies; the template kwarg beats the top-level field
         self.assertEqual(self.kw(reasoning_budget=-1, reasoning_effort="low"), {"reasoning_effort": "low"})
         self.assertEqual(self.kw(reasoning_effort="low", chat_template_kwargs={"reasoning_effort": "medium"}),

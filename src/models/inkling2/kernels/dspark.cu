@@ -631,6 +631,37 @@ __global__ void __launch_bounds__(256) split_rnn_kernel(const uint16_t* __restri
     }
 }
 
+// ---- a full layer's heads split between the cards ------------------------------------------------------------------------
+
+// Block (row, matrix): the row split into its halves (kJoin false) or joined from them, 16 bytes a thread a step.
+template <bool kJoin>
+__global__ void __launch_bounds__(256) halves_kernel(DsHalves h) {
+    const int m = blockIdx.y;
+    const int64_t r = blockIdx.x;
+    const int w4 = h.width[m] / 4, h4 = w4 / 2;
+    float4* whole = reinterpret_cast<float4*>(h.whole[m]) + r * w4;
+    float4* front = reinterpret_cast<float4*>(h.front[m]) + r * h4;
+    float4* back = reinterpret_cast<float4*>(h.back[m]) + r * h4;
+    for (int i = threadIdx.x; i < w4; i += 256) {
+        float4* part = i < h4 ? front + i : back + (i - h4);
+        if (kJoin) whole[i] = *part;
+        else *part = whole[i];
+    }
+}
+
+void halves(const DsHalves& h, int rows, bool join, void* stream) {
+    const auto aligned = [](const float* p) { return p && ((uintptr_t) p & 15) == 0; };
+    if (h.n < 1 || h.n > kDsHalvesMax) throw std::runtime_error("inkling2 dspark halves: 1 to 3 matrices");
+    for (int m = 0; m < h.n; ++m)
+        if (h.width[m] <= 0 || h.width[m] % 8 || !aligned(h.whole[m]) || !aligned(h.front[m]) || !aligned(h.back[m]))
+            throw std::runtime_error("inkling2 dspark halves: widths of a multiple of 8 and 16-byte aligned rows");
+    if (rows <= 0) return;
+    const dim3 grid((unsigned) rows, (unsigned) h.n);
+    if (join) halves_kernel<true><<<grid, 256, 0, (cudaStream_t) stream>>>(h);
+    else halves_kernel<false><<<grid, 256, 0, (cudaStream_t) stream>>>(h);
+    check(join ? "halves join" : "halves split");
+}
+
 }  // namespace
 
 void dspark_mix(const float* tap, int64_t tap_stride, int rows, const DsMixArgs& a, float* out, int64_t out_stride,
@@ -727,5 +758,9 @@ void dspark_split_rnn(const uint16_t* w, uint16_t* w_sp, uint16_t* w_h, uint16_t
     split_rnn_kernel<<<kDsRnn, 256, 0, (cudaStream_t) stream>>>(w, w_sp, w_h, w_f);
     check("split");
 }
+
+void dspark_halves_split(const DsHalves& h, int rows, void* stream) { halves(h, rows, false, stream); }
+
+void dspark_halves_join(const DsHalves& h, int rows, void* stream) { halves(h, rows, true, stream); }
 
 }  // namespace granite::models::inkling2

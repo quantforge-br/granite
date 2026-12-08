@@ -148,6 +148,8 @@ By Ian Ranson and the Infernix contributors.
 
 The int8 prompt-attention kernel adapts ideas and code from Infernix (src/ops/qsa/qsa_prompt.cu): the
 per-warp 16-cell tiles with one merge, the k-step query ordering, and the exact int8 widening to FP16.
+The chunked gated delta rule in src/kernels/cuda/gdn_prompt.cu adapts the Infernix chunked formulation
+(src/ops/linear_attention/gated_delta_net/chunked/).
 The GDN a/b projection with fused gating in src/kernels/cuda/dense_ops.cu (gdn_gating_proj) adapts Infernix's
 bf16_gdn_gating_proj_gemm_mma (src/ops/gdn_gating_proj/bf16/bf16_gdn_gating_proj_gemm_mma.cuh, bf16_gdn_gating_proj_kernels.cu):
 the a and b rows of one head held together so the gates apply in the epilogue, BF16 mma with a split K reduced before the gates.
@@ -379,6 +381,34 @@ execution (commit 13ebb92f6f) as the reference design, not its code: the DFlash 
 (target-layer feature taps, the projected context K/V window, the non-causal draft block, top-k candidates and
 the candidate-path selection that picks the proposed tokens), the gated attention and the GDN output gate.
 Licensed under the Apache License, Version 2.0, reproduced above.
+
+The int8 W8A8 prompt GEMM in src/prefill/i8_gemm.cu adapts ninfer's row-scaled A8 TMA GEMM
+(src/ops/linear/kernels/fp8/fp8_a8_tma_mma.cuh, fp8_a8_mma_common.cuh, fp8_schedule.cuh) to the int8 tensor cores, here
+with cp.async stages in place of TMA. Licensed under the Apache License, Version 2.0, reproduced above.
+
+The GDN prompt recurrence in src/kernels/cuda/gdn_prompt.cu (gdn_chunk_kernel, pick_stripe) adapts ninfer's
+src/ops/linear_attention/gated_delta_net/recurrence/rtx5090/chunk_recurrence.cuh (the producer warp and mbarrier
+ring, the warp-local state with movmatrix transposes) and recurrence/rtx5090/plan.cpp (the stripe-width cost model),
+and its per key head prepare follows recurrence/rtx5090/chunk_prepare.cuh. Licensed under the Apache License,
+Version 2.0, reproduced above.
+
+The Qwen4 prompt path's BF16 indexer block scorer (block_scores_bf16_kernel in
+src/models/qwen4exp/kernels/qsa_select.cu) adapts ninfer's src/ops/softmax_attention/qsa/indexer/score.cuh
+(indexer_score_tile). Licensed under the Apache License, Version 2.0, reproduced above.
+
+The Qwen4 prompt path's attention over the union of eight rows' selections (union_kernel and union_attn_kernel in
+src/models/qwen4exp/kernels/qsa_prompt_attn.cu) adapts ninfer's
+src/ops/softmax_attention/qsa/sparse_gqa/rtx5090/block_union.cu (qsa_shared_kv) with its staging helpers
+(sparse_gqa/tile.cuh, cache.cuh) and softmax (sparse_gqa/compact.cuh), through Basalt's qsa_prompt_union.cu. Licensed
+under the Apache License, Version 2.0, reproduced above.
+
+================================================================================
+Qwen4 chat encoding (https://huggingface.co/Qwen/Qwen4-35B-A3B), Apache License 2.0
+By the Qwen team.
+================================================================================
+
+The chat encoder in serve/models/qwen4_encoding.py is vendored from the model repository's encoding_qwen4.py (the
+tokenizer-dependent parts pruned). Licensed under the Apache License, Version 2.0, reproduced above.
 
 ================================================================================
 FFmpeg (https://ffmpeg.org), declarations in include/granite/vision/ffmpeg_abi.hpp

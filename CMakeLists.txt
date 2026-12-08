@@ -130,7 +130,7 @@ target_link_libraries(artifact INTERFACE platform warnings)
 # `model` is the registry and the adapter interface (shared code may use it). Each model is its own library under
 # src/models/<arch>/; `models` is the composition root that registers them. tools/check_model_layering.sh keeps
 # shared code from including src/models and models from including each other.
-add_library(model STATIC src/model/registry.cpp src/model/start.cpp src/model/batch_check.cpp)
+add_library(model STATIC src/model/registry.cpp src/model/start.cpp src/model/batch_check.cpp src/model/draft_flags.cpp)
 target_compile_definitions(model PRIVATE GRANITE_KNOWN_MODELS="${_granite_known}" GRANITE_BUILT_MODELS="${_granite_built}")
 target_include_directories(model PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(model PUBLIC artifact warnings)
@@ -209,6 +209,48 @@ if(BUILD_TESTING)
 endif()
 endif()
 
+if(GRANITE_MODEL_QWEN4EXP)
+set(_q4k src/models/qwen4exp/kernels)
+add_library(qwen4exp_kernels STATIC
+  ${_q4k}/hc_read.cu ${_q4k}/hc_prompt.cu ${_q4k}/bf16_gemm.cu ${_q4k}/gr.cu ${_q4k}/window_inputs.cu
+  ${_q4k}/gdn_commit.cu
+  ${_q4k}/native_qsa.cu ${_q4k}/native_rope.cu ${_q4k}/native_qsa_indexer.cu ${_q4k}/qsa_dec_fused.cu
+  ${_q4k}/qsa_select.cu ${_q4k}/qsa_dec_attn.cu ${_q4k}/qsa_prompt_attn.cu ${_q4k}/kv_q8.cu
+  ${_q4k}/native_router.cu ${_q4k}/resident_plan.cu ${_q4k}/shared_expert.cu ${_q4k}/native_moe.cu ${_q4k}/dense_w8a8.cu
+  ${_q4k}/ple.cpp ${_q4k}/ple_dev.cu ${_q4k}/native_ple_postops.cu)
+target_include_directories(qwen4exp_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
+target_link_libraries(qwen4exp_kernels PUBLIC kernels core ${_gpu_runtime_target})
+# the arithmetic contract each kernel's parity was taken under
+set_source_files_properties(${_q4k}/native_qsa.cu ${_q4k}/native_rope.cu ${_q4k}/native_qsa_indexer.cu ${_q4k}/qsa_dec_fused.cu
+  ${_q4k}/native_router.cu ${_q4k}/native_moe.cu ${_q4k}/native_ple_postops.cu
+  PROPERTIES COMPILE_OPTIONS "--use_fast_math")
+add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwen4exp/pack.cpp src/models/qwen4exp/model.cpp
+  src/models/qwen4exp/session.cpp src/models/qwen4exp/ngram.cpp src/models/qwen4exp/dflash2.cpp
+  src/models/qwen4exp/prompt.cpp)
+target_include_directories(model_qwen4exp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
+target_link_libraries(model_qwen4exp PUBLIC model tokenizer engine_session qwen4exp_kernels i8_gemm window_gemm mmq kernels core ${_gpu_runtime_target})
+if(BUILD_TESTING)
+  foreach(_t hc hc_prompt bf16_gemm qsa ffn gdn)
+    add_executable(qwen4exp_${_t}_parity ${_q4k}/${_t}_parity.cpp)
+    target_include_directories(qwen4exp_${_t}_parity PRIVATE ${_gpu_include_directories})
+    target_link_libraries(qwen4exp_${_t}_parity PRIVATE qwen4exp_kernels kernels ${_gpu_runtime_target})
+    granite_gpu_test(NAME qwen4exp_${_t}_parity COMMAND qwen4exp_${_t}_parity)
+    set_tests_properties(qwen4exp_${_t}_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  endforeach()
+  add_executable(qwen4exp_ple_parity ${_q4k}/ple_parity.cpp src/models/qwen4exp/ngram.cpp)
+  target_include_directories(qwen4exp_ple_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
+  target_link_libraries(qwen4exp_ple_parity PRIVATE qwen4exp_kernels kernels core ${_gpu_runtime_target})
+  granite_gpu_test(NAME qwen4exp_ple_parity COMMAND qwen4exp_ple_parity)
+  set_tests_properties(qwen4exp_ple_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  # the pack as the loader reads it (skipped without the model file)
+  add_executable(qwen4exp_pack_test src/models/qwen4exp/pack_test.cpp src/models/qwen4exp/pack.cpp)
+  target_include_directories(qwen4exp_pack_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(qwen4exp_pack_test PRIVATE core ${_gpu_runtime_target})
+  granite_cpu_test(NAME qwen4exp_pack_test COMMAND qwen4exp_pack_test ${CMAKE_CURRENT_SOURCE_DIR}/models/Qwen4-35B-A3B-NVFP4.granite)
+  set_tests_properties(qwen4exp_pack_test PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+endif()
+
 
 
 # The composition root links the built models and sees their ids (GRANITE_MODEL_<ARCH>) and the registration list.
@@ -274,7 +316,7 @@ endif()
 # Defined in cmake/platform.cmake, included above with `warnings`.
 
 # ---- core (GPU runtime) ---------------------------------------------
-add_library(core STATIC src/core/device.cu src/core/ram_load.cpp src/core/vmm.cpp src/core/elastic_array.cpp src/core/graph.cpp src/core/loader.cpp
+add_library(core STATIC src/core/device.cu src/core/stage_clock.cu src/core/card_pair.cpp src/core/ram_load.cpp src/core/vmm.cpp src/core/elastic_array.cpp src/core/graph.cpp src/core/loader.cpp src/core/weights.cpp
                              src/core/checkpoint_transfer.cpp)
 target_include_directories(core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 # The selected runtime is PUBLIC because graph.cpp is a HOST translation unit that calls cudaGraphLaunch and
@@ -299,11 +341,29 @@ add_library(kernels STATIC src/kernels/cuda/sampler.cu
                         src/kernels/cuda/gqa_attn.cu
                         src/kernels/cuda/nvfp4_planes.cu
                         src/kernels/cuda/router.cu
-                        src/kernels/cuda/row_norm.cu)
+                        src/kernels/cuda/row_norm.cu
+                        src/kernels/cuda/gdn_window.cu
+                        src/kernels/cuda/gdn_commit.cu
+                        src/kernels/cuda/gdn_prompt.cu
+                        src/kernels/cuda/expert_halves.cpp
+                        src/kernels/cuda/pair_sum.cu)
 target_link_libraries(kernels PUBLIC core artifact)
 # Match the pinned llama.cpp CUDA arithmetic contract for these kernels only.
 set_source_files_properties(src/kernels/cuda/native_mmvq.cu src/kernels/cuda/native_bf16.cu
     PROPERTIES COMPILE_OPTIONS "--use_fast_math")
+
+# The int8 prompt GEMM: per-token int8 activations times per-row int8 weights. Its own library, without fast math: the
+# activation scale's amax / 127 is an exact division.
+add_library(i8_gemm STATIC src/prefill/i8_gemm.cu)
+target_include_directories(i8_gemm PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(i8_gemm PUBLIC ${_gpu_runtime_target})
+if(BUILD_TESTING)
+  # every route (gemv, the tile shapes, split-K, stream-K) bitwise against a CPU reference and across token counts
+  add_executable(i8_gemm_test tests/prefill/i8_gemm_test.cu)
+  target_link_libraries(i8_gemm_test PRIVATE i8_gemm ${_gpu_runtime_target})
+  granite_gpu_test(NAME i8_gemm_test COMMAND i8_gemm_test)
+  set_tests_properties(i8_gemm_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+endif()
 
 # ---- engine -----------------------------------------------------
 # The COMPOSED layer lives here and not in `core`, because it calls kernels and `kernels`
@@ -530,6 +590,18 @@ add_executable(p2p_exchange_test tests/kernels/p2p_exchange_test.cu)
 target_link_libraries(p2p_exchange_test PRIVATE ${_gpu_runtime_target})
 granite_gpu_test(NAME p2p_exchange_test COMMAND p2p_exchange_test)
 set_tests_properties(p2p_exchange_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+# the two cards' sum (pair_sum): every sum bit for bit on both cards, launched and from a graph, and the abort word
+add_executable(pair_sum_test tests/kernels/pair_sum_test.cu)
+target_link_libraries(pair_sum_test PRIVATE kernels ${_gpu_runtime_target})
+granite_gpu_test(NAME pair_sum_test COMMAND pair_sum_test)
+set_tests_properties(pair_sum_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+# the int8-row matrices (codes, then a scale per row) against a CPU dot, and every column count, the multi-matrix and
+# the segment launches bitwise their own calls
+add_executable(native_i8row_parity tests/kernels/native_i8row_parity.cpp)
+target_include_directories(native_i8row_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(native_i8row_parity PRIVATE kernels ${_gpu_runtime_target})
+granite_gpu_test(NAME native_i8row_parity COMMAND native_i8row_parity)
+set_tests_properties(native_i8row_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 add_executable(gqa_attn_parity tests/kernels/gqa_attn_parity.cpp)
 target_link_libraries(gqa_attn_parity PRIVATE kernels ${_gpu_runtime_target})
 granite_gpu_test(NAME gqa_attn_parity COMMAND gqa_attn_parity)
@@ -539,6 +611,12 @@ add_executable(gqa_far_parity tests/kernels/gqa_far_parity.cpp)
 target_link_libraries(gqa_far_parity PRIVATE kernels ${_gpu_runtime_target})
 granite_gpu_test(NAME gqa_far_parity COMMAND gqa_far_parity)
 set_tests_properties(gqa_far_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+# the prompt path's GDN at both card geometries against the decode windows and a double CPU reference, its plane
+# against i8::quantize, a token's rows across call lengths and two calls on the chunk grid against one, bitwise
+add_executable(gdn_prompt_parity tests/kernels/gdn_prompt_parity.cpp)
+target_link_libraries(gdn_prompt_parity PRIVATE kernels i8_gemm ${_gpu_runtime_target})
+granite_gpu_test(NAME gdn_prompt_parity COMMAND gdn_prompt_parity)
+set_tests_properties(gdn_prompt_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
 add_executable(iq_parity tests/kernels/iq_parity.cpp)
 target_include_directories(iq_parity PRIVATE ${_gpu_include_directories})
 target_link_libraries(iq_parity PRIVATE kernels ${_gpu_runtime_target})
@@ -716,12 +794,24 @@ granite_embed_manifest(model_file_test)
 granite_cpu_test(NAME model_file_test COMMAND model_file_test)
 set_tests_properties(model_file_test PROPERTIES TIMEOUT 60)
 
+# the dense pool and the hc_fp8 table of the Qwen4-35B-A3B pack against the file's bytes (skipped without it or a GPU)
+add_executable(pack_sections_test tests/core/pack_sections_test.cpp)
+target_link_libraries(pack_sections_test PRIVATE core)
+granite_gpu_test(NAME pack_sections_test COMMAND pack_sections_test ${CMAKE_CURRENT_SOURCE_DIR}/models/Qwen4-35B-A3B-NVFP4.granite)
+set_tests_properties(pack_sections_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+
 add_executable(log_test tests/core/log_test.cpp)
 target_include_directories(log_test PRIVATE include)
 target_link_libraries(log_test PRIVATE warnings)
 granite_embed_manifest(log_test)
 granite_cpu_test(NAME log_test COMMAND log_test)
 set_tests_properties(log_test PROPERTIES TIMEOUT 60)
+add_executable(stage_totals_test tests/core/stage_totals_test.cpp)
+target_include_directories(stage_totals_test PRIVATE include)
+target_link_libraries(stage_totals_test PRIVATE warnings)
+granite_embed_manifest(stage_totals_test)
+granite_cpu_test(NAME stage_totals_test COMMAND stage_totals_test)
+set_tests_properties(stage_totals_test PROPERTIES TIMEOUT 60)
 
 # granite-probe's report: rates block and layout (CPU only)
 add_executable(probe_report_test tests/program/probe_report_test.cpp)
@@ -955,10 +1045,10 @@ endif()
 target_link_libraries(kernels_cpu PUBLIC ggml_quants)
 # MMQ (ggml-cuda) for the prompt path's experts: the kernel, one instance per format the packs use, and the
 # activation quantizer; mmq_host.cu holds its few host symbols
-set(_mmq_types q2_0 iq1_s iq1_m iq2_xxs iq2_xs iq2_s iq3_xxs iq3_s iq4_nl mxfp4 iq4_xs q8_0 q5_0 q5_1 q2_k q3_k q4_k q5_k q6_k nvfp4)
+set(_mmq_types q2_0 iq1_s iq1_m iq2_xxs iq2_xs iq2_s iq3_xxs iq3_s iq4_nl mxfp4 iq4_xs q8_0 q5_0 q4_0 q5_1 q2_k q3_k q4_k q5_k q6_k nvfp4)
 # the Q2_0 pack's prompt experts on the engine's own int8 kernels (moe_fused.cu)
 add_library(mmq STATIC src/prefill/moe_mmq.cu
-            src/prefill/mmq/mmq_host.cu src/prefill/mmq/quantize.cu)
+            src/prefill/mmq/mmq_host.cu src/prefill/mmq/quantize.cu src/prefill/mmq/sort.cu)
 # q8_0: the drafter's matrices
 foreach(_t IN LISTS _mmq_types)
   target_sources(mmq PRIVATE src/prefill/mmq/instances/mmq_${_t}.cu)
@@ -992,6 +1082,10 @@ if(BUILD_TESTING)
   target_link_libraries(prefill_mmq_mxfp4_test PRIVATE mmq ${_gpu_runtime_target})
   granite_gpu_test(NAME prefill_mmq_mxfp4_test COMMAND prefill_mmq_mxfp4_test)
   set_tests_properties(prefill_mmq_mxfp4_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  add_executable(prefill_mmq_q4_0_test tests/cuda/prefill_mmq_q4_0_test.cpp)
+  target_link_libraries(prefill_mmq_q4_0_test PRIVATE mmq ${_gpu_runtime_target})
+  granite_gpu_test(NAME prefill_mmq_q4_0_test COMMAND prefill_mmq_q4_0_test --no-bench)
+  set_tests_properties(prefill_mmq_q4_0_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 endif()
 if(BUILD_TESTING)
   # NVFP4 block decode against the E2M1/UE4M3 spec (exhaustive) and ggml's row dequantizer; with an experts.bin,
@@ -1018,7 +1112,8 @@ if(BUILD_TESTING)
   granite_cpu_test(NAME iq1s_parity_cpu COMMAND iq1s_parity --cpu)
   # native expert pairs on synthetic ggml-quantized weights at 2560/640: GPU and CPU experts against the float
   # reference, GPU dequantizers against to_float.
-  foreach(_pair q4_K/q5_1 q4_K/q8_0 q5_K/q8_0 q6_K/q8_0 q8_0/q8_0 q4_K/q5_0 q5_0/q8_0 q2_K/q8_0 q3_K/q8_0 q4_K/mxfp4)
+  foreach(_pair q4_K/q5_1 q4_K/q8_0 q5_K/q8_0 q6_K/q8_0 q8_0/q8_0 q4_K/q5_0 q5_0/q8_0 q2_K/q8_0 q3_K/q8_0 q4_K/mxfp4
+                q4_0/q4_0)
     string(REPLACE "/" "_" _name "${_pair}")
     granite_gpu_test(NAME native_expert_parity_${_name} COMMAND native_expert_parity --synthetic ${_pair})
     set_tests_properties(native_expert_parity_${_name} PROPERTIES TIMEOUT 120)

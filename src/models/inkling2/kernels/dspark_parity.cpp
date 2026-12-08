@@ -1,7 +1,7 @@
 // src/models/inkling2/kernels/dspark_parity.cpp - the DSpark drafter's kernels against plain CPU references (double
 // accumulation) at the drafter's geometry: the target features' mixes (and a row's bits alone), the block's inputs, the
-// Markov recurrence, the screened head over the whole vocabulary (against its exact rows, its tie rule), the head folds and
-// the recurrence's split. Each is timed. Exit 77 without a GPU.
+// Markov recurrence, the screened head over the whole vocabulary (against its exact rows, its tie rule), the head folds,
+// the recurrence's split and a full layer's halves between two cards. Each is timed. Exit 77 without a GPU.
 #include "granite/models/inkling2/dspark_kernels.hpp"
 #include "granite/models/inkling2/kernels.hpp"
 
@@ -571,6 +571,141 @@ void test_split() {
     check("recurrence split", ok);
 }
 
+// Waits for every card's queued work. A memset queued on the second card is not ordered with the first card's stream,
+// where the split runs and writes the back halves over P2P, so it can land after the split and zero them.
+void sync_devices() {
+    int cur = 0, n = 0;
+    cudaGetDevice(&cur);
+    cudaGetDeviceCount(&n);
+    for (int d = 0; d < n; ++d) {
+        cudaSetDevice(d);
+        cudaDeviceSynchronize();
+    }
+    cudaSetDevice(cur);
+}
+
+// Rows [r0, r0 + n) of `whole` (on the device in `h`, rows of h.width[m] floats) split, then joined back, each into zeroed
+// matrices: those rows equal `whole`'s halves and `whole` bitwise and every other row stays zero.
+bool halves_rows(const DsHalves& h, int rows, int r0, int n, const std::vector<std::vector<float>>& whole) {
+    DsHalves s = h;
+    for (int m = 0; m < h.n; ++m) {
+        const size_t w = (size_t) h.width[m], cells = (size_t) rows * w;
+        cudaMemcpy(h.whole[m], whole[(size_t) m].data(), cells * 4, cudaMemcpyHostToDevice);
+        cudaMemset(h.front[m], 0, cells / 2 * 4);
+        cudaMemset(h.back[m], 0, cells / 2 * 4);
+        s.whole[m] = h.whole[m] + (size_t) r0 * w;
+        s.front[m] = h.front[m] + (size_t) r0 * w / 2;
+        s.back[m] = h.back[m] + (size_t) r0 * w / 2;
+    }
+    sync_devices();
+    dspark_halves_split(s, n, nullptr);
+    bool ok = true;
+    const auto in = [&](int r) { return r >= r0 && r < r0 + n; };
+    for (int m = 0; m < h.n && ok; ++m) {
+        const size_t w = (size_t) h.width[m], half = w / 2;
+        const auto front = host(h.front[m], (size_t) rows * half), back = host(h.back[m], (size_t) rows * half);
+        const std::vector<float> zero(half, 0.0f);
+        for (int r = 0; r < rows && ok; ++r) {
+            const float* f0 = in(r) ? &whole[(size_t) m][r * w] : zero.data();
+            const float* f1 = in(r) ? &whole[(size_t) m][r * w + half] : zero.data();
+            ok = std::memcmp(&front[r * half], f0, half * 4) == 0 && std::memcmp(&back[r * half], f1, half * 4) == 0;
+        }
+        cudaMemset(h.whole[m], 0, (size_t) rows * w * 4);
+    }
+    dspark_halves_join(s, n, nullptr);
+    for (int m = 0; m < h.n && ok; ++m) {
+        const size_t w = (size_t) h.width[m];
+        const auto got = host(h.whole[m], (size_t) rows * w);
+        for (int r = 0; r < rows && ok; ++r)
+            for (size_t c = 0; c < w && ok; ++c) ok = got[r * w + c] == (in(r) ? whole[(size_t) m][r * w + c] : 0.0f);
+    }
+    return ok;
+}
+
+// A full layer's halves between the cards: bitwise copies of each matrix's column halves, split then joined back, at the
+// block's, a commit's and a prompt chunk's shapes; the back halves on the second card too when it is a peer. Then any
+// window of rows at any first row (a commit's widths, a prompt chunk's kept rows) gives the same bits as the whole call.
+void test_halves() {
+    int n_dev = 0, peer_ok = 0;
+    cudaGetDeviceCount(&n_dev);
+    if (n_dev > 1) cudaDeviceCanAccessPeer(&peer_ok, 0, 1);
+    if (peer_ok) {
+        cudaSetDevice(0);
+        const cudaError_t e = cudaDeviceEnablePeerAccess(1, 0);
+        if (e != cudaSuccess && e != cudaErrorPeerAccessAlreadyEnabled) peer_ok = 0;
+        (void) cudaGetLastError();
+    }
+    struct Shape {
+        const char* what;
+        int rows, n, width[kDsHalvesMax];
+    };
+    const Shape shapes[] = {
+        {"block q, k, v", kBlock, 3, {3072, 1024, 1024}},
+        {"commit k, v, 5 rows", 5, 2, {1024, 1024, 0}},
+        {"prompt k, v, 4096 rows", 4096, 2, {1024, 1024, 0}},
+        {"block output", kBlock, 1, {3072, 0, 0}},
+    };
+    for (int peer = 0; peer <= peer_ok; ++peer) {
+        for (const Shape& sh : shapes) {
+            DsHalves h;
+            h.n = sh.n;
+            std::vector<std::vector<float>> whole((size_t) sh.n);
+            for (int m = 0; m < sh.n; ++m) {
+                const size_t n = (size_t) sh.rows * sh.width[m];
+                whole[(size_t) m] = randn(n);
+                h.whole[m] = dev(whole[(size_t) m]);
+                h.front[m] = zeros<float>(n / 2);
+                if (peer) cudaSetDevice(1);
+                h.back[m] = zeros<float>(n / 2);
+                cudaSetDevice(0);
+                h.width[m] = sh.width[m];
+            }
+            sync_devices();
+            dspark_halves_split(h, sh.rows, nullptr);
+            bool ok = true;
+            for (int m = 0; m < sh.n && ok; ++m) {
+                const size_t w = (size_t) sh.width[m], half = w / 2, n = (size_t) sh.rows * w;
+                const auto front = host(h.front[m], n / 2), back = host(h.back[m], n / 2);
+                for (int r = 0; r < sh.rows && ok; ++r)
+                    ok = std::memcmp(&front[r * half], &whole[(size_t) m][r * w], half * 4) == 0 &&
+                         std::memcmp(&back[r * half], &whole[(size_t) m][r * w + half], half * 4) == 0;
+                cudaMemset(h.whole[m], 0, n * 4);
+            }
+            dspark_halves_join(h, sh.rows, nullptr);
+            for (int m = 0; m < sh.n && ok; ++m)
+                ok = host(h.whole[m], whole[(size_t) m].size()) == whole[(size_t) m];
+            char what[96];
+            std::snprintf(what, sizeof(what), "halves: %s%s", sh.what, peer ? ", peer" : "");
+            check(what, ok && cudaGetLastError() == cudaSuccess);
+            {
+                static constexpr int kRanges[][2] = {{0, 1}, {1, 2}, {2, 3}, {3, 5}, {7, 1}, {0, 7}, {1, 7}, {4, 4},
+                                                     {17, 300}, {513, 1000}, {1, 4095}, {3583, 513}, {4095, 1}};
+                int tried = 0;
+                bool inv = true;
+                for (const auto& rg : kRanges) {
+                    if (rg[0] + rg[1] > sh.rows || (rg[0] == 0 && rg[1] == sh.rows)) continue;
+                    inv = inv && halves_rows(h, sh.rows, rg[0], rg[1], whole);
+                    ++tried;
+                }
+                std::snprintf(what, sizeof(what), "halves rows: %s, %d windows%s", sh.what, tried, peer ? ", peer" : "");
+                check(what, inv && cudaGetLastError() == cudaSuccess);
+            }
+            if (!peer) {
+                double bytes = 0;
+                for (int m = 0; m < sh.n; ++m) bytes += 2.0 * sh.rows * sh.width[m] * 4;
+                std::snprintf(what, sizeof(what), "halves split: %s", sh.what);
+                timing(what, time_us([&] { dspark_halves_split(h, sh.rows, nullptr); }), bytes);
+            }
+            for (int m = 0; m < sh.n; ++m) {
+                cudaFree(h.whole[m]);
+                cudaFree(h.front[m]);
+                cudaFree(h.back[m]);
+            }
+        }
+    }
+    if (!peer_ok) std::printf("%-34s skipped (no peer card)\n", "halves: peer");
+}
+
 }  // namespace
 
 int main() {
@@ -585,6 +720,7 @@ int main() {
     test_head();
     test_fold();
     test_split();
+    test_halves();
     std::printf("inkling2_dspark_parity: %d failures\n", failures);
     return failures ? 1 : 0;
 }

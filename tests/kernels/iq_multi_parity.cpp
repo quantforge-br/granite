@@ -73,10 +73,11 @@ const char* name_of(int t) {
         case 13: return "Q5_K";
         case 7: return "Q5_1";
         case 8: return "Q8_0";
+        case 2: return "Q4_0";
         default: return "?";
     }
 }
-int block_values(int t) { return t == 20 || t == 39 || t == 7 || t == 8 ? 32 : t == 42 || t == 40 ? 64 : 256; }
+int block_values(int t) { return t == 20 || t == 39 || t == 7 || t == 8 || t == 2 ? 32 : t == 42 || t == 40 ? 64 : 256; }
 // A UE4M3 sub-block scale byte.  Profile 0: exponent 1..4 (small blocks).  Profile 1: exponent 6..14, block values in
 // the hundreds as the packs' are (their tails are 1e-5..1e-4).  Profile 2: profile 1 with the odd bytes mixed in: 0x7F
 // (the NaN code, decoded as 0), the sign bit set (ignored), zero and subnormals.
@@ -479,6 +480,22 @@ void bench(cudaStream_t s, std::mt19937& rng) {
         }
         std::printf("   GB/s (new):%s\n", gbs.c_str());
     }
+    // Qwen4-35B-A3B's experts (2048 x 512) and a card's half under tensor parallelism: 8 groups (its top 8), NVFP4
+    // against the same experts as Q4_0
+    for (int64_t ff : {512, 256})
+        for (int t : {40, 2}) {
+            std::printf("%-8s/%-5s 2048 x %3lld grouped, 8 groups of m entries:", name_of(t), name_of(t), (long long) ff);
+            std::string gbs;
+            for (int m : {1, 2, 4, 8}) {
+                Grouped G(t, t, 2048, ff, std::vector<int>(8, m), 8, rng);
+                const float us = 1e3f * time_ms(s, 200, [&] { G.run(false, s); });
+                std::printf("  m=%d: %.2f", m, us);
+                char b[32];
+                std::snprintf(b, sizeof b, " %.0f", 8.0 * (double) G.L.bytes / (us * 1e3));
+                gbs += b;
+            }
+            std::printf("   GB/s:%s\n", gbs.c_str());
+        }
 }
 
 // both q8_1 activation quantizers (quantize_q8_1_rows and native_quantize_q8_1) against a host transcription
@@ -573,6 +590,8 @@ int main(int argc, char** argv) {
             for (int64_t ff : {1152, 576}) check_grouped(gu, dt, 2304, ff, s, rng);
     check_grouped(40, 40, 2560, 640, s, rng);                               // NVFP4: its own pair, with the scale tail
     check_grouped(40, 40, 1024, 512, s, rng);
+    for (int64_t ff : {512, 256}) check_grouped(40, 40, 2048, ff, s, rng);   // Qwen4-35B-A3B's experts and a card's half
+    for (int64_t ff : {512, 256}) check_grouped(2, 2, 2048, ff, s, rng);     // the same as Q4_0 (a GPTQ checkpoint's)
     check_mmvq_mma(s, rng);
     check_q8_1_finite(s, rng);
     if (do_bench) bench(s, rng);

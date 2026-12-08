@@ -1296,8 +1296,9 @@ int check_q8k_quant() {
 
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);   // keep the trail on a crash
-    if (argc < 2) {
-        std::fprintf(stderr, "usage: native_expert_parity <shard.gguf> [layer ...]\n"
+    if (argc >= 2 && (std::string(argv[1]) == "-h" || std::string(argv[1]) == "--help")) {
+        std::fprintf(stderr, "usage: native_expert_parity   (the GPU synthetic suite ctest runs, see main)\n"
+                             "       native_expert_parity <shard.gguf> [layer ...]\n"
                              "       native_expert_parity --synthetic GU/DOWN ...   (ggml type names, e.g. q4_K/q5_1)\n"
                              "       native_expert_parity --cpu-synthetic GU/DOWN ...   (CPU tier only, e.g. q6_K/q8_0)\n"
                              "       native_expert_parity --experts experts.bin|MODEL.granite [layer ...]   (NVFP4)\n"
@@ -1314,8 +1315,33 @@ int main(int argc, char** argv) {
         if (s == nullptr) cudaStreamCreate(&s);
         return s;
     };
-    const std::string mode = argv[1];
-    if (mode == "--q8k-quant") {
+    // one GPU expert pair on synthetic weights drawn from `seed`
+    const auto synthetic = [&](const std::string& arg, int seed) {
+        const size_t slash = arg.find('/');
+        const int gu = slash == std::string::npos ? -1 : type_of(arg.substr(0, slash));
+        const int dn = slash == std::string::npos ? -1 : type_of(arg.substr(slash + 1));
+        cpu::NativeFmt f;
+        std::string err;
+        if (gu == GGML_TYPE_NVFP4 && dn == GGML_TYPE_NVFP4 && cpu::native_fmt(gu, dn, H, FF, f, err)) {
+            const int bad = check_nvfp4_scale_256(gpu());
+            return bad + check_nvfp4_cpu(f, synthetic_nvfp4_blob(f, seed), seed, "synthetic", gpu());
+        }
+        if (gu < 0 || dn < 0 || !cpu::native_fmt(gu, dn, H, FF, f, err) ||
+            !granite::kernels::native_expert_supported(gu, dn, H, FF)) {
+            std::printf("%s: %s\n", arg.c_str(), err.empty() ? "not a pair the GPU expert kernels take" : err.c_str());
+            return 1;
+        }
+        return check_blob(f, synthetic_blob(f, seed), seed, "synthetic", gpu());
+    };
+    const std::string mode = argc < 2 ? "" : argv[1];
+    if (mode.empty()) {
+        // no arguments: the GPU synthetic tests CMakeLists.txt registers, with their seeds there (a pair's seed is its
+        // index in argv: 2 for each pair alone, 2 and 3 for native_expert_parity_nvfp4's two nvfp4/nvfp4)
+        for (const char* pair : {"q4_K/q5_1", "q4_K/q8_0", "q5_K/q8_0", "q6_K/q8_0", "q8_0/q8_0", "q4_K/q5_0", "q5_0/q8_0",
+                                 "q2_K/q8_0", "q3_K/q8_0", "q4_K/mxfp4", "q4_0/q4_0", "nvfp4/nvfp4"})
+            failures += synthetic(pair, 2);
+        failures += synthetic("nvfp4/nvfp4", 3);
+    } else if (mode == "--q8k-quant") {
         failures += check_q8k_quant();
     } else if (mode == "--q5_1-min") {
         failures += check_q5_1_min(gpu());
@@ -1337,26 +1363,7 @@ int main(int argc, char** argv) {
             failures += check_cpu_pair(gu, dn, i);
         }
     } else if (mode == "--synthetic") {
-        for (int i = 2; i < argc; ++i) {
-            const std::string arg = argv[i];
-            const size_t slash = arg.find('/');
-            const int gu = slash == std::string::npos ? -1 : type_of(arg.substr(0, slash));
-            const int dn = slash == std::string::npos ? -1 : type_of(arg.substr(slash + 1));
-            cpu::NativeFmt f;
-            std::string err;
-            if (gu == GGML_TYPE_NVFP4 && dn == GGML_TYPE_NVFP4 && cpu::native_fmt(gu, dn, H, FF, f, err)) {
-                failures += check_nvfp4_scale_256(gpu());
-                failures += check_nvfp4_cpu(f, synthetic_nvfp4_blob(f, i), i, "synthetic", gpu());
-                continue;
-            }
-            if (gu < 0 || dn < 0 || !cpu::native_fmt(gu, dn, H, FF, f, err) ||
-                !granite::kernels::native_expert_supported(gu, dn, H, FF)) {
-                std::printf("%s: %s\n", arg.c_str(), err.empty() ? "not a pair the GPU expert kernels take" : err.c_str());
-                ++failures;
-                continue;
-            }
-            failures += check_blob(f, synthetic_blob(f, i), i, "synthetic", gpu());
-        }
+        for (int i = 2; i < argc; ++i) failures += synthetic(argv[i], i);
     } else if (mode == "--experts") {
         if (argc < 3) { std::fprintf(stderr, "--experts FILE [layer ...]\n"); return 2; }
         cpu::NativeFmt f;

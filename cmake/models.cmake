@@ -3,7 +3,7 @@
 # `if(GRANITE_MODEL_<ARCH>)`. A model left out is not compiled, not linked and not registered.
 
 # Every model that ships: the architecture ids, as `general.architecture` names them.
-set(GRANITE_BUILTIN_MODELS inkling2)
+set(GRANITE_BUILTIN_MODELS inkling2 qwen4exp)
 
 # granite builds Inkling 2 Mini only by default. "all" follows GRANITE_BUILTIN_MODELS, so a build folder picks up a model
 # added later. The cache keeps the word, not the list: a list written as the default would stay in the folder and leave

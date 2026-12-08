@@ -8,6 +8,7 @@
 // window and the ring for the positions before the window, and each row writes its own ring slot: a window of at most
 // kDecodeRows rows touches distinct slots (kDecodeRows + kConv - 1 <= kConvRing).
 #include "granite/kernels/pdl.hpp"
+#include "granite/kernels/peer_exchange.cuh"
 #include "granite/kernels/prefetch_l2.cuh"
 #include "granite/kernels/q8_1_finite.hpp"
 #include "granite/models/inkling2/kernels.hpp"
@@ -611,40 +612,6 @@ __global__ void __launch_bounds__(128) prepare_kernel(AttnPrep a) {
                   a.sink + (size_t) r * kHeads + g * 3);
 }
 
-// ---- the cards' exchanges (Exchange) -----------------------------------------------------------------------------------
-
-__device__ __forceinline__ void st_release_sys(uint32_t* p, uint32_t v) {
-    asm volatile("st.release.sys.global.u32 [%0], %1;" ::"l"(p), "r"(v) : "memory");
-}
-__device__ __forceinline__ uint32_t ld_acquire_sys(const uint32_t* p) {
-    uint32_t v;
-    asm volatile("ld.acquire.sys.global.u32 %0, [%1];" : "=r"(v) : "l"(p) : "memory");
-    return v;
-}
-__device__ __forceinline__ uint64_t global_ns() {
-    uint64_t t;
-    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
-    return t;
-}
-
-// The exchange's wait (Exchange): until the box reaches `want` (counts wrap). It reads the abort word only once it has
-// waited kXchPollNs, and gives up past kXchBoundNs, setting the word.
-constexpr uint64_t kXchPollNs = 1000000ull, kXchBoundNs = 2000000000ull;
-__device__ __noinline__ void exchange_wait(Exchange x, uint32_t want) {
-    const uint64_t t0 = global_ns();
-    while ((int32_t) (ld_acquire_sys(x.box) - want) < 0) {
-        const uint64_t waited = global_ns() - t0;
-        if (waited < kXchPollNs) continue;
-        volatile uint32_t* const word = x.abort;
-        if (*word != 0) return;
-        if (waited > kXchBoundNs) {
-            *word = 1;
-            __threadfence_system();
-            return;
-        }
-    }
-}
-
 // ---- after the attention -----------------------------------------------------------------------------------------------
 
 __global__ void __launch_bounds__(kThreads) post_attn_kernel(PostAttn a) {
@@ -687,8 +654,8 @@ __global__ void __launch_bounds__(kThreads) post_attn_kernel(PostAttn a) {
     if (a.xch.sent) {
         if (threadIdx.x == 0) {
             const uint32_t want = *a.xch.sent;
-            if (r == 0) st_release_sys(a.xch.peer_box, want);
-            exchange_wait(a.xch, want);
+            if (r == 0) bk::st_release_sys(a.xch.peer_box, want);
+            bk::exchange_wait(a.xch, want);
         }
         __syncthreads();
     }
@@ -743,7 +710,7 @@ __global__ void __launch_bounds__(256) moe_finish_kernel(MoeFinish a) {
     uint32_t want = 0;
     if (a.xch.sent && threadIdx.x == 0) {
         want = *a.xch.sent;
-        if (r == 0 && blockIdx.y == 0) st_release_sys(a.xch.peer_box, want);
+        if (r == 0 && blockIdx.y == 0) bk::st_release_sys(a.xch.peer_box, want);
     }
     // a batch window's row: its conversation's ring, and its rows of the window from its segment's first
     const int sk = bk::seg_of(a.seg.at, r), first = a.seg.at.n > 0 ? a.seg.at.row0[sk] : 0;
@@ -757,7 +724,7 @@ __global__ void __launch_bounds__(256) moe_finish_kernel(MoeFinish a) {
             bk::prefetch_l2(ring + (size_t) (pj % kConvRing) * kWidth + blockIdx.y * 256, 256 * 4);
     }
     if (a.xch.sent) {   // the other card's sum of this visit is in once the box holds this card's count
-        if (threadIdx.x == 0) exchange_wait(a.xch, want);
+        if (threadIdx.x == 0) bk::exchange_wait(a.xch, want);
         __syncthreads();
     }
     bk::pdl_wait();

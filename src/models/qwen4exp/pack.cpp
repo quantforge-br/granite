@@ -1,0 +1,355 @@
+// src/models/qwen4exp/pack.cpp - reads the Qwen4-35B-A3B pack's meta section and its experts layout.
+#include "models/qwen4exp/pack.hpp"
+
+#include "granite/models/qwen4exp/shape.hpp"
+
+#include <climits>
+#include <cstdint>
+#include <sstream>
+
+namespace granite::models::qwen4exp {
+namespace {
+
+using core::Json;
+
+constexpr int kTypeQ8_0 = 8;
+constexpr int kTypeIq4Nl = 20;
+constexpr int kTypeNvfp4 = 40;
+constexpr int kTypeQ4_0 = 2;
+
+void add(std::string& out, const std::string& what) { out += (out.empty() ? "" : "; ") + what; }
+
+std::vector<uint64_t> u64s(const Json* j) {
+    std::vector<uint64_t> v;
+    if (j && j->is_array())
+        for (const Json& x : j->items) v.push_back(x.u64());
+    return v;
+}
+
+bool read_i8(const Json& t, uint64_t base, I8Matrix& m) {
+    const Json *off = t.get("offset"), *in = t.get("in"), *out = t.get("out"), *sc = t.get("scales_offset");
+    if (!off || !in || !out || !sc) return false;
+    m.codes = base + off->u64();
+    m.scales = base + sc->u64();
+    m.in = (int) in->u64();
+    m.out = (int) out->u64();
+    return m.in > 0 && m.out > 0;
+}
+
+bool read_gguf_tensor(const core::ModelFile& f, const Json& tensors, const char* name, GgufTensor& t, std::string& err) {
+    const Json* j = tensors.get(name);
+    const core::ModelFile::Section* sec = f.find("gguf");
+    if (!j || !sec || !j->get("offset")) {
+        err = std::string("the pack has no ") + name;
+        return false;
+    }
+    t.type = j->get("type_id") ? (int) j->get("type_id")->u64() : -1;
+    if (const Json* sh = j->get("shape"))
+        for (const Json& d : sh->items) t.shape.push_back(d.u64());
+    t.bytes = j->get("bytes") ? j->get("bytes")->u64() : 0;
+    t.offset = sec->offset + j->get("offset")->u64();
+    if (t.offset + t.bytes > sec->offset + sec->bytes) {
+        err = std::string(name) + " runs past the gguf section";
+        return false;
+    }
+    return true;
+}
+
+// An integer setting in int's range, or false.
+bool int_of(const Json& m, const char* k, int& out) {
+    const Json* v = m.get(k);
+    if (v == nullptr || v->type != Json::Type::Int || v->neg || v->u > (uint64_t) INT32_MAX) return false;
+    out = (int) v->u;
+    return true;
+}
+
+// meta.dflash2 and its section: absent leaves d.present false; a malformed one is an error.
+bool read_dflash2(const core::ModelFile& f, const Geometry& g, Dflash2Meta& d, std::string& err) {
+    const Json* m = f.meta().get("dflash2");
+    if (m == nullptr) return true;
+    const core::ModelFile::Section* sec = f.find("dflash2");
+    const Json *th = m->get("rope_theta"), *eps = m->get("eps"), *causal = m->get("causal"), *t = m->get("target_layers");
+    bool ok = m->is_object() && sec != nullptr && th != nullptr && eps != nullptr && causal != nullptr && t != nullptr && t->is_array();
+    ok = ok && int_of(*m, "layers", d.layers) && int_of(*m, "block", d.block) && int_of(*m, "mask_token_id", d.mask_id) &&
+         int_of(*m, "window", d.window) && int_of(*m, "heads", d.n_head) && int_of(*m, "kv_heads", d.n_kv) &&
+         int_of(*m, "head_dim", d.head_dim) && int_of(*m, "ff", d.n_ff) && int_of(*m, "conv_group", d.conv_group) &&
+         int_of(*m, "rank", d.rank) && int_of(*m, "top_k", d.top_k);
+    const Json* tens = m->get("tensors");
+    if (!ok || tens == nullptr || !tens->is_object()) {
+        err = "meta.dflash2 lacks a setting, its tensor table or its section";
+        return false;
+    }
+    d.theta = (float) th->num();
+    d.eps = (float) eps->num();
+    d.causal = causal->b;
+    for (const Json& x : t->items) {
+        if (x.type != Json::Type::Int || x.neg || x.u + 1 >= (uint64_t) g.n_layers) {
+            err = "meta.dflash2 names a target layer outside the model";
+            return false;
+        }
+        d.targets.push_back((int) x.u);
+    }
+    for (const auto& [name, j] : tens->members) {
+        DraftTensor x;
+        const Json *ty = j.get("type"), *off = j.get("offset"), *by = j.get("bytes"), *sh = j.get("shape");
+        const std::string type = ty != nullptr && ty->is_string() ? ty->s : "";
+        x.type = type == "BF16" ? 30 : type == "Q8_0" ? kTypeQ8_0 : type == "F32" ? 0 : -1;
+        if (sh != nullptr)
+            for (const Json& v : sh->items) x.shape.push_back(v.u64());
+        if (x.type < 0 || off == nullptr || by == nullptr || off->u64() + by->u64() > sec->bytes) {
+            err = "dflash2 tensor " + name + " has no type the engine reads or runs past its section";
+            return false;
+        }
+        x.offset = sec->offset + off->u64();
+        x.bytes = by->u64();
+        d.tensors.emplace(name, x);
+    }
+    d.present = true;
+    return true;
+}
+
+bool read_experts(const core::ModelFile& f, const Geometry& g, std::vector<ExpertLayer>& out, std::string& err) {
+    std::vector<uint8_t> text;
+    const core::ModelFile::Section* sec = f.find("experts");
+    if (!sec || !f.read("experts.layout", text, err)) {
+        err = "the pack has no experts section or no experts.layout";
+        return false;
+    }
+    std::istringstream in(std::string((const char*) text.data(), text.size()));
+    out.assign((size_t) g.n_layers, {});
+    std::vector<bool> seen((size_t) g.n_layers, false);
+    for (std::string line; std::getline(in, line);) {
+        if (line.empty() || line[0] == '#') continue;
+        std::istringstream w(line);
+        int l = -1;
+        ExpertLayer e;
+        w >> l >> e.gu_type >> e.d_type >> e.offset >> e.blob_bytes;
+        if (!w || l < 0 || l >= g.n_layers) {
+            err = "experts.layout: bad line '" + line + "'";
+            return false;
+        }
+        e.offset += sec->offset;
+        if (e.gu_type != e.d_type || (e.gu_type != kTypeNvfp4 && e.gu_type != kTypeQ4_0)) {
+            err = "experts.layout: layer " + std::to_string(l) + " is neither NVFP4 nor Q4_0 in all three projections";
+            return false;
+        }
+        // NVFP4: 9 bytes per 16 values (8 of codes, one E4M3 scale), plus the tail; Q4_0: 18 bytes per 32 values
+        const uint64_t values = 3ull * g.n_embd * g.n_ff;
+        const uint64_t want = e.gu_type == kTypeNvfp4 ? values / 16 * 9 + 16 : values / 32 * 18;
+        if (e.blob_bytes != want || e.offset + (uint64_t) g.n_expert * e.blob_bytes > sec->offset + sec->bytes) {
+            err = "experts.layout: layer " + std::to_string(l) + " blobs of " + std::to_string(e.blob_bytes) +
+                  " bytes, the kernels read " + std::to_string(want);
+            return false;
+        }
+        out[(size_t) l] = e;
+        seen[(size_t) l] = true;
+    }
+    for (int l = 0; l < g.n_layers; ++l)
+        if (!seen[(size_t) l]) {
+            err = "experts.layout has no layer " + std::to_string(l);
+            return false;
+        }
+    return true;
+}
+
+}  // namespace
+
+std::string read_geometry(const Json& kv, Geometry& g) {
+    std::string bad;
+    const auto u = [&](const char* key) -> int64_t {
+        const Json* v = kv.get(std::string("qwen4exp.") + key);
+        if (!v || !v->is_number()) {
+            add(bad, std::string("no qwen4exp.") + key);
+            return 0;
+        }
+        return (int64_t) v->u64();
+    };
+    const auto f = [&](const char* key, float d) {
+        const Json* v = kv.get(std::string("qwen4exp.") + key);
+        return v && v->is_number() ? (float) v->num() : d;
+    };
+    const auto want = [&](const char* key, int64_t got, int64_t built) {
+        if (got != built) add(bad, std::string("qwen4exp.") + key + " = " + std::to_string(got) + ", the kernels are built for " + std::to_string(built));
+    };
+    g.n_layers = (int) u("block_count");
+    g.n_embd = (int) u("embedding_length");
+    g.n_head = (int) u("attention.head_count");
+    g.n_head_kv = (int) u("attention.head_count_kv");
+    g.head_dim = (int) u("attention.key_length");
+    g.n_rot = (int) u("rope.dimension_count");
+    g.ssm_state = (int) u("ssm.state_size");
+    g.ssm_k_heads = (int) u("ssm.group_count");
+    g.ssm_v_heads = (int) u("ssm.time_step_rank");
+    g.ssm_conv = (int) u("ssm.conv_kernel");
+    g.idx_heads = (int) u("attention.indexer.head_count");
+    g.idx_dim = (int) u("attention.indexer.key_length");
+    g.idx_top_k = (int) u("attention.indexer.top_k");
+    g.hc = (int) u("hyper_connection.count");
+    g.hc_lr = (int) u("hyper_connection.low_rank");
+    g.n_expert = (int) u("expert_count");
+    g.n_used = (int) u("expert_used_count");
+    g.n_ff = (int) u("expert_feed_forward_length");
+    g.context_length = u("context_length");
+    g.rope_base = f("rope.freq_base", 0.f);
+    g.eps = f("attention.layer_norm_rms_epsilon", 1e-6f);
+    if (const Json* v = kv.get("qwen4exp.expert_weights_norm")) g.norm_topk = v->is_number() ? v->u64() != 0 : v->b;
+    if (const Json* v = kv.get("qwen4exp.rope.mrope_interleaved")) g.mrope_interleaved = v->is_number() ? v->u64() != 0 : v->b;
+    const std::vector<uint64_t> sections = u64s(kv.get("qwen4exp.rope.dimension_sections"));
+    for (size_t i = 0; i < 4 && i < sections.size(); ++i) g.rope_sections[i] = (int) sections[i];
+    const std::vector<uint64_t> ple_layers = u64s(kv.get("qwen4exp.ple.layers"));
+    g.ple_layer = ple_layers.size() == 1 ? (int) ple_layers[0] : -1;
+    g.ple_dim = (int) u("embedding_length_per_layer_input");
+    g.ple_ngram = (int) u("ple.ngram_size");
+    g.ple_heads_per_ngram = (int) u("ple.heads_per_ngram");
+    g.ple_conv = (int) u("ple.conv_kernel");
+    g.ple_eos = (int) u("ple.eos_token_id");
+    g.ple_image = (int) u("ple.image_token_id");
+    g.ple_multipliers = u64s(kv.get("qwen4exp.ple.layer_multipliers"));
+    g.ple_head_offsets = u64s(kv.get("qwen4exp.ple.head_offsets"));
+    g.ple_head_rows = u64s(kv.get("qwen4exp.ple.head_vocab_sizes"));
+    if (const Json* v = kv.get("qwen4exp.ssm.output_gate_activation"); v && v->is_string() && v->s != "sigmoid")
+        add(bad, "qwen4exp.ssm.output_gate_activation = '" + v->s + "', the kernels are built for sigmoid");
+    g.idx_block = 0;
+    if (const Json* v = kv.get("qwen4exp.attention.compress_ratios"))
+        for (const Json& r : v->items)
+            if (r.u64() != 0) {
+                g.idx_block = (int) r.u64();
+                break;
+            }
+    if (const Json* v = kv.get("qwen4exp.attention.recurrent_layers"); v && v->is_array()) {
+        for (size_t l = 0; l < v->items.size(); ++l) {
+            const bool recurrent = v->items[l].is_number() ? v->items[l].u64() != 0 : v->items[l].b;
+            if (recurrent == g.is_qsa((int) l)) add(bad, "layer " + std::to_string(l) + " is not where the kernels put its kind");
+        }
+    }
+    if (!bad.empty()) return bad;
+    const Shape& s = kA3b;
+    want("block_count", g.n_layers, kLayers);
+    want("embedding_length", g.n_embd, s.embd);
+    want("attention.head_count", g.n_head, s.heads);
+    want("attention.head_count_kv", g.n_head_kv, kKvHeads);
+    want("attention.key_length", g.head_dim, kHeadDim);
+    want("rope.dimension_count", g.n_rot, 64);
+    want("ssm.state_size", g.ssm_state, kGdnHeadDim);
+    want("ssm.group_count", g.ssm_k_heads, kGdnKeyHeads);
+    want("ssm.time_step_rank", g.ssm_v_heads, s.gdn_v);
+    want("ssm.conv_kernel", g.ssm_conv, 4);
+    want("attention.indexer.head_count", g.idx_heads, kIdxHeads);
+    want("attention.indexer.key_length", g.idx_dim, s.idx_dim);
+    want("attention.indexer.top_k", g.idx_top_k, kIdxTopK);
+    want("attention.compress_ratios", g.idx_block, 4);
+    want("hyper_connection.count", g.hc, kHcStreams);
+    want("hyper_connection.low_rank", g.hc_lr, s.lr);
+    want("expert_count", g.n_expert, kExperts);
+    want("expert_used_count", g.n_used, kTopK);
+    want("expert_feed_forward_length", g.n_ff, s.ff);
+    if (const Json* v = kv.get("qwen4exp.expert_shared_feed_forward_length"))
+        want("expert_shared_feed_forward_length", (int64_t) v->u64(), s.ff);
+    want("ple.layers", g.ple_layer, 1);
+    want("embedding_length_per_layer_input", g.ple_dim, 128);
+    want("ple.ngram_size", g.ple_ngram, 3);
+    want("ple.heads_per_ngram", g.ple_heads_per_ngram, 8);
+    want("ple.conv_kernel", g.ple_conv, 4);
+    if (g.ple_multipliers.size() != 3 || g.ple_head_offsets.size() != 16 || g.ple_head_rows.size() != 16)
+        add(bad, "the n-gram table's multipliers, head offsets or head sizes are not 3, 16 and 16 values");
+    if (!g.norm_topk) add(bad, "qwen4exp.expert_weights_norm is false, the router is built to renormalise");
+    if (!g.mrope_interleaved || g.rope_sections[0] + g.rope_sections[1] + g.rope_sections[2] + g.rope_sections[3] != g.n_rot / 2)
+        add(bad, "the rotary sections are not interleaved over half the rotated dims");
+    return bad;
+}
+
+bool open_pack(const std::string& path, Pack& p, std::string& err) {
+    if (!p.file.open(path, err) || !p.file.load_meta(err)) return false;
+    if (p.file.gguf()) {
+        err = path + ": a GGUF; this model runs from its .granite pack";
+        return false;
+    }
+    const Json& m = p.file.meta();
+    const Json* kv = m.get("gguf_kv");
+    const Json* arch = kv ? kv->get("general.architecture") : nullptr;
+    if (!arch || arch->s != kArch) {
+        err = path + ": not a qwen4exp pack";
+        return false;
+    }
+    if (std::string bad = read_geometry(*kv, p.geo); !bad.empty()) {
+        err = path + ": " + bad;
+        return false;
+    }
+    core::model_sources(p.file, p.src);
+    if (p.src.dense.empty() || p.src.dense_index.empty()) {
+        err = path + ": no dense pool";
+        return false;
+    }
+
+    // the int8-row projections and head
+    const Json* di = m.get("dense_i8");
+    const core::ModelFile::Section* dsec = p.file.find("dense_i8");
+    if (!di || !dsec || !di->get("tensors")) {
+        err = path + ": no dense_i8 section (the projections run from their int8 rows)";
+        return false;
+    }
+    for (const auto& [name, t] : di->get("tensors")->members) {
+        I8Matrix x;
+        if (!read_i8(t, dsec->offset, x) || x.scales + (uint64_t) x.out * 4 > dsec->offset + dsec->bytes) {
+            err = path + ": dense_i8 " + name + " is malformed";
+            return false;
+        }
+        p.dense_i8.emplace(name, x);
+    }
+    const char* hname = p.file.find("head_i4") ? "head_i4" : "head_i8";
+    const Json* hi = m.get(hname);
+    const core::ModelFile::Section* hsec = p.file.find(hname);
+    if (!hi || !hsec) {
+        err = path + ": no head_i8 or head_i4 section";
+        return false;
+    }
+    p.head.bits = hname[6] == '4' ? 4 : 8;
+    p.head.codes = hsec->offset;
+    p.head.scales = hsec->offset + (hi->get("scales_offset") ? hi->get("scales_offset")->u64() : 0);
+    p.head.in = hi->get("in") ? (int) hi->get("in")->u64() : 0;
+    p.head.out = hi->get("out") ? (int) hi->get("out")->u64() : 0;
+    const uint64_t code_bytes = (uint64_t) p.head.in * p.head.out / (p.head.bits == 4 ? 2 : 1);
+    if (p.head.in != p.geo.n_embd || p.head.out != (int) kVocab || p.head.scales < p.head.codes + code_bytes ||
+        p.head.scales + p.head.scale_bytes() > hsec->offset + hsec->bytes) {
+        err = path + ": " + hname + " is not [" + std::to_string(kVocab) + "][" + std::to_string(p.geo.n_embd) + "]";
+        return false;
+    }
+    p.geo.n_vocab = p.head.out;
+
+    // the hyper-connection matrices
+    if (!core::hc_fp8_read(p.file, err)) return false;
+    if (!core::hc_fp8_loaded()) {
+        err = path + ": no hc_fp8 section (the hyper-connection matrices run from their E4M3 rows)";
+        return false;
+    }
+
+    const Json* tensors = m.get("tensors");
+    if (!tensors || !read_gguf_tensor(p.file, *tensors, "token_embd.weight", p.token_embd, err) ||
+        !read_gguf_tensor(p.file, *tensors, "per_layer_token_embd.weight", p.ple_table, err))
+        return false;
+    if (p.token_embd.type != kTypeQ8_0 || p.token_embd.shape.size() != 2 || p.token_embd.shape[0] != (uint64_t) p.geo.n_embd ||
+        p.token_embd.shape[1] != (uint64_t) kVocab) {
+        err = path + ": token_embd.weight is not Q8_0 [" + std::to_string(kVocab) + "][" + std::to_string(p.geo.n_embd) + "]";
+        return false;
+    }
+    uint64_t ple_rows = 0;
+    for (size_t h = 0; h < p.geo.ple_head_rows.size(); ++h) {
+        if (p.geo.ple_head_offsets[h] != ple_rows) {
+            err = path + ": the n-gram table's heads are not one after another";
+            return false;
+        }
+        ple_rows += p.geo.ple_head_rows[h];
+    }
+    if (p.ple_table.type != kTypeIq4Nl || p.ple_table.shape.size() != 2 || p.ple_table.shape[0] != (uint64_t) p.geo.ple_dim ||
+        p.ple_table.shape[1] < ple_rows || p.ple_table.bytes != p.ple_table.shape[1] * (uint64_t) p.geo.ple_dim / 32 * 18) {
+        err = path + ": per_layer_token_embd.weight is not IQ4_NL [" + std::to_string(ple_rows) + "][" + std::to_string(p.geo.ple_dim) + "]";
+        return false;
+    }
+    if (!read_dflash2(p.file, p.geo, p.dflash2, err)) {
+        err = path + ": " + err;
+        return false;
+    }
+    return read_experts(p.file, p.geo, p.experts, err);
+}
+
+}  // namespace granite::models::qwen4exp

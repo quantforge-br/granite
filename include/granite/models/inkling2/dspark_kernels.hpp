@@ -92,4 +92,20 @@ void dspark_fold(const void* head_q8_0, int64_t n_rows, const uint16_t* w, const
 /// into w_sp [kDsRnn][2 kDsRank], w_h and w_f [kDsRnn][kWidth].
 void dspark_split_rnn(const uint16_t* w, uint16_t* w_sp, uint16_t* w_h, uint16_t* w_f, void* stream);
 
+/// A full layer's heads split between two cards: up to kDsHalvesMax fp32 matrices whole[m] [rows][width[m]] and their column
+/// halves front[m], back[m] [rows][width[m] / 2]. A width is a multiple of 8 and every pointer 16-byte aligned; any of them
+/// may be on the peer card.
+constexpr int kDsHalvesMax = 3;
+struct DsHalves {
+    int n = 0;
+    float* whole[kDsHalvesMax] = {};
+    float* front[kDsHalvesMax] = {};
+    float* back[kDsHalvesMax] = {};
+    int width[kDsHalvesMax] = {};
+};
+/// front[m] = whole[m]'s first width/2 columns, back[m] its last, for each of the h.n matrices (bitwise copies).
+void dspark_halves_split(const DsHalves& h, int rows, void* stream);
+/// The reverse: whole[m] from front[m] and back[m].
+void dspark_halves_join(const DsHalves& h, int rows, void* stream);
+
 }  // namespace granite::models::inkling2

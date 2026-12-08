@@ -140,14 +140,20 @@ together (`tensor parallelism on CUDA0 and CUDA1`):
   the same rows as the other card, then its half of the routed experts. After each of the two products the card writes its
   sum into the other's memory, then its count of sums sent, which the other card's kernel waits for (a wait past two
   seconds fails the call); both add the two sums, the first card's first, so both cards hold the same bits
-  (`--diag-tp-check` compares every cache after each call). Prompt chunks run the whole attention on both cards and split
-  the experts the same way.
+  (`--diag-tp-check` compares every cache after each call). Prompt chunks split the attention and the experts the same
+  way: each card computes only its heads' rows of the attention's input projection (on a layer with three separate
+  inputs, the keys and values take their whole products), runs their attention and keeps its groups' caches. Long
+  prompt rows of a full layer split their keys into five parts, merged in a fixed order.
 - **The head:** the first card holds every row (the drafter reads them all), the second a copy of the second half (about
   0.23 GiB). Each card runs its half of a window's head with the kernels one card runs, so every logit keeps its bits; the
   second runs its half as four products and copies each one's logits into the first card's while the next runs, so a
   window waits only for the last copy.
-- **First card only:** the sampler, the drafter and the image encoder. The first card keeps the encoder's region
-  (1.37 GiB) free: there is no expert memory to lend.
+- **First card only:** the sampler, the image encoder and the drafter, except the drafter's full-layer attention. That
+  layer's cache is split by key/value group: the first card keeps groups 0-3 and query heads 0-11, the second groups 4-7
+  and heads 12-23 (about 0.27 GiB more on the second card at 262,144 positions), with the same bits as the whole cache.
+  When the second card lacks room for its half, the drafter stays whole on the first card and the start logs
+  `drafter: its full layer stays whole on the first card (...)`. The first card keeps the encoder's region (1.37 GiB)
+  free: there is no expert memory to lend.
 - **Context:** it must fit beside the weights on both cards: no experts in RAM, no `--expert-cache`. On two 24 GiB cards
   with images on, 262,144 positions fit; 524,288 do not, even with `--kv fp8` (the start says how much is missing).
 

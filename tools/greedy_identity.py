@@ -4,9 +4,8 @@
 
 Each binary runs as `--serve` with BASE plus any flags after `--` (which replace BASE values). The bench fixtures'
 prompts (conv, struct, prose: comma-separated token ids per line) run at temperature 0 and every token is compared.
-Adaptive swaps and the PCIe share are off so placement cannot drift; pin the main card's tier too (`-- --expert-cache
-N`) when the builds' VRAM use differs, since auto-sized tiers change rounding. A second card's tier holds what fits:
-check that its expert count ("peer GPU 1: N experts" in both logs) matches.
+Pin the main card's tier (`-- --expert-cache N`) when the builds' VRAM use differs, since auto-sized tiers change
+rounding.
 
 Prints "GREEDY IDENTICAL" (exit 0) or "GREEDY DIFFERS" with the first difference (exit 1); exit 2 when an engine fails.
 """
@@ -24,7 +23,6 @@ sys.path.insert(0, str(HERE))
 PROMPTS = ("conv", "struct", "prose")
 # flags after `--` replace these
 BASE = ["--spec", "7", "--max-context", "8192"]
-PINNED = ["--adapt-swaps", "0", "--peer-adapt-swaps", "0"]
 
 
 def set_args(args: list[str], extra: list[str]) -> list[str]:
@@ -106,7 +104,7 @@ def main() -> int:
             print(f"greedy_identity: {path} is missing", file=sys.stderr)
             return 2
         prompts.append(path.read_text().strip())
-    args = set_args(["--model", a.model, *BASE], PINNED + extra)
+    args = set_args(["--model", a.model, *BASE], extra)
 
     logs = Path(tempfile.mkdtemp(prefix="greedy-identity-"))
     results = {}

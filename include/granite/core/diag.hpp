@@ -7,7 +7,7 @@
 namespace granite::core {
 
 struct Diag {
-    bool profile = false;      ///< --profile: per-stage GPU stamps of the verify window (turns PDL off; not for A/B)
+    bool profile = false;      ///< --profile: each card's stage times of the windows (stage_clock.hpp; not for A/B)
     bool wait_stats = false;   ///< --wait-stats: the MoE tail's wait counters, one report per 200 windows
     bool decode_timing = false;   ///< --decode-timing: the per-request decode timing line
     std::string draft_log;     ///< --draft-log FILE: one line per verify window (width, accepted, ms)

@@ -3,8 +3,8 @@
 Several model entries share one server. A request's `model` field picks one, and one is loaded at a time. A swap ends one
 engine process and starts the next.
 
-granite builds one model, Inkling 2 Mini, so the entries are Inkling 2 Mini packs with their own settings. A request may name
-a model by its file name, so each entry needs its own file.
+An entry is a pack of a model the build has ([models](../models/index.md)) with its own settings. A request may name a model
+by its file name, so each entry needs its own file.
 
 ```json
 {
@@ -21,7 +21,7 @@ a model by its file name, so each entry needs its own file.
 - `models`: each entry has a `model` (relative to the file) and an optional `alias`, the name the API reports.
 - `engine`: applies to every model that takes it. An entry's own value wins.
 - `server`: shared by the whole server: `host`, `port`, `allowed-host`, `cors-origin`, `image-url-host`, `image-dir`,
-  `image-remote-only`, `max-payload-mib`, `lazy`, `open`, `debug`, `request-lines`.
+  `image-remote-only`, `max-payload-mib`, `lazy`, `open`, `debug`, `request-lines`, `start-canary`.
 - An entry takes engine flags and these server options: `gpu`, `vision`, `parallel`, `slot-full-context`, `idle-sleep`,
   `idle-unload`, `min-free-vram-mib`, `fit-max-tokens`, `grammar`, the reasoning settings and the sampling defaults.
 - `version` is `2`. A file in the old shape (no `models`) is refused.
@@ -37,8 +37,9 @@ Each entry is checked before anything loads, by the engine's own rules:
 | Value the model refuses (`max-context` past its maximum) | stops the start | stops the start |
 | Unknown name | stops the start | stops the start |
 
-`kv` takes `fp16` or `fp8`; another value stops the start. Two entries that answer to the same name (an alias, or the same
-file), or two entries sharing a conversation folder on disk, stop the start too. Copies of one pack share a cache folder, so with
+`kv` takes the forms the model has (Inkling 2 Mini: `fp16`, `fp8`; Qwen4-35B-A3B: `int8`); another value stops the start.
+Two entries that answer to the same name (an alias, or the same file), or two entries sharing a conversation folder on disk,
+stop the start too. Copies of one pack share a cache folder, so with
 `conversation-cache-disk-mib` each needs its own `conversation-cache-dir`.
 
 ## Requests and turns

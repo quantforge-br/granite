@@ -51,6 +51,21 @@ On two cards ([tensor parallelism](../models/inkling2.md#two-cards)) each card s
 intermediate and, in a decode window, the output projection over its heads' 1,536 input columns (fp32); each pair of sums
 is added the first card's first. Everything else rounds as on one card.
 
+A decode row sums its keys in slices of whole 32-key chunks: a chunk a slice up to 61 chunks, then at most 61 slices
+(window layers, 1,024 keys, always take a chunk a slice). Each slice keeps its own fp32 maximum and sums and rounds its
+probabilities to fp16 for the tensor cores; the slices merge with the sink in fp32, in order. The slicing follows the
+row's own key count only. Slicing a long row differently moves its output by about 2e-4 of its largest value, the
+size of its error against a double-precision sum (2e-4 relative over 243,000 keys). The quality gate's 512-token chunks
+never reach a slice of more than one chunk, so the gate does not see how long rows are sliced: check long prompts with
+greedy streams.
+
+A prompt row on a full layer splits its keys once they span 128 chunks of 32 (position 4,064 on): five parts of whole
+chunks, part j of its t chunks [j t / 5, (j + 1) t / 5). Each part keeps its own fp32 maximum and sum; the parts merge
+with the sink in fp32, in order. The split follows the row's position only, so a row's output does not depend on the
+chunk or the card's share it falls in; window layers and earlier rows do not split. Splitting moves a long row's output
+by up to 4e-4 of its largest value, the size of its error against a double-precision sum (3e-4 to 5e-4 relative at 128K
+and 252K keys, either way). The quality gate's 512-token chunks never reach a split row either.
+
 The prompt path's NVFP4 experts run through MMQ (q8_1 activations). Upstream ran them on Blackwell's FP4 block-scaled tensor
 cores, which sm_86 does not have; over 20 chunks it measured one FP4 term per activation (the release's W4A4) at 0.00407 KLD,
 two terms at 0.00264 and MMQ at 0.00252.

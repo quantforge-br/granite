@@ -4,6 +4,7 @@
 // each holds every dense weight and its half of every expert (cards(), layer(l, card)).
 #pragma once
 
+#include "granite/kernels/expert_halves.hpp"
 #include "granite/model/adapter.hpp"
 #include "models/inkling2/dspark.hpp"   // DSPARK HOOK
 #include "models/inkling2/pack.hpp"
@@ -178,10 +179,9 @@ private:
     const float* output_query_[2] = {};
     float* msg_queries_[2] = {};
     int second_ = -1;                        ///< tensor parallelism's second card (-1: one card)
-    // tensor parallelism: every expert's whole down rows and tail as the reads land them, [layer][expert] from each
-    // layer's down_stage_at_, freed once both cards have their halves (place_down_halves)
-    std::unique_ptr<uint8_t[]> down_stage_;
-    std::vector<uint64_t> down_stage_at_;
+    // tensor parallelism: every expert's whole down rows and tail as the reads land them, freed once both cards have their
+    // halves (place_down_halves)
+    kernels::DownHalves down_halves_;
     model::LoadRequest flags_;
     int device_ = 0, fd_ = -1;
     int ldev_ = 0;                           ///< the card the weights being planned load to

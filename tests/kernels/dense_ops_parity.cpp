@@ -178,6 +178,18 @@ int main() {
                 want[(size_t) t * H + c] = a;
             }
         report("dyn_conv2", y, want, 1e-5);
+        // dyn_conv2_add: bitwise dyn_conv2, then the add
+        auto r0 = randn((size_t) T * H);
+        float* dr = up(r0);
+        granite::kernels::dyn_conv2_add(dx, dd + 2 * groups, LD, db, dr, T, H, G, S);
+        auto ra = down(dr, (size_t) T * H);
+        int add_differ = 0;
+        for (size_t i = 0; i < ra.size(); ++i) {
+            const float w = r0[i] + y[i];
+            if (std::memcmp(&ra[i], &w, 4) != 0) ++add_differ;
+        }
+        std::printf("dyn_conv2_add           values differing from dyn_conv2 then the add: %d of %zu\n", add_differ, ra.size());
+        if (add_differ) ++fails;
     }
     {   // candidate_path against the same walk on the CPU
         const int V = 4096, R = 256, K = 16, P = 7;

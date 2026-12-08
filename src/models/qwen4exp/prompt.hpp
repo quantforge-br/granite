@@ -1,0 +1,64 @@
+// src/models/qwen4exp/prompt.hpp - the prompt path of a Qwen4-35B-A3B session: up to kPromptChunk rows a call, every
+// layer over all of them at once, into the session's state. The state it leaves is what decode windows over the same
+// rows leave, to the rounding of the products (int8 rows a token instead of q8_1 blocks, the GDN's chunked recurrence on
+// the tensor cores), so prompt chunks and decode windows continue each other.
+//
+// A chunk runs layer by layer on every card. Each half's output is the card's part of the rows. With two cards each
+// card reads the hyper-connections of its own half of the rows (every row before the n-gram embedding's layer), the
+// rows' inputs cross before the mixer or the feed-forward, and each card adds the other's parts of its own rows (peer
+// copies on its copy stream). A chunk of 1,024 rows or more runs each half as two slices in row order, so one slice's
+// copies cross while the other slice is read or computed.
+// The routed experts run as MMQ products over the chunk's (row, expert) pairs sorted by expert; the dense matrices on
+// the int8 tensor cores (i8_gemm.hpp), the BF16 ones on the BF16 tensor cores (bf16_gemm.hpp). The drafter takes the
+// chunk's last rows (as many as its window reads), committed a window's rows at a time.
+#pragma once
+
+#include "models/qwen4exp/model.hpp"
+
+#include <cstdint>
+#include <memory>
+#include <string>
+
+namespace granite::models::qwen4exp {
+
+class Dflash2Hook;
+
+/// The most rows one prompt call reads.
+constexpr int kPromptChunk = 2048;
+
+/// A session's state on one card, as the prompt path reads and writes it.
+struct PromptCard {
+    void* stream = nullptr;
+    float* gdn = nullptr;                   ///< [n_gdn][gdn_floats]
+    int8_t *kq = nullptr, *vq = nullptr;    ///< [n_qsa][cells][kv heads][head_dim]
+    uint16_t *ks = nullptr, *vs = nullptr;
+    const int32_t* pages = nullptr;
+    float *tail = nullptr, *dead = nullptr, *pooled = nullptr;
+    int32_t* block_pos = nullptr;
+    float* ple_hist = nullptr;
+};
+
+/// What a read writes into: each card's state, and the drafter (null without one).
+struct PromptTarget {
+    PromptCard card[2];
+    Dflash2Hook* drafter = nullptr;
+    /// The drafter takes only the rows at this position and after: the ones its window still reads once the request's
+    /// last row is read.
+    int64_t draft_from = 0;
+};
+
+class PromptPath {
+public:
+    virtual ~PromptPath() = default;
+    /// Reads `rows` (1 .. kPromptChunk) tokens at positions pos .. into t's state, on t's streams; prev: the two tokens
+    /// before pos, oldest first. One read at a time; it has synced when it returns. Throws std::runtime_error.
+    virtual void read(const PromptTarget& t, const int32_t* tokens, int rows, int64_t pos, const int32_t prev[2]) = 0;
+};
+
+/// The prompt path every session of `m` shares (each card's scratch for a chunk at m's context); null with `err` set when
+/// the build or the pack has no prompt path for it.
+std::unique_ptr<PromptPath> make_prompt(QwenModel& m, std::string& err);
+/// The device bytes of the prompt path on card `card` (one for every session); 0 when m has none.
+uint64_t prompt_bytes(const QwenModel& m, int card, int64_t context);
+
+}  // namespace granite::models::qwen4exp

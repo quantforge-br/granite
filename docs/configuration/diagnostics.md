@@ -25,7 +25,8 @@ The one-shot run decodes greedily and prints one `T <id>` line per token.
 | `--diag-serial-prompt` | CLI | Read the prompt one token per step, through the decode path. |
 | `--diag-logits FILE` | CLI | Write each decoded row's logits as f32. |
 | `--diag-batch-check` | CLI | With `--batch N` (2 or more) and a prompt: every session's windows alone against the same windows batched, bitwise ([batched decoding](../design/batching.md)). |
-| `--diag-tp-check` | CLI, serve | On two cards (tensor parallelism): after each prompt and decode call and each batch window, every cache and ring of the second card against the first's, bitwise; a difference fails the call. |
+| `--diag-tp-check` | CLI, serve | On two cards (tensor parallelism): after each prompt and decode call and each batch window, the second card's state against the first's, bitwise; a difference fails the call. Inkling 2 Mini compares every cache and ring; Qwen4 the last window's residual streams and head input, the indexer's state and the n-gram history, and each card's Gated DeltaNet half must be finite. |
+| `--profile` | CLI, serve | Qwen4: each card's time in each stage of the decode windows (embedding, the hyper-connection reads, Gated DeltaNet, attention, FFN, n-gram embedding, head), from stamps the window's streams queue between the stages, so captured graphs keep them; one line a card every 200 windows and at the end, with the reads' median and 99th percentile. A read's time holds its wait for the other card's part. The stamps cost time: not for A/B. |
 | `--expert-cache N` | engine | At most N experts on the card, the rest in RAM, computed by the CPU. One card only: with it a second card idles. |
 
 ## Quality gate and bench
@@ -35,8 +36,9 @@ The one-shot run decodes greedily and prints one `T <id>` line per token.
 | `--quality` | bench | 20 chunks | Run the PPL/KLD/top-1 gate through decode. [method](../precision/quality.md) |
 | `--kld-base FILE` | bench | | The llama.cpp KL-divergence base. |
 | `--quality-t N` | bench | 3 | Tokens per verify window in the gate, capped at the model's widest: one for Inkling 2 Mini. |
-| `--ppl-base`, `--ppl-out` | serve | | Base file for `ppl=` requests, and where they write rows. |
+| `--ppl-base`, `--ppl-out` | serve | | Base file for `ppl=` requests, and where `ppl=` and `score=` requests write rows. |
 | `ppl=K`, `ppl_t=T` | request keys | | Score chunk K; window width T. |
+| `score=N`, `score_top=K` | request keys | `score_top=20` | Teacher-force the request's own ids, scoring every row from position N: one line per row (position, target, its log probability, the log-sum-exp, then the K likeliest `id:logprob`), or with `K=0` the whole row in binary. No `--ppl-base` needed. |
 
 | Bench flag | Default | What it does |
 |---|---|---|

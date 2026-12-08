@@ -117,6 +117,15 @@ uint64_t dspark_session_bytes(const Pack& pack, int64_t context);
 /// The tap of `tap_rows` rows: the target's features of a call's rows, which every session's commit reads (one shared).
 uint64_t dspark_tap_bytes(int tap_rows);
 
+/// A cache split by heads between two cards, each holding `cell_b` bytes of every one of `cells` cells (cell-major): its
+/// conversation cells in the canonical layout, a cell's main-card part then its peer-card part (`dev1` the peer's device,
+/// `s0` and `s1` a stream on each card). down fills the first cells x 2 cell_b bytes of `to`, up writes them back from
+/// `from`; both stage a few MiB of host memory at a time and return once the copies are done.
+bool split_cells_down(const void* d0, const void* d1, int dev1, void* s0, void* s1, size_t cell_b, int64_t cells,
+                      core::ConversationBuffer& to);
+bool split_cells_up(void* d0, void* d1, int dev1, void* s0, void* s1, size_t cell_b, int64_t cells,
+                    const core::ConversationBuffer& from);
+
 /// What a session holds of the drafter: the tap the target fills, the drafter's caches and scratch, and the calls the session
 /// forwards. Without a drafter every call does nothing and draft_begin says the model has none.
 class DsparkHook {
@@ -125,8 +134,12 @@ public:
     /// `w` null: no drafter. `context` the session's positions; `tap_rows` the most rows one forward fills the tap with.
     /// `dump` (--diag-dump's directory, may be empty): every committed run's features and the first blocks' outputs (their
     /// final rows, every draft's logits, the drafts) go to dspark.bin there in order, to replay against a reference.
-    /// `tap`: the shared tap of `tap_rows` rows (dspark_tap_bytes).
-    bool init(const DsparkWeights* w, const Geometry& g, int64_t context, int tap_rows, float* tap, const std::string& dump, std::string& err);
+    /// `tap`: the shared tap of `tap_rows` rows (dspark_tap_bytes). `peer` (two cards: the second card's device, else -1):
+    /// each full layer's cache is split by key/value group, its second half and that half's attention on the peer, when
+    /// the peer's free memory holds that half beside `peer_keep` bytes (what later sessions take there) and the card's
+    /// spare; else the cache stays whole on the main card.
+    bool init(const DsparkWeights* w, const Geometry& g, int64_t context, int tap_rows, float* tap, const std::string& dump, int peer,
+              uint64_t peer_keep, std::string& err);
     bool on() const { return w_ != nullptr; }
     /// The tap slot visit `visit` fills with its input rows, or -1.
     int slot_of_visit(int visit) const;
@@ -137,6 +150,7 @@ public:
         float* mix = nullptr;         ///< [3][rows][kWidth]
         float* kb = nullptr;          ///< [rows][kKvHeads * kHeadDim]
         float* vb = nullptr;          ///< [rows][kKvHeads * kHeadDim]
+        float* halves = nullptr;      ///< [4][rows][kKvHeads * kHeadDim / 2]: kb's and vb's halves (a peer card)
         void* xq = nullptr;           ///< MMQ q8_1 rows for [rows][kWidth]
         int32_t* pos3 = nullptr;      ///< [rows][3]
         const int32_t* bounds = nullptr;  ///< {0, rows}
@@ -164,14 +178,32 @@ private:
     struct Cache {
         uint16_t *k = nullptr, *v = nullptr;   ///< fp16 [cap][kv heads][head width] (ring layers), position p at cell p % cap
         granite::kernels::KvInt8 q8 = {};      ///< int8 g64 (full layers): codes [cap][kv heads][head width], fp16 scales [cap][kv heads][head width/64]
+        granite::kernels::KvInt8 q8b = {};     ///< split (a peer card): q8 holds the first half of the groups, q8b (peer) the second
         int64_t cap = 0;
         bool ring = false;
     };
+    bool split(const Cache& c) const { return peer_ >= 0 && !c.ring; }
     void* dev(size_t bytes, bool& ok);
+    void* peer_dev(size_t bytes, bool& ok);
+    /// A split cache's context keys and values of `n` rows (kb, vb [n][1024], cells pos_d, rotary positions pos3) through
+    /// `halves` ([4][n][512]) into its two halves.
+    void store_split(const Cache& c, const float* k_norm, float* kb, float* vb, float* halves, const int32_t* pos3, int n,
+                     const int32_t* pos_d, void* stream);
+    /// The block's attention over a split cache: the peer's heads on the peer, the main card's here, joined by stage().
+    void attend_split(const Cache& c, int64_t pos, int64_t window, int64_t cells, void* stream);
     void stage(int k, int n, void* stream);
     bool stage_graph(int k, int n, void* stream);
     const DsparkWeights* w_ = nullptr;
-    std::vector<void*> allocs_, pinned_;
+    std::vector<void*> allocs_, pinned_, peer_allocs_;
+    // a peer card: the full layers' second half of the groups and of the heads
+    int peer_ = -1;
+    cudaStream_t peer_st_ = nullptr;
+    cudaEvent_t q_sent_ = nullptr;          ///< (main card) the block's queries and keys are on the peer
+    cudaEvent_t o_sent_ = nullptr;          ///< (peer) its heads' output is on the main card
+    float* hs_ = nullptr;                   ///< the halves of the block's q, k and v, or a commit's k and v: [8][kQ + 2 kKV]
+    float* q1_ = nullptr;                   ///< (peer) the peer's queries [8][kQ / 2]
+    float* att_h_ = nullptr;                ///< the two halves' outputs [2][8][kQ / 2], the second written by the peer
+    float* att_scr1_ = nullptr;             ///< (peer) its attention's scratch
     std::vector<Cache> cache_;
     std::vector<int> slot_;                 ///< by visit
     int tap_rows_ = 0;
@@ -216,8 +248,6 @@ private:
     int32_t block_anchor_ = 0;
 };
 
-/// The flags an Inkling 2 start takes for speculative decoding: --spec N, --draft-log FILE. False when `a` is neither.
-bool dspark_parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o);
 /// With a drafter in the pack (o.model's) --spec defaults to the whole block (8), else 0; a --spec of 2 or more without one
 /// is dropped with a warning.
 void dspark_finish_flags(program::CommonOptions& o);

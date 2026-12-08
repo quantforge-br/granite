@@ -3,6 +3,7 @@
 #include "models/inkling2/model.hpp"
 
 #include "granite/artifact/gguf_reader.hpp"
+#include "granite/core/card_pair.hpp"
 #include "granite/core/elastic_kv.hpp"
 #include "granite/core/expert_cache.hpp"
 #include "granite/core/loader.hpp"
@@ -637,27 +638,28 @@ model::Result InklingModel::load_expert_halves(core::LoadPlan& reads, int file, 
     const Geometry& g = pack_.geo;
     const int ne = g.n_expert;
     auto fail = [&](const std::string& e) { return model::Result{model::Status::Error, "inkling2: " + e}; };
-    // card c reads its gate and up rows [c F, c F + F) of every expert straight from the file; the down rows hold both
-    // cards' columns side by side, so every expert's whole down rows and tail land in RAM first (place_down_halves)
-    down_stage_at_.assign((size_t) g.n_layers + 1, 0);
+    // card c reads its gate and up rows straight from the file; the down rows hold both cards' columns side by side, so
+    // every expert's whole down rows and tail land in RAM first (place_down_halves)
+    std::vector<bk::DownHalves::Layer> halves((size_t) g.n_layers);
     for (int l = 0; l < g.n_layers; ++l) {
         const ExpertLayer& el = pack_.experts[(size_t) l];
-        const bk::NativeExpertLayout L = bk::native_expert_layout(el.gu_type, el.d_type, g.n_embd, g.n_ff_exp);
-        const bk::NativeExpertLayout H = bk::native_expert_layout(el.gu_type, el.d_type, g.n_embd, layers_[1][(size_t) l].n_ff);
-        if (L.bytes != el.blob_bytes || H.d_row * 2 != L.d_row || g.n_ff_exp % 2 != 0)
+        bk::DownHalves::Layer& y = halves[(size_t) l];
+        y.whole = bk::native_expert_layout(el.gu_type, el.d_type, g.n_embd, g.n_ff_exp);
+        y.half = bk::native_expert_layout(el.gu_type, el.d_type, g.n_embd, layers_[1][(size_t) l].n_ff);
+        y.n_expert = ne;
+        if (y.whole.bytes != el.blob_bytes || !bk::expert_halves_split(y.whole, y.half))
             return fail("layer " + std::to_string(l) + "'s experts do not split in two (blob or down row bytes)");
-        down_stage_at_[(size_t) l + 1] = down_stage_at_[(size_t) l] + (uint64_t) ne * (L.bytes - L.down_off);
     }
-    down_stage_.reset(new (std::nothrow) uint8_t[down_stage_at_.back()]);
-    if (!down_stage_) return fail("cannot hold " + std::to_string(down_stage_at_.back() >> 20) + " MiB of RAM to split the experts' down rows");
+    if (std::string err; !down_halves_.reserve(halves, err)) return fail(err);
     for (int c = 0; c < 2; ++c) {
         const int dev = card_device(c);
         cudaSetDevice(dev);
         for (int l = 0; l < g.n_layers; ++l) {
             LayerWeights& w = layers_[c][(size_t) l];
             const ExpertLayer& el = pack_.experts[(size_t) l];
-            const bk::NativeExpertLayout L = bk::native_expert_layout(el.gu_type, el.d_type, g.n_embd, g.n_ff_exp);
-            const bk::NativeExpertLayout H = bk::native_expert_layout(el.gu_type, el.d_type, g.n_embd, w.n_ff);
+            const bk::NativeExpertLayout& L = halves[(size_t) l].whole;
+            const bk::NativeExpertLayout& H = halves[(size_t) l].half;
+            const bk::ExpertHalfRows hr = bk::expert_half_rows(L, c, w.n_ff);
             const uint64_t eb = (uint64_t) ne * w.expert_stride;
             // the prompt path reads the last expert's rows on to a multiple of 256 values: zeros there, at the half's width
             const uint64_t past = std::max(prefill::mmq::read_past_bytes(el.gu_type, g.n_embd), prefill::mmq::read_past_bytes(el.d_type, w.n_ff));
@@ -670,15 +672,10 @@ model::Result InklingModel::load_expert_halves(core::LoadPlan& reads, int file, 
             for (int e = 0; e < ne; ++e) {
                 uint8_t* h = w.experts + (uint64_t) e * w.expert_stride;
                 table[(size_t) e] = (unsigned long long) h;
-                const uint64_t fn = (uint64_t) w.n_ff;
-                read_expert(pack_, l, e, (uint64_t) c * fn * L.gu_row, fn * L.gu_row, file, h, dev, nullptr, reads);   // gate
-                read_expert(pack_, l, e, L.up_off + (uint64_t) c * fn * L.up_row, fn * L.up_row, file, h + H.up_off, dev, nullptr,
-                            reads);   // up
-                if (c == 0) {   // the whole down rows and tail, once
-                    const uint64_t db = L.bytes - L.down_off;
-                    read_expert(pack_, l, e, L.down_off, db, file, nullptr, 0,
-                                down_stage_.get() + down_stage_at_[(size_t) l] + (uint64_t) e * db, reads);
-                }
+                read_expert(pack_, l, e, hr.gate_at, hr.gate_bytes, file, h, dev, nullptr, reads);
+                read_expert(pack_, l, e, hr.up_at, hr.up_bytes, file, h + H.up_off, dev, nullptr, reads);
+                if (c == 0)   // the whole down rows and tail, once
+                    read_expert(pack_, l, e, L.down_off, L.bytes - L.down_off, file, nullptr, 0, down_halves_.expert(l, e), reads);
             }
             experts += eb;
             if (!(w.blob_table = reinterpret_cast<unsigned long long*>([&]() -> void* {
@@ -697,70 +694,19 @@ model::Result InklingModel::load_expert_halves(core::LoadPlan& reads, int file, 
 }
 
 bool InklingModel::place_down_halves(std::string& err) {
-    const Geometry& g = pack_.geo;
-    const int ne = g.n_expert;
-    // a layer's half down rows and tails of every expert at a time, through one page-locked slot
-    uint64_t slot = 0;
-    for (int l = 0; l < g.n_layers; ++l) {
-        const LayerWeights& w = layers_[1][(size_t) l];
-        const bk::NativeExpertLayout H = bk::native_expert_layout(w.gu_type, w.d_type, g.n_embd, w.n_ff);
-        slot = std::max<uint64_t>(slot, (uint64_t) ne * (H.bytes - H.down_off));
-    }
-    uint8_t* pin = nullptr;
-    if (cudaHostAlloc((void**) &pin, slot, cudaHostAllocPortable) != cudaSuccess) {
-        err = "cannot pin " + std::to_string(slot >> 20) + " MiB of RAM to place the experts' down halves";
-        return false;
-    }
-    cudaError_t e = cudaSuccess;
-    for (int c = 0; e == cudaSuccess && c < 2; ++c) {
-        cudaSetDevice(card_device(c));
-        for (int l = 0; e == cudaSuccess && l < g.n_layers; ++l) {
-            const LayerWeights& w = layers_[c][(size_t) l];
-            const bk::NativeExpertLayout L = bk::native_expert_layout(w.gu_type, w.d_type, g.n_embd, g.n_ff_exp);
-            const bk::NativeExpertLayout H = bk::native_expert_layout(w.gu_type, w.d_type, g.n_embd, w.n_ff);
-            const uint64_t whole = L.bytes - L.down_off, half = H.bytes - H.down_off, rows = (uint64_t) g.n_embd;
-            const uint8_t* src = down_stage_.get() + down_stage_at_[(size_t) l];
-            for (int x = 0; x < ne; ++x) {
-                const uint8_t* b = src + (uint64_t) x * whole;
-                uint8_t* h = pin + (uint64_t) x * half;
-                for (uint64_t r = 0; r < rows; ++r) std::memcpy(h + r * H.d_row, b + r * L.d_row + (uint64_t) c * H.d_row, H.d_row);
-                std::memcpy(h + rows * H.d_row, b + rows * L.d_row, whole - rows * L.d_row);   // the tail
-            }
-            e = cudaMemcpy2D(w.experts + H.down_off, w.expert_stride, pin, half, half, (size_t) ne, cudaMemcpyHostToDevice);
-        }
-    }
-    cudaFreeHost(pin);
-    cudaSetDevice(device_);
-    down_stage_.reset();
-    down_stage_at_.clear();
-    if (e != cudaSuccess) err = std::string("placing the experts' down halves: ") + cudaGetErrorString(e);
-    return e == cudaSuccess;
+    std::vector<bk::DownHalves::Dest> dest[2];
+    for (int c = 0; c < 2; ++c)
+        for (const LayerWeights& w : layers_[c]) dest[c].push_back({card_device(c), w.experts, w.expert_stride});
+    return down_halves_.place(dest, device_, err);
 }
 
 void InklingModel::plan_cards(const model::LoadRequest& req) {
     const int peer = req.peer_devices[0];
-    // each card stores into the other's receive buffers: peer access on both ways (enabled here, as the program's own
-    // enable may have been refused or skipped)
-    const auto reach = [](int from, int to) {
-        int can = 0;
-        if (cudaDeviceCanAccessPeer(&can, from, to) != cudaSuccess || !can || cudaSetDevice(from) != cudaSuccess) return false;
-        const cudaError_t e = cudaDeviceEnablePeerAccess(to, 0);
-        return e == cudaSuccess || e == cudaErrorPeerAccessAlreadyEnabled;
-    };
-    const bool linked = reach(device_, peer) && reach(peer, device_);
-    cudaDeviceProp p0{}, p1{};
-    const bool props = cudaGetDeviceProperties(&p0, device_) == cudaSuccess && cudaGetDeviceProperties(&p1, peer) == cudaSuccess;
-    (void) cudaGetLastError();
-    cudaSetDevice(device_);
-    // both cards must reach the same bits: the prompt's kernels split their work by the card's SM count and shared memory
-    std::string why;
-    if (!linked) why = "no peer access between them";
-    else if (!props) why = "their properties cannot be read";
-    else if (p0.multiProcessorCount != p1.multiProcessorCount || p0.sharedMemPerBlockOptin != p1.sharedMemPerBlockOptin)
-        why = "their SM counts or shared memory differ";
-    else if (req.expert_cache > 0) why = "--expert-cache is a one-card diagnostic";
+    // each card stores into the other's receive buffers, and both must reach the same bits
+    std::string why = core::pair_cards(device_, peer);
+    if (why.empty() && req.expert_cache > 0) why = "--expert-cache is a one-card diagnostic";
     if (!why.empty()) {
-        granite::log::info("granite inkling2", "CUDA%d idles (%s): CUDA%d runs alone", peer, why.c_str(), device_);
+        granite::log::warn("granite inkling2", "CUDA%d idles (%s): CUDA%d runs alone", peer, why.c_str(), device_);
         return;
     }
     second_ = peer;

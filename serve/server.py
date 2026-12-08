@@ -302,6 +302,8 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
     svc.idle_unload_s = a.idle_unload or 0
     svc.idle_sleep_s = a.idle_sleep or 0
     svc.min_free_vram_mib = a.min_free_vram_mib or 0
+    if a.start_canary and not a.mock_engine and cfg.get("log"):
+        svc.canary_file = Path(cfg["log"]).parent / "canary.json"
     svc.reasoning_budget_tokens = a.reasoning_budget_tokens or 0
     svc.answer_room = a.answer_room
     svc.reasoning_effort = a.reasoning_effort

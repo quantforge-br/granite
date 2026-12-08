@@ -35,12 +35,13 @@ constexpr int E = kWidth;
 std::mt19937 rng(23);
 int failures = 0;
 
-std::vector<float> randn(size_t n, float s = 1.f, float mean = 0.f) {
+std::vector<float> randn(std::mt19937& gen, size_t n, float s = 1.f, float mean = 0.f) {
     std::normal_distribution<float> d(mean, s);
     std::vector<float> v(n);
-    for (auto& x : v) x = d(rng);
+    for (auto& x : v) x = d(gen);
     return v;
 }
+std::vector<float> randn(size_t n, float s = 1.f, float mean = 0.f) { return randn(rng, n, s, mean); }
 template <class T> T* dev(const std::vector<T>& h) {
     T* p = nullptr;
     cudaMalloc(&p, h.size() * sizeof(T) + 16);
@@ -61,12 +62,14 @@ template <class T> T* zeros(size_t n) {
 
 void report(const char* what, const std::vector<float>& got, const std::vector<double>& ref, double tol) {
     double max_abs = 0, max_ref = 0;
+    bool finite = true;   // std::max drops a NaN difference, so every value is checked on its own
     for (size_t i = 0; i < got.size(); ++i) {
+        finite = finite && std::isfinite(got[i]) && std::isfinite(ref[i]);
         max_abs = std::max(max_abs, std::fabs(got[i] - ref[i]));
         max_ref = std::max(max_ref, std::fabs(ref[i]));
     }
     const double rel = max_abs / std::max(max_ref, 1e-30);
-    const bool ok = rel <= tol && std::isfinite(max_abs);
+    const bool ok = rel <= tol && finite && std::isfinite(max_abs);
     std::printf("%-34s max abs %.3e  max rel %.3e  %s\n", what, max_abs, rel, ok ? "ok" : "FAIL");
     failures += !ok;
 }
@@ -1611,32 +1614,72 @@ void test_e4m3_fast_unpack() {
     cudaFree(dout);
 }
 
-void test_attention_krows_invariance() {
-    // Verify bitwise T=1..8 invariance across kRows in {1, 2, 4} for both FP16 and FP8, including far-tile kRel skip (pos > 2048).
+// One row's attention in double (q . k scaled, the relative bias over the last kExtent positions, the sink in the
+// denominator) over keys [0, p] of a full cache of `cap` cells read at k % cap, laid out [cell][kKvHeads][kHeadDim]:
+// out[kHeads][kHeadDim].
+std::vector<double> attention_full_row_ref(const float* q, const float* rs, const float* sink, const float* table, int p,
+                                           const std::vector<double>& kd, const std::vector<double>& vd, int64_t cap,
+                                           double scale) {
+    std::vector<double> out((size_t) kHeads * kHeadDim);
+    std::vector<double> sc((size_t) p + 1);
+    for (int h = 0; h < kHeads; ++h) {
+        const int g = h / (kHeads / kKvHeads);
+        double m = sink[h];
+        for (int k = 0; k <= p; ++k) {
+            const double* kr = &kd[((size_t) (k % cap) * kKvHeads + g) * kHeadDim];
+            double d = 0;
+            for (int i = 0; i < kHeadDim; ++i) d += (double) q[(size_t) h * kHeadDim + i] * kr[i];
+            d *= scale;
+            const int dist = p - k;
+            if (dist < kExtent)
+                for (int i = 0; i < kRel; ++i) d += (double) rs[(size_t) h * kRel + i] * table[(size_t) i * kExtent + dist];
+            sc[(size_t) k] = d;
+            m = std::max(m, d);
+        }
+        double den = std::exp(sink[h] - m);
+        for (int k = 0; k <= p; ++k) den += (sc[(size_t) k] = std::exp(sc[(size_t) k] - m));
+        double* o = &out[(size_t) h * kHeadDim];
+        for (int k = 0; k <= p; ++k) {
+            const double* vr = &vd[((size_t) (k % cap) * kKvHeads + g) * kHeadDim];
+            for (int i = 0; i < kHeadDim; ++i) o[i] += sc[(size_t) k] * vr[i];
+        }
+        for (int i = 0; i < kHeadDim; ++i) o[i] /= den;
+    }
+    return out;
+}
+
+// Rows p0 .. p0 + 7 of a full cache of `cap` cells (keys past cap wrap around it; the reference reads them the same
+// way), for FP16, E4M3 and KvInt8 g64: each row's bits the same at T = 1..8 as alone; KvInt8 bitwise equal to FP16 over
+// its dequantized cells; the TP2 KV shard (two 4-group slabs, kv_stride 4) bitwise equal to the 8-group rows. With
+// `cpu_rows` > 0, the FP16 and KvInt8 outputs of the last cpu_rows rows against attention_full_row_ref; with `timed`, a
+// KvInt8 row's microseconds. `chunks` names the rows' chunk counts in the labels (nullptr: the 3k-key case, "far").
+void attention_invariance_at(int p0, int64_t cap, const char* chunks, std::mt19937& gen, int cpu_rows, bool timed) {
     const int maxR = 8;
-    const int p0 = 2990;
-    const int64_t cap = 3072;
     std::vector<int> pos(maxR);
     for (int r = 0; r < maxR; ++r) pos[r] = p0 + r;
-    const std::vector<float> q = randn((size_t) maxR * kHeads * kHeadDim, 0.8f);
-    const std::vector<float> rs = randn((size_t) maxR * kHeads * kRel, 1.0f);
-    const std::vector<float> sink = randn((size_t) maxR * kHeads, 2.0f);
-    const std::vector<float> table = randn((size_t) kRel * kExtent, 0.3f);
+    const int64_t max_keys = p0 + maxR;
+    const std::vector<float> q = randn(gen, (size_t) maxR * kHeads * kHeadDim, 0.8f);
+    const std::vector<float> rs = randn(gen, (size_t) maxR * kHeads * kRel, 1.0f);
+    const std::vector<float> sink = randn(gen, (size_t) maxR * kHeads, 2.0f);
+    const std::vector<float> table = randn(gen, (size_t) kRel * kExtent, 0.3f);
     float *dq = dev(q), *drs = dev(rs), *dsink = dev(sink), *dt = dev(table);
     int* dpos = dev(pos);
-    void* scr = zeros<uint8_t>(attention_decode_scratch(maxR, cap));
+    void* scr = zeros<uint8_t>(attention_decode_scratch(maxR, max_keys));
+    char where[24];
+    std::snprintf(where, sizeof where, "%s", chunks ? chunks : "far");
 
     for (int mode = 0; mode < 3; ++mode) {   // 0: FP16, 1: E4M3, 2: KvInt8 g64
         const bool fp8 = mode == 1, i8 = mode == 2;
+        const char* fmt = i8 ? "KvInt8" : fp8 ? "E4M3" : "FP16";
         const size_t n = (size_t) kKvHeads * cap * kHeadDim;
         void *dk = nullptr, *dv = nullptr;
         uint16_t *dks = nullptr, *dvs = nullptr;
-        std::vector<uint16_t> kh_deq, vh_deq;
+        std::vector<uint16_t> kh_deq, vh_deq, kh, vh;
         if (fp8) {
             std::vector<uint8_t> k8(n), v8(n);
             for (size_t i = 0; i < n; ++i) {
-                k8[i] = __nv_fp8_e4m3(randn(1, 0.6f)[0]).__x;
-                v8[i] = __nv_fp8_e4m3(randn(1, 1.0f)[0]).__x;
+                k8[i] = __nv_fp8_e4m3(randn(gen, 1, 0.6f)[0]).__x;
+                v8[i] = __nv_fp8_e4m3(randn(gen, 1, 1.0f)[0]).__x;
             }
             dk = dev(k8);
             dv = dev(v8);
@@ -1645,7 +1688,7 @@ void test_attention_krows_invariance() {
             std::vector<uint16_t> ks(n / 64), vs(n / 64);
             kh_deq.resize(n); vh_deq.resize(n);
             for (size_t g = 0; g < n / 64; ++g) {
-                std::vector<float> fk = randn(64, 0.6f), fv = randn(64, 1.0f);
+                std::vector<float> fk = randn(gen, 64, 0.6f), fv = randn(gen, 64, 1.0f);
                 float ak = 0.f, av = 0.f;
                 for (int i = 0; i < 64; ++i) { ak = std::max(ak, std::fabs(fk[i])); av = std::max(av, std::fabs(fv[i])); }
                 ks[g] = f2h(ak / 127.f); vs[g] = f2h(av / 127.f);
@@ -1659,10 +1702,10 @@ void test_attention_krows_invariance() {
             }
             dk = dev(k8); dv = dev(v8); dks = dev(ks); dvs = dev(vs);
         } else {
-            std::vector<uint16_t> kh(n), vh(n);
+            kh.resize(n); vh.resize(n);
             for (size_t i = 0; i < n; ++i) {
-                kh[i] = f2h(randn(1, 0.6f)[0]);
-                vh[i] = f2h(randn(1, 1.0f)[0]);
+                kh[i] = f2h(randn(gen, 1, 0.6f)[0]);
+                vh[i] = f2h(randn(gen, 1, 1.0f)[0]);
             }
             dk = dev(kh);
             dv = dev(vh);
@@ -1681,31 +1724,66 @@ void test_attention_krows_invariance() {
             o.r = drs + (size_t) r * kHeads * kRel;
             o.sink = dsink + (size_t) r * kHeads;
             o.pos = dpos + r;
-            attention_decode(o, 1, p0 + maxR, scr, out1, nullptr);
+            attention_decode(o, 1, max_keys, scr, out1, nullptr);
             const std::vector<float> g = host(out1, (size_t) kHeads * kHeadDim);
             std::copy(g.begin(), g.end(), ref_alone.begin() + (size_t) r * kHeads * kHeadDim);
         }
         bool all_ok = true;
         float* outR = zeros<float>((size_t) maxR * kHeads * kHeadDim);
-        for (int R : {2, 3, 4, 5, 7, 8}) {
-            attention_decode(base, R, p0 + maxR, scr, outR, nullptr);
+        for (int R : {2, 3, 4, 5, 6, 7, 8}) {
+            attention_decode(base, R, max_keys, scr, outR, nullptr);
             const std::vector<float> got = host(outR, (size_t) R * kHeads * kHeadDim);
             if (std::memcmp(got.data(), ref_alone.data(), (size_t) R * kHeads * kHeadDim * 4) != 0) all_ok = false;
         }
-        char label[64];
-        std::snprintf(label, sizeof label, "attention T=1..8 (%s, far)", i8 ? "KvInt8" : fp8 ? "E4M3" : "FP16");
+        char label[96];
+        std::snprintf(label, sizeof label, "attention T=1..8 (%s, %s)", fmt, where);
         std::printf("%-34s %s\n", label, all_ok ? "bitwise" : "FAIL");
         failures += !all_ok;
+        if (!fp8 && cpu_rows > 0) {
+            // the last cpu_rows rows against the CPU in double, over the cache's fp16 values as the kernel reads them
+            // (KvInt8: each cell's half(code * scale), the value its dequant produces)
+            const std::vector<uint16_t>& kc = i8 ? kh_deq : kh;
+            const std::vector<uint16_t>& vc = i8 ? vh_deq : vh;
+            std::vector<double> kd(n), vd(n);
+            for (size_t i = 0; i < n; ++i) {
+                kd[i] = h2d(kc[i]);
+                vd[i] = h2d(vc[i]);
+            }
+            const int r0 = maxR - cpu_rows;
+            std::vector<double> ref;
+            for (int r = r0; r < maxR; ++r) {
+                const std::vector<double> o =
+                    attention_full_row_ref(&q[(size_t) r * kHeads * kHeadDim], &rs[(size_t) r * kHeads * kRel],
+                                           &sink[(size_t) r * kHeads], table.data(), pos[r], kd, vd, cap, base.scale);
+                ref.insert(ref.end(), o.begin(), o.end());
+            }
+            const std::vector<float> got(ref_alone.begin() + (size_t) r0 * kHeads * kHeadDim, ref_alone.end());
+            std::snprintf(label, sizeof label, "  %s vs CPU, %d row%s", fmt, cpu_rows, cpu_rows > 1 ? "s" : "");
+            report(label, got, ref, 2e-3);
+        }
         if (i8) {
             // KvInt8 g64 must be bitwise identical to FP16 on the dequantized K/V cells!
             void *dkd = dev(kh_deq), *dvd = dev(vh_deq);
             AttnArgs fd = base;
             fd.k_cache = dkd; fd.v_cache = dvd; fd.k_scale = nullptr; fd.v_scale = nullptr; fd.fp8 = false;
             float* out_deq = zeros<float>((size_t) maxR * kHeads * kHeadDim);
-            attention_decode(fd, maxR, p0 + maxR, scr, out_deq, nullptr);
+            attention_decode(fd, maxR, max_keys, scr, out_deq, nullptr);
             const std::vector<float> gdeq = host(out_deq, (size_t) maxR * kHeads * kHeadDim);
-            same_bits("attention KvInt8 == dequant FP16", ref_alone.data(), gdeq.data(), gdeq.size() * 4);
+            if (chunks) std::snprintf(label, sizeof label, "  KvInt8 == dequant FP16 (%s)", chunks);
+            same_bits(chunks ? label : "attention KvInt8 == dequant FP16", ref_alone.data(), gdeq.data(), gdeq.size() * 4);
             cudaFree(dkd); cudaFree(dvd); cudaFree(out_deq);
+            if (timed) {   // the last row alone, every group: the whole cache's K, V and scales once
+                AttnArgs o = base;
+                o.q = dq + (size_t) (maxR - 1) * kHeads * kHeadDim;
+                o.r = drs + (size_t) (maxR - 1) * kHeads * kRel;
+                o.sink = dsink + (size_t) (maxR - 1) * kHeads;
+                o.pos = dpos + maxR - 1;
+                const double us = time_us([&] { attention_decode(o, 1, max_keys, scr, out1, nullptr); });
+                const double keys = (double) max_keys;
+                const double bytes = keys * kKvHeads * (2.0 * kHeadDim + 2.0 * (kHeadDim / 64) * 2);
+                std::printf("  %.1f us a call (1 row, %.0f keys, KvInt8: %.0f GB/s of K, V and scales)\n", us, keys,
+                            bytes / us / 1e3);
+            }
         }
         // P2.1 TP2 sharded KV parity: two 4-head sharded slabs (kv_stride = 4) must match 8-head ref_alone bitwise!
         {
@@ -1740,7 +1818,7 @@ void test_attention_krows_invariance() {
                 AttnArgs sa = base;
                 sa.k_cache = dsk; sa.v_cache = dsv; sa.k_scale = dsks; sa.v_scale = dsvs;
                 sa.g0 = card * ng; sa.ng = ng; sa.kv_stride = ng;
-                attention_decode(sa, maxR, p0 + maxR, scr, out_sh, nullptr);
+                attention_decode(sa, maxR, max_keys, scr, out_sh, nullptr);
                 const std::vector<float> got_c = host(out_sh, combined.size());
                 const int h0 = sa.g0 * (kHeads / kKvHeads), nh = sa.ng * (kHeads / kKvHeads);
                 for (int r = 0; r < maxR; ++r)
@@ -1751,8 +1829,9 @@ void test_attention_krows_invariance() {
                 if (dsvs) cudaFree(dsvs);
             }
             cudaFree(out_sh);
-            char sh_label[64];
-            std::snprintf(sh_label, sizeof sh_label, "attention TP2 KV shard (%s)", i8 ? "KvInt8" : fp8 ? "E4M3" : "FP16");
+            char sh_label[96];
+            if (chunks) std::snprintf(sh_label, sizeof sh_label, "attention TP2 KV shard (%s, %s)", fmt, chunks);
+            else std::snprintf(sh_label, sizeof sh_label, "attention TP2 KV shard (%s)", fmt);
             same_bits(sh_label, ref_alone.data(), combined.data(), combined.size() * 4);
         }
         if (dks) cudaFree(dks);
@@ -1760,6 +1839,83 @@ void test_attention_krows_invariance() {
         cudaFree(out1); cudaFree(outR); cudaFree(dk); cudaFree(dv);
     }
     cudaFree(dq); cudaFree(drs); cudaFree(dsink); cudaFree(dt); cudaFree(dpos); cudaFree(scr);
+}
+
+void test_attention_krows_invariance() {
+    // Verify bitwise T=1..8 invariance across kRows in {1, 2, 4} for both FP16 and FP8, including far-tile kRel skip (pos > 2048).
+    attention_invariance_at(2990, 3072, nullptr, rng, 0, true);
+    // Chunk counts where a row's slice size (attn.cu chunk_span_of: ceil(nc / kMaxSplits) chunks) steps: 61..64 chunks,
+    // around the split limit (the rows straddle a chunk boundary, so one window mixes chunk counts and slice sizes),
+    // 1000-1001 chunks (32k keys) and 7594 chunks (243k keys, the 90 % fill), the last two over a wrapped 2048-cell cache.
+    std::mt19937 gen(1614);
+    attention_invariance_at(1948, 2048, "61-62 chunks", gen, 8, false);
+    attention_invariance_at(2012, 2048, "63-64 chunks", gen, 0, false);
+    attention_invariance_at(31996, 2048, "1000-1001 chunks", gen, 0, false);
+    attention_invariance_at(242992, 2048, "7594 chunks", gen, 1, false);
+}
+
+// The KvInt8 g64 dequant over its whole domain: every int8 code times every fp16 scale whose products stay finite
+// (|scale| <= 511.75), a scale's 256 codes in four 64-dim groups. A one-key window reads each row's own cell alone (its
+// probability 1, the sink -inf: the output is the cell's dequantized V), 5 rows a call (the 1-tile kernel) and 8 (the
+// 2-tile one), the rows straddling chunks; against the fp32 product rounded to half on the CPU (+0 and -0 alike: P V
+// sums them the same).
+void test_attention_int8_dequant() {
+    std::vector<uint16_t> scales;
+    for (uint32_t b = 0; b <= 0xffffu; ++b)
+        if ((b & 0x7fffu) <= 0x5fffu) scales.push_back((uint16_t) b);
+    const int groups_cell = kKvHeads * (kHeadDim / 64);
+    const size_t n_groups = scales.size() * 4;
+    const int64_t cap = (int64_t) (n_groups / groups_cell);   // 12288 cells, n_groups divides evenly
+    const size_t n = (size_t) cap * kKvHeads * kHeadDim;
+    std::vector<int8_t> v8(n);
+    std::vector<uint16_t> vs(n_groups);
+    std::vector<float> want(n);
+    for (size_t gi = 0; gi < n_groups; ++gi) {
+        vs[gi] = scales[gi / 4];
+        const float s = (float) h2d(vs[gi]);
+        for (int i = 0; i < 64; ++i) {
+            const int8_t code = (int8_t) (uint8_t) ((gi % 4) * 64 + i);
+            v8[gi * 64 + i] = code;
+            want[gi * 64 + i] = (float) h2d(f2h((float) code * s));
+        }
+    }
+    std::vector<int> pos((size_t) cap);
+    for (int64_t p = 0; p < cap; ++p) pos[(size_t) p] = (int) p;
+    const std::vector<float> sink((size_t) 8 * kHeads, -INFINITY);
+    int8_t* dk = zeros<int8_t>(n);
+    uint16_t* dks = zeros<uint16_t>(n_groups);
+    AttnArgs a;
+    a.q = zeros<float>((size_t) 8 * kHeads * kHeadDim); a.r = zeros<float>((size_t) 8 * kHeads * kRel);
+    a.sink = dev(sink); a.rel_table = zeros<float>((size_t) kRel * kExtent);
+    a.k_cache = dk; a.v_cache = dev(v8); a.k_scale = dks; a.v_scale = dev(vs);
+    a.cap = cap; a.window = 1;
+    int* dpos = dev(pos);
+    void* scr = zeros<uint8_t>(attention_decode_scratch(8, 1));
+    const size_t out_n = (size_t) cap * kHeads * kHeadDim;
+    float* out = zeros<float>(out_n);
+    for (int T : {5, 8}) {
+        cudaMemset(out, 0xff, out_n * 4);   // NaN: a row left unwritten fails
+        for (int64_t c0 = 0; c0 < cap; c0 += T) {
+            AttnArgs o = a;
+            o.pos = dpos + c0;
+            attention_decode(o, (int) std::min<int64_t>(T, cap - c0), 1, scr, out + (size_t) c0 * kHeads * kHeadDim, nullptr);
+        }
+        const std::vector<float> got = host(out, out_n);
+        size_t bad = 0;
+        for (int64_t p = 0; p < cap; ++p)
+            for (int h = 0; h < kHeads; ++h)
+                for (int d = 0; d < kHeadDim; ++d)
+                    bad += !(got[((size_t) p * kHeads + h) * kHeadDim + d] ==
+                             want[((size_t) p * kKvHeads + h / (kHeads / kKvHeads)) * kHeadDim + d]);
+        char label[64];
+        std::snprintf(label, sizeof label, "attention KvInt8 dequant (T=%d)", T);
+        std::printf("%-34s %s (%zu codes x scales, %zu of %zu outputs wrong)\n", label, bad ? "FAIL" : "exact",
+                    256 * scales.size(), bad, out_n);
+        failures += bad != 0;
+    }
+    cudaFree((void*) a.q); cudaFree((void*) a.r); cudaFree((void*) a.sink); cudaFree((void*) a.rel_table);
+    cudaFree(dk); cudaFree(dks); cudaFree((void*) a.v_cache); cudaFree((void*) a.v_scale);
+    cudaFree(dpos); cudaFree(scr); cudaFree(out);
 }
 
 // P1.5b: bit-exact parity of router_plan_fused vs standalone bk::router + moe_plan, plus Section 7.1
@@ -2003,6 +2159,7 @@ int main() {
     test_prepare();
     test_attention();
     test_attention_krows_invariance();
+    test_attention_int8_dequant();
     test_post_conv();
     test_experts();
     test_expert_halves(40);

@@ -12,7 +12,7 @@ namespace granite::prefill::mmq {
 
 /// This build has the MMQ path (the ggml sources were available to the build).
 bool built();
-/// MMQ covers this ggml type (the i-quants, Q2_0, NVFP4, the K-quants Q2_K to Q6_K, and Q5_0 / Q5_1 / Q8_0).
+/// MMQ covers this ggml type (the i-quants, Q2_0, NVFP4, the K-quants Q2_K to Q6_K, and Q4_0 / Q5_0 / Q5_1 / Q8_0).
 bool supported(int ggml_type);
 /// `supported`, and on every visible GPU llama.cpp's MMQ has a tile for this type and a weight matrix of
 /// `w_rows` rows that fits the card's shared memory - the same test its tile choice makes, which aborts the process
@@ -61,6 +61,10 @@ struct Product {
     int64_t ld_dst = 0;
     /// The rows MMQ sizes its tile against (it takes its smallest tile of at least this many); 0: max_rows.
     int64_t opt_rows = 0;
+    /// The grid covers only the column tiles that hold rows, a block each: at most total_rows / tile + n of them, mapped
+    /// from `bounds` on the device (one more launch), so experts with few rows cost no empty blocks; max_rows then sizes
+    /// nothing but the tile (when opt_rows is 0). Each output's sum is the one a grid of one block per tile gives.
+    bool compact = false;
 };
 
 /// Readies on the current device every tile `Context::run` may launch for weights of `ggml_type` with `w_rows` rows (its
@@ -120,6 +124,14 @@ struct SwigluForm {
 };
 void swiglu(const float* gu, float* h, int64_t rows, int64_t n_ff, bool interleaved, void* stream,
             const float* tail = nullptr, const int32_t* bounds = nullptr, int n = 0, const SwigluForm& form = {});
+
+/// Bytes of scratch sort needs for `pairs` (row, slot) pairs.
+size_t sort_scratch(int pairs, int n_expert);
+/// The pairs of `rows` rows' top-k choices ids [rows][k] sorted by expert, in pair order within an expert: bounds
+/// [n_expert + 1] (device), and for sorted entry i its token row tok[i], its pair dst[i] = row * k + slot and its expert
+/// exp[i]. The same order at any launch shape.
+void sort(const int32_t* ids, int rows, int k, int n_expert, void* scratch, int32_t* bounds, int32_t* tok, int32_t* dst,
+          int32_t* exp, void* stream);
 
 /// dst[i] = i for i < n (the identity row map MMQ's MoE mode writes through).
 void iota(int32_t* dst, int64_t n, void* stream);

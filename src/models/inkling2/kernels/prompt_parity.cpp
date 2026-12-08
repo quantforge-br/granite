@@ -4,6 +4,8 @@
 // experts' sort by expert, the softcapped SwiGLU of the MMQ path, and the routed experts as MMQ products (NVFP4 and Q8_0)
 // against native_expert_grouped, and the NVFP4 experts on the FP4 tensor cores (moe_fp4, activations as two FP4 terms)
 // against a CPU reference that rounds the activations the same way. Rows are checked for not depending on the chunk's width or their place in it, and timed.
+// The prompt attention's split rows (a full layer's rows far enough into the context) are checked the same way and
+// against the unsplit walk they replace, beside the rows that do not split, which keep the unsplit kernel's bits.
 // Exit 77 without a GPU.
 #include "granite/ggml/ggml.h"
 #include "granite/kernels/bf16_gemv.hpp"
@@ -41,12 +43,13 @@ std::mt19937 rng(29);
 int failures = 0;
 cudaStream_t S = nullptr;   // every launch's stream (a blocking one: the copies back wait for it)
 
-std::vector<float> randn(size_t n, float s = 1.f, float mean = 0.f) {
+std::vector<float> randn(std::mt19937& gen, size_t n, float s = 1.f, float mean = 0.f) {
     std::normal_distribution<float> d(mean, s);
     std::vector<float> v(n);
-    for (auto& x : v) x = d(rng);
+    for (auto& x : v) x = d(gen);
     return v;
 }
+std::vector<float> randn(size_t n, float s = 1.f, float mean = 0.f) { return randn(rng, n, s, mean); }
 template <class T> T* dev(const std::vector<T>& h) {
     T* p = nullptr;
     cudaMalloc(&p, h.size() * sizeof(T) + 16);
@@ -67,13 +70,16 @@ template <class T> T* zeros(size_t n) {
 // max |a - b| over max |b|, a and b over the same entries
 void report(const char* what, const std::vector<float>& got, const std::vector<double>& ref, double tol) {
     double max_abs = 0, max_ref = 0;
+    bool finite = true;   // std::max drops a NaN difference, so a NaN or an infinity fails on its own
     for (size_t i = 0; i < got.size(); ++i) {
-        max_abs = std::max(max_abs, std::fabs(got[i] - ref[i]));
+        const double d = std::fabs(got[i] - ref[i]);
+        finite = finite && std::isfinite(d);
+        max_abs = std::max(max_abs, d);
         max_ref = std::max(max_ref, std::fabs(ref[i]));
     }
     const double rel = max_abs / std::max(max_ref, 1e-30);
-    const bool ok = rel <= tol && std::isfinite(max_abs);
-    std::printf("%-44s max abs %.3e  max rel %.3e  %s\n", what, max_abs, rel, ok ? "ok" : "FAIL");
+    const bool ok = finite && rel <= tol;
+    std::printf("%-44s max abs %.3e  max rel %.3e  %s\n", what, max_abs, rel, ok ? "ok" : finite ? "FAIL" : "FAIL (not finite)");
     failures += !ok;
 }
 void report(const char* what, const std::vector<float>& got, const std::vector<float>& ref, double tol) {
@@ -116,10 +122,11 @@ double sig(double x) { return 1.0 / (1.0 + std::exp(-x)); }
 struct KeyBank {
     std::vector<float> k, v;   // [kKvHeads][positions][kHeadDim] for positions [0, hi)
     int64_t hi = 0;
-    void make(int64_t n) {
+    void make(int64_t n) { make(rng, n); }
+    void make(std::mt19937& gen, int64_t n) {
         hi = n;
-        k = randn((size_t) kKvHeads * n * kHeadDim, 0.6f);
-        v = randn((size_t) kKvHeads * n * kHeadDim, 1.0f);
+        k = randn(gen, (size_t) kKvHeads * n * kHeadDim, 0.6f);
+        v = randn(gen, (size_t) kKvHeads * n * kHeadDim, 1.0f);
     }
     double key(bool fp8, int h, int64_t p, int d) const { return round(fp8, k[((size_t) h * hi + p) * kHeadDim + d]); }
     double val(bool fp8, int h, int64_t p, int d) const { return round(fp8, v[((size_t) h * hi + p) * kHeadDim + d]); }
@@ -170,6 +177,7 @@ void test_attention_prompt() {
             uint8_t *dkc = dev(kc), *dvc = dev(vc), *dks = window ? dev(ks) : dkc, *dvs = window ? dev(vs) : dvc;
             float *dq = dev(q), *drs = dev(rs), *dsink = dev(sink), *dt = dev(table);
             float* out = zeros<float>((size_t) R * kHeads * kHeadDim);
+            void* scr = zeros<uint8_t>(attention_prompt_scratch(R, kKvHeads));
             AttnPromptArgs a;
             a.q = dq;
             a.r = drs;
@@ -184,7 +192,7 @@ void test_attention_prompt() {
             a.chunk_cap = window ? stage_cap : full_cap;
             a.fp8 = fp8;
             a.window = window ? kExtent : 0;
-            attention_prompt(a, R, out, S);
+            attention_prompt(a, R, scr, out, S);
             const std::vector<float> got = host(out, (size_t) R * kHeads * kHeadDim);
             // the CPU reference on every 7th row
             std::vector<float> gsub;
@@ -271,7 +279,7 @@ void test_attention_prompt() {
                 b.r = drs + (size_t) 37 * kHeads * kRel;
                 b.sink = dsink + (size_t) 37 * kHeads;
                 float* out2 = zeros<float>((size_t) (R - 37) * kHeads * kHeadDim);
-                attention_prompt(b, R - 37, out2, S);
+                attention_prompt(b, R - 37, scr, out2, S);
                 const std::vector<float> g2 = host(out2, (size_t) (R - 37) * kHeads * kHeadDim);
                 same_bits("  rows 37.. as a chunk of their own", g2.data(), &got[(size_t) 37 * kHeads * kHeadDim], g2.size() * 4);
                 cudaFree(out2);
@@ -282,8 +290,8 @@ void test_attention_prompt() {
                 AttnPromptArgs h0 = a, h1 = a;
                 h0.g0 = 0; h0.ng = kKvHeads / 2;
                 h1.g0 = kKvHeads / 2; h1.ng = kKvHeads / 2;
-                attention_prompt(h0, R, out_sh, S);
-                attention_prompt(h1, R, out_sh, S);
+                attention_prompt(h0, R, scr, out_sh, S);
+                attention_prompt(h1, R, scr, out_sh, S);
                 const std::vector<float> gsh = host(out_sh, (size_t) R * kHeads * kHeadDim);
                 same_bits("  TP2 halves (g0/ng) == whole", gsh.data(), got.data(), got.size() * 4);
                 cudaFree(out_sh);
@@ -299,6 +307,7 @@ void test_attention_prompt() {
             cudaFree(dsink);
             cudaFree(dt);
             cudaFree(out);
+            cudaFree(scr);
         }
     // KvInt8 g64 prompt attention parity (full with far + near tiles): bitwise vs dequantized FP16 prompt attention!
     {
@@ -327,20 +336,21 @@ void test_attention_prompt() {
         float *dsink = dev(randn((size_t) R * kHeads, 0.4f));
         float *dt = dev(randn((size_t) kRel * kExtent, 0.3f));
         float *o_i8 = zeros<float>((size_t) R * kHeads * kHeadDim), *o_f16 = zeros<float>((size_t) R * kHeads * kHeadDim);
+        void* scr = zeros<uint8_t>(attention_prompt_scratch(R, kKvHeads));
         AttnPromptArgs a;
         a.q = dq; a.r = drs; a.sink = dsink; a.rel_table = dt; a.pos0 = pos0;
         a.k_cache = dk8; a.v_cache = dv8; a.k_scale = dks; a.v_scale = dvs; a.cap = cap;
         a.k_chunk = dk8; a.v_chunk = dv8; a.k_chunk_scale = dks; a.v_chunk_scale = dvs; a.chunk_cap = cap;
-        attention_prompt(a, R, o_i8, S);
+        attention_prompt(a, R, scr, o_i8, S);
         AttnPromptArgs b = a;
         b.k_cache = dkd; b.v_cache = dvd; b.k_scale = nullptr; b.v_scale = nullptr;
         b.k_chunk = dkd; b.v_chunk = dvd; b.k_chunk_scale = nullptr; b.v_chunk_scale = nullptr;
-        attention_prompt(b, R, o_f16, S);
+        attention_prompt(b, R, scr, o_f16, S);
         cudaStreamSynchronize(S);
         same_bits("attention_prompt KvInt8 == dequant FP16", host(o_i8, (size_t) R * kHeads * kHeadDim).data(),
                   host(o_f16, (size_t) R * kHeads * kHeadDim).data(), (size_t) R * kHeads * kHeadDim * 4);
         cudaFree(dk8); cudaFree(dv8); cudaFree(dks); cudaFree(dvs); cudaFree(dkd); cudaFree(dvd);
-        cudaFree(dq); cudaFree(drs); cudaFree(dsink); cudaFree(dt); cudaFree(o_i8); cudaFree(o_f16);
+        cudaFree(dq); cudaFree(drs); cudaFree(dsink); cudaFree(dt); cudaFree(o_i8); cudaFree(o_f16); cudaFree(scr);
     }
     // timing: a 2,048-row chunk of a window layer, and of a full layer after 8K and 32K positions
     for (const int64_t ctx : {(int64_t) 0, (int64_t) 8192, (int64_t) 32768}) {
@@ -354,6 +364,7 @@ void test_attention_prompt() {
         const std::vector<float> q = randn((size_t) R * kHeads * kHeadDim, 0.8f), rs = randn((size_t) R * kHeads * kRel, 1.0f);
         float *dq = dev(q), *drs = dev(rs), *dsink = zeros<float>((size_t) R * kHeads), *dt = dev(randn((size_t) kRel * kExtent, 0.3f));
         float* out = zeros<float>((size_t) R * kHeads * kHeadDim);
+        void* scr = zeros<uint8_t>(attention_prompt_scratch(R, kKvHeads));
         AttnPromptArgs a;
         a.q = dq;
         a.r = drs;
@@ -367,7 +378,7 @@ void test_attention_prompt() {
         a.v_chunk = window ? sv : vc;
         a.chunk_cap = window ? R : cap;
         a.window = window ? kExtent : 0;
-        const double us = time_us([&] { attention_prompt(a, R, out, S); }, 10);
+        const double us = time_us([&] { attention_prompt(a, R, scr, out, S); }, 10);
         double pairs = 0;   // (query, key) pairs
         for (int r = 0; r < R; ++r) pairs += window ? kExtent : (double) (pos0 + r + 1);
         const double flop = pairs * kHeads * kHeadDim * 4;
@@ -382,6 +393,260 @@ void test_attention_prompt() {
         cudaFree(dsink);
         cudaFree(dt);
         cudaFree(out);
+        cudaFree(scr);
+    }
+}
+
+// ---- the split prompt attention -----------------------------------------------------------------------------------------
+
+// Row r's attention at position p over keys [0, p] of the bank, in double: out[kHeads][kHeadDim]. kd/vd: the bank's
+// keys and values as the cache rounds them, [kKvHeads][positions][kHeadDim].
+std::vector<double> prompt_row_ref(const std::vector<float>& kd, const std::vector<float>& vd, int64_t n, const float* q,
+                                   const float* rs, const float* sink, const float* table, int64_t p, double scale) {
+    std::vector<double> out((size_t) kHeads * kHeadDim, 0.0), sc((size_t) p + 1);
+    for (int h = 0; h < kHeads; ++h) {
+        const int g = h / 3;
+        double m = sink[h];
+        for (int64_t key = 0; key <= p; ++key) {
+            const float* kr = &kd[((size_t) g * n + key) * kHeadDim];
+            double d = 0;
+            for (int i = 0; i < kHeadDim; ++i) d += (double) q[(size_t) h * kHeadDim + i] * kr[i];
+            d *= scale;
+            const int64_t dist = p - key;
+            if (dist < kExtent)
+                for (int i = 0; i < kRel; ++i) d += (double) rs[(size_t) h * kRel + i] * table[(size_t) i * kExtent + dist];
+            sc[(size_t) key] = d;
+            m = std::max(m, d);
+        }
+        double den = std::exp(sink[h] - m);
+        for (int64_t key = 0; key <= p; ++key) den += (sc[(size_t) key] = std::exp(sc[(size_t) key] - m));
+        double* o = &out[(size_t) h * kHeadDim];
+        for (int64_t key = 0; key <= p; ++key) {
+            const float* vr = &vd[((size_t) g * n + key) * kHeadDim];
+            for (int i = 0; i < kHeadDim; ++i) o[i] += sc[(size_t) key] * vr[i];
+        }
+        for (int i = 0; i < kHeadDim; ++i) o[i] /= den;
+    }
+    return out;
+}
+
+// A full layer's chunk of R rows at pos0 (fp16 or E4M3 cache): against the CPU on `cpu_rows` and on every 13th row,
+// against attention_decode on every row, against the unsplit walk (the rows before the first split bitwise, the split
+// rows within tolerance); rows [cut, R) and [0, head) as chunks of their own, and the TP2 halves, bitwise equal to the
+// whole chunk. `head_label` names the [0, head) check.
+void split_case(std::mt19937& gen, bool fp8, int64_t pos0, int R, int head, const char* head_label, std::vector<int> cpu_rows) {
+    const int cut = 37;
+    KeyBank kb;
+    kb.make(gen, pos0 + R);
+    const std::vector<float> q = randn(gen, (size_t) R * kHeads * kHeadDim, 0.8f), rs = randn(gen, (size_t) R * kHeads * kRel, 1.0f);
+    const std::vector<float> sink = randn(gen, (size_t) R * kHeads, 2.0f), table = randn(gen, (size_t) kRel * kExtent, 0.3f);
+    const int64_t cap = (pos0 + R + 4095) / 4096 * 4096;
+    const std::vector<uint8_t> kc = kb.cache(fp8, true, cap, 0, pos0 + R), vc = kb.cache(fp8, false, cap, 0, pos0 + R);
+    uint8_t *dkc = dev(kc), *dvc = dev(vc);
+    float *dq = dev(q), *drs = dev(rs), *dsink = dev(sink), *dt = dev(table);
+    const size_t O = (size_t) kHeads * kHeadDim;
+    float* out = zeros<float>((size_t) R * O);
+    void* scr = zeros<uint8_t>(attention_prompt_scratch(R, kKvHeads));
+    AttnPromptArgs a;
+    a.q = dq;
+    a.r = drs;
+    a.sink = dsink;
+    a.rel_table = dt;
+    a.pos0 = pos0;
+    a.k_cache = a.k_chunk = dkc;
+    a.v_cache = a.v_chunk = dvc;
+    a.cap = a.chunk_cap = cap;
+    a.fp8 = fp8;
+    attention_prompt(a, R, scr, out, S);
+    const std::vector<float> got = host(out, (size_t) R * O);
+    char name[112];
+    {   // the CPU reference
+        std::vector<float> kd((size_t) kKvHeads * kb.hi * kHeadDim), vd(kd.size());
+        for (size_t i = 0; i < kd.size(); ++i) {
+            kd[i] = (float) KeyBank::round(fp8, kb.k[i]);
+            vd[i] = (float) KeyBank::round(fp8, kb.v[i]);
+        }
+        for (int r = 0; r < R; r += 13) cpu_rows.push_back(r);
+        std::sort(cpu_rows.begin(), cpu_rows.end());
+        cpu_rows.erase(std::unique(cpu_rows.begin(), cpu_rows.end()), cpu_rows.end());
+        std::vector<float> gsub;
+        std::vector<double> ref;
+        for (const int r : cpu_rows) {
+            const std::vector<double> o = prompt_row_ref(kd, vd, kb.hi, &q[(size_t) r * O], &rs[(size_t) r * kHeads * kRel],
+                                                         &sink[(size_t) r * kHeads], table.data(), pos0 + r, a.scale);
+            ref.insert(ref.end(), o.begin(), o.end());
+            gsub.insert(gsub.end(), got.begin() + (ptrdiff_t) ((size_t) r * O), got.begin() + (ptrdiff_t) ((size_t) (r + 1) * O));
+        }
+        std::snprintf(name, sizeof name, "attention_prompt split %s at %lld+%d vs CPU", fp8 ? "e4m3" : "fp16", (long long) pos0, R);
+        report(name, gsub, ref, 4e-3);
+    }
+    {   // the walk the split replaces: a window wider than every distance masks nothing and never splits, so it runs
+        // the unsplit kernel over each row's keys as a full layer did
+        const int64_t first_split = 127 * 32;   // the first position whose keys split
+        AttnPromptArgs w = a;
+        w.window = (int) (pos0 + R + 1);
+        float* o1 = zeros<float>((size_t) R * O);
+        attention_prompt(w, R, scr, o1, S);
+        const std::vector<float> whole = host(o1, (size_t) R * O);
+        const int first = (int) std::clamp<int64_t>(first_split - pos0, 0, R);
+        if (first > 0) {
+            std::snprintf(name, sizeof name, "  rows ..%d (no split) vs the unsplit walk", first - 1);
+            same_bits(name, got.data(), whole.data(), (size_t) first * O * 4);
+        }
+        if (first < R) {
+            std::snprintf(name, sizeof name, "  split rows %d.. vs the unsplit walk", first);
+            report(name, std::vector<float>(got.begin() + (ptrdiff_t) ((size_t) first * O), got.end()),
+                   std::vector<float>(whole.begin() + (ptrdiff_t) ((size_t) first * O), whole.end()), 2e-3);
+        }
+        cudaFree(o1);
+    }
+    {   // the decode kernel on the same rows
+        std::vector<int32_t> pos(R);
+        for (int r = 0; r < R; ++r) pos[r] = (int32_t) (pos0 + r);
+        int32_t* dpos = dev(pos);
+        AttnArgs d;
+        d.q = dq;
+        d.r = drs;
+        d.sink = dsink;
+        d.rel_table = dt;
+        d.pos = dpos;
+        d.k_cache = dkc;
+        d.v_cache = dvc;
+        d.cap = cap;
+        d.fp8 = fp8;
+        const int64_t max_keys = pos0 + R;
+        void* dscr = zeros<uint8_t>(attention_decode_scratch(8, max_keys));
+        float* dout = zeros<float>((size_t) R * O);
+        for (int r0 = 0; r0 < R; r0 += 8) {
+            AttnArgs w = d;
+            w.q = dq + (size_t) r0 * O;
+            w.r = drs + (size_t) r0 * kHeads * kRel;
+            w.sink = dsink + (size_t) r0 * kHeads;
+            w.pos = dpos + r0;
+            attention_decode(w, std::min(8, R - r0), max_keys, dscr, dout + (size_t) r0 * O, S);
+        }
+        std::snprintf(name, sizeof name, "  vs attention_decode (all %d rows)", R);
+        report(name, got, host(dout, (size_t) R * O), 4e-3);
+        cudaFree(dpos);
+        cudaFree(dscr);
+        cudaFree(dout);
+    }
+    // the rows as chunks of their own: [cut, R) in other blocks, [0, head) with a shorter chunk
+    for (const bool tail : {true, false}) {
+        const int r0 = tail ? cut : 0, n = tail ? R - cut : head;
+        AttnPromptArgs b = a;
+        b.pos0 = pos0 + r0;
+        b.q = dq + (size_t) r0 * O;
+        b.r = drs + (size_t) r0 * kHeads * kRel;
+        b.sink = dsink + (size_t) r0 * kHeads;
+        float* o2 = zeros<float>((size_t) n * O);
+        attention_prompt(b, n, scr, o2, S);
+        if (tail) std::snprintf(name, sizeof name, "  rows %d.. as a chunk of their own", cut);
+        else std::snprintf(name, sizeof name, "  rows ..%d as a chunk of their own (%s)", head, head_label);
+        same_bits(name, host(o2, (size_t) n * O).data(), &got[(size_t) r0 * O], (size_t) n * O * 4);
+        cudaFree(o2);
+    }
+    {   // TP2 sharding: the halves (g0 = 0 and 4, ng = 4) match the whole bitwise
+        float* out_sh = zeros<float>((size_t) R * O);
+        AttnPromptArgs h0 = a, h1 = a;
+        h0.g0 = 0;
+        h0.ng = h1.ng = kKvHeads / 2;
+        h1.g0 = kKvHeads / 2;
+        attention_prompt(h0, R, scr, out_sh, S);
+        attention_prompt(h1, R, scr, out_sh, S);
+        same_bits("  TP2 halves (g0/ng) == whole", host(out_sh, (size_t) R * O).data(), got.data(), got.size() * 4);
+        cudaFree(out_sh);
+    }
+    cudaFree(dkc);
+    cudaFree(dvc);
+    cudaFree(dq);
+    cudaFree(drs);
+    cudaFree(dsink);
+    cudaFree(dt);
+    cudaFree(out);
+    cudaFree(scr);
+}
+
+void test_attention_prompt_split() {
+    std::mt19937 gen(31);
+    // rows 3900 .. 4299: the first to split is at 4064 (row 164), so rows ..164 alone launch no split
+    for (const bool fp8 : {false, true}) split_case(gen, fp8, 3900, 400, 164, "no split launched", {162, 163, 164, 165, 399});
+    // every row split, after 12K keys; rows ..200 alone: a micro-slice's chunk
+    for (const bool fp8 : {false, true}) split_case(gen, fp8, 12288, 256, 200, "a shorter chunk", {0, 255});
+    // KvInt8 g64 over split and unsplit rows: bitwise equal to its dequantized FP16
+    {
+        const int R = 160;
+        const int64_t pos0 = 4000, cap = pos0 + R;
+        const size_t n = (size_t) kKvHeads * cap * kHeadDim;
+        std::vector<int8_t> k8(n), v8(n);
+        std::vector<uint16_t> ks(n / 64), vs(n / 64), kd(n), vd(n);
+        for (size_t g = 0; g < n / 64; ++g) {
+            const std::vector<float> fk = randn(gen, 64, 0.7f), fv = randn(gen, 64, 0.9f);
+            float ak = 0.f, av = 0.f;
+            for (int i = 0; i < 64; ++i) {
+                ak = std::max(ak, std::fabs(fk[i]));
+                av = std::max(av, std::fabs(fv[i]));
+            }
+            ks[g] = f2h(ak / 127.f);
+            vs[g] = f2h(av / 127.f);
+            const float sk = (float) h2d(ks[g]), sv = (float) h2d(vs[g]);
+            for (int i = 0; i < 64; ++i) {
+                k8[g * 64 + i] = (int8_t) std::max(-127.f, std::min(127.f, sk > 0 ? std::rint(fk[i] / sk) : 0.f));
+                v8[g * 64 + i] = (int8_t) std::max(-127.f, std::min(127.f, sv > 0 ? std::rint(fv[i] / sv) : 0.f));
+                kd[g * 64 + i] = f2h((float) k8[g * 64 + i] * sk);
+                vd[g * 64 + i] = f2h((float) v8[g * 64 + i] * sv);
+            }
+        }
+        int8_t *dk8 = dev(k8), *dv8 = dev(v8);
+        uint16_t *dks = dev(ks), *dvs = dev(vs), *dkd = dev(kd), *dvd = dev(vd);
+        float* dq = dev(randn(gen, (size_t) R * kHeads * kHeadDim, 0.8f));
+        float* drs = dev(randn(gen, (size_t) R * kHeads * kRel, 1.0f));
+        float* dsink = dev(randn(gen, (size_t) R * kHeads, 0.4f));
+        float* dt = dev(randn(gen, (size_t) kRel * kExtent, 0.3f));
+        float *o_i8 = zeros<float>((size_t) R * kHeads * kHeadDim), *o_f16 = zeros<float>((size_t) R * kHeads * kHeadDim);
+        void* scr = zeros<uint8_t>(attention_prompt_scratch(R, kKvHeads));
+        AttnPromptArgs a;
+        a.q = dq; a.r = drs; a.sink = dsink; a.rel_table = dt; a.pos0 = pos0;
+        a.k_cache = dk8; a.v_cache = dv8; a.k_scale = dks; a.v_scale = dvs; a.cap = cap;
+        a.k_chunk = dk8; a.v_chunk = dv8; a.k_chunk_scale = dks; a.v_chunk_scale = dvs; a.chunk_cap = cap;
+        attention_prompt(a, R, scr, o_i8, S);
+        AttnPromptArgs b = a;
+        b.k_cache = dkd; b.v_cache = dvd; b.k_scale = nullptr; b.v_scale = nullptr;
+        b.k_chunk = dkd; b.v_chunk = dvd; b.k_chunk_scale = nullptr; b.v_chunk_scale = nullptr;
+        attention_prompt(b, R, scr, o_f16, S);
+        cudaStreamSynchronize(S);
+        same_bits("attention_prompt split KvInt8 == dequant FP16", host(o_i8, (size_t) R * kHeads * kHeadDim).data(),
+                  host(o_f16, (size_t) R * kHeads * kHeadDim).data(), (size_t) R * kHeads * kHeadDim * 4);
+        cudaFree(dk8); cudaFree(dv8); cudaFree(dks); cudaFree(dvs); cudaFree(dkd); cudaFree(dvd);
+        cudaFree(dq); cudaFree(drs); cudaFree(dsink); cudaFree(dt); cudaFree(o_i8); cudaFree(o_f16); cudaFree(scr);
+    }
+    // timing: one TP2 card's share (4 groups, kv_stride 4) of a 2,048-row KvInt8 chunk after 128K keys
+    {
+        const int R = 2048, ng = kKvHeads / 2;
+        const int64_t pos0 = 131072, cap = pos0 + R;
+        int8_t* kc = zeros<int8_t>((size_t) ng * cap * kHeadDim);
+        int8_t* vc = zeros<int8_t>((size_t) ng * cap * kHeadDim);
+        uint16_t* ksc = zeros<uint16_t>((size_t) ng * cap * (kHeadDim / 64));
+        uint16_t* vsc = zeros<uint16_t>((size_t) ng * cap * (kHeadDim / 64));
+        float* dq = dev(randn(gen, (size_t) R * kHeads * kHeadDim, 0.8f));
+        float* drs = dev(randn(gen, (size_t) R * kHeads * kRel, 1.0f));
+        float* dsink = zeros<float>((size_t) R * kHeads);
+        float* dt = dev(randn(gen, (size_t) kRel * kExtent, 0.3f));
+        float* out = zeros<float>((size_t) R * kHeads * kHeadDim);
+        void* scr = zeros<uint8_t>(attention_prompt_scratch(R, ng));
+        AttnPromptArgs a;
+        a.q = dq; a.r = drs; a.sink = dsink; a.rel_table = dt; a.pos0 = pos0;
+        a.k_cache = kc; a.v_cache = vc; a.k_scale = ksc; a.v_scale = vsc; a.cap = cap;
+        a.k_chunk = kc; a.v_chunk = vc; a.k_chunk_scale = ksc; a.v_chunk_scale = vsc; a.chunk_cap = cap;
+        a.g0 = 0; a.ng = ng; a.kv_stride = ng;
+        const double us = time_us([&] { attention_prompt(a, R, scr, out, S); }, 10);
+        double pairs = 0;
+        for (int r = 0; r < R; ++r) pairs += (double) (pos0 + r + 1);
+        const double flop = pairs * (3 * ng) * kHeadDim * 4;
+        std::printf("  attention_prompt KvInt8, a TP2 card's share of 2048 rows after 128K: %.0f us (%.1f TFLOP/s of QK and PV)\n",
+                    us, flop / us / 1e6);
+        cudaFree(kc); cudaFree(vc); cudaFree(ksc); cudaFree(vsc);
+        cudaFree(dq); cudaFree(drs); cudaFree(dsink); cudaFree(dt); cudaFree(out); cudaFree(scr);
     }
 }
 
@@ -436,8 +701,8 @@ void test_sort() {
     }
     int32_t* dids = dev(ids);
     int32_t *bounds = zeros<int32_t>(NE + 1), *tok = zeros<int32_t>(P), *dst = zeros<int32_t>(P), *ex = zeros<int32_t>(P);
-    void* scr = zeros<uint8_t>(moe_sort_scratch(P, NE));
-    moe_sort(dids, R, K, NE, scr, bounds, tok, dst, ex, S);
+    void* scr = zeros<uint8_t>(mmq::sort_scratch(P, NE));
+    mmq::sort(dids, R, K, NE, scr, bounds, tok, dst, ex, S);
     std::vector<int32_t> rb(NE + 1, 0), rt, rd, re;
     for (int e = 0; e < NE; ++e) {
         rb[e] = (int32_t) rt.size();
@@ -450,10 +715,10 @@ void test_sort() {
     }
     rb[NE] = P;
     const bool ok = host(bounds, NE + 1) == rb && host(tok, P) == rt && host(dst, P) == rd && host(ex, P) == re;
-    std::printf("%-44s %s\n", "moe_sort vs CPU stable sort (2,048 rows)", ok ? "exact" : "FAIL");
+    std::printf("%-44s %s\n", "mmq::sort vs CPU stable sort (2,048 rows)", ok ? "exact" : "FAIL");
     failures += !ok;
-    const double us = time_us([&] { moe_sort(dids, R, K, NE, scr, bounds, tok, dst, ex, S); });
-    std::printf("  moe_sort 2,048 rows x 8: %.1f us\n", us);
+    const double us = time_us([&] { mmq::sort(dids, R, K, NE, scr, bounds, tok, dst, ex, S); });
+    std::printf("  mmq::sort 2,048 rows x 8: %.1f us\n", us);
 }
 
 // ---- the softcapped SwiGLU of the MMQ path ---------------------------------------------------------------------------------
@@ -551,7 +816,7 @@ void test_experts(int type) {
     float *dw = dev(w), *dx = dev(x);
     // the prompt path: sort, q8_1 rows by expert, gate/up, softcapped SwiGLU, q8_1 H, down, the weighted sum
     int32_t *bounds = zeros<int32_t>(NE + 1), *tok = zeros<int32_t>(P), *dst = zeros<int32_t>(P), *rexp = zeros<int32_t>(P), *ident = zeros<int32_t>(P);
-    void* scr = zeros<uint8_t>(moe_sort_scratch(P, NE));
+    void* scr = zeros<uint8_t>(mmq::sort_scratch(P, NE));
     void* xq = zeros<uint8_t>(mmq::q8_bytes(P, E));
     float *gu = zeros<float>((size_t) P * 2 * F), *h = zeros<float>((size_t) P * F), *y = zeros<float>((size_t) R * E);
     mmq::iota(ident, P, S);
@@ -560,7 +825,7 @@ void test_experts(int type) {
     mmq::Context ctx;
     const auto prompt = [&](int rows, const int32_t* ids_r, const float* x_r, const float* w_r, float* y_r) {
         const int pairs = rows * K;
-        moe_sort(ids_r, rows, K, NE, scr, bounds, tok, dst, rexp, S);
+        mmq::sort(ids_r, rows, K, NE, scr, bounds, tok, dst, rexp, S);
         mmq::quantize(x_r, tok, xq, type, E, E, pairs, S);
         mmq::Product p;
         p.w = blobs;
@@ -672,11 +937,11 @@ void test_experts(int type) {
             for (int s = 0; s < K; ++s) big[(size_t) r * K + s] = perm[s];
         }
         int32_t *bids = dev(big), *bb = zeros<int32_t>(NE + 1), *bt = zeros<int32_t>(PP), *bd = zeros<int32_t>(PP), *be = zeros<int32_t>(PP), *bi = zeros<int32_t>(PP);
-        void* bscr = zeros<uint8_t>(moe_sort_scratch(PP, NE));
+        void* bscr = zeros<uint8_t>(mmq::sort_scratch(PP, NE));
         void* bxq = zeros<uint8_t>(mmq::q8_bytes(PP, E));
         float *bgu = zeros<float>((size_t) PP * 2 * F), *bh = zeros<float>((size_t) PP * F), *bx = dev(randn((size_t) RR * E, 1.f));
         mmq::iota(bi, PP, S);
-        moe_sort(bids, RR, K, NE, bscr, bb, bt, bd, be, S);
+        mmq::sort(bids, RR, K, NE, bscr, bb, bt, bd, be, S);
         mmq::quantize(bx, bt, bxq, type, E, E, PP, S);
         mmq::Product p;
         p.w = blobs;
@@ -1020,6 +1285,162 @@ void test_dense() {
         cudaFree(o2);
     }
 }
+
+// ---- the projection's ranges (tensor parallelism) -------------------------------------------------------------------------
+
+// Each card's products of the fused projection by range (proj_ranges, in whole tiles by proj_tiles), as the prompt path
+// runs them on a layer of one input (the whole [kProj] matrix) and of three (the query input's [kProjQ] rows), against
+// the whole product: the card's own columns bit for bit, both cards, rows below and above a tile. Against the whole
+// product in whole tiles always; against the whole product's own launch (the one-card path's) where proj_unsplit, the
+// rows the path runs the ranges at (elsewhere it runs the whole product; the ranges' differences are reported). A
+// range's rows read alone give the same bits.
+void test_proj_ranges() {
+    int device = 0, n_sm = 0;
+    cudaGetDevice(&device);
+    cudaDeviceGetAttribute(&n_sm, cudaDevAttrMultiProcessorCount, device);
+    const auto* tr = ggml_get_type_traits(GGML_TYPE_Q8_0);
+    const size_t rb = mmq::matrix_bytes(8, 1, E);
+    std::vector<uint8_t> wq((size_t) kProj * rb);
+    {
+        const std::vector<float> w = randn((size_t) kProj * E, 0.03f);
+        for (int r = 0; r < kProj; ++r) tr->from_float_ref(&w[(size_t) r * E], wq.data() + (size_t) r * rb, E);
+    }
+    constexpr int kRmax = 2016, kSub0 = 37, kSubRows = 64;
+    const std::vector<float> x = randn((size_t) kRmax * E, 1.0f);
+    uint8_t* dw = dev(wq);
+    float* dx = dev(x);
+    void* xq = zeros<uint8_t>(mmq::q8_bytes(kRmax, E));
+    int32_t *ident = zeros<int32_t>(kRmax + 256), *bounds = zeros<int32_t>(2);
+    mmq::iota(ident, kRmax + 256, S);
+    float *yw = zeros<float>((size_t) kRmax * kProj), *yr = zeros<float>((size_t) kRmax * kProj);
+    mmq::Context ctx;
+    const auto rows_of = [&](int off, int R) {
+        const int32_t bh[2] = {0, R};
+        cudaMemcpy(bounds, bh, sizeof bh, cudaMemcpyHostToDevice);
+        mmq::quantize(dx + (size_t) off * E, nullptr, xq, 8, E, E, R, S);
+    };
+    // rows [row0, row0 + n) of the matrix for the rows rows_of quantized, at column row0 of dst; whole_tiles: proj_tiles'
+    // grid, else MMQ's own launch
+    const auto run = [&](int row0, int n, int R, float* dst, int ld, bool whole_tiles) {
+        mmq::Product p;
+        p.w = dw + (size_t) row0 * rb;
+        p.type = 8;
+        p.w_rows = n;
+        p.w_cols = E;
+        p.expert_bytes = mmq::matrix_bytes(8, n, E);
+        p.n = 1;
+        p.xq = xq;
+        p.bounds = bounds;
+        p.ids = ident;
+        p.total_rows = R;
+        p.max_rows = R;
+        p.dst = dst + row0;
+        p.ld_dst = ld;
+        if (whole_tiles) {
+            const ProjTiles t = proj_tiles(n, R, n_sm);
+            p.max_rows = t.max_rows;
+            p.opt_rows = t.j;
+        }
+        ctx.run(p, S);
+    };
+    const auto ranges = [&](int card, bool one, int R, int ld, bool whole_tiles) {
+        ProjRange pr[kMaxProjRanges];
+        const int n = proj_ranges(card * (kKvHeads / 2), kKvHeads / 2, one, pr);
+        for (int i = 0; i < n; ++i) run(pr[i].row0, pr[i].rows, R, yr, ld, whole_tiles);
+    };
+    // the card's own columns (the layout, independently of proj_ranges): q, r, gate, sink, and with one input k and v
+    struct Seg {
+        int col0, n;
+    };
+    const auto own = [](int card, bool one) {
+        const int g0 = card * (kKvHeads / 2), h0 = g0 * (kHeads / kKvHeads), nh = kHeads / 2;
+        std::vector<Seg> s = {{kOffQ + h0 * kHeadDim, nh * kHeadDim}, {kOffR + h0 * kRel, nh * kRel},
+                              {kOffGate + h0 * kHeadDim, nh * kHeadDim}, {kOffSink + h0, nh}};
+        if (one) {
+            s.push_back({kRowK + g0 * kHeadDim, (kKvHeads / 2) * kHeadDim});
+            s.push_back({kRowV + g0 * kHeadDim, (kKvHeads / 2) * kHeadDim});
+        }
+        return s;
+    };
+    // values of the segments that differ between rows [a0, a0 + n) of a and [b0, b0 + n) of b (ld floats a row)
+    const auto differ = [](const std::vector<float>& a, int a0, const std::vector<float>& b, int b0, int n, int ld,
+                           const std::vector<Seg>& segs, size_t& total) {
+        size_t bad = 0;
+        total = 0;
+        for (int r = 0; r < n; ++r)
+            for (const Seg& s : segs)
+                for (int k = 0; k < s.n; ++k) {
+                    ++total;
+                    bad += std::memcmp(&a[(size_t) (a0 + r) * ld + s.col0 + k], &b[(size_t) (b0 + r) * ld + s.col0 + k], 4) != 0;
+                }
+        return bad;
+    };
+    const auto check = [&](const char* what, size_t bad) {
+        std::printf("%-64s %s\n", what, bad == 0 ? "bitwise" : "FAIL");
+        failures += bad != 0;
+    };
+    for (const bool one : {true, false}) {
+        const int w_rows = one ? kProj : kProjQ, ld = w_rows;
+        mmq::load(8, w_rows);
+        for (int card = 0; card < 2; ++card) {
+            ProjRange pr[kMaxProjRanges];
+            const int n = proj_ranges(card * (kKvHeads / 2), kKvHeads / 2, one, pr);
+            for (int i = 0; i < n; ++i) mmq::load(8, pr[i].rows);
+        }
+        for (const int R : {40, 300, 1806, kRmax}) {
+            rows_of(0, R);
+            run(0, w_rows, R, yw, ld, true);
+            const std::vector<float> whole_tiles = host(yw, (size_t) R * ld);
+            run(0, w_rows, R, yw, ld, false);
+            const std::vector<float> whole_own = host(yw, (size_t) R * ld);
+            const bool own_whole = proj_unsplit(w_rows, R, n_sm);
+            std::vector<std::vector<float>> got(2);
+            for (int card = 0; card < 2; ++card) {
+                cudaMemset(yr, 0xff, (size_t) R * ld * 4);   // NaN where a range writes nothing
+                ranges(card, one, R, ld, true);
+                got[card] = host(yr, (size_t) R * ld);
+                const std::vector<Seg> segs = own(card, one);
+                char name[128];
+                size_t total = 0;
+                std::snprintf(name, sizeof name, "proj ranges, %s, card %d, %d rows: vs whole, whole tiles",
+                              one ? "one input" : "three inputs", card, R);
+                check(name, differ(got[card], 0, whole_tiles, 0, R, ld, segs, total));
+                const size_t bad = differ(got[card], 0, whole_own, 0, R, ld, segs, total);
+                std::snprintf(name, sizeof name, "  vs the whole product's own launch (%s)",
+                              own_whole ? "the path's ranges" : "splits K, the path's whole product");
+                if (own_whole) check(name, bad);
+                else std::printf("%-64s %zu of %zu values differ\n", name, bad, total);
+            }
+            if (R == 300) {   // rows 37..100 alone
+                rows_of(kSub0, kSubRows);
+                for (int card = 0; card < 2; ++card) {
+                    cudaMemset(yr, 0xff, (size_t) kSubRows * ld * 4);
+                    ranges(card, one, kSubRows, ld, true);
+                    size_t total = 0;
+                    char name[128];
+                    std::snprintf(name, sizeof name, "  card %d, rows %d..%d alone", card, kSub0, kSub0 + kSubRows - 1);
+                    check(name, differ(host(yr, (size_t) kSubRows * ld), 0, got[card], kSub0, kSubRows, ld, own(card, one), total));
+                }
+            }
+            if (R == kRmax) {   // a card's ranges against the whole product, MMQ's own launch for both
+                rows_of(0, R);
+                const double t_whole = time_us([&] { run(0, w_rows, R, yw, ld, false); });
+                double rows_c[2] = {}, t_c[2] = {}, t_split[2] = {};
+                for (int card = 0; card < 2; ++card) {
+                    ProjRange pr[kMaxProjRanges];
+                    const int n = proj_ranges(card * (kKvHeads / 2), kKvHeads / 2, one, pr);
+                    for (int i = 0; i < n; ++i) rows_c[card] += pr[i].rows;
+                    t_c[card] = time_us([&] { ranges(card, one, R, ld, true); });
+                    t_split[card] = time_us([&] { ranges(card, one, R, ld, false); });
+                }
+                std::printf("  %d rows: whole %d x %d %.1f us (%.0f TOP/s); ranges card 0 %.0f rows %.1f us, card 1 %.0f rows %.1f us"
+                            " (own launches: %.1f / %.1f us)\n", R, w_rows, E, t_whole, 2.0 * R * w_rows * E / t_whole / 1e6,
+                            rows_c[0], t_c[0], rows_c[1], t_c[1], t_split[0], t_split[1]);
+            }
+        }
+    }
+    for (void* p : {(void*) dw, (void*) dx, xq, (void*) ident, (void*) bounds, (void*) yw, (void*) yr}) cudaFree(p);
+}
 }  // namespace
 
 void test_p2p_f16_symmetric() {
@@ -1158,11 +1579,13 @@ int main() {
     test_p2p_f16_symmetric();
     test_dense();
     test_attention_prompt();
+    test_attention_prompt_split();
     test_router();
     test_sort();
     test_swiglu();
     test_experts(40);
     test_experts(8);
+    test_proj_ranges();
     std::printf("inkling2_prompt_parity: %d failures\n", failures);
     return failures ? 1 : 0;
 }

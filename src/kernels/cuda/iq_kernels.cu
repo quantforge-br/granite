@@ -353,7 +353,7 @@ __device__ __forceinline__ float vec_dot_iq4_xs_q8_1(const void* __restrict__ vb
 // ---------------------------------------------------------------- UD-Q4_K_XL experts
 // Q4_K / Q5_K gate/up and Q5_1 / Q8_0 down: llama.cpp's vec_dot_*_q8_1 (vecdotq.cuh, VDR 2 each), transcribed; the
 // Q5_1 min term is the one departure (below).
-constexpr int VDR_Q4_K = 2, VDR_Q5_K = 2, VDR_Q5_1 = 2, VDR_Q5_0 = 2, VDR_Q8_0 = 2;
+constexpr int VDR_Q4_K = 2, VDR_Q5_K = 2, VDR_Q5_1 = 2, VDR_Q5_0 = 2, VDR_Q8_0 = 2, VDR_Q4_0 = 2;
 
 __device__ __forceinline__ float vec_dot_q4_K_q8_1_impl_vmmq(const int* __restrict__ v, const int* __restrict__ u,
                                                              const uint32_t scm,
@@ -490,6 +490,21 @@ __device__ __forceinline__ float vec_dot_q5_0_q8_1(const void* __restrict__ vbq,
     const float d8 = __low2float(bq8_1->ds);
     const float s8 = __high2float(bq8_1->ds);
     return d5 * (sumi * d8 - (16.0f * VDR_Q5_0 / QI5_0) * s8);
+}
+// Q4_0: the codes centered to -8..7 before the dot, as ggml-cpu's vec_dot_q4_0_q8_0 does, so the result is the q8_1
+// activation's exact product.  CUDA's form (0..15 codes, then -8 times the block's unrounded sum `ds.y`) weighs each
+// activation's rounding by the uncentered code, 0..15 instead of -8..7.
+__device__ __forceinline__ float vec_dot_q4_0_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
+                                                   const int& kbx, const int& iqs) {
+    const block_q4_0* bq4_0 = (const block_q4_0*) vbq + kbx;
+    int sumi = 0;
+#pragma unroll
+    for (int i = 0; i < VDR_Q4_0; ++i) {
+        const int v = get_int_b2(bq4_0->qs, iqs + i);
+        sumi = ggml_cuda_dp4a((int) __vsub4((v >> 0) & 0x0F0F0F0F, 0x08080808), get_int_b4(bq8_1->qs, iqs + i), sumi);
+        sumi = ggml_cuda_dp4a((int) __vsub4((v >> 4) & 0x0F0F0F0F, 0x08080808), get_int_b4(bq8_1->qs, iqs + i + QI4_0), sumi);
+    }
+    return __half2float(bq4_0->d) * __low2float(bq8_1->ds) * (float) sumi;
 }
 __device__ __forceinline__ float vec_dot_q5_1_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
                                                    const int& kbx, const int& iqs) {
@@ -710,6 +725,8 @@ template<> struct Fmt<7> { static constexpr int qk = 32, ipb = QI5_1 / VDR_Q5_1,
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q5_1_q8_1(v, y, kbx, iqs); } };
 template<> struct Fmt<6> { static constexpr int qk = 32, ipb = QI5_0 / VDR_Q5_0, step = VDR_Q5_0;
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q5_0_q8_1(v, y, kbx, iqs); } };
+template<> struct Fmt<2> { static constexpr int qk = 32, ipb = QI4_0 / VDR_Q4_0, step = VDR_Q4_0;
+    __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q4_0_q8_1(v, y, kbx, iqs); } };
 template<> struct Fmt<8> { static constexpr int qk = 32, ipb = QI8_0 / VDR_Q8_0, step = VDR_Q8_0;
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_q8_0_q8_1(v, y, kbx, iqs); } };
 template<> struct Fmt<40> { static constexpr int qk = 64, ipb = 4, step = 1;
@@ -737,8 +754,8 @@ __device__ __forceinline__ void tail_scale(float (&s)[NC], float sc) {
 
 // The formats of each role, one list each so a type cannot be in one switch and missing from another.  Every
 // entry is a kernel template for each CUDA architecture of the build, hence two lists rather than one.
-#define GU_FMTS(X) X(16) X(17) X(18) X(19) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(14) X(6) X(8) X(40)
-#define D_FMTS(X) X(10) X(11) X(12) X(14) X(16) X(17) X(18) X(19) X(20) X(22) X(23) X(29) X(42) X(7) X(6) X(8) X(39) X(40)
+#define GU_FMTS(X) X(16) X(17) X(18) X(19) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(14) X(6) X(8) X(40) X(2)
+#define D_FMTS(X) X(10) X(11) X(12) X(14) X(16) X(17) X(18) X(19) X(20) X(22) X(23) X(29) X(42) X(7) X(6) X(8) X(39) X(40) X(2)
 #define MMVQ_FMTS(X) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(7) X(6) X(8) X(40)
 
 __device__ __forceinline__ float warp_sum(float v) {
@@ -1375,6 +1392,33 @@ template<> struct Split<8> {   // Q8_0
         for (int i = 0; i < VDR_Q8_0; ++i) sumi = ggml_cuda_dp4a(r.q[i], get_int_b4(bq8_1->qs, iqs + i), sumi);
         const float d8_1 = __low2float(bq8_1->ds);
         return r.d * d8_1 * ((float) sumi);
+    }
+};
+
+template<> inline constexpr bool kSplit<2> = true;
+template<> struct Split<2> {   // Q4_0: vec_dot_q4_0_q8_1 with the centered codes unpacked apart from the activation side
+    struct W { int lo[VDR_Q4_0], hi[VDR_Q4_0]; float d; };
+    template<bool STAGE_GRID = false>
+    __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ = nullptr) {
+        const block_q4_0* bq4_0 = (const block_q4_0*) vbq + kbx;
+        W r;
+#pragma unroll
+        for (int i = 0; i < VDR_Q4_0; ++i) {
+            const int v = get_int_b2(bq4_0->qs, iqs + i);
+            r.lo[i] = (int) __vsub4((v >> 0) & 0x0F0F0F0F, 0x08080808);
+            r.hi[i] = (int) __vsub4((v >> 4) & 0x0F0F0F0F, 0x08080808);
+        }
+        r.d = __half2float(bq4_0->d);
+        return r;
+    }
+    __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
+        int sumi = 0;
+#pragma unroll
+        for (int i = 0; i < VDR_Q4_0; ++i) {
+            sumi = ggml_cuda_dp4a(r.lo[i], get_int_b4(bq8_1->qs, iqs + i), sumi);
+            sumi = ggml_cuda_dp4a(r.hi[i], get_int_b4(bq8_1->qs, iqs + i + QI4_0), sumi);
+        }
+        return r.d * __low2float(bq8_1->ds) * (float) sumi;
     }
 };
 
@@ -2887,6 +2931,20 @@ __device__ void dq_q8_0(const void* vx, int64_t ibs, dst_t* yy, int tid) {
     for (int j = 0; j < 8; ++j) y[j] = cvt<dst_t>((float) x[ib].qs[8 * il + j] * d);
 }
 
+template<typename dst_t>
+__device__ void dq_q4_0(const void* vx, int64_t ibs, dst_t* yy, int tid) {
+    // symmetric: one delta, the codes centered by the format's fixed -8 offset
+    const block_q4_0* x = (const block_q4_0*) vx + ibs * (QK_K / QK4_0);
+    const int ib = tid % 8, il = tid / 8;
+    const float d = __half2float(x[ib].d);
+    dst_t* y = yy + 32 * ib;
+    for (int j = 0; j < 4; ++j) {
+        const int iqs = 4 * il + j;
+        y[iqs] = cvt<dst_t>(((float) (x[ib].qs[iqs] & 0xf) - 8.0f) * d);
+        y[iqs + 16] = cvt<dst_t>(((float) (x[ib].qs[iqs] >> 4) - 8.0f) * d);
+    }
+}
+
 // BF16 (the token embedding as the checkpoint ships it): 8 values per thread.
 template<typename dst_t>
 __device__ void dq_bf16(const void* vx, int64_t ibs, dst_t* yy, int tid) {
@@ -2931,6 +2989,7 @@ __device__ __forceinline__ void dq_dispatch(int ty, const void* vx, int64_t ibs,
         case 7: dq_q5_1(vx, ibs, y, tid); break;
         case 6: dq_q5_0(vx, ibs, y, tid); break;
         case 8: dq_q8_0(vx, ibs, y, tid); break;
+        case 2: dq_q4_0(vx, ibs, y, tid); break;
         case 30: dq_bf16(vx, ibs, y, tid); break;
         default: break;
     }
@@ -2956,7 +3015,7 @@ __global__ void dequant_gu_kernel(int ty, int ty_u, const void* __restrict__ gat
 // the types dq_dispatch dequantizes
 bool is_iq(int t) {
     return t == 16 || t == 17 || t == 18 || t == 20 || t == 21 || t == 19 || t == 22 || t == 23 || t == 29 || t == 42 || t == 10 || t == 11 ||
-           t == 12 || t == 13 || t == 14 || t == 7 || t == 6 || t == 8 || t == 39 || t == 40;
+           t == 12 || t == 13 || t == 14 || t == 7 || t == 6 || t == 8 || t == 39 || t == 40 || t == 2;
 }
 // values per block of the types the grouped expert kernels take (0 = none)
 int gu_qk(int t) {
@@ -3140,10 +3199,12 @@ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, con
 
 // The rows native_down_sub8_kernel takes: kDownSub8Calls calls of a split format that native_down_multi_kernel runs
 // through its generic path (not the n_ff 640 paths): n_ff 2304 of 256-value blocks, or NVFP4 and Q8_0 at n_ff 1152 and
-// at 576 (a card's half of an expert under tensor parallelism).
+// at 576 (a card's half of an expert under tensor parallelism), and NVFP4 at n_ff 512 and its half, 256 (one call a
+// lane in the generic path's warp a row).
 template<int TD>
 bool down_sub8(const NativeExpertLayout& L) {
-    if constexpr (TD == 40) return L.n_ff == 1152 || L.n_ff == 576;
+    if constexpr (TD == 40) return L.n_ff == 1152 || L.n_ff == 576 || L.n_ff == 512 || L.n_ff == 256;
+    else if constexpr (TD == 2) return L.n_ff == 512 || L.n_ff == 256;   // 32 / 16 calls, as NVFP4's
     else if constexpr (TD == 8) return (L.n_ff == 1152 || L.n_ff == 576) && L.n_embd == 2304;   // Q8_0 x 2304: 144 / 72 calls
     else if constexpr (kDown40<TD> || TD == 42) return false;
     else return L.n_ff % Fmt<TD>::qk == 0 && (L.n_ff / Fmt<TD>::qk) * Fmt<TD>::ipb == kDownSub8Calls;
@@ -3167,8 +3228,13 @@ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
     else if (!g_grouped_v1 && down_sub8<TD>(L)) {
         const dim3 g8((unsigned) ((L.n_embd + kDownSub8Rows - 1) / kDownSub8Rows), grid.y);
         constexpr int kc = TD == 40 ? 36 : TD == 8 ? 72 : 0;   // the calls of 576 values (NVFP4, Q8_0)
-        if constexpr (kc > 0) {
+        if constexpr (TD == 2) {
+            if (L.n_ff == 512) launch_sub8<TD, 32>(g8, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, dep);
+            else launch_sub8<TD, 16>(g8, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, dep);
+        } else if constexpr (kc > 0) {
             if (L.n_ff == 1152) launch_sub8<TD, 2 * kc>(g8, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, dep);
+            else if (TD == 40 && L.n_ff == 512) launch_sub8<TD, 32>(g8, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, dep);
+            else if (TD == 40 && L.n_ff == 256) launch_sub8<TD, 16>(g8, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, dep);
             else launch_sub8<TD, kc>(g8, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, dep);
         } else {
             launch_sub8<TD, 0>(g8, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, dep);
@@ -3215,6 +3281,7 @@ size_t iq_row_bytes(int t, int64_t n) noexcept {
         case 7: return (size_t) (n / 32) * sizeof(block_q5_1);
         case 6: return (size_t) (n / 32) * sizeof(block_q5_0);
         case 8: return (size_t) (n / 32) * sizeof(block_q8_0);
+        case 2: return (size_t) (n / 32) * sizeof(block_q4_0);
         case 40: return (size_t) (n / 64) * sizeof(block_nvfp4);
         case 30: return (size_t) n * 2;   // BF16: the token embedding only (iq_embed_rows, iq_dequant_f32)
         default: return 0;
