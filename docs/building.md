@@ -6,7 +6,7 @@ The build commands are in the [README](../README.md). Requirements: [platforms](
 
 - `src/`, `include/`: the engine (`granite`, `granite-bench`, `granite-probe`, `granite-vision`).
 - `serve/`: the Python server with the OpenAI and Anthropic API and the stats page.
-- `tools/`: the converter (`tools/convert/convert.py`; `gptq_pack.py` swaps a pack's experts and head for a GPTQ checkpoint's), the `.granite` reader (`model_file.py`; `model_file.py verify FILE` checks every section against its SHA-256), the gate-row report and diff
+- `tools/`: the converter (`tools/convert/convert.py`; `gptq_pack.py` swaps a pack's experts and head for a GPTQ checkpoint's, `residual_edit.py` adds a Qwen4 pack's residual edit), the `.granite` reader (`model_file.py`; `model_file.py verify FILE` checks every section against its SHA-256), the gate-row report and diff
   (`ppl_gate.py --report`, `--diff`) and the tokenizer.
 - `tests/`: parity and unit tests. `data/`: expert profiles (`data/profiles`) and benchmark fixtures (`data/bench`).
 
