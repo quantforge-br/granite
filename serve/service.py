@@ -15,7 +15,8 @@ from serve.engine.errors import EngineDied, EngineError, EngineSilent, EngineSta
 from serve.engine.console import engine_facts, hardware_view
 from serve.engine.mock import Engine
 from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY
-from serve.frontend import ChatTemplate, Event, effort_kwargs, images_of, mark_think_literals, media_of, unmark_think_literals
+from serve.frontend import (LITERAL_TAGS, ChatTemplate, Event, effort_kwargs, images_of, mark_think_literals, media_of,
+                            unmark_think_literals)
 from serve.util import vram
 from serve.util.logbuf import LogBuffer
 from serve.security import LOOPBACK_NAMES
@@ -102,6 +103,7 @@ class Service:
         self.engine, self.tok, self.template, self.model, self.vision = engine, tokenizer, template, model_name, vision
         self.dialect = dialect or dialect_for(None)      # how this model's prompts and replies are written
         self.literals = self.dialect.literal_tags(control_literals(tokenizer))   # control texts that stay text inside a message
+        self.marks = self._control_marks()            # control token id -> the mark the reply parser reads it by
         self.fit_max_tokens = fit_max_tokens          # clamp the output cap instead of a 400
         self.video_max_tokens = video_max_tokens      # one video's merged tokens over all its groups
         self.grammar = grammar                        # the `grammar` option: every tool or JSON request gets one
@@ -924,13 +926,34 @@ class Service:
                 "ram": {"used_gib": scaled(ram.get("ram_used"), 2 ** 30, 1),
                         "total_gib": scaled(ram.get("ram_total"), 2 ** 30, 1)} if ram.get("ram_total") else None}}
 
-    def render_prompt(self, messages, tools, kwargs) -> str:
-        """Render the template. With `effort_end`, a non-default effort is rendered as the default up to the answer
-        (same prefix, cache kept) and follows as a short system turn right before it."""
+    def _control_marks(self) -> dict:
+        """Control token id -> the mark the Detokenizer writes for it: the dialect's tags its reply parser reads by id."""
+        marks = {}
+        for tag in self.dialect.marked_controls:
+            ids = self.tok.encode(tag, parse_special=True)
+            if len(ids) != 1 or ids == self.tok.encode(tag, parse_special=False):
+                raise ValueError(f"the tokenizer has no control token {tag}, which this model's replies are read by")
+            marks[ids[0]] = LITERAL_TAGS[tag]
+        return marks
+
+    def as_written(self, text: str) -> str:
+        """`text` as the reply parser reads the model's tokens of it (control tokens as their marks)."""
+        if not self.marks:
+            return text
+        detok = Detokenizer(self.tok, self.marks)
+        return "".join(detok.push(t) for t in self.tok.encode(text, parse_special=True))
+
+    def template_args(self, kwargs) -> dict:
+        """The request's template kwargs as the model's template takes them."""
         kwargs = self.minimal_off(kwargs)
         if kwargs.get("reasoning_effort") not in (None, ""):
             kwargs = dict(kwargs, reasoning_effort=self.dialect.effort_level(kwargs["reasoning_effort"]))
-        kwargs = self.dialect.template_kwargs(kwargs)
+        return self.dialect.template_kwargs(kwargs)
+
+    def render_prompt(self, messages, tools, kwargs) -> str:
+        """Render the template. With `effort_end`, a non-default effort is rendered as the default up to the answer
+        (same prefix, cache kept) and follows as a short system turn right before it."""
+        kwargs = self.template_args(kwargs)
         effort = kwargs.get("reasoning_effort")
         off = kwargs.get("enable_thinking") is False
         if not self.effort_end or not self.dialect.effort_turn or (not off and effort in (None, "", "xhigh", "high")):
@@ -945,8 +968,12 @@ class Service:
         return history + tail + full[len(mine):]
 
     def render_text(self, messages, tools, kwargs) -> tuple[str, list]:
-        """The rendered prompt and the character spans in it where special-token text stays plain text: think tags
-        and control-token text inside messages are text; only the template's own are special."""
+        """The rendered prompt and the character spans in it where special-token text stays plain text. A template of
+        segments (a model's own encoder) says which: its data segments are text. Otherwise think tags and control-token
+        text inside messages are text; only the template's own are special."""
+        segmented = getattr(self.template, "render_spans", None)
+        if segmented is not None:
+            return segmented(messages, tools=tools, **self.template_args(kwargs))
         marked, marked_tools, changed = mark_think_literals(messages, tools, self.literals)
         prompt = self.render_prompt(marked, marked_tools, kwargs)
         if not changed:
@@ -1291,7 +1318,7 @@ class Service:
             req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
             sampling = {**self.sampling_defaults, **req_values}
         parser = self.dialect.parser(thinking, tools, stream_tools=True)
-        detok, n, finish = Detokenizer(self.tok), 0, "length"
+        detok, n, finish = Detokenizer(self.tok, self.marks), 0, "length"
         lp_channels = LogprobChannels(thinking) if (sampling or {}).get(LOGPROBS_KEY) is not None else None
         thinking_n = 0                                 # tokens written while thinking
         stop_list = stop_strings(sampling)
@@ -1318,7 +1345,7 @@ class Service:
         one_call = self.dialect.forced_call_ends_reply and bool(force) and force.rstrip().endswith(">")     # a named choice: the reply is that one call
         opening = []                                    # without thinking the prompt ends with the forced opening:
         if force and not thinking:                      # the parser reads it as if the model had written it
-            opening, force = parser.feed(self.dialect.nothink_lead + force), None
+            opening, force = parser.feed(self.as_written(self.dialect.nothink_lead + force)), None
         tail = ""                                       # the last characters written (the newlines before a call)
         reused0 = None                                  # reused prefix of the request's first engine run
         prompt_ms0 = None                               # the first engine run's prompt read time

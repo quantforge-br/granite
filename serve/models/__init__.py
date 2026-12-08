@@ -18,6 +18,7 @@ class Dialect:
     video_marker = ""                       # what the template writes for a video, replaced by video_text
     in_engine_vision = False                # the image encoder always lives in the engine (only --vision dynamic)
     effort_turn = ""                        # a trailing turn that states the reasoning effort ("{}" for its text)
+    marked_controls: tuple[str, ...] = ()   # control tokens the reply parser reads by id, as the Detokenizer's marks
     thinks_in_blocks = False                # its thinking is a block of its reply: the grammar is told when it is off
     minimal_effort = False                  # the template has a `minimal` level (else minimal is thinking off)
     # what the model's template does with a conversation, as llama.cpp's /props `chat_template_caps` names it
@@ -69,6 +70,9 @@ def dialect_for(arch: str | None) -> Dialect:
     if arch in ("inkling2", "inkling2_loop"):   # a pack's name for it, llama.cpp's
         from serve.models.inkling2 import Inkling2
         return Inkling2()
+    if arch == "qwen4exp":
+        from serve.models.qwen4 import Qwen4
+        return Qwen4()
     if arch is None:
         from serve.models.qwen import Qwen
         return Qwen()
