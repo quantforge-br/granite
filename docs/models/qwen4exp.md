@@ -85,8 +85,8 @@ A served chat keeps checkpoints of what does not rewind (`--prompt-cache`, at th
 ends): on every card the Gated DeltaNet states and convolution histories, the n-gram history and each sparse-attention
 layer's indexer tail, spare key and block position: 33 MB a card on two cards, 66 MB on one. The KV cells, the completed
 blocks' pooled keys and the drafter's rings hold positions and stay valid below a checkpoint. The next turn of the chat
-restores the checkpoint and reads only what follows it; what the session decoded in between leaves no trace (the next
-turn's log probabilities are bit for bit the same after 8 or 96 decoded tokens).
+restores the checkpoint and reads only what follows it; its tokens and log probabilities are bit for bit those of a cold
+read that stops at the same turn, on one card and on two, whatever the session decoded in between.
 
 ## Drafting
 
