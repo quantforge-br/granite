@@ -56,7 +56,7 @@ public:
             o.kv = args.next("--kv");
             return true;
         }
-        return dspark_parse_flag(a, args, o);   // DSPARK HOOK
+        return model::parse_draft_flag(a, args, o);   // DSPARK HOOK
     }
 
     std::optional<int> finish_flags(program::CommonOptions& o) const override {

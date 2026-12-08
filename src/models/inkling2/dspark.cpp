@@ -7,7 +7,6 @@
 // contributors to the vLLM project).
 #include "models/inkling2/dspark.hpp"
 
-#include "granite/core/diag.hpp"
 #include "granite/core/model_file.hpp"
 #include "granite/core/on_device.hpp"
 #include "granite/kernels/dense_ops.hpp"
@@ -19,7 +18,6 @@
 #include "granite/kernels/bf16_gemv.hpp"
 #include "granite/kernels/row_norm.hpp"
 #include "granite/log.hpp"
-#include "granite/model/flags.hpp"
 #include "granite/models/inkling2/dspark_kernels.hpp"
 #include "granite/models/inkling2/kernels.hpp"
 #include "granite/prefill/moe_mmq.hpp"
@@ -1022,20 +1020,6 @@ bool DsparkHook::restore_cells(const std::vector<core::ConversationKv>& kv, size
 }
 
 // ---- flags ----------------------------------------------------------------------------------------------------------------
-
-bool dspark_parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o) {
-    if (a == "--spec") {
-        o.spec = std::atoi(args.next("--spec"));
-        o.spec_given = true;
-    } else if (a == "--drafter") {
-        o.drafter = args.next("--drafter");
-    } else if (a == "--draft-log") {
-        core::diagnostics().draft_log = args.next("--draft-log");
-    } else {
-        return false;
-    }
-    return true;
-}
 
 void dspark_finish_flags(program::CommonOptions& o) {
     core::ModelFile file;

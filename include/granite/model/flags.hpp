@@ -1,9 +1,15 @@
-// include/granite/model/flags.hpp - the argument cursor a model's flags read their values from.
+// include/granite/model/flags.hpp - the argument cursor a model's flags read their values from, and the flags every
+// model with a drafter takes.
 #pragma once
 
 #include "granite/log.hpp"
 
 #include <cstdlib>
+#include <string>
+
+namespace granite::program {
+struct CommonOptions;
+}
 
 namespace granite::model {
 
@@ -27,5 +33,9 @@ private:
     char** argv_;
     int& i_;
 };
+
+/// --spec N (the rows a decode window may hold), --drafter FILE and --draft-log FILE (one line per verify window): false
+/// when `a` is none of them.
+bool parse_draft_flag(const std::string& a, FlagArgs& args, program::CommonOptions& o);
 
 }  // namespace granite::model
