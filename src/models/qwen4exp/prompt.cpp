@@ -46,6 +46,14 @@ constexpr int P = kPromptChunk;
 constexpr int kTypeQ8_0 = 8;
 constexpr uint64_t kScoreBytes = 64ull << 20;   // the block scores of one batch of the attention's queries
 constexpr uint64_t kMmqSpare = 32ull << 20;     // MMQ's stream-k fixup pool
+/// On two cards a chunk of at least this many rows runs as two slices, so one slice's parts cross while the other's
+/// are computed.
+constexpr int kSplitRows = 1024;
+
+/// A slice of the chunk: rows [off, off + n).
+struct Rows {
+    int off = 0, n = 0;
+};
 
 /// The chunk's device inputs, written by the host in one copy (word offsets).
 struct Stage {
@@ -223,7 +231,9 @@ public:
             Card& k = card_[c];
             core::OnDevice on(k.device);
             k.mmq.reset();
-            if (k.sent) cudaEventDestroy(k.sent);
+            for (cudaEvent_t e : {k.ready, k.sent[0], k.sent[1]})
+                if (e) cudaEventDestroy(e);
+            if (k.copy) cudaStreamDestroy(k.copy);
             if (k.arena) cudaFree(k.arena);
         }
         if (host_) cudaFreeHost(host_);
@@ -255,8 +265,11 @@ public:
                 return false;
             }
             lay(k.b, (uint8_t*) (((uintptr_t) k.arena + 255) & ~(uintptr_t) 255), k.shape, bytes);
-            if (cudaEventCreateWithFlags(&k.sent, cudaEventDisableTiming) != cudaSuccess) {
-                err = "cannot create the prompt's events" + at;
+            if (cudaStreamCreateWithFlags(&k.copy, cudaStreamNonBlocking) != cudaSuccess ||
+                cudaEventCreateWithFlags(&k.ready, cudaEventDisableTiming) != cudaSuccess ||
+                cudaEventCreateWithFlags(&k.sent[0], cudaEventDisableTiming) != cudaSuccess ||
+                cudaEventCreateWithFlags(&k.sent[1], cudaEventDisableTiming) != cudaSuccess) {
+                err = "cannot create the prompt's streams" + at;
                 return false;
             }
             k.mmq = std::make_unique<mmq::Context>();
@@ -283,22 +296,37 @@ public:
         stage(tokens, prev);
         embed();
         const Geometry& g = g_;
+        // Each half runs slice by slice; a slice's parts cross while the next slice is computed, and a slice waits for
+        // its parts only when its next half starts. The slices run in row order: the recurrent state, the caches and
+        // the n-gram history see the rows as one call would.
+        const int ns = n_ > 1 && T_ >= kSplitRows ? 2 : 1;
+        const int r0 = ns == 2 ? (T_ / 2) & ~15 : T_;   // the GDN's 16-row chunks start where one call's would
+        const Rows slice[2] = {{0, r0}, {r0, T_ - r0}};
         bool pending = false;
         for (int l = 0; l < g.n_layers; ++l) {
             const bool last = l + 1 == g.n_layers;
-            if (l == g.ple_layer) {
-                for (int c = 0; c < n_; ++c) ple(c, pending);
-                pending = false;
+            for (int s = 0; s < ns; ++s) {
+                const Rows& r = slice[s];
+                if (pending) receive(1, s, r);
+                bool apply = pending;
+                if (l == g.ple_layer) {
+                    for (int c = 0; c < n_; ++c) ple(c, r, apply);
+                    apply = false;
+                }
+                for (int c = 0; c < n_; ++c) read_hc(c, l, 0, r, apply);
+                for (int c = 0; c < n_; ++c) g.is_qsa(l) ? attention(c, l, r, last) : gdn(c, l, r, last);
+                // the last layer's output and its feed-forward are read by nothing: the state is what the chunk leaves
+                if (!last) send(0, s, r);
             }
-            for (int c = 0; c < n_; ++c) read_hc(c, l, 0, pending);
             tap(l);
-            for (int c = 0; c < n_; ++c) g.is_qsa(l) ? attention(c, l, last) : gdn(c, l, last);
-            // the last layer's output and its feed-forward are read by nothing: the state is what the chunk leaves
             if (last) break;
-            exchange();
-            for (int c = 0; c < n_; ++c) read_hc(c, l, 1, true);
-            for (int c = 0; c < n_; ++c) ffn(c, l);
-            exchange();
+            for (int s = 0; s < ns; ++s) {
+                const Rows& r = slice[s];
+                receive(0, s, r);
+                for (int c = 0; c < n_; ++c) read_hc(c, l, 1, r, true);
+                for (int c = 0; c < n_; ++c) ffn(c, l, r);
+                send(1, s, r);
+            }
             pending = true;
         }
         commit_drafter();
@@ -317,7 +345,9 @@ private:
         void* arena = nullptr;
         Shape shape;
         Bufs b;
-        cudaEvent_t sent = nullptr;   // the card's part of a half is on the other card
+        cudaStream_t copy = nullptr;       // the card's parts to the other card
+        cudaEvent_t ready = nullptr;       // a slice's part is written
+        cudaEvent_t sent[2] = {};          // slice s's part is on the other card
         std::unique_ptr<mmq::Context> mmq;
     };
 
@@ -359,32 +389,37 @@ private:
         }
     }
 
-    /// The n-gram embedding of layer ple_layer, after the pending write of the layer before.
-    void ple(int c, bool pending) {
+    /// The n-gram embedding of layer ple_layer for rows r, after the pending write of the layer before.
+    void ple(int c, const Rows& r, bool pending) {
         const Bufs& b = card_[c].b;
         const PleWeights& w = m_.ple(c);
         const cudaStream_t s = strm(c);
-        const int N = g_.n_embd, HN = g_.hc * N;
+        const int N = g_.n_embd, HN = g_.hc * N, T = r.n;
         const Stage S = stage_of(g_);
+        float* R = b.R + (size_t) r.off * HN;
+        // a row's two predecessors: the chunk's, or the tokens before the slice
+        const int32_t* prev = r.off == 0 ? b.stage + S.prev : b.stage + S.tok + r.off - 2;
         core::OnDevice on(card_[c].device);
-        if (pending) gr_write(b.R, b.bo, b.inj2, T_, b.R, s);
-        ple_dev_gather(m_.ple_dev(), b.stage + S.tok, b.stage + S.prev, T_, b.ple_rows, s);
-        qk::bf16_gemm(b.ple_rows, N, w.value_bf16, N, N, b.ple_val, N, T_, s);
-        qk::bf16_gemm(b.ple_rows, N, w.key_bf16, HN, N, b.ple_key, HN, T_, s);
-        native_ple_postops_batch(b.ple_key, b.R, b.ple_val, st(c).ple_hist, w, b.ple_qn, b.ple_gate, T_, s);
+        if (pending) gr_write(R, b.bo + (size_t) r.off * N, b.inj2 + (size_t) r.off * g_.hc, T, R, s);
+        ple_dev_gather(m_.ple_dev(), b.stage + S.tok + r.off, prev, T, b.ple_rows, s);
+        qk::bf16_gemm(b.ple_rows, N, w.value_bf16, N, N, b.ple_val, N, T, s);
+        qk::bf16_gemm(b.ple_rows, N, w.key_bf16, HN, N, b.ple_key, HN, T, s);
+        native_ple_postops_batch(b.ple_key, R, b.ple_val, st(c).ple_hist, w, b.ple_qn, b.ple_gate, T, s);
     }
 
-    /// Layer l's hyper-connection read before its mixer (half 0) or its feed-forward (half 1), folding the pending write.
-    void read_hc(int c, int l, int half, bool apply) {
+    /// Layer l's hyper-connection read of rows r before its mixer (half 0) or its feed-forward (half 1), folding the
+    /// pending write.
+    void read_hc(int c, int l, int half, const Rows& r, bool apply) {
         const Bufs& b = card_[c].b;
         const HcWeights& w = m_.layer(l, c).hc[half];
+        const size_t N = (size_t) g_.n_embd, H = (size_t) g_.hc, at = (size_t) r.off;
         core::OnDevice on(card_[c].device);
         HcPromptArgs a;
-        a.T = T_;
-        a.R = b.R;
+        a.T = r.n;
+        a.R = b.R + at * H * N;
         a.apply = apply;
-        a.bo = b.bo;
-        a.inj_prev = half == 0 ? b.inj2 : b.inj;
+        a.bo = b.bo + at * N;
+        a.inj_prev = (half == 0 ? b.inj2 : b.inj) + at * H;
         a.w_norm = w.norm;
         a.down_codes = w.down.codes;
         a.down_scales = w.down.scales;
@@ -392,8 +427,8 @@ private:
         a.up_scales = w.up.scales;
         a.w_inject = w.inject;
         a.eps = g_.eps;
-        a.inject_out = half == 0 ? b.inj : b.inj2;
-        a.mixed = b.mixed;
+        a.inject_out = (half == 0 ? b.inj : b.inj2) + at * H;
+        a.mixed = b.mixed + at * N;
         a.scratch = b.hc;
         hc_prompt_read(a, strm(c));
     }
@@ -433,38 +468,48 @@ private:
         }
     }
 
-    /// Each card's part of bo to the other, then the two added: both cards hold the same bits of the sum.
-    void exchange() {
+    /// Half h's part of rows r (bo) from each card to the other, on the card's copy stream once the part is written.
+    void send(int h, int s, const Rows& r) {
         if (n_ < 2) return;
-        const int parity = (int) (xc_++ & 1);
-        const size_t bytes = (size_t) T_ * g_.n_embd * 4;
+        const size_t at = (size_t) r.off * g_.n_embd, bytes = (size_t) r.n * g_.n_embd * 4;
         for (int c = 0; c < n_; ++c) {
             Card& k = card_[c];
             core::OnDevice on(k.device);
-            if (cudaMemcpyPeerAsync(card_[1 - c].b.recv[parity], card_[1 - c].device, k.b.bo, k.device, bytes, strm(c)) != cudaSuccess ||
-                cudaEventRecord(k.sent, strm(c)) != cudaSuccess)
+            if (cudaEventRecord(k.ready, strm(c)) != cudaSuccess || cudaStreamWaitEvent(k.copy, k.ready, 0) != cudaSuccess ||
+                cudaMemcpyPeerAsync(card_[1 - c].b.recv[h] + at, card_[1 - c].device, k.b.bo + at, k.device, bytes, k.copy) != cudaSuccess ||
+                cudaEventRecord(k.sent[s], k.copy) != cudaSuccess)
                 throw std::runtime_error("the prompt's exchange failed");
-        }
-        for (int c = 0; c < n_; ++c) {
-            Card& k = card_[c];
-            core::OnDevice on(k.device);
-            if (cudaStreamWaitEvent(strm(c), card_[1 - c].sent, 0) != cudaSuccess) throw std::runtime_error("the prompt's exchange failed");
-            bk::add_inplace(k.b.bo, k.b.recv[parity], (int64_t) T_ * g_.n_embd, strm(c));
         }
     }
 
-    void gdn(int c, int l, bool last) {
+    /// The other card's part of rows r added to this card's, once both copies are done: both cards hold the same bits of
+    /// the sum. The other card next writes these rows of half h's receive buffer after it has waited for this card's
+    /// part of the other half, which this card sends after this add.
+    void receive(int h, int s, const Rows& r) {
+        if (n_ < 2) return;
+        const size_t at = (size_t) r.off * g_.n_embd;
+        for (int c = 0; c < n_; ++c) {
+            Card& k = card_[c];
+            core::OnDevice on(k.device);
+            if (cudaStreamWaitEvent(strm(c), card_[1 - c].sent[s], 0) != cudaSuccess || cudaStreamWaitEvent(strm(c), k.sent[s], 0) != cudaSuccess)
+                throw std::runtime_error("the prompt's exchange failed");
+            bk::add_inplace(k.b.bo + at, k.b.recv[h] + at, (int64_t) r.n * g_.n_embd, strm(c));
+        }
+    }
+
+    void gdn(int c, int l, const Rows& r, bool last) {
         const Bufs& b = card_[c].b;
         const LayerWeights& w = m_.layer(l, c);
         const Geometry& g = g_;
         const cudaStream_t s = strm(c);
-        const int N = g.n_embd, C = g.conv_channels(), V = g.value_dim(), HV = g.ssm_v_heads;
+        const int N = g.n_embd, C = g.conv_channels(), V = g.value_dim(), HV = g.ssm_v_heads, T = r.n;
+        const float* mixed = b.mixed + (size_t) r.off * N;
         core::OnDevice on(card_[c].device);
-        i8::quantize(b.mixed, i8::In::F32, T_, N, N, b.plane, s);
+        i8::quantize(mixed, i8::In::F32, T, N, N, b.plane, s);
         const i8::Segment proj[2] = {{w.qkv.codes, C, b.qkv, C, w.qkv.scales}, {w.z.codes, V, b.z, V, w.z.scales}};
-        i8::gemm_segmented(proj, 2, N, b.plane, T_, i8::Epilogue::StoreBF16, s);
-        qk::bf16_gemm_pair(b.mixed, N, w.alpha, HV, b.ab, 2 * HV, w.beta, HV, b.ab + HV, 2 * HV, N, T_, s);
-        bk::gdn_gates(b.ab, w.dt_bias, w.ssm_a, b.gate, b.beta, T_, HV, s);
+        i8::gemm_segmented(proj, 2, N, b.plane, T, i8::Epilogue::StoreBF16, s);
+        qk::bf16_gemm_pair(mixed, N, w.alpha, HV, b.ab, 2 * HV, w.beta, HV, b.ab + HV, 2 * HV, N, T, s);
+        bk::gdn_gates(b.ab, w.dt_bias, w.ssm_a, b.gate, b.beta, T, HV, s);
         bk::GdnPromptArgs a;
         a.state = st(c).gdn + (size_t) of_[(size_t) l] * d_.gdn_floats;
         a.qkv = b.qkv;
@@ -475,17 +520,17 @@ private:
         a.gamma = w.ssm_norm;
         a.work = b.gdn_work;
         a.yq = static_cast<int8_t*>(b.plane2);
-        a.yq_scale = i8::plane_scales(b.plane2, T_, V);
+        a.yq_scale = i8::plane_scales(b.plane2, T, V);
         a.h_k = g.ssm_k_heads;
         a.h_v = HV;
         a.eps = g.eps;
-        bk::gdn_recurrence_bf16(a, T_, s);
+        bk::gdn_recurrence_bf16(a, T, s);
         if (last) return;
-        const i8::Segment out{w.ssm_out.codes, N, b.bo, N, w.ssm_out.scales};
-        i8::gemm_segmented(&out, 1, V, b.plane2, T_, i8::Epilogue::Store, s);
+        const i8::Segment out{w.ssm_out.codes, N, b.bo + (size_t) r.off * N, N, w.ssm_out.scales};
+        i8::gemm_segmented(&out, 1, V, b.plane2, T, i8::Epilogue::Store, s);
     }
 
-    void attention(int c, int l, bool last) {
+    void attention(int c, int l, const Rows& r, bool last) {
         const Bufs& b = card_[c].b;
         const LayerWeights& w = m_.layer(l, c);
         const Geometry& g = g_;
@@ -494,21 +539,22 @@ private:
         const qk::QsaShapes shapes = card_shapes(g);
         const Stage S = stage_of(g);
         const int qi = of_[(size_t) l], N = g.n_embd, ID = g.idx_dim, IQ = g.idx_heads * ID;
-        const int HD = g.n_head * g.head_dim, Q = 2 * HD, KVW = g.n_head_kv * g.head_dim;
-        const int32_t* steps = b.stage + S.steps;
+        const int HD = g.n_head * g.head_dim, Q = 2 * HD, KVW = g.n_head_kv * g.head_dim, T = r.n;
+        const int32_t* steps = b.stage + S.steps + (size_t) r.off * qk::kStepCount;
+        const float* mixed = b.mixed + (size_t) r.off * N;
         core::OnDevice on(card_[c].device);
-        i8::quantize(b.mixed, i8::In::F32, T_, N, N, b.plane, s);
+        i8::quantize(mixed, i8::In::F32, T, N, N, b.plane, s);
         const i8::Segment proj[3] = {{w.q.codes, Q, b.qfull, Q, w.q.scales},
                                      {w.k.codes, KVW, b.kcur, KVW, w.k.scales},
                                      {w.v.codes, KVW, b.vcur, KVW, w.v.scales}};
-        i8::gemm_segmented(proj, 3, N, b.plane, T_, i8::Epilogue::Store, s);
-        qk::bf16_gemm_pair(b.mixed, N, w.idx_q, IQ, b.qidx, IQ, w.idx_k, ID, b.raw, ID, N, T_, s);
-        // the chunk's keys and values into their cells, its indexer keys appended: every query below reads them
+        i8::gemm_segmented(proj, 3, N, b.plane, T, i8::Epilogue::Store, s);
+        qk::bf16_gemm_pair(mixed, N, w.idx_q, IQ, b.qidx, IQ, w.idx_k, ID, b.raw, ID, N, T, s);
+        // the slice's keys and values into their cells, its indexer keys appended: every query below reads them
         const uint64_t KVc = (uint64_t) d_.cells * KVW;
         qk::QsaDecKvPost kp;
         kp.kcur = b.kcur;
         kp.vcur = b.vcur;
-        kp.pos_k = b.stage + S.pos_k;
+        kp.pos_k = b.stage + S.pos_k + (size_t) r.off * g.n_head_kv;
         kp.k_norm = w.k_norm;
         kp.steps = steps;
         kp.k_q = sc.kq + qi * KVc;
@@ -520,20 +566,20 @@ private:
         kp.pooled_stride = ID;
         kp.eps = g.eps;
         kp.part = 1;
-        qk::qsa_dec_kv_post(kp, T_, shapes, rope_, s);
+        qk::qsa_dec_kv_post(kp, T, shapes, rope_, s);
         const qk::QsaIndexerBuffers x = indexer_of(c, qi);
-        qk::native_qsa_indexer_append_batch(b.raw, T_, pos_, 0, w.idx_k_norm, g.eps, x, shapes, d_.cells, rope_, s);
+        qk::native_qsa_indexer_append_batch(b.raw, T, pos_ + r.off, 0, w.idx_k_norm, g.eps, x, shapes, d_.cells, rope_, s);
         if (last) return;
         qk::QsaDecQPost qp;
         qp.q_full = b.qfull;
         qp.qcur = b.qcur;
-        qp.pos_q = b.stage + S.pos_q;
+        qp.pos_q = b.stage + S.pos_q + (size_t) r.off * g.n_head;
         qp.q_norm = w.q_norm;
         qp.q_idx = b.qidx;
-        qp.pos_i = b.stage + S.pos_i;
+        qp.pos_i = b.stage + S.pos_i + (size_t) r.off * g.idx_heads;
         qp.idx_q_norm = w.idx_q_norm;
         qp.eps = g.eps;
-        qk::qsa_dec_q_post(qp, T_, shapes, rope_, s);
+        qk::qsa_dec_q_post(qp, T, shapes, rope_, s);
         qk::QsaAttnPools pools;
         pools.k_q = kp.k_q;
         pools.v_q = kp.v_q;
@@ -541,34 +587,35 @@ private:
         pools.v_scale = kp.v_scale;
         pools.page_table = sc.pages;
         const int64_t nb = card_[c].shape.batch;
-        for (int64_t t0 = 0; t0 < T_; t0 += nb) {
-            const int64_t n = std::min<int64_t>(nb, T_ - t0);
+        for (int64_t t0 = 0; t0 < T; t0 += nb) {
+            const int64_t n = std::min<int64_t>(nb, T - t0);
             const int32_t* st0 = steps + t0 * qk::kStepCount;
             // the batch's last query reaches the most blocks (they rise with the position)
-            const int64_t active = (int64_t) host_[S.steps + (t0 + n - 1) * qk::kStepCount + qk::kStepNBid] + 1;
+            const int64_t active = (int64_t) host_[S.steps + (r.off + t0 + n - 1) * qk::kStepCount + qk::kStepNBid] + 1;
             qk::qsa_block_scores(x.pooled, ID, x.dead, b.qidx + t0 * IQ, st0, n, d_.max_blocks, shapes, b.scores, s, active, true);
             qk::qsa_block_topk(b.scores, st0, n, d_.max_blocks, d_.cap, shapes, b.sel, s, active);
             qk::qsa_dec_attn(b.qcur + t0 * HD, pools, b.sel, st0, d_.cap, shapes, b.attn_scr, b.attn + t0 * HD, n, s,
                              b.qfull + t0 * Q, b.attn32 + t0 * HD);
         }
-        i8::quantize(b.attn32, i8::In::F32, T_, HD, HD, b.plane2, s);
-        const i8::Segment out{w.o.codes, N, b.bo, N, w.o.scales};
-        i8::gemm_segmented(&out, 1, HD, b.plane2, T_, i8::Epilogue::Store, s);
+        i8::quantize(b.attn32, i8::In::F32, T, HD, HD, b.plane2, s);
+        const i8::Segment out{w.o.codes, N, b.bo + (size_t) r.off * N, N, w.o.scales};
+        i8::gemm_segmented(&out, 1, HD, b.plane2, T, i8::Epilogue::Store, s);
     }
 
-    void ffn(int c, int l) {
+    void ffn(int c, int l, const Rows& r) {
         Card& k = card_[c];
         const Bufs& b = k.b;
         const LayerWeights& w = m_.layer(l, c);
         const Geometry& g = g_;
         const cudaStream_t s = strm(c);
-        const int N = g.n_embd, F = g.n_ff, E = g.n_expert, K = g.n_used, pairs = T_ * K;
+        const int N = g.n_embd, F = g.n_ff, E = g.n_expert, K = g.n_used, T = r.n, pairs = T * K;
+        const float* mixed = b.mixed + (size_t) r.off * N;
         core::OnDevice on(k.device);
         // the routed experts: the chunk's pairs by expert, gate and up in one product, SwiGLU, down into each pair's row
-        qk::bf16_gemm_pair(b.mixed, N, w.router, E, b.rlog, E, w.sh_gate_inp, 1, b.shg, 1, N, T_, s);
-        qk::native_router_multi(b.rlog, b.ids, b.w, T_, E, K, s, true);
-        mmq::sort(b.ids, T_, K, E, b.sort, b.bounds, b.tok, b.dst, b.exp, s);
-        mmq::quantize(b.mixed, b.tok, b.xq, L_.gu_type, N, N, pairs, s);
+        qk::bf16_gemm_pair(mixed, N, w.router, E, b.rlog, E, w.sh_gate_inp, 1, b.shg, 1, N, T, s);
+        qk::native_router_multi(b.rlog, b.ids, b.w, T, E, K, s, true);
+        mmq::sort(b.ids, T, K, E, b.sort, b.bounds, b.tok, b.dst, b.exp, s);
+        mmq::quantize(mixed, b.tok, b.xq, L_.gu_type, N, N, pairs, s);
         mmq::Product p;
         p.w = w.experts;
         p.type = L_.gu_type;
@@ -580,7 +627,7 @@ private:
         p.bounds = b.bounds;
         p.ids = b.ident;
         p.total_rows = pairs;
-        p.max_rows = T_;
+        p.max_rows = T;
         p.opt_rows = (pairs + E - 1) / E;
         p.compact = true;
         p.dst = b.gu;
@@ -598,16 +645,16 @@ private:
         d.ld_dst = N;
         k.mmq->run(d, s);
         // the shared expert on the int8 tensor cores; its gate is applied in the combine
-        i8::quantize(b.mixed, i8::In::F32, T_, N, N, b.plane, s);
+        i8::quantize(mixed, i8::In::F32, T, N, N, b.plane, s);
         const i8::Segment gu[2] = {{w.sh_gate.codes, F, b.sgu, 2 * F, w.sh_gate.scales}, {w.sh_up.codes, F, b.sgu + F, 2 * F, w.sh_up.scales}};
-        i8::gemm_segmented(gu, 2, N, b.plane, T_, i8::Epilogue::Store, s);
-        mmq::swiglu(b.sgu, b.hsh, T_, F, false, s);
-        i8::quantize(b.hsh, i8::In::F32, T_, F, F, b.plane2, s);
+        i8::gemm_segmented(gu, 2, N, b.plane, T, i8::Epilogue::Store, s);
+        mmq::swiglu(b.sgu, b.hsh, T, F, false, s);
+        i8::quantize(b.hsh, i8::In::F32, T, F, F, b.plane2, s);
         const i8::Segment down{w.sh_down.codes, N, b.shared, N, w.sh_down.scales};
-        i8::gemm_segmented(&down, 1, F, b.plane2, T_, i8::Epilogue::Store, s);
+        i8::gemm_segmented(&down, 1, F, b.plane2, T, i8::Epilogue::Store, s);
         qk::CombineMore more;
         more.shared_gate = b.shg;
-        qk::native_moe_combine_multi(b.parts, b.w, b.shared, b.bo, N, K, T_, s, more);
+        qk::native_moe_combine_multi(b.parts, b.w, b.shared, b.bo + (size_t) r.off * N, N, K, T, s, more);
     }
 
     qk::QsaIndexerBuffers indexer_of(int c, int qi) const {
@@ -632,7 +679,6 @@ private:
     std::vector<int> of_;   // layer -> its index among the GDN or the sparse-attention layers
     Card card_[2];
     int32_t* host_ = nullptr;   // pinned: the chunk's inputs
-    uint64_t xc_ = 0;           // exchanges queued: their parity picks the receive buffers
     std::mutex mu_;
     // the read in progress
     const PromptTarget* t_ = nullptr;
