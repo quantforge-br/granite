@@ -63,7 +63,9 @@ hyper-connection read adds the two parts, so both cards hold the same bits of th
 half of the vocabulary; the second card's logits are copied to the first, which draws. The weights take 10.2 GiB of each
 card and the full 262,144 context fits, drafter included (it holds a copy of the second card's head rows). Two named
 cards without peer access both ways, or with unlike SM counts or shared memory, stop the start with the reason: the
-model never runs on one of them alone. `--diag-tp-check` compares after every call what both cards hold whole (the last
+model never runs on one of them alone. At the start each direction of the link is timed with copies (64 MiB for its
+speed, 8 KiB for its latency): the log's `link` line and the engine's `p2p_gbps` and `p2p_us` facts in `/metrics`,
+first card to second, then back. `--diag-tp-check` compares after every call what both cards hold whole (the last
 window's residual streams and head input, the indexer's state, the n-gram history) bit for bit, and checks that each
 card's half of the Gated DeltaNet states is finite. `--profile` logs each card's time in each stage of the decode
 windows ([diagnostics](../configuration/diagnostics.md)): a hyper-connection read's time holds its wait for the other

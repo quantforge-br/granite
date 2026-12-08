@@ -139,6 +139,11 @@ std::string QwenModel::plan_cards(const model::LoadRequest& req) {
     granite::log::info("granite qwen4exp",
                        "tensor parallelism on CUDA%d and CUDA%d: each holds half of every GDN layer, attention layer and FFN",
                        device_, peer);
+    if (std::string err; !core::measure_pair_link(device_, peer, link_, err))
+        granite::log::warn("granite qwen4exp", "the link between CUDA%d and CUDA%d: %s", device_, peer, err.c_str());
+    else
+        granite::log::info("granite qwen4exp", "link CUDA%d to CUDA%d %.1f GB/s, 8 KiB in %.1f us; back %.1f GB/s, %.1f us", device_,
+                           peer, link_.gbps[0], link_.us[0], link_.gbps[1], link_.us[1]);
     return {};
 }
 

@@ -14,6 +14,15 @@ namespace granite::core {
 /// by. Empty when the pair can run tensor parallel, else why not. Leaves `a` the current device.
 std::string pair_cards(int a, int b);
 
+/// The link between a pair's cards as copies over it measure it, each way: [0] from `a` to `b`, [1] back.
+struct PairLink {
+    double gbps[2] = {};   ///< a 64 MiB copy, GB/s (the median of five)
+    double us[2] = {};     ///< an 8 KiB copy, microseconds (the median of 50)
+};
+
+/// Times copies between `a` and `b` once pair_cards has paired them. Leaves `a` the current device.
+bool measure_pair_link(int a, int b, PairLink& link, std::string& err);
+
 /// The words of a card pair's exchanges: each card's count of shares sent, its box (the other card's count, written by
 /// it) and the count of a send's blocks that have arrived (pair_sum), in the card's own memory, zero at the start; and
 /// the abort word both cards read, in mapped host memory.

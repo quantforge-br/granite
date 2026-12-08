@@ -3,6 +3,9 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
+#include <vector>
+
 namespace granite::core {
 
 namespace {
@@ -26,6 +29,54 @@ std::string pair_cards(int a, int b) {
     if (p0.multiProcessorCount != p1.multiProcessorCount || p0.sharedMemPerBlockOptin != p1.sharedMemPerBlockOptin)
         return "their SM counts or shared memory differ";
     return {};
+}
+
+bool measure_pair_link(int a, int b, PairLink& link, std::string& err) {
+    constexpr size_t kBig = 64ull << 20, kSmall = 8ull << 10;
+    constexpr int kBigRuns = 5, kSmallRuns = 50;
+    const int dev[2] = {a, b};
+    void* buf[2] = {};
+    cudaStream_t s[2] = {};
+    cudaEvent_t ev[2][2] = {};
+    bool ok = true;
+    for (int c = 0; c < 2 && ok; ++c)
+        ok = cudaSetDevice(dev[c]) == cudaSuccess && cudaMalloc(&buf[c], kBig) == cudaSuccess &&
+             cudaStreamCreateWithFlags(&s[c], cudaStreamNonBlocking) == cudaSuccess &&
+             cudaEventCreate(&ev[c][0]) == cudaSuccess && cudaEventCreate(&ev[c][1]) == cudaSuccess;
+    // copy `bytes` from card `from` to the other `runs` times on `from`'s stream; the median, in ms
+    const auto time = [&](int from, size_t bytes, int runs) {
+        std::vector<float> ms;
+        const int to = 1 - from;
+        cudaSetDevice(dev[from]);
+        for (int r = -1; r < runs && ok; ++r) {   // the first copy is a warm-up
+            ok = cudaEventRecord(ev[from][0], s[from]) == cudaSuccess &&
+                 cudaMemcpyPeerAsync(buf[to], dev[to], buf[from], dev[from], bytes, s[from]) == cudaSuccess &&
+                 cudaEventRecord(ev[from][1], s[from]) == cudaSuccess && cudaEventSynchronize(ev[from][1]) == cudaSuccess;
+            float t = 0;
+            if (ok && r >= 0 && cudaEventElapsedTime(&t, ev[from][0], ev[from][1]) == cudaSuccess) ms.push_back(t);
+        }
+        if (ms.empty()) return 0.0;
+        std::nth_element(ms.begin(), ms.begin() + (long) ms.size() / 2, ms.end());
+        return (double) ms[ms.size() / 2];
+    };
+    for (int from = 0; from < 2 && ok; ++from) {
+        const double big = time(from, kBig, kBigRuns), small = time(from, kSmall, kSmallRuns);
+        link.gbps[from] = big > 0 ? (double) kBig / (big * 1e-3) / 1e9 : 0.0;
+        link.us[from] = small * 1e3;
+    }
+    for (int c = 0; c < 2; ++c) {
+        cudaSetDevice(dev[c]);
+        for (cudaEvent_t e : ev[c])
+            if (e) cudaEventDestroy(e);
+        if (s[c]) cudaStreamDestroy(s[c]);
+        if (buf[c]) cudaFree(buf[c]);
+    }
+    cudaSetDevice(a);
+    if (!ok) {
+        (void) cudaGetLastError();
+        err = "the copies between the cards failed";
+    }
+    return ok;
 }
 
 PairWords::~PairWords() {

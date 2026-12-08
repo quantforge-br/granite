@@ -56,6 +56,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <map>
 #include <set>
@@ -546,8 +547,15 @@ public:
     }
 
     std::string info_words() const override {
+        std::string link;
+        if (n_ > 1) {
+            const core::PairLink& l = m_.link();
+            char buf[96];
+            std::snprintf(buf, sizeof buf, " p2p_gbps=%.1f/%.1f p2p_us=%.1f/%.1f", l.gbps[0], l.gbps[1], l.us[0], l.us[1]);
+            link = buf;
+        }
         return "kv=int8 window=" + std::to_string(kMaxRows) + " cards=" + std::to_string(n_) +
-               " session_mib=" + std::to_string(session_bytes(g_, ctx_) >> 20) + (df_ ? " drafter=dflash2" : "");
+               " session_mib=" + std::to_string(session_bytes(g_, ctx_) >> 20) + (df_ ? " drafter=dflash2" : "") + link;
     }
 
 private:

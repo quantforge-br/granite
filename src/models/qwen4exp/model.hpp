@@ -10,6 +10,7 @@
 // n-gram embedding and the token embedding whole.
 #pragma once
 
+#include "granite/core/card_pair.hpp"
 #include "granite/core/weights.hpp"
 #include "granite/kernels/expert_halves.hpp"
 #include "granite/model/adapter.hpp"
@@ -101,6 +102,8 @@ public:
     const Geometry& card_geo() const { return card_geo_; }
     int cards() const { return cards_; }
     int card_device(int card) const { return card_dev_[card]; }
+    /// On two cards: the link between them as copies measured it at the start.
+    const core::PairLink& link() const { return link_; }
     const LayerWeights& layer(int l, int card = 0) const { return layers_[card][(size_t) l]; }
     const HcWeights& head_hc(int card = 0) const { return head_hc_[card]; }
     /// A card's rows of the head, vocabulary rows [head_first(card), head_first(card) + out).
@@ -148,6 +151,7 @@ private:
     int device_ = 0, fd_ = -1;
     int cards_ = 1;
     int card_dev_[2] = {};
+    core::PairLink link_;
     int64_t ctx_ = kDefaultContext;
     std::vector<void*> dev_;
     core::WeightTable pool_[2];         ///< the dense pool's rows, on each card
