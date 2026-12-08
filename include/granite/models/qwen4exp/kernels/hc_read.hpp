@@ -3,7 +3,8 @@
 //
 // Per row t, with the four streams R[t][c] of kA3b.embd values and the matrices' E4M3 codes times their BF16 row scales:
 //
-//   R'[c] = R[c] + b * 2 sigmoid(inj_prev[c] / 4)            (when apply; b = bo_prev, or the routed experts' combine
+//   R'[c] = R[c] + b * 2 sigmoid(inj_prev[c] / 4)            (when apply; b = bo_prev, bo_prev + bo_peer on two cards,
+//                                                             or the routed experts' combine
 //                                                             sum_j c_w[j] * c_parts[j] + c_shared)
 //   xn[c] = bf16(R'[c] * rsqrt(mean(R'[c]^2) + eps) * w_norm[c])
 //   inject[j] = w_inject[j] . xn                             (when w_inject)
@@ -14,6 +15,8 @@
 // products are exact; their sums are FP32. A row's outputs do not depend on the other rows of its window or on its place
 // in it. Row data is contiguous at the strides below; the float rows, codes and w_inject are 16-byte aligned.
 #pragma once
+
+#include "granite/kernels/peer_exchange.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -29,6 +32,10 @@ struct HcReadArgs {
     float* R_out = nullptr;               ///< [T][4][2048]; == R for the in-place update
     bool apply = false;                   ///< fold the previous half's write
     const float* bo_prev = nullptr;       ///< [T][2048], or null when c_parts
+    /// [T][2048]: the other card's share of b, which its pair_send put here (the receive buffer), or null. The read tells
+    /// the other card this card's count and waits for the share before it adds it (exchange_receive).
+    const float* bo_peer = nullptr;
+    granite::kernels::Exchange xch;       ///< with bo_peer: the card's words
     const float* c_parts = nullptr;       ///< [T][c_k][2048]: b formed here as the routed experts' combine
     const float* c_w = nullptr;           ///< [T][c_k]
     const float* c_shared = nullptr;      ///< [T][2048], or null (no shared expert term)

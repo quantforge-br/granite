@@ -71,6 +71,9 @@ void hc_read(const HcReadArgs& a, void* stream) {
             need(a.bo_prev && aligned(a.bo_prev, 16), "bo_prev");
         }
     }
+    need(!a.bo_peer || (a.apply && !a.c_parts && aligned(a.bo_peer, 16) && a.xch.sent && a.xch.box && a.xch.peer_box &&
+                        a.xch.abort),
+         "bo_peer and its exchange");
     const cudaStream_t s = static_cast<cudaStream_t>(stream);
     for (int t0 = 0; t0 < a.T; t0 += kHcReadRows) {
         HcReadArgs w = a;
@@ -79,6 +82,7 @@ void hc_read(const HcReadArgs& a, void* stream) {
         w.R = a.R + t * kD;
         if (a.R_out) w.R_out = a.R_out + t * kD;
         if (a.bo_prev) w.bo_prev = a.bo_prev + t * kH;
+        if (a.bo_peer) w.bo_peer = a.bo_peer + t * kH;
         if (a.c_parts) w.c_parts = a.c_parts + t * a.c_k * kH;
         if (a.c_w) w.c_w = a.c_w + t * a.c_k;
         if (a.c_shared) w.c_shared = a.c_shared + t * kH;

@@ -3,7 +3,7 @@
 //
 // The read is one launch of 2T + 64 blocks of 512 threads. Each block takes the next item from a ticket counter, in
 // dependency order: 2T encode items (a row's two streams each: R', the norms, xn, its E4M3 codes and segment scales, the
-// injection partials), 32 down items (8 rank rows each, all 16 segments: lo), 32 up items (64 features of all four
+// injection partials; on two cards they wait for the other card's share of the write first), 32 down items (8 rank rows each, all 16 segments: lo), 32 up items (64 features of all four
 // streams each: the gates, mixed and its q8_1 blocks). An item issues its weight loads first and then waits on the
 // counter of the items it reads; it only waits on items with smaller tickets, already taken by running blocks, so the
 // read finishes whatever else holds the SMs. The block that leaves last zeroes the counters for the next read.
@@ -16,6 +16,7 @@
 #pragma once
 
 #include "granite/kernels/bf16_bits.hpp"
+#include "granite/kernels/peer_exchange.cuh"
 #include "granite/kernels/q8_1_finite.hpp"
 #include "granite/models/qwen4exp/kernels/hc_read.hpp"
 #include "granite/models/qwen4exp/shape.hpp"
@@ -145,6 +146,10 @@ __device__ __forceinline__ void load8(const float* p, float (&v)[8]) {
     const float4 a = *reinterpret_cast<const float4*>(p), b = *reinterpret_cast<const float4*>(p + 4);
     v[0] = a.x; v[1] = a.y; v[2] = a.z; v[3] = a.w; v[4] = b.x; v[5] = b.y; v[6] = b.z; v[7] = b.w;
 }
+__device__ __forceinline__ void load8_cg(const float* p, float (&v)[8]) {
+    const float4 a = __ldcg(reinterpret_cast<const float4*>(p)), b = __ldcg(reinterpret_cast<const float4*>(p + 4));
+    v[0] = a.x; v[1] = a.y; v[2] = a.z; v[3] = a.w; v[4] = b.x; v[5] = b.y; v[6] = b.z; v[7] = b.w;
+}
 __device__ __forceinline__ void store8(float* p, const float (&v)[8]) {
     *reinterpret_cast<float4*>(p) = make_float4(v[0], v[1], v[2], v[3]);
     *reinterpret_cast<float4*>(p + 4) = make_float4(v[4], v[5], v[6], v[7]);
@@ -201,6 +206,14 @@ __device__ __forceinline__ void encode_stage(const HcReadArgs& a, const Scratch&
             }
         } else {
             load8(a.bo_prev + (size_t) t * kH + d, b);
+            if (a.bo_peer != nullptr) {   // the other card's share, written over the link: read past L1 once it is in
+                if (threadIdx.x == 0) granite::kernels::exchange_receive(a.xch, item == 0);
+                __syncthreads();
+                float p[8];
+                load8_cg(a.bo_peer + (size_t) t * kH + d, p);
+#pragma unroll
+                for (int k = 0; k < 8; ++k) b[k] += p[k];
+            }
         }
         const float gate = hc_gate(a.inj_prev[row]);
 #pragma unroll
