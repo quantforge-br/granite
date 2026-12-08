@@ -179,6 +179,14 @@ __device__ __forceinline__ void encode_stage(const HcReadArgs& a, const Scratch&
     const int t = item >> 1, s = 2 * (item & 1) + half, row = t * kS + s, d = i * 8;
     float v[8];
     load8(a.R + (size_t) row * kH + d, v);
+    // what does not depend on the write, in flight before any wait on it
+    float wn[8];
+    load8(a.w_norm + (size_t) s * kH + d, wn);
+    uint4 wi[4];
+    if (a.w_inject != nullptr)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) wi[j] = *reinterpret_cast<const uint4*>(a.w_inject + (size_t) (j * kS + s) * kH + d);
+    const float inj_prev = a.apply ? a.inj_prev[row] : 0.f;
     if (a.apply) {
         float b[8];
         if (a.c_parts != nullptr) {   // the routed experts' combine: w0 p0, then fma over the other picks, then shared
@@ -210,7 +218,7 @@ __device__ __forceinline__ void encode_stage(const HcReadArgs& a, const Scratch&
                 for (int k = 0; k < 8; ++k) b[k] += p[k];
             }
         }
-        const float gate = hc_gate(a.inj_prev[row]);
+        const float gate = hc_gate(inj_prev);
 #pragma unroll
         for (int k = 0; k < 8; ++k) v[k] = fmaf(b[k], gate, v[k]);
     }
@@ -229,7 +237,6 @@ __device__ __forceinline__ void encode_stage(const HcReadArgs& a, const Scratch&
     }
     __syncthreads();
     const float inverse = s_inv[half];
-    const float* wn = a.w_norm + (size_t) s * kH + d;
     float x[8];
     uint32_t xb[4];
     float maximum = 0.f;
@@ -246,8 +253,7 @@ __device__ __forceinline__ void encode_stage(const HcReadArgs& a, const Scratch&
     if (a.w_inject != nullptr) {
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            const uint4 w = *reinterpret_cast<const uint4*>(a.w_inject + (size_t) (j * kS + s) * kH + d);
-            const uint32_t ww[4] = {w.x, w.y, w.z, w.w};
+            const uint32_t ww[4] = {wi[j].x, wi[j].y, wi[j].z, wi[j].w};
             float acc = 0.f;
 #pragma unroll
             for (int p = 0; p < 4; ++p) {
