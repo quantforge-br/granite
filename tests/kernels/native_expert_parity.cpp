@@ -1338,7 +1338,7 @@ int main(int argc, char** argv) {
         // no arguments: the GPU synthetic tests CMakeLists.txt registers, with their seeds there (a pair's seed is its
         // index in argv: 2 for each pair alone, 2 and 3 for native_expert_parity_nvfp4's two nvfp4/nvfp4)
         for (const char* pair : {"q4_K/q5_1", "q4_K/q8_0", "q5_K/q8_0", "q6_K/q8_0", "q8_0/q8_0", "q4_K/q5_0", "q5_0/q8_0",
-                                 "q2_K/q8_0", "q3_K/q8_0", "q4_K/mxfp4", "nvfp4/nvfp4"})
+                                 "q2_K/q8_0", "q3_K/q8_0", "q4_K/mxfp4", "q4_0/q4_0", "nvfp4/nvfp4"})
             failures += synthetic(pair, 2);
         failures += synthetic("nvfp4/nvfp4", 3);
     } else if (mode == "--q8k-quant") {
