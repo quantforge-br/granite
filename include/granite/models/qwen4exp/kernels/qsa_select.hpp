@@ -18,8 +18,8 @@
 
 namespace granite::models::qwen4exp::kernels {
 
-/// scores [nq][max_blocks]; q_idx [nq][idx_n_head][idx_dim] (normed and rotated); steps [nq][kStepCount]. Pooled row
-/// b is read at pooled + b * pooled_stride.
+/// scores [nq][max_blocks] (a row's width: every query's n_bid is below it); q_idx [nq][idx_n_head][idx_dim] (normed and
+/// rotated); steps [nq][kStepCount]. Pooled row b is read at pooled + b * pooled_stride.
 void qsa_block_scores(const float* pooled, int64_t pooled_stride, const float* dead, const float* q_idx,
                       const int32_t* steps, int64_t nq, int64_t max_blocks, const QsaShapes& s, float* scores,
                       void* stream,
@@ -35,7 +35,7 @@ void qsa_block_scores_bf16(const float* pooled, int64_t pooled_stride, const flo
                            const int32_t* steps, int64_t nq, int64_t max_blocks, const QsaShapes& s, float* scores,
                            void* stream, int64_t active_blocks);
 
-/// ids [nq][cap] (cells, ascending); `cap` >= qsa_selection_width(kTopkMaxCells, s).
+/// ids [nq][cap] (cells, ascending) from scores [nq][max_blocks]; `cap` >= qsa_selection_width(kTopkMaxCells, s).
 void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                     const QsaShapes& s, int32_t* ids, void* stream,
                     int64_t active_blocks = -1);   ///< > 0: no query of the call has more than this many blocks

@@ -127,4 +127,4 @@ RTX 3090s at 270 W, the pack `gptq_pack.py` writes (Q4_0 experts, int4 head), `-
 short chat prompt: 169 tok/s decode on one card with `--spec 0` (5.9 ms a token) and 224 on two (4.5 ms). With the drafter
 in fixed windows of eight (the CLI's), 220 tok/s on one card (2.86 tokens a window: 11.9 ms to verify, 1.1 ms to draft)
 and 328 on two (3.35 tokens a window: 9.1 ms and 1.1 ms). A 6k prompt reads at about 6,000 tok/s on one card and 9,900
-on two; a 32k prompt at 9,400 on two (`--max-context 262144`).
+on two; a 32k prompt at 9,500 on two (`--max-context 262144`).

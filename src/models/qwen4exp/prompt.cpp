@@ -564,7 +564,7 @@ private:
             core::OnDevice on(k.device);
             if (cudaStreamWaitEvent(strm(c), card_[1 - c].sent[s], 0) != cudaSuccess || cudaStreamWaitEvent(strm(c), k.sent[s], 0) != cudaSuccess)
                 throw std::runtime_error("the prompt's exchange failed");
-            if (o.n > 0) bk::add_inplace(k.b.bo + at, k.b.recv[h] + at, (int64_t) o.n * g_.n_embd, strm(c));
+            if (add && o.n > 0) bk::add_inplace(k.b.bo + at, k.b.recv[h] + at, (int64_t) o.n * g_.n_embd, strm(c));
         }
     }
 
@@ -657,7 +657,11 @@ private:
         pools.k_scale = kp.k_scale;
         pools.v_scale = kp.v_scale;
         pools.page_table = sc.pages;
-        const int64_t nb = card_[c].shape.batch;
+        // a score row holds the blocks the slice's last query reaches (they rise with the position), so a batch takes
+        // as many queries as the score buffer holds at that stride
+        const int32_t* slice_last = &host_[S.steps + (r.off + T - 1) * qk::kStepCount];
+        const int64_t stride = std::min<int64_t>(d_.max_blocks, ((int64_t) slice_last[qk::kStepNBid] + 32) & ~int64_t(31));
+        const int64_t nb = std::clamp<int64_t>(card_[c].shape.batch * d_.max_blocks / stride, 1, T);
         for (int64_t t0 = 0; t0 < T; t0 += nb) {
             const int64_t n = std::min<int64_t>(nb, T - t0);
             const int32_t* st0 = steps + t0 * qk::kStepCount;
@@ -666,9 +670,9 @@ private:
             const int64_t active = (int64_t) last_step[qk::kStepNBid] + 1;
             // the top-k reads no score while the batch's widest query still selects every cell
             if (last_step[qk::kStepNKv] > last_step[qk::kStepWidth])
-                qk::qsa_block_scores_bf16(x.pooled, ID, x.dead, b.qidx + t0 * IQ, st0, n, d_.max_blocks, shapes,
-                                          b.scores, s, active);
-            qk::qsa_block_topk(b.scores, st0, n, d_.max_blocks, d_.cap, shapes, b.sel + t0 * d_.cap, s, active);
+                qk::qsa_block_scores_bf16(x.pooled, ID, x.dead, b.qidx + t0 * IQ, st0, n, stride, shapes, b.scores, s,
+                                          active);
+            qk::qsa_block_topk(b.scores, st0, n, stride, d_.cap, shapes, b.sel + t0 * d_.cap, s, active);
         }
         // the slice's rows at once, eight neighbours over the union of their selections
         qk::qsa_prompt_attn(b.qcur, b.qfull, pools, b.sel, steps, d_.cap, shapes, b.attn_scr, b.attn32, T, s);
