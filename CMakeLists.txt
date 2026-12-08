@@ -228,7 +228,7 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
   src/models/qwen4exp/session.cpp src/models/qwen4exp/ngram.cpp src/models/qwen4exp/dflash2.cpp
   src/models/qwen4exp/prompt.cpp)
 target_include_directories(model_qwen4exp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
-target_link_libraries(model_qwen4exp PUBLIC model tokenizer engine_session qwen4exp_kernels i8_gemm mmq kernels core ${_gpu_runtime_target})
+target_link_libraries(model_qwen4exp PUBLIC model tokenizer engine_session qwen4exp_kernels i8_gemm window_gemm mmq kernels core ${_gpu_runtime_target})
 if(BUILD_TESTING)
   foreach(_t hc hc_prompt bf16_gemm qsa ffn gdn)
     add_executable(qwen4exp_${_t}_parity ${_q4k}/${_t}_parity.cpp)
