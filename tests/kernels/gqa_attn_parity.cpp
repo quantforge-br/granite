@@ -537,7 +537,7 @@ int main(int argc, char** argv) {
         cudaFree(dk); cudaFree(dv); cudaFree(c8.k); cudaFree(c8.v); cudaFree(c8.ks); cudaFree(c8.vs);
         cudaFree(dq); cudaFree(dout); cudaFree(dscr); cudaFree(dpos);
     }
-    // ---- gqa_window_attn (hd=128 & hd=256, block=true/false, wrap-around cap, KvInt8 g64) vs dequantized FP16 reference (P1.2)
+    // ---- gqa_window_attn (hd=128 & hd=256, block=true/false, causal, wrap-around cap, KvInt8 g64) vs dequantized FP16 reference (P1.2)
     for (const int WHD : {128, 256}) {
         constexpr int WNH = 24, WNKV = 8, WT = 8;
         const int64_t cap = 1024;
@@ -588,17 +588,20 @@ int main(int argc, char** argv) {
         // Test both non-wrap (pos0=700) and wrap-around crossing cap=1024 (pos0=1020, hi=1028), block=true and block=false
         for (const int64_t pos0 : {(int64_t) 700, (int64_t) 1020}) {
             const int64_t hi = pos0 + WT, win = 512;
-            for (const bool blk : {false, true}) {
-                granite::kernels::gqa_window_attn(dq, dk, dv, WNH, WNKV, WHD, pos0, WT, hi, win, cap, dscr, cap, out_f16, nullptr, blk);
-                granite::kernels::gqa_window_attn(dq, nullptr, nullptr, WNH, WNKV, WHD, pos0, WT, hi, win, cap, dscr, cap, out_i8, nullptr, blk, q8);
+            for (const int mode : {0, 1, 2}) {   // the row's own window, the block's shared one, causal
+                const bool blk = mode == 1, causal = mode == 2;
+                granite::kernels::gqa_window_attn(dq, dk, dv, WNH, WNKV, WHD, pos0, WT, hi, win, cap, dscr, cap, out_f16, nullptr, blk, {},
+                                                  causal);
+                granite::kernels::gqa_window_attn(dq, nullptr, nullptr, WNH, WNKV, WHD, pos0, WT, hi, win, cap, dscr, cap, out_i8, nullptr, blk,
+                                                  q8, causal);
                 std::vector<float> hf16(hq.size()), hi8(hq.size());
                 ck(cudaMemcpy(hf16.data(), out_f16, hq.size() * 4, cudaMemcpyDeviceToHost), "copy");
                 ck(cudaMemcpy(hi8.data(), out_i8, hq.size() * 4, cudaMemcpyDeviceToHost), "copy");
                 const bool exact = std::memcmp(hf16.data(), hi8.data(), hq.size() * 4) == 0;
                 Err ew;
                 for (size_t i = 0; i < hq.size(); ++i) ew.add(hi8[i], hf16[i]);
-                std::printf("gqa_window_attn (hd=%d pos0=%lld blk=%d KvInt8 vs dequant fp16): bitwise %s, max abs %.3g\n",
-                            WHD, (long long) pos0, (int) blk, exact ? "yes" : "NO", ew.abs);
+                std::printf("gqa_window_attn (hd=%d pos0=%lld blk=%d causal=%d KvInt8 vs dequant fp16): bitwise %s, max abs %.3g\n",
+                            WHD, (long long) pos0, (int) blk, (int) causal, exact ? "yes" : "NO", ew.abs);
                 if (!exact) ++fails;
                 if (pos0 == 1020) {
                     // Explicit CPU double wrap-around reference indexing absolute_position % cap directly.
@@ -607,11 +610,12 @@ int main(int argc, char** argv) {
                     Err ecpu;
                     for (int t = 0; t < WT; ++t) {
                         const int64_t lo_t = std::max<int64_t>(0, pos0 + (blk ? 0 : t) - win + 1);
+                        const int64_t hi_t = causal ? pos0 + t + 1 : hi;
                         for (int h = 0; h < WNH; ++h) {
                             const int kv = h / wg;
-                            std::vector<double> sc((size_t) (hi - lo_t));
+                            std::vector<double> sc((size_t) (hi_t - lo_t));
                             double mx = -1e30;
-                            for (int64_t p = lo_t; p < hi; ++p) {
+                            for (int64_t p = lo_t; p < hi_t; ++p) {
                                 const int64_t ce = p % cap;
                                 double dot = 0.0;
                                 for (int d = 0; d < WHD; ++d)
@@ -624,7 +628,7 @@ int main(int argc, char** argv) {
                             for (double& x : sc) { x = std::exp(x - mx); den += x; }
                             for (int d = 0; d < WHD; ++d) {
                                 double acc = 0.0;
-                                for (int64_t p = lo_t; p < hi; ++p) {
+                                for (int64_t p = lo_t; p < hi_t; ++p) {
                                     const int64_t ce = p % cap;
                                     acc += sc[(size_t) (p - lo_t)] * (double) h2f(vd[((size_t) ce * WNKV + kv) * WHD + d]);
                                 }
@@ -632,7 +636,8 @@ int main(int argc, char** argv) {
                             }
                         }
                     }
-                    std::printf("  wrap-around CPU double ref (hd=%d blk=%d): max abs %.3g rel %.3g\n", WHD, (int) blk, ecpu.abs, ecpu.rel);
+                    std::printf("  wrap-around CPU double ref (hd=%d blk=%d causal=%d): max abs %.3g rel %.3g\n", WHD, (int) blk, (int) causal,
+                                ecpu.abs, ecpu.rel);
                     if (ecpu.abs > 2e-3) ++fails;
                 }
             }
