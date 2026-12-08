@@ -131,6 +131,9 @@ public:
     void join(void* stream);
     /// The host's record of the same rows (positions pos0 .. pos0 + rows).
     void note(int64_t pos0, int rows);
+    /// The record ends at `pos` (a checkpoint restored there): the positions the rows past it overwrote in the rings
+    /// leave it too.
+    void rewind(int64_t pos);
     /// The block after `anchor` at position `pos`, queued on `stream`; no block when the rings lack the context before it.
     model::Result draft_begin(int32_t anchor, int64_t pos, int n, void* stream);
     /// The block's drafts, at most `max_n`, once `stream` has run.

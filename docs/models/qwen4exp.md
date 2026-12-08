@@ -81,6 +81,13 @@ leaves differs from the windows' only by those products' rounding: teacher-force
 read either way agrees within 0.2% (17,988 rows), and the rows' log probabilities differ as much as one card's from two
 cards'. The drafter's context takes only the request's rows its window still reads once the last is read.
 
+A served chat keeps checkpoints of what does not rewind (`--prompt-cache`, at the system prompt's and the last turn's
+ends): on every card the Gated DeltaNet states and convolution histories, the n-gram history and each sparse-attention
+layer's indexer tail, spare key and block position: 33 MB a card on two cards, 66 MB on one. The KV cells, the completed
+blocks' pooled keys and the drafter's rings hold positions and stay valid below a checkpoint. The next turn of the chat
+restores the checkpoint and reads only what follows it; what the session decoded in between leaves no trace (the next
+turn's log probabilities are bit for bit the same after 8 or 96 decoded tokens).
+
 ## Drafting
 
 On when the pack has its `dflash2` section; `--spec 0` turns it off and `--spec N` caps the window (default 8: the last
@@ -119,8 +126,8 @@ markup quoted in a message stays text.
 
 ## Limits
 
-- The MTP drafter, prompt skip, conversation checkpoints and images are not built. A sampled window keeps a draft only
-  when its own draw is the draft's token.
+- The MTP drafter, prompt skip, parking a conversation out of VRAM (`--conversation-cache-mib`) and images are not
+  built. A sampled window keeps a draft only when its own draw is the draft's token.
 - On two cards a layer half's inputs and parts cross in FP32; a chunk under 1,024 rows waits for them.
 
 ## Speed
@@ -129,4 +136,5 @@ RTX 3090s at 270 W, the pack `gptq_pack.py` writes (Q4_0 experts, int4 head), `-
 short chat prompt: 169 tok/s decode on one card with `--spec 0` (5.9 ms a token) and 224 on two (4.5 ms). With the drafter
 in fixed windows of eight (the CLI's), 220 tok/s on one card (2.86 tokens a window: 11.9 ms to verify, 1.1 ms to draft)
 and 328 on two (3.35 tokens a window: 9.1 ms and 1.1 ms). A 6k prompt reads at about 6,000 tok/s on one card and 9,900
-on two; a 32k prompt at 9,500 on two (`--max-context 262144`).
+on two; a 32k prompt at 9,500 on two (`--max-context 262144`). Through model-loader's proxy, the next turn of a 32k chat
+answers in about 75 ms.

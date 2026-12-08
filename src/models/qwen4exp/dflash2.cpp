@@ -393,6 +393,12 @@ void Dflash2Hook::note(int64_t pos0, int rows) {
     hi_ = pos0 + rows;
 }
 
+void Dflash2Hook::rewind(int64_t pos) {
+    if (hi_ <= pos) return;
+    lo_ = std::min(std::max(lo_, hi_ - cap_), pos);
+    hi_ = pos;
+}
+
 // The block's stage k (0 .. layers): the half after the attention of layer k - 1 and its MLP half (k > 0), then the half
 // before the attention of layer k (k < layers) or the drafts (k = layers). Everything a stage reads of the block's anchor
 // and position is on the device (b_.meta), so a stage is captured once and replayed.

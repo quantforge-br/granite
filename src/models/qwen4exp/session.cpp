@@ -21,6 +21,7 @@
 #include "models/qwen4exp/prompt.hpp"
 
 #include "granite/core/card_pair.hpp"
+#include "granite/core/checkpoint_regions.hpp"
 #include "granite/core/graph.hpp"
 #include "granite/core/on_device.hpp"
 #include "granite/kernels/pair_sum.hpp"
@@ -425,6 +426,59 @@ public:
     }
     int64_t kv_bytes() const override { return (int64_t) d_.n_qsa * d_.cells * (int64_t) qk::kv_q8_bytes_per_cell(shapes_); }
     int64_t disk_min_tokens() const override { return 8192; }
+
+    // ---- checkpoints: what does not rewind. On every card the GDN states and convolution histories, the n-gram
+    // history and each sparse-attention layer's indexer tail, spare key and block position; on the host the n-gram
+    // hash's last two tokens. The KV cells, the completed blocks' pooled keys and the drafter's rings hold positions:
+    // they stay valid below a checkpoint's.
+    void running_regions(const Bufs& b, std::vector<core::DeviceRegion>& out) const {
+        const size_t ID = (size_t) g_.idx_dim, nq = (size_t) d_.n_qsa;
+        out.push_back({b.gdn, (size_t) d_.n_gdn * d_.gdn_floats * 4});
+        out.push_back({b.ple_hist, (size_t) d_.hist_floats * 4});
+        out.push_back({b.tail, nq * (size_t) (shapes_.idx_block - 1) * ID * 4});
+        out.push_back({b.dead, nq * ID * 4});
+        out.push_back({b.block_pos, nq * 4 * 4});
+    }
+    size_t running_bytes() const override {
+        std::vector<core::DeviceRegion> r;
+        for (int c = 0; c < n_; ++c) running_regions(lane_[c].b, r);
+        return sizeof prev_ + core::RunningState::sum(r);
+    }
+    model::Result running_state(int64_t pos, bool save, core::RunningState& st) override {
+        st.head.assign(sizeof prev_, 0);
+        if (save) {
+            if (model::Result e = settle(pos); !e.ok()) return e;
+            std::memcpy(st.head.data(), prev_, sizeof prev_);
+        }
+        running_regions(lane_[0].b, st.regions);
+        st.stream = lane_[0].s;
+        if (n_ > 1) {
+            running_regions(lane_[1].b, st.peer_regions);
+            st.peer_stream = lane_[1].s;
+            st.peer_device = lane_[1].device;
+        }
+        return {};
+    }
+    /// The checkpoint's regions are back: the spare pooled row after the completed blocks is the spare key again, the
+    /// drafter's record ends at the position.
+    model::Result running_restored(int64_t pos, const uint8_t* head) override {
+        std::memcpy(prev_, head, sizeof prev_);
+        const size_t ID = (size_t) g_.idx_dim, row = (size_t) (pos / shapes_.idx_block);
+        for (int c = 0; c < n_; ++c) {
+            const Lane& k = lane_[c];
+            core::OnDevice on(k.device);
+            for (int qi = 0; qi < d_.n_qsa; ++qi) {
+                const qk::QsaIndexerBuffers x = indexer_of(k.b, qi);
+                if (cudaMemcpyAsync(x.pooled + row * ID, x.dead, ID * 4, cudaMemcpyDeviceToDevice, k.s) != cudaSuccess)
+                    return fail("the spare key's copy failed");
+            }
+        }
+        if (df_) df_->rewind(pos);
+        pos0_ = pos;
+        rows_ = 0;
+        head_rows_ = 0;
+        return sync("restoring a checkpoint");
+    }
 
     model::Result set_logit_bias(const float* bias) override {
         const Lane& k = lane_[0];
