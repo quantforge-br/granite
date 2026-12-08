@@ -36,9 +36,10 @@ hashed from the token and its two predecessors. 256 routed experts, top 8, and a
 
 ## Memory
 
-The weights take 19.6 GiB of the card. The n-gram table stays in RAM (10.7 GiB, page-locked), read by the card through its
-mapping, 16 rows a token a layer. `--max-context` defaults to 8,192; on a 24 GB card it reaches 245,760. The 262,144 the
-model takes need 60 MiB more than an RTX 3090 leaves.
+The weights take 19.4 GiB of the card. The n-gram table stays in RAM (10.7 GiB, page-locked), read by the card through its
+mapping, 16 rows a token a layer. `--max-context` defaults to 8,192. With the int4 head an RTX 3090 that drives no display
+holds the full 262,144 the model takes, and one that drives a desktop 253,952. With `head_i8` (0.2 GiB more) the full
+context needs 70 MiB more than an RTX 3090 leaves.
 
 `--kv` takes `int8` only, the form the attention kernels read.
 
