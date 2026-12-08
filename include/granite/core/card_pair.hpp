@@ -14,8 +14,9 @@ namespace granite::core {
 /// by. Empty when the pair can run tensor parallel, else why not. Leaves `a` the current device.
 std::string pair_cards(int a, int b);
 
-/// The words of a card pair's exchanges: each card's count of shares sent and its box (the other card's count, written by
-/// it), in the card's own memory, zero at the start; and the abort word both cards read, in mapped host memory.
+/// The words of a card pair's exchanges: each card's count of shares sent, its box (the other card's count, written by
+/// it) and the count of a send's blocks that have arrived (pair_sum), in the card's own memory, zero at the start; and
+/// the abort word both cards read, in mapped host memory.
 class PairWords {
 public:
     PairWords() = default;
@@ -28,11 +29,13 @@ public:
     kernels::Exchange of(int card) const;
     /// Card `card`'s count of shares sent, for the kernel that sends one.
     uint32_t* sent(int card) const { return words_[card]; }
+    /// Card `card`'s count of a send's blocks that have arrived.
+    uint32_t* arrivals(int card) const { return words_[card] + 2; }
     /// Whether a wait passed its bound: every later exchange fails too.
     bool aborted() const { return abort_ != nullptr && *(volatile const uint32_t*) abort_ != 0; }
 
 private:
-    uint32_t* words_[2] = {};   // [sent, box]
+    uint32_t* words_[2] = {};   // [sent, box, arrivals]
     int dev_[2] = {};
     uint32_t* abort_ = nullptr;
 };

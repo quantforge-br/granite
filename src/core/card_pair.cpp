@@ -6,7 +6,7 @@
 namespace granite::core {
 
 namespace {
-constexpr int kWords = 2;
+constexpr int kWords = 3;
 }  // namespace
 
 std::string pair_cards(int a, int b) {
