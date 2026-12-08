@@ -5,6 +5,12 @@
 // count, so the other card's share of the same exchange is in. A wait that passes its bound sets `abort` (mapped host
 // memory, read by the host after each call) and falls through, as does every wait that has waited a moment once the word
 // is set: the call ends with garbage rows and the host fails it. The device side is peer_exchange.cuh.
+//
+// A share can instead go as LL words (peer_exchange.cuh): each float with the exchange's flag beside it, the count of
+// exchanges before it plus one. The receiving kernel polls the words for the flag, then counts the exchange in `sent`;
+// the next send reads its flag there. A card's two LL receive buffers alternate by the flag's parity, so a buffer is
+// written again two exchanges later, after the other card's own send in between, which its stream queues after the
+// reads of that buffer.
 #pragma once
 
 #include <cstdint>

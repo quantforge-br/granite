@@ -8,11 +8,11 @@
 // where the kept rows left them. A prompt reads as windows whose rows are all kept.
 //
 // Tensor parallelism (model.hpp cards()): each card runs every layer on the same rows with its own state, for its share
-// of the GDN heads and FFN rows. A GDN layer's output projection and an FFN's sum are each card's part of the rows: each
-// card sends its part to the other (pair_send, or the FFN's combine as it writes the sum) and the next hyper-connection
-// read adds the two (pair_sum where the n-gram embedding folds the write instead), so both hold the same bits of the
-// residual streams. The sparse-attention layers run whole on both cards. Each card scores its share of the vocabulary
-// into the first card's logits; the draws are the first card's.
+// of the GDN heads and FFN rows. A GDN layer's output projection and an FFN's sum are each card's part of the rows:
+// each card sends its part to the other as LL words (pair_send, or the FFN's combine as it writes the sum) and the next
+// hyper-connection read polls them and adds the two (pair_sum where the n-gram embedding folds the write instead), so
+// both hold the same bits of the residual streams. The sparse-attention layers run whole on both cards. Each card
+// scores its share of the vocabulary into the first card's logits; the draws are the first card's.
 #include "models/qwen4exp/model.hpp"
 
 #include "granite/core/card_pair.hpp"
@@ -143,9 +143,11 @@ struct Bufs {
     float* ple_hist = nullptr;
     // window inputs, at one address (a replayed window reads them there)
     int32_t* stage = nullptr;             // [kStWords]
-    // the residual streams and the halves between them; the other card's parts of bo, by exchange parity
+    // the residual streams and the halves between them; the other card's parts of bo: pair_sum's by exchange parity,
+    // the LL words' by their flag's
     float *emb = nullptr, *R = nullptr, *mixed = nullptr, *bo = nullptr, *inj = nullptr, *inj2 = nullptr;
     float* recv[2] = {};
+    uint2* ll[2] = {};
     float* head_mixed = nullptr;
     void *xq = nullptr, *sh_xq = nullptr;
     void* hc_scr = nullptr;
@@ -188,6 +190,7 @@ void lay(Bufs& b, Carve& c, const Geometry& g, const Dims& d) {
     b.mixed = c.take<float>(R * N);
     b.bo = c.take<float>(R * N);
     for (float*& r : b.recv) r = c.take<float>(R * N);
+    for (uint2*& r : b.ll) r = c.take<uint2>(R * N);
     b.inj = c.take<float>(R * (uint64_t) g.hc);
     b.inj2 = c.take<float>(R * (uint64_t) g.hc);
     b.head_mixed = c.take<float>(R * N);
@@ -676,11 +679,12 @@ private:
         a.R_out = k.b.R;
         a.apply = apply;
         a.bo_prev = k.b.bo;
-        if (apply && peer_bo_[c]) {   // the other card's share of the write: the read adds it
-            a.bo_peer = peer_bo_[c];
-            a.xch = words_.of(c);
+        if (apply && peer_ll_[c]) {   // the other card's share of the write: the read adds it
+            for (int p = 0; p < 2; ++p) a.peer_ll[p] = k.b.ll[p];
+            a.seq = words_.sent(c);
+            a.abort = words_.of(c).abort;
         }
-        peer_bo_[c] = nullptr;
+        peer_ll_[c] = false;
         a.inj_prev = inj_prev;
         a.w_norm = w.norm;
         a.down_codes = w.down.codes;
@@ -696,9 +700,9 @@ private:
         hc_read(a, k.s);
     }
 
-    /// The card's part of bo's T rows to the other card (exchange `parity`'s receive buffers): the next read adds the
-    /// two, or with `whole` (no read folds the write next: the n-gram embedding does, or the window ends without the
-    /// head) bo holds the sum on both cards.
+    /// The card's part of bo's T rows to the other card as LL words: the next read adds the two. With `whole` (no read
+    /// folds the write next: the n-gram embedding does, or the window ends without the head) bo holds the sum on both
+    /// cards, through exchange `parity`'s receive buffers.
     void exchange(int c, int T, int parity, bool whole = false) {
         if (n_ < 2) return;
         bk::PairSum a;
@@ -712,8 +716,9 @@ private:
         if (whole) {
             bk::pair_sum(a, lane_[c].s);
         } else {
+            for (int p = 0; p < 2; ++p) a.peer_ll[p] = lane_[1 - c].b.ll[p];
             bk::pair_send(a, lane_[c].s);
-            peer_bo_[c] = lane_[c].b.recv[parity];
+            peer_ll_[c] = true;
         }
     }
 
@@ -870,11 +875,11 @@ private:
         qk::CombineMore more;
         more.shared_gate = b.sh_g;
         if (n_ > 1 && !whole) {
-            more.peer = lane_[1 - c].b.recv[parity];
-            more.sent = words_.sent(c);
+            for (int p = 0; p < 2; ++p) more.peer_ll[p] = lane_[1 - c].b.ll[p];
+            more.seq = words_.sent(c);
         }
         qk::native_moe_combine_multi(b.parts, b.w, b.shared, b.bo, N, g.n_used, T, s, more);
-        if (more.peer) peer_bo_[c] = k.b.recv[parity];
+        if (more.seq) peer_ll_[c] = true;
         else exchange(c, T, parity, true);
     }
 
@@ -1058,7 +1063,7 @@ private:
     uint64_t xc_ = 0;                      // exchanges queued: their parity picks the receive buffers
     std::map<int, core::CapturedGraph> graphs_;   // the forward by window shape (rows, head)
     std::set<int> direct_;                 // shapes whose first window ran outside a capture
-    const float* peer_bo_[2] = {};         // per card: the receive buffer of a share sent that the next read adds
+    bool peer_ll_[2] = {};                 // per card: a share sent as LL words that the next read adds
     int32_t* host_ = nullptr;              // pinned: the staging slots, then the picks
     int32_t* pick_h_ = nullptr;
     uint64_t slot_ = 0;

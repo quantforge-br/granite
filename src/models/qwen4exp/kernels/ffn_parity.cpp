@@ -492,14 +492,15 @@ void test_shared_expert(cudaStream_t st) {
         cudaStreamSynchronize(st);
         const std::vector<float> a = host(out, (size_t) T * E), b = host(out_rows, (size_t) T * E);
         same_bits("  shared_expert_multi_rows vs ungated", a.data(), b.data(), 4 * a.size());
-        {   // the combine with the gate folded in and the sum sent: the bits of the gated row's combine
+        {   // the combine with the gate folded in and the sum sent as LL words: the bits of the gated row's combine
             const std::vector<float> parts = randn((size_t) T * K * E);
             std::vector<float> w((size_t) T * K);
             std::uniform_real_distribution<float> u(0.01f, 0.3f);
             for (auto& v : w) v = u(rng);
             float *dp = dev(parts), *dw = dev(w), *gated = dev(h_out), *ref = zeros<float>((size_t) T * E);
-            float *got = zeros<float>((size_t) T * E), *peer = zeros<float>((size_t) T * E);
-            uint32_t* sent = zeros<uint32_t>(1);
+            float* got = zeros<float>((size_t) T * E);
+            uint2 *ll0 = zeros<uint2>((size_t) T * E), *ll1 = zeros<uint2>((size_t) T * E);
+            uint32_t* seq = dev(std::vector<uint32_t>{4u});
             native_moe_combine_multi(dp, dw, gated, ref, E, K, T, st);
             CombineMore more;
             more.shared_gate = g2;
@@ -507,25 +508,34 @@ void test_shared_expert(cudaStream_t st) {
             cudaStreamSynchronize(st);
             const std::vector<float> r = host(ref, (size_t) T * E), q = host(got, (size_t) T * E);
             same_bits("  combine, gate folded vs the gated row", q.data(), r.data(), 4 * q.size());
-            more.peer = peer;
-            more.sent = sent;
+            more.peer_ll[0] = ll0;
+            more.peer_ll[1] = ll1;
+            more.seq = seq;
             for (int i = 0; i < 3; ++i) native_moe_combine_multi(dp, dw, out_rows, got, E, K, T, st, more);
             cudaStreamSynchronize(st);
-            const std::vector<float> q2 = host(got, (size_t) T * E), pr = host(peer, (size_t) T * E);
+            const std::vector<float> q2 = host(got, (size_t) T * E);
             same_bits("  combine, sent: the sum", q2.data(), r.data(), 4 * q2.size());
-            same_bits("  combine, sent: the peer buffer", pr.data(), r.data(), 4 * pr.size());
-            const uint32_t n_sent = host(sent, 1)[0];
-            std::printf("%-44s %s\n", "  combine, sent: counted once a launch", n_sent == 3 ? "ok" : "FAIL");
-            failures += n_sent != 3;
-            more.peer = nullptr;
-            more.sent = nullptr;
+            // flag 5 (count 4 + 1): its words in the odd buffer, the even one untouched, the count left to the reader
+            const std::vector<uint2> odd = host(ll1, (size_t) T * E), even = host(ll0, (size_t) T * E);
+            std::vector<float> sums(odd.size());
+            bool flags = host(seq, 1)[0] == 4u;
+            for (size_t i = 0; i < odd.size(); ++i) {
+                std::memcpy(&sums[i], &odd[i].x, 4);
+                flags = flags && odd[i].y == 5u && even[i].x == 0u && even[i].y == 0u;
+            }
+            same_bits("  combine, sent: the LL words' values", sums.data(), r.data(), 4 * sums.size());
+            std::printf("%-44s %s\n", "  combine, sent: flag 5, odd buffer, count kept", flags ? "ok" : "FAIL");
+            failures += !flags;
+            more.peer_ll[0] = more.peer_ll[1] = nullptr;
+            more.seq = nullptr;
             const double plain = time_us([&] { native_moe_combine_multi(dp, dw, gated, ref, E, K, 1, st); });
             const double gate_only = time_us([&] { native_moe_combine_multi(dp, dw, out_rows, got, E, K, 1, st, more); });
-            more.peer = peer;
-            more.sent = sent;
+            more.peer_ll[0] = ll0;
+            more.peer_ll[1] = ll1;
+            more.seq = seq;
             std::printf("  combine 1 row: %.2f us, gate folded %.2f us, and sent (same card) %.2f us\n", plain, gate_only,
                         time_us([&] { native_moe_combine_multi(dp, dw, out_rows, got, E, K, 1, st, more); }));
-            cudaFree(dp); cudaFree(dw); cudaFree(gated); cudaFree(ref); cudaFree(got); cudaFree(peer); cudaFree(sent);
+            cudaFree(dp); cudaFree(dw); cudaFree(gated); cudaFree(ref); cudaFree(got); cudaFree(ll0); cudaFree(ll1); cudaFree(seq);
         }
         cudaEventDestroy(ready);
         cudaFree(drw); cudaFree(logits); cudaFree(g2); cudaFree(gbig); cudaFree(out_rows); cudaFree(n1.q8_1);

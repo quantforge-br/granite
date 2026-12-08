@@ -4,7 +4,7 @@
 // mixed from the read's own lo (double accumulation), then mixed's q8_1 blocks against native_quantize_q8_1. Then the
 // read's claims bit for bit: a row's outputs alone and in windows of 1 to 11 rows, a write done by gr_write and the same
 // write folded into the read, the experts' combine formed in the read and the same combine given as bo_prev, two cards'
-// shares (bo_prev + bo_peer, the exchange already in) and their sum given as bo_prev. Then timed.
+// shares (bo_prev + the other card's LL words, already in) and their sum given as bo_prev. Then timed.
 // Exit 77 without a GPU.
 #include "granite/kernels/bf16_bits.hpp"
 #include "granite/kernels/native_mmvq.hpp"
@@ -369,31 +369,41 @@ void invariance(const Weights& w, cudaStream_t st) {
             cudaFree(p);
     }
 
-    // two cards' shares added in the read = their sum as bo_prev; the read tells the other card its count
-    std::printf("hc_read bo_prev + bo_peer = the sum as bo_prev:\n");
+    // two cards' shares added in the read = their sum as bo_prev; the read counts the exchange
+    std::printf("hc_read bo_prev + the LL words = the sum as bo_prev:\n");
     for (int T : {1, 8, 11}) {
         const std::vector<float> own = randn((size_t) T * H, 0.5f), peer = randn((size_t) T * H, 0.5f);
         std::vector<float> sum((size_t) T * H);
         for (size_t i = 0; i < sum.size(); ++i) sum[i] = own[i] + peer[i];
         const Out want = read(w, R, sum, inj, 0, T, true, scratch, st);
-        uint32_t* words = dev(std::vector<uint32_t>{5u, 5u, 0u, 0u});   // sent, box (the other card's share is in), peer box, abort
-        float *dR = dev(rows(R, 0, T, D)), *dbo = dev(own), *dpeer = dev(peer), *dinj = dev(rows(inj, 0, T, S));
+        uint32_t* words = dev(std::vector<uint32_t>{5u, 0u});   // the exchange count, abort
+        // the other card's share in the buffer of flag 6's parity; the other buffer holds words of no flag
+        std::vector<uint2> words_in((size_t) T * H);
+        for (size_t i = 0; i < words_in.size(); ++i) {
+            std::memcpy(&words_in[i].x, &peer[i], 4);
+            words_in[i].y = 6u;
+        }
+        uint2 *ll0 = dev(words_in), *ll1 = dev(std::vector<uint2>((size_t) T * H, uint2{0u, 0u}));
+        float *dR = dev(rows(R, 0, T, D)), *dbo = dev(own), *dinj = dev(rows(inj, 0, T, S));
         float *dio = dev<float>((size_t) T * S), *dmx = dev<float>((size_t) T * H);
         uint8_t* dxq = dev<uint8_t>((size_t) T * H / 32 * 36);
         qm::HcReadArgs a = args(w, T, dR, dR, dio, dmx, dxq, scratch);
         a.apply = true;
         a.bo_prev = dbo;
-        a.bo_peer = dpeer;
-        a.xch = {words, words + 1, words + 2, words + 3};
+        a.peer_ll[0] = ll0;
+        a.peer_ll[1] = ll1;
+        a.seq = words;
+        a.abort = words + 1;
         a.inj_prev = dinj;
         qm::hc_read(a, st);
         cudaStreamSynchronize(st);
-        const std::vector<uint32_t> after = host(words, 4);
-        std::snprintf(what, sizeof what, "%d rows (bits), the count told, no abort", T);
+        const std::vector<uint32_t> after = host(words, 2);
+        std::snprintf(what, sizeof what, "%d rows (bits), counted once, no abort", T);
         same(what, same_bits(host(dR, (size_t) T * D), want.R) && same_bits(host(dio, (size_t) T * S), want.inj) &&
                        same_bits(host(dmx, (size_t) T * H), want.mixed) && same_bits(host(dxq, (size_t) T * H / 32 * 36), want.xq) &&
-                       after[2] == 5u && after[3] == 0u);
-        for (void* p : {(void*) words, (void*) dR, (void*) dbo, (void*) dpeer, (void*) dinj, (void*) dio, (void*) dmx, (void*) dxq})
+                       after[0] == 6u && after[1] == 0u);
+        for (void* p : {(void*) words, (void*) ll0, (void*) ll1, (void*) dR, (void*) dbo, (void*) dinj, (void*) dio, (void*) dmx,
+                        (void*) dxq})
             cudaFree(p);
     }
     cudaFree(scratch);

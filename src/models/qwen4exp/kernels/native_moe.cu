@@ -27,6 +27,8 @@
 // SOFTWARE.
 #include "granite/models/qwen4exp/kernels/native_moe.hpp"
 
+#include "granite/kernels/peer_exchange.cuh"
+
 #include <cuda_runtime.h>
 
 #include <cstdint>
@@ -47,7 +49,6 @@ __global__ void combine(const float* __restrict__ parts, const float* __restrict
                         const float* __restrict__ shared, float* __restrict__ output, int64_t n_embd, int k,
                         CombineMore more) {
     const int64_t tk = blockIdx.y;
-    if (more.sent != nullptr && tk == 0 && blockIdx.x == 0 && threadIdx.x == 0) *more.sent += 1;
     parts += tk * k * n_embd;
     weights += tk * k;
     if (shared) shared += tk * n_embd;
@@ -62,7 +63,10 @@ __global__ void combine(const float* __restrict__ parts, const float* __restrict
         sum += x;
     }
     output[col] = sum;
-    if (more.peer) more.peer[tk * n_embd + col] = sum;
+    if (more.peer_ll[0]) {
+        const uint32_t flag = *(volatile const uint32_t*) more.seq + 1;
+        granite::kernels::ll_store(more.peer_ll[flag & 1] + tk * n_embd + col, sum, flag);
+    }
 }
 
 }  // namespace
@@ -71,8 +75,9 @@ void native_moe_combine_multi(const float* parts, const float* weights, const fl
                               int64_t n_embd, int64_t k, int n_tok, void* stream, const CombineMore& more) {
     if (!stream || !parts || !weights || !output || n_embd <= 0 || k < 1 || k > 15 || n_tok < 1)
         throw std::invalid_argument("native MoE combine (multi) requires a stream, width, 1..15 experts, tokens");
-    if ((more.shared_gate && !shared) || (more.peer == nullptr) != (more.sent == nullptr))
-        throw std::invalid_argument("native MoE combine (multi): a gate needs the shared row, a peer buffer its count");
+    if ((more.shared_gate && !shared) || (more.peer_ll[0] == nullptr) != (more.seq == nullptr) ||
+        (more.peer_ll[0] == nullptr) != (more.peer_ll[1] == nullptr))
+        throw std::invalid_argument("native MoE combine (multi): a gate needs the shared row, the LL buffers their count");
     combine<<<dim3(unsigned((n_embd + 255) / 256), (unsigned) n_tok), 256, 0, static_cast<cudaStream_t>(stream)>>>(
         parts, weights, shared, output, n_embd, int(k), more);
     const auto error = cudaGetLastError();

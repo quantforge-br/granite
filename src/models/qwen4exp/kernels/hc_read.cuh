@@ -146,10 +146,6 @@ __device__ __forceinline__ void load8(const float* p, float (&v)[8]) {
     const float4 a = *reinterpret_cast<const float4*>(p), b = *reinterpret_cast<const float4*>(p + 4);
     v[0] = a.x; v[1] = a.y; v[2] = a.z; v[3] = a.w; v[4] = b.x; v[5] = b.y; v[6] = b.z; v[7] = b.w;
 }
-__device__ __forceinline__ void load8_cg(const float* p, float (&v)[8]) {
-    const float4 a = __ldcg(reinterpret_cast<const float4*>(p)), b = __ldcg(reinterpret_cast<const float4*>(p + 4));
-    v[0] = a.x; v[1] = a.y; v[2] = a.z; v[3] = a.w; v[4] = b.x; v[5] = b.y; v[6] = b.z; v[7] = b.w;
-}
 __device__ __forceinline__ void store8(float* p, const float (&v)[8]) {
     *reinterpret_cast<float4*>(p) = make_float4(v[0], v[1], v[2], v[3]);
     *reinterpret_cast<float4*>(p + 4) = make_float4(v[4], v[5], v[6], v[7]);
@@ -206,11 +202,10 @@ __device__ __forceinline__ void encode_stage(const HcReadArgs& a, const Scratch&
             }
         } else {
             load8(a.bo_prev + (size_t) t * kH + d, b);
-            if (a.bo_peer != nullptr) {   // the other card's share, written over the link: read past L1 once it is in
-                if (threadIdx.x == 0) granite::kernels::exchange_receive(a.xch, item == 0);
-                __syncthreads();
+            if (a.peer_ll[0] != nullptr) {   // the other card's share, its words polled until they hold the flag
+                const uint32_t flag = *(volatile const uint32_t*) a.seq + 1;
                 float p[8];
-                load8_cg(a.bo_peer + (size_t) t * kH + d, p);
+                granite::kernels::ll_receive<4>(a.peer_ll[flag & 1] + (size_t) t * kH + d, flag, p, a.abort);
 #pragma unroll
                 for (int k = 0; k < 8; ++k) b[k] += p[k];
             }

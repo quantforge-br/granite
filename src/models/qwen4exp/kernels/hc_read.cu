@@ -14,7 +14,8 @@ namespace {
 
 using namespace hc;
 
-__global__ void __launch_bounds__(kThreads, 1) hc_read_kernel(const HcReadArgs a) {
+// `count`: the window's last launch, which counts a received exchange
+__global__ void __launch_bounds__(kThreads, 1) hc_read_kernel(const HcReadArgs a, bool count) {
     __shared__ int s_item;
     const Scratch sc = scratch_of(a.scratch);
     const int n_enc = 2 * a.T, n_down = n_enc + kDownItems, n_all = n_down + kUpItems;
@@ -38,6 +39,7 @@ __global__ void __launch_bounds__(kThreads, 1) hc_read_kernel(const HcReadArgs a
             sc.ctr->enc = 0u;
             sc.ctr->down = 0u;
             sc.ctr->exit = 0u;
+            if (count && a.peer_ll[0] != nullptr) *a.seq += 1u;
             __threadfence();
         }
     }
@@ -71,9 +73,9 @@ void hc_read(const HcReadArgs& a, void* stream) {
             need(a.bo_prev && aligned(a.bo_prev, 16), "bo_prev");
         }
     }
-    need(!a.bo_peer || (a.apply && !a.c_parts && aligned(a.bo_peer, 16) && a.xch.sent && a.xch.box && a.xch.peer_box &&
-                        a.xch.abort),
-         "bo_peer and its exchange");
+    need(!a.peer_ll[0] || (a.apply && !a.c_parts && aligned(a.peer_ll[0], 16) && a.peer_ll[1] && aligned(a.peer_ll[1], 16) &&
+                           a.seq && a.abort),
+         "the LL receive buffers and their words");
     const cudaStream_t s = static_cast<cudaStream_t>(stream);
     for (int t0 = 0; t0 < a.T; t0 += kHcReadRows) {
         HcReadArgs w = a;
@@ -82,7 +84,8 @@ void hc_read(const HcReadArgs& a, void* stream) {
         w.R = a.R + t * kD;
         if (a.R_out) w.R_out = a.R_out + t * kD;
         if (a.bo_prev) w.bo_prev = a.bo_prev + t * kH;
-        if (a.bo_peer) w.bo_peer = a.bo_peer + t * kH;
+        if (a.peer_ll[0])
+            for (int p = 0; p < 2; ++p) w.peer_ll[p] = a.peer_ll[p] + t * kH;
         if (a.c_parts) w.c_parts = a.c_parts + t * a.c_k * kH;
         if (a.c_w) w.c_w = a.c_w + t * a.c_k;
         if (a.c_shared) w.c_shared = a.c_shared + t * kH;
@@ -90,7 +93,7 @@ void hc_read(const HcReadArgs& a, void* stream) {
         if (a.inject_out) w.inject_out = a.inject_out + t * kS;
         w.mixed = a.mixed + t * kH;
         if (a.xq) w.xq = static_cast<uint8_t*>(a.xq) + t * (kH / 32) * 36;
-        hc_read_kernel<<<2 * w.T + kDownItems + kUpItems, kThreads, 0, s>>>(w);
+        hc_read_kernel<<<2 * w.T + kDownItems + kUpItems, kThreads, 0, s>>>(w, t0 + w.T == a.T);
     }
     const cudaError_t e = stream ? cudaGetLastError() : cudaDeviceSynchronize();
     if (e != cudaSuccess) throw std::runtime_error(std::string("qwen4exp hc_read: ") + cudaGetErrorString(e));
