@@ -121,6 +121,14 @@ struct SwigluForm {
 void swiglu(const float* gu, float* h, int64_t rows, int64_t n_ff, bool interleaved, void* stream,
             const float* tail = nullptr, const int32_t* bounds = nullptr, int n = 0, const SwigluForm& form = {});
 
+/// Bytes of scratch sort needs for `pairs` (row, slot) pairs.
+size_t sort_scratch(int pairs, int n_expert);
+/// The pairs of `rows` rows' top-k choices ids [rows][k] sorted by expert, in pair order within an expert: bounds
+/// [n_expert + 1] (device), and for sorted entry i its token row tok[i], its pair dst[i] = row * k + slot and its expert
+/// exp[i]. The same order at any launch shape.
+void sort(const int32_t* ids, int rows, int k, int n_expert, void* scratch, int32_t* bounds, int32_t* tok, int32_t* dst,
+          int32_t* exp, void* stream);
+
 /// dst[i] = i for i < n (the identity row map MMQ's MoE mode writes through).
 void iota(int32_t* dst, int64_t n, void* stream);
 

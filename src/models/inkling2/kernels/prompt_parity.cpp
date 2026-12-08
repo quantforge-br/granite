@@ -701,8 +701,8 @@ void test_sort() {
     }
     int32_t* dids = dev(ids);
     int32_t *bounds = zeros<int32_t>(NE + 1), *tok = zeros<int32_t>(P), *dst = zeros<int32_t>(P), *ex = zeros<int32_t>(P);
-    void* scr = zeros<uint8_t>(moe_sort_scratch(P, NE));
-    moe_sort(dids, R, K, NE, scr, bounds, tok, dst, ex, S);
+    void* scr = zeros<uint8_t>(mmq::sort_scratch(P, NE));
+    mmq::sort(dids, R, K, NE, scr, bounds, tok, dst, ex, S);
     std::vector<int32_t> rb(NE + 1, 0), rt, rd, re;
     for (int e = 0; e < NE; ++e) {
         rb[e] = (int32_t) rt.size();
@@ -715,10 +715,10 @@ void test_sort() {
     }
     rb[NE] = P;
     const bool ok = host(bounds, NE + 1) == rb && host(tok, P) == rt && host(dst, P) == rd && host(ex, P) == re;
-    std::printf("%-44s %s\n", "moe_sort vs CPU stable sort (2,048 rows)", ok ? "exact" : "FAIL");
+    std::printf("%-44s %s\n", "mmq::sort vs CPU stable sort (2,048 rows)", ok ? "exact" : "FAIL");
     failures += !ok;
-    const double us = time_us([&] { moe_sort(dids, R, K, NE, scr, bounds, tok, dst, ex, S); });
-    std::printf("  moe_sort 2,048 rows x 8: %.1f us\n", us);
+    const double us = time_us([&] { mmq::sort(dids, R, K, NE, scr, bounds, tok, dst, ex, S); });
+    std::printf("  mmq::sort 2,048 rows x 8: %.1f us\n", us);
 }
 
 // ---- the softcapped SwiGLU of the MMQ path ---------------------------------------------------------------------------------
@@ -816,7 +816,7 @@ void test_experts(int type) {
     float *dw = dev(w), *dx = dev(x);
     // the prompt path: sort, q8_1 rows by expert, gate/up, softcapped SwiGLU, q8_1 H, down, the weighted sum
     int32_t *bounds = zeros<int32_t>(NE + 1), *tok = zeros<int32_t>(P), *dst = zeros<int32_t>(P), *rexp = zeros<int32_t>(P), *ident = zeros<int32_t>(P);
-    void* scr = zeros<uint8_t>(moe_sort_scratch(P, NE));
+    void* scr = zeros<uint8_t>(mmq::sort_scratch(P, NE));
     void* xq = zeros<uint8_t>(mmq::q8_bytes(P, E));
     float *gu = zeros<float>((size_t) P * 2 * F), *h = zeros<float>((size_t) P * F), *y = zeros<float>((size_t) R * E);
     mmq::iota(ident, P, S);
@@ -825,7 +825,7 @@ void test_experts(int type) {
     mmq::Context ctx;
     const auto prompt = [&](int rows, const int32_t* ids_r, const float* x_r, const float* w_r, float* y_r) {
         const int pairs = rows * K;
-        moe_sort(ids_r, rows, K, NE, scr, bounds, tok, dst, rexp, S);
+        mmq::sort(ids_r, rows, K, NE, scr, bounds, tok, dst, rexp, S);
         mmq::quantize(x_r, tok, xq, type, E, E, pairs, S);
         mmq::Product p;
         p.w = blobs;
@@ -937,11 +937,11 @@ void test_experts(int type) {
             for (int s = 0; s < K; ++s) big[(size_t) r * K + s] = perm[s];
         }
         int32_t *bids = dev(big), *bb = zeros<int32_t>(NE + 1), *bt = zeros<int32_t>(PP), *bd = zeros<int32_t>(PP), *be = zeros<int32_t>(PP), *bi = zeros<int32_t>(PP);
-        void* bscr = zeros<uint8_t>(moe_sort_scratch(PP, NE));
+        void* bscr = zeros<uint8_t>(mmq::sort_scratch(PP, NE));
         void* bxq = zeros<uint8_t>(mmq::q8_bytes(PP, E));
         float *bgu = zeros<float>((size_t) PP * 2 * F), *bh = zeros<float>((size_t) PP * F), *bx = dev(randn((size_t) RR * E, 1.f));
         mmq::iota(bi, PP, S);
-        moe_sort(bids, RR, K, NE, bscr, bb, bt, bd, be, S);
+        mmq::sort(bids, RR, K, NE, bscr, bb, bt, bd, be, S);
         mmq::quantize(bx, bt, bxq, type, E, E, PP, S);
         mmq::Product p;
         p.w = blobs;

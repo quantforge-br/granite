@@ -136,7 +136,7 @@ void carve(Carve& c, Bufs& b, const Geometry& g, int64_t F, bool tp) {
     b.tok = c.take<int32_t>(P);
     b.dst = c.take<int32_t>(P);
     b.exp = c.take<int32_t>(P);
-    b.sort_scr = c.take<uint8_t>(moe_sort_scratch((int) P, g.n_expert));
+    b.sort_scr = c.take<uint8_t>(mmq::sort_scratch((int) P, g.n_expert));
     const size_t kv_h = tp ? (size_t) (kKvHeads / 2) : (size_t) kKvHeads;
     const size_t stage = kv_h * R * kHeadDim * 2;   // fp16 at most
     b.k_stage = c.take<uint8_t>(stage);
@@ -745,7 +745,7 @@ private:
                 cudaMemcpyAsync(w.experts + kept, w.spill_host, (size_t) w.n_spill * w.expert_stride, cudaMemcpyHostToDevice, st);
             cudaMemsetAsync(w.experts + (uint64_t) g_.n_expert * w.expert_stride, 0, kSlotGuard, st);   // spill.hpp
         }
-        moe_sort(B.ids, rows, k, g_.n_expert, B.sort_scr, B.bounds, B.tok, B.dst, B.exp, st);
+        mmq::sort(B.ids, rows, k, g_.n_expert, B.sort_scr, B.bounds, B.tok, B.dst, B.exp, st);
         mmq::quantize(B.nrm, B.tok, B.xq, w.gu_type, E, E, pairs, st);
         mmq::Product p;
         p.w = w.experts;
