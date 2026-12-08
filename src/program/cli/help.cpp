@@ -70,7 +70,7 @@ void usage() {
                  "                       one, or Unsloth's DSpark GGUF of the model (architecture dflash)\n"
                  "  --draft-log FILE     one line per decode window for draft-policy study\n"
                  "  --ppl-base FILE      llama.cpp KL-divergence base for ppl= requests\n"
-                 "  --ppl-out FILE       where ppl= requests write their per-row lines\n"
+                 "  --ppl-out FILE       where ppl= and score= requests write their per-row lines\n"
                  "  --expert-cache N|auto  one card: keep N experts on the card and the least routed in RAM (a\n"
                  "                       diagnostic).  auto (the default) = every expert that fits beside the context\n"
                  "  --vram-reserve-mib N  --serve: the VRAM a lend request without a figure keeps free\n"

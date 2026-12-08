@@ -15,7 +15,8 @@ static int g_fail = 0;
 #define CHECK(c) do { if (!(c)) { std::printf("FAIL line %d: %s\n", __LINE__, #c); ++g_fail; } } while (0)
 
 // Odd vocabulary, so a row carries its padding. Each row's log-probs are a normalized ramp that depends on the chunk and the row.
-constexpr int kCtx = 8, kVocab = 7, kChunks = 2;
+// Chunk 2 intentionally carries an out-of-range target token in its scored half to verify bounds validation.
+constexpr int kCtx = 8, kVocab = 7, kChunks = 3;
 constexpr int kRows = kCtx - 1 - kCtx / 2;
 
 static float base_lp(int chunk, int row, int i) {
@@ -34,7 +35,7 @@ static void write_base(const std::string& path) {
     f.write((const char*) &c, 4);
     for (int k = 0; k < kChunks; ++k)
         for (int i = 0; i < kCtx; ++i) {
-            const int32_t t = (k * 3 + i) % kVocab;
+            const int32_t t = (k == 2 && i == kCtx - 1) ? kVocab : (k * 3 + i) % kVocab;
             f.write((const char*) &t, 4);
         }
     const float scale = 0.001f, lo = -20.0f;
@@ -67,6 +68,11 @@ int main() {
     CHECK(!g.begin(kChunks, prompt.data(), (int64_t) prompt.size(), kVocab, err));        // no such chunk
     CHECK(!g.begin(1, prompt.data(), (int64_t) prompt.size() - 1, kVocab, err));          // a short prompt
     CHECK(!g.begin(0, prompt.data(), (int64_t) prompt.size(), kVocab, err));              // another chunk's tokens
+    {
+        std::vector<int64_t> bad_chunk_prompt;
+        for (int i = 0; i <= kCtx / 2; ++i) bad_chunk_prompt.push_back((6 + i) % kVocab);
+        CHECK(!g.begin(2, bad_chunk_prompt.data(), (int64_t) bad_chunk_prompt.size(), kVocab, err));   // out-of-range target token
+    }
     CHECK(g.begin(1, prompt.data(), (int64_t) prompt.size(), kVocab, err));
     CHECK(g.token(kCtx - 1) == (3 + kCtx - 1) % kVocab);
 
@@ -78,6 +84,11 @@ int main() {
     }
     CHECK(g.score(g.first() + 2, std::vector<float>(own), err));
     CHECK(g.score(g.first() + 2, std::vector<float>(other), err));
+    // Re-calling begin() while an async score() is still pending must drain pending_ safely before touching tok_.
+    CHECK(g.begin(1, prompt.data(), (int64_t) prompt.size(), kVocab, err));
+    // Out-of-range pos fails cleanly in wait().
+    CHECK(g.score(g.first() - 1, std::vector<float>(own), err));
+    CHECK(!g.wait(err));
     CHECK(g.finish(err));
 
     std::ifstream rows(out);
@@ -98,6 +109,38 @@ int main() {
         CHECK(std::fabs(same) < 2e-2);
         CHECK(moved > same + 0.01);
         CHECK(got[0][6] == "1");
+    }
+
+    // score=N: the request's own stream, no base needed. Rows from N on, each the target's log probability, the
+    // log-sum-exp and the K likeliest (ties to the lower id), appended to the same --ppl-out.
+    {
+        PplGate& s = g;
+        const std::vector<int64_t> ids = {1, 4, 2, 6, 0};
+        CHECK(!s.begin_stream(ids.data(), (int64_t) ids.size(), 4, 2, kVocab, err));    // nothing after the first row
+        CHECK(!s.begin_stream(ids.data(), (int64_t) ids.size(), 1, 300, kVocab, err));  // score_top too large
+        const std::vector<int64_t> bad = {1, 4, kVocab};
+        CHECK(!s.begin_stream(bad.data(), (int64_t) bad.size(), 0, 2, kVocab, err));    // a token outside the vocabulary
+        CHECK(s.begin_stream(ids.data(), (int64_t) ids.size(), 2, 2, kVocab, err));
+        CHECK(s.first() == 2 && s.end() == 4);
+        std::vector<float> lg = {0.f, 1.f, 3.f, 3.f, -1.f, 0.5f, 2.f};
+        double sum = 0.0;
+        for (float x : lg) sum += std::exp((double) x);
+        const double lse = std::log(sum);
+        CHECK(s.score(2, std::vector<float>(lg), err));   // predicts ids[3] = 6
+        CHECK(s.finish(err));
+        std::ifstream f(out);
+        std::string l, last;
+        while (std::getline(f, l)) last = l;
+        std::istringstream in(last);
+        std::vector<std::string> c;
+        for (std::string x; std::getline(in, x, '\t');) c.push_back(x);
+        CHECK(c.size() == 6);
+        if (c.size() == 6) {
+            CHECK(c[0] == "2" && c[1] == "6");
+            CHECK(std::fabs(std::atof(c[2].c_str()) - (2.0 - lse)) < 1e-5);
+            CHECK(std::fabs(std::atof(c[3].c_str()) - lse) < 1e-5);
+            CHECK(c[4].rfind("2:", 0) == 0 && c[5].rfind("3:", 0) == 0);   // the tie at 3.0 goes to the lower id first
+        }
     }
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
