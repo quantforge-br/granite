@@ -15,6 +15,7 @@
 // the experts. At each visit each card writes its experts' sum into the other's receive buffer as it writes its own, and
 // both add the two in card order (MoeFinish::part), so both hold the same bits. The head, the draws and the drafter are
 // the first card's; a window's graph forks the second card's stream from the first's and joins it back.
+#include "granite/core/card_pair.hpp"
 #include "granite/core/conversation_cache.hpp"
 #include "granite/core/elastic_array.hpp"
 #include "granite/core/elastic_kv.hpp"
@@ -95,7 +96,6 @@ struct Scratch {
     float* part_ = nullptr;                     // tensor parallelism: the card's experts' sum [rows][E]
     float* recv_[2] = {};                       // and the other card's, by the exchange's parity
     float* o_recv_ = nullptr;                   // and the other card's heads' output projection [rows][E]
-    uint32_t* xch_ = nullptr;                   // and the exchange's words: [0] the sums sent, [1] the box (Exchange)
     float* hlog_ = nullptr;                     // and the card's head rows of a window, [rows][its rows] (split_head)
     static constexpr int kGuessExperts = 8;     // the experts a window's guess requests a visit (rows x kGuessExperts / rows)
     static constexpr int kGuessRows = 2;        // the widest window guessed (wider ones keep the read-ahead)
@@ -111,12 +111,11 @@ struct Shared {
     float* tap = nullptr;                   // DSPARK HOOK: the drafter's features of a call's rows (dspark_tap_bytes)
     model::BatchShared batch;
     std::vector<std::pair<int, void*>> bufs;   // (device, allocation)
-    uint32_t* xch_abort = nullptr;          // tensor parallelism: the exchange's abort word (Exchange), mapped host memory
+    core::PairWords words;                  // tensor parallelism: the cards' exchange words
     int sessions = 0;                       // the sessions made so far
     ~Shared() {
         prompt.reset();
         cpu.reset();
-        if (xch_abort) cudaFreeHost(xch_abort);
         int dev = 0;
         cudaGetDevice(&dev);
         for (auto [d, p] : bufs) {
@@ -132,14 +131,8 @@ struct Shared {
             const bool ok = alloc_scratch(m, x1, m.card_device(1), false, err);
             cudaSetDevice(m.device());
             if (!ok) return false;
-            void* p = nullptr;
-            if (cudaHostAlloc(&p, 4, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
-                cudaGetLastError();
-                err = "cannot allocate the cards' exchange word";
-                return false;
-            }
-            xch_abort = static_cast<uint32_t*>(p);
-            *(volatile uint32_t*) xch_abort = 0;
+            const int devs[2] = {m.device(), m.card_device(1)};
+            if (!words.init(devs, err)) return false;
         }
         if (!(cpu = CpuExperts::make(m, err)) && !err.empty()) return false;
         void* const st[2] = {streams[0], streams[1]};
@@ -206,8 +199,6 @@ struct Shared {
             x.part_ = f(R * E);
             for (float*& p : x.recv_) p = f(R * E);
             x.o_recv_ = f(R * E);
-            x.xch_ = (uint32_t*) alloc(2 * 4);   // the counts start at 0, as the controllers' counters
-            if (ok && (cudaMemset(x.xch_, 0, 2 * 4) != cudaSuccess || cudaDeviceSynchronize() != cudaSuccess)) ok = false;
             x.hlog_ = f(R * (g.n_vocab - m.head_first(first ? 0 : 1)));
         }
         if (first && m.dspark()) tap = (float*) alloc(dspark_tap_bytes(std::max(kMaxRows, kPromptChunk)));   // DSPARK HOOK
@@ -924,7 +915,7 @@ private:
     // k_ring/v_ring slices and KV slabs are verified finite and readable on both cards.
     model::Result cards_agree(model::Result r) {
         if (!r.ok() || m_.cards() < 2) return r;
-        if (*(volatile const uint32_t*) sh_->xch_abort != 0)
+        if (sh_->words.aborted())
             return {model::Status::Error, "inkling2: tensor parallelism: a card waited too long for the other card's experts' sum"};
         if (!m_.flags().diag_tp_check) return r;
         if (cudaStreamSynchronize(stream1_) != cudaSuccess || cudaStreamSynchronize(stream_) != cudaSuccess)
@@ -1194,7 +1185,7 @@ private:
         ap.g0 = aa.g0 = g0;
         ap.ng = aa.ng = ng;
         ap.kv_stride = aa.kv_stride = ng;
-        if (m_.cards() > 1) aa.sent = x.xch_;   // the output projection below sends the card's share
+        if (m_.cards() > 1) aa.sent = sh_->words.sent(card);   // the output projection below sends the card's share
         const Segments seg = segments(card, v.slot);   // a batch window's: each conversation's caches of this visit
         ap.seg = aa.seg = seg;
         attention_window(ap, aa, rows, c.ring ? (int64_t) g_.window : full_keys, x.att_scr_, k.stream);
@@ -1318,19 +1309,11 @@ private:
                                   x.ex_rows_, k.stream);
         if (on_cpu) sh_->cpu->finish(l, rows, x.ids_, x.ex_rows_, k.ex_tally + (size_t) l * g_.n_expert, k.stream);
         if (m_.cards() > 1)   // the card's experts' sum, here and into the other card's receive buffer, counted as sent
-            moe_combine(x.ex_rows_, x.rw_, rows, g_.n_used, x.part_, k.stream, lane_[1 - card].x->recv_[parity], x.xch_);
+            moe_combine(x.ex_rows_, x.rw_, rows, g_.n_used, x.part_, k.stream, lane_[1 - card].x->recv_[parity], sh_->words.sent(card));
     }
 
     // Tensor parallelism: card `card`'s words of the cards' exchanges (one count of both a visit's exchanges).
-    Exchange exchange_of(int card) const {
-        const Scratch& x = *lane_[card].x;
-        Exchange e;
-        e.sent = x.xch_;
-        e.box = x.xch_ + 1;
-        e.peer_box = lane_[1 - card].x->xch_ + 1;
-        e.abort = sh_->xch_abort;
-        return e;
-    }
+    Exchange exchange_of(int card) const { return sh_->words.of(card); }
 
     // Visit `v`'s end on card `card`: the experts' sum (tensor parallelism: both cards' sums, card 0's first, once the other
     // card's is in: the kernel waits for it, Exchange), the MLP's convolution and the residual into `out`, and into `tap`

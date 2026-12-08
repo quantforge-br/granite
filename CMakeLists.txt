@@ -315,7 +315,7 @@ endif()
 # Defined in cmake/platform.cmake, included above with `warnings`.
 
 # ---- core (GPU runtime) ---------------------------------------------
-add_library(core STATIC src/core/device.cu src/core/ram_load.cpp src/core/vmm.cpp src/core/elastic_array.cpp src/core/graph.cpp src/core/loader.cpp src/core/weights.cpp
+add_library(core STATIC src/core/device.cu src/core/card_pair.cpp src/core/ram_load.cpp src/core/vmm.cpp src/core/elastic_array.cpp src/core/graph.cpp src/core/loader.cpp src/core/weights.cpp
                              src/core/checkpoint_transfer.cpp)
 target_include_directories(core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 # The selected runtime is PUBLIC because graph.cpp is a HOST translation unit that calls cudaGraphLaunch and
