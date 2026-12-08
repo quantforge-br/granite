@@ -1,12 +1,23 @@
-// src/models/qwen4exp/session.cpp - a Qwen4-35B-A3B conversation on one card: every layer's state and the decode window
-// (1 .. kMaxRows rows) that reads and extends it.
+// src/models/qwen4exp/session.cpp - a Qwen4-35B-A3B conversation: every layer's state and the decode window (1 ..
+// kMaxRows rows) that reads and extends it.
 //
 // A window runs its rows from the kept state and leaves that state so that only kept rows count: the GDN state is not
 // written (the window stores what a replay needs), attention cells past the kept rows are never read, and the indexer
 // tail and the n-gram history keep a copy from before the window. The next call's position says how many of the
 // window's rows were kept; the commit then replays them into the GDN state and puts the indexer and the n-gram history
 // where the kept rows left them. A prompt reads as windows whose rows are all kept.
+//
+// Tensor parallelism (model.hpp cards()): each card runs every layer on the same rows with its own state, for its share
+// of the GDN heads and FFN rows. A GDN layer's output projection and an FFN's sum are each card's part of the rows: each
+// card sends its part to the other (pair_send) and the next hyper-connection read adds the two (pair_sum where the
+// n-gram embedding folds the write instead), so both hold the same bits of the residual streams. The sparse-attention
+// layers run whole on both cards. Each card scores its share of the vocabulary into the first card's logits; the draws
+// are the first card's.
 #include "models/qwen4exp/model.hpp"
+
+#include "granite/core/card_pair.hpp"
+#include "granite/core/on_device.hpp"
+#include "granite/kernels/pair_sum.hpp"
 
 #include "granite/kernels/bf16_gemv.hpp"
 #include "granite/kernels/gdn_window.hpp"
@@ -129,8 +140,9 @@ struct Bufs {
     float* ple_hist = nullptr;
     // window inputs (staging slots)
     int32_t* stage = nullptr;             // [kStageSlots][kStWords]
-    // the residual streams and the halves between them
+    // the residual streams and the halves between them; the other card's parts of bo, by exchange parity
     float *emb = nullptr, *R = nullptr, *mixed = nullptr, *bo = nullptr, *inj = nullptr, *inj2 = nullptr;
+    float* recv[2] = {};
     float* head_mixed = nullptr;
     void *xq = nullptr, *sh_xq = nullptr;
     void* hc_scr = nullptr;
@@ -172,6 +184,7 @@ void lay(Bufs& b, Carve& c, const Geometry& g, const Dims& d) {
     b.R = c.take<float>(R * HN);
     b.mixed = c.take<float>(R * N);
     b.bo = c.take<float>(R * N);
+    for (float*& r : b.recv) r = c.take<float>(R * N);
     b.inj = c.take<float>(R * (uint64_t) g.hc);
     b.inj2 = c.take<float>(R * (uint64_t) g.hc);
     b.head_mixed = c.take<float>(R * N);
@@ -220,18 +233,36 @@ void lay(Bufs& b, Carve& c, const Geometry& g, const Dims& d) {
     b.pick = c.take<int32_t>(32);
 }
 
+/// A card's side of a session: its stream, its state and scratch, the events of its staging slots.
+struct Lane {
+    int device = 0;
+    cudaStream_t s = nullptr;
+    void* arena = nullptr;
+    Bufs b;
+    cudaEvent_t slot_ev[kStageSlots] = {};
+    cudaEvent_t head_ev = nullptr;   // the second card's rows of the logits are on the first
+    int32_t* st = nullptr;   // the current window's staging slot on the card
+    int commit_blocks = 32;  // the GDN commit's persistent blocks
+};
+
 class Session final : public model::ModelSession {
 public:
-    Session(QwenModel& m, int64_t context) : m_(m), g_(m.geo()), ctx_(context), d_(dims_of(m.geo(), context)) {}
+    Session(QwenModel& m, int64_t context)
+        : m_(m), g_(m.card_geo()), ctx_(context), d_(dims_of(m.card_geo(), context)), n_(m.cards()) {}
 
     ~Session() override {
-        if (stream_) cudaStreamSynchronize(stream_);
-        for (cudaEvent_t e : slot_ev_)
-            if (e) cudaEventDestroy(e);
-        if (arena_) cudaFree(arena_);
+        for (int c = 0; c < n_; ++c) {
+            Lane& k = lane_[c];
+            core::OnDevice on(k.device);
+            if (k.s) cudaStreamSynchronize(k.s);
+            for (cudaEvent_t e : k.slot_ev)
+                if (e) cudaEventDestroy(e);
+            if (k.head_ev) cudaEventDestroy(k.head_ev);
+            if (k.arena) cudaFree(k.arena);
+            if (k.s) cudaStreamDestroy(k.s);
+        }
         if (hist_) cudaFree(hist_);
         if (host_) cudaFreeHost(host_);
-        if (stream_) cudaStreamDestroy(stream_);
     }
 
     bool init(std::string& err) {
@@ -241,57 +272,73 @@ public:
             err = "the decode kernels are not built for this geometry";
             return false;
         }
+        // a card's experts: its rows of each, one native layout the grouped kernels take
         L_ = bk::native_expert_layout(m_.pack().experts[0].gu_type, m_.pack().experts[0].d_type, g.n_embd, g.n_ff);
-        for (const ExpertLayer& e : m_.pack().experts)
-            if (e.gu_type != m_.pack().experts[0].gu_type || e.d_type != m_.pack().experts[0].d_type || e.blob_bytes != L_.bytes ||
+        for (int l = 0; l < g.n_layers; ++l) {
+            const ExpertLayer& e = m_.pack().experts[(size_t) l];
+            if (e.gu_type != m_.pack().experts[0].gu_type || e.d_type != m_.pack().experts[0].d_type || m_.layer(l).blob_bytes != L_.bytes ||
                 !bk::native_expert_supported(e.gu_type, e.d_type, g.n_embd, g.n_ff)) {
                 err = "the routed experts are not one native layout the grouped kernels take";
                 return false;
             }
+        }
         rope_.freq_base = g.rope_base;
-        int dev = 0, sms = 0;
-        cudaGetDevice(&dev);
-        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
-        commit_blocks_ = 2 * std::max(sms, 1);   // the commit alone on the stream: two blocks an SM
         for (int l = 0, gi = 0, qi = 0; l < g.n_layers; ++l) of_.push_back(g.is_qsa(l) ? qi++ : gi++);
-        if (cudaStreamCreateWithFlags(&stream_, cudaStreamNonBlocking) != cudaSuccess) {
-            err = "cannot create a stream";
-            return false;
-        }
-        Carve count(nullptr);
-        lay(b_, count, g, d_);
-        if (cudaMalloc(&arena_, count.bytes()) != cudaSuccess) {
-            cudaGetLastError();
-            err = "out of device memory for the session (" + std::to_string(count.bytes() >> 20) + " MiB)";
-            return false;
-        }
-        uint8_t* base = (uint8_t*) (((uintptr_t) arena_ + 255) & ~(uintptr_t) 255);
-        Carve carve(base);
-        lay(b_, carve, g, d_);
-        if (cudaMemsetAsync(arena_, 0, count.bytes(), stream_) != cudaSuccess) {
-            err = "cannot clear the session's memory";
-            return false;
-        }
         if (cudaHostAlloc((void**) &host_, ((size_t) kStageSlots * kStWords + kMaxRows) * 4, cudaHostAllocPortable) != cudaSuccess) {
             err = "cannot pin the staging memory";
             return false;
         }
-        for (cudaEvent_t& e : slot_ev_)
-            if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) {
-                err = "cannot create the staging events";
-                return false;
-            }
         pick_h_ = host_ + (size_t) kStageSlots * kStWords;
         // the identity page table and residency table: every cell and every expert is where its index says
         std::vector<int32_t> ident((size_t) std::max<int64_t>(d_.cells / shapes_.page_size, g.n_expert));
         for (size_t i = 0; i < ident.size(); ++i) ident[i] = (int32_t) i;
-        if (cudaMemcpyAsync(b_.pages, ident.data(), (size_t) (d_.cells / shapes_.page_size) * 4, cudaMemcpyHostToDevice, stream_) != cudaSuccess ||
-            cudaMemcpyAsync(b_.res, ident.data(), (size_t) g.n_expert * 4, cudaMemcpyHostToDevice, stream_) != cudaSuccess ||
-            cudaStreamSynchronize(stream_) != cudaSuccess) {
-            err = "cannot set up the session's tables";
-            return false;
+        for (int c = 0; c < n_; ++c) {
+            Lane& k = lane_[c];
+            k.device = m_.card_device(c);
+            core::OnDevice on(k.device);
+            const std::string at = " on CUDA" + std::to_string(k.device);
+            int sms = 0;
+            cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, k.device);
+            k.commit_blocks = 2 * std::max(sms, 1);   // the commit alone on the stream: two blocks an SM
+            if (cudaStreamCreateWithFlags(&k.s, cudaStreamNonBlocking) != cudaSuccess) {
+                err = "cannot create a stream" + at;
+                return false;
+            }
+            Carve count(nullptr);
+            lay(k.b, count, g, d_);
+            if (cudaMalloc(&k.arena, count.bytes()) != cudaSuccess) {
+                cudaGetLastError();
+                err = "out of device memory for the session (" + std::to_string(count.bytes() >> 20) + " MiB)" + at;
+                return false;
+            }
+            uint8_t* base = (uint8_t*) (((uintptr_t) k.arena + 255) & ~(uintptr_t) 255);
+            Carve carve(base);
+            lay(k.b, carve, g, d_);
+            if (cudaMemsetAsync(k.arena, 0, count.bytes(), k.s) != cudaSuccess) {
+                err = "cannot clear the session's memory" + at;
+                return false;
+            }
+            for (cudaEvent_t& e : k.slot_ev)
+                if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) {
+                    err = "cannot create the staging events" + at;
+                    return false;
+                }
+            if (cudaEventCreateWithFlags(&k.head_ev, cudaEventDisableTiming) != cudaSuccess) {
+                err = "cannot create the head's event" + at;
+                return false;
+            }
+            if (cudaMemcpyAsync(k.b.pages, ident.data(), (size_t) (d_.cells / shapes_.page_size) * 4, cudaMemcpyHostToDevice, k.s) != cudaSuccess ||
+                cudaMemcpyAsync(k.b.res, ident.data(), (size_t) g.n_expert * 4, cudaMemcpyHostToDevice, k.s) != cudaSuccess ||
+                cudaStreamSynchronize(k.s) != cudaSuccess) {
+                err = "cannot set up the session's tables" + at;
+                return false;
+            }
         }
-        qk::QsaAttnPools pools = pools_of(0);
+        if (n_ > 1) {
+            const int devs[2] = {lane_[0].device, lane_[1].device};
+            if (!words_.init(devs, err)) return false;
+        }
+        qk::QsaAttnPools pools = pools_of(lane_[0].b, 0);
         if (!qk::qsa_dec_attn_supported(pools, shapes_)) {
             err = "the attention kernels do not take these KV pools";
             return false;
@@ -318,10 +365,11 @@ public:
         if (r.row_tokens) n = T;
         else if (r.next_token) first = T - 1, n = 1;
         if (n > 0 && !(picks = draw(r, first, n, err))) return fail(err);
+        const Lane& k = lane_[0];
         if (r.logits &&
-            cudaMemcpyAsync(r.logits, b_.logits + (size_t) (T - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost, stream_) != cudaSuccess)
+            cudaMemcpyAsync(r.logits, k.b.logits + (size_t) (T - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost, k.s) != cudaSuccess)
             return fail("the logits copy failed");
-        if (cudaError_t e = cudaStreamSynchronize(stream_); e != cudaSuccess) return fail(std::string("the window failed: ") + cudaGetErrorString(e));
+        if (model::Result e = sync("the window"); !e.ok()) return e;
         if (r.row_tokens) std::memcpy(r.row_tokens, picks, (size_t) T * 4);
         else if (r.next_token) *r.next_token = picks[0];
         return {};
@@ -342,14 +390,14 @@ public:
                 commit(T);
                 done += T;
                 if (r.progress && done % 1024 < T) {
-                    if (cudaStreamSynchronize(stream_) != cudaSuccess) break;
+                    if (!sync("the prompt").ok()) break;
                     r.progress(done);
                 }
             }
         } catch (const std::exception& e) {
             return fail(e.what());
         }
-        if (cudaError_t e = cudaStreamSynchronize(stream_); e != cudaSuccess) return fail(std::string("the prompt failed: ") + cudaGetErrorString(e));
+        if (model::Result e = sync("the prompt"); !e.ok()) return e;
         head_rows_ = 0;
         if (r.progress) r.progress(done);
         return {};
@@ -361,89 +409,103 @@ public:
     int64_t disk_min_tokens() const override { return 8192; }
 
     model::Result set_logit_bias(const float* bias) override {
+        const Lane& k = lane_[0];
         bias_on_ = bias != nullptr;
-        if (bias_on_ && cudaMemcpyAsync(b_.bias, bias, (size_t) g_.n_vocab * 4, cudaMemcpyHostToDevice, stream_) != cudaSuccess)
+        if (bias_on_ && cudaMemcpyAsync(k.b.bias, bias, (size_t) g_.n_vocab * 4, cudaMemcpyHostToDevice, k.s) != cudaSuccess)
             return fail("the logit bias upload failed");
         return {};
     }
 
     model::Result resample_row(int row, const float* bias, int32_t& token) override {
+        const Lane& k = lane_[0];
         if (row < 0 || row >= head_rows_) return fail("the row is not in the last window");
-        if (cudaMemcpyAsync(b_.mask, bias, (size_t) g_.n_vocab * 4, cudaMemcpyHostToDevice, stream_) != cudaSuccess)
+        if (cudaMemcpyAsync(k.b.mask, bias, (size_t) g_.n_vocab * 4, cudaMemcpyHostToDevice, k.s) != cudaSuccess)
             return fail("the mask upload failed");
         bk::SamplerParams sp = sampling_;
-        sp.logit_bias = b_.mask;
+        sp.logit_bias = k.b.mask;
         sp.counter += (uint64_t) row;
-        bk::sample_tokens(b_.logits + (size_t) row * g_.n_vocab, 1, g_.n_vocab, history_len_ > 0 ? d_hist_ + (size_t) row * history_len_ : nullptr,
-                          history_len_, sp, b_.pick + 24, stream_);
+        bk::sample_tokens(k.b.logits + (size_t) row * g_.n_vocab, 1, g_.n_vocab, history_len_ > 0 ? d_hist_ + (size_t) row * history_len_ : nullptr,
+                          history_len_, sp, k.b.pick + 24, k.s);
         int32_t t = 0;
-        if (cudaMemcpyAsync(&t, b_.pick + 24, 4, cudaMemcpyDeviceToHost, stream_) != cudaSuccess || cudaStreamSynchronize(stream_) != cudaSuccess)
+        if (cudaMemcpyAsync(&t, k.b.pick + 24, 4, cudaMemcpyDeviceToHost, k.s) != cudaSuccess || cudaStreamSynchronize(k.s) != cudaSuccess)
             return fail("the masked draw failed");
         token = t;
         return {};
     }
 
     model::Result row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) override {
+        const Lane& k = lane_[0];
         if (row0 < 0 || n < 1 || row0 + n > head_rows_) return fail("the session keeps the last window's logits only");
-        float* d_out = b_.lp + bk::row_logprobs_scratch_floats(n, g_.n_vocab);
-        int32_t* d_pick = b_.pick + 8;
-        cudaMemcpyAsync(d_pick, picks, (size_t) n * 4, cudaMemcpyHostToDevice, stream_);
-        bk::row_logprobs(b_.logits + (size_t) row0 * g_.n_vocab, n, g_.n_vocab, d_pick, top, d_out, b_.lp, stream_);
-        if (cudaMemcpyAsync(out, d_out, (size_t) n * bk::kLogprobStride * 4, cudaMemcpyDeviceToHost, stream_) != cudaSuccess ||
-            cudaStreamSynchronize(stream_) != cudaSuccess)
+        float* d_out = k.b.lp + bk::row_logprobs_scratch_floats(n, g_.n_vocab);
+        int32_t* d_pick = k.b.pick + 8;
+        cudaMemcpyAsync(d_pick, picks, (size_t) n * 4, cudaMemcpyHostToDevice, k.s);
+        bk::row_logprobs(k.b.logits + (size_t) row0 * g_.n_vocab, n, g_.n_vocab, d_pick, top, d_out, k.b.lp, k.s);
+        if (cudaMemcpyAsync(out, d_out, (size_t) n * bk::kLogprobStride * 4, cudaMemcpyDeviceToHost, k.s) != cudaSuccess ||
+            cudaStreamSynchronize(k.s) != cudaSuccess)
             return fail("the log probabilities failed");
         return {};
     }
 
     model::Result copy_logits(int row, float* out) override {
+        const Lane& k = lane_[0];
         if (row < 0 || row >= head_rows_) return fail("the row is not in the last window");
-        if (cudaMemcpyAsync(out, b_.logits + (size_t) row * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost, stream_) != cudaSuccess ||
-            cudaStreamSynchronize(stream_) != cudaSuccess)
+        if (cudaMemcpyAsync(out, k.b.logits + (size_t) row * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost, k.s) != cudaSuccess ||
+            cudaStreamSynchronize(k.s) != cudaSuccess)
             return fail("the logits copy failed");
         return {};
     }
 
     std::string info_words() const override {
-        return "kv=int8 window=" + std::to_string(kMaxRows) + " session_mib=" + std::to_string(session_bytes(g_, ctx_) >> 20);
+        return "kv=int8 window=" + std::to_string(kMaxRows) + " cards=" + std::to_string(n_) +
+               " session_mib=" + std::to_string(session_bytes(g_, ctx_) >> 20);
     }
 
 private:
     model::Result fail(const std::string& e) const { return {model::Status::Error, "qwen4exp: " + e}; }
 
-    qk::QsaAttnPools pools_of(int qi) const {
+    /// Both cards have run what was queued; a failed card or an exchange that timed out fails the call (and every later one).
+    model::Result sync(const char* what) {
+        for (int c = n_ - 1; c >= 0; --c) {
+            core::OnDevice on(lane_[c].device);
+            if (cudaError_t e = cudaStreamSynchronize(lane_[c].s); e != cudaSuccess)
+                return fail(std::string(what) + " failed on CUDA" + std::to_string(lane_[c].device) + ": " + cudaGetErrorString(e));
+        }
+        if (n_ > 1 && words_.aborted()) return fail("tensor parallelism: a card waited too long for the other card's part");
+        return {};
+    }
+
+    qk::QsaAttnPools pools_of(const Bufs& b, int qi) const {
         const uint64_t KVW = (uint64_t) g_.n_head_kv * g_.head_dim, cells = (uint64_t) d_.cells;
         qk::QsaAttnPools p;
-        p.k_q = b_.kq + qi * cells * KVW;
-        p.v_q = b_.vq + qi * cells * KVW;
-        p.k_scale = b_.ks + qi * cells * KVW / qk::KV_Q8_GROUP;
-        p.v_scale = b_.vs + qi * cells * KVW / qk::KV_Q8_GROUP;
-        p.page_table = b_.pages;
+        p.k_q = b.kq + qi * cells * KVW;
+        p.v_q = b.vq + qi * cells * KVW;
+        p.k_scale = b.ks + qi * cells * KVW / qk::KV_Q8_GROUP;
+        p.v_scale = b.vs + qi * cells * KVW / qk::KV_Q8_GROUP;
+        p.page_table = b.pages;
         return p;
     }
-    qk::QsaIndexerBuffers indexer_of(int qi) const {
+    qk::QsaIndexerBuffers indexer_of(const Bufs& b, int qi) const {
         const uint64_t ID = (uint64_t) g_.idx_dim;
         qk::QsaIndexerBuffers x;
-        x.tail = b_.tail + qi * (uint64_t) (shapes_.idx_block - 1) * ID;
-        x.dead = b_.dead + qi * ID;
-        x.pooled = b_.pooled + qi * (uint64_t) d_.pooled_rows * ID;
+        x.tail = b.tail + qi * (uint64_t) (shapes_.idx_block - 1) * ID;
+        x.dead = b.dead + qi * ID;
+        x.pooled = b.pooled + qi * (uint64_t) d_.pooled_rows * ID;
         x.pooled_stride = (int64_t) ID;
-        x.block_pos = b_.block_pos + qi * 4;
+        x.block_pos = b.block_pos + qi * 4;
         return x;
     }
 
-    /// The next staging slot, once the copy it carried last has run.
-    int32_t* next_slot(int32_t*& dev, cudaEvent_t& ev) {
-        const int i = slot_++ % kStageSlots;
-        cudaEventSynchronize(slot_ev_[i]);
-        dev = b_.stage + (size_t) i * kStWords;
-        ev = slot_ev_[i];
+    /// The next staging slot, once the copies it carried last have run on every card: its host words and its index.
+    int32_t* next_slot(int& i) {
+        i = (int) (slot_++ % kStageSlots);
+        for (int c = 0; c < n_; ++c) cudaEventSynchronize(lane_[c].slot_ev[i]);
         return host_ + (size_t) i * kStWords;
     }
 
-    /// The window's inputs on the device: tokens, steps, rotary positions and the first row's n-gram predecessors.
+    /// The window's inputs on every card: tokens, steps, rotary positions and the first row's n-gram predecessors.
     void stage(const int32_t* tokens, int T, int64_t pos) {
-        cudaEvent_t ev;
-        int32_t* h = next_slot(st_, ev);
+        int i = 0;
+        int32_t* h = next_slot(i);
         for (int t = 0; t < T; ++t) {
             h[kStTok + t] = tokens[t];
             qk::qsa_step_fill(h + kStStep + t * qk::kStepCount, pos + t, shapes_);
@@ -454,8 +516,14 @@ private:
         win_end_ = pos + T - 1;
         h[kStPrev] = prev_[0];
         h[kStPrev + 1] = prev_[1];
-        if (cudaMemcpyAsync(st_, h, (size_t) kStKeep * 4, cudaMemcpyHostToDevice, stream_) != cudaSuccess || cudaEventRecord(ev, stream_) != cudaSuccess)
-            throw std::runtime_error("the window's inputs did not reach the card");
+        for (int c = 0; c < n_; ++c) {
+            Lane& k = lane_[c];
+            core::OnDevice on(k.device);
+            k.st = k.b.stage + (size_t) i * kStWords;
+            if (cudaMemcpyAsync(k.st, h, (size_t) kStKeep * 4, cudaMemcpyHostToDevice, k.s) != cudaSuccess ||
+                cudaEventRecord(k.slot_ev[i], k.s) != cudaSuccess)
+                throw std::runtime_error("the window's inputs did not reach the card");
+        }
     }
 
     /// A window just ran: its rows wait for the next call to say how many were kept.
@@ -486,84 +554,93 @@ private:
         return {};
     }
 
-    /// A new conversation: the recurrent state, the indexer and the n-gram history cleared (the KV cells are read only
-    /// below the position, so they stay).
+    /// A new conversation: the recurrent state, the indexer and the n-gram history cleared on every card (the KV cells
+    /// are read only below the position, so they stay).
     model::Result reset() {
         const Geometry& g = g_;
         const qk::QsaShapes& s = shapes_;
         const uint64_t ID = (uint64_t) g.idx_dim, nq = (uint64_t) d_.n_qsa;
-        const std::pair<void*, uint64_t> spans[] = {
-            {b_.gdn, (uint64_t) d_.n_gdn * d_.gdn_floats * 4},
-            {b_.tail, nq * (uint64_t) (s.idx_block - 1) * ID * 4},
-            {b_.dead, nq * ID * 4},
-            {b_.pooled, nq * (uint64_t) d_.pooled_rows * ID * 4},
-            {b_.block_pos, nq * 4 * 4},
-            {b_.ple_hist, d_.hist_floats * 4},
-        };
-        for (const auto& [p, n] : spans)
-            if (cudaMemsetAsync(p, 0, n, stream_) != cudaSuccess) return fail("cannot clear the conversation's state");
+        for (int c = 0; c < n_; ++c) {
+            const Lane& k = lane_[c];
+            core::OnDevice on(k.device);
+            const std::pair<void*, uint64_t> spans[] = {
+                {k.b.gdn, (uint64_t) d_.n_gdn * d_.gdn_floats * 4},
+                {k.b.tail, nq * (uint64_t) (s.idx_block - 1) * ID * 4},
+                {k.b.dead, nq * ID * 4},
+                {k.b.pooled, nq * (uint64_t) d_.pooled_rows * ID * 4},
+                {k.b.block_pos, nq * 4 * 4},
+                {k.b.ple_hist, d_.hist_floats * 4},
+            };
+            for (const auto& [p, n] : spans)
+                if (cudaMemsetAsync(p, 0, n, k.s) != cudaSuccess) return fail("cannot clear the conversation's state");
+        }
         prev_[0] = prev_[1] = TOKEN_NULL;
         rows_ = 0;
         pos0_ = 0;
         return {};
     }
 
-    /// The last window's first k rows become the state: the GDN replay, the indexer and the n-gram history as those
-    /// rows left them, the n-gram predecessors past them.
+    /// The last window's first k rows become the state on every card: the GDN replay, the indexer and the n-gram history
+    /// as those rows left them, the n-gram predecessors past them.
     void commit(int k) {
-        cudaStream_t s = stream_;
         const Geometry& g = g_;
-        cudaEvent_t ev;
-        int32_t* dev = nullptr;
-        int32_t* h = next_slot(dev, ev);
+        int i = 0;
+        int32_t* h = next_slot(i);
         h[kStKeep] = k;
         for (int t = 0; t < kMaxRows; ++t) h[kStCell + t] = t < k ? (int32_t) (win_pos_ + t) : -1;
-        if (cudaMemcpyAsync(dev + kStKeep, h + kStKeep, (size_t) (kStWords - kStKeep) * 4, cudaMemcpyHostToDevice, s) != cudaSuccess ||
-            cudaEventRecord(ev, s) != cudaSuccess)
-            throw std::runtime_error("the commit's inputs did not reach the card");
         const int C = g.conv_channels(), HV = g.ssm_v_heads;
-        if (k > 0) {
-            bk::GdnCommitLayers c;
-            c.state = b_.gdn;
-            c.h = b_.h;
-            c.qkv = b_.qkv;
-            c.gate = b_.gate;
-            c.beta = b_.beta;
-            c.state_stride = d_.gdn_floats;
-            c.h_stride = (size_t) kMaxRows * C;
-            c.gb_stride = (size_t) kMaxRows * HV;
-            c.C = C;
-            c.h_k = g.ssm_k_heads;
-            c.h_v = HV;
-            c.n_layers = d_.n_gdn;
-            c.n_keep = dev + kStKeep;
-            bk::gdn_commit_layers(c, s, commit_blocks_);
-        }
-        if (k < rows_) {
-            // the window appended every row: back to the tail it started from, then the kept rows again
-            qk::QsaCommitLayers q;
-            for (int l = 0; l < g.n_layers; ++l) {
-                if (!g.is_qsa(l)) continue;
-                const int qi = of_[(size_t) l];
-                const qk::QsaIndexerBuffers x = indexer_of(qi);
-                qk::QsaCommitLayer& c = q.layer[qi];
-                c.raw = b_.idx_raw + (size_t) qi * kMaxRows * g.idx_dim;
-                c.tail_snap = b_.tail_snap + (size_t) qi * (shapes_.idx_block - 1) * g.idx_dim;
-                c.gamma = m_.layer(l).idx_k_norm;
-                c.tail = x.tail;
-                c.dead = x.dead;
-                c.pooled = x.pooled;
-                c.block_pos = x.block_pos;
-                c.max_cells = (int) d_.cells;
-                c.pooled_stride = g.idx_dim;
+        for (int c = 0; c < n_; ++c) {
+            const Lane& ln = lane_[c];
+            const Bufs& b = ln.b;
+            cudaStream_t s = ln.s;
+            core::OnDevice on(ln.device);
+            int32_t* dev = b.stage + (size_t) i * kStWords;
+            if (cudaMemcpyAsync(dev + kStKeep, h + kStKeep, (size_t) (kStWords - kStKeep) * 4, cudaMemcpyHostToDevice, s) != cudaSuccess ||
+                cudaEventRecord(ln.slot_ev[i], s) != cudaSuccess)
+                throw std::runtime_error("the commit's inputs did not reach the card");
+            if (k > 0) {
+                bk::GdnCommitLayers gc;
+                gc.state = b.gdn;
+                gc.h = b.h;
+                gc.qkv = b.qkv;
+                gc.gate = b.gate;
+                gc.beta = b.beta;
+                gc.state_stride = d_.gdn_floats;
+                gc.h_stride = (size_t) kMaxRows * C;
+                gc.gb_stride = (size_t) kMaxRows * HV;
+                gc.C = C;
+                gc.h_k = g.ssm_k_heads;
+                gc.h_v = HV;
+                gc.n_layers = d_.n_gdn;
+                gc.n_keep = dev + kStKeep;
+                bk::gdn_commit_layers(gc, s, ln.commit_blocks);
             }
-            q.pos = dev + kStCell;
-            q.epsilon = g.eps;
-            q.n_layers = d_.n_qsa;
-            q.n_tok = rows_;
-            qk::native_qsa_indexer_commit_layers(q, shapes_, rope_, s);
-            const float* from = k == 0 ? b_.hist_pre : b_.hist_snap + (size_t) (k - 1) * d_.hist_floats;
-            cudaMemcpyAsync(b_.ple_hist, from, d_.hist_floats * 4, cudaMemcpyDeviceToDevice, s);
+            if (k < rows_) {
+                // the window appended every row: back to the tail it started from, then the kept rows again
+                qk::QsaCommitLayers q;
+                for (int l = 0; l < g.n_layers; ++l) {
+                    if (!g.is_qsa(l)) continue;
+                    const int qi = of_[(size_t) l];
+                    const qk::QsaIndexerBuffers x = indexer_of(b, qi);
+                    qk::QsaCommitLayer& cl = q.layer[qi];
+                    cl.raw = b.idx_raw + (size_t) qi * kMaxRows * g.idx_dim;
+                    cl.tail_snap = b.tail_snap + (size_t) qi * (shapes_.idx_block - 1) * g.idx_dim;
+                    cl.gamma = m_.layer(l, c).idx_k_norm;
+                    cl.tail = x.tail;
+                    cl.dead = x.dead;
+                    cl.pooled = x.pooled;
+                    cl.block_pos = x.block_pos;
+                    cl.max_cells = (int) d_.cells;
+                    cl.pooled_stride = g.idx_dim;
+                }
+                q.pos = dev + kStCell;
+                q.epsilon = g.eps;
+                q.n_layers = d_.n_qsa;
+                q.n_tok = rows_;
+                qk::native_qsa_indexer_commit_layers(q, shapes_, rope_, s);
+                const float* from = k == 0 ? b.hist_pre : b.hist_snap + (size_t) (k - 1) * d_.hist_floats;
+                cudaMemcpyAsync(b.ple_hist, from, d_.hist_floats * 4, cudaMemcpyDeviceToDevice, s);
+            }
         }
         for (int t = 0; t < k; ++t) {
             prev_[0] = prev_[1];
@@ -575,13 +652,19 @@ private:
 
     // ---- the forward of a window ------------------------------------------------------------------------------------
 
-    void read(const HcWeights& w, int T, bool apply, const float* inj_prev, float* inj_out, float* mixed, void* xq) {
+    void read(int c, const HcWeights& w, int T, bool apply, const float* inj_prev, float* inj_out, float* mixed, void* xq) {
+        const Lane& k = lane_[c];
         HcReadArgs a;
         a.T = T;
-        a.R = b_.R;
-        a.R_out = b_.R;
+        a.R = k.b.R;
+        a.R_out = k.b.R;
         a.apply = apply;
-        a.bo_prev = b_.bo;
+        a.bo_prev = k.b.bo;
+        if (apply && peer_bo_[c]) {   // the other card's share of the write: the read adds it
+            a.bo_peer = peer_bo_[c];
+            a.xch = words_.of(c);
+        }
+        peer_bo_[c] = nullptr;
         a.inj_prev = inj_prev;
         a.w_norm = w.norm;
         a.down_codes = w.down.codes;
@@ -593,55 +676,80 @@ private:
         a.inject_out = inj_out;
         a.mixed = mixed;
         a.xq = xq;
-        a.scratch = b_.hc_scr;
-        hc_read(a, stream_);
+        a.scratch = k.b.hc_scr;
+        hc_read(a, k.s);
+    }
+
+    /// The card's part of bo's T rows to the other card (exchange `parity`'s receive buffers): the next read adds the
+    /// two, or with `whole` (no read folds the write next: the n-gram embedding does, or the window ends without the
+    /// head) bo holds the sum on both cards.
+    void exchange(int c, int T, int parity, bool whole = false) {
+        if (n_ < 2) return;
+        bk::PairSum a;
+        a.y = lane_[c].b.bo;
+        a.recv = lane_[c].b.recv[parity];
+        a.peer_recv = lane_[1 - c].b.recv[parity];
+        a.n = (int64_t) T * g_.n_embd;
+        a.x = words_.of(c);
+        a.sent = words_.sent(c);
+        a.arrivals = words_.arrivals(c);
+        if (whole) {
+            bk::pair_sum(a, lane_[c].s);
+        } else {
+            bk::pair_send(a, lane_[c].s);
+            peer_bo_[c] = lane_[c].b.recv[parity];
+        }
     }
 
     // the n-gram embedding of layer ple_layer: it folds the pending write of the layer before
-    void ple(int T) {
-        cudaStream_t s = stream_;
+    void ple(int c, int T) {
+        const Lane& k = lane_[c];
+        const Bufs& b = k.b;
+        cudaStream_t s = k.s;
         const int N = g_.n_embd;
-        cudaMemcpyAsync(b_.hist_pre, b_.ple_hist, d_.hist_floats * 4, cudaMemcpyDeviceToDevice, s);
-        ple_dev_gather(m_.ple_dev(), st_ + kStTok, st_ + kStPrev, T, b_.ple_rows, s);
-        bk::bf16_gemv_fp32_mmvf_multi(b_.ple_rows, N, m_.ple().value_bf16, b_.ple_val, N, N, N, T, s);
-        ple_key_rows(b_.ple_rows, T, m_.ple(), b_.ple_key, s);
+        cudaMemcpyAsync(b.hist_pre, b.ple_hist, d_.hist_floats * 4, cudaMemcpyDeviceToDevice, s);
+        ple_dev_gather(m_.ple_dev(), k.st + kStTok, k.st + kStPrev, T, b.ple_rows, s);
+        bk::bf16_gemv_fp32_mmvf_multi(b.ple_rows, N, m_.ple(c).value_bf16, b.ple_val, N, N, N, T, s);
+        ple_key_rows(b.ple_rows, T, m_.ple(c), b.ple_key, s);
         PleWindowArgs a;
-        a.R = b_.R;
-        a.block_out = b_.bo;
-        a.inject = b_.inj2;
-        a.key = b_.ple_key;
-        a.value = b_.ple_val;
-        a.history = b_.ple_hist;
-        a.hist_snap = b_.hist_snap;
-        a.scratch = b_.ple_scr;
+        a.R = b.R;
+        a.block_out = b.bo;
+        a.inject = b.inj2;
+        a.key = b.ple_key;
+        a.value = b.ple_val;
+        a.history = b.ple_hist;
+        a.hist_snap = b.hist_snap;
+        a.scratch = b.ple_scr;
         a.T = T;
-        native_ple_window(a, m_.ple(), s);
+        native_ple_window(a, m_.ple(c), s);
     }
 
-    void gdn(int l, int T) {
-        cudaStream_t s = stream_;
+    void gdn(int c, int l, int T, int parity) {
+        const Lane& k = lane_[c];
+        const Bufs& b = k.b;
+        cudaStream_t s = k.s;
         const Geometry& g = g_;
-        const LayerWeights& w = m_.layer(l);
+        const LayerWeights& w = m_.layer(l, c);
         const int gi = of_[(size_t) l], N = g.n_embd, C = g.conv_channels(), V = g.value_dim(), HV = g.ssm_v_heads;
-        float* qkv = b_.qkv + (size_t) gi * kMaxRows * C;
-        const bk::I8RowMat mats[2] = {{w.qkv.codes, qkv, C}, {w.z.codes, b_.z, V}};
-        bk::native_i8row_mmvq_multi(mats, 2, b_.xq, N, T, s);
+        float* qkv = b.qkv + (size_t) gi * kMaxRows * C;
+        const bk::I8RowMat mats[2] = {{w.qkv.codes, qkv, C}, {w.z.codes, b.z, V}};
+        bk::native_i8row_mmvq_multi(mats, 2, b.xq, N, T, s);
         bk::DecRecArgs a;
-        a.state = b_.gdn + (size_t) gi * d_.gdn_floats;
+        a.state = b.gdn + (size_t) gi * d_.gdn_floats;
         a.qkv = qkv;
         a.conv_w = w.conv1d;
-        a.x = b_.mixed;
+        a.x = b.mixed;
         a.w_alpha = w.alpha;
         a.w_beta = w.beta;
         a.dt = w.dt_bias;
         a.ssm_a = w.ssm_a;
-        a.z = b_.z;
+        a.z = b.z;
         a.gamma = w.ssm_norm;
-        a.h = b_.h + (size_t) gi * kMaxRows * C;
-        a.gate = b_.gate + (size_t) gi * kMaxRows * HV;
-        a.beta = b_.beta + (size_t) gi * kMaxRows * HV;
-        a.o = b_.o;
-        a.yq = b_.xq;
+        a.h = b.h + (size_t) gi * kMaxRows * C;
+        a.gate = b.gate + (size_t) gi * kMaxRows * HV;
+        a.beta = b.beta + (size_t) gi * kMaxRows * HV;
+        a.o = b.o;
+        a.yq = b.xq;
         a.C = C;
         a.n_embd = N;
         a.h_k = g.ssm_k_heads;
@@ -649,123 +757,171 @@ private:
         a.eps = g.eps;
         bk::dec_gdn_rec_split(a, T, s);
         bk::dec_gdn_rec_norm(a, T, s);
-        bk::native_i8row_mmvq(w.ssm_out.codes, b_.xq, b_.bo, V, N, T, s);
+        bk::native_i8row_mmvq(w.ssm_out.codes, b.xq, b.bo, V, N, T, s);
+        exchange(c, T, parity);
     }
 
-    void attention(int l, int T) {
-        cudaStream_t s = stream_;
+    void attention(int c, int l, int T) {
+        const Lane& k = lane_[c];
+        const Bufs& b = k.b;
+        cudaStream_t s = k.s;
         const Geometry& g = g_;
-        const LayerWeights& w = m_.layer(l);
+        const LayerWeights& w = m_.layer(l, c);
         const int qi = of_[(size_t) l], N = g.n_embd, ID = g.idx_dim, IQ = g.idx_heads * ID;
         const int Q = g.n_head * g.head_dim * 2, KVW = g.n_head_kv * g.head_dim;
-        const int32_t* steps = st_ + kStStep;
-        const bk::I8RowMat mats[3] = {{w.q.codes, b_.qfull, Q}, {w.k.codes, b_.kcur, KVW}, {w.v.codes, b_.vcur, KVW}};
-        bk::native_i8row_mmvq_multi(mats, 3, b_.xq, N, T, s);
-        float* raw = b_.idx_raw + (size_t) qi * kMaxRows * ID;
-        bk::bf16_gemv_fp32_mmvf_pair(b_.mixed, N, w.idx_q, b_.qidx, IQ, IQ, w.idx_k, raw, ID, ID, N, T, s);
+        const int32_t* steps = k.st + kStStep;
+        const bk::I8RowMat mats[3] = {{w.q.codes, b.qfull, Q}, {w.k.codes, b.kcur, KVW}, {w.v.codes, b.vcur, KVW}};
+        bk::native_i8row_mmvq_multi(mats, 3, b.xq, N, T, s);
+        float* raw = b.idx_raw + (size_t) qi * kMaxRows * ID;
+        bk::bf16_gemv_fp32_mmvf_pair(b.mixed, N, w.idx_q, b.qidx, IQ, IQ, w.idx_k, raw, ID, ID, N, T, s);
         qk::QsaDecQPost qp;
-        qp.q_full = b_.qfull;
-        qp.qcur = b_.qcur;
-        qp.pos_q = st_ + kStPosQ;
+        qp.q_full = b.qfull;
+        qp.qcur = b.qcur;
+        qp.pos_q = k.st + kStPosQ;
         qp.q_norm = w.q_norm;
-        qp.q_idx = b_.qidx;
-        qp.pos_i = st_ + kStPosI;
+        qp.q_idx = b.qidx;
+        qp.pos_i = k.st + kStPosI;
         qp.idx_q_norm = w.idx_q_norm;
         qp.eps = g.eps;
         qk::qsa_dec_q_post(qp, T, shapes_, rope_, s);
-        const qk::QsaAttnPools pools = pools_of(qi);
-        const qk::QsaIndexerBuffers x = indexer_of(qi);
+        const qk::QsaAttnPools pools = pools_of(b, qi);
+        const qk::QsaIndexerBuffers x = indexer_of(b, qi);
         qk::QsaDecKvPost kp;
-        kp.kcur = b_.kcur;
-        kp.vcur = b_.vcur;
-        kp.pos_k = st_ + kStPosK;
+        kp.kcur = b.kcur;
+        kp.vcur = b.vcur;
+        kp.pos_k = k.st + kStPosK;
         kp.k_norm = w.k_norm;
         kp.steps = steps;
         const uint64_t KVc = (uint64_t) d_.cells * KVW;
-        kp.k_q = b_.kq + qi * KVc;
-        kp.v_q = b_.vq + qi * KVc;
-        kp.k_scale = b_.ks + qi * KVc / qk::KV_Q8_GROUP;
-        kp.v_scale = b_.vs + qi * KVc / qk::KV_Q8_GROUP;
-        kp.page_table = b_.pages;
+        kp.k_q = b.kq + qi * KVc;
+        kp.v_q = b.vq + qi * KVc;
+        kp.k_scale = b.ks + qi * KVc / qk::KV_Q8_GROUP;
+        kp.v_scale = b.vs + qi * KVc / qk::KV_Q8_GROUP;
+        kp.page_table = b.pages;
         kp.idx_raw = raw;
         kp.idx_k_norm = w.idx_k_norm;
         kp.tail = x.tail;
         kp.dead = x.dead;
         kp.pooled = x.pooled;
         kp.block_pos = x.block_pos;
-        kp.tail_snap = b_.tail_snap + (size_t) qi * (shapes_.idx_block - 1) * ID;
+        kp.tail_snap = b.tail_snap + (size_t) qi * (shapes_.idx_block - 1) * ID;
         kp.max_cells = (int) d_.cells;
         kp.pooled_stride = ID;
         kp.eps = g.eps;
         qk::qsa_dec_kv_post(kp, T, shapes_, rope_, s);
         // only the blocks the window's last row reaches: its n_bid and the spare
         const int64_t active = (win_end_ + 1) / shapes_.idx_block + 1;
-        qk::qsa_block_scores(x.pooled, ID, x.dead, b_.qidx, steps, T, d_.max_blocks, shapes_, b_.scores, s, active, true);
-        qk::qsa_block_topk(b_.scores, steps, T, d_.max_blocks, d_.cap, shapes_, b_.sel, s, active);
-        qk::qsa_dec_attn(b_.qcur, pools, b_.sel, steps, d_.cap, shapes_, b_.attn_scr, b_.attn, T, s, b_.qfull, b_.attn32, b_.xq);
-        bk::native_i8row_mmvq(w.o.codes, b_.xq, b_.bo, g.n_head * g.head_dim, N, T, s);
+        qk::qsa_block_scores(x.pooled, ID, x.dead, b.qidx, steps, T, d_.max_blocks, shapes_, b.scores, s, active, true);
+        qk::qsa_block_topk(b.scores, steps, T, d_.max_blocks, d_.cap, shapes_, b.sel, s, active);
+        qk::qsa_dec_attn(b.qcur, pools, b.sel, steps, d_.cap, shapes_, b.attn_scr, b.attn, T, s, b.qfull, b.attn32, b.xq);
+        bk::native_i8row_mmvq(w.o.codes, b.xq, b.bo, g.n_head * g.head_dim, N, T, s);
     }
 
-    void ffn(int l, int T) {
-        cudaStream_t s = stream_;
+    void ffn(int c, int l, int T, int parity, bool head) {
+        const Lane& k = lane_[c];
+        const Bufs& b = k.b;
+        cudaStream_t s = k.s;
         const Geometry& g = g_;
-        const LayerWeights& w = m_.layer(l);
+        const LayerWeights& w = m_.layer(l, c);
         const int N = g.n_embd;
-        bk::bf16_gemv_fp32_mmvf_pair(b_.mixed, N, w.router, b_.rlog, g.n_expert, g.n_expert, w.sh_gate_inp, b_.sh_g, 1, 1, N, T, s);
+        bk::bf16_gemv_fp32_mmvf_pair(b.mixed, N, w.router, b.rlog, g.n_expert, g.n_expert, w.sh_gate_inp, b.sh_g, 1, 1, N, T, s);
         qk::ResidentPlanArgs pa;
-        pa.res = b_.res;
+        pa.res = b.res;
         pa.n_expert = g.n_expert;
         pa.cache_base = w.experts;
         pa.blob = (long long) w.blob_bytes;
-        pa.plan = b_.plan;
+        pa.plan = b.plan;
         pa.capx = kPlanEntries;
-        qk::native_router_plan(b_.rlog, b_.ids, b_.w, T, g.n_expert, g.n_used, g.norm_topk, pa, s);
+        qk::native_router_plan(b.rlog, b.ids, b.w, T, g.n_expert, g.n_used, g.norm_topk, pa, s);
         qk::NativeSharedWeights nw;
         nw.gate_type = nw.up_type = nw.down_type = bk::kNativeI8Row;
         nw.gate_data = w.sh_gate.codes;
         nw.up_data = w.sh_up.codes;
         nw.down_data = w.sh_down.codes;
-        nw.q8_1 = b_.sh_xq;
-        qk::shared_expert_multi(T, b_.mixed, nw, nullptr, b_.sh_gate, b_.sh_up, b_.sh_g, b_.shared, N, g.n_ff, s);
+        nw.q8_1 = b.sh_xq;
+        qk::shared_expert_multi(T, b.mixed, nw, nullptr, b.sh_gate, b.sh_up, b.sh_g, b.shared, N, g.n_ff, s);
         const PlanLayout pl{kPlanEntries};
-        bk::native_expert_grouped(L_, (const unsigned long long*) (b_.plan + pl.ptr()), b_.plan + pl.start(), b_.plan,
-                                  b_.plan + pl.dst(), b_.plan + pl.tok(), kPlanEntries, kPlanEntries, b_.xq, b_.ex_scr, b_.parts, s);
-        qk::native_moe_combine_multi(b_.parts, b_.w, b_.shared, b_.bo, N, g.n_used, T, s);
+        bk::native_expert_grouped(L_, (const unsigned long long*) (b.plan + pl.ptr()), b.plan + pl.start(), b.plan,
+                                  b.plan + pl.dst(), b.plan + pl.tok(), kPlanEntries, kPlanEntries, b.xq, b.ex_scr, b.parts, s);
+        qk::native_moe_combine_multi(b.parts, b.w, b.shared, b.bo, N, g.n_used, T, s);
+        exchange(c, T, parity, l + 1 == g.ple_layer || (l + 1 == g.n_layers && !head));
     }
 
-    /// The window's T rows through every layer; with `head`, the logits of each row.
+    /// The window's T rows through every layer on every card; with `head`, the logits of each row on the first (each card
+    /// scores its share of the vocabulary). A read waits for the other card's share of the write it folds, so the host
+    /// queues both cards' reads before either card's next kernels: a launch that stalls the host on one card then never
+    /// holds back the read the other card's wait needs.
     void body(int T, bool head) {
-        cudaStream_t s = stream_;
         const Geometry& g = g_;
         const int N = g.n_embd;
-        bk::iq_embed_rows(kTypeQ8_0, m_.embedding(), (size_t) N / 32 * 34, st_ + kStTok, T, N, b_.emb, s);
-        broadcast_streams(b_.emb, b_.R, N, g.hc, T, s);
+        for (int c = 0; c < n_; ++c) {
+            const Lane& k = lane_[c];
+            core::OnDevice on(k.device);
+            bk::iq_embed_rows(kTypeQ8_0, m_.embedding(c), (size_t) N / 32 * 34, k.st + kStTok, T, N, k.b.emb, k.s);
+            broadcast_streams(k.b.emb, k.b.R, N, g.hc, T, k.s);
+        }
         // each half's write waits in (bo, its inject) until the next read folds it in
         bool pending = false;
         for (int l = 0; l < g.n_layers; ++l) {
-            const LayerWeights& w = m_.layer(l);
             if (l == g.ple_layer) {
-                ple(T);
+                for (int c = 0; c < n_; ++c) {
+                    core::OnDevice on(lane_[c].device);
+                    ple(c, T);
+                }
                 pending = false;
             }
-            read(w.hc[0], T, pending, b_.inj2, b_.inj, b_.mixed, b_.xq);
-            if (g.is_qsa(l)) attention(l, T);
-            else gdn(l, T);
-            read(w.hc[1], T, true, b_.inj, b_.inj2, b_.mixed, b_.xq);
-            ffn(l, T);
+            for (int half = 0; half < 2; ++half) {
+                const int parity = (int) (xc_++ & 1);
+                for (int c = 0; c < n_; ++c) {
+                    const Bufs& b = lane_[c].b;
+                    const LayerWeights& w = m_.layer(l, c);
+                    core::OnDevice on(lane_[c].device);
+                    if (half == 0) read(c, w.hc[0], T, pending, b.inj2, b.inj, b.mixed, b.xq);
+                    else read(c, w.hc[1], T, true, b.inj, b.inj2, b.mixed, b.xq);
+                }
+                for (int c = 0; c < n_; ++c) {
+                    core::OnDevice on(lane_[c].device);
+                    if (half == 1) ffn(c, l, T, parity, head);
+                    else if (g.is_qsa(l)) attention(c, l, T);
+                    else gdn(c, l, T, parity);
+                }
+            }
             pending = true;
         }
+        if (cudaError_t e = cudaGetLastError(); e != cudaSuccess) throw std::runtime_error(std::string("a launch failed: ") + cudaGetErrorString(e));
         if (!head) return;
-        HcWeights hh = m_.head_hc();
-        hh.inject = nullptr;
-        read(hh, T, true, b_.inj2, nullptr, b_.head_mixed, nullptr);
-        qk::w8a8_quantize(b_.head_mixed, b_.xq, N, T, s);
-        qk::w8a8_head(m_.head().codes, N, g.n_vocab, b_.xq, T, b_.logits, s);
+        // each card scores its rows of the vocabulary; the second card's land in the first card's logits by one copy
+        for (int c = 0; c < n_; ++c) {
+            const Lane& k = lane_[c];
+            core::OnDevice on(k.device);
+            HcWeights hh = m_.head_hc(c);
+            hh.inject = nullptr;
+            read(c, hh, T, true, k.b.inj2, nullptr, k.b.head_mixed, nullptr);
+        }
+        for (int c = n_ - 1; c >= 0; --c) {
+            const Lane& k = lane_[c];
+            core::OnDevice on(k.device);
+            qk::w8a8_quantize(k.b.head_mixed, k.b.xq, N, T, k.s);
+            const I8Dev& h = m_.head(c);
+            const int first = m_.head_first(c);
+            qk::w8a8_head_part(h.codes, N, h.out, h.out, k.b.xq, T, k.b.logits + first, g.n_vocab, k.s);
+            if (c > 0) {
+                const size_t row = (size_t) g.n_vocab * 4;
+                if (cudaMemcpy2DAsync(lane_[0].b.logits + first, row, k.b.logits + first, row, (size_t) h.out * 4, (size_t) T,
+                                      cudaMemcpyDefault, k.s) != cudaSuccess ||
+                    cudaEventRecord(k.head_ev, k.s) != cudaSuccess)
+                    throw std::runtime_error("the head's copy to the first card failed");
+            } else if (n_ > 1 && cudaStreamWaitEvent(k.s, lane_[1].head_ev, 0) != cudaSuccess) {
+                throw std::runtime_error("the head's wait on the second card failed");
+            }
+        }
         if (cudaError_t e = cudaGetLastError(); e != cudaSuccess) throw std::runtime_error(std::string("a launch failed: ") + cudaGetErrorString(e));
     }
 
-    // The draws of rows first .. first+n of the last window, queued; the host array they land in once the stream has run.
+    // The draws of rows first .. first+n of the last window, queued on the first card; the host array they land in once
+    // its stream has run.
     const int32_t* draw(const model::DecodeRequest& r, int first, int n, std::string& err) {
+        const Lane& k = lane_[0];
         bk::SamplerParams sp;
         if (r.sampling) sp = *r.sampling;
         else {
@@ -773,7 +929,7 @@ private:
             sp.temperature = 0.f;
         }
         sp.counter += (uint64_t) first;
-        sp.logit_bias = bias_on_ ? b_.bias : nullptr;
+        sp.logit_bias = bias_on_ ? k.b.bias : nullptr;
         history_len_ = r.history != nullptr ? r.history_len : 0;
         if (history_len_ > 0) {
             const size_t want = (size_t) kMaxRows * history_len_;
@@ -789,12 +945,12 @@ private:
                 d_hist_len_ = want;
             }
             d_hist_ = (int32_t*) hist_;
-            cudaMemcpyAsync(d_hist_, r.history, (size_t) r.n_tokens * history_len_ * 4, cudaMemcpyHostToDevice, stream_);
+            cudaMemcpyAsync(d_hist_, r.history, (size_t) r.n_tokens * history_len_ * 4, cudaMemcpyHostToDevice, k.s);
         }
         sampling_ = sp;
-        bk::sample_tokens(b_.logits + (size_t) first * g_.n_vocab, n, g_.n_vocab,
-                          history_len_ > 0 ? d_hist_ + (size_t) first * history_len_ : nullptr, history_len_, sp, b_.pick, stream_);
-        if (cudaMemcpyAsync(pick_h_, b_.pick, (size_t) n * 4, cudaMemcpyDeviceToHost, stream_) != cudaSuccess) {
+        bk::sample_tokens(k.b.logits + (size_t) first * g_.n_vocab, n, g_.n_vocab,
+                          history_len_ > 0 ? d_hist_ + (size_t) first * history_len_ : nullptr, history_len_, sp, k.b.pick, k.s);
+        if (cudaMemcpyAsync(pick_h_, k.b.pick, (size_t) n * 4, cudaMemcpyDeviceToHost, k.s) != cudaSuccess) {
             err = "the pick failed";
             return nullptr;
         }
@@ -802,21 +958,21 @@ private:
     }
 
     QwenModel& m_;
-    const Geometry& g_;
+    const Geometry& g_;                    // a card's share (model.hpp card_geo())
     const int64_t ctx_;
     const Dims d_;
+    const int n_;                          // cards
     const qk::QsaShapes shapes_ = qk::qsa_shapes();
     bk::RopeScaling rope_;
     bk::NativeExpertLayout L_;
     std::vector<int> of_;                  // layer -> its index among the GDN or the sparse-attention layers
-    cudaStream_t stream_ = nullptr;
-    void* arena_ = nullptr;
-    Bufs b_;
+    Lane lane_[2];
+    core::PairWords words_;
+    uint64_t xc_ = 0;                      // exchanges queued: their parity picks the receive buffers
+    const float* peer_bo_[2] = {};         // per card: the receive buffer of a share sent that the next read adds
     int32_t* host_ = nullptr;              // pinned: the staging slots, then the picks
     int32_t* pick_h_ = nullptr;
-    cudaEvent_t slot_ev_[kStageSlots] = {};
     uint64_t slot_ = 0;
-    int32_t* st_ = nullptr;                // the current window's staging slot on the device
     // the conversation
     int64_t pos0_ = 0;                     // positions kept
     int64_t win_pos_ = 0;                  // the last window's first position, and its rows (0: none waiting)
@@ -824,7 +980,6 @@ private:
     int32_t win_tok_[kMaxRows] = {};
     int32_t prev_[2] = {TOKEN_NULL, TOKEN_NULL};   // the two tokens before pos0_, oldest first
     int64_t win_end_ = 0;                  // the running window's last position
-    int commit_blocks_ = 32;               // the GDN commit's persistent blocks
     int head_rows_ = 0;                    // rows of logits the last window left
     // draws
     bk::SamplerParams sampling_;

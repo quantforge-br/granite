@@ -1,8 +1,8 @@
 # Qwen4-35B-A3B
 
 Qwen's Qwen4-35B-A3B (architecture id `qwen4exp`), built with `-DGRANITE_MODELS=qwen4exp` or `all`
-([building](../building.md#models-in-the-build)). It is experimental: one card, no drafter yet, the prompt read in
-windows of 8 rows. What granite supports: [models](index.md).
+([building](../building.md#models-in-the-build)). It is experimental: one card or two in tensor parallel, no drafter
+yet, the prompt read in windows of 8 rows. What granite supports: [models](index.md).
 
 ## Pack
 
@@ -41,6 +41,16 @@ model takes need 60 MiB more than an RTX 3090 leaves.
 
 `--kv` takes `int8` only, the form the attention kernels read.
 
+## Two cards
+
+`--gpu 0,1` on two alike cards with peer-to-peer access runs the model tensor parallel. Each card holds half the heads of
+every Gated DeltaNet layer, half the rows of every expert and of the shared expert, and half the vocabulary of the head;
+the sparse-attention layers, the hyper-connections, the router and the embeddings run whole on both. After a delta-net
+layer and after an FFN each card sends its part of the block's output to the other, and the next hyper-connection read
+adds the two parts, so both cards hold the same bits of the residual streams. Each card scores its half of the vocabulary;
+the second card's logits are copied to the first, which draws. The weights take 10.4 GiB of each card and the full
+262,144 context fits.
+
 ## Chat, thinking and tools
 
 The prompt is Qwen4's own encoder, not a Jinja template: compact thinking (`<think>...</think>` with no blank lines), the
@@ -59,10 +69,10 @@ markup quoted in a message stays text.
 
 ## Limits
 
-- One card. Two cards, the drafters, prompt skip, conversation checkpoints and images are not built.
+- The drafters, prompt skip, conversation checkpoints and images are not built.
 - The prompt runs through the decode kernels, 8 rows a window.
 
 ## Speed
 
-One RTX 3090 at 270 W, `--kv int8`, no drafter: 126 tok/s decode (7.9 ms a token), and the prompt reads at about
-490 tok/s.
+RTX 3090s at 270 W, the Q4_0 pack, `--kv int8`, no drafter, 512 tokens after a short prompt: 139 tok/s decode on one card
+(7.2 ms a token) and 170 tok/s on two (5.9 ms). The prompt reads at about 490 tok/s on one card.
