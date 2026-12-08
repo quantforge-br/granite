@@ -1,8 +1,9 @@
 // src/models/qwen4exp/kernels/ffn_parity.cpp - the Qwen4-35B-A3B feed-forward kernels of a decode window against plain
 // CPU references (double accumulation) at the model's geometry: the router (softmax, top 8 of 256, renormalised, ties
 // to the lower expert), its fused plan and resident_plan against a CPU plan builder, the shared expert, the MoE combine
-// and the W8A8 output head (sampled rows of every token, every row of two tokens and their argmax). Every kernel that
-// takes several rows is checked for a row's bits not depending on the rows beside it, and timed. Exit 77 without a GPU.
+// and the W8A8 and W4A8 output heads (sampled rows of every token, every row of two tokens and their argmax). Every
+// kernel that takes several rows is checked for a row's bits not depending on the rows beside it, and timed. Exit 77
+// without a GPU.
 #include "granite/kernels/bf16_gemv.hpp"
 #include "granite/kernels/native_mmvq.hpp"
 #include "granite/models/qwen4exp/kernels/dense_w8a8.hpp"
@@ -25,6 +26,7 @@
 #include <numeric>
 #include <random>
 #include <stdexcept>
+#include <tuple>
 #include <vector>
 
 using namespace granite::models::qwen4exp;
@@ -772,6 +774,167 @@ void test_head(cudaStream_t st) {
     cudaFree(dplane); cudaFree(dx); cudaFree(y);
 }
 
+// ---- the W4A8 head --------------------------------------------------------------------------------------------
+
+// A host plane of n rows in w4a8_plane_bytes' layout: codes [n/32][E/32][32][16], then FP16 scales [n/32][E/32][32]
+struct Plane4 {
+    int rows = 0;
+    std::vector<uint8_t> bytes;
+    const uint8_t* group(int r, int b) const { return bytes.data() + (((size_t) (r / 32) * (E / 32) + b) * 32 + r % 32) * 16; }
+    uint16_t scale(int r, int b) const {
+        uint16_t h;
+        std::memcpy(&h, bytes.data() + (size_t) rows * E / 2 + (((size_t) (r / 32) * (E / 32) + b) * 32 + r % 32) * 2, 2);
+        return h;
+    }
+};
+
+// rows [first, first + n) of `p` as a plane of their own
+Plane4 plane4_rows(const Plane4& p, int first, int n) {
+    Plane4 o;
+    o.rows = n;
+    o.bytes.resize(w4a8_plane_bytes(n, E));
+    std::memcpy(o.bytes.data(), p.bytes.data() + (size_t) first * E / 2, (size_t) n * E / 2);
+    std::memcpy(o.bytes.data() + (size_t) n * E / 2, p.bytes.data() + (size_t) p.rows * E / 2 + (size_t) first * E / 16,
+                (size_t) n * E / 16);
+    return o;
+}
+
+void test_head4(cudaStream_t st) {
+    constexpr int TMAX = 100;
+    Plane4 pl;
+    pl.rows = V;
+    pl.bytes.resize(w4a8_plane_bytes(V, E));
+    expect("w4a8_plane_bytes: codes, then FP16 group scales", pl.bytes.size() == (size_t) V * E / 2 + (size_t) V * E / 16);
+    {
+        uint64_t z = 0x2545f4914f6cdd1dull;
+        for (size_t i = 0; i < (size_t) V * E / 2; i += 8) {
+            z ^= z << 13; z ^= z >> 7; z ^= z << 17;
+            std::memcpy(pl.bytes.data() + i, &z, 8);
+        }
+        std::uniform_int_distribution<int> ex(6, 8), man(0, 1023);   // positive FP16 scales, 2^-9 to 2^-6
+        for (size_t i = 0; i < (size_t) V * E / 32; ++i) {
+            const uint16_t h = (uint16_t) ((ex(rng) << 10) | man(rng));
+            std::memcpy(pl.bytes.data() + (size_t) V * E / 2 + 2 * i, &h, 2);
+        }
+    }
+    uint8_t* dplane = dev(pl.bytes);
+    const std::vector<float> x = randn((size_t) TMAX * E);
+    float* dx = dev(x);
+    std::vector<std::vector<int8_t>> q(TMAX);
+    std::vector<float> sa(TMAX);
+    for (int t = 0; t < TMAX; ++t) quantize_ref(x.data() + (size_t) t * E, E, q[t], sa[t]);
+    auto code = [&](int r, int i) {
+        const uint8_t c = pl.group(r, i / 32)[i % 16];
+        return (int) ((i % 32) < 16 ? c & 15 : c >> 4) - 8;
+    };
+    // the kernel's arithmetic step for step in FP32: each group's exact dot, the groups in order by FMA, the token scale
+    auto logit_exact = [&](int t, int r) {
+        float acc = 0.0f;
+        for (int b = 0; b < E / 32; ++b) {
+            int dot = 0;
+            for (int i = b * 32; i < b * 32 + 32; ++i) dot += code(r, i) * (int) q[t][i];
+            acc = std::fma(half_to_float(pl.scale(r, b)), (float) dot, acc);
+        }
+        return acc * sa[t];
+    };
+    auto logit_float = [&](int t, int r) {   // the same weights on the float activations
+        double f = 0;
+        for (int i = 0; i < E; ++i) f += (double) half_to_float(pl.scale(r, i / 32)) * code(r, i) * x[(size_t) t * E + i];
+        return f;
+    };
+    const int widths[] = {1, 2, 3, 5, 8, 9, TMAX};
+    std::vector<char> keys(16);
+    float* y = zeros<float>((size_t) TMAX * V);
+    std::vector<float> y8, y100, y_prev;
+    bool width_same = true;
+    for (int wi = 0; wi < 7; ++wi) {
+        const int nc = widths[wi];
+        w8a8_quantize(dx, &keys[wi], E, nc, st);
+        cudaMemsetAsync(y, 0xff, 4 * (size_t) nc * V, st);
+        w4a8_head_part(dplane, E, V, V, &keys[wi], nc, y, V, st);
+        cudaStreamSynchronize(st);
+        std::vector<float> got = host(y, (size_t) nc * V);
+        if (wi > 0) width_same = width_same && std::memcmp(got.data(), y_prev.data(), 4 * y_prev.size()) == 0;
+        if (nc == 8) y8 = got;
+        if (nc == TMAX) y100 = got;
+        y_prev = std::move(got);
+    }
+    std::printf("%-44s %s\n", "head4: a token's logits in 1..100 wide", width_same ? "bitwise" : "FAIL");
+    failures += !width_same;
+    {   // sampled rows of every token of the widest window
+        std::vector<int> rows;
+        for (int r = 0; r < 40; ++r) { rows.push_back(r); rows.push_back(V - 1 - r); }
+        std::uniform_int_distribution<int> pick(0, V - 1);
+        for (int i = 0; i < 1000; ++i) rows.push_back(pick(rng));
+        bool exact = true;
+        std::vector<float> got;
+        std::vector<double> fref;
+        for (int t = 0; t < TMAX; ++t)
+            for (int r : rows) {
+                const float a = y100[(size_t) t * V + r], b = logit_exact(t, r);
+                exact = exact && std::memcmp(&a, &b, 4) == 0;
+                if (t % 10 == 0) {
+                    got.push_back(a);
+                    fref.push_back(logit_float(t, r));
+                }
+            }
+        std::printf("%-44s %s\n", "head4: 1080 rows x 100 tokens vs FP32 steps", exact ? "bitwise" : "FAIL");
+        failures += !exact;
+        report("head4: same vs float activations (int8 err)", got, fref, 3e-2);
+    }
+    for (int t : {0, 7}) {   // every row of two tokens of the 8-wide window, and their argmax
+        bool exact = true;
+        int ca = 0;
+        float cv = -INFINITY;
+        for (int r = 0; r < V; ++r) {
+            const float a = y8[(size_t) t * V + r], b = logit_exact(t, r);
+            exact = exact && std::memcmp(&a, &b, 4) == 0;
+            if (b > cv) cv = b, ca = r;
+        }
+        const int ga = (int) (std::max_element(y8.begin() + (size_t) t * V, y8.begin() + (size_t) (t + 1) * V) -
+                              (y8.begin() + (size_t) t * V));
+        char what[96];
+        std::snprintf(what, sizeof what, "head4: token %d, all %d rows vs FP32 steps", t, V);
+        std::printf("%-44s %s\n", what, exact ? "bitwise" : "FAIL");
+        failures += !exact;
+        std::snprintf(what, sizeof what, "  argmax (GPU %d, CPU %d)", ga, ca);
+        expect(what, ga == ca);
+    }
+    {   // two cards' parts: the whole plane's first rows, then a plane of the rest, each at the full row stride
+        const int split = V / 2 + 32, rest = V - split;
+        uint8_t* dtail = dev(plane4_rows(pl, split, rest).bytes);
+        bool same = true;
+        for (const auto& [wi, nc] : {std::pair{0, 1}, std::pair{4, 8}, std::pair{6, TMAX}}) {
+            cudaMemsetAsync(y, 0xff, 4 * (size_t) nc * V, st);
+            w4a8_head_part(dplane, E, V, split, &keys[wi], nc, y, V, st);
+            w4a8_head_part(dtail, E, rest, rest, &keys[wi], nc, y + split, V, st);
+            cudaStreamSynchronize(st);
+            const std::vector<float> got = host(y, (size_t) nc * V);
+            same = same && std::memcmp(got.data(), y100.data(), 4 * got.size()) == 0;   // a token's bits at any width
+        }
+        std::printf("%-44s %s\n", "head4 parts: two parts = the whole (1, 8, 100)", same ? "bitwise" : "FAIL");
+        failures += !same;
+        cudaFree(dtail);
+    }
+    {
+        bool refused = false;
+        try {
+            w4a8_head_part(dplane, E, V, V - 16, &keys[0], 1, y, V, st);
+        } catch (const std::invalid_argument&) {
+            refused = true;
+        }
+        expect("head4: rows not in blocks of 32 refused", refused);
+    }
+    const int half = V / 2;
+    for (const auto& [wi, nc, rows] : {std::tuple{0, 1, V}, std::tuple{0, 1, half}, std::tuple{4, 8, half},
+                                       std::tuple{6, TMAX, half}}) {
+        const double us = time_us([&] { w4a8_head_part(dplane, E, V, rows, &keys[wi], nc, y, V, st); }, 20);
+        std::printf("  head4 %d x %d, %d token%s: %.1f us, %.0f GB/s\n", rows, E, nc, nc > 1 ? "s" : "", us,
+                    (double) w4a8_plane_bytes(rows, E) / us / 1e3);
+    }
+    cudaFree(dplane); cudaFree(dx); cudaFree(y);
+}
+
 }  // namespace
 
 int main() {
@@ -787,6 +950,7 @@ int main() {
         test_shared_expert(st);
         test_combine(st);
         test_head(st);
+        test_head4(st);
     } catch (const std::exception& e) {
         std::printf("exception: %s\n", e.what());
         return 1;

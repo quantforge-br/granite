@@ -1,14 +1,19 @@
-// src/models/qwen4exp/kernels/dense_w8a8.cu - the row-scaled W8A8 head (dense_w8a8.hpp).
+// src/models/qwen4exp/kernels/dense_w8a8.cu - the output head on int8 activations (dense_w8a8.hpp): int8 rows (W8A8)
+// or int4 groups of 32 (W4A8).
 //
-// The window's head input is quantized once, from the float rows, to one int8 scale per token: the dot of a head row
-// with a token is one int32 sum over the whole K and the row's fp32 scale and the token's scale meet once, in the
+// The window's head input is quantized once, from the float rows, to one int8 scale per token. W8A8: the dot of a head
+// row with a token is one int32 sum over the whole K and the row's fp32 scale and the token's scale meet once, in the
 // epilogue. A few tokens take one warp a head row (dp4a, the row read once for every token); a wider window takes
-// s8 tensor-core tiles. Both sum the same integers exactly, so every path gives the same bits.
+// s8 tensor-core tiles. Both sum the same integers exactly, so every path gives the same bits. W4A8: one lane a head
+// row, eight tokens a launch; each group's dot is exact and the groups add in the row's order, so a token's logits
+// are the same bits at any width.
 #include "granite/models/qwen4exp/kernels/dense_w8a8.hpp"
 #include "granite/kernels/pdl.hpp"
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <map>
 #include <mutex>
@@ -229,6 +234,73 @@ __global__ void __launch_bounds__(128) head_mma_kernel(const __grid_constant__ H
         }
 }
 
+// The W4A8 form: a lane a head row, a warp 32 rows whose groups lie side by side (a warp's load of a group is 512
+// contiguous bytes); the window's codes in shared memory, every lane reading the same bytes. A group's dot is the exact
+// int32 sum of its 32 products; the row's groups add in order, each its scale times its dot (FMA), and the token's
+// scale multiplies once at the end.
+constexpr int I4_WARPS = 8, I4_MAX_T = 8, I4_MAX_IN = 4096;
+
+struct Head4Args {
+    const uint4* codes;       // [n_rows / 32][K / 32][32][16 bytes]
+    const __half* scales;     // [n_rows / 32][K / 32][32]
+    int n_rows;
+    const int8_t* act;        // the window's codes [ntok][K]
+    const float* a_scale;     // its token scales [ntok]
+    int ntok;
+    int K;
+    float* y;                 // y[t * ld + row]
+    int64_t ld;
+};
+
+template <int T>
+__global__ void __launch_bounds__(I4_WARPS * 32) head_i4_kernel(const __grid_constant__ Head4Args p) {
+    extern __shared__ __align__(16) int8_t s_act[];   // [T][K], the tokens past ntok zero
+    pdl_wait();
+    for (int i = (int) threadIdx.x * 16; i < T * p.K; i += I4_WARPS * 32 * 16)
+        *reinterpret_cast<int4*>(s_act + i) =
+            i / p.K < p.ntok ? *reinterpret_cast<const int4*>(p.act + i) : make_int4(0, 0, 0, 0);
+    __syncthreads();
+    const int lane = threadIdx.x & 31, grp = (int) blockIdx.x * I4_WARPS + (int) (threadIdx.x >> 5);
+    if (grp * 32 >= p.n_rows) return;
+    const int nb = p.K / 32;
+    const uint4* cw = p.codes + (size_t) grp * nb * 32 + lane;
+    const __half* sw = p.scales + (size_t) grp * nb * 32 + lane;
+    float acc[T];
+#pragma unroll
+    for (int t = 0; t < T; ++t) acc[t] = 0.0f;
+#pragma unroll 4
+    for (int b = 0; b < nb; ++b) {
+        const uint4 w = __ldg(cw + (size_t) b * 32);
+        const float d = __half2float(__ldg(sw + (size_t) b * 32));
+        // byte k of the group: value k in the low nibble, value k + 16 in the high; code q stands for q - 8
+        const uint32_t ws[4] = {w.x, w.y, w.z, w.w};
+        int lo[4], hi[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            lo[j] = (int) __vsub4(ws[j] & 0x0F0F0F0Fu, 0x08080808u);
+            hi[j] = (int) __vsub4((ws[j] >> 4) & 0x0F0F0F0Fu, 0x08080808u);
+        }
+#pragma unroll
+        for (int t = 0; t < T; ++t) {
+            const int4 a0 = *reinterpret_cast<const int4*>(s_act + t * p.K + b * 32);
+            const int4 a1 = *reinterpret_cast<const int4*>(s_act + t * p.K + b * 32 + 16);
+            int s = __dp4a(lo[0], a0.x, 0);
+            s = __dp4a(lo[1], a0.y, s);
+            s = __dp4a(lo[2], a0.z, s);
+            s = __dp4a(lo[3], a0.w, s);
+            s = __dp4a(hi[0], a1.x, s);
+            s = __dp4a(hi[1], a1.y, s);
+            s = __dp4a(hi[2], a1.z, s);
+            s = __dp4a(hi[3], a1.w, s);
+            acc[t] = __fmaf_rn(d, (float) s, acc[t]);
+        }
+    }
+    const int row = grp * 32 + lane;
+#pragma unroll
+    for (int t = 0; t < T; ++t)
+        if (t < p.ntok) p.y[(int64_t) t * p.ld + row] = __fmul_rn(acc[t], p.a_scale[t]);
+}
+
 // one plane a (device, activation buffer): a plane follows its buffer's stream order
 struct Plane {
     uint8_t* p = nullptr;
@@ -281,6 +353,36 @@ void run_head(const void* plane, int n_in, int n_out, const int32_t* ids, int n_
     check(what);
 }
 
+void run_head4(const void* plane, int n_in, int n_out, int n_rows, const void* key, int ncols, float* y, int64_t ld,
+               void* stream) {
+    if (!stream || !plane || !y || reinterpret_cast<uintptr_t>(plane) % 16 != 0 || n_in < 32 || n_in % 32 != 0 ||
+        n_in > I4_MAX_IN || n_out < 32 || n_out % 32 != 0 || n_rows < 32 || n_rows % 32 != 0 || n_rows > n_out ||
+        ld < n_rows)
+        throw std::invalid_argument("w4a8_head_part: a stream, a 16-byte aligned plane, rows in blocks of 32, K up to 4096");
+    Plane& pl = scratch_of(key);
+    if (pl.n_in != n_in || pl.ncols != ncols)
+        throw std::invalid_argument("w4a8_head_part: no int8 plane quantized for this activation buffer");
+    const auto* base = static_cast<const uint8_t*>(plane);
+    const auto* act = reinterpret_cast<const int8_t*>(pl.p);
+    const float* a_scale = plane_scales(pl.p, ncols, n_in);
+    const auto s = (cudaStream_t) stream;
+    const dim3 grid((unsigned) ((n_rows / 32 + I4_WARPS - 1) / I4_WARPS));
+    for (int t0 = 0; t0 < ncols; t0 += I4_MAX_T) {
+        const int nt = std::min(I4_MAX_T, ncols - t0);
+        const Head4Args p{reinterpret_cast<const uint4*>(base), reinterpret_cast<const __half*>(base + (size_t) n_out * n_in / 2),
+                          n_rows, act + (size_t) t0 * n_in, a_scale + t0, nt, n_in, y + (int64_t) t0 * ld, ld};
+        const int tw = nt == 1 ? 1 : nt == 2 ? 2 : nt <= 4 ? 4 : 8;
+        const size_t smem = (size_t) tw * n_in;
+        switch (tw) {
+        case 1: launch_pdl(head_i4_kernel<1>, grid, dim3(I4_WARPS * 32), smem, s, p); break;
+        case 2: launch_pdl(head_i4_kernel<2>, grid, dim3(I4_WARPS * 32), smem, s, p); break;
+        case 4: launch_pdl(head_i4_kernel<4>, grid, dim3(I4_WARPS * 32), smem, s, p); break;
+        default: launch_pdl(head_i4_kernel<8>, grid, dim3(I4_WARPS * 32), smem, s, p); break;
+        }
+    }
+    check("w4a8_head_part");
+}
+
 }  // namespace
 
 void w8a8_quantize(const float* x, const void* key, int n_in, int ncols, void* stream) {
@@ -310,6 +412,13 @@ void w8a8_head_rows(const void* plane, int n_in, int n_out, const int32_t* ids, 
                     float* y, void* stream) {
     if (!ids) throw std::invalid_argument("w8a8_head_rows: a row map");
     run_head(plane, n_in, n_out, ids, n_rows, x_q8_1, ncols, y, n_rows, stream, "w8a8_head_rows");
+}
+
+std::size_t w4a8_plane_bytes(long long n_out, int n_in) { return (size_t) n_out * n_in / 2 + (size_t) n_out * (n_in / 32) * 2; }
+
+void w4a8_head_part(const void* plane, int n_in, int n_out, int n_rows, const void* x_q8_1, int ncols, float* y, int64_t ld,
+                    void* stream) {
+    run_head4(plane, n_in, n_out, n_rows, x_q8_1, ncols, y, ld, stream);
 }
 
 }  // namespace granite::models::qwen4exp::kernels

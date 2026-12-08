@@ -1,5 +1,5 @@
-// include/granite/models/qwen4exp/kernels/dense_w8a8.hpp - the row-scaled W8A8 output head of a decode or verify
-// window.
+// include/granite/models/qwen4exp/kernels/dense_w8a8.hpp - the output head of a decode or verify window on int8
+// activations: row-scaled int8 rows (W8A8) or int4 groups of 32 (W4A8).
 #pragma once
 
 #include <cstddef>
@@ -27,5 +27,15 @@ void w8a8_head_part(const void* plane, int n_in, int n_out, int n_rows, const vo
 /// scores row 0), read in place: the same bits as those rows of w8a8_head.
 void w8a8_head_rows(const void* plane, int n_in, int n_out, const int32_t* ids, int n_rows, const void* x_q8_1, int ncols,
                     float* y, void* stream);
+/// The bytes of an int4 plane of n_out rows of n_in (both multiples of 32): the codes with the rows in blocks of 32,
+/// [n_out / 32][n_in / 32][32 rows][16 bytes] (byte k of a row's group holds value k in its low nibble and value k + 16
+/// in its high; code q stands for (q - 8) times the group's scale), then the FP16 group scales [n_out / 32][n_in / 32][32].
+std::size_t w4a8_plane_bytes(long long n_out, int n_in);
+/// The W4A8 head over the plane's first n_rows rows of its n_out (n_rows a multiple of 32), into y[t * ld + r]
+/// (ld >= n_rows): the logit of row r for token t is the token's scale times the sum, over the row's groups in order,
+/// of the group's scale times the exact int dot of its 32 codes with the token's (FMA, FP32). A token's logits are the
+/// same bits in a window of any width. n_in at most 4096; `plane` 16-byte aligned (w4a8_plane_bytes layout).
+void w4a8_head_part(const void* plane, int n_in, int n_out, int n_rows, const void* x_q8_1, int ncols, float* y, int64_t ld,
+                    void* stream);
 
 }  // namespace granite::models::qwen4exp::kernels
