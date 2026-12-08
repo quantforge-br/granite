@@ -25,7 +25,9 @@ One file, `Qwen4-35B-A3B-NVFP4.granite` (34.4 GB), Basalt's `Qwen4-35B-A3B-NVFP4
 experts and the output head of a GPTQ checkpoint (int4, symmetric, group 32, no act-order): the experts as Q4_0, each
 group's codes and fp16 scale moved into a block unchanged, at NVFP4's size; the head as `head_i4` (0.27 GiB) in place of
 `head_i8`, the same codes and scales with its rows in blocks of 32. Both are the checkpoint's values exactly. Every other
-section is copied byte for byte.
+section is copied byte for byte. This is the pack to run, written from the AutoRound checkpoint
+`Qwen4-35B-A3B-AutoRound-W4G32-SM86-Fast`: against that checkpoint served by vLLM, the NVFP4 experts read Danish prose
+about 1.9% worse in perplexity, the GPTQ pack within noise in English, Danish and code.
 
 ## Architecture
 
