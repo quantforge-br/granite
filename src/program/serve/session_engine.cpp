@@ -50,6 +50,11 @@ public:
             granite::log::error("granite serve", "the model has %zu sessions for %d slots", sessions_.size(), std::max(o.batch, 1));
             return 1;
         }
+        // a model that keeps no running state has no checkpoint to resume from: every prompt is read from the start
+        if (o.prompt_cache > 0 && session().running_bytes() == 0) {
+            granite::log::info("granite serve", "prompt cache off: the model keeps no running state");
+            o.prompt_cache = 0;
+        }
         // one policy for the solo windows and one for the batch windows, whose rounds cost differently
         policy.emplace(session().max_window());
         bpolicy.emplace(session().max_window());
