@@ -216,12 +216,13 @@ set(_q4k src/models/qwen4exp/kernels)
 add_library(qwen4exp_kernels STATIC
   ${_q4k}/hc_read.cu ${_q4k}/gr.cu ${_q4k}/native_qsa.cu ${_q4k}/native_rope.cu ${_q4k}/native_qsa_indexer.cu
   ${_q4k}/qsa_dec_fused.cu ${_q4k}/qsa_select.cu ${_q4k}/qsa_dec_attn.cu ${_q4k}/kv_q8.cu ${_q4k}/native_router.cu
-  ${_q4k}/resident_plan.cu ${_q4k}/shared_expert.cu ${_q4k}/native_moe.cu ${_q4k}/dense_w8a8.cu ${_q4k}/gdn_commit.cu)
+  ${_q4k}/resident_plan.cu ${_q4k}/shared_expert.cu ${_q4k}/native_moe.cu ${_q4k}/dense_w8a8.cu ${_q4k}/gdn_commit.cu
+  ${_q4k}/window_inputs.cu ${_q4k}/ple.cpp ${_q4k}/ple_dev.cu ${_q4k}/native_ple_postops.cu)
 target_include_directories(qwen4exp_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
 target_link_libraries(qwen4exp_kernels PUBLIC kernels core ${_gpu_runtime_target})
 # the arithmetic contract each kernel's parity was taken under
 set_source_files_properties(${_q4k}/native_qsa.cu ${_q4k}/native_rope.cu ${_q4k}/native_qsa_indexer.cu ${_q4k}/qsa_dec_fused.cu
-  ${_q4k}/native_router.cu ${_q4k}/native_moe.cu
+  ${_q4k}/native_router.cu ${_q4k}/native_moe.cu ${_q4k}/native_ple_postops.cu
   PROPERTIES COMPILE_OPTIONS "--use_fast_math")
 if(BUILD_TESTING)
   # each kernel group against its CPU reference, its bitwise claims, then timed
@@ -232,6 +233,11 @@ if(BUILD_TESTING)
     granite_gpu_test(NAME qwen4exp_${_t}_parity COMMAND qwen4exp_${_t}_parity)
     set_tests_properties(qwen4exp_${_t}_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   endforeach()
+  add_executable(qwen4exp_ple_parity ${_q4k}/ple_parity.cpp src/models/qwen4exp/ngram.cpp)
+  target_include_directories(qwen4exp_ple_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
+  target_link_libraries(qwen4exp_ple_parity PRIVATE qwen4exp_kernels kernels core ${_gpu_runtime_target})
+  granite_gpu_test(NAME qwen4exp_ple_parity COMMAND qwen4exp_ple_parity)
+  set_tests_properties(qwen4exp_ple_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   # the pack as the loader reads it (skipped without the model file)
   add_executable(qwen4exp_pack_test src/models/qwen4exp/pack_test.cpp src/models/qwen4exp/pack.cpp)
   target_include_directories(qwen4exp_pack_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
