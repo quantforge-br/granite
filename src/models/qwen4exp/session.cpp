@@ -17,6 +17,7 @@
 #include "models/qwen4exp/model.hpp"
 
 #include "models/qwen4exp/carve.hpp"
+#include "models/qwen4exp/dims.hpp"
 
 #include "granite/core/card_pair.hpp"
 #include "granite/core/graph.hpp"
@@ -93,33 +94,6 @@ struct PlanLayout {
     long long ptr() const { return (tok() + capx + 1) & ~1ll; }
     long long words() const { return ptr() + 4 * capx + capx + 1; }
 };
-
-/// The sizes a session's state and scratch follow from.
-struct Dims {
-    int64_t cells = 0;         // KV cells per layer (whole pages)
-    int64_t pooled_rows = 0;   // indexer rows: one per completed block, then the spare
-    int64_t max_blocks = 0;    // scored blocks per query
-    int64_t cap = 0;           // selected cells per query
-    int n_gdn = 0, n_qsa = 0;
-    uint64_t gdn_floats = 0;   // one GDN layer's state and conv history
-    uint64_t hist_floats = 0;  // the n-gram history
-};
-
-/// The sparse attention's shapes of a card that holds `g`: its key/value heads and the query heads that read them.
-qk::QsaShapes card_shapes(const Geometry& g) { return qk::qsa_shapes(kKvHeads / g.n_head_kv); }
-
-Dims dims_of(const Geometry& g, int64_t context) {
-    const qk::QsaShapes s = card_shapes(g);
-    Dims d;
-    d.cells = (context + s.page_size - 1) / s.page_size * s.page_size;
-    d.pooled_rows = d.cells / s.idx_block + 2;
-    d.max_blocks = d.cells / s.idx_block + 2;
-    d.cap = qk::qsa_selection_width(qk::kTopkMaxCells, s);
-    for (int l = 0; l < g.n_layers; ++l) (g.is_qsa(l) ? d.n_qsa : d.n_gdn)++;
-    d.gdn_floats = (uint64_t) g.ssm_state * g.ssm_v_heads * g.ssm_state + (uint64_t) g.conv_channels() * (g.ssm_conv - 1);
-    d.hist_floats = (uint64_t) NG_HIST * NG_HC_DIM;
-    return d;
-}
 
 /// A session's device memory: the conversation's state, then a window's scratch.
 struct Bufs {
