@@ -187,6 +187,15 @@ model::Result QwenModel::plan(const model::LoadRequest& req, core::LoadPlan& rea
     if (model::Result r = place_i8(file, reads, on_card); !r.ok()) return r;
     if (model::Result r = place_experts(file, reads, on_card); !r.ok()) return r;
     cudaSetDevice(device_);
+    // the drafter on the first card, with the head's rows the second card scores
+    if (req.spec >= 2) {
+        if (model::Result r = dflash2_plan(pack_, reads, file, device_, drafter_); !r.ok()) return r;
+        on_card[0] += drafter_->bytes();
+        if (cards_ == 2) {
+            const int V = pack_.head.out, split = head_split();
+            if (model::Result r = place_head(device_, file, reads, split, V - split, draft_head_, on_card[0]); !r.ok()) return r;
+        }
+    }
 
     // the n-gram table in page-locked host memory, read with the rest and pinned with a mapped alias the window's gather
     // reads; the hash's constants as the meta states them
@@ -211,8 +220,9 @@ model::Result QwenModel::plan(const model::LoadRequest& req, core::LoadPlan& rea
     if (want < 1024 || (g.context_length > 0 && want > g.context_length))
         return fail("--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length));
     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
-    const uint64_t need = session_bytes(card_geo_, want) * n_sess + kCardSpare;
     for (int c = 0; c < cards_; ++c) {
+        const uint64_t drafter = c == 0 && drafter_ ? dflash2_session_bytes(*drafter_) : 0;
+        const uint64_t need = (session_bytes(card_geo_, want) + drafter) * n_sess + kCardSpare;
         size_t free_b = 0, total_b = 0;
         cudaSetDevice(card_dev_[c]);
         cudaMemGetInfo(&free_b, &total_b);
@@ -257,36 +267,11 @@ model::Result QwenModel::place_card(int c, int file, core::LoadPlan& reads, cons
     };
     if (model::Result r = section("hc_fp8", fp8_base_[c]); !r.ok()) return r;
 
-    // the head: each card scores half the vocabulary from a plane of its rows (codes, then scales)
+    // the head: each card scores half the vocabulary from a plane of its rows
     {
-        const HeadMatrix& h = pack_.head;
-        const int N = h.in, V = h.out;
-        const int split = cards_ == 1 ? V : (V / 2 + 255) / 256 * 256;
-        const int first = c == 0 ? 0 : split, rows = c == 0 ? split : V - split;
-        // a row's bytes; the int4 plane keeps its rows in blocks of 32, and the split (a multiple of 256) falls between
-        const bool i4 = h.bits == 4;
-        const uint64_t row_codes = i4 ? (uint64_t) N / 2 : (uint64_t) N, row_scales = i4 ? (uint64_t) N / 32 * 2 : 4;
-        const uint64_t codes = rows * row_codes, scales = rows * row_scales;
-        const uint64_t scales_at = i4 ? codes : (codes + 15) & ~uint64_t(15);
-        const size_t plane_bytes = i4 ? qk::w4a8_plane_bytes(rows, N) : qk::w8a8_plane_bytes(rows, N);
-        uint8_t* plane = device_buf(plane_bytes);
-        if (!plane) return fail("out of device memory for the head" + on);
-        const std::pair<uint64_t, uint64_t> parts[2] = {{h.codes + first * row_codes, codes},
-                                                        {h.scales + first * row_scales, scales}};
-        for (int i = 0; i < 2; ++i) {
-            core::LoadItem it;
-            it.file = file;
-            it.off = parts[i].first;
-            it.bytes = parts[i].second;
-            it.dev = plane + (i == 0 ? 0 : scales_at);
-            it.device = dev;
-            reads.add(it);
-        }
-        on_card += plane_bytes;
-        head_[c].plane = plane;
-        head_[c].in = N;
-        head_[c].out = rows;
-        head_[c].bits = h.bits;
+        const int V = pack_.head.out, split = head_split();
+        if (model::Result r = place_head(dev, file, reads, c == 0 ? 0 : split, c == 0 ? split : V - split, head_[c], on_card); !r.ok())
+            return r;
     }
 
     // the dense pool: every row its index places (the projections' rows are their int8 copies')
@@ -308,6 +293,41 @@ model::Result QwenModel::place_card(int c, int file, core::LoadPlan& reads, cons
     it.device = dev;
     reads.add(it);
     on_card += pack_.token_embd.bytes;
+    return {};
+}
+
+int QwenModel::head_split() const {
+    const int V = pack_.head.out;
+    return cards_ == 1 ? V : (V / 2 + 255) / 256 * 256;
+}
+
+model::Result QwenModel::place_head(int dev, int file, core::LoadPlan& reads, int first, int rows, HeadDev& out, uint64_t& on_card) {
+    const HeadMatrix& h = pack_.head;
+    const int N = h.in;
+    // a plane of the rows [first, first + rows): codes, then scales; the int4 plane keeps its rows in blocks of 32, and a
+    // split (a multiple of 256) falls between them
+    const bool i4 = h.bits == 4;
+    const uint64_t row_codes = i4 ? (uint64_t) N / 2 : (uint64_t) N, row_scales = i4 ? (uint64_t) N / 32 * 2 : 4;
+    const uint64_t codes = rows * row_codes, scales = rows * row_scales;
+    const uint64_t scales_at = i4 ? codes : (codes + 15) & ~uint64_t(15);
+    const size_t plane_bytes = i4 ? qk::w4a8_plane_bytes(rows, N) : qk::w8a8_plane_bytes(rows, N);
+    uint8_t* plane = device_buf(plane_bytes);
+    if (!plane) return fail("out of device memory for the head on CUDA" + std::to_string(dev));
+    const std::pair<uint64_t, uint64_t> parts[2] = {{h.codes + first * row_codes, codes}, {h.scales + first * row_scales, scales}};
+    for (int i = 0; i < 2; ++i) {
+        core::LoadItem it;
+        it.file = file;
+        it.off = parts[i].first;
+        it.bytes = parts[i].second;
+        it.dev = plane + (i == 0 ? 0 : scales_at);
+        it.device = dev;
+        reads.add(it);
+    }
+    on_card += plane_bytes;
+    out.plane = plane;
+    out.in = N;
+    out.out = rows;
+    out.bits = h.bits;
     return {};
 }
 
@@ -644,6 +664,25 @@ model::Result QwenModel::attach(const model::LoadRequest&, std::vector<std::uniq
     std::string why;
     if (!ple_table_.host_view(v) || !ple_dev_get(v, ple_consts_, ple_dev_, why))
         return fail("the card cannot read the n-gram table in host memory" + (why.empty() ? std::string() : ": " + why));
+    if (drafter_) {   // the drafter reads the target's head (both halves on the first card) and embedding
+        DraftHead h;
+        h.bits = head_[0].bits;
+        h.plane[0] = head_[0].plane;
+        h.rows[0] = head_[0].out;
+        h.parts = 1;
+        if (cards_ == 2) {
+            h.plane[1] = draft_head_.plane;
+            h.first[1] = head_split();
+            h.rows[1] = draft_head_.out;
+            h.parts = 2;
+        }
+        const core::OnDevice on(device_);
+        cudaStream_t s = nullptr;
+        if (cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking) != cudaSuccess) return fail("cannot make a stream to finish the drafter");
+        const model::Result r = drafter_->finish(h, embd_[0], s);
+        cudaStreamDestroy(s);
+        if (!r.ok()) return r;
+    }
     return {};
 }
 

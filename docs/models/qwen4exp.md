@@ -1,8 +1,8 @@
 # Qwen4-35B-A3B
 
 Qwen's Qwen4-35B-A3B (architecture id `qwen4exp`), built with `-DGRANITE_MODELS=qwen4exp` or `all`
-([building](../building.md#models-in-the-build)). It is experimental: one card or two in tensor parallel, no drafter
-yet, the prompt read in windows of 8 rows. What granite supports: [models](index.md).
+([building](../building.md#models-in-the-build)). It is experimental: one card or two in tensor parallel, the pack's
+DFlash 2 drafter on the first card, the prompt read in windows of 8 rows. What granite supports: [models](index.md).
 
 ## Pack
 
@@ -18,7 +18,7 @@ One file, `Qwen4-35B-A3B-NVFP4.granite` (34.4 GB), Basalt's `Qwen4-35B-A3B-NVFP4
 | `head_i8` | 0.5 | output head, int8 rows |
 | `hc_fp8` | 0.3 | hyper-connection low-rank matrices, E4M3 with BF16 row scales |
 | `dense` | 0.1 | norms, gates, router and small matrices, BF16 and F32 |
-| `dflash2`, `mtp/*` | 0.8 | the DFlash 2 and MTP drafters (not run yet) |
+| `dflash2`, `mtp/*` | 0.8 | the DFlash 2 drafter ([drafting](#drafting)) and the MTP drafter (not run) |
 | `vision/*` | 0.9 | vision encoder (not run) |
 
 `tools/convert/gptq_pack.py --pack IN.granite --checkpoint DIR --out OUT.granite` writes the pack again with the routed
@@ -38,8 +38,9 @@ hashed from the token and its two predecessors. 256 routed experts, top 8, and a
 
 The weights take 19.4 GiB of the card. The n-gram table stays in RAM (10.7 GiB, page-locked), read by the card through its
 mapping, 16 rows a token a layer. `--max-context` defaults to 8,192. With the int4 head an RTX 3090 that drives no display
-holds the full 262,144 the model takes, and one that drives a desktop 253,952. With `head_i8` (0.2 GiB more) the full
-context needs 70 MiB more than an RTX 3090 leaves.
+holds the full 262,144 the model takes with `--spec 0`, and one that drives a desktop 253,952. With `head_i8` (0.2 GiB
+more) the full context needs 70 MiB more than an RTX 3090 leaves. The drafter takes 0.5 GiB of weights and its session's
+rings and scratch on the first card: with it, one RTX 3090 that drives no display holds 221,184.
 
 `--kv` takes `int8` only, the form the attention kernels read.
 
@@ -52,7 +53,27 @@ the hyper-connections, the router and the embeddings run whole on both, so both 
 layer's mixer and after every FFN each card sends its part of the block's output to the other, and the next
 hyper-connection read adds the two parts, so both cards hold the same bits of the residual streams. Each card scores its
 half of the vocabulary; the second card's logits are copied to the first, which draws. The weights take 10.2 GiB of each
-card and the full 262,144 context fits.
+card and the full 262,144 context fits, drafter included (it holds a copy of the second card's head rows).
+
+## Drafting
+
+On when the pack has its `dflash2` section; `--spec 0` turns it off and `--spec N` caps the window (default 8: the last
+accepted token and seven drafts). The drafter runs on the first card, beside the target, whatever the cards:
+
+- **Context.** Every forward row leaves the first hyper-connection read of layers 20, 24, 28, 32 and 36 (the five layers
+  after the drafter's targets) in a tap; after the last one, on a stream of its own, `fc` over the five, a norm, and each
+  draft layer's keys (normed per head, rotated) and values go to its ring of 2,112 cells. Rejected rows are written too:
+  the next block or window at those positions overwrites them.
+- **Block.** The anchor's embedding and seven mask rows through five dense layers, each half (attention, MLP) between two
+  dynamic two-tap convolutions; causal attention over the ring's last 2,048 positions and the block's own rows.
+- **Drafts.** The target's head over the seven rows (every token; on two cards both halves are on the first), each row's 16
+  likeliest, and the pack's candidate selector, which walks one path from the anchor by log probability plus a low-rank pair
+  score. Each draft carries its chance, which the draft policy reads to pick the window
+  (`include/granite/spec/draft_policy.hpp`).
+
+The block's products are the pack's Q8_0 (or BF16 rounded to Q8_0) rounded once more to NVFP4 planes at load, the context's
+projections stay Q8_0, and the convolutions, norms, attention and selector run in fp32. The target checks every draft:
+greedy output is plain decoding's, bit for bit, on one card and on two. `--draft-log FILE` writes one line a window.
 
 ## Chat, thinking and tools
 
@@ -72,11 +93,14 @@ markup quoted in a message stays text.
 
 ## Limits
 
-- The drafters, prompt skip, conversation checkpoints and images are not built.
+- The MTP drafter, prompt skip, conversation checkpoints and images are not built. A sampled window keeps a draft only
+  when its own draw is the draft's token.
 - The prompt runs through the decode kernels, 8 rows a window.
 
 ## Speed
 
-RTX 3090s at 270 W, the pack `gptq_pack.py` writes (Q4_0 experts, int4 head), `--kv int8`, no drafter, 512 tokens after
-a short prompt: 167 tok/s decode on one card (6.0 ms a token) and 223 tok/s on two (4.5 ms). A 4k prompt reads at about
-700 tok/s on one card and 930 on two.
+RTX 3090s at 270 W, the pack `gptq_pack.py` writes (Q4_0 experts, int4 head), `--kv int8`, 512 greedy tokens after a
+short chat prompt: 169 tok/s decode on one card with `--spec 0` (5.9 ms a token) and 224 on two (4.5 ms). With the drafter
+in fixed windows of eight (the CLI's), 220 tok/s on one card (2.86 tokens a window: 11.9 ms to verify, 1.1 ms to draft)
+and 328 on two (3.35 tokens a window: 9.1 ms and 1.1 ms). A 4k prompt reads at about 700 tok/s on one card and 930 on
+two.

@@ -69,7 +69,8 @@ constexpr int kTypeQ8_0 = 8;
 constexpr int kStageSlots = 8;                  // staging slots in flight before the host waits for the oldest
 
 // One window's device inputs, written by the host in one copy: the tokens, the attention steps, the rotary positions,
-// the n-gram predecessors of the first row, and the commit's kept rows and their cells.
+// the n-gram predecessors of the first row, the rows' positions on three axes (the drafter's context), and the commit's
+// kept rows and their cells.
 enum : int {
     kStTok = 0,
     kStStep = kStTok + kMaxRows,
@@ -77,7 +78,8 @@ enum : int {
     kStPosK = kStPosQ + kMaxRows * kA3b.heads,
     kStPosI = kStPosK + kMaxRows * kKvHeads,
     kStPrev = kStPosI + kMaxRows * kIdxHeads,
-    kStKeep = kStPrev + 2,
+    kStPos3 = kStPrev + 2,
+    kStKeep = kStPos3 + 3 * kMaxRows,
     kStCell = kStKeep + 1,
     kStWords = kStCell + kMaxRows,
 };
@@ -252,6 +254,10 @@ public:
             if (lane_[c].s) cudaStreamSynchronize(lane_[c].s);
         }
         graphs_.clear();
+        if (df_) {
+            core::OnDevice on(lane_[0].device);
+            df_.reset();
+        }
         for (int c = 0; c < n_; ++c) {
             Lane& k = lane_[c];
             core::OnDevice on(k.device);
@@ -352,6 +358,11 @@ public:
             err = "the attention kernels do not take these KV pools";
             return false;
         }
+        if (const Dflash2Weights* w = m_.drafter()) {
+            core::OnDevice on(lane_[0].device);
+            df_ = std::make_unique<Dflash2Hook>();
+            if (!df_->init(w, err)) return false;
+        }
         return true;
     }
 
@@ -366,6 +377,7 @@ public:
         } catch (const std::exception& e) {
             return fail(e.what());
         }
+        if (df_) df_->note(r.pos, T);
         hold(r.tokens, T, r.pos);
         head_rows_ = T;
         std::string err;
@@ -395,6 +407,7 @@ public:
                 const int T = std::min(kMaxRows, r.n_tokens - done);
                 stage(r.tokens + done, T, r.pos + done);
                 forward(T, false);
+                if (df_) df_->note(r.pos + done, T);
                 hold(r.tokens + done, T, r.pos + done);
                 commit(T);
                 done += T;
@@ -412,8 +425,21 @@ public:
         return {};
     }
 
-    int max_window() const override { return kMaxRows; }
+    // the drafter's block capped by --spec; without one, the windows the prompt-lookup drafts fill
+    int max_window() const override { return df_ ? std::clamp(m_.flags().spec, 1, kMaxRows) : kMaxRows; }
     bool copy_drafts() const override { return true; }
+
+    model::Result draft_begin(int32_t anchor, int64_t pos, int n) override {
+        if (!df_) return {model::Status::NotImplemented, "this start has no drafter"};
+        core::OnDevice on(lane_[0].device);
+        return df_->draft_begin(anchor, pos, n, lane_[0].s);
+    }
+    model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed&) override {
+        n = 0;
+        if (!df_) return {model::Status::NotImplemented, "this start has no drafter"};
+        core::OnDevice on(lane_[0].device);
+        return df_->draft_end(ids, conf, max_n, n, lane_[0].s);
+    }
     int64_t kv_bytes() const override { return (int64_t) d_.n_qsa * d_.cells * (int64_t) qk::kv_q8_bytes_per_cell(shapes_); }
     int64_t disk_min_tokens() const override { return 8192; }
 
@@ -466,7 +492,7 @@ public:
 
     std::string info_words() const override {
         return "kv=int8 window=" + std::to_string(kMaxRows) + " cards=" + std::to_string(n_) +
-               " session_mib=" + std::to_string(session_bytes(g_, ctx_) >> 20);
+               " session_mib=" + std::to_string(session_bytes(g_, ctx_) >> 20) + (df_ ? " drafter=dflash2" : "");
     }
 
 private:
@@ -524,6 +550,8 @@ private:
         }
         h[kStPrev] = prev_[0];
         h[kStPrev + 1] = prev_[1];
+        for (int t = 0; t < T; ++t)
+            for (int j = 0; j < 3; ++j) h[kStPos3 + 3 * t + j] = (int32_t) (pos + t);
         for (int c = 0; c < n_; ++c) {
             Lane& k = lane_[c];
             core::OnDevice on(k.device);
@@ -965,6 +993,7 @@ private:
                     if (half == 0) read(c, w.hc[0], T, pending, b.inj2, b.inj, b.mixed, b.xq);
                     else read(c, w.hc[1], T, true, b.inj, b.inj2, b.mixed, b.xq);
                 }
+                if (half == 0 && df_) tap(l, T);
                 for (int c = 0; c < n_; ++c) {
                     core::OnDevice on(lane_[c].device);
                     if (half == 1) ffn(c, l, T, parity, head);
@@ -975,7 +1004,10 @@ private:
             pending = true;
         }
         if (cudaError_t e = cudaGetLastError(); e != cudaSuccess) throw std::runtime_error(std::string("a launch failed: ") + cudaGetErrorString(e));
-        if (!head) return;
+        if (!head) {
+            join_drafter();
+            return;
+        }
         // each card scores its rows of the vocabulary; the second card's land in the first card's logits by one copy
         for (int c = 0; c < n_; ++c) {
             const Lane& k = lane_[c];
@@ -1004,7 +1036,28 @@ private:
                 throw std::runtime_error("the head's wait on the second card failed");
             }
         }
+        join_drafter();
         if (cudaError_t e = cudaGetLastError(); e != cudaSuccess) throw std::runtime_error(std::string("a launch failed: ") + cudaGetErrorString(e));
+    }
+
+    /// The drafter's tap: the first card's rows of layer l's first read, when l is one it reads; after the last, the rows'
+    /// context forks onto the drafter's stream (the window's rows, accepted or not: a later window overwrites the rest).
+    void tap(int l, int T) {
+        const int slot = df_->slot_of_layer(l);
+        if (slot < 0) return;
+        const Lane& k = lane_[0];
+        core::OnDevice on(k.device);
+        const size_t row = (size_t) g_.n_embd * 4;
+        if (cudaMemcpy2DAsync(df_->tap() + (size_t) slot * g_.n_embd, (size_t) df_->tap_ld() * 4, k.b.mixed, row, row, (size_t) T,
+                              cudaMemcpyDeviceToDevice, k.s) != cudaSuccess)
+            throw std::runtime_error("the drafter's tap failed");
+        if (l == df_->last_tap_layer()) df_->commit(k.b.stage + kStPos3, T, k.s);
+    }
+    /// The window's stream waits for the drafter's commit.
+    void join_drafter() {
+        if (!df_) return;
+        core::OnDevice on(lane_[0].device);
+        df_->join(lane_[0].s);
     }
 
     // The draws of rows first .. first+n of the last window, queued on the first card; the host array they land in once
@@ -1056,6 +1109,7 @@ private:
     bk::NativeExpertLayout L_;
     std::vector<int> of_;                  // layer -> its index among the GDN or the sparse-attention layers
     Lane lane_[2];
+    std::unique_ptr<Dflash2Hook> df_;      // the drafter's tap, context and block (a start with one)
     core::PairWords words_;
     uint64_t xc_ = 0;                      // exchanges queued: their parity picks the receive buffers
     std::map<int, core::CapturedGraph> graphs_;   // the forward by window shape (rows, head)

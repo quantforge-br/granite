@@ -5,8 +5,10 @@
 #include "granite/model/flags.hpp"
 #include "granite/program/options.hpp"
 #include "granite/program/qwen_forms.hpp"
+#include "models/qwen4exp/dflash2.hpp"
 #include "models/qwen4exp/meta.hpp"
 #include "models/qwen4exp/model.hpp"
+#include "models/qwen4exp/pack.hpp"
 
 namespace granite::models::qwen4exp {
 namespace {
@@ -27,18 +29,27 @@ public:
     const char* community_kv() const override { return "int8"; }
     model::TokenNames token_names() const override { return program::qwen_token_names(); }
 
-    // --kv: the attention caches are int8, the only form
+    // --kv: the attention caches are int8, the only form; --spec, --draft-log: the drafter's
     bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int&) const override {
         if (a == "--kv") {
             o.kv = args.next("--kv");
             return true;
         }
-        return false;
+        return a != "--drafter" && model::parse_draft_flag(a, args, o);
     }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (!o.kv.empty() && o.kv != "int8") {
             granite::log::error("granite qwen4exp", "--kv %s: the attention caches are int8", o.kv.c_str());
             return 2;
+        }
+        // the pack's drafter makes a whole block unless --spec caps the window or turns it off
+        Pack p;
+        std::string err;
+        const bool present = !o.model.empty() && open_pack(o.model, p, err) && p.dflash2.present;
+        if (!o.spec_given) o.spec = present ? kDfBlock : 0;
+        if (o.spec >= 2 && !present) {
+            granite::log::warn("granite qwen4exp", "--spec %d off: the pack has no DFlash 2 drafter", o.spec);
+            o.spec = 0;
         }
         return std::nullopt;
     }

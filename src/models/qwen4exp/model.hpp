@@ -14,6 +14,7 @@
 #include "granite/kernels/expert_halves.hpp"
 #include "granite/model/adapter.hpp"
 #include "granite/models/qwen4exp/kernels/ple_dev.hpp"
+#include "models/qwen4exp/dflash2.hpp"
 #include "models/qwen4exp/ngram.hpp"
 #include "models/qwen4exp/pack.hpp"
 
@@ -108,6 +109,8 @@ public:
     /// The n-gram table as a card reads it (set once the load has pinned it); one mapping serves both cards.
     const PleDev& ple_dev() const { return ple_dev_; }
     int device() const { return device_; }
+    /// The DFlash 2 drafter on the first card (a start with --spec 2 or more), or null.
+    const Dflash2Weights* drafter() const { return drafter_.get(); }
     int sessions() const { return flags_.sessions > 0 ? flags_.sessions : 1; }
     const model::LoadRequest& flags() const { return flags_; }
 
@@ -122,6 +125,9 @@ private:
 
     uint8_t* device_buf(uint64_t bytes);
     void plan_cards(const model::LoadRequest& req);
+    /// The vocabulary row the second card's half of the head starts at (the vocabulary on one card).
+    int head_split() const;
+    model::Result place_head(int dev, int file, core::LoadPlan& reads, int first, int rows, HeadDev& out, uint64_t& on_card);
     model::Result place_card(int card, int file, core::LoadPlan& reads, const std::set<std::string>& skip, uint64_t& on_card);
     model::Result place_i8(int file, core::LoadPlan& reads, uint64_t (&on_card)[2]);
     model::Result place_experts(int file, core::LoadPlan& reads, uint64_t (&on_card)[2]);
@@ -151,6 +157,8 @@ private:
     std::vector<LayerWeights> layers_[2];
     HcWeights head_hc_[2];
     HeadDev head_[2];
+    HeadDev draft_head_;                ///< with a drafter on two cards: the second card's head rows, on the first
+    std::unique_ptr<Dflash2Weights> drafter_;
     PleWeights ple_[2];
 };
 
