@@ -24,8 +24,8 @@ One file, `Qwen4-35B-A3B-NVFP4.granite` (34.4 GB), Basalt's `Qwen4-35B-A3B-NVFP4
 `tools/convert/gptq_pack.py --pack IN.granite --checkpoint DIR --out OUT.granite` writes the pack again with the routed
 experts and the output head of a GPTQ checkpoint (int4, symmetric, group 32, no act-order): the experts as Q4_0, each
 group's codes and fp16 scale moved into a block unchanged, at NVFP4's size; the head as `head_i4` (0.27 GiB) in place of
-`head_i8`, the same codes and scales with its rows in blocks of 32. Both are the checkpoint's values exactly. Every other
-section is copied byte for byte. This is the pack to run, written from the AutoRound checkpoint
+`head_i8`, the same codes and scales with its rows in blocks of 32. Both are the checkpoint's values exactly. Every
+other section is copied byte for byte. This is the pack to run, written from the AutoRound checkpoint
 `Qwen4-35B-A3B-AutoRound-W4G32-SM86-Fast`: against that checkpoint served by vLLM, the NVFP4 experts read Danish prose
 about 1.9% worse in perplexity, the GPTQ pack within noise in English, Danish and code.
 
@@ -37,27 +37,28 @@ and checks it against the SHA-256 in the file's table.
 40 layers: 30 Gated DeltaNet layers and 10 sparse-attention (QSA) layers, each QSA layer's lightning indexer picking the
 blocks of the int8 cache a query reads. Four hyper-connection streams carry the residual; a layer reads them through a
 low-rank mix and writes back with a gate. Every layer adds a per-layer n-gram embedding: sixteen rows of the table,
-hashed from the token and its two predecessors. 256 routed experts, top 8, and a gated shared expert; vocabulary 248,320.
+hashed from the token and its two predecessors. 256 routed experts, top 8, and a gated shared expert; vocabulary
+248,320.
 
 ## Memory
 
-The weights take 19.4 GiB of the card. The n-gram table stays in RAM (10.7 GiB, page-locked), read by the card through its
-mapping, 16 rows a token a layer. `--max-context` defaults to 8,192. With the int4 head an RTX 3090 that drives no display
-holds the full 262,144 the model takes with `--spec 0`, and one that drives a desktop 253,952. With `head_i8` (0.2 GiB
-more) the full context needs 70 MiB more than an RTX 3090 leaves. The drafter takes 0.5 GiB of weights and its session's
-rings and scratch on the first card. The [prompt path](#prompts) takes 0.62 GiB of each card (0.77 with the drafter's tap)
-on one card, 0.52 and 0.45 on two. One RTX 3090 that drives no display holds 217,088 with `--spec 0` and 151,552 with
-the drafter.
+The weights take 19.4 GiB of the card. The n-gram table stays in RAM (10.7 GiB, page-locked), read by the card through
+its mapping, 16 rows a token a layer. `--max-context` defaults to 8,192. With the int4 head an RTX 3090 that drives no
+display holds the full 262,144 the model takes with `--spec 0`, and one that drives a desktop 253,952. With `head_i8`
+(0.2 GiB more) the full context needs 70 MiB more than an RTX 3090 leaves. The drafter takes 0.5 GiB of weights and its
+session's rings and scratch on the first card. The [prompt path](#prompts) takes 0.62 GiB of each card (0.77 with the
+drafter's tap) on one card, 0.52 and 0.45 on two. One RTX 3090 that drives no display holds 217,088 with `--spec 0` and
+151,552 with the drafter.
 
 `--kv` takes `int8` only, the form the attention kernels read.
 
 ## Two cards
 
-`--gpu 0,1` on two alike cards with peer-to-peer access runs the model tensor parallel. Each card holds half the heads of
-every Gated DeltaNet layer, one key/value head of every sparse-attention layer with the query heads that read it (and that
-head's cache), half the rows of every expert and of the shared expert, and half the vocabulary of the head; the indexer,
-the hyper-connections, the router and the embeddings run whole on both, so both cards select the same cells. After every
-layer's mixer and after every FFN each card sends its part of the block's output to the other, and the next
+`--gpu 0,1` on two alike cards with peer-to-peer access runs the model tensor parallel. Each card holds half the heads
+of every Gated DeltaNet layer, one key/value head of every sparse-attention layer with the query heads that read it (and
+that head's cache), half the rows of every expert and of the shared expert, and half the vocabulary of the head; the
+indexer, the hyper-connections, the router and the embeddings run whole on both, so both cards select the same cells.
+After every layer's mixer and after every FFN each card sends its part of the block's output to the other, and the next
 hyper-connection read adds the two parts, so both cards hold the same bits of the residual streams. Each card scores its
 half of the vocabulary; the second card's logits are copied to the first, which draws. The weights take 10.2 GiB of each
 card and the full 262,144 context fits, drafter included (it holds a copy of the second card's head rows). Two named
@@ -76,15 +77,16 @@ sorted by expert, on a grid of only the tiles that hold rows; the indexer's bloc
 (queries and keys rounded to BF16, so a near-tie can select differently); the top-k and the indexer append are the
 decode kernels over the chunk's queries; the attention takes eight adjacent rows a block over the union of their
 selected 4-cell blocks, each block's keys and values expanded once for the eight and a cell masked for the rows that did
-not select it, so a row's softmax runs over its neighbours' stages and its bits depend on their selections. With two cards each card reads the hyper-connections of half the
-rows, from the n-gram embedding's layer on (the reads before it and the embedding take every row on both): a half's
-inputs cross to the other card before its mixer or FFN, and each card sends the other the parts of the other's rows and
-adds the other's parts of its own, in FP32. A chunk of 1,024 rows or more runs each half as two slices in row order,
-every slice read before any is mixed, so the copies run on a copy stream under the other slice's work. A row's
-hyper-connection arithmetic is the same wherever it runs: those bits are one card's reading every row in one call. The state a chunk
-leaves differs from the windows' only by those products' rounding: teacher-forced perplexity after a 4,500-token prompt
-read either way agrees within 0.2% (17,988 rows), and the rows' log probabilities differ as much as one card's from two
-cards'. The drafter's context takes only the request's rows its window still reads once the last is read.
+not select it, so a row's softmax runs over its neighbours' stages and its bits depend on their selections. With two
+cards each card reads the hyper-connections of half the rows, from the n-gram embedding's layer on (the reads before it
+and the embedding take every row on both): a half's inputs cross to the other card before its mixer or FFN, and each
+card sends the other the parts of the other's rows and adds the other's parts of its own, in FP32. A chunk of 1,024 rows
+or more runs each half as two slices in row order, every slice read before any is mixed, so the copies run on a copy
+stream under the other slice's work. A row's hyper-connection arithmetic is the same wherever it runs: those bits are
+one card's reading every row in one call. The state a chunk leaves differs from the windows' only by those products'
+rounding: teacher-forced perplexity after a 4,500-token prompt read either way agrees within 0.2% (17,988 rows), and the
+rows' log probabilities differ as much as one card's from two cards'. The drafter's context takes only the request's
+rows its window still reads once the last is read.
 
 A served chat keeps checkpoints of what does not rewind (`--prompt-cache`, at the system prompt's and the last turn's
 ends): on every card the Gated DeltaNet states and convolution histories, the n-gram history and each sparse-attention
@@ -99,24 +101,25 @@ On when the pack has its `dflash2` section; `--spec 0` turns it off and `--spec 
 accepted token and seven drafts). The drafter runs on the first card, beside the target, whatever the cards:
 
 - **Context.** Every forward row leaves the first hyper-connection read of layers 20, 24, 28, 32 and 36 (the five layers
-  after the drafter's targets) in a tap; after the last one, on a stream of its own, `fc` over the five, a norm, and each
-  draft layer's keys (normed per head, rotated) and values go to its ring of 2,112 cells. Rejected rows are written too:
-  the next block or window at those positions overwrites them.
-- **Block.** The anchor's embedding and seven mask rows through five dense layers, each half (attention, MLP) between two
-  dynamic two-tap convolutions; causal attention over the ring's last 2,048 positions and the block's own rows.
-- **Drafts.** The target's head over the seven rows (every token; on two cards both halves are on the first), each row's 16
-  likeliest, and the pack's candidate selector, which walks one path from the anchor by log probability plus a low-rank pair
-  score. Each draft carries its chance, which the draft policy reads to pick the window
+  after the drafter's targets) in a tap; after the last one, on a stream of its own, `fc` over the five, a norm, and
+  each draft layer's keys (normed per head, rotated) and values go to its ring of 2,112 cells. Rejected rows are written
+  too: the next block or window at those positions overwrites them.
+- **Block.** The anchor's embedding and seven mask rows through five dense layers, each half (attention, MLP) between
+  two dynamic two-tap convolutions; causal attention over the ring's last 2,048 positions and the block's own rows.
+- **Drafts.** The target's head over the seven rows (every token; on two cards both halves are on the first), each row's
+  16 likeliest, and the pack's candidate selector, which walks one path from the anchor by log probability plus a
+  low-rank pair score. Each draft carries its chance, which the draft policy reads to pick the window
   (`include/granite/spec/draft_policy.hpp`).
 
-The block's products are the pack's Q8_0 (or BF16 rounded to Q8_0) rounded once more to NVFP4 planes at load, the context's
-projections stay Q8_0, and the convolutions, norms, attention and selector run in fp32. The target checks every draft:
-greedy output is plain decoding's, bit for bit, on one card and on two. `--draft-log FILE` writes one line a window.
+The block's products are the pack's Q8_0 (or BF16 rounded to Q8_0) rounded once more to NVFP4 planes at load, the
+context's projections stay Q8_0, and the convolutions, norms, attention and selector run in fp32. The target checks
+every draft: greedy output is plain decoding's, bit for bit, on one card and on two. `--draft-log FILE` writes one line
+a window.
 
 ## Chat, thinking and tools
 
-The prompt is Qwen4's own encoder, not a Jinja template: compact thinking (`<think>...</think>` with no blank lines), the
-effort in the system turn, tool results in a `tool` turn. Thinking is on by default; `enable_thinking: false`,
+The prompt is Qwen4's own encoder, not a Jinja template: compact thinking (`<think>...</think>` with no blank lines),
+the effort in the system turn, tool results in a `tool` turn. Thinking is on by default; `enable_thinking: false`,
 `chat_template_kwargs.thinking: false` or an effort of `none` turns it off.
 
 | Client effort | The encoder's level |
@@ -126,8 +129,8 @@ effort in the system turn, tool results in a `tool` turn. Thinking is on by defa
 | `medium`, `high` | `high` |
 | `xhigh`, `max` | `xhigh` |
 
-Tool calls are `<tool_call><function=NAME><parameter=KEY>...` blocks, Qwen3.5's form; only the control token opens one, so
-markup quoted in a message stays text.
+Tool calls are `<tool_call><function=NAME><parameter=KEY>...` blocks, Qwen3.5's form; only the control token opens one,
+so markup quoted in a message stays text.
 
 ## Limits
 
@@ -138,8 +141,8 @@ markup quoted in a message stays text.
 ## Speed
 
 RTX 3090s at 270 W, the pack `gptq_pack.py` writes (Q4_0 experts, int4 head), `--kv int8`, 512 greedy tokens after a
-short chat prompt: 169 tok/s decode on one card with `--spec 0` (5.9 ms a token) and 224 on two (4.5 ms). With the drafter
-in fixed windows of eight (the CLI's), 220 tok/s on one card (2.86 tokens a window: 11.9 ms to verify, 1.1 ms to draft)
-and 328 on two (3.35 tokens a window: 9.1 ms and 1.1 ms). A 6k prompt reads at about 6,000 tok/s on one card and 9,900
-on two; a 32k prompt at 9,500 on two (`--max-context 262144`). Through model-loader's proxy, the next turn of a 32k chat
-answers in about 75 ms.
+short chat prompt: 169 tok/s decode on one card with `--spec 0` (5.9 ms a token) and 224 on two (4.5 ms). With the
+drafter in fixed windows of eight (the CLI's), 220 tok/s on one card (2.86 tokens a window: 11.9 ms to verify, 1.1 ms to
+draft) and 328 on two (3.35 tokens a window: 9.1 ms and 1.1 ms). A 6k prompt reads at about 6,000 tok/s on one card and
+9,900 on two; a 32k prompt at 9,500 on two (`--max-context 262144`). Through model-loader's proxy, the next turn of a
+32k chat answers in about 75 ms.
