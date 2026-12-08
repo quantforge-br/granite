@@ -59,6 +59,12 @@ __device__ __forceinline__ float warp_max(float value) {
     for (int mask = 16; mask; mask >>= 1) value = fmaxf(value, __shfl_xor_sync(0xffffffffu, value, mask, 32));
     return value;
 }
+// a float's order as an unsigned key: a < b exactly when order_key(a) < order_key(b), for every value but NaN
+__device__ __forceinline__ unsigned order_key(float v) {
+    const unsigned b = __float_as_uint(v);
+    return (b & 0x80000000u) ? ~b : b | 0x80000000u;
+}
+__device__ __forceinline__ float order_value(unsigned k) { return __uint_as_float((k & 0x80000000u) ? k & 0x7FFFFFFFu : ~k); }
 // one token's selection by one warp (`lane` its lane); returns the expert of rank `lane` (lane < KT)
 __device__ __forceinline__ int route_row(const float* __restrict__ logits, int32_t* __restrict__ ids,
                                          float* __restrict__ weights, int lane) {
@@ -91,14 +97,15 @@ __device__ __forceinline__ int route_row(const float* __restrict__ logits, int32
         for (int i = 1; i < REG; ++i) {
             if (values[i] > best) { best = values[i]; expert = lane + i * 32; }
         }
+        // the warp's largest value, and the smallest expert holding it (no -0 here: the values are probabilities)
+        const unsigned key = order_key(best), top = __reduce_max_sync(0xffffffffu, key);
+        expert = (int) __reduce_min_sync(0xffffffffu, key == top ? (unsigned) expert : 0xffffffffu);
+        best = order_value(top);
+        // the pick leaves its lane's values through a mask, not an index: the values stay in registers
+        const unsigned taken = (expert & 31) == lane ? 1u << (expert >> 5) : 0u;
 #pragma unroll
-        for (int mask = 16; mask; mask >>= 1) {
-            const float other = __shfl_xor_sync(0xffffffffu, best, mask, 32);
-            const int other_id = __shfl_xor_sync(0xffffffffu, expert, mask, 32);
-            if (other > best || (other == best && other_id < expert)) { best = other; expert = other_id; }
-        }
+        for (int i = 0; i < REG; ++i) values[i] = (taken >> i) & 1u ? -INFINITY : values[i];
         if ((expert & 31) == lane) {
-            values[expert / 32] = -INFINITY;
             ids[rank] = expert;
             // accumulated by the winning expert's lane, not by output rank: several picks of one lane add in
             // selection order
@@ -141,8 +148,16 @@ __global__ void route_plan1(const float* __restrict__ logits, int32_t* __restric
     // the dependents are let in here: the experts' blocks wait for this plan in their own pdl_wait
     pdl_launch_dependents();
     const int lane = (int) threadIdx.x;
+    int32_t res[REG];   // the residency of the lane's experts, read beside the logits
+#pragma unroll
+    for (int i = 0; i < REG; ++i) res[i] = lane + 32 * i < p.n_expert ? p.res[lane + 32 * i] : -1;
     const int expert = route_row(logits, ids, weights, lane);
-    const int32_t slot = lane < KT && expert >= 0 && expert < p.n_expert ? p.res[expert] : -1;
+    int32_t slot = -1;
+#pragma unroll
+    for (int i = 0; i < REG; ++i) {
+        const int32_t r = __shfl_sync(0xffffffffu, res[i], expert & 31);
+        if (lane < KT && (expert >> 5) == i) slot = r;
+    }
     if (__ballot_sync(0xffffffffu, lane < KT && slot < 0) != 0u) {   // an expert not in VRAM: the empty plan, and the host is told
         if (lane == 0) {
             p.plan[0] = 0; p.plan[1] = 0; p.plan[2] = 0;
