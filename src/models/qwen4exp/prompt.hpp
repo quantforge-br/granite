@@ -3,10 +3,11 @@
 // rows leave, to the rounding of the products (int8 rows a token instead of q8_1 blocks, the GDN's chunked recurrence on
 // the tensor cores), so prompt chunks and decode windows continue each other.
 //
-// A chunk runs layer by layer on every card. Each half's output is the card's part of the rows; with two cards each
-// sends its part to the other (a peer copy on its copy stream) and adds the other's, so both hold the same bits of the
-// residual streams. There a chunk of 1,024 rows or more runs each half as two slices in row order, so one slice's
-// parts cross while the other's are computed.
+// A chunk runs layer by layer on every card. Each half's output is the card's part of the rows. With two cards each
+// card reads the hyper-connections of its own half of the rows (every row before the n-gram embedding's layer), the
+// rows' inputs cross before the mixer or the feed-forward, and each card adds the other's parts of its own rows (peer
+// copies on its copy stream). A chunk of 1,024 rows or more runs each half as two slices in row order, so one slice's
+// copies cross while the other slice is read or computed.
 // The routed experts run as MMQ products over the chunk's (row, expert) pairs sorted by expert; the dense matrices on
 // the int8 tensor cores (i8_gemm.hpp), the BF16 ones on the BF16 tensor cores (bf16_gemm.hpp). The drafter takes the
 // chunk's last rows (as many as its window reads), committed a window's rows at a time.

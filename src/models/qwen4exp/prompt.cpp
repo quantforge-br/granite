@@ -231,7 +231,7 @@ public:
             Card& k = card_[c];
             core::OnDevice on(k.device);
             k.mmq.reset();
-            for (cudaEvent_t e : {k.ready, k.sent[0], k.sent[1]})
+            for (cudaEvent_t e : {k.ready, k.sent[0], k.sent[1], k.gathered[0], k.gathered[1]})
                 if (e) cudaEventDestroy(e);
             if (k.copy) cudaStreamDestroy(k.copy);
             if (k.arena) cudaFree(k.arena);
@@ -268,7 +268,9 @@ public:
             if (cudaStreamCreateWithFlags(&k.copy, cudaStreamNonBlocking) != cudaSuccess ||
                 cudaEventCreateWithFlags(&k.ready, cudaEventDisableTiming) != cudaSuccess ||
                 cudaEventCreateWithFlags(&k.sent[0], cudaEventDisableTiming) != cudaSuccess ||
-                cudaEventCreateWithFlags(&k.sent[1], cudaEventDisableTiming) != cudaSuccess) {
+                cudaEventCreateWithFlags(&k.sent[1], cudaEventDisableTiming) != cudaSuccess ||
+                cudaEventCreateWithFlags(&k.gathered[0], cudaEventDisableTiming) != cudaSuccess ||
+                cudaEventCreateWithFlags(&k.gathered[1], cudaEventDisableTiming) != cudaSuccess) {
                 err = "cannot create the prompt's streams" + at;
                 return false;
             }
@@ -302,30 +304,50 @@ public:
         const int ns = n_ > 1 && T_ >= kSplitRows ? 2 : 1;
         const int r0 = ns == 2 ? (T_ / 2) & ~15 : T_;   // the GDN's 16-row chunks start where one call's would
         const Rows slice[2] = {{0, r0}, {r0, T_ - r0}};
+        // With two cards each card reads the hyper-connections of its own rows of a slice, from the n-gram embedding's
+        // layer on: the rows' inputs cross to the other card before the mixer or the feed-forward, and each card adds
+        // only its own rows' parts. The reads before that layer, and the embedding, take every row on both cards (the
+        // embedding's convolution reaches rows back across the cards' rows). A half whose reads are split reads every
+        // slice before any slice's mixer, so a slice's inputs cross while the other slice is read or mixed.
+        const int pl = g.ple_layer;
         bool pending = false;
         for (int l = 0; l < g.n_layers; ++l) {
-            const bool last = l + 1 == g.n_layers;
-            for (int s = 0; s < ns; ++s) {
-                const Rows& r = slice[s];
-                if (pending) receive(1, s, r);
-                bool apply = pending;
-                if (l == g.ple_layer) {
-                    for (int c = 0; c < n_; ++c) ple(c, r, apply);
-                    apply = false;
+            const bool last = l + 1 == g.n_layers, whole = l < pl;
+            // the last layer's output and its feed-forward are read by nothing: the state is what the chunk leaves
+            for (int h = 0; h < (last ? 1 : 2); ++h) {
+                // the pending write: every row's sum where the read (or the n-gram embedding) takes every row
+                const bool fold = h == 1 || pending, fold_whole = h == 0 ? l <= pl : whole;
+                const auto pre = [&](int s) {
+                    const Rows& r = slice[s];
+                    if (fold) receive(1 - h, s, r, fold_whole);
+                    bool apply = fold;
+                    if (h == 0 && l == pl) {
+                        for (int c = 0; c < n_; ++c) ple(c, r, apply);
+                        apply = false;
+                    }
+                    for (int c = 0; c < n_; ++c) read_hc(c, l, h, whole ? r : own(c, r), apply);
+                    if (!whole) share(s, r);
+                };
+                const auto post = [&](int s) {
+                    const Rows& r = slice[s];
+                    if (!whole) take(s);
+                    for (int c = 0; c < n_; ++c) {
+                        if (h == 1) ffn(c, l, r);
+                        else if (g.is_qsa(l)) attention(c, l, r, last);
+                        else gdn(c, l, r, last);
+                    }
+                    if (h == 0) tap(l, r);
+                    if (!last) send(h, s, r, h == 0 ? whole : l + 1 <= pl);
+                };
+                if (whole) {
+                    for (int s = 0; s < ns; ++s) {
+                        pre(s);
+                        post(s);
+                    }
+                } else {
+                    for (int s = 0; s < ns; ++s) pre(s);
+                    for (int s = 0; s < ns; ++s) post(s);
                 }
-                for (int c = 0; c < n_; ++c) read_hc(c, l, 0, r, apply);
-                for (int c = 0; c < n_; ++c) g.is_qsa(l) ? attention(c, l, r, last) : gdn(c, l, r, last);
-                // the last layer's output and its feed-forward are read by nothing: the state is what the chunk leaves
-                if (!last) send(0, s, r);
-            }
-            tap(l);
-            if (last) break;
-            for (int s = 0; s < ns; ++s) {
-                const Rows& r = slice[s];
-                receive(0, s, r);
-                for (int c = 0; c < n_; ++c) read_hc(c, l, 1, r, true);
-                for (int c = 0; c < n_; ++c) ffn(c, l, r);
-                send(1, s, r);
             }
             pending = true;
         }
@@ -348,10 +370,17 @@ private:
         cudaStream_t copy = nullptr;       // the card's parts to the other card
         cudaEvent_t ready = nullptr;       // a slice's part is written
         cudaEvent_t sent[2] = {};          // slice s's part is on the other card
+        cudaEvent_t gathered[2] = {};      // slice s's own rows' inputs are on the other card
         std::unique_ptr<mmq::Context> mmq;
     };
 
     cudaStream_t strm(int c) const { return static_cast<cudaStream_t>(t_->card[c].stream); }
+    /// Card c's own rows of slice r: the first half of them on the first card, the rest on the second.
+    Rows own(int c, const Rows& r) const {
+        if (n_ < 2) return r;
+        const int h = r.n / 2;
+        return c == 0 ? Rows{r.off, h} : Rows{r.off + h, r.n - h};
+    }
     const PromptCard& st(int c) const { return t_->card[c]; }
 
     /// The chunk's tokens, attention steps, rotary positions and the first row's n-gram predecessors on every card.
@@ -410,6 +439,7 @@ private:
     /// Layer l's hyper-connection read of rows r before its mixer (half 0) or its feed-forward (half 1), folding the
     /// pending write.
     void read_hc(int c, int l, int half, const Rows& r, bool apply) {
+        if (r.n == 0) return;
         const Bufs& b = card_[c].b;
         const HcWeights& w = m_.layer(l, c).hc[half];
         const size_t N = (size_t) g_.n_embd, H = (size_t) g_.hc, at = (size_t) r.off;
@@ -439,17 +469,18 @@ private:
         return (int) std::clamp<int64_t>(first, 0, T_);
     }
 
-    /// The drafter's rows of layer l's first read.
-    void tap(int l) {
+    /// The drafter's rows of slice r of layer l's first read, before the other card's next inputs replace them.
+    void tap(int l, const Rows& r) {
         Dflash2Hook* df = t_->drafter;
         if (!df) return;
-        const int slot = df->slot_of_layer(l), first = draft_first();
-        if (slot < 0 || first == T_) return;
+        const int slot = df->slot_of_layer(l), first = draft_first(), from = std::max(first, r.off);
+        if (slot < 0 || from >= r.off + r.n) return;
         const Card& k = card_[0];
         const size_t row = (size_t) g_.n_embd * 4;
         core::OnDevice on(k.device);
-        if (cudaMemcpy2DAsync(k.b.tap + (size_t) slot * g_.n_embd, (size_t) k.shape.tap_ld * 4, k.b.mixed + (size_t) first * g_.n_embd,
-                              row, row, (size_t) (T_ - first), cudaMemcpyDeviceToDevice, strm(0)) != cudaSuccess)
+        if (cudaMemcpy2DAsync(k.b.tap + (size_t) (from - first) * k.shape.tap_ld + (size_t) slot * g_.n_embd,
+                              (size_t) k.shape.tap_ld * 4, k.b.mixed + (size_t) from * g_.n_embd, row, row,
+                              (size_t) (r.off + r.n - from), cudaMemcpyDeviceToDevice, strm(0)) != cudaSuccess)
             throw std::runtime_error("the drafter's tap failed");
     }
 
@@ -473,32 +504,65 @@ private:
         }
     }
 
-    /// Half h's part of rows r (bo) from each card to the other, on the card's copy stream once the part is written.
-    void send(int h, int s, const Rows& r) {
+    /// Each card's own rows of slice r (mixed) to the other card, on the card's copy stream once they are read. A card
+    /// next writes these rows after it has added the other card's parts of the next half, which the other card sends
+    /// after its mixer or feed-forward has read them.
+    void share(int s, const Rows& r) {
         if (n_ < 2) return;
-        const size_t at = (size_t) r.off * g_.n_embd, bytes = (size_t) r.n * g_.n_embd * 4;
         for (int c = 0; c < n_; ++c) {
             Card& k = card_[c];
+            const Rows o = own(c, r);
+            const size_t at = (size_t) o.off * g_.n_embd, bytes = (size_t) o.n * g_.n_embd * 4;
             core::OnDevice on(k.device);
             if (cudaEventRecord(k.ready, strm(c)) != cudaSuccess || cudaStreamWaitEvent(k.copy, k.ready, 0) != cudaSuccess ||
-                cudaMemcpyPeerAsync(card_[1 - c].b.recv[h] + at, card_[1 - c].device, k.b.bo + at, k.device, bytes, k.copy) != cudaSuccess ||
+                (bytes > 0 && cudaMemcpyPeerAsync(card_[1 - c].b.mixed + at, card_[1 - c].device, k.b.mixed + at, k.device,
+                                                  bytes, k.copy) != cudaSuccess) ||
+                cudaEventRecord(k.gathered[s], k.copy) != cudaSuccess)
+                throw std::runtime_error("the prompt's exchange failed");
+        }
+    }
+
+    /// Each card waits for the other card's own rows of slice s.
+    void take(int s) {
+        if (n_ < 2) return;
+        for (int c = 0; c < n_; ++c) {
+            core::OnDevice on(card_[c].device);
+            if (cudaStreamWaitEvent(strm(c), card_[1 - c].gathered[s], 0) != cudaSuccess)
+                throw std::runtime_error("the prompt's exchange failed");
+        }
+    }
+
+    /// Half h's part of slice r (bo) from each card to the other, on the card's copy stream once the part is written:
+    /// every row when the next read takes every row (`whole`), else the other card's own rows.
+    void send(int h, int s, const Rows& r, bool whole) {
+        if (n_ < 2) return;
+        for (int c = 0; c < n_; ++c) {
+            Card& k = card_[c];
+            const Rows o = whole ? r : own(1 - c, r);
+            const size_t at = (size_t) o.off * g_.n_embd, bytes = (size_t) o.n * g_.n_embd * 4;
+            core::OnDevice on(k.device);
+            if (cudaEventRecord(k.ready, strm(c)) != cudaSuccess || cudaStreamWaitEvent(k.copy, k.ready, 0) != cudaSuccess ||
+                (bytes > 0 && cudaMemcpyPeerAsync(card_[1 - c].b.recv[h] + at, card_[1 - c].device, k.b.bo + at, k.device,
+                                                  bytes, k.copy) != cudaSuccess) ||
                 cudaEventRecord(k.sent[s], k.copy) != cudaSuccess)
                 throw std::runtime_error("the prompt's exchange failed");
         }
     }
 
-    /// The other card's part of rows r added to this card's, once both copies are done: both cards hold the same bits of
-    /// the sum. The other card next writes these rows of half h's receive buffer after it has waited for this card's
-    /// part of the other half, which this card sends after this add.
-    void receive(int h, int s, const Rows& r) {
+    /// The other card's part of slice r added to this card's (every row when `whole`, else this card's own rows) once
+    /// both copies are done: both cards hold the same bits of a row's sum. The other card next writes these rows of
+    /// half h's receive buffer after it has waited for this card's part of the other half, which this card sends after
+    /// this add.
+    void receive(int h, int s, const Rows& r, bool whole) {
         if (n_ < 2) return;
-        const size_t at = (size_t) r.off * g_.n_embd;
         for (int c = 0; c < n_; ++c) {
             Card& k = card_[c];
+            const Rows o = whole ? r : own(c, r);
+            const size_t at = (size_t) o.off * g_.n_embd;
             core::OnDevice on(k.device);
             if (cudaStreamWaitEvent(strm(c), card_[1 - c].sent[s], 0) != cudaSuccess || cudaStreamWaitEvent(strm(c), k.sent[s], 0) != cudaSuccess)
                 throw std::runtime_error("the prompt's exchange failed");
-            bk::add_inplace(k.b.bo + at, k.b.recv[h] + at, (int64_t) r.n * g_.n_embd, strm(c));
+            if (o.n > 0) bk::add_inplace(k.b.bo + at, k.b.recv[h] + at, (int64_t) o.n * g_.n_embd, strm(c));
         }
     }
 
