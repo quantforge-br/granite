@@ -1,16 +1,21 @@
-"""Replace a pack's routed experts with a GPTQ checkpoint's, as Q4_0 blocks: the checkpoint's values exactly.
+"""Replace a pack's routed experts and output head with a GPTQ checkpoint's: the checkpoint's values exactly.
 
-    python3 tools/convert/gptq_experts.py --pack IN.granite --checkpoint GPTQ_DIR --out OUT.granite [--name NAME] [--force]
+    python3 tools/convert/gptq_pack.py --pack IN.granite --checkpoint GPTQ_DIR --out OUT.granite [--name NAME] [--force]
 
 GPTQ_DIR holds config.json (`quantization_config`: bits 4, group_size 32, sym, desc_act false) and safetensors files with
-`...layers.L.mlp.experts.E.{gate,up,down}_proj.{qweight,scales,qzeros,g_idx}`: int32 codes eight to a word along the
-input, fp16 scales of 32 inputs, one zero point that symmetric quantization fixes at 8. A group's 32 codes and its scale
-are a Q4_0 block as they stand ((q - 8) * scale), so nothing is rounded. Each expert becomes a blob of its gate rows,
-up rows and down rows (Q4_0, 18 bytes per 32 values), with no scale tail; `experts.layout` names type 2 for all three.
+`...layers.L.mlp.experts.E.{gate,up,down}_proj.{qweight,scales,qzeros,g_idx}` and `lm_head.{qweight,scales,qzeros,g_idx}`:
+int32 codes eight to a word along the input, fp16 scales of 32 inputs, one zero point that symmetric quantization fixes
+at 8. A group's 32 codes and its scale stand for (q - 8) * scale, and both forms written here keep them as they are, so
+nothing is rounded:
+  - each expert becomes a blob of its gate rows, up rows and down rows as Q4_0 blocks (18 bytes per 32 values), with no
+    scale tail; `experts.layout` names type 2 for all three;
+  - the head becomes section `head_i4` in place of `head_i8`: the codes with the rows in blocks of 32,
+    [out / 32][in / 32][32 rows][16 bytes] (a Q4_0 block's code bytes: value k in byte k's low nibble, value k + 16 in its
+    high), then the fp16 scales [out / 32][in / 32][32]; `meta.head_i4` maps it.
 
 Every other section of IN is copied byte for byte and checked against the SHA-256 in IN's table; `meta` gets the new
-name (when given) and a record of where the experts came from. OUT is written beside itself as OUT.partial and renamed
-when complete. Needs numpy.
+name (when given) and a record of where the experts and the head came from. OUT is written beside itself as OUT.partial
+and renamed when complete. Needs numpy.
 """
 from __future__ import annotations
 
@@ -33,16 +38,19 @@ from model_file import ModelFile, ModelWriter  # noqa: E402
 import model_sections as S  # noqa: E402
 
 Q4_0 = 2
-NAME = re.compile(r"^(?:.*\.)?layers\.(\d+)\.mlp\.experts\.(\d+)\.(gate|up|down)_proj\.(qweight|scales|qzeros|g_idx)$")
+EXPERT = re.compile(r"^(?:.*\.)?layers\.(\d+)\.mlp\.experts\.(\d+)\.(gate|up|down)_proj\.(qweight|scales|qzeros|g_idx)$")
+HEAD = re.compile(r"^(?:.*\.)?lm_head\.(qweight|scales|qzeros|g_idx)$")
 LAYOUT_HEAD = "# experts v6: layer gu_type d_type offset blob_bytes (n_expert {n}, total {total}); Q4_0 blobs, no tail\n"
+CHUNK = 16384   # output rows unpacked at a time
 
 
 def die(msg: str) -> NoReturn:
-    raise SystemExit(f"gptq_experts: {msg}")
+    raise SystemExit(f"gptq_pack: {msg}")
 
 
 class Gptq:
-    """The checkpoint's expert tensors: (layer, expert, proj, part) -> (path, absolute offset, dtype, shape, bytes)."""
+    """The checkpoint's expert and head tensors: (module, part) -> (path, absolute offset, dtype, shape, bytes, name),
+    a module being (layer, expert, proj) or ("lm_head",)."""
 
     def __init__(self, d: Path):
         cfg = d / "config.json"
@@ -60,41 +68,67 @@ class Gptq:
         for p in sorted(d.glob("*.safetensors")):
             head, base = S.read_safetensors_header(p)
             for k, v in head.items():
-                m = NAME.match(k)
-                if m:
-                    a, b = v["data_offsets"]
-                    key = (int(m[1]), int(m[2]), m[3], m[4])
-                    if key in self.t:
-                        die(f"{p.name}: duplicate tensor {k}")
-                    self.t[key] = (p, base + a, v["dtype"], list(v["shape"]), b - a, k)
+                m, h = EXPERT.match(k), HEAD.match(k)
+                if not (m or h):
+                    continue
+                key = ((int(m[1]), int(m[2]), m[3]), m[4]) if m else (("lm_head",), h[1])
+                if key in self.t:
+                    die(f"{p.name}: duplicate tensor {k}")
+                a, b = v["data_offsets"]
+                self.t[key] = (p, base + a, v["dtype"], list(v["shape"]), b - a, k)
 
-    def tensor(self, key, dtype, shape) -> np.ndarray:
-        if key not in self.t:
-            die(f"the checkpoint has no layers.{key[0]}.mlp.experts.{key[1]}.{key[2]}_proj.{key[3]}")
-        p, off, dt, sh, n, name = self.t[key]
+    @staticmethod
+    def label(module: tuple) -> str:
+        return "lm_head" if module == ("lm_head",) else f"layers.{module[0]}.mlp.experts.{module[1]}.{module[2]}_proj"
+
+    def has(self, module: tuple) -> bool:
+        return all((module, part) in self.t for part in ("qweight", "scales", "qzeros"))
+
+    def tensor(self, module: tuple, part: str, dtype: str, shape) -> np.ndarray:
+        if (module, part) not in self.t:
+            die(f"the checkpoint has no {self.label(module)}.{part}")
+        p, off, dt, sh, n, name = self.t[(module, part)]
         if dt != dtype or sh != list(shape):
             die(f"{name} is {dt} {sh}, expected {dtype} {list(shape)}")
         return np.fromfile(p, dtype=np.uint8, count=n, offset=off)
 
-    def q4_0_rows(self, layer: int, expert: int, proj: str, n_in: int, n_out: int) -> bytes:
-        """The matrix's n_out rows of n_in values as Q4_0 blocks."""
-        key = lambda part: (layer, expert, proj, part)   # noqa: E731
-        qw = self.tensor(key("qweight"), "I32", (n_in // 8, n_out)).view("<u4").reshape(n_in // 8, n_out)
-        sc = self.tensor(key("scales"), "F16", (n_in // 32, n_out)).view("<u2").reshape(n_in // 32, n_out)
-        qz = self.tensor(key("qzeros"), "I32", (n_in // 32, n_out // 8)).view("<u4")
-        if key("g_idx") in self.t:
-            g = self.tensor(key("g_idx"), "I32", (n_in,)).view("<i4")
+    def groups(self, module: tuple, n_in: int, n_out: int) -> tuple[np.ndarray, np.ndarray]:
+        """The matrix's n_out rows of n_in values as (code bytes [n_out, n_in / 32, 16]: a group's value k in byte k's
+        low nibble and value k + 16 in its high, as a Q4_0 block holds them; fp16 scales [n_out, n_in / 32] as uint16)."""
+        what = self.label(module)
+        qw = self.tensor(module, "qweight", "I32", (n_in // 8, n_out)).view("<u4").reshape(n_in // 8, n_out)
+        sc = self.tensor(module, "scales", "F16", (n_in // 32, n_out)).view("<u2").reshape(n_in // 32, n_out)
+        qz = self.tensor(module, "qzeros", "I32", (n_in // 32, n_out // 8)).view("<u4")
+        if (module, "g_idx") in self.t:
+            g = self.tensor(module, "g_idx", "I32", (n_in,)).view("<i4")
             if not np.array_equal(g, np.arange(n_in, dtype=np.int32) // 32):
-                die(f"layers.{layer}.mlp.experts.{expert}.{proj}_proj: g_idx is not the plain groups of 32")
+                die(f"{what}: g_idx is not the plain groups of 32")
         zeros = (qz[:, None] >> (4 * np.arange(8, dtype=np.uint32))[None, :]) & 15
         if np.any(zeros != self.zero_stored):
-            die(f"layers.{layer}.mlp.experts.{expert}.{proj}_proj: a zero point is not the symmetric one")
-        q = ((qw[:, None, :] >> (4 * np.arange(8, dtype=np.uint32))[None, :, None]) & 15).astype(np.uint8)
-        q = q.reshape(n_in, n_out).T.reshape(n_out, n_in // 32, 32)   # input i = 8 * word + nibble
+            die(f"{what}: a zero point is not the symmetric one")
+        codes = np.empty((n_out, n_in // 32, 16), np.uint8)
+        shifts = (4 * np.arange(8, dtype=np.uint32))[None, :, None]
+        for r0 in range(0, n_out, CHUNK):
+            r1 = min(n_out, r0 + CHUNK)
+            q = ((qw[:, None, r0:r1] >> shifts) & 15).astype(np.uint8)   # input i = 8 * word + nibble
+            q = q.reshape(n_in, r1 - r0).T.reshape(r1 - r0, n_in // 32, 32)
+            codes[r0:r1] = q[:, :, :16] | (q[:, :, 16:] << 4)
+        return codes, np.ascontiguousarray(sc.T)
+
+    def q4_0_rows(self, layer: int, expert: int, proj: str, n_in: int, n_out: int) -> bytes:
+        """An expert matrix's n_out rows of n_in values as Q4_0 blocks."""
+        codes, sc = self.groups((layer, expert, proj), n_in, n_out)
         blocks = np.empty((n_out, n_in // 32, 18), np.uint8)
-        blocks[:, :, :2] = np.ascontiguousarray(sc.T).view(np.uint8).reshape(n_out, n_in // 32, 2)
-        blocks[:, :, 2:] = q[:, :, :16] | (q[:, :, 16:] << 4)
+        blocks[:, :, :2] = sc.view(np.uint8).reshape(n_out, n_in // 32, 2)
+        blocks[:, :, 2:] = codes
         return blocks.tobytes()
+
+    def head_i4(self, n_in: int, n_out: int) -> bytes:
+        """The head as section head_i4: the codes with the rows in blocks of 32, then the scales the same way."""
+        codes, sc = self.groups(("lm_head",), n_in, n_out)
+        nb = n_in // 32
+        return (np.ascontiguousarray(codes.reshape(n_out // 32, 32, nb, 16).transpose(0, 2, 1, 3)).tobytes() +
+                np.ascontiguousarray(sc.reshape(n_out // 32, 32, nb).transpose(0, 2, 1)).tobytes())
 
 
 def geometry(meta: dict) -> tuple[int, int, int, int]:
@@ -121,7 +155,16 @@ def convert(pack: Path, ckpt: Path, out: Path, name: str | None) -> None:
     n_layers, n_expert, n_embd, n_ff = geometry(meta)
     if n_embd % 32 or n_ff % 32:
         die(f"experts of {n_embd} x {n_ff} are not whole Q4_0 blocks")
+    heads = [sec for sec in ("head_i8", "head_i4") if sec in src.sections]
+    if len(heads) != 1 or not isinstance(meta.get(heads[0]), dict):
+        die(f"{pack}: not one head section (head_i8 or head_i4) with its meta")
+    old_head = meta.pop(heads[0])
+    v_in, v_out = int(old_head.get("in", 0)), int(old_head.get("out", 0))
+    if v_in != n_embd or v_out <= 0 or v_out % 32:
+        die(f"meta.{heads[0]}: a head of {v_out} x {v_in}, not rows of {n_embd} in blocks of 32")
     g = Gptq(ckpt)
+    if not g.has(("lm_head",)):
+        die("the checkpoint has no quantized lm_head (qweight, scales, qzeros)")
     blob = 3 * n_embd * n_ff // 32 * 18
     old_layout = src.read("experts.layout").decode()
     layout = LAYOUT_HEAD.format(n=n_expert, total=n_layers * n_expert * blob)
@@ -136,9 +179,24 @@ def convert(pack: Path, ckpt: Path, out: Path, name: str | None) -> None:
                   f"{g.config_sha256}",
         "repack": "each group's 32 codes and fp16 scale moved into a Q4_0 block unchanged, (q - 8) * scale: the "
                   "checkpoint's values exactly",
-        "tool": "tools/convert/gptq_experts.py",
+        "tool": "tools/convert/gptq_pack.py",
         "replaced": {"pack": pack.name, "layout": old_layout.splitlines()[0] if old_layout else "",
                      "format": old_experts.get("format") if isinstance(old_experts, dict) else None},
+    }
+    head_codes = v_out * v_in // 2
+    meta["head_i4"] = {
+        "section": "head_i4", "bytes": head_codes + v_out * (v_in // 32) * 2, "in": v_in, "out": v_out, "group": 32,
+        "scales_offset": head_codes, "scale": "fp16",
+        "codes": "int4 [out / 32][in / 32][32 rows][16 bytes], a Q4_0 block's code bytes (value k in byte k's low nibble, "
+                 "value k + 16 in its high); code q stands for (q - 8) * the group's scale",
+        "scales": "fp16 [out / 32][in / 32][32]",
+        "from": "the checkpoint's GPTQ lm_head (qweight, scales, qzeros), unchanged"}
+    meta["checkpoint"]["head"] = {
+        "format": "i4",
+        "source": meta["checkpoint"]["experts"]["source"],
+        "repack": "each group's 32 codes and fp16 scale moved unchanged, (q - 8) * scale: the checkpoint's values exactly",
+        "tool": "tools/convert/gptq_pack.py",
+        "replaced": {"section": heads[0], "from": old_head.get("from")},
     }
     new_meta = json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
@@ -164,6 +222,12 @@ def convert(pack: Path, ckpt: Path, out: Path, name: str | None) -> None:
             elif sec == "experts":
                 if w.add_chunks(sec, experts()) != n_layers * n_expert * blob:
                     die("experts: wrote the wrong number of bytes")
+            elif sec == heads[0]:
+                sec = "head_i4"
+                data = g.head_i4(v_in, v_out)
+                if len(data) != meta["head_i4"]["bytes"]:
+                    die("head_i4: the wrong number of bytes")
+                w.add_bytes(sec, data)
             else:
                 w.add_file(sec, str(pack), off, size)
                 if w.entries[-1][3] != digest:
@@ -181,7 +245,7 @@ def convert(pack: Path, ckpt: Path, out: Path, name: str | None) -> None:
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--pack", required=True, help="the .granite pack whose experts are replaced (read only)")
+    ap.add_argument("--pack", required=True, help="the .granite pack whose experts and head are replaced (read only)")
     ap.add_argument("--checkpoint", required=True, metavar="DIR", help="the GPTQ checkpoint")
     ap.add_argument("--out", required=True, help="the .granite pack to write")
     ap.add_argument("--name", help="the new pack's name (default: IN's)")
