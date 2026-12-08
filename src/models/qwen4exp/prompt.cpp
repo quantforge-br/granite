@@ -21,6 +21,7 @@
 #include "granite/models/qwen4exp/kernels/ple_dev.hpp"
 #include "granite/models/qwen4exp/kernels/qsa_dec_attn.hpp"
 #include "granite/models/qwen4exp/kernels/qsa_dec_fused.hpp"
+#include "granite/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
 #include "granite/models/qwen4exp/kernels/qsa_select.hpp"
 #include "granite/models/qwen4exp/kernels/window_inputs.hpp"
 #include "granite/prefill/i8_gemm.hpp"
@@ -87,7 +88,7 @@ struct Bufs {
     void* gdn_work = nullptr;
     // sparse attention
     float *qfull = nullptr, *qcur = nullptr, *kcur = nullptr, *vcur = nullptr, *qidx = nullptr, *raw = nullptr;
-    float *attn = nullptr, *attn32 = nullptr, *scores = nullptr, *attn_scr = nullptr;
+    float *attn32 = nullptr, *scores = nullptr, *attn_scr = nullptr;
     int32_t* sel = nullptr;
     // feed-forward
     float *rlog = nullptr, *shg = nullptr, *w = nullptr, *gu = nullptr, *h = nullptr, *parts = nullptr;
@@ -156,11 +157,10 @@ void lay(Bufs& b, uint8_t* base, const Shape& sh, uint64_t& total) {
         b.vcur = w.take<float>(R * KVW);
         b.qidx = w.take<float>(R * IQ);
         b.raw = w.take<float>(R * (uint64_t) g.idx_dim);
-        b.attn = w.take<float>(R * HD);
         b.attn32 = w.take<float>(R * HD);
         b.scores = w.take<float>(nb * (uint64_t) d.max_blocks);
-        b.sel = w.take<int32_t>(nb * (uint64_t) d.cap);
-        b.attn_scr = w.take<float>(nb * qk::qsa_decode_attn_scratch_floats(d.cap, s));
+        b.sel = w.take<int32_t>(R * (uint64_t) d.cap);
+        b.attn_scr = w.take<float>(qk::qsa_prompt_attn_scratch_floats((int64_t) R, d.cap, s));
     });
     phase([&](Carve& w) {
         b.rlog = w.take<float>(R * E);
@@ -666,10 +666,10 @@ private:
             if (last_step[qk::kStepNKv] > last_step[qk::kStepWidth])
                 qk::qsa_block_scores_bf16(x.pooled, ID, x.dead, b.qidx + t0 * IQ, st0, n, d_.max_blocks, shapes,
                                           b.scores, s, active);
-            qk::qsa_block_topk(b.scores, st0, n, d_.max_blocks, d_.cap, shapes, b.sel, s, active);
-            qk::qsa_dec_attn(b.qcur + t0 * HD, pools, b.sel, st0, d_.cap, shapes, b.attn_scr, b.attn + t0 * HD, n, s,
-                             b.qfull + t0 * Q, b.attn32 + t0 * HD);
+            qk::qsa_block_topk(b.scores, st0, n, d_.max_blocks, d_.cap, shapes, b.sel + t0 * d_.cap, s, active);
         }
+        // the slice's rows at once, eight neighbours over the union of their selections
+        qk::qsa_prompt_attn(b.qcur, b.qfull, pools, b.sel, steps, d_.cap, shapes, b.attn_scr, b.attn32, T, s);
         i8::quantize(b.attn32, i8::In::F32, T, HD, HD, b.plane2, s);
         const i8::Segment out{w.o.codes, N, b.bo + (size_t) r.off * N, N, w.o.scales};
         i8::gemm_segmented(&out, 1, HD, b.plane2, T, i8::Epilogue::Store, s);

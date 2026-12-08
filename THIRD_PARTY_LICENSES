@@ -396,6 +396,12 @@ The Qwen4 prompt path's BF16 indexer block scorer (block_scores_bf16_kernel in
 src/models/qwen4exp/kernels/qsa_select.cu) adapts ninfer's src/ops/softmax_attention/qsa/indexer/score.cuh
 (indexer_score_tile). Licensed under the Apache License, Version 2.0, reproduced above.
 
+The Qwen4 prompt path's attention over the union of eight rows' selections (union_kernel and union_attn_kernel in
+src/models/qwen4exp/kernels/qsa_prompt_attn.cu) adapts ninfer's
+src/ops/softmax_attention/qsa/sparse_gqa/rtx5090/block_union.cu (qsa_shared_kv) with its staging helpers
+(sparse_gqa/tile.cuh, cache.cuh) and softmax (sparse_gqa/compact.cuh), through Basalt's qsa_prompt_union.cu. Licensed
+under the Apache License, Version 2.0, reproduced above.
+
 ================================================================================
 Qwen4 chat encoding (https://huggingface.co/Qwen/Qwen4-35B-A3B), Apache License 2.0
 By the Qwen team.

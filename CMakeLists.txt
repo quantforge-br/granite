@@ -215,7 +215,7 @@ add_library(qwen4exp_kernels STATIC
   ${_q4k}/hc_read.cu ${_q4k}/hc_prompt.cu ${_q4k}/bf16_gemm.cu ${_q4k}/gr.cu ${_q4k}/window_inputs.cu
   ${_q4k}/gdn_commit.cu
   ${_q4k}/native_qsa.cu ${_q4k}/native_rope.cu ${_q4k}/native_qsa_indexer.cu ${_q4k}/qsa_dec_fused.cu
-  ${_q4k}/qsa_select.cu ${_q4k}/qsa_dec_attn.cu ${_q4k}/kv_q8.cu
+  ${_q4k}/qsa_select.cu ${_q4k}/qsa_dec_attn.cu ${_q4k}/qsa_prompt_attn.cu ${_q4k}/kv_q8.cu
   ${_q4k}/native_router.cu ${_q4k}/resident_plan.cu ${_q4k}/shared_expert.cu ${_q4k}/native_moe.cu ${_q4k}/dense_w8a8.cu
   ${_q4k}/ple.cpp ${_q4k}/ple_dev.cu ${_q4k}/native_ple_postops.cu)
 target_include_directories(qwen4exp_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})

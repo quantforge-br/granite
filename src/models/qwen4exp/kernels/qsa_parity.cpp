@@ -16,6 +16,7 @@
 #include "granite/models/qwen4exp/kernels/qsa.hpp"
 #include "granite/models/qwen4exp/kernels/qsa_dec_attn.hpp"
 #include "granite/models/qwen4exp/kernels/qsa_dec_fused.hpp"
+#include "granite/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
 #include "granite/models/qwen4exp/kernels/qsa_select.hpp"
 
 #include <cuda_runtime.h>
@@ -1070,6 +1071,110 @@ void test_attention() {
     release();
 }
 
+// ---- the prompt path's attention: eight adjacent rows over the union of their selections
+
+/// A row at `pos` selecting its tail cells and then the first blocks of `order` it holds (adjacent rows: nearly the
+/// same blocks).
+void pick_ordered(int pos, const std::vector<int>& order, int32_t* step, int32_t* out) {
+    qsa_step_fill(step, pos, S);
+    const int n_kv = pos + 1, width = step[kStepWidth];
+    if (width == n_kv) {
+        for (int i = 0; i < width; ++i) out[i] = i;
+        return;
+    }
+    std::vector<int> cells;
+    for (int c = n_kv / R * R; c < n_kv; ++c) cells.push_back(c);
+    for (int b : order) {
+        if ((int) cells.size() >= width) break;
+        if (b < n_kv / R)
+            for (int c = 0; c < R && (int) cells.size() < width; ++c) cells.push_back(4 * b + c);
+    }
+    std::sort(cells.begin(), cells.end());
+    std::copy(cells.begin(), cells.end(), out);
+}
+
+void test_prompt_attn() {
+    cudaStream_t st;
+    ck(cudaStreamCreate(&st), "stream");
+    const int MAXC = 20544, PAGES = MAXC / PS, NQMAX = 1312;
+    const size_t ROWS = (size_t) PAGES * NKV * PS;
+    HostPools P;
+    P.kq.resize(ROWS * HD);
+    P.vq.resize(ROWS * HD);
+    P.ks.resize(ROWS * HD / 64);
+    P.vs.resize(ROWS * HD / 64);
+    std::uniform_real_distribution<float> ud(0.002f, 0.05f);
+    for (auto* c : {&P.kq, &P.vq})
+        for (auto& v : *c) v = (int8_t) ((int) (rng() % 255) - 127);
+    for (auto* s : {&P.ks, &P.vs})
+        for (auto& v : *s) v = bk::f16_from_f32(ud(rng));
+    P.table.resize(PAGES);
+    std::iota(P.table.begin(), P.table.end(), 0);
+    std::shuffle(P.table.begin(), P.table.end(), rng);
+    for (int p = 7; p < PAGES; p += 97) P.table[p] = -1;   // pages the cache does not hold: their cells are masked
+    QsaAttnPools pools;
+    pools.k_q = dev(P.kq); pools.v_q = dev(P.vq); pools.k_scale = dev(P.ks); pools.v_scale = dev(P.vs);
+    pools.page_table = dev(P.table);
+    float* scr = alloc<float>(qsa_prompt_attn_scratch_floats(NQMAX, CAP, S));
+    float *dq = alloc<float>((size_t) NQMAX * NH * HD), *dqf = alloc<float>((size_t) NQMAX * NH * 2 * HD);
+    float* dg = alloc<float>((size_t) NQMAX * NH * HD);
+    int32_t *dsteps = alloc<int32_t>((size_t) NQMAX * kStepCount), *dids = alloc<int32_t>((size_t) NQMAX * CAP);
+    std::vector<int> order(MAXC / R);
+    std::iota(order.begin(), order.end(), 0);
+    std::shuffle(order.begin(), order.end(), rng);
+    struct Case {
+        int p0, nq, every;
+        bool ordered;
+    };
+    // independent random selections (the widest unions), nearly shared ones, and a call wide enough for one part
+    for (const Case c : {Case{92, 70, 1, false}, Case{2992, 70, 1, false}, Case{19992, 70, 1, false},
+                         Case{19992, 70, 1, true}, Case{8000, NQMAX, 41, true}}) {
+        std::vector<int32_t> steps((size_t) c.nq * kStepCount), ids((size_t) c.nq * CAP);
+        for (int t = 0; t < c.nq; ++t) {
+            int32_t* sp = &steps[(size_t) t * kStepCount];
+            int32_t* ip = &ids[(size_t) t * CAP];
+            if (c.ordered) pick_ordered(c.p0 + t, order, sp, ip);
+            else pick_cells(c.p0 + t, sp, ip);
+        }
+        const auto q = randn((size_t) c.nq * NH * HD, 1.5f), qf = randn((size_t) c.nq * NH * 2 * HD, 1.5f);
+        up(dsteps, steps);
+        up(dids, ids);
+        up(dq, q);
+        up(dqf, qf);
+        qsa_prompt_attn(dq, dqf, pools, dids, dsteps, CAP, S, scr, dg, c.nq, st);
+        sync("prompt attention");
+        const auto hg = host(dg, (size_t) c.nq * NH * HD);
+        std::vector<double> rg, o, og;
+        std::vector<float> got;
+        for (int t = 0; t < c.nq; t += c.every) {
+            ref_attn(P, &q[(size_t) t * NH * HD], &qf[(size_t) t * NH * 2 * HD], &ids[(size_t) t * CAP],
+                     steps[(size_t) t * kStepCount + kStepWidth], o, og);
+            rg.insert(rg.end(), og.begin(), og.end());
+            got.insert(got.end(), hg.begin() + (std::ptrdiff_t) ((size_t) t * NH * HD),
+                       hg.begin() + (std::ptrdiff_t) ((size_t) (t + 1) * NH * HD));
+        }
+        report("prompt attention, " + std::to_string(c.nq) + " rows from cell " + std::to_string(c.p0 + 1) +
+                   (c.ordered ? ", shared order" : ", independent"),
+               got, rg, 2e-3);
+        if (c.nq == NQMAX) {
+            cudaEvent_t e0, e1;
+            ck(cudaEventCreate(&e0), "event");
+            ck(cudaEventCreate(&e1), "event");
+            ck(cudaEventRecord(e0, st), "record");
+            for (int i = 0; i < 10; ++i) qsa_prompt_attn(dq, dqf, pools, dids, dsteps, CAP, S, scr, dg, c.nq, st);
+            ck(cudaEventRecord(e1, st), "record");
+            sync("prompt attention timing");
+            float ms = 0.f;
+            ck(cudaEventElapsedTime(&ms, e0, e1), "elapsed");
+            std::printf("  %d rows: %.1f us a call\n", c.nq, 100.f * ms);
+            ck(cudaEventDestroy(e0), "event");
+            ck(cudaEventDestroy(e1), "event");
+        }
+    }
+    ck(cudaStreamDestroy(st), "stream");
+    release();
+}
+
 // ---- one card's share (qsa_shapes(2)): its key/value head and the query heads that read it
 
 /// `per` values of each of n records of `heads` heads, the heads [h0, h0 + nh) of each.
@@ -1332,6 +1437,7 @@ int main() {
     test_select();
     test_select_bf16();
     test_attention();
+    test_prompt_attn();
     test_card_share();
     std::printf("qwen4exp_qsa_parity: %d failures\n", failures);
     return failures ? 1 : 0;
