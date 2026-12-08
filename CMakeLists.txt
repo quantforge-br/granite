@@ -209,23 +209,26 @@ if(BUILD_TESTING)
 endif()
 endif()
 
-
-
 if(GRANITE_MODEL_QWEN4EXP)
 set(_q4k src/models/qwen4exp/kernels)
 add_library(qwen4exp_kernels STATIC
-  ${_q4k}/hc_read.cu ${_q4k}/gr.cu ${_q4k}/native_qsa.cu ${_q4k}/native_rope.cu ${_q4k}/native_qsa_indexer.cu
-  ${_q4k}/qsa_dec_fused.cu ${_q4k}/qsa_select.cu ${_q4k}/qsa_dec_attn.cu ${_q4k}/kv_q8.cu ${_q4k}/native_router.cu
-  ${_q4k}/resident_plan.cu ${_q4k}/shared_expert.cu ${_q4k}/native_moe.cu ${_q4k}/dense_w8a8.cu ${_q4k}/gdn_commit.cu
-  ${_q4k}/window_inputs.cu ${_q4k}/ple.cpp ${_q4k}/ple_dev.cu ${_q4k}/native_ple_postops.cu)
+  ${_q4k}/hc_read.cu ${_q4k}/gr.cu ${_q4k}/window_inputs.cu
+  ${_q4k}/gdn_commit.cu
+  ${_q4k}/native_qsa.cu ${_q4k}/native_rope.cu ${_q4k}/native_qsa_indexer.cu ${_q4k}/qsa_dec_fused.cu
+  ${_q4k}/qsa_select.cu ${_q4k}/qsa_dec_attn.cu ${_q4k}/kv_q8.cu
+  ${_q4k}/native_router.cu ${_q4k}/resident_plan.cu ${_q4k}/shared_expert.cu ${_q4k}/native_moe.cu ${_q4k}/dense_w8a8.cu
+  ${_q4k}/ple.cpp ${_q4k}/ple_dev.cu ${_q4k}/native_ple_postops.cu)
 target_include_directories(qwen4exp_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
 target_link_libraries(qwen4exp_kernels PUBLIC kernels core ${_gpu_runtime_target})
 # the arithmetic contract each kernel's parity was taken under
 set_source_files_properties(${_q4k}/native_qsa.cu ${_q4k}/native_rope.cu ${_q4k}/native_qsa_indexer.cu ${_q4k}/qsa_dec_fused.cu
   ${_q4k}/native_router.cu ${_q4k}/native_moe.cu ${_q4k}/native_ple_postops.cu
   PROPERTIES COMPILE_OPTIONS "--use_fast_math")
+add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwen4exp/pack.cpp src/models/qwen4exp/model.cpp
+  src/models/qwen4exp/session.cpp src/models/qwen4exp/ngram.cpp)
+target_include_directories(model_qwen4exp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
+target_link_libraries(model_qwen4exp PUBLIC model tokenizer engine_session qwen4exp_kernels kernels core ${_gpu_runtime_target})
 if(BUILD_TESTING)
-  # each kernel group against its CPU reference, its bitwise claims, then timed
   foreach(_t hc qsa ffn gdn)
     add_executable(qwen4exp_${_t}_parity ${_q4k}/${_t}_parity.cpp)
     target_include_directories(qwen4exp_${_t}_parity PRIVATE ${_gpu_include_directories})
@@ -246,6 +249,8 @@ if(BUILD_TESTING)
   set_tests_properties(qwen4exp_pack_test PROPERTIES SKIP_RETURN_CODE 77)
 endif()
 endif()
+
+
 
 # The composition root links the built models and sees their ids (GRANITE_MODEL_<ARCH>) and the registration list.
 add_library(models STATIC src/models/builtin.cpp)

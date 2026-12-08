@@ -17,9 +17,10 @@ The build fetches nothing. The ggml and llama.cpp parts granite uses (quantizati
 
 ## Models in the build
 
-granite builds one model, Inkling 2 Mini (architecture id `inkling2`). `-DGRANITE_MODELS` is a semicolon list of architecture ids,
-or `all`; the default is `inkling2`. An unknown id or an empty list stops the configure and names the valid ids. A pack of any
-other architecture fails at load: no model adapter is registered for it.
+granite builds Inkling 2 Mini (architecture id `inkling2`) and, experimental, Qwen4-35B-A3B (`qwen4exp`). `-DGRANITE_MODELS`
+is a semicolon list of architecture ids, or `all`; the default is `inkling2`. An unknown id or an empty list stops the
+configure and names the valid ids. A pack of an architecture the build left out fails at load: no model adapter is
+registered for it.
 
 ## Tests
 

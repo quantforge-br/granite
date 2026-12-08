@@ -1,0 +1,51 @@
+// Qwen4-35B-A3B adapter: registers the architecture, validates and describes the file from its `qwen4exp.*` metadata,
+// and loads the pack into a QwenModel.
+#include "granite/artifact/gguf_reader.hpp"
+#include "granite/log.hpp"
+#include "granite/model/flags.hpp"
+#include "granite/program/options.hpp"
+#include "granite/program/qwen_forms.hpp"
+#include "models/qwen4exp/meta.hpp"
+#include "models/qwen4exp/model.hpp"
+
+namespace granite::models::qwen4exp {
+namespace {
+
+class Adapter final : public model::ModelAdapter {
+public:
+    const char* arch() const override { return kArch; }
+    std::string validate(const GgufFile& g) const override { return validate_meta(g); }
+    model::ModelDesc describe(const GgufFile& g) const override { return describe_meta(g); }
+    std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<QwenModel>(); }
+    model::TokenizerSpec tokenizer_spec() const override { return {"tokenizer.ggml.tokens", "qwen"}; }
+    program::grammar::ToolForm tool_form() const override { return program::qwen_tool_form(); }
+    // the pack's tokenizer is tiktoken-encoded: Qwen3.5's split, and a piece that is a vocabulary entry is that token
+    PreTokenizer pretokenizer() const override { return {"qwen4", program::tokenizer::pretok_qwen35, true}; }
+    int max_expert_cards() const override { return 1; }
+    const char* model_name() const override { return "Qwen4-35B-A3B"; }
+    const char* community_quant() const override { return "NVFP4"; }
+    const char* community_kv() const override { return "int8"; }
+    model::TokenNames token_names() const override { return program::qwen_token_names(); }
+
+    // --kv: the attention caches are int8, the only form
+    bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int&) const override {
+        if (a == "--kv") {
+            o.kv = args.next("--kv");
+            return true;
+        }
+        return false;
+    }
+    std::optional<int> finish_flags(program::CommonOptions& o) const override {
+        if (!o.kv.empty() && o.kv != "int8") {
+            granite::log::error("granite qwen4exp", "--kv %s: the attention caches are int8", o.kv.c_str());
+            return 2;
+        }
+        return std::nullopt;
+    }
+};
+
+}  // namespace
+
+std::unique_ptr<model::ModelAdapter> make_adapter() { return std::make_unique<Adapter>(); }
+
+}  // namespace granite::models::qwen4exp
