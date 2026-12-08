@@ -211,6 +211,18 @@ endif()
 
 
 
+if(GRANITE_MODEL_QWEN4EXP)
+set(_q4k src/models/qwen4exp/kernels)
+if(BUILD_TESTING)
+  # the pack as the loader reads it (skipped without the model file)
+  add_executable(qwen4exp_pack_test src/models/qwen4exp/pack_test.cpp src/models/qwen4exp/pack.cpp)
+  target_include_directories(qwen4exp_pack_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(qwen4exp_pack_test PRIVATE core ${_gpu_runtime_target})
+  granite_cpu_test(NAME qwen4exp_pack_test COMMAND qwen4exp_pack_test ${CMAKE_CURRENT_SOURCE_DIR}/models/Qwen4-35B-A3B-NVFP4.granite)
+  set_tests_properties(qwen4exp_pack_test PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+endif()
+
 # The composition root links the built models and sees their ids (GRANITE_MODEL_<ARCH>) and the registration list.
 add_library(models STATIC src/models/builtin.cpp)
 target_include_directories(models PRIVATE ${CMAKE_BINARY_DIR}/generated)
