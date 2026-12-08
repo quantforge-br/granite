@@ -63,7 +63,9 @@ hyper-connection read adds the two parts, so both cards hold the same bits of th
 half of the vocabulary; the second card's logits are copied to the first, which draws. The weights take 10.2 GiB of each
 card and the full 262,144 context fits, drafter included (it holds a copy of the second card's head rows). Two named
 cards without peer access both ways, or with unlike SM counts or shared memory, stop the start with the reason: the
-model never runs on one of them alone.
+model never runs on one of them alone. `--diag-tp-check` compares after every call what both cards hold whole (the last
+window's residual streams and head input, the indexer's state, the n-gram history) bit for bit, and checks that each
+card's half of the Gated DeltaNet states is finite.
 
 ## Prompts
 

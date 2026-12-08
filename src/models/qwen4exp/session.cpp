@@ -53,6 +53,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <map>
 #include <set>
@@ -225,6 +226,8 @@ public:
         : m_(m), g_(m.card_geo()), ctx_(context), d_(dims_of(m.card_geo(), context)), n_(m.cards()) {}
 
     ~Session() override {
+        if (tp_checks_ > 0)
+            granite::log::info("granite qwen4exp", "diag-tp-check: the two cards held the same state after each of %lld calls", (long long) tp_checks_);
         for (int c = 0; c < n_; ++c) {
             core::OnDevice on(lane_[c].device);
             if (lane_[c].s) cudaStreamSynchronize(lane_[c].s);
@@ -369,7 +372,7 @@ public:
         if (model::Result e = sync("the window"); !e.ok()) return e;
         if (r.row_tokens) std::memcpy(r.row_tokens, picks, (size_t) T * 4);
         else if (r.next_token) *r.next_token = picks[0];
-        return {};
+        return cards_agree(T, r.pos + T);
     }
 
     model::Result prefill_chunk(const model::PrefillRequest& r) override {
@@ -406,7 +409,7 @@ public:
         if (model::Result e = sync("the prompt"); !e.ok()) return e;
         head_rows_ = 0;
         if (r.progress) r.progress(done);
-        return {};
+        return cards_agree(0, r.pos + done);
     }
 
     // the drafter's block capped by --spec; without one, the windows the prompt-lookup drafts fill
@@ -543,6 +546,63 @@ private:
                 return fail(std::string(what) + " failed on CUDA" + std::to_string(lane_[c].device) + ": " + cudaGetErrorString(e));
         }
         if (n_ > 1 && words_.aborted()) return fail("tensor parallelism: a card waited too long for the other card's part");
+        return {};
+    }
+
+    /// --diag-tp-check on two cards, after a call that left both synced: what both cards run whole holds the same bits on
+    /// each (the residual streams and the head's input of the last window's `rows`, every sparse-attention layer's indexer
+    /// tail, spare key, block positions and pooled keys up to position `end`, the n-gram history), and each card's half
+    /// of the Gated DeltaNet states is finite. A difference fails the call.
+    model::Result cards_agree(int rows, int64_t end) {
+        if (n_ < 2 || !m_.flags().diag_tp_check) return {};
+        const Geometry& g = g_;
+        const uint64_t ID = (uint64_t) g.idx_dim, N = (uint64_t) g.n_embd, HN = (uint64_t) g.hc * N;
+        const uint64_t tail = (uint64_t) (shapes_.idx_block - 1) * ID;
+        const uint64_t pooled = (uint64_t) std::min<int64_t>(d_.pooled_rows, end / shapes_.idx_block + 2);
+        std::vector<uint8_t> a, b;
+        std::string bad;
+        const auto read = [&](int c, const void* p, size_t n, std::vector<uint8_t>& out) {
+            out.resize(n);
+            core::OnDevice on(lane_[c].device);
+            return cudaMemcpy(out.data(), p, n, cudaMemcpyDeviceToHost) == cudaSuccess;
+        };
+        const auto same = [&](const std::string& what, const void* p0, const void* p1, size_t n) {
+            if (!bad.empty() || n == 0) return;
+            if (!read(0, p0, n, a) || !read(1, p1, n, b)) {
+                bad = "reading the " + what + " back failed";
+                return;
+            }
+            const auto at = std::mismatch(a.begin(), a.end(), b.begin()).first;
+            if (at != a.end()) bad = "the cards' " + what + " differ at byte " + std::to_string(at - a.begin());
+        };
+        const Bufs &b0 = lane_[0].b, &b1 = lane_[1].b;
+        same("residual streams", b0.R, b1.R, (size_t) rows * HN * 4);
+        same("head input", b0.head_mixed, b1.head_mixed, (size_t) rows * N * 4);
+        same("n-gram history", b0.ple_hist, b1.ple_hist, (size_t) d_.hist_floats * 4);
+        for (int qi = 0; qi < d_.n_qsa; ++qi) {
+            const std::string layer = " of sparse-attention layer " + std::to_string(qi);
+            same("indexer tail" + layer, b0.tail + qi * tail, b1.tail + qi * tail, (size_t) tail * 4);
+            same("indexer spare key" + layer, b0.dead + qi * ID, b1.dead + qi * ID, (size_t) ID * 4);
+            same("block positions" + layer, b0.block_pos + qi * 4, b1.block_pos + qi * 4, 4 * 4);
+            same("pooled keys" + layer, b0.pooled + qi * (uint64_t) d_.pooled_rows * ID, b1.pooled + qi * (uint64_t) d_.pooled_rows * ID,
+                 (size_t) pooled * ID * 4);
+        }
+        for (int c = 0; c < n_ && bad.empty(); ++c) {
+            const size_t n = (size_t) d_.n_gdn * d_.gdn_floats;
+            if (!read(c, lane_[c].b.gdn, n * 4, a)) {
+                bad = "reading CUDA" + std::to_string(lane_[c].device) + "'s Gated DeltaNet states back failed";
+                break;
+            }
+            const float* f = reinterpret_cast<const float*>(a.data());
+            for (size_t i = 0; i < n; ++i)
+                if (!std::isfinite(f[i])) {
+                    bad = "CUDA" + std::to_string(lane_[c].device) + "'s Gated DeltaNet states hold a non-finite value in layer " +
+                          std::to_string(i / d_.gdn_floats);
+                    break;
+                }
+        }
+        if (!bad.empty()) return fail("tensor parallelism: " + bad + " at position " + std::to_string(end));
+        ++tp_checks_;
         return {};
     }
 
@@ -1196,6 +1256,7 @@ private:
     int32_t win_tok_[kMaxRows] = {};
     int32_t prev_[2] = {TOKEN_NULL, TOKEN_NULL};   // the two tokens before pos0_, oldest first
     int head_rows_ = 0;                    // rows of logits the last window left
+    int64_t tp_checks_ = 0;                // --diag-tp-check: the calls checked
     // draws
     bk::SamplerParams sampling_;
     bool bias_on_ = false;

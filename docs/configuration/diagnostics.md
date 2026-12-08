@@ -25,7 +25,7 @@ The one-shot run decodes greedily and prints one `T <id>` line per token.
 | `--diag-serial-prompt` | CLI | Read the prompt one token per step, through the decode path. |
 | `--diag-logits FILE` | CLI | Write each decoded row's logits as f32. |
 | `--diag-batch-check` | CLI | With `--batch N` (2 or more) and a prompt: every session's windows alone against the same windows batched, bitwise ([batched decoding](../design/batching.md)). |
-| `--diag-tp-check` | CLI, serve | On two cards (tensor parallelism): after each prompt and decode call and each batch window, every cache and ring of the second card against the first's, bitwise; a difference fails the call. |
+| `--diag-tp-check` | CLI, serve | On two cards (tensor parallelism): after each prompt and decode call and each batch window, the second card's state against the first's, bitwise; a difference fails the call. Inkling 2 Mini compares every cache and ring; Qwen4 the last window's residual streams and head input, the indexer's state and the n-gram history, and each card's Gated DeltaNet half must be finite. |
 | `--expert-cache N` | engine | At most N experts on the card, the rest in RAM, computed by the CPU. One card only: with it a second card idles. |
 
 ## Quality gate and bench
