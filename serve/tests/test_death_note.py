@@ -85,6 +85,7 @@ class DeathNote(unittest.TestCase):
         svc.booting = False
         svc.start_tries = 1
         svc.vram_reserve = None
+        svc.canary_file = None
         svc.loaded = lambda: svc.engine.alive()
         svc._vision_down = lambda: False
         buf = io.StringIO()

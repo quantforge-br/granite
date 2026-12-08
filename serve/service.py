@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 from typing import Iterator
 
+from serve import canary
 from serve.engine.errors import EngineDied, EngineError, EngineSilent, EngineStartError, EngineStarting, EngineStuck, GpuBusy, ModelBusy, WakeBlocked
 from serve.engine.console import engine_facts, hardware_view
 from serve.engine.mock import Engine
@@ -155,6 +156,7 @@ class Service:
         self.idle_sleep_s = 0
         self.min_free_vram_mib = 0
         self.before_load = None
+        self.canary_file = None                          # --start-canary: the model's canary hashes (canary.py)
         self.vram_reserve = None                         # last POST /v1/vram reserve (None: the start's)
         self.reasoning_budget_tokens = 0                 # default thinking budget (0: none)
         self.answer_room: str | int = "auto"             # answer reserve when thinking: "auto" or a fixed token count (0: none)
@@ -334,6 +336,22 @@ class Service:
                 self.engine.vram(self.vram_reserve)
             except (ValueError, EngineDied) as e:
                 print(f"[server] warning: VRAM reserve of {self.vram_reserve} MiB not applied ({e})", flush=True)
+        if self.canary_file is not None:
+            self._canary()
+
+    def _canary(self):
+        """The start-up canary (canary.py) on the engine just loaded: a different hash unloads it and fails the load."""
+        engine_bin, args = self.engine.spawn[0], self.engine.spawn[1]
+        ids = self.tok.encode(canary.TEXT, parse_special=False)
+        sampling = {"temperature": 0.0, LOGPROBS_KEY: canary.TOP}
+        picks = [t for t in self.engine.generate(ids, canary.PICKS, sampling, threading.Event()) if t is not None]
+        digest = canary.digest(picks)
+        why = canary.check(Path(self.canary_file), canary.key(engine_bin, args), digest)
+        if why is not None:
+            self.engine.unload()
+            print(f"[server] error: {why}", flush=True)
+            raise EngineStartError(why)
+        print(f"[server] start-up canary: {len(picks)} picks, hash {digest[:16]}", flush=True)
 
     def vram(self, reserve_mib: int | None) -> dict:
         """POST /v1/vram: keep `reserve_mib` of VRAM free (None: the starting reserve). Applied now when no request

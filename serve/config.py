@@ -626,6 +626,10 @@ def build_parser() -> argparse.ArgumentParser:
                         help=f"default {key.replace('-', '_')} for requests that leave it out, over the model file's: {text}")
     ap.add_argument("--min-free-vram-mib", type=int, default=None,
                     help="load an unloaded model only when this much VRAM is free, else answer 503")
+    ap.add_argument("--start-canary", action="store_true",
+                    help="after each load, read a fixed text greedily and stop unless its picks and log probabilities "
+                         "hash as they did for this model file, engine binary and command line before (the first load "
+                         "records the hash in the model's cache folder)")
     ap.add_argument("--reasoning-effort", type=str.lower, choices=("none", "low", "medium", "high", "xhigh", "max"),
                     default=None, help="default reasoning effort for requests that name none (no effort, thinking "
                                        "switch or budget); unset, the model's template decides")
