@@ -530,6 +530,13 @@ add_executable(p2p_exchange_test tests/kernels/p2p_exchange_test.cu)
 target_link_libraries(p2p_exchange_test PRIVATE ${_gpu_runtime_target})
 granite_gpu_test(NAME p2p_exchange_test COMMAND p2p_exchange_test)
 set_tests_properties(p2p_exchange_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+# the int8-row matrices (codes, then a scale per row) against a CPU dot, and every column count, the multi-matrix and
+# the segment launches bitwise their own calls
+add_executable(native_i8row_parity tests/kernels/native_i8row_parity.cpp)
+target_include_directories(native_i8row_parity PRIVATE ${_gpu_include_directories})
+target_link_libraries(native_i8row_parity PRIVATE kernels ${_gpu_runtime_target})
+granite_gpu_test(NAME native_i8row_parity COMMAND native_i8row_parity)
+set_tests_properties(native_i8row_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 add_executable(gqa_attn_parity tests/kernels/gqa_attn_parity.cpp)
 target_link_libraries(gqa_attn_parity PRIVATE kernels ${_gpu_runtime_target})
 granite_gpu_test(NAME gqa_attn_parity COMMAND gqa_attn_parity)
