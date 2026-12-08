@@ -573,6 +573,7 @@ int main(int argc, char** argv) {
             for (int64_t ff : {1152, 576}) check_grouped(gu, dt, 2304, ff, s, rng);
     check_grouped(40, 40, 2560, 640, s, rng);                               // NVFP4: its own pair, with the scale tail
     check_grouped(40, 40, 1024, 512, s, rng);
+    for (int64_t ff : {512, 256}) check_grouped(40, 40, 2048, ff, s, rng);   // Qwen4-35B-A3B's experts and a card's half
     check_mmvq_mma(s, rng);
     check_q8_1_finite(s, rng);
     if (do_bench) bench(s, rng);

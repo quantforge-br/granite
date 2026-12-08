@@ -3140,10 +3140,11 @@ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, con
 
 // The rows native_down_sub8_kernel takes: kDownSub8Calls calls of a split format that native_down_multi_kernel runs
 // through its generic path (not the n_ff 640 paths): n_ff 2304 of 256-value blocks, or NVFP4 and Q8_0 at n_ff 1152 and
-// at 576 (a card's half of an expert under tensor parallelism).
+// at 576 (a card's half of an expert under tensor parallelism), and NVFP4 at n_ff 512 and its half, 256 (one call a
+// lane in the generic path's warp a row).
 template<int TD>
 bool down_sub8(const NativeExpertLayout& L) {
-    if constexpr (TD == 40) return L.n_ff == 1152 || L.n_ff == 576;
+    if constexpr (TD == 40) return L.n_ff == 1152 || L.n_ff == 576 || L.n_ff == 512 || L.n_ff == 256;
     else if constexpr (TD == 8) return (L.n_ff == 1152 || L.n_ff == 576) && L.n_embd == 2304;   // Q8_0 x 2304: 144 / 72 calls
     else if constexpr (kDown40<TD> || TD == 42) return false;
     else return L.n_ff % Fmt<TD>::qk == 0 && (L.n_ff / Fmt<TD>::qk) * Fmt<TD>::ipb == kDownSub8Calls;
@@ -3169,6 +3170,8 @@ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
         constexpr int kc = TD == 40 ? 36 : TD == 8 ? 72 : 0;   // the calls of 576 values (NVFP4, Q8_0)
         if constexpr (kc > 0) {
             if (L.n_ff == 1152) launch_sub8<TD, 2 * kc>(g8, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, dep);
+            else if (TD == 40 && L.n_ff == 512) launch_sub8<TD, 32>(g8, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, dep);
+            else if (TD == 40 && L.n_ff == 256) launch_sub8<TD, 16>(g8, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, dep);
             else launch_sub8<TD, kc>(g8, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, dep);
         } else {
             launch_sub8<TD, 0>(g8, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, dep);
