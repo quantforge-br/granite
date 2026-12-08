@@ -22,8 +22,10 @@
 
 #include "granite/core/card_pair.hpp"
 #include "granite/core/checkpoint_regions.hpp"
+#include "granite/core/diag.hpp"
 #include "granite/core/graph.hpp"
 #include "granite/core/on_device.hpp"
+#include "granite/core/stage_clock.hpp"
 #include "granite/kernels/pair_sum.hpp"
 
 #include "granite/kernels/bf16_gemv.hpp"
@@ -71,6 +73,7 @@ constexpr int kMaxRows = bk::kDecMaxT;          // rows of one window
 constexpr int kPlanEntries = kMaxRows * kTopK;  // routed (row, expert) entries of one window
 constexpr int kTypeQ8_0 = 8;
 constexpr int kStageSlots = 8;                  // staging slots in flight before the host waits for the oldest
+constexpr int kProfileEvery = 200;              // --profile: windows a report sums
 
 // One window's device inputs, written by the host in one copy: the tokens, the attention steps, the rotary positions,
 // the n-gram predecessors of the first row, the rows' positions on three axes (the drafter's context), and the commit's
@@ -206,6 +209,9 @@ void lay(Bufs& b, Carve& c, const Geometry& g, const Dims& d) {
     b.pick = c.take<int32_t>(32);
 }
 
+/// --profile: the stages a window's stamps close on every card. A read's time holds its wait for the other card's part.
+enum ProfStage { kProfEmbed, kProfReadMixer, kProfGdn, kProfAttention, kProfReadFfn, kProfFfn, kProfNgram, kProfReadHead, kProfHead };
+
 /// A card's side of a session: its stream, its state and scratch, the events of the host's staging slots.
 struct Lane {
     int device = 0;
@@ -226,6 +232,7 @@ public:
         : m_(m), g_(m.card_geo()), ctx_(context), d_(dims_of(m.card_geo(), context)), n_(m.cards()) {}
 
     ~Session() override {
+        if (clock_.on()) clock_.report("granite qwen4exp");
         if (tp_checks_ > 0)
             granite::log::info("granite qwen4exp", "diag-tp-check: the two cards held the same state after each of %lld calls", (long long) tp_checks_);
         for (int c = 0; c < n_; ++c) {
@@ -332,6 +339,13 @@ public:
             const int devs[2] = {lane_[0].device, lane_[1].device};
             if (!words_.init(devs, err)) return false;
         }
+        if (core::diagnostics().profile) {
+            std::vector<int> devs;
+            for (int c = 0; c < n_; ++c) devs.push_back(lane_[c].device);
+            if (!clock_.init(devs, {"embed", "read-mixer", "gdn", "attention", "read-ffn", "ffn", "ngram", "read-head", "head"},
+                             {false, true, false, false, true, false, false, true, false}, 4 * g.n_layers + 8, err))
+                return false;
+        }
         qk::QsaAttnPools pools = pools_of(lane_[0].b, 0);
         if (!qk::qsa_dec_attn_supported(pools, shapes_)) {
             err = "the attention kernels do not take these KV pools";
@@ -370,6 +384,7 @@ public:
             cudaMemcpyAsync(r.logits, k.b.logits + (size_t) (T - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost, k.s) != cudaSuccess)
             return fail("the logits copy failed");
         if (model::Result e = sync("the window"); !e.ok()) return e;
+        if (clock_.on()) clock_.collect(2 * T + 1, T, "granite qwen4exp", kProfileEvery);
         if (r.row_tokens) std::memcpy(r.row_tokens, picks, (size_t) T * 4);
         else if (r.next_token) *r.next_token = picks[0];
         return cards_agree(T, r.pos + T);
@@ -1050,6 +1065,7 @@ private:
             core::CapturedGraph graph;
             if (capture && !graph.begin(s, err)) throw std::runtime_error(err);
             try {
+                if (clock_.on()) clock_.record(key);
                 order(0, 1);   // the second card's stream joins the window (in a capture: the capture)
                 body(T, head);
                 order(1, 0);   // and the first card's stream waits for it
@@ -1102,8 +1118,10 @@ private:
         for (int c = 0; c < n_; ++c) {
             const Lane& k = lane_[c];
             core::OnDevice on(k.device);
+            mark(c, -1);
             bk::iq_embed_rows(kTypeQ8_0, m_.embedding(c), (size_t) N / 32 * 34, k.b.stage + kStTok, T, N, k.b.emb, k.s);
             broadcast_streams(k.b.emb, k.b.R, N, g.hc, T, k.s);
+            mark(c, kProfEmbed);
         }
         // each half's write waits in (bo, its inject) until the next read folds it in
         bool pending = false;
@@ -1112,6 +1130,7 @@ private:
                 for (int c = 0; c < n_; ++c) {
                     core::OnDevice on(lane_[c].device);
                     ple(c, T);
+                    mark(c, kProfNgram);
                 }
                 pending = false;
             }
@@ -1123,6 +1142,7 @@ private:
                     core::OnDevice on(lane_[c].device);
                     if (half == 0) read(c, w.hc[0], T, pending, b.inj2, b.inj, b.mixed, b.xq);
                     else read(c, w.hc[1], T, true, b.inj, b.inj2, b.mixed, b.xq);
+                    mark(c, half == 0 ? kProfReadMixer : kProfReadFfn);
                 }
                 if (half == 0 && df_) tap(l, T);
                 for (int c = 0; c < n_; ++c) {
@@ -1130,6 +1150,7 @@ private:
                     if (half == 1) ffn(c, l, T, parity, head);
                     else if (g.is_qsa(l)) attention(c, l, T, parity);
                     else gdn(c, l, T, parity);
+                    mark(c, half == 1 ? kProfFfn : g.is_qsa(l) ? kProfAttention : kProfGdn);
                 }
             }
             pending = true;
@@ -1146,6 +1167,7 @@ private:
             HcWeights hh = m_.head_hc(c);
             hh.inject = nullptr;
             read(c, hh, T, true, k.b.inj2, nullptr, k.b.head_mixed, nullptr);
+            mark(c, kProfReadHead);
         }
         for (int c = n_ - 1; c >= 0; --c) {
             const Lane& k = lane_[c];
@@ -1166,6 +1188,7 @@ private:
             } else if (n_ > 1 && cudaStreamWaitEvent(k.s, lane_[1].head_ev, 0) != cudaSuccess) {
                 throw std::runtime_error("the head's wait on the second card failed");
             }
+            mark(c, kProfHead);
         }
         join_drafter();
         if (cudaError_t e = cudaGetLastError(); e != cudaSuccess) throw std::runtime_error(std::string("a launch failed: ") + cudaGetErrorString(e));
@@ -1184,6 +1207,11 @@ private:
             throw std::runtime_error("the drafter's tap failed");
         if (l == df_->last_tap_layer()) df_->commit(k.b.stage + kStPos3, T, k.s);
     }
+    /// --profile: card c's stream stamps the end of stage `stage` (-1 opens the window); card c's device is current.
+    void mark(int c, int stage) {
+        if (clock_.on()) clock_.stamp(c, stage, lane_[c].s);
+    }
+
     /// The window's stream waits for the drafter's commit.
     void join_drafter() {
         if (!df_) return;
@@ -1257,6 +1285,7 @@ private:
     int32_t prev_[2] = {TOKEN_NULL, TOKEN_NULL};   // the two tokens before pos0_, oldest first
     int head_rows_ = 0;                    // rows of logits the last window left
     int64_t tp_checks_ = 0;                // --diag-tp-check: the calls checked
+    core::StageClock clock_;               // --profile: the windows' stage times
     // draws
     bk::SamplerParams sampling_;
     bool bias_on_ = false;

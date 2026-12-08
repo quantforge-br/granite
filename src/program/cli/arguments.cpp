@@ -2,6 +2,7 @@
 #include "help.hpp"
 #include "tokens.hpp"
 
+#include "granite/core/diag.hpp"
 #include "granite/log.hpp"
 #include "granite/model/adapter.hpp"
 #include "granite/model/flags.hpp"
@@ -42,6 +43,7 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         else if (a == "--diag-logits") o.diag_logits = next("--diag-logits");
         else if (a == "--diag-batch-check") o.diag_batch_check = true;
         else if (a == "--diag-tp-check") o.diag_tp_check = true;
+        else if (a == "--profile") granite::core::diagnostics().profile = true;
         else if (a == "--image") o.images.push_back(next("--image"));
         else if (a == "--image-at") o.image_at.push_back(std::atoll(next("--image-at")));
         else if (a == "--image-pad-id") { o.image_pad_id = std::atoll(next("--image-pad-id")); o.image_pad_given = true; }

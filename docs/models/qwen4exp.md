@@ -65,7 +65,9 @@ card and the full 262,144 context fits, drafter included (it holds a copy of the
 cards without peer access both ways, or with unlike SM counts or shared memory, stop the start with the reason: the
 model never runs on one of them alone. `--diag-tp-check` compares after every call what both cards hold whole (the last
 window's residual streams and head input, the indexer's state, the n-gram history) bit for bit, and checks that each
-card's half of the Gated DeltaNet states is finite.
+card's half of the Gated DeltaNet states is finite. `--profile` logs each card's time in each stage of the decode
+windows ([diagnostics](../configuration/diagnostics.md)): a hyper-connection read's time holds its wait for the other
+card's parts.
 
 ## Prompts
 
