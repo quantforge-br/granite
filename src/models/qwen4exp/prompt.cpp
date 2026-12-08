@@ -582,6 +582,7 @@ private:
         p.total_rows = pairs;
         p.max_rows = T_;
         p.opt_rows = (pairs + E - 1) / E;
+        p.compact = true;
         p.dst = b.gu;
         p.ld_dst = 2 * F;
         k.mmq->run(p, s);
