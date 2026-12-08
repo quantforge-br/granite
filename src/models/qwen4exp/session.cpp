@@ -382,7 +382,7 @@ public:
                 // more rows than a window: the prompt path's chunks, the rest a window at a time
                 if (PromptPath* pp = m_.prompt(); pp && r.n_tokens - done > kMaxRows) {
                     const int T = std::min(kPromptChunk, r.n_tokens - done);
-                    prompt_rows(*pp, r.tokens + done, T, r.pos + done);
+                    prompt_rows(*pp, r.tokens + done, T, r.pos + done, r.pos + r.n_tokens);
                     done += T;
                     if (r.progress) r.progress(done);
                     continue;
@@ -552,8 +552,9 @@ private:
     }
 
     /// T rows at pos through the prompt path, into the conversation's state on every card: the state and the n-gram
-    /// predecessors as T committed window rows leave them.
-    void prompt_rows(PromptPath& pp, const int32_t* tokens, int T, int64_t pos) {
+    /// predecessors as T committed window rows leave them. The request's rows end at `end`: the drafter takes only the
+    /// rows its window still reads from there on.
+    void prompt_rows(PromptPath& pp, const int32_t* tokens, int T, int64_t pos, int64_t end) {
         PromptTarget t;
         for (int c = 0; c < n_; ++c) {
             const Lane& k = lane_[c];
@@ -573,6 +574,7 @@ private:
             pc.ple_hist = b.ple_hist;
         }
         t.drafter = df_.get();
+        if (df_) t.draft_from = end - m_.drafter()->meta.window;
         pp.read(t, tokens, T, pos, prev_);
         for (int i = std::max(0, T - 2); i < T; ++i) {
             prev_[0] = prev_[1];

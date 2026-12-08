@@ -41,6 +41,9 @@ struct PromptCard {
 struct PromptTarget {
     PromptCard card[2];
     Dflash2Hook* drafter = nullptr;
+    /// The drafter takes only the rows at this position and after: the ones its window still reads once the request's
+    /// last row is read.
+    int64_t draft_from = 0;
 };
 
 class PromptPath {

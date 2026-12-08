@@ -433,18 +433,23 @@ private:
         hc_prompt_read(a, strm(c));
     }
 
-    /// The drafter's rows of layer l's first read: the chunk's last tap_rows rows.
+    /// The first of the chunk's rows the drafter takes (T_: none): the last tap_rows rows, those at draft_from and after.
+    int draft_first() const {
+        const int64_t first = std::max<int64_t>(T_ - card_[0].shape.tap_rows, t_->draft_from - pos_);
+        return (int) std::clamp<int64_t>(first, 0, T_);
+    }
+
+    /// The drafter's rows of layer l's first read.
     void tap(int l) {
         Dflash2Hook* df = t_->drafter;
         if (!df) return;
-        const int slot = df->slot_of_layer(l);
-        if (slot < 0) return;
+        const int slot = df->slot_of_layer(l), first = draft_first();
+        if (slot < 0 || first == T_) return;
         const Card& k = card_[0];
-        const int64_t rows = std::min<int64_t>(T_, k.shape.tap_rows);
         const size_t row = (size_t) g_.n_embd * 4;
         core::OnDevice on(k.device);
-        if (cudaMemcpy2DAsync(k.b.tap + (size_t) slot * g_.n_embd, (size_t) k.shape.tap_ld * 4, k.b.mixed + (size_t) (T_ - rows) * g_.n_embd,
-                              row, row, (size_t) rows, cudaMemcpyDeviceToDevice, strm(0)) != cudaSuccess)
+        if (cudaMemcpy2DAsync(k.b.tap + (size_t) slot * g_.n_embd, (size_t) k.shape.tap_ld * 4, k.b.mixed + (size_t) first * g_.n_embd,
+                              row, row, (size_t) (T_ - first), cudaMemcpyDeviceToDevice, strm(0)) != cudaSuccess)
             throw std::runtime_error("the drafter's tap failed");
     }
 
@@ -454,7 +459,7 @@ private:
         if (!df) return;
         const Card& k = card_[0];
         const Stage S = stage_of(g_);
-        const int rows = (int) std::min<int64_t>(T_, k.shape.tap_rows), first = T_ - rows;
+        const int first = draft_first(), rows = T_ - first;
         const cudaStream_t s = strm(0);
         core::OnDevice on(k.device);
         for (int i = 0; i < rows; i += kDfTapRows) {

@@ -71,7 +71,7 @@ add, so both cards hold the same bits; a chunk of 1,024 rows or more runs each h
 slice's copy on a copy stream while the other slice is computed (the same bits as one call). The state a chunk leaves
 differs from the windows' only by those products' rounding: teacher-forced perplexity after a 4,500-token prompt read
 either way agrees within 0.2% (17,988 rows), and the rows' log probabilities differ as much as one card's from two
-cards'. The drafter's context takes each chunk's last 2,048 rows.
+cards'. The drafter's context takes only the request's rows its window still reads once the last is read.
 
 ## Drafting
 
