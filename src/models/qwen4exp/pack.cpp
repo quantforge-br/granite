@@ -3,6 +3,8 @@
 
 #include "granite/models/qwen4exp/shape.hpp"
 
+#include <climits>
+#include <cstdint>
 #include <sstream>
 
 namespace granite::models::qwen4exp {
@@ -50,6 +52,59 @@ bool read_gguf_tensor(const core::ModelFile& f, const Json& tensors, const char*
         err = std::string(name) + " runs past the gguf section";
         return false;
     }
+    return true;
+}
+
+// An integer setting in int's range, or false.
+bool int_of(const Json& m, const char* k, int& out) {
+    const Json* v = m.get(k);
+    if (v == nullptr || v->type != Json::Type::Int || v->neg || v->u > (uint64_t) INT32_MAX) return false;
+    out = (int) v->u;
+    return true;
+}
+
+// meta.dflash2 and its section: absent leaves d.present false; a malformed one is an error.
+bool read_dflash2(const core::ModelFile& f, const Geometry& g, Dflash2Meta& d, std::string& err) {
+    const Json* m = f.meta().get("dflash2");
+    if (m == nullptr) return true;
+    const core::ModelFile::Section* sec = f.find("dflash2");
+    const Json *th = m->get("rope_theta"), *eps = m->get("eps"), *causal = m->get("causal"), *t = m->get("target_layers");
+    bool ok = m->is_object() && sec != nullptr && th != nullptr && eps != nullptr && causal != nullptr && t != nullptr && t->is_array();
+    ok = ok && int_of(*m, "layers", d.layers) && int_of(*m, "block", d.block) && int_of(*m, "mask_token_id", d.mask_id) &&
+         int_of(*m, "window", d.window) && int_of(*m, "heads", d.n_head) && int_of(*m, "kv_heads", d.n_kv) &&
+         int_of(*m, "head_dim", d.head_dim) && int_of(*m, "ff", d.n_ff) && int_of(*m, "conv_group", d.conv_group) &&
+         int_of(*m, "rank", d.rank) && int_of(*m, "top_k", d.top_k);
+    const Json* tens = m->get("tensors");
+    if (!ok || tens == nullptr || !tens->is_object()) {
+        err = "meta.dflash2 lacks a setting, its tensor table or its section";
+        return false;
+    }
+    d.theta = (float) th->num();
+    d.eps = (float) eps->num();
+    d.causal = causal->b;
+    for (const Json& x : t->items) {
+        if (x.type != Json::Type::Int || x.neg || x.u + 1 >= (uint64_t) g.n_layers) {
+            err = "meta.dflash2 names a target layer outside the model";
+            return false;
+        }
+        d.targets.push_back((int) x.u);
+    }
+    for (const auto& [name, j] : tens->members) {
+        DraftTensor x;
+        const Json *ty = j.get("type"), *off = j.get("offset"), *by = j.get("bytes"), *sh = j.get("shape");
+        const std::string type = ty != nullptr && ty->is_string() ? ty->s : "";
+        x.type = type == "BF16" ? 30 : type == "Q8_0" ? kTypeQ8_0 : type == "F32" ? 0 : -1;
+        if (sh != nullptr)
+            for (const Json& v : sh->items) x.shape.push_back(v.u64());
+        if (x.type < 0 || off == nullptr || by == nullptr || off->u64() + by->u64() > sec->bytes) {
+            err = "dflash2 tensor " + name + " has no type the engine reads or runs past its section";
+            return false;
+        }
+        x.offset = sec->offset + off->u64();
+        x.bytes = by->u64();
+        d.tensors.emplace(name, x);
+    }
+    d.present = true;
     return true;
 }
 
@@ -288,6 +343,10 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     if (p.ple_table.type != kTypeIq4Nl || p.ple_table.shape.size() != 2 || p.ple_table.shape[0] != (uint64_t) p.geo.ple_dim ||
         p.ple_table.shape[1] < ple_rows || p.ple_table.bytes != p.ple_table.shape[1] * (uint64_t) p.geo.ple_dim / 32 * 18) {
         err = path + ": per_layer_token_embd.weight is not IQ4_NL [" + std::to_string(ple_rows) + "][" + std::to_string(p.geo.ple_dim) + "]";
+        return false;
+    }
+    if (!read_dflash2(p.file, p.geo, p.dflash2, err)) {
+        err = path + ": " + err;
         return false;
     }
     return read_experts(p.file, p.geo, p.experts, err);

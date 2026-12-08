@@ -1,7 +1,7 @@
 // src/models/qwen4exp/pack.hpp - the Qwen4-35B-A3B pack as the loader sees it: the geometry from the meta's gguf_kv
 // (checked against the one shape the kernels are built for), where each weight form lives (the dense pool and its index,
 // the int8-row projections, the int8 or int4 head, the E4M3 hyper-connection matrices, the NVFP4 or Q4_0 experts, the
-// Q8_0 token embedding and the IQ4_NL n-gram table) and the drafters' sections.
+// Q8_0 token embedding and the IQ4_NL n-gram table) and the DFlash 2 drafter's section.
 #pragma once
 
 #include "granite/core/model_file.hpp"
@@ -70,6 +70,30 @@ struct ExpertLayer {
     uint64_t offset = 0, blob_bytes = 0;
 };
 
+/// A tensor of the dflash2 section: its type (0 F32, 8 Q8_0, 30 BF16), its shape (outermost first, as the meta lists it)
+/// and its absolute range.
+struct DraftTensor {
+    int type = -1;
+    std::vector<uint64_t> shape;
+    uint64_t offset = 0, bytes = 0;
+};
+
+/// DFlash 2, the block drafter of the pack's dflash2 section (meta.dflash2). `present` false: the pack has none.
+struct Dflash2Meta {
+    bool present = false;
+    int layers = 0, block = 0, mask_id = 0, window = 0, n_head = 0, n_kv = 0, head_dim = 0, n_ff = 0, conv_group = 0;
+    int rank = 0, top_k = 0;
+    bool causal = false;
+    float theta = 0.f, eps = 0.f;
+    std::vector<int> targets;                       ///< target layers: the drafter reads the input of the layer after each
+    std::map<std::string, DraftTensor> tensors;     ///< by name
+
+    const DraftTensor* find(const std::string& name) const {
+        auto it = tensors.find(name);
+        return it == tensors.end() ? nullptr : &it->second;
+    }
+};
+
 struct Pack {
     core::ModelFile file;
     core::ModelSources src;
@@ -79,6 +103,7 @@ struct Pack {
     GgufTensor token_embd;                      ///< Q8_0 [n_vocab][n_embd]
     GgufTensor ple_table;                       ///< IQ4_NL [rows][ple_dim]
     std::vector<ExpertLayer> experts;           ///< per layer
+    Dflash2Meta dflash2;
 
     const I8Matrix* i8(const std::string& name) const {
         auto it = dense_i8.find(name);
