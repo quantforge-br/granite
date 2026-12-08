@@ -89,6 +89,9 @@ void attn_gate_bf16(const float* attn, const uint16_t* q_full, int64_t T, int n_
 /// x, out [T][H]; base [2][H]; dyn rows `ld_dyn` floats apart.
 void dyn_conv2(const float* x, const float* dyn, int64_t ld_dyn, const float* base, float* out, int64_t T, int64_t H,
                int group, void* stream);
+/// dyn_conv2 added into `out` (bitwise dyn_conv2 then an add).
+void dyn_conv2_add(const float* x, const float* dyn, int64_t ld_dyn, const float* base, float* out, int64_t T, int64_t H,
+                   int group, void* stream);
 /// How candidate_path picks: temperature <= 0 the best score; above 0 a draw from softmax(score / temperature) on
 /// Philox's draft stream at (seed, pos0 + position).  q_ids / q_p (optional, device [n][top]): the candidates and the
 /// distribution the pick came from (one-hot at the best for an argmax pick), what speculative sampling keeps drafts by.
