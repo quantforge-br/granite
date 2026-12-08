@@ -380,6 +380,10 @@ execution (commit 13ebb92f6f) as the reference design, not its code: the DFlash 
 the candidate-path selection that picks the proposed tokens), the gated attention and the GDN output gate.
 Licensed under the Apache License, Version 2.0, reproduced above.
 
+The int8 W8A8 prompt GEMM in src/prefill/i8_gemm.cu adapts ninfer's row-scaled A8 TMA GEMM
+(src/ops/linear/kernels/fp8/fp8_a8_tma_mma.cuh, fp8_a8_mma_common.cuh, fp8_schedule.cuh) to the int8 tensor cores, here
+with cp.async stages in place of TMA. Licensed under the Apache License, Version 2.0, reproduced above.
+
 ================================================================================
 Qwen4 chat encoding (https://huggingface.co/Qwen/Qwen4-35B-A3B), Apache License 2.0
 By the Qwen team.

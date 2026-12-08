@@ -305,6 +305,19 @@ target_link_libraries(kernels PUBLIC core artifact)
 set_source_files_properties(src/kernels/cuda/native_mmvq.cu src/kernels/cuda/native_bf16.cu
     PROPERTIES COMPILE_OPTIONS "--use_fast_math")
 
+# The int8 prompt GEMM: per-token int8 activations times per-row int8 weights. Its own library, without fast math: the
+# activation scale's amax / 127 is an exact division.
+add_library(i8_gemm STATIC src/prefill/i8_gemm.cu)
+target_include_directories(i8_gemm PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(i8_gemm PUBLIC ${_gpu_runtime_target})
+if(BUILD_TESTING)
+  # every route (gemv, the tile shapes, split-K, stream-K) bitwise against a CPU reference and across token counts
+  add_executable(i8_gemm_test tests/prefill/i8_gemm_test.cu)
+  target_link_libraries(i8_gemm_test PRIVATE i8_gemm ${_gpu_runtime_target})
+  granite_gpu_test(NAME i8_gemm_test COMMAND i8_gemm_test)
+  set_tests_properties(i8_gemm_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+endif()
+
 # ---- engine -----------------------------------------------------
 # The COMPOSED layer lives here and not in `core`, because it calls kernels and `kernels`
 # already links `core` - putting `gdn_layer` in core would make the two mutually dependent.  A third
