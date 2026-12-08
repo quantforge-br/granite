@@ -35,10 +35,19 @@
 namespace granite::models::qwen4exp::kernels {
 namespace {
 
+// a * b rounded to F32 with denormals kept, as a translation unit without fast math multiplies (never contracted)
+__device__ __forceinline__ float mul_rn(float a, float b) {
+    float r;
+    asm("mul.rn.f32 %0, %1, %2;" : "=f"(r) : "f"(a), "f"(b));
+    return r;
+}
+
 // blockIdx.y = the token
 __global__ void combine(const float* __restrict__ parts, const float* __restrict__ weights,
-                        const float* __restrict__ shared, float* __restrict__ output, int64_t n_embd, int k) {
+                        const float* __restrict__ shared, float* __restrict__ output, int64_t n_embd, int k,
+                        CombineMore more) {
     const int64_t tk = blockIdx.y;
+    if (more.sent != nullptr && tk == 0 && blockIdx.x == 0 && threadIdx.x == 0) *more.sent += 1;
     parts += tk * k * n_embd;
     weights += tk * k;
     if (shared) shared += tk * n_embd;
@@ -47,18 +56,25 @@ __global__ void combine(const float* __restrict__ parts, const float* __restrict
     if (col >= n_embd) return;
     float sum = parts[col] * weights[0];
     for (int expert = 1; expert < k; ++expert) sum += parts[int64_t(expert) * n_embd + col] * weights[expert];
-    if (shared) sum += shared[col];
+    if (shared) {
+        float x = shared[col];
+        if (more.shared_gate) x = mul_rn(x, __fdividef(1.0f, 1.0f + __expf(-more.shared_gate[tk])));
+        sum += x;
+    }
     output[col] = sum;
+    if (more.peer) more.peer[tk * n_embd + col] = sum;
 }
 
 }  // namespace
 
 void native_moe_combine_multi(const float* parts, const float* weights, const float* shared, float* output,
-                              int64_t n_embd, int64_t k, int n_tok, void* stream) {
+                              int64_t n_embd, int64_t k, int n_tok, void* stream, const CombineMore& more) {
     if (!stream || !parts || !weights || !output || n_embd <= 0 || k < 1 || k > 15 || n_tok < 1)
         throw std::invalid_argument("native MoE combine (multi) requires a stream, width, 1..15 experts, tokens");
+    if ((more.shared_gate && !shared) || (more.peer == nullptr) != (more.sent == nullptr))
+        throw std::invalid_argument("native MoE combine (multi): a gate needs the shared row, a peer buffer its count");
     combine<<<dim3(unsigned((n_embd + 255) / 256), (unsigned) n_tok), 256, 0, static_cast<cudaStream_t>(stream)>>>(
-        parts, weights, shared, output, n_embd, int(k));
+        parts, weights, shared, output, n_embd, int(k), more);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }

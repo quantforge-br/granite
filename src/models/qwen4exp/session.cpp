@@ -9,10 +9,10 @@
 //
 // Tensor parallelism (model.hpp cards()): each card runs every layer on the same rows with its own state, for its share
 // of the GDN heads and FFN rows. A GDN layer's output projection and an FFN's sum are each card's part of the rows: each
-// card sends its part to the other (pair_send) and the next hyper-connection read adds the two (pair_sum where the
-// n-gram embedding folds the write instead), so both hold the same bits of the residual streams. The sparse-attention
-// layers run whole on both cards. Each card scores its share of the vocabulary into the first card's logits; the draws
-// are the first card's.
+// card sends its part to the other (pair_send, or the FFN's combine as it writes the sum) and the next hyper-connection
+// read adds the two (pair_sum where the n-gram embedding folds the write instead), so both hold the same bits of the
+// residual streams. The sparse-attention layers run whole on both cards. Each card scores its share of the vocabulary
+// into the first card's logits; the draws are the first card's.
 #include "models/qwen4exp/model.hpp"
 
 #include "granite/core/card_pair.hpp"
@@ -839,12 +839,23 @@ private:
         nw.up_data = w.sh_up.codes;
         nw.down_data = w.sh_down.codes;
         nw.q8_1 = b.sh_xq;
-        qk::shared_expert_multi(T, b.mixed, nw, nullptr, b.sh_gate, b.sh_up, b.sh_g, b.shared, N, g.n_ff, s);
+        // the shared expert's gate is applied in the combine
+        bk::native_quantize_q8_1(b.mixed, nw.q8_1, N, T, s);
+        qk::shared_expert_multi_rows(T, nw, b.sh_gate, b.sh_up, b.shared, N, g.n_ff, s);
         const PlanLayout pl{kPlanEntries};
         bk::native_expert_grouped(L_, (const unsigned long long*) (b.plan + pl.ptr()), b.plan + pl.start(), b.plan,
                                   b.plan + pl.dst(), b.plan + pl.tok(), kPlanEntries, kPlanEntries, b.xq, b.ex_scr, b.parts, s);
-        qk::native_moe_combine_multi(b.parts, b.w, b.shared, b.bo, N, g.n_used, T, s);
-        exchange(c, T, parity, l + 1 == g.ple_layer || (l + 1 == g.n_layers && !head));
+        // the sum goes to the other card from the combine itself, unless no read folds it next
+        const bool whole = l + 1 == g.ple_layer || (l + 1 == g.n_layers && !head);
+        qk::CombineMore more;
+        more.shared_gate = b.sh_g;
+        if (n_ > 1 && !whole) {
+            more.peer = lane_[1 - c].b.recv[parity];
+            more.sent = words_.sent(c);
+        }
+        qk::native_moe_combine_multi(b.parts, b.w, b.shared, b.bo, N, g.n_used, T, s, more);
+        if (more.peer) peer_bo_[c] = k.b.recv[parity];
+        else exchange(c, T, parity, true);
     }
 
     /// The window's T rows through every layer on every card; with `head`, the logits of each row on the first (each card
