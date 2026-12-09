@@ -450,6 +450,11 @@ private:
         a.apply = apply;
         a.bo = b.bo + at * N;
         if (apply && n_ > 1) a.bo_peer = b.recv[1 - half] + at * N;
+        // the write folded: layer l's mixer's, or the feed-forward's of the layer before
+        if (const LayerWeights* from = half == 1 ? &m_.layer(l, c) : l > 0 ? &m_.layer(l - 1, c) : nullptr; apply && from) {
+            a.edit = from->edit;
+            a.edit_scale = from->edit_scale;
+        }
         a.inj_prev = (half == 0 ? b.inj2 : b.inj) + at * H;
         a.w_norm = w.norm;
         a.down_codes = w.down.codes;

@@ -73,6 +73,7 @@ void hc_read(const HcReadArgs& a, void* stream) {
             need(a.bo_prev && aligned(a.bo_prev, 16), "bo_prev");
         }
     }
+    need(!a.edit || (a.apply && aligned(a.edit, 16)), "the write's edit");
     need(!a.peer_ll[0] || (a.apply && !a.c_parts && aligned(a.peer_ll[0], 16) && a.peer_ll[1] && aligned(a.peer_ll[1], 16) &&
                            a.seq && a.abort),
          "the LL receive buffers and their words");

@@ -4,7 +4,9 @@
 // mixed from the read's own lo (double accumulation), then mixed's q8_1 blocks against native_quantize_q8_1. Then the
 // read's claims bit for bit: a row's outputs alone and in windows of 1 to 11 rows, a write done by gr_write and the same
 // write folded into the read, the experts' combine formed in the read and the same combine given as bo_prev, two cards'
-// shares (bo_prev + the other card's LL words, already in) and their sum given as bo_prev. Then timed.
+// shares (bo_prev + the other card's LL words, already in) and their sum given as bo_prev. The write's edit (a rank-2
+// orthonormal basis at the model's width) the same way: R' against the CPU's edited write, a row alone and in windows,
+// two cards' shares against their sum. Then timed, with and without the edit.
 // Exit 77 without a GPU.
 #include "granite/kernels/bf16_bits.hpp"
 #include "granite/kernels/native_mmvq.hpp"
@@ -123,6 +125,37 @@ std::vector<uint16_t> bf16_of(const std::vector<float>& f) {
 }
 double sigmoid(double x) { return 1.0 / (1.0 + std::exp(-x)); }
 
+/// A write's edit: E [H][2] with orthonormal columns (Gram-Schmidt in double, stored as float) and its scale.
+struct Edit {
+    std::vector<float> E;
+    float s = 1.5f;
+    float* d = nullptr;
+};
+Edit make_edit() {
+    std::vector<double> a(H), b(H);
+    std::normal_distribution<double> nd;
+    for (int i = 0; i < H; ++i) a[i] = nd(rng), b[i] = nd(rng);
+    double na = 0, ab = 0, nb = 0;
+    for (int i = 0; i < H; ++i) na += a[i] * a[i];
+    for (int i = 0; i < H; ++i) a[i] /= std::sqrt(na);
+    for (int i = 0; i < H; ++i) ab += a[i] * b[i];
+    for (int i = 0; i < H; ++i) b[i] -= ab * a[i], nb += b[i] * b[i];
+    Edit e;
+    e.E.resize((size_t) H * 2);
+    for (int i = 0; i < H; ++i) e.E[2 * i] = (float) a[i], e.E[2 * i + 1] = (float) (b[i] / std::sqrt(nb));
+    e.d = dev(e.E);
+    return e;
+}
+/// The write a row folds, edited in double: b - s (b . E) E^T.
+std::vector<double> edited(const float* b, const Edit* e) {
+    std::vector<double> o(b, b + H);
+    if (!e) return o;
+    double p0 = 0, p1 = 0;
+    for (int d = 0; d < H; ++d) p0 += (double) b[d] * e->E[2 * d], p1 += (double) b[d] * e->E[2 * d + 1];
+    for (int d = 0; d < H; ++d) o[d] -= e->s * (p0 * e->E[2 * d] + p1 * e->E[2 * d + 1]);
+    return o;
+}
+
 struct Weights {
     std::vector<float> w_norm;
     std::vector<uint8_t> down, up;
@@ -170,8 +203,8 @@ qm::HcReadArgs args(const Weights& w, int T, const float* R, float* R_out, float
 }
 
 /// One window's read checked stage by stage against the CPU from the read's own intermediates.
-void stages(const Weights& w, int T, cudaStream_t st) {
-    std::printf("hc_read, %d rows, a write folded (bo_prev):\n", T);
+void stages(const Weights& w, int T, const Edit* e, cudaStream_t st) {
+    std::printf("hc_read, %d rows, a write folded (bo_prev)%s:\n", T, e ? ", edited" : "");
     const std::vector<float> R = randn((size_t) T * D, 1.f), bo = randn((size_t) T * H, 0.5f), inj = randn((size_t) T * S, 2.f);
     float *dR = dev(R), *dbo = dev(bo), *dinj = dev(inj), *dRo = dev<float>((size_t) T * D), *dio = dev<float>((size_t) T * S),
           *dmx = dev<float>((size_t) T * H);
@@ -181,6 +214,10 @@ void stages(const Weights& w, int T, cudaStream_t st) {
     a.apply = true;
     a.bo_prev = dbo;
     a.inj_prev = dinj;
+    if (e) {
+        a.edit = e->d;
+        a.edit_scale = e->s;
+    }
     qm::hc_read(a, st);
     cudaStreamSynchronize(st);
     const std::vector<float> Ro = host(dRo, (size_t) T * D), io = host(dio, (size_t) T * S), mx = host(dmx, (size_t) T * H);
@@ -194,12 +231,13 @@ void stages(const Weights& w, int T, cudaStream_t st) {
     std::vector<float> gxn((size_t) T * D), glo((size_t) T * LR);
     bool codes_ok = true, scales_ok = true;
     for (int t = 0; t < T; ++t) {
+        const std::vector<double> b = edited(bo.data() + (size_t) t * H, e);
         for (int c = 0; c < S; ++c) {
             const double gate = 2.0 * sigmoid(inj[t * S + c] / 4.0);
             double ss = 0;
             for (int d = 0; d < H; ++d) {
                 const size_t i = (size_t) t * D + (size_t) c * H + d;
-                wR[i] = R[i] + bo[(size_t) t * H + d] * gate;
+                wR[i] = R[i] + b[d] * gate;
                 ss += wR[i] * wR[i];
             }
             const double inv = 1.0 / std::sqrt(ss / H + 1e-6);
@@ -253,7 +291,7 @@ void stages(const Weights& w, int T, cudaStream_t st) {
             wmx[(size_t) t * H + d] = acc * .25;
         }
     }
-    close("R' = R + bo 2 sigmoid(inj / 4)", Ro, wR, 1e-6);
+    close(e ? "R' = R + edit(bo) 2 sigmoid(inj / 4)" : "R' = R + bo 2 sigmoid(inj / 4)", Ro, wR, 1e-6);
     close("xn (BF16)", gxn, wxn, 8e-3);
     check("segment scales = amax / 448 (bits)", scales_ok);
     check("E4M3 codes of xn (bits)", codes_ok);
@@ -275,7 +313,7 @@ struct Out {
 
 /// The read of rows [t0, t0 + T) of the inputs, in its own buffers.
 Out read(const Weights& w, const std::vector<float>& R, const std::vector<float>& bo, const std::vector<float>& inj, int t0,
-         int T, bool apply, void* scratch, cudaStream_t st) {
+         int T, bool apply, void* scratch, cudaStream_t st, const Edit* e = nullptr) {
     float *dR = dev(std::vector<float>(R.begin() + (size_t) t0 * D, R.begin() + (size_t) (t0 + T) * D));
     float *dbo = dev(std::vector<float>(bo.begin() + (size_t) t0 * H, bo.begin() + (size_t) (t0 + T) * H));
     float *dinj = dev(std::vector<float>(inj.begin() + (size_t) t0 * S, inj.begin() + (size_t) (t0 + T) * S));
@@ -285,6 +323,10 @@ Out read(const Weights& w, const std::vector<float>& R, const std::vector<float>
     a.apply = apply;
     a.bo_prev = dbo;
     a.inj_prev = dinj;
+    if (e) {
+        a.edit = e->d;
+        a.edit_scale = e->s;
+    }
     qm::hc_read(a, st);
     cudaStreamSynchronize(st);
     Out o{host(dR, (size_t) T * D), host(dio, (size_t) T * S), host(dmx, (size_t) T * H), host(dxq, (size_t) T * H / 32 * 36)};
@@ -296,28 +338,30 @@ template <class V> std::vector<V> rows(const std::vector<V>& v, int t0, int T, s
     return std::vector<V>(v.begin() + (size_t) t0 * per, v.begin() + (size_t) (t0 + T) * per);
 }
 
-void invariance(const Weights& w, cudaStream_t st) {
-    std::printf("hc_read width invariance (every output of a row):\n");
+void invariance(const Weights& w, const Edit& edit, cudaStream_t st) {
     constexpr int MT = 11;
     const std::vector<float> R = randn((size_t) MT * D, 1.f), bo = randn((size_t) MT * H, 0.5f), inj = randn((size_t) MT * S, 2.f);
     void* scratch = dev<uint8_t>(qm::hc_read_scratch_bytes());
-    std::vector<Out> one;
-    for (int t = 0; t < MT; ++t) one.push_back(read(w, R, bo, inj, t, 1, true, scratch, st));
-    bool ok = true;
-    int cases = 0;
-    for (int T = 2; T <= MT; ++T)
-        for (int t0 = 0; t0 + T <= MT; t0 += std::max(1, T - 1)) {
-            const Out o = read(w, R, bo, inj, t0, T, true, scratch, st);
-            for (int t = 0; t < T; ++t) {
-                const Out& s = one[(size_t) t0 + t];
-                ok &= same_bits(rows(o.R, t, 1, D), s.R) && same_bits(rows(o.inj, t, 1, S), s.inj) &&
-                      same_bits(rows(o.mixed, t, 1, H), s.mixed) && same_bits(rows(o.xq, t, 1, H / 32 * 36), s.xq);
-                ++cases;
-            }
-        }
     char what[64];
-    std::snprintf(what, sizeof what, "rows of 2..%d-row windows = alone (%d)", MT, cases);
-    same(what, ok);
+    for (const Edit* e : {(const Edit*) nullptr, &edit}) {
+        std::printf("hc_read width invariance (every output of a row)%s:\n", e ? ", edited" : "");
+        std::vector<Out> one;
+        for (int t = 0; t < MT; ++t) one.push_back(read(w, R, bo, inj, t, 1, true, scratch, st, e));
+        bool ok = true;
+        int cases = 0;
+        for (int T = 2; T <= MT; ++T)
+            for (int t0 = 0; t0 + T <= MT; t0 += std::max(1, T - 1)) {
+                const Out o = read(w, R, bo, inj, t0, T, true, scratch, st, e);
+                for (int t = 0; t < T; ++t) {
+                    const Out& s = one[(size_t) t0 + t];
+                    ok &= same_bits(rows(o.R, t, 1, D), s.R) && same_bits(rows(o.inj, t, 1, S), s.inj) &&
+                          same_bits(rows(o.mixed, t, 1, H), s.mixed) && same_bits(rows(o.xq, t, 1, H / 32 * 36), s.xq);
+                    ++cases;
+                }
+            }
+        std::snprintf(what, sizeof what, "rows of 2..%d-row windows = alone (%d)", MT, cases);
+        same(what, ok);
+    }
 
     // the write by gr_write, then a read without the fold = the read folding it
     std::printf("hc_read fold = gr_write + read:\n");
@@ -371,45 +415,51 @@ void invariance(const Weights& w, cudaStream_t st) {
 
     // two cards' shares added in the read = their sum as bo_prev; the read counts the exchange
     std::printf("hc_read bo_prev + the LL words = the sum as bo_prev:\n");
-    for (int T : {1, 8, 11}) {
-        const std::vector<float> own = randn((size_t) T * H, 0.5f), peer = randn((size_t) T * H, 0.5f);
-        std::vector<float> sum((size_t) T * H);
-        for (size_t i = 0; i < sum.size(); ++i) sum[i] = own[i] + peer[i];
-        const Out want = read(w, R, sum, inj, 0, T, true, scratch, st);
-        uint32_t* words = dev(std::vector<uint32_t>{5u, 0u});   // the exchange count, abort
-        // the other card's share in the buffer of flag 6's parity; the other buffer holds words of no flag
-        std::vector<uint2> words_in((size_t) T * H);
-        for (size_t i = 0; i < words_in.size(); ++i) {
-            std::memcpy(&words_in[i].x, &peer[i], 4);
-            words_in[i].y = 6u;
+    for (const Edit* e : {(const Edit*) nullptr, &edit}) {
+        for (int T : {1, 8, 11}) {
+            const std::vector<float> own = randn((size_t) T * H, 0.5f), peer = randn((size_t) T * H, 0.5f);
+            std::vector<float> sum((size_t) T * H);
+            for (size_t i = 0; i < sum.size(); ++i) sum[i] = own[i] + peer[i];
+            const Out want = read(w, R, sum, inj, 0, T, true, scratch, st, e);
+            uint32_t* words = dev(std::vector<uint32_t>{5u, 0u});   // the exchange count, abort
+            // the other card's share in the buffer of flag 6's parity; the other buffer holds words of no flag
+            std::vector<uint2> words_in((size_t) T * H);
+            for (size_t i = 0; i < words_in.size(); ++i) {
+                std::memcpy(&words_in[i].x, &peer[i], 4);
+                words_in[i].y = 6u;
+            }
+            uint2 *ll0 = dev(words_in), *ll1 = dev(std::vector<uint2>((size_t) T * H, uint2{0u, 0u}));
+            float *dR = dev(rows(R, 0, T, D)), *dbo = dev(own), *dinj = dev(rows(inj, 0, T, S));
+            float *dio = dev<float>((size_t) T * S), *dmx = dev<float>((size_t) T * H);
+            uint8_t* dxq = dev<uint8_t>((size_t) T * H / 32 * 36);
+            qm::HcReadArgs a = args(w, T, dR, dR, dio, dmx, dxq, scratch);
+            a.apply = true;
+            a.bo_prev = dbo;
+            a.peer_ll[0] = ll0;
+            a.peer_ll[1] = ll1;
+            a.seq = words;
+            a.abort = words + 1;
+            a.inj_prev = dinj;
+            if (e) {
+                a.edit = e->d;
+                a.edit_scale = e->s;
+            }
+            qm::hc_read(a, st);
+            cudaStreamSynchronize(st);
+            const std::vector<uint32_t> after = host(words, 2);
+            std::snprintf(what, sizeof what, "%d rows%s (bits), counted once, no abort", T, e ? ", edited" : "");
+            same(what, same_bits(host(dR, (size_t) T * D), want.R) && same_bits(host(dio, (size_t) T * S), want.inj) &&
+                           same_bits(host(dmx, (size_t) T * H), want.mixed) && same_bits(host(dxq, (size_t) T * H / 32 * 36), want.xq) &&
+                           after[0] == 6u && after[1] == 0u);
+            for (void* p : {(void*) words, (void*) ll0, (void*) ll1, (void*) dR, (void*) dbo, (void*) dinj, (void*) dio, (void*) dmx,
+                            (void*) dxq})
+                cudaFree(p);
         }
-        uint2 *ll0 = dev(words_in), *ll1 = dev(std::vector<uint2>((size_t) T * H, uint2{0u, 0u}));
-        float *dR = dev(rows(R, 0, T, D)), *dbo = dev(own), *dinj = dev(rows(inj, 0, T, S));
-        float *dio = dev<float>((size_t) T * S), *dmx = dev<float>((size_t) T * H);
-        uint8_t* dxq = dev<uint8_t>((size_t) T * H / 32 * 36);
-        qm::HcReadArgs a = args(w, T, dR, dR, dio, dmx, dxq, scratch);
-        a.apply = true;
-        a.bo_prev = dbo;
-        a.peer_ll[0] = ll0;
-        a.peer_ll[1] = ll1;
-        a.seq = words;
-        a.abort = words + 1;
-        a.inj_prev = dinj;
-        qm::hc_read(a, st);
-        cudaStreamSynchronize(st);
-        const std::vector<uint32_t> after = host(words, 2);
-        std::snprintf(what, sizeof what, "%d rows (bits), counted once, no abort", T);
-        same(what, same_bits(host(dR, (size_t) T * D), want.R) && same_bits(host(dio, (size_t) T * S), want.inj) &&
-                       same_bits(host(dmx, (size_t) T * H), want.mixed) && same_bits(host(dxq, (size_t) T * H / 32 * 36), want.xq) &&
-                       after[0] == 6u && after[1] == 0u);
-        for (void* p : {(void*) words, (void*) ll0, (void*) ll1, (void*) dR, (void*) dbo, (void*) dinj, (void*) dio, (void*) dmx,
-                        (void*) dxq})
-            cudaFree(p);
     }
     cudaFree(scratch);
 }
 
-void timing(const Weights& w, cudaStream_t st) {
+void timing(const Weights& w, const Edit& edit, cudaStream_t st) {
     std::printf("hc timing:\n");
     for (int T : {1, 4, 8}) {
         float *dR = dev(randn((size_t) T * D, 1.f)), *dbo = dev(randn((size_t) T * H, 0.5f)), *dinj = dev(randn((size_t) T * S, 1.f));
@@ -431,6 +481,15 @@ void timing(const Weights& w, cudaStream_t st) {
         cudaEventSynchronize(e1);
         float ms = 0.f;
         cudaEventElapsedTime(&ms, e0, e1);
+        qm::HcReadArgs ae = a;
+        ae.edit = edit.d;
+        ae.edit_scale = edit.s;
+        cudaEventRecord(e0, st);
+        for (int i = 0; i < reps; ++i) qm::hc_read(ae, st);
+        cudaEventRecord(e1, st);
+        cudaEventSynchronize(e1);
+        float ems = 0.f;
+        cudaEventElapsedTime(&ems, e0, e1);
         cudaEventRecord(e0, st);
         for (int i = 0; i < reps; ++i) qm::gr_write(dR, dbo, dinj, T, dR, st);
         cudaEventRecord(e1, st);
@@ -438,8 +497,8 @@ void timing(const Weights& w, cudaStream_t st) {
         float gms = 0.f;
         cudaEventElapsedTime(&gms, e0, e1);
         const double us = 1e3 * ms / reps, bytes = 2.0 * LR * D + 2.0 * T * D * 4;
-        std::printf("  T=%d hc_read %7.2f us (%4.0f GB/s of matrices and rows)  gr_write %5.2f us\n", T, us, bytes / us / 1e3,
-                    1e3 * gms / reps);
+        std::printf("  T=%d hc_read %7.2f us (%4.0f GB/s of matrices and rows), edited %7.2f us  gr_write %5.2f us\n", T, us,
+                    bytes / us / 1e3, 1e3 * ems / reps, 1e3 * gms / reps);
         for (void* p : {(void*) dR, (void*) dbo, (void*) dinj, (void*) dio, (void*) dmx, (void*) dxq, scratch}) cudaFree(p);
     }
 }
@@ -455,9 +514,11 @@ int main() {
     cudaStream_t st;
     cudaStreamCreate(&st);
     const Weights w = make_weights();
-    for (int T : {1, 3, 8}) stages(w, T, st);
-    invariance(w, st);
-    timing(w, st);
+    const Edit edit = make_edit();
+    for (int T : {1, 3, 8}) stages(w, T, nullptr, st);
+    for (int T : {1, 8}) stages(w, T, &edit, st);
+    invariance(w, edit, st);
+    timing(w, edit, st);
     std::printf("qwen4exp_hc_parity: %d failures\n", failures);
     return failures == 0 ? 0 : 1;
 }

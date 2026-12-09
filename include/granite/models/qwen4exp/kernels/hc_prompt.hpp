@@ -19,6 +19,8 @@ struct HcPromptArgs {
     bool apply = false;                   ///< fold the previous half's write
     const float* bo = nullptr;            ///< [T][2048] (when apply): the write, or this card's part of it
     const float* bo_peer = nullptr;       ///< [T][2048], or null: the other card's part, added to bo's in FP32
+    const float* edit = nullptr;          ///< the write's edit (hc_read.hpp), or null
+    float edit_scale = 0.f;
     const float* inj_prev = nullptr;      ///< [T][4], raw (the gate is taken here)
     const float* w_norm = nullptr;        ///< [4 * 2048] f32
     const uint8_t* down_codes = nullptr;  ///< E4M3 [256][4 * 2048]

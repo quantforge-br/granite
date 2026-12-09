@@ -35,6 +35,7 @@ inline constexpr int kGdnHeadDim = 128;     ///< GDN key and value head width
 inline constexpr int kIdxHeads = 4;         ///< indexer query heads
 inline constexpr int kIdxTopK = 2048;       ///< positions the indexer keeps per query
 inline constexpr int64_t kVocab = 248320;   ///< token embedding and output head rows
+inline constexpr int kEditRank = 2;         ///< columns of a residual edit's projector basis
 
 /// Whether layer `l` is a sparse attention (QSA) layer; the others are Gated DeltaNet.
 constexpr bool is_full_attention(int l) { return (l + 1) % kFullEvery == 0; }

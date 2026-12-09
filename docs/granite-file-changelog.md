@@ -14,7 +14,9 @@ which writes the `.granite` pack from it: every other section byte for byte, not
   `dense_i8` (int8 projections, an FP32 scale per row), `head_i8` (the output head in the same form) or `head_i4` (the
   output head as int4 codes with an FP16 scale a group of 32, its rows in blocks of 32) and `dflash2` (a block drafter's
   safetensors, whole), each mapped by the `meta` record of its name with section-relative offsets. A pack with `hc_fp8`
-  carries no `hc8`: `hc8` is required only without it.
+  carries no `hc8`: `hc8` is required only without it. `residual_edit` (Qwen4-35B-A3B: a rank-2 projector basis a
+  listed layer, F32, with its scale in the `meta` record) edits the layer's block outputs
+  ([Qwen4-35B-A3B](models/qwen4exp.md#pack)); an engine without it ignores the section and runs the model unedited.
 
 ## Basalt version 2
 

@@ -244,6 +244,9 @@ model::Result QwenModel::plan(const model::LoadRequest& req, core::LoadPlan& rea
     for (int c = 0; c < cards_; ++c)
         granite::log::info("granite qwen4exp", "weights on CUDA%d: %.2f GiB", card_dev_[c], (double) on_card[c] / (double) kGiB);
     granite::log::info("granite qwen4exp", "the n-gram table in host memory (%.2f GiB)", (double) pack_.ple_table.bytes / (double) kGiB);
+    if (!pack_.edits.empty())
+        granite::log::info("granite qwen4exp", "the residual edit of layers %d .. %d (%zu layers)", pack_.edits.front().layer,
+                           pack_.edits.back().layer, pack_.edits.size());
     prompt_ = make_prompt(*this, err);
     if (!prompt_) granite::log::warn("granite qwen4exp", "prompts read a window at a time: %s", err.c_str());
     else
@@ -279,6 +282,8 @@ model::Result QwenModel::place_card(int c, int file, core::LoadPlan& reads, cons
         return {};
     };
     if (model::Result r = section("hc_fp8", fp8_base_[c]); !r.ok()) return r;
+    if (!pack_.edits.empty())
+        if (model::Result r = section("residual_edit", edit_base_[c]); !r.ok()) return r;
 
     // the head: each card scores half the vocabulary from a plane of its rows
     {
@@ -630,6 +635,12 @@ bool QwenModel::resolve(int card, std::string& err) {
             at += row * (uint64_t) count;
         }
     }
+    if (const core::ModelFile::Section* es = pack_.file.find("residual_edit"); es && !pack_.edits.empty())
+        for (const ResidualEdit& e : pack_.edits) {
+            LayerWeights& w = layers_[card][(size_t) e.layer];
+            w.edit = (const float*) (edit_base_[card] + (e.basis - es->offset));
+            w.edit_scale = e.scale;
+        }
     head_hc_[card].norm = f32("output_hc_norm.weight", (uint64_t) HN);
     head_hc_[card].down = fp8("output_hc_down.weight", LR, HN);
     head_hc_[card].up = fp8("output_hc_up.weight", HN, LR);

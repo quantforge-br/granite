@@ -4,6 +4,7 @@
 #include "granite/models/qwen4exp/shape.hpp"
 
 #include <climits>
+#include <cmath>
 #include <cstdint>
 #include <sstream>
 
@@ -105,6 +106,40 @@ bool read_dflash2(const core::ModelFile& f, const Geometry& g, Dflash2Meta& d, s
         d.tensors.emplace(name, x);
     }
     d.present = true;
+    return true;
+}
+
+// meta.residual_edit and its section: absent leaves no edits; a malformed one is an error. The layer before the n-gram
+// embedding takes none: the embedding folds its feed-forward's write.
+bool read_residual_edit(const core::ModelFile& f, const Geometry& g, std::vector<ResidualEdit>& out, std::string& err) {
+    const Json* m = f.meta().get("residual_edit");
+    if (m == nullptr) return true;
+    const core::ModelFile::Section* sec = f.find("residual_edit");
+    const Json* layers = m->is_object() ? m->get("layers") : nullptr;
+    int rank = 0;
+    if (sec == nullptr || !int_of(*m, "rank", rank) || rank != kEditRank || layers == nullptr || !layers->is_array() ||
+        layers->count != layers->items.size()) {
+        err = "meta.residual_edit is not a rank " + std::to_string(kEditRank) + " edit with its layers and its section";
+        return false;
+    }
+    const uint64_t bytes = (uint64_t) g.n_embd * kEditRank * 4;
+    for (const Json& x : layers->items) {
+        ResidualEdit e;
+        const Json *scale = x.get("scale"), *off = x.get("offset");
+        if (!int_of(x, "layer", e.layer) || e.layer >= g.n_layers || (!out.empty() && e.layer <= out.back().layer) ||
+            scale == nullptr || !scale->is_number() || !std::isfinite(scale->num()) || off == nullptr ||
+            off->type != Json::Type::Int || off->u64() % 16 != 0 || off->u64() + bytes > sec->bytes) {
+            err = "meta.residual_edit has an entry that is not a layer in order, a scale and a basis in its section";
+            return false;
+        }
+        if (e.layer + 1 == g.ple_layer) {
+            err = "meta.residual_edit edits layer " + std::to_string(e.layer) + ", whose feed-forward write the n-gram embedding folds";
+            return false;
+        }
+        e.scale = (float) scale->num();
+        e.basis = sec->offset + off->u64();
+        out.push_back(e);
+    }
     return true;
 }
 
@@ -345,7 +380,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         err = path + ": per_layer_token_embd.weight is not IQ4_NL [" + std::to_string(ple_rows) + "][" + std::to_string(p.geo.ple_dim) + "]";
         return false;
     }
-    if (!read_dflash2(p.file, p.geo, p.dflash2, err)) {
+    if (!read_dflash2(p.file, p.geo, p.dflash2, err) || !read_residual_edit(p.file, p.geo, p.edits, err)) {
         err = path + ": " + err;
         return false;
     }

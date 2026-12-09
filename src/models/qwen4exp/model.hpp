@@ -81,6 +81,9 @@ struct LayerWeights {
     I8Dev sh_gate, sh_up, sh_down;
     const uint8_t* experts = nullptr;   ///< n_expert blobs of blob_bytes (NVFP4 or Q4_0), the card's rows of each
     uint64_t blob_bytes = 0;
+    // the residual edit of the layer's block outputs (pack.hpp ResidualEdit), or null
+    const float* edit = nullptr;        ///< F32 [n_embd][kEditRank]
+    float edit_scale = 0.f;
 };
 
 class PromptPath;
@@ -156,6 +159,7 @@ private:
     std::vector<void*> dev_;
     core::WeightTable pool_[2];         ///< the dense pool's rows, on each card
     uint8_t* fp8_base_[2] = {};         ///< the hc_fp8 section, on each card
+    uint8_t* edit_base_[2] = {};        ///< the residual_edit section (when the pack has one), on each card
     uint8_t* embd_[2] = {};
     std::vector<std::unique_ptr<uint8_t[]>> stage_;   ///< matrices whose card rows are cut from RAM (gathers_)
     std::vector<Gather> gathers_;
