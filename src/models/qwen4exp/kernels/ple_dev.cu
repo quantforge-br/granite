@@ -51,7 +51,11 @@ __device__ __forceinline__ void ple_dev_gather_dev(const PleDev& d, const int32_
         o[i] = 0.0f;
         return;
     }
-    const uint16_t* src = (const uint16_t*) (d.rows + (size_t) row * d.row_bytes);
+    // One block reads one row. Every lane chooses the same source and uses the original packed bytes.
+    const uint64_t n = d.per_card;
+    const uint8_t* base = row < n ? d.card[0] : row < 2 * n ? d.card[1] : d.rows;
+    const uint64_t local = row < n ? row : row < 2 * n ? row - n : row - 2 * n;
+    const uint16_t* src = (const uint16_t*) (base + local * d.row_bytes);
     if (i < d.row_bytes / 2) s_w[i] = src[i];
     __syncthreads();
     if (d.row_bytes == PLE_Q8_ROW_BYTES) {
@@ -91,18 +95,20 @@ bool ple_dev_get(const PleHostView& v, const PleConsts& consts, PleDev& out, std
         why = "unsupported n-gram row width";
         return false;
     }
+    out = {};
     out.row_bytes = v.row_bytes;
     out.rows = v.device;
     out.n_rows = v.n_rows;
     out.consts = consts;
-    granite::log::info("granite qwen4exp", "PLE rows are gathered on the GPU from the %.1f GiB table pinned in RAM",
+    granite::log::info("granite qwen4exp", "PLE gathers read %.2f GiB of mapped host rows",
                        (double) v.n_rows * v.row_bytes / (1u << 30));
     return true;
 }
 
 void ple_dev_gather(const PleDev& d, const int32_t* tokens, const int32_t* prev2, int T, float* out, void* stream) {
-    if (T < 1 || d.rows == nullptr || tokens == nullptr || prev2 == nullptr || out == nullptr)
-        throw std::invalid_argument("ple_dev_gather: no table, no tokens or a null buffer");
+    if (!d.n_rows || d.per_card > d.n_rows / 2 || (d.per_card && (!d.card[0] || !d.card[1])) ||
+        (d.n_rows > 2 * d.per_card && !d.rows) || T < 1 || !tokens || !prev2 || !out)
+        throw std::invalid_argument("ple_dev_gather: incomplete table, no tokens or a null buffer");
     ple_dev_gather_kernel<<<dim3(PLE_N_HEADS, (unsigned) T), PLE_HEAD_DIM, 0, (cudaStream_t) stream>>>(d, tokens, prev2,
                                                                                                        out);
     const cudaError_t e = cudaGetLastError();

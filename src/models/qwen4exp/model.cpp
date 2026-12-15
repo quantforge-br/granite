@@ -1,11 +1,12 @@
 // src/models/qwen4exp/model.cpp - places a Qwen4-35B-A3B pack: the E4M3 hyper-connection matrices and the head as
 // the file lays them out, each card's int8 projections and experts (its share's rows, model.hpp), the dense pool
-// through its index on each card, the token embedding on each card and the n-gram table in page-locked host memory.
+// through its index on each card, the token embedding on each card and the shared n-gram table.
 #include "models/qwen4exp/model.hpp"
 
 #include "models/qwen4exp/prompt.hpp"
 
 #include "granite/core/card_pair.hpp"
+#include "granite/core/device.hpp"
 #include "granite/core/loader.hpp"
 #include "granite/core/on_device.hpp"
 #include "granite/log.hpp"
@@ -204,8 +205,7 @@ model::Result QwenModel::plan(const model::LoadRequest& req, core::LoadPlan& rea
         }
     }
 
-    // the n-gram table in page-locked host memory, read with the rest and pinned with a mapped alias the window's gather
-    // reads; the hash's constants as the meta states them
+    // Read the hash constants now. The table uses the space left after the sessions are allocated.
     if (g.ple_multipliers.size() != NGRAM_SIZE || g.ple_head_rows.size() != PLE_N_HEADS || g.ple_head_offsets.size() != PLE_N_HEADS)
         return fail("the n-gram hash's constants are not the engine's shape");
     for (int i = 0; i < NGRAM_SIZE; ++i) ple_consts_.mult[i] = g.ple_multipliers[(size_t) i];
@@ -214,7 +214,6 @@ model::Result QwenModel::plan(const model::LoadRequest& req, core::LoadPlan& rea
         ple_consts_.offset[h] = g.ple_head_offsets[(size_t) h];
     }
     if (g.ple_eos >= 0) ple_consts_.eos = g.ple_eos;
-    if (!ple_table_.open(path, err, {PleIo::Ram, &reads})) return fail("n-gram table: " + err);
     for (int c = 0; c < cards_; ++c)
         if (!resolve(c, err)) {
             cudaSetDevice(device_);
@@ -243,7 +242,6 @@ model::Result QwenModel::plan(const model::LoadRequest& req, core::LoadPlan& rea
     ctx_ = want;
     for (int c = 0; c < cards_; ++c)
         granite::log::info("granite qwen4exp", "weights on CUDA%d: %.2f GiB", card_dev_[c], (double) on_card[c] / (double) kGiB);
-    granite::log::info("granite qwen4exp", "the n-gram table in host memory (%.2f GiB)", (double) pack_.ple_table.bytes / (double) kGiB);
     if (!pack_.edits.empty())
         granite::log::info("granite qwen4exp", "the residual edit of layers %d .. %d (%zu layers)", pack_.edits.front().layer,
                            pack_.edits.back().layer, pack_.edits.size());
@@ -258,6 +256,76 @@ model::Result QwenModel::plan(const model::LoadRequest& req, core::LoadPlan& rea
         if (!s) return fail(err);
         sessions.push_back(std::move(s));
     }
+    return place_table(file, reads);
+}
+
+model::Result QwenModel::place_table(int file, core::LoadPlan& reads) {
+    const GgufTensor& t = pack_.ple_table;
+    const uint64_t rows = t.shape[1];
+    if (!rows || rows > (uint64_t) UINT32_MAX + 1) return fail("n-gram table row count is out of range");
+    const uint64_t width = t.bytes / rows;
+    // Reserve the same number of whole rows on each peer after the sessions. Leave space for
+    // lazy modules, graphs and staging on top of any explicit reserve.
+    std::string err;
+    if (cards_ == 2 && width == PLE_Q8_ROW_BYTES) {
+        const uint64_t keep = 2 * kGiB + (uint64_t) std::max(flags_.vram_reserve_mib, 0) * kMiB;
+        constexpr uint64_t step = 256 * kMiB;
+        uint64_t budget = (rows / 2 * width + step - 1) / step * step;
+        for (int dev : card_dev_) {
+            uint64_t available, total;
+            if (!core::device_memory(dev, available, total, err)) return fail(err);
+            budget = std::min(budget, available > keep ? available - keep : 0);
+        }
+
+        // Memory can change between the query and cudaMalloc. Publish no read until both
+        // allocations fit. Release a partial pair before retrying, down to a host-only table.
+        const auto release = [](uint8_t* p) { cudaFree(p); };
+        for (uint64_t chunks = budget / step; chunks; chunks /= 2) {
+            const uint64_t count = std::min(rows / 2, chunks * step / width);
+            const uint64_t size = count * width;
+            std::unique_ptr<uint8_t, decltype(release)> buffers[2];
+            for (int c = 0; c < 2; ++c) {
+                const core::OnDevice on(card_dev_[c]);
+                uint8_t* p = nullptr;
+                const cudaError_t rc = cudaMalloc(&p, size);
+                if (rc == cudaErrorMemoryAllocation) {
+                    cudaGetLastError();
+                    break;
+                }
+                if (rc != cudaSuccess) return fail(std::string("n-gram allocation: ") + cudaGetErrorString(rc));
+                buffers[c].reset(p);
+                uint64_t available, total;
+                if (!core::device_memory(-1, available, total, err)) return fail(err);
+                if (available < keep) {
+                    buffers[c].reset();
+                    break;
+                }
+            }
+            if (!buffers[1]) {
+                granite::log::warn("granite qwen4exp", "less VRAM available, reducing the n-gram share");
+                continue;
+            }
+            ple_rows_per_card_ = count;
+            for (int c = 0; c < 2; ++c) {
+                dev_.push_back(buffers[c].get());
+                ple_cards_[c] = buffers[c].release();
+                core::LoadItem item;
+                item.file = file;
+                item.off = t.offset + c * size;
+                item.bytes = size;
+                item.dev = ple_cards_[c];
+                item.device = card_dev_[c];
+                reads.add(item);
+            }
+            break;
+        }
+    }
+    const uint64_t first = 2 * ple_rows_per_card_;
+    if (first < rows && !ple_table_.open(flags_.paths.front(), err, {PleIo::Ram, &reads, first}))
+        return fail("n-gram table: " + err);
+    if (ple_table_.rows() != rows - first) return fail("n-gram row counts disagree");
+    granite::log::info("granite qwen4exp", "n-gram table: %.2f GiB per card, %.2f GiB in host memory",
+                       (double) (ple_rows_per_card_ * width) / kGiB, (double) ((rows - first) * width) / kGiB);
     return {};
 }
 
@@ -683,13 +751,21 @@ bool QwenModel::run_gathers(std::string& err) {
 }
 
 model::Result QwenModel::attach(const model::LoadRequest&, std::vector<std::unique_ptr<model::ModelSession>>&) {
-    // every weight is in place once the plan has run, the n-gram table pinned; the sessions made their own buffers in plan
+    // The loader has filled both card ranges and pinned any rows left in host memory.
     std::string err;
     if (!run_gathers(err)) return fail(err);
     PleHostView v;
     std::string why;
-    if (!ple_table_.host_view(v) || !ple_dev_get(v, ple_consts_, ple_dev_, why))
-        return fail("the card cannot read the n-gram table in host memory" + (why.empty() ? std::string() : ": " + why));
+    if (ple_table_.rows()) {
+        if (!ple_table_.host_view(v) || !ple_dev_get(v, ple_consts_, ple_dev_, why))
+            return fail("the card cannot read the n-gram table in host memory" + (why.empty() ? std::string() : ": " + why));
+    } else {
+        ple_dev_.consts = ple_consts_;
+        ple_dev_.row_bytes = PLE_Q8_ROW_BYTES;
+    }
+    ple_dev_.per_card = ple_rows_per_card_;
+    ple_dev_.n_rows = pack_.ple_table.shape[1];
+    for (int c = 0; c < 2; ++c) ple_dev_.card[c] = ple_cards_[c];
     if (drafter_) {   // the drafter reads the target's head (both halves on the first card) and embedding
         DraftHead h;
         h.bits = head_[0].bits;

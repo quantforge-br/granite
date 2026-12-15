@@ -1,7 +1,7 @@
 // src/models/qwen4exp/kernels/ple_parity.cpp - a decode window's inputs and its per-layer n-gram embedding (PLE) against
 // plain CPU references (double accumulation) at the model's geometry: the n-gram hash (known answers, the rival readings
 // it must be told apart from, EOS and missing predecessors, the image token), the IQ4_NL row decode, the table read from
-// a GGUF into pinned RAM and through the file mapping, the device gather from the pinned table, the key and value
+// a GGUF into pinned RAM and through the file mapping, the device gather from host and card ranges, the key and value
 // projections, the PLE window after its projections (one conversation and segments of several) and the prompt path, the
 // Q8_0 token rows and their stream broadcast, and the mapped int32 segment copy. Every kernel is checked for a row's bits
 // not depending on the rows beside it, and timed. With a pack path as the first argument, its constants and rows are read
@@ -530,22 +530,92 @@ void test_table_and_dev(int block) {
     int32_t* d_seq = dev(seq);
     float* d_out = zeros<float>((size_t) 8 * N);
     float* d_one = zeros<float>((size_t) 8 * N);
-    bool all_same = true, all_inv = true;
-    for (int p0 : {0, 1, 2, 17, 40, 88}) {
-        prev_of(seq, p0, prev2_h);
-        ple_dev_gather(pd, d_seq + p0, prev2_d, 8, d_out, st);
-        cudaStreamSynchronize(st);
-        const std::vector<float> got = host(d_out, (size_t) 8 * N);
-        all_same = all_same && std::memcmp(got.data(), &g_mm[(size_t) p0 * N], (size_t) 8 * N * sizeof(float)) == 0;
-        for (int t = 0; t < 8; ++t) {   // a window of one row at a time, its predecessors slid along
-            prev_of(seq, p0 + t, prev2_h);
-            ple_dev_gather(pd, d_seq + p0 + t, prev2_d, 1, d_one + (size_t) t * N, st);
+    check("finish staging the input", cudaDeviceSynchronize() == cudaSuccess);
+    auto verify = [&](const PleDev& layout) {
+        bool all_same = true, all_inv = true;
+        for (int p0 : {0, 1, 2, 17, 40, 88}) {
+            prev_of(seq, p0, prev2_h);
+            ple_dev_gather(layout, d_seq + p0, prev2_d, 8, d_out, st);
             cudaStreamSynchronize(st);
+            const std::vector<float> got = host(d_out, (size_t) 8 * N);
+            all_same = all_same && std::memcmp(got.data(), &g_mm[(size_t) p0 * N], (size_t) 8 * N * sizeof(float)) == 0;
+            for (int t = 0; t < 8; ++t) {   // a window of one row at a time, its predecessors slid along
+                prev_of(seq, p0 + t, prev2_h);
+                ple_dev_gather(layout, d_seq + p0 + t, prev2_d, 1, d_one + (size_t) t * N, st);
+                cudaStreamSynchronize(st);
+            }
+            const auto singles = host(d_one, (size_t) 8 * N);
+            all_inv = all_inv && std::memcmp(singles.data(), got.data(), got.size() * sizeof(float)) == 0;
         }
-        all_inv = all_inv && host(d_one, (size_t) 8 * N) == got;
+        check("ple_dev_gather vs host gather", all_same, "bitwise");
+        check("ple_dev_gather 1 row vs 8", all_inv, "bitwise");
+    };
+    verify(pd);
+    // Place both card slices on the test device so a single card also covers the address translation.
+    // Exercise both transitions, table ends and invalid rows, including a table with no host rows.
+    if (block == 34) {
+        const size_t width = PLE_Q8_ROW_BYTES;
+        for (uint64_t n : {1ull, 27193ull, 32768ull}) {
+            PleTable tail;
+            PleDev split{};
+            if (2 * n < n_rows) {
+                PleHostView v;
+                const bool loaded = tail.open(path, err, {PleIo::Ram, nullptr, 2 * n}) &&
+                                    tail.rows() == n_rows - 2 * n && tail.host_view(v) && ple_dev_get(v, c, split, why);
+                check("PLE suffix starts at card boundary", loaded);
+                if (!loaded) continue;
+            }
+            split.n_rows = n_rows;
+            split.consts = c;
+            split.row_bytes = PLE_Q8_ROW_BYTES;
+            split.per_card = n;
+            uint8_t* a = dev(std::vector<uint8_t>(table.begin(), table.begin() + n * width));
+            uint8_t* b = dev(std::vector<uint8_t>(table.begin() + n * width, table.begin() + 2 * n * width));
+            check("finish staging both card slices", cudaDeviceSynchronize() == cudaSuccess);
+            split.card[0] = a;
+            split.card[1] = b;
+            verify(split);
+            if (n == 27193) {
+                prev_of(seq, 40, prev2_h);
+                timing("split PLE, 8 rows", time_us([&] { ple_dev_gather(split, d_seq + 40, prev2_d, 8, d_out, st); }));
+            }
+            const uint64_t edge[] = {0, n - 1, n, 2 * n - 1, 2 * n, n_rows - 1, n_rows, n_rows + 1};
+            std::vector<float> boundary(N);
+            for (int h = 0; h < NH; ++h) {
+                split.consts.vocab[h] = 1;
+                split.consts.offset[h] = edge[h % 8];
+                mm.read_row((uint32_t) edge[h % 8], boundary.data() + h * HD);
+            }
+            ple_dev_gather(split, d_seq, prev2_d, 1, d_out, st);
+            cudaStreamSynchronize(st);
+            same_bits("split PLE first and last rows", host(d_out, N), boundary);
+            cudaFree(b);
+            cudaFree(a);
+        }
+        PleTable last;
+        check("reject suffix beyond table", !last.open(path, err, {PleIo::Ram, nullptr, n_rows}));
+        check("one-row mapped suffix", last.open(path, err, {PleIo::Mmap, nullptr, n_rows - 1}) && last.rows() == 1);
+        std::vector<float> only(HD), expected(HD);
+        last.read_row(0, only.data());
+        mm.read_row((uint32_t) n_rows - 1, expected.data());
+        same_bits("mapped suffix vs whole table", only, expected);
+        auto rejected = [&](PleDev d) {
+            try {
+                ple_dev_gather(d, d_seq, prev2_d, 1, d_out, st);
+            } catch (const std::invalid_argument&) {
+                return true;
+            }
+            return false;
+        };
+        PleDev bad = pd;
+        bad.per_card = 1;
+        check("reject missing card rows", rejected(bad));
+        bad.card[0] = bad.card[1] = pd.rows;
+        bad.rows = nullptr;
+        check("reject missing host suffix", rejected(bad));
+        bad.per_card = n_rows / 2 + 1;
+        check("reject oversized card ranges", rejected(bad));
     }
-    check("ple_dev_gather vs host gather", all_same, "bitwise");
-    check("ple_dev_gather 1 row vs 8", all_inv, "bitwise");
     prev_of(seq, 40, prev2_h);
     timing("ple_dev_gather, 8 rows", time_us([&] { ple_dev_gather(pd, d_seq + 40, prev2_d, 8, d_out, st); }));
     timing("ple_dev_gather, 1 row", time_us([&] { ple_dev_gather(pd, d_seq + 40, prev2_d, 1, d_out, st); }));

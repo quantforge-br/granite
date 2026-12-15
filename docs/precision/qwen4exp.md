@@ -64,3 +64,27 @@ All eight sequences matched. Greedy generation also matched on three fixtures of
 tokens each. With drafting disabled, every recorded log probability and top-1 token
 matched the initial engine at the 154,876 positions above. This checks the target
 path. The draft shortlist can change proposals and acceptance on other inputs.
+
+## Q8_0 table placement
+
+With 524,288 tokens of capacity, the two RTX 3090 cards at 270 W each held 8.50 GiB of Q8_0 rows
+apiece. That left 3.27 GiB of the table in pinned host memory. On the same cold 480,000-token input
+the engine's resident memory after generation fell from 21.55 to 4.55 GiB. Peak resident memory during
+loading fell from 25.82 to 8.83 GiB. These figures exclude the Python server. Total device usage,
+including other processes, peaked at 20.87 and 21.46 GiB. The 384 generated token IDs matched at
+seed 42. Free VRAM at load time determines the actual split.
+
+A separate ABBA run of `granite-bench` on the same pair at 270 W per card used seed 42,
+int8 KV and DFlash 2 with a window of eight. All experts stayed on the cards. Each column is
+the mean of two fresh processes.
+
+| Fixture | Host table (ms/window) | Split table (ms/window) | Host (passes/s) | Split (passes/s) |
+|---|---:|---:|---:|---:|
+| Conversation | 7.016 | 7.034 | 142.53 | 142.16 |
+| Structured output | 8.603 | 8.608 | 116.24 | 116.18 |
+| Prose | 6.460 | 6.455 | 154.81 | 154.91 |
+
+The 16k prefill fixture averaged 8,911 and 8,900 tokens/s respectively. Proposal counts varied.
+All 1,536 greedy token IDs matched across the three fixtures. The gather test compares one- and
+eight-token windows, both card boundaries, out-of-range hashes and a table fully resident on the cards
+against the mapped file, bit for bit.

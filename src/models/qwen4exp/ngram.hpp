@@ -5,8 +5,7 @@
 //   * `ngram_rows` - the hash.  Sixteen row indices per token from the token and its two predecessors, with 64-bit
 //     multiply and xor.
 //   * `PleTable` - the row gather.  `per_layer_token_embd.weight` is IQ4_NL or Q8_0 [rows][PLE_HEAD_DIM], a tensor of the
-//     pack's gguf section (not the dense pool), read into RAM pinned with a mapped alias (the device gather reads it
-//     there), or read in place through the file mapping.
+//     pack's gguf section. Read the table or its suffix into mapped, pinned RAM or through the file mapping.
 //
 // Every property of the hash has a rival reading that still gives an index in range, so each is checked observable in
 // the parity test rather than trusted:
@@ -65,6 +64,8 @@ struct PleIoOptions {
     /// Ram: a load plan the table's read joins, so a start reads the file in one pass; the table is filled and pinned
     /// when that plan runs.  Null: the table is read now, by a loader of its own.
     core::LoadPlan* plan = nullptr;
+    /// Expose just the suffix when earlier rows already have homes on the cards. Row zero is then this file row.
+    uint64_t first_row = 0;
 };
 
 class PleTable {
