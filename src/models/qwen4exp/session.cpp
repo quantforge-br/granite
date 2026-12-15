@@ -434,7 +434,7 @@ public:
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override {
         if (!df_) return {model::Status::NotImplemented, "this start has no drafter"};
         core::OnDevice on(lane_[0].device);
-        return df_->draft_begin(anchor, pos, n, lane_[0].s);
+        return df_->draft_begin(anchor, pos, n, lane_[0].b.logits, head_rows_, lane_[0].s);
     }
     model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed&) override {
         n = 0;

@@ -5,6 +5,7 @@
 // kernel that takes several rows is checked for a row's bits not depending on the rows beside it, and timed. Exit 77
 // without a GPU.
 #include "granite/kernels/bf16_gemv.hpp"
+#include "granite/kernels/logprobs.hpp"
 #include "granite/kernels/native_mmvq.hpp"
 #include "granite/models/qwen4exp/kernels/dense_w8a8.hpp"
 #include "granite/models/qwen4exp/kernels/native_moe.hpp"
@@ -633,6 +634,51 @@ void quantize_ref(const float* x, int n, std::vector<int8_t>& q, float& s) {
     for (int i = 0; i < n; ++i) q[i] = (int8_t) std::max(-127, std::min(127, (int) std::nearbyint(x[i] * inv)));
 }
 
+void test_draft_rows(cudaStream_t st) {
+    constexpr int split = V / 2 + 8;
+    auto scores = randn(8 * V);
+    for (int t = 0; t < 8; ++t)
+        std::fill_n(scores.begin() + t * V + split, 32, -1.f);
+    float* logits = dev(scores);
+    int32_t* ids = zeros<int32_t>(V);
+    for (int nt : {0, 1, 3, 8}) {
+        std::vector<int32_t> ref;
+        for (const DraftRange r : {DraftRange{0, split, 32768, 0}, DraftRange{split, V - split, 0, 512}}) {
+            draft_row_map(nt ? logits : nullptr, V, nt, r, ids + ref.size(), st);
+            for (int i = 0; i < r.prefix; ++i) ref.push_back(i);
+            for (int i = r.prefix; i < r.rows - r.suffix; i += r.group) {
+                int pick = i;
+                float best = -INFINITY;
+                for (int j = i; j < std::min(i + r.group, r.rows - r.suffix); ++j)
+                    for (int t = 0; t < nt; ++t) {
+                        const float x = scores[t * V + r.first + j];
+                        if (x > best) { best = x; pick = j; }
+                    }
+                ref.push_back(pick);
+            }
+            for (int i = r.rows - r.suffix; i < r.rows; ++i) ref.push_back(i);
+        }
+        cudaStreamSynchronize(st);
+        same_bits("draft rows vs CPU, including ties and tails", host(ids, ref.size()).data(), ref.data(), ref.size() * 4);
+        const int boundary = DraftRange{0, split, 32768, 0}.size();
+        std::vector<float> lp(7 * bk::kLogprobStride, -1.f), expected = lp;
+        for (int t = 0; t < 7; ++t)
+            for (int j = 0; j < 16; ++j) {
+                const int i = t * bk::kLogprobStride + 2 + 2 * j;
+                const int k = j == 0 ? -1 : j <= 2 ? boundary + j - 2 : (int) (rng() % ref.size());
+                const int token = k < 0 ? k : ref[k] + (k < boundary ? 0 : split);
+                std::memcpy(&lp[i], &k, 4);
+                std::memcpy(&expected[i], &token, 4);
+            }
+        float* dl = dev(lp);
+        draft_map_tokens(dl, 7, 16, ids, boundary, split, st);
+        cudaStreamSynchronize(st);
+        same_bits("draft ids in both shards vs CPU", host(dl, lp.size()).data(), expected.data(), lp.size() * 4);
+        cudaFree(dl);
+    }
+    cudaFree(logits); cudaFree(ids);
+}
+
 void test_head(cudaStream_t st) {
     constexpr int TMAX = 100;
     const size_t plane_bytes = w8a8_plane_bytes(V, E);
@@ -726,16 +772,17 @@ void test_head(cudaStream_t st) {
         ids[3] = -1;
         ids[500] = -7;
         int32_t* di = dev(ids);
-        float* yr = zeros<float>((size_t) TMAX * NR);
+        constexpr int ld = NR + 13;
+        float* yr = zeros<float>((size_t) TMAX * ld);
         bool same = true;
         for (const auto& [wi, nc] : {std::pair{4, 8}, std::pair{6, TMAX}}) {
-            w8a8_head_rows(dplane, E, V, di, NR, &keys[wi], nc, yr, st);
+            w8a8_head_rows(dplane, E, V, di, NR, &keys[wi], nc, yr, ld, st);
             cudaStreamSynchronize(st);
-            const std::vector<float> got = host(yr, (size_t) nc * NR);
+            const std::vector<float> got = host(yr, (size_t) nc * ld);
             const std::vector<float>& full = nc == 8 ? y8 : y100;
             for (int t = 0; t < nc; ++t)
                 for (int i = 0; i < NR; ++i) {
-                    const float a = got[(size_t) t * NR + i], b = full[(size_t) t * V + std::max(ids[i], 0)];
+                    const float a = got[(size_t) t * ld + i], b = full[(size_t) t * V + std::max(ids[i], 0)];
                     same = same && std::memcmp(&a, &b, 4) == 0;
                 }
         }
@@ -951,6 +998,7 @@ int main() {
         test_combine(st);
         test_head(st);
         test_head4(st);
+        test_draft_rows(st);
     } catch (const std::exception& e) {
         std::printf("exception: %s\n", e.what());
         return 1;

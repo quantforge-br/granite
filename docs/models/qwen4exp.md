@@ -150,14 +150,16 @@ accepted token and seven drafts). The drafter runs on the first card, beside the
   too: the next block or window at those positions overwrites them.
 - **Block.** The anchor's embedding and seven mask rows through five dense layers, each half (attention, MLP) between
   two dynamic two-tap convolutions; causal attention over the ring's last 2,048 positions and the block's own rows.
-- **Drafts.** The target's head over the seven rows (every token; on two cards both halves are on the first), each row's
-  16 likeliest, and the pack's candidate selector, which walks one path from the anchor by log probability plus a
+- **Drafts.** The first card holds both parts of the head. For proposals the int8 head scores the first 32,768
+  and last 512 tokens plus one per group of 32 elsewhere, chosen by the largest target logit in the preceding
+  window. With no preceding logits the first id wins each group. The int4 head scores every id. The selector
+  takes each row's 16 likeliest candidates and walks one path from the anchor by log probability plus a
   low-rank pair score. Each draft carries its chance, which the draft policy reads to pick the window
   (`include/granite/spec/draft_policy.hpp`).
 
 The block's products are the pack's Q8_0 (or BF16 rounded to Q8_0) rounded once more to NVFP4 planes at load, the
 context's projections stay Q8_0, and the convolutions, norms, attention and selector run in fp32. The target checks
-every draft: greedy output is plain decoding's, bit for bit, on one card and on two. `--draft-log FILE` writes one line
+every draft with the full vocabulary. Greedy output matches plain decoding bit for bit. `--draft-log FILE` writes one line
 a window.
 
 ## Chat, thinking and tools

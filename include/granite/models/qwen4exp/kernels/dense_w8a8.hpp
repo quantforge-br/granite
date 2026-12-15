@@ -23,10 +23,24 @@ void w8a8_head(const void* plane, int n_in, int n_out, const void* x_q8_1, int n
 /// logits. The same bits as those rows of w8a8_head.
 void w8a8_head_part(const void* plane, int n_in, int n_out, int n_rows, const void* x_q8_1, int ncols, float* y, int64_t ld,
                     void* stream);
-/// w8a8_head over the rows ids[0, n_rows) of the plane's n_out (y[t * n_rows + i] scores row ids[i]; a negative id
-/// scores row 0), read in place: the same bits as those rows of w8a8_head.
+/// w8a8_head over the rows ids[0, n_rows) of the plane's n_out. y[t * ld + i] scores row ids[i], with a
+/// negative id scoring row 0. Each score has the same bits as that row of w8a8_head.
 void w8a8_head_rows(const void* plane, int n_in, int n_out, const int32_t* ids, int n_rows, const void* x_q8_1, int ncols,
-                    float* y, void* stream);
+                    float* y, int64_t ld, void* stream);
+
+/// A draft's frequent prefix, reserved suffix and the strongest recent prediction per remaining group. Row ids
+/// refer to the local vocabulary shard until draft_map_tokens maps the selector's list to vocabulary ids.
+struct DraftRange {
+    int first, rows, prefix, suffix;
+    static constexpr int group = 32;
+    int size() const { return prefix + suffix + (rows - prefix - suffix + group - 1) / group; }
+};
+/// With no preceding scores (nt == 0), take the first id of each group. All maps are in vocabulary order.
+void draft_row_map(const float* logits, int vocab, int nt, DraftRange range, int32_t* ids, void* stream);
+/// Map the top ids in the row_logprobs output through the two concatenated row maps. The second begins at
+/// boundary and its local row zero is vocabulary id offset. With a single part boundary is the whole map's length.
+void draft_map_tokens(float* lp, int n, int top, const int32_t* ids, int boundary, int offset, void* stream);
+
 /// The bytes of an int4 plane of n_out rows of n_in (both multiples of 32): the codes with the rows in blocks of 32,
 /// [n_out / 32][n_in / 32][32 rows][16 bytes] (byte k of a row's group holds value k in its low nibble and value k + 16
 /// in its high; code q stands for (q - 8) times the group's scale), then the FP16 group scales [n_out / 32][n_in / 32][32].

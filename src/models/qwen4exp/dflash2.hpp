@@ -107,7 +107,7 @@ struct Dflash2Bufs {
     // the drafts
     void* hq_key = nullptr;              ///< the head's int8 rows are kept for this key
     float *logits = nullptr, *lp = nullptr, *selh = nullptr, *conf = nullptr;
-    int32_t *picks = nullptr, *ids = nullptr;
+    int32_t *map = nullptr, *picks = nullptr, *ids = nullptr;
 };
 
 /// What a session holds of the drafter: the tap the target fills, the rings of the context's keys and values, the
@@ -134,8 +134,9 @@ public:
     /// The record ends at `pos` (a checkpoint restored there): the positions the rows past it overwrote in the rings
     /// leave it too.
     void rewind(int64_t pos);
-    /// The block after `anchor` at position `pos`, queued on `stream`; no block when the rings lack the context before it.
-    model::Result draft_begin(int32_t anchor, int64_t pos, int n, void* stream);
+    /// Queue the block after `anchor` at position `pos` if the rings cover its context. The last target
+    /// window's scores (rows may be zero) help select the int8 head rows used to propose drafts.
+    model::Result draft_begin(int32_t anchor, int64_t pos, int n, const float* logits, int rows, void* stream);
     /// The block's drafts, at most `max_n`, once `stream` has run.
     model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, void* stream);
 
