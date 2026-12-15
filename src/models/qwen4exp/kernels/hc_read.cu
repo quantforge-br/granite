@@ -1,4 +1,4 @@
-// src/models/qwen4exp/kernels/hc_read.cu - the hyper-connection read (hc_read.hpp): one persistent launch per window of up
+// src/models/qwen4exp/kernels/hc_read.cu - the hyper-connection read (hc_read.hpp): one launch per window of up
 // to eight rows, its stages in hc_read.cuh.
 #include "granite/models/qwen4exp/kernels/hc_read.hpp"
 
@@ -18,20 +18,18 @@ using namespace hc;
 __global__ void __launch_bounds__(kThreads, 1) hc_read_kernel(const HcReadArgs a, bool count) {
     __shared__ int s_item;
     const Scratch sc = scratch_of(a.scratch);
-    const int n_enc = 2 * a.T, n_down = n_enc + kDownItems, n_all = n_down + kUpItems;
-    for (;;) {
-        if (threadIdx.x == 0) s_item = (int) atomicAdd(&sc.ctr->ticket, 1u);
-        __syncthreads();
-        const int item = s_item;
-        if (item >= n_all) break;
-        if (item < n_enc)
-            encode_stage(a, sc, item);
-        else if (item < n_down)
-            down_stage(a, sc, item - n_enc);
-        else
-            up_stage(a, sc, item - n_down);
-        __syncthreads();   // the stage's shared memory and s_item are free again
-    }
+    const int n_enc = 2 * a.T, n_down = n_enc + kDownItems;
+    // Exactly one ticket per block. A stage can wait only on lower tickets held by running blocks.
+    if (threadIdx.x == 0) s_item = (int) atomicAdd(&sc.ctr->ticket, 1u);
+    __syncthreads();
+    const int item = s_item;
+    if (item < n_enc)
+        encode_stage(a, sc, item);
+    else if (item < n_down)
+        down_stage(a, sc, item - n_enc);
+    else
+        up_stage(a, sc, item - n_down);
+    __syncthreads();
     if (threadIdx.x == 0) {
         __threadfence();
         if (atomicAdd(&sc.ctr->exit, 1u) == gridDim.x - 1) {   // every block is done with the counters

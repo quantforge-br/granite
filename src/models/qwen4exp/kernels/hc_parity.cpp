@@ -338,6 +338,28 @@ template <class V> std::vector<V> rows(const std::vector<V>& v, int t0, int T, s
     return std::vector<V>(v.begin() + (size_t) t0 * per, v.begin() + (size_t) (t0 + T) * per);
 }
 
+void frozen_rows(const Weights& w, const Edit& edit, cudaStream_t st) {
+    constexpr int rows = 11;
+    const auto r = randn(rows * D, 1.f), bo = randn(rows * H, 0.5f), inj = randn(rows * S, 2.f);
+    void* scratch = dev<uint8_t>(qm::hc_read_scratch_bytes());
+    uint64_t digest = 1469598103934665603ull;
+    const auto fold = [&](const auto& v) {
+        const auto* p = reinterpret_cast<const uint8_t*>(v.data());
+        for (size_t i = 0; i < v.size() * sizeof(v[0]); ++i) digest = (digest ^ p[i]) * 1099511628211ull;
+    };
+    for (int t : {1, 2, 3, 4, 5, 6, 7, 8, rows}) {
+        for (const Edit* e : {(const Edit*) nullptr, &edit}) {
+            const auto o = read(w, r, bo, inj, 0, t, true, scratch, st, e);
+            fold(o.R);
+            fold(o.inj);
+            fold(o.mixed);
+            fold(o.xq);
+        }
+    }
+    cudaFree(scratch);
+    same("hc_read outputs (frozen hash)", digest == 0x040adc2951ac3daeull);
+}
+
 void invariance(const Weights& w, const Edit& edit, cudaStream_t st) {
     constexpr int MT = 11;
     const std::vector<float> R = randn((size_t) MT * D, 1.f), bo = randn((size_t) MT * H, 0.5f), inj = randn((size_t) MT * S, 2.f);
@@ -515,6 +537,7 @@ int main() {
     cudaStreamCreate(&st);
     const Weights w = make_weights();
     const Edit edit = make_edit();
+    frozen_rows(w, edit, st);
     for (int T : {1, 3, 8}) stages(w, T, nullptr, st);
     for (int T : {1, 8}) stages(w, T, &edit, st);
     invariance(w, edit, st);
