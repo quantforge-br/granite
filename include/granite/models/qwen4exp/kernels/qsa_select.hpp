@@ -28,10 +28,15 @@ void qsa_block_scores(const float* pooled, int64_t pooled_stride, const float* d
                       bool skip_identity = false);   ///< nothing written when every query's selection is the
                                                      ///< identity (n_kv <= width: the top-k reads no score)
 
-/// qsa_block_scores for many prompt rows on the BF16 tensor cores: the queries and the complete blocks' keys rounded to
-/// BF16, the products summed in FP32, so a score moves by about BF16 rounding and a near-tie can select differently.
+/// Round the completed pooled keys to BF16 once for all score batches in the prompt slice.
+/// packed is a 16-byte aligned scratch plane of [rows][idx_dim] elements.
+void qsa_pack_keys_bf16(const float* pooled, int64_t pooled_stride, int64_t rows, uint16_t* packed, void* stream);
+
+constexpr int kScoreQueries = 32;   ///< Prompt queries per score tile.
+/// qsa_block_scores on the BF16 tensor cores. The queries and the completed keys from qsa_pack_keys_bf16
+/// use BF16, the products sum in FP32. A near tie can select differently from FP32.
 /// The tail block n_bid is block_scores_kernel's arithmetic. active_blocks > 0: no query of the call has more blocks.
-void qsa_block_scores_bf16(const float* pooled, int64_t pooled_stride, const float* dead, const float* q_idx,
+void qsa_block_scores_bf16(const uint16_t* packed, const float* dead, const float* q_idx,
                            const int32_t* steps, int64_t nq, int64_t max_blocks, const QsaShapes& s, float* scores,
                            void* stream, int64_t active_blocks);
 

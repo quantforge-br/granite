@@ -163,7 +163,10 @@ void lay(Bufs& b, uint8_t* base, const Shape& sh, uint64_t& total) {
         b.topk_scratch = w.take<uint8_t>(qk::qsa_topk_scratch_bytes(R));
         b.scores = w.take<float>(nb * (uint64_t) d.max_blocks);
         b.sel = w.take<int32_t>(R * (uint64_t) d.cap);
-        b.attn_scr = w.take<float>(qk::qsa_prompt_attn_scratch_floats((int64_t) R, d.cap, s));
+        // Score batches share a BF16 copy of the completed keys. Attention reuses the space after selection.
+        const uint64_t key_bytes = (uint64_t) d.max_blocks * g.idx_dim * sizeof(uint16_t);
+        const uint64_t scratch = qk::qsa_prompt_attn_scratch_floats((int64_t) R, d.cap, s);
+        b.attn_scr = w.take<float>(std::max(scratch, key_bytes / sizeof(float)));
     });
     phase([&](Carve& w) {
         b.rlog = w.take<float>(R * E);
@@ -659,11 +662,14 @@ private:
         pools.k_scale = kp.k_scale;
         pools.v_scale = kp.v_scale;
         pools.page_table = sc.pages;
-        // a score row holds the blocks the slice's last query reaches (they rise with the position), so a batch takes
-        // as many queries as the score buffer holds at that stride
+        // Score up to the last query's block. Keep full query tiles between batches where they fit.
         const int32_t* slice_last = &host_[S.steps + (r.off + T - 1) * qk::kStepCount];
         const int64_t stride = std::min<int64_t>(d_.max_blocks, ((int64_t) slice_last[qk::kStepNBid] + 32) & ~int64_t(31));
-        const int64_t nb = std::clamp<int64_t>(card_[c].shape.batch * d_.max_blocks / stride, 1, T);
+        int64_t nb = std::clamp<int64_t>(card_[c].shape.batch * d_.max_blocks / stride, 1, T);
+        if (nb < T && nb >= qk::kScoreQueries) nb -= nb % qk::kScoreQueries;
+        auto* packed = reinterpret_cast<uint16_t*>(b.attn_scr);
+        if (slice_last[qk::kStepNKv] > slice_last[qk::kStepWidth])
+            qk::qsa_pack_keys_bf16(x.pooled, ID, slice_last[qk::kStepNBid], packed, s);
         for (int64_t t0 = 0; t0 < T; t0 += nb) {
             const int64_t n = std::min<int64_t>(nb, T - t0);
             const int32_t* st0 = steps + t0 * qk::kStepCount;
@@ -672,8 +678,7 @@ private:
             const int64_t active = (int64_t) last_step[qk::kStepNBid] + 1;
             // the top-k reads no score while the batch's widest query still selects every cell
             if (last_step[qk::kStepNKv] > last_step[qk::kStepWidth])
-                qk::qsa_block_scores_bf16(x.pooled, ID, x.dead, b.qidx + t0 * IQ, st0, n, stride, shapes, b.scores, s,
-                                          active);
+                qk::qsa_block_scores_bf16(packed, x.dead, b.qidx + t0 * IQ, st0, n, stride, shapes, b.scores, s, active);
             qk::qsa_block_topk(b.scores, st0, n, stride, d_.cap, shapes, b.sel + t0 * d_.cap, s, active, b.topk_scratch);
         }
         // the slice's rows at once, eight neighbours over the union of their selections

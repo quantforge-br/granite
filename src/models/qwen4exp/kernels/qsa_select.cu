@@ -665,10 +665,10 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_rg_kernel(const
 
 // ---- prompt rows' block scores on the BF16 tensor cores, adapted from NInfer (Apache-2.0, see THIRD_PARTY_LICENSES),
 // src/ops/softmax_attention/qsa/indexer/score.cuh (indexer_score_tile). A CTA holds a tile of 32 queries' indexer heads
-// as A fragments (rows (query, head), BF16) and walks a stripe of 64-block key stages, converted to BF16 as they are
-// staged and double-buffered through registers; relu per head, the heads summed by two shuffles. Blocks below each
+// as A fragments (rows (query, head), BF16) and streams the packed keys through two shared tiles of 64 blocks.
+// ReLU per head, the heads summed with the original pairing. Blocks below each
 // query's n_bid only; the tail block is block_scores_tail_kernel's.
-constexpr int BF_QT = 32;                    // queries per CTA (8 warps x 4 queries x 4 heads)
+constexpr int BF_QT = kScoreQueries;         // queries per CTA (8 warps x 4 queries x 4 heads)
 constexpr int BF_NB = 64;                    // blocks per key stage
 constexpr int BF_KS = IDX_DIM + 8;           // key row stride in BF16 values (conflict-free fragment reads)
 constexpr int BF_SMEM = 2 * BF_NB * BF_KS * (int) sizeof(uint16_t);
@@ -687,7 +687,15 @@ __device__ __forceinline__ void mma_bf16(float* c, const uint32_t* a, uint32_t b
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
-__global__ void __launch_bounds__(256, 2) block_scores_bf16_kernel(const float* __restrict__ pooled, int64_t ps,
+__global__ void __launch_bounds__(256) pack_keys(const float* pooled, int64_t ps, int64_t rows, uint16_t* out) {
+    const int64_t r = blockIdx.x * 8 + threadIdx.x / 32;
+    if (r >= rows) return;
+    const int j = (threadIdx.x & 31) * 4;
+    const float4 x = *reinterpret_cast<const float4*>(pooled + r * ps + j);
+    *reinterpret_cast<uint2*>(out + r * IDX_DIM + j) = make_uint2(bf2(x.x, x.y), bf2(x.z, x.w));
+}
+
+__global__ void __launch_bounds__(256, 2) block_scores_bf16_kernel(const uint16_t* __restrict__ pooled,
                                                                    const float* __restrict__ q_idx,
                                                                    const int32_t* __restrict__ steps, int64_t nq,
                                                                    int64_t max_blocks, int64_t reach,
@@ -723,32 +731,24 @@ __global__ void __launch_bounds__(256, 2) block_scores_bf16_kernel(const float* 
                 qa[k][half + 2 * col] = bf2(v.x, v.y);
             }
     }
-    // the next stage's rows load into registers under this stage's products, then go to the other buffer
-    constexpr int PF = BF_NB * IDX_DIM / 4 / 256;   // float4 a thread a stage
-    float4 pf[PF];
-    auto load = [&](int64_t b0) {
+    auto stage = [&](int64_t b0, int buf) {
 #pragma unroll
-        for (int i = 0; i < PF; ++i) {
-            const int e = i * 256 + t, row = e / (IDX_DIM / 4), c = (e % (IDX_DIM / 4)) * 4;
-            pf[i] = b0 + row < hi ? __ldg(reinterpret_cast<const float4*>(pooled + (b0 + row) * ps + c))
-                                  : make_float4(0.f, 0.f, 0.f, 0.f);
+        for (int i = 0; i < BF_NB * IDX_DIM / 8 / 256; ++i) {
+            const int e = i * 256 + t, row = e / (IDX_DIM / 8), col = (e % (IDX_DIM / 8)) * 8;
+            const bool valid = b0 + row < hi;
+            const uint16_t* src = pooled + (valid ? b0 + row : 0) * IDX_DIM + col;
+            const unsigned dst = (unsigned) __cvta_generic_to_shared(ksm + (buf * BF_NB + row) * BF_KS + col);
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;" : : "r"(dst), "l"(src), "r"(valid ? 16 : 0) : "memory");
         }
+        asm volatile("cp.async.commit_group;" : : : "memory");
     };
-    auto store = [&](int buf) {
-        uint16_t* dst = ksm + buf * BF_NB * BF_KS;
-#pragma unroll
-        for (int i = 0; i < PF; ++i) {
-            const int e = i * 256 + t, row = e / (IDX_DIM / 4), c = (e % (IDX_DIM / 4)) * 4;
-            *reinterpret_cast<uint2*>(dst + row * BF_KS + c) = make_uint2(bf2(pf[i].x, pf[i].y), bf2(pf[i].z, pf[i].w));
-        }
-    };
-    load(first);
-    store(0);
-    __syncthreads();
+    stage(first, 0);
     int buf = 0;
     for (int64_t b0 = first; b0 < hi; b0 += stride) {
-        const bool more = b0 + stride < hi;
-        if (more) load(b0 + stride);
+        // All warps have finished reading the preceding stage before its buffer is reused.
+        asm volatile("cp.async.wait_group 0;" : : : "memory");
+        __syncthreads();
+        if (b0 + stride < hi) stage(b0 + stride, 1 - buf);
         const uint16_t* keys = ksm + buf * BF_NB * BF_KS;
         float acc[BF_NB / 8][4];
 #pragma unroll
@@ -756,28 +756,34 @@ __global__ void __launch_bounds__(256, 2) block_scores_bf16_kernel(const float* 
 #pragma unroll
         for (int k = 0; k < IDX_DIM / 16; ++k) {
 #pragma unroll
-            for (int n = 0; n < BF_NB / 8; ++n) {
-                const uint16_t* kr = keys + (n * 8 + gid) * BF_KS + k * 16 + lid * 2;
-                mma_bf16(acc[n], qa[k], *reinterpret_cast<const uint32_t*>(kr),
-                         *reinterpret_cast<const uint32_t*>(kr + 8));
+            for (int n = 0; n < BF_NB / 8; n += 2) {
+                const uint16_t* kr = keys + (n * 8 + (lane & 7) + (lane / 16) * 8) * BF_KS + k * 16 + (lane & 8);
+                const uint32_t addr = (uint32_t) __cvta_generic_to_shared(kr);
+                uint32_t x, y, z, w;
+                asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];"
+                             : "=r"(x), "=r"(y), "=r"(z), "=r"(w) : "r"(addr));
+                mma_bf16(acc[n], qa[k], x, y);
+                mma_bf16(acc[n + 1], qa[k], z, w);
             }
         }
-        // acc[n][j]: row gid + 8 (j / 2) (head gid % 4), block b0 + 8 n + 2 lid + j % 2
+        // A head quartet reduces four key tiles, one per head lane after the last shuffle.
+        const int g = gid & 3;
 #pragma unroll
-        for (int n = 0; n < BF_NB / 8; ++n) {
+        for (int n = 0; n < BF_NB / 8; n += 4) {
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
-                float v = fmaxf(acc[n][j], 0.f);
-                v += __shfl_xor_sync(0xffffffffu, v, 4);
-                v += __shfl_xor_sync(0xffffffffu, v, 8);
+                float v[4];
+#pragma unroll
+                for (int l = 0; l < 4; ++l) v[l] = fmaxf(acc[n + l][j], 0.f);
+                const float a = (g & 1 ? v[1] : v[0]) + __shfl_xor_sync(0xffffffffu, g & 1 ? v[0] : v[1], 4);
+                const float b = (g & 1 ? v[3] : v[2]) + __shfl_xor_sync(0xffffffffu, g & 1 ? v[2] : v[3], 4);
+                const float val = (g & 2 ? b : a) + __shfl_xor_sync(0xffffffffu, g & 2 ? a : b, 8);
                 const int half = j / 2;
-                const int64_t b = b0 + n * 8 + lid * 2 + (j & 1);
-                if ((gid & 3) == 0 && qrow[half] < nq && b < nbid[half] && b < max_blocks)
-                    out[qrow[half] * max_blocks + b] = v;
+                const int64_t col = b0 + (n + g) * 8 + lid * 2 + (j & 1);
+                if (col < nbid[half] && col < max_blocks)
+                    out[qrow[half] * max_blocks + col] = val;
             }
         }
-        if (more) store(1 - buf);
-        __syncthreads();
         buf = 1 - buf;
     }
 }
@@ -859,13 +865,23 @@ void qsa_block_scores(const float* pooled, int64_t pooled_stride, const float* d
     if (e != cudaSuccess) fail("qsa_block_scores", e);
 }
 
-void qsa_block_scores_bf16(const float* pooled, int64_t pooled_stride, const float* dead, const float* q_idx,
+void qsa_pack_keys_bf16(const float* pooled, int64_t pooled_stride, int64_t rows, uint16_t* packed, void* stream) {
+    if (rows <= 0) return;
+    if (pooled_stride < IDX_DIM || pooled_stride % 4 != 0) {
+        granite::log::error("granite", "qsa_pack_keys_bf16: unsupported pooled row stride");
+        std::exit(1);
+    }
+    pack_keys<<<(unsigned) ((rows + 7) / 8), 256, 0, (cudaStream_t) stream>>>(pooled, pooled_stride, rows, packed);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) fail("qsa_pack_keys_bf16", e);
+}
+
+void qsa_block_scores_bf16(const uint16_t* packed, const float* dead, const float* q_idx,
                            const int32_t* steps, int64_t nq, int64_t max_blocks, const QsaShapes& s, float* scores,
                            void* stream, int64_t active_blocks) {
     if (nq <= 0) return;
-    if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R || nq > 65535 * BF_QT ||
-        pooled_stride < IDX_DIM || pooled_stride % 4 != 0) {
-        granite::log::error("granite", "qsa_block_scores_bf16: unsupported indexer geometry or pooled row stride");
+    if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R || nq > 65535 * BF_QT) {
+        granite::log::error("granite", "qsa_block_scores_bf16: unsupported indexer geometry");
         std::exit(1);
     }
     static std::atomic<int> sms_of[64];
@@ -886,7 +902,7 @@ void qsa_block_scores_bf16(const float* pooled, int64_t pooled_stride, const flo
     if (stripes < 1) stripes = 1;
     const cudaStream_t st = (cudaStream_t) stream;
     block_scores_bf16_kernel<<<dim3((unsigned) stripes, (unsigned) tiles), 256, BF_SMEM, st>>>(
-        pooled, pooled_stride, q_idx, steps, nq, max_blocks, reach, scores);
+        packed, q_idx, steps, nq, max_blocks, reach, scores);
     block_scores_tail_kernel<<<(unsigned) nq, 32, 0, st>>>(dead, q_idx, steps, max_blocks, scores);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) fail("qsa_block_scores_bf16", e);
