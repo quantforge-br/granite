@@ -235,7 +235,7 @@ void test_multi_segments(cudaStream_t st) {
     float *yg = zeros<float>(8 * n_ff), *yu = zeros<float>(8 * n_ff), *yt = zeros<float>(8 * 1024);
     float *rg = zeros<float>(8 * n_ff), *ru = zeros<float>(8 * n_ff), *rt = zeros<float>(8 * 1024);
     char what[96];
-    for (int nc : {1, 2, 3, 8}) {
+    for (int nc : {1, 2, 3, 4, 5, 6, 7, 8}) {
         bk::native_i8row_mmvq(dg, dq, rg, n_in, n_ff, nc, st);
         bk::native_i8row_mmvq(du, dq, ru, n_in, n_ff, nc, st);
         bk::native_i8row_mmvq(dt, dq, rt, n_in, 1024, nc, st);
@@ -393,6 +393,9 @@ int main(int argc, char** argv) {
         test_i8row(4096, 2048, st);
         test_i8row(2048, 512, st);
         test_i8row(512, 2048, st);
+        test_i8row(256, 2048, st);
+        test_i8row(2048, 256, st);
+        test_i8row(2048, 259, st);
         test_multi_segments(st);
         test_pair(256, 1, st);
         test_pair(4096, 512, st);
