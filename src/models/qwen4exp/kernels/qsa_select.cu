@@ -566,29 +566,44 @@ __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __re
 // Most queries a decode window scores in one call with the queries in registers.
 constexpr int MQ = 8;
 
-// The four heads' dot products summed across the warp with the xor butterfly's pairing (16, 8, 4, 2, 1), but transposed so
-// that each exchange moves only the values the partner keeps: the sums are the butterfly's bit for bit (an add commutes).
-// Lane 0 returns the relu-sum over the heads in head order.
-__device__ __forceinline__ float heads_score(float a0, float a1, float a2, float a3, int lane) {
-    const bool hi = (lane & 16) != 0, b = (lane & 8) != 0;
-    const float r0 = __shfl_xor_sync(0xffffffffu, hi ? a0 : a2, 16);
-    const float r1 = __shfl_xor_sync(0xffffffffu, hi ? a1 : a3, 16);
-    const float e0 = (hi ? a2 : a0) + r0, e1 = (hi ? a3 : a1) + r1;
-    const float r2 = __shfl_xor_sync(0xffffffffu, b ? e0 : e1, 8);
-    float f = (b ? e1 : e0) + r2;
-    f += __shfl_xor_sync(0xffffffffu, f, 4);
-    f += __shfl_xor_sync(0xffffffffu, f, 2);
-    f += __shfl_xor_sync(0xffffffffu, f, 1);
+// Permute heads and queries on load so each butterfly step needs only the registers kept by
+// its partner. Heads occupy the top two lane bits, queries the next log2(NQ) bits. A shuffle at
+// distance 16 or 8 flips a head bit and the remaining distances reduce queries, then dimensions.
+// For every head the additions have the same pairing as the plain warp dot.
+template <int NQ>
+__device__ __forceinline__ float scores_of(float4 key, const float4 (&q)[NQ][IDX_HEADS], int lane) {
+    static_assert(IDX_HEADS == 4 && (NQ == 2 || NQ == 4 || NQ == 8));
+    float sum[NQ];
+#pragma unroll
+    for (int i = 0; i < NQ; ++i) {
+        float d[IDX_HEADS];
+#pragma unroll
+        for (int h = 0; h < IDX_HEADS; ++h) {
+            const float4 v = q[i][h];
+            d[h] = key.x * v.x + key.y * v.y + key.z * v.z + key.w * v.w;
+        }
+        const float a = d[0] + __shfl_xor_sync(0xffffffffu, d[2], 16);
+        const float b = d[1] + __shfl_xor_sync(0xffffffffu, d[3], 16);
+        sum[i] = a + __shfl_xor_sync(0xffffffffu, b, 8);
+    }
+#pragma unroll
+    for (int n = NQ / 2; n > 0; n >>= 1)
+#pragma unroll
+        for (int i = 0; i < n; ++i)
+            sum[i] += __shfl_xor_sync(0xffffffffu, sum[i + n], n * (8 / NQ));
+    float f = sum[0];
+#pragma unroll
+    for (int o = 4 / NQ; o > 0; o >>= 1) f += __shfl_xor_sync(0xffffffffu, f, o);
     const float r = f > 0.0f ? f : 0.0f;
-    const float g1 = __shfl_sync(0xffffffffu, r, 8), g2 = __shfl_sync(0xffffffffu, r, 16),
-                g3 = __shfl_sync(0xffffffffu, r, 24);
+    const float g1 = __shfl_sync(0xffffffffu, r, (lane & 7) + 8), g2 = __shfl_sync(0xffffffffu, r, (lane & 7) + 16),
+                g3 = __shfl_sync(0xffffffffu, r, (lane & 7) + 24);
     return ((r + g1) + g2) + g3;
 }
 
 // Block scores with the queries in registers (a lane holds its four dims of every head and query), so a CTA stages
 // nothing and needs no barrier, and the next block's key row is loaded before the current one is scored. Per (block,
-// query) the sums are block_scores_kernel's bit for bit. NQ is the register capacity: CTA row y takes the call's queries
-// [y NQ, y NQ + NQ), so a launch of gridDim.y rows scores up to gridDim.y NQ queries.
+// query) the sums are block_scores_kernel's bit for bit. NQ holds the whole window. A shorter window
+// duplicates its last query for the butterfly and writes only the real queries.
 template <int NQ>
 __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_rg_kernel(const float* __restrict__ pooled, int64_t ps,
                                                                            const float* __restrict__ dead,
@@ -603,14 +618,6 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_rg_kernel(const
         for (int q = 0; q < nq; ++q) all = all && steps[q * kStepCount + kStepNKv] <= steps[q * kStepCount + kStepWidth];
         if (all) return;
     }
-    {   // this CTA row's queries
-        const int q0 = (int) blockIdx.y * NQ;
-        if (q0 >= nq) return;
-        q_idx += (size_t) q0 * IDX_HEADS * IDX_DIM;
-        steps += (size_t) q0 * kStepCount;
-        out += (size_t) q0 * max_blocks;
-        nq = nq - q0 < NQ ? nq - q0 : NQ;
-    }
     int64_t top = 0;
     for (int q = 0; q < nq; ++q) {
         const int64_t nb = steps[q * kStepCount + kStepNBid];
@@ -619,40 +626,40 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_rg_kernel(const
     const int lane = threadIdx.x & 31;
     const int64_t wstride = (int64_t) gridDim.x * SCORE_WARPS;
     int64_t b = (int64_t) blockIdx.x * SCORE_WARPS + (threadIdx.x >> 5);
-    const int64_t lim = top < max_blocks - 1 ? top : max_blocks - 1;
-    if (b > lim) return;
-    float4 kp = *reinterpret_cast<const float4*>(pooled + b * ps + lane * 4);
-    int64_t nbid[NQ], nkv[NQ];
+    const int64_t lim = top < max_blocks ? top : max_blocks;
+    if (b >= lim && b != 0) return;
+    constexpr int group = 8 / NQ;
+    const int qi = (lane & 7) / group;
+    const bool emit = lane < 8 && lane % group == 0 && qi < nq;
+    const int32_t* st = steps + min(qi, nq - 1) * kStepCount;
+    const int nb = st[kStepNBid];
     float4 qr[NQ][IDX_HEADS];
 #pragma unroll
-    for (int qi = 0; qi < NQ; ++qi) {
-        const int qc = qi < nq ? qi : nq - 1;
-        nbid[qi] = qi < nq ? steps[qc * kStepCount + kStepNBid] : -1;
-        nkv[qi] = steps[qc * kStepCount + kStepNKv];
+    for (int i = 0; i < NQ; ++i) {
+        const int qc = min(i ^ qi, nq - 1);
 #pragma unroll
-        for (int h = 0; h < IDX_HEADS; ++h)
-            qr[qi][h] = *reinterpret_cast<const float4*>(q_idx + (qc * IDX_HEADS + h) * IDX_DIM + lane * 4);
-    }
-    const float4 kd = *reinterpret_cast<const float4*>(dead + lane * 4);
-    for (; b <= lim; b += wstride) {
-        const float4 cur = kp;
-        if (b + wstride <= lim) kp = *reinterpret_cast<const float4*>(pooled + (b + wstride) * ps + lane * 4);
-#pragma unroll
-        for (int qi = 0; qi < NQ; ++qi) {
-            if (b > nbid[qi]) continue;
-            const float4 k4 = (b == nbid[qi]) ? kd : cur;
-            float dd[IDX_HEADS];
-#pragma unroll
-            for (int h = 0; h < IDX_HEADS; ++h) {
-                const float4 q4 = qr[qi][h];
-                dd[h] = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
-            }
-            float score = heads_score(dd[0], dd[1], dd[2], dd[3], lane);
-            if (lane == 0) {
-                if (b == nbid[qi] && nkv[qi] % R != 0) score += 1e9f;
-                out[qi * max_blocks + b] = score;
-            }
+        for (int h = 0; h < IDX_HEADS; ++h) {
+            const int row = qc * IDX_HEADS + (h ^ (lane >> 3));
+            qr[i][h] = *reinterpret_cast<const float4*>(q_idx + row * IDX_DIM + lane * 4);
         }
+    }
+    float* dst = out + min(qi, nq - 1) * max_blocks;
+    // Every query uses the same dead key at its tail. Score it once, leaving the streamed rows uniform.
+    if (b == 0) {
+        const float4 kd = *reinterpret_cast<const float4*>(dead + lane * 4);
+        float score = scores_of(kd, qr, lane);
+        if (emit && nb >= 0 && nb < max_blocks) {
+            if (st[kStepNKv] % R != 0) score += 1e9f;
+            dst[nb] = score;
+        }
+    }
+    if (b >= lim) return;
+    float4 kp = *reinterpret_cast<const float4*>(pooled + b * ps + lane * 4);
+    for (; b < lim; b += wstride) {
+        const float4 cur = kp;
+        if (b + wstride < lim) kp = *reinterpret_cast<const float4*>(pooled + (b + wstride) * ps + lane * 4);
+        const float score = scores_of(cur, qr, lane);
+        if (emit && b < nb) dst[b] = score;
     }
 }
 
@@ -820,7 +827,7 @@ void qsa_block_scores(const float* pooled, int64_t pooled_stride, const float* d
     }
     // a block past a query's n_bid returns at once: the grid need only reach the batch's largest n_bid
     if (nq <= MQ && active_blocks <= 0) {   // no active count: decode (captured or not)
-        static std::atomic<int> grid_of[64];   // two CTAs per multiprocessor
+        static std::atomic<int> grid_of[64];   // two CTAs per SM, one for the wider register tile
         int dev = 0;
         if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); dev = 0; }
         int gx = grid_of[dev].load(std::memory_order_acquire);
@@ -830,20 +837,16 @@ void qsa_block_scores(const float* pooled, int64_t pooled_stride, const float* d
             gx = 2 * (sms > 0 ? sms : 64);
             grid_of[dev].store(gx, std::memory_order_release);
         }
-        const dim3 g((unsigned) gx);
+        const dim3 g((unsigned) (nq > 4 ? gx / 2 : gx));
         if (nq <= 2)
             launch_pdl(block_scores_rg_kernel<2>, g, dim3(SCORE_WARPS * 32), 0, (cudaStream_t) stream, pooled,
                        pooled_stride, dead, q_idx, steps, (int) nq, max_blocks, scores, skip_identity ? 1 : 0);
         else if (nq <= 4)
             launch_pdl(block_scores_rg_kernel<4>, g, dim3(SCORE_WARPS * 32), 0, (cudaStream_t) stream, pooled,
                        pooled_stride, dead, q_idx, steps, (int) nq, max_blocks, scores, skip_identity ? 1 : 0);
-        else {   // rows of four queries side by side, the grid's CTAs split between them; a later row's key reads
-                 // mostly hit L2
-            const unsigned rows = (unsigned) ((nq + 3) / 4);
-            launch_pdl(block_scores_rg_kernel<4>, dim3(g.x / rows > 0 ? g.x / rows : 1u, rows),
-                       dim3(SCORE_WARPS * 32), 0, (cudaStream_t) stream, pooled, pooled_stride, dead, q_idx, steps,
-                       (int) nq, max_blocks, scores, skip_identity ? 1 : 0);
-        }
+        else
+            launch_pdl(block_scores_rg_kernel<8>, g, dim3(SCORE_WARPS * 32), 0, (cudaStream_t) stream, pooled,
+                       pooled_stride, dead, q_idx, steps, (int) nq, max_blocks, scores, skip_identity ? 1 : 0);
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) fail("qsa_block_scores rg", e);
         return;

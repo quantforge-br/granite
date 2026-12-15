@@ -851,6 +851,32 @@ void test_select() {
                     std::to_string(bad[3]) + "/" + std::to_string(bad[4]) + " rows differ from the CPU selection");
     }
     release();
+    // Decoding near the end of a long context. Check every width, including the padding in a
+    // partially filled register tile and the per-row tail where a query switches to the dead key.
+    {
+        constexpr int cells = 524288, mb = cells / R + 2;
+        const auto pl = randn((size_t) mb * ID), q = randn((size_t) MT * IQ * ID);
+        const auto* keys = dev(pl);
+        const auto* tail = dev(dead);
+        const auto* query = dev(q);
+        std::vector<int32_t> steps(MT * kStepCount);
+        for (int t = 0; t < MT; ++t) qsa_step_fill(steps.data() + t * kStepCount, cells - MT + t, S);
+        const auto* ds = dev(steps);
+        auto* full = alloc<float>((size_t) MT * mb, 0xff);
+        auto* window = alloc<float>((size_t) MT * mb, 0xff);
+        qsa_block_scores(keys, ID, tail, query, ds, MT, mb, S, full, st, mb);
+        sync("plain long scores");
+        const auto expected = host(full, (size_t) MT * mb);
+        for (int n = 1; n <= MT; ++n) {
+            ck(cudaMemsetAsync(window, 0xff, (size_t) MT * mb * sizeof(float), st), "reset scores");
+            qsa_block_scores(keys, ID, tail, query, ds, n, mb, S, window, st, -1, true);
+            sync("long window scores");
+            const auto got = host(window, (size_t) n * mb);
+            const bool same = std::memcmp(got.data(), expected.data(), got.size() * sizeof(float)) == 0;
+            verdict("long scores vs plain, width " + std::to_string(n), same, same ? "bitwise" : "different bits");
+        }
+    }
+    release();
     // ties: synthetic scores on few levels or all equal, at contexts up to past the register kernel's reach
     for (int ctx : {3000, 16384, 20000, 140000, 524288}) {
         const int mb = ctx / R + 2, nq = 4;
