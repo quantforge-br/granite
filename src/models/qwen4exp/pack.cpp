@@ -1,6 +1,8 @@
 // src/models/qwen4exp/pack.cpp - reads the Qwen4-35B-A3B pack's meta section and its experts layout.
 #include "models/qwen4exp/pack.hpp"
 
+#include "granite/artifact/gguf_reader.hpp"
+#include "granite/ggml/ggml.h"
 #include "granite/models/qwen4exp/shape.hpp"
 
 #include <climits>
@@ -16,7 +18,12 @@ using core::Json;
 constexpr int kTypeQ8_0 = 8;
 constexpr int kTypeIq4Nl = 20;
 constexpr int kTypeNvfp4 = 40;
-constexpr int kTypeQ4_0 = 2;
+// The GSQ allocation uses one format for both input projections and an independent down format.
+bool iq_pair(int gu, int down) {
+    if (down != GGML_TYPE_IQ3_S && down != GGML_TYPE_IQ3_XXS && down != GGML_TYPE_IQ2_S) return false;
+    return gu == GGML_TYPE_IQ1_M || gu == GGML_TYPE_IQ2_XXS || gu == GGML_TYPE_IQ2_XS ||
+           gu == GGML_TYPE_IQ2_S || gu == GGML_TYPE_IQ3_XXS || gu == GGML_TYPE_IQ3_S;
+}
 
 void add(std::string& out, const std::string& what) { out += (out.empty() ? "" : "; ") + what; }
 
@@ -163,19 +170,22 @@ bool read_experts(const core::ModelFile& f, const Geometry& g, std::vector<Exper
             err = "experts.layout: bad line '" + line + "'";
             return false;
         }
-        e.offset += sec->offset;
-        if (e.gu_type != e.d_type || (e.gu_type != kTypeNvfp4 && e.gu_type != kTypeQ4_0)) {
-            err = "experts.layout: layer " + std::to_string(l) + " is neither NVFP4 nor Q4_0 in all three projections";
+        const bool uniform = e.gu_type == e.d_type && (e.gu_type == kTypeNvfp4 || e.gu_type == GGML_TYPE_Q4_0);
+        int ge, gb, de, db;
+        if ((!uniform && !iq_pair(e.gu_type, e.d_type)) || !block_geometry(e.gu_type, ge, gb) ||
+            !block_geometry(e.d_type, de, db) || g.n_embd % ge || g.n_ff % de) {
+            err = "experts.layout: unsupported projection types at layer " + std::to_string(l);
             return false;
         }
-        // NVFP4: 9 bytes per 16 values (8 of codes, one E4M3 scale), plus the tail; Q4_0: 18 bytes per 32 values
-        const uint64_t values = 3ull * g.n_embd * g.n_ff;
-        const uint64_t want = e.gu_type == kTypeNvfp4 ? values / 16 * 9 + 16 : values / 32 * 18;
-        if (e.blob_bytes != want || e.offset + (uint64_t) g.n_expert * e.blob_bytes > sec->offset + sec->bytes) {
+        const uint64_t matrix = (uint64_t) g.n_embd * g.n_ff;
+        const uint64_t want = 2 * (matrix / ge * gb) + matrix / de * db + (e.gu_type == kTypeNvfp4 ? 16 : 0);
+        if (seen[(size_t) l] || e.offset % 16 || e.offset > sec->bytes || e.blob_bytes != want ||
+            (uint64_t) g.n_expert * want > sec->bytes - e.offset) {
             err = "experts.layout: layer " + std::to_string(l) + " blobs of " + std::to_string(e.blob_bytes) +
                   " bytes, the kernels read " + std::to_string(want);
             return false;
         }
+        e.offset += sec->offset;
         out[(size_t) l] = e;
         seen[(size_t) l] = true;
     }
@@ -375,9 +385,11 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         }
         ple_rows += p.geo.ple_head_rows[h];
     }
-    if (p.ple_table.type != kTypeIq4Nl || p.ple_table.shape.size() != 2 || p.ple_table.shape[0] != (uint64_t) p.geo.ple_dim ||
-        p.ple_table.shape[1] < ple_rows || p.ple_table.bytes != p.ple_table.shape[1] * (uint64_t) p.geo.ple_dim / 32 * 18) {
-        err = path + ": per_layer_token_embd.weight is not IQ4_NL [" + std::to_string(ple_rows) + "][" + std::to_string(p.geo.ple_dim) + "]";
+    const uint64_t block_bytes = p.ple_table.type == kTypeQ8_0 ? 34 : 18;
+    if ((p.ple_table.type != kTypeIq4Nl && p.ple_table.type != kTypeQ8_0) ||
+        p.ple_table.shape.size() != 2 || p.ple_table.shape[0] != (uint64_t) p.geo.ple_dim ||
+        p.ple_table.shape[1] < ple_rows || p.ple_table.bytes != p.ple_table.shape[1] * (uint64_t) p.geo.ple_dim / 32 * block_bytes) {
+        err = path + ": per_layer_token_embd.weight is not IQ4_NL or Q8_0 [" + std::to_string(ple_rows) + "][" + std::to_string(p.geo.ple_dim) + "]";
         return false;
     }
     if (!read_dflash2(p.file, p.geo, p.dflash2, err) || !read_residual_edit(p.file, p.geo, p.edits, err)) {

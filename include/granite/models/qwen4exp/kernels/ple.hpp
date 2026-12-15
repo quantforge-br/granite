@@ -37,6 +37,7 @@ inline constexpr int NG_HC_DIM = NG_HC * NG_N_EMBD;
 inline constexpr int PLE_HEAD_DIM = NG_N_EMBD / PLE_N_HEADS;
 /// An IQ4_NL row: whole 32-value blocks of 18 bytes.
 inline constexpr int PLE_ROW_BYTES = PLE_HEAD_DIM / 32 * 18;
+inline constexpr int PLE_Q8_ROW_BYTES = PLE_HEAD_DIM / 32 * 34;
 /// Normalized rows the convolution keeps: its taps reach (kern - 1) * ngram rows back.
 inline constexpr int NG_HIST = (PLE_CONV_KERNEL - 1) * NGRAM_SIZE;
 inline constexpr int32_t TOKEN_NULL = -1;       ///< a missing predecessor (llama's LLAMA_TOKEN_NULL)

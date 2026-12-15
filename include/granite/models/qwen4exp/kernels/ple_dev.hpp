@@ -15,14 +15,16 @@ namespace granite::models::qwen4exp {
 
 /// What a device gather needs of a table held in host memory (PleTable::host_view).
 struct PleHostView {
-    const uint8_t* data = nullptr;     ///< row r at data + r * PLE_ROW_BYTES
+    const uint8_t* data = nullptr;     ///< row r at data + r * row_bytes
     const uint8_t* device = nullptr;   ///< `data` as a card reads it: the table's mapped registration, or null
     uint64_t n_rows = 0;
+    int row_bytes = PLE_ROW_BYTES;
 };
 
 struct PleDev {
-    const uint8_t* rows = nullptr;     ///< the IQ4_NL table, device-visible
+    const uint8_t* rows = nullptr;     ///< the embedding table, device-visible
     uint64_t n_rows = 0;
+    int row_bytes = PLE_ROW_BYTES;
     PleConsts consts{};
 };
 

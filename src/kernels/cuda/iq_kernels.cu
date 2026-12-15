@@ -755,7 +755,7 @@ __device__ __forceinline__ void tail_scale(float (&s)[NC], float sc) {
 // The formats of each role, one list each so a type cannot be in one switch and missing from another.  Every
 // entry is a kernel template for each CUDA architecture of the build, hence two lists rather than one.
 #define GU_FMTS(X) X(16) X(17) X(18) X(19) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(14) X(6) X(8) X(40) X(2)
-#define D_FMTS(X) X(10) X(11) X(12) X(14) X(16) X(17) X(18) X(19) X(20) X(22) X(23) X(29) X(42) X(7) X(6) X(8) X(39) X(40) X(2)
+#define D_FMTS(X) X(10) X(11) X(12) X(14) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(7) X(6) X(8) X(39) X(40) X(2)
 #define MMVQ_FMTS(X) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(7) X(6) X(8) X(40)
 
 __device__ __forceinline__ float warp_sum(float v) {
@@ -3204,6 +3204,10 @@ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, con
 template<int TD>
 bool down_sub8(const NativeExpertLayout& L) {
     if constexpr (TD == 40) return L.n_ff == 1152 || L.n_ff == 576 || L.n_ff == 512 || L.n_ff == 256;
+    else if constexpr (TD == 21 || TD == 18 || TD == 22) {
+        // Each 256-value block has eight calls, one per lane of the sub-warp.
+        return L.n_ff == 256 || L.n_ff == 512 || L.n_ff == 2304;
+    }
     else if constexpr (TD == 2) return L.n_ff == 512 || L.n_ff == 256;   // 32 / 16 calls, as NVFP4's
     else if constexpr (TD == 8) return (L.n_ff == 1152 || L.n_ff == 576) && L.n_embd == 2304;   // Q8_0 x 2304: 144 / 72 calls
     else if constexpr (kDown40<TD> || TD == 42) return false;
@@ -3228,7 +3232,11 @@ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
     else if (!g_grouped_v1 && down_sub8<TD>(L)) {
         const dim3 g8((unsigned) ((L.n_embd + kDownSub8Rows - 1) / kDownSub8Rows), grid.y);
         constexpr int kc = TD == 40 ? 36 : TD == 8 ? 72 : 0;   // the calls of 576 values (NVFP4, Q8_0)
-        if constexpr (TD == 2) {
+        if constexpr (TD == 21 || TD == 18 || TD == 22) {
+            if (L.n_ff == 256) launch_sub8<TD, 8>(g8, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, dep);
+            else if (L.n_ff == 512) launch_sub8<TD, 16>(g8, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, dep);
+            else launch_sub8<TD, 0>(g8, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, dep);
+        } else if constexpr (TD == 2) {
             if (L.n_ff == 512) launch_sub8<TD, 32>(g8, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, dep);
             else launch_sub8<TD, 16>(g8, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, dep);
         } else if constexpr (kc > 0) {

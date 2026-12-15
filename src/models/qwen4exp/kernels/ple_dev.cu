@@ -22,7 +22,7 @@ __device__ __forceinline__ void ple_dev_gather_dev(const PleDev& d, const int32_
                                                    const int32_t* __restrict__ prev2, float* __restrict__ out, int h,
                                                    int t) {
     __shared__ uint32_t s_row;
-    __shared__ uint16_t s_w[PLE_ROW_BYTES / 2];
+    __shared__ uint16_t s_w[PLE_Q8_ROW_BYTES / 2];
     if (threadIdx.x == 0) {
         // the token's predecessors, oldest first: prev2, then the window's earlier tokens
         int32_t p[NGRAM_SIZE - 1];
@@ -51,9 +51,15 @@ __device__ __forceinline__ void ple_dev_gather_dev(const PleDev& d, const int32_
         o[i] = 0.0f;
         return;
     }
-    const uint16_t* src = (const uint16_t*) (d.rows + (size_t) row * PLE_ROW_BYTES);
-    if (i < PLE_ROW_BYTES / 2) s_w[i] = src[i];
+    const uint16_t* src = (const uint16_t*) (d.rows + (size_t) row * d.row_bytes);
+    if (i < d.row_bytes / 2) s_w[i] = src[i];
     __syncthreads();
+    if (d.row_bytes == PLE_Q8_ROW_BYTES) {
+        const uint16_t* blk = s_w + (i / 32) * 17;
+        const float sc = granite::kernels::f32_from_f16(blk[0]);
+        o[i] = __fmul_rn(sc, (float) reinterpret_cast<const int8_t*>(blk + 1)[i % 32]);
+        return;
+    }
     // IQ4_NL: 18-byte blocks, an f16 scale then split halves (byte j holds values j and j + 16)
     const uint8_t* blk = (const uint8_t*) s_w + (size_t) (i / 32) * 18;
     const int j = i % 32;
@@ -68,7 +74,7 @@ __global__ void __launch_bounds__(PLE_HEAD_DIM) ple_dev_gather_kernel(PleDev d, 
     ple_dev_gather_dev(d, tokens, prev2, out, (int) blockIdx.x, (int) blockIdx.y);
 }
 
-static_assert(PLE_ROW_BYTES / 2 <= PLE_HEAD_DIM, "a thread per value loads the row");
+static_assert(PLE_Q8_ROW_BYTES / 2 <= PLE_HEAD_DIM, "a thread per value loads the row");
 
 }  // namespace
 
@@ -81,11 +87,16 @@ bool ple_dev_get(const PleHostView& v, const PleConsts& consts, PleDev& out, std
         why = "the n-gram table's rows are not 2-byte aligned";
         return false;
     }
+    if (v.row_bytes != PLE_ROW_BYTES && v.row_bytes != PLE_Q8_ROW_BYTES) {
+        why = "unsupported n-gram row width";
+        return false;
+    }
+    out.row_bytes = v.row_bytes;
     out.rows = v.device;
     out.n_rows = v.n_rows;
     out.consts = consts;
     granite::log::info("granite qwen4exp", "PLE rows are gathered on the GPU from the %.1f GiB table pinned in RAM",
-                       (double) v.n_rows * PLE_ROW_BYTES / (1u << 30));
+                       (double) v.n_rows * v.row_bytes / (1u << 30));
     return true;
 }
 

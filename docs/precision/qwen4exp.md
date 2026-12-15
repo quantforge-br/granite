@@ -1,0 +1,33 @@
+# Qwen4-35B-A3B GSQ-RCO
+
+The [hybrid pack](../models/qwen4exp.md#gsq-rco-iq3_s) preserves every gate, up and down quantization block
+of the 40 target layers, 256 experts each. Gate and up use the same format in a layer, one of IQ1_M, IQ2_XXS,
+IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S. Down uses IQ2_S, IQ3_XXS or IQ3_S. The original Q8_0 n-gram table is
+read directly. The other weights come from Basalt, including its int8 dense projections and head, Q8_0
+embedding and FP8 hyper-connections. The attention cache uses int8.
+
+## Validation on two RTX 3090 cards at 270 W each
+
+A paired teacher-forced comparison used the same 293 token windows and 154,876 next-token predictions.
+The reference was llama.cpp reading ISTA-DASLab IQ3_S and the Q8_0 table. Granite scored each token in
+two-card decode with drafting off. A positive change in perplexity means a higher loss for Granite.
+
+| Corpus | Predictions | Log perplexity ratio × 100 | 95% interval |
+|---|---:|---:|---:|
+| English | 11,175 | +0.415 | −0.223 to +1.049 |
+| Danish | 13,917 | −0.017 | −0.984 to +1.007 |
+| Code | 9,658 | +0.277 | −0.919 to +1.215 |
+| Go | 30,690 | +0.408 | +0.187 to +0.630 |
+| Brazilian Portuguese | 89,436 | +0.379 | +0.159 to +0.599 |
+
+The pooled perplexity change was +0.346% (95% interval +0.161% to +0.530%, 10,000 paired window
+resamples, seed 0). Top-1 agreement was 91.57%. The upper bound exceeded +0.5% for every individual
+corpus. The strict per-corpus test failed. This measures the combined effect of the hybrid weights and
+the different execution paths. It does not establish BF16 fidelity or cover long-prompt prefill.
+
+Run the converter tests with `python3 -m unittest discover -s tools/convert`. With testing enabled,
+`iq3s_down_parity` compares both row widths with CPU dequantization and checks exact agreement with the
+per-entry path and across group sizes 1 through 8. `qwen4exp_ple_parity` covers both table formats.
+`prefill_mmq_q4_0_test` exercises mixed strides and partial tiles. Run `qwen4exp_pack_test PACK` on the
+converted file. The short-row kernel and the original warp kernel also agreed on all 768 greedy IDs from
+`tools/greedy_identity.py` with 256 tokens per fixture, TP2, int8 KV and DFlash 2 at window 8.

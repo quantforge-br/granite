@@ -29,6 +29,29 @@ other section is copied byte for byte. This is the pack to run, written from the
 `Qwen4-35B-A3B-AutoRound-W4G32-SM86-Fast`: against that checkpoint served by vLLM, the NVFP4 experts read Danish prose
 about 1.9% worse in perplexity, the GPTQ pack within noise in English, Danish and code.
 
+### GSQ-RCO IQ3_S
+
+Build a hybrid pack using the original [ISTA-DASLab IQ3_S experts and Q8_0 n-gram table](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF)
+and the Basalt file above. Use Python 3.11 or newer. The converter checks the SHA-256 of each source before writing.
+Supply the standalone table from the repository's `ngram/` directory as the last input.
+
+```sh
+python3 tools/convert/gsq_pack.py --base Qwen4-35B-A3B-NVFP4.basalt \
+    --gguf Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf \
+    --ngram ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf --out gsq.granite
+python3 tools/model_file.py verify gsq.granite
+```
+
+Allow 36.9 GiB of disk for the pack and 20.27 GiB of page-locked RAM for the table. The GPU fetches
+only the rows requested by the n-gram hash. The dense trunk, embedding, int8 head, tokenizer and DFlash 2
+come from Basalt. MTP and vision stay unused. See [precision and validation](../precision/qwen4exp.md).
+
+Each layer records its gate/up type, down type and byte stride. TP2 splits every routed expert across
+the two cards along its 512-wide intermediate dimension. Both prefill and decode use that layer's layout.
+At decode each warp computes four down rows, eight lanes each, for the 256- and 512-wide IQ products.
+
+### Residual edits
+
 `tools/convert/residual_edit.py --pack IN.granite --edit EDIT.safetensors --out OUT.granite` adds a residual edit: a
 weight edit `W' = W - s B B^T W` on the output side of a layer's writers (OpenUncensored's `edit.safetensors`), its
 mixer's output projection and both down projections sharing one basis B (2048 x 2) and one scale s. Section

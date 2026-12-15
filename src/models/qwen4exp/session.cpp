@@ -270,13 +270,10 @@ public:
             err = "the decode kernels are not built for this geometry";
             return false;
         }
-        // a card's experts: its rows of each, one native layout the grouped kernels take
-        L_ = bk::native_expert_layout(m_.pack().experts[0].gu_type, m_.pack().experts[0].d_type, g.n_embd, g.n_ff);
         for (int l = 0; l < g.n_layers; ++l) {
-            const ExpertLayer& e = m_.pack().experts[(size_t) l];
-            if (e.gu_type != m_.pack().experts[0].gu_type || e.d_type != m_.pack().experts[0].d_type || m_.layer(l).blob_bytes != L_.bytes ||
-                !bk::native_expert_supported(e.gu_type, e.d_type, g.n_embd, g.n_ff)) {
-                err = "the routed experts are not one native layout the grouped kernels take";
+            const auto& layout = m_.layer(l).layout;
+            if (!bk::native_expert_supported(layout.gu_type, layout.d_type, g.n_embd, g.n_ff)) {
+                err = "unsupported grouped expert layout at layer " + std::to_string(l);
                 return false;
             }
         }
@@ -1044,12 +1041,12 @@ private:
         pa.res = b.res;
         pa.n_expert = g.n_expert;
         pa.cache_base = w.experts;
-        pa.blob = (long long) w.blob_bytes;
+        pa.blob = (long long) w.layout.bytes;
         pa.plan = b.plan;
         pa.capx = kPlanEntries;
         qk::native_router_plan(b.rlog, b.ids, b.w, T, g.n_expert, g.n_used, g.norm_topk, pa, s);
         const PlanLayout pl{kPlanEntries};
-        bk::native_expert_grouped(L_, (const unsigned long long*) (b.plan + pl.ptr()), b.plan + pl.start(), b.plan,
+        bk::native_expert_grouped(w.layout, (const unsigned long long*) (b.plan + pl.ptr()), b.plan + pl.start(), b.plan,
                                   b.plan + pl.dst(), b.plan + pl.tok(), kPlanEntries, kPlanEntries, b.xq, b.ex_scr, b.parts, s);
         // the sum goes to the other card from the combine itself, unless no read folds it next
         const bool whole = l + 1 == g.ple_layer || (l + 1 == g.n_layers && !head);
@@ -1279,7 +1276,6 @@ private:
     const int n_;                          // cards
     const qk::QsaShapes shapes_ = card_shapes(g_);
     bk::RopeScaling rope_;
-    bk::NativeExpertLayout L_;
     std::vector<int> of_;                  // layer -> its index among the GDN or the sparse-attention layers
     Lane lane_[2];
     std::unique_ptr<Dflash2Hook> df_;      // the drafter's tap, context and block (a start with one)
