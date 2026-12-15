@@ -44,3 +44,23 @@ In a two-card ABBA replay of a 480,000-token input with the same sampling seed, 
 384-token outputs matched. Cold input throughput went from 6,637 to 7,419 tokens/s and decode
 from 173 to 207 tokens/s (11.59 to 9.61 ms per window). This is a single long conversation
 fixture. The comparison isolates the selection change.
+
+## Combined engine changes
+
+A second ABBA run compared the initial GSQ-RCO implementation (`c868075f`) with the
+optimized engine (`a5b28faf`). Both used the same IQ3_S pack, all experts resident,
+int8 KV and DFlash 2 with a window of eight on two RTX 3090 cards at 270 W each.
+The 480,000-token input was read cold once per process. Each process generated
+384 tokens twice, with temperature 1, top-p 0.95, top-k 20 and seed 42. The table
+gives the mean of the two processes per build.
+
+| Measurement | Initial | Optimized |
+|---|---:|---:|
+| Cold prompt (tokens/s) | 6,600 | 7,828 |
+| Decode (tokens/s) | 172.6 | 253.9 |
+| Time per verification window (ms) | 11.65 | 7.85 |
+
+All eight sequences matched. Greedy generation also matched on three fixtures of 512
+tokens each. With drafting disabled, every recorded log probability and top-1 token
+matched the initial engine at the 154,876 positions above. This checks the target
+path. The draft shortlist can change proposals and acceptance on other inputs.
