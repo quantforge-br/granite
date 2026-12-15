@@ -28,14 +28,14 @@ template<class T> static T* shared(size_t n) {
     return p;
 }
 
-static bool test(int ff, ggml_type down) {
-    constexpr int N = 2048, T = 8, ty = GGML_TYPE_IQ3_S;
+static bool test(int ff, ggml_type ty, ggml_type down) {
+    constexpr int N = 2048, T = 8;
     const auto l = K::native_expert_layout(ty, down, N, ff);
     if (!K::native_expert_supported(ty, down, N, ff)) return false;
     auto* blob = shared<uint8_t>(l.bytes);
     std::mt19937 gen(531);
     for (size_t j = 0; j < l.bytes; ++j) blob[j] = (uint8_t) gen();
-    for (size_t j = 0; j < l.bytes; j += ggml_type_size(j < l.down_off ? GGML_TYPE_IQ3_S : down)) {
+    for (size_t j = 0; j < l.bytes; j += ggml_type_size(j < l.down_off ? ty : down)) {
         const uint16_t scale = ggml_fp32_to_fp16((1 + gen() % 15) * 1e-5f);
         std::memcpy(blob + j, &scale, 2);
     }
@@ -69,6 +69,34 @@ static bool test(int ff, ggml_type down) {
     double max_abs = 0, max_rel = 0;
     bool ok = true;
     const size_t plane = (T * ff * sizeof(float) + 255) & ~size_t(255);
+    // Reference the two projections directly, before the intervening nonlinearity and requantization.
+    std::vector<float> row(N);
+    double gu_abs = 0., gu_peak = 0.;
+    for (int part = 0; part < 2; ++part) {
+        const float* y = reinterpret_cast<const float*>(scratch + part * plane);
+        const auto* w = blob + (part ? l.up_off : 0);
+        for (int r = 0; r < ff; ++r) {
+            ggml_get_type_traits(ty)->to_float(w + r * l.gu_row, row.data(), N);
+            for (int t = 0; t < T; ++t) {
+                double sum = 0., truncation = 0.;
+                for (int j = 0; j < N; j += 32) {
+                    const auto* q = xq + (t * N + j) / 32 * 36;
+                    uint16_t d, dw;
+                    std::memcpy(&d, q, 2);
+                    std::memcpy(&dw, w + r * l.gu_row + (j / 256) * ggml_type_size(ty), 2);
+                    if (ty == GGML_TYPE_IQ3_XXS)
+                        truncation += .75 * std::abs(ggml_fp16_to_fp32(dw) * ggml_fp16_to_fp32(d));
+                    for (int k = 0; k < 32; ++k) sum += (double) row[j + k] * ggml_fp16_to_fp32(d) * (int8_t) q[4 + k];
+                }
+                const double err = std::abs(sum - y[t * ff + r]);
+                gu_abs = std::max(gu_abs, err);
+                gu_peak = std::max(gu_peak, std::abs(sum));
+                ok &= err <= truncation + 1e-6 + 1e-5 * std::abs(sum);
+            }
+        }
+    }
+    std::printf("gate/up=%d max_abs=%g relative_to_peak=%g cpu=%d\n", ty, gu_abs, gu_abs / gu_peak, ok);
+    const std::vector<uint8_t> gu(scratch, scratch + 2 * plane);
     const auto* hq = scratch + 3 * plane;
     for (int r = 0; r < N; ++r) {
         ggml_get_type_traits(down)->to_float(blob + l.down_off + r * l.d_row, weights.data(), ff);
@@ -95,10 +123,13 @@ static bool test(int ff, ggml_type down) {
         }
     }
     run(T, 0, true);
-    const bool same = !std::memcmp(out, base.data(), T * N * sizeof(float));
+    const bool same = !std::memcmp(out, base.data(), T * N * sizeof(float)) && !std::memcmp(gu.data(), scratch, 2 * plane);
     bool widths = true;
     for (int n = 1; n <= T; ++n) {
         run(n, T - 1, false);
+        for (int i = 0; i < n; ++i)
+            for (int p = 0; p < 2; ++p)
+                widths &= !std::memcmp(scratch + p * plane + i * ff * 4, gu.data() + p * plane + (i + T - 1) % T * ff * 4, ff * 4);
         for (int i = 0; i < n; ++i)
             widths &= !std::memcmp(out + i * N, base.data() + (i + T - 1) % T * N, N * sizeof(float));
     }
@@ -109,7 +140,8 @@ static bool test(int ff, ggml_type down) {
 
 int main() {
     bool ok = true;
-    for (auto down : {GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ2_S})
-        for (int ff : {256, 512}) ok &= test(ff, down);
+    for (auto ty : {GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_XXS})
+        for (auto down : {GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ2_S})
+            for (int ff : {256, 512}) ok &= test(ff, ty, down);
     return ok ? 0 : 1;
 }
