@@ -852,7 +852,7 @@ void test_select() {
     }
     release();
     // ties: synthetic scores on few levels or all equal, at contexts up to past the register kernel's reach
-    for (int ctx : {3000, 20000, 140000}) {
+    for (int ctx : {3000, 16384, 20000, 140000, 524288}) {
         const int mb = ctx / R + 2, nq = 4;
         std::vector<int32_t> steps((size_t) nq * kStepCount);
         for (int t = 0; t < nq; ++t) qsa_step_fill(&steps[(size_t) t * kStepCount], ctx - nq + t, S);
@@ -860,6 +860,8 @@ void test_select() {
         float* ds = alloc<float>((size_t) nq * mb);
         int32_t *a = alloc<int32_t>((size_t) nq * CAP), *b = alloc<int32_t>((size_t) nq * CAP);
         size_t bad = 0;
+        auto* tmp = alloc<uint8_t>(qsa_topk_scratch_bytes(nq));
+        auto* filtered = alloc<int32_t>((size_t) nq * CAP);
         for (int set = 0; set < 3; ++set) {
             std::vector<float> h((size_t) nq * mb);
             for (int t = 0; t < nq; ++t) {
@@ -875,15 +877,18 @@ void test_select() {
             up(ds, h);
             qsa_block_topk(ds, dst, nq, mb, CAP, S, a, st);
             qsa_block_topk_ref(ds, dst, nq, mb, CAP, S, b, st);
+            qsa_block_topk(ds, dst, nq, mb, CAP, S, filtered, st, -1, tmp);
             sync("topk ties");
+            const auto gc = host(filtered, (size_t) nq * CAP);
             const auto ga = host(a, (size_t) nq * CAP), gb = host(b, (size_t) nq * CAP);
             for (int t = 0; t < nq; ++t) {
                 const auto want = ref_select(&h[(size_t) t * mb], &steps[(size_t) t * kStepCount]);
                 bad += !std::equal(want.begin(), want.end(), ga.begin() + (size_t) t * CAP);
                 bad += !std::equal(want.begin(), want.end(), gb.begin() + (size_t) t * CAP);
+                bad += !std::equal(want.begin(), want.end(), gc.begin() + (size_t) t * CAP);
             }
         }
-        verdict("top-k ties (" + std::to_string(ctx) + " cells, " + (mb > 33792 ? "wide" : "reg") + " and plain)",
+        verdict("top-k ties (" + std::to_string(ctx) + " cells, " + (mb > 33792 ? "wide" : "reg") + ", tiled and plain)",
                 bad == 0, std::to_string(bad) + " rows differ from the CPU selection");
         release();
     }

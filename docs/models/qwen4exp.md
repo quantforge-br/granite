@@ -105,6 +105,12 @@ card's parts.
 
 ## Prompts
 
+In both prompt and decode, sparse attention ranks blocks of four cells. Short prefixes use a single
+radix selection per query. Longer prefixes first count score ranges across tiles and gather all blocks at
+or above the cutoff range in their original order. The exact selection uses the original FP32 scores
+and the tail block's actual cell count. If the candidates exceed the buffer it reads the full row.
+Ties favor the earlier block. Short and long windows have separate graphs so a replay respects its bound.
+
 A prompt longer than a window is read in chunks of 2,048 rows, each through every layer at once on every card
 (`src/models/qwen4exp/prompt.cpp`, shared by the sessions); what is left over, at most 8 rows, runs as a window. The
 hyper-connection reads keep the decode arithmetic (the encode bit for bit, the low-rank products on the f16 tensor cores

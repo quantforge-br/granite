@@ -31,3 +31,16 @@ per-entry path and across group sizes 1 through 8. `qwen4exp_ple_parity` covers 
 `prefill_mmq_q4_0_test` exercises mixed strides and partial tiles. Run `qwen4exp_pack_test PACK` on the
 converted file. The short-row kernel and the original warp kernel also agreed on all 768 greedy IDs from
 `tools/greedy_identity.py` with 256 tokens per fixture, TP2, int8 KV and DFlash 2 at window 8.
+
+## Exact sparse selection
+
+At 270 W per RTX 3090, the tiled selection for four queries at 480,628 cells took 23.5 µs,
+against 207.1 µs for the full-row selection. The two kernels and the CPU stable sort returned
+identical cell ids on 274 mixed rows up to 524,288 cells, including signed zero, infinities,
+NaNs, incomplete tails and ties too large for the candidate buffer. Compute Sanitizer reported
+no errors in memcheck, initcheck, synccheck or racecheck.
+
+In a two-card ABBA replay of a 480,000-token input with the same sampling seed, all eight
+384-token outputs matched. Cold input throughput went from 6,637 to 7,419 tokens/s and decode
+from 173 to 207 tokens/s (11.59 to 9.61 ms per window). This is a single long conversation
+fixture. The comparison isolates the selection change.

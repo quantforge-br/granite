@@ -126,6 +126,7 @@ struct Bufs {
     float *qkv = nullptr, *h = nullptr, *gate = nullptr, *beta = nullptr, *z = nullptr, *o = nullptr;
     // sparse attention
     float *qfull = nullptr, *qcur = nullptr, *kcur = nullptr, *vcur = nullptr, *idx_raw = nullptr, *qidx = nullptr;
+    void* topk_scratch = nullptr;
     float *scores = nullptr, *attn = nullptr, *attn32 = nullptr, *attn_scr = nullptr, *tail_snap = nullptr;
     int32_t* sel = nullptr;
     // feed-forward
@@ -180,6 +181,7 @@ void lay(Bufs& b, Carve& c, const Geometry& g, const Dims& d) {
     b.vcur = c.take<float>(R * KVW);
     b.idx_raw = c.take<float>(nq * R * ID);
     b.qidx = c.take<float>(R * (uint64_t) g.idx_heads * ID);
+    b.topk_scratch = c.take<uint8_t>(qk::qsa_topk_scratch_bytes(R));
     b.scores = c.take<float>(R * (uint64_t) d.max_blocks);
     b.sel = c.take<int32_t>(R * (uint64_t) d.cap);
     b.attn = c.take<float>(R * (uint64_t) g.n_head * g.head_dim);
@@ -364,7 +366,7 @@ public:
         if (model::Result e = settle(r.pos); !e.ok()) return e;
         try {
             stage(r.tokens, T, r.pos);
-            forward(T, true);
+            forward(T, true, r.pos + T);
         } catch (const std::exception& e) {
             return fail(e.what());
         }
@@ -382,7 +384,7 @@ public:
             cudaMemcpyAsync(r.logits, k.b.logits + (size_t) (T - 1) * g_.n_vocab, (size_t) g_.n_vocab * 4, cudaMemcpyDeviceToHost, k.s) != cudaSuccess)
             return fail("the logits copy failed");
         if (model::Result e = sync("the window"); !e.ok()) return e;
-        if (clock_.on()) clock_.collect(2 * T + 1, T, "granite qwen4exp", kProfileEvery);
+        if (clock_.on()) clock_.collect(graph_key(T, true, r.pos + T), T, "granite qwen4exp", kProfileEvery);
         if (r.row_tokens) std::memcpy(r.row_tokens, picks, (size_t) T * 4);
         else if (r.next_token) *r.next_token = picks[0];
         return cards_agree(T, r.pos + T);
@@ -406,7 +408,7 @@ public:
                 }
                 const int T = std::min(kMaxRows, r.n_tokens - done);
                 stage(r.tokens + done, T, r.pos + done);
-                forward(T, false);
+                forward(T, false, r.pos + done + T);
                 if (df_) df_->note(r.pos + done, T);
                 hold(r.tokens + done, T, r.pos + done);
                 commit(T);
@@ -960,7 +962,7 @@ private:
         exchange(c, T, parity);
     }
 
-    void attention(int c, int l, int T, int parity) {
+    void attention(int c, int l, int T, int parity, int64_t bound) {
         const Lane& k = lane_[c];
         const Bufs& b = k.b;
         cudaStream_t s = k.s;
@@ -1013,7 +1015,7 @@ private:
         qk::qsa_dec_kv_post(kp, T, shapes_, rope_, s);
         // no active count: a replayed window's context grows past its capture's
         qk::qsa_block_scores(x.pooled, ID, x.dead, b.qidx, steps, T, d_.max_blocks, shapes_, b.scores, s, -1, true);
-        qk::qsa_block_topk(b.scores, steps, T, d_.max_blocks, d_.cap, shapes_, b.sel, s);
+        qk::qsa_block_topk(b.scores, steps, T, d_.max_blocks, d_.cap, shapes_, b.sel, s, bound, b.topk_scratch);
         qk::qsa_dec_attn(b.qcur, pools, b.sel, steps, d_.cap, shapes_, b.attn_scr, b.attn, T, s, b.qfull, b.attn32, b.xq);
         bk::native_i8row_mmvq(w.o.codes, b.xq, b.bo, g.n_head * g.head_dim, N, T, s);
         exchange(c, T, parity);
@@ -1062,11 +1064,18 @@ private:
         else exchange(c, T, parity, true);
     }
 
+    // A graph covering only short prefixes needs no separate passes to narrow the selection. Replays above the
+    // bound have their own graph, sized for the entire context.
+    static constexpr int kShortBlocks = 4096;
+    int graph_key(int T, bool head, int64_t end) const {
+        return 4 * T + (head ? 1 : 0) + (end / shapes_.idx_block < kShortBlocks ? 0 : 2);
+    }
+
     /// body() replayed from its shape's graph, captured on the shape's second window (its first runs direct). What a
     /// replay reads that changes from window to window is data at fixed addresses, and a window queues an even number of
     /// exchanges, so the receive buffers' parities repeat.
-    void forward(int T, bool head) {
-        const int key = 2 * T + (head ? 1 : 0);
+    void forward(int T, bool head, int64_t end) {
+        const int key = graph_key(T, head, end);
         auto it = graphs_.find(key);
         const bool capture = it == graphs_.end() && !direct_.insert(key).second;
         const cudaStream_t s = lane_[0].s;
@@ -1078,7 +1087,7 @@ private:
             try {
                 if (clock_.on()) clock_.record(key);
                 order(0, 1);   // the second card's stream joins the window (in a capture: the capture)
-                body(T, head);
+                body(T, head, end / shapes_.idx_block < kShortBlocks ? kShortBlocks : -1);
                 order(1, 0);   // and the first card's stream waits for it
             } catch (...) {
                 if (capture) {
@@ -1123,7 +1132,7 @@ private:
     /// scores its share of the vocabulary). A read waits for the other card's share of the write it folds, so the host
     /// queues both cards' reads before either card's next kernels: a launch that stalls the host on one card then never
     /// holds back the read the other card's wait needs.
-    void body(int T, bool head) {
+    void body(int T, bool head, int64_t bound) {
         const Geometry& g = g_;
         const int N = g.n_embd;
         for (int c = 0; c < n_; ++c) {
@@ -1159,7 +1168,7 @@ private:
                 for (int c = 0; c < n_; ++c) {
                     core::OnDevice on(lane_[c].device);
                     if (half == 1) ffn(c, l, T, parity, head);
-                    else if (g.is_qsa(l)) attention(c, l, T, parity);
+                    else if (g.is_qsa(l)) attention(c, l, T, parity, bound);
                     else gdn(c, l, T, parity);
                     mark(c, half == 1 ? kProfFfn : g.is_qsa(l) ? kProfAttention : kProfGdn);
                 }
@@ -1281,7 +1290,7 @@ private:
     std::unique_ptr<Dflash2Hook> df_;      // the drafter's tap, context and block (a start with one)
     core::PairWords words_;
     uint64_t xc_ = 0;                      // exchanges queued: their parity picks the receive buffers
-    std::map<int, core::CapturedGraph> graphs_;   // the forward by window shape (rows, head)
+    std::map<int, core::CapturedGraph> graphs_;   // the forward by window shape (rows, head, selection bound)
     std::set<int> direct_;                 // shapes whose first window ran outside a capture
     bool peer_ll_[2] = {};                 // per card: a share sent as LL words that the next read adds
     int32_t* host_ = nullptr;              // pinned: the staging slots, then the picks

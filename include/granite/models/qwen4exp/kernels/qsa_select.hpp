@@ -6,8 +6,8 @@
 //                           query always keeps its own newest cells.
 //   qsa_block_scores_bf16 : the same for prompt rows on the BF16 tensor cores (a tile of queries against stages of
 //                           keys).
-//   qsa_block_topk        : one CTA per query; a 4-pass radix select over the query's n_bid + 1 blocks, each weighted
-//                           by its cell count, then the cells emitted in ascending order with ties to the lowest index.
+//   qsa_block_topk        : tiled candidate selection followed by a weighted radix select. Emits cells in ascending
+//                           order with ties to the lowest index.
 //
 // Queries carry their own step record (pos, n_kv, n_bid, width) as everywhere else in QSA.
 #pragma once
@@ -35,12 +35,15 @@ void qsa_block_scores_bf16(const float* pooled, int64_t pooled_stride, const flo
                            const int32_t* steps, int64_t nq, int64_t max_blocks, const QsaShapes& s, float* scores,
                            void* stream, int64_t active_blocks);
 
-/// ids [nq][cap] (cells, ascending) from scores [nq][max_blocks]; `cap` >= qsa_selection_width(kTopkMaxCells, s).
+/// Per-stream temporary space for the tiled top-k. No initialization is needed.
+uint64_t qsa_topk_scratch_bytes(int64_t nq);
+
+/// ids [nq][cap] (cells, ascending) from scores [nq][max_blocks]. cap >= qsa_selection_width(kTopkMaxCells, s).
+/// active_blocks, if positive, bounds every n_bid + 1 including on graph replay. scratch is a device allocation
+/// of qsa_topk_scratch_bytes(nq) bytes, or null to select from the full row.
 void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                     const QsaShapes& s, int32_t* ids, void* stream,
-                    int64_t active_blocks = -1);   ///< > 0: no query of the call has more than this many blocks
-                                                   ///< (n_bid + 1). Omit it for captured graphs whose context can
-                                                   ///< grow after capture.
+                    int64_t active_blocks = -1, void* scratch = nullptr);
 
 /// The plain kernel (256 threads, one shared histogram, keys read from memory on every radix pass): the same ids.
 void qsa_block_topk_ref(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,

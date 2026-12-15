@@ -89,6 +89,7 @@ struct Bufs {
     void* gdn_work = nullptr;
     // sparse attention
     float *qfull = nullptr, *qcur = nullptr, *kcur = nullptr, *vcur = nullptr, *qidx = nullptr, *raw = nullptr;
+    void* topk_scratch = nullptr;
     float *attn32 = nullptr, *scores = nullptr, *attn_scr = nullptr;
     int32_t* sel = nullptr;
     // feed-forward
@@ -159,6 +160,7 @@ void lay(Bufs& b, uint8_t* base, const Shape& sh, uint64_t& total) {
         b.qidx = w.take<float>(R * IQ);
         b.raw = w.take<float>(R * (uint64_t) g.idx_dim);
         b.attn32 = w.take<float>(R * HD);
+        b.topk_scratch = w.take<uint8_t>(qk::qsa_topk_scratch_bytes(R));
         b.scores = w.take<float>(nb * (uint64_t) d.max_blocks);
         b.sel = w.take<int32_t>(R * (uint64_t) d.cap);
         b.attn_scr = w.take<float>(qk::qsa_prompt_attn_scratch_floats((int64_t) R, d.cap, s));
@@ -672,7 +674,7 @@ private:
             if (last_step[qk::kStepNKv] > last_step[qk::kStepWidth])
                 qk::qsa_block_scores_bf16(x.pooled, ID, x.dead, b.qidx + t0 * IQ, st0, n, stride, shapes, b.scores, s,
                                           active);
-            qk::qsa_block_topk(b.scores, st0, n, stride, d_.cap, shapes, b.sel + t0 * d_.cap, s, active);
+            qk::qsa_block_topk(b.scores, st0, n, stride, d_.cap, shapes, b.sel + t0 * d_.cap, s, active, b.topk_scratch);
         }
         // the slice's rows at once, eight neighbours over the union of their selections
         qk::qsa_prompt_attn(b.qcur, b.qfull, pools, b.sel, steps, d_.cap, shapes, b.attn_scr, b.attn32, T, s);
