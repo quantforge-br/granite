@@ -328,15 +328,15 @@ void check(const char* what) {
     if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
 }
 
-void run_head(const void* plane, int n_in, int n_out, const int32_t* ids, int n_rows, const void* key, int ncols, float* y,
+void run_head(const void* plane, int n_in, int n_out, const int32_t* ids, int first, int n_rows, const void* key, int ncols, float* y,
               int64_t ld, void* stream, const char* what) {
     if (!stream || !plane || !y || reinterpret_cast<uintptr_t>(plane) % 16 != 0 || n_rows < 1 || n_out < 1 ||
-        (ids == nullptr && n_rows > n_out) || ld < n_rows)
+        first < 0 || (ids == nullptr && first > n_out - n_rows) || ld < n_rows)
         throw std::invalid_argument(std::string(what) + ": a stream, a 16-byte aligned plane and its rows");
     Plane& pl = scratch_of(key);
     if (pl.n_in != n_in || pl.ncols != ncols)
         throw std::invalid_argument(std::string(what) + ": no int8 plane quantized for this activation buffer");
-    const HeadArgs p{static_cast<const int8_t*>(plane), plane_scales(plane, n_out, n_in), ids, n_rows,
+    const HeadArgs p{static_cast<const int8_t*>(plane) + (size_t) first * n_in, plane_scales(plane, n_out, n_in) + first, ids, n_rows,
                      reinterpret_cast<const int8_t*>(pl.p), plane_scales(pl.p, ncols, n_in), ncols, n_in, y, ld};
     const auto s = (cudaStream_t) stream;
     if (ncols <= kGemvMaxT) {
@@ -402,18 +402,18 @@ void w8a8_quantize(const float* x, const void* key, int n_in, int ncols, void* s
 std::size_t w8a8_plane_bytes(long long n_out, int n_in) { return plane_bytes(n_out, n_in); }
 
 void w8a8_head(const void* plane, int n_in, int n_out, const void* x_q8_1, int ncols, float* y, void* stream) {
-    run_head(plane, n_in, n_out, nullptr, n_out, x_q8_1, ncols, y, n_out, stream, "w8a8_head");
+    run_head(plane, n_in, n_out, nullptr, 0, n_out, x_q8_1, ncols, y, n_out, stream, "w8a8_head");
 }
 
-void w8a8_head_part(const void* plane, int n_in, int n_out, int n_rows, const void* x_q8_1, int ncols, float* y, int64_t ld,
-                    void* stream) {
-    run_head(plane, n_in, n_out, nullptr, n_rows, x_q8_1, ncols, y, ld, stream, "w8a8_head_part");
+void w8a8_head_part(const void* plane, int n_in, int n_out, int first, int n_rows, const void* x_q8_1, int ncols, float* y,
+                    int64_t ld, void* stream) {
+    run_head(plane, n_in, n_out, nullptr, first, n_rows, x_q8_1, ncols, y, ld, stream, "w8a8_head_part");
 }
 
 void w8a8_head_rows(const void* plane, int n_in, int n_out, const int32_t* ids, int n_rows, const void* x_q8_1, int ncols,
                     float* y, int64_t ld, void* stream) {
     if (!ids) throw std::invalid_argument("w8a8_head_rows: a row map");
-    run_head(plane, n_in, n_out, ids, n_rows, x_q8_1, ncols, y, ld, stream, "w8a8_head_rows");
+    run_head(plane, n_in, n_out, ids, 0, n_rows, x_q8_1, ncols, y, ld, stream, "w8a8_head_rows");
 }
 
 namespace {
