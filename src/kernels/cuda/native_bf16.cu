@@ -230,6 +230,64 @@ __global__ void bf16_f32_mmvf_pair_kernel(const float* __restrict__ x, int64_t l
     }
 }
 
+// The four pairs of each thread are known at this width. Sum each warp's contribution in the usual order,
+// then give a group of eight lanes the eight warp sums. Only the final three steps have two nonzero inputs.
+template<int NT, int R>
+__device__ __forceinline__ void mmvf_pair_tile(int row, const float* x, int64_t ldx, const uint16_t* w0, float* y0,
+                                               int64_t ldy0, int n0, const uint16_t* w1, float* y1, int64_t ldy1,
+                                               int n1, int n_tok) {
+    constexpr int P = NT * R;
+    const int t = threadIdx.x;
+    const uint32_t* w[R];
+#pragma unroll
+    for (int r = 0; r < R; ++r) {
+        const int g = min(row + r, n0 + n1 - 1);
+        w[r] = reinterpret_cast<const uint32_t*>(g < n0 ? w0 + (size_t) g * 2048 : w1 + (size_t) (g - n0) * 2048);
+    }
+    float acc[P] = {};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int pair = t + i * 256;
+        float2 in[NT];
+#pragma unroll
+        for (int k = 0; k < NT; ++k)
+            in[k] = reinterpret_cast<const float2*>(x + (size_t) min(k, n_tok - 1) * ldx)[pair];
+#pragma unroll
+        for (int r = 0; r < R; ++r) {
+            const uint32_t weight = w[r][pair];
+            const float a = f32_from_bf16((uint16_t) weight), b = f32_from_bf16((uint16_t) (weight >> 16));
+#pragma unroll
+            for (int k = 0; k < NT; ++k) {
+                float& v = acc[r * NT + k];
+                v = __fmaf_rn(a, in[k].x, v);
+                v = __fmaf_rn(b, in[k].y, v);
+            }
+        }
+    }
+    __shared__ float partial[P][9];
+    const float sum = mmvf_warp_scatter<P>(acc);
+    if ((t & 31) < P) partial[t & 31][t >> 5] = sum;
+    __syncthreads();
+    if (t < ((P + 3) / 4) * 32) {
+        const int j = t >> 3, r = j / NT, k = j % NT;
+        float v = j < P ? __fadd_rn(partial[j][t & 7], 0.f) : 0.f;
+#pragma unroll
+        for (int off = 4; off; off >>= 1) v += __shfl_xor_sync(0xffffffffu, v, off, 8);
+        if ((t & 7) == 0 && j < P && k < n_tok) {
+            const int g = row + r;
+            if (g < n0) y0[k * ldy0 + g] = v;
+            else if (g < n0 + n1) y1[k * ldy1 + g - n0] = v;
+        }
+    }
+}
+
+template<int NT, int R>
+__global__ void mmvf_pair_tile_kernel(const float* x, int64_t ldx, const uint16_t* w0, float* y0, int64_t ldy0, int n0,
+                                      const uint16_t* w1, float* y1, int64_t ldy1, int n1, int n_tok) {
+    pdl_wait();
+    mmvf_pair_tile<NT, R>((int) blockIdx.x * R, x, ldx, w0, y0, ldy0, n0, w1, y1, ldy1, n1, n_tok);
+}
+
 // The device's SM count, per device.
 int mmvf_sm_count() {
     static int sms[64] = {};
@@ -337,6 +395,20 @@ void bf16_gemv_fp32_mmvf_pair(const float* x, int64_t ldx, const uint16_t* w0, f
         throw std::invalid_argument("bf16_gemv_fp32_mmvf_pair: even n_in/ldx, aligned pointers, rows in both");
     const cudaStream_t st = (cudaStream_t) stream;
     const int n_out = (int) (n0 + n1);
+    if (n_in == 2048 && n_out <= 1024 && n_tok <= 8) {
+        const auto run = [&]<int NT>() {
+            launch_pdl(mmvf_pair_tile_kernel<NT, 2>, dim3((unsigned) ((n_out + 1) / 2)), dim3(256), 0, st,
+                       x, ldx, w0, y0, ldy0, (int) n0, w1, y1, ldy1, (int) n1, n_tok);
+        };
+        if (n_tok == 1) run.template operator()<1>();
+        else if (n_tok == 2) run.template operator()<2>();
+        else if (n_tok <= 4) run.template operator()<4>();
+        else run.template operator()<8>();
+        const cudaError_t result = cudaGetLastError();
+        if (result != cudaSuccess)
+            throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_pair launch: ") + cudaGetErrorString(result));
+        return;
+    }
     const unsigned tiles = (unsigned) ((n_tok + 7) / 8);
     // one tile: as few rows a block as keep the launch to one wave; wider windows: more rows a block
     const int sms = mmvf_sm_count();
