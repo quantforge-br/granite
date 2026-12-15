@@ -38,9 +38,9 @@ struct HcReadArgs {
     const float* bo_prev = nullptr;       ///< [T][2048], or null when c_parts
     const float* bo_peer = nullptr;       ///< [T][2048], or null: the other card's part of b, added to bo_prev's
     /// The card's LL receive buffers [T][2048] (peer_exchange.hpp), or null: the other card's share of b, which its
-    /// send wrote into the buffer of the flag's parity. The read takes the flag as *seq + 1, adds the share once its
-    /// words hold it, and then counts the exchange in seq.
-    const uint2* peer_ll[2] = {};
+    /// send wrote into the buffer selected by (*seq + 1) & 1. After all streams have read the words the kernel
+    /// clears both slots of each word, then counts the exchange in seq. Both buffers must start at zero.
+    uint2* peer_ll[2] = {};
     uint32_t* seq = nullptr;              ///< with peer_ll: the card's count of exchanges
     uint32_t* abort = nullptr;            ///< with peer_ll: the pair's abort word
     const float* c_parts = nullptr;       ///< [T][c_k][2048]: b formed here as the routed experts' combine

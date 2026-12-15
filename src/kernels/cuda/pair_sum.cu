@@ -62,7 +62,7 @@ __device__ void pair_sum_stage(const PairSum& a, int b, int blocks) {
 
 __global__ void __launch_bounds__(kThreads) pair_sum_kernel(PairSum a) { pair_sum_stage(a, (int) blockIdx.x, (int) gridDim.x); }
 
-// The share as LL words flagged with the count plus one; the receiving kernel counts the exchange.
+// The share in the LL buffer of the next count; the receiving kernel counts the exchange.
 __global__ void __launch_bounds__(kThreads) pair_send_kernel(PairSum a) {
     const uint32_t flag = *(volatile const uint32_t*) a.sent + 1;
     uint2* const to = a.peer_ll[flag & 1];
@@ -71,8 +71,7 @@ __global__ void __launch_bounds__(kThreads) pair_send_kernel(PairSum a) {
     range_of(a.n, (int) blockIdx.x, (int) gridDim.x, lo, hi);
     for (int64_t i = lo + threadIdx.x; i < hi; i += kThreads) {
         const float4 v = y[i];
-        ll_store2(to + 4 * i, v.x, v.y, flag);
-        ll_store2(to + 4 * i + 2, v.z, v.w, flag);
+        ll_store4(ll_slot(to, 4 * i, a.n), v);
     }
 }
 

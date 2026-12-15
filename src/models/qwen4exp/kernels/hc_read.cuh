@@ -256,10 +256,11 @@ __device__ __forceinline__ void encode_stage(const HcReadArgs& a, const Scratch&
 #pragma unroll
                 for (int k = 0; k < 8; ++k) b[k] += p[k];
             }
-            if (a.peer_ll[0] != nullptr) {   // the other card's share, its words polled until they hold the flag
+            if (a.peer_ll[0] != nullptr) {   // one nonzero slot per value of the other card's share
                 const uint32_t flag = *(volatile const uint32_t*) a.seq + 1;
                 float p[8];
-                granite::kernels::ll_receive<4>(a.peer_ll[flag & 1] + (size_t) t * kH + d, flag, p, a.abort);
+                const auto slot = granite::kernels::ll_slot(a.peer_ll[flag & 1] + (size_t) t * kH, d, kH);
+                granite::kernels::ll_receive<4>(slot, p, a.abort);
 #pragma unroll
                 for (int k = 0; k < 8; ++k) b[k] += p[k];
             }
@@ -403,6 +404,11 @@ __device__ __forceinline__ void up_stage(const HcReadArgs& a, const Scratch& sc,
         const int tt = tid >> 5, ss = (tid >> 3) & 3, c8 = (tid & 7) * 8;
         *reinterpret_cast<uint4*>(&s_xn[tt][ss][c8]) =
             __ldcg(reinterpret_cast<const uint4*>(sc.xn + (size_t) tt * kD + (size_t) ss * kH + d0 + c8));
+    }
+    // All four streams have consumed the peer words. Clear each slot once before its buffer is reused.
+    if (a.peer_ll[0] && tid < kUpFeat * T / 2) {
+        const uint32_t flag = *(volatile const uint32_t*) a.seq + 1;
+        reinterpret_cast<uint4*>(a.peer_ll[flag & 1])[item * kUpFeat * T / 2 + tid] = make_uint4(0, 0, 0, 0);
     }
     // The up items reduce the injection dots in segment order while the down items compute lo.
     static_assert(kSegs == 16 && kUpItems >= 4 * kHcReadRows);

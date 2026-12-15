@@ -4,6 +4,7 @@
 // and the W8A8 and W4A8 output heads (sampled rows of every token, every row of two tokens and their argmax). Every
 // kernel that takes several rows is checked for a row's bits not depending on the rows beside it, and timed. Exit 77
 // without a GPU.
+#include "granite/kernels/peer_exchange.hpp"
 #include "granite/kernels/bf16_gemv.hpp"
 #include "granite/kernels/logprobs.hpp"
 #include "granite/kernels/native_mmvq.hpp"
@@ -518,16 +519,21 @@ void test_shared_expert(cudaStream_t st) {
             cudaStreamSynchronize(st);
             const std::vector<float> q2 = host(got, (size_t) T * E);
             same_bits("  combine, sent: the sum", q2.data(), r.data(), 4 * q2.size());
-            // flag 5 (count 4 + 1): its words in the odd buffer, the even one untouched, the count left to the reader
+            // exchange 5: its words in the odd buffer, the even one untouched, the count left to the reader
             const std::vector<uint2> odd = host(ll1, (size_t) T * E), even = host(ll0, (size_t) T * E);
             std::vector<float> sums(odd.size());
             bool flags = host(seq, 1)[0] == 4u;
             for (size_t i = 0; i < odd.size(); ++i) {
-                std::memcpy(&sums[i], &odd[i].x, 4);
-                flags = flags && odd[i].y == 5u && even[i].x == 0u && even[i].y == 0u;
+                uint32_t u;
+                constexpr int tile = granite::kernels::kLlTile;
+                const size_t j = (i / tile) * (2 * tile) + i % tile;
+                std::memcpy(&u, reinterpret_cast<const char*>(odd.data()) + 4 * j, 4);
+                u ^= granite::kernels::kLlEscape;
+                std::memcpy(&sums[i], &u, 4);
+                flags = flags && even[i].x == 0u && even[i].y == 0u;
             }
             same_bits("  combine, sent: the LL words' values", sums.data(), r.data(), 4 * sums.size());
-            std::printf("%-44s %s\n", "  combine, sent: flag 5, odd buffer, count kept", flags ? "ok" : "FAIL");
+            std::printf("%-44s %s\n", "  combine, sent: odd buffer, count kept", flags ? "ok" : "FAIL");
             failures += !flags;
             more.peer_ll[0] = more.peer_ll[1] = nullptr;
             more.seq = nullptr;
