@@ -1,7 +1,7 @@
 // src/models/qwen4exp/pack.hpp - the Qwen4-35B-A3B pack as the loader sees it: the geometry from the meta's gguf_kv
 // (checked against the one shape the kernels are built for), where each weight form lives (the dense pool and its index,
-// the int8-row projections, the int8 or int4 head, the E4M3 hyper-connection matrices, the NVFP4 or Q4_0 experts, the
-// Q8_0 token embedding and the IQ4_NL n-gram table), the DFlash 2 drafter's section and the optional residual edit.
+// the int8-row projections, the int8 or int4 head, the E4M3 hyper-connection matrices, the routed experts, the
+// Q8_0 token embedding and the IQ4_NL or Q8_0 n-gram table), the DFlash 2 drafter's section and the optional residual edit.
 #pragma once
 
 #include "granite/core/model_file.hpp"
@@ -64,7 +64,7 @@ struct GgufTensor {
 };
 
 /// A layer's experts: n_expert blobs of `blob_bytes` from `offset` (absolute), each its gate rows, its up rows and its
-/// down rows, all NVFP4 (40) or all Q4_0 (2); NVFP4's end in a 16-byte FP32 tail {s_gate, s_up, s_down, 0}
+/// down rows, NVFP4, Q4_0 or per-projection IQ; NVFP4's end in a 16-byte FP32 tail {s_gate, s_up, s_down, 0}
 /// (native_expert_layout).
 struct ExpertLayer {
     int gu_type = 0, d_type = 0;
@@ -111,7 +111,7 @@ struct Pack {
     std::map<std::string, I8Matrix> dense_i8;   ///< by tensor name
     HeadMatrix head;                            ///< output.weight: head_i4 when the pack has it, else head_i8
     GgufTensor token_embd;                      ///< Q8_0 [n_vocab][n_embd]
-    GgufTensor ple_table;                       ///< IQ4_NL [rows][ple_dim]
+    GgufTensor ple_table;                       ///< IQ4_NL or Q8_0 [rows][ple_dim]
     std::vector<ExpertLayer> experts;           ///< per layer
     Dflash2Meta dflash2;
     std::vector<ResidualEdit> edits;            ///< by layer, ascending; none without a residual_edit section

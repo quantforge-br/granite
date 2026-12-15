@@ -1,7 +1,7 @@
 // src/models/qwen4exp/model.hpp - a loaded Qwen4-35B-A3B pack: every weight on the card in the form the pack ships it
 // (the dense pool's norms, gates and small BF16 matrices; the int8-row projections; the int8 or int4 head; the E4M3
-// hyper-connection matrices; the NVFP4 or Q4_0 experts, each layer's 256 blobs in one run), the Q8_0 token embedding on
-// the card, and the IQ4_NL n-gram table of the per-layer embeddings in page-locked host memory, which the card reads
+// hyper-connection matrices; the routed experts, each layer's 256 blobs in one run), the Q8_0 token embedding on
+// the card, and the IQ4_NL or Q8_0 n-gram table of the per-layer embeddings in page-locked host memory, which the card reads
 // through its mapping.
 //
 // Tensor parallelism on two cards (cards()): each card holds its share (card_geo()): half the GDN key heads and the value
@@ -79,8 +79,8 @@ struct LayerWeights {
     const uint16_t* router = nullptr;   ///< BF16 [n_expert][n_embd]
     const uint16_t* sh_gate_inp = nullptr;   ///< BF16 [n_embd]: the shared expert's sigmoid gate
     I8Dev sh_gate, sh_up, sh_down;
-    const uint8_t* experts = nullptr;   ///< n_expert blobs of blob_bytes (NVFP4 or Q4_0), the card's rows of each
-    uint64_t blob_bytes = 0;
+    const uint8_t* experts = nullptr;   ///< n_expert blobs of layout.bytes, the card's rows of each
+    kernels::NativeExpertLayout layout{};
     // the residual edit of the layer's block outputs (pack.hpp ResidualEdit), or null
     const float* edit = nullptr;        ///< F32 [n_embd][kEditRank]
     float edit_scale = 0.f;

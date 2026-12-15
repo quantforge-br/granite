@@ -235,7 +235,7 @@ void test_multi_segments(cudaStream_t st) {
     float *yg = zeros<float>(8 * n_ff), *yu = zeros<float>(8 * n_ff), *yt = zeros<float>(8 * 1024);
     float *rg = zeros<float>(8 * n_ff), *ru = zeros<float>(8 * n_ff), *rt = zeros<float>(8 * 1024);
     char what[96];
-    for (int nc : {1, 2, 3, 8}) {
+    for (int nc : {1, 2, 3, 4, 5, 6, 7, 8}) {
         bk::native_i8row_mmvq(dg, dq, rg, n_in, n_ff, nc, st);
         bk::native_i8row_mmvq(du, dq, ru, n_in, n_ff, nc, st);
         bk::native_i8row_mmvq(dt, dq, rt, n_in, 1024, nc, st);
@@ -354,7 +354,7 @@ void test_pair(int n0, int n1, cudaStream_t st) {
         report(what, std::vector<float>(s0.begin(), s0.begin() + 4 * (size_t) n0), ref, 1e-5);
     }
     bool same = true;
-    for (int nt : {1, 2, 3, 4, 5, 8, 9, 16, 24}) {
+    for (int nt : {1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 24}) {
         cudaMemsetAsync(y0, 0xff, 4 * (size_t) kMaxTok * ld0, st);
         cudaMemsetAsync(y1, 0xff, 4 * (size_t) kMaxTok * ld1, st);
         bk::bf16_gemv_fp32_mmvf_pair(dx, n_in, dw0, y0, ld0, n0, dw1, y1, ld1, n1, n_in, nt, st);
@@ -369,7 +369,7 @@ void test_pair(int n0, int n1, cudaStream_t st) {
     std::snprintf(what, sizeof what, "bf16 pair (%d + %d rows, 1..24 tok) vs single", n0, n1);
     std::printf("%-44s %s\n", what, same ? "bitwise" : "FAIL");
     failures += !same;
-    for (int nt : {1, 8}) {
+    for (int nt : {1, 4, 8}) {
         const double us = time_us([&] { bk::bf16_gemv_fp32_mmvf_pair(dx, n_in, dw0, y0, ld0, n0, dw1, y1, ld1, n1, n_in, nt, st); });
         std::printf("  bf16 pair %d + %d rows, %d token%s: %.2f us, %.0f GB/s\n", n0, n1, nt, nt > 1 ? "s" : "", us,
                     2.0 * (n0 + n1) * n_in / us / 1e3);
@@ -393,9 +393,14 @@ int main(int argc, char** argv) {
         test_i8row(4096, 2048, st);
         test_i8row(2048, 512, st);
         test_i8row(512, 2048, st);
+        test_i8row(256, 2048, st);
+        test_i8row(2048, 256, st);
+        test_i8row(2048, 259, st);
         test_multi_segments(st);
         test_pair(256, 1, st);
         test_pair(4096, 512, st);
+        test_pair(512, 128, st);
+        test_pair(11, 4, st);
     } catch (const std::exception& e) {
         std::printf("exception: %s\n", e.what());
         return 1;

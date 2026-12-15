@@ -31,6 +31,7 @@
 
 #include <algorithm>
 #include <mutex>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -88,6 +89,7 @@ struct Bufs {
     void* gdn_work = nullptr;
     // sparse attention
     float *qfull = nullptr, *qcur = nullptr, *kcur = nullptr, *vcur = nullptr, *qidx = nullptr, *raw = nullptr;
+    void* topk_scratch = nullptr;
     float *attn32 = nullptr, *scores = nullptr, *attn_scr = nullptr;
     int32_t* sel = nullptr;
     // feed-forward
@@ -158,9 +160,13 @@ void lay(Bufs& b, uint8_t* base, const Shape& sh, uint64_t& total) {
         b.qidx = w.take<float>(R * IQ);
         b.raw = w.take<float>(R * (uint64_t) g.idx_dim);
         b.attn32 = w.take<float>(R * HD);
+        b.topk_scratch = w.take<uint8_t>(qk::qsa_topk_scratch_bytes(R));
         b.scores = w.take<float>(nb * (uint64_t) d.max_blocks);
         b.sel = w.take<int32_t>(R * (uint64_t) d.cap);
-        b.attn_scr = w.take<float>(qk::qsa_prompt_attn_scratch_floats((int64_t) R, d.cap, s));
+        // Score batches share a BF16 copy of the completed keys. Attention reuses the space after selection.
+        const uint64_t key_bytes = (uint64_t) d.max_blocks * g.idx_dim * sizeof(uint16_t);
+        const uint64_t scratch = qk::qsa_prompt_attn_scratch_floats((int64_t) R, d.cap, s);
+        b.attn_scr = w.take<float>(std::max(scratch, key_bytes / sizeof(float)));
     });
     phase([&](Carve& w) {
         b.rlog = w.take<float>(R * E);
@@ -183,29 +189,17 @@ void lay(Bufs& b, uint8_t* base, const Shape& sh, uint64_t& total) {
     total = at + work;
 }
 
-bk::NativeExpertLayout layout_of(const QwenModel& m) {
-    const ExpertLayer& e = m.pack().experts[0];
-    return bk::native_expert_layout(e.gu_type, e.d_type, m.card_geo().n_embd, m.card_geo().n_ff);
-}
-
 /// Whether the prompt path takes m's layers; why not in `err`.
 bool supported(const QwenModel& m, std::string& err) {
     const Geometry& g = m.card_geo();
-    const bk::NativeExpertLayout L = layout_of(m);
     const auto rows128 = [](int64_t n) { return n > 0 && n % 128 == 0; };
     if (!bk::gdn_prompt_supported(g.ssm_state, g.ssm_k_heads, g.ssm_v_heads, g.ssm_conv) || !mmq::built() ||
-        !mmq::supported(L.gu_type) || !mmq::supported(L.d_type) || L.up_type != L.gu_type || L.gate_softcap > 0.f ||
-        L.swiglu_limit > 0.f || !qk::native_router_supported(g.n_expert, g.n_used) || !g.norm_topk ||
+        !qk::native_router_supported(g.n_expert, g.n_used) || !g.norm_topk ||
         !rows128(g.conv_channels()) || !rows128(g.value_dim()) || !rows128(g.n_head * g.head_dim) ||
         !rows128(g.n_head_kv * g.head_dim) || !rows128(g.n_ff) || !rows128(g.n_embd)) {
         err = "the prompt path does not take this pack's layers";
         return false;
     }
-    for (int l = 0; l < g.n_layers; ++l)
-        if (m.layer(l).blob_bytes != L.bytes) {
-            err = "the prompt path takes one expert layout";
-            return false;
-        }
     return true;
 }
 
@@ -242,7 +236,12 @@ public:
     bool init(std::string& err) {
         const Geometry& g = g_;
         if (!supported(m_, err)) return false;
-        L_ = layout_of(m_);
+        std::set<std::pair<int, int>> products;
+        for (int l = 0; l < g.n_layers; ++l) {
+            const auto& layout = m_.layer(l).layout;
+            products.emplace(layout.gu_type, 2 * g.n_ff);
+            products.emplace(layout.d_type, g.n_embd);
+        }
         if (cudaHostAlloc((void**) &host_, (size_t) stage_of(g).words * 4, cudaHostAllocPortable) != cudaSuccess) {
             err = "cannot pin the prompt's staging memory";
             return false;
@@ -252,9 +251,11 @@ public:
             k.device = m_.card_device(c);
             core::OnDevice on(k.device);
             const std::string at = " on CUDA" + std::to_string(k.device);
-            if (!mmq::fits(L_.gu_type, 2 * g.n_ff) || !mmq::fits(L_.d_type, g.n_embd)) {
-                err = "MMQ has no tile for the experts" + at;
-                return false;
+            for (auto [type, rows] : products) {
+                if (!mmq::supported(type) || !mmq::fits(type, rows)) {
+                    err = "MMQ has no tile for expert type " + std::to_string(type) + at;
+                    return false;
+                }
             }
             k.shape = shape_of(m_, c, m_.context());
             uint64_t bytes = 0;
@@ -275,8 +276,7 @@ public:
                 return false;
             }
             k.mmq = std::make_unique<mmq::Context>();
-            mmq::load(L_.gu_type, 2 * g.n_ff);
-            mmq::load(L_.d_type, g.n_embd);
+            for (auto [type, rows] : products) mmq::load(type, rows);
             bk::gdn_prompt_warm();
             mmq::iota(k.b.ident, (int64_t) P * g.n_used, nullptr);
             if (cudaDeviceSynchronize() != cudaSuccess) {
@@ -662,11 +662,14 @@ private:
         pools.k_scale = kp.k_scale;
         pools.v_scale = kp.v_scale;
         pools.page_table = sc.pages;
-        // a score row holds the blocks the slice's last query reaches (they rise with the position), so a batch takes
-        // as many queries as the score buffer holds at that stride
+        // Score up to the last query's block. Keep full query tiles between batches where they fit.
         const int32_t* slice_last = &host_[S.steps + (r.off + T - 1) * qk::kStepCount];
         const int64_t stride = std::min<int64_t>(d_.max_blocks, ((int64_t) slice_last[qk::kStepNBid] + 32) & ~int64_t(31));
-        const int64_t nb = std::clamp<int64_t>(card_[c].shape.batch * d_.max_blocks / stride, 1, T);
+        int64_t nb = std::clamp<int64_t>(card_[c].shape.batch * d_.max_blocks / stride, 1, T);
+        if (nb < T && nb >= qk::kScoreQueries) nb -= nb % qk::kScoreQueries;
+        auto* packed = reinterpret_cast<uint16_t*>(b.attn_scr);
+        if (slice_last[qk::kStepNKv] > slice_last[qk::kStepWidth])
+            qk::qsa_pack_keys_bf16(x.pooled, ID, slice_last[qk::kStepNBid], packed, s);
         for (int64_t t0 = 0; t0 < T; t0 += nb) {
             const int64_t n = std::min<int64_t>(nb, T - t0);
             const int32_t* st0 = steps + t0 * qk::kStepCount;
@@ -675,9 +678,8 @@ private:
             const int64_t active = (int64_t) last_step[qk::kStepNBid] + 1;
             // the top-k reads no score while the batch's widest query still selects every cell
             if (last_step[qk::kStepNKv] > last_step[qk::kStepWidth])
-                qk::qsa_block_scores_bf16(x.pooled, ID, x.dead, b.qidx + t0 * IQ, st0, n, stride, shapes, b.scores, s,
-                                          active);
-            qk::qsa_block_topk(b.scores, st0, n, stride, d_.cap, shapes, b.sel + t0 * d_.cap, s, active);
+                qk::qsa_block_scores_bf16(packed, x.dead, b.qidx + t0 * IQ, st0, n, stride, shapes, b.scores, s, active);
+            qk::qsa_block_topk(b.scores, st0, n, stride, d_.cap, shapes, b.sel + t0 * d_.cap, s, active, b.topk_scratch);
         }
         // the slice's rows at once, eight neighbours over the union of their selections
         qk::qsa_prompt_attn(b.qcur, b.qfull, pools, b.sel, steps, d_.cap, shapes, b.attn_scr, b.attn32, T, s);
@@ -699,13 +701,13 @@ private:
         qk::bf16_gemm_pair(mixed, N, w.router, E, b.rlog, E, w.sh_gate_inp, 1, b.shg, 1, N, T, s);
         qk::native_router_multi(b.rlog, b.ids, b.w, T, E, K, s, true);
         mmq::sort(b.ids, T, K, E, b.sort, b.bounds, b.tok, b.dst, b.exp, s);
-        mmq::quantize(mixed, b.tok, b.xq, L_.gu_type, N, N, pairs, s);
+        mmq::quantize(mixed, b.tok, b.xq, w.layout.gu_type, N, N, pairs, s);
         mmq::Product p;
         p.w = w.experts;
-        p.type = L_.gu_type;
+        p.type = w.layout.gu_type;
         p.w_rows = 2 * F;
         p.w_cols = N;
-        p.expert_bytes = w.blob_bytes;
+        p.expert_bytes = w.layout.bytes;
         p.n = E;
         p.xq = b.xq;
         p.bounds = b.bounds;
@@ -718,10 +720,10 @@ private:
         p.ld_dst = 2 * F;
         k.mmq->run(p, s);
         mmq::swiglu(b.gu, b.h, pairs, F, false, s);
-        mmq::quantize(b.h, nullptr, b.xq, L_.d_type, F, F, pairs, s);
+        mmq::quantize(b.h, nullptr, b.xq, w.layout.d_type, F, F, pairs, s);
         mmq::Product d = p;
-        d.w = w.experts + L_.down_off;
-        d.type = L_.d_type;
+        d.w = w.experts + w.layout.down_off;
+        d.type = w.layout.d_type;
         d.w_rows = N;
         d.w_cols = F;
         d.ids = b.dst;
@@ -758,7 +760,6 @@ private:
     const Geometry& g_;
     const Dims d_;
     const int n_;
-    bk::NativeExpertLayout L_;
     bk::RopeScaling rope_;
     std::vector<int> of_;   // layer -> its index among the GDN or the sparse-attention layers
     Card card_[2];

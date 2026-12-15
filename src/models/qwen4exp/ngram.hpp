@@ -4,7 +4,7 @@
 //
 //   * `ngram_rows` - the hash.  Sixteen row indices per token from the token and its two predecessors, with 64-bit
 //     multiply and xor.
-//   * `PleTable` - the row gather.  `per_layer_token_embd.weight` is IQ4_NL [rows][PLE_HEAD_DIM], a tensor of the
+//   * `PleTable` - the row gather.  `per_layer_token_embd.weight` is IQ4_NL or Q8_0 [rows][PLE_HEAD_DIM], a tensor of the
 //     pack's gguf section (not the dense pool), read into RAM pinned with a mapped alias (the device gather reads it
 //     there), or read in place through the file mapping.
 //
@@ -75,7 +75,7 @@ public:
     PleTable& operator=(const PleTable&) = delete;
 
     /// Opens `per_layer_token_embd.weight` of `path`: a GGUF, or a .granite whose gguf view is registered
-    /// (ModelFile::register_gguf_view).  False with `err` when the tensor is missing, is not IQ4_NL rows of
+    /// (ModelFile::register_gguf_view).  False with `err` when the tensor is missing, is not IQ4_NL or Q8_0 rows of
     /// PLE_HEAD_DIM, lies outside the file, or (Ram) the memory for it cannot be had or read.
     bool open(const std::string& path, std::string& err, const PleIoOptions& io = {});
     void close();

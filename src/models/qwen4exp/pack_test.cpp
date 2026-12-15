@@ -69,8 +69,21 @@ int main(int argc, char** argv) {
         want_i8(p, file_bytes, blk(l, "ffn_up_shexp.weight"), N, g.n_ff);
         want_i8(p, file_bytes, blk(l, "ffn_down_shexp.weight"), g.n_ff, N);
         const ExpertLayer& e = p.experts[(size_t) l];
-        CHECK(e.gu_type == e.d_type && e.gu_type == p.experts[0].gu_type);
-        CHECK(e.blob_bytes == (e.gu_type == 40 ? 3ull * N * g.n_ff / 16 * 9 + 16 : 3ull * N * g.n_ff / 32 * 18));
+        const auto bytes = [](int t) -> uint64_t {
+            switch (t) {
+                case 2: case 40: return 144;
+                case 16: return 66;
+                case 17: return 74;
+                case 18: return 98;
+                case 21: return 110;
+                case 22: return 82;
+                case 29: return 56;
+                default: return 0;
+            }
+        };
+        CHECK(bytes(e.gu_type) && bytes(e.d_type));
+        CHECK(e.blob_bytes == (uint64_t) N * g.n_ff / 256 * (2 * bytes(e.gu_type) + bytes(e.d_type)) +
+                              (e.gu_type == 40 ? 16 : 0));
         CHECK(e.offset + e.blob_bytes * (uint64_t) g.n_expert <= file_bytes);
         if (l > 0) CHECK(e.offset >= p.experts[(size_t) l - 1].offset + p.experts[(size_t) l - 1].blob_bytes * g.n_expert);
     }
@@ -83,7 +96,7 @@ int main(int argc, char** argv) {
     for (uint64_t r : g.ple_head_rows) rows += r;
     // the heads' rows, then the table's padding to its row count
     CHECK(p.ple_table.shape.size() == 2 && p.ple_table.shape[1] >= rows);
-    if (p.ple_table.shape.size() == 2) CHECK(p.ple_table.bytes == p.ple_table.shape[1] * (uint64_t) g.ple_dim / 32 * 18);
+    if (p.ple_table.shape.size() == 2) CHECK(p.ple_table.bytes == p.ple_table.shape[1] * (uint64_t) g.ple_dim / 32 * (p.ple_table.type == 8 ? 34 : 18));
     CHECK(p.ple_table.offset + p.ple_table.bytes <= file_bytes);
     for (size_t h = 1; h < g.ple_head_offsets.size(); ++h)
         CHECK(g.ple_head_offsets[h] == g.ple_head_offsets[h - 1] + g.ple_head_rows[h - 1]);

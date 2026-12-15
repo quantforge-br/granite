@@ -8,6 +8,7 @@
 // orthonormal basis at the model's width) the same way: R' against the CPU's edited write, a row alone and in windows,
 // two cards' shares against their sum. Then timed, with and without the edit.
 // Exit 77 without a GPU.
+#include "granite/kernels/peer_exchange.hpp"
 #include "granite/kernels/bf16_bits.hpp"
 #include "granite/kernels/native_mmvq.hpp"
 #include "granite/models/qwen4exp/kernels/gr.hpp"
@@ -338,6 +339,28 @@ template <class V> std::vector<V> rows(const std::vector<V>& v, int t0, int T, s
     return std::vector<V>(v.begin() + (size_t) t0 * per, v.begin() + (size_t) (t0 + T) * per);
 }
 
+void frozen_rows(const Weights& w, const Edit& edit, cudaStream_t st) {
+    constexpr int rows = 11;
+    const auto r = randn(rows * D, 1.f), bo = randn(rows * H, 0.5f), inj = randn(rows * S, 2.f);
+    void* scratch = dev<uint8_t>(qm::hc_read_scratch_bytes());
+    uint64_t digest = 1469598103934665603ull;
+    const auto fold = [&](const auto& v) {
+        const auto* p = reinterpret_cast<const uint8_t*>(v.data());
+        for (size_t i = 0; i < v.size() * sizeof(v[0]); ++i) digest = (digest ^ p[i]) * 1099511628211ull;
+    };
+    for (int t : {1, 2, 3, 4, 5, 6, 7, 8, rows}) {
+        for (const Edit* e : {(const Edit*) nullptr, &edit}) {
+            const auto o = read(w, r, bo, inj, 0, t, true, scratch, st, e);
+            fold(o.R);
+            fold(o.inj);
+            fold(o.mixed);
+            fold(o.xq);
+        }
+    }
+    cudaFree(scratch);
+    same("hc_read outputs (frozen hash)", digest == 0x040adc2951ac3daeull);
+}
+
 void invariance(const Weights& w, const Edit& edit, cudaStream_t st) {
     constexpr int MT = 11;
     const std::vector<float> R = randn((size_t) MT * D, 1.f), bo = randn((size_t) MT * H, 0.5f), inj = randn((size_t) MT * S, 2.f);
@@ -422,11 +445,15 @@ void invariance(const Weights& w, const Edit& edit, cudaStream_t st) {
             for (size_t i = 0; i < sum.size(); ++i) sum[i] = own[i] + peer[i];
             const Out want = read(w, R, sum, inj, 0, T, true, scratch, st, e);
             uint32_t* words = dev(std::vector<uint32_t>{5u, 0u});   // the exchange count, abort
-            // the other card's share in the buffer of flag 6's parity; the other buffer holds words of no flag
-            std::vector<uint2> words_in((size_t) T * H);
+            // the other card's share in the even buffer for exchange 6
+            std::vector<uint2> words_in((size_t) T * H, uint2{0, 0});
             for (size_t i = 0; i < words_in.size(); ++i) {
-                std::memcpy(&words_in[i].x, &peer[i], 4);
-                words_in[i].y = 6u;
+                uint32_t u;
+                std::memcpy(&u, &peer[i], 4);
+                constexpr int tile = granite::kernels::kLlTile;
+                const size_t j = (i / tile) * (2 * tile) + i % tile;
+                u ^= granite::kernels::kLlEscape;
+                std::memcpy(reinterpret_cast<char*>(words_in.data()) + j * 4, &u, 4);
             }
             uint2 *ll0 = dev(words_in), *ll1 = dev(std::vector<uint2>((size_t) T * H, uint2{0u, 0u}));
             float *dR = dev(rows(R, 0, T, D)), *dbo = dev(own), *dinj = dev(rows(inj, 0, T, S));
@@ -446,11 +473,13 @@ void invariance(const Weights& w, const Edit& edit, cudaStream_t st) {
             }
             qm::hc_read(a, st);
             cudaStreamSynchronize(st);
+            const auto cleared = host(ll0, (size_t) T * H);
+            const bool empty = std::all_of(cleared.begin(), cleared.end(), [](uint2 a) { return !(a.x | a.y); });
             const std::vector<uint32_t> after = host(words, 2);
             std::snprintf(what, sizeof what, "%d rows%s (bits), counted once, no abort", T, e ? ", edited" : "");
             same(what, same_bits(host(dR, (size_t) T * D), want.R) && same_bits(host(dio, (size_t) T * S), want.inj) &&
                            same_bits(host(dmx, (size_t) T * H), want.mixed) && same_bits(host(dxq, (size_t) T * H / 32 * 36), want.xq) &&
-                           after[0] == 6u && after[1] == 0u);
+                           empty && after[0] == 6u && after[1] == 0u);
             for (void* p : {(void*) words, (void*) ll0, (void*) ll1, (void*) dR, (void*) dbo, (void*) dinj, (void*) dio, (void*) dmx,
                             (void*) dxq})
                 cudaFree(p);
@@ -515,6 +544,7 @@ int main() {
     cudaStreamCreate(&st);
     const Weights w = make_weights();
     const Edit edit = make_edit();
+    frozen_rows(w, edit, st);
     for (int T : {1, 3, 8}) stages(w, T, nullptr, st);
     for (int T : {1, 8}) stages(w, T, &edit, st);
     invariance(w, edit, st);

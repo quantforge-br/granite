@@ -8,10 +8,12 @@
 // row, eight tokens a launch; each group's dot is exact and the groups add in the row's order, so a token's logits
 // are the same bits at any width.
 #include "granite/models/qwen4exp/kernels/dense_w8a8.hpp"
+#include "granite/kernels/logprobs.hpp"
 #include "granite/kernels/pdl.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#include <math_constants.h>
 
 #include <algorithm>
 #include <cstdint>
@@ -326,15 +328,15 @@ void check(const char* what) {
     if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
 }
 
-void run_head(const void* plane, int n_in, int n_out, const int32_t* ids, int n_rows, const void* key, int ncols, float* y,
+void run_head(const void* plane, int n_in, int n_out, const int32_t* ids, int first, int n_rows, const void* key, int ncols, float* y,
               int64_t ld, void* stream, const char* what) {
     if (!stream || !plane || !y || reinterpret_cast<uintptr_t>(plane) % 16 != 0 || n_rows < 1 || n_out < 1 ||
-        (ids == nullptr && n_rows > n_out) || ld < n_rows)
+        first < 0 || (ids == nullptr && first > n_out - n_rows) || ld < n_rows)
         throw std::invalid_argument(std::string(what) + ": a stream, a 16-byte aligned plane and its rows");
     Plane& pl = scratch_of(key);
     if (pl.n_in != n_in || pl.ncols != ncols)
         throw std::invalid_argument(std::string(what) + ": no int8 plane quantized for this activation buffer");
-    const HeadArgs p{static_cast<const int8_t*>(plane), plane_scales(plane, n_out, n_in), ids, n_rows,
+    const HeadArgs p{static_cast<const int8_t*>(plane) + (size_t) first * n_in, plane_scales(plane, n_out, n_in) + first, ids, n_rows,
                      reinterpret_cast<const int8_t*>(pl.p), plane_scales(pl.p, ncols, n_in), ncols, n_in, y, ld};
     const auto s = (cudaStream_t) stream;
     if (ncols <= kGemvMaxT) {
@@ -400,18 +402,72 @@ void w8a8_quantize(const float* x, const void* key, int n_in, int ncols, void* s
 std::size_t w8a8_plane_bytes(long long n_out, int n_in) { return plane_bytes(n_out, n_in); }
 
 void w8a8_head(const void* plane, int n_in, int n_out, const void* x_q8_1, int ncols, float* y, void* stream) {
-    run_head(plane, n_in, n_out, nullptr, n_out, x_q8_1, ncols, y, n_out, stream, "w8a8_head");
+    run_head(plane, n_in, n_out, nullptr, 0, n_out, x_q8_1, ncols, y, n_out, stream, "w8a8_head");
 }
 
-void w8a8_head_part(const void* plane, int n_in, int n_out, int n_rows, const void* x_q8_1, int ncols, float* y, int64_t ld,
-                    void* stream) {
-    run_head(plane, n_in, n_out, nullptr, n_rows, x_q8_1, ncols, y, ld, stream, "w8a8_head_part");
+void w8a8_head_part(const void* plane, int n_in, int n_out, int first, int n_rows, const void* x_q8_1, int ncols, float* y,
+                    int64_t ld, void* stream) {
+    run_head(plane, n_in, n_out, nullptr, first, n_rows, x_q8_1, ncols, y, ld, stream, "w8a8_head_part");
 }
 
 void w8a8_head_rows(const void* plane, int n_in, int n_out, const int32_t* ids, int n_rows, const void* x_q8_1, int ncols,
-                    float* y, void* stream) {
+                    float* y, int64_t ld, void* stream) {
     if (!ids) throw std::invalid_argument("w8a8_head_rows: a row map");
-    run_head(plane, n_in, n_out, ids, n_rows, x_q8_1, ncols, y, n_rows, stream, "w8a8_head_rows");
+    run_head(plane, n_in, n_out, ids, 0, n_rows, x_q8_1, ncols, y, ld, stream, "w8a8_head_rows");
+}
+
+namespace {
+
+// One warp per group. Rank by the highest target logit over the preceding window, ties to the first id.
+__device__ __forceinline__ void map_group(int i, const float* logits, int vocab, int nt, DraftRange r, int32_t* ids) {
+    static_assert(DraftRange::group == 32);
+    const int tail = r.rows - r.suffix;
+    const int groups = (tail - r.prefix + 31) / 32;
+    if (i < r.prefix) ids[i] = i;
+    if (i < r.suffix) ids[r.prefix + groups + i] = tail + i;
+    const int g = i >> 5;
+    if (g >= groups) return;
+    const int b = r.prefix + i;
+    float best = -CUDART_INF_F;
+    if (b < tail)
+        for (int t = 0; t < nt; ++t) best = fmaxf(best, logits[(size_t) t * vocab + r.first + b]);
+    float win = best;
+#pragma unroll
+    for (int d = 16; d > 0; d >>= 1) win = fmaxf(win, __shfl_xor_sync(0xffffffffu, win, d));
+    const unsigned tied = __ballot_sync(0xffffffffu, b < tail && best == win);
+    if ((i & 31) == 0) ids[r.prefix + g] = b + __ffs(tied) - 1;
+}
+
+__global__ void draft_row_map_kernel(const float* logits, int vocab, int nt, DraftRange r, int32_t* ids) {
+    map_group((int) (blockIdx.x * blockDim.x + threadIdx.x), logits, vocab, nt, r, ids);
+}
+
+__device__ __forceinline__ void map_token(float& token, const int32_t* ids, int boundary, int offset) {
+    const int k = __float_as_int(token);
+    if (k >= 0) token = __int_as_float(ids[k] + (k >= boundary ? offset : 0));
+}
+
+__global__ void draft_map_tokens_kernel(float* lp, int top, const int32_t* ids, int boundary, int offset) {
+    if (threadIdx.x < top)
+        map_token(lp[blockIdx.x * granite::kernels::kLogprobStride + 2 + 2 * threadIdx.x], ids, boundary, offset);
+}
+
+}  // namespace
+
+void draft_row_map(const float* logits, int vocab, int nt, DraftRange r, int32_t* ids, void* stream) {
+    if (!stream || !ids || nt < 0 || (nt && !logits) || vocab < 1 || r.rows < 1 || r.first < 0 || r.first > vocab - r.rows ||
+        r.prefix < 0 || r.suffix < 0 || r.prefix > r.rows - r.suffix)
+        throw std::invalid_argument("draft_row_map: invalid vocabulary range or scores");
+    const int work = std::max({r.prefix, r.suffix, r.rows - r.prefix - r.suffix});
+    draft_row_map_kernel<<<(work + 255) / 256, 256, 0, (cudaStream_t) stream>>>(logits, vocab, nt, r, ids);
+    check("draft_row_map");
+}
+
+void draft_map_tokens(float* lp, int n, int top, const int32_t* ids, int boundary, int offset, void* stream) {
+    if (!stream || !lp || !ids || n < 1 || top < 1 || top > granite::kernels::kLogprobMaxTop || boundary < 1 || offset < 0)
+        throw std::invalid_argument("draft_map_tokens: invalid row map or candidates");
+    draft_map_tokens_kernel<<<n, 32, 0, (cudaStream_t) stream>>>(lp, top, ids, boundary, offset);
+    check("draft_map_tokens");
 }
 
 std::size_t w4a8_plane_bytes(long long n_out, int n_in) { return (size_t) n_out * n_in / 2 + (size_t) n_out * (n_in / 32) * 2; }

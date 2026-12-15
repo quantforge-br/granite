@@ -2525,6 +2525,67 @@ struct I8Mats {
     int n_out[3];
     int end[3];   // a matrix's last block + 1, cumulative
 };
+
+// A warp per accumulation chain. Each lane reads eight adjacent bytes of a weight row and a column in the same
+// permutation, so the products in each 32-byte integer dot are unchanged. The four warps meet only for the final
+// ordered sum. All matrices have whole tiles of 16 rows.
+template<int K>
+__device__ __forceinline__ void i8row_tile(const I8Mats& m, const Q81Block* x, int nc) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    constexpr int NB = K / 32;
+    const int bx = (int) blockIdx.x, k = bx < m.end[0] ? 0 : bx < m.end[1] ? 1 : 2;
+    const int row = 16 * (bx - (k == 0 ? 0 : k == 1 ? m.end[0] : m.end[1]));
+    const int n_out = k == 0 ? m.n_out[0] : k == 1 ? m.n_out[1] : m.n_out[2];
+    const int8_t* w = k == 0 ? m.w[0] : k == 1 ? m.w[1] : m.w[2];
+    const float* scales = k == 0 ? m.s[0] : k == 1 ? m.s[1] : m.s[2];
+    float* y = k == 0 ? m.y[0] : k == 1 ? m.y[1] : m.y[2];
+    const int lane = threadIdx.x & 31, chain = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
+    const int8_t* wr = w + (size_t) (row + g) * K + 32 * chain + 8 * t;
+    const Q81Block* col = x + min(g, nc - 1) * NB + chain;
+    float acc[4] = {};
+#pragma unroll
+    for (int i = 0; i < NB / 4; ++i) {
+        const Q81Block* xb = col + 4 * i;
+        const uint32_t* xx = reinterpret_cast<const uint32_t*>(xb->qs + 8 * t);
+        const uint2 a0 = __ldg(reinterpret_cast<const uint2*>(wr + 128 * i));
+        const uint2 a1 = __ldg(reinterpret_cast<const uint2*>(wr + 128 * i + 8 * K));
+        const uint32_t a[4] = {a0.x, a1.x, a0.y, a1.y};
+        int dot[4];
+        mv_mma(dot, a, xx[0], xx[1]);
+        const float scale = __low2float(xb->ds);
+        const float d0 = __shfl_sync(0xffffffffu, scale, 8 * t);
+        const float d1 = __shfl_sync(0xffffffffu, scale, 8 * t + 4);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) acc[j] = __fmaf_rn((float) dot[j], (j & 1) ? d1 : d0, acc[j]);
+    }
+    __shared__ float4 partial[4][32];
+    partial[chain][lane] = make_float4(acc[0], acc[1], acc[2], acc[3]);
+    __syncthreads();
+    const int c = threadIdx.x >> 4, r = threadIdx.x & 15;
+    if (c < nc) {
+        const int index = (r & 7) * 4 + c / 2, j = 2 * (r >> 3) + c % 2;
+        const auto part = [&](int i) { return reinterpret_cast<const float*>(&partial[i][index])[j]; };
+        const float v = __fadd_rn(__fadd_rn(part(0), part(1)), __fadd_rn(part(2), part(3)));
+        y[(size_t) c * n_out + row + r] = __fmul_rn(v, scales[row + r]);
+    }
+#elif defined(__CUDA_ARCH__)
+    __trap();
+#endif
+}
+
+template<int K>
+__global__ void __launch_bounds__(128) i8row_tile_kernel(I8Mats m, const Q81Block* x, int nc) {
+    pdl_wait();
+    i8row_tile<K>(m, x, nc);
+}
+
+bool i8row_tile_supported(const I8RowMat* mats, int n, int n_in, int ncols) {
+    if (ncols < 2 || ncols > 8 || (n_in != 2048 && n_in != 256)) return false;
+    for (int i = 0; i < n; ++i)
+        if (mats[i].n_out % 16 != 0 || ((uintptr_t) mats[i].w & 15) != 0) return false;
+    return true;
+}
+
 __device__ __forceinline__ uint4 i8_stream16(const void* p) {
     uint4 v;
     asm volatile("ld.global.nc.L1::no_allocate.v4.u32 {%0,%1,%2,%3}, [%4];"
@@ -2689,7 +2750,8 @@ void native_i8row_mmvq_multi(const I8RowMat* mats, int n, const void* x_q8_1, in
     validate_i8row_shape(n_in, ncols);
     validate_pointer(x_q8_1);
     validate_stream(stream);
-    if (ncols > 3 || n_in % 512 != 0) {   // the tensor-core tiles (or the 8-block steps): the same chain, a launch each
+    const bool tile = i8row_tile_supported(mats, n, n_in, ncols);
+    if (!tile && (ncols > 3 || n_in % 512 != 0)) {   // the tensor-core tiles (or the 8-block steps): the same chain, a launch each
         for (int i = 0; i < n; ++i) native_i8row_mmvq(mats[i].w, x_q8_1, mats[i].y, n_in, mats[i].n_out, ncols, stream);
         return;
     }
@@ -2701,7 +2763,7 @@ void native_i8row_mmvq_multi(const I8RowMat* mats, int n, const void* x_q8_1, in
         validate_pointer(mats[k].y);
         if (mats[k].n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
         if (((uintptr_t) mats[k].w & 15) != 0) throw std::invalid_argument("native MMVQ: int8 rows must be 16-byte aligned");
-        if (i < n) end += (mats[k].n_out + 3) / 4;
+        if (i < n) end += tile ? mats[k].n_out / 16 : (mats[k].n_out + 3) / 4;
         m.w[i] = static_cast<const int8_t*>(mats[k].w);
         m.s[i] = reinterpret_cast<const float*>(m.w[i] + std::size_t(mats[k].n_out) * n_in);
         m.y[i] = mats[k].y;
@@ -2710,6 +2772,12 @@ void native_i8row_mmvq_multi(const I8RowMat* mats, int n, const void* x_q8_1, in
     }
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
+    if (tile) {
+        if (n_in == 2048) launch_pdl(i8row_tile_kernel<2048>, dim3(unsigned(end)), dim3(128), 0, s, m, x, ncols);
+        else launch_pdl(i8row_tile_kernel<256>, dim3(unsigned(end)), dim3(128), 0, s, m, x, ncols);
+        launch_check();
+        return;
+    }
     const float* none = nullptr;
     switch (ncols) {
     case 1: launch_pdl(native_i8row_gemv_kernel<1>, dim3(unsigned(end)), dim3(128), 0, s, m, x, n_in, none, none); break;
@@ -2759,8 +2827,9 @@ void native_i8row_mmvq(const void* weights, const void* x_q8_1, float* y, int n_
     validate_pointer(x_q8_1);
     validate_pointer(y);
     validate_stream(stream);
-    if (ncols <= 3 && n_in % 512 == 0 && ((uintptr_t) weights & 15) == 0) {
-        const I8RowMat m{weights, y, n_out};
+    const I8RowMat m{weights, y, n_out};
+    if (i8row_tile_supported(&m, 1, n_in, ncols) ||
+        (ncols <= 3 && n_in % 512 == 0 && ((uintptr_t) weights & 15) == 0)) {
         native_i8row_mmvq_multi(&m, 1, x_q8_1, n_in, ncols, stream);
         return;
     }

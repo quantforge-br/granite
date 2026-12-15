@@ -34,6 +34,13 @@ constexpr int kMaxStages = 16;          // the block's layers, and one stage mor
 
 uint64_t q8_bytes(uint64_t rows, uint64_t n_in) { return rows * (n_in / 32) * 34; }
 
+qk::DraftRange draft_range(const DraftHead& head, int p) {
+    const int n = head.rows[p];
+    const int prefix = p == 0 ? std::min(n, 32768) : 0;
+    const int suffix = p == head.parts - 1 ? std::min(n - prefix, 512) : 0;
+    return {head.first[p], n, prefix, suffix};
+}
+
 /// The products' sizes.
 struct Dims {
     int64_t N = 0, AQ = 0, KV = 0, ff = 0, G = 0, rank = 0, V = 0, K_ctx = 0;   // G: the convolutions' groups
@@ -115,6 +122,7 @@ void lay(Dflash2Bufs& b, Carve& c, const Dflash2Meta& d, const Dims& m) {
     b.ws_partial = c.take<float>(std::max<size_t>(pf, 1));
     b.ws_tickets = c.take<int32_t>(std::max<size_t>(tk, 1));
     b.hq_key = c.take<uint8_t>(256);
+    b.map = c.take<int32_t>((uint64_t) m.V);
     b.logits = c.take<float>((uint64_t) kDrafts * (uint64_t) m.V);
     b.lp = c.take<float>(bk::row_logprobs_scratch_floats(kDrafts, (int) m.V) + (uint64_t) kDrafts * bk::kLogprobStride);
     b.selh = c.take<float>((uint64_t) kDrafts * (uint64_t) m.rank);
@@ -465,15 +473,22 @@ void Dflash2Hook::stage(int k, cudaStream_t s) {
     const float* xd = b_.x + N;
     bk::rms_norm_rows(xd, w.norm, b_.xn, kDrafts, N, d.eps, s);
     qk::w8a8_quantize(b_.xn, b_.hq_key, (int) N, kDrafts, s);
+    // Only proposals use a shortlist. Target verification scores every row of both shards.
+    const int n0 = draft_range(w.head, 0).size();
+    const int width = w.head.bits == 4 ? (int) m.V : n0 + (w.head.parts == 2 ? draft_range(w.head, 1).size() : 0);
     for (int p = 0; p < w.head.parts; ++p) {
-        float* y = b_.logits + w.head.first[p];
-        if (w.head.bits == 4)
-            qk::w4a8_head_part(w.head.plane[p], (int) N, w.head.rows[p], w.head.rows[p], b_.hq_key, kDrafts, y, m.V, s);
-        else
-            qk::w8a8_head_part(w.head.plane[p], (int) N, w.head.rows[p], w.head.rows[p], b_.hq_key, kDrafts, y, m.V, s);
+        if (w.head.bits == 4) {
+            qk::w4a8_head_part(w.head.plane[p], (int) N, w.head.rows[p], w.head.rows[p], b_.hq_key, kDrafts,
+                                b_.logits + w.head.first[p], width, s);
+        } else {
+            const int start = p == 0 ? 0 : n0;
+            qk::w8a8_head_rows(w.head.plane[p], (int) N, w.head.rows[p], b_.map + start, draft_range(w.head, p).size(),
+                                b_.hq_key, kDrafts, b_.logits + start, width, s);
+        }
     }
     float* lp_out = b_.lp + bk::row_logprobs_scratch_floats(kDrafts, (int) m.V);
-    bk::row_logprobs(b_.logits, kDrafts, (int) m.V, b_.picks, d.top_k, lp_out, b_.lp, s);
+    bk::row_logprobs(b_.logits, kDrafts, width, b_.picks, d.top_k, lp_out, b_.lp, s);
+    if (w.head.bits == 8) qk::draft_map_tokens(lp_out, kDrafts, d.top_k, b_.map, n0, w.head.first[1], s);
     wg::pack(b_.xn, N, N, kDrafts, b_.act_a, s);
     gemm1(w.sel, m.rank, w.sel_scale, b_.selh, N, b_.act_a, kDrafts);
     bk::candidate_path(lp_out, bk::kLogprobStride, d.top_k, b_.selh, w.pred, w.succ, (int) m.rank, b_.meta, kDrafts, b_.ids, b_.conf,
@@ -506,7 +521,7 @@ bool Dflash2Hook::stage_graph(int k, cudaStream_t s) {
     return cudaGraphLaunch(g, s) == cudaSuccess;
 }
 
-model::Result Dflash2Hook::draft_begin(int32_t anchor, int64_t pos, int n, void* stream) {
+model::Result Dflash2Hook::draft_begin(int32_t anchor, int64_t pos, int n, const float* logits, int rows, void* stream) {
     pending_ = 0;
     if (!w_) return {model::Status::NotImplemented, "qwen4exp: the session has no drafter"};
     // the block reads the context before it: the rings must hold the position before the anchor's
@@ -529,6 +544,14 @@ model::Result Dflash2Hook::draft_begin(int32_t anchor, int64_t pos, int n, void*
     const int64_t lo = std::max<int64_t>(0, pos - d.window + 1);
     const int64_t cells = std::min(cap_, pos + kDfBlock - lo + 64);
     try {
+        const DraftHead& h = w_->head;
+        if (h.bits == 8) {
+            for (int p = 0, start = 0; p < h.parts; ++p) {
+                const auto range = draft_range(h, p);
+                qk::draft_row_map(logits, w_->n_vocab, rows, range, b_.map + start, s);
+                start += range.size();
+            }
+        }
         for (int k = 0; k <= d.layers; ++k) {
             if (k > 0)
                 bk::gqa_window_attn(b_.qr, ring(k - 1, 0), ring(k - 1, 1), d.n_head, d.n_kv, d.head_dim, pos, kDfBlock, pos + kDfBlock,

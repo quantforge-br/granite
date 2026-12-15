@@ -1,4 +1,4 @@
-// src/models/qwen4exp/ngram.cpp - the PLE n-gram hash and the IQ4_NL table read.  See ngram.hpp.
+// src/models/qwen4exp/ngram.cpp - the PLE n-gram hash and the embedding table read.  See ngram.hpp.
 #include "models/qwen4exp/ngram.hpp"
 
 #include "granite/artifact/gguf_reader.hpp"
@@ -68,7 +68,7 @@ void ngram_rows(const int32_t* tokens, const int32_t* prev, int n_tokens, const 
 
 namespace {
 const int8_t kIq4Nl[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
-constexpr uint32_t kTypeIq4Nl = 20;
+constexpr uint32_t kTypeIq4Nl = 20, kTypeQ8 = 8;
 const char* const kTableName = "per_layer_token_embd.weight";
 }  // namespace
 
@@ -96,11 +96,21 @@ struct PleTable::Impl {
     const uint8_t* data = nullptr;
     const uint8_t* device = nullptr;
     uint64_t n_rows = 0;
+    int row_bytes = PLE_ROW_BYTES;
     PleIo mode = PleIo::Ram;
 
     void decode(uint32_t row, float* out) const {
         if (data == nullptr || row >= n_rows) std::memset(out, 0, (size_t) PLE_HEAD_DIM * sizeof(float));
-        else iq4nl_dequant_row(data + (size_t) row * PLE_ROW_BYTES, out);
+        else if (row_bytes == PLE_ROW_BYTES) iq4nl_dequant_row(data + (size_t) row * row_bytes, out);
+        else {
+            const uint8_t* p = data + (size_t) row * row_bytes;
+            for (int b = 0; b < PLE_HEAD_DIM / 32; ++b, p += 34) {
+                uint16_t bits;
+                std::memcpy(&bits, p, 2);
+                const float d = kernels::f32_from_f16(bits);
+                for (int j = 0; j < 32; ++j) out[b * 32 + j] = d * (int8_t) p[2 + j];
+            }
+        }
     }
     // after the read: registered with the driver with a mapped alias, else locked in the working set
     bool pin_table() {
@@ -135,17 +145,18 @@ bool PleTable::open(const std::string& path, std::string& err, const PleIoOption
         return false;
     }
     // [PLE_HEAD_DIM, rows]: ne0 is the fast axis, so a row is PLE_HEAD_DIM contiguous values
-    if (t->type != kTypeIq4Nl || t->shape.size() != 2 || t->shape[0] != (uint64_t) PLE_HEAD_DIM || t->shape[1] == 0 ||
+    if ((t->type != kTypeIq4Nl && t->type != kTypeQ8) || t->shape.size() != 2 || t->shape[0] != (uint64_t) PLE_HEAD_DIM || t->shape[1] == 0 ||
         t->shape[1] > (uint64_t) UINT32_MAX + 1) {
         err = std::string(kTableName) + " is " + t->type_name() + " " + std::to_string(t->shape.size()) +
-              "-d, not IQ4_NL rows of " + std::to_string(PLE_HEAD_DIM) + " values";
+              "-d, not IQ4_NL or Q8_0 rows of " + std::to_string(PLE_HEAD_DIM) + " values";
         close();
         return false;
     }
-    const uint64_t n_rows = t->shape[1], bytes = n_rows * (uint64_t) PLE_ROW_BYTES;
+    m.row_bytes = t->type == kTypeQ8 ? PLE_Q8_ROW_BYTES : PLE_ROW_BYTES;
+    const uint64_t n_rows = t->shape[1], bytes = n_rows * (uint64_t) m.row_bytes;
     const uint64_t have = m.file->file_size() - m.file->data_start();
     if (t->offset > have || bytes > have - t->offset) {
-        err = std::string(kTableName) + ": " + std::to_string(n_rows) + " rows of " + std::to_string(PLE_ROW_BYTES) +
+        err = std::string(kTableName) + ": " + std::to_string(n_rows) + " rows of " + std::to_string(m.row_bytes) +
               " B at offset " + std::to_string(t->offset) + " lie outside " + path;
         close();
         return false;
@@ -226,8 +237,8 @@ void PleTable::prefetch_rows(const uint32_t* rows, size_t n_tokens) const {
     size_t a = 0;
     for (size_t i = 0; i < n_tokens * (size_t) PLE_N_HEADS; ++i) {
         if (rows[i] >= m.n_rows) continue;
-        addrs[a] = m.data + (size_t) rows[i] * PLE_ROW_BYTES;
-        sizes[a] = PLE_ROW_BYTES;
+        addrs[a] = m.data + (size_t) rows[i] * m.row_bytes;
+        sizes[a] = m.row_bytes;
         if (++a == kBatch) {
             platform::advise_willneed(addrs, sizes, a);
             a = 0;
@@ -242,6 +253,7 @@ bool PleTable::host_view(PleHostView& v) const {
     v.data = m.data;
     v.device = m.device;
     v.n_rows = m.n_rows;
+    v.row_bytes = m.row_bytes;
     return true;
 }
 

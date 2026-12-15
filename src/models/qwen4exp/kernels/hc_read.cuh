@@ -93,7 +93,7 @@ __device__ __forceinline__ uint32_t e4m3_code(float v) {
     } else {
         uint32_t b = __float_as_uint(a);
         b += 0x7FFFFu + ((b >> 20) & 1u);              // the mantissa to 3 bits, ties to even
-        code = min((((b >> 23) - 120u) << 3) | ((b >> 20) & 7u), 0x7Eu);
+        code = min((b >> 20) - 960u, 0x7Eu);
     }
     return sign | code;
 }
@@ -167,7 +167,7 @@ __device__ __forceinline__ void arrive(unsigned* ctr) {
 /// Wait until `ctr` reaches `target`; the scratch the counted items wrote is then read through L2 (ld.cg).
 __device__ __forceinline__ void wait_for(const unsigned* ctr, unsigned target) {
     if (threadIdx.x == 0)
-        while (ld_acquire(ctr) < target) __nanosleep(32);
+        while (ld_acquire(ctr) < target) {}
     __syncthreads();
 }
 
@@ -214,7 +214,7 @@ __device__ __forceinline__ void edit_stage(float (&b)[8], const float* __restric
 
 // Encode item e: row e / 2, streams 2 (e % 2) and 2 (e % 2) + 1, one per half block, 8 features a thread.
 __device__ __forceinline__ void encode_stage(const HcReadArgs& a, const Scratch& sc, int item) {
-    __shared__ float s_sums[2][8], s_inv[2], s_max[16], s_dots[4][16], s_scale[8];
+    __shared__ float s_sums[2][8], s_inv[2], s_max[16], s_dots[4][16], s_inv_scale[8];
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, half = tid >> 8, hw = warp & 7, i = tid & 255;
     const int t = item >> 1, s = 2 * (item & 1) + half, row = t * kS + s, d = i * 8;
     float v[8];
@@ -256,10 +256,11 @@ __device__ __forceinline__ void encode_stage(const HcReadArgs& a, const Scratch&
 #pragma unroll
                 for (int k = 0; k < 8; ++k) b[k] += p[k];
             }
-            if (a.peer_ll[0] != nullptr) {   // the other card's share, its words polled until they hold the flag
+            if (a.peer_ll[0] != nullptr) {   // one nonzero slot per value of the other card's share
                 const uint32_t flag = *(volatile const uint32_t*) a.seq + 1;
                 float p[8];
-                granite::kernels::ll_receive<4>(a.peer_ll[flag & 1] + (size_t) t * kH + d, flag, p, a.abort);
+                const auto slot = granite::kernels::ll_slot(a.peer_ll[flag & 1] + (size_t) t * kH, d, kH);
+                granite::kernels::ll_receive<4>(slot, p, a.abort);
 #pragma unroll
                 for (int k = 0; k < 8; ++k) b[k] += p[k];
             }
@@ -319,14 +320,15 @@ __device__ __forceinline__ void encode_stage(const HcReadArgs& a, const Scratch&
     if ((hw & 1) == 0) {
         if (lane == 0) {
             const float m = fmaxf(s_max[warp], s_max[warp + 1]);
-            s_scale[warp >> 1] = m / 448.f;
-            sc.seg_scale[t * kSegs + seg] = m / 448.f;
+            const float scale = m / 448.f;
+            s_inv_scale[warp >> 1] = scale > 0.f ? 1.f / scale : 0.f;
+            sc.seg_scale[t * kSegs + seg] = scale;
         }
         if (a.w_inject != nullptr && lane < 4)
             sc.inj[(t * kSegs + seg) * 4 + lane] = s_dots[lane][warp] + s_dots[lane][warp + 1];
     }
     __syncthreads();
-    const float scale = s_scale[warp >> 1], inv = scale > 0.f ? 1.f / scale : 0.f;
+    const float inv = s_inv_scale[warp >> 1];
     uint32_t c[2] = {0u, 0u};
 #pragma unroll
     for (int k = 0; k < 8; ++k) c[k >> 2] |= e4m3_code(x[k] * inv) << (8 * (k & 3));
@@ -339,6 +341,7 @@ __device__ __forceinline__ void encode_stage(const HcReadArgs& a, const Scratch&
 // (rank row, window row) in segment order.
 __device__ __forceinline__ void down_stage(const HcReadArgs& a, const Scratch& sc, int item) {
     __shared__ float s_part[kSegs][kDownRows][8];
+    __shared__ float scales[8][kSegs];
     const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5, g = lane >> 2, q = lane & 3;
     const int r0 = item * kDownRows;
     const uint8_t* wr = a.down_codes + (size_t) (r0 + g) * kD + (size_t) w * kSeg + 16 * q;
@@ -347,11 +350,7 @@ __device__ __forceinline__ void down_stage(const HcReadArgs& a, const Scratch& s
     for (int m = 0; m < 8; ++m) wa[m] = ld_weights(wr + 64 * m);
     const float sd = granite::kernels::f32_from_bf16(a.down_scales[r0 + ((tid >> 3) & 7)]);
     wait_for(&sc.ctr->enc, 2u * (unsigned) a.T);
-    if (item == 0 && a.w_inject != nullptr && tid < 4 * a.T) {   // the injections: the 16 segment partials in order
-        float dot = 0.f;
-        for (int p = 0; p < kSegs; ++p) dot += __ldcg(sc.inj + ((tid >> 2) * kSegs + p) * 4 + (tid & 3));
-        a.inject_out[tid] = dot;
-    }
+    if (tid < a.T * kSegs) scales[tid / kSegs][tid % kSegs] = __ldcg(sc.seg_scale + tid) * kProdScale;
     uint4 xb[8];
 #pragma unroll
     for (int m = 0; m < 8; ++m)
@@ -373,7 +372,7 @@ __device__ __forceinline__ void down_stage(const HcReadArgs& a, const Scratch& s
         if (tt < a.T) {
             float sum = 0.f;
 #pragma unroll
-            for (int p = 0; p < kSegs; ++p) sum = fmaf(s_part[p][r][tt], __ldcg(sc.seg_scale + tt * kSegs + p) * kProdScale, sum);
+            for (int p = 0; p < kSegs; ++p) sum = fmaf(s_part[p][r][tt], scales[tt][p], sum);
             sc.lo[tt * kLr + r0 + r] = hc_silu(sum * sd * .25f);
         }
     }
@@ -405,6 +404,21 @@ __device__ __forceinline__ void up_stage(const HcReadArgs& a, const Scratch& sc,
         const int tt = tid >> 5, ss = (tid >> 3) & 3, c8 = (tid & 7) * 8;
         *reinterpret_cast<uint4*>(&s_xn[tt][ss][c8]) =
             __ldcg(reinterpret_cast<const uint4*>(sc.xn + (size_t) tt * kD + (size_t) ss * kH + d0 + c8));
+    }
+    // All four streams have consumed the peer words. Clear each slot once before its buffer is reused.
+    if (a.peer_ll[0] && tid < kUpFeat * T / 2) {
+        const uint32_t flag = *(volatile const uint32_t*) a.seq + 1;
+        reinterpret_cast<uint4*>(a.peer_ll[flag & 1])[item * kUpFeat * T / 2 + tid] = make_uint4(0, 0, 0, 0);
+    }
+    // The up items reduce the injection dots in segment order while the down items compute lo.
+    static_assert(kSegs == 16 && kUpItems >= 4 * kHcReadRows);
+    if (a.w_inject != nullptr && item < 4 * T && tid < kSegs) {
+        const int t = item / 4, j = item & 3;
+        const float part = __ldcg(sc.inj + (t * kSegs + tid) * 4 + j);
+        float dot = 0.f;
+#pragma unroll
+        for (int i = 0; i < kSegs; ++i) dot += __shfl_sync(0xffffu, part, i);
+        if (tid == 0) a.inject_out[item] = dot;
     }
     wait_for(&sc.ctr->down, (unsigned) kDownItems);
     // lo to E4M3: row tt = tid / 64, values tid % 64 + 64 k; its amax over two warps

@@ -6,6 +6,7 @@
 // for windows of 1..8 rows at short, mid and long contexts, and the draft layer's wide window. Every kernel that takes
 // several rows is checked for a row's bits not depending on the rows beside it, and one card's share of the heads
 // (qsa_shapes(2)) for the whole's bits of those heads. Exit 77 without a GPU.
+#include "granite/kernels/bf16_bits.hpp"
 #include "granite/kernels/f16_bits.hpp"
 #include "granite/kernels/native_mmvq.hpp"
 #include "granite/kernels/rope_scaling.hpp"
@@ -851,8 +852,34 @@ void test_select() {
                     std::to_string(bad[3]) + "/" + std::to_string(bad[4]) + " rows differ from the CPU selection");
     }
     release();
+    // Decoding near the end of a long context. Check every width, including the padding in a
+    // partially filled register tile and the per-row tail where a query switches to the dead key.
+    {
+        constexpr int cells = 524288, mb = cells / R + 2;
+        const auto pl = randn((size_t) mb * ID), q = randn((size_t) MT * IQ * ID);
+        const auto* keys = dev(pl);
+        const auto* tail = dev(dead);
+        const auto* query = dev(q);
+        std::vector<int32_t> steps(MT * kStepCount);
+        for (int t = 0; t < MT; ++t) qsa_step_fill(steps.data() + t * kStepCount, cells - MT + t, S);
+        const auto* ds = dev(steps);
+        auto* full = alloc<float>((size_t) MT * mb, 0xff);
+        auto* window = alloc<float>((size_t) MT * mb, 0xff);
+        qsa_block_scores(keys, ID, tail, query, ds, MT, mb, S, full, st, mb);
+        sync("plain long scores");
+        const auto expected = host(full, (size_t) MT * mb);
+        for (int n = 1; n <= MT; ++n) {
+            ck(cudaMemsetAsync(window, 0xff, (size_t) MT * mb * sizeof(float), st), "reset scores");
+            qsa_block_scores(keys, ID, tail, query, ds, n, mb, S, window, st, -1, true);
+            sync("long window scores");
+            const auto got = host(window, (size_t) n * mb);
+            const bool same = std::memcmp(got.data(), expected.data(), got.size() * sizeof(float)) == 0;
+            verdict("long scores vs plain, width " + std::to_string(n), same, same ? "bitwise" : "different bits");
+        }
+    }
+    release();
     // ties: synthetic scores on few levels or all equal, at contexts up to past the register kernel's reach
-    for (int ctx : {3000, 20000, 140000}) {
+    for (int ctx : {3000, 16384, 20000, 140000, 524288}) {
         const int mb = ctx / R + 2, nq = 4;
         std::vector<int32_t> steps((size_t) nq * kStepCount);
         for (int t = 0; t < nq; ++t) qsa_step_fill(&steps[(size_t) t * kStepCount], ctx - nq + t, S);
@@ -860,6 +887,8 @@ void test_select() {
         float* ds = alloc<float>((size_t) nq * mb);
         int32_t *a = alloc<int32_t>((size_t) nq * CAP), *b = alloc<int32_t>((size_t) nq * CAP);
         size_t bad = 0;
+        auto* tmp = alloc<uint8_t>(qsa_topk_scratch_bytes(nq));
+        auto* filtered = alloc<int32_t>((size_t) nq * CAP);
         for (int set = 0; set < 3; ++set) {
             std::vector<float> h((size_t) nq * mb);
             for (int t = 0; t < nq; ++t) {
@@ -875,15 +904,18 @@ void test_select() {
             up(ds, h);
             qsa_block_topk(ds, dst, nq, mb, CAP, S, a, st);
             qsa_block_topk_ref(ds, dst, nq, mb, CAP, S, b, st);
+            qsa_block_topk(ds, dst, nq, mb, CAP, S, filtered, st, -1, tmp);
             sync("topk ties");
+            const auto gc = host(filtered, (size_t) nq * CAP);
             const auto ga = host(a, (size_t) nq * CAP), gb = host(b, (size_t) nq * CAP);
             for (int t = 0; t < nq; ++t) {
                 const auto want = ref_select(&h[(size_t) t * mb], &steps[(size_t) t * kStepCount]);
                 bad += !std::equal(want.begin(), want.end(), ga.begin() + (size_t) t * CAP);
                 bad += !std::equal(want.begin(), want.end(), gb.begin() + (size_t) t * CAP);
+                bad += !std::equal(want.begin(), want.end(), gc.begin() + (size_t) t * CAP);
             }
         }
-        verdict("top-k ties (" + std::to_string(ctx) + " cells, " + (mb > 33792 ? "wide" : "reg") + " and plain)",
+        verdict("top-k ties (" + std::to_string(ctx) + " cells, " + (mb > 33792 ? "wide" : "reg") + ", tiled and plain)",
                 bad == 0, std::to_string(bad) + " rows differ from the CPU selection");
         release();
     }
@@ -1354,6 +1386,7 @@ void test_select_bf16() {
     cudaStream_t st;
     ck(cudaStreamCreate(&st), "stream");
     const int NQB = 70, MAXC = 20480, MB = MAXC / R + 2;
+    auto* packed = alloc<uint16_t>((size_t) MB * ID);
     const auto pooled = randn((size_t) MB * ID), dead = randn(ID);
     float *dpl = dev(pooled), *ddead = dev(dead);
     float *sf = alloc<float>((size_t) NQB * MB, 0xff), *sb = alloc<float>((size_t) NQB * MB, 0xff);
@@ -1368,11 +1401,27 @@ void test_select_bf16() {
         up(dq, q);
         const int64_t active = steps[(size_t) (NQB - 1) * kStepCount + kStepNBid] + 1;
         qsa_block_scores(dpl, ID, ddead, dq, dsteps, NQB, MB, S, sf, st, active);
-        qsa_block_scores_bf16(dpl, ID, ddead, dq, dsteps, NQB, MB, S, sb, st, active);
+        qsa_pack_keys_bf16(dpl, ID, active - 1, packed, st);
+        qsa_block_scores_bf16(packed, ddead, dq, dsteps, NQB, MB, S, sb, st, active);
         qsa_block_topk(sf, dsteps, NQB, MB, CAP, S, idf, st, active);
         qsa_block_topk(sb, dsteps, NQB, MB, CAP, S, idb, st, active);
         sync("bf16 scores");
         const auto hf = host(sf, (size_t) NQB * MB), hb = host(sb, (size_t) NQB * MB);
+        const auto got = host(packed, (size_t) (active - 1) * ID);
+        size_t wrong = 0;
+        for (size_t i = 0; i < got.size(); ++i) wrong += got[i] != bk::bf16_from_f32(pooled[i]);
+        verdict("BF16 pooled keys vs CPU", wrong == 0, std::to_string(wrong) + " different bits");
+        ck(cudaMemsetAsync(sb, 0xff, (size_t) NQB * MB * sizeof(float), st), "reset BF16 scores");
+        for (int i = 0; i < NQB; i += 33) {
+            const int n = std::min(NQB - i, 33);
+            const int reach = steps[(i + n - 1) * kStepCount + kStepNBid] + 1;
+            qsa_block_scores_bf16(packed, ddead, dq + i * IQ * ID, dsteps + i * kStepCount, n, MB, S,
+                                  sb + (size_t) i * MB, st, reach);
+        }
+        sync("BF16 scores across batches");
+        const auto parts = host(sb, hb.size());
+        const bool equal = std::memcmp(hb.data(), parts.data(), hb.size() * sizeof(float)) == 0;
+        verdict("BF16 scores across batches", equal, equal ? "bitwise" : "different bits");
         const auto gf = host(idf, (size_t) NQB * CAP), gb = host(idb, (size_t) NQB * CAP);
         double worst = 0, worst_abs = 0;
         size_t bad_tail = 0, bad_past = 0, moved = 0, picked = 0;

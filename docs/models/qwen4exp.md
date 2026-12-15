@@ -29,6 +29,30 @@ other section is copied byte for byte. This is the pack to run, written from the
 `Qwen4-35B-A3B-AutoRound-W4G32-SM86-Fast`: against that checkpoint served by vLLM, the NVFP4 experts read Danish prose
 about 1.9% worse in perplexity, the GPTQ pack within noise in English, Danish and code.
 
+### GSQ-RCO IQ3_S
+
+Build a hybrid pack using the original [ISTA-DASLab IQ3_S experts and Q8_0 n-gram table](https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF)
+and the Basalt file above. Use Python 3.11 or newer. The converter checks the SHA-256 of each source before writing.
+Supply the standalone table from the repository's `ngram/` directory as the last input.
+
+```sh
+python3 tools/convert/gsq_pack.py --base Qwen4-35B-A3B-NVFP4.basalt \
+    --gguf Qwen4-35B-A3B-GSQ-RCO-IQ3_S-00001-of-00002.gguf \
+    --ngram ngram/Qwen4-35B-A3B-ngram-Q8_0.gguf --out gsq.granite
+python3 tools/model_file.py verify gsq.granite
+```
+
+Allow 36.9 GiB of disk for the pack and 20.27 GiB of page-locked RAM for the table. The GPU fetches
+only the rows requested by the n-gram hash. The dense trunk, embedding, int8 head, tokenizer and DFlash 2
+come from Basalt. MTP and vision stay unused. The two-card path has been tested with
+`--max-context 524288` including output. See [precision and validation](../precision/qwen4exp.md).
+
+Each layer records its gate/up type, down type and byte stride. TP2 splits every routed expert across
+the two cards along its 512-wide intermediate dimension. Both prefill and decode use that layer's layout.
+At decode each warp computes four down rows, eight lanes each, for the 256- and 512-wide IQ products.
+
+### Residual edits
+
 `tools/convert/residual_edit.py --pack IN.granite --edit EDIT.safetensors --out OUT.granite` adds a residual edit: a
 weight edit `W' = W - s B B^T W` on the output side of a layer's writers (OpenUncensored's `edit.safetensors`), its
 mixer's output projection and both down projections sharing one basis B (2048 x 2) and one scale s. Section
@@ -51,9 +75,12 @@ hashed from the token and its two predecessors. 256 routed experts, top 8, and a
 
 ## Memory
 
+The following sizes refer to the NVFP4 and GPTQ packs. For the mixed IQ pack, see
+[GSQ-RCO IQ3_S](#gsq-rco-iq3_s).
+
 The weights take 19.4 GiB of the card. The n-gram table stays in RAM (10.7 GiB, page-locked), read by the card through
 its mapping, 16 rows a token a layer. `--max-context` defaults to 8,192. With the int4 head an RTX 3090 that drives no
-display holds the full 262,144 the model takes with `--spec 0`, and one that drives a desktop 253,952. With `head_i8`
+display holds 262,144 tokens with `--spec 0`, and one that drives a desktop 253,952. With `head_i8`
 (0.2 GiB more) the full context needs 70 MiB more than an RTX 3090 leaves. The drafter takes 0.5 GiB of weights and its
 session's rings and scratch on the first card. The [prompt path](#prompts) takes 0.62 GiB of each card (0.77 with the
 drafter's tap) on one card, 0.52 and 0.45 on two. One RTX 3090 that drives no display holds 217,088 with `--spec 0` and
@@ -70,7 +97,7 @@ indexer, the hyper-connections, the router and the embeddings run whole on both,
 After every layer's mixer and after every FFN each card sends its part of the block's output to the other, and the next
 hyper-connection read adds the two parts, so both cards hold the same bits of the residual streams. Each card scores its
 half of the vocabulary; the second card's logits are copied to the first, which draws. The weights take 10.2 GiB of each
-card and the full 262,144 context fits, drafter included (it holds a copy of the second card's head rows). Two named
+card and a 262,144-token context fits, drafter included (it holds a copy of the second card's head rows). Two named
 cards without peer access both ways, or with unlike SM counts or shared memory, stop the start with the reason: the
 model never runs on one of them alone. At the start each direction of the link is timed with copies (64 MiB for its
 speed, 8 KiB for its latency): the log's `link` line and the engine's `p2p_gbps` and `p2p_us` facts in `/metrics`,
@@ -81,6 +108,12 @@ windows ([diagnostics](../configuration/diagnostics.md)): a hyper-connection rea
 card's parts.
 
 ## Prompts
+
+In both prompt and decode, sparse attention ranks blocks of four cells. Short prefixes use a single
+radix selection per query. Longer prefixes first count score ranges across tiles and gather all blocks at
+or above the cutoff range in their original order. The exact selection uses the original FP32 scores
+and the tail block's actual cell count. If the candidates exceed the buffer it reads the full row.
+Ties favor the earlier block. Short and long windows have separate graphs so a replay respects its bound.
 
 A prompt longer than a window is read in chunks of 2,048 rows, each through every layer at once on every card
 (`src/models/qwen4exp/prompt.cpp`, shared by the sessions); what is left over, at most 8 rows, runs as a window. The
@@ -121,14 +154,16 @@ accepted token and seven drafts). The drafter runs on the first card, beside the
   too: the next block or window at those positions overwrites them.
 - **Block.** The anchor's embedding and seven mask rows through five dense layers, each half (attention, MLP) between
   two dynamic two-tap convolutions; causal attention over the ring's last 2,048 positions and the block's own rows.
-- **Drafts.** The target's head over the seven rows (every token; on two cards both halves are on the first), each row's
-  16 likeliest, and the pack's candidate selector, which walks one path from the anchor by log probability plus a
+- **Drafts.** The first card holds both parts of the head. For proposals the int8 head scores the first 32,768
+  and last 512 tokens plus one per group of 32 elsewhere, chosen by the largest target logit in the preceding
+  window. With no preceding logits the first id wins each group. The int4 head scores every id. The selector
+  takes each row's 16 likeliest candidates and walks one path from the anchor by log probability plus a
   low-rank pair score. Each draft carries its chance, which the draft policy reads to pick the window
   (`include/granite/spec/draft_policy.hpp`).
 
 The block's products are the pack's Q8_0 (or BF16 rounded to Q8_0) rounded once more to NVFP4 planes at load, the
 context's projections stay Q8_0, and the convolutions, norms, attention and selector run in fp32. The target checks
-every draft: greedy output is plain decoding's, bit for bit, on one card and on two. `--draft-log FILE` writes one line
+every draft with the full vocabulary. Greedy output matches plain decoding bit for bit. `--draft-log FILE` writes one line
 a window.
 
 ## Chat, thinking and tools

@@ -467,7 +467,9 @@ model::Result QwenModel::place_experts(int file, core::LoadPlan& reads, uint64_t
         for (int l = 0; l < g.n_layers; ++l) {
             const ExpertLayer& e = pack_.experts[(size_t) l];
             layers_[0][(size_t) l].experts = base + (e.offset - s->offset);
-            layers_[0][(size_t) l].blob_bytes = e.blob_bytes;
+            auto& layout = layers_[0][(size_t) l].layout;
+            layout = bk::native_expert_layout(e.gu_type, e.d_type, g.n_embd, g.n_ff);
+            if (layout.bytes != e.blob_bytes) return fail("expert blob size disagrees with the native layout");
         }
         return {};
     }
@@ -500,7 +502,7 @@ model::Result QwenModel::place_experts(int file, core::LoadPlan& reads, uint64_t
             const bk::ExpertHalfRows hr = bk::expert_half_rows(L, c, H.n_ff);
             LayerWeights& w = layers_[c][(size_t) l];
             w.experts = base + at;
-            w.blob_bytes = H.bytes;
+            w.layout = H;
             for (int e = 0; e < ne; ++e) {
                 const uint64_t blob = el.offset + (uint64_t) e * el.blob_bytes;
                 uint8_t* h = base + at + (uint64_t) e * H.bytes;
@@ -525,7 +527,7 @@ model::Result QwenModel::place_experts(int file, core::LoadPlan& reads, uint64_t
     reads.after_reads([this](std::string& err) {
         std::vector<bk::DownHalves::Dest> dest[2];
         for (int c = 0; c < 2; ++c)
-            for (const LayerWeights& w : layers_[c]) dest[c].push_back({card_dev_[c], const_cast<uint8_t*>(w.experts), w.blob_bytes});
+            for (const LayerWeights& w : layers_[c]) dest[c].push_back({card_dev_[c], const_cast<uint8_t*>(w.experts), w.layout.bytes});
         return down_halves_.place(dest, device_, err);
     });
     return {};

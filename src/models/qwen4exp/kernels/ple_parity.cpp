@@ -302,16 +302,16 @@ void test_hash() {
 
 const int kCodebook[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
 
-std::vector<uint8_t> random_iq4nl_rows(size_t rows) {
-    std::vector<uint8_t> b(rows * PLE_ROW_BYTES);
+std::vector<uint8_t> random_table(size_t rows, int block = 18) {
+    std::vector<uint8_t> b(rows * (HD / 32) * block);
     std::normal_distribution<float> sd(0.f, 0.002f);
     std::uniform_int_distribution<int> byte(0, 255);
     for (size_t r = 0; r < rows; ++r)
         for (int k = 0; k < HD / 32; ++k) {
-            uint8_t* blk = &b[r * PLE_ROW_BYTES + (size_t) k * 18];
+            uint8_t* blk = &b[(r * (HD / 32) + k) * block];
             const uint16_t d = bk::f16_from_f32(sd(rng));
             std::memcpy(blk, &d, 2);
-            for (int j = 0; j < 16; ++j) blk[2 + j] = (uint8_t) byte(rng);
+            for (int j = 0; j < block - 2; ++j) blk[2 + j] = (uint8_t) byte(rng);
         }
     return b;
 }
@@ -337,7 +337,7 @@ void ref_iq4nl_row(const uint8_t* row, double* out, bool interleaved = false) {
 
 void test_iq4nl() {
     const size_t rows = 64;
-    const std::vector<uint8_t> b = random_iq4nl_rows(rows);
+    const std::vector<uint8_t> b = random_table(rows);
     std::vector<float> got(rows * HD);
     std::vector<double> ref(rows * HD), rival(rows * HD);
     for (size_t r = 0; r < rows; ++r) {
@@ -400,7 +400,7 @@ uint64_t write_table_gguf(const std::string& path, const PleConsts& c, const std
     w.put<uint32_t>(2);
     w.put<uint64_t>((uint64_t) HD);
     w.put<uint64_t>(n_rows);
-    w.put<uint32_t>(20);   // IQ4_NL
+    w.put<uint32_t>(table.size() == n_rows * PLE_ROW_BYTES ? 20 : 8);
     w.put<uint64_t>(128);
     while (w.b.size() % 32) w.b.push_back(0);
     const uint64_t data_start = w.b.size();
@@ -416,12 +416,20 @@ uint64_t write_table_gguf(const std::string& path, const PleConsts& c, const std
 // the rows of `rows` (token-major, 16 per token) decoded from the table's bytes in double
 std::vector<double> ref_gather(const std::vector<uint8_t>& table, uint64_t n_rows, const std::vector<uint32_t>& rows) {
     std::vector<double> out(rows.size() * HD, 0.0);
-    for (size_t i = 0; i < rows.size(); ++i)
-        if (rows[i] < n_rows) ref_iq4nl_row(&table[(size_t) rows[i] * PLE_ROW_BYTES], &out[i * HD]);
+    const size_t stride = table.size() / n_rows;
+    for (size_t i = 0; i < rows.size(); ++i) {
+        if (rows[i] >= n_rows) continue;
+        const auto* row = table.data() + rows[i] * stride;
+        if (stride == PLE_ROW_BYTES) ref_iq4nl_row(row, &out[i * HD]);
+        else for (int j = 0; j < HD; ++j) {
+            const auto* b = row + (j / 32) * 34;
+            out[i * HD + j] = (double) bk::f32_from_f16(b[0] | (b[1] << 8)) * (int8_t) b[2 + j % 32];
+        }
+    }
     return out;
 }
 
-void test_table_and_dev() {
+void test_table_and_dev(int block) {
     // a small table and head sizes whose last head runs past it, so some rows read as zeros
     const uint64_t n_rows = 65536;
     PleConsts c = pack_consts();
@@ -433,7 +441,7 @@ void test_table_and_dev() {
         c.offset[h] = run;
         run += primes[h];
     }
-    const std::vector<uint8_t> table = random_iq4nl_rows(n_rows);
+    const std::vector<uint8_t> table = random_table(n_rows, block);
     const std::string path = (std::filesystem::temp_directory_path() / "granite_ple_parity_table.gguf").string();
     const uint64_t table_off = write_table_gguf(path, c, table, n_rows);
     if (table_off == 0) {
@@ -890,10 +898,14 @@ void test_pack(const std::string& path) {
     }
     PleConsts got{};
     uint64_t abs_off = 0;
+    size_t stride = PLE_ROW_BYTES;
     try {
         granite::GgufFile g(path);
         err = ple_consts_from_meta(g, got);
-        if (const granite::TensorInfo* t = g.find("per_layer_token_embd.weight")) abs_off = g.data_start() + t->offset;
+        if (const granite::TensorInfo* t = g.find("per_layer_token_embd.weight")) {
+            abs_off = g.data_start() + t->offset;
+            if (t->type == 8) stride = PLE_Q8_ROW_BYTES;
+        }
     } catch (const std::exception& x) {
         err = x.what();
     }
@@ -915,10 +927,11 @@ void test_pack(const std::string& path) {
     std::vector<float> want((size_t) L * N);
     const granite::core::FileRange file(path);
     bool read_ok = true, nonzero = true;
-    uint8_t buf[PLE_ROW_BYTES];
+    std::vector<uint8_t> buf(stride);
     for (size_t i = 0; i < rows.size() && read_ok; ++i) {
-        read_ok = granite::core::read_range_at(file, abs_off + (uint64_t) rows[i] * PLE_ROW_BYTES, buf, PLE_ROW_BYTES, err);
-        iq4nl_dequant_row(buf, &want[i * HD]);
+        read_ok = granite::core::read_range_at(file, abs_off + (uint64_t) rows[i] * stride, buf.data(), stride, err);
+        const auto ref = ref_gather(buf, 1, {0});
+        std::copy(ref.begin(), ref.end(), want.begin() + i * HD);
         double l1 = 0;
         for (int j = 0; j < HD; ++j) l1 += std::fabs(want[i * HD + j]);
         nonzero = nonzero && l1 > 0 && std::isfinite(l1);
@@ -939,7 +952,8 @@ int main(int argc, char** argv) {
     cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking);
     test_hash();
     test_iq4nl();
-    test_table_and_dev();
+    test_table_and_dev(18);
+    test_table_and_dev(34);
     test_projections();
     test_window();
     test_embedding();

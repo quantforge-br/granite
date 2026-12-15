@@ -46,6 +46,7 @@ class BenchFlags(unittest.TestCase):
         # per-flag test vacuous.
         flags = engine_flags()
         sources = [ROOT / "src/program/cli/arguments.cpp",
+                   ROOT / "src/model/draft_flags.cpp",
                    *sorted((ROOT / "src/models").glob("*/flags.cpp")),
                    *sorted((ROOT / "src/models").glob("*/adapter.cpp")),
                    *sorted((ROOT / "src/models").glob("*/dspark.cpp"))]

@@ -65,7 +65,7 @@ __global__ void combine(const float* __restrict__ parts, const float* __restrict
     output[col] = sum;
     if (more.peer_ll[0]) {
         const uint32_t flag = *(volatile const uint32_t*) more.seq + 1;
-        granite::kernels::ll_store(more.peer_ll[flag & 1] + tk * n_embd + col, sum, flag);
+        granite::kernels::ll_store(granite::kernels::ll_slot(more.peer_ll[flag & 1] + tk * n_embd, col, n_embd), sum);
     }
 }
 

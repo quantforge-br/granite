@@ -755,7 +755,7 @@ __device__ __forceinline__ void tail_scale(float (&s)[NC], float sc) {
 // The formats of each role, one list each so a type cannot be in one switch and missing from another.  Every
 // entry is a kernel template for each CUDA architecture of the build, hence two lists rather than one.
 #define GU_FMTS(X) X(16) X(17) X(18) X(19) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(14) X(6) X(8) X(40) X(2)
-#define D_FMTS(X) X(10) X(11) X(12) X(14) X(16) X(17) X(18) X(19) X(20) X(22) X(23) X(29) X(42) X(7) X(6) X(8) X(39) X(40) X(2)
+#define D_FMTS(X) X(10) X(11) X(12) X(14) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(7) X(6) X(8) X(39) X(40) X(2)
 #define MMVQ_FMTS(X) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(10) X(11) X(12) X(13) X(7) X(6) X(8) X(40)
 
 __device__ __forceinline__ float warp_sum(float v) {
@@ -908,6 +908,15 @@ template<> struct Split<22> : SplitLs2 {   // IQ2_S
         return r;
     }
 };
+
+// a grid word with byte j negated where bit j of `nib` is set: (g ^ 0xff) + 1 per byte, no carry out of a byte as
+// every grid value is >= 1 - the bytes __vsub4(g ^ m, m) gives
+__device__ __forceinline__ uint32_t gm_signed(uint32_t g, uint32_t nib) {
+    const uint32_t b = (nib * 0x204081u) & 0x01010101u;   // bit j of nib to bit 0 of byte j
+    const uint32_t m = (b << 8) - b;                      // 0xff in those bytes
+    return (g ^ m) + b;
+}
+
 template<> inline constexpr bool kSplit<18> = true;
 template<> struct Split<18> {   // IQ3_XXS
     struct W { int g[8]; int ls; float dw; };
@@ -924,10 +933,8 @@ template<> struct Split<18> {   // IQ3_XXS
         for (int l0 = 0; l0 < 8; l0 += 2) {
             const int2 grid_pos = make_int2(grid_lut[packed_byte(q3_packed, l0 + 0)], grid_lut[packed_byte(q3_packed, l0 + 1)]);
             const uint32_t signs = unpack_ksigns(aux32 >> (7 * l0 / 2));
-            const int signs0 = __vcmpne4(signs & 0x08040201, 0);
-            r.g[l0 + 0] = __vsub4(grid_pos.x ^ signs0, signs0);
-            const int signs1 = __vcmpne4(signs & 0x80402010, 0);
-            r.g[l0 + 1] = __vsub4(grid_pos.y ^ signs1, signs1);
+            r.g[l0 + 0] = gm_signed(grid_pos.x, signs & 15u);
+            r.g[l0 + 1] = gm_signed(grid_pos.y, (signs >> 4) & 15u);
         }
         r.ls = aux32 >> 28;
         r.dw = __half2float(bq3->d);
@@ -957,10 +964,8 @@ template<> struct Split<21> {   // IQ3_S
             const int2 grid_pos = make_int2(iq3s_grid[packed_byte(qs_packed, l0 + 0) | ((qh << (8 - l0)) & 0x100)],
                                             iq3s_grid[packed_byte(qs_packed, l0 + 1) | ((qh << (7 - l0)) & 0x100)]);
             const uint32_t sgn = packed_byte(signs_packed_32, l0 / 2);
-            const int signs0 = __vcmpne4(((sgn & 0x03) << 7) | ((sgn & 0x0C) << 21), 0x00000000);
-            const int signs1 = __vcmpne4(((sgn & 0x30) << 3) | ((sgn & 0xC0) << 17), 0x00000000);
-            r.g[l0 + 0] = __vsub4(grid_pos.x ^ signs0, signs0);
-            r.g[l0 + 1] = __vsub4(grid_pos.y ^ signs1, signs1);
+            r.g[l0 + 0] = gm_signed(grid_pos.x, sgn & 15u);
+            r.g[l0 + 1] = gm_signed(grid_pos.y, (sgn >> 4) & 15u);
         }
         r.ls = 1 + 2 * ((bq3->scales[iqs / 4] >> ((iqs << 1) & 0x04)) & 0x0F);
         r.dw = __half2float(bq3->d);
@@ -1490,7 +1495,8 @@ __device__ __forceinline__ void row_dot_multi(const uint8_t* row, const block_q8
 // every launched row. Each side measured faster at its counts. A group's outputs do not depend on its block, so the
 // same bits.
 constexpr int kFewGroups = 28, kFewRows = 8;
-__device__ __forceinline__ int group_rows(int ng) {
+__device__ __forceinline__ int group_rows(int ng, const NativeExpertLayout& l) {
+    if (l.n_embd == 2048 && l.n_ff == 256) return (int) gridDim.y;
     return ng <= kFewGroups && (int) gridDim.y > kFewRows ? kFewRows : (int) gridDim.y;
 }
 
@@ -1712,7 +1718,7 @@ __global__ void __launch_bounds__(256) native_gu_multi_kernel(const unsigned lon
                                                               const int32_t* __restrict__ ent_tok,
                                                               const block_q8_1* __restrict__ xq, NativeExpertLayout L,
                                                               float* __restrict__ gate, float* __restrict__ up) {
-    const int ng = *n_groups, gr = group_rows(ng);
+    const int ng = *n_groups, gr = group_rows(ng, L);
     if constexpr (KC > 0) {
         if (ng <= gr) pdl_launch_dependents();   // one pass of groups: the dependents wait out one wave
     }
@@ -1879,13 +1885,6 @@ __device__ __forceinline__ uint32_t gm_sign_nib(uint32_t aux, int w) {
     const uint32_t v = (aux >> (7 * (w >> 1))) & 127u;
     const uint32_t s = v ^ ((__popc(v) & 1u) << 7);
     return (s >> (4 * (w & 1))) & 15u;
-}
-// a grid word with byte j negated where bit j of `nib` is set: (g ^ 0xff) + 1 per byte, no carry out of a byte as
-// every grid value is >= 1 - the bytes __vsub4(g ^ m, m) gives
-__device__ __forceinline__ uint32_t gm_signed(uint32_t g, uint32_t nib) {
-    const uint32_t b = (nib * 0x204081u) & 0x01010101u;   // bit j of nib to bit 0 of byte j
-    const uint32_t m = (b << 8) - b;                      // 0xff in those bytes
-    return (g ^ m) + b;
 }
 // Row `bp` (an IQ3_XXS block in shared memory, 2-byte aligned), sub-block ib: grid words t and 4 + t (values
 // 4t..4t+3 and 16+4t..16+4t+3, the A fragment's), the 4-bit scale and the block scale
@@ -2525,7 +2524,7 @@ __global__ void __launch_bounds__(256) native_down_sub8_kernel(const unsigned lo
                                                                const int32_t* __restrict__ ent_dst,
                                                                const block_q8_1* __restrict__ hq, NativeExpertLayout L,
                                                                float* __restrict__ out) {
-    const int ng = *n_groups, gr = group_rows(ng);
+    const int ng = *n_groups, gr = group_rows(ng, L);
     if ((int) blockIdx.y >= min(ng, gr)) return;
     if constexpr (DEP) {
         const int r0 = blockIdx.x * kDownSub8Rows, nr = min(kDownSub8Rows, (int) L.n_embd - r0);
@@ -3169,6 +3168,12 @@ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, con
             return;
         }
     }
+    if constexpr (TG == 21 || TG == 18) {
+        if (!g_old_kernels && L.n_embd == 2048 && L.n_ff == 256) {
+            native_gu_multi_kernel<TG, kStageIqGrid<TG>, 64><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+            return;
+        }
+    }
     if constexpr (TG == 40 || TG == 8) {   // n_embd 2304 (NVFP4 rows of 144 calls, Q8_0 of 288): the unrolled row
         constexpr int kc = TG == 40 ? 144 : 288;
         if (!g_old_kernels && L.n_embd == 2304) {
@@ -3204,6 +3209,10 @@ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, con
 template<int TD>
 bool down_sub8(const NativeExpertLayout& L) {
     if constexpr (TD == 40) return L.n_ff == 1152 || L.n_ff == 576 || L.n_ff == 512 || L.n_ff == 256;
+    else if constexpr (TD == 21 || TD == 18 || TD == 22) {
+        // Each 256-value block has eight calls, one per lane of the sub-warp.
+        return L.n_ff == 256 || L.n_ff == 512 || L.n_ff == 2304;
+    }
     else if constexpr (TD == 2) return L.n_ff == 512 || L.n_ff == 256;   // 32 / 16 calls, as NVFP4's
     else if constexpr (TD == 8) return (L.n_ff == 1152 || L.n_ff == 576) && L.n_embd == 2304;   // Q8_0 x 2304: 144 / 72 calls
     else if constexpr (kDown40<TD> || TD == 42) return false;
@@ -3228,7 +3237,11 @@ void launch_down(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, c
     else if (!g_grouped_v1 && down_sub8<TD>(L)) {
         const dim3 g8((unsigned) ((L.n_embd + kDownSub8Rows - 1) / kDownSub8Rows), grid.y);
         constexpr int kc = TD == 40 ? 36 : TD == 8 ? 72 : 0;   // the calls of 576 values (NVFP4, Q8_0)
-        if constexpr (TD == 2) {
+        if constexpr (TD == 21 || TD == 18 || TD == 22) {
+            if (L.n_ff == 256) launch_sub8<TD, 8>(g8, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, dep);
+            else if (L.n_ff == 512) launch_sub8<TD, 16>(g8, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, dep);
+            else launch_sub8<TD, 0>(g8, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, dep);
+        } else if constexpr (TD == 2) {
             if (L.n_ff == 512) launch_sub8<TD, 32>(g8, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, dep);
             else launch_sub8<TD, 16>(g8, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out, dep);
         } else if constexpr (kc > 0) {

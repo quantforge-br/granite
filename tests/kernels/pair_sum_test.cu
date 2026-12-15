@@ -71,15 +71,18 @@ struct Receive {
     uint32_t* arrivals = nullptr;
     uint32_t* abort = nullptr;
     float* y = nullptr;
-    const uint2* ll[2] = {};
+    uint2* ll[2] = {};
     int64_t n = 0;
 };
 __global__ void receive_kernel(Receive r) {
     const uint32_t flag = *(volatile const uint32_t*) r.sent + 1;
-    const uint2* const in = r.ll[flag & 1];
+    uint2* const in = r.ll[flag & 1];
     for (int64_t i = 2 * ((int64_t) blockIdx.x * blockDim.x + threadIdx.x); i < r.n; i += 2 * (int64_t) gridDim.x * blockDim.x) {
         float v[2];
-        bk::ll_receive<1>(in + i, flag, v, r.abort);
+        const auto slot = bk::ll_slot(in, i, r.n);
+        bk::ll_receive<1>(slot, v, r.abort);
+        *reinterpret_cast<uint2*>(slot.data) = make_uint2(0, 0);
+        *reinterpret_cast<uint2*>(slot.data + slot.extra) = make_uint2(0, 0);
         r.y[i] += v[0];
         r.y[i + 1] += v[1];
     }
@@ -102,7 +105,7 @@ void receive(const Card (&c)[2], const granite::core::PairWords& w, int card, in
 }
 
 // Exchanges [0, count) of a run: each card's share from src, the sum to out. Both cards' launches interleaved by the host.
-// With `split`, the odd exchanges are pair_send and the receive.
+// With `split`, three exchanges in four use pair_send and the receive.
 void enqueue(Card (&c)[2], const granite::core::PairWords& w, int count, int64_t (*n_of)(int), bool split = false) {
     for (int k = 0; k < count; ++k)
         for (int d = 0; d < 2; ++d) {
@@ -110,7 +113,7 @@ void enqueue(Card (&c)[2], const granite::core::PairWords& w, int count, int64_t
             const int64_t n = n_of(k);
             cudaMemcpyAsync(c[d].y, c[d].src + (int64_t) k * kMaxN, n * 4, cudaMemcpyDeviceToDevice, c[d].s);
             const bk::PairSum a = args(c, w, d, n, k & 1);
-            if (split && (k & 1)) {
+            if (split && (k % 4 != 0)) {
                 bk::pair_send(a, c[d].s);
                 receive(c, w, d, n);
             } else {
@@ -143,6 +146,37 @@ bool check(Card (&c)[2], const std::vector<float> (&share)[2], int count, int64_
                 }
         }
     return true;
+}
+
+// Exercise the companion word without doing any floating-point arithmetic on the NaN bit pattern.
+__global__ void receive_bits(uint2* ll, uint32_t* out, uint32_t* abort) {
+    const int i = threadIdx.x * 8;
+    float v[8];
+    bk::ll_receive<4>(bk::ll_slot(ll, i, 256), v, abort);
+    for (int j = 0; j < 8; ++j) out[i + j] = __float_as_uint(v[j]);
+}
+
+void test_bits(Card (&c)[2], const granite::core::PairWords& w) {
+    uint32_t data[256], got[256];
+    std::mt19937 rng(37);
+    for (auto& x : data) x = rng();
+    data[0] = 0u;
+    data[1] = 0x80000000u;
+    data[2] = 0x7f800000u;
+    data[3] = 0xff800000u;
+    for (int i : {4, 21, 126, 127, 128, 255}) data[i] = bk::kLlEscape;
+    cudaSetDevice(0);
+    ok(cudaMemcpyAsync(c[0].y, data, sizeof data, cudaMemcpyHostToDevice, c[0].s), "bits upload");
+    bk::pair_send(args(c, w, 0, 256, 1), c[0].s);
+    cudaSetDevice(1);
+    receive_bits<<<1, 32, 0, c[1].s>>>(c[1].ll[1], reinterpret_cast<uint32_t*>(c[1].y), w.of(1).abort);
+    ok(cudaMemcpyAsync(got, c[1].y, sizeof got, cudaMemcpyDeviceToHost, c[1].s), "bits download");
+    ok(cudaStreamSynchronize(c[1].s), "bits receive");
+    if (w.aborted() || std::memcmp(data, got, sizeof got)) {
+        std::printf("FAIL LL bit patterns\n");
+        ++fails;
+    } else std::printf("ok   LL bit patterns, including escape, signed zero and infinities\n");
+    ok(cudaMemset(c[1].ll[1], 0, 2 * sizeof got), "clear bits");
 }
 
 }  // namespace
@@ -182,6 +216,8 @@ int main() {
     }
     if (fails) return 1;
 
+    test_bits(c, words);
+
     // runs of mixed widths, no host sync inside a run
     for (int run = 0; run < 4 && !fails; ++run) {
         enqueue(c, words, kRun, width_of);
@@ -192,7 +228,7 @@ int main() {
         enqueue(c, words, kRun, width_of, true);
         check(c, share, kRun, width_of, "launched run with pair_send");
     }
-    if (!fails) std::printf("ok   %d exchanges, every other one pair_send's LL words and their receive: the same sums\n", 4 * kRun);
+    if (!fails) std::printf("ok   %d exchanges, three in four pair_send's LL words and their receive: the same sums\n", 4 * kRun);
 
     // a graph of a decode step's exchanges at one width, replayed: the counts and the parity carry across replays, the
     // LL buffers' too (23 LL exchanges a replay)
