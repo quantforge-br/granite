@@ -70,9 +70,8 @@ int compare(const char* what, bool compact, const std::vector<float>& got, const
 
 // One product over NE experts whose matrices start `off` into blobs `blob` bytes apart: rows x cols in the matrix.
 int check(const char* what, const std::vector<uint8_t>& w, size_t blob, size_t off, int rows, int cols, std::mt19937& rng,
-          cudaStream_t s) {
-    const int t = GGML_TYPE_Q4_0;
-    const auto* tr = ggml_get_type_traits(GGML_TYPE_Q4_0);
+          cudaStream_t s, ggml_type t = GGML_TYPE_Q4_0) {
+    const auto* tr = ggml_get_type_traits(t);
     std::vector<float> wf((size_t) NE * rows * cols);
     for (int e = 0; e < NE; ++e) tr->to_float(w.data() + (size_t) e * blob + off, wf.data() + (size_t) e * rows * cols, (int64_t) rows * cols);
     int total = 0;
@@ -83,6 +82,31 @@ int check(const char* what, const std::vector<uint8_t>& w, size_t blob, size_t o
     for (int r = 0; r < total; ++r)
         for (int k = 0; k < cols; ++k) x[(size_t) r * cols + k] = nd(rng) * (0.25f + (float) (r % 5));
     for (int r = 0; r < total; ++r) q8_round(x.data() + (size_t) r * cols, xr.data() + (size_t) r * cols, cols);
+    Dev dw(w.size()), dx(x.size() * 4), dxq(mmq::q8_bytes(total, cols)), db(bounds.size() * 4), di((size_t) total * 4),
+        dd((size_t) total * rows * 4);
+    ck(cudaMemcpy(dw.p, w.data(), w.size(), cudaMemcpyHostToDevice), "w");
+    ck(cudaMemcpy(dx.p, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "x");
+    ck(cudaMemcpy(db.p, bounds.data(), bounds.size() * 4, cudaMemcpyHostToDevice), "bounds");
+    ck(cudaMemset(dd.p, 0xFF, (size_t) total * rows * 4), "dst");
+    mmq::iota(di.as<int32_t>(), total, s);
+    mmq::load(t, rows);
+    mmq::quantize(dx.as<float>(), nullptr, dxq.p, t, cols, cols, total, s);
+    if (t != GGML_TYPE_Q4_0) {
+        // Compare the mixed-stride products on the actual D4 codes. The device's reciprocal may round
+        // a value on the other side of a half-integer from the host's division.
+        struct Block { float d[4]; int8_t q[128]; };
+        std::vector<Block> q((size_t) total * (cols / 128));
+        ck(cudaMemcpyAsync(q.data(), dxq.p, q.size() * sizeof(Block), cudaMemcpyDeviceToHost, s), "q8");
+        ck(cudaStreamSynchronize(s), "q8");
+        for (int r = 0; r < total; ++r)
+            for (int k = 0; k < cols; ++k) {
+                const Block& b = q[(k / 128) * total + r];
+                const float v = b.d[(k % 128) / 32] * b.q[k % 128];
+                float& cpu = xr[(size_t) r * cols + k];
+                if (std::abs(v - cpu) > 1.001f * b.d[(k % 128) / 32]) throw std::runtime_error("q8 rounding");
+                cpu = v;
+            }
+    }
     std::vector<float> ref((size_t) total * rows);
     for (int e = 0; e < NE; ++e)
         for (int r = bounds[e]; r < bounds[e + 1]; ++r)
@@ -93,15 +117,6 @@ int check(const char* what, const std::vector<uint8_t>& w, size_t blob, size_t o
                 ref[(size_t) r * rows + o] = (float) acc;
             }
 
-    Dev dw(w.size()), dx(x.size() * 4), dxq(mmq::q8_bytes(total, cols)), db(bounds.size() * 4), di((size_t) total * 4),
-        dd((size_t) total * rows * 4);
-    ck(cudaMemcpy(dw.p, w.data(), w.size(), cudaMemcpyHostToDevice), "w");
-    ck(cudaMemcpy(dx.p, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "x");
-    ck(cudaMemcpy(db.p, bounds.data(), bounds.size() * 4, cudaMemcpyHostToDevice), "bounds");
-    ck(cudaMemset(dd.p, 0xFF, (size_t) total * rows * 4), "dst");
-    mmq::iota(di.as<int32_t>(), total, s);
-    mmq::load(t, rows);
-    mmq::quantize(dx.as<float>(), nullptr, dxq.p, t, cols, cols, total, s);
     mmq::Product p;
     p.w = dw.as<uint8_t>() + off;
     p.type = t;
@@ -150,7 +165,7 @@ int compare(const char* what, bool compact, const std::vector<float>& got, const
     }
     const double rms = r2 > 0 ? std::sqrt(e2 / r2) : 0;
     const bool ok = finite && rms <= 1e-5 && worst <= 1e-4;
-    std::printf("Q4_0 %s [%d, %d], %d experts, %d rows%s: RMS %.2e, worst row %.2e%s  %s\n", what, rows, cols, NE, total,
+    std::printf("%s [%d, %d], %d experts, %d rows%s: RMS %.2e, worst row %.2e%s  %s\n", what, rows, cols, NE, total,
                 compact ? ", compact grid" : "", rms, worst, finite ? "" : ", non-finite outputs", ok ? "ok" : "FAIL");
     return ok ? 0 : 1;
 }
@@ -349,8 +364,24 @@ int main(int argc, char** argv) {
                 fill_q4_0(w.data() + (size_t) e * blob, gu, rng);
                 fill_q4_0(w.data() + (size_t) e * blob + gu, down, rng);
             }
-            failures += check("gate+up", w, blob, 0, 2 * ff, N, rng, s);
-            failures += check("down", w, blob, gu, N, ff, rng, s);
+            failures += check("Q4_0 gate+up", w, blob, 0, 2 * ff, N, rng, s);
+            failures += check("Q4_0 down", w, blob, gu, N, ff, rng, s);
+        }
+        // Neither projection's block size divides the distance between consecutive experts.
+        for (int ff : {256, 512}) {
+            constexpr auto a = GGML_TYPE_IQ2_XXS, b = GGML_TYPE_IQ3_S;
+            const size_t gu = mmq::matrix_bytes(a, 2 * ff, N), down = mmq::matrix_bytes(b, N, ff);
+            const size_t blob = gu + down;
+            std::vector<uint8_t> w(blob * NE);
+            for (auto& x : w) x = (uint8_t) rng();
+            for (int e = 0; e < NE; ++e) {
+                for (size_t j = 0; j < blob; j += ggml_type_size(j < gu ? a : b)) {
+                    const __half d = __float2half((1 + rng() % 10) * 1e-5f);
+                    std::memcpy(w.data() + e * blob + j, &d, 2);
+                }
+            }
+            failures += check("IQ2_XXS gate+up", w, blob, 0, 2 * ff, N, rng, s, a);
+            failures += check("IQ3_S down", w, blob, gu, N, ff, rng, s, b);
         }
         failures += skewed(s, do_bench ? 20 : 0);
         if (do_bench) bench(s);

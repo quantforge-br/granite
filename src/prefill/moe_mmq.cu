@@ -267,9 +267,11 @@ void Context::run(const Product& p, void* stream) {
     const int64_t qk = ggml_blck_size(t), bpr = p.w_cols / qk;
     // the grid always covers max_rows; opt_rows only picks the tile width
     const int64_t opt = p.opt_rows > 0 && p.opt_rows < p.max_rows ? p.opt_rows : p.max_rows;
+    // Mixed projection formats make a blob stride a fractional number of blocks of either matrix.
+    // Keep the expert base in bytes and only the rows within a matrix in blocks.
     const mmq_args a = {(const char*) p.w, t, (const int*) p.xq, p.ids, p.bounds, p.dst,
                         p.w_cols, p.w_rows, p.total_rows, bpr, p.total_rows, p.ld_dst,
-                        p.n, p.n, (int64_t) (p.expert_bytes / ggml_type_size(t)), 0, 0,
+                        p.n, p.n, (int64_t) p.expert_bytes, 0, 0,
                         1, 1, 0, 0, 0,
                         p.max_rows, opt, p.compact};
     auto& ctx = *(ggml_backend_cuda_context*) ctx_;
