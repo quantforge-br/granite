@@ -118,10 +118,9 @@ struct PleTable::Impl {
         pin_ran = true;
         const double gib = (double) ram.bytes() / (1u << 30);
         if (device == nullptr)
-            granite::log::warn("granite qwen4exp", "the %.1f GiB n-gram table is not pinned (%s): its rows are gathered "
-                               "on the host", gib, pin.refused.c_str());
+            granite::log::warn("granite qwen4exp", "%.2f GiB of n-gram rows could not be pinned (%s)", gib, pin.refused.c_str());
         else
-            granite::log::info("granite qwen4exp", "the %.1f GiB n-gram table is pinned in RAM", gib);
+            granite::log::info("granite qwen4exp", "%.2f GiB of n-gram rows are pinned in RAM", gib);
         return true;
     }
 };
@@ -161,17 +160,24 @@ bool PleTable::open(const std::string& path, std::string& err, const PleIoOption
         close();
         return false;
     }
-    m.n_rows = n_rows;
+    if (io.first_row >= n_rows) {
+        err = "n-gram table: the requested suffix starts beyond the last row";
+        close();
+        return false;
+    }
+    const uint64_t skip = io.first_row * m.row_bytes;
+    const uint64_t remaining = bytes - skip;
+    m.n_rows = n_rows - io.first_row;
     m.mode = io.mode;
     if (io.mode == PleIo::Mmap) {
-        m.data = m.file->tensor_data(*t);
+        m.data = static_cast<const uint8_t*>(m.file->tensor_data(*t)) + skip;
         return true;
     }
     // Ram: the parse gave the table's file offset; its mapping is not kept
-    const uint64_t file_off = m.file->data_start() + t->offset;
+    const uint64_t file_off = m.file->data_start() + t->offset + skip;
     m.file.reset();
-    if (!m.ram.allocate(bytes, /*pin=*/true)) {
-        err = "cannot allocate " + std::to_string(bytes >> 20) + " MiB of RAM for the n-gram table";
+    if (!m.ram.allocate(remaining, /*pin=*/true)) {
+        err = "cannot allocate " + std::to_string(remaining >> 20) + " MiB of RAM for the n-gram table";
         close();
         return false;
     }
@@ -181,7 +187,7 @@ bool PleTable::open(const std::string& path, std::string& err, const PleIoOption
     core::LoadItem item;
     item.file = plan.file(path);
     item.off = file_off;
-    item.bytes = bytes;
+    item.bytes = remaining;
     item.host = m.ram.data();
     plan.add(item);
     plan.after_reads([&m](std::string&) { return m.pin_table(); });

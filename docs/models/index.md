@@ -14,7 +14,7 @@ A model is one `.granite` file. The server reads the architecture from the file 
 | Images | `--vision dynamic` only | no |
 | Video | no | no |
 | `--kv` | fp16 (default), fp8 | int8 |
-| Cards | one sm_86 card, experts in RAM when the context needs their room; or two alike cards as one tensor-parallel pair ([GPUs](../configuration/gpus.md#two-cards)) | one sm_86 card, or two alike cards in tensor parallel ([guide](qwen4exp.md#two-cards)); the n-gram table in RAM |
+| Cards | one sm_86 card, experts in RAM when the context needs their room; or two alike cards as one tensor-parallel pair ([GPUs](../configuration/gpus.md#two-cards)) | one sm_86 card, or two alike cards in tensor parallel ([guide](qwen4exp.md#two-cards)); Q8_0 n-gram rows can span both cards and RAM |
 | Parallel slots | not measured | no |
 | Lossy flags | none | none |
 | Prompt skip | no | no |

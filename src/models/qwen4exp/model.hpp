@@ -1,8 +1,7 @@
 // src/models/qwen4exp/model.hpp - a loaded Qwen4-35B-A3B pack: every weight on the card in the form the pack ships it
 // (the dense pool's norms, gates and small BF16 matrices; the int8-row projections; the int8 or int4 head; the E4M3
 // hyper-connection matrices; the routed experts, each layer's 256 blobs in one run), the Q8_0 token embedding on
-// the card, and the IQ4_NL or Q8_0 n-gram table of the per-layer embeddings in page-locked host memory, which the card reads
-// through its mapping.
+// the card, and the IQ4_NL or Q8_0 n-gram table shared across cards and page-locked host memory.
 //
 // Tensor parallelism on two cards (cards()): each card holds its share (card_geo()): half the GDN key heads and the value
 // heads that read them, one sparse-attention key/value head and the query heads that read it, half the rows of every
@@ -114,7 +113,7 @@ public:
     int head_first(int card) const { return card == 0 ? 0 : head_[0].out; }
     const uint8_t* embedding(int card = 0) const { return embd_[card]; }   ///< Q8_0 [n_vocab] rows of n_embd
     const PleWeights& ple(int card = 0) const { return ple_[card]; }
-    /// The n-gram table as a card reads it (set once the load has pinned it); one mapping serves both cards.
+    /// The n-gram table as both cards read it, set once all ranges are placed.
     const PleDev& ple_dev() const { return ple_dev_; }
     int device() const { return device_; }
     /// The DFlash 2 drafter on the first card (a start with --spec 2 or more), or null.
@@ -134,6 +133,7 @@ private:
     };
 
     uint8_t* device_buf(uint64_t bytes);
+    model::Result place_table(int file, core::LoadPlan& reads);
     // the cards the request names; why two named cards cannot run the model together, empty when they can (or one is named)
     std::string plan_cards(const model::LoadRequest& req);
     /// The vocabulary row the second card's half of the head starts at (the vocabulary on one card).
@@ -164,7 +164,9 @@ private:
     std::vector<std::unique_ptr<uint8_t[]>> stage_;   ///< matrices whose card rows are cut from RAM (gathers_)
     std::vector<Gather> gathers_;
     kernels::DownHalves down_halves_;
-    PleTable ple_table_;
+    PleTable ple_table_;               ///< the suffix that occupies page-locked RAM
+    uint8_t* ple_cards_[2] = {};
+    uint64_t ple_rows_per_card_ = 0;
     PleConsts ple_consts_{};
     PleDev ple_dev_;
     std::vector<LayerWeights> layers_[2];

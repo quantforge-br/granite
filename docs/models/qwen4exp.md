@@ -42,10 +42,19 @@ python3 tools/convert/gsq_pack.py --base Qwen4-35B-A3B-NVFP4.basalt \
 python3 tools/model_file.py verify gsq.granite
 ```
 
-Allow 36.9 GiB of disk for the pack and 20.27 GiB of page-locked RAM for the table. The GPU fetches
-only the rows requested by the n-gram hash. The dense trunk, embedding, int8 head, tokenizer and DFlash 2
+Allow 36.9 GiB of disk for the pack. The dense trunk, embedding, int8 head, tokenizer and DFlash 2
 come from Basalt. MTP and vision stay unused. The two-card path has been tested with
 `--max-context 524288` including output. See [precision and validation](../precision/qwen4exp.md).
+
+The 20.27 GiB Q8_0 n-gram table has one copy. After allocating weights, prompt buffers and sessions,
+Granite places equal numbers of rows on the two cards. Each GPU can read either range over the peer
+link or directly from its own memory. The remaining rows occupy page-locked RAM. The load log gives
+the split in GiB per card and in RAM. On a single card the entire table stays in RAM.
+
+The smaller free VRAM budget determines the split. The loader sets aside 2 GiB per card for staging,
+graphs and runtime allocations, in addition to any explicit VRAM reserve. If either allocation no
+longer fits, it releases the pair and retries with less VRAM. With no room, the whole table uses RAM.
+The split stays fixed until the next load. Neither the row format nor the requested context changes.
 
 Each layer records its gate/up type, down type and byte stride. TP2 splits every routed expert across
 the two cards along its 512-wide intermediate dimension. Both prefill and decode use that layer's layout.

@@ -1,9 +1,7 @@
-// include/granite/models/qwen4exp/kernels/ple_dev.hpp - a window's PLE rows gathered on the GPU from the table pinned in
-// RAM.
+// include/granite/models/qwen4exp/kernels/ple_dev.hpp - a window's PLE rows gathered on the GPU.
 //
-// The hash (ngram_rows) and the row decode (PleTable::read_row) run on the device, reading the table through its
-// mapped registration, so a window's PLE input needs no host step once its tokens are on the device.  The result is
-// bitwise the host gather's.
+// Hash and decode on the device. Both cards read the same rows, either directly, across the peer link,
+// or from the mapped host suffix. The result is bitwise the host gather's.
 #pragma once
 
 #include "granite/models/qwen4exp/kernels/ple.hpp"
@@ -22,14 +20,15 @@ struct PleHostView {
 };
 
 struct PleDev {
-    const uint8_t* rows = nullptr;     ///< the embedding table, device-visible
+    const uint8_t* rows = nullptr;     ///< mapped host rows after the two card ranges
     uint64_t n_rows = 0;
     int row_bytes = PLE_ROW_BYTES;
     PleConsts consts{};
+    const uint8_t* card[2] = {};       ///< equal, consecutive ranges starting at row zero
+    uint64_t per_card = 0;
 };
 
-/// The device gather of a table pinned with a mapped alias.  False with `why` when the table has none (not pinned, or
-/// its pin was refused): the host gather then stays.
+/// Initialize a device gather from mapped host rows. Returns false with `why` if the mapping is unusable.
 bool ple_dev_get(const PleHostView& v, const PleConsts& consts, PleDev& out, std::string& why);
 
 /// The rows of T tokens into `out` (T x 16 x PLE_HEAD_DIM floats, head-slowest per token, as PleTable::gather_rows).
