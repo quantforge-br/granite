@@ -967,6 +967,7 @@ Flow SessionRequest::prepare_image() {
         if (!is_pad(ids[(size_t) i])) { ++i; continue; }
         int32_t hdr[5];
         if (!ef.read((char*) hdr, sizeof hdr) || hdr[0] != kEmbeddingsMagic) { bad = "bad embeddings file"; break; }
+        if (hdr[1] <= 0 || hdr[4] != rt_.desc().n_embd) { bad = "invalid image embedding shape"; break; }
         // a run is one record's rows: a picture, or one two-frame group of a video (groups sit between their times)
         int64_t run = 0;
         while (i + run < n && run < hdr[1] && ids[(size_t) (i + run)] == ids[(size_t) i]) ++run;

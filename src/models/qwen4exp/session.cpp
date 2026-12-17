@@ -390,6 +390,29 @@ public:
         return cards_agree(T, r.pos + T);
     }
 
+    model::Result prefill_embeddings(const float* rows, int count, int64_t pos, model::ImageGrid grid) override {
+        PromptPath* pp = m_.prompt();
+        if (!pp) return fail("image input requires the prompt workspace");
+        if (g_.rope_sections != std::array<int, 4>{11, 11, 10, 0} || g_.ple_image < 0 || g_.ple_image >= g_.n_vocab)
+            return fail("unsupported image token or rotary sections");
+        if (grid.nx <= 0 || grid.ny <= 0 || (int64_t) grid.nx * grid.ny != count)
+            return fail("invalid image grid");
+        if (!rows || count <= 0 || pos < 0 || pos > ctx_ - count) return fail("invalid image rows");
+        if (model::Result e = settle(pos); !e.ok()) return e;
+        // The n-gram hash still sees pad ids, including across image and chunk boundaries.
+        const std::vector<int32_t> pads(std::min(count, kPromptChunk), g_.ple_image);
+        try {
+            for (int i = 0; i < count; i += kPromptChunk) {
+                const int n = std::min(count - i, kPromptChunk);
+                prompt_rows(*pp, pads.data(), n, pos + i, pos + count, rows + (size_t) i * g_.n_embd, grid.nx, i);
+            }
+        } catch (const std::exception& e) {
+            return fail(e.what());
+        }
+        rotary_.offset += std::max(grid.nx, grid.ny) - count;
+        return cards_agree(0, pos + count);
+    }
+
     model::Result prefill_chunk(const model::PrefillRequest& r) override {
         if (r.n_tokens <= 0) return {};
         if (r.tokens == nullptr || r.pos < 0 || r.pos + r.n_tokens > ctx_) return fail("the prompt passes the context");
@@ -399,7 +422,7 @@ public:
             while (done < r.n_tokens) {
                 if (r.stop && r.stop()) break;
                 // more rows than a window: the prompt path's chunks, the rest a window at a time
-                if (PromptPath* pp = m_.prompt(); pp && r.n_tokens - done > kMaxRows) {
+                if (PromptPath* pp = m_.prompt(); pp && (rotary_.offset || r.n_tokens - done > kMaxRows)) {
                     const int T = std::min(kPromptChunk, r.n_tokens - done);
                     prompt_rows(*pp, r.tokens + done, T, r.pos + done, r.pos + r.n_tokens);
                     done += T;
@@ -460,13 +483,14 @@ public:
     size_t running_bytes() const override {
         std::vector<core::DeviceRegion> r;
         for (int c = 0; c < n_; ++c) running_regions(lane_[c].b, r);
-        return sizeof prev_ + core::RunningState::sum(r);
+        return sizeof prev_ + sizeof rotary_ + core::RunningState::sum(r);
     }
     model::Result running_state(int64_t pos, bool save, core::RunningState& st) override {
-        st.head.assign(sizeof prev_, 0);
+        st.head.assign(sizeof prev_ + sizeof rotary_, 0);
         if (save) {
             if (model::Result e = settle(pos); !e.ok()) return e;
             std::memcpy(st.head.data(), prev_, sizeof prev_);
+            std::memcpy(st.head.data() + sizeof prev_, &rotary_, sizeof rotary_);
         }
         running_regions(lane_[0].b, st.regions);
         st.stream = lane_[0].s;
@@ -481,6 +505,7 @@ public:
     /// drafter's record ends at the position.
     model::Result running_restored(int64_t pos, const uint8_t* head) override {
         std::memcpy(prev_, head, sizeof prev_);
+        std::memcpy(&rotary_, head + sizeof prev_, sizeof rotary_);
         const size_t ID = (size_t) g_.idx_dim, row = (size_t) (pos / shapes_.idx_block);
         for (int c = 0; c < n_; ++c) {
             const Lane& k = lane_[c];
@@ -663,9 +688,9 @@ private:
         for (int t = 0; t < T; ++t) {
             h[kStTok + t] = tokens[t];
             qk::qsa_step_fill(h + kStStep + t * qk::kStepCount, pos + t, shapes_);
-            for (int j = 0; j < g_.n_head; ++j) h[kStPosQ + t * g_.n_head + j] = (int32_t) (pos + t);
-            for (int j = 0; j < g_.n_head_kv; ++j) h[kStPosK + t * g_.n_head_kv + j] = (int32_t) (pos + t);
-            for (int j = 0; j < g_.idx_heads; ++j) h[kStPosI + t * g_.idx_heads + j] = (int32_t) (pos + t);
+            for (int j = 0; j < g_.n_head; ++j) h[kStPosQ + t * g_.n_head + j] = (int32_t) (pos + t) + rotary_.offset;
+            for (int j = 0; j < g_.n_head_kv; ++j) h[kStPosK + t * g_.n_head_kv + j] = (int32_t) (pos + t) + rotary_.offset;
+            for (int j = 0; j < g_.idx_heads; ++j) h[kStPosI + t * g_.idx_heads + j] = (int32_t) (pos + t) + rotary_.offset;
         }
         h[kStPrev] = prev_[0];
         h[kStPrev + 1] = prev_[1];
@@ -690,8 +715,14 @@ private:
     /// T rows at pos through the prompt path, into the conversation's state on every card: the state and the n-gram
     /// predecessors as T committed window rows leave them. The request's rows end at `end`: the drafter takes only the
     /// rows its window still reads from there on.
-    void prompt_rows(PromptPath& pp, const int32_t* tokens, int T, int64_t pos, int64_t end) {
+    void prompt_rows(PromptPath& pp, const int32_t* tokens, int T, int64_t pos, int64_t end, const float* image = nullptr,
+                     int width = 0, int row = 0) {
         PromptTarget t;
+        t.image = image;
+        t.image_width = width;
+        t.image_row = row;
+        t.offset = rotary_.offset;
+        t.block_start = rotary_.block;
         for (int c = 0; c < n_; ++c) {
             const Lane& k = lane_[c];
             const Bufs& b = k.b;
@@ -765,6 +796,7 @@ private:
             for (const auto& [p, n] : spans)
                 if (cudaMemsetAsync(p, 0, n, k.s) != cudaSuccess) return fail("cannot clear the conversation's state");
         }
+        rotary_ = {};
         prev_[0] = prev_[1] = TOKEN_NULL;
         rows_ = 0;
         pos0_ = 0;
@@ -826,6 +858,8 @@ private:
                     cl.pooled_stride = g.idx_dim;
                 }
                 q.pos = dev + kStCell;
+                q.rope_pos = dev + kStPosK;
+                q.rope_stride = g.n_head_kv;
                 q.epsilon = g.eps;
                 q.n_layers = d_.n_qsa;
                 q.n_tok = rows_;
@@ -837,6 +871,7 @@ private:
         for (int t = 0; t < k; ++t) {
             prev_[0] = prev_[1];
             prev_[1] = win_tok_[t];
+            if ((win_pos_ + t) % 4 == 0) std::fill_n(rotary_.block, 3, (int32_t) (win_pos_ + t) + rotary_.offset);
         }
         pos0_ = win_pos_ + k;
         rows_ = 0;
@@ -1310,6 +1345,10 @@ private:
     int64_t win_pos_ = 0;                  // the last window's first position, and its rows (0: none waiting)
     int rows_ = 0;
     int32_t win_tok_[kMaxRows] = {};
+    struct {
+        int32_t offset = 0;
+        int32_t block[3] = {};
+    } rotary_;
     int32_t prev_[2] = {TOKEN_NULL, TOKEN_NULL};   // the two tokens before pos0_, oldest first
     int head_rows_ = 0;                    // rows of logits the last window left
     int64_t tp_checks_ = 0;                // --diag-tp-check: the calls checked

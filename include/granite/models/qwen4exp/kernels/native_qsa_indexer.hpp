@@ -26,9 +26,12 @@ namespace granite::models::qwen4exp::kernels {
 /// The appends of cells [p0, p0 + n) at once, leaving the buffers exactly as n single appends in order would (a
 /// prompt chunk appends before any query reads the state). raw [n][128]. Host-side positions (not for a captured
 /// graph).
+/// Optional grid points to [n][3] rotary coordinates with the unfinished block's first triple
+/// at grid - 3 * (p0 % 4). The block position and cache addresses stay in physical cells.
 void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, int32_t pos_base, const float* gamma,
                                      float epsilon, const QsaIndexerBuffers& b, const QsaShapes& s, int64_t max_cells,
-                                     const granite::kernels::RopeScaling& scaling, void* stream);
+                                     const granite::kernels::RopeScaling& scaling, void* stream,
+                                     const int32_t* grid = nullptr);
 
 /// Every QSA layer's commit in one launch: layer l's tail restored from tail_snap, then rows raw + t * idx_dim
 /// appended at relative positions pos[t] (t < n_tok, < 0 skipped), as n_tok native_qsa_indexer_append calls with

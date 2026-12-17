@@ -19,7 +19,7 @@ One file, `Qwen4-35B-A3B-NVFP4.granite` (34.4 GB), Basalt's `Qwen4-35B-A3B-NVFP4
 | `hc_fp8` | 0.3 | hyper-connection low-rank matrices, E4M3 with BF16 row scales |
 | `dense` | 0.1 | norms, gates, router and small matrices, BF16 and F32 |
 | `dflash2`, `mtp/*` | 0.8 | the DFlash 2 drafter ([drafting](#drafting)) and the MTP drafter (not run) |
-| `vision/*` | 0.9 | vision encoder (not run) |
+| `vision/*` | 0.9 | vision encoder for the CPU sidecar |
 
 `tools/convert/gptq_pack.py --pack IN.granite --checkpoint DIR --out OUT.granite` writes the pack again with the routed
 experts and the output head of a GPTQ checkpoint (int4, symmetric, group 32, no act-order): the experts as Q4_0, each
@@ -43,7 +43,7 @@ python3 tools/model_file.py verify gsq.granite
 ```
 
 Allow 36.9 GiB of disk for the pack. The dense trunk, embedding, int8 head, tokenizer and DFlash 2
-come from Basalt. MTP and vision stay unused. The two-card path has been tested with
+come from Basalt. MTP stays unused. The two-card path has been tested with
 `--max-context 524288` including output. See [precision and validation](../precision/qwen4exp.md).
 
 The 20.27 GiB Q8_0 n-gram table has one copy. After allocating weights, prompt buffers and sessions,
@@ -191,9 +191,18 @@ the effort in the system turn, tool results in a `tool` turn. Thinking is on by 
 Tool calls are `<tool_call><function=NAME><parameter=KEY>...` blocks, Qwen3.5's form; only the control token opens one,
 so markup quoted in a message stays text.
 
+## Images
+
+Use `granite serve --model PACK --vision cpu` with `granite-vision` beside the engine.
+The sidecar reads the embedded projector. Send an OpenAI `image_url` content part with a
+base64 PNG or JPEG data URL. The prompt workspace must fit on both cards.
+The target replaces image pad embeddings with projected rows and applies interleaved
+rotary positions to the attention and sparse indexer. The n-gram history keeps pad IDs.
+The in-engine `dynamic` encoder is unavailable for this architecture.
+
 ## Limits
 
-- The MTP drafter, prompt skip, parking a conversation out of VRAM (`--conversation-cache-mib`) and images are not
+- The MTP drafter, prompt skip and parking a conversation out of VRAM (`--conversation-cache-mib`) are not
   built. A sampled window keeps a draft only when its own draw is the draft's token.
 - On two cards a layer half's inputs and parts cross in FP32; a chunk under 1,024 rows waits for them.
 

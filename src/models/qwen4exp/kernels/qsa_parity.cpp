@@ -163,9 +163,9 @@ std::vector<double> ref_norm(const float* x, const float* g, int n) {
     return y;
 }
 // NEOX pairs (i, i + 32) over the first 64 dims
-void ref_rope(double* y, double pos) {
+void ref_rope(double* y, double pos, const int32_t* grid = nullptr) {
     for (int i = 0; i < ROT / 2; ++i) {
-        const double th = pos * std::pow(BASE, -2.0 * i / ROT), c = std::cos(th), s = std::sin(th);
+        const double th = (grid ? grid[i % 3] : pos) * std::pow(BASE, -2.0 * i / ROT), c = std::cos(th), s = std::sin(th);
         const double a = y[i], b = y[i + ROT / 2];
         y[i] = a * c - b * s;
         y[i + ROT / 2] = a * s + b * c;
@@ -175,7 +175,7 @@ void ref_rope(double* y, double pos) {
 double rope_tol(double max_pos) { return 4e-6 + 1.5e-7 * max_pos; }
 
 // the indexer's pooled key of cells (four raw keys, rounded to fp16): mean, norm, gamma, rotation at rope_pos
-std::vector<double> ref_pool(const float* const* raw, const float* gamma, double rope_pos) {
+std::vector<double> ref_pool(const float* const* raw, const float* gamma, double rope_pos, const int32_t* grid = nullptr) {
     std::vector<double> m(ID);
     double ss = 0;
     for (int d = 0; d < ID; ++d) {
@@ -186,7 +186,7 @@ std::vector<double> ref_pool(const float* const* raw, const float* gamma, double
     }
     const double sc = 1.0 / std::sqrt(ss / ID + EPS);
     for (int d = 0; d < ID; ++d) m[d] *= sc * gamma[d];
-    ref_rope(m.data(), rope_pos);
+    ref_rope(m.data(), rope_pos, grid);
     return m;
 }
 // the indexer state after cells [0, n) with raw keys raw[c], block b rotated at rope[b]
@@ -495,6 +495,24 @@ void test_indexer() {
     for (int b = 0; b <= N / R; ++b) got.insert(got.end(), hp.begin() + (size_t) b * PSTR, hp.begin() + (size_t) b * PSTR + ID);
     report("indexer pooled keys and spare", got, ref.pooled, rope_tol(rope.back()));
     report("  the spare key (dead)", host(A.b.dead, ID), ref.dead, 2e-6);
+    // Split inside an indexer block. Its pooled key rotates at the first patch, even in the second call.
+    State image = make();
+    std::vector<int32_t> grid;
+    for (int t = 0; t < N; ++t) grid.insert(grid.end(), {0, t / 7, t % 7});
+    const auto* xyz = dev(grid);
+    native_qsa_indexer_append_batch(draw, 13, 0, 0, dg, EPS, image.b, S, MAXC, sc, st, xyz);
+    native_qsa_indexer_append_batch(draw + 13 * ID, N - 13, 13, 0, dg, EPS, image.b, S, MAXC, sc, st, xyz + 39);
+    sync("image indexer");
+    const auto keys = host(image.b.pooled, (size_t) NB * PSTR);
+    std::vector<double> expected;
+    got.clear();
+    for (int t = 0; t + R <= N; t += R) {
+        const auto key = ref_pool(rows.data() + t, gamma.data(), 0, grid.data() + 3 * t);
+        expected.insert(expected.end(), key.begin(), key.end());
+        auto start = keys.begin() + (t / R) * PSTR;
+        got.insert(got.end(), start, start + ID);
+    }
+    report("image pooled keys", got, expected, rope_tol(N));
     const auto tail = host(A.b.tail, (size_t) (R - 1) * ID);
     const int32_t bp = host(A.b.block_pos, 1)[0];
     verdict("  tail (fp16-rounded raw keys), block position", differ(tail, ref.tail) == 0 && bp == ref.block_pos,
@@ -576,6 +594,25 @@ void test_q_post() {
         same_bits("  each row alone (indexer)", gi[2].data(), gi[0].data(), gi[0].size() * 4);
         same_bits("  parts 1 and 2", gq[3].data(), gq[0].data(), gq[0].size() * 4);
         same_bits("  parts 1 and 2 (indexer)", gi[3].data(), gi[0].data(), gi[0].size() * 4);
+        std::vector<int32_t> grid;
+        rq.clear();
+        ri.clear();
+        for (int t = 0; t < MT; ++t) {
+            grid.insert(grid.end(), {p0, p0 + t / 3, p0 + t % 3});
+            for (int h = 0; h < NH + IQ; ++h) {
+                auto y = h < NH ? ref_norm(&qfull[((size_t) t * NH + h) * 2 * HD], qn.data(), HD)
+                                : ref_norm(&qidx[((size_t) t * IQ + h - NH) * ID], iqn.data(), ID);
+                ref_rope(y.data(), 0, grid.data() + 3 * t);
+                auto& out = h < NH ? rq : ri;
+                out.insert(out.end(), y.begin(), y.end());
+            }
+        }
+        a.grid = dev(grid);
+        copy(qi[0], dqi0, qidx.size());
+        qsa_dec_q_post(a, MT, S, sc, st);
+        sync("image queries");
+        report("image queries" + at, host(qc[0], rq.size()), rq, rope_tol(p0 + MT));
+        report("image indexer queries" + at, host(qi[0], ri.size()), ri, rope_tol(p0 + MT));
     }
     ck(cudaStreamDestroy(st), "stream");
     release();
@@ -645,6 +682,25 @@ void test_kv_post() {
         up(dv, v);
         up(draw, raw);
         for (auto& s : x) copy(s.kc, dk0, k0.size());
+        if (w == 1) {
+            std::vector<int32_t> grid;
+            std::vector<double> expected;
+            for (int t = 0; t < n; ++t) {
+                grid.insert(grid.end(), {p, p + t / 3, p + t % 3});
+                for (int h = 0; h < NKV; ++h) {
+                    auto y = ref_norm(&k0[((size_t) t * NKV + h) * HD], kn.data(), HD);
+                    ref_rope(y.data(), 0, grid.data() + 3 * t);
+                    expected.insert(expected.end(), y.begin(), y.end());
+                }
+            }
+            auto image = args(x[0]);
+            image.grid = dev(grid);
+            image.part = 1;
+            qsa_dec_kv_post(image, n, S, sc, st);
+            sync("image keys");
+            report("image keys", host(x[0].kc, k0.size()), expected, rope_tol(p + n));
+            copy(x[0].kc, dk0, k0.size());
+        }
         const auto tail_before = host(x[1].tail, (size_t) (R - 1) * ID);
         qsa_dec_kv_post(args(x[0]), n, S, sc, st);
         native_qsa_rms_norm_weighted(x[1].kc, dkn, x[1].kc, HD, n * NKV, EPS, st);

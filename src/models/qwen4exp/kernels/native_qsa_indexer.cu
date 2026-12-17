@@ -194,7 +194,7 @@ __global__ void append_blocks(const float* __restrict__ raw, int64_t n, int64_t 
                               const float* __restrict__ dead, float* __restrict__ pooled, int ps,
                               int32_t* __restrict__ block_pos, int64_t first_block, int64_t last_block,
                               float theta_scale, float freq_scale, float corr_low, float corr_high, float ext_factor,
-                              float mscale) {
+                              float mscale, const int32_t* grid) {
     const int64_t b = first_block + blockIdx.x;
     const int d = threadIdx.x;
     __shared__ float values[D];
@@ -216,7 +216,9 @@ __global__ void append_blocks(const float* __restrict__ raw, int64_t n, int64_t 
     __syncthreads();
     if (d >= D) return;
     const int rope_pos = pos_base + R * (int) b;
-    pooled[std::size_t(b) * ps + d] = pooled_value(values, d, rope_pos, theta_scale, freq_scale, corr_low, corr_high,
+    // A block crossing the chunk boundary uses its first token's saved coordinates.
+    const int angle_pos = grid ? grid[3 * (R * b - p0) + (d % (ROT / 2)) % 3] : rope_pos;
+    pooled[std::size_t(b) * ps + d] = pooled_value(values, d, angle_pos, theta_scale, freq_scale, corr_low, corr_high,
                                                    ext_factor, mscale, false);
     if (b == last_block) {
         pooled[std::size_t(b + 1) * ps + d] = dead[d];
@@ -321,7 +323,7 @@ void native_qsa_indexer_commit_layers(const QsaCommitLayers& a, const QsaShapes&
 
 void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, int32_t pos_base, const float* gamma,
                                      float epsilon, const QsaIndexerBuffers& b, const QsaShapes& s, int64_t max_cells,
-                                     const RopeScaling& scaling, void* stream) {
+                                     const RopeScaling& scaling, void* stream, const int32_t* grid) {
     if (n <= 0) return;
     const std::string why = batch_reject(n, p0, pos_base, epsilon, s, b.pooled_stride, max_cells, scaling, stream);
     if (!why.empty()) throw std::invalid_argument("native QSA indexer (batch): " + why);
@@ -336,7 +338,7 @@ void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, in
     const int64_t hi = p0 + n - 1 >= R - 1 ? (p0 + n - 1 - (R - 1)) / R : -1;   // the largest b with 4b+3 <= p0+n-1
     if (hi >= first)
         append_blocks<<<(unsigned) (hi - first + 1), THREADS, 0, st>>>(raw, n, p0, pos_base, gamma, epsilon, b.tail,
-            b.dead, b.pooled, int(b.pooled_stride), b.block_pos, first, hi, theta_scale, fsf, cl, ch, ef, ms);
+            b.dead, b.pooled, int(b.pooled_stride), b.block_pos, first, hi, theta_scale, fsf, cl, ch, ef, ms, grid);
     append_tail<<<R - 1, D, 0, st>>>(raw, n, p0, b.tail);
     check_launch();
 }
