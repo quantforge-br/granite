@@ -30,7 +30,7 @@ public:
     const char* community_kv() const override { return "int8"; }
     model::TokenNames token_names() const override { return program::qwen_token_names(); }
 
-    // --kv: the attention caches are int8, the only form; --spec, --draft-log: the drafter's
+    // --kv: INT8 on device or backed by pinned RAM; --spec, --draft-log: the drafter's
     bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int&) const override {
         if (a == "--kv") {
             o.kv = args.next("--kv");
@@ -39,8 +39,8 @@ public:
         return a != "--drafter" && model::parse_draft_flag(a, args, o);
     }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
-        if (!o.kv.empty() && o.kv != "int8") {
-            granite::log::error("granite qwen4exp", "--kv %s: the attention caches are int8", o.kv.c_str());
+        if (!o.kv.empty() && o.kv != "int8" && o.kv != "basinkv") {
+            granite::log::error("granite qwen4exp", "--kv %s: expected int8 or basinkv", o.kv.c_str());
             return 2;
         }
         // the pack's drafter makes a whole block unless --spec caps the window or turns it off

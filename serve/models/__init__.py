@@ -70,6 +70,9 @@ def dialect_for(arch: str | None) -> Dialect:
     if arch in ("inkling2", "inkling2_loop"):   # a pack's name for it, llama.cpp's
         from serve.models.inkling2 import Inkling2
         return Inkling2()
+    if arch == "mistral5":
+        from serve.models.mistral5 import Mistral5
+        return Mistral5()
     if arch == "qwen4exp":
         from serve.models.qwen4 import Qwen4
         return Qwen4()

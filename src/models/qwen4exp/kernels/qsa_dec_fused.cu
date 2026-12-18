@@ -54,10 +54,12 @@ struct RopeArgs {
 };
 
 // native_rope.cu's apply on a row held in shared memory (pairs below n_rot/2 rotate in place)
-__device__ __forceinline__ void rope_row(float* row, int pos, int d, const RopeArgs& ra) {
+__device__ __forceinline__ void rope_row(float* row, int pos, int d, const RopeArgs& ra, const int32_t* grid, int token) {
     float r0 = 0.0f, r1 = 0.0f;
     const int pair = d;
     if (pair < ROT / 2) {
+        // Qwen4 interleaves 11 temporal, 11 height and 10 width pairs.
+        if (grid) pos = grid[3 * token + pair % 3];
         float c, s;
         const float theta_extrap = pos * powf(ra.theta_scale, float(pair));
         rope_scaled_angle(theta_extrap, ra.freq_scale, ra.corr_low, ra.corr_high, ra.ext_factor, ra.mscale, pair, c, s);
@@ -179,7 +181,7 @@ __device__ __forceinline__ void kv_post_dev(const QsaDecKvPost& a, int n, int n_
         const float scale = norm_scale256(x, d, HD, a.eps, sums);
         row[d] = scale * x * a.k_norm[d];
         __syncthreads();
-        rope_row(row, a.pos_k[t * (a.pos_stride > 0 ? a.pos_stride : n_kv) + h], d, ra);
+        rope_row(row, a.pos_k[t * (a.pos_stride > 0 ? a.pos_stride : n_kv) + h], d, ra, a.grid, t);
         const float y = row[d];
         const float v = a.vcur[((size_t) t * n_kv + h) * HD + d];
         kp[d] = y;
@@ -202,7 +204,7 @@ __device__ __forceinline__ void kv_post_dev(const QsaDecKvPost& a, int n, int n_
 }
 
 // blocks [0, n * n_head): the query heads; then n * idx_n_head blocks: the indexer query heads
-__device__ __forceinline__ void q_post_dev(const QsaDecQPost& a, int n, int n_head, const RopeArgs& ra, int b) {
+__device__ __forceinline__ void q_post_dev(const QsaDecQPost& a, int n, int n_head, int n_idx, const RopeArgs& ra, int b) {
     __shared__ float row[HD];
     __shared__ float sums[32];
     const int d = threadIdx.x;
@@ -211,7 +213,7 @@ __device__ __forceinline__ void q_post_dev(const QsaDecQPost& a, int n, int n_he
         const float scale = norm_scale256(x, d, HD, a.eps, sums);
         row[d] = scale * x * a.q_norm[d];
         __syncthreads();
-        rope_row(row, a.pos_q[b], d, ra);
+        rope_row(row, a.pos_q[b], d, ra, a.grid, b / n_head);
         a.qcur[(size_t) b * HD + d] = row[d];
         return;
     }
@@ -221,7 +223,7 @@ __device__ __forceinline__ void q_post_dev(const QsaDecQPost& a, int n, int n_he
     const float scale = norm_scale256(x, d, ID, a.eps, sums);
     if (d < ID) row[d] = scale * x * a.idx_q_norm[d];
     __syncthreads();
-    rope_row(row, a.pos_i[b], d, ra);
+    rope_row(row, a.pos_i[b], d, ra, a.grid, b / n_idx);
     if (d < ID) qp[d] = row[d];
 }
 
@@ -229,8 +231,8 @@ __global__ void __launch_bounds__(THREADS) kv_post_kernel(QsaDecKvPost a, int n,
     kv_post_dev(a, n, n_kv, page_size, ra, blockIdx.x + (a.part == 2 ? n * n_kv : 0));
 }
 
-__global__ void __launch_bounds__(THREADS) q_post_kernel(QsaDecQPost a, int n, int n_head, RopeArgs ra) {
-    q_post_dev(a, n, n_head, ra, blockIdx.x + (a.part == 2 ? n * n_head : 0));
+__global__ void __launch_bounds__(THREADS) q_post_kernel(QsaDecQPost a, int n, int n_head, int n_idx, RopeArgs ra) {
+    q_post_dev(a, n, n_head, n_idx, ra, blockIdx.x + (a.part == 2 ? n * n_head : 0));
 }
 
 RopeArgs rope_args(const RopeScaling& scaling) {
@@ -280,7 +282,7 @@ void qsa_dec_q_post(const QsaDecQPost& a, int n, const QsaShapes& s, const RopeS
     const unsigned blocks = (unsigned) (n * ((a.part != 2 ? s.n_head : 0) +
                                              (a.q_idx != nullptr && a.part != 1 ? s.idx_n_head : 0)));
     if (blocks == 0) return;
-    q_post_kernel<<<blocks, THREADS, 0, (cudaStream_t) stream>>>(a, n, (int) s.n_head, ra);
+    q_post_kernel<<<blocks, THREADS, 0, (cudaStream_t) stream>>>(a, n, (int) s.n_head, (int) s.idx_n_head, ra);
     check("qsa_dec_q_post");
 }
 

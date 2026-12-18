@@ -88,7 +88,7 @@ Command line `--name`; the Where column says which config block takes it.
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
 | `max-context` | engine | tokens | 8192 | Longest context, from 1,024 up to the pack's context length. Shared by `parallel` slots. The KV cache grows with it. |
-| `kv` | engine | `fp16`, `fp8` | `fp16` | Storage of the full-attention caches. `fp8` halves them (E4M3, unit scale; [guide](../models/inkling2.md#memory)). |
+| `kv` | engine | `fp16`, `fp8`, `int8`, `basinkv` | model | [Inkling](../models/inkling2.md#memory) defaults to `fp16` and also accepts `fp8` and `int8`. [Qwen4](../models/qwen4exp.md#sparse-kv-offload) defaults to `int8` and supports `basinkv` for RAM offload. |
 
 ## Experts and memory
 

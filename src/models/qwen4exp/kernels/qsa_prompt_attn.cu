@@ -529,7 +529,7 @@ uint64_t qsa_prompt_attn_scratch_floats(int64_t n_q, int64_t cap, const QsaShape
 
 void qsa_prompt_attn(const float* q, const float* q_full, const QsaAttnPools& pools, const int32_t* ids,
                      const int32_t* steps, int64_t cap, const QsaShapes& s, float* scratch, float* attn_gated,
-                     int64_t n_q, void* stream) {
+                     int64_t n_q, void* stream, int64_t full_rows) {
     if (n_q <= 0) return;
     const int64_t ucap = union_cap(cap);
     const size_t umem = sizeof(unsigned) * (size_t) ucap;
@@ -542,7 +542,9 @@ void qsa_prompt_attn(const float* q, const float* q_full, const QsaAttnPools& po
     const cudaStream_t st = static_cast<cudaStream_t>(stream);
     const int64_t tiles = (n_q + UQ - 1) / UQ;
     // two parts while one each would leave the card short of two waves of blocks
-    const int parts = tiles * s.n_head_kv < 2 * sm_count() ? 2 : 1;
+    // Preserve the reduction order of the unsplit prompt when paging KV.
+    const int64_t full_tiles = full_rows ? (full_rows + UQ - 1) / UQ : tiles;
+    const int parts = full_tiles * s.n_head_kv < 2 * sm_count() ? 2 : 1;
     const Layout L = layout_of(scratch, n_q, s.n_head, parts);
     union_kernel<<<(unsigned) tiles, 256, umem, st>>>(ids, steps, (int) n_q, (int) cap, (int) ucap, L.counts, L.blocks);
     opt_in();

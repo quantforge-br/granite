@@ -14,6 +14,7 @@
 #pragma once
 
 #include "models/qwen4exp/model.hpp"
+#include "granite/models/qwen4exp/kernels/basinkv.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -28,6 +29,7 @@ constexpr int kPromptChunk = 2048;
 
 /// A session's state on one card, as the prompt path reads and writes it.
 struct PromptCard {
+    kernels::BasinKV basin;
     void* stream = nullptr;
     float* gdn = nullptr;                   ///< [n_gdn][gdn_floats]
     int8_t *kq = nullptr, *vq = nullptr;    ///< [n_qsa][cells][kv heads][head_dim]
@@ -41,6 +43,9 @@ struct PromptCard {
 /// What a read writes into: each card's state, and the drafter (null without one).
 struct PromptTarget {
     PromptCard card[2];
+    const float* image = nullptr;  ///< host rows replacing the pad embeddings
+    int32_t* block_start = nullptr;  ///< first token of the unfinished four-token indexer block
+    int offset = 0, image_width = 0, image_row = 0;
     Dflash2Hook* drafter = nullptr;
     /// The drafter takes only the rows at this position and after: the ones its window still reads once the request's
     /// last row is read.

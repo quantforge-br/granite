@@ -43,6 +43,11 @@ int main() {
 #else
     expect("qwen4exp", false);
 #endif
+#ifdef GRANITE_MODEL_MISTRAL5
+    expect("mistral5", true);
+#else
+    expect("mistral5", false);
+#endif
     check(model::adapter_names().size() == built, "registering twice keeps one adapter per name");
     return failures ? 1 : 0;
 }

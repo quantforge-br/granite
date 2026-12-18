@@ -182,6 +182,6 @@ private:
 std::unique_ptr<model::ModelSession> make_session(QwenModel& model, std::string& err);
 
 /// The device bytes a session takes on a card that holds `g` (card_geo()) for `context` positions.
-uint64_t session_bytes(const Geometry& g, int64_t context);
+uint64_t session_bytes(const Geometry& g, int64_t context, bool basin);
 
 }  // namespace granite::models::qwen4exp

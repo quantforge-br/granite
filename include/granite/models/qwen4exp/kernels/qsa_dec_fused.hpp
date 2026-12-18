@@ -15,6 +15,7 @@
 namespace granite::models::qwen4exp::kernels {
 
 struct QsaDecKvPost {
+    const int32_t* grid = nullptr;      ///< image [n][time, row, column]
     float* kcur = nullptr;              ///< [n][n_head_kv][head_dim], normed and rotated in place
     const float* vcur = nullptr;        ///< [n][n_head_kv][head_dim]
     const int32_t* pos_k = nullptr;     ///< [n][pos_stride] rotary positions of the K rows
@@ -36,6 +37,7 @@ struct QsaDecKvPost {
 };
 
 struct QsaDecQPost {
+    const int32_t* grid = nullptr;      ///< image [n][time, row, column]
     const float* q_full = nullptr;      ///< [n][n_head][2 * head_dim]: query, gate
     float* qcur = nullptr;              ///< [n][n_head][head_dim]
     const int32_t* pos_q = nullptr;     ///< [n][n_head]

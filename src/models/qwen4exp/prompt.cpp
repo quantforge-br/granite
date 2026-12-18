@@ -59,7 +59,7 @@ struct Rows {
 
 /// The chunk's device inputs, written by the host in one copy (word offsets).
 struct Stage {
-    int tok, steps, pos_q, pos_k, pos_i, prev, pos3, words;
+    int tok, steps, pos_q, pos_k, pos_i, prev, pos3, grid, words;
 };
 Stage stage_of(const Geometry& g) {
     Stage s;
@@ -70,7 +70,8 @@ Stage stage_of(const Geometry& g) {
     s.pos_i = s.pos_k + P * g.n_head_kv;
     s.prev = s.pos_i + P * g.idx_heads;
     s.pos3 = s.prev + 2;
-    s.words = s.pos3 + 3 * P;
+    s.grid = s.pos3 + 3 * P + 9;  // room for the previous block's first token
+    s.words = s.grid + 3 * P;
     return s;
 }
 
@@ -389,20 +390,36 @@ private:
         const Stage S = stage_of(g);
         const qk::QsaShapes s = card_shapes(g);
         int32_t* h = host_;
+        int32_t* grid = h + S.grid;
+        const bool spatial = t_->image || t_->offset;
+        if (spatial && pos_ % 4) std::copy_n(t_->block_start, 3, grid - 3 * (pos_ % 4));
         for (int t = 0; t < T_; ++t) {
             const int64_t p = pos_ + t;
             h[S.tok + t] = tokens[t];
             qk::qsa_step_fill(h + S.steps + t * qk::kStepCount, p, s);
-            for (int j = 0; j < g.n_head; ++j) h[S.pos_q + t * g.n_head + j] = (int32_t) p;
-            for (int j = 0; j < g.n_head_kv; ++j) h[S.pos_k + t * g.n_head_kv + j] = (int32_t) p;
-            for (int j = 0; j < g.idx_heads; ++j) h[S.pos_i + t * g.idx_heads + j] = (int32_t) p;
+            for (int j = 0; j < g.n_head; ++j) h[S.pos_q + t * g.n_head + j] = (int32_t) p + t_->offset;
+            for (int j = 0; j < g.n_head_kv; ++j) h[S.pos_k + t * g.n_head_kv + j] = (int32_t) p + t_->offset;
+            for (int j = 0; j < g.idx_heads; ++j) h[S.pos_i + t * g.idx_heads + j] = (int32_t) p + t_->offset;
+            // DFlash addresses its ring by physical position. Only target attention uses the image grid.
             for (int j = 0; j < 3; ++j) h[S.pos3 + 3 * t + j] = (int32_t) p;
+            if (!spatial) continue;
+            int32_t* xyz = grid + 3 * t;
+            const int row = t_->image_row + t;
+            if (t_->image) {
+                xyz[0] = (int32_t) p + t_->offset - row;
+                xyz[1] = xyz[0] + row / t_->image_width;
+                xyz[2] = xyz[0] + row % t_->image_width;
+            } else {
+                std::fill_n(xyz, 3, (int32_t) p + t_->offset);
+            }
+            if (p % 4 == 0) std::copy_n(xyz, 3, t_->block_start);
         }
+        if (!spatial) std::fill_n(t_->block_start, 3, (int32_t) ((pos_ + T_ - 1) / 4 * 4));
         h[S.prev] = prev[0];
         h[S.prev + 1] = prev[1];
         for (int c = 0; c < n_; ++c) {
             core::OnDevice on(card_[c].device);
-            if (cudaMemcpyAsync(card_[c].b.stage, h, (size_t) S.words * 4, cudaMemcpyHostToDevice, strm(c)) != cudaSuccess)
+            if (cudaMemcpyAsync(card_[c].b.stage, h, (size_t) (spatial ? S.words : S.grid - 9) * 4, cudaMemcpyHostToDevice, strm(c)) != cudaSuccess)
                 throw std::runtime_error("the prompt's inputs did not reach the card");
         }
     }
@@ -413,7 +430,12 @@ private:
         for (int c = 0; c < n_; ++c) {
             const Bufs& b = card_[c].b;
             core::OnDevice on(card_[c].device);
-            bk::iq_embed_rows(kTypeQ8_0, m_.embedding(c), (size_t) N / 32 * 34, b.stage + S.tok, T_, N, b.emb, strm(c));
+            if (t_->image) {
+                if (cudaMemcpyAsync(b.emb, t_->image, (size_t) T_ * N * sizeof(float), cudaMemcpyHostToDevice, strm(c)) != cudaSuccess)
+                    throw std::runtime_error("cannot upload image embeddings");
+            } else {
+                bk::iq_embed_rows(kTypeQ8_0, m_.embedding(c), (size_t) N / 32 * 34, b.stage + S.tok, T_, N, b.emb, strm(c));
+            }
             broadcast_streams(b.emb, b.R, N, g_.hc, T_, strm(c));
         }
     }
@@ -628,6 +650,8 @@ private:
         // the slice's keys and values into their cells, its indexer keys appended: every query below reads them
         const uint64_t KVc = (uint64_t) d_.cells * KVW;
         qk::QsaDecKvPost kp;
+        const int32_t* grid = t_->image || t_->offset ? b.stage + S.grid + 3 * r.off : nullptr;
+        kp.grid = t_->image ? grid : nullptr;
         kp.kcur = b.kcur;
         kp.vcur = b.vcur;
         kp.pos_k = b.stage + S.pos_k + (size_t) r.off * g.n_head_kv;
@@ -643,10 +667,12 @@ private:
         kp.eps = g.eps;
         kp.part = 1;
         qk::qsa_dec_kv_post(kp, T, shapes, rope_, s);
+        if (sc.basin.map) qk::basin_written(sc.basin, qi, steps, T, s);
         const qk::QsaIndexerBuffers x = indexer_of(c, qi);
-        qk::native_qsa_indexer_append_batch(b.raw, T, pos_ + r.off, 0, w.idx_k_norm, g.eps, x, shapes, d_.cells, rope_, s);
+        qk::native_qsa_indexer_append_batch(b.raw, T, pos_ + r.off, 0, w.idx_k_norm, g.eps, x, shapes, d_.cells, rope_, s, grid);
         if (last) return;
         qk::QsaDecQPost qp;
+        qp.grid = kp.grid;
         qp.q_full = b.qfull;
         qp.qcur = b.qcur;
         qp.pos_q = b.stage + S.pos_q + (size_t) r.off * g.n_head;
@@ -682,7 +708,16 @@ private:
             qk::qsa_block_topk(b.scores, st0, n, stride, d_.cap, shapes, b.sel + t0 * d_.cap, s, active, b.topk_scratch);
         }
         // the slice's rows at once, eight neighbours over the union of their selections
-        qk::qsa_prompt_attn(b.qcur, b.qfull, pools, b.sel, steps, d_.cap, shapes, b.attn_scr, b.attn32, T, s);
+        const int prefix = slice_last[qk::kStepNKv];
+        for (int off = 0; off < T;) {
+            const int rows = sc.basin.map ? qk::basin_batch(T - off, prefix) : T;
+            const int32_t* selection = b.sel + off * d_.cap;
+            const int32_t* batch = steps + off * qk::kStepCount;
+            const auto view = sc.basin.map ? qk::basin_gather(sc.basin, qi, pools, selection, batch, (int) d_.cap, rows, s, prefix) : pools;
+            qk::qsa_prompt_attn(b.qcur + off * HD, b.qfull + off * Q, view, selection, batch, d_.cap, shapes,
+                                b.attn_scr, b.attn32 + off * HD, rows, s, T);
+            off += rows;
+        }
         i8::quantize(b.attn32, i8::In::F32, T, HD, HD, b.plane2, s);
         const i8::Segment out{w.o.codes, N, b.bo + (size_t) r.off * N, N, w.o.scales};
         i8::gemm_segmented(&out, 1, HD, b.plane2, T, i8::Epilogue::Store, s);

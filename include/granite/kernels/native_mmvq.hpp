@@ -4,6 +4,7 @@
 #include <cstdint>
 
 namespace granite::kernels {
+void native_mxfp8_mmvq(const void* w, const void* x, float* y, int k, int n, int rows, void* stream);
 
 // Native GGUF Q2_0, Q4_0, Q5_0, Q8_0, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL
 // and IQ4_XS / CUDA Q8_1 adapters, pinned to llama.cpp
