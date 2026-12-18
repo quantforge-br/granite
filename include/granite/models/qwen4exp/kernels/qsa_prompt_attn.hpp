@@ -23,6 +23,6 @@ uint64_t qsa_prompt_attn_scratch_floats(int64_t n_q, int64_t cap, const QsaShape
 /// [n_q][cap] ascending (steps' widths). On `stream`, no synchronization. Exits on an unsupported geometry.
 void qsa_prompt_attn(const float* q, const float* q_full, const QsaAttnPools& pools, const int32_t* ids,
                      const int32_t* steps, int64_t cap, const QsaShapes& s, float* scratch, float* attn_gated,
-                     int64_t n_q, void* stream);
+                     int64_t n_q, void* stream, int64_t full_rows = 0);
 
 }  // namespace granite::models::qwen4exp::kernels

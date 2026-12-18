@@ -16,6 +16,7 @@
 // are the first card's.
 #include "models/qwen4exp/model.hpp"
 
+#include "models/qwen4exp/basin_layout.hpp"
 #include "models/qwen4exp/carve.hpp"
 #include "models/qwen4exp/dims.hpp"
 #include "models/qwen4exp/prompt.hpp"
@@ -51,6 +52,7 @@
 #include "granite/models/qwen4exp/kernels/qsa_select.hpp"
 #include "granite/models/qwen4exp/kernels/shared_expert.hpp"
 #include "granite/models/qwen4exp/kernels/window_inputs.hpp"
+#include "granite/platform/memory.hpp"
 
 #include <cuda_runtime.h>
 
@@ -104,6 +106,7 @@ struct PlanLayout {
 
 /// A session's device memory: the conversation's state, then a window's scratch.
 struct Bufs {
+    qk::BasinKV basin;
     // state
     float* gdn = nullptr;                 // [n_gdn][gdn_floats]
     int8_t *kq = nullptr, *vq = nullptr;  // [n_qsa][cells][kv heads][head_dim]
@@ -140,16 +143,24 @@ struct Bufs {
     int32_t* pick = nullptr;
 };
 
-void lay(Bufs& b, Carve& c, const Geometry& g, const Dims& d) {
+void lay_history(Bufs& b, Carve& c, uint64_t elements) {
+    b.kq = c.take<int8_t>(elements);
+    b.vq = c.take<int8_t>(elements);
+    b.ks = c.take<uint16_t>(elements / qk::KV_Q8_GROUP);
+    b.vs = c.take<uint16_t>(elements / qk::KV_Q8_GROUP);
+}
+
+void lay(Bufs& b, Carve& c, const Geometry& g, const Dims& d, bool basin) {
     const qk::QsaShapes s = card_shapes(g);
     const uint64_t N = (uint64_t) g.n_embd, HN = (uint64_t) g.hc * N, C = (uint64_t) g.conv_channels(), V = (uint64_t) g.value_dim();
     const uint64_t HV = (uint64_t) g.ssm_v_heads, R = kMaxRows, KVW = (uint64_t) g.n_head_kv * g.head_dim, ID = (uint64_t) g.idx_dim;
     const uint64_t cells = (uint64_t) d.cells, nq = (uint64_t) d.n_qsa, ng = (uint64_t) d.n_gdn;
     b.gdn = c.take<float>(ng * d.gdn_floats);
-    b.kq = c.take<int8_t>(nq * cells * KVW);
-    b.vq = c.take<int8_t>(nq * cells * KVW);
-    b.ks = c.take<uint16_t>(nq * cells * KVW / qk::KV_Q8_GROUP);
-    b.vs = c.take<uint16_t>(nq * cells * KVW / qk::KV_Q8_GROUP);
+    if (basin) {
+        b.basin = basin_layout(c, d.n_qsa, d.cells / s.page_size, g.n_head_kv);
+    } else {
+        lay_history(b, c, nq * cells * KVW);
+    }
     b.pages = c.take<int32_t>(cells / (uint64_t) s.page_size);
     b.tail = c.take<float>(nq * (uint64_t) (s.idx_block - 1) * ID);
     b.dead = c.take<float>(nq * ID);
@@ -220,6 +231,7 @@ struct Lane {
     int device = 0;
     cudaStream_t s = nullptr;
     void* arena = nullptr;
+    void* history = nullptr;   // pinned INT8 backing store for this card
     Bufs b;
     cudaEvent_t slot_ev[kStageSlots] = {};
     cudaEvent_t head_ev = nullptr;   // the second card's rows of the logits are on the first
@@ -258,6 +270,7 @@ public:
             if (k.fork_ev) cudaEventDestroy(k.fork_ev);
             if (k.join_ev) cudaEventDestroy(k.join_ev);
             if (k.side) cudaStreamDestroy(k.side);
+            if (k.history) cudaFreeHost(k.history);
             if (k.arena) cudaFree(k.arena);
             if (k.s) cudaStreamDestroy(k.s);
         }
@@ -302,8 +315,9 @@ public:
                 err = "cannot create a stream" + at;
                 return false;
             }
+            const bool basin = m_.flags().kv == "basinkv";
             Carve count(nullptr);
-            lay(k.b, count, g, d_);
+            lay(k.b, count, g, d_, basin);
             if (cudaMalloc(&k.arena, count.bytes()) != cudaSuccess) {
                 cudaGetLastError();
                 err = "out of device memory for the session (" + std::to_string(count.bytes() >> 20) + " MiB)" + at;
@@ -311,10 +325,34 @@ public:
             }
             uint8_t* base = (uint8_t*) (((uintptr_t) k.arena + 255) & ~(uintptr_t) 255);
             Carve carve(base);
-            lay(k.b, carve, g, d_);
+            lay(k.b, carve, g, d_, basin);
             if (cudaMemsetAsync(k.arena, 0, count.bytes(), k.s) != cudaSuccess) {
                 err = "cannot clear the session's memory" + at;
                 return false;
+            }
+            if (basin) {
+                const uint64_t elements = (uint64_t) d_.n_qsa * d_.cells * g.n_head_kv * g.head_dim;
+                Carve size(nullptr);
+                lay_history(k.b, size, elements);
+                bool known = false;
+                const uint64_t budget = platform::ram_budget(&known);
+                if (known && size.bytes() > budget) {
+                    err = "BasinKV needs " + std::to_string(size.bytes() >> 20) + " MiB of pinned RAM" + at +
+                          ", only " + std::to_string(budget >> 20) + " MiB available after the RAM reserve";
+                    return false;
+                }
+                void* mapped = nullptr;
+                if (cudaHostAlloc(&k.history, size.bytes(), cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+                    cudaHostGetDevicePointer(&mapped, k.history, 0) != cudaSuccess ||
+                    cudaMemsetAsync(k.b.basin.map, 0xff, (size_t) d_.n_qsa * k.b.basin.pages * sizeof(int32_t), k.s) != cudaSuccess) {
+                    err = "cannot set up BasinKV (" + std::to_string(size.bytes() >> 20) + " MiB pinned host memory)" + at;
+                    return false;
+                }
+                Carve host(static_cast<uint8_t*>(mapped));
+                lay_history(k.b, host, elements);
+                granite::log::info("granite qwen4exp", "BasinKV CUDA%d: %llu MiB pinned, %d shared four-token slots, %llu MiB session",
+                                   k.device, (unsigned long long) (size.bytes() >> 20), qk::kBasinSlots,
+                                   (unsigned long long) (count.bytes() >> 20));
             }
             for (cudaEvent_t& e : k.slot_ev)
                 if (cudaEventCreateWithFlags(&e, cudaEventDisableTiming) != cudaSuccess) {
@@ -465,7 +503,10 @@ public:
         core::OnDevice on(lane_[0].device);
         return df_->draft_end(ids, conf, max_n, n, lane_[0].s);
     }
-    int64_t kv_bytes() const override { return (int64_t) d_.n_qsa * d_.cells * (int64_t) qk::kv_q8_bytes_per_cell(shapes_); }
+    int64_t kv_bytes() const override {
+        const int64_t cells = lane_[0].b.basin.map ? qk::kBasinSlots * 4 : d_.n_qsa * d_.cells;
+        return cells * (int64_t) qk::kv_q8_bytes_per_cell(shapes_);
+    }
     int64_t disk_min_tokens() const override { return 8192; }
 
     // ---- checkpoints: what does not rewind. On every card the GDN states and convolution histories, the n-gram
@@ -578,8 +619,9 @@ public:
             std::snprintf(buf, sizeof buf, " p2p_gbps=%.1f/%.1f p2p_us=%.1f/%.1f", l.gbps[0], l.gbps[1], l.us[0], l.us[1]);
             link = buf;
         }
-        return "kv=int8 window=" + std::to_string(kMaxRows) + " cards=" + std::to_string(n_) +
-               " session_mib=" + std::to_string(session_bytes(g_, ctx_) >> 20) + (df_ ? " drafter=dflash2" : "") + link;
+        const bool basin = lane_[0].b.basin.map != nullptr;
+        return (basin ? "kv=basinkv window=" : "kv=int8 window=") + std::to_string(kMaxRows) + " cards=" + std::to_string(n_) +
+               " session_mib=" + std::to_string(session_bytes(g_, ctx_, basin) >> 20) + (df_ ? " drafter=dflash2" : "") + link;
     }
 
 private:
@@ -729,6 +771,7 @@ private:
             PromptCard& pc = t.card[c];
             pc.stream = k.s;
             pc.gdn = b.gdn;
+            pc.basin = b.basin;
             pc.kq = b.kq;
             pc.vq = b.vq;
             pc.ks = b.ks;
@@ -1023,7 +1066,7 @@ private:
         qp.idx_q_norm = w.idx_q_norm;
         qp.eps = g.eps;
         qk::qsa_dec_q_post(qp, T, shapes_, rope_, s);
-        const qk::QsaAttnPools pools = pools_of(b, qi);
+        qk::QsaAttnPools pools = pools_of(b, qi);
         const qk::QsaIndexerBuffers x = indexer_of(b, qi);
         qk::QsaDecKvPost kp;
         kp.kcur = b.kcur;
@@ -1051,6 +1094,10 @@ private:
         // no active count: a replayed window's context grows past its capture's
         qk::qsa_block_scores(x.pooled, ID, x.dead, b.qidx, steps, T, d_.max_blocks, shapes_, b.scores, s, -1, true);
         qk::qsa_block_topk(b.scores, steps, T, d_.max_blocks, d_.cap, shapes_, b.sel, s, bound, b.topk_scratch);
+        if (b.basin.map) {
+            qk::basin_written(b.basin, qi, steps, T, s);
+            pools = qk::basin_gather(b.basin, qi, pools, b.sel, steps, (int) d_.cap, T, s);
+        }
         qk::qsa_dec_attn(b.qcur, pools, b.sel, steps, d_.cap, shapes_, b.attn_scr, b.attn, T, s, b.qfull, b.attn32, b.xq);
         bk::native_i8row_mmvq(w.o.codes, b.xq, b.bo, g.n_head * g.head_dim, N, T, s);
         exchange(c, T, parity);
@@ -1364,10 +1411,10 @@ private:
 
 }  // namespace
 
-uint64_t session_bytes(const Geometry& g, int64_t context) {
+uint64_t session_bytes(const Geometry& g, int64_t context, bool basin) {
     Bufs b;
     Carve c(nullptr);
-    lay(b, c, g, dims_of(g, context));
+    lay(b, c, g, dims_of(g, context), basin);
     return c.bytes();
 }
 

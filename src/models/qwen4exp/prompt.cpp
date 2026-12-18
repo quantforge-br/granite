@@ -667,6 +667,7 @@ private:
         kp.eps = g.eps;
         kp.part = 1;
         qk::qsa_dec_kv_post(kp, T, shapes, rope_, s);
+        if (sc.basin.map) qk::basin_written(sc.basin, qi, steps, T, s);
         const qk::QsaIndexerBuffers x = indexer_of(c, qi);
         qk::native_qsa_indexer_append_batch(b.raw, T, pos_ + r.off, 0, w.idx_k_norm, g.eps, x, shapes, d_.cells, rope_, s, grid);
         if (last) return;
@@ -707,7 +708,16 @@ private:
             qk::qsa_block_topk(b.scores, st0, n, stride, d_.cap, shapes, b.sel + t0 * d_.cap, s, active, b.topk_scratch);
         }
         // the slice's rows at once, eight neighbours over the union of their selections
-        qk::qsa_prompt_attn(b.qcur, b.qfull, pools, b.sel, steps, d_.cap, shapes, b.attn_scr, b.attn32, T, s);
+        const int prefix = slice_last[qk::kStepNKv];
+        for (int off = 0; off < T;) {
+            const int rows = sc.basin.map ? qk::basin_batch(T - off, prefix) : T;
+            const int32_t* selection = b.sel + off * d_.cap;
+            const int32_t* batch = steps + off * qk::kStepCount;
+            const auto view = sc.basin.map ? qk::basin_gather(sc.basin, qi, pools, selection, batch, (int) d_.cap, rows, s, prefix) : pools;
+            qk::qsa_prompt_attn(b.qcur + off * HD, b.qfull + off * Q, view, selection, batch, d_.cap, shapes,
+                                b.attn_scr, b.attn32 + off * HD, rows, s, T);
+            off += rows;
+        }
         i8::quantize(b.attn32, i8::In::F32, T, HD, HD, b.plane2, s);
         const i8::Segment out{w.o.codes, N, b.bo + (size_t) r.off * N, N, w.o.scales};
         i8::gemm_segmented(&out, 1, HD, b.plane2, T, i8::Epilogue::Store, s);

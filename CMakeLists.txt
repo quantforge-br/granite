@@ -212,6 +212,7 @@ endif()
 if(GRANITE_MODEL_QWEN4EXP)
 set(_q4k src/models/qwen4exp/kernels)
 add_library(qwen4exp_kernels STATIC
+  ${_q4k}/basinkv.cu
   ${_q4k}/hc_read.cu ${_q4k}/hc_prompt.cu ${_q4k}/bf16_gemm.cu ${_q4k}/gr.cu ${_q4k}/window_inputs.cu
   ${_q4k}/gdn_commit.cu
   ${_q4k}/native_qsa.cu ${_q4k}/native_rope.cu ${_q4k}/native_qsa_indexer.cu ${_q4k}/qsa_dec_fused.cu
@@ -230,9 +231,9 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
 target_include_directories(model_qwen4exp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
 target_link_libraries(model_qwen4exp PUBLIC model tokenizer engine_session qwen4exp_kernels i8_gemm window_gemm mmq kernels core ${_gpu_runtime_target})
 if(BUILD_TESTING)
-  foreach(_t hc hc_prompt bf16_gemm qsa ffn gdn)
+  foreach(_t hc hc_prompt bf16_gemm qsa ffn gdn basinkv)
     add_executable(qwen4exp_${_t}_parity ${_q4k}/${_t}_parity.cpp)
-    target_include_directories(qwen4exp_${_t}_parity PRIVATE ${_gpu_include_directories})
+    target_include_directories(qwen4exp_${_t}_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
     target_link_libraries(qwen4exp_${_t}_parity PRIVATE qwen4exp_kernels kernels ${_gpu_runtime_target})
     granite_gpu_test(NAME qwen4exp_${_t}_parity COMMAND qwen4exp_${_t}_parity)
     set_tests_properties(qwen4exp_${_t}_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)

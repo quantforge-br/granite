@@ -95,7 +95,23 @@ session's rings and scratch on the first card. The [prompt path](#prompts) takes
 drafter's tap) on one card, 0.52 and 0.45 on two. One RTX 3090 that drives no display holds 217,088 with `--spec 0` and
 151,552 with the drafter.
 
-`--kv` takes `int8` only, the form the attention kernels read.
+## Sparse KV offload
+
+The default `--kv int8` keeps K and V on the GPU. Use `--kv basinkv` to keep the same INT8 rows and FP16
+scales in pinned RAM. This native CUDA implementation of [BasinKV](https://github.com/zellige-ai/basinkv)
+uses the QSA indexer's selections in their original order. It needs no pack conversion or Python extension.
+It implements RAM offload only, without disk paging or further quantization.
+
+Each session on each card shares 32,768 four-token slots across the ten sparse layers. The GPU protects
+selected pages, evicts others with CLOCK and fetches missing pages over PCIe. Writes invalidate the
+affected slots, including partial pages rewritten after speculative decoding. Long prompts use smaller
+batches to bound the number of distinct pages.
+
+At 524,288 tokens the history takes 5,280 MiB of pinned RAM per session, split evenly across cards.
+The device cache including its page map takes 137.26 MiB on one card or 71.26 MiB per card on two,
+compared with 5,280 or 2,640 MiB respectively for resident K/V. The index and recurrent state stay on
+device. The n-gram table can use the freed space. PCIe transfers may reduce throughput, especially
+during long prefills. Session creation fails if the history cannot be pinned.
 
 ## Two cards
 

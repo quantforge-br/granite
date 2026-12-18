@@ -154,7 +154,8 @@ model::Result QwenModel::plan(const model::LoadRequest& req, core::LoadPlan& rea
     std::string err;
     const std::string& path = req.paths.front();
     if (!open_pack(path, pack_, err)) return fail(err);
-    if (!req.kv.empty() && req.kv != "int8") return fail("--kv " + req.kv + ": the attention caches are int8");
+    if (!req.kv.empty() && req.kv != "int8" && req.kv != "basinkv")
+        return fail("--kv " + req.kv + ": expected int8 or basinkv");
     flags_ = req;
     cudaGetDevice(&device_);
     const Geometry& g = pack_.geo;
@@ -228,7 +229,7 @@ model::Result QwenModel::plan(const model::LoadRequest& req, core::LoadPlan& rea
     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
     for (int c = 0; c < cards_; ++c) {
         const uint64_t drafter = c == 0 && drafter_ ? dflash2_session_bytes(*drafter_) : 0;
-        const uint64_t need = (session_bytes(card_geo_, want) + drafter) * n_sess + prompt_bytes(*this, c, want) + kCardSpare;
+        const uint64_t need = (session_bytes(card_geo_, want, req.kv == "basinkv") + drafter) * n_sess + prompt_bytes(*this, c, want) + kCardSpare;
         size_t free_b = 0, total_b = 0;
         cudaSetDevice(card_dev_[c]);
         cudaMemGetInfo(&free_b, &total_b);

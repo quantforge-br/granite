@@ -14,6 +14,7 @@
 #pragma once
 
 #include "models/qwen4exp/model.hpp"
+#include "granite/models/qwen4exp/kernels/basinkv.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -28,6 +29,7 @@ constexpr int kPromptChunk = 2048;
 
 /// A session's state on one card, as the prompt path reads and writes it.
 struct PromptCard {
+    kernels::BasinKV basin;
     void* stream = nullptr;
     float* gdn = nullptr;                   ///< [n_gdn][gdn_floats]
     int8_t *kq = nullptr, *vq = nullptr;    ///< [n_qsa][cells][kv heads][head_dim]
