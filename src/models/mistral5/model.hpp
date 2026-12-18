@@ -1,4 +1,5 @@
 #pragma once
+#include "models/mistral5/vision.hpp"
 #include "granite/model/adapter.hpp"
 #include "granite/core/loader.hpp"
 #include "models/mistral5/pack.hpp"
@@ -91,6 +92,7 @@ public:
     void* device_buf(uint64_t bytes);
 
     Pack pack_;
+    ImageEncoder encoder;
     model::ModelDesc desc_;
     std::vector<BlockWeights> blocks_;
     MtpWeights mtp_w_;

@@ -1,3 +1,4 @@
+#include "granite/platform/file.hpp"
 #include <cstring>
 #include "models/mistral5/model.hpp"
 #include "granite/log.hpp"
@@ -121,8 +122,8 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     const std::string& path = req.paths.front();
     if (!open_pack(path, pack_, err)) return {model::Status::Error, "mistral5: " + err};
 
-    if (req.sessions != 1 || req.peer_devices.size() != 1 || req.vision || req.spec > 1)
-        return {model::Status::Error, "mistral5 requires two GPUs, one session, text only and --spec 0"};
+    if (req.sessions != 1 || req.peer_devices.size() != 1 || req.spec > 1)
+        return {model::Status::Error, "mistral5 requires two GPUs, one session, and --spec 0"};
     ctx_ = req.max_context > 0 ? req.max_context : 32768;
     if (ctx_ > pack_.geo.context_length) return {model::Status::Error, "context exceeds model limit"};
     check(cudaGetDevice(&device_));
@@ -159,7 +160,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     const int file = reads.file(path);
     const int64_t E = g.n_embd, V = g.n_vocab;
 
-    // the token embedding: BF16 rows in mapped host memory, gathered by the card (in VRAM when host pinning fails)
+    // the token embedding: BF16 rows in mapped host memory, gathered by the card
     {
         const TensorRef* t = pack_.find("token_embd");
         if (!t || t->type != kTypeBF16 || t->bytes != (uint64_t) V * E * 2) return fail("token_embd is not BF16 [n_vocab][n_embd]");
@@ -223,6 +224,16 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         mtp_ = true;
 
     }
+    if (req.vision) {
+        if (!g.vision || !req.mmproj.empty()) return fail("vision requires the embedded Pixtral encoder");
+        if (req.spec>1) return fail("image input requires --spec 0");
+        struct File {
+            int fd;
+            ~File(){ if(fd>=0) platform::close_fd(fd); }
+        } f{platform::open_fd_utf8(path)};
+        if (f.fd<0 || !encoder.stage(pack_,f.fd,err)) return fail("vision: "+err);
+        log::info("granite mistral5","Pixtral: %zu MiB pinned, up to %zu MiB scratch",encoder.weights_bytes()>>20,encoder.region_bytes()>>20);
+    }
     place(reads, file, req.vram_reserve_mib);
     return {};
 } catch (const std::exception& e) { return {model::Status::Error,e.what()}; }
@@ -266,7 +277,7 @@ void Mistral5Model::place(core::LoadPlan& reads, int file, int reserve) {
         size_t free,total;
         check(cudaMemGetInfo(&free,&total));
         size_t need=(i ? 384 : 800)*MiB + std::max(reserve,256)*MiB;
-        if(!i) need+=ctx_*(672*(8+mtp_)+4*kChunk);
+        if(!i) need+=encoder.region_bytes()+ctx_*(672*(8+mtp_)+4*kChunk);
         if(free<=need) throw std::runtime_error("insufficient space for session and KV");
         budget[i]=free-need;
     }

@@ -11,6 +11,7 @@
 #include "granite/kernels/sampler.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <numeric>
 
@@ -141,13 +142,16 @@ class Session final:public model::ModelSession {
         relu2(ff,ff,n*up.rows,g.clamp,st);
         mx(down,ff,n,upd);
     }
-    void forward(const int* ids,int n,int head) {
+    void forward(const int* ids,int n,int head,const float* image=nullptr) {
         staging.resize(2*n);
         std::copy_n(ids,n,staging.begin());
         std::iota(staging.begin()+n,staging.end(),int(at));
         check(cudaMemcpyAsync(tokens,staging.data(),n*4,cudaMemcpyHostToDevice,st));
         check(cudaMemcpyAsync(pos,staging.data()+n,n*4,cudaMemcpyHostToDevice,st));
-        embed_streams(m.embd_dev_,tokens,n,E,streams,st);
+        if(image) {
+            check(cudaMemcpyAsync(xa,image,n*E*4,cudaMemcpyHostToDevice,st));
+            replicate_streams(xa,n,E,streams,st);
+        } else embed_streams(m.embd_dev_,tokens,n,E,streams,st);
         Ports pending{};
         bool dual=false;
         auto step=[&](StreamRead x,StreamRead y={}) {
@@ -224,6 +228,27 @@ public:
         if(at!=p)return {Status::Refused,"restore the recurrent state before changing position"};
         return {};
     }
+    Result encode_image(const uint8_t* data,size_t bytes,std::vector<float>& out,int& n,model::ImageGrid& grid) override try {
+        if(!m.encoder.staged())return {Status::Refused,"start mistral5 with --vision for images"};
+        check(cudaSetDevice(a.id));
+        grid={};
+        std::vector<float> brk(E),end(E);
+        for(int i=0;i<E;++i){
+            brk[i]=std::bit_cast<float>(uint32_t(m.embd_dev_[g.img_break*E+i])<<16);
+            end[i]=std::bit_cast<float>(uint32_t(m.embd_dev_[g.img_end*E+i])<<16);
+        }
+        std::string err;
+        if(!m.encoder.encode(data,bytes,brk.data(),end.data(),out,n,err))return {Status::Error,err};
+        return {};
+    } catch(const std::exception& e){return {Status::Error,e.what()};}
+    Result prefill_embeddings(const float* image,int n,int64_t p,model::ImageGrid) override try {
+        if(!image||!m.encoder.staged()||n<1||p<0||p>m.ctx_-n)return {Status::Refused,"invalid Pixtral input or context exhausted"};
+        const int zero=0;
+        if(auto z=begin(&zero,1,p);!z.ok())return z;
+        std::vector<int> pads(kChunk,g.img_token);
+        for(int i=0;i<n;i+=kChunk)forward(pads.data(),std::min(kChunk,n-i),0,image+i*E);
+        return {};
+    }catch(const std::exception& e){return {Status::Error,e.what()};}
     Result prefill_chunk(const model::PrefillRequest& r) override try {
         if(auto z=begin(r.tokens,r.n_tokens,r.pos);!z.ok())return z;
         for(int i=0;i<r.n_tokens;i+=kChunk){

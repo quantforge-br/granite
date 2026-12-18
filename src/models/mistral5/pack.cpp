@@ -123,7 +123,9 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         err = path + ": a Mistral 5 geometry this engine does not run";
         return false;
     }
-    if (g.vision && (g.v_width % 256 || g.v_heads <= 0 || g.v_width / g.v_heads != 128 || g.v_merge != 2)) {
+    if (g.vision && (g.v_width<=0 || g.v_width>8192 || g.v_ff<=0 || g.v_ff>32768 || g.v_layers<=0 || g.v_layers>64 ||
+        g.v_image<=0 || g.v_image>4096 || g.v_patch!=14 || g.img_break<0 || g.img_break>=g.n_vocab ||
+        g.img_end<0 || g.img_end>=g.n_vocab || g.v_width % 256 || g.v_heads <= 0 || g.v_width / g.v_heads != 128 || g.v_merge != 2)) {
         err = path + ": a vision tower this engine does not run";
         return false;
     }

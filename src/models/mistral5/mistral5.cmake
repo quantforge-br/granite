@@ -14,3 +14,10 @@ add_library(model_mistral5 STATIC ${_m5}/adapter.cpp ${_m5}/pack.cpp ${_m5}/mode
 target_include_directories(model_mistral5 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
   PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
 target_link_libraries(model_mistral5 PUBLIC model tokenizer engine_session mistral5_kernels kernels core ${_gpu_runtime_target})
+target_sources(model_mistral5 PRIVATE ${_m5}/vision.cpp)
+target_link_libraries(model_mistral5 PUBLIC vision_core ${_gpu_blas_target})
+if(BUILD_TESTING)
+  add_executable(mistral5_vision_test ${_m5}/vision_test.cpp)
+  target_link_libraries(mistral5_vision_test PRIVATE model_mistral5)
+  granite_cpu_test(NAME mistral5_vision_test COMMAND mistral5_vision_test)
+endif()
