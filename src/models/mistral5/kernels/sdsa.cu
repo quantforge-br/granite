@@ -161,34 +161,38 @@ __device__ __forceinline__ void mma_e4m3(float (&c)[4], const uint32_t (&a)[4], 
     }
 }
 
-// grid (key tiles, row groups): kScoreRows rows (kIdxHeads A rows each, row-major (row, head)) against kScoreKeys keys,
-// a warp kScoreRows / kScoreWarps rows. Every (row, head, key) dot is one row of A against one column of B over the same
-// four k steps, so a row's scores do not depend on the rows beside it.
+// Grid (key tiles, row groups): a WARPS-warp tile holds WARPS * 16 / kIdxHeads rows, each with kIdxHeads A rows,
+// against kScoreKeys keys. Every (row, head, key) dot is one row of A against one column of B over the same four k
+// steps, so a row's scores do not depend on the rows beside it.
 constexpr int kIdxHeads = 4;
-constexpr int kScoreKeys = 128, kScoreWarps = 8, kScoreRows = kScoreWarps * 16 / kIdxHeads;
+constexpr int kScoreKeys = 128;
+constexpr int kScoreOneWarpRows = 2;
+constexpr int kScoreTwoWarpRows = 6;
 constexpr int kScoreLd = kIdxDim + 16;   // smem bytes a row: 36 words, so a fragment's 32 loads hit 32 banks
-__global__ void __launch_bounds__(kScoreWarps * 32) idx_scores_kernel(const float* __restrict__ qf, const float* __restrict__ qw,
-                                                                      const int32_t* __restrict__ pos, int rows, int top_k,
-                                                                      const uint8_t* __restrict__ idx, int64_t cs,
-                                                                      float* __restrict__ scores, int64_t ld) {
+template <int WARPS>
+__global__ void __launch_bounds__(WARPS * 32) idx_scores_kernel(const float* __restrict__ qf, const float* __restrict__ qw,
+                                                                const int32_t* __restrict__ pos, int rows, int top_k,
+                                                                const uint8_t* __restrict__ idx, int64_t cs,
+                                                                float* __restrict__ scores, int64_t ld) {
+    constexpr int TILE_ROWS = WARPS * 16 / kIdxHeads;
     bk::pdl_wait();
-    const int r0 = blockIdx.y * kScoreRows, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int r0 = blockIdx.y * TILE_ROWS, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
     const int64_t key0 = (int64_t) blockIdx.x * kScoreKeys;
     __shared__ int64_t s_n;
     if (threadIdx.x == 0) {
         int64_t n = 0;   // the most keys a scored row of the group has
-        for (int i = 0; i < kScoreRows && r0 + i < rows; ++i) {
+        for (int i = 0; i < TILE_ROWS && r0 + i < rows; ++i) {
             const int64_t ni = (int64_t) pos[r0 + i] + 1;
             if (ni > top_k && ni > n) n = ni;
         }
         s_n = n;
     }
-    __shared__ __align__(16) uint8_t sa[kScoreRows * kIdxHeads][kScoreLd];
+    __shared__ __align__(16) uint8_t sa[TILE_ROWS * kIdxHeads][kScoreLd];
     __shared__ __align__(16) uint8_t sb[kScoreKeys][kScoreLd];
     __shared__ float sks[kScoreKeys];
     __syncthreads();
     if (key0 >= s_n) return;
-    for (int i = threadIdx.x; i < kScoreRows * kIdxHeads * kIdxDim / 4; i += kScoreWarps * 32) {
+    for (int i = threadIdx.x; i < TILE_ROWS * kIdxHeads * kIdxDim / 4; i += WARPS * 32) {
         const int ar = i / (kIdxDim / 4), c = i % (kIdxDim / 4);
         uint32_t w = 0;
         if (r0 + ar / kIdxHeads < rows) {
@@ -198,7 +202,7 @@ __global__ void __launch_bounds__(kScoreWarps * 32) idx_scores_kernel(const floa
         }
         *reinterpret_cast<uint32_t*>(&sa[ar][4 * c]) = w;
     }
-    for (int i = threadIdx.x; i < kScoreKeys * (kIdxDim / 4 + 1); i += kScoreWarps * 32) {
+    for (int i = threadIdx.x; i < kScoreKeys * (kIdxDim / 4 + 1); i += WARPS * 32) {
         const int kk = i / (kIdxDim / 4 + 1), c = i % (kIdxDim / 4 + 1);
         const int64_t key = key0 + kk;
         const uint32_t w = key < s_n ? *reinterpret_cast<const uint32_t*>(idx + (size_t) key * cs + 4 * c) : 0u;
@@ -255,7 +259,7 @@ __device__ __forceinline__ uint32_t order_key(float f) {
 // on it: each block takes the top_k of its chunk of the row, and one block takes the top_k of those candidates. A key
 // among the row's top_k is among the top_k of its own chunk, and the candidates stay in position order, so both ways give
 // the same keys in the same order.
-constexpr int kTopThreads = 1024;
+constexpr int kTopThreads = 512;
 constexpr int kTopChunkKeys = 32768;   // the keys of a chunk, at least
 constexpr int kTopMaxChunks = 64;
 
@@ -809,9 +813,18 @@ void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, 
                 int64_t max_keys, float* scores, int64_t ld, void* stream) {
     if (rows <= 0 || max_keys <= top_k) return;
     if (heads != kIdxHeads) throw std::runtime_error("mistral5 idx_scores: the indexer has 4 heads");
-    const dim3 grid((unsigned) ((max_keys + kScoreKeys - 1) / kScoreKeys), (unsigned) ((rows + kScoreRows - 1) / kScoreRows));
-    bk::launch_pdl(idx_scores_kernel, dim3(grid), dim3(kScoreWarps * 32), 0, (cudaStream_t) stream, qf, qw, pos, rows,
-        top_k, c.idx, idx_stride(c), scores, ld);
+    const int warps = rows <= kScoreOneWarpRows ? 1 : rows <= kScoreTwoWarpRows ? 2 : 4;
+    const int tile_rows = warps * 16 / kIdxHeads;
+    const dim3 grid((unsigned) ((max_keys + kScoreKeys - 1) / kScoreKeys), (unsigned) ((rows + tile_rows - 1) / tile_rows));
+    if (warps == 1)
+        bk::launch_pdl(idx_scores_kernel<1>, dim3(grid), dim3(32), 0, (cudaStream_t) stream, qf, qw, pos, rows, top_k,
+                       c.idx, idx_stride(c), scores, ld);
+    else if (warps == 2)
+        bk::launch_pdl(idx_scores_kernel<2>, dim3(grid), dim3(64), 0, (cudaStream_t) stream, qf, qw, pos, rows, top_k,
+                       c.idx, idx_stride(c), scores, ld);
+    else
+        bk::launch_pdl(idx_scores_kernel<4>, dim3(grid), dim3(128), 0, (cudaStream_t) stream, qf, qw, pos, rows, top_k,
+                       c.idx, idx_stride(c), scores, ld);
     check("idx_scores");
 }
 

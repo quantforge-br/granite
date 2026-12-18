@@ -655,12 +655,39 @@ void test_sdsa(KvFmt fmt) {
         float *b_qf = dev(rnd((size_t) BR * ih * kIdxDim, -1, 1, 47)), *b_qw = dev(rnd((size_t) BR * ih, 0, 1, 48));
         float* b_sc = zeros<float>((size_t) BR * BK);
         int32_t* b_sel = zeros<int32_t>((size_t) BR * 2048);
+        void* b_top = zeros<uint8_t>(idx_topk_scratch_bytes(BR, 2048, BK));
         float *b_q = dev(rnd((size_t) BR * heads * D, -1, 1, 49)), *b_o = zeros<float>((size_t) BR * heads * D);
         void* b_scr = zeros<uint8_t>(attn_scratch_bytes(BR, heads, 2048, BK));
         std::printf("bench idx_scores 2048 rows x 16384 keys: %.0f us\n",
                     time_us([&] { idx_scores(b_qf, b_qw, d_bp, BR, ih, 2048, bc, BK, b_sc, BK, nullptr); }, 3));
+        for (const int64_t PK : {16384, 65536}) {
+            const int PR = 256;
+            std::vector<int32_t> pp(PR, (int32_t) (PK - 1));
+            int32_t* d_pp = dev(pp);
+            float* d_pqf = dev(rnd((size_t) PR * ih * kIdxDim, -1, 1, (unsigned) (60 + PK / 16384)));
+            float* d_pqw = dev(rnd((size_t) PR * ih, 0, 1, (unsigned) (70 + PK / 16384)));
+            float* d_ps = zeros<float>((size_t) PR * PK);
+            uint8_t* d_pidx = zeros<uint8_t>((size_t) PK * kIdxRowBytes);
+            SdsaCache pc;
+            pc.kv = bc.kv;
+            pc.idx = d_pidx;
+            std::printf("bench idx_scores %d rows x %lld keys: %.0f us\n", PR, (long long) PK,
+                        time_us([&] { idx_scores(d_pqf, d_pqw, d_pp, PR, ih, 2048, pc, PK, d_ps, PK, nullptr); }, 3));
+            for (void* p : {(void*) d_pp, (void*) d_pqf, (void*) d_pqw, (void*) d_ps, (void*) d_pidx}) cudaFree(p);
+        }
         std::printf("bench idx_topk 2048 rows x 16384 keys: %.0f us\n",
-                    time_us([&] { idx_topk(b_sc, BK, d_bp, BR, 2048, BK, b_sel, nullptr, nullptr); }, 3));
+                    time_us([&] { idx_topk(b_sc, BK, d_bp, BR, 2048, BK, b_sel, b_top, nullptr); }, 3));
+        for (const int64_t PK : {16384, 65536}) {
+            const int PR = 256, PT = 2048;
+            std::vector<int32_t> pp(PR, (int32_t) (PK - 1));
+            int32_t* d_pp = dev(pp);
+            float* d_ps = zeros<float>((size_t) PR * PK);
+            int32_t* d_pout = zeros<int32_t>((size_t) PR * PT);
+            void* d_ptop = zeros<uint8_t>(idx_topk_scratch_bytes(PR, PT, PK));
+            std::printf("bench idx_topk %d rows x %lld keys: %.0f us\n", PR, (long long) PK,
+                        time_us([&] { idx_topk(d_ps, PK, d_pp, PR, PT, PK, d_pout, d_ptop, nullptr); }, 3));
+            for (void* p : {(void*) d_pp, (void*) d_ps, (void*) d_pout, d_ptop}) cudaFree(p);
+        }
         std::printf("bench sdsa_attend 2048 rows x 2048 keys x 16 heads: %.0f us\n",
                     time_us([&] { sdsa_attend(b_q, (int64_t) heads * D, d_bp, b_sel, BR, heads, 2048, scale, bc, BK, b_scr, b_o, nullptr); }, 3));
         for (const int dk : {1024, 2048}) {   // a decode window's row: the last position, its dk chosen keys
@@ -700,7 +727,7 @@ void test_sdsa(KvFmt fmt) {
         }
         for (void* p : {(void*) d_kw, (void*) d_kn, (void*) d_kb, (void*) d_iq, (void*) d_qf, (void*) d_qw, (void*) d_sc,
                         (void*) d_isel, (void*) bc.kv, (void*) bc.idx, (void*) d_bp, (void*) b_qf, (void*) b_qw,
-                        (void*) b_sc, (void*) b_sel, (void*) b_q, (void*) b_o, b_scr})
+                        (void*) b_sc, (void*) b_sel, b_top, (void*) b_q, (void*) b_o, b_scr})
             cudaFree(p);
     }
     for (void* p : {(void*) c.kv, (void*) c.idx, (void*) d_kv, (void*) d_pos, (void*) d_q, (void*) d_qp, (void*) d_sel, scr,
@@ -730,8 +757,9 @@ void test_topk_split() {
         int32_t *d_p1 = dev(p1), *d_pw = dev(pw);
         int32_t *d_a = zeros<int32_t>(top_k), *d_b = zeros<int32_t>((size_t) wide * top_k);
         void* scr = zeros<uint8_t>(idx_topk_scratch_bytes(1, top_k, LK));
+        void* scr_w = zeros<uint8_t>(idx_topk_scratch_bytes(wide, top_k, LK));
         idx_topk(d_s, 0, d_p1, 1, top_k, LK, d_a, scr, nullptr);
-        idx_topk(d_s, 0, d_pw, wide, top_k, LK, d_b, nullptr, nullptr);
+        idx_topk(d_s, 0, d_pw, wide, top_k, LK, d_b, scr_w, nullptr);
         cudaDeviceSynchronize();
         const auto a = host(d_a, (size_t) top_k), b = host(d_b, (size_t) wide * top_k);
         std::vector<int> k((size_t) cs.n);
@@ -743,7 +771,7 @@ void test_topk_split() {
         for (int r = 0; r < wide; ++r) one = one && std::equal(a.begin(), a.end(), b.begin() + (size_t) r * top_k);
         expect(std::equal(k.begin(), k.end(), a.begin()), (std::string("idx_topk over blocks matches the reference: ") + cs.name).c_str());
         expect(one, (std::string("idx_topk over blocks is the whole-row kernel's: ") + cs.name).c_str());
-        for (void* p : {(void*) d_s, (void*) d_p1, (void*) d_pw, (void*) d_a, (void*) d_b, scr}) cudaFree(p);
+        for (void* p : {(void*) d_s, (void*) d_p1, (void*) d_pw, (void*) d_a, (void*) d_b, scr, scr_w}) cudaFree(p);
     }
 }
 
