@@ -4,6 +4,8 @@
 // (ggml/src/ggml-cuda/vecdotq.cuh, dequantize.cuh, quantize.cu at llama.cpp commit
 // 3cf03257f219afbe7334045ff7c6a06ac68c627d; MIT, Copyright (c) 2023-2026 The ggml authors, see
 // THIRD_PARTY_LICENSES).  The block structs and codebook grids are granite/ggml/ggml_common.h.
+#include <stdexcept>
+#include <type_traits>
 #include "granite/kernels/iq_kernels.hpp"
 #include "granite/kernels/dp4a.hpp"
 #include "granite/kernels/packed_byte.hpp"
@@ -3558,6 +3560,52 @@ void grouped_impl(const NativeExpertLayout& L, const unsigned long long* grp_ptr
 }
 
 }  // namespace
+
+// A gateless expert's squared ReLU, then the q8_1 blocks: entry e's up rows [0, n_ff / 2) are in gate, the rest in up
+// (each [entries][n_ff / 2], the gate/up kernels run over the rows as two halves); h = relu(cap tanh(u / cap))^2 in fp32.
+
+__global__ void __launch_bounds__(256) relu2_q8_1_entries_kernel(const float* __restrict__ gate, const float* __restrict__ up,
+                                                                 const int32_t* __restrict__ grp_start,
+                                                                 const int32_t* __restrict__ n_groups, int n_ff, float cap,
+                                                                 block_q8_1* __restrict__ hq) {
+
+    const long long lo = (long long) grp_start[0] * n_ff, hi = (long long) grp_start[*n_groups] * n_ff;
+
+    const int half = n_ff / 2;
+    for (long long i = lo + (long long) blockIdx.x * blockDim.x + threadIdx.x; i < hi;
+         i += (long long) gridDim.x * blockDim.x) {
+        const long long e = i / n_ff;
+        const int c = (int) (i - e * n_ff);
+        const float u = c < half ? gate[e * half + c] : up[e * half + c - half];
+        const float r = fmaxf(cap * tanhf(u / cap), 0.0f);
+        q8_1_store(__fmul_rn(r, r), hq, i);
+    }
+}
+
+void native_gateless(const NativeExpertLayout& layout, const unsigned long long* ptr, const int32_t* start,
+                     const int32_t* ng, const int32_t* dst, const int32_t* tok, int groups, int entries,
+                     const void* xq, float* hidden, void* hq, float* out, float cap, void* stream) {
+    NativeExpertLayout up = layout, down = layout;
+    up.n_ff /= 2;
+    up.up_off = up.n_ff * up.gu_row;
+    down.down_off = layout.n_ff * layout.gu_row;
+    auto s = static_cast<cudaStream_t>(stream);
+    float* second = hidden + entries * up.n_ff;
+    auto* codes = static_cast<block_q8_1*>(hq);
+    const auto run = [&](auto type) {
+        constexpr int T = decltype(type)::value;
+        native_gu_multi_kernel<T><<<dim3(layout.n_ff / GU_ROWS, groups), 256, 0, s>>>(
+            ptr, start, ng, tok, static_cast<const block_q8_1*>(xq), up, hidden, second);
+        relu2_q8_1_entries_kernel<<<(entries * layout.n_ff + 255) / 256, 256, 0, s>>>(
+            hidden, second, start, ng, layout.n_ff, cap, codes);
+        native_down_multi_kernel<T><<<dim3(layout.n_embd / 8, groups), 256, 0, s>>>(
+            ptr, start, ng, dst, codes, down, out);
+    };
+    if (layout.gu_type == 39) run(std::integral_constant<int, 39>{});
+    else if (layout.gu_type == 18) run(std::integral_constant<int, 18>{});
+    else throw std::invalid_argument("unsupported gateless expert type");
+    check("native_gateless");
+}
 
 void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,

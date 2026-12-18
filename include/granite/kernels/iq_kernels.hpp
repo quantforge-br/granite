@@ -129,4 +129,8 @@ bool iq_mmvq_mma_available();
 /// Tensor-core launches so far in this process (tests: proof that the path ran).
 long iq_mmvq_mma_launches();
 
+/// [up | down] MXFP4 or IQ3_XXS, capped squared ReLU. Scratch holds entries * n_ff floats and q8_1 values.
+void native_gateless(const NativeExpertLayout& layout, const unsigned long long* ptr, const int32_t* start,
+                     const int32_t* ng, const int32_t* dst, const int32_t* tok, int groups, int entries,
+                     const void* xq, float* hidden, void* hq, float* out, float cap, void* stream);
 }  // namespace granite::kernels

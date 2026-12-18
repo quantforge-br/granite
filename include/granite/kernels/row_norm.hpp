@@ -14,4 +14,6 @@ void rms_norm_rows(const float* x, const float* w, int n_tokens, int n, float ep
 void hc_pre_rms_norm(const float* x, const float* pre, int pre_stride, const float* w, int n_tokens, int n, float eps,
                      float* cur, float* out, void* stream);
 
+void layernorm_rows(const float* x, const float* w, const float* b, int n_tokens, int n, float eps, float* out,
+                    void* stream);
 }  // namespace granite::kernels

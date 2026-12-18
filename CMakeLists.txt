@@ -209,6 +209,9 @@ if(BUILD_TESTING)
 endif()
 endif()
 
+if(GRANITE_MODEL_MISTRAL5)
+include(src/models/mistral5/mistral5.cmake)
+endif()
 if(GRANITE_MODEL_QWEN4EXP)
 set(_q4k src/models/qwen4exp/kernels)
 add_library(qwen4exp_kernels STATIC
@@ -335,6 +338,7 @@ target_link_libraries(granite-device PRIVATE core)
 add_library(kernels STATIC src/kernels/cuda/sampler.cu
                         src/kernels/cuda/logprobs.cu
                         src/kernels/cuda/elementwise.cu
+                        src/kernels/cuda/native_mmvq_mx.cu
                         src/kernels/cuda/native_mmvq.cu
                         src/kernels/cuda/native_bf16.cu
                         src/kernels/cuda/iq_kernels.cu
@@ -342,6 +346,7 @@ add_library(kernels STATIC src/kernels/cuda/sampler.cu
                         src/kernels/cuda/gqa_attn.cu
                         src/kernels/cuda/nvfp4_planes.cu
                         src/kernels/cuda/router.cu
+                        src/kernels/cuda/expert_plan.cu
                         src/kernels/cuda/row_norm.cu
                         src/kernels/cuda/gdn_window.cu
                         src/kernels/cuda/gdn_commit.cu
