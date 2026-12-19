@@ -49,7 +49,7 @@ struct Lane {
     Card* c = nullptr;
     cudaStream_t st = nullptr;
     float *h = nullptr, *upd = nullptr, *proj = nullptr, *q = nullptr, *att = nullptr, *og = nullptr, *gu = nullptr;
-    float *hh = nullptr, *amax = nullptr, *logits = nullptr, *inv_freq = nullptr, *part = nullptr;
+    float *hh = nullptr, *logits = nullptr, *inv_freq = nullptr, *part = nullptr;
     Act act_e, act_o, act_d;   // the inputs of the projections that read the residual, the heads and the hidden rows
     float* recv[2] = {};       // the other card's parts, by the exchange's parity
     int32_t* tokens = nullptr;
@@ -131,8 +131,7 @@ class Session final : public model::ModelSession {
             cell_attn(l.q, c, nh, at, n, l.part, l.att, l.st);
         }
         mark(l, kAttend);
-        gate_amax(l.att, l.proj + qd, ld, n, qd, l.c->index, l.og, l.amax, l.st);
-        quant_rows(l.og, l.amax, n, qd, l.act_o, l.st);
+        gate_quant(l.att, l.proj + qd, ld, n, qd, l.og, l.act_o, l.st);
         fq4_rows(w.attn_out, l.act_o, n, l.upd, 0, l.st);
         mark(l, kAttnOut);
         exchange(l, l.upd, (int64_t) n * E);
@@ -144,9 +143,8 @@ class Session final : public model::ModelSession {
         const LayerWeights& w = l.c->layers[(size_t) k];
         const float* next = k + 1 < g.n_layers ? l.c->layers[(size_t) k + 1].attn_norm : l.c->output_norm;
         fq4_rows(w.ffn_in, l.act_e, n, l.gu, 0, l.st);
-        swiglu_amax(l.gu, w.ffn_in.rows, n, hf, l.c->index, l.hh, l.amax, l.st);
+        swiglu_quant(l.gu, w.ffn_in.rows, n, hf, l.hh, l.act_d, l.st);
         mark(l, kFfnIn);
-        quant_rows(l.hh, l.amax, n, hf, l.act_d, l.st);
         fq4_rows(w.ffn_out, l.act_d, n, l.upd, 0, l.st);
         mark(l, kFfnOut);
         exchange(l, l.upd, (int64_t) n * E);
@@ -269,7 +267,6 @@ public:
             l.og = rows(qd);
             l.gu = rows(2 * hf);
             l.hh = rows(hf);
-            l.amax = rows(4);
             l.act_e = act(E);
             l.act_o = act(qd);
             l.act_d = act(hf);

@@ -183,20 +183,6 @@ __global__ void __launch_bounds__(kThreads) residual_norm_quant_kernel(float* __
     quant_token<false>([&](int i) { return hr[i] * r * gain[i]; }, E, scale, t, frag, nullptr, sum, scales, gsum);
 }
 
-__global__ void __launch_bounds__(kThreads) quant_rows_kernel(const float* __restrict__ x, const float* __restrict__ amax,
-                                                               int64_t T, int K, uint32_t* __restrict__ frag,
-                                                               float* __restrict__ sum, float* __restrict__ scales) {
-    __shared__ int gsum[kMaxGroups];
-    const int64_t t = blockIdx.x;
-    if (t >= T) {
-        pad_token(K, t, frag, sum, scales);
-        return;
-    }
-    const float* xr = x + (size_t) t * K;
-    const float scale = act_scale(fmaxf(amax[4 * t], amax[4 * t + 1]));
-    quant_token<false>([&](int i) { return xr[i]; }, K, scale, t, frag, nullptr, sum, scales, gsum);
-}
-
 // A 16-bit token's scale: its largest magnitude over 32767.
 __device__ __forceinline__ float wide_scale(float amax) { return fmaxf(amax / 32767.0f, 0x1p-60f); }
 
@@ -236,19 +222,18 @@ __global__ void __launch_bounds__(kThreads) swiglu_wide_kernel(const float* __re
     quant_token<true>(value, n, scale, t, frag, low, sum, scales, gsum);
 }
 
-// The token's largest magnitude in its card's slot, zero in the others.
-__device__ __forceinline__ void put_amax(float* amax, int64_t t, int card, float a) {
-    if (threadIdx.x == 0) {
-        float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-        (card ? v.y : v.x) = a;
-        reinterpret_cast<float4*>(amax)[t] = v;
-    }
-}
-
-__global__ void __launch_bounds__(kThreads) gate_amax_kernel(const float* __restrict__ att, const float* __restrict__ gate,
-                                                              int64_t ld, int n, int card, float* __restrict__ og,
-                                                              float* __restrict__ amax) {
+// A card's heads of the attention's output, a block a token: att * sigmoid(gate) into og, and those values rounded to
+// int8 by their largest magnitude.
+__global__ void __launch_bounds__(kThreads) gate_quant_kernel(const float* __restrict__ att, const float* __restrict__ gate,
+                                                               int64_t ld, int64_t T, int n, float* og,
+                                                               uint32_t* __restrict__ frag, float* __restrict__ sum,
+                                                               float* __restrict__ scales) {
+    __shared__ int gsum[kMaxGroups];
     const int64_t t = blockIdx.x;
+    if (t >= T) {
+        pad_token(n, t, frag, sum, scales);
+        return;
+    }
     const float* a = att + (size_t) t * n;
     const float* g = gate + (size_t) t * ld;
     float* o = og + (size_t) t * n;
@@ -258,12 +243,20 @@ __global__ void __launch_bounds__(kThreads) gate_amax_kernel(const float* __rest
         o[i] = v;
         am = fmaxf(am, fabsf(v));
     }
-    put_amax(amax, t, card, block_max(am));
+    const float scale = act_scale(block_max(am));
+    quant_token<false>([&](int i) { return o[i]; }, n, scale, t, frag, nullptr, sum, scales, gsum);
 }
 
-__global__ void __launch_bounds__(kThreads) swiglu_amax_kernel(const float* __restrict__ gu, int64_t ld, int n, int card,
-                                                                float* __restrict__ hh, float* __restrict__ amax) {
+// A card's hidden rows of the MLP, a block a token: silu(gate) * up into hh, and those values rounded as gate_quant's.
+__global__ void __launch_bounds__(kThreads) swiglu_quant_kernel(const float* __restrict__ gu, int64_t ld, int64_t T, int n,
+                                                                 float* hh, uint32_t* __restrict__ frag,
+                                                                 float* __restrict__ sum, float* __restrict__ scales) {
+    __shared__ int gsum[kMaxGroups];
     const int64_t t = blockIdx.x;
+    if (t >= T) {
+        pad_token(n, t, frag, sum, scales);
+        return;
+    }
     const float* g = gu + (size_t) t * ld;
     float* o = hh + (size_t) t * n;
     float am = 0.0f;
@@ -273,7 +266,8 @@ __global__ void __launch_bounds__(kThreads) swiglu_amax_kernel(const float* __re
         o[i] = v;
         am = fmaxf(am, fabsf(v));
     }
-    put_amax(amax, t, card, block_max(am));
+    const float scale = act_scale(block_max(am));
+    quant_token<false>([&](int i) { return o[i]; }, n, scale, t, frag, nullptr, sum, scales, gsum);
 }
 
 void need(bool ok, const char* what) {
@@ -299,14 +293,6 @@ void residual_norm_quant(float* h, const float* upd, const float* post_gain, flo
     check("residual_norm_quant");
 }
 
-void quant_rows(const float* x, const float* amax, int64_t T, int64_t K, const Act& act, void* stream) {
-    if (T <= 0) return;
-    need(K > 0 && K % kWGroup == 0 && K / kWGroup <= kMaxGroups, "quant_rows");
-    quant_rows_kernel<<<(unsigned) act_tokens(T), kThreads, 0, (cudaStream_t) stream>>>(x, amax, T, (int) K, act.frag, act.sum,
-                                                                                         act.scale);
-    check("quant_rows");
-}
-
 void wide_rows(const float* x, int64_t ld, int64_t T, int64_t K, const Act& act, void* stream) {
     if (T <= 0) return;
     need(K > 0 && K % kWGroup == 0 && K / kWGroup <= kMaxGroups && ld >= K && act.low, "wide_rows");
@@ -323,19 +309,21 @@ void swiglu_wide(const float* gu, int64_t ld, int64_t T, int64_t n, const Act& a
     check("swiglu_wide");
 }
 
-void gate_amax(const float* att, const float* gate, int64_t ld, int64_t T, int64_t n, int card, float* og, float* amax,
-               void* stream) {
+void gate_quant(const float* att, const float* gate, int64_t ld, int64_t T, int64_t n, float* og, const Act& act,
+                void* stream) {
     if (T <= 0) return;
-    need(n > 0 && ld >= n && (card == 0 || card == 1), "gate_amax");
-    gate_amax_kernel<<<(unsigned) T, kThreads, 0, (cudaStream_t) stream>>>(att, gate, ld, (int) n, card, og, amax);
-    check("gate_amax");
+    need(n > 0 && ld >= n && n % kWGroup == 0 && n / kWGroup <= kMaxGroups, "gate_quant");
+    gate_quant_kernel<<<(unsigned) act_tokens(T), kThreads, 0, (cudaStream_t) stream>>>(att, gate, ld, T, (int) n, og, act.frag,
+                                                                                         act.sum, act.scale);
+    check("gate_quant");
 }
 
-void swiglu_amax(const float* gu, int64_t ld, int64_t T, int64_t n, int card, float* hh, float* amax, void* stream) {
+void swiglu_quant(const float* gu, int64_t ld, int64_t T, int64_t n, float* hh, const Act& act, void* stream) {
     if (T <= 0) return;
-    need(n > 0 && ld >= 2 * n && (card == 0 || card == 1), "swiglu_amax");
-    swiglu_amax_kernel<<<(unsigned) T, kThreads, 0, (cudaStream_t) stream>>>(gu, ld, (int) n, card, hh, amax);
-    check("swiglu_amax");
+    need(n > 0 && ld >= 2 * n && n % kWGroup == 0 && n / kWGroup <= kMaxGroups, "swiglu_quant");
+    swiglu_quant_kernel<<<(unsigned) act_tokens(T), kThreads, 0, (cudaStream_t) stream>>>(gu, ld, T, (int) n, hh, act.frag,
+                                                                                           act.sum, act.scale);
+    check("swiglu_quant");
 }
 
 }  // namespace granite::models::muse_glimmer

@@ -2,13 +2,13 @@
 // (granite/models/muse_glimmer/kernels.hpp) against host references, the row independence every kernel promises (a
 // row's bits the same alone, in a window or in a chunk), and one microbench line each for the kernels a window and a
 // prompt chunk spend their time in:
-//   1. quant_rows against the same fp32 steps on the host (bitwise), its padding; fq4_rows against the host's integer
+//   1. gate_quant's rounding against the same fp32 steps on the host (bitwise), its padding; fq4_rows against the host's integer
 //      dots in the kernel's fp32 order (bitwise) and in FP64, its output stride, the head's soft cap
 //   2. embed_rows and residual_norm_quant against FP64, the int8 values within half a step of the reference
 //   3. attn_prepare: the heads' norm, scale and rotation against FP64; the ring's FP16 rows; the cells' codes within
 //      half a step of the reference with the scale and offset the recipe gives
 //   4. window_attn and cell_attn against FP64 attention over the rows the caches hold, across the ring's wrap
-//   5. gate_amax and swiglu_amax against FP64, the largest magnitude the exact one of the kernel's own values
+//   5. gate_quant and swiglu_quant against FP64, their int8 rows the host's rounding of the kernel's own values
 #include "granite/models/muse_glimmer/kernels.hpp"
 
 #include "granite/kernels/bf16_bits.hpp"
@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <stdexcept>
 #include <vector>
@@ -199,6 +200,16 @@ struct DevAct {
     }
 };
 
+// x's rows [T][K] rounded to int8 as a product's input: gate_quant under a gate that passes every value whole.
+void quant(const float* d_x, int64_t T, int64_t K, const Act& a) {
+    float* d_gate = dev(std::vector<float>((size_t) (T * K), std::numeric_limits<float>::infinity()));
+    float* d_og = zeros<float>((size_t) (T * K));
+    gate_quant(d_x, d_gate, K, T, K, d_og, a, nullptr);
+    cudaDeviceSynchronize();
+    cudaFree(d_gate);
+    cudaFree(d_og);
+}
+
 // ---- 1. the int8 rounding and the products ---------------------------------------------------------------------------
 void test_products() {
     const int64_t rows = 48, K = 512, ld = rows + 5;
@@ -210,17 +221,10 @@ void test_products() {
     m.rows = rows;
     m.K = K;
     for (const int64_t T : {1, 5, 8, 13, 16, 24, 32, 70}) {
-        std::vector<float> x = rnd((size_t) (T * K), -3, 3, 20 + (unsigned) T), amax((size_t) T * 4, 0.0f);
-        for (int64_t t = 0; t < T; ++t) {
-            float mx = 0;
-            for (int64_t k = 0; k < K; ++k) mx = std::max(mx, std::fabs(x[(size_t) (t * K + k)]));
-            // the two cards' halves: the larger of the slots is the row's
-            amax[(size_t) t * 4 + (t & 1)] = mx;
-            amax[(size_t) t * 4 + 1 - (t & 1)] = mx * 0.5f;
-        }
-        float *d_x = dev(x), *d_amax = dev(amax);
+        std::vector<float> x = rnd((size_t) (T * K), -3, 3, 20 + (unsigned) T);
+        float* d_x = dev(x);
         DevAct act(T, K);
-        quant_rows(d_x, d_amax, T, K, act.a, nullptr);
+        quant(d_x, T, K, act.a);
         const auto scales = host(act.a.scale, (size_t) act_tokens(T));
         const auto sums = host(act.a.sum, act_sum_bytes(T, K) / 4);
         std::vector<std::vector<int>> q((size_t) T);
@@ -245,8 +249,8 @@ void test_products() {
             const std::vector<int> z = act.values(t);
             pad_ok = pad_ok && scales[(size_t) t] == 0.0f && std::all_of(z.begin(), z.end(), [](int v) { return v == 0; });
         }
-        expect(quant_ok, "quant_rows: the int8 values, their sums and the scale are the host's");
-        expect(pad_ok, "quant_rows: the tokens past the call's are zero");
+        expect(quant_ok, "gate_quant: the int8 values, their sums and the scale are the host's");
+        expect(pad_ok, "gate_quant: the tokens past the call's are zero");
 
         float* d_y = zeros<float>((size_t) (T * ld));
         fq4_rows(m, act.a, T, d_y, ld, nullptr);
@@ -282,9 +286,8 @@ void test_products() {
         if (T > 1) {
             const int64_t t = T - 1;
             float* d_x1 = dev(std::vector<float>(x.begin() + (size_t) (t * K), x.begin() + (size_t) ((t + 1) * K)));
-            float* d_a1 = dev(std::vector<float>(amax.begin() + (size_t) t * 4, amax.begin() + (size_t) (t + 1) * 4));
             DevAct one(1, K);
-            quant_rows(d_x1, d_a1, 1, K, one.a, nullptr);
+            quant(d_x1, 1, K, one.a);
             float* d_y1 = zeros<float>((size_t) rows);
             fq4_rows(m, one.a, 1, d_y1, 0, nullptr);
             const auto y1 = host(d_y1, (size_t) rows);
@@ -704,37 +707,51 @@ void test_attention(int n_head, int window, int64_t cap, int64_t positions, cons
 
 // ---- 5. the gate and the SwiGLU ----------------------------------------------------------------------------------------
 void test_glue() {
-    const int64_t T = 9, n = 640, ld = 2 * n + 24;
+    const int64_t T = 9, n = 768, ld = 2 * n + 24;
     const std::vector<float> att = rnd((size_t) (T * n), -2, 2, 81), gate = rnd((size_t) (T * ld), -4, 4, 82);
-    for (const int card : {0, 1}) {
-        float *d_og = zeros<float>((size_t) (T * n)), *d_am = zeros<float>((size_t) T * 4);
-        gate_amax(dev(att), dev(gate), ld, T, n, card, d_og, d_am, nullptr);
-        const auto og = host(d_og, (size_t) (T * n));
-        const auto am = host(d_am, (size_t) T * 4);
-        float *d_hh = zeros<float>((size_t) (T * n)), *d_am2 = zeros<float>((size_t) T * 4);
-        swiglu_amax(dev(gate), ld, T, n, card, d_hh, d_am2, nullptr);
-        const auto hh = host(d_hh, (size_t) (T * n));
-        const auto am2 = host(d_am2, (size_t) T * 4);
-        std::vector<double> ref_og, ref_hh;
-        bool slots = true;
+    float *d_og = zeros<float>((size_t) (T * n)), *d_hh = zeros<float>((size_t) (T * n));
+    DevAct ao(T, n), ah(T, n);
+    gate_quant(dev(att), dev(gate), ld, T, n, d_og, ao.a, nullptr);
+    swiglu_quant(dev(gate), ld, T, n, d_hh, ah.a, nullptr);
+    const auto og = host(d_og, (size_t) (T * n)), hh = host(d_hh, (size_t) (T * n));
+    std::vector<double> ref_og, ref_hh;
+    for (int64_t t = 0; t < T; ++t)
+        for (int64_t i = 0; i < n; ++i) {
+            const double g = gate[(size_t) (t * ld + i)];
+            ref_og.push_back(att[(size_t) (t * n + i)] / (1.0 + std::exp(-g)));
+            ref_hh.push_back(g / (1.0 + std::exp(-g)) * gate[(size_t) (t * ld + n + i)]);
+        }
+    below(rel_err(og, ref_og, 1e-4), 1e-5, "gate_quant: the gated heads");
+    below(rel_err(hh, ref_hh, 1e-4), 1e-5, "swiglu_quant: the gated hidden rows");
+    // the int8 rows: the kernel's own values by their own largest magnitude
+    const auto rounded = [&](const DevAct& act, const std::vector<float>& v) {
+        const auto scales = host(act.a.scale, (size_t) act_tokens(T));
+        const auto sums = host(act.a.sum, act_sum_bytes(T, n) / 4);
+        bool ok = true;
         for (int64_t t = 0; t < T; ++t) {
-            float m1 = 0, m2 = 0;
-            for (int64_t i = 0; i < n; ++i) {
-                const double g = gate[(size_t) (t * ld + i)];
-                ref_og.push_back(att[(size_t) (t * n + i)] / (1.0 + std::exp(-g)));
-                ref_hh.push_back(g / (1.0 + std::exp(-g)) * gate[(size_t) (t * ld + n + i)]);
-                m1 = std::max(m1, std::fabs(og[(size_t) (t * n + i)]));
-                m2 = std::max(m2, std::fabs(hh[(size_t) (t * n + i)]));
-            }
-            for (int s = 0; s < 4; ++s) {
-                slots = slots && am[(size_t) t * 4 + (size_t) s] == (s == card ? m1 : 0.0f);
-                slots = slots && am2[(size_t) t * 4 + (size_t) s] == (s == card ? m2 : 0.0f);
+            const std::vector<int> q = act.values(t);
+            float mx = 0;
+            for (int64_t i = 0; i < n; ++i) mx = std::max(mx, std::fabs(v[(size_t) (t * n + i)]));
+            const float sc = act_scale(mx);
+            ok = ok && scales[(size_t) t] == sc;
+            for (int64_t g = 0; g < n / kWGroup; ++g) {
+                int s = 0;
+                for (int64_t i = g * kWGroup; i < (g + 1) * kWGroup; ++i) {
+                    const int want = (int) std::min(std::max(std::rint(v[(size_t) (t * n + i)] / sc), -127.0f), 127.0f);
+                    ok = ok && q[(size_t) i] == want;
+                    s += want;
+                }
+                ok = ok && act.sum(sums, t, g) == (float) s;
             }
         }
-        below(rel_err(og, ref_og, 1e-4), 1e-5, "gate_amax: the gated heads");
-        below(rel_err(hh, ref_hh, 1e-4), 1e-5, "swiglu_amax: the gated hidden rows");
-        expect(slots, "gate_amax and swiglu_amax: the row's largest magnitude in the card's slot, zero in the others");
-    }
+        for (int64_t t = T; t < act_tokens(T); ++t) {
+            const std::vector<int> z = act.values(t);
+            ok = ok && scales[(size_t) t] == 0.0f && std::all_of(z.begin(), z.end(), [](int x) { return x == 0; });
+        }
+        return ok;
+    };
+    expect(rounded(ao, og), "gate_quant: the row rounded to int8 by its own largest magnitude, zeros past the call's tokens");
+    expect(rounded(ah, hh), "swiglu_quant: the row rounded to int8 by its own largest magnitude, zeros past the call's tokens");
 }
 
 // ---- the kernels a window and a chunk spend their time in --------------------------------------------------------------
@@ -754,17 +771,13 @@ void bench() {
         for (const int64_t T : {1, 16, 2048}) {
             if (T > kRows && s.rows > 32768) continue;   // the head reads a window's rows only
             DevAct act(T, s.K);
-            float *d_x = dev(rnd((size_t) (T * s.K), -1, 1, 92)), *d_am = dev(std::vector<float>((size_t) T * 4, 1.0f));
+            float* d_x = dev(rnd((size_t) (T * s.K), -1, 1, 92));
             float* d_y = zeros<float>((size_t) (T * s.rows));
-            quant_rows(d_x, d_am, T, s.K, act.a, nullptr);
+            quant(d_x, T, s.K, act.a);
             const double us = time_us([&] { fq4_rows(m, act.a, T, d_y, 0, nullptr); }, T > kRows ? 5 : 50);
             std::printf("bench fq4_rows %-8s %6lld x %5lld  T=%-4lld %10.1f us  %7.1f Tops/s\n", s.name, (long long) s.rows,
                         (long long) s.K, (long long) T, us, 2.0 * (double) (T * s.rows * s.K) / us * 1e-6);
-            if (T == 16 || T == 2048)
-                std::printf("bench quant_rows %-8s K=%-5lld T=%-4lld %10.1f us\n", s.name, (long long) s.K, (long long) T,
-                            time_us([&] { quant_rows(d_x, d_am, T, s.K, act.a, nullptr); }, T > kRows ? 5 : 50));
             cudaFree(d_x);
-            cudaFree(d_am);
             cudaFree(d_y);
             cudaFree(act.a.frag);
             cudaFree(act.a.sum);
@@ -772,6 +785,20 @@ void bench() {
         }
         cudaFree(const_cast<uint32_t*>(m.w));
         cudaFree(const_cast<uint32_t*>(m.s));
+    }
+    // the rounding between a sublayer's two products: a card's heads and its half of the MLP's hidden rows
+    for (const int64_t T : {(int64_t) 1, (int64_t) kRows, (int64_t) kChunk}) {
+        const int64_t qd = 2048, hf = 9984;
+        float *d_att = dev(rnd((size_t) (T * qd), -1, 1, 96)), *d_gu = dev(rnd((size_t) (T * 2 * hf), -1, 1, 97));
+        float *d_og = zeros<float>((size_t) (T * qd)), *d_hh = zeros<float>((size_t) (T * hf));
+        DevAct ao(T, qd), ah(T, hf);
+        std::printf("bench gate_quant   n=%-5lld T=%-4lld %10.1f us\n", (long long) qd, (long long) T,
+                    time_us([&] { gate_quant(d_att, d_gu, 2 * hf, T, qd, d_og, ao.a, nullptr); }, T > kRows ? 5 : 50));
+        std::printf("bench swiglu_quant n=%-5lld T=%-4lld %10.1f us\n", (long long) hf, (long long) T,
+                    time_us([&] { swiglu_quant(d_gu, 2 * hf, T, hf, d_hh, ah.a, nullptr); }, T > kRows ? 5 : 50));
+        for (void* q : {(void*) d_att, (void*) d_gu, (void*) d_og, (void*) d_hh, (void*) ao.a.frag, (void*) ao.a.sum,
+                        (void*) ao.a.scale, (void*) ah.a.frag, (void*) ah.a.sum, (void*) ah.a.scale})
+            cudaFree(q);
     }
     // a drafter's block: its 16-bit products and its BF16 projections
     for (const Shape& s : {Shape{"ffn_in", 39936, 6656}, Shape{"ffn_out", 6656, 19968}, Shape{"head", 101024, 6656}}) {
@@ -783,17 +810,16 @@ void bench() {
         m.K = s.K;
         const bool wide = s.rows < 65536;   // the head reads int8 rows
         DevAct act(kRows, s.K, wide);
-        float *d_x = dev(rnd((size_t) (kRows * s.K), -1, 1, 94)), *d_am = dev(std::vector<float>((size_t) kRows * 4, 1.0f));
+        float* d_x = dev(rnd((size_t) (kRows * s.K), -1, 1, 94));
         float* d_y = zeros<float>((size_t) (kRows * s.rows));
         if (wide) wide_rows(d_x, s.K, kRows, s.K, act.a, nullptr);
-        else quant_rows(d_x, d_am, kRows, s.K, act.a, nullptr);
+        else quant(d_x, kRows, s.K, act.a);
         std::printf("bench fq4_rows %s %-8s %6lld x %5lld  T=%-4d %10.1f us\n", wide ? "16-bit" : "int8  ", s.name,
                     (long long) s.rows, (long long) s.K, kRows, time_us([&] { fq4_rows(m, act.a, kRows, d_y, 0, nullptr); }, 50));
         if (wide)
             std::printf("bench wide_rows K=%-5lld T=%-4d %10.1f us\n", (long long) s.K, kRows,
                         time_us([&] { wide_rows(d_x, s.K, kRows, s.K, act.a, nullptr); }, 50));
         cudaFree(d_x);
-        cudaFree(d_am);
         cudaFree(d_y);
         cudaFree(const_cast<uint32_t*>(m.w));
         cudaFree(const_cast<uint32_t*>(m.s));

@@ -65,10 +65,6 @@ void embed_rows(const uint8_t* codes, const uint16_t* scale, const uint16_t* off
 void residual_norm_quant(float* h, const float* upd, const float* post_gain, float post_eps, const float* gain, float eps,
                          int64_t T, int64_t E, const Act& act, void* stream);
 
-/// x's rows rounded to int8 by amax[t][0..1]'s larger value (a card's largest magnitude of its part of the token's row,
-/// in the card's slot).
-void quant_rows(const float* x, const float* amax, int64_t T, int64_t K, const Act& act, void* stream);
-
 /// x's rows (`ld` floats apart) rounded to 16 bits, each by its own largest magnitude over 32767, into a 16-bit `act`:
 /// the input of a product whose weights were trained over floating point rows.
 void wide_rows(const float* x, int64_t ld, int64_t T, int64_t K, const Act& act, void* stream);
@@ -117,11 +113,13 @@ void window_attn(const float* q, const WindowCache& c, int n_head, int64_t pos0,
 void cell_attn(const float* q, const CellCache& c, int n_head, int64_t pos0, int64_t T, float* scratch, float* out,
                void* stream);
 
-/// og[t][i] = att[t][i] * sigmoid(gate[t][i]) for i < n (gate's rows `ld` apart), and amax[t][4] = the row's largest
-/// magnitude in slot `card`, zero in the others: the two cards' slots summed give both.
-void gate_amax(const float* att, const float* gate, int64_t ld, int64_t T, int64_t n, int card, float* og, float* amax,
-               void* stream);
-/// hh[t][i] = silu(gu[t][i]) * gu[t][n + i] for i < n (gu's rows `ld` apart), and amax as gate_amax.
-void swiglu_amax(const float* gu, int64_t ld, int64_t T, int64_t n, int card, float* hh, float* amax, void* stream);
+/// A card's heads of the attention's output, a block a token: og[t][i] = att[t][i] * sigmoid(gate[t][i]) for i < n
+/// (gate's rows `ld` apart), and og's rows rounded to int8 into `act`, each by its own largest magnitude: the card's part
+/// of the token's row.
+void gate_quant(const float* att, const float* gate, int64_t ld, int64_t T, int64_t n, float* og, const Act& act,
+                void* stream);
+/// A card's hidden rows of the MLP: hh[t][i] = silu(gu[t][i]) * gu[t][n + i] for i < n (gu's rows `ld` apart), and hh's
+/// rows rounded as gate_quant's.
+void swiglu_quant(const float* gu, int64_t ld, int64_t T, int64_t n, float* hh, const Act& act, void* stream);
 
 }  // namespace granite::models::muse_glimmer
