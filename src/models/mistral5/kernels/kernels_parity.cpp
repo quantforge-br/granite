@@ -679,7 +679,7 @@ void test_sdsa(KvFmt fmt) {
             const int PR = 256, PT = 2048;
             std::vector<int32_t> pp(PR, (int32_t) (PK - 1));
             int32_t* d_pp = dev(pp);
-            float* d_ps = zeros<float>((size_t) PR * PK);
+            float* d_ps = dev(rnd((size_t) PR * PK, -1, 1, 55));
             int32_t* d_pout = zeros<int32_t>((size_t) PR * PT);
             void* d_ptop = zeros<uint8_t>(idx_topk_scratch_bytes(PR, PT, PK));
             std::printf("bench idx_topk %d rows x %lld keys: %.0f us\n", PR, (long long) PK,
@@ -695,8 +695,7 @@ void test_sdsa(KvFmt fmt) {
         }
         std::printf("bench sdsa_attend_rows 2048 rows x 2048 keys x 16 heads: %.0f us\n",
                     time_us([&] { sdsa_attend_rows(b_q, (int64_t) heads * D, d_bp, b_sel, BR, heads, 2048, scale, bc, b_o, nullptr); }, 3));
-        {   // a decode window at a long context: its rows are the last positions of 131,072 keys
-            const int64_t LK = 131072;
+        for (const int64_t LK : {16384, 65536}) {   // a decode window at a long context: its rows are the last positions
             const int jh = 4;
             SdsaCache lc;
             lc.kv = zeros<uint8_t>((size_t) LK * kv_row_bytes(KvFmt::Fp8));
@@ -713,7 +712,8 @@ void test_sdsa(KvFmt fmt) {
                 float *l_q = dev(rnd((size_t) LR * heads * D, -1, 1, 54)), *l_o = zeros<float>((size_t) LR * heads * D);
                 void* l_scr = zeros<uint8_t>(attn_scratch_bytes(LR, heads, 2048, LK));
                 void* l_top = zeros<uint8_t>(idx_topk_scratch_bytes(LR, 2048, LK));
-                std::printf("bench decode %2d rows x 131072 keys: idx_scores %.0f us, idx_topk %.0f us, sdsa_attend %.0f us\n", LR,
+                std::printf("bench decode %2d rows x %6lld keys: idx_scores %.0f us, idx_topk %.0f us, sdsa_attend %.0f us\n", LR,
+                            (long long) LK,
                             time_us([&] { idx_scores(l_qf, l_qw, d_lp, LR, jh, 2048, lc, LK, l_sc, LK, nullptr); }, 10),
                             time_us([&] { idx_topk(l_sc, LK, d_lp, LR, 2048, LK, l_sel, l_top, nullptr); }, 10),
                             time_us([&] { sdsa_attend(l_q, (int64_t) heads * D, d_lp, d_ls, LR, heads, 2048, scale, lc, LK, l_scr, l_o, nullptr); }, 10));
