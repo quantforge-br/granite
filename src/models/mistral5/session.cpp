@@ -95,7 +95,7 @@ struct Lane {
     Experts ex;
     float *streams,*xa,*upd,*routed,*ff,*proj,*conv,*ab,*go;
     uint16_t *xab,*xrb,*xfb,*ffb,*hnb,*gnb;   // the products' activations their producers leave as BF16
-    float *states,*cst,*kw,*xln,*iq,*qf,*qw,*scores,*att,*rw,*rlog,*latw,*latn,*logits;
+    float *states,*cst,*kw,*xln,*iq,*qf,*qw,*scores,*att,*rw,*rlog,*latn,*logits;
     float* recv[2];   // the other card's parts, by the exchange's parity
     int *sel,*tokens,*pos;
     std::vector<SdsaCache> caches;
@@ -199,7 +199,9 @@ class Session final:public model::ModelSession {
         mx(l,w.out,b16(l,l.att,(int64_t)n*w.out.K),n,l.upd);
         mark(l,kMixOut);
     }
-    // The card's part of the chosen experts' weighted latent sum.
+    // The card's part of the chosen experts' weighted latent sum, behind the rows' updates: the shared expert's
+    // exchange carries both.
+    float* latent(Lane& l,int n){return l.upd+(size_t)n*E;}
     void route(Lane& l,const MoeWeights& w,int n) {
         bk::RouterArgs ra{NE,E,K,g.routed_scale,bk::RouterGate::Sigmoid};
         bf(l,w.router,l.xrb,n,l.rlog);
@@ -207,12 +209,11 @@ class Session final:public model::ModelSession {
         bf(l,w.lat_down,l.xrb,n,l.ex.lat);
         mark(l,kRouter);
         l.ex.run(*l.c,w.layer,m.pack_.experts[w.layer].gu_type,n,g.clamp,m.tp_);
-        latent_sum(l.ex.out,l.rw,n,K,L,l.latw,l.st);
+        latent_sum(l.ex.out,l.rw,n,K,L,latent(l,n),l.st);
         mark(l,kExperts);
     }
     void finish(Lane& l,const MoeWeights& w,int n) {
-        exchange(l,l.latw,(int64_t)n*L);
-        bk::rms_norm_rows(l.latw,w.lat_norm,n,L,g.rms_eps,l.latn,l.st);
+        bk::rms_norm_rows(latent(l,n),w.lat_norm,n,L,g.rms_eps,l.latn,l.st);
         bf(l,w.lat_up,b16(l,l.latn,(int64_t)n*L),n,l.routed);
         mark(l,kCombine);
     }
@@ -281,7 +282,7 @@ class Session final:public model::ModelSession {
                 const auto& w=l.c->blocks[k];
                 step(l,{w.ffn.read,w.ffn_norm,nullptr,l.xfb});
                 mlp(l,w.moe.sh_up,w.moe.sh_down,n);
-                exchange(l,l.upd,(int64_t)n*E);
+                exchange(l,l.upd,(int64_t)n*(E+L));
                 finish(l,w.moe,n);
             });
             pending={k,true,true};
@@ -354,14 +355,14 @@ public:
         each([&](Lane& l) {
             Card& c=*l.c;
             l.ex.init(c);
-            l.streams=l.rows(kStreams*E);l.xa=l.rows(E);l.upd=l.rows(E);l.routed=l.rows(E);
+            l.streams=l.rows(kStreams*E);l.xa=l.rows(E);l.upd=l.rows(E+L);l.routed=l.rows(E);
             l.ff=l.rows(ffw);l.proj=l.rows(projw);l.conv=l.rows(gs.conv_cols());
             l.ab=l.rows(gs.heads*(1+gs.n));l.go=l.rows(gs.out_cols());
             l.xab=l.halves(E);l.xrb=l.halves(E);l.xfb=l.halves(E);l.hnb=l.halves(E);
             l.ffb=l.halves(ffw);l.gnb=l.halves(gs.out_cols());
             l.kw=l.rows(144);l.xln=l.rows(E);l.iq=l.rows(512);l.qf=l.rows(512);l.qw=l.rows(4);l.scores=l.rows(m.ctx_);
-            l.att=l.rows(nh*g.head_dim);l.rw=l.rows(K);l.rlog=l.rows(NE);l.latw=l.rows(L);l.latn=l.rows(L);
-            for(auto& r:l.recv) r=l.rows(E);
+            l.att=l.rows(nh*g.head_dim);l.rw=l.rows(K);l.rlog=l.rows(NE);l.latn=l.rows(L);
+            for(auto& r:l.recv) r=l.rows(E+L);
             l.sel=(int*)c.alloc((size_t)kChunk*g.top_k*4);l.tokens=(int*)c.alloc(kChunk*4);l.pos=(int*)c.alloc(kChunk*4);
             l.top_scr=c.alloc(idx_topk_scratch_bytes(kChunk,g.top_k,m.ctx_));
             l.att_scr=c.alloc(attn_scratch_bytes(kRows,nh,g.top_k,m.ctx_));
