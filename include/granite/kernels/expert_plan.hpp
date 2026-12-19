@@ -9,7 +9,7 @@
 namespace granite::kernels {
 
 constexpr int kPlanAhead = 8;   ///< the groups of a call moe_plan records (rec_blobs, rec_n) for a read-ahead
-constexpr int kPlanMaxPairs = 4096;   ///< the (row, slot) pairs one moe_plan call takes at most
+constexpr int kPlanMaxPairs = 12288;   ///< the (row, slot) pairs one moe_plan call takes at most
 
 /// The grouped expert kernel's plan from the router's choices: group g is an expert on the card (its blob at blobs[e], a
 /// device address; 0 when it is not on the card) and its entries are the (row, slot) pairs that chose it, in row order;
