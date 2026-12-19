@@ -1,7 +1,7 @@
 #pragma once
-// src/kernels/cuda/mx_mma.cuh - the exact operand conversion and the k16 tensor-core product of native_mmvq_mx.cu's dense
-// MXFP8 rows: E4M3 codes times their block's power-of-two scale as bf16 pairs (four significant bits, an fp32
-// exponent: every finite code is exact), against bf16 activations with fp32 accumulation.
+// granite/kernels/mx_mma.cuh - E4M3 codes as exact BF16 operands and the k16 tensor-core product with fp32
+// accumulation: a code times its block's power-of-two scale has four significant bits and an fp32 exponent, so every
+// finite code is exact.
 
 #include <cstdint>
 
@@ -36,13 +36,16 @@ __device__ __forceinline__ uint32_t e4m3x2_bf16x2(uint32_t w, MxScale sc) {
     return (((normal & ~mask) | (small & mask)) | sign) & sc.keep;
 }
 
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+/// Two fp32 values that a BF16 holds exactly, as a BF16 pair (x the lower half).
+__device__ __forceinline__ uint32_t bf16x2(float x, float y) {
+    return (__float_as_uint(x) >> 16) | (__float_as_uint(y) & 0xFFFF0000u);
+}
+
 /// d = a b + c on mma.m16n8k16 with bf16 operands and fp32 accumulation.
 __device__ __forceinline__ void mma_bf16_k16(float (&d)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1, const float (&c)[4]) {
     asm("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};\n"
         : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3])
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "f"(c[0]), "f"(c[1]), "f"(c[2]), "f"(c[3]));
 }
-#endif
 
 }  // namespace granite::kernels::mxmma

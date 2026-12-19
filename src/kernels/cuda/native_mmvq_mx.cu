@@ -8,8 +8,9 @@
 // takes share the weights it converts and nothing else, so every output is bitwise identical across column counts: a
 // window's row and a prompt chunk's rows get the same bits.
 #include "granite/kernels/native_mmvq.hpp"
+
+#include "granite/kernels/mx_mma.cuh"
 #include "granite/kernels/pdl.hpp"
-#include "mx_mma.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
