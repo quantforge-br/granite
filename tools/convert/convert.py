@@ -1,11 +1,15 @@
 """Build the single .granite model file from a safetensors checkpoint.
 
-    python3 tools/convert/convert.py --checkpoint INKLING2_DIR --out MODEL.granite [--name NAME] [--workers N] [--force]
+    python3 tools/convert/convert.py --checkpoint DIR --out MODEL.granite [--name NAME] [--workers N] [--force]
 
 From Thinking Machines' Inkling 2 Mini release (tools/convert/checkpoint_inkling2.py)
   --checkpoint DIR   a checkpoint of model type inkling2_loop: the release's safetensors (the model and its DSpark
                      drafter), config.json, hf_quant_config.json, the tokenizer files and the chat template. Everything
                      comes from DIR
+
+From Meta's Muse Glimmer 1.5 INT4 release (tools/convert/checkpoint_muse_glimmer.py)
+  --checkpoint DIR   a checkpoint of model type muse_glimmer: the release's packed safetensors, config.json,
+                     qat_quantization_spec.json, the tokenizer files and the chat template
 
 Options
   --name NAME        the model's name, reported by the server
@@ -89,8 +93,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", help="the .granite file to write")
     ap.add_argument("--name")
-    ap.add_argument("--checkpoint", metavar="DIR", help="an Inkling 2 safetensors checkpoint (inkling2_loop): a whole inkling2 pack")
-    ap.add_argument("--workers", type=int, default=16, help="converter processes")
+    ap.add_argument("--checkpoint", metavar="DIR", help="a safetensors checkpoint (inkling2_loop or muse_glimmer): a whole pack")
+    ap.add_argument("--workers", type=int, default=16, help="converter processes (inkling2_loop)")
     ap.add_argument("--force", action="store_true", help="overwrite --out")
     a = ap.parse_args()
     if not a.out:
@@ -100,8 +104,13 @@ def main():
     if not Path(a.checkpoint).is_dir():
         ap.error(f"missing input: {a.checkpoint}")
     model_type = checkpoint_model_type(Path(a.checkpoint))
+    if model_type == "muse_glimmer":
+        import checkpoint_muse_glimmer as M
+        M.build(a, Job, fingerprint, die)
+        return
     if model_type != "inkling2_loop":
-        ap.error(f"{a.checkpoint}: model type {model_type!r}; --checkpoint takes an Inkling 2 checkpoint (inkling2_loop)")
+        ap.error(f"{a.checkpoint}: model type {model_type!r}; --checkpoint takes an Inkling 2 (inkling2_loop) or a Muse "
+                 "Glimmer (muse_glimmer) checkpoint")
     import checkpoint_inkling2 as I
     I.build(a, Job, fingerprint, die)
 

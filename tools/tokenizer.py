@@ -66,11 +66,12 @@ MISTRAL5_PATTERNS = [
     r"|\s+(?!\S)"
     r"|\s+",
 ]
-PRE_PATTERNS = {"inkling2": INKLING2_PATTERNS, "mistral5": MISTRAL5_PATTERNS}
-PRE_SOURCES = {"inkling2": "GPT4O", "mistral5": "TEKKEN"}
+# `muse_glimmer` (Muse Glimmer 1.5): the same o200k split.
+PRE_PATTERNS = {"inkling2": INKLING2_PATTERNS, "mistral5": MISTRAL5_PATTERNS, "muse_glimmer": INKLING2_PATTERNS}
+PRE_SOURCES = {"inkling2": "GPT4O", "mistral5": "TEKKEN", "muse_glimmer": "GPT4O"}
 # pre-tokenizers whose checkpoint sets Hugging Face BPE's ignore_merges: a piece that is a vocabulary entry is that token
 # (llama.cpp sets ignore_merges for the same pre-types)
-IGNORE_MERGES = {"inkling2", "mistral5"}
+IGNORE_MERGES = {"inkling2", "mistral5", "muse_glimmer"}
 
 
 class Tokenizer:
