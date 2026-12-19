@@ -198,8 +198,12 @@ class Session final:public model::ModelSession {
         kv_store(l.proj+qd,l.proj+qd+g.head_dim,ld,l.pos,n,c,l.st);
         idx_prepare(l.iq,l.kw,w.idx_kw.rows,w.k_norm,w.k_norm_b,g.idx_eps,l.pos,n,g.idx_heads,
                     1.f/std::sqrt(float(g.idx_dim*g.idx_heads)),c,l.qf,l.qw,l.st);
-        idx_scores(l.qf,l.qw,l.pos,n,g.idx_heads,g.top_k,c,keys,l.scores,keys,l.st);
-        idx_topk(l.scores,keys,l.pos,n,g.top_k,keys,l.sel,l.top_scr,l.st);
+        const int slice=(int)std::min<int64_t>(n,kChunk*kScoreKeys/std::max(keys,1)), qd_idx=g.idx_heads*kIdxDim;
+        for(int r=0;r<n;r+=slice) {   // rows whose scores over every key fit the scratch
+            const int rows=std::min(slice,n-r);
+            idx_scores(l.qf+(size_t)r*qd_idx,l.qw+(size_t)r*g.idx_heads,l.pos+r,rows,g.idx_heads,g.top_k,c,keys,l.scores,keys,l.st);
+            idx_topk(l.scores,keys,l.pos+r,rows,g.top_k,keys,l.sel+(size_t)r*g.top_k,l.top_scr,l.st);
+        }
         mark(l,kIdx);
         if(n<=kRows) sdsa_attend(l.proj,ld,l.pos,l.sel,n,nh,g.top_k,1.f/16,c,keys,l.att_scr,l.att,l.st);
         else sdsa_attend_rows(l.proj,ld,l.pos,l.sel,n,nh,g.top_k,1.f/16,c,l.att,l.st);
@@ -368,7 +372,7 @@ public:
             l.ab=l.rows(gs.heads*(1+gs.n));l.go=l.rows(gs.out_cols());
             l.xab=l.halves(E);l.xrb=l.halves(E);l.xfb=l.halves(E);l.hnb=l.halves(E);
             l.ffb=l.halves(ffw);l.gnb=l.halves(gs.out_cols());
-            l.kw=l.rows(144);l.xln=l.rows(E);l.iq=l.rows(512);l.qf=l.rows(512);l.qw=l.rows(4);l.scores=l.rows(m.ctx_);
+            l.kw=l.rows(144);l.xln=l.rows(E);l.iq=l.rows(512);l.qf=l.rows(512);l.qw=l.rows(4);l.scores=l.rows((int)std::min(m.ctx_,kScoreKeys));
             l.att=l.rows(nh*g.head_dim);l.rw=l.rows(K);l.rlog=l.rows(NE);l.latn=l.rows(L);
             for(auto& r:l.recv) r=(float*)l.halves(E+L);
             l.sel=(int*)c.alloc((size_t)kChunk*g.top_k*4);l.tokens=(int*)c.alloc(kChunk*4);l.pos=(int*)c.alloc(kChunk*4);
