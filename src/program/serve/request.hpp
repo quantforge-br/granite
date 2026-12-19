@@ -39,6 +39,7 @@ protected:
     long long req_score{};
     int req_score_top{};
     int req_clip{};
+    int req_opening{};    // opening=ID: the token the reply most likely starts with (-1: none)
     int req_logprobs{};   // logprobs=K: a P line ahead of every sent pick, with the K likeliest tokens (-1: off)
     std::vector<float> req_bias{};
     std::string emb_path{};
@@ -87,6 +88,7 @@ protected:
     std::vector<int32_t> window{};
     std::vector<int32_t> outv{};
     bool first_window{};
+    bool guessed{};   // the window ends with a guess of the reply's first token (req_opening)
     int hist_n{};
     int64_t p{};
     int32_t x{};
@@ -151,7 +153,8 @@ protected:
     virtual void limit_parts() {}
     virtual void prompt_parts_begin() {}
     virtual Flow read_to(int64_t to) = 0;
-    /// The prompt's last rows the first window may hold with the last prompt token (ModelSession::prompt_tail_rows).
+    /// The prompt's last rows the first window may hold with the last prompt token (ModelSession::prompt_tail_rows),
+    /// less the row of a guess of the reply's first token.
     virtual int tail_rows() const { return 1; }
     virtual Flow prompt_end() { return Flow::proceed; }
     /// A template whose turn token opens the user's turn: the turn's checkpoint sits before the prompt's last token.

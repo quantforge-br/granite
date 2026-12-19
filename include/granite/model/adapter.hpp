@@ -110,6 +110,9 @@ struct DecodeRequest {
     /// Rows 1 .. n_tokens-1 are the drafts the session's own drafter left last (draft_end), in order. A sampled window may
     /// then keep each by the drafter's proposal (speculative sampling) instead of comparing it with its own draw.
     bool drawn_drafts = false;
+    /// The window's last row is a guess of the pick before it (ModelSession::takes_guess): the conversation goes on either
+    /// after the window or at that row's position, which drops the row.
+    bool guess = false;
 };
 
 struct PrefillRequest {
@@ -160,6 +163,9 @@ public:
     /// The prompt's last rows the first decode window may hold, the last prompt token among them. 1: every row before
     /// that token goes through prefill_chunk.
     virtual int prompt_tail_rows() const { return 1; }
+    /// Whether the first decode window may end with a guess of the reply's first token (DecodeRequest::guess), one of
+    /// its prompt_tail_rows(): a right guess gives the reply's second token in the prompt's own pass.
+    virtual bool takes_guess() const { return false; }
     /// Whether the engine may fill a window with prompt-lookup drafts (CommonOptions::suffix_draft) in place of the
     /// drafter's: any window's rows are verified the same way, so only speed changes.
     virtual bool copy_drafts() const { return false; }

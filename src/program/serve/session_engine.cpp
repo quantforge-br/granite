@@ -498,7 +498,8 @@ public:
         d.tokens = window.data();
         d.n_tokens = T;
         d.pos = p;
-        d.drawn_drafts = own_drafts_ && e0 == 0 && ppl == nullptr && T > 1;
+        d.drawn_drafts = own_drafts_ && e0 == 0 && ppl == nullptr && T > 1 && !guessed;
+        d.guess = guessed;
         (T > 1 ? d.row_tokens : d.next_token) = outv.data();
         d.sampling = &req_sp;
         d.history = hist_n > 0 ? history_.data() : nullptr;
@@ -510,6 +511,7 @@ public:
         return r.ok();
     }
     bool take_held(int) { return false; }
+    bool takes_guess() const { return rt_.session().takes_guess(); }
     bool window_failed() const { return false; }
     const char* window_error() const { return error_.c_str(); }
     void relax_note_forced(int) {}
@@ -605,7 +607,10 @@ private:
         return Flow::proceed;
     }
     Flow read_to(int64_t to) override;
-    int tail_rows() const override { return in_slot || ppl != nullptr ? 1 : rt_.session().prompt_tail_rows(); }
+    int tail_rows() const override {
+        if (in_slot || ppl != nullptr) return 1;
+        return rt_.session().prompt_tail_rows() - (req_opening >= 0 && rt_.session().takes_guess() ? 1 : 0);
+    }
     Flow slot_bind() override { rt_.set_active(slot_b); return Flow::proceed; }
     // a slot's prompt lookup history: the conversation, then the token its first window feeds
     void slot_init(BSlot& sl) override {
