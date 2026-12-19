@@ -4,6 +4,7 @@ from __future__ import annotations
 import collections
 import contextlib
 import ctypes
+import functools
 import inspect
 import subprocess
 import threading
@@ -15,6 +16,7 @@ from serve import canary
 from serve.engine.errors import EngineDied, EngineError, EngineSilent, EngineStartError, EngineStarting, EngineStuck, GpuBusy, ModelBusy, WakeBlocked
 from serve.engine.console import engine_facts, hardware_view
 from serve.engine.mock import Engine
+from serve.engine.process import AHEAD_KEY, OPENING_KEY
 from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY
 from serve.frontend import (LITERAL_TAGS, ChatTemplate, Event, effort_kwargs, images_of, mark_think_literals, media_of,
                             unmark_think_literals)
@@ -105,6 +107,8 @@ class Service:
         self.dialect = dialect or dialect_for(None)      # how this model's prompts and replies are written
         self.literals = self.dialect.literal_tags(control_literals(tokenizer))   # control texts that stay text inside a message
         self.marks = self._control_marks()            # control token id -> the mark the reply parser reads it by
+        self.opening = self._opening_id()             # the token a thinking reply starts with, or None
+        self.ahead = self._ahead_ids()                # the tokens a next prompt goes on with after a reply, or none
         self.fit_max_tokens = fit_max_tokens          # clamp the output cap instead of a 400
         self.video_max_tokens = video_max_tokens      # one video's merged tokens over all its groups
         self.grammar = grammar                        # the `grammar` option: every tool or JSON request gets one
@@ -954,6 +958,17 @@ class Service:
             marks[ids[0]] = LITERAL_TAGS[tag]
         return marks
 
+    def _opening_id(self) -> int | None:
+        """The id of the dialect's reply_opening, when the tokenizer has it as one token."""
+        tag = self.dialect.reply_opening
+        ids = self.tok.encode(tag, parse_special=True) if tag else []
+        return ids[0] if len(ids) == 1 else None
+
+    def _ahead_ids(self) -> tuple[int, ...]:
+        """The ids of the dialect's next_turn, when the tokenizer has each as one token."""
+        ids = [self.tok.encode(tag, parse_special=True) for tag in self.dialect.next_turn]
+        return tuple(i[0] for i in ids) if all(len(i) == 1 for i in ids) else ()
+
     def as_written(self, text: str) -> str:
         """`text` as the reply parser reads the model's tokens of it (control tokens as their marks)."""
         if not self.marks:
@@ -1335,6 +1350,10 @@ class Service:
         if self.sampling_defaults:     # the request's own fields win
             req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
             sampling = {**self.sampling_defaults, **req_values}
+        # the pass that starts a thinking reply tells the engine the token it opens with; a JSON format's grammar holds
+        # the reply from its first token, so there the model writes no opening
+        fmt = isinstance((sampling or {}).get(GRAMMAR_KEY), dict) and sampling[GRAMMAR_KEY].get("kind") != "tools"
+        guess_opening = bool(thinking) and self.opening is not None and not fmt
         parser = self.dialect.parser(thinking, tools, stream_tools=True)
         detok, n, finish = Detokenizer(self.tok, self.marks), 0, "length"
         lp_channels = LogprobChannels(thinking) if (sampling or {}).get(LOGPROBS_KEY) is not None else None
@@ -1455,7 +1474,8 @@ class Service:
                         live.state = "prompt"
                     prompt, thought = ids, 0            # reasoning tokens so far
                     # answer now stops an engine that takes `stop_soon` at its own pace (see the pass below)
-                    soft_stops = live is not None and "stop_soon" in inspect.signature(self.engine.generate).parameters
+                    soft_stops = live is not None and _stops_soon(getattr(self.engine.generate, "__func__",
+                                                                          self.engine.generate))
                     closed_early = False                # the thinking was already closed once
                     pt_settled = False                  # the engine's PT line was applied to the total cap
                     run_id, run_n = None, 0             # the token the thinking is repeating, and how often in a row
@@ -1476,9 +1496,12 @@ class Service:
                         capped = bool(budget) and parser.state == "reasoning" and budget - thought < cap
                         if capped:
                             cap = max(1, budget - thought)
-                        gen = self.engine.generate(prompt, cap, sampling, cancel, embeddings=emb,
+                        sp = {**(sampling or {}), OPENING_KEY: self.opening} if prompt is ids and guess_opening else sampling
+                        if self.ahead and not capped:   # the reply ends in this pass, unless the server stops it
+                            sp = {**(sp or {}), AHEAD_KEY: self.ahead}
+                        gen = self.engine.generate(prompt, cap, sp, cancel, embeddings=emb,
                                                    session=session, **more) if emb \
-                            else self.engine.generate(prompt, cap, sampling, cancel, session=session, **more)
+                            else self.engine.generate(prompt, cap, sp, cancel, session=session, **more)
                         n_pass0 = n
                         seg, wrap, leaving = [], False, False   # this pass's tokens; budget reached; consumer left
                         looped = False                  # the wrap is for a repeated token, not the budget
@@ -1871,6 +1894,12 @@ def _refuse_images(why: str):
     """A request refused for its images: the client gets the 400, the log says why."""
     print(f"[server] error: {why}", flush=True)
     raise ValueError(why)
+
+
+@functools.lru_cache(maxsize=64)
+def _stops_soon(generate) -> bool:
+    """Whether an engine's generate takes `stop_soon`."""
+    return "stop_soon" in inspect.signature(generate).parameters
 
 
 def _debug_req(api, req, messages, tools, max_new, thinking, prompt_tokens):

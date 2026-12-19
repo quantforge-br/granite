@@ -1,4 +1,5 @@
-// src/program/serve/prompt_parts.hpp - where a prompt's read stops for a checkpoint (header-only, no GPU).
+// src/program/serve/prompt_parts.hpp - where a prompt's read stops for a checkpoint, and where its first window starts
+// (header-only, no GPU).
 #pragma once
 
 #include <cstddef>
@@ -20,6 +21,12 @@ inline int64_t root_boundary(const std::vector<int64_t>& ids, int64_t below, int
             return i >= min_tokens && !reply ? i : -1;
         }
     return -1;
+}
+
+/// The position the first window starts at, in a prompt of `n` tokens read up to `at`: `at` when the rows from there to
+/// the prompt's end are text (`text`) and fit the `rows` a model's first window may hold; else the last prompt token.
+inline int64_t first_window_at(int64_t n, int64_t at, int rows, bool text) {
+    return text && at < n - 1 && n - at <= rows ? at : n - 1;
 }
 
 }  // namespace granite::program::serve

@@ -181,6 +181,9 @@ public:
     // pins it and rotates the rest LRU (conv_cache.hpp), so a new chat that shares that prefix mounts through it
     // instead of reading it again.
     std::vector<int32_t> live{};
+    /// The last tokens of `live` that were read ahead of the next prompt (Request::after_reply): a guess the next
+    /// request settles.
+    int64_t ahead{};
     std::vector<ImgKey> live_imgs{};
     std::vector<ImgKey> req_imgs{};
     bool live_ok{};

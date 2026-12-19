@@ -1,21 +1,22 @@
-// src/kernels/cuda/native_mmvq_mx.cu - native_mmvq for MXFP8 (type 46) and BF16 (type 30) rows on tensor cores, against
-// the Q8_1 activations of every other native_mmvq type (see include/granite/kernels/native_mmvq.hpp).
+// src/kernels/cuda/native_mmvq_mx.cu - dense MXFP8 (type 46), MXFP6 and BF16 rows against BF16 activations on tensor
+// cores (see include/granite/kernels/native_mmvq.hpp).
 //
-// The arithmetic of nvfp4_grouped_mma.cuh's MXFP8 experts (mx_tile_mma): a block of 8 or 16 weight rows, its 8 logical
-// warps taking the rows' 32-value blocks u = w + 8 j in turn; each block is two k16 MMAs from zero on exact operands
-// (E4M3 codes and int8 values as f16, or BF16 weights and int8 values as bf16), then added as (d_x d_w) times that to
-// one of four fp32 chains (j mod 4). Each logical warp's chains are added as (c0 + c2) + (c1 + c3), the warps as
-// ((w0 + w4) + (w2 + w6)) + ((w1 + w5) + (w3 + w7)). A 16-warp block pairs (c0, c2) on warps 0..7 and (c1, c3) on
-// warps 8..15; a 32-warp block splits all four chains across four physical warps per logical warp (wp = 8 c + w). All
-// variants replay the exact same tree, so every output is bitwise identical across warp counts, row block sizes, load
-// widths, and column counts.
+// The arithmetic: a row tile of 16 weight rows and 16 warps, warp p taking the rows' 32-value blocks u = p + 16 m in
+// turn; each block is two k16 MMAs on exact weights (BF16 as stored; E4M3 or E2M3 codes times their block's scale, as
+// bf16) and the activations' bf16 values, accumulated in fp32 on one of two chains (m mod 2). An output adds its
+// warp's chains, then warps p and p + 8, then those eight as ((s0 + s4) + (s2 + s6)) + ((s1 + s5) + (s3 + s7)). The
+// column tiles a block takes share the weights it converts, its row tiles the activations it reads, and nothing else,
+// so every output is bitwise identical across column counts: a window's row and a prompt chunk's rows get the same
+// bits.
 #include "granite/kernels/native_mmvq.hpp"
-#include "granite/kernels/pdl.hpp"
-#include "mx_mma.cuh"
 
+#include "granite/kernels/mx_mma.cuh"
+#include "granite/kernels/pdl.hpp"
+
+#include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
-#include <atomic>
+#include <algorithm>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -23,248 +24,209 @@
 namespace granite::kernels {
 namespace {
 
-constexpr int kMxBlock = 132;   // block_mxfp8: 4 UE8M0 scales, then 128 E4M3 codes
+constexpr int kMxBlock = 132;    // block_mxfp8: 4 UE8M0 scales, then 128 E4M3 codes
+constexpr int kMx6Block = 100;   // MXFP6: 4 UE8M0 scales, then a 24-byte group of 32 E2M3 codes for each
+constexpr int kRowsBlock = 16;
+enum Rows { kBf16, kMxfp8, kMxfp6 };
 
-template <int TY>
-__host__ __device__ constexpr int64_t row_bytes(int n_in) {
-    return TY == 46 ? (int64_t) n_in / 128 * kMxBlock : (int64_t) n_in * 2;
-}
+constexpr int kWarps = 16;
+constexpr int kThreads = 32 * kWarps;
+
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-__device__ __forceinline__ uint4 ld_cs_u4(const void* p) {
-    uint4 v;
-    asm volatile("ld.global.cs.v4.u32 {%0,%1,%2,%3}, [%4];\n"
-                 : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+/// A read-only weight word, with a 256-byte L2 prefetch hint: a block walks its rows' codes in order.
+__device__ __forceinline__ uint32_t ld_mx_u32(const void* p) {
+    uint32_t v;
+    asm volatile("ld.global.nc.L2::256B.b32 %0, [%1];\n" : "=r"(v) : "l"(p));
     return v;
 }
+#endif
 
-// Read-only weight load for MXFP8: wide blocks (16 or 32 warps, >= 4 superblocks per step) add a 256B L2 prefetch
-// hint on the read-only path (without evict_first, so resident L2 data for adjacent kernels is not displaced); 8-warp
-// blocks keep plain __ldg to avoid L2 over-fetching across high concurrent row counts.
-template <int WPB>
-__device__ __forceinline__ uint32_t ld_mx_u32(const void* p) {
-    if constexpr (WPB >= 16) {
-        uint32_t v;
-        asm volatile("ld.global.nc.L2::256B.b32 %0, [%1];\n" : "=r"(v) : "l"(p));
-        return v;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+/// The thread's operands of block u of rows wra (the thread's row of the first eight) and wrb (of the last eight):
+/// a0 for the block's first 16 values, a1 for its last.
+template <int F>
+__device__ __forceinline__ void mx_operands(const uint8_t* wra, const uint8_t* wrb, int u, int t, const uint16_t* halves,
+                                            uint32_t (&a0)[4], uint32_t (&a1)[4]) {
+    if constexpr (F == kMxfp6) {
+        // a group: four words, then four halves; word t and half t hold, from the low bits, the codes of the
+        // group's values 4 t to 4 t + 3 and 16 + 4 t to 19 + 4 t
+        const uint8_t* ba = wra + (u >> 2) * kMx6Block;
+        const uint8_t* bb = wrb + (u >> 2) * kMx6Block;
+        const uint8_t* qa = ba + 4 + 24 * (u & 3);
+        const uint8_t* qb = bb + 4 + 24 * (u & 3);
+        const uint32_t la = ld_mx_u32(qa + 4 * t), lb = ld_mx_u32(qb + 4 * t);
+        const uint32_t ha = __ldg(reinterpret_cast<const uint16_t*>(qa + 16 + 2 * t));
+        const uint32_t hb = __ldg(reinterpret_cast<const uint16_t*>(qb + 16 + 2 * t));
+        const mxmma::MxScale sa = mxmma::mx6_scale(__ldg(ba + (u & 3))), sb = mxmma::mx6_scale(__ldg(bb + (u & 3)));
+        a0[0] = mxmma::e2m3x2_bf16x2(la & 0xFFFu, sa, halves);
+        a0[2] = mxmma::e2m3x2_bf16x2((la >> 12) & 0xFFFu, sa, halves);
+        a1[0] = mxmma::e2m3x2_bf16x2(((la >> 24) | (ha << 8)) & 0xFFFu, sa, halves);
+        a1[2] = mxmma::e2m3x2_bf16x2(ha >> 4, sa, halves);
+        a0[1] = mxmma::e2m3x2_bf16x2(lb & 0xFFFu, sb, halves);
+        a0[3] = mxmma::e2m3x2_bf16x2((lb >> 12) & 0xFFFu, sb, halves);
+        a1[1] = mxmma::e2m3x2_bf16x2(((lb >> 24) | (hb << 8)) & 0xFFFu, sb, halves);
+        a1[3] = mxmma::e2m3x2_bf16x2(hb >> 4, sb, halves);
+    } else if constexpr (F == kMxfp8) {
+        const uint8_t* ba = wra + (u >> 2) * kMxBlock;
+        const uint8_t* bb = wrb + (u >> 2) * kMxBlock;
+        const uint8_t* qa = ba + 4 + 32 * (u & 3) + 4 * t;
+        const uint8_t* qb = bb + 4 + 32 * (u & 3) + 4 * t;
+        const uint32_t wa0 = ld_mx_u32(qa), wa1 = ld_mx_u32(qa + 16);
+        const uint32_t wb0 = ld_mx_u32(qb), wb1 = ld_mx_u32(qb + 16);
+        const mxmma::MxScale sa = mxmma::mx_scale(__ldg(ba + (u & 3))), sb = mxmma::mx_scale(__ldg(bb + (u & 3)));
+        a0[0] = mxmma::e4m3x2_bf16x2(wa0, sa);
+        a0[2] = mxmma::e4m3x2_bf16x2(wa0 >> 16, sa);
+        a1[0] = mxmma::e4m3x2_bf16x2(wa1, sa);
+        a1[2] = mxmma::e4m3x2_bf16x2(wa1 >> 16, sa);
+        a0[1] = mxmma::e4m3x2_bf16x2(wb0, sb);
+        a0[3] = mxmma::e4m3x2_bf16x2(wb0 >> 16, sb);
+        a1[1] = mxmma::e4m3x2_bf16x2(wb1, sb);
+        a1[3] = mxmma::e4m3x2_bf16x2(wb1 >> 16, sb);
     } else {
-        return __ldg(reinterpret_cast<const uint32_t*>(p));
+        const uint2* qa = reinterpret_cast<const uint2*>(wra + 2 * (32 * u + 4 * t));
+        const uint2* qb = reinterpret_cast<const uint2*>(wrb + 2 * (32 * u + 4 * t));
+        const uint2 wa0 = __ldg(qa), wa1 = __ldg(qa + 4), wb0 = __ldg(qb), wb1 = __ldg(qb + 4);
+        a0[0] = wa0.x, a0[2] = wa0.y, a1[0] = wa1.x, a1[2] = wa1.y;
+        a0[1] = wb0.x, a0[3] = wb0.y, a1[1] = wb1.x, a1[3] = wb1.y;
     }
 }
 #endif
 
-/// Stage: rows [row0, row0 + RPB) of `w_base` times columns [col0, col0 + 8 CT) of `x_base` (column c at
-/// `x_base + c * x_col_words`), written to `y_base + (col0 + col) * y_col_stride + row0 + row`.
-/// WPB is 8 (4 chains/warp), 16 (2 chains/warp), or 32 (1 chain/warp); RPB is 8 or 16 rows/block.
-/// BF16_U4 uses 16-byte cache-streaming loads for BF16. GATHER: the block's rows are w_base's rows gather[row0 + i]
-/// (written at row0 + i as before), each the bits it has in place.
-template <int TY, int CT, int WPB, bool BF16_U4, int RPB = 16, bool GATHER = false>
-__device__ __forceinline__ void mx_mmvq_stage(const uint8_t* __restrict__ w_base, const uint32_t* __restrict__ x_base,
-                                              float* __restrict__ y_base, int n_in, int ncols, int64_t x_col_words,
-                                              int64_t y_col_stride, int row0, int col0, int tid, float* s_part,
-                                              const int* __restrict__ gather = nullptr) {
+/// Rows [row0, row0 + 16 RT) of W (F: MXFP8 blocks, MXFP6 blocks or BF16 values) times columns [col0, col0 + 8 CT) of
+/// X (column c's n_in bf16 values at X + c * n_in), written to Y + (col0 + col) * ld + row0 + row. `halves` is
+/// mxmma::e2m3_halves() for MXFP6.
+template <int CT, int F, int RT>
+__device__ __forceinline__ void mx_mmvq_stage(const uint8_t* __restrict__ W, const uint16_t* __restrict__ X,
+                                              float* __restrict__ Y, int n_in, int ncols, int64_t ld, int row0, int col0,
+                                              int tid, float* s_part, const uint16_t* halves) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    static_assert(WPB == 8 || WPB == 16 || WPB == 32);
-    static_assert(RPB == 8 || RPB == 16);
-    constexpr int kThreads = 32 * WPB;
-    constexpr int kChains = 32 / WPB;
-    constexpr int kQ = RPB == 16 ? 4 : 2;
     const int wp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
-    const int wp_lo = wp & 7, wp_hi = wp >> 3;
     const int nb = n_in / 32;
-    const int64_t rb = row_bytes<TY>(n_in);
-    const uint8_t* wra = w_base + (int64_t) (GATHER ? gather[row0 + g] : row0 + g) * rb;
-    const uint8_t* wrb = GATHER ? w_base + (int64_t) gather[row0 + 8 + g] * rb : wra + 8 * rb;
-    // the thread's activation columns: B fragment column 8 ct + g, C fragment columns 8 ct + 2 t and the next
-    const uint32_t* xg[CT];
-    const uint32_t* x0[CT];
-    const uint32_t* x1[CT];
+    const int64_t rb = F == kBf16 ? (int64_t) n_in * 2 : (int64_t) n_in / 128 * (F == kMxfp8 ? kMxBlock : kMx6Block);
+    const uint8_t* wr[RT];
+#pragma unroll
+    for (int rt = 0; rt < RT; ++rt) wr[rt] = W + (int64_t) (row0 + 16 * rt + g) * rb;
+    // the thread's activation column of each tile (B fragment column g), at its values 4 t .. 4 t + 3 of a block's halves
+    const uint16_t* xg[CT];
 #pragma unroll
     for (int ct = 0; ct < CT; ++ct) {
-        const int cg = col0 + 8 * ct + g, c0 = col0 + 8 * ct + 2 * t;
-        xg[ct] = cg < ncols ? x_base + (int64_t) cg * x_col_words : nullptr;
-        x0[ct] = c0 < ncols ? x_base + (int64_t) c0 * x_col_words : nullptr;
-        x1[ct] = c0 + 1 < ncols ? x_base + (int64_t) (c0 + 1) * x_col_words : nullptr;
+        const int cg = col0 + 8 * ct + g;
+        xg[ct] = cg < ncols ? X + (int64_t) cg * n_in + 4 * t : nullptr;
     }
-    float acc[CT][kChains][kQ] = {};
-    constexpr float kZero[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-    const int src0 = (g << 2) | (t >> 1), src1 = src0 | 2;
+    float acc[RT][CT][2][4] = {};
 #pragma unroll 4
-    for (int m = 0; m < (nb + WPB - 1) / WPB; ++m) {
-        const int u = wp + WPB * m;
+    for (int m = 0; m < (nb + kWarps - 1) / kWarps; ++m) {
+        const int u = wp + kWarps * m;
         if (u >= nb) break;   // warp-uniform: the warps past the row's last block
-        const int s = kChains == 1 ? 0 : (m & (kChains - 1));
-        uint32_t a0[4], a1[4];
-        float dwa = 1.0f, dwb = 1.0f;
-        if constexpr (TY == 46) {
-            const uint8_t* ba = wra + (u >> 2) * kMxBlock;
-            const uint8_t* qa = ba + 4 + 32 * (u & 3) + 4 * t;
-            const uint32_t wa0 = ld_mx_u32<WPB>(qa);
-            const uint32_t wa1 = ld_mx_u32<WPB>(qa + 16);
-            a0[0] = mxmma::e4m3x2_half2(wa0);
-            a0[2] = mxmma::e4m3x2_half2(wa0 >> 16);
-            a1[0] = mxmma::e4m3x2_half2(wa1);
-            a1[2] = mxmma::e4m3x2_half2(wa1 >> 16);
-            // Keep the 4-byte UE8M0 header on read-only L1 (__ldg): 4 warps share each superblock's header.
-            dwa = mxmma::ue8m0_f32(__ldg(ba + (u & 3)));
-            if constexpr (RPB == 16) {
-                const uint8_t* bb = wrb + (u >> 2) * kMxBlock;
-                const uint8_t* qb = bb + 4 + 32 * (u & 3) + 4 * t;
-                const uint32_t wb0 = ld_mx_u32<WPB>(qb);
-                const uint32_t wb1 = ld_mx_u32<WPB>(qb + 16);
-                a0[1] = mxmma::e4m3x2_half2(wb0);
-                a0[3] = mxmma::e4m3x2_half2(wb0 >> 16);
-                a1[1] = mxmma::e4m3x2_half2(wb1);
-                a1[3] = mxmma::e4m3x2_half2(wb1 >> 16);
-                dwb = mxmma::ue8m0_f32(__ldg(bb + (u & 3)));
-            } else {
-                a0[1] = 0u; a0[3] = 0u;
-                a1[1] = 0u; a1[3] = 0u;
-            }
-        } else if constexpr (BF16_U4) {   // four lanes read 64 contiguous bytes via 16-byte streaming loads, then shuffle
-            const uint4 qa = ld_cs_u4(wra + 64 * u + 16 * t);
-            const uint32_t a0_lo_x = __shfl_sync(0xffffffffu, qa.x, src0);
-            const uint32_t a0_lo_y = __shfl_sync(0xffffffffu, qa.y, src0);
-            const uint32_t a0_hi_x = __shfl_sync(0xffffffffu, qa.z, src0);
-            const uint32_t a0_hi_y = __shfl_sync(0xffffffffu, qa.w, src0);
-            const uint32_t a1_lo_x = __shfl_sync(0xffffffffu, qa.x, src1);
-            const uint32_t a1_lo_y = __shfl_sync(0xffffffffu, qa.y, src1);
-            const uint32_t a1_hi_x = __shfl_sync(0xffffffffu, qa.z, src1);
-            const uint32_t a1_hi_y = __shfl_sync(0xffffffffu, qa.w, src1);
-            a0[0] = (t & 1) ? a0_hi_x : a0_lo_x; a0[2] = (t & 1) ? a0_hi_y : a0_lo_y;
-            a1[0] = (t & 1) ? a1_hi_x : a1_lo_x; a1[2] = (t & 1) ? a1_hi_y : a1_lo_y;
-            if constexpr (RPB == 16) {
-                const uint4 qb = ld_cs_u4(wrb + 64 * u + 16 * t);
-                const uint32_t b0_lo_x = __shfl_sync(0xffffffffu, qb.x, src0);
-                const uint32_t b0_lo_y = __shfl_sync(0xffffffffu, qb.y, src0);
-                const uint32_t b0_hi_x = __shfl_sync(0xffffffffu, qb.z, src0);
-                const uint32_t b0_hi_y = __shfl_sync(0xffffffffu, qb.w, src0);
-                const uint32_t b1_lo_x = __shfl_sync(0xffffffffu, qb.x, src1);
-                const uint32_t b1_lo_y = __shfl_sync(0xffffffffu, qb.y, src1);
-                const uint32_t b1_hi_x = __shfl_sync(0xffffffffu, qb.z, src1);
-                const uint32_t b1_hi_y = __shfl_sync(0xffffffffu, qb.w, src1);
-                a0[1] = (t & 1) ? b0_hi_x : b0_lo_x; a0[3] = (t & 1) ? b0_hi_y : b0_lo_y;
-                a1[1] = (t & 1) ? b1_hi_x : b1_lo_x; a1[3] = (t & 1) ? b1_hi_y : b1_lo_y;
-            } else {
-                a0[1] = 0u; a0[3] = 0u;
-                a1[1] = 0u; a1[3] = 0u;
-            }
-        } else {   // values 4 t .. 4 t + 3 and 16 + 4 t .. as bf16 pairs
-            const uint2 va0 = __ldg(reinterpret_cast<const uint2*>(wra + 2 * (32 * u + 4 * t)));
-            const uint2 va1 = __ldg(reinterpret_cast<const uint2*>(wra + 2 * (32 * u + 16 + 4 * t)));
-            a0[0] = va0.x; a0[2] = va0.y;
-            a1[0] = va1.x; a1[2] = va1.y;
-            if constexpr (RPB == 16) {
-                const uint2 vb0 = __ldg(reinterpret_cast<const uint2*>(wrb + 2 * (32 * u + 4 * t)));
-                const uint2 vb1 = __ldg(reinterpret_cast<const uint2*>(wrb + 2 * (32 * u + 16 + 4 * t)));
-                a0[1] = vb0.x; a0[3] = vb0.y;
-                a1[1] = vb1.x; a1[3] = vb1.y;
-            } else {
-                a0[1] = 0u; a0[3] = 0u;
-                a1[1] = 0u; a1[3] = 0u;
-            }
-        }
+        const int s = m & 1;
+        uint32_t a0[RT][4], a1[RT][4];
+#pragma unroll
+        for (int rt = 0; rt < RT; ++rt) mx_operands<F>(wr[rt], wr[rt] + 8 * rb, u, t, halves, a0[rt], a1[rt]);
 #pragma unroll
         for (int ct = 0; ct < CT; ++ct) {
             if (ct > 0 && col0 + 8 * ct >= ncols) break;   // block-uniform: the column tiles past the call's columns
-            const uint32_t q0 = xg[ct] ? __ldg(xg[ct] + 9 * u + 1 + t) : 0u;
-            const uint32_t q1 = xg[ct] ? __ldg(xg[ct] + 9 * u + 5 + t) : 0u;
-            const float d0 = x0[ct] ? __half2float(__ushort_as_half(__ldg(reinterpret_cast<const uint16_t*>(x0[ct] + 9 * u)))) : 0.0f;
-            const float d1 = x1[ct] ? __half2float(__ushort_as_half(__ldg(reinterpret_cast<const uint16_t*>(x1[ct] + 9 * u)))) : 0.0f;
-            float c[4];
-            if constexpr (TY == 46) {
-                uint32_t b00, b01, b10, b11;
-                mxmma::s8x4_half2(q0, b00, b01);
-                mxmma::s8x4_half2(q1, b10, b11);
-                mxmma::mma_f16_k16(c, a0, b00, b01, kZero);
-                mxmma::mma_f16_k16(c, a1, b10, b11, c);
-                acc[ct][s][0] = __fmaf_rn(__fmul_rn(d0, dwa), c[0], acc[ct][s][0]);
-                acc[ct][s][1] = __fmaf_rn(__fmul_rn(d1, dwa), c[1], acc[ct][s][1]);
-                if constexpr (RPB == 16) {
-                    acc[ct][s][2] = __fmaf_rn(__fmul_rn(d0, dwb), c[2], acc[ct][s][2]);
-                    acc[ct][s][3] = __fmaf_rn(__fmul_rn(d1, dwb), c[3], acc[ct][s][3]);
-                }
-            } else {
-                mxmma::mma_bf16_k16(c, a0, mxmma::s8x2_bf16x2(q0), mxmma::s8x2_bf16x2(q0 >> 16), kZero);
-                mxmma::mma_bf16_k16(c, a1, mxmma::s8x2_bf16x2(q1), mxmma::s8x2_bf16x2(q1 >> 16), c);
-                acc[ct][s][0] = __fmaf_rn(d0, c[0], acc[ct][s][0]);
-                acc[ct][s][1] = __fmaf_rn(d1, c[1], acc[ct][s][1]);
-                if constexpr (RPB == 16) {
-                    acc[ct][s][2] = __fmaf_rn(d0, c[2], acc[ct][s][2]);
-                    acc[ct][s][3] = __fmaf_rn(d1, c[3], acc[ct][s][3]);
-                }
+            uint2 b0 = make_uint2(0u, 0u), b1 = b0;
+            if (xg[ct]) {
+                b0 = __ldg(reinterpret_cast<const uint2*>(xg[ct] + 32 * u));
+                b1 = __ldg(reinterpret_cast<const uint2*>(xg[ct] + 32 * u + 16));
+            }
+#pragma unroll
+            for (int rt = 0; rt < RT; ++rt) {
+                mxmma::mma_bf16_k16(acc[rt][ct][s], a0[rt], b0.x, b0.y, acc[rt][ct][s]);
+                mxmma::mma_bf16_k16(acc[rt][ct][s], a1[rt], b1.x, b1.y, acc[rt][ct][s]);
             }
         }
     }
 #pragma unroll
-    for (int ct = 0; ct < CT; ++ct) {
-        if (ct > 0 && col0 + 8 * ct >= ncols) break;   // block-uniform
-        if (ct > 0) __syncthreads();
+    for (int rc = 0; rc < RT * CT; ++rc) {
+        const int rt = rc / CT, ct = rc % CT;
+        if (ct > 0 && col0 + 8 * ct >= ncols) continue;   // block-uniform
+        if (rc > 0) __syncthreads();
 #pragma unroll
-        for (int q = 0; q < kQ; ++q) {
+        for (int q = 0; q < 4; ++q) {
             const int col = 2 * t + (q & 1), row = 8 * (q >> 1) + g;
-            float val;
-            if constexpr (WPB == 8) {
-                const float u0 = __fadd_rn(acc[ct][0][q], acc[ct][2][q]);
-                const float u1 = __fadd_rn(acc[ct][1][q], acc[ct][3][q]);
-                val = __fadd_rn(u0, u1);
-            } else if constexpr (WPB == 16) {
-                val = __fadd_rn(acc[ct][0][q], acc[ct][1][q]);
-            } else {
-                val = acc[ct][0][q];
-            }
-            s_part[(col * RPB + row) * (WPB + 1) + wp_hi * 8 + wp_lo] = val;
+            s_part[(col * kRowsBlock + row) * (kWarps + 1) + wp] = __fadd_rn(acc[rt][ct][0][q], acc[rt][ct][1][q]);
         }
         __syncthreads();
-        for (int idx = tid; idx < 8 * RPB; idx += kThreads) {
-            const int row = idx & (RPB - 1), col = idx / RPB;
+        for (int idx = tid; idx < 8 * kRowsBlock; idx += kThreads) {
+            const int row = idx & (kRowsBlock - 1), col = idx / kRowsBlock;
             if (col0 + 8 * ct + col >= ncols) continue;
-            const float* p = s_part + (col * RPB + row) * (WPB + 1);
+            const float* p = s_part + (col * kRowsBlock + row) * (kWarps + 1);
             float wv[8];
 #pragma unroll
-            for (int w = 0; w < 8; ++w) {
-                if constexpr (WPB == 8) {
-                    wv[w] = p[w];
-                } else if constexpr (WPB == 16) {
-                    wv[w] = __fadd_rn(p[w], p[8 + w]);
-                } else {
-                    const float u0 = __fadd_rn(p[w], p[16 + w]);
-                    const float u1 = __fadd_rn(p[8 + w], p[24 + w]);
-                    wv[w] = __fadd_rn(u0, u1);
-                }
-            }
+            for (int w = 0; w < 8; ++w) wv[w] = __fadd_rn(p[w], p[8 + w]);
             const float r0 = __fadd_rn(__fadd_rn(wv[0], wv[4]), __fadd_rn(wv[2], wv[6]));
             const float r1 = __fadd_rn(__fadd_rn(wv[1], wv[5]), __fadd_rn(wv[3], wv[7]));
-            y_base[(int64_t) (col0 + 8 * ct + col) * y_col_stride + row0 + row] = __fadd_rn(r0, r1);
+            Y[(int64_t) (col0 + 8 * ct + col) * ld + row0 + 16 * rt + row] = __fadd_rn(r0, r1);
         }
     }
 #else
-    (void) w_base; (void) x_base; (void) y_base; (void) n_in; (void) ncols;
-    (void) x_col_words; (void) y_col_stride; (void) row0; (void) col0; (void) tid; (void) s_part; (void) gather;
+    (void) W; (void) X; (void) Y; (void) n_in; (void) ncols; (void) ld; (void) row0; (void) col0; (void) tid; (void) s_part;
+    (void) halves;
     __trap();
 #endif
 }
 
-/// Rows [RPB * blockIdx.x, + RPB) times columns [8 CT blockIdx.y, + 8 CT) of the Q8_1 activations X (column c's blocks at
-/// X + 9 c (n_in / 32) words). TY 46: block_mxfp8 rows; TY 30: BF16 rows.
-template <int TY, int CT, int WPB, bool BF16_U4, int RPB = 16>
-__global__ void __launch_bounds__(32 * WPB) mx_mmvq_kernel(const uint8_t* __restrict__ W, const uint32_t* __restrict__ X,
-                                                           float* __restrict__ Y, int n_in, int n_out, int ncols) {
-    __shared__ float s_part[8 * RPB * (WPB + 1)];
+/// Rows [16 RT blockIdx.x, + 16 RT) times columns [8 CT blockIdx.y, + 8 CT).
+template <int CT, int F, int RT>
+__global__ void __launch_bounds__(kThreads) mx_mmvq_kernel(const uint8_t* __restrict__ W, const uint16_t* __restrict__ X,
+                                                           float* __restrict__ Y, int n_in, int64_t ld, int ncols) {
+    __shared__ float s_part[8 * kRowsBlock * (kWarps + 1)];
+    __shared__ uint16_t s_halves[64];
+    pdl_launch_dependents();
+    if constexpr (F == kMxfp6) {
+        static constexpr mxmma::E2m3Halves kHalves = mxmma::e2m3_halves();
+        if (threadIdx.x < 64) s_halves[threadIdx.x] = kHalves.v[threadIdx.x];
+        __syncthreads();
+    }
+    pdl_wait();
+    mx_mmvq_stage<CT, F, RT>(W, X, Y, n_in, ncols, ld, (int) blockIdx.x * kRowsBlock * RT, (int) blockIdx.y * 8 * CT,
+                         (int) threadIdx.x, s_part, s_halves);
+}
+
+__global__ void bf16_rows_kernel(const float* __restrict__ x, uint16_t* __restrict__ y, int64_t n) {
     pdl_launch_dependents();
     pdl_wait();
-    const int64_t x_col_words = (int64_t) (n_in / 32) * 9;
-    mx_mmvq_stage<TY, CT, WPB, BF16_U4, RPB>(W, X, Y, n_in, ncols, x_col_words, (int64_t) n_out,
-                                             (int) blockIdx.x * RPB, (int) blockIdx.y * 8 * CT, (int) threadIdx.x,
-                                             s_part);
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
+        y[i] = __bfloat16_as_ushort(__float2bfloat16_rn(x[i]));
 }
 
 } // namespace
 
-void native_mxfp8_mmvq(const void* w, const void* x, float* y, int k, int n, int rows, void* stream) {
-    if (k <= 0 || k % 128 || n <= 0 || n % 16 || rows <= 0)
-        throw std::invalid_argument("MXFP8 product geometry");
-    launch_pdl(mx_mmvq_kernel<46, 1, 8, false>, dim3(n / 16, (rows + 7) / 8), dim3(256), 0,
-               static_cast<cudaStream_t>(stream), static_cast<const uint8_t*>(w), static_cast<const uint32_t*>(x), y, k, n, rows);
+void native_bf16_rows(const float* x, uint16_t* y, int64_t n, void* stream) {
+    if (n <= 0) return;
+    launch_pdl(bf16_rows_kernel, dim3((unsigned) std::min<int64_t>((n + 255) / 256, 4096)), dim3(256), 0,
+               static_cast<cudaStream_t>(stream), x, y, n);
     if (const auto e = cudaGetLastError(); e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));
+}
+
+namespace {
+// A block converts its rows' weights once for all its column tiles and reads a tile's activations once for all its
+// row tiles: more column tiles as the call has more columns, and of those 64 a block takes, half go to a second row
+// tile where the weights are the cheaper to make ready (MXFP6 and BF16).
+template <int F>
+void rows_product(const void* w, const uint16_t* x, float* y, int k, int n, int cols, void* stream, int64_t ld) {
+    if (k <= 0 || k % (F == kBf16 ? 32 : 128) || n <= 0 || n % kRowsBlock || cols <= 0 || (ld != 0 && ld < n))
+        throw std::invalid_argument("tensor-core row product geometry");
+    const auto launch = [&](auto kernel, int tiles, int rt = 1) {
+        launch_pdl(kernel, dim3(n / (kRowsBlock * rt), (cols + 8 * tiles - 1) / (8 * tiles)), dim3(kThreads), 0,
+                   static_cast<cudaStream_t>(stream), static_cast<const uint8_t*>(w), x, y, k, ld ? ld : (int64_t) n, cols);
+    };
+    if (cols <= 8) launch(mx_mmvq_kernel<1, F, 1>, 1);
+    else if (cols <= 16) launch(mx_mmvq_kernel<2, F, 1>, 2);
+    else if (F != kMxfp8 && n % (2 * kRowsBlock) == 0) launch(mx_mmvq_kernel<4, F, 2>, 4, 2);
+    else launch(mx_mmvq_kernel<8, F, 1>, 8);
+    if (const auto e = cudaGetLastError(); e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));
+}
+} // namespace
+
+void native_mxfp8_mmvq(const void* w, const uint16_t* x, float* y, int k, int n, int cols, void* stream, int64_t ld) {
+    rows_product<kMxfp8>(w, x, y, k, n, cols, stream, ld);
+}
+void native_mxfp6_mmvq(const void* w, const uint16_t* x, float* y, int k, int n, int cols, void* stream, int64_t ld) {
+    rows_product<kMxfp6>(w, x, y, k, n, cols, stream, ld);
+}
+void native_bf16_mmv(const uint16_t* w, const uint16_t* x, float* y, int k, int n, int cols, void* stream, int64_t ld) {
+    rows_product<kBf16>(w, x, y, k, n, cols, stream, ld);
 }
 } // namespace granite::kernels

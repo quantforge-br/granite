@@ -5,6 +5,7 @@
 // first. The ids equal tools/tokenizer.py's. Nothing here knows a GPU or an OS. One thread encodes at a time.
 #pragma once
 
+#include <bitset>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -37,7 +38,8 @@ public:
 
     /// Tokenizes UTF-8 `text` into `out`. Type-4 literals always become their token, type-3 ones only with
     /// `parse_special`; a literal that starts inside a `plain` span is text. False with `err` if a piece cannot be built
-    /// from the vocabulary.
+    /// from the vocabulary. A long span between literals that the last call read at the same place keeps its tokens: a
+    /// conversation's next prompt repeats its last one.
     bool encode(std::string_view text, bool parse_special, const std::vector<Span>& plain, std::vector<int32_t>& out,
                 std::string& err);
 
@@ -55,12 +57,16 @@ private:
         int32_t id = -1;
         bool control = false;   // type 3: a literal only when parse_special is set
     };
+    static constexpr size_t kFewFirsts = 4;
     struct LiteralSet {
         std::vector<Literal> lits;
         std::vector<uint32_t> by_first[256];   // indexes into lits, longest first
         bool first[256] = {};
-        int distinct_first = 0;
-        int single_first = -1;
+        std::vector<uint8_t> few;              // the distinct first bytes, when at most kFewFirsts of them
+        std::bitset<65536> pair;               // the first two bytes some literal starts with (any second, for one byte)
+    };
+    struct Kept {   // a plain span of the last text with long spans, and the tokens it gave (in kept_ids_)
+        size_t begin = 0, end = 0, ids = 0, n_ids = 0;
     };
     struct MemoEntry {
         uint64_t hash = 0;
@@ -83,6 +89,10 @@ private:
     size_t memo_used_ = 0;
     std::string memo_keys_;
     std::vector<int32_t> memo_ids_;
+
+    std::string kept_text_;
+    std::vector<Kept> kept_, kept_next_;
+    std::vector<int32_t> kept_ids_;
 
     PreTokenize pretokenize_ = nullptr;
     bool ignore_merges_ = false;

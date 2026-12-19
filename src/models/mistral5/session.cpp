@@ -1,14 +1,27 @@
+// src/models/mistral5/session.cpp - a Mistral 5 conversation on two cards in tensor parallel.
+//
+// Each card runs every block on the same rows with its own state: the residual streams, the router, the projection into
+// the latent, the indexer and the attention's caches whole (so both select the same experts and keys), and its share of
+// the rest (model.hpp Card). A projection back to the streams and the experts' weighted latent sum are each card's part
+// of the rows: pair_sum_half adds the two, each rounded to FP16, on both cards before the next read, so both hold the
+// same bits of the streams. Each card scores its half of the vocabulary into the first card's logits; the draws are the
+// first card's.
 #include "models/mistral5/model.hpp"
+#include "granite/core/card_pair.hpp"
 #include "granite/core/checkpoint_regions.hpp"
 #include "granite/core/conversation_cache.hpp"
+#include "granite/core/diag.hpp"
+#include "granite/core/stage_clock.hpp"
 #include "granite/kernels/bf16_gemv.hpp"
 #include "granite/kernels/expert_plan.hpp"
 #include "granite/kernels/iq_kernels.hpp"
 #include "granite/kernels/logprobs.hpp"
 #include "granite/kernels/native_mmvq.hpp"
+#include "granite/kernels/pair_sum.hpp"
 #include "granite/kernels/router.hpp"
 #include "granite/kernels/row_norm.hpp"
 #include "granite/kernels/sampler.hpp"
+#include "granite/log.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -21,19 +34,37 @@ namespace {
 using model::Result;
 using model::Status;
 constexpr int E=3072,L=768,K=10,NE=512,F=4096,P=kChunk*K;
+constexpr int kIq3xxs=18;   // ggml's type of the IQ3_XXS rows
 using Card=Mistral5Model::Card;
+// --profile: the stages a forward's stamps close on each card. A wait stage holds the time a card's stream stands
+// still for the other card.
+enum Stage {
+    kEmbed,kStep,kRouter,kExperts,kCombine,kMixIn,kGdp,kIdx,kAttend,kMixOut,kMlpUp,kMlpDown,kExchange,kHead,kStages
+};
+const std::vector<std::string> kStageNames{"embed","step","router","experts","combine","mixer-in","gdp","indexer",
+    "attend","mixer-out","mlp-up","mlp-down","exchange","head"};
+const std::vector<bool> kStageWaits{false,false,false,false,false,false,false,false,false,false,false,false,true,false};
+constexpr int kStamps=2048,kDecodeEvery=200,kChunkEvery=16;
 
 struct Experts {
-    float *lat,*hidden,*out;
-    void *xq,*hq;
+    float *lat,*hidden=nullptr,*out;
+    void *xq=nullptr,*hq=nullptr,*table;
+    uint16_t *x16,*h16;
     unsigned long long* ptr;
     int *ids,*start,*ng,*dst,*tok;
-    void init(Card& c) {
+    // `q8_1`: a layer's experts are not IQ3_XXS and take the q8_1 kernels' buffers.
+    void init(Card& c,bool q8_1) {
         lat=(float*)c.alloc(kChunk*L*4);
-        hidden=(float*)c.alloc(P*F*4);
         out=(float*)c.alloc(P*L*4);
-        hq=c.alloc(P*F/32*36);
-        xq=c.alloc(kChunk*L/32*36);
+        if(q8_1) {
+            hidden=(float*)c.alloc((size_t)P*F*4);
+            hq=c.alloc((size_t)P*F/32*36);
+            xq=c.alloc(kChunk*L/32*36);
+        }
+        x16=(uint16_t*)c.alloc(kChunk*L*2);
+        h16=(uint16_t*)c.alloc((size_t)P*F*2);
+        table=c.alloc(kExpertTableBytes);
+        expert_table(table,c.stream);
         ptr=(unsigned long long*)c.alloc(NE*8);
         ids=(int*)c.alloc(P*4);
         start=(int*)c.alloc((P+2)*4);
@@ -41,196 +72,375 @@ struct Experts {
         dst=(int*)c.alloc(P*4);
         tok=(int*)c.alloc(P*4);
     }
+    // The card's part of every chosen expert: a row a (row, slot) pair, zero where the card holds none of the expert.
     void run(Card& c,int layer,int type,int rows,float cap,bool tp) {
         const int pairs=rows*K;
         auto st=c.stream;
         if(!tp) check(cudaMemsetAsync(out,0,pairs*L*4,st));
-        bk::native_quantize_q8_1(lat,xq,L,rows,st);
         bk::moe_plan(ids,rows,K,NE,c.table+layer*NE,ptr,start,ng,dst,tok,st);
+        if(type==kIq3xxs) {
+            half_rows(lat,x16,(int64_t)rows*L,st);
+            ExpertRun r;
+            r.ptr=ptr;r.start=start;r.n_groups=ng;r.tok=tok;r.dst=dst;
+            r.groups=std::min(pairs,NE);r.n_embd=L;r.n_ff=tp?F/2:F;r.cap=cap;r.table=table;
+            expert_rows(r,x16,h16,out,st);
+            return;
+        }
+        bk::native_quantize_q8_1(lat,xq,L,rows,st);
         auto layout=bk::native_expert_layout(type,type,L,tp?F/2:F);
         bk::native_gateless(layout,ptr,start,ng,dst,tok,std::min(pairs,NE),pairs,xq,hidden,hq,out,cap,st);
     }
 };
 
+// A card's side of the conversation: its buffers and its share of the state.
+struct Lane {
+    Card* c=nullptr;
+    cudaStream_t st=nullptr;
+    Experts ex;
+    float *streams,*xa,*upd,*routed,*ff,*proj,*conv,*ab,*go;
+    uint16_t *xab,*xrb,*xfb,*ffb,*hnb,*gnb;   // the products' activations their producers leave as BF16
+    float *states,*cst,*held,*kw,*xln,*iq,*qf,*qw,*scores,*att,*rw,*rlog,*latn,*logits;
+    float* recv[2];   // the other card's parts as FP16, by the exchange's parity
+    int *sel,*tokens,*pos;
+    std::vector<SdsaCache> caches;
+    void *top_scr,*att_scr;
+    uint16_t* xb;
+    uint8_t* cells;
+    unsigned exchanges=0;
+    float* rows(int width){return (float*)c->alloc((size_t)kChunk*width*4);}
+    uint16_t* halves(int width){return (uint16_t*)c->alloc((size_t)kChunk*width*2);}
+};
+// The pending write of the streams: a block's port (its mixer's or its FFN's), with the routed experts' sum beside an FFN's.
+struct Write {
+    int block=-1;
+    bool ffn=false,routed=false;
+};
+
 class Session final:public model::ModelSession {
     Mistral5Model& m;
     const Geometry& g;
-    Card &a,&b;
+    Lane lanes[2];
+    Lane& a;          // the first card's: the logits and the draws
     cudaStream_t st;
-    Experts local,peer;
-    float *remote,*combined,*latn,*routed,*rw,*rlog;
-    float *streams,*xa,*xr,*xf,*upd,*ff,*hn,*proj,*conv,*ab,*go,*gn;
-    float *states,*cst,*kw,*xln,*iq,*qf,*qw,*scores,*att;
-    int *sel,*tokens,*pos,*picks;
-    std::vector<SdsaCache> caches;
-    void *top_scr,*att_scr,*xq;
-    uint8_t* cells;
+    core::PairWords words;
+    GdpShape gs;      // a card's DeltaProduct heads
+    int nh;           // a card's query heads
     size_t state_bytes,conv_bytes,cell_stride;
     float *logits,*bias,*mask,*lp;
+    int *picks;
     int *history=nullptr;
     size_t history_cap=0;
     int hist_len=0,heads=0;
+    int skipped=0;   // the last window's rows before those with logits
     int64_t at=0;
+    int64_t held_at=-1;          // the position `held` is the state of; -1: no droppable row is pending
+    std::vector<int> held_ids;   // the rows read from there that a later call may keep
     bk::SamplerParams sampling;
     bool biased=false;
     std::vector<int> staging;
-    float* floats(size_t count){return (float*)a.alloc(count*4);}
-    float* rows(int width){return floats(kChunk*width);}
-    void mx(const Mx8& w,const float* x,int n,float* y) {
-        bk::native_quantize_q8_1(x,xq,w.K,n,st);
-        bk::native_mxfp8_mmvq(w.w,xq,y,w.K,w.rows,n,st);
+    std::vector<uint8_t> seen[2];   // --diag-tp-check: a card's bytes read back
+    core::StageClock clocks[2];   // decode windows, prompt chunks
+    core::StageClock* clock=nullptr;
+    // Each card in turn, its device current; the first card's is current after.
+    template<class Fn> void each(Fn&& f) {
+        for(int i:{1,0}){check(cudaSetDevice(lanes[i].c->id));f(lanes[i]);}
     }
-    void bf(const Bf16& w,const float* x,int n,float* y) {
-        for(int i=0;i<n;i+=8)
-            bk::bf16_gemv_fp32_mmvf_multi(x+i*w.K,w.K,w.w,y+i*w.rows,w.rows,w.K,w.rows,std::min(8,n-i),st);
+    void mark(Lane& l,int stage){if(clock)clock->stamp(l.c->index,stage,l.st);}
+    // The products' activations: x's values rounded to BF16, until the lane's next call.
+    const uint16_t* b16(Lane& l,const float* x,int64_t count) {
+        bk::native_bf16_rows(x,l.xb,count,l.st);
+        return l.xb;
     }
-    void gdp(const BlockWeights& w,int n) {
+    void mx(Lane& l,const Mx& w,const uint16_t* x,int n,float* y,int64_t ld=0) {
+        if(w.six) bk::native_mxfp6_mmvq(w.w,x,y,w.K,w.rows,n,l.st,ld);
+        else bk::native_mxfp8_mmvq(w.w,x,y,w.K,w.rows,n,l.st,ld);
+    }
+    void bf(Lane& l,const Bf16& w,const uint16_t* x,int n,float* y) {
+        bk::native_bf16_mmv(w.w,x,y,w.K,w.rows,n,l.st);
+    }
+    // y's `count` floats summed with the other card's part of them, each as FP16, on both cards.
+    void exchange(Lane& l,float* y,int64_t count) {
+        const int i=l.c->index,parity=l.exchanges++&1;
+        bk::PairSum x;
+        x.y=y;
+        x.recv=l.recv[parity];
+        x.peer_recv=lanes[1-i].recv[parity];
+        x.n=count;
+        x.x=words.of(i);
+        x.sent=words.sent(i);
+        x.arrivals=words.arrivals(i);
+        bk::pair_sum_half(x,l.st);
+        mark(l,kExchange);
+    }
+    void gdp(Lane& l,const BlockWeights& w,int n) {
         const auto& d=w.gdp;
-        const auto& s=g.gdp;
-        const int cc=s.conv_cols(),ld=d.in.rows;
-        float* state=states+w.state*s.heads*kGdpV*kGdpK;
-        float* history=cst+w.state*(s.conv-1)*cc;
-        mx(d.in,xa,n,proj);
-        bf(d.ab,xa,n,ab);
-        gdp_conv_prep(proj,ld,d.conv,history,n,s,conv,nullptr,ab,d.ab.rows,d.a_log,d.dt_bias,st);
-        gdp_conv_commit(proj,ld,0,history,1,n,s,st);
-        gdp_scan(conv,ab,d.ab.rows,state,state,n,s,go,st);
-        gdp_gate_norm(go,proj+cc,ld,d.norm,g.rms_eps,n,s,gn,nullptr,st);
-        mx(d.out,gn,n,upd);
+        const int cc=gs.conv_cols(),ld=d.in.rows;
+        float* state=l.states+w.state*gs.heads*kGdpV*kGdpK;
+        float* history=l.cst+w.state*(gs.conv-1)*cc;
+        mx(l,d.in,l.xab,n,l.proj);
+        mark(l,kMixIn);
+        bf(l,d.ab,l.xab,n,l.ab);
+        gdp_conv_prep(l.proj,ld,d.conv,history,n,gs,l.conv,nullptr,l.ab,d.ab.rows,d.a_log,d.dt_bias,l.st);
+        gdp_conv_commit(l.proj,ld,0,history,1,n,gs,l.st);
+        gdp_scan(l.conv,l.ab,d.ab.rows,state,state,n,gs,l.go,l.st);
+        gdp_gate_norm(l.go,l.proj+cc,ld,d.norm,g.rms_eps,n,gs,nullptr,l.gnb,l.st);
+        mark(l,kGdp);
+        mx(l,d.out,l.gnb,n,l.upd);
+        mark(l,kMixOut);
     }
-    void sdsa(const SdsaWeights& w,const SdsaCache& c,int n,int keys) {
-        const int qd=g.n_head*g.head_dim,ld=w.qkv.rows;
-        mx(w.qkv,xa,n,proj);
-        bf(w.idx_kw,xa,n,kw);
-        bk::layernorm_rows(xa,w.q_norm,w.q_norm_b,n,E,g.idx_eps,xln,st);
-        mx(w.idx_q,xln,n,iq);
-        kv_store(proj+qd,proj+qd+g.head_dim,ld,pos,n,c,st);
-        idx_prepare(iq,kw,w.idx_kw.rows,w.k_norm,w.k_norm_b,g.idx_eps,pos,n,g.idx_heads,
-                    1.f/std::sqrt(float(g.idx_dim*g.idx_heads)),c,qf,qw,st);
-        idx_scores(qf,qw,pos,n,g.idx_heads,g.top_k,c,keys,scores,keys,st);
-        idx_topk(scores,keys,pos,n,g.top_k,keys,sel,top_scr,st);
-        if(n<=kRows) sdsa_attend(proj,ld,pos,sel,n,g.n_head,g.top_k,1.f/16,c,keys,att_scr,att,st);
-        else sdsa_attend_rows(proj,ld,pos,sel,n,g.n_head,g.top_k,1.f/16,c,att,st);
-        mx(w.out,att,n,upd);
+    void sdsa(Lane& l,const SdsaWeights& w,const SdsaCache& c,int n,int keys) {
+        const int qd=nh*g.head_dim,ld=w.qkv.rows;
+        mx(l,w.qkv,l.xab,n,l.proj);
+        mark(l,kMixIn);
+        bf(l,w.idx_kw,l.xab,n,l.kw);
+        bk::layernorm_rows(l.xa,w.q_norm,w.q_norm_b,n,E,g.idx_eps,l.xln,l.st);
+        mx(l,w.idx_q,b16(l,l.xln,(int64_t)n*E),n,l.iq);
+        kv_store(l.proj+qd,l.proj+qd+g.head_dim,ld,l.pos,n,c,l.st);
+        idx_prepare(l.iq,l.kw,w.idx_kw.rows,w.k_norm,w.k_norm_b,g.idx_eps,l.pos,n,g.idx_heads,
+                    1.f/std::sqrt(float(g.idx_dim*g.idx_heads)),c,l.qf,l.qw,l.st);
+        idx_scores(l.qf,l.qw,l.pos,n,g.idx_heads,g.top_k,c,keys,l.scores,keys,l.st);
+        idx_topk(l.scores,keys,l.pos,n,g.top_k,keys,l.sel,l.top_scr,l.st);
+        mark(l,kIdx);
+        if(n<=kRows) sdsa_attend(l.proj,ld,l.pos,l.sel,n,nh,g.top_k,1.f/16,c,keys,l.att_scr,l.att,l.st);
+        else sdsa_attend_rows(l.proj,ld,l.pos,l.sel,n,nh,g.top_k,1.f/16,c,l.att,l.st);
+        mark(l,kAttend);
+        mx(l,w.out,b16(l,l.att,(int64_t)n*w.out.K),n,l.upd);
+        mark(l,kMixOut);
     }
-    // Transfer only the choices and latent rows, then merge in router order.
-    void route(const MoeWeights& w,int n) {
+    // The card's part of the chosen experts' weighted latent sum, behind the rows' updates: the shared expert's
+    // exchange carries both.
+    float* latent(Lane& l,int n){return l.upd+(size_t)n*E;}
+    void route(Lane& l,const MoeWeights& w,int n) {
         bk::RouterArgs ra{NE,E,K,g.routed_scale,bk::RouterGate::Sigmoid};
-        bf(w.router,xr,n,rlog);
-        bk::router_select(rlog,w.bias,n,ra,local.ids,rw,st);
-        bf(w.lat_down,xr,n,local.lat);
-        const int type=m.pack_.experts[w.layer].gu_type;
-        check(cudaEventRecord(a.ready,st));
-        check(cudaSetDevice(b.id));
-        check(cudaStreamWaitEvent(b.stream,a.ready));
-        check(cudaMemcpyPeerAsync(peer.ids,b.id,local.ids,a.id,n*K*4,b.stream));
-        check(cudaMemcpyPeerAsync(peer.lat,b.id,local.lat,a.id,n*L*4,b.stream));
-        peer.run(b,w.layer,type,n,g.clamp,m.tp_);
-        check(cudaMemcpyPeerAsync(remote,a.id,peer.out,b.id,n*K*L*4,b.stream));
-        check(cudaEventRecord(b.ready,b.stream));
-        check(cudaSetDevice(a.id));
-        local.run(a,w.layer,type,n,g.clamp,m.tp_);
+        bf(l,w.router,l.xrb,n,l.rlog);
+        bk::router_select(l.rlog,w.bias,n,ra,l.ex.ids,l.rw,l.st);
+        bf(l,w.lat_down,l.xrb,n,l.ex.lat);
+        mark(l,kRouter);
+        l.ex.run(*l.c,w.layer,m.pack_.experts[w.layer].gu_type,n,g.clamp,m.tp_);
+        latent_sum(l.ex.out,l.rw,n,K,L,latent(l,n),l.st);
+        mark(l,kExperts);
     }
-    void finish(const MoeWeights& w,int n) {
-        check(cudaStreamWaitEvent(st,b.ready));
-        add(local.out,remote,combined,n*K*L,st);
-        latent_combine(combined,rw,n,K,L,w.lat_norm,g.rms_eps,latn,st);
-        bf(w.lat_up,latn,n,routed);
+    void finish(Lane& l,const MoeWeights& w,int n) {
+        bk::rms_norm_rows(latent(l,n),w.lat_norm,n,L,g.rms_eps,l.latn,l.st);
+        bf(l,w.lat_up,b16(l,l.latn,(int64_t)n*L),n,l.routed);
+        mark(l,kCombine);
     }
-    void mlp(const Mx8& up,const Mx8& down,int n) {
-        mx(up,xf,n,ff);
-        relu2(ff,ff,n*up.rows,g.clamp,st);
-        mx(down,ff,n,upd);
+    void mlp(Lane& l,const Mx& up,const Mx& down,int n) {
+        mx(l,up,l.xfb,n,l.ff);
+        relu2(l.ff,nullptr,l.ffb,(int64_t)n*up.rows,g.clamp,l.st);
+        mark(l,kMlpUp);
+        mx(l,down,l.ffb,n,l.upd);
+        mark(l,kMlpDown);
     }
     void forward(const int* ids,int n,int head,const float* image=nullptr) {
+        clock=clocks[n>kRows].on()?&clocks[n>kRows]:nullptr;
+        if(clock) clock->record(n);
         staging.resize(2*n);
         std::copy_n(ids,n,staging.begin());
         std::iota(staging.begin()+n,staging.end(),int(at));
-        check(cudaMemcpyAsync(tokens,staging.data(),n*4,cudaMemcpyHostToDevice,st));
-        check(cudaMemcpyAsync(pos,staging.data()+n,n*4,cudaMemcpyHostToDevice,st));
-        if(image) {
-            check(cudaMemcpyAsync(xa,image,n*E*4,cudaMemcpyHostToDevice,st));
-            replicate_streams(xa,n,E,streams,st);
-        } else embed_streams(m.embd_dev_,tokens,n,E,streams,st);
-        Ports pending{};
-        bool dual=false;
-        auto step=[&](StreamRead x,StreamRead y={}) {
+        each([&](Lane& l) {
+            mark(l,-1);
+            check(cudaMemcpyAsync(l.tokens,staging.data(),n*4,cudaMemcpyHostToDevice,l.st));
+            check(cudaMemcpyAsync(l.pos,staging.data()+n,n*4,cudaMemcpyHostToDevice,l.st));
+            if(image) {
+                check(cudaMemcpyAsync(l.xa,image,(size_t)n*E*4,cudaMemcpyHostToDevice,l.st));
+                replicate_streams(l.xa,n,E,l.streams,l.st);
+            } else embed_streams(m.embd_dev_,l.tokens,n,E,l.streams,l.st);
+            mark(l,kEmbed);
+        });
+        Write pending;
+        auto step=[&](Lane& l,StreamRead x,StreamRead y={}) {
+            const Ports* port=nullptr;
+            if(pending.block>=0) {
+                const auto& w=l.c->blocks[pending.block];
+                port=pending.ffn?&w.ffn:&w.attn;
+            }
             StreamRead rd[]={x,y};
-            stream_step(streams,pending.write?upd:nullptr,dual?routed:nullptr,pending.write,pending.retain,
-                        g.max_forget,rd,y.out?2:1,g.rms_eps,n,E,st);
-            dual=false;
+            stream_step(l.streams,port?l.upd:nullptr,pending.routed?l.routed:nullptr,port?port->write:nullptr,
+                        port?port->retain:nullptr,g.max_forget,rd,y.logit?2:1,g.rms_eps,n,E,l.st);
+            mark(l,kStep);
         };
-        for(const auto& w:m.blocks_) {
-            if(w.b.kind==Kind::Mlp) {
-                step({w.ffn.read,w.ffn_norm,xf});
-                mlp(w.up,w.down,n);
-                pending=w.ffn;
+        for(int k=0;k<(int)g.blocks.size();++k) {
+            const Block& b=g.blocks[k];
+            if(b.kind==Kind::Mlp) {
+                each([&](Lane& l) {
+                    const auto& w=l.c->blocks[k];
+                    step(l,{w.ffn.read,w.ffn_norm,nullptr,l.xfb});
+                    mlp(l,w.up,w.down,n);
+                    exchange(l,l.upd,(int64_t)n*E);
+                });
+                pending={k,true,false};
                 continue;
             }
-            const auto& r=w.moe;
-            if(r.layer>=0){
-                step({r.read,r.norm,xr},{w.attn.read,w.attn_norm,xa});
-                route(r,n);
-            } else step({w.attn.read,w.attn_norm,xa});
-            if(w.b.kind==Kind::Gdp) gdp(w,n);
-            else sdsa(w.sdsa,caches[w.state],n,at+n);
-            pending=w.attn;
-            if(r.layer<0)continue;
-            step({w.ffn.read,w.ffn_norm,xf});
-            mlp(r.sh_up,r.sh_down,n);
-            finish(r,n);
-            pending=w.ffn;
-            dual=true;
+            each([&](Lane& l) {
+                const auto& w=l.c->blocks[k];
+                // the sparse attention's indexer also normalizes the read itself
+                const StreamRead mixer{w.attn.read,w.attn_norm,b.kind==Kind::Gdp?nullptr:l.xa,l.xab};
+                if(b.moe>=0) {
+                    step(l,{w.moe.read,w.moe.norm,nullptr,l.xrb},mixer);
+                    route(l,w.moe,n);
+                } else step(l,mixer);
+                if(b.kind==Kind::Gdp) gdp(l,w,n);
+                else sdsa(l,w.sdsa,l.caches[w.state],n,at+n);
+                exchange(l,l.upd,(int64_t)n*E);
+            });
+            pending={k,false,false};
+            if(b.moe<0) continue;
+            each([&](Lane& l) {
+                const auto& w=l.c->blocks[k];
+                step(l,{w.ffn.read,w.ffn_norm,nullptr,l.xfb});
+                mlp(l,w.moe.sh_up,w.moe.sh_down,n);
+                exchange(l,l.upd,(int64_t)n*(E+L));
+                finish(l,w.moe,n);
+            });
+            pending={k,true,true};
         }
-        step({m.readout_,m.output_norm_,hn});
-        if(head) mx(m.head_,hn+(n-head)*E,head,logits);
+        // the second card's half of the vocabulary lands in the first card's logits before the first card's stream ends
+        const int64_t V=g.n_vocab,half=V/2;
+        each([&](Lane& l) {
+            step(l,{l.c->readout,l.c->output_norm,nullptr,l.hnb});
+            if(head) {
+                mx(l,l.c->head,l.hnb+(size_t)(n-head)*E,head,l.logits,l.c->index?half:V);
+                if(l.c->index) {
+                    check(cudaMemcpy2DAsync(logits+half,V*4,l.logits,half*4,half*4,head,cudaMemcpyDefault,l.st));
+                    check(cudaEventRecord(l.c->ready,l.st));
+                } else check(cudaStreamWaitEvent(l.st,lanes[1].c->ready));
+            }
+            mark(l,kHead);
+        });
         heads=head;
         at+=n;
-        check(cudaStreamSynchronize(st));
+        each([&](Lane& l){check(cudaStreamSynchronize(l.st));});
+        if(words.aborted()) throw std::runtime_error("an exchange between the cards timed out");
+        if(clock) clock->collect(n,n,"granite mistral5",n>kRows?kChunkEvery:kDecodeEvery);
+        if(m.tp_check_) cards_agree(n);
+    }
+    // --diag-tp-check, both cards synced: what both run whole holds the same bits on each (the last forward's rows of
+    // the streams and of the head's input, the cache rows it stored), and each card's DeltaProduct states are finite.
+    void cards_agree(int n) {
+        auto read=[&](int i,const void* p,size_t bytes) {
+            seen[i].resize(bytes);
+            check(cudaSetDevice(lanes[i].c->id));
+            check(cudaMemcpy(seen[i].data(),p,bytes,cudaMemcpyDeviceToHost));
+        };
+        auto same=[&](const char* what,const void* p0,const void* p1,size_t bytes) {
+            read(1,p1,bytes);
+            read(0,p0,bytes);
+            const auto d=std::mismatch(seen[0].begin(),seen[0].end(),seen[1].begin()).first;
+            if(d!=seen[0].end())
+                throw std::runtime_error(std::string("tensor parallelism: the cards' ")+what+" differ at byte "+
+                                         std::to_string(d-seen[0].begin())+" before position "+std::to_string(at));
+        };
+        const Lane &x=lanes[0],&y=lanes[1];
+        same("residual streams",x.streams,y.streams,(size_t)n*kStreams*E*4);
+        same("head input",x.hnb,y.hnb,(size_t)n*E*2);
+        same("attention caches",x.cells+(at-n)*cell_stride,y.cells+(at-n)*cell_stride,n*cell_stride);
+        for(int i:{1,0}) {
+            read(i,lanes[i].states,state_bytes);
+            const auto* f=reinterpret_cast<const float*>(seen[i].data());
+            if(!std::all_of(f,f+state_bytes/4,[](float v){return std::isfinite(v);}))
+                throw std::runtime_error("tensor parallelism: a card's DeltaProduct states hold a non-finite value before position "+
+                                         std::to_string(at));
+        }
     }
 public:
-    explicit Session(Mistral5Model& model):m(model),g(m.pack_.geo),a(m.cards[0]),b(m.cards[1]),st(a.stream) {
-        check(cudaSetDevice(b.id));peer.init(b);
-        check(cudaSetDevice(a.id));local.init(a);
-        remote=rows(K*L);combined=rows(K*L);latn=rows(L);routed=rows(E);rw=rows(K);rlog=rows(NE);
-        streams=rows(3*E);xa=rows(E);xr=rows(E);xf=rows(E);upd=rows(E);
-        ff=rows(32768);hn=rows(E);proj=rows(18432);conv=rows(g.gdp.conv_cols());
-        ab=rows(96);go=rows(1536);gn=rows(1536);kw=rows(144);xln=rows(E);
-        iq=rows(512);qf=rows(512);qw=rows(4);scores=rows(m.ctx_);att=rows(4096);
-        sel=(int*)a.alloc(kChunk*g.top_k*4);tokens=(int*)a.alloc(kChunk*4);pos=(int*)a.alloc(kChunk*4);
-        picks=(int*)a.alloc(kRows*4);
-        top_scr=a.alloc(idx_topk_scratch_bytes(kChunk,g.top_k,m.ctx_));
-        att_scr=a.alloc(attn_scratch_bytes(kRows,g.n_head,g.top_k,m.ctx_));
-        xq=a.alloc(kChunk*32768/32*36);
-        state_bytes=g.gdp_layers()*g.gdp.heads*kGdpV*kGdpK*4;
-        conv_bytes=g.gdp_layers()*(g.gdp.conv-1)*g.gdp.conv_cols()*4;
-        states=(float*)a.alloc(state_bytes);
-        cst=(float*)a.alloc(conv_bytes);
-        cell_stride=672*(g.sdsa_layers()+m.mtp_);
-        cells=(uint8_t*)a.alloc(cell_stride*m.ctx_);
-        for(int j=0;j<g.sdsa_layers()+m.mtp_;++j) {
-            auto* p=cells+j*672;
-            caches.push_back({p,p+kv_row_bytes(m.kv_),m.kv_,(int64_t)cell_stride});
+    explicit Session(Mistral5Model& model):m(model),g(m.pack_.geo),a(lanes[0]),st(m.cards[0].stream) {
+        gs=g.gdp;
+        gs.heads/=2;
+        nh=g.n_head/2;
+        state_bytes=(size_t)g.gdp_layers()*gs.heads*kGdpV*kGdpK*4;
+        conv_bytes=(size_t)g.gdp_layers()*(gs.conv-1)*gs.conv_cols()*4;
+        cell_stride=672*g.sdsa_layers();
+        int ffw=0,projw=0;
+        for(const auto& w:m.cards[0].blocks) {
+            ffw=std::max<int>(ffw,std::max(w.up.rows,w.moe.sh_up.rows));
+            projw=std::max<int>(projw,std::max(w.gdp.in.rows,w.sdsa.qkv.rows));
         }
-        logits=floats(kRows*g.n_vocab);
+        const int devices[2]={m.cards[0].id,m.cards[1].id};
+        std::string err;
+        if(!words.init(devices,err)) throw std::runtime_error(err);
+        for(int i:{0,1}){lanes[i].c=&m.cards[i];lanes[i].st=m.cards[i].stream;}
+        each([&](Lane& l) {
+            Card& c=*l.c;
+            l.ex.init(c,std::any_of(m.pack_.experts.begin(),m.pack_.experts.end(),[](const auto& e){return e.gu_type!=kIq3xxs;}));
+            l.streams=l.rows(kStreams*E);l.xa=l.rows(E);l.upd=l.rows(E+L);l.routed=l.rows(E);
+            l.ff=l.rows(ffw);l.proj=l.rows(projw);l.conv=l.rows(gs.conv_cols());
+            l.ab=l.rows(gs.heads*(1+gs.n));l.go=l.rows(gs.out_cols());
+            l.xab=l.halves(E);l.xrb=l.halves(E);l.xfb=l.halves(E);l.hnb=l.halves(E);
+            l.ffb=l.halves(ffw);l.gnb=l.halves(gs.out_cols());
+            l.kw=l.rows(144);l.xln=l.rows(E);l.iq=l.rows(512);l.qf=l.rows(512);l.qw=l.rows(4);l.scores=l.rows(m.ctx_);
+            l.att=l.rows(nh*g.head_dim);l.rw=l.rows(K);l.rlog=l.rows(NE);l.latn=l.rows(L);
+            for(auto& r:l.recv) r=(float*)l.halves(E+L);
+            l.sel=(int*)c.alloc((size_t)kChunk*g.top_k*4);l.tokens=(int*)c.alloc(kChunk*4);l.pos=(int*)c.alloc(kChunk*4);
+            l.top_scr=c.alloc(idx_topk_scratch_bytes(kChunk,g.top_k,m.ctx_));
+            l.att_scr=c.alloc(attn_scratch_bytes(kRows,nh,g.top_k,m.ctx_));
+            l.xb=l.halves(E);
+            l.states=(float*)c.alloc(state_bytes);
+            l.cst=(float*)c.alloc(conv_bytes);
+            l.held=(float*)c.alloc(state_bytes+conv_bytes);
+            l.cells=(uint8_t*)c.alloc(cell_stride*m.ctx_);
+            for(int j=0;j<g.sdsa_layers();++j) {
+                auto* p=l.cells+j*672;
+                l.caches.push_back({p,p+kv_row_bytes(m.kv_),m.kv_,(int64_t)cell_stride});
+            }
+            l.logits=(float*)c.alloc((size_t)kRows*(c.index?g.n_vocab/2:g.n_vocab)*4);
+        });
+        logits=a.logits;
+        auto floats=[&](size_t count){return (float*)a.c->alloc(count*4);};
         bias=floats(g.n_vocab);mask=floats(g.n_vocab);
         lp=floats(bk::row_logprobs_scratch_floats(kRows,g.n_vocab)+kRows*bk::kLogprobStride);
+        picks=(int*)a.c->alloc(kRows*4);
+        if(core::diagnostics().profile)
+            for(auto& c:clocks) if(!c.init({devices[0],devices[1]},kStageNames,kStageWaits,kStamps,err)) throw std::runtime_error(err);
     }
+    ~Session() override {
+        for(auto& c:clocks) if(c.on()) c.report("granite mistral5");
+    }
+    // The state as it is before `n` rows a later call may keep (a guess row after them, or the last of rows read ahead),
+    // so that the rows can be dropped.
+    void hold(const int* ids,int n) {
+        each([&](Lane& l) {
+            check(cudaMemcpyAsync(l.held,l.states,state_bytes,cudaMemcpyDeviceToDevice,l.st));
+            check(cudaMemcpyAsync((char*)l.held+state_bytes,l.cst,conv_bytes,cudaMemcpyDeviceToDevice,l.st));
+        });
+        held_at=at;
+        held_ids.assign(ids,ids+n);
+    }
+    // Leaves the pending droppable rows: kept when the conversation goes on after them, dropped from `p` on (the rows
+    // before it read again from the held state) when it goes on at one of their positions.
+    void settle(int64_t p) {
+        const bool drop=p<at&&goes_back_to(p);
+        const int64_t from=held_at;
+        held_at=-1;
+        if(!drop) return;
+        each([&](Lane& l) {
+            check(cudaMemcpyAsync(l.states,l.held,state_bytes,cudaMemcpyDeviceToDevice,l.st));
+            check(cudaMemcpyAsync(l.cst,(char*)l.held+state_bytes,conv_bytes,cudaMemcpyDeviceToDevice,l.st));
+        });
+        at=from;
+        if(p>from) forward(held_ids.data(),(int)(p-from),0);
+        heads=0;
+    }
+    bool reads_ahead() const override{return true;}
+    bool goes_back_to(int64_t p) const override{return p==at||(held_at>=0&&p>=held_at&&p<at);}
     Result begin(const int* ids,int n,int64_t p) {
         if(!ids || p<0 || n<=0 || p>m.ctx_-n)return {Status::Refused,"invalid token range or context exhausted"};
         if(std::any_of(ids,ids+n,[&](int t){return t<0||t>=g.n_vocab;}))return {Status::Refused,"invalid token id"};
-        check(cudaSetDevice(a.id));
+        settle(p);
         if(!p) {
-            check(cudaMemsetAsync(states,0,state_bytes,st));
-            check(cudaMemsetAsync(cst,0,conv_bytes,st));
+            each([&](Lane& l) {
+                check(cudaMemsetAsync(l.states,0,state_bytes,l.st));
+                check(cudaMemsetAsync(l.cst,0,conv_bytes,l.st));
+            });
             at=0;
         }
+        check(cudaSetDevice(a.c->id));
         if(at!=p)return {Status::Refused,"restore the recurrent state before changing position"};
         return {};
     }
     Result encode_image(const uint8_t* data,size_t bytes,std::vector<float>& out,int& n,model::ImageGrid& grid) override try {
         if(!m.encoder.staged())return {Status::Refused,"start mistral5 with --vision for images"};
-        check(cudaSetDevice(a.id));
+        check(cudaSetDevice(a.c->id));
         grid={};
         std::vector<float> brk(E),end(E);
         for(int i=0;i<E;++i){
@@ -259,25 +469,31 @@ public:
         }
         return {};
     } catch(const std::exception& e){return {Status::Error,e.what()};}
+    int prompt_tail_rows() const override{return kRows;}
+    bool takes_guess() const override{return true;}
     Result decode_window(const model::DecodeRequest& r) override try {
+        if(r.ahead&&r.n_tokens>kRows)return {Status::Refused,"more rows read ahead than a window holds"};
         if(auto z=begin(r.tokens,r.n_tokens,r.pos);!z.ok())return z;
         for(int i=0;i<r.n_tokens;i+=kRows) {
             int n=std::min(kRows,r.n_tokens-i);
             const bool last=i+n==r.n_tokens;
-            forward(r.tokens+i,n,r.row_tokens?n:last&&(r.next_token||r.logits)?1:0);
+            if(last&&(r.guess||r.ahead)) hold(r.tokens+i,r.ahead?n:n-1);
+            const int skip=std::clamp(r.forced-i,0,n-1);
+            forward(r.tokens+i,n,r.row_tokens?n-skip:last&&(r.next_token||r.logits)?1:0);
             if(!heads)continue;
+            skipped=n-heads;
             sampling=r.sampling?*r.sampling:bk::SamplerParams{};
             if(!r.sampling){sampling.greedy=true;sampling.temperature=0;}
-            sampling.counter+=i;
+            sampling.counter+=i+skipped;
             sampling.logit_bias=biased?bias:nullptr;
             hist_len=r.history?r.history_len:0;
             if(hist_len>0) {
                 size_t bytes=(size_t)hist_len*heads*4;
-                if(bytes>history_cap){history=(int*)a.alloc(bytes);history_cap=bytes;}
-                check(cudaMemcpyAsync(history,r.history+(size_t)i*hist_len,bytes,cudaMemcpyHostToDevice,st));
+                if(bytes>history_cap){history=(int*)a.c->alloc(bytes);history_cap=bytes;}
+                check(cudaMemcpyAsync(history,r.history+(size_t)(i+skipped)*hist_len,bytes,cudaMemcpyHostToDevice,st));
             }
             bk::sample_tokens(logits,heads,g.n_vocab,hist_len?history:nullptr,hist_len,sampling,picks,st);
-            if(r.row_tokens)check(cudaMemcpyAsync(r.row_tokens+i,picks,n*4,cudaMemcpyDeviceToHost,st));
+            if(r.row_tokens)check(cudaMemcpyAsync(r.row_tokens+i+skipped,picks,heads*4,cudaMemcpyDeviceToHost,st));
             if(last&&r.next_token)check(cudaMemcpyAsync(r.next_token,picks+heads-1,4,cudaMemcpyDeviceToHost,st));
             if(last&&r.logits)check(cudaMemcpyAsync(r.logits,logits+(heads-1)*g.n_vocab,g.n_vocab*4,cudaMemcpyDeviceToHost,st));
             check(cudaStreamSynchronize(st));
@@ -290,6 +506,7 @@ public:
         return {};
     }catch(const std::exception& e){return {Status::Error,e.what()};}
     Result resample_row(int row,const float* src,int32_t& token) override try {
+        row-=skipped;
         if(row<0||row>=heads)return {Status::Error,"no logits for row"};
         auto sp=sampling;
         sp.counter+=row;
@@ -300,11 +517,13 @@ public:
         return {};
     }catch(const std::exception& e){return {Status::Error,e.what()};}
     Result copy_logits(int row,float* out) override try {
+        row-=skipped;
         if(row<0||row>=heads)return {Status::Error,"no logits for row"};
         check(cudaMemcpy(out,logits+row*g.n_vocab,g.n_vocab*4,cudaMemcpyDeviceToHost));
         return {};
     }catch(const std::exception& e){return {Status::Error,e.what()};}
     Result row_logprobs(int row,int n,const int* ids,int top,float* out) override try {
+        row-=skipped;
         if(row<0||n<1||row+n>heads||top<0||top>bk::kLogprobMaxTop)return {Status::Error,"invalid logprob range"};
         check(cudaMemcpyAsync(picks,ids,n*4,cudaMemcpyHostToDevice,st));
         auto* dest=lp+bk::row_logprobs_scratch_floats(n,g.n_vocab);
@@ -313,13 +532,17 @@ public:
         check(cudaStreamSynchronize(st));
         return {};
     }catch(const std::exception& e){return {Status::Error,e.what()};}
-    size_t running_bytes()const override{return state_bytes+conv_bytes;}
-    Result running_state(int64_t p,bool save,core::RunningState& r) override {
+    size_t running_bytes()const override{return 2*(state_bytes+conv_bytes);}
+    Result running_state(int64_t p,bool save,core::RunningState& r) override try {
+        settle(save?p:-1);
         if(p<0||p>m.ctx_||(save&&p!=at))return {Status::Error,"invalid checkpoint position"};
-        r.regions={{states,state_bytes},{cst,conv_bytes}};
-        r.stream=st;
+        r.regions={{lanes[0].states,state_bytes},{lanes[0].cst,conv_bytes}};
+        r.stream=lanes[0].st;
+        r.peer_regions={{lanes[1].states,state_bytes},{lanes[1].cst,conv_bytes}};
+        r.peer_stream=lanes[1].st;
+        r.peer_device=lanes[1].c->id;
         return {};
-    }
+    }catch(const std::exception& e){return {Status::Error,e.what()};}
     Result running_restored(int64_t p,const uint8_t*)override{at=p;heads=0;return {};}
     size_t cells_bytes(int64_t p)const override{return p*cell_stride;}
     Result save_cells(std::vector<core::ConversationKv>& kv,int64_t p) override {
@@ -329,18 +552,22 @@ public:
         k.format=550+int(m.kv_);k.cells=p;k.page_size=1;k.head_dim=cell_stride;
         k.k.resize_for_overwrite(cells_bytes(p));
         if(!k.k.visit(0,k.k.size(),[&](auto* out,size_t n,size_t off){
-            return cudaMemcpy(out,cells+off,n,cudaMemcpyDeviceToHost)==cudaSuccess;
+            return cudaMemcpy(out,a.cells+off,n,cudaMemcpyDeviceToHost)==cudaSuccess;
         }))return {Status::Error,"cache save failed"};
         return {};
     }
-    Result restore_cells(const std::vector<core::ConversationKv>& kv,int64_t p) override {
+    Result restore_cells(const std::vector<core::ConversationKv>& kv,int64_t p) override try {
         if(p<0||p>m.ctx_||kv.size()!=1||kv[0].format!=550+int(m.kv_)||kv[0].cells!=p||
             kv[0].head_dim!=int64_t(cell_stride)||kv[0].k.size()<cells_bytes(p))return {Status::Error,"incompatible cache"};
-        if(!kv[0].k.visit(0,cells_bytes(p),[&](auto* in,size_t n,size_t off){
-            return cudaMemcpy(cells+off,in,n,cudaMemcpyHostToDevice)==cudaSuccess;
-        }))return {Status::Error,"cache restore failed"};
+        bool ok=true;
+        each([&](Lane& l) {
+            ok=ok&&kv[0].k.visit(0,cells_bytes(p),[&](auto* in,size_t n,size_t off){
+                return cudaMemcpy(l.cells+off,in,n,cudaMemcpyHostToDevice)==cudaSuccess;
+            });
+        });
+        if(!ok)return {Status::Error,"cache restore failed"};
         return {};
-    }
+    }catch(const std::exception& e){return {Status::Error,e.what()};}
     int64_t kv_bytes()const override{return running_bytes()+cells_bytes(m.ctx_);}
 };
 }

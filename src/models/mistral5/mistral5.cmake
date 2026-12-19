@@ -1,5 +1,5 @@
 set(_m5 src/models/mistral5)
-add_library(mistral5_kernels STATIC ${_m5}/kernels/ops.cu ${_m5}/kernels/sdsa.cu
+add_library(mistral5_kernels STATIC ${_m5}/kernels/experts.cu ${_m5}/kernels/ops.cu ${_m5}/kernels/sdsa.cu
   ${_m5}/kernels/streams.cu ${_m5}/kernels/vision.cu)
 target_include_directories(mistral5_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(mistral5_kernels PUBLIC ${_gpu_runtime_target})

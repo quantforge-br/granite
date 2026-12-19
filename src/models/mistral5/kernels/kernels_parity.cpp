@@ -1,13 +1,23 @@
 // src/models/mistral5/kernels/kernels_parity.cpp - GPU parity of the Mistral 5 kernels (granite/models/mistral5/kernels.hpp)
 // against FP64 host references, the row-independence every kernel promises (a row's bits the same whether it runs alone,
 // in a window or in a chunk), and one microbench line each for the kernels a prompt chunk spends its time in:
-//   1. the wide residual: stream_step (write, reads, q8_1 codes); the glue: relu2, relu2_q8_1, latent_combine, mtp_concat
+//   1. the wide residual: stream_step (write, reads, their BF16 rounding); the glue: relu2, latent_sum, mtp_concat
 //   2. the DeltaProduct: gdp_conv, gdp_prep and gdp_scan (one call against row by row, bitwise),
 //      gdp_gate_norm
 //   3. the sparse MQA: kv_store (FP8, int8) and sdsa_attend over the stored rows; idx_prepare, idx_scores, idx_topk
 //   4. the vision glue: v_qkv_rope, v_softmax_bf16, v_unfold2, v_swiglu
+//   5. the MXFP8, MXFP6 and BF16 products (granite/kernels/native_mmvq.hpp): against the host, a column alone against
+//      the same column among others and a row range against the whole matrix (bitwise), the output stride, MXFP6 rows
+//      against MXFP8 rows of the same values (bitwise)
+//   6. the routed experts: their plan (moe_plan) of a window and of a chunk against the host; expert_rows against the
+//      host's dequantized IQ3_XXS rows, an entry alone against the same entry in its group (bitwise)
 #include "granite/models/mistral5/kernels.hpp"
+#include "granite/kernels/expert_plan.hpp"
 #include "granite/kernels/native_mmvq.hpp"
+
+#define GGML_COMMON_DECL_CPP
+#define GGML_COMMON_IMPL_CPP
+#include "granite/ggml/ggml_common.h"
 
 #include <cuda_runtime.h>
 
@@ -113,14 +123,12 @@ void test_residual() {
     auto up2 = rnd((size_t) R * W, -1, 1, 11), lg2 = rnd(kStreams, -2, 2, 12), w2 = rnd(W, 0.5f, 1.5f, 13);
     float *d_up2 = dev(up2), *d_lg2 = dev(lg2), *d_w2 = dev(w2);
     float *d_out = zeros<float>((size_t) R * W), *d_out2 = zeros<float>((size_t) R * W);
-    const size_t qb = (size_t) R * W / 32 * 36;
-    uint8_t *d_q = zeros<uint8_t>(qb), *d_qref = zeros<uint8_t>(qb);
-    // the write of update + update2, then two reads (the second with its q8_1 codes)
-    cudaStream_t qs;
-    cudaStreamCreate(&qs);
+    const size_t qb = (size_t) R * W;
+    uint16_t *d_q = zeros<uint16_t>(qb), *d_qref = zeros<uint16_t>(qb);
+    // the write of update + update2, then two reads (the second with its BF16 rounding)
     StreamRead rd[2];
     rd[0].logit = d_lg, rd[0].norm = d_w, rd[0].out = d_out;
-    rd[1].logit = d_lg2, rd[1].norm = d_w2, rd[1].out = d_out2, rd[1].out_q = d_q;
+    rd[1].logit = d_lg2, rd[1].norm = d_w2, rd[1].out = d_out2, rd[1].out_b = d_q;
     stream_step(d_st, d_up, d_up2, d_wl, d_rl, mf, rd, 2, eps, R, W, nullptr);
     std::vector<double> rs(st.size());
     for (int r = 0; r < R; ++r)
@@ -149,9 +157,14 @@ void test_residual() {
     };
     expect(rel_err(host(d_out, (size_t) R * W), read_ref(lg, w), 1e-2) < 1e-4, "stream_step read 0");
     expect(rel_err(host(d_out2, (size_t) R * W), read_ref(lg2, w2), 1e-2) < 1e-4, "stream_step read 1");
-    granite::kernels::native_quantize_q8_1(d_out2, d_qref, W, R, qs);
-    cudaStreamSynchronize(qs);
-    expect(host(d_q, qb) == host(d_qref, qb), "stream_step q8_1 codes are native_quantize_q8_1's bits");
+    granite::kernels::native_bf16_rows(d_out2, d_qref, (int64_t) qb, nullptr);
+    expect(host(d_q, qb) == host(d_qref, qb), "stream_step: a read's BF16 rounding is native_bf16_rows' bits");
+    {   // the rounding alone: the same bits
+        StreamRead only = rd[1];
+        only.out = nullptr, only.out_b = d_qref;
+        stream_step(d_st, nullptr, nullptr, nullptr, nullptr, mf, &only, 1, eps, R, W, nullptr);
+        expect(host(d_q, qb) == host(d_qref, qb), "stream_step: a read's BF16 rounding alone");
+    }
     // a read alone (no write) of one row from the written streams: the same bits as in the call
     float* d_o1 = zeros<float>(W);
     StreamRead one = rd[0];
@@ -159,7 +172,7 @@ void test_residual() {
     stream_step(d_st + (size_t) 3 * kStreams * W, nullptr, nullptr, nullptr, nullptr, mf, &one, 1, eps, 1, W, nullptr);
     const auto o_all = host(d_out, (size_t) R * W), o_one = host(d_o1, W);
     expect(std::equal(o_one.begin(), o_one.end(), o_all.begin() + (size_t) 3 * W), "stream_step: a row alone is bitwise the call");
-    std::printf("bench stream_step write + 2 reads + q8_1, 1 row: %.1f us\n",
+    std::printf("bench stream_step write + 2 reads + BF16, 1 row: %.1f us\n",
                 time_us([&] { stream_step(d_st, d_up, d_up2, d_wl, d_rl, mf, rd, 2, eps, 1, W, nullptr); }));
 
     {   // a prompt chunk's rows (a block a row) are bitwise the rows one launch each (a cluster a row)
@@ -169,18 +182,18 @@ void test_residual() {
         float *sa = dev(sb), *sc = dev(sb), *dub = dev(ub), *du2 = dev(u2), *dnb = dev(nb), *dnb2 = dev(nb2);
         float *oa = zeros<float>((size_t) RB * WB), *oa2 = zeros<float>((size_t) RB * WB), *ob = zeros<float>((size_t) RB * WB),
               *ob2 = zeros<float>((size_t) RB * WB);
-        const size_t qn = (size_t) RB * WB / 32 * 36;
-        uint8_t *qa = zeros<uint8_t>(qn), *qb2 = zeros<uint8_t>(qn);
+        const size_t qn = (size_t) RB * WB;
+        uint16_t *qa = zeros<uint16_t>(qn), *qb2 = zeros<uint16_t>(qn);
         StreamRead ra[2], rb[2];
         ra[0].logit = d_lg, ra[0].norm = dnb, ra[0].out = oa;
-        ra[1].logit = d_lg2, ra[1].norm = dnb2, ra[1].out = oa2, ra[1].out_q = qa;
+        ra[1].logit = d_lg2, ra[1].norm = dnb2, ra[1].out = oa2, ra[1].out_b = qa;
         rb[0] = ra[0], rb[0].out = ob;
-        rb[1] = ra[1], rb[1].out = ob2, rb[1].out_q = qb2;
+        rb[1] = ra[1], rb[1].out = ob2, rb[1].out_b = qb2;
         stream_step(sa, dub, du2, d_wl, d_rl, mf, ra, 2, eps, RB, WB, nullptr);
         for (int r = 0; r < RB; r += 128) {   // fewer rows than the block path takes
             StreamRead rr[2] = {rb[0], rb[1]};
             rr[0].out = ob + (size_t) r * WB, rr[1].out = ob2 + (size_t) r * WB;
-            rr[1].out_q = qb2 + (size_t) r * WB / 32 * 36;
+            rr[1].out_b = qb2 + (size_t) r * WB;
             stream_step(sc + (size_t) r * kStreams * WB, dub + (size_t) r * WB, du2 + (size_t) r * WB, d_wl, d_rl, mf, rr, 2, eps, 128, WB, nullptr);
         }
         expect(host(sa, sb.size()) == host(sc, sb.size()) && host(oa, (size_t) RB * WB) == host(ob, (size_t) RB * WB) &&
@@ -194,47 +207,34 @@ void test_residual() {
     // relu2
     auto x = rnd(4096, -30, 30, 7);
     float *d_x = dev(x), *d_y = zeros<float>(x.size());
-    relu2(d_x, d_y, (int64_t) x.size(), 16.f, nullptr);
+    uint16_t *d_rq = zeros<uint16_t>(x.size()), *d_rqr = zeros<uint16_t>(x.size());
+    relu2(d_x, d_y, d_rq, (int64_t) x.size(), 16.f, nullptr);
     std::vector<double> r2(x.size());
     for (size_t i = 0; i < x.size(); ++i) {
         const double v = std::max(16.0 * std::tanh(x[i] / 16.0), 0.0);
         r2[i] = v * v;
     }
     expect(rel_err(host(d_y, r2.size()), r2, 1e-3) < 1e-5, "relu2");
-    float* d_y2 = zeros<float>(x.size());
-    uint8_t *d_rq = zeros<uint8_t>(x.size() / 32 * 36), *d_rqr = zeros<uint8_t>(x.size() / 32 * 36);
-    relu2_q8_1(d_x, d_y2, d_rq, (int64_t) x.size(), 16.f, nullptr);
-    granite::kernels::native_quantize_q8_1(d_y, d_rqr, (int) x.size(), 1, qs);
-    cudaStreamSynchronize(qs);
-    cudaStreamDestroy(qs);
-    expect(host(d_y2, x.size()) == host(d_y, x.size()), "relu2_q8_1: relu2's bits");
-    expect(host(d_rq, x.size() / 32 * 36) == host(d_rqr, x.size() / 32 * 36), "relu2_q8_1: native_quantize_q8_1's codes");
-    {
-        float* b_h = dev(rnd(4096, -30, 30, 14));
-        uint8_t* b_q = zeros<uint8_t>(4096 / 32 * 36);
-        std::printf("bench relu2_q8_1 4096 values (the shared expert's window row): %.1f us\n",
-                    time_us([&] { relu2_q8_1(b_h, b_h, b_q, 4096, 16.f, nullptr); }));
-        cudaFree(b_h);
-        cudaFree(b_q);
-    }
+    granite::kernels::native_bf16_rows(d_y, d_rqr, (int64_t) x.size(), nullptr);
+    expect(host(d_rq, x.size()) == host(d_rqr, x.size()), "relu2: the BF16 rounding is native_bf16_rows' bits");
+    relu2(d_x, nullptr, d_rqr, (int64_t) x.size(), 16.f, nullptr);
+    expect(host(d_rq, x.size()) == host(d_rqr, x.size()), "relu2: the BF16 rounding alone");
+    std::printf("bench relu2 to BF16, 4096 values (the shared expert's window row): %.1f us\n",
+                time_us([&] { relu2(d_x, nullptr, d_rq, 4096, 16.f, nullptr); }));
 
-    // latent_combine over k = 10 slots of 768
+    // latent_sum over k = 10 slots of 768
     const int K = 10, L = 768;
-    auto e = rnd((size_t) R * K * L, -1, 1, 8), wr = rnd((size_t) R * K, 0, 1, 9), nm = rnd(L, 0.5f, 1.5f, 10);
-    float *d_e = dev(e), *d_wr = dev(wr), *d_nm = dev(nm), *d_lc = zeros<float>((size_t) R * L);
-    latent_combine(d_e, d_wr, R, K, L, d_nm, eps, d_lc, nullptr);
+    auto e = rnd((size_t) R * K * L, -1, 1, 8), wr = rnd((size_t) R * K, 0, 1, 9);
+    float *d_e = dev(e), *d_wr = dev(wr), *d_lc = zeros<float>((size_t) R * L);
+    latent_sum(d_e, d_wr, R, K, L, d_lc, nullptr);
     std::vector<double> lc((size_t) R * L);
-    for (int r = 0; r < R; ++r) {
-        double ss = 0;
+    for (int r = 0; r < R; ++r)
         for (int i = 0; i < L; ++i) {
             double v = 0;
             for (int j = 0; j < K; ++j) v += (double) wr[(size_t) r * K + j] * e[((size_t) r * K + j) * L + i];
             lc[(size_t) r * L + i] = v;
-            ss += v * v;
         }
-        for (int i = 0; i < L; ++i) lc[(size_t) r * L + i] *= nm[i] / std::sqrt(ss / L + eps);
-    }
-    expect(rel_err(host(d_lc, lc.size()), lc, 1e-2) < 1e-4, "latent_combine");
+    expect(rel_err(host(d_lc, lc.size()), lc, 1e-2) < 1e-4, "latent_sum");
 
     // mtp_concat
     auto he = rnd((size_t) R * W, -1, 1, 11), hh = rnd((size_t) R * W, -3, 3, 12);
@@ -254,9 +254,9 @@ void test_residual() {
     }
     expect(rel_err(host(d_cat, cat.size()), cat, 1e-2) < 1e-4, "mtp_concat");
     for (void* p : {(void*) d_st, (void*) d_lg, (void*) d_w, (void*) d_up, (void*) d_wl, (void*) d_rl, (void*) d_out,
-                    (void*) d_x, (void*) d_y, (void*) d_e, (void*) d_wr, (void*) d_nm, (void*) d_lc, (void*) d_he,
+                    (void*) d_x, (void*) d_y, (void*) d_e, (void*) d_wr, (void*) d_lc, (void*) d_he,
                     (void*) d_hh, (void*) d_cat, (void*) d_up2, (void*) d_lg2, (void*) d_w2, (void*) d_out2, (void*) d_q,
-                    (void*) d_qref, (void*) d_o1, (void*) d_y2, (void*) d_rq, (void*) d_rqr})
+                    (void*) d_qref, (void*) d_o1, (void*) d_rq, (void*) d_rqr})
         cudaFree(p);
 }
 
@@ -416,15 +416,13 @@ void test_gdp() {
     // the gated group norm
     auto gate = rnd((size_t) R * ld, -2, 2, 28), gw = rnd((size_t) H * kGdpV, 0.5f, 1.5f, 29);
     float *d_g = dev(gate), *d_gw = dev(gw), *d_y = zeros<float>(oref.size());
-    const size_t gq = (size_t) R * H * kGdpV / 32 * 36;
-    uint8_t *d_gq = zeros<uint8_t>(gq), *d_gqr = zeros<uint8_t>(gq);
+    const size_t gq = (size_t) R * H * kGdpV;
+    uint16_t *d_gq = zeros<uint16_t>(gq), *d_gqr = zeros<uint16_t>(gq);
     gdp_gate_norm(d_out, d_g, ld, d_gw, 1e-5f, R, s, d_y, d_gq, nullptr);
-    cudaStream_t qs;
-    cudaStreamCreate(&qs);
-    granite::kernels::native_quantize_q8_1(d_y, d_gqr, H * kGdpV, R, qs);
-    cudaStreamSynchronize(qs);
-    cudaStreamDestroy(qs);
-    expect(host(d_gq, gq) == host(d_gqr, gq), "gdp_gate_norm: q8_1 codes are native_quantize_q8_1's bits");
+    granite::kernels::native_bf16_rows(d_y, d_gqr, (int64_t) gq, nullptr);
+    expect(host(d_gq, gq) == host(d_gqr, gq), "gdp_gate_norm: the BF16 rounding is native_bf16_rows' bits");
+    gdp_gate_norm(d_out, d_g, ld, d_gw, 1e-5f, R, s, nullptr, d_gqr, nullptr);
+    expect(host(d_gq, gq) == host(d_gqr, gq), "gdp_gate_norm: the BF16 rounding alone");
     cudaFree(d_gq);
     cudaFree(d_gqr);
     std::vector<double> yref(oref.size());
@@ -681,7 +679,7 @@ void test_sdsa(KvFmt fmt) {
             const int PR = 256, PT = 2048;
             std::vector<int32_t> pp(PR, (int32_t) (PK - 1));
             int32_t* d_pp = dev(pp);
-            float* d_ps = zeros<float>((size_t) PR * PK);
+            float* d_ps = dev(rnd((size_t) PR * PK, -1, 1, 55));
             int32_t* d_pout = zeros<int32_t>((size_t) PR * PT);
             void* d_ptop = zeros<uint8_t>(idx_topk_scratch_bytes(PR, PT, PK));
             std::printf("bench idx_topk %d rows x %lld keys: %.0f us\n", PR, (long long) PK,
@@ -697,8 +695,7 @@ void test_sdsa(KvFmt fmt) {
         }
         std::printf("bench sdsa_attend_rows 2048 rows x 2048 keys x 16 heads: %.0f us\n",
                     time_us([&] { sdsa_attend_rows(b_q, (int64_t) heads * D, d_bp, b_sel, BR, heads, 2048, scale, bc, b_o, nullptr); }, 3));
-        {   // a decode window at a long context: its rows are the last positions of 131,072 keys
-            const int64_t LK = 131072;
+        for (const int64_t LK : {16384, 65536}) {   // a decode window at a long context: its rows are the last positions
             const int jh = 4;
             SdsaCache lc;
             lc.kv = zeros<uint8_t>((size_t) LK * kv_row_bytes(KvFmt::Fp8));
@@ -715,7 +712,8 @@ void test_sdsa(KvFmt fmt) {
                 float *l_q = dev(rnd((size_t) LR * heads * D, -1, 1, 54)), *l_o = zeros<float>((size_t) LR * heads * D);
                 void* l_scr = zeros<uint8_t>(attn_scratch_bytes(LR, heads, 2048, LK));
                 void* l_top = zeros<uint8_t>(idx_topk_scratch_bytes(LR, 2048, LK));
-                std::printf("bench decode %2d rows x 131072 keys: idx_scores %.0f us, idx_topk %.0f us, sdsa_attend %.0f us\n", LR,
+                std::printf("bench decode %2d rows x %6lld keys: idx_scores %.0f us, idx_topk %.0f us, sdsa_attend %.0f us\n", LR,
+                            (long long) LK,
                             time_us([&] { idx_scores(l_qf, l_qw, d_lp, LR, jh, 2048, lc, LK, l_sc, LK, nullptr); }, 10),
                             time_us([&] { idx_topk(l_sc, LK, d_lp, LR, 2048, LK, l_sel, l_top, nullptr); }, 10),
                             time_us([&] { sdsa_attend(l_q, (int64_t) heads * D, d_lp, d_ls, LR, heads, 2048, scale, lc, LK, l_scr, l_o, nullptr); }, 10));
@@ -851,6 +849,500 @@ void test_vision() {
         cudaFree(x);
 }
 
+// ---- 5. the MXFP8, MXFP6 and BF16 products --------------------------------------------------------------------------
+
+// An MXFP8 matrix [rows][k] of normal values as a converter leaves them: a block of 128 values is 4 UE8M0 scales (each a
+// power of two that puts its 32 values' largest under E4M3's 448), then the values' nearest E4M3 codes.
+std::vector<uint8_t> mx_matrix(int rows, int k, unsigned seed) {
+    std::mt19937 g(seed);
+    std::normal_distribution<float> d(0.f, 0.02f);
+    std::vector<uint8_t> w((size_t) rows * (k / 128) * 132);
+    float v[32];
+    for (size_t b = 0; b < w.size() / 132; ++b) {
+        uint8_t* p = w.data() + b * 132;
+        for (int u = 0; u < 4; ++u) {
+            float top = 0.f;
+            for (float& x : v) top = std::max(top, std::fabs(x = d(g)));
+            const int e = (int) std::ceil(std::log2(top / 448.f));
+            p[u] = (uint8_t) (127 + e);
+            for (int i = 0; i < 32; ++i) {
+                const float a = std::ldexp(std::fabs(v[i]), -e);
+                int ex = std::max(-6, std::min(8, (int) std::floor(std::log2(std::max(a, 1e-30f)))));
+                int m = (int) std::lround(a * std::ldexp(8.f, -ex)) - (a < std::ldexp(1.f, -6) ? 0 : 8);
+                if (m > 7) { m = 0; ++ex; }
+                const int code = a < std::ldexp(1.f, -6) ? std::min(m, 7) : std::min((ex + 7) << 3 | m, 0x7E);
+                p[4 + 32 * u + i] = (uint8_t) (code | (v[i] < 0 ? 0x80 : 0));
+            }
+        }
+    }
+    return w;
+}
+
+float e2m3(uint8_t c) {
+    const int e = (c >> 3) & 3, m = c & 7;
+    const double v = e == 0 ? m / 8.0 : (1.0 + m / 8.0) * std::ldexp(1.0, e - 1);
+    return (float) (c & 32 ? -v : v);
+}
+// A group of 32 E2M3 codes as MXFP6 stores it: four words, then four halves; word t and half t hold, from the low bits,
+// the codes of values 4 t to 4 t + 3 and 16 + 4 t to 19 + 4 t.
+void pack_e2m3(const uint8_t* codes, uint8_t* group) {
+    for (int t = 0; t < 4; ++t) {
+        uint64_t bits = 0;
+        for (int j = 0; j < 8; ++j) bits |= (uint64_t) (codes[(j < 4 ? 4 * t : 12 + 4 * t) + j] & 63) << (6 * j);
+        const uint32_t lo = (uint32_t) bits;
+        const uint16_t hi = (uint16_t) (bits >> 32);
+        std::memcpy(group + 4 * t, &lo, 4);
+        std::memcpy(group + 16 + 2 * t, &hi, 2);
+    }
+}
+uint8_t e2m3_at(const uint8_t* group, int i) {
+    const int t = i % 16 / 4, j = (i < 16 ? 0 : 4) + i % 4;
+    uint32_t lo;
+    uint16_t hi;
+    std::memcpy(&lo, group + 4 * t, 4);
+    std::memcpy(&hi, group + 16 + 2 * t, 2);
+    return (uint8_t) ((((uint64_t) hi << 32 | lo) >> (6 * j)) & 63);
+}
+// An MXFP6 matrix [rows][k] as a converter leaves it (a block of 128 values is 4 UE8M0 scales, each a power of two that
+// puts its 32 values' largest under E2M3's 7.5, then a group of the values' nearest codes) and the same values as MXFP8.
+struct Mx6Matrix {
+    std::vector<uint8_t> w6, w8;
+};
+Mx6Matrix mx6_matrix(int rows, int k, unsigned seed) {
+    std::mt19937 g(seed);
+    std::normal_distribution<float> d(0.f, 0.02f);
+    Mx6Matrix m{std::vector<uint8_t>((size_t) rows * (k / 128) * 100), std::vector<uint8_t>((size_t) rows * (k / 128) * 132)};
+    float v[32];
+    uint8_t codes[32];
+    for (size_t b = 0; b < m.w6.size() / 100; ++b) {
+        uint8_t *p6 = m.w6.data() + b * 100, *p8 = m.w8.data() + b * 132;
+        for (int u = 0; u < 4; ++u) {
+            float top = 0.f;
+            for (float& x : v) top = std::max(top, std::fabs(x = d(g)));
+            const int e = (int) std::ceil(std::log2(top / 7.5f));
+            p6[u] = p8[u] = (uint8_t) (127 + e);
+            for (int i = 0; i < 32; ++i) {
+                const float a = std::min(7.5f, std::ldexp(std::fabs(v[i]), -e));
+                const int step = a < 2.f ? 0 : a < 4.f ? 1 : 2;   // eighths, quarters, halves
+                const int q = (int) std::lround(std::ldexp(a, 3 - step));
+                const int code = step == 0 ? q : 8 * (step + 1) + q - 8;
+                codes[i] = (uint8_t) (code | (v[i] < 0 ? 32 : 0));
+                int ex = 0;
+                const float fr = std::frexp(e2m3((uint8_t) code), &ex);   // as E4M3: (1 + m / 8) 2^(x - 7)
+                p8[4 + 32 * u + i] = code == 0 ? 0 : (uint8_t) ((ex + 6) << 3 | (int) ((fr * 2 - 1) * 8) | (v[i] < 0 ? 0x80 : 0));
+            }
+            pack_e2m3(codes, p6 + 4 + 24 * u);
+        }
+    }
+    return m;
+}
+
+void test_products() {
+    namespace bk = granite::kernels;
+    cudaStream_t st = nullptr;
+    cudaStreamCreate(&st);
+    const int R = 64, K = 768, C = 70;   // rows, values a row, activation columns
+    const auto w = mx_matrix(R, K, 21);
+    const auto x = rnd((size_t) C * K, -3, 3, 22);
+    uint8_t* d_w = dev(w);
+    float* d_x = dev(x);
+    uint16_t* d_q = zeros<uint16_t>((size_t) C * K);
+    float *d_y = zeros<float>((size_t) C * R), *d_one = zeros<float>(R), *d_part = zeros<float>((size_t) C * R);
+    float* d_wide = zeros<float>((size_t) C * 2 * R);
+    bk::native_bf16_rows(d_x, d_q, (int64_t) C * K, st);
+    bk::native_mxfp8_mmvq(d_w, d_q, d_y, K, R, C, st);
+    cudaStreamSynchronize(st);
+    const auto q = host(d_q, (size_t) C * K);
+    const auto y = host(d_y, (size_t) C * R);
+    // the activations are their nearest BF16; the host's product of the values the card read
+    bool nearest = true;
+    for (size_t i = 0; i < q.size(); ++i) {
+        uint32_t bits;
+        std::memcpy(&bits, &x[i], 4);
+        nearest = nearest && q[i] == (uint16_t) ((bits + 0x7FFFu + ((bits >> 16) & 1u)) >> 16);
+    }
+    expect(nearest, "native_bf16_rows rounds to nearest even");
+    std::vector<double> ref((size_t) C * R);
+    for (int c = 0; c < C; ++c)
+        for (int r = 0; r < R; ++r) {
+            double acc = 0;
+            for (int u = 0; u < K / 32; ++u) {
+                const uint8_t* blk = w.data() + ((size_t) r * (K / 128) + u / 4) * 132;
+                double dot = 0;
+                for (int i = 0; i < 32; ++i) {
+                    const uint32_t bits = (uint32_t) q[(size_t) c * K + 32 * u + i] << 16;
+                    float v;
+                    std::memcpy(&v, &bits, 4);
+                    dot += (double) e4m3(blk[4 + 32 * (u & 3) + i]) * v;
+                }
+                acc += dot * std::ldexp(1.0, blk[u & 3] - 127);
+            }
+            ref[(size_t) c * R + r] = acc;
+        }
+    double worst = 0, scale = 0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        worst = std::max(worst, std::fabs(y[i] - ref[i]));
+        scale = std::max(scale, std::fabs(ref[i]));
+    }
+    expect(worst < 1e-5 * scale, "native_mxfp8_mmvq against the host");
+    // a column alone, a row range alone and a wider output stride: the bits of the whole call
+    bool alone = true, ranged = true, strided = true;
+    for (int c : {0, 7, 8, 15, 33, C - 1}) {
+        bk::native_mxfp8_mmvq(d_w, d_q + (size_t) c * K, d_one, K, R, 1, st);
+        cudaStreamSynchronize(st);
+        const auto one = host(d_one, R);
+        alone = alone && std::memcmp(one.data(), y.data() + (size_t) c * R, R * 4) == 0;
+    }
+    bk::native_mxfp8_mmvq(d_w + (size_t) 16 * (K / 128) * 132, d_q, d_part, K, 32, C, st);
+    bk::native_mxfp8_mmvq(d_w, d_q, d_wide, K, R, C, st, 2 * R);
+    cudaStreamSynchronize(st);
+    const auto part = host(d_part, (size_t) C * 32), wide = host(d_wide, (size_t) C * 2 * R);
+    for (int c = 0; c < C; ++c) {
+        ranged = ranged && std::memcmp(part.data() + (size_t) c * 32, y.data() + (size_t) c * R + 16, 32 * 4) == 0;
+        strided = strided && std::memcmp(wide.data() + (size_t) c * 2 * R, y.data() + (size_t) c * R, R * 4) == 0;
+    }
+    bk::native_mxfp8_mmvq(d_w, d_q, d_part, K, R, 12, st);
+    cudaStreamSynchronize(st);
+    const bool few = std::memcmp(host(d_part, (size_t) 12 * R).data(), y.data(), (size_t) 12 * R * 4) == 0;
+    expect(few, "native_mxfp8_mmvq: a few columns have their bits among the others");
+    // every finite code under a few scales, alone in its row against ones: the weight itself
+    std::vector<uint8_t> codes((size_t) 256 * 132, 0);
+    for (int r = 0; r < 256; ++r) {
+        uint8_t* blk = codes.data() + (size_t) r * 132;
+        for (int u = 0; u < 4; ++u) blk[u] = (uint8_t) (110 + 5 * (r % 7));
+        blk[4 + r % 128] = (r & 0x7F) == 0x7F ? 0 : (uint8_t) r;
+    }
+    uint8_t* d_codes = dev(codes);
+    bk::native_bf16_rows(dev(std::vector<float>(128, 1.f)), d_q, 128, st);
+    bk::native_mxfp8_mmvq(d_codes, d_q, d_wide, 128, 256, 1, st);
+    cudaStreamSynchronize(st);
+    const auto each = host(d_wide, 256);
+    bool exact = true;
+    for (int r = 0; r < 256; ++r)
+        exact = exact && each[r] == ((r & 0x7F) == 0x7F ? 0.f : std::ldexp(e4m3((uint8_t) r), 5 * (r % 7) - 17));
+    expect(exact, "native_mxfp8_mmvq: every code times its scale is exact");
+    cudaFree(d_codes);
+    // BF16 rows: the host's product of the values, and the bits of a column alone and of a few
+    const auto wb = rnd((size_t) R * K, -0.05f, 0.05f, 25);
+    uint16_t* d_wb = zeros<uint16_t>((size_t) R * K);
+    bk::native_bf16_rows(dev(wb), d_wb, (int64_t) R * K, st);
+    bk::native_bf16_rows(d_x, d_q, (int64_t) C * K, st);
+    bk::native_bf16_mmv(d_wb, d_q, d_wide, K, R, C, st);
+    bk::native_bf16_mmv(d_wb, d_q + (size_t) 33 * K, d_one, K, R, 1, st);
+    bk::native_bf16_mmv(d_wb, d_q, d_part, K, R, 12, st);
+    cudaStreamSynchronize(st);
+    const auto hw = host(d_wb, (size_t) R * K);
+    const auto yb = host(d_wide, (size_t) C * R);
+    double bworst = 0, bscale = 0;
+    for (int c = 0; c < C; ++c)
+        for (int r = 0; r < R; ++r) {
+            double acc = 0;
+            for (int i = 0; i < K; ++i) acc += (double) bf16(hw[(size_t) r * K + i]) * bf16(q[(size_t) c * K + i]);
+            bworst = std::max(bworst, std::fabs(yb[(size_t) c * R + r] - acc));
+            bscale = std::max(bscale, std::fabs(acc));
+        }
+    expect(bworst < 1e-5 * bscale, "native_bf16_mmv against the host");
+    expect(std::memcmp(host(d_one, R).data(), yb.data() + (size_t) 33 * R, R * 4) == 0 &&
+               std::memcmp(host(d_part, (size_t) 12 * R).data(), yb.data(), (size_t) 12 * R * 4) == 0,
+           "native_bf16_mmv: a column alone and a few have their bits among the others");
+    cudaFree(d_wb);
+    // MXFP6 rows: the host's product of the values, the bits of MXFP8 rows of the same values and of a column alone
+    const auto m6 = mx6_matrix(R, K, 26);
+    uint8_t *d_w6 = dev(m6.w6), *d_w8 = dev(m6.w8);
+    bk::native_mxfp8_mmvq(d_w8, d_q, d_wide, K, R, C, st);
+    bk::native_mxfp6_mmvq(d_w6, d_q, d_part, K, R, C, st);
+    bk::native_mxfp6_mmvq(d_w6, d_q + (size_t) 33 * K, d_one, K, R, 1, st);
+    cudaStreamSynchronize(st);
+    const auto y8 = host(d_wide, (size_t) C * R), y6 = host(d_part, (size_t) C * R);
+    double sworst = 0, sscale = 0;
+    for (int c = 0; c < C; ++c)
+        for (int r = 0; r < R; ++r) {
+            double acc = 0;
+            for (int u = 0; u < K / 32; ++u) {
+                const uint8_t* blk = m6.w6.data() + ((size_t) r * (K / 128) + u / 4) * 100;
+                double dot = 0;
+                for (int i = 0; i < 32; ++i)
+                    dot += (double) e2m3(e2m3_at(blk + 4 + 24 * (u & 3), i)) * bf16(q[(size_t) c * K + 32 * u + i]);
+                acc += dot * std::ldexp(1.0, blk[u & 3] - 127);
+            }
+            sworst = std::max(sworst, std::fabs(y6[(size_t) c * R + r] - acc));
+            sscale = std::max(sscale, std::fabs(acc));
+        }
+    expect(sworst < 1e-5 * sscale, "native_mxfp6_mmvq against the host");
+    expect(std::memcmp(y6.data(), y8.data(), y8.size() * 4) == 0, "native_mxfp6_mmvq: the bits of MXFP8 rows of the same values");
+    expect(std::memcmp(host(d_one, R).data(), y6.data() + (size_t) 33 * R, R * 4) == 0,
+           "native_mxfp6_mmvq: a column alone has its bits among the others");
+    // every code under a few scales, alone in its row against ones: the weight itself
+    std::vector<uint8_t> sixes((size_t) 64 * 100, 0);
+    for (int r = 0; r < 64; ++r) {
+        uint8_t* blk = sixes.data() + (size_t) r * 100;
+        uint8_t group[4][32] = {};
+        for (int u = 0; u < 4; ++u) blk[u] = (uint8_t) (110 + 5 * (r % 7));
+        group[r % 4][(r * 5) % 32] = (uint8_t) r;
+        for (int u = 0; u < 4; ++u) pack_e2m3(group[u], blk + 4 + 24 * u);
+    }
+    uint8_t* d_sixes = dev(sixes);
+    bk::native_bf16_rows(dev(std::vector<float>(128, 1.f)), d_q, 128, st);
+    bk::native_mxfp6_mmvq(d_sixes, d_q, d_wide, 128, 64, 1, st);
+    cudaStreamSynchronize(st);
+    const auto six = host(d_wide, 64);
+    bool six_exact = true;
+    for (int r = 0; r < 64; ++r) six_exact = six_exact && six[r] == std::ldexp(e2m3((uint8_t) r), 5 * (r % 7) - 17) + 0.f;
+    expect(six_exact, "native_mxfp6_mmvq: every code times its scale is exact");
+    for (void* p : {(void*) d_w6, (void*) d_w8, (void*) d_sixes}) cudaFree(p);
+    expect(alone, "native_mxfp8_mmvq: a column alone has its bits among the others");
+    expect(ranged, "native_mxfp8_mmvq: a row range has the whole matrix's bits");
+    expect(strided, "native_mxfp8_mmvq: the output stride");
+    for (void* p : {(void*) d_w, (void*) d_x, (void*) d_q, (void*) d_y, (void*) d_one, (void*) d_part, (void*) d_wide}) cudaFree(p);
+
+    // a card's projections at a window's row and a prompt chunk's rows
+    enum { kBf16, kMxfp8, kMxfp6 };
+    struct Shape {
+        const char* what;
+        int rows, k, type;
+    };
+    for (const Shape& s : {Shape{"DeltaProduct in", 9216, 3072, kMxfp6}, Shape{"shared expert up", 2048, 3072, kMxfp6},
+                           Shape{"shared expert down", 3072, 2048, kMxfp6}, Shape{"DeltaProduct out", 3072, 768, kMxfp6},
+                           Shape{"head", 131072, 3072, kMxfp6}, Shape{"DeltaProduct in", 9216, 3072, kMxfp8},
+                           Shape{"head", 131072, 3072, kMxfp8}, Shape{"router", 512, 3072, kBf16},
+                           Shape{"latent down", 768, 3072, kBf16}, Shape{"latent up", 3072, 768, kBf16}}) {
+        const auto bw = s.type == kMxfp6 ? mx6_matrix(s.rows, s.k, 23).w6 : s.type == kMxfp8 ? mx_matrix(s.rows, s.k, 23)
+                                         : std::vector<uint8_t>((size_t) s.rows * s.k * 2, 0x3C);
+        uint8_t* b_w = dev(bw);
+        for (int cols : {1, 16, 64, 256, 1024}) {
+            if (s.rows > 65536 && cols > 16) continue;
+            float* b_x = dev(rnd((size_t) cols * s.k, -3, 3, 24));
+            uint16_t* b_q = zeros<uint16_t>((size_t) cols * s.k);
+            float* b_y = zeros<float>((size_t) cols * s.rows);
+            bk::native_bf16_rows(b_x, b_q, (int64_t) cols * s.k, st);
+            const double us = time_us([&] {
+                if (s.type == kMxfp6) bk::native_mxfp6_mmvq(b_w, b_q, b_y, s.k, s.rows, cols, st);
+                else if (s.type == kMxfp8) bk::native_mxfp8_mmvq(b_w, b_q, b_y, s.k, s.rows, cols, st);
+                else bk::native_bf16_mmv((const uint16_t*) b_w, b_q, b_y, s.k, s.rows, cols, st);
+            }, 10);
+            std::printf("bench %s %-18s [%6d][%4d] x %3d columns: %8.1f us, %6.1f GiB/s of weights, %6.2f TFLOP/s\n",
+                        s.type == kMxfp6 ? "native_mxfp6_mmvq" : s.type == kMxfp8 ? "native_mxfp8_mmvq" : "native_bf16_mmv  ", s.what, s.rows, s.k, cols, us,
+                        bw.size() / us * 1e6 / (1 << 30), 2.0 * s.rows * s.k * cols / us * 1e-6);
+            for (void* p : {(void*) b_x, (void*) b_q, (void*) b_y}) cudaFree(p);
+        }
+        cudaFree(b_w);
+    }
+    cudaStreamDestroy(st);
+}
+
+// ---- 6. the routed experts -------------------------------------------------------------------------------------------
+float from_half(uint16_t h) {
+    _Float16 v;
+    std::memcpy(&v, &h, 2);
+    return (float) v;
+}
+uint16_t to_half(float f) {
+    const _Float16 v = (_Float16) std::min(std::max(f, -65504.f), 65504.f);
+    uint16_t h;
+    std::memcpy(&h, &v, 2);
+    return h;
+}
+// A row of `blocks` IQ3_XXS blocks, dequantized as the format defines it.
+void iq3xxs_row(const uint8_t* row, int blocks, double* w) {
+    for (int b = 0; b < blocks; ++b) {
+        const uint8_t* blk = row + 98 * b;
+        uint16_t dh;
+        std::memcpy(&dh, blk, 2);
+        const double d = from_half(dh);
+        for (int sb = 0; sb < 8; ++sb) {
+            uint32_t aux;
+            std::memcpy(&aux, blk + 66 + 4 * sb, 4);
+            const double db = d * (0.5 + (aux >> 28)) * 0.5;
+            for (int g = 0; g < 8; ++g) {
+                const uint32_t v = (aux >> (7 * (g >> 1))) & 127u;
+                const uint32_t signs = (v | ((uint32_t) (__builtin_popcount(v) & 1) << 7)) >> (4 * (g & 1));
+                const uint32_t m = iq3xxs_grid[blk[2 + 8 * sb + g]];
+                for (int j = 0; j < 4; ++j)
+                    w[256 * b + 32 * sb + 4 * g + j] = db * ((m >> (8 * j)) & 255u) * ((signs >> j) & 1u ? -1.0 : 1.0);
+            }
+        }
+    }
+}
+
+// moe_plan at a prompt chunk's pairs, staged in the block's memory and past that: the experts on the card in order, each
+// with its pairs in order.
+void test_plan() {
+    namespace bk = granite::kernels;
+    const int NE = 512, K = 10;
+    std::mt19937 gen(97);
+    std::vector<unsigned long long> blobs(NE);
+    for (int e = 0; e < NE; ++e) blobs[e] = e % 37 == 5 ? 0ull : 0x100000ull + 4096ull * e;
+    unsigned long long* d_blobs = dev(blobs);
+    for (const int rows : {1024, 2048}) {
+        const int n = rows * K;
+        std::vector<int32_t> ids(n);
+        for (auto& x : ids) x = (int32_t) (gen() % NE);
+        int32_t *d_ids = dev(ids), *d_start = zeros<int32_t>(n + 2), *d_ng = zeros<int32_t>(1), *d_dst = zeros<int32_t>(n),
+                *d_tok = zeros<int32_t>(n);
+        unsigned long long* d_ptr = zeros<unsigned long long>(n);
+        bk::moe_plan(d_ids, rows, K, NE, d_blobs, d_ptr, d_start, d_ng, d_dst, d_tok, nullptr);
+        cudaDeviceSynchronize();
+        std::vector<unsigned long long> ptr;
+        std::vector<int32_t> start, dst, tok;
+        for (int e = 0; e < NE; ++e) {
+            if (!blobs[e]) continue;
+            const size_t at = dst.size();
+            for (int i = 0; i < n; ++i)
+                if (ids[i] == e) dst.push_back(i), tok.push_back(i / K);
+            if (dst.size() > at) ptr.push_back(blobs[e]), start.push_back((int32_t) at);
+        }
+        const int groups = (int) ptr.size();
+        start.push_back((int32_t) dst.size());
+        start.push_back((int32_t) dst.size());
+        expect(host(d_ng, 1)[0] == groups && host(d_ptr, groups) == ptr && host(d_start, groups + 2) == start &&
+                   host(d_dst, dst.size()) == dst && host(d_tok, tok.size()) == tok,
+               rows == 1024 ? "moe_plan: a chunk's pairs staged" : "moe_plan: a chunk's pairs read in place");
+        for (void* p : {(void*) d_ids, (void*) d_start, (void*) d_ng, (void*) d_dst, (void*) d_tok, (void*) d_ptr}) cudaFree(p);
+    }
+    cudaFree(d_blobs);
+}
+
+void test_experts() {
+    const int NE = 768, T = 40;   // the latent, rows
+    const float cap = 6.f;
+    void* table = zeros<uint8_t>(kExpertTableBytes);
+    expert_table(table, nullptr);
+    for (const int NF : {2048, 4096}) {
+        const size_t down_off = (size_t) NF * 294, down_row = (size_t) NF / 256 * 98, bytes = down_off + (size_t) NE * down_row;
+        const std::vector<int> sizes{1, 2, 9, 33, 40};
+        std::vector<std::vector<uint8_t>> blob(sizes.size(), std::vector<uint8_t>(bytes));
+        std::vector<unsigned long long> ptr;
+        std::vector<int32_t> start{0}, tok, dst;
+        std::mt19937 gen(91 + NF);
+        for (size_t x = 0; x < sizes.size(); ++x) {
+            for (auto& b : blob[x]) b = (uint8_t) gen();
+            for (size_t r = 0; r < bytes / 98; ++r) {   // a block's scale: a small positive FP16
+                const uint16_t d = to_half(0.002f + 0.004f * (float) (gen() & 255) / 255.f);
+                std::memcpy(blob[x].data() + r * 98, &d, 2);
+            }
+            ptr.push_back((unsigned long long) dev(blob[x]));
+            for (int i = 0; i < sizes[x]; ++i) tok.push_back((int32_t) ((i * 7 + 3 * x) % T));
+            start.push_back((int32_t) tok.size());
+        }
+        const int entries = (int) tok.size();
+        for (int e = 0; e < entries; ++e) dst.push_back((e * 37) % entries);
+        const auto lat = rnd((size_t) T * NE, -2, 2, 92);
+        float* d_lat = dev(lat);
+        uint16_t *d_x = zeros<uint16_t>((size_t) T * NE), *d_hid = zeros<uint16_t>((size_t) entries * NF);
+        float *d_out = zeros<float>((size_t) entries * NE), *d_one = zeros<float>(NE);
+        const std::vector<int32_t> ng{(int32_t) sizes.size()}, one_n{1}, zero{0};
+        ExpertRun run;
+        run.ptr = dev(ptr), run.start = dev(start), run.n_groups = dev(ng), run.tok = dev(tok), run.dst = dev(dst);
+        run.groups = (int) sizes.size(), run.n_embd = NE, run.n_ff = NF, run.cap = cap, run.table = table;
+        half_rows(d_lat, d_x, (int64_t) T * NE, nullptr);
+        expert_rows(run, d_x, d_hid, d_out, nullptr);
+        cudaDeviceSynchronize();
+        const auto x = host(d_x, (size_t) T * NE);
+        const auto out = host(d_out, (size_t) entries * NE);
+        bool halves = true;
+        for (size_t i = 0; i < x.size(); ++i) halves = halves && x[i] == to_half(lat[i]);
+        expect(halves, "half_rows rounds to the nearest FP16");
+        // the host: its own dequantized rows, the activations the card read
+        double worst = 0, scale = 0;
+        std::vector<double> w((size_t) std::max(NE, NF)), hid((size_t) NF);
+        for (size_t gi = 0; gi < sizes.size(); ++gi) {
+            std::vector<double> up((size_t) NF * NE), down((size_t) NE * NF);
+            for (int r = 0; r < NF; ++r) iq3xxs_row(blob[gi].data() + (size_t) r * 294, 3, up.data() + (size_t) r * NE);
+            for (int r = 0; r < NE; ++r) iq3xxs_row(blob[gi].data() + down_off + (size_t) r * down_row, NF / 256, down.data() + (size_t) r * NF);
+            for (int e = start[gi]; e < start[gi + 1]; ++e) {
+                for (int r = 0; r < NF; ++r) {
+                    double u = 0;
+                    for (int i = 0; i < NE; ++i) u += up[(size_t) r * NE + i] * from_half(x[(size_t) tok[e] * NE + i]);
+                    const float c = std::max(cap * std::tanh((float) u / cap), 0.f);
+                    hid[r] = from_half(to_half(c * c));
+                }
+                for (int r = 0; r < NE; ++r) {
+                    double o = 0;
+                    for (int i = 0; i < NF; ++i) o += down[(size_t) r * NF + i] * hid[i];
+                    worst = std::max(worst, std::fabs(o - out[(size_t) dst[e] * NE + r]));
+                    scale = std::max(scale, std::fabs(o));
+                }
+            }
+        }
+        expect(worst < 2e-3 * scale, "expert_rows against the host");
+        // an entry alone: the bits it has in its group, at any place of a pass
+        bool alone = true;
+        for (const int e : {0, 2, 3, 11, 12, 20, 43, 44, 45, 76, 77, 84}) {
+            size_t gi = 0;
+            while (start[gi + 1] <= e) ++gi;
+            const std::vector<unsigned long long> p1{ptr[gi]};
+            const std::vector<int32_t> s1{0, 1}, t1{tok[e]};
+            ExpertRun r1 = run;
+            r1.ptr = dev(p1), r1.start = dev(s1), r1.n_groups = dev(one_n), r1.tok = dev(t1), r1.dst = dev(zero), r1.groups = 1;
+            expert_rows(r1, d_x, d_hid, d_one, nullptr);
+            cudaDeviceSynchronize();
+            alone = alone && std::memcmp(host(d_one, NE).data(), out.data() + (size_t) dst[e] * NE, NE * 4) == 0;
+            for (const void* q : {(const void*) r1.ptr, (const void*) r1.start, (const void*) r1.n_groups, (const void*) r1.tok,
+                                  (const void*) r1.dst})
+                cudaFree(const_cast<void*>(q));
+        }
+        expect(alone, "expert_rows: an entry alone has its bits in its group");
+        for (const void* q : {(const void*) run.ptr, (const void*) run.start, (const void*) run.n_groups, (const void*) run.tok,
+                              (const void*) run.dst, (const void*) d_lat, (const void*) d_x, (const void*) d_hid,
+                              (const void*) d_out, (const void*) d_one})
+            cudaFree(const_cast<void*>(q));
+        for (const auto q : ptr) cudaFree((void*) q);
+    }
+    // a card's half of 512 experts: a window's row (10 experts) and a prompt chunk's rows (10 experts each, a few
+    // experts taking most rows)
+    {
+        const int NF = 2048, NX = 512, K = 10;
+        const size_t bytes = (size_t) NF * 294 + (size_t) NE * 784;
+        std::vector<uint8_t> blob(bytes);
+        std::mt19937 gen(93);
+        for (auto& b : blob) b = (uint8_t) gen();
+        uint8_t* d_blobs = nullptr;
+        cudaMalloc(&d_blobs, bytes * NX);
+        for (int x = 0; x < NX; ++x) cudaMemcpy(d_blobs + (size_t) x * bytes, blob.data(), bytes, cudaMemcpyHostToDevice);
+        for (const int rows : {1, 1024}) {
+            std::vector<std::vector<int32_t>> by((size_t) NX);
+            std::uniform_real_distribution<float> u(0.f, 1.f);
+            for (int r = 0; r < rows; ++r) {
+                std::vector<int> chosen;
+                while ((int) chosen.size() < K) {
+                    const float v = u(gen);
+                    const int x = std::min(NX - 1, (int) (NX * v * v));
+                    if (std::find(chosen.begin(), chosen.end(), x) == chosen.end()) chosen.push_back(x);
+                }
+                for (int j = 0; j < K; ++j) by[(size_t) chosen[j]].push_back(r * K + j);
+            }
+            std::vector<unsigned long long> ptr;
+            std::vector<int32_t> start{0}, tok, dst;
+            size_t most = 0;
+            for (int x = 0; x < NX; ++x) {
+                if (by[(size_t) x].empty()) continue;
+                ptr.push_back((unsigned long long) (d_blobs + (size_t) x * bytes));
+                for (const int32_t pair : by[(size_t) x]) tok.push_back(pair / K), dst.push_back(pair);
+                start.push_back((int32_t) tok.size());
+                most = std::max(most, by[(size_t) x].size());
+            }
+            const std::vector<int32_t> ng{(int32_t) ptr.size()};
+            ExpertRun run;
+            run.ptr = dev(ptr), run.start = dev(start), run.n_groups = dev(ng), run.tok = dev(tok), run.dst = dev(dst);
+            run.groups = std::min(rows * K, NX), run.n_embd = NE, run.n_ff = NF, run.cap = cap, run.table = table;
+            uint16_t *d_x = zeros<uint16_t>((size_t) rows * NE), *d_hid = zeros<uint16_t>((size_t) rows * K * NF);
+            float* d_lat = dev(rnd((size_t) rows * NE, -2, 2, 94));
+            float* d_out = zeros<float>((size_t) rows * K * NE);
+            half_rows(d_lat, d_x, (int64_t) rows * NE, nullptr);
+            const double us = time_us([&] { expert_rows(run, d_x, d_hid, d_out, nullptr); }, 10);
+            std::printf("bench expert_rows %4d rows x %d experts (%zu groups, %zu entries at most): %8.1f us, %6.1f GiB/s of weights, "
+                        "%5.2f TFLOP/s\n",
+                        rows, K, ptr.size(), most, us, (double) ptr.size() * bytes / us * 1e6 / (1 << 30),
+                        4.0 * rows * K * NF * NE / us * 1e-6);
+            for (const void* q : {(const void*) run.ptr, (const void*) run.start, (const void*) run.n_groups, (const void*) run.tok,
+                                  (const void*) run.dst, (const void*) d_x, (const void*) d_hid, (const void*) d_lat,
+                                  (const void*) d_out})
+                cudaFree(const_cast<void*>(q));
+        }
+        cudaFree(d_blobs);
+    }
+    cudaFree(table);
+}
 
 }  // namespace
 
@@ -867,6 +1359,9 @@ int main() {
         test_sdsa(KvFmt::Int8);
         test_topk_split();
         test_vision();
+        test_products();
+        test_plan();
+        test_experts();
     } catch (const std::exception& e) {
         std::printf("FAIL %s\n", e.what());
         return 1;

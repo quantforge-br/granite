@@ -80,6 +80,15 @@ class TextPrompt(unittest.TestCase):
         self.assertEqual((prompt.n, prompt.max_new), (4, 100))
         self.assertTrue(tokens_known(prompt))
 
+    def test_the_encoded_text_carries_the_bytes_before_each_span_in_any_order(self):
+        text = "é<a>ção<b>日本<c>fim"
+        spans = [(text.index(t), text.index(t) + 3) for t in ("<c>", "<a>", "<b>")]
+        want = [(len(text[:a].encode()), len(text[:b].encode())) for a, b in spans]
+        self.assertEqual(PromptText(ByteTokenizer(), text, spans).encoded(), (text.encode(), want))
+        self.assertEqual(PromptText(ByteTokenizer(), text + "[é", spans, tail="[é").encoded(),
+                         ((text + "[é").encode(), want))
+        self.assertEqual(PromptText(ByteTokenizer(), text).encoded(), (text.encode(), []))
+
     def test_clip_cuts_the_cap_to_the_room_and_the_server_never_sends_ids(self):
         prompt = PromptText(ByteTokenizer(), "a b c", clip=True)
         with tempfile.TemporaryDirectory() as d:

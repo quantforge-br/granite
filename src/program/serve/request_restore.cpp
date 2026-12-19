@@ -2,6 +2,8 @@
 #include "prefix_anchor.hpp"
 #include "request.hpp"
 
+#include <utility>
+
 namespace granite::program::serve {
 
 // ---- where this request starts reading: the live session, or a checkpoint, whose tokens and pictures are
@@ -13,6 +15,22 @@ bool Request::starts_with(const std::vector<int32_t>& pre, const std::vector<Img
     return runtime_.imgs_below(runtime_.req_imgs, L) == pre_imgs;
 }
 
+// ---- the rows read ahead after the last reply (after_reply): the live conversation keeps them as far as this prompt
+// goes on through them - as ids, or as the bytes respell_prompt takes - and the session drops the rest
+void Request::settle_ahead() {
+    const int64_t ahead = std::exchange(runtime_.ahead, 0);
+    const int64_t held = (int64_t) runtime_.live.size();
+    if (ahead <= 0 || ahead > held || !runtime_.live_ok) return;
+    const auto bytes = [this](int32_t id) { return runtime_.token_bytes(id); };
+    int64_t keep = held - ahead;
+    for (int64_t h = held; h > keep; --h)
+        if (meet_held(ids32.data(), n, runtime_.live.data(), h, respells(), bytes).held > 0) {
+            keep = h;
+            break;
+        }
+    if (keep < held && goes_back_to(keep)) runtime_.live.resize((size_t) keep);
+}
+
 // ---- a reply the model wrote in other pieces than the tokenizer cuts it into: the client sends it back unchanged,
 // the prompt is tokenized canonically, and the ids stop matching inside the reply. Where a conversation this request
 // can continue (the live one, or an idle slot's) holds ids that spell exactly the bytes of the prompt's next tokens,
@@ -20,7 +38,7 @@ bool Request::starts_with(const std::vector<int32_t>& pre, const std::vector<Img
 // reading the reply again from a checkpoint (and leaving a copy of the conversation behind in another slot).
 // Not with pictures, when a token has no bytes, or when the longer prompt would leave no room for max_new.
 void Request::respell_prompt() {
-    if (geni || !runtime_.req_imgs.empty() || !runtime_.text_tokenizer_note.empty()) return;
+    if (!respells()) return;
     const auto bytes = [this](int32_t id) { return runtime_.token_bytes(id); };
     const std::vector<int32_t>* best = nullptr;
     HeldMeet meet;
@@ -125,6 +143,7 @@ Flow Request::restore() {
     from_live = false;
     // the slot this request reads into: its own conversation is `live` already
     own_slot = in_slot ? slot_b : runtime_.slot0_solo() ? 0 : -1;
+    if (!in_slot) settle_ahead();
     if (runtime_.o.prompt_cache > 0 && want_cvec == runtime_.cvec_cached) respell_prompt();
     if (runtime_.o.prompt_cache > 0 && want_cvec == runtime_.cvec_cached) {
         if (runtime_.live_ok && starts_with(runtime_.live, runtime_.live_imgs)) { resume = (int64_t) runtime_.live.size(); from_live = true; }

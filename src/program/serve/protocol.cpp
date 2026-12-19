@@ -166,16 +166,20 @@ int Runtime::init_protocol() {
                 buf.append(chunk, (size_t) n);
             }
         };
-        // exactly n raw bytes: what the line reader already holds, then the pipe
+        // exactly n raw bytes: what the line reader already holds, then the pipe, read into their place
         auto read_exact = [&](size_t n, std::string& out) -> bool {
-            while (buf.size() < n) {
-                const std::ptrdiff_t got = read_some();
+            size_t at = std::min(n, buf.size());
+            out.assign(buf, 0, at);
+            buf.erase(0, at);
+            out.resize(n);
+            while (at < n) {
+                while (!granite::platform::pipe_wait_readable(0, 100))
+                    if (reader_stop_.load()) return false;
+                const std::ptrdiff_t got = (std::ptrdiff_t) granite::platform::pipe_read(0, out.data() + at, n - at);
                 if (got < 0 && errno == EINTR) continue;
                 if (got <= 0) return false;
-                buf.append(chunk, (size_t) got);
+                at += (size_t) got;
             }
-            out.assign(buf, 0, n);
-            buf.erase(0, n);
             return true;
         };
         // PROMPT <nbytes> [plain=a:b,...] + nbytes of text: the same, held by handle and answered at once "PROMPT

@@ -7,6 +7,9 @@
 // a + b = b + a. A card alternates two receive buffers by the exchange's parity: it writes one while the other card may
 // still read the other.
 //
+// pair_sum_half: the same exchange with each share rounded to FP16 before the sum, so half the bytes cross the link.
+// Each card adds its own rounded share to the other's, the same two values on both.
+//
 // pair_send: the card's share out to the other card as LL words (peer_exchange.hpp) and nothing else. The receiver
 // clears the consumed slots and counts the exchange. Both buffers must start at zero.
 #pragma once
@@ -32,6 +35,9 @@ struct PairSum {
 
 /// The sum on the card that owns `stream`; the other card runs the same exchange with its own words and buffers.
 void pair_sum(const PairSum& a, void* stream);
+/// pair_sum of the shares rounded to FP16 (the nearest; the finite range's ends for what lies past them): y the card's
+/// share in fp32 and the sum out, recv and peer_recv [n] FP16 values.
+void pair_sum_half(const PairSum& a, void* stream);
 /// The card's share out to the other card as LL words; `y` keeps the share (reads y, n, sent and peer_ll).
 void pair_send(const PairSum& a, void* stream);
 

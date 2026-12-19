@@ -1,9 +1,11 @@
-// tests/program/prompt_parts_test.cpp - where a prompt read from token 0 places the chain's root (header-only, CPU).
+// tests/program/prompt_parts_test.cpp - where a prompt read from token 0 places the chain's root, and where a prompt's
+// first window starts (header-only, CPU).
 #include "program/serve/prompt_parts.hpp"
 
 #include <cstdio>
 #include <vector>
 
+using granite::program::serve::first_window_at;
 using granite::program::serve::root_boundary;
 
 namespace {
@@ -49,6 +51,14 @@ int main() {
     ds.insert(ds.end(), 400, kText);
     ds.push_back(kReply);
     check(root_boundary(ds, (int64_t) ds.size() - 1, kTurn, -1, 2048) == 3000, "a user-turn token: the root at the system prompt's end");
+
+    // the first window: the last prompt token, and a short text tail before it when the model's window holds it
+    check(first_window_at(514, 509, 16, true) == 509, "a tail of five rows in a window of sixteen: the window starts at the read's stop");
+    check(first_window_at(514, 498, 16, true) == 498, "a tail that fills the window");
+    check(first_window_at(514, 497, 16, true) == 513, "a tail one row too long: the last token alone");
+    check(first_window_at(514, 509, 1, true) == 513, "a window of one row: the last token alone");
+    check(first_window_at(514, 509, 16, false) == 513, "a tail with a picture's rows: the last token alone");
+    check(first_window_at(514, 513, 16, true) == 513, "nothing left to read: the last token alone");
     std::printf("%s\n", failures ? "FAILED" : "all ok");
     return failures ? 1 : 0;
 }

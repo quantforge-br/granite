@@ -22,8 +22,10 @@ Flow Request::decode_loop(B& b) {
     draft_offered = 0;
     draft_accepted = 0;
     windows = 0;
-    window = std::vector<int32_t>((size_t) b.max_window());
-    outv = std::vector<int32_t>((size_t) b.max_window());
+    // the first window's prompt rows too, and the guess after them
+    const size_t rows_most = (size_t) std::max<int64_t>(b.max_window(), n - fold_p0 + 1);
+    window = std::vector<int32_t>(rows_most);
+    outv = std::vector<int32_t>(rows_most);
     consumed.reserve((size_t) (n + max_new + b.max_window()));
     for (int64_t i = 0; i < fold_p0; ++i) consumed.push_back((int32_t) ids[(size_t) i]);
     finish = "length";
@@ -40,6 +42,10 @@ Flow Request::decode_loop(B& b) {
         if constexpr (kSpec) T = b.draft_window();
         if (first_window) T = (int) (n - fold_p0);
         const int e0 = first_window ? T - 1 : 0;   // rows before it are prompt tokens: forced, not emitted
+        // the token the reply most likely opens with rides in the first window, a draft of one row
+        guessed = first_window && req_opening >= 0 && ppl == nullptr && !in_slot && max_new > 1 && b.takes_guess() &&
+                  p + T < runtime_.o.max_context;
+        if (guessed) ++T;
         if (ppl != nullptr) {
             if (p >= ppl->end()) break;
             T = (int) std::min<int64_t>(req_ppl_t, ppl->end() - p);
@@ -51,9 +57,11 @@ Flow Request::decode_loop(B& b) {
         const Clock::time_point round0 = Clock::now();
         if (p + T > runtime_.o.max_context) break;
         window[0] = x;
-        if constexpr (kSpec) b.fill_drafts(T, from_sfx);
-        if (e0 > 0)
-            for (int i = 1; i < T; ++i) window[(size_t) i] = (int32_t) ids[(size_t) (p + i)];
+        if constexpr (kSpec) {
+            if (e0 == 0 && !guessed) b.fill_drafts(T, from_sfx);
+        }
+        for (int i = 1; i <= e0; ++i) window[(size_t) i] = (int32_t) ids[(size_t) (p + i)];
+        if (guessed) window[(size_t) e0 + 1] = req_opening;
         if (ppl != nullptr)
             for (int i = 0; i < T; ++i) window[(size_t) i] = ppl->token(p + i);
         int TB = 0;
@@ -84,11 +92,12 @@ Flow Request::decode_loop(B& b) {
         int a = 0;
         if (e0 > 0) {
             for (int i = 0; i < e0; ++i) outv[(size_t) i] = window[(size_t) i + 1];
-            a = T - 1;
+            a = e0;
             if constexpr (kSpec) b.relax_note_forced(a);
         } else if constexpr (kSpec) {
-            a = b.accept_drafts(T);
+            if (!guessed) a = b.accept_drafts(T);
         }
+        if (guessed && window[(size_t) e0 + 1] == outv[(size_t) e0]) a = e0 + 1;
         if (gguard != nullptr && gguard->on()) {
             // the first generated token the grammar refuses is drawn again under the grammar's mask, and the window
             // ends there; with no token allowed at all the reply ends after this window, as an error

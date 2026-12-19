@@ -488,7 +488,7 @@ public:
     }
     int before_window(int, int64_t) { return 0; }
     int32_t* history_stage() {
-        history_.resize((size_t) max_window() * hist_n);
+        history_.resize(window.size() * hist_n);
         return history_.data();
     }
     void upload_history(int) {}
@@ -498,17 +498,21 @@ public:
         d.tokens = window.data();
         d.n_tokens = T;
         d.pos = p;
-        d.drawn_drafts = own_drafts_ && e0 == 0 && ppl == nullptr && T > 1;
+        d.drawn_drafts = own_drafts_ && e0 == 0 && ppl == nullptr && T > 1 && !guessed;
+        d.guess = guessed;
+        d.forced = ppl == nullptr ? e0 : 0;
         (T > 1 ? d.row_tokens : d.next_token) = outv.data();
         d.sampling = &req_sp;
         d.history = hist_n > 0 ? history_.data() : nullptr;
         d.history_len = hist_n;
-        req_sp.counter = draws_;
+        req_sp.counter = draws_ - (uint64_t) e0;   // prompt rows draw nothing: row e0 is the reply's next draw
+        forced_ = e0;
         const granite::model::Result r = rt_.session().decode_window(d);
         if (!r.ok()) error_ = r.message;
         return r.ok();
     }
     bool take_held(int) { return false; }
+    bool takes_guess() const { return rt_.session().takes_guess(); }
     bool window_failed() const { return false; }
     const char* window_error() const { return error_.c_str(); }
     void relax_note_forced(int) {}
@@ -537,7 +541,7 @@ public:
     void stamp_before_commit() {}
     // each row's pick is the draw of its own index, whatever the width of the window
     bool commit(int keep, std::string&, int phase) {
-        if (phase == 2) draws_ += (uint64_t) keep;
+        if (phase == 2) draws_ += (uint64_t) (keep - forced_);
         return true;
     }
     void on_token(int32_t tok) {
@@ -604,6 +608,10 @@ private:
         return Flow::proceed;
     }
     Flow read_to(int64_t to) override;
+    int tail_rows() const override {
+        if (in_slot || ppl != nullptr) return 1;
+        return rt_.session().prompt_tail_rows() - (req_opening >= 0 && rt_.session().takes_guess() ? 1 : 0);
+    }
     Flow slot_bind() override { rt_.set_active(slot_b); return Flow::proceed; }
     // a slot's prompt lookup history: the conversation, then the token its first window feeds
     void slot_init(BSlot& sl) override {
@@ -641,6 +649,18 @@ private:
         return Flow::proceed;
     }
     bool turn_checkpoint_at_last_token() const override { return true; }
+    int ahead_rows() const override { return rt_.session().reads_ahead() ? rt_.session().prompt_tail_rows() : 0; }
+    bool read_ahead(const std::vector<int32_t>& rows, int64_t at) override {
+        granite::model::DecodeRequest d;
+        d.tokens = rows.data();
+        d.n_tokens = (int) rows.size();
+        d.pos = at;
+        d.ahead = true;
+        const granite::model::Result r = rt_.session().decode_window(d);
+        if (!r.ok()) granite::log::warn("granite serve", "reading ahead of the next prompt failed: %s", r.message.c_str());
+        return r.ok();
+    }
+    bool goes_back_to(int64_t p) const override { return rt_.session().goes_back_to(p); }
     DoneCounts done_counts() override {
         const granite::model::ModelSession::ExpertCounts c = rt_.session().expert_counts();
         DoneCounts dc;
@@ -662,6 +682,7 @@ private:
     std::vector<Block> blocks_;
     std::vector<int32_t> history_;
     uint64_t draws_ = 0;
+    int forced_ = 0;   // the last window's prompt rows
     bool own_drafts_ = false;   // the window's drafts are the drafter's (fill_drafts), not a lookup proposal
     std::vector<int32_t> drafts_, sbuf_;
     std::vector<float> conf_, window_conf_;

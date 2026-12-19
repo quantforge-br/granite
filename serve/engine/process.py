@@ -4,7 +4,11 @@ Protocol (one line each):
   * start: stdout `INFO k=v ...` lines, then `READY <ctx> [stop]` (stop: STOP is honoured mid-request).
   * solo: `GEN <max_new> [k=v ...] <ids>` (GENI with embeddings) -> `T <id>`, `PP <read> <total> ...`,
     `RESUME <n>`, then `DONE ...` (its last field: the run's decode windows); `STOP` ends it early. With `logprobs=K` each `T` line follows its
-    `P <id> <lp> [<id>:<lp> ...]` line (the pick's log probability and the K likeliest tokens). `ERR ...` is a failure; a prompt that does not fit the
+    `P <id> <lp> [<id>:<lp> ...]` line (the pick's log probability and the K likeliest tokens). `opening=ID` names the token the reply most
+    likely starts with: a model that can reads it ahead with the prompt's last tokens, and the reply's tokens are the same whether or not it
+    starts so. `ahead=E,U[,C,R]` names how a next prompt most likely goes on after the reply: once the reply has ended by itself, a model
+    that can reads its last token, E (the reply's end) and U (a user turn's opening; R after a reply that holds C, a call and its
+    result's opening), and the next request keeps as many of those rows as its prompt goes on through. `ERR ...` is a failure; a prompt that does not fit the
     context is `ERR <context_overflow|context_no_room> prompt=N [max_new=N] context=N [slot=N]: <message>`.
   * any time after READY: `CONV parked=N bytes=N evictions=N [restored=N restored_ms=X]`, the conversation cache's
     figures after a park or a restore (never a reply line, like INFO).
@@ -160,6 +164,8 @@ def pump_lines(stream, sink) -> None:
 
 REQUEST_LINES = False    # --request-lines: echo each request's DONE figures on stdout
 PENALTY_LAST_N_DEFAULT = 64  # the penalty window of a request that sets a penalty but no penalty_last_n
+OPENING_KEY = "_opening"     # in a pass's sampling: the id of the token the reply most likely starts with
+AHEAD_KEY = "_ahead"         # in a reply's last pass: the ids of the tokens a next prompt most likely goes on with
 
 
 def _number(v) -> bool:
@@ -837,6 +843,20 @@ class ProcessEngine:
             + grammar_key(sampling.get(GRAMMAR_KEY)) + logprobs_key(sampling.get(LOGPROBS_KEY))
 
     @staticmethod
+    def opening_key(sampling: dict) -> str:
+        """The GEN line's ` opening=ID` for a run that starts the reply: the engine reads that token ahead as a guess of
+        the reply's first, in the pass of the prompt's last tokens."""
+        first = sampling.get(OPENING_KEY)
+        return f" opening={int(first)}" if isinstance(first, int) and not isinstance(first, bool) and first >= 0 else ""
+
+    @staticmethod
+    def ahead_key(sampling: dict) -> str:
+        """The GEN line's ` ahead=E,U[,C,R]` for a run that ends the reply: once it has, the engine reads how the next
+        prompt most likely goes on (the reply's last token, E, then U or, after a reply that holds C, R)."""
+        ids = sampling.get(AHEAD_KEY) or ()
+        return " ahead=" + ",".join(str(int(i)) for i in ids) if len(ids) in (2, 4) else ""
+
+    @staticmethod
     def projection_key(sampling: dict) -> str:
         """`cvec=0|1` key for the speed-projection control vector (ignored by engines without one)."""
         on = sampling.get("experimental_speed_projection")
@@ -1151,6 +1171,7 @@ class ProcessEngine:
 
     def _generate_batched(self, ids, held, n, max_new, sampling, cancel, embeddings, session, stop_soon):
         keys = self.sampling_keys(sampling or {})
+        opening = self.opening_key(sampling or {})
         out: list[int] = []
         pending: list[int] = []
         left = int(max_new)
@@ -1169,7 +1190,7 @@ class ProcessEngine:
                 epoch = list(self.slot_epoch)
 
         def gen_keys() -> str:      # a run that continues after tokens were generated tells the grammar where the prompt ends
-            return keys + (f" gprompt={n}" if out and " grammar=" in keys else "")
+            return keys + (f" gprompt={n}" if out and " grammar=" in keys else "") + ("" if out else opening)
 
         def size() -> int:
             return n + len(extra)
@@ -1487,18 +1508,24 @@ class ProcessEngine:
         """Whether `slot` holds the start of a prompt of `size` tokens (`meet`: what each slot covers of it)."""
         return 0 < meet[slot] < size
 
+    def _send_text(self, head: str, body: bytes) -> None:
+        """A header line and the text it counts, the text's bytes written as they are."""
+        self.proc.stdin.flush()
+        pipe = self.proc.stdin.buffer
+        pipe.write(head.encode("utf-8") + b"\n")
+        pipe.write(body)
+        pipe.flush()
+
     def _hold_prompt(self, ids, embeddings):
         """Hand the engine the prompt once: its text to tokenize, or its ids (a picture's request, a continued one).
         The engine answers at once, whatever it is doing. Returns (handle, tokens)."""
         with self.prompt_lock:                  # the answers come in the order the prompts were sent
             try:
                 if isinstance(ids, PromptText):
-                    body = ids.text
-                    spans = ids.byte_spans()
+                    body, spans = ids.encoded()
                     plain = " plain=" + ",".join(f"{a}:{b}" for a, b in spans) if spans else ""
                     with self.wlock:
-                        self.proc.stdin.write(f"PROMPT {len(body.encode('utf-8'))}{plain}\n{body}")
-                        self.proc.stdin.flush()
+                        self._send_text(f"PROMPT {len(body)}{plain}", body)
                 else:
                     self._send("PROMPTI" + (" img" if embeddings else "") + " " + ",".join(str(int(t)) for t in ids))
             except (OSError, AttributeError):
@@ -1608,19 +1635,17 @@ class ProcessEngine:
         self.progress = None
         self._reset_read()
         self.prefill_tok_s_mean = None
-        head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {})} {embeddings}" if embeddings else \
-            f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}"
+        keys = self.sampling_keys(sampling or {}) + self.opening_key(sampling or {}) + self.ahead_key(sampling or {})
+        head = f"GENI {int(max_new)}{keys} {embeddings}" if embeddings else f"GEN {int(max_new)}{keys}"
         try:
             if text is not None:
-                body = text.text
-                spans = text.byte_spans()
+                body, spans = text.encoded()
                 plain = " plain=" + ",".join(f"{a}:{b}" for a, b in spans) if spans else ""
                 clip = " clip=1" if text.clip else ""
-                self.proc.stdin.write(f"GENT {int(max_new)}{self.sampling_keys(sampling or {})}{clip} "
-                                      f"{len(body.encode('utf-8'))}{plain}\n{body}")
+                self._send_text(f"GENT {int(max_new)}{keys}{clip} {len(body)}{plain}", body)
             else:
                 self.proc.stdin.write(f"{head} {','.join(str(int(t)) for t in ids)}\n")
-            self.proc.stdin.flush()
+                self.proc.stdin.flush()
         except OSError:                                  # the pipe is gone: the engine died
             raise self._died() from None
         done = False
