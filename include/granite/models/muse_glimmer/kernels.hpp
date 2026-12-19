@@ -8,7 +8,8 @@
 // FP16 scale and offset per 32 values.
 //
 // Activations are fp32 rows ([rows][width], row-major) and every pointer device memory unless a comment says otherwise.
-// A row's result never depends on how many rows share its call or where it sits among them. `stream` may be null.
+// A row's result never depends on how many rows share its call or where it sits among them, but for the attention of
+// a chunk (window_attn). `stream` may be null.
 #pragma once
 
 #include <cstddef>
@@ -89,10 +90,15 @@ void attn_prepare(const float* proj, int64_t ld, int64_t T, int n_head, int64_t 
                   const float* inv_freq, float* q, const WindowCache* ring, const CellCache* cells, void* stream);
 
 /// Causal attention of rows at positions pos0 + t, scores scaled by 128^-1/2: over the window (pos0 + t - window,
-/// pos0 + t] of a ring, or over every position up to pos0 + t of a 4-bit cache. q and out [T][n_head][128].
-void window_attn(const float* q, const WindowCache& c, int n_head, int64_t pos0, int64_t T, int64_t window, float* out,
-                 void* stream);
-void cell_attn(const float* q, const CellCache& c, int n_head, int64_t pos0, int64_t T, float* out, void* stream);
+/// pos0 + t] of a ring, or over every position up to pos0 + t of a 4-bit cache. q and out [T][n_head][128], n_head at
+/// most 16; scratch attn_scratch_floats() floats. Queries, keys, values and probabilities enter the products as FP16
+/// and every sum is fp32. A row of a window (T <= kRows) holds the same bits at any T; a chunk's rows may differ in
+/// their last bits with the chunk's size.
+size_t attn_scratch_floats();
+void window_attn(const float* q, const WindowCache& c, int n_head, int64_t pos0, int64_t T, int64_t window, float* scratch,
+                 float* out, void* stream);
+void cell_attn(const float* q, const CellCache& c, int n_head, int64_t pos0, int64_t T, float* scratch, float* out,
+               void* stream);
 
 /// og[t][i] = att[t][i] * sigmoid(gate[t][i]) for i < n (gate's rows `ld` apart), and amax[t][4] = the row's largest
 /// magnitude in slot `card`, zero in the others: the two cards' slots summed give both.

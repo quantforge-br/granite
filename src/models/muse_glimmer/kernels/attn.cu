@@ -8,8 +8,8 @@
 //     scale = fp16(max((high - low > 0 ? high - low : |high|) / 15, 2^-24)), offset = fp16(low / scale),
 //     code = clamp(rint(x / scale - offset), 0, 15),  value read back = (code + offset) * scale.
 //
-// The attention runs a block a (row, head): each of its 8 warps takes every eighth key of the row's range with an
-// online softmax, a lane 4 of the head's 128 values, and the warps' sums merge in warp order.
+// The attention runs on the tensor cores, a warp a row: the row's 16 query heads against the card's one key and value
+// head, the positions dealt to blocks whose partial sums a second kernel merges (attend_kernel).
 #include "granite/models/muse_glimmer/kernels.hpp"
 
 #include "granite/kernels/bf16_bits.hpp"
@@ -17,6 +17,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <stdexcept>
 #include <string>
 
@@ -24,9 +25,6 @@ namespace granite::models::muse_glimmer {
 namespace {
 
 namespace bk = granite::kernels;
-
-constexpr int kWarps = 8;
-constexpr float kScoreScale = 0.08838834764831845f;   // 128^-1/2
 
 void check(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
@@ -107,85 +105,261 @@ __global__ void __launch_bounds__(kHeadDim) attn_prepare_kernel(const float* __r
     kv_group(vv, c + kKvCodes + kKvWords + 16 * g, reinterpret_cast<uint32_t*>(c + 2 * kKvCodes + kKvWords) + g);
 }
 
-// A lane's 4 values of a ring row, and of a cell's key or value.
-__device__ __forceinline__ float4 ring4(const uint16_t* row, int lane) {
-    const uint2 r = reinterpret_cast<const uint2*>(row)[lane];
-    return make_float4(h2f(r.x & 0xffffu), h2f(r.x >> 16), h2f(r.y & 0xffffu), h2f(r.y >> 16));
+// ---- the attention on the tensor cores ---------------------------------------------------------------------------------
+constexpr int kTile = 64;                    // positions a block holds in shared memory at a time
+constexpr int kSplits = 64;                  // the blocks a window's rows deal their tiles to
+constexpr int kChunkBlocks = 164;            // the blocks a chunk's launch aims at
+constexpr int kPart = kHeadDim + 2;          // a block's partial of a head: the largest score, the sum, the 128 sums
+constexpr int kKeyLd = kHeadDim / 2 + 4;     // words between a tile's keys: a product's lanes read 32 banks
+constexpr int kValLd = kTile + 8;            // halves between a tile's value columns, for the same reason
+constexpr float kNeg = -1e30f;
+constexpr float kScoreLog2 = 0.08838834764831845f * 1.4426950408889634f;   // 128^-1/2 log2(e)
+
+// c += a b on the tensor cores: a 16 x 16 FP16 (lane 4 g + c holds rows g and g + 8, columns 2 c, 2 c + 1 and those
+// 8 on: a[0] row g, a[1] row g + 8, a[2] and a[3] the same rows' later columns), b 16 x 8 (the lane's column g, its rows
+// 2 c, 2 c + 1 in b0 and those 8 on in b1), c 16 x 8 fp32 (rows g in c[0], c[1] and g + 8 in c[2], c[3], columns
+// 2 c, 2 c + 1). The lower column or row is a word's low half.
+__device__ __forceinline__ void mma_f16(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, "
+                 "{%0,%1,%2,%3};\n"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
-__device__ __forceinline__ float4 cell4(const uint8_t* codes, int lane) {
-    const unsigned cb = reinterpret_cast<const uint16_t*>(codes)[lane];
-    const uint32_t word = reinterpret_cast<const uint32_t*>(codes + kKvCodes)[lane >> 3];
+__device__ __forceinline__ uint32_t half2_bits(float lo, float hi) { return f2h(lo) | f2h(hi) << 16; }
+
+// 8 values of a cell's key or value (codes at `part`, its groups' words after them) from value 8 j, as FP16.
+__device__ __forceinline__ uint4 cell8(const uint8_t* part, int j) {
+    const uint32_t cb = reinterpret_cast<const uint32_t*>(part)[j];
+    const uint32_t word = reinterpret_cast<const uint32_t*>(part + kKvCodes)[j >> 2];
     const float sc = h2f(word & 0xffffu), of = h2f(word >> 16);
-    return make_float4(((float) (cb & 15u) + of) * sc, ((float) ((cb >> 4) & 15u) + of) * sc,
-                       ((float) ((cb >> 8) & 15u) + of) * sc, ((float) (cb >> 12) + of) * sc);
+    uint32_t w[4];
+#pragma unroll
+    for (int e = 0; e < 4; ++e)
+        w[e] = half2_bits(((float) ((cb >> (8 * e)) & 15u) + of) * sc, ((float) ((cb >> (8 * e + 4)) & 15u) + of) * sc);
+    return make_uint4(w[0], w[1], w[2], w[3]);
 }
 
+// Block (rows 8 x, split y), a warp a row: the row's query heads are a product's 16 rows. The block walks the tiles of
+// kTile positions whose index is y past a multiple of `splits`, from the first its rows read: the tile's keys go to
+// shared memory as FP16 rows and its values as FP16 columns (a cell's decoded once for the block's rows), then per 16
+// positions each warp takes the scores Q K^T, an online softmax a head (the probabilities rounded to FP16, their sum
+// the rounded ones') and P V into the head's 128 sums, all accumulated in fp32. A position outside a row's range has
+// probability zero, and one outside every row's is staged as zeros. With `part` the block writes each head's
+// {largest score, sum, sums} for the merge; without (one split) the sums over the sum to `out`.
 template <bool CELLS>
-__global__ void __launch_bounds__(kWarps * 32) attend_kernel(const float* __restrict__ q, const uint16_t* __restrict__ rk,
-                                                              const uint16_t* __restrict__ rv, int64_t cap,
-                                                              const uint8_t* __restrict__ cells, int64_t stride, int n_head,
-                                                              int64_t pos0, int64_t window, float* __restrict__ out) {
-    __shared__ float sm[kWarps], sl[kWarps];
-    __shared__ float4 sacc[kWarps][32];
-    const int64_t t = blockIdx.x, p = pos0 + t;
-    const int h = blockIdx.y, lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    const int64_t lo = CELLS ? 0 : (p - window + 1 > 0 ? p - window + 1 : 0);
-    const size_t at = ((size_t) t * n_head + h) * (kHeadDim / 4) + lane;
-    const float4 qv = reinterpret_cast<const float4*>(q)[at];
-    float m = -INFINITY, l = 0.0f;
-    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
-    for (int64_t j = lo + warp; j <= p; j += kWarps) {
-        float4 kv, vv;
-        if constexpr (CELLS) {
-            const uint8_t* c = cells + (size_t) j * stride;
-            kv = cell4(c, lane);
-            vv = cell4(c + kKvCodes + kKvWords, lane);
-        } else {
-            const size_t cell = (size_t) (j % cap) * kHeadDim;
-            kv = ring4(rk + cell, lane);
-            vv = ring4(rv + cell, lane);
-        }
-        const float s = warp_sum(qv.x * kv.x + qv.y * kv.y + qv.z * kv.z + qv.w * kv.w) * kScoreScale;
-        if (s > m) {
-            const float f = expf(m - s);
-            l = l * f + 1.0f;
-            acc = make_float4(acc.x * f + vv.x, acc.y * f + vv.y, acc.z * f + vv.z, acc.w * f + vv.w);
-            m = s;
-        } else {
-            const float pr = expf(s - m);
-            l += pr;
-            acc = make_float4(acc.x + pr * vv.x, acc.y + pr * vv.y, acc.z + pr * vv.z, acc.w + pr * vv.w);
+__global__ void __launch_bounds__(256) attend_kernel(const float* __restrict__ q, const uint16_t* __restrict__ rk,
+                                                      const uint16_t* __restrict__ rv, int64_t cap,
+                                                      const uint8_t* __restrict__ cells, int64_t stride, int n_head,
+                                                      int64_t pos0, int64_t T, int64_t window, int splits,
+                                                      float* __restrict__ part, float* __restrict__ out) {
+    __shared__ __align__(16) uint32_t ks[kTile][kKeyLd];
+    __shared__ __align__(16) uint16_t vt[kHeadDim][kValLd];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, c = lane & 3;
+    const int64_t t0 = (int64_t) blockIdx.x * 8, t = t0 + warp, tl = min(t0 + 7, T - 1);
+    const bool live = t < T;
+    const int64_t hi = pos0 + t + 1, lo = window > 0 ? max((int64_t) 0, hi - window) : 0;
+    const int64_t bhi = pos0 + tl + 1, blo = window > 0 ? max((int64_t) 0, pos0 + t0 + 1 - window) : 0;
+
+    uint32_t qa[kHeadDim / 16][4];
+    {
+        const float* qr = q + (size_t) (live ? t : t0) * n_head * kHeadDim;
+        const bool h0 = live && g < n_head, h1 = live && g + 8 < n_head;
+#pragma unroll
+        for (int s = 0; s < kHeadDim / 16; ++s) {
+            const float2 z = make_float2(0.0f, 0.0f);
+            const float2 a = h0 ? *reinterpret_cast<const float2*>(qr + g * kHeadDim + 16 * s + 2 * c) : z;
+            const float2 b = h1 ? *reinterpret_cast<const float2*>(qr + (g + 8) * kHeadDim + 16 * s + 2 * c) : z;
+            const float2 d = h0 ? *reinterpret_cast<const float2*>(qr + g * kHeadDim + 16 * s + 8 + 2 * c) : z;
+            const float2 e = h1 ? *reinterpret_cast<const float2*>(qr + (g + 8) * kHeadDim + 16 * s + 8 + 2 * c) : z;
+            qa[s][0] = half2_bits(a.x * kScoreLog2, a.y * kScoreLog2);
+            qa[s][1] = half2_bits(b.x * kScoreLog2, b.y * kScoreLog2);
+            qa[s][2] = half2_bits(d.x * kScoreLog2, d.y * kScoreLog2);
+            qa[s][3] = half2_bits(e.x * kScoreLog2, e.y * kScoreLog2);
         }
     }
-    sacc[warp][lane] = acc;
-    if (lane == 0) {
-        sm[warp] = m;
-        sl[warp] = l;
-    }
-    __syncthreads();
-    if (warp != 0) return;
-    float top = sm[0];
+    float m0 = kNeg, m1 = kNeg, l0 = 0.0f, l1 = 0.0f;
+    float acc[kHeadDim / 8][4];
 #pragma unroll
-    for (int w = 1; w < kWarps; ++w) top = fmaxf(top, sm[w]);
-    float total = 0.0f;
-    float4 o = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (int n = 0; n < kHeadDim / 8; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.0f;
+
+    const int64_t first = blo / kTile;
+    for (int64_t tile = first + ((int64_t) blockIdx.y - first % splits + splits) % splits; tile * kTile < bhi; tile += splits) {
+        const int64_t base = tile * kTile;
+        const int64_t ring0 = CELLS ? 0 : base % cap;
+        // keys: 16 lanes a position, 8 values each
+        for (int i = tid; i < kTile * 16; i += 256) {
+            const int key = i >> 4, j = i & 15;
+            const int64_t p = base + key;
+            uint4 w = make_uint4(0u, 0u, 0u, 0u);
+            if (p >= blo && p < bhi) {
+                if constexpr (CELLS) {
+                    w = cell8(cells + (size_t) p * stride, j);
+                } else {
+                    const int64_t r = ring0 + key < cap ? ring0 + key : ring0 + key - cap;
+                    w = reinterpret_cast<const uint4*>(rk + (size_t) r * kHeadDim)[j];
+                }
+            }
+            *reinterpret_cast<uint4*>(&ks[key][4 * j]) = w;
+        }
+        // values: a lane a position, its 8 values into their columns
+        for (int i = tid; i < kTile * 16; i += 256) {
+            const int j = i >> 6, key = i & 63;
+            const int64_t p = base + key;
+            uint4 w = make_uint4(0u, 0u, 0u, 0u);
+            if (p >= blo && p < bhi) {
+                if constexpr (CELLS) {
+                    w = cell8(cells + (size_t) p * stride + kKvCodes + kKvWords, j);
+                } else {
+                    const int64_t r = ring0 + key < cap ? ring0 + key : ring0 + key - cap;
+                    w = reinterpret_cast<const uint4*>(rv + (size_t) r * kHeadDim)[j];
+                }
+            }
+            const uint32_t ws[4] = {w.x, w.y, w.z, w.w};
 #pragma unroll
-    for (int w = 0; w < kWarps; ++w) {
-        if (!(sl[w] > 0.0f)) continue;
-        const float f = expf(sm[w] - top);
-        const float4 a = sacc[w][lane];
-        total += sl[w] * f;
-        o = make_float4(o.x + a.x * f, o.y + a.y * f, o.z + a.z * f, o.w + a.w * f);
+            for (int e = 0; e < 4; ++e) {
+                vt[8 * j + 2 * e][key] = (uint16_t) (ws[e] & 0xffffu);
+                vt[8 * j + 2 * e + 1][key] = (uint16_t) (ws[e] >> 16);
+            }
+        }
+        __syncthreads();
+        if (live) {
+            for (int sub = 0; sub < kTile / 16; ++sub) {
+                const int64_t sb = base + 16 * sub;
+                if (sb >= hi || sb + 16 <= lo) continue;
+                float s0[4] = {0.0f, 0.0f, 0.0f, 0.0f}, s1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+                const uint32_t* k0 = ks[16 * sub + g];
+                const uint32_t* k1 = ks[16 * sub + 8 + g];
+#pragma unroll
+                for (int s = 0; s < kHeadDim / 16; ++s) {
+                    mma_f16(s0, qa[s], k0[8 * s + c], k0[8 * s + 4 + c]);
+                    mma_f16(s1, qa[s], k1[8 * s + c], k1[8 * s + 4 + c]);
+                }
+                // the lane's positions 2 c, 2 c + 1, 8 + 2 c, 9 + 2 c of the 16: head g's scores, then head g + 8's
+                float x[8] = {s0[0], s0[1], s1[0], s1[1], s0[2], s0[3], s1[2], s1[3]};
+                if (sb < lo || sb + 16 > hi) {
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        const int64_t p = sb + 2 * c + (e & 1) + (e & 2) * 4;
+                        if (p < lo || p >= hi) x[e] = x[e + 4] = -INFINITY;
+                    }
+                }
+                float a0 = fmaxf(fmaxf(x[0], x[1]), fmaxf(x[2], x[3])), a1 = fmaxf(fmaxf(x[4], x[5]), fmaxf(x[6], x[7]));
+                a0 = fmaxf(a0, __shfl_xor_sync(0xffffffffu, a0, 1));
+                a1 = fmaxf(a1, __shfl_xor_sync(0xffffffffu, a1, 1));
+                a0 = fmaxf(a0, __shfl_xor_sync(0xffffffffu, a0, 2));
+                a1 = fmaxf(a1, __shfl_xor_sync(0xffffffffu, a1, 2));
+                const float n0 = fmaxf(m0, a0), n1 = fmaxf(m1, a1);
+                const float f0 = exp2f(m0 - n0), f1 = exp2f(m1 - n1);
+                m0 = n0;
+                m1 = n1;
+                const __half2 p00 = __floats2half2_rn(exp2f(x[0] - n0), exp2f(x[1] - n0));
+                const __half2 p01 = __floats2half2_rn(exp2f(x[2] - n0), exp2f(x[3] - n0));
+                const __half2 p10 = __floats2half2_rn(exp2f(x[4] - n1), exp2f(x[5] - n1));
+                const __half2 p11 = __floats2half2_rn(exp2f(x[6] - n1), exp2f(x[7] - n1));
+                const float2 r00 = __half22float2(p00), r01 = __half22float2(p01);
+                const float2 r10 = __half22float2(p10), r11 = __half22float2(p11);
+                l0 = l0 * f0 + ((r00.x + r00.y) + (r01.x + r01.y));
+                l1 = l1 * f1 + ((r10.x + r10.y) + (r11.x + r11.y));
+                if (__any_sync(0xffffffffu, f0 != 1.0f || f1 != 1.0f)) {
+#pragma unroll
+                    for (int n = 0; n < kHeadDim / 8; ++n) {
+                        acc[n][0] *= f0;
+                        acc[n][1] *= f0;
+                        acc[n][2] *= f1;
+                        acc[n][3] *= f1;
+                    }
+                }
+                const uint32_t pa[4] = {*reinterpret_cast<const uint32_t*>(&p00), *reinterpret_cast<const uint32_t*>(&p10),
+                                        *reinterpret_cast<const uint32_t*>(&p01), *reinterpret_cast<const uint32_t*>(&p11)};
+#pragma unroll
+                for (int n = 0; n < kHeadDim / 8; ++n) {
+                    const uint32_t* vr = reinterpret_cast<const uint32_t*>(vt[8 * n + g]);
+                    mma_f16(acc[n], pa, vr[8 * sub + c], vr[8 * sub + 4 + c]);
+                }
+            }
+        }
+        __syncthreads();
     }
-    const float inv = 1.0f / total;
-    reinterpret_cast<float4*>(out)[at] = make_float4(o.x * inv, o.y * inv, o.z * inv, o.w * inv);
+    l0 += __shfl_xor_sync(0xffffffffu, l0, 1);
+    l1 += __shfl_xor_sync(0xffffffffu, l1, 1);
+    l0 += __shfl_xor_sync(0xffffffffu, l0, 2);
+    l1 += __shfl_xor_sync(0xffffffffu, l1, 2);
+    if (!live) return;
+#pragma unroll
+    for (int hr = 0; hr < 2; ++hr) {
+        const int h = g + 8 * hr;
+        if (h >= n_head) continue;
+        const float m = hr ? m1 : m0, l = hr ? l1 : l0;
+        if (part) {
+            float* o = part + (((size_t) t * n_head + h) * splits + blockIdx.y) * kPart;
+            if (c == 0) {
+                o[0] = m;
+                o[1] = l;
+            }
+#pragma unroll
+            for (int n = 0; n < kHeadDim / 8; ++n) {
+                o[2 + 8 * n + 2 * c] = acc[n][2 * hr];
+                o[3 + 8 * n + 2 * c] = acc[n][2 * hr + 1];
+            }
+        } else {
+            float* o = out + ((size_t) t * n_head + h) * kHeadDim;
+#pragma unroll
+            for (int n = 0; n < kHeadDim / 8; ++n) {
+                o[8 * n + 2 * c] = acc[n][2 * hr] / l;
+                o[8 * n + 2 * c + 1] = acc[n][2 * hr + 1] / l;
+            }
+        }
+    }
+}
+
+// Block (head, row), a thread a value: the row's splits as one softmax, in the splits' order. A split that held none
+// of the row's positions adds exact zeros.
+__global__ void __launch_bounds__(kHeadDim) attend_merge_kernel(const float* __restrict__ part, int n_head, int splits,
+                                                                 float* __restrict__ out) {
+    const size_t at = (size_t) blockIdx.y * n_head + blockIdx.x;
+    const float* p = part + at * splits * kPart;
+    float m = kNeg;
+    for (int b = 0; b < splits; ++b) m = fmaxf(m, p[(size_t) b * kPart]);
+    float l = 0.0f, a = 0.0f;
+    for (int b = 0; b < splits; ++b) {
+        const float* pb = p + (size_t) b * kPart;
+        const float w = exp2f(pb[0] - m);
+        l = fmaf(pb[1], w, l);
+        a = fmaf(pb[2 + threadIdx.x], w, a);
+    }
+    out[at * kHeadDim + threadIdx.x] = a / l;
 }
 
 void need(bool ok, const char* what) {
     if (!ok) throw std::runtime_error(std::string("muse_glimmer ") + what + ": invalid arguments");
 }
 
+
+// The splits of a call's tiles: a window's from nothing but the kernel, so a row's bits are the same at any width.
+int attn_splits(int64_t T) {
+    if (T <= kRows) return kSplits;
+    const int64_t tiles = (T + 7) / 8, fit = (int64_t) (attn_scratch_floats() / ((size_t) T * 16 * kPart));
+    return (int) std::clamp<int64_t>((kChunkBlocks + tiles - 1) / tiles, 1, std::max<int64_t>(1, std::min<int64_t>(kSplits, fit)));
+}
+
+template <bool CELLS>
+void attend(const float* q, const WindowCache* ring, const CellCache* cells, int n_head, int64_t pos0, int64_t T,
+            int64_t window, float* scratch, float* out, cudaStream_t s, const char* what) {
+    const int splits = attn_splits(T);
+    float* part = splits > 1 ? scratch : nullptr;
+    const dim3 grid((unsigned) ((T + 7) / 8), (unsigned) splits);
+    attend_kernel<CELLS><<<grid, 256, 0, s>>>(q, ring ? ring->k : nullptr, ring ? ring->v : nullptr, ring ? ring->cap : 1,
+                                              cells ? cells->cells : nullptr, cells ? cells->stride : 0, n_head, pos0, T,
+                                              window, splits, part, out);
+    check(what);
+    if (!part) return;
+    attend_merge_kernel<<<dim3((unsigned) n_head, (unsigned) T), kHeadDim, 0, s>>>(part, n_head, splits, out);
+    check(what);
+}
+
 }  // namespace
+
+size_t attn_scratch_floats() { return (size_t) kRows * 16 * kSplits * kPart; }
 
 void attn_prepare(const float* proj, int64_t ld, int64_t T, int n_head, int64_t pos0, float eps, float qk_scale,
                   const float* inv_freq, float* q, const WindowCache* ring, const CellCache* cells, void* stream) {
@@ -200,21 +374,19 @@ void attn_prepare(const float* proj, int64_t ld, int64_t T, int n_head, int64_t 
     check("attn_prepare");
 }
 
-void window_attn(const float* q, const WindowCache& c, int n_head, int64_t pos0, int64_t T, int64_t window, float* out,
-                 void* stream) {
+void window_attn(const float* q, const WindowCache& c, int n_head, int64_t pos0, int64_t T, int64_t window, float* scratch,
+                 float* out, void* stream) {
     if (T <= 0) return;
-    need(n_head > 0 && pos0 >= 0 && window > 0 && c.cap >= window + T - 1 && c.k && c.v, "window_attn");
-    const dim3 grid((unsigned) T, (unsigned) n_head);
-    attend_kernel<false><<<grid, kWarps * 32, 0, (cudaStream_t) stream>>>(q, c.k, c.v, c.cap, nullptr, 0, n_head, pos0, window, out);
-    check("window_attn");
+    need(n_head > 0 && n_head <= 16 && pos0 >= 0 && window > 0 && c.cap >= window + T - 1 && c.k && c.v && scratch,
+         "window_attn");
+    attend<false>(q, &c, nullptr, n_head, pos0, T, window, scratch, out, (cudaStream_t) stream, "window_attn");
 }
 
-void cell_attn(const float* q, const CellCache& c, int n_head, int64_t pos0, int64_t T, float* out, void* stream) {
+void cell_attn(const float* q, const CellCache& c, int n_head, int64_t pos0, int64_t T, float* scratch, float* out,
+               void* stream) {
     if (T <= 0) return;
-    need(n_head > 0 && pos0 >= 0 && c.cells && c.stride >= kKvCell, "cell_attn");
-    const dim3 grid((unsigned) T, (unsigned) n_head);
-    attend_kernel<true><<<grid, kWarps * 32, 0, (cudaStream_t) stream>>>(q, nullptr, nullptr, 1, c.cells, c.stride, n_head, pos0, 0, out);
-    check("cell_attn");
+    need(n_head > 0 && n_head <= 16 && pos0 >= 0 && c.cells && c.stride >= kKvCell && scratch, "cell_attn");
+    attend<true>(q, nullptr, &c, n_head, pos0, T, 0, scratch, out, (cudaStream_t) stream, "cell_attn");
 }
 
 }  // namespace granite::models::muse_glimmer

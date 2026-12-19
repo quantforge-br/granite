@@ -384,9 +384,9 @@ CellValue cell_values(const uint8_t* codes) {
     return c;
 }
 
-void test_attention() {
-    const int n_head = 4, window = 24;
-    const int64_t ld = (2 * n_head + 2) * kHeadDim + 16, cap = 64, positions = 200, stride = kKvCell + 32;
+// `calls`: the rows of each call in turn; rows whose index in their call is not a multiple of `every` are not compared.
+void test_attention(int n_head, int window, int64_t cap, int64_t positions, const std::vector<int>& calls, int every) {
+    const int64_t ld = (2 * n_head + 2) * kHeadDim + 16, stride = kKvCell + 32;
     const float eps = 1e-5f, qk = 3.87f;
     float inv[kHeadDim / 2];
     for (int i = 0; i < kHeadDim / 2; ++i) inv[i] = 1.0f / std::pow(500000.0f, (float) (2 * i) / (float) kHeadDim);
@@ -398,7 +398,8 @@ void test_attention() {
     // the rows the host keeps of every position: what the ring was given, and the heads
     std::vector<std::vector<float>> all_k, all_v;
     int64_t pos = 0;
-    for (const int T : {7, 16, 16, 16, 9, 16, 16, 16, 16, 5}) {
+    float* d_part = zeros<float>(attn_scratch_floats());
+    for (const int T : calls) {
         const std::vector<float> proj = rnd((size_t) (T * ld), -2, 2, 60 + (unsigned) pos);
         float* d_proj = dev(proj);
         float *d_q = zeros<float>((size_t) (T * n_head * kHeadDim)), *d_qg = zeros<float>((size_t) (T * n_head * kHeadDim));
@@ -477,17 +478,20 @@ void test_attention() {
 
         // the attention over what the caches hold
         float *d_o = zeros<float>((size_t) (T * n_head * kHeadDim)), *d_og = zeros<float>((size_t) (T * n_head * kHeadDim));
-        window_attn(d_q, ring, n_head, pos, T, window, d_o, nullptr);
-        cell_attn(d_qg, cells, n_head, pos, T, d_og, nullptr);
+        window_attn(d_q, ring, n_head, pos, T, window, d_part, d_o, nullptr);
+        cell_attn(d_qg, cells, n_head, pos, T, d_part, d_og, nullptr);
         const auto o = host(d_o, (size_t) (T * n_head * kHeadDim)), og = host(d_og, (size_t) (T * n_head * kHeadDim));
-        std::vector<double> ref_w, ref_g;
-        for (int64_t t = 0; t < T; ++t)
+        // per compared head, the largest difference over the head's largest magnitude
+        double err_w = 0, err_g = 0;
+        for (int64_t t = 0; t < T; ++t) {
+            if (t % every != 0 && t != T - 1) continue;
             for (int s = 0; s < n_head; ++s)
                 for (int mode = 0; mode < 2; ++mode) {
                     const int64_t p = pos + t, lo = mode ? 0 : std::max<int64_t>(0, p - window + 1);
-                    const float* qv = &(mode ? qg : q)[(size_t) ((t * n_head + s) * kHeadDim)];
+                    const size_t at = (size_t) ((t * n_head + s) * kHeadDim);
+                    const float* qv = &(mode ? qg : q)[at];
                     std::vector<double> sc;
-                    std::vector<CellValue> kv, vv;
+                    std::vector<CellValue> vv;
                     double top = -1e300;
                     for (int64_t j = lo; j <= p; ++j) {
                         CellValue kc, vc;
@@ -504,25 +508,35 @@ void test_attention() {
                         top = std::max(top, sc.back());
                         vv.push_back(vc);
                     }
-                    double total = 0;
+                    double total = 0, big = 0, diff = 0;
                     std::vector<double> acc(kHeadDim, 0.0);
                     for (size_t j = 0; j < sc.size(); ++j) {
                         const double pr = std::exp(sc[j] - top);
                         total += pr;
                         for (int i = 0; i < kHeadDim; ++i) acc[(size_t) i] += pr * vv[j].v[i];
                     }
-                    for (int i = 0; i < kHeadDim; ++i) (mode ? ref_g : ref_w).push_back(acc[(size_t) i] / total);
+                    const float* got = &(mode ? og : o)[at];
+                    for (int i = 0; i < kHeadDim; ++i) {
+                        big = std::max(big, std::fabs(acc[(size_t) i] / total));
+                        diff = std::max(diff, std::fabs(got[i] - acc[(size_t) i] / total));
+                    }
+                    (mode ? err_g : err_w) = std::max(mode ? err_g : err_w, diff / std::max(big, 1e-6));
                 }
-        below(rel_err(o, ref_w, 1e-2), 1e-4, "window_attn: against FP64 over the ring's rows, across its wrap");
-        below(rel_err(og, ref_g, 1e-2), 1e-4, "cell_attn: against FP64 over the cells");
+        }
+        below(err_w, 1e-2, "window_attn: against FP64 over the ring's rows, across its wrap");
+        below(err_g, 1e-2, "cell_attn: against FP64 over the cells");
 
         // a row alone holds the bits it has in its window
-        if (T > 1) {
+        if (T > 1 && T <= kRows) {
             const int64_t t = T - 1;
             float* d_o1 = zeros<float>((size_t) (n_head * kHeadDim));
-            window_attn(d_q + (size_t) (t * n_head * kHeadDim), ring, n_head, pos + t, 1, window, d_o1, nullptr);
+            window_attn(d_q + (size_t) (t * n_head * kHeadDim), ring, n_head, pos + t, 1, window, d_part, d_o1, nullptr);
             const auto o1 = host(d_o1, (size_t) (n_head * kHeadDim));
             expect(std::equal(o1.begin(), o1.end(), o.begin() + (size_t) (t * n_head * kHeadDim)), "window_attn: a row alone holds the bits it has in its window");
+            float* d_g1 = zeros<float>((size_t) (n_head * kHeadDim));
+            cell_attn(d_qg + (size_t) (t * n_head * kHeadDim), cells, n_head, pos + t, 1, d_part, d_g1, nullptr);
+            const auto g1 = host(d_g1, (size_t) (n_head * kHeadDim));
+            expect(std::equal(g1.begin(), g1.end(), og.begin() + (size_t) (t * n_head * kHeadDim)), "cell_attn: a row alone holds the bits it has in its window");
         }
         pos += T;
     }
@@ -605,12 +619,15 @@ void bench() {
     uint16_t *d_k = dev(std::vector<uint16_t>((size_t) (cap * kHeadDim), bk::f16_from_f32(0.25f)));
     uint16_t *d_v = dev(std::vector<uint16_t>((size_t) (cap * kHeadDim), bk::f16_from_f32(0.5f)));
     uint8_t* d_cells = zeros<uint8_t>((size_t) (positions * kKvCell));
-    float *d_q = dev(rnd((size_t) kRows * n_head * kHeadDim, -1, 1, 93)), *d_o = zeros<float>((size_t) kRows * n_head * kHeadDim);
-    std::printf("bench window_attn T=%d heads=%d window=%d %10.1f us\n", kRows, n_head, window,
-                time_us([&] { window_attn(d_q, {d_k, d_v, cap}, n_head, 3 * cap, kRows, window, d_o, nullptr); }));
-    for (const int64_t at : {8192, 32768, 98304 - kRows})
-        std::printf("bench cell_attn   T=%d heads=%d positions=%-6lld %10.1f us\n", kRows, n_head, (long long) at,
-                    time_us([&] { cell_attn(d_q, {d_cells, kKvCell}, n_head, at, kRows, d_o, nullptr); }, 5));
+    float *d_q = dev(rnd((size_t) kChunk * n_head * kHeadDim, -1, 1, 93)), *d_o = zeros<float>((size_t) kChunk * n_head * kHeadDim);
+    float* d_part = zeros<float>(attn_scratch_floats());
+    for (const int64_t T : {(int64_t) 1, (int64_t) kRows, (int64_t) kChunk})
+        std::printf("bench window_attn T=%-4lld heads=%d window=%d %10.1f us\n", (long long) T, n_head, window,
+                    time_us([&] { window_attn(d_q, {d_k, d_v, cap}, n_head, 3 * cap, T, window, d_part, d_o, nullptr); }, T > kRows ? 5 : 50));
+    for (const int64_t at : {8192, 32768, 98304})
+        for (const int64_t T : {(int64_t) 1, (int64_t) kRows, (int64_t) kChunk})
+            std::printf("bench cell_attn   T=%-4lld heads=%d positions=%-6lld %10.1f us\n", (long long) T, n_head, (long long) at,
+                        time_us([&] { cell_attn(d_q, {d_cells, kKvCell}, n_head, at - T, T, d_part, d_o, nullptr); }, T > kRows ? 3 : 20));
 }
 
 }  // namespace
@@ -624,7 +641,8 @@ int main(int argc, char** argv) {
     try {
         test_products();
         test_residual();
-        test_attention();
+        test_attention(4, 24, 64, 256, {7, 16, 16, 16, 9, 16, 16, 16, 16, 5, 40, 33}, 1);
+        test_attention(16, 300, 1024, 1300, {700, 500, 16, 3}, 23);
         test_glue();
         if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) bench();
     } catch (const std::exception& e) {

@@ -44,7 +44,7 @@ struct Lane {
     Card* c = nullptr;
     cudaStream_t st = nullptr;
     float *h = nullptr, *upd = nullptr, *proj = nullptr, *q = nullptr, *att = nullptr, *og = nullptr, *gu = nullptr;
-    float *hh = nullptr, *amax = nullptr, *logits = nullptr, *inv_freq = nullptr;
+    float *hh = nullptr, *amax = nullptr, *logits = nullptr, *inv_freq = nullptr, *part = nullptr;
     Act act_e, act_o, act_d;   // the inputs of the projections that read the residual, the heads and the hidden rows
     float* recv[2] = {};       // the other card's parts, by the exchange's parity
     int32_t* tokens = nullptr;
@@ -116,11 +116,11 @@ class Session final : public model::ModelSession {
         if (w.sliding) {
             const WindowCache c = ring(l, w.state);
             attn_prepare(l.proj, ld, n, nh, at, g.rms_eps, g.qk_scale, l.inv_freq, l.q, &c, nullptr, l.st);
-            window_attn(l.q, c, nh, at, n, g.window, l.att, l.st);
+            window_attn(l.q, c, nh, at, n, g.window, l.part, l.att, l.st);
         } else {
             const CellCache c = cells(l, w.state);
             attn_prepare(l.proj, ld, n, nh, at, g.rms_eps, g.qk_scale, nullptr, l.q, nullptr, &c, l.st);
-            cell_attn(l.q, c, nh, at, n, l.att, l.st);
+            cell_attn(l.q, c, nh, at, n, l.part, l.att, l.st);
         }
         mark(l, kAttend);
         gate_amax(l.att, l.proj + qd, ld, n, qd, l.c->index, l.og, l.amax, l.st);
@@ -246,6 +246,7 @@ public:
             l.proj = rows(2 * qd + 2 * kHeadDim);
             l.q = rows(qd);
             l.att = rows(qd);
+            l.part = static_cast<float*>(c.alloc(attn_scratch_floats() * 4));
             l.og = rows(qd);
             l.gu = rows(2 * hf);
             l.hh = rows(hf);
