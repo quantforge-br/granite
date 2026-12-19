@@ -106,12 +106,9 @@ struct PlanLayout {
 
 /// A session's device memory: the conversation's state, then a window's scratch.
 struct Bufs {
-    qk::BasinKV basin;
+    KvHistory kv;
     // state
     float* gdn = nullptr;                 // [n_gdn][gdn_floats]
-    int8_t *kq = nullptr, *vq = nullptr;  // [n_qsa][cells][kv heads][head_dim]
-    uint16_t *ks = nullptr, *vs = nullptr;   // [n_qsa][cells][kv heads][head_dim / 64]
-    int32_t* pages = nullptr;             // identity page table
     float *tail = nullptr, *dead = nullptr, *pooled = nullptr;
     int32_t* block_pos = nullptr;
     float* ple_hist = nullptr;
@@ -143,13 +140,6 @@ struct Bufs {
     int32_t* pick = nullptr;
 };
 
-void lay_history(Bufs& b, Carve& c, uint64_t elements) {
-    b.kq = c.take<int8_t>(elements);
-    b.vq = c.take<int8_t>(elements);
-    b.ks = c.take<uint16_t>(elements / qk::KV_Q8_GROUP);
-    b.vs = c.take<uint16_t>(elements / qk::KV_Q8_GROUP);
-}
-
 void lay(Bufs& b, Carve& c, const Geometry& g, const Dims& d, bool basin) {
     const qk::QsaShapes s = card_shapes(g);
     const uint64_t N = (uint64_t) g.n_embd, HN = (uint64_t) g.hc * N, C = (uint64_t) g.conv_channels(), V = (uint64_t) g.value_dim();
@@ -157,11 +147,11 @@ void lay(Bufs& b, Carve& c, const Geometry& g, const Dims& d, bool basin) {
     const uint64_t cells = (uint64_t) d.cells, nq = (uint64_t) d.n_qsa, ng = (uint64_t) d.n_gdn;
     b.gdn = c.take<float>(ng * d.gdn_floats);
     if (basin) {
-        b.basin = basin_layout(c, d.n_qsa, d.cells / s.page_size, g.n_head_kv);
+        b.kv.basin = basin_layout(c, d.n_qsa, d.cells / s.page_size, g.n_head_kv);
     } else {
-        lay_history(b, c, nq * cells * KVW);
+        b.kv.lay(c, d.n_qsa, cells * KVW);
     }
-    b.pages = c.take<int32_t>(cells / (uint64_t) s.page_size);
+    b.kv.pages = c.take<int32_t>(cells / (uint64_t) s.page_size);
     b.tail = c.take<float>(nq * (uint64_t) (s.idx_block - 1) * ID);
     b.dead = c.take<float>(nq * ID);
     b.pooled = c.take<float>(nq * (uint64_t) d.pooled_rows * ID);
@@ -331,9 +321,9 @@ public:
                 return false;
             }
             if (basin) {
-                const uint64_t elements = (uint64_t) d_.n_qsa * d_.cells * g.n_head_kv * g.head_dim;
+                const uint64_t elements = (uint64_t) (d_.cells - k.b.kv.basin.hot_cells()) * g.n_head_kv * g.head_dim;
                 Carve size(nullptr);
-                lay_history(k.b, size, elements);
+                k.b.kv.lay(size, d_.n_qsa, elements);
                 bool known = false;
                 const uint64_t budget = platform::ram_budget(&known);
                 if (known && size.bytes() > budget) {
@@ -344,14 +334,14 @@ public:
                 void* mapped = nullptr;
                 if (cudaHostAlloc(&k.history, size.bytes(), cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
                     cudaHostGetDevicePointer(&mapped, k.history, 0) != cudaSuccess ||
-                    cudaMemsetAsync(k.b.basin.map, 0xff, (size_t) d_.n_qsa * k.b.basin.pages * sizeof(int32_t), k.s) != cudaSuccess) {
+                    !qk::basin_init(k.b.kv.basin, k.s)) {
                     err = "cannot set up BasinKV (" + std::to_string(size.bytes() >> 20) + " MiB pinned host memory)" + at;
                     return false;
                 }
                 Carve host(static_cast<uint8_t*>(mapped));
-                lay_history(k.b, host, elements);
-                granite::log::info("granite qwen4exp", "BasinKV CUDA%d: %llu MiB pinned, %d shared four-token slots, %llu MiB session",
-                                   k.device, (unsigned long long) (size.bytes() >> 20), qk::kBasinSlots,
+                k.b.kv.lay(host, d_.n_qsa, elements);
+                granite::log::info("granite qwen4exp", "BasinKV CUDA%d: %llu MiB pinned, %d shared slots, %d resident cells/layer, %llu MiB session",
+                                   k.device, (unsigned long long) (size.bytes() >> 20), qk::kBasinSlots, k.b.kv.basin.hot_cells(),
                                    (unsigned long long) (count.bytes() >> 20));
             }
             for (cudaEvent_t& e : k.slot_ev)
@@ -366,7 +356,7 @@ public:
                 err = "cannot create the session's events" + at;
                 return false;
             }
-            if (cudaMemcpyAsync(k.b.pages, ident.data(), (size_t) (d_.cells / shapes_.page_size) * 4, cudaMemcpyHostToDevice, k.s) != cudaSuccess ||
+            if (cudaMemcpyAsync(k.b.kv.pages, ident.data(), (size_t) (d_.cells / shapes_.page_size) * 4, cudaMemcpyHostToDevice, k.s) != cudaSuccess ||
                 cudaMemcpyAsync(k.b.res, ident.data(), (size_t) g.n_expert * 4, cudaMemcpyHostToDevice, k.s) != cudaSuccess ||
                 cudaStreamSynchronize(k.s) != cudaSuccess) {
                 err = "cannot set up the session's tables" + at;
@@ -384,7 +374,8 @@ public:
                              {false, true, false, false, true, false, false, true, false}, 4 * g.n_layers + 8, err))
                 return false;
         }
-        qk::QsaAttnPools pools = pools_of(lane_[0].b, 0);
+        const auto& kv = lane_[0].b.kv;
+        const qk::QsaAttnPools pools{kv.k, kv.v, kv.ks, kv.vs, kv.pages};
         if (!qk::qsa_dec_attn_supported(pools, shapes_)) {
             err = "the attention kernels do not take these KV pools";
             return false;
@@ -461,7 +452,8 @@ public:
                 if (r.stop && r.stop()) break;
                 // more rows than a window: the prompt path's chunks, the rest a window at a time
                 if (PromptPath* pp = m_.prompt(); pp && (rotary_.offset || r.n_tokens - done > kMaxRows)) {
-                    const int T = std::min(kPromptChunk, r.n_tokens - done);
+                    const int left = r.n_tokens - done;
+                    const int T = left >= prompt_capacity(n_) ? prompt_capacity(n_) : std::min(kPromptChunk, left);
                     prompt_rows(*pp, r.tokens + done, T, r.pos + done, r.pos + r.n_tokens);
                     done += T;
                     if (r.progress) r.progress(done);
@@ -504,7 +496,7 @@ public:
         return df_->draft_end(ids, conf, max_n, n, lane_[0].s);
     }
     int64_t kv_bytes() const override {
-        const int64_t cells = lane_[0].b.basin.map ? qk::kBasinSlots * 4 : d_.n_qsa * d_.cells;
+        const int64_t cells = lane_[0].b.kv.basin.map ? lane_[0].b.kv.basin.slots() * 4 : d_.n_qsa * d_.cells;
         return cells * (int64_t) qk::kv_q8_bytes_per_cell(shapes_);
     }
     int64_t disk_min_tokens() const override { return 8192; }
@@ -619,7 +611,7 @@ public:
             std::snprintf(buf, sizeof buf, " p2p_gbps=%.1f/%.1f p2p_us=%.1f/%.1f", l.gbps[0], l.gbps[1], l.us[0], l.us[1]);
             link = buf;
         }
-        const bool basin = lane_[0].b.basin.map != nullptr;
+        const bool basin = lane_[0].b.kv.basin.map != nullptr;
         return (basin ? "kv=basinkv window=" : "kv=int8 window=") + std::to_string(kMaxRows) + " cards=" + std::to_string(n_) +
                " session_mib=" + std::to_string(session_bytes(g_, ctx_, basin) >> 20) + (df_ ? " drafter=dflash2" : "") + link;
     }
@@ -695,16 +687,6 @@ private:
         return {};
     }
 
-    qk::QsaAttnPools pools_of(const Bufs& b, int qi) const {
-        const uint64_t KVW = (uint64_t) g_.n_head_kv * g_.head_dim, cells = (uint64_t) d_.cells;
-        qk::QsaAttnPools p;
-        p.k_q = b.kq + qi * cells * KVW;
-        p.v_q = b.vq + qi * cells * KVW;
-        p.k_scale = b.ks + qi * cells * KVW / qk::KV_Q8_GROUP;
-        p.v_scale = b.vs + qi * cells * KVW / qk::KV_Q8_GROUP;
-        p.page_table = b.pages;
-        return p;
-    }
     qk::QsaIndexerBuffers indexer_of(const Bufs& b, int qi) const {
         const uint64_t ID = (uint64_t) g_.idx_dim;
         qk::QsaIndexerBuffers x;
@@ -771,12 +753,7 @@ private:
             PromptCard& pc = t.card[c];
             pc.stream = k.s;
             pc.gdn = b.gdn;
-            pc.basin = b.basin;
-            pc.kq = b.kq;
-            pc.vq = b.vq;
-            pc.ks = b.ks;
-            pc.vs = b.vs;
-            pc.pages = b.pages;
+            pc.kv = b.kv;
             pc.tail = b.tail;
             pc.dead = b.dead;
             pc.pooled = b.pooled;
@@ -1040,7 +1017,7 @@ private:
         exchange(c, T, parity);
     }
 
-    void attention(int c, int l, int T, int parity, int64_t bound) {
+    void attention(int c, int l, int T, int parity, int64_t bound, bool paged) {
         const Lane& k = lane_[c];
         const Bufs& b = k.b;
         cudaStream_t s = k.s;
@@ -1066,7 +1043,6 @@ private:
         qp.idx_q_norm = w.idx_q_norm;
         qp.eps = g.eps;
         qk::qsa_dec_q_post(qp, T, shapes_, rope_, s);
-        qk::QsaAttnPools pools = pools_of(b, qi);
         const qk::QsaIndexerBuffers x = indexer_of(b, qi);
         qk::QsaDecKvPost kp;
         kp.kcur = b.kcur;
@@ -1074,12 +1050,6 @@ private:
         kp.pos_k = k.b.stage + kStPosK;
         kp.k_norm = w.k_norm;
         kp.steps = steps;
-        const uint64_t KVc = (uint64_t) d_.cells * KVW;
-        kp.k_q = b.kq + qi * KVc;
-        kp.v_q = b.vq + qi * KVc;
-        kp.k_scale = b.ks + qi * KVc / qk::KV_Q8_GROUP;
-        kp.v_scale = b.vs + qi * KVc / qk::KV_Q8_GROUP;
-        kp.page_table = b.pages;
         kp.idx_raw = raw;
         kp.idx_k_norm = w.idx_k_norm;
         kp.tail = x.tail;
@@ -1090,13 +1060,14 @@ private:
         kp.max_cells = (int) d_.cells;
         kp.pooled_stride = ID;
         kp.eps = g.eps;
+        auto pools = b.kv.bind(kp, qi, paged);
         qk::qsa_dec_kv_post(kp, T, shapes_, rope_, s);
         // no active count: a replayed window's context grows past its capture's
         qk::qsa_block_scores(x.pooled, ID, x.dead, b.qidx, steps, T, d_.max_blocks, shapes_, b.scores, s, -1, true);
         qk::qsa_block_topk(b.scores, steps, T, d_.max_blocks, d_.cap, shapes_, b.sel, s, bound, b.topk_scratch);
-        if (b.basin.map) {
-            qk::basin_written(b.basin, qi, steps, T, s);
-            pools = qk::basin_gather(b.basin, qi, pools, b.sel, steps, (int) d_.cap, T, s);
+        if (paged) {
+            qk::basin_written(b.kv.basin, qi, steps, T, s);
+            pools = qk::basin_gather(b.kv.basin, qi, pools, b.sel, steps, (int) d_.cap, T, s);
         }
         qk::qsa_dec_attn(b.qcur, pools, b.sel, steps, d_.cap, shapes_, b.attn_scr, b.attn, T, s, b.qfull, b.attn32, b.xq);
         bk::native_i8row_mmvq(w.o.codes, b.xq, b.bo, g.n_head * g.head_dim, N, T, s);
@@ -1150,7 +1121,8 @@ private:
     // bound have their own graph, sized for the entire context.
     static constexpr int kShortBlocks = 4096;
     int graph_key(int T, bool head, int64_t end) const {
-        return 4 * T + (head ? 1 : 0) + (end / shapes_.idx_block < kShortBlocks ? 0 : 2);
+        return 8 * T + (head ? 1 : 0) + (end / shapes_.idx_block < kShortBlocks ? 0 : 2) +
+               (lane_[0].b.kv.basin.paged(end) ? 4 : 0);
     }
 
     /// body() replayed from its shape's graph, captured on the shape's second window (its first runs direct). What a
@@ -1169,7 +1141,7 @@ private:
             try {
                 if (clock_.on()) clock_.record(key);
                 order(0, 1);   // the second card's stream joins the window (in a capture: the capture)
-                body(T, head, end / shapes_.idx_block < kShortBlocks ? kShortBlocks : -1);
+                body(T, head, end / shapes_.idx_block < kShortBlocks ? kShortBlocks : -1, lane_[0].b.kv.basin.paged(end));
                 order(1, 0);   // and the first card's stream waits for it
             } catch (...) {
                 if (capture) {
@@ -1214,7 +1186,7 @@ private:
     /// scores its share of the vocabulary). A read waits for the other card's share of the write it folds, so the host
     /// queues both cards' reads before either card's next kernels: a launch that stalls the host on one card then never
     /// holds back the read the other card's wait needs.
-    void body(int T, bool head, int64_t bound) {
+    void body(int T, bool head, int64_t bound, bool paged) {
         const Geometry& g = g_;
         const int N = g.n_embd;
         for (int c = 0; c < n_; ++c) {
@@ -1250,7 +1222,7 @@ private:
                 for (int c = 0; c < n_; ++c) {
                     core::OnDevice on(lane_[c].device);
                     if (half == 1) ffn(c, l, T, parity, head);
-                    else if (g.is_qsa(l)) attention(c, l, T, parity, bound);
+                    else if (g.is_qsa(l)) attention(c, l, T, parity, bound, paged);
                     else gdn(c, l, T, parity);
                     mark(c, half == 1 ? kProfFfn : g.is_qsa(l) ? kProfAttention : kProfGdn);
                 }

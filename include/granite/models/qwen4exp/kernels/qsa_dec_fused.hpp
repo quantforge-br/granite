@@ -25,6 +25,9 @@ struct QsaDecKvPost {
     int8_t *k_q = nullptr, *v_q = nullptr;
     uint16_t *k_scale = nullptr, *v_scale = nullptr;
     const int32_t* page_table = nullptr;
+    int hot_cells = 0;                 ///< nonzero: split prefix below this cell, then the ordinary pools starting at zero
+    int8_t *k_hot = nullptr, *v_hot = nullptr;
+    uint16_t *ks_hot = nullptr, *vs_hot = nullptr;
     const float* idx_raw = nullptr;     ///< [n][idx_dim] raw indexer keys; null: no indexer
     const float* idx_k_norm = nullptr;  ///< [idx_dim]
     float *tail = nullptr, *dead = nullptr, *pooled = nullptr;

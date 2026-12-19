@@ -237,8 +237,11 @@ struct Selection {
 };
 
 __device__ __forceinline__ int coarse_bin(uint32_t key) {
-    // Nonnegative scores: sixteen bins per exponent, with the extreme ranges folded into the end bins.
-    return min(255, max(0, (int) (key >> 19) - (256 + 122) * 16));
+    // Finer bins near high cutoffs, coarser for smaller scores. Both branches
+    // are monotone, so only the number of exact radix candidates changes.
+    constexpr int origin = (256 + 127 + 6) * 128;  // ordered key of 64, shifted
+    const int x = (int) (key >> 16) - origin;
+    return min(255, max(0, 64 + max(x, x >> 3)));
 }
 
 __device__ __forceinline__ void count_stripe(const float* row, int nb, int* counts) {

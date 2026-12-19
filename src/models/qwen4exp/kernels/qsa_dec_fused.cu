@@ -168,6 +168,7 @@ __device__ __forceinline__ void indexer_append_row(const float* raw, int pos, co
 }
 
 // One block per token and KV head, followed by a block for the indexer snapshot and appends.
+template <bool Split>
 __device__ __forceinline__ void kv_post_dev(const QsaDecKvPost& a, int n, int n_kv, int page_size, const RopeArgs& ra,
                                             int b) {
     __shared__ float row[2 * HD];
@@ -185,8 +186,10 @@ __device__ __forceinline__ void kv_post_dev(const QsaDecKvPost& a, int n, int n_
         const float y = row[d];
         const float v = a.vcur[((size_t) t * n_kv + h) * HD + d];
         kp[d] = y;
-        append_q8_row(y, d, pos, h, n_kv, page_size, a.page_table, a.k_q, a.k_scale, sums);
-        append_q8_row(v, d, pos, h, n_kv, page_size, a.page_table, a.v_q, a.v_scale, sums);
+        const bool prefix = Split && pos < a.hot_cells;
+        const long long at = Split && !prefix ? pos - a.hot_cells : pos;
+        append_q8_row(y, d, at, h, n_kv, page_size, a.page_table, prefix ? a.k_hot : a.k_q, prefix ? a.ks_hot : a.k_scale, sums);
+        append_q8_row(v, d, at, h, n_kv, page_size, a.page_table, prefix ? a.v_hot : a.v_q, prefix ? a.vs_hot : a.v_scale, sums);
         return;
     }
     // the tail as it was, a thread its own column (it alone writes that column below)
@@ -227,8 +230,9 @@ __device__ __forceinline__ void q_post_dev(const QsaDecQPost& a, int n, int n_he
     if (d < ID) qp[d] = row[d];
 }
 
+template <bool Split>
 __global__ void __launch_bounds__(THREADS) kv_post_kernel(QsaDecKvPost a, int n, int n_kv, int page_size, RopeArgs ra) {
-    kv_post_dev(a, n, n_kv, page_size, ra, blockIdx.x + (a.part == 2 ? n * n_kv : 0));
+    kv_post_dev<Split>(a, n, n_kv, page_size, ra, blockIdx.x + (a.part == 2 ? n * n_kv : 0));
 }
 
 __global__ void __launch_bounds__(THREADS) q_post_kernel(QsaDecQPost a, int n, int n_head, int n_idx, RopeArgs ra) {
@@ -260,6 +264,7 @@ void qsa_dec_kv_post(const QsaDecKvPost& a, int n, const QsaShapes& s, const Rop
     if (n <= 0) return;
     if (!qsa_dec_fused_supported(s) || rope_scaling_invalid(scaling) != nullptr ||
         (a.part != 2 && (a.k_q == nullptr || a.v_q == nullptr || a.k_scale == nullptr || a.v_scale == nullptr)) ||
+        (a.hot_cells && (a.hot_cells < 0 || a.hot_cells % s.page_size || !a.k_hot || !a.v_hot || !a.ks_hot || !a.vs_hot)) ||
         (a.idx_raw != nullptr && a.part != 1 && a.pooled_stride < s.idx_dim)) {
         granite::log::error("granite", "qsa_dec_kv_post: unsupported geometry, scaling, pools or pooled row stride");
         std::exit(1);
@@ -268,7 +273,8 @@ void qsa_dec_kv_post(const QsaDecKvPost& a, int n, const QsaShapes& s, const Rop
     const unsigned kv_blocks = a.part == 2 ? 0u : (unsigned) (n * s.n_head_kv);
     const unsigned blocks = kv_blocks + (a.idx_raw != nullptr && a.part != 1 ? 1 : 0);
     if (blocks == 0) return;
-    kv_post_kernel<<<blocks, THREADS, 0, (cudaStream_t) stream>>>(a, n, (int) s.n_head_kv, (int) s.page_size, ra);
+    const auto kernel = a.hot_cells ? kv_post_kernel<true> : kv_post_kernel<false>;
+    kernel<<<blocks, THREADS, 0, (cudaStream_t) stream>>>(a, n, (int) s.n_head_kv, (int) s.page_size, ra);
     check("qsa_dec_kv_post");
 }
 

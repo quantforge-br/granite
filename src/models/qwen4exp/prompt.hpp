@@ -1,4 +1,4 @@
-// src/models/qwen4exp/prompt.hpp - the prompt path of a Qwen4-35B-A3B session: up to kPromptChunk rows a call, every
+// src/models/qwen4exp/prompt.hpp - the prompt path of a Qwen4-35B-A3B session: a chunk per call, every
 // layer over all of them at once, into the session's state. The state it leaves is what decode windows over the same
 // rows leave, to the rounding of the products (int8 rows a token instead of q8_1 blocks, the GDN's chunked recurrence on
 // the tensor cores), so prompt chunks and decode windows continue each other.
@@ -14,7 +14,7 @@
 #pragma once
 
 #include "models/qwen4exp/model.hpp"
-#include "granite/models/qwen4exp/kernels/basinkv.hpp"
+#include "models/qwen4exp/basin_layout.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -24,17 +24,16 @@ namespace granite::models::qwen4exp {
 
 class Dflash2Hook;
 
-/// The most rows one prompt call reads.
+// TP2 groups complete chunks. A tail and the image path use the basic size
+// to keep the recurrent and attention reductions at their original boundaries.
 constexpr int kPromptChunk = 2048;
+constexpr int prompt_capacity(int cards) { return cards == 2 ? 4 * kPromptChunk : kPromptChunk; }
 
 /// A session's state on one card, as the prompt path reads and writes it.
 struct PromptCard {
-    kernels::BasinKV basin;
+    KvHistory kv;
     void* stream = nullptr;
     float* gdn = nullptr;                   ///< [n_gdn][gdn_floats]
-    int8_t *kq = nullptr, *vq = nullptr;    ///< [n_qsa][cells][kv heads][head_dim]
-    uint16_t *ks = nullptr, *vs = nullptr;
-    const int32_t* pages = nullptr;
     float *tail = nullptr, *dead = nullptr, *pooled = nullptr;
     int32_t* block_pos = nullptr;
     float* ple_hist = nullptr;
@@ -55,7 +54,7 @@ struct PromptTarget {
 class PromptPath {
 public:
     virtual ~PromptPath() = default;
-    /// Reads `rows` (1 .. kPromptChunk) tokens at positions pos .. into t's state, on t's streams; prev: the two tokens
+    /// Reads 1 .. kPromptChunk tokens or a complete TP2 group at pos into t's state on its streams. prev: the two tokens
     /// before pos, oldest first. One read at a time; it has synced when it returns. Throws std::runtime_error.
     virtual void read(const PromptTarget& t, const int32_t* tokens, int rows, int64_t pos, const int32_t prev[2]) = 0;
 };

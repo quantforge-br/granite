@@ -29,16 +29,17 @@ __global__ void __launch_bounds__(kThreads, 1) hc_read_kernel(const HcReadArgs a
         down_stage(a, sc, item - n_enc);
     else
         up_stage(a, sc, item - n_down);
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        __threadfence();
-        if (atomicAdd(&sc.ctr->exit, 1u) == gridDim.x - 1) {   // every block is done with the counters
+    // Every up item has seen every producer's release. Only the up
+    // items still access the counters. The next read is a later launch.
+    if (item >= n_down && threadIdx.x == 0) {
+        unsigned old;
+        asm volatile("atom.acq_rel.gpu.global.add.u32 %0, [%1], 1;" : "=r"(old) : "l"(&sc.ctr->exit) : "memory");
+        if (old == kUpItems - 1) {   // every block is done with the counters
             sc.ctr->ticket = 0u;
             sc.ctr->enc = 0u;
             sc.ctr->down = 0u;
             sc.ctr->exit = 0u;
             if (count && a.peer_ll[0] != nullptr) *a.seq += 1u;
-            __threadfence();
         }
     }
 }

@@ -69,11 +69,11 @@ __global__ void combine(const float* __restrict__ parts, const float* __restrict
     }
 }
 
-// combine's arithmetic for Qwen4's eight picks with no LL words, four columns a thread: every part's load in flight
+// combine's arithmetic for Qwen4's eight picks, four columns a thread: every part's load in flight
 // before the sum, the first product rounded, then FMA in pick order, then the (gated) shared row
 __global__ void __launch_bounds__(256) combine8x4(const float* __restrict__ parts, const float* __restrict__ weights,
                                                   const float* __restrict__ shared, float* __restrict__ output,
-                                                  int64_t n_embd, const float* __restrict__ shared_gate) {
+                                                  int64_t n_embd, CombineMore more) {
     constexpr int K = 8;
     const int64_t tk = blockIdx.y, col = (int64_t(blockIdx.x) * blockDim.x + threadIdx.x) * 4;
     if (col >= n_embd) return;
@@ -96,13 +96,17 @@ __global__ void __launch_bounds__(256) combine8x4(const float* __restrict__ part
     }
     if (shared) {
         float4 h = *reinterpret_cast<const float4*>(shared + tk * n_embd + col);
-        if (shared_gate) {
-            const float g = __fdividef(1.0f, 1.0f + __expf(-shared_gate[tk]));
+        if (more.shared_gate) {
+            const float g = __fdividef(1.0f, 1.0f + __expf(-more.shared_gate[tk]));
             h = make_float4(mul_rn(h.x, g), mul_rn(h.y, g), mul_rn(h.z, g), mul_rn(h.w, g));
         }
         sum = make_float4(__fadd_rn(sum.x, h.x), __fadd_rn(sum.y, h.y), __fadd_rn(sum.z, h.z), __fadd_rn(sum.w, h.w));
     }
     *reinterpret_cast<float4*>(output + tk * n_embd + col) = sum;
+    if (more.peer_ll[0]) {
+        const uint32_t flag = *(volatile const uint32_t*) more.seq + 1;
+        granite::kernels::ll_store4(granite::kernels::ll_slot(more.peer_ll[flag & 1] + tk * n_embd, col, n_embd), sum);
+    }
 }
 
 }  // namespace
@@ -115,10 +119,10 @@ void native_moe_combine_multi(const float* parts, const float* weights, const fl
         (more.peer_ll[0] == nullptr) != (more.peer_ll[1] == nullptr))
         throw std::invalid_argument("native MoE combine (multi): a gate needs the shared row, the LL buffers their count");
     const auto aligned = [](const void* q) { return (reinterpret_cast<uintptr_t>(q) & 15u) == 0; };
-    if (k == 8 && more.peer_ll[0] == nullptr && n_embd % 4 == 0 && aligned(parts) && aligned(output) &&
-        (!shared || aligned(shared)))
-        combine8x4<<<dim3(unsigned((n_embd / 4 + 255) / 256), (unsigned) n_tok), 256, 0, static_cast<cudaStream_t>(stream)>>>(
-            parts, weights, shared, output, n_embd, more.shared_gate);
+    if (k == 8 && n_embd % 4 == 0 && aligned(parts) && aligned(output) && aligned(shared) &&
+        aligned(more.peer_ll[0]) && aligned(more.peer_ll[1]))
+        combine8x4<<<dim3(unsigned((n_embd / 4 + 63) / 64), (unsigned) n_tok), 64, 0, static_cast<cudaStream_t>(stream)>>>(
+            parts, weights, shared, output, n_embd, more);
     else
         combine<<<dim3(unsigned((n_embd + 255) / 256), (unsigned) n_tok), 256, 0, static_cast<cudaStream_t>(stream)>>>(
             parts, weights, shared, output, n_embd, int(k), more);

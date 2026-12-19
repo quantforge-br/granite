@@ -2,7 +2,7 @@
 // the decode window's (hc_read.hpp) on the same rows: R' and the injections bit for bit (the same encode stage), mixed to
 // the FP32 order of the products' sums inside a segment. With a write folded from bo, with the routed experts' combine
 // (folded by the window read, given as bo to the prompt read), with the write's edit, and without a fold or injection
-// (the head's read), over chunks of 1 to 2048 rows; a write in two cards' parts against the read of their sum, bit for
+// (the head's read), over chunks of 1 to 4096 rows; a write in two cards' parts against the read of their sum, bit for
 // bit, edited or not. Then timed against the decode windows. Exit 77 without a GPU.
 #include "granite/kernels/bf16_bits.hpp"
 #include "granite/models/qwen4exp/kernels/hc_prompt.hpp"
@@ -261,6 +261,17 @@ void compare_peer(const Weights& w, int T, Fold f, void* scratch, cudaStream_t s
     std::printf("%d rows, bo and the other card's part%s:\n", T, f == Fold::Edited ? ", edited" : "");
     check("R', injections and mixed bit for bit", same_bits(so.R, po.R) && same_bits(so.inj, po.inj) &&
                                                      same_bits(so.mixed, po.mixed));
+    // The next half of a prompt can receive into mixed. Its encode
+    // stage must consume the peer row before the up projection writes.
+    Dev c = upload(in, T);
+    auto aliased = prompt_args(w, c, T, f, scratch);
+    cudaMemcpyAsync(c.mixed, peer, (size_t) T * H * sizeof(float), cudaMemcpyDeviceToDevice, st);
+    aliased.bo_peer = c.mixed;
+    qm::hc_prompt_read(aliased, st);
+    cudaStreamSynchronize(st);
+    const Out co = fetch(c, T);
+    check("peer in mixed, bit for bit", same_bits(so.R, co.R) && same_bits(so.inj, co.inj) && same_bits(so.mixed, co.mixed));
+    release(c);
     cudaFree(peer);
     release(a);
     release(b);
@@ -306,10 +317,10 @@ int main() {
     const Weights w = make_weights();
     void* win_scratch = dev<uint8_t>(qm::hc_read_scratch_bytes());
     cudaMemset(win_scratch, 0, qm::hc_read_scratch_bytes());
-    void* scratch = dev<uint8_t>(qm::hc_prompt_scratch_bytes(2048));
-    for (int T : {1, 7, 64, 100, 2048})
+    void* scratch = dev<uint8_t>(qm::hc_prompt_scratch_bytes(4096));
+    for (int T : {1, 7, 64, 100, 2048, 3072, 4096})
         for (Fold f : {Fold::Bo, Fold::Combine, Fold::None, Fold::Edited}) compare(w, T, f, win_scratch, scratch, st);
-    for (int T : {7, 2048})
+    for (int T : {7, 2048, 3072, 4096})
         for (Fold f : {Fold::Bo, Fold::Edited}) compare_peer(w, T, f, scratch, st);
     timing(w, win_scratch, scratch, st);
     std::printf("qwen4exp_hc_prompt_parity: %d failures\n", failures);

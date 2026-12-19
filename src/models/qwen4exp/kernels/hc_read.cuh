@@ -7,7 +7,7 @@
 // write), 32 down items (8 rank rows each, all 16 segments: lo), 32 up items (64 features of all four
 // streams each: the gates, mixed and its q8_1 blocks). An item issues its weight loads first and then waits on the
 // counter of the items it reads; it only waits on items with smaller tickets, already taken by running blocks, so the
-// read finishes whatever else holds the SMs. The block that leaves last zeroes the counters for the next read.
+// read finishes whatever else holds the SMs. The last up item to report completion resets the counters for the next read.
 //
 // The arithmetic is the E4M3 gated-residual mix's: activations rounded to E4M3 against amax / 448 (xn per 512 values,
 // lo per row), exact E4M3 products summed in FP32 per segment, the segments' partials times their scales summed in
@@ -127,10 +127,12 @@ __device__ __forceinline__ float sum_xor(float x) {
     for (int o = 16; o > 0; o >>= 1) x += __shfl_xor_sync(0xffffffffu, x, o);
     return x;
 }
-__device__ __forceinline__ float max_xor(float x) {
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) x = fmaxf(x, __shfl_xor_sync(0xffffffffu, x, o));
-    return x;
+// Magnitudes have the order of their bits. As in fmaxf, any number
+// beats NaN and an all-NaN warp returns a NaN.
+__device__ __forceinline__ float warp_amax(float x) {
+    const int bits = __float_as_int(x);
+    const int v = bits > 0x7f800000 ? -1 : bits;
+    return __int_as_float(__reduce_max_sync(0xffffffffu, v) & 0x7fffffff);
 }
 
 // ---- memory and ordering -----------------------------------------------------------------------------------------------
@@ -160,8 +162,7 @@ __device__ __forceinline__ unsigned ld_acquire(const unsigned* p) {
 __device__ __forceinline__ void arrive(unsigned* ctr) {
     __syncthreads();
     if (threadIdx.x == 0) {
-        __threadfence();
-        atomicAdd(ctr, 1u);
+        asm volatile("red.release.gpu.global.add.u32 [%0], 1;" : : "l"(ctr) : "memory");
     }
 }
 /// Wait until `ctr` reaches `target`; the scratch the counted items wrote is then read through L2 (ld.cg).
@@ -213,8 +214,8 @@ __device__ __forceinline__ void edit_stage(float (&b)[8], const float* __restric
 }
 
 // Encode item e: row e / 2, streams 2 (e % 2) and 2 (e % 2) + 1, one per half block, 8 features a thread.
-__device__ __forceinline__ void encode_stage(const HcReadArgs& a, const Scratch& sc, int item) {
-    __shared__ float s_sums[2][8], s_inv[2], s_max[16], s_dots[4][16], s_inv_scale[8];
+__device__ __forceinline__ void encode_stage(const HcReadArgs& a, const Scratch& sc, int item, bool signal = true) {
+    __shared__ float s_sums[2][8], s_max[16], s_dots[4][16];
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, half = tid >> 8, hw = warp & 7, i = tid & 255;
     const int t = item >> 1, s = 2 * (item & 1) + half, row = t * kS + s, d = i * 8;
     float v[8];
@@ -278,13 +279,9 @@ __device__ __forceinline__ void encode_stage(const HcReadArgs& a, const Scratch&
     sum = sum_down(sum);
     if (lane == 0) s_sums[half][hw] = sum;
     __syncthreads();
-    if (hw == 0) {
-        float x = lane < 8 ? s_sums[half][lane] : 0.f;
-        x = sum_down<8>(x);
-        if (lane == 0) s_inv[half] = rsqrtf(x * (1.f / kH) + a.eps);
-    }
-    __syncthreads();
-    const float inverse = s_inv[half];
+    const float partial = lane < 8 ? s_sums[half][lane] : 0.f;
+    const float rms = sum_down<8>(partial);
+    const float inverse = rsqrtf(__shfl_sync(0xffffffffu, rms, 0) * (1.f / kH) + a.eps);
     float x[8];
     uint32_t xb[4];
     float maximum = 0.f;
@@ -312,28 +309,23 @@ __device__ __forceinline__ void encode_stage(const HcReadArgs& a, const Scratch&
             if (lane == 0) s_dots[j][warp] = acc;
         }
     }
-    maximum = max_xor(maximum);
+    maximum = warp_amax(maximum);
     if (lane == 0) s_max[warp] = maximum;
     __syncthreads();
     // a segment is two warps
     const int seg = s * 4 + (hw >> 1);
+    const float scale = fmaxf(maximum, s_max[warp ^ 1]) / 448.f;
     if ((hw & 1) == 0) {
-        if (lane == 0) {
-            const float m = fmaxf(s_max[warp], s_max[warp + 1]);
-            const float scale = m / 448.f;
-            s_inv_scale[warp >> 1] = scale > 0.f ? 1.f / scale : 0.f;
-            sc.seg_scale[t * kSegs + seg] = scale;
-        }
+        if (lane == 0) sc.seg_scale[t * kSegs + seg] = scale;
         if (a.w_inject != nullptr && lane < 4)
             sc.inj[(t * kSegs + seg) * 4 + lane] = s_dots[lane][warp] + s_dots[lane][warp + 1];
     }
-    __syncthreads();
-    const float inv = s_inv_scale[warp >> 1];
+    const float inv = scale > 0.f ? 1.f / scale : 0.f;
     uint32_t c[2] = {0u, 0u};
 #pragma unroll
     for (int k = 0; k < 8; ++k) c[k >> 2] |= e4m3_code(x[k] * inv) << (8 * (k & 3));
     *reinterpret_cast<uint2*>(sc.codes + (size_t) t * kD + (size_t) s * kH + d) = make_uint2(c[0], c[1]);
-    arrive(&sc.ctr->enc);
+    if (signal) arrive(&sc.ctr->enc);
 }
 
 // Down item n: rank rows 8n .. 8n + 7 over all 16 segments, warp w on segment w. A = the rows (8 real, 8 zero), B = the
@@ -432,7 +424,7 @@ __device__ __forceinline__ void up_stage(const HcReadArgs& a, const Scratch& sc,
                 mx = fmaxf(mx, fabsf(lv[k]));
             }
         }
-        mx = max_xor(mx);
+        mx = warp_amax(mx);
         if (lane == 0) s_lmax[w] = mx;
         __syncthreads();
         if (tt < T) {
@@ -475,7 +467,7 @@ __device__ __forceinline__ void up_stage(const HcReadArgs& a, const Scratch& sc,
     const float y = acc * .25f;
     a.mixed[(size_t) tt * kH + d0 + f] = y;
     if (a.xq != nullptr) {
-        const float amax = max_xor(fabsf(y)), sum = sum_xor(y);
+        const float amax = warp_amax(fabsf(y)), sum = sum_xor(y);
         const float dq = granite::kernels::q8_1_finite(amax / 127.0f);
         uint8_t* blk = static_cast<uint8_t*>(a.xq) + ((size_t) tt * (kH / 32) + (d0 + 32 * (w & 1)) / 32) * 36;
         blk[4 + lane] = (uint8_t) granite::kernels::q8_1_quant(y, dq, amax);

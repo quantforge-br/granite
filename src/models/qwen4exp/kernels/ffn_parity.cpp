@@ -320,7 +320,7 @@ void test_router(cudaStream_t st) {
     float* pw = zeros<float>((size_t) N * K);
     for (const bool use_off : {false, true}) {
         ResidentPlanArgs a{dres, NX, reinterpret_cast<const uint8_t*>(base), use_off ? doff : nullptr, blob, dplan, capx, derr};
-        for (int n : {1, 3, 4, 5, 8, 64, N}) {
+        for (int n : {1, 2, 3, 4, 5, 6, 7, 8, 9, 64, N}) {
             cudaMemsetAsync(dplan, 0x55, 4 * (size_t) plan_words(capx), st);
             cudaMemsetAsync(pi, 0xff, 4 * (size_t) N * K, st);
             native_router_plan(dl, pi, pw, n, NX, K, true, a, st);
@@ -337,13 +337,25 @@ void test_router(cudaStream_t st) {
             failures += !same + !plan_ok;
         }
     }
+    {   // A full window with ties, sharing all eight experts across rows.
+        ResidentPlanArgs a{dres, NX, reinterpret_cast<const uint8_t*>(base), nullptr, blob, dplan, capx, derr};
+        auto* equal = zeros<float>(8 * NX);
+        native_router_plan(equal, pi, pw, 8, NX, K, true, a, st);
+        cudaStreamSynchronize(st);
+        std::vector<int32_t> expected(8 * K);
+        for (int i = 0; i < 8 * K; ++i) expected[i] = i % K;
+        const PlanRef r = plan_ref(expected, 8 * K, K, res, nullptr, base, blob);
+        expect("router_plan: all picks shared", host(pi, 8 * K) == expected &&
+               plan_matches(host(dplan, (size_t) plan_words(capx)), capx, r, 8 * K));
+        cudaFree(equal);
+    }
     {   // an expert not in VRAM: the empty plan, the host told
         std::vector<int32_t> res_bad = res;
         res_bad[ids[0]] = -1;
         int32_t* dbad = dev(res_bad);
         ResidentPlanArgs a{dbad, NX, reinterpret_cast<const uint8_t*>(base), nullptr, blob, dplan, capx, derr};
         bool ok = true;
-        for (int n : {1, 3, 64}) {
+        for (int n : {1, 3, 8, 64}) {
             cudaMemsetAsync(dplan, 0x55, 4 * (size_t) plan_words(capx), st);
             cudaMemsetAsync(derr, 0, 4, st);
             native_router_plan(dl, pi, pw, n, NX, K, true, a, st);
@@ -544,6 +556,9 @@ void test_shared_expert(cudaStream_t st) {
             more.seq = seq;
             std::printf("  combine 1 row: %.2f us, gate folded %.2f us, and sent (same card) %.2f us\n", plain, gate_only,
                         time_us([&] { native_moe_combine_multi(dp, dw, out_rows, got, E, K, 1, st, more); }));
+            const double sent = time_us([&] { native_moe_combine_multi(dp, dw, out_rows, got, E, K, T, st, more); });
+            std::printf("  combine sent (same card) %d rows: %.2f us, %.1f GB/s\n", T, sent,
+                        (double) T * E * (K + 3) * sizeof(float) / sent / 1e3);
             cudaFree(dp); cudaFree(dw); cudaFree(gated); cudaFree(ref); cudaFree(got); cudaFree(ll0); cudaFree(ll1); cudaFree(seq);
         }
         cudaEventDestroy(ready);

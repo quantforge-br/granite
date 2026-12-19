@@ -945,15 +945,23 @@ void test_select() {
         size_t bad = 0;
         auto* tmp = alloc<uint8_t>(qsa_topk_scratch_bytes(nq));
         auto* filtered = alloc<int32_t>((size_t) nq * CAP);
-        for (int set = 0; set < 3; ++set) {
+        for (int set = 0; set < 5; ++set) {
             std::vector<float> h((size_t) nq * mb);
             for (int t = 0; t < nq; ++t) {
                 const int32_t* s = &steps[(size_t) t * kStepCount];
                 for (int j = 0; j < mb; ++j) {
                     float& v = h[(size_t) t * mb + j];
-                    const float x = randn(1)[0];
-                    v = set == 0 ? x : set == 1 ? std::floor(x * 2.0f) / 2.0f : 0.25f;
-                    if (set == 1 && v == 0.0f && (j & 1)) v = -0.0f;   // -0 ties with +0
+                    if (set < 3) {
+                        const float x = randn(1)[0];
+                        v = set == 0 ? x : set == 1 ? std::floor(x * 2.0f) / 2.0f : 0.25f;
+                        if (set == 1 && v == 0.0f && (j & 1)) v = -0.0f;   // -0 ties with +0
+                    } else {
+                        // Either side of the coarse bins' endpoints and slope change.
+                        // Exercise exact filtering and the full-row fallback with ties.
+                        constexpr float cut[] = {4.f, 64.f, 128.f, 192.f};
+                        const int count = set == 3 ? 600 : 2047 + t;
+                        v = j < count ? cut[t] * (1.f + (j % 3 - 1) * 0x1p-20f) : 0.f;
+                    }
                 }
                 if (s[kStepNKv] % R != 0) h[(size_t) t * mb + s[kStepNBid]] += 1e9f;
             }
