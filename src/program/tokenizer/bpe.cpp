@@ -204,10 +204,13 @@ void Tokenizer::build_literals(LiteralSet& set, const std::vector<Literal>& all)
     for (uint32_t i = 0; i < set.lits.size(); ++i) {
         if (set.lits[i].text.empty()) continue;
         const uint8_t f = (uint8_t) set.lits[i].text[0];
-        if (!set.first[f]) { set.first[f] = true; ++set.distinct_first; set.single_first = f; }
+        if (!set.first[f]) { set.first[f] = true; set.few.push_back(f); }
         set.by_first[f].push_back(i);
+        const std::string& t = set.lits[i].text;
+        for (size_t second = 0; second < 256; ++second)
+            if (t.size() == 1 || (uint8_t) t[1] == second) set.pair.set((size_t) f << 8 | second);
     }
-    if (set.distinct_first != 1) set.single_first = -1;
+    if (set.few.size() > kFewFirsts) set.few.clear();
 }
 
 int32_t Tokenizer::find_merge(int32_t left, int32_t right, uint32_t& rank) const {
@@ -379,18 +382,32 @@ bool Tokenizer::encode(std::string_view text, bool parse_special, const std::vec
         kept_next_.push_back({begin, end, at, out.size() - at});
         return true;
     };
+    constexpr size_t kUnseen = ~size_t(0);
+    size_t seen[kFewFirsts];   // where each of a few first bytes comes next, once looked for
+    std::fill(seen, seen + kFewFirsts, kUnseen);
     while (scan < n && !set.lits.empty()) {
         // the next position at which a literal starts
         size_t at = scan;
         const Literal* hit = nullptr;
         while (at < n) {
-            if (set.single_first >= 0) {
-                const void* f = std::memchr(text.data() + at, set.single_first, n - at);
-                if (f == nullptr) { at = n; break; }
-                at = (size_t) ((const char*) f - text.data());
+            if (!set.few.empty()) {
+                size_t next = n;
+                for (size_t i = 0; i < set.few.size(); ++i) {
+                    if (seen[i] == kUnseen || seen[i] < at) {
+                        const void* f = std::memchr(text.data() + at, set.few[i], n - at);
+                        seen[i] = f != nullptr ? (size_t) ((const char*) f - text.data()) : n;
+                    }
+                    next = std::min(next, seen[i]);
+                }
+                at = next;
+                if (at >= n) break;
             } else {
                 while (at < n && !set.first[(uint8_t) text[at]]) ++at;
                 if (at >= n) break;
+            }
+            if (at + 1 < n && !set.pair[(size_t) (uint8_t) text[at] << 8 | (uint8_t) text[at + 1]]) {
+                ++at;
+                continue;
             }
             for (uint32_t idx : set.by_first[(uint8_t) text[at]]) {
                 const Literal& lit = set.lits[idx];

@@ -5,6 +5,7 @@
 // first. The ids equal tools/tokenizer.py's. Nothing here knows a GPU or an OS. One thread encodes at a time.
 #pragma once
 
+#include <bitset>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -56,12 +57,13 @@ private:
         int32_t id = -1;
         bool control = false;   // type 3: a literal only when parse_special is set
     };
+    static constexpr size_t kFewFirsts = 4;
     struct LiteralSet {
         std::vector<Literal> lits;
         std::vector<uint32_t> by_first[256];   // indexes into lits, longest first
         bool first[256] = {};
-        int distinct_first = 0;
-        int single_first = -1;
+        std::vector<uint8_t> few;              // the distinct first bytes, when at most kFewFirsts of them
+        std::bitset<65536> pair;               // the first two bytes some literal starts with (any second, for one byte)
     };
     struct Kept {   // a plain span of the last text with long spans, and the tokens it gave (in kept_ids_)
         size_t begin = 0, end = 0, ids = 0, n_ids = 0;

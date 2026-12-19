@@ -52,21 +52,30 @@ std::string spell(const std::string& raw) {
 
 void synthetic() {
     // vocabulary: the 256 byte tokens, then merges a+b, ab+c, b+c, aa, then specials
-    std::string vocab = "{", merges, types = "[";
+    std::string vocab = "{", merges, types;
     std::vector<std::string> toks;
     for (int b = 0; b < 256; ++b) toks.push_back(spell(std::string(1, (char) b)));
     const char* extra[] = {"ab", "abc", "bc", "aa", "aaa"};
     for (const char* e : extra) toks.push_back(e);
     toks.push_back("<|ctl|>");
     toks.push_back("<usr>");
+    toks.push_back("[sys]");
+    // the token types: <|ctl|>, [sys] and the bytes of `controls` are control tokens, <usr> a user-defined one
+    const auto types_with = [&](const std::string& controls) {
+        std::string out = "[";
+        for (size_t i = 0; i < toks.size(); ++i) {
+            const bool control = i == 261 || i == 263 || (i < 256 && controls.find((char) i) != std::string::npos);
+            out += (i ? "," : "") + std::string(control ? "3" : i == 262 ? "4" : "1");
+        }
+        return out + "]";
+    };
     for (size_t i = 0; i < toks.size(); ++i) {
         std::string key;
         for (char c : toks[i]) { if (c == '"' || c == '\\') key += '\\'; key += c; }
         vocab += (i ? "," : "") + std::string("\"") + key + "\":" + std::to_string(i);
-        types += (i ? "," : "") + std::string(i == 261 ? "3" : i == 262 ? "4" : "1");
     }
     vocab += "}";
-    types += "]";
+    types = types_with("");
     merges = "b c\na b\nab c\na a\naa a";   // ranks: bc 0, ab 1, abc 2, aa 3, aaa 4
     Tokenizer t;
     std::string err;
@@ -116,6 +125,17 @@ void synthetic() {
     CHECK((ids == std::vector<int32_t>{'a', 258, 'x'}));
     CHECK(whole.encode("x<|ctl|>y", true, {}, ids, err));
     CHECK((ids == std::vector<int32_t>{'x', 261, 'y'}));
+    // literals of a few first bytes and of more than kFewFirsts: a near miss stays text, as does a first byte that ends
+    // the text
+    for (const char* controls : {"", "~", "~#$%"}) {
+        Tokenizer f;
+        f.set_pretokenize(kQwen35);
+        CHECK(f.load(vocab, merges, types_with(controls), err));
+        CHECK(f.encode("x<u[s<|c~<usr>[sys]<", true, {}, ids, err));
+        CHECK((ids == std::vector<int32_t>{'x', '<', 'u', '[', 's', '<', '|', 'c', '~', 262, 263, '<'}));
+        CHECK(f.encode("[sy<usr", true, {}, ids, err));
+        CHECK((ids == std::vector<int32_t>{'[', 's', 'y', '<', 'u', 's', 'r'}));
+    }
     // a long span between literals keeps its tokens for the next text: the ids are those of a tokenizer that kept none
     const auto fresh = [&](const std::string& text, bool special) {
         Tokenizer f;
