@@ -2,6 +2,7 @@
 #include <cstring>
 #include "models/mistral5/model.hpp"
 #include "granite/core/card_pair.hpp"
+#include "granite/kernels/native_mmvq.hpp"
 #include "granite/log.hpp"
 #include <algorithm>
 
@@ -9,8 +10,12 @@ namespace granite::models::mistral5 {
 constexpr int kTypeF32 = 0;
 constexpr int kTypeBF16 = 30;
 constexpr int kTypeMxfp8 = 46;
+constexpr int kTypeMxfp6 = kernels::kNativeMxfp6;
 
-uint64_t mx8_bytes(int64_t rows, int64_t K) { return (uint64_t) rows * (uint64_t) (K / 128) * 132; }
+bool mx_type(int type) { return type == kTypeMxfp8 || type == kTypeMxfp6; }
+uint64_t mx_bytes(int type, int64_t rows, int64_t K) {
+    return (uint64_t) rows * (uint64_t) (K / 128) * (type == kTypeMxfp6 ? 100 : 132);
+}
 
 // The parts of `t` (units of `unit` bytes along its leading dimension) one after another in the card's memory.
 void* Mistral5Model::part(Card& c, const TensorRef& t, uint64_t unit, const Parts& parts, core::LoadPlan& reads, int file) {
@@ -44,28 +49,28 @@ float* Mistral5Model::small(Card& c, const std::string& name, uint64_t floats, c
     return static_cast<float*>(part(c, *t, unit * 4, parts, reads, file));
 }
 
-bool Mistral5Model::mx8(Card& c, const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mx8& m,
+bool Mistral5Model::mx(Card& c, const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mx& m,
                         std::string& err, const Parts& parts) {
     const TensorRef* t = pack_.find(name);
-    if (!t || t->shape != std::vector<uint64_t>{(uint64_t)K,(uint64_t)rows} || t->type != kTypeMxfp8 || K % 128 || rows % 16 || t->bytes != mx8_bytes(rows, K)) {
-        err = name + (t ? " is not MXFP8 [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
+    if (!t || t->shape != std::vector<uint64_t>{(uint64_t)K,(uint64_t)rows} || !mx_type(t->type) || K % 128 || rows % 16 || t->bytes != mx_bytes(t->type, rows, K)) {
+        err = name + (t ? " is not MXFP8 or MXFP6 [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
         return false;
     }
     int64_t n = parts.empty() ? rows : 0;
     for (const auto& [first, count] : parts) n += count;
     if (n % 16) { err = name + ": a card's rows are not whole blocks"; return false; }
-    m = {static_cast<const uint8_t*>(part(c, *t, mx8_bytes(1, K), parts, reads, file)), n, K};
+    m = {static_cast<const uint8_t*>(part(c, *t, mx_bytes(t->type, 1, K), parts, reads, file)), n, K, t->type == kTypeMxfp6};
     return true;
 }
 
 // The card's half of every row's columns, repacked through host memory: a row's blocks of 128 values are whole on a card.
-bool Mistral5Model::mx8_cols(Card& c, const std::string& name, int64_t rows, int64_t K, Mx8& m, std::string& err) {
+bool Mistral5Model::mx_cols(Card& c, const std::string& name, int64_t rows, int64_t K, Mx& m, std::string& err) {
     const TensorRef* t = pack_.find(name);
-    if (!t || t->shape != std::vector<uint64_t>{(uint64_t)K,(uint64_t)rows} || t->type != kTypeMxfp8 || K % 256 || rows % 16 || t->bytes != mx8_bytes(rows, K)) {
-        err = name + (t ? " is not MXFP8 [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
+    if (!t || t->shape != std::vector<uint64_t>{(uint64_t)K,(uint64_t)rows} || !mx_type(t->type) || K % 256 || rows % 16 || t->bytes != mx_bytes(t->type, rows, K)) {
+        err = name + (t ? " is not MXFP8 or MXFP6 [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
         return false;
     }
-    const uint64_t row = mx8_bytes(1, K), half = row / 2;
+    const uint64_t row = mx_bytes(t->type, 1, K), half = row / 2;
     staged_.resize(t->bytes + (uint64_t) rows * half);
     uint8_t* mine = staged_.data() + t->bytes;
     if (!core::read_range_at(core::FileRange(path_, t->offset, t->bytes), 0, staged_.data(), t->bytes, err)) return false;
@@ -73,7 +78,7 @@ bool Mistral5Model::mx8_cols(Card& c, const std::string& name, int64_t rows, int
     check(cudaSetDevice(c.id));
     void* p = c.alloc((uint64_t) rows * half);
     check(cudaMemcpy(p, mine, (uint64_t) rows * half, cudaMemcpyHostToDevice));
-    m = {static_cast<const uint8_t*>(p), rows, K / 2};
+    m = {static_cast<const uint8_t*>(p), rows, K / 2, t->type == kTypeMxfp6};
     return true;
 }
 
@@ -101,9 +106,9 @@ bool Mistral5Model::sdsa(Card& c, const std::string& b, core::LoadPlan& reads, i
     const Geometry& g = pack_.geo;
     const int64_t E = g.n_embd, qd = (int64_t) g.n_head * g.head_dim, hq = qd / 2;
     const int64_t kw_rows = ((int64_t) g.idx_dim + g.idx_heads + 15) / 16 * 16;
-    return mx8(c, b + "attn_qkv", qd + 2 * g.head_dim, E, reads, file, w.qkv, err, {{c.index * hq, hq}, {qd, 2 * g.head_dim}}) &&
-           mx8_cols(c, b + "attn_out", E, qd, w.out, err) &&
-           mx8(c, b + "idx_q", (int64_t) g.idx_heads * g.idx_dim, E, reads, file, w.idx_q, err) &&
+    return mx(c, b + "attn_qkv", qd + 2 * g.head_dim, E, reads, file, w.qkv, err, {{c.index * hq, hq}, {qd, 2 * g.head_dim}}) &&
+           mx_cols(c, b + "attn_out", E, qd, w.out, err) &&
+           mx(c, b + "idx_q", (int64_t) g.idx_heads * g.idx_dim, E, reads, file, w.idx_q, err) &&
            bf16(c, b + "idx_kw", kw_rows, E, reads, file, w.idx_kw, err) &&
            (w.q_norm = small(c, b + "idx_q_norm", (uint64_t) E, reads, file, err)) &&
            (w.q_norm_b = small(c, b + "idx_q_norm_b", (uint64_t) E, reads, file, err)) &&
@@ -126,15 +131,15 @@ bool Mistral5Model::moe(Card& c, const std::string& b, int layer, core::LoadPlan
            bf16(c, b + "moe_router", g.n_expert, E, reads, file, w.router, err) &&
            bf16(c, b + "moe_lat_down", LT, E, reads, file, w.lat_down, err) &&
            bf16(c, b + "moe_lat_up", E, LT, reads, file, w.lat_up, err) &&
-           mx8(c, b + "shexp_up", sf, E, reads, file, w.sh_up, err, {{c.index * sf / 2, sf / 2}}) &&
-           mx8_cols(c, b + "shexp_down", E, sf, w.sh_down, err);
+           mx(c, b + "shexp_up", sf, E, reads, file, w.sh_up, err, {{c.index * sf / 2, sf / 2}}) &&
+           mx_cols(c, b + "shexp_down", E, sf, w.sh_down, err);
 }
 
 // A card's share of the head and of every block.
 bool Mistral5Model::trunk(Card& c, core::LoadPlan& reads, int file, std::string& err) {
     const Geometry& g = pack_.geo;
     const int64_t E = g.n_embd, V = g.n_vocab, i = c.index;
-    if (!mx8(c, "output", V, E, reads, file, c.head, err, {{i * V / 2, V / 2}}) ||
+    if (!mx(c, "output", V, E, reads, file, c.head, err, {{i * V / 2, V / 2}}) ||
         !(c.output_norm = small(c, "output_norm", (uint64_t) E, reads, file, err)) ||
         !(c.readout = small(c, "readout", kStreams, reads, file, err)))
         return false;
@@ -154,8 +159,8 @@ bool Mistral5Model::trunk(Card& c, core::LoadPlan& reads, int file, std::string&
         auto S = [&](const std::string& n, uint64_t f) { return small(c, b + n, f, reads, file, err); };
         if (w.b.kind == Kind::Mlp) {
             if (!(w.ffn_norm = S("ffn_norm", (uint64_t) E)) || !ports(c, b, "ffn", reads, file, w.ffn, err) ||
-                !mx8(c, b + "ffn_up", g.n_ff, E, reads, file, w.up, err, {{i * g.n_ff / 2, g.n_ff / 2}}) ||
-                !mx8_cols(c, b + "ffn_down", E, g.n_ff, w.down, err))
+                !mx(c, b + "ffn_up", g.n_ff, E, reads, file, w.up, err, {{i * g.n_ff / 2, g.n_ff / 2}}) ||
+                !mx_cols(c, b + "ffn_down", E, g.n_ff, w.down, err))
                 return false;
             continue;
         }
@@ -164,8 +169,8 @@ bool Mistral5Model::trunk(Card& c, core::LoadPlan& reads, int file, std::string&
             w.state = n_gdp++;
             GdpWeights& d = w.gdp;
             const int64_t in_rows = gs.conv_cols() + gs.out_cols();
-            if (!mx8(c, b + "gdp_in", in_rows, E, reads, file, d.in, err, in_parts) ||
-                !mx8_cols(c, b + "gdp_out", E, gs.out_cols(), d.out, err) ||
+            if (!mx(c, b + "gdp_in", in_rows, E, reads, file, d.in, err, in_parts) ||
+                !mx_cols(c, b + "gdp_out", E, gs.out_cols(), d.out, err) ||
                 !bf16(c, b + "gdp_ab", H * (1 + N), E, reads, file, d.ab, err, {{h0, hn}, {H + h0 * N, hn * N}}) ||
                 !(d.conv = small(c, b + "gdp_conv", (uint64_t) gs.conv_cols() * gs.conv, reads, file, err, gs.conv, conv_parts)) ||
                 !(d.a_log = small(c, b + "gdp_a_log", (uint64_t) H, reads, file, err, 1, {{h0, hn}})) ||

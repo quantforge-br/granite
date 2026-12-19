@@ -148,8 +148,9 @@ class Session final:public model::ModelSession {
         bk::native_bf16_rows(x,l.xb,count,l.st);
         return l.xb;
     }
-    void mx(Lane& l,const Mx8& w,const uint16_t* x,int n,float* y,int64_t ld=0) {
-        bk::native_mxfp8_mmvq(w.w,x,y,w.K,w.rows,n,l.st,ld);
+    void mx(Lane& l,const Mx& w,const uint16_t* x,int n,float* y,int64_t ld=0) {
+        if(w.six) bk::native_mxfp6_mmvq(w.w,x,y,w.K,w.rows,n,l.st,ld);
+        else bk::native_mxfp8_mmvq(w.w,x,y,w.K,w.rows,n,l.st,ld);
     }
     void bf(Lane& l,const Bf16& w,const uint16_t* x,int n,float* y) {
         bk::native_bf16_mmv(w.w,x,y,w.K,w.rows,n,l.st);
@@ -221,7 +222,7 @@ class Session final:public model::ModelSession {
         bf(l,w.lat_up,b16(l,l.latn,(int64_t)n*L),n,l.routed);
         mark(l,kCombine);
     }
-    void mlp(Lane& l,const Mx8& up,const Mx8& down,int n) {
+    void mlp(Lane& l,const Mx& up,const Mx& down,int n) {
         mx(l,up,l.xfb,n,l.ff);
         relu2(l.ff,nullptr,l.ffb,(int64_t)n*up.rows,g.clamp,l.st);
         mark(l,kMlpUp);

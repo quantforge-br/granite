@@ -8,11 +8,12 @@
 
 namespace granite::models::mistral5 {
 constexpr int kChunk = 1024;   ///< rows of a prompt chunk: its experts' weights are decoded once for all of them
-/// An MXFP8 matrix (type 46) [rows][K] on a card: the card's rows of a matrix split by rows, its columns of one split
-/// by columns.
-struct Mx8 {
+/// An MXFP8 (type 46) or MXFP6 (kNativeMxfp6) matrix [rows][K] on a card: the card's rows of a matrix split by rows,
+/// its columns of one split by columns.
+struct Mx {
     const uint8_t* w = nullptr;
     int64_t rows = 0, K = 0;
+    bool six = false;
 };
 /// A BF16 matrix [rows][K] on the card.
 struct Bf16 {
@@ -25,12 +26,12 @@ struct Ports {
 };
 
 struct SdsaWeights {
-    Mx8 qkv, out, idx_q;
+    Mx qkv, out, idx_q;
     Bf16 idx_kw;   ///< the indexer's key projection (kIdxDim rows), its head weights, zero rows to a multiple of 16
     const float *q_norm = nullptr, *q_norm_b = nullptr, *k_norm = nullptr, *k_norm_b = nullptr;
 };
 struct GdpWeights {
-    Mx8 in, out;
+    Mx in, out;
     Bf16 ab;       ///< the decay inputs (heads) and the steps' betas (heads x n)
     const float *conv = nullptr, *a_log = nullptr, *dt_bias = nullptr, *norm = nullptr;
 };
@@ -38,7 +39,7 @@ struct MoeWeights {
     int layer = -1;   ///< the experts' layer (the tier's index)
     const float *read = nullptr, *norm = nullptr, *bias = nullptr, *lat_norm = nullptr;
     Bf16 router, lat_down, lat_up;
-    Mx8 sh_up, sh_down;
+    Mx sh_up, sh_down;
 };
 struct BlockWeights {
     Block b;
@@ -47,7 +48,7 @@ struct BlockWeights {
     Ports attn, ffn;
     GdpWeights gdp;
     SdsaWeights sdsa;
-    Mx8 up, down;     ///< a dense MLP block's
+    Mx up, down;     ///< a dense MLP block's
     MoeWeights moe;   ///< layer -1: none
 };
 class Mistral5Model final : public model::LoadedModel {
@@ -71,7 +72,7 @@ public:
         unsigned long long* table = nullptr;
         uint64_t bytes = 0;
         std::vector<BlockWeights> blocks;
-        Mx8 head;                 ///< the card's half of the vocabulary's rows
+        Mx head;                 ///< the card's half of the vocabulary's rows
         float *readout = nullptr, *output_norm = nullptr;
         void* alloc(size_t n);
         ~Card();
@@ -87,9 +88,9 @@ public:
     void* part(Card& c, const TensorRef& t, uint64_t unit, const Parts& parts, core::LoadPlan& reads, int file);
     float* small(Card& c, const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, std::string& err,
                  uint64_t unit = 1, const Parts& parts = {});
-    bool mx8(Card& c, const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mx8& m,
+    bool mx(Card& c, const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mx& m,
              std::string& err, const Parts& parts = {});
-    bool mx8_cols(Card& c, const std::string& name, int64_t rows, int64_t K, Mx8& m, std::string& err);
+    bool mx_cols(Card& c, const std::string& name, int64_t rows, int64_t K, Mx& m, std::string& err);
     bool bf16(Card& c, const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Bf16& m,
               std::string& err, const Parts& parts = {});
     bool ports(Card& c, const std::string& b, const char* port, core::LoadPlan& reads, int file, Ports& p, std::string& err);
