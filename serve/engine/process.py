@@ -160,6 +160,7 @@ def pump_lines(stream, sink) -> None:
 
 REQUEST_LINES = False    # --request-lines: echo each request's DONE figures on stdout
 PENALTY_LAST_N_DEFAULT = 64  # the penalty window of a request that sets a penalty but no penalty_last_n
+OPENING_KEY = "_opening"     # in a pass's sampling: the id of the token the reply most likely starts with
 
 
 def _number(v) -> bool:
@@ -837,6 +838,13 @@ class ProcessEngine:
             + grammar_key(sampling.get(GRAMMAR_KEY)) + logprobs_key(sampling.get(LOGPROBS_KEY))
 
     @staticmethod
+    def opening_key(sampling: dict) -> str:
+        """The GEN line's ` opening=ID` for a run that starts the reply: the engine reads that token ahead as a guess of
+        the reply's first, in the pass of the prompt's last tokens."""
+        first = sampling.get(OPENING_KEY)
+        return f" opening={int(first)}" if isinstance(first, int) and not isinstance(first, bool) and first >= 0 else ""
+
+    @staticmethod
     def projection_key(sampling: dict) -> str:
         """`cvec=0|1` key for the speed-projection control vector (ignored by engines without one)."""
         on = sampling.get("experimental_speed_projection")
@@ -1151,6 +1159,7 @@ class ProcessEngine:
 
     def _generate_batched(self, ids, held, n, max_new, sampling, cancel, embeddings, session, stop_soon):
         keys = self.sampling_keys(sampling or {})
+        opening = self.opening_key(sampling or {})
         out: list[int] = []
         pending: list[int] = []
         left = int(max_new)
@@ -1169,7 +1178,7 @@ class ProcessEngine:
                 epoch = list(self.slot_epoch)
 
         def gen_keys() -> str:      # a run that continues after tokens were generated tells the grammar where the prompt ends
-            return keys + (f" gprompt={n}" if out and " grammar=" in keys else "")
+            return keys + (f" gprompt={n}" if out and " grammar=" in keys else "") + ("" if out else opening)
 
         def size() -> int:
             return n + len(extra)
@@ -1608,15 +1617,15 @@ class ProcessEngine:
         self.progress = None
         self._reset_read()
         self.prefill_tok_s_mean = None
-        head = f"GENI {int(max_new)}{self.sampling_keys(sampling or {})} {embeddings}" if embeddings else \
-            f"GEN {int(max_new)}{self.sampling_keys(sampling or {})}"
+        keys = self.sampling_keys(sampling or {}) + self.opening_key(sampling or {})
+        head = f"GENI {int(max_new)}{keys} {embeddings}" if embeddings else f"GEN {int(max_new)}{keys}"
         try:
             if text is not None:
                 body = text.text
                 spans = text.byte_spans()
                 plain = " plain=" + ",".join(f"{a}:{b}" for a, b in spans) if spans else ""
                 clip = " clip=1" if text.clip else ""
-                self.proc.stdin.write(f"GENT {int(max_new)}{self.sampling_keys(sampling or {})}{clip} "
+                self.proc.stdin.write(f"GENT {int(max_new)}{keys}{clip} "
                                       f"{len(body.encode('utf-8'))}{plain}\n{body}")
             else:
                 self.proc.stdin.write(f"{head} {','.join(str(int(t)) for t in ids)}\n")

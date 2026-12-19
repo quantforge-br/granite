@@ -6,6 +6,7 @@ import unittest
 import urllib.request
 
 from serve.engine.mock import MockEngine
+from serve.engine.process import OPENING_KEY, ProcessEngine
 from serve.handler import serve
 from serve.models.mistral5 import EOS, Mistral5, Mistral5Template
 from serve.service import Service
@@ -135,6 +136,30 @@ class Replies(Base):
         self.serve(ANSWER)
         self.post({"messages": self.MSG, "tools": TOOLS, "tool_choice": "none"})
         self.assertNotIn("[AVAILABLE_TOOLS]", self.prompt())
+
+
+class Opening(Base):
+    """The pass that starts a thinking reply names the token it opens with, which the engine reads ahead as a guess."""
+    MSG = [{"role": "user", "content": "x"}]
+
+    def opening(self, **kw):
+        self.serve(ANSWER)
+        self.post({"messages": self.MSG, **kw})
+        return self.engine.requests[-1][1].get(OPENING_KEY)
+
+    def test_a_thinking_reply_names_it(self):
+        self.assertEqual(self.opening(), self.tok.encode("[THINK]", parse_special=True)[0])
+        self.assertEqual(self.opening(tools=TOOLS), self.tok.encode("[THINK]", parse_special=True)[0])
+
+    def test_a_reply_that_cannot_think_names_none(self):
+        self.assertIsNone(self.opening(chat_template_kwargs={"enable_thinking": False}))
+        self.assertIsNone(self.opening(response_format={"type": "json_schema", "json_schema": {
+            "name": "a", "strict": True, "schema": {"type": "object", "properties": {}}}}))
+
+    def test_gen_line(self):
+        self.assertEqual(ProcessEngine.opening_key({OPENING_KEY: 34}), " opening=34")
+        self.assertEqual(ProcessEngine.opening_key({}), "")
+        self.assertNotIn("opening", ProcessEngine.sampling_keys({OPENING_KEY: 34}))
 
 
 class Effort(Base):
