@@ -1,6 +1,7 @@
 """Tests for checkpoint_muse_glimmer.py (convert.py --checkpoint DIR on a muse_glimmer checkpoint) on a tiny synthetic
 checkpoint shaped as Meta's INT4 release: two layers (a sliding-window one, a full-attention one), every projection as
-packed 4-bit codes with an fp16 scale and offset per 256 weights, BF16 norms, the quantization spec and tokenizer files.
+packed 4-bit codes with an fp16 scale and offset per 256 weights, BF16 norms, the quantization spec and tokenizer files;
+and with --drafter on a tiny DFlash 2 assistant of two layers shaped as the release's.
 
     python3 tools/convert/test_checkpoint_muse_glimmer.py
     python3 -m unittest discover -s tools/convert -p 'test_checkpoint_muse_glimmer.py'"""
@@ -122,9 +123,60 @@ def share_scales(raw: bytes, rows: int, groups: int):
     return scale.view("<f2"), offset.view("<f2")
 
 
-def convert(d: Path, out: Path):
-    return subprocess.run([sys.executable, str(HERE / "convert.py"), "--checkpoint", str(d), "--out", str(out), "--workers", "2"],
-                          capture_output=True, text=True)
+def convert(d: Path, out: Path, drafter: Path | None = None):
+    return subprocess.run([sys.executable, str(HERE / "convert.py"), "--checkpoint", str(d), "--out", str(out), "--workers", "2"] +
+                          (["--drafter", str(drafter)] if drafter else []), capture_output=True, text=True)
+
+
+DL, DF, DH, DKV, GROUPS, RANK, TOP, MASK = 2, 768, 4, 2, 16, 32, 4, 22
+DQ, DK = DH * HD, DKV * HD
+DRAFT_PROJECTIONS = (("self_attn.q_proj", DQ, E), ("self_attn.k_proj", DK, E), ("self_attn.v_proj", DK, E),
+                     ("self_attn.o_proj", E, DQ), ("mlp.gate_proj", DF, E), ("mlp.up_proj", DF, E), ("mlp.down_proj", E, DF))
+
+
+def draft_config(**change):
+    c = {"architectures": ["DFlash2DraftModel"], "model_type": "qwen3", "hidden_size": E, "intermediate_size": DF,
+         "num_hidden_layers": DL, "num_attention_heads": DH, "num_key_value_heads": DKV, "head_dim": HD,
+         "rms_norm_eps": 1e-5, "rope_parameters": {"rope_theta": 500000.0, "rope_type": "default"}, "vocab_size": V,
+         "hidden_act": "silu", "attention_bias": False, "is_causal": False, "sliding_window": 48,
+         "layer_types": ["sliding_attention"] * DL,
+         "dflash_config": {"block_size": 16, "mask_token_id": MASK, "target_layer_ids": [0, 1], "conv_kernel_size": 2,
+                           "conv_group_size": E // GROUPS, "selector_rank": RANK, "selector_top_k": TOP},
+         "quantization_config": {"quant_method": "fractional_q4", "bits": 4, "group_size": 256, "format": "packed"}}
+    c.update(change)
+    return c
+
+
+class DraftFixture(Fixture):
+    """The drafter's tensors: its packed projections, and BF16 tensors of any shape kept as the bytes and the values."""
+
+    def __init__(self, d: Path):
+        self.rng = np.random.default_rng(13)
+        self.codes, self.scale, self.offset, self.norm, self.tens, self.raw = {}, {}, {}, {}, {}, {}
+        self.packed("fc", E, 2 * E)
+        for l in range(DL):
+            p = f"layers.{l}."
+            for name, rows, cols in DRAFT_PROJECTIONS:
+                self.packed(p + name, rows, cols)
+            for name, shape in (("input_layernorm.weight", (E,)), ("post_attention_layernorm.weight", (E,)),
+                                ("self_attn.q_norm.weight", (HD,)), ("self_attn.k_norm.weight", (HD,)),
+                                ("attention_conv.kernel_projection.weight", (4 * GROUPS, E)),
+                                ("attention_conv.base_kernel", (2, 2, E)), ("mlp_conv.kernel_projection.weight", (4 * GROUPS, E)),
+                                ("mlp_conv.base_kernel", (2, 2, E))):
+                self.values(p + name, shape)
+        for name, shape in (("hidden_norm.weight", (E,)), ("norm.weight", (E,)),
+                            ("candidate_selector.hidden_projection.weight", (RANK, E)),
+                            ("candidate_selector.predecessor_codebook", (V, RANK)),
+                            ("candidate_selector.successor_codebook", (V, RANK))):
+            self.values(name, shape)
+        write_safetensors(d / "model.safetensors", self.tens)
+        (d / "config.json").write_text(json.dumps(draft_config()))
+
+    def values(self, name, shape):
+        x = (self.rng.integers(-64, 64, size=shape) / 64).astype(np.float32)
+        self.norm[name] = x
+        self.raw[name] = (x.view(np.uint32) >> 16).astype("<u2").tobytes()
+        self.tens[name] = ("BF16", shape, self.raw[name])
 
 
 class ConvertTest(unittest.TestCase):
@@ -170,6 +222,7 @@ class ConvertTest(unittest.TestCase):
         self.assertEqual(len(kv["tokenizer.ggml.tokens"]), V)
         self.assertEqual(self.meta["checkpoint"]["quantization_spec"], spec())
         self.assertEqual([s["path"] for s in self.meta["sources"]], ["model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors"])
+        self.assertFalse([k for k in kv if ".dflash2." in k] + [n for n in self.meta["tensors"] if n.startswith("dflash2.")])
 
     def test_the_embedding_is_copied_as_stored(self):
         fx, name = self.fx, LM + "embed_tokens"
@@ -247,6 +300,94 @@ class ConvertTest(unittest.TestCase):
                 r = convert(d, Path(tmp) / "out.granite")
                 self.assertNotEqual(r.returncode, 0, change)
                 self.assertFalse((Path(tmp) / "out.granite").exists(), change)
+
+
+class DrafterTest(ConvertTest):
+    """The same checkpoint with --drafter: the model's tensors as before (the inherited tests), then the drafter's."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        cls.dir = Path(cls.tmp.name) / "ckpt"
+        cls.draft_dir = Path(cls.tmp.name) / "assistant"
+        cls.dir.mkdir()
+        cls.draft_dir.mkdir()
+        cls.fx = Fixture(cls.dir)
+        cls.dx = DraftFixture(cls.draft_dir)
+        cls.out = Path(cls.tmp.name) / "tiny.granite"
+        r = convert(cls.dir, cls.out, cls.draft_dir)
+        if r.returncode:
+            raise AssertionError(r.stdout + r.stderr)
+        cls.mf = ModelFile(str(cls.out))
+        cls.meta = json.loads(cls.mf.read("meta"))
+        cls.gguf = cls.mf.read("gguf")
+
+    def test_the_metadata_names_the_model(self):
+        kv, A = self.meta["gguf_kv"], "muse_glimmer.dflash2."
+        self.assertEqual(kv["muse_glimmer.block_count"], LAYERS)
+        want = {"block_count": DL, "block_size": 16, "feed_forward_length": DF, "attention.head_count": DH,
+                "attention.head_count_kv": DKV, "attention.key_length": HD, "attention.sliding_window": 48,
+                "rope.freq_base": 500000.0, "mask_token_id": MASK, "target_layers": [0, 1], "conv_group_size": E // GROUPS,
+                "selector.rank": RANK, "selector.top_k": TOP}
+        self.assertEqual({k: kv[A + k] for k in want}, want)
+        self.assertAlmostEqual(kv[A + "attention.layer_norm_rms_epsilon"], 1e-5)
+        self.assertEqual([s["path"] for s in self.meta["sources"]][-1], "model.safetensors")
+        self.assertEqual(self.meta["drafter"]["hf_config"], draft_config())
+
+    def test_the_drafters_projections_are_whole(self):
+        dx = self.dx
+        for k in range(2):   # the feature projection: the columns that read target layer k
+            codes, scale, offset = self.share(f"dflash2.fc.{k}", E, E)
+            np.testing.assert_array_equal(codes, dx.codes["fc"][:, k * E:(k + 1) * E])
+            np.testing.assert_array_equal(scale, dx.scale["fc"][:, k * E // 256:(k + 1) * E // 256])
+            np.testing.assert_array_equal(offset, dx.offset["fc"][:, k * E // 256:(k + 1) * E // 256])
+        for l in range(DL):
+            p, b = f"layers.{l}.", f"dflash2.blk.{l}."
+            for name, srcs, rows, cols in ((b + "q", ["self_attn.q_proj"], DQ, E), (b + "k", ["self_attn.k_proj"], DK, E),
+                                           (b + "v", ["self_attn.v_proj"], DK, E), (b + "o", ["self_attn.o_proj"], E, DQ),
+                                           (b + "ffn_in", ["mlp.gate_proj", "mlp.up_proj"], 2 * DF, E),
+                                           (b + "ffn_out", ["mlp.down_proj"], E, DF)):
+                codes, scale, offset = self.share(name, rows, cols)
+                for got, src in ((codes, dx.codes), (scale, dx.scale), (offset, dx.offset)):
+                    np.testing.assert_array_equal(got, np.concatenate([src[p + m] for m in srcs]), name)
+
+    def test_the_drafters_other_tensors(self):
+        dx = self.dx
+        stored = {"dflash2.selector": ("candidate_selector.hidden_projection.weight", [E, RANK]),
+                  "dflash2.selector.pred": ("candidate_selector.predecessor_codebook", [RANK, V]),
+                  "dflash2.selector.succ": ("candidate_selector.successor_codebook", [RANK, V])}
+        fp32 = {"dflash2.hidden_norm": ("hidden_norm.weight", [E]), "dflash2.output_norm": ("norm.weight", [E])}
+        for l in range(DL):
+            p, b = f"layers.{l}.", f"dflash2.blk.{l}."
+            for conv, src in (("attn_conv", "attention_conv"), ("ffn_conv", "mlp_conv")):
+                stored[b + conv] = (p + src + ".kernel_projection.weight", [E, 4 * GROUPS])
+                fp32[b + conv + ".base"] = (p + src + ".base_kernel", [E, 2, 2])
+            for name, src, n in (("attn_norm", "input_layernorm", E), ("ffn_norm", "post_attention_layernorm", E),
+                                 ("q_norm", "self_attn.q_norm", HD), ("k_norm", "self_attn.k_norm", HD)):
+                fp32[b + name] = (p + src + ".weight", [n])
+        for name, (src, shape) in stored.items():
+            t, raw = self.tensor(name)
+            self.assertEqual((t["type"], t["type_id"], t["shape"]), ("BF16", M.BF16, shape), name)
+            self.assertEqual(raw, dx.raw[src], name)
+        for name, (src, shape) in fp32.items():
+            t, raw = self.tensor(name)
+            self.assertEqual((t["type"], t["shape"]), ("F32", shape), name)
+            np.testing.assert_array_equal(np.frombuffer(raw, "<f4"), dx.norm[src].reshape(-1), name)
+
+    def test_another_drafter_is_refused(self):
+        changes = ({"is_causal": True}, {"hidden_size": 2 * E}, {"layer_types": ["full_attention"] * DL},
+                   {"dflash_config": dict(draft_config()["dflash_config"], target_layer_ids=[1, 5])},
+                   {"dflash_config": dict(draft_config()["dflash_config"], block_size=32)},
+                   {"quantization_config": {"quant_method": "fractional_q4", "bits": 4, "group_size": 128}})
+        for change in changes:
+            with tempfile.TemporaryDirectory() as tmp:
+                d = Path(tmp) / "assistant"
+                d.mkdir()
+                (d / "model.safetensors").symlink_to(self.draft_dir / "model.safetensors")
+                (d / "config.json").write_text(json.dumps(draft_config(**change)))
+                r = convert(self.dir, Path(tmp) / "out.granite", d)
+                self.assertNotEqual(r.returncode, 0, str(change))
+                self.assertFalse((Path(tmp) / "out.granite").exists(), str(change))
 
 
 if __name__ == "__main__":

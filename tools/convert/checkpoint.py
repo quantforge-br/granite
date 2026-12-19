@@ -24,9 +24,10 @@ O200K_HF_SPLIT = (r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{
 class Checkpoint:
     """The safetensors files of a checkpoint directory: name -> (path, absolute offset, dtype, shape, bytes)."""
 
-    def __init__(self, d, side: dict[str, str] | None = None):
+    def __init__(self, d, side: dict[str, str] | None = None, single: bool = False):
         """`side`: files beside the shards whose tensor names carry no prefix of their own, each mapped to the prefix
-        its names get here (Inkling's `mtp.safetensors` -> `mtp.`)."""
+        its names get here (Inkling's `mtp.safetensors` -> `mtp.`). `single`: the checkpoint is one
+        `model.safetensors` (a drafter's)."""
         self.dir = pathlib.Path(d)
         cfg = self.dir / "config.json"
         if not cfg.is_file():
@@ -35,8 +36,11 @@ class Checkpoint:
         self.text = self.config.get("text_config", self.config)
         self.files = sorted(self.dir.glob("*.safetensors")) + sorted(self.dir.glob("tensors/*.safetensors"))
         self.shards = [p for p in self.files if re.fullmatch(r"model-\d+-of-\d+\.safetensors", p.name)]
+        if single:
+            self.shards = [p for p in self.files if p.name == "model.safetensors"]
         if not self.shards:
-            raise S.ConvertError(f"{self.dir}: no model-NNNNN-of-NNNNN.safetensors shards")
+            raise S.ConvertError(f"{self.dir}: no model.safetensors" if single else
+                                 f"{self.dir}: no model-NNNNN-of-NNNNN.safetensors shards")
         side = side or {}
         self.t, self.order = {}, []
         for p in self.files:

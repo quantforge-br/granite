@@ -11,6 +11,8 @@ From Meta's Muse Glimmer 1.5 INT4 release (tools/convert/checkpoint_muse_glimmer
   --checkpoint DIR   a checkpoint of model type muse_glimmer: the release's packed safetensors, config.json,
                      qat_quantization_spec.json, the tokenizer files and the chat template
 
+  --drafter DIR      the release's DFlash 2 assistant (config.json and model.safetensors), carried in the same pack
+
 Options
   --name NAME        the model's name, reported by the server
   --workers N        converter processes
@@ -94,6 +96,7 @@ def main():
     ap.add_argument("--out", help="the .granite file to write")
     ap.add_argument("--name")
     ap.add_argument("--checkpoint", metavar="DIR", help="a safetensors checkpoint (inkling2_loop or muse_glimmer): a whole pack")
+    ap.add_argument("--drafter", metavar="DIR", help="a DFlash 2 drafter's checkpoint to carry in the pack (muse_glimmer)")
     ap.add_argument("--workers", type=int, default=16, help="converter processes (inkling2_loop)")
     ap.add_argument("--force", action="store_true", help="overwrite --out")
     a = ap.parse_args()
@@ -104,6 +107,8 @@ def main():
     if not Path(a.checkpoint).is_dir():
         ap.error(f"missing input: {a.checkpoint}")
     model_type = checkpoint_model_type(Path(a.checkpoint))
+    if a.drafter and (model_type != "muse_glimmer" or not Path(a.drafter).is_dir()):
+        ap.error("--drafter takes a drafter's directory, with a muse_glimmer checkpoint")
     if model_type == "muse_glimmer":
         import checkpoint_muse_glimmer as M
         M.build(a, Job, fingerprint, die)

@@ -14,6 +14,11 @@ only changes their order, so the engine reads them without a copy:
 
 The token embedding is copied as stored: a row is looked up, never multiplied. The norms are FP32, the block norms as
 the gain the model applies (1 + weight). The vision tower is not converted. Needs numpy.
+
+--drafter DIR adds the release's DFlash 2 assistant (its own repository: config.json and one model.safetensors) to the
+same pack as `dflash2.*`: its 4-bit projections whole, in the same operand order (the feature projection as one share
+per target layer it reads); its kernel projections, the selector's projection and the selector's two codebooks BF16 as
+stored; its norms and base kernels FP32.
 """
 from __future__ import annotations
 
@@ -31,8 +36,11 @@ from model_file import TENSOR_ALIGN, ModelWriter, Stream
 ARCH = "muse_glimmer"
 MODEL_TYPE = "muse_glimmer"
 # pack tensor types: ggml's F32 and F16, and this model's three
-F32, F16, FRAG_CODES, FRAG_SCALES, ROW_CODES = 0, 1, 1010, 1011, 1012
-TYPE_NAME = {F32: "F32", F16: "F16", FRAG_CODES: "FQ4_FRAG", FRAG_SCALES: "FQ4_FRAG_SCALES", ROW_CODES: "FQ4_ROWS"}
+F32, F16, BF16, FRAG_CODES, FRAG_SCALES, ROW_CODES = 0, 1, 30, 1010, 1011, 1012
+TYPE_NAME = {F32: "F32", F16: "F16", BF16: "BF16", FRAG_CODES: "FQ4_FRAG", FRAG_SCALES: "FQ4_FRAG_SCALES",
+             ROW_CODES: "FQ4_ROWS"}
+DRAFT = "dflash2."
+MAX_BLOCK, MAX_TOP, MAX_TARGETS = 16, 20, 8     # what the engine's drafter runs
 GROUP = 256
 CARDS = 2
 LM = "model.language_model."
@@ -77,7 +85,7 @@ class Tensor:
 class Plan:
     """The pack's tensors in the order they are written. A projection's source is read once for both cards' shares."""
 
-    def __init__(self, ck: C.Checkpoint):
+    def __init__(self, ck: C.Checkpoint, drafter: C.Checkpoint | None = None):
         self.ck = ck
         tc = ck.text
         self.E, self.F, self.V = int(tc["hidden_size"]), int(tc["intermediate_size"]), int(tc["vocab_size"])
@@ -122,30 +130,81 @@ class Plan:
         self._gain("output_norm", LM + "norm.weight", 0.0)
         for c in range(CARDS):
             self._rows(f"output.{c}", [("lm_head", c * V // 2, V // 2)], E)
+        self.drafter_kv = self._drafter(drafter) if drafter is not None else {}
+
+    def _drafter(self, dk: C.Checkpoint) -> dict:
+        """The drafter's tensors after the model's, and its settings as the engine reads them."""
+        kv = drafter_kv(dk, self.ck.text)
+        A = ARCH + "." + DRAFT
+        E, V = self.E, self.V
+        L, F = kv[A + "block_count"], kv[A + "feed_forward_length"]
+        Q = kv[A + "attention.head_count"] * kv[A + "attention.key_length"]
+        KV = kv[A + "attention.head_count_kv"] * kv[A + "attention.key_length"]
+        slots, rank = len(kv[A + "target_layers"]), kv[A + "selector.rank"]
+        G4 = 4 * (E // kv[A + "conv_group_size"])
+        self._need("fc", E, slots * E, dk)
+        for l in range(L):
+            p = f"layers.{l}."
+            for name, rows, cols in (("self_attn.q_proj", Q, E), ("self_attn.k_proj", KV, E), ("self_attn.v_proj", KV, E),
+                                     ("self_attn.o_proj", E, Q), ("mlp.gate_proj", F, E), ("mlp.up_proj", F, E),
+                                     ("mlp.down_proj", E, F)):
+                self._need(p + name, rows, cols, dk)
+            for conv in ("attention_conv", "mlp_conv"):
+                dk.need(p + conv + ".kernel_projection.weight", "BF16", [G4, E])
+                dk.need(p + conv + ".base_kernel", "BF16", [2, 2, E])
+        dk.need("candidate_selector.hidden_projection.weight", "BF16", [rank, E])
+        for book in ("predecessor_codebook", "successor_codebook"):
+            dk.need("candidate_selector." + book, "BF16", [V, rank])
+
+        for k in range(slots):
+            self._cols(DRAFT + f"fc.{k}", "fc", E, k * E, E, dk)
+        for l in range(L):
+            p, b = f"layers.{l}.", DRAFT + f"blk.{l}."
+            self._rows(b + "q", [(p + "self_attn.q_proj", 0, Q)], E, dk)
+            self._rows(b + "k", [(p + "self_attn.k_proj", 0, KV)], E, dk)
+            self._rows(b + "v", [(p + "self_attn.v_proj", 0, KV)], E, dk)
+            self._cols(b + "o", p + "self_attn.o_proj", E, 0, Q, dk)
+            self._rows(b + "ffn_in", [(p + "mlp.gate_proj", 0, F), (p + "mlp.up_proj", 0, F)], E, dk)
+            self._cols(b + "ffn_out", p + "mlp.down_proj", E, 0, F, dk)
+            for g, src, n in (("attn_norm", "input_layernorm", E), ("ffn_norm", "post_attention_layernorm", E),
+                              ("q_norm", "self_attn.q_norm", kv[A + "attention.key_length"]),
+                              ("k_norm", "self_attn.k_norm", kv[A + "attention.key_length"])):
+                self._f32(b + g, p + src + ".weight", [n], dk)
+            for conv, src in (("attn_conv", "attention_conv"), ("ffn_conv", "mlp_conv")):
+                self._stored(b + conv, BF16, [E, G4], p + src + ".kernel_projection.weight", dk)
+                self._f32(b + conv + ".base", p + src + ".base_kernel", [2, 2, E], dk)
+        self._f32(DRAFT + "hidden_norm", "hidden_norm.weight", [E], dk)
+        self._f32(DRAFT + "output_norm", "norm.weight", [E], dk)
+        self._stored(DRAFT + "selector", BF16, [E, rank], "candidate_selector.hidden_projection.weight", dk)
+        self._stored(DRAFT + "selector.pred", BF16, [rank, V], "candidate_selector.predecessor_codebook", dk)
+        self._stored(DRAFT + "selector.succ", BF16, [rank, V], "candidate_selector.successor_codebook", dk)
+        return kv
 
     def _name(self, module: str) -> str:
         return module if module == "lm_head" else LM + module
 
-    def _need(self, module: str, rows: int, cols: int) -> None:
-        self.ck.need(module + ".weight_packed", "U8", [rows, cols // 2])
-        self.ck.need(module + ".weight_scale", "F16", [rows, cols // GROUP])
-        self.ck.need(module + ".weight_offset", "F16", [rows, cols // GROUP])
+    def _need(self, module: str, rows: int, cols: int, ck: C.Checkpoint | None = None) -> None:
+        ck = ck or self.ck
+        ck.need(module + ".weight_packed", "U8", [rows, cols // 2])
+        ck.need(module + ".weight_scale", "F16", [rows, cols // GROUP])
+        ck.need(module + ".weight_offset", "F16", [rows, cols // GROUP])
 
-    def _load(self, module: str):
+    def _load(self, module: str, ck: C.Checkpoint | None = None):
         """A projection's codes [rows][K / 2], scales and offsets [rows][G]; the last few stay in memory."""
-        if module not in self._src:
+        ck = ck or self.ck
+        key = (id(ck), module)
+        if key not in self._src:
             while len(self._src) >= 8:
                 self._src.pop(next(iter(self._src)))
-            ck = self.ck
             shape = ck.t[module + ".weight_packed"][3]
             groups = ck.t[module + ".weight_scale"][3][1]
-            self._src[module] = (ck.raw(module + ".weight_packed").reshape(shape),
-                                 ck.raw(module + ".weight_scale").view("<u2").reshape(shape[0], groups),
-                                 ck.raw(module + ".weight_offset").view("<u2").reshape(shape[0], groups))
-        return self._src[module]
+            self._src[key] = (ck.raw(module + ".weight_packed").reshape(shape),
+                              ck.raw(module + ".weight_scale").view("<u2").reshape(shape[0], groups),
+                              ck.raw(module + ".weight_offset").view("<u2").reshape(shape[0], groups))
+        return self._src[key]
 
-    def _stored(self, name: str, type_id: int, shape, src: str) -> None:
-        path, off, _, _, n = self.ck.t[src]
+    def _stored(self, name: str, type_id: int, shape, src: str, ck: C.Checkpoint | None = None) -> None:
+        path, off, _, _, n = (ck or self.ck).t[src]
         self.tensors[name] = Tensor(type_id, shape, n, lambda: (str(path), off, n))
 
     def _gain(self, name: str, src: str, add: float) -> None:
@@ -153,25 +212,75 @@ class Plan:
             return (self.ck.values(src).astype(np.float32) + np.float32(add)).astype("<f4")
         self.tensors[name] = Tensor(F32, [self.E], self.E * 4, make)
 
+    def _f32(self, name: str, src: str, shape, ck: C.Checkpoint) -> None:
+        """A BF16 tensor of `shape` (outermost first) as FP32."""
+        ck.need(src, "BF16", list(shape))
+        self.tensors[name] = Tensor(F32, list(reversed(shape)), int(np.prod(shape)) * 4,
+                                    lambda: ck.values(src).astype("<f4"))
+
     def _pair(self, name: str, rows: int, cols: int, codes, scales) -> None:
         self.tensors[name] = Tensor(FRAG_CODES, [cols, rows], rows * cols // 2, codes)
         self.tensors[name + ".s"] = Tensor(FRAG_SCALES, [cols // GROUP, rows], rows * (cols // GROUP) * 4, scales)
 
-    def _rows(self, name: str, parts, cols: int) -> None:
+    def _rows(self, name: str, parts, cols: int, ck: C.Checkpoint | None = None) -> None:
         """The rows `parts` (module, first, count), one after another, of projections that read the same activation."""
         rows = sum(n for _, _, n in parts)
 
         def take(i):
-            return np.concatenate([self._load(m)[i][a:a + n] for m, a, n in parts]) if len(parts) > 1 else \
-                self._load(parts[0][0])[i][parts[0][1]:parts[0][1] + parts[0][2]]
+            return np.concatenate([self._load(m, ck)[i][a:a + n] for m, a, n in parts]) if len(parts) > 1 else \
+                self._load(parts[0][0], ck)[i][parts[0][1]:parts[0][1] + parts[0][2]]
         self._pair(name, rows, cols, lambda: frag_codes(take(0)), lambda: frag_scales(take(1), take(2)))
 
-    def _cols(self, name: str, module: str, rows: int, first: int, count: int) -> None:
+    def _cols(self, name: str, module: str, rows: int, first: int, count: int, ck: C.Checkpoint | None = None) -> None:
         """Columns first .. first + count of every row of a projection that writes the residual."""
         g0, g1 = first // GROUP, (first + count) // GROUP
         self._pair(name, rows, count,
-                   lambda: frag_codes(self._load(module)[0][:, first // 2:(first + count) // 2]),
-                   lambda: frag_scales(self._load(module)[1][:, g0:g1], self._load(module)[2][:, g0:g1]))
+                   lambda: frag_codes(self._load(module, ck)[0][:, first // 2:(first + count) // 2]),
+                   lambda: frag_scales(self._load(module, ck)[1][:, g0:g1], self._load(module, ck)[2][:, g0:g1]))
+
+
+def drafter_kv(dk: C.Checkpoint, tc: dict) -> dict:
+    """A DFlash 2 drafter's settings for the model `tc`; raises when the engine does not run it."""
+    c, A = dk.config, ARCH + "." + DRAFT
+    d = c.get("dflash_config")
+    if not isinstance(d, dict):
+        raise S.ConvertError(f"{dk.dir}/config.json: no dflash_config, not a DFlash 2 drafter")
+    try:
+        E, F, L = int(c["hidden_size"]), int(c["intermediate_size"]), int(c["num_hidden_layers"])
+        H, HK, D = int(c["num_attention_heads"]), int(c["num_key_value_heads"]), int(c["head_dim"])
+        block, group, taps = int(d["block_size"]), int(d["conv_group_size"]), int(d["conv_kernel_size"])
+        rank, top, mask = int(d["selector_rank"]), int(d["selector_top_k"]), int(d["mask_token_id"])
+        targets = [int(t) for t in d["target_layer_ids"]]
+        window, theta = int(c["sliding_window"]), float(c["rope_parameters"]["rope_theta"])
+        q = c["quantization_config"]
+    except (KeyError, TypeError, ValueError) as e:
+        raise S.ConvertError(f"{dk.dir}/config.json: a drafter setting is missing or malformed ({e})") from None
+    if E != int(tc["hidden_size"]) or int(c["vocab_size"]) != int(tc["vocab_size"]):
+        raise S.ConvertError("the drafter's width or vocabulary is not the model's")
+    if D != 128 or H < 1 or HK < 1 or H % HK or (H * D) % GROUP or (HK * D) % 64 or F % GROUP or L < 1 or L > 15:
+        raise S.ConvertError("the drafter's heads or widths are not whole tiles and groups")
+    if c.get("is_causal") is not False or c.get("layer_types") != ["sliding_attention"] * L or window < 1:
+        raise S.ConvertError("a drafter other than the one of sliding-window layers whose block is not causal")
+    if c.get("hidden_act") != "silu" or c.get("attention_bias") or c["rope_parameters"].get("rope_type") != "default":
+        raise S.ConvertError("a drafter other than the SwiGLU one with default rotary positions and no attention biases")
+    if (q.get("quant_method"), q.get("bits"), q.get("group_size")) != ("fractional_q4", 4, GROUP):
+        raise S.ConvertError("a drafter whose weights are not the release's 4-bit ones")
+    if not 2 <= block <= MAX_BLOCK or taps != 2 or group < 1 or E % group or not 1 <= top <= MAX_TOP or rank < 1:
+        raise S.ConvertError(f"a drafter block the engine does not run (2 to {MAX_BLOCK} rows, two-tap convolutions, at "
+                             f"most {MAX_TOP} candidates a row)")
+    if not targets or len(targets) > MAX_TARGETS or targets != sorted(set(targets)) or targets[0] < 0 or \
+            targets[-1] >= int(tc["num_hidden_layers"]):
+        raise S.ConvertError("the drafter's target layers are not layers of the model, in order")
+    if not 0 <= mask < int(tc["vocab_size"]):
+        raise S.ConvertError("the drafter's mask token is not in the vocabulary")
+    if d.get("sample_from_anchor") or c.get("sample_from_anchor") or float(d.get("input_embedding_scale", 1.0)) != 1.0 or \
+            float(d.get("output_multiplier", 1.0)) != 1.0 or d.get("final_logit_softcapping"):
+        raise S.ConvertError("a drafter whose anchor predicts, or with scaled embeddings or capped logits")
+    return {A + "block_count": L, A + "block_size": block, A + "feed_forward_length": F,
+            A + "attention.head_count": H, A + "attention.head_count_kv": HK, A + "attention.key_length": D,
+            A + "attention.sliding_window": window, A + "attention.layer_norm_rms_epsilon": C.f32(c["rms_norm_eps"]),
+            A + "rope.freq_base": C.f32(theta), A + "mask_token_id": mask, A + "target_layers": targets,
+            A + "conv_group_size": group, A + "selector.rank": rank, A + "selector.top_k": top}
 
 
 def model_kv(ck: C.Checkpoint, name: str) -> dict:
@@ -246,9 +355,11 @@ def build(a, Job, fingerprint, die) -> None:
         die(f"{out} exists (use --force to overwrite)")
     try:
         ck = C.Checkpoint(a.checkpoint)
-        plan = Plan(ck)
+        dk = C.Checkpoint(a.drafter, single=True) if a.drafter else None
+        plan = Plan(ck, dk)
         name = a.name or "Muse Glimmer 1.5 30B INT4"
         kv = model_kv(ck, name)
+        kv.update(plan.drafter_kv)
     except S.ConvertError as e:
         die(str(e))
     partial.unlink(missing_ok=True)
@@ -273,7 +384,8 @@ def build(a, Job, fingerprint, die) -> None:
                 "format": "granite", "version": 2, "name": name, "arch": ARCH,
                 "converter": {"tool": "tools/convert/convert.py"},
                 "sources": [{"path": p.name, "size": p.stat().st_size,
-                             "fingerprint_sha256_first_last_64mib_and_size": fingerprint(p)} for p in ck.shards],
+                             "fingerprint_sha256_first_last_64mib_and_size": fingerprint(p)}
+                            for p in ck.shards + (dk.shards if dk else [])],
                 "gguf_kv": kv,
                 "tensors": tens,
                 "license": {"name": lic},
@@ -287,6 +399,13 @@ def build(a, Job, fingerprint, die) -> None:
                     "norms": "FP32; a block norm as 1 + weight",
                     "vision": "not converted"},
             }
+            if dk:
+                meta["drafter"] = {
+                    "dir": pathlib.Path(a.drafter).name,
+                    "config_sha256": hashlib.sha256((dk.dir / "config.json").read_bytes()).hexdigest(),
+                    "hf_config": dk.config,
+                    "weights": "the assistant's 4-bit codes, fp16 scales and fractional offsets as stored, a projection "
+                               "whole in the tensor cores' operand order; BF16 tensors as stored or as FP32"}
             job.bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
         w.close()
         ok = True
