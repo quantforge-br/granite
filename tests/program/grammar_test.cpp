@@ -298,6 +298,15 @@ static void test_patterns() {
     GrammarState b(g, w);
     CHECK(b.accept("hi ", 1) && !b.active());
     CHECK(b.accept("<c>", 2) && b.active());
+    // a reach: the pattern reads only the output's end, and still fires after a long text
+    Triggers far;
+    far.patterns = {"go (<c>)"};
+    far.reach = 8;
+    GrammarState f(g, far);
+    for (int i = 0; i < 200; ++i) CHECK(f.accept("<c> word ", i) && !f.active());
+    CHECK(f.accept("go ", 1) && f.accept("<", 2) && f.accept("c>ab", 3) && f.active());
+    CHECK(f.accept("</c>") && f.accepting() && !f.active());
+    CHECK(f.accept("go <c>z</c>", 4) && f.accepting());     // and again, in one token
     // a bad pattern is refused up front
     Triggers bad;
     bad.patterns = {"(["};

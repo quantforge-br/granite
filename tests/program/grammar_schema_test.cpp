@@ -479,9 +479,42 @@ static void test_json_args() {
     set_tool_form(saved);
 }
 
+// A call block that starts a call only right after a header's text: the pattern's group is where the grammar starts,
+// and the block's words anywhere else are text.
+static void test_header_trigger() {
+    ToolForm f;
+    f.call_open = "<calls>\n";
+    f.call_close = "</calls>";
+    f.fn_open = "<invoke name=\"";
+    f.fn_mid = "\">\n";
+    f.fn_close = "</invoke>\n";
+    f.param_open = "<parameter name=\"";
+    f.param_mid_text = f.param_mid_value = "\">";
+    f.param_close = "</parameter>\n";
+    f.text_end = "</parameter>";
+    f.trigger_pattern = " to=[^\\s<]+(<calls>)";
+    f.trigger_reach = 64;
+    const ToolForm saved = tool_form();
+    set_tool_form(f);
+    std::string err;
+    auto r = grammar_from_request(R"({"kind":"tools","tool_choice":"auto","tools":[{"type":"function","function":{"name":"ping","parameters":{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]}}}]})",
+                                  err);
+    CHECK(r.grammar && r.triggers.patterns.size() == 1 && r.triggers.reach == 64);
+    if (r.grammar) {
+        GrammarState s(r.grammar, r.triggers);
+        CHECK(s.accept(" to=self") && s.accept("I will write \"<calls>\" and then") && !s.active());   // in a text: no call
+        for (int i = 0; i < 100; ++i) CHECK(s.accept(" the name. <calls>") && !s.active());
+        CHECK(s.accept(" to=ping") && s.accept("<calls>") && s.active());
+        CHECK(!s.allows("x") && !s.allows("\n<invoke name=\"pong"));
+        CHECK(s.accept("\n<invoke name=\"ping\">\n<parameter name=\"n\">5</parameter>\n</invoke>\n</calls>") && s.accepting());
+    }
+    set_tool_form(saved);
+}
+
 int main() {
     set_test_tool_form();
     test_json_args();
+    test_header_trigger();
     test_request();
     test_scalars();
     test_enum_const();

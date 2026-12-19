@@ -15,6 +15,9 @@ struct ToolForm {
     /// A regex in place of `trigger`, for a call whose start is told apart only by what follows a shared opening; the
     /// grammar then runs from where the match starts.
     std::string trigger_pattern;
+    /// The most bytes of the reply a trigger_pattern's match takes (0: any number): the pattern then reads only the
+    /// reply's end (Triggers::reach).
+    size_t trigger_reach = 0;
     /// The arguments as one JSON object of the tool's parameter schema (the param_* fields unused): fn_open NAME fn_mid
     /// ARGUMENTS fn_close, "{name}" in fn_mid standing for the name as a JSON string.
     bool json_args = false;

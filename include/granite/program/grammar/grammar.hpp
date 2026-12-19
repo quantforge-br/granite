@@ -102,6 +102,10 @@ struct Triggers {
     /// ECMAScript regexes over the output so far; the grammar starts at the first non-empty capture group, else at the
     /// match. A pattern wrapped in ^...$ is first matched against the whole output.
     std::vector<std::string> patterns;
+    /// The most bytes of the output a pattern's match takes, up to where the grammar starts and what the match reads
+    /// after it (0: any number). Patterns then read only the output's end, so a long reply costs a token no more than a
+    /// short one; not for a whole-output pattern.
+    size_t reach = 0;
     bool lazy() const { return !words.empty() || !tokens.empty() || !patterns.empty(); }
     /// False, with `err` set, if a pattern is not a valid regex.
     bool valid(std::string& err) const;

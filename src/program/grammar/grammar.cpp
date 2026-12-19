@@ -846,6 +846,18 @@ bool GrammarState::accept(std::string_view bytes, int32_t token_id) {
         if (patterns_) {
             tail_ = std::move(buf);
             pieces_ = std::move(pieces);
+            // a later match takes at most `reach` bytes: whole tokens before them go, once they are as many again
+            if (const size_t reach = triggers_.reach; reach > 0 && tail_.size() > 2 * reach) {
+                size_t n = 0;
+                while (n < pieces_.size() && pieces_[n].end <= tail_.size() - reach) ++n;
+                const size_t drop = n < pieces_.size() ? pieces_[n].begin : tail_.size();
+                tail_.erase(0, drop);
+                pieces_.erase(pieces_.begin(), pieces_.begin() + (std::ptrdiff_t) n);
+                for (Piece& p : pieces_) {
+                    p.begin -= drop;
+                    p.end -= drop;
+                }
+            }
         } else {
             tail_ = buf.size() > tail_keep_ ? buf.substr(buf.size() - tail_keep_) : buf;
         }
