@@ -1,0 +1,132 @@
+# Muse Glimmer 1.5 30B
+
+Meta's Muse Glimmer 1.5 30B INT4 (architecture id `muse_glimmer`), built with `-DGRANITE_MODELS=muse_glimmer` or `all`
+([building](../building.md#models-in-the-build)). It runs on two alike cards in tensor parallel, always, with the pack's
+DFlash 2 drafter on the first card. Text only. What granite supports: [models](index.md).
+
+## Pack
+
+One file, `Muse-Glimmer-1.5-30B-INT4.granite` (15.0 GiB), built from the release's directory and its assistant's:
+
+```sh
+python3 tools/convert/convert.py --checkpoint Muse-Glimmer-1.5-30B-INT4 \
+    --drafter Muse-Glimmer-1.5-30B-INT4-assistant --out Muse-Glimmer-1.5-30B-INT4.granite
+python3 tools/model_file.py verify Muse-Glimmer-1.5-30B-INT4.granite
+```
+
+The converter requantizes nothing. The release stores each projection as 4-bit codes in groups of 256 columns with an
+FP16 scale and offset per group, and the pack holds the same codes, scales and offsets, laid out as the tensor cores
+read them:
+
+| Tensors | Form |
+| --- | --- |
+| each layer's projections | two shares, one a card: 16 of the 32 query heads with one of the two key and value heads, half of the MLP's hidden rows |
+| output head | two shares, half of the vocabulary each |
+| token embedding | 4-bit codes row by row with their group scales and offsets, on both cards |
+| norms | F32 |
+| `dflash2.*` | the drafter ([drafting](#drafting)), with `--drafter` |
+| `tokenizer/*` | the release's tokenizer and chat template |
+
+`--drafter DIR` is the assistant checkpoint's directory. Without it the pack is 13.4 GiB and the engine drafts from the
+prompt only ([drafting](#drafting)).
+
+## Architecture
+
+52 layers of width 6,656: attention with 32 query heads of 128 over 2 key and value heads, then a SwiGLU MLP of 19,968
+hidden rows, each sublayer between a norm before it and one after it. 13 layers are global and read every position,
+without positions of their own; 39 read a sliding window of 2,048 positions with rotary positions. Vocabulary 202,048.
+The model was trained with its inference arithmetic: 4-bit weights, each product's input rounded to int8 by its
+token's largest magnitude, and the global layers' keys and values kept at 4 bits in groups of 32. The engine runs that
+arithmetic: integer products on the 4-bit tensor cores, exact per group.
+
+## Two cards
+
+Each card runs every layer on the same rows. It holds the residual and the norms whole and its share of each
+projection: its query heads over its own key and value head, its half of the MLP's hidden rows, its half of the
+vocabulary. A projection back to the residual is each card's part of the rows, so the cards add their parts twice a
+layer, each part rounded to FP16 as it crosses the link. The input of such a projection is a row of which a card holds
+half; the card rounds its half to int8 by that half's own largest magnitude, a step no coarser than the whole row's.
+Both cards end every layer with the same bits of the residual, which `--diag-tp-check` compares.
+
+A prompt is read in chunks of 2,048 rows. A chunk's products run eight tiles of rows a block over 64 tokens whose
+operands the block reads once, in squares of blocks that share what they read in the card's cache.
+
+`--gpu A,B` names the cards. The first holds the logits, the draws and the drafter, so name the card that drives no
+display first. One card is refused.
+
+## Memory
+
+The weights take 7.2 GiB of each card and the drafter 2.0 GiB more of the first. `--max-context` defaults to 32,768 and
+goes up to the model's 1,048,576:
+
+| `--max-context` | MiB a card beside the weights |
+| ---: | ---: |
+| 32,768 | 732 |
+| 262,144 | 1,187 |
+| 524,288 | 1,707 |
+| 1,048,576 | 2,747 |
+
+A global layer keeps a position's keys and values as 4-bit cells; a sliding layer keeps a ring of its last positions in
+FP16, which a checkpoint carries.
+
+## Drafting
+
+The pack's drafter is the release's assistant: five layers over a block of 16 rows, the model's last pick and 15 mask
+rows, which read keys and values made from the model's residual after layers 1, 13, 25, 37 and 49. The block's rows go
+through the model's own output head and a candidate selector that walks one token a row. The model verifies the drafts
+in its next window, so a draft changes the speed and never the text.
+
+- `--spec N` caps the window at N rows, `--spec 0` turns the drafter off. The default is the block, 16.
+- The engine picks each window's size from the drafts' stated chances and the measured cost of a window.
+- Where a prompt-lookup draft is likelier to pay, the window takes it instead.
+- A restored checkpoint starts the drafter's context again: its first windows after a restore draft from less.
+
+The drafter's 4-bit projections were trained over floating point rows, so their inputs are rounded to 16 bits and
+multiplied as four 4-bit planes. Its small BF16 projections run on the BF16 tensor cores.
+
+## Chat, tools and thinking
+
+The server uses the release's chat template. A reply is a list of messages, each addressed to a recipient:
+
+| Recipient | Served as |
+| --- | --- |
+| `to=self` | reasoning |
+| `to=user`, `to=commentary` | text |
+| any other name | a tool call |
+
+A call is an `<atem:function_calls>` block with one `<atem:invoke name="...">` and an `<atem:parameter>` per argument.
+The tool grammar starts only where the block opens a message, right after its header: the same tag quoted inside the
+reasoning is text.
+
+The template names four reasoning efforts, `low`, `medium`, `high` and `xhigh`, and has no switch that turns the
+reasoning off. `none` and `minimal` are served as `low`, `max` as `xhigh`. The release's sampling is temperature 1,
+top-p 0.95 and top-k 64.
+
+## Measured
+
+Two RTX 3090 at a power limit of 270 W each, `granite-bench --gpu 1,0 -p 8192 -t conv,struct,prose --seed 7`:
+
+| Test | tok/s | Drafts accepted | Drafts a window |
+| --- | ---: | ---: | ---: |
+| prompt of 8,192 tokens | 2,852 | | |
+| conversation | 155 | 48% | 4.1 |
+| structured output | 670 | 100% | 14.7 |
+| prose | 117 | 38% | 3.2 |
+
+With `--spec 0` and prompt-lookup drafts alone the same tests give 83, 144 and 78 tok/s. A window of one row takes
+13.0 ms and one of 16 rows 18.4 ms; a block of drafts takes 4.4 ms.
+
+Where a window's time goes, one row: the MLP's two products 7.1 ms, the attention's two 2.1 ms, the norms 1.4 ms, the
+cards' two sums a layer 1.2 ms, the attention itself 1.0 ms and the head 0.4 ms. The products read 7.2 GiB of weights a
+window on each card. A chunk of a prompt spends a third of its time on the link: each sum moves the chunk's rows both
+ways.
+
+Teacher-forced against the checkpoint run in exact arithmetic, the engine picks the same likeliest token on 93.4% of
+7,474 rows of short replies and 89.4% of 4,151 rows of one long reply, at a mean KL divergence of 0.034 and 0.20. Two
+runs of the reference with different arithmetic differ from each other by as much.
+
+## Limits
+
+- Two cards, one session: one card, or more than one session, is refused.
+- No images or video.
+- The key and value cache has one form, the trained one.

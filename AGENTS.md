@@ -8,7 +8,7 @@ Maintain these models:
 
 - **Qwen4-35B-A3B GSQ-RCO IQ3_S** (`qwen4exp`). Both the base and Uncensored profiles use this quantization. The [hybrid pack](docs/models/qwen4exp.md#gsq-rco-iq3_s) pairs mixed IQ expert weights with a Q8_0 n-gram table.
 - **NemoChonk Nano 95B A7B** (`mistral5`), the Mistral 5 pack with its routed experts in tensor parallel.
-- **Muse Glimmer 1.5 30B INT4** (`muse_glimmer`). The pack keeps the release's trained recipe bit for bit: 4-bit weights in groups of 256, int8 activations per token and a 4-bit KV cache on the global layers.
+- **Muse Glimmer 1.5 30B INT4** (`muse_glimmer`). The pack keeps the release's 4-bit weights bit for bit, in groups of 256, and the engine runs the trained arithmetic: int8 activations per token (a card rounds its half of a row the cards split by that half's own largest value) and a 4-bit KV cache on the global layers.
 
 The target is one Linux workstation with **two NVIDIA GeForce RTX 3090s** (Ampere `sm_86`, 24 GiB of VRAM each), an **AMD Ryzen 9 9950X3D** and **64 GB of system RAM**. The GPUs run in tensor parallel (TP2) over PCIe with peer-to-peer access and no NVLink.
 
