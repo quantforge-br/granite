@@ -4,6 +4,7 @@ from __future__ import annotations
 import collections
 import contextlib
 import ctypes
+import functools
 import inspect
 import subprocess
 import threading
@@ -1467,7 +1468,8 @@ class Service:
                         live.state = "prompt"
                     prompt, thought = ids, 0            # reasoning tokens so far
                     # answer now stops an engine that takes `stop_soon` at its own pace (see the pass below)
-                    soft_stops = live is not None and "stop_soon" in inspect.signature(self.engine.generate).parameters
+                    soft_stops = live is not None and _stops_soon(getattr(self.engine.generate, "__func__",
+                                                                          self.engine.generate))
                     closed_early = False                # the thinking was already closed once
                     pt_settled = False                  # the engine's PT line was applied to the total cap
                     run_id, run_n = None, 0             # the token the thinking is repeating, and how often in a row
@@ -1884,6 +1886,12 @@ def _refuse_images(why: str):
     """A request refused for its images: the client gets the 400, the log says why."""
     print(f"[server] error: {why}", flush=True)
     raise ValueError(why)
+
+
+@functools.lru_cache(maxsize=64)
+def _stops_soon(generate) -> bool:
+    """Whether an engine's generate takes `stop_soon`."""
+    return "stop_soon" in inspect.signature(generate).parameters
 
 
 def _debug_req(api, req, messages, tools, max_new, thinking, prompt_tokens):
