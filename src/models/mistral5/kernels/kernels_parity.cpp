@@ -6,6 +6,8 @@
 //      gdp_gate_norm
 //   3. the sparse MQA: kv_store (FP8, int8) and sdsa_attend over the stored rows; idx_prepare, idx_scores, idx_topk
 //   4. the vision glue: v_qkv_rope, v_softmax_bf16, v_unfold2, v_swiglu
+//   5. the MXFP8 product (granite/kernels/native_mmvq.hpp): against the host, a column alone against the same column
+//      among others and a row range against the whole matrix (bitwise), the output stride
 #include "granite/models/mistral5/kernels.hpp"
 #include "granite/kernels/native_mmvq.hpp"
 
@@ -847,6 +849,150 @@ void test_vision() {
         cudaFree(x);
 }
 
+// ---- 5. the MXFP8 product ---------------------------------------------------------------------------------------------
+
+// An MXFP8 matrix [rows][k] of normal values as a converter leaves them: a block of 128 values is 4 UE8M0 scales (each a
+// power of two that puts its 32 values' largest under E4M3's 448), then the values' nearest E4M3 codes.
+std::vector<uint8_t> mx_matrix(int rows, int k, unsigned seed) {
+    std::mt19937 g(seed);
+    std::normal_distribution<float> d(0.f, 0.02f);
+    std::vector<uint8_t> w((size_t) rows * (k / 128) * 132);
+    float v[32];
+    for (size_t b = 0; b < w.size() / 132; ++b) {
+        uint8_t* p = w.data() + b * 132;
+        for (int u = 0; u < 4; ++u) {
+            float top = 0.f;
+            for (float& x : v) top = std::max(top, std::fabs(x = d(g)));
+            const int e = (int) std::ceil(std::log2(top / 448.f));
+            p[u] = (uint8_t) (127 + e);
+            for (int i = 0; i < 32; ++i) {
+                const float a = std::ldexp(std::fabs(v[i]), -e);
+                int ex = std::max(-6, std::min(8, (int) std::floor(std::log2(std::max(a, 1e-30f)))));
+                int m = (int) std::lround(a * std::ldexp(8.f, -ex)) - (a < std::ldexp(1.f, -6) ? 0 : 8);
+                if (m > 7) { m = 0; ++ex; }
+                const int code = a < std::ldexp(1.f, -6) ? std::min(m, 7) : std::min((ex + 7) << 3 | m, 0x7E);
+                p[4 + 32 * u + i] = (uint8_t) (code | (v[i] < 0 ? 0x80 : 0));
+            }
+        }
+    }
+    return w;
+}
+
+void test_products() {
+    namespace bk = granite::kernels;
+    cudaStream_t st = nullptr;
+    cudaStreamCreate(&st);
+    const int R = 64, K = 768, C = 70;   // rows, values a row, activation columns
+    const auto w = mx_matrix(R, K, 21);
+    const auto x = rnd((size_t) C * K, -3, 3, 22);
+    uint8_t* d_w = dev(w);
+    float* d_x = dev(x);
+    uint16_t* d_q = zeros<uint16_t>((size_t) C * K);
+    float *d_y = zeros<float>((size_t) C * R), *d_one = zeros<float>(R), *d_part = zeros<float>((size_t) C * R);
+    float* d_wide = zeros<float>((size_t) C * 2 * R);
+    bk::native_bf16_rows(d_x, d_q, (int64_t) C * K, st);
+    bk::native_mxfp8_mmvq(d_w, d_q, d_y, K, R, C, st);
+    cudaStreamSynchronize(st);
+    const auto q = host(d_q, (size_t) C * K);
+    const auto y = host(d_y, (size_t) C * R);
+    // the activations are their nearest BF16; the host's product of the values the card read
+    bool nearest = true;
+    for (size_t i = 0; i < q.size(); ++i) {
+        uint32_t bits;
+        std::memcpy(&bits, &x[i], 4);
+        nearest = nearest && q[i] == (uint16_t) ((bits + 0x7FFFu + ((bits >> 16) & 1u)) >> 16);
+    }
+    expect(nearest, "native_bf16_rows rounds to nearest even");
+    std::vector<double> ref((size_t) C * R);
+    for (int c = 0; c < C; ++c)
+        for (int r = 0; r < R; ++r) {
+            double acc = 0;
+            for (int u = 0; u < K / 32; ++u) {
+                const uint8_t* blk = w.data() + ((size_t) r * (K / 128) + u / 4) * 132;
+                double dot = 0;
+                for (int i = 0; i < 32; ++i) {
+                    const uint32_t bits = (uint32_t) q[(size_t) c * K + 32 * u + i] << 16;
+                    float v;
+                    std::memcpy(&v, &bits, 4);
+                    dot += (double) e4m3(blk[4 + 32 * (u & 3) + i]) * v;
+                }
+                acc += dot * std::ldexp(1.0, blk[u & 3] - 127);
+            }
+            ref[(size_t) c * R + r] = acc;
+        }
+    double worst = 0, scale = 0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        worst = std::max(worst, std::fabs(y[i] - ref[i]));
+        scale = std::max(scale, std::fabs(ref[i]));
+    }
+    expect(worst < 1e-5 * scale, "native_mxfp8_mmvq against the host");
+    // a column alone, a row range alone and a wider output stride: the bits of the whole call
+    bool alone = true, ranged = true, strided = true;
+    for (int c : {0, 7, 8, 15, 33, C - 1}) {
+        bk::native_mxfp8_mmvq(d_w, d_q + (size_t) c * K, d_one, K, R, 1, st);
+        cudaStreamSynchronize(st);
+        const auto one = host(d_one, R);
+        alone = alone && std::memcmp(one.data(), y.data() + (size_t) c * R, R * 4) == 0;
+    }
+    bk::native_mxfp8_mmvq(d_w + (size_t) 16 * (K / 128) * 132, d_q, d_part, K, 32, C, st);
+    bk::native_mxfp8_mmvq(d_w, d_q, d_wide, K, R, C, st, 2 * R);
+    cudaStreamSynchronize(st);
+    const auto part = host(d_part, (size_t) C * 32), wide = host(d_wide, (size_t) C * 2 * R);
+    for (int c = 0; c < C; ++c) {
+        ranged = ranged && std::memcmp(part.data() + (size_t) c * 32, y.data() + (size_t) c * R + 16, 32 * 4) == 0;
+        strided = strided && std::memcmp(wide.data() + (size_t) c * 2 * R, y.data() + (size_t) c * R, R * 4) == 0;
+    }
+    bk::native_mxfp8_mmvq(d_w, d_q, d_part, K, R, 12, st);
+    cudaStreamSynchronize(st);
+    const bool few = std::memcmp(host(d_part, (size_t) 12 * R).data(), y.data(), (size_t) 12 * R * 4) == 0;
+    expect(few, "native_mxfp8_mmvq: a few columns have their bits among the others");
+    // every finite code under a few scales, alone in its row against ones: the weight itself
+    std::vector<uint8_t> codes((size_t) 256 * 132, 0);
+    for (int r = 0; r < 256; ++r) {
+        uint8_t* blk = codes.data() + (size_t) r * 132;
+        for (int u = 0; u < 4; ++u) blk[u] = (uint8_t) (110 + 5 * (r % 7));
+        blk[4 + r % 128] = (r & 0x7F) == 0x7F ? 0 : (uint8_t) r;
+    }
+    uint8_t* d_codes = dev(codes);
+    bk::native_bf16_rows(dev(std::vector<float>(128, 1.f)), d_q, 128, st);
+    bk::native_mxfp8_mmvq(d_codes, d_q, d_wide, 128, 256, 1, st);
+    cudaStreamSynchronize(st);
+    const auto each = host(d_wide, 256);
+    bool exact = true;
+    for (int r = 0; r < 256; ++r)
+        exact = exact && each[r] == ((r & 0x7F) == 0x7F ? 0.f : std::ldexp(e4m3((uint8_t) r), 5 * (r % 7) - 17));
+    expect(exact, "native_mxfp8_mmvq: every code times its scale is exact");
+    cudaFree(d_codes);
+    expect(alone, "native_mxfp8_mmvq: a column alone has its bits among the others");
+    expect(ranged, "native_mxfp8_mmvq: a row range has the whole matrix's bits");
+    expect(strided, "native_mxfp8_mmvq: the output stride");
+    for (void* p : {(void*) d_w, (void*) d_x, (void*) d_q, (void*) d_y, (void*) d_one, (void*) d_part, (void*) d_wide}) cudaFree(p);
+
+    // a card's projections at a window's row and a prompt chunk's rows
+    struct Shape {
+        const char* what;
+        int rows, k;
+    };
+    for (const Shape& s : {Shape{"DeltaProduct in", 9216, 3072}, Shape{"shared expert up", 2048, 3072},
+                           Shape{"shared expert down", 3072, 2048}, Shape{"DeltaProduct out", 3072, 768},
+                           Shape{"head", 131072, 3072}}) {
+        const auto bw = mx_matrix(s.rows, s.k, 23);
+        uint8_t* b_w = dev(bw);
+        for (int cols : {1, 16, 64, 256}) {
+            if (s.rows > 65536 && cols > 16) continue;
+            float* b_x = dev(rnd((size_t) cols * s.k, -3, 3, 24));
+            uint16_t* b_q = zeros<uint16_t>((size_t) cols * s.k);
+            float* b_y = zeros<float>((size_t) cols * s.rows);
+            bk::native_bf16_rows(b_x, b_q, (int64_t) cols * s.k, st);
+            const double us = time_us([&] { bk::native_mxfp8_mmvq(b_w, b_q, b_y, s.k, s.rows, cols, st); }, 10);
+            std::printf("bench native_mxfp8_mmvq %-18s [%6d][%4d] x %3d columns: %8.1f us, %6.1f GiB/s of weights, %6.2f TFLOP/s\n",
+                        s.what, s.rows, s.k, cols, us, bw.size() / us * 1e6 / (1 << 30), 2.0 * s.rows * s.k * cols / us * 1e-6);
+            for (void* p : {(void*) b_x, (void*) b_q, (void*) b_y}) cudaFree(p);
+        }
+        cudaFree(b_w);
+    }
+    cudaStreamDestroy(st);
+}
 
 }  // namespace
 
@@ -863,6 +1009,7 @@ int main() {
         test_sdsa(KvFmt::Int8);
         test_topk_split();
         test_vision();
+        test_products();
     } catch (const std::exception& e) {
         std::printf("FAIL %s\n", e.what());
         return 1;

@@ -84,7 +84,8 @@ struct Lane {
     float* recv[2];   // the other card's parts, by the exchange's parity
     int *sel,*tokens,*pos;
     std::vector<SdsaCache> caches;
-    void *top_scr,*att_scr,*xq;
+    void *top_scr,*att_scr;
+    uint16_t* xb;
     uint8_t* cells;
     unsigned exchanges=0;
     float* rows(int width){return (float*)c->alloc((size_t)kChunk*width*4);}
@@ -122,10 +123,9 @@ class Session final:public model::ModelSession {
         for(int i:{1,0}){check(cudaSetDevice(lanes[i].c->id));f(lanes[i]);}
     }
     void mark(Lane& l,int stage){if(clock)clock->stamp(l.c->index,stage,l.st);}
-    void quant(Lane& l,const float* x,int width,int n){bk::native_quantize_q8_1(x,l.xq,width,n,l.st);}
     void mx(Lane& l,const Mx8& w,const float* x,int n,float* y,int64_t ld=0) {
-        quant(l,x,w.K,n);
-        bk::native_mxfp8_mmvq(w.w,l.xq,y,w.K,w.rows,n,l.st,ld);
+        bk::native_bf16_rows(x,l.xb,(int64_t)n*w.K,l.st);
+        bk::native_mxfp8_mmvq(w.w,l.xb,y,w.K,w.rows,n,l.st,ld);
     }
     void bf(Lane& l,const Bf16& w,const float* x,int n,float* y) {
         for(int i=0;i<n;i+=8)
@@ -342,7 +342,7 @@ public:
             l.sel=(int*)c.alloc((size_t)kChunk*g.top_k*4);l.tokens=(int*)c.alloc(kChunk*4);l.pos=(int*)c.alloc(kChunk*4);
             l.top_scr=c.alloc(idx_topk_scratch_bytes(kChunk,g.top_k,m.ctx_));
             l.att_scr=c.alloc(attn_scratch_bytes(kRows,nh,g.top_k,m.ctx_));
-            l.xq=c.alloc((size_t)kChunk*std::max(ffw,E)/32*36);
+            l.xb=(uint16_t*)c.alloc((size_t)kChunk*std::max(ffw,E)*2);
             l.states=(float*)c.alloc(state_bytes);
             l.cst=(float*)c.alloc(conv_bytes);
             l.cells=(uint8_t*)c.alloc(cell_stride*m.ctx_);

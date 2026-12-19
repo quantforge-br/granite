@@ -4,9 +4,13 @@
 #include <cstdint>
 
 namespace granite::kernels {
-/// y[c][r] = W[r] . x[c] for `rows` columns of Q8_1 activations against `n` MXFP8 rows of `k` values (k a multiple of
-/// 128, n of 16); column c's outputs start at y + c * ld (ld 0: n).
-void native_mxfp8_mmvq(const void* w, const void* x, float* y, int k, int n, int rows, void* stream, int64_t ld = 0);
+/// y[i] = x[i] rounded to BF16 (nearest even), n values: the activations native_mxfp8_mmvq reads.
+void native_bf16_rows(const float* x, uint16_t* y, int64_t n, void* stream);
+/// y[c][r] = W[r] . x[c] for `cols` columns of BF16 activations (x is [cols][k]) against `n` MXFP8 rows of `k` values
+/// (k a multiple of 128, n of 16), on tensor cores with exact weights and fp32 accumulation; column c's outputs start
+/// at y + c * ld (ld 0: n). A column's bits do not depend on the other columns or on how many there are, nor a row's
+/// on the rows beside it.
+void native_mxfp8_mmvq(const void* w, const uint16_t* x, float* y, int k, int n, int cols, void* stream, int64_t ld = 0);
 
 // Native GGUF Q2_0, Q4_0, Q5_0, Q8_0, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL
 // and IQ4_XS / CUDA Q8_1 adapters, pinned to llama.cpp
