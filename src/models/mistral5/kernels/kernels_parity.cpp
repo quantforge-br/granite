@@ -11,6 +11,7 @@
 //   6. the routed experts: expert_rows against the host's dequantized IQ3_XXS rows, an entry alone against the same
 //      entry in its group (bitwise)
 #include "granite/models/mistral5/kernels.hpp"
+#include "granite/kernels/expert_plan.hpp"
 #include "granite/kernels/native_mmvq.hpp"
 
 #define GGML_COMMON_DECL_CPP
@@ -847,7 +848,7 @@ void test_vision() {
         cudaFree(x);
 }
 
-// ---- 5. the MXFP8, MXFP6 and BF16 products ------------------------------------------------------------------------------
+// ---- 5. the MXFP8, MXFP6 and BF16 products --------------------------------------------------------------------------
 
 // An MXFP8 matrix [rows][k] of normal values as a converter leaves them: a block of 128 values is 4 UE8M0 scales (each a
 // power of two that puts its 32 values' largest under E4M3's 448), then the values' nearest E4M3 codes.
@@ -1162,6 +1163,44 @@ void iq3xxs_row(const uint8_t* row, int blocks, double* w) {
     }
 }
 
+// moe_plan at a prompt chunk's pairs, staged in the block's memory and past that: the experts on the card in order, each
+// with its pairs in order.
+void test_plan() {
+    namespace bk = granite::kernels;
+    const int NE = 512, K = 10;
+    std::mt19937 gen(97);
+    std::vector<unsigned long long> blobs(NE);
+    for (int e = 0; e < NE; ++e) blobs[e] = e % 37 == 5 ? 0ull : 0x100000ull + 4096ull * e;
+    unsigned long long* d_blobs = dev(blobs);
+    for (const int rows : {1024, 2048}) {
+        const int n = rows * K;
+        std::vector<int32_t> ids(n);
+        for (auto& x : ids) x = (int32_t) (gen() % NE);
+        int32_t *d_ids = dev(ids), *d_start = zeros<int32_t>(n + 2), *d_ng = zeros<int32_t>(1), *d_dst = zeros<int32_t>(n),
+                *d_tok = zeros<int32_t>(n);
+        unsigned long long* d_ptr = zeros<unsigned long long>(n);
+        bk::moe_plan(d_ids, rows, K, NE, d_blobs, d_ptr, d_start, d_ng, d_dst, d_tok, nullptr);
+        cudaDeviceSynchronize();
+        std::vector<unsigned long long> ptr;
+        std::vector<int32_t> start, dst, tok;
+        for (int e = 0; e < NE; ++e) {
+            if (!blobs[e]) continue;
+            const size_t at = dst.size();
+            for (int i = 0; i < n; ++i)
+                if (ids[i] == e) dst.push_back(i), tok.push_back(i / K);
+            if (dst.size() > at) ptr.push_back(blobs[e]), start.push_back((int32_t) at);
+        }
+        const int groups = (int) ptr.size();
+        start.push_back((int32_t) dst.size());
+        start.push_back((int32_t) dst.size());
+        expect(host(d_ng, 1)[0] == groups && host(d_ptr, groups) == ptr && host(d_start, groups + 2) == start &&
+                   host(d_dst, dst.size()) == dst && host(d_tok, tok.size()) == tok,
+               rows == 1024 ? "moe_plan: a chunk's pairs staged" : "moe_plan: a chunk's pairs read in place");
+        for (void* p : {(void*) d_ids, (void*) d_start, (void*) d_ng, (void*) d_dst, (void*) d_tok, (void*) d_ptr}) cudaFree(p);
+    }
+    cudaFree(d_blobs);
+}
+
 void test_experts() {
     const int NE = 768, T = 40;   // the latent, rows
     const float cap = 6.f;
@@ -1320,6 +1359,7 @@ int main() {
         test_topk_split();
         test_vision();
         test_products();
+        test_plan();
         test_experts();
     } catch (const std::exception& e) {
         std::printf("FAIL %s\n", e.what());
