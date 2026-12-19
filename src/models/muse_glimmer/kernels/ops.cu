@@ -17,6 +17,7 @@ namespace {
 namespace bk = granite::kernels;
 
 constexpr int kThreads = 256;
+constexpr int kWide = 1024;   // threads of a block that holds a window's whole row and sums nothing in fp32
 constexpr int kMaxGroups = 128;   // groups of a product's input at most (K <= 32768)
 
 void check(const char* what) {
@@ -52,16 +53,16 @@ __device__ float block_sum(float v) {
     __syncthreads();
     return r;
 }
-// The block's largest v (every thread gets it).
+// The block's largest v (every thread gets it), a block of kWide threads at most.
 __device__ float block_max(float v) {
-    __shared__ float part[kThreads / 32];
+    __shared__ float part[kWide / 32];
     __shared__ float total;
     v = warp_max(v);
     if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = v;
     __syncthreads();
     if (threadIdx.x == 0) {
         float s = part[0];
-        for (int i = 1; i < kThreads / 32; ++i) s = fmaxf(s, part[i]);
+        for (int i = 1; i < (int) blockDim.x / 32; ++i) s = fmaxf(s, part[i]);
         total = s;
     }
     __syncthreads();
@@ -83,9 +84,9 @@ __device__ __forceinline__ void quant_token(const X& x, int K, float scale, int6
     const int KS = K / 64, G = K / kWGroup, items = KS * 4;
     const int64_t tile = t >> 3;
     const int j = (int) (t & 7);
-    for (int g = threadIdx.x; g < G; g += kThreads) gsum[g] = 0;
+    for (int g = threadIdx.x; g < G; g += (int) blockDim.x) gsum[g] = 0;
     __syncthreads();
-    for (int m = threadIdx.x; m < items; m += kThreads) {
+    for (int m = threadIdx.x; m < items; m += (int) blockDim.x) {
         const int ks = m >> 2, tg = m & 3, c0 = ks * 64 + 8 * tg;
         const float lim = WIDE ? 32767.0f : 127.0f;
         uint32_t wd[4] = {0u, 0u, 0u, 0u}, wl[4] = {0u, 0u, 0u, 0u};
@@ -108,7 +109,7 @@ __device__ __forceinline__ void quant_token(const X& x, int K, float scale, int6
         atomicAdd(&gsum[ks >> 2], s);
     }
     __syncthreads();
-    for (int g = threadIdx.x; g < G; g += kThreads) sum[((size_t) tile * G + g) * 8 + j] = (float) gsum[g];
+    for (int g = threadIdx.x; g < G; g += (int) blockDim.x) sum[((size_t) tile * G + g) * 8 + j] = (float) gsum[g];
     if (threadIdx.x == 0) scales[t] = scale;
 }
 
@@ -117,12 +118,12 @@ __device__ __forceinline__ void pad_token(int K, int64_t t, uint32_t* frag, floa
     const int KS = K / 64, G = K / kWGroup, items = KS * 4;
     const int64_t tile = t >> 3;
     const int j = (int) (t & 7);
-    for (int m = threadIdx.x; m < items; m += kThreads) {
+    for (int m = threadIdx.x; m < items; m += (int) blockDim.x) {
         const size_t at = ((size_t) tile * KS + (m >> 2)) * 32 + j * 4 + (m & 3);
         reinterpret_cast<uint4*>(frag)[at] = make_uint4(0u, 0u, 0u, 0u);
         if (low) reinterpret_cast<uint4*>(low)[at] = make_uint4(0u, 0u, 0u, 0u);
     }
-    for (int g = threadIdx.x; g < G; g += kThreads) sum[((size_t) tile * G + g) * 8 + j] = 0.0f;
+    for (int g = threadIdx.x; g < G; g += (int) blockDim.x) sum[((size_t) tile * G + g) * 8 + j] = 0.0f;
     if (threadIdx.x == 0) scales[t] = 0.0f;
 }
 
@@ -186,7 +187,7 @@ __global__ void __launch_bounds__(kThreads) residual_norm_quant_kernel(float* __
 // A 16-bit token's scale: its largest magnitude over 32767.
 __device__ __forceinline__ float wide_scale(float amax) { return fmaxf(amax / 32767.0f, 0x1p-60f); }
 
-__global__ void __launch_bounds__(kThreads) wide_rows_kernel(const float* __restrict__ x, int64_t ld, int64_t T, int K,
+__global__ void __launch_bounds__(kWide) wide_rows_kernel(const float* __restrict__ x, int64_t ld, int64_t T, int K,
                                                               uint32_t* __restrict__ frag, uint32_t* __restrict__ low,
                                                               float* __restrict__ sum, float* __restrict__ scales) {
     __shared__ int gsum[kMaxGroups];
@@ -197,12 +198,12 @@ __global__ void __launch_bounds__(kThreads) wide_rows_kernel(const float* __rest
     }
     const float* xr = x + (size_t) t * ld;
     float am = 0.0f;
-    for (int i = threadIdx.x; i < K; i += kThreads) am = fmaxf(am, fabsf(xr[i]));
+    for (int i = threadIdx.x; i < K; i += (int) blockDim.x) am = fmaxf(am, fabsf(xr[i]));
     const float scale = wide_scale(block_max(am));
     quant_token<true>([&](int i) { return xr[i]; }, K, scale, t, frag, low, sum, scales, gsum);
 }
 
-__global__ void __launch_bounds__(kThreads) swiglu_wide_kernel(const float* __restrict__ gu, int64_t ld, int64_t T, int n,
+__global__ void __launch_bounds__(kWide) swiglu_wide_kernel(const float* __restrict__ gu, int64_t ld, int64_t T, int n,
                                                                 uint32_t* __restrict__ frag, uint32_t* __restrict__ low,
                                                                 float* __restrict__ sum, float* __restrict__ scales) {
     __shared__ int gsum[kMaxGroups];
@@ -217,14 +218,14 @@ __global__ void __launch_bounds__(kThreads) swiglu_wide_kernel(const float* __re
         return x * (1.0f / (1.0f + expf(-x))) * g[n + i];
     };
     float am = 0.0f;
-    for (int i = threadIdx.x; i < n; i += kThreads) am = fmaxf(am, fabsf(value(i)));
+    for (int i = threadIdx.x; i < n; i += (int) blockDim.x) am = fmaxf(am, fabsf(value(i)));
     const float scale = wide_scale(block_max(am));
     quant_token<true>(value, n, scale, t, frag, low, sum, scales, gsum);
 }
 
 // A card's heads of the attention's output, a block a token: att * sigmoid(gate) into og, and those values rounded to
 // int8 by their largest magnitude.
-__global__ void __launch_bounds__(kThreads) gate_quant_kernel(const float* __restrict__ att, const float* __restrict__ gate,
+__global__ void __launch_bounds__(kWide) gate_quant_kernel(const float* __restrict__ att, const float* __restrict__ gate,
                                                                int64_t ld, int64_t T, int n, float* og,
                                                                uint32_t* __restrict__ frag, float* __restrict__ sum,
                                                                float* __restrict__ scales) {
@@ -238,7 +239,7 @@ __global__ void __launch_bounds__(kThreads) gate_quant_kernel(const float* __res
     const float* g = gate + (size_t) t * ld;
     float* o = og + (size_t) t * n;
     float am = 0.0f;
-    for (int i = threadIdx.x; i < n; i += kThreads) {
+    for (int i = threadIdx.x; i < n; i += (int) blockDim.x) {
         const float v = a[i] * (1.0f / (1.0f + expf(-g[i])));
         o[i] = v;
         am = fmaxf(am, fabsf(v));
@@ -248,7 +249,7 @@ __global__ void __launch_bounds__(kThreads) gate_quant_kernel(const float* __res
 }
 
 // A card's hidden rows of the MLP, a block a token: silu(gate) * up into hh, and those values rounded as gate_quant's.
-__global__ void __launch_bounds__(kThreads) swiglu_quant_kernel(const float* __restrict__ gu, int64_t ld, int64_t T, int n,
+__global__ void __launch_bounds__(kWide) swiglu_quant_kernel(const float* __restrict__ gu, int64_t ld, int64_t T, int n,
                                                                  float* hh, uint32_t* __restrict__ frag,
                                                                  float* __restrict__ sum, float* __restrict__ scales) {
     __shared__ int gsum[kMaxGroups];
@@ -260,7 +261,7 @@ __global__ void __launch_bounds__(kThreads) swiglu_quant_kernel(const float* __r
     const float* g = gu + (size_t) t * ld;
     float* o = hh + (size_t) t * n;
     float am = 0.0f;
-    for (int i = threadIdx.x; i < n; i += kThreads) {
+    for (int i = threadIdx.x; i < n; i += (int) blockDim.x) {
         const float x = g[i];
         const float v = x * (1.0f / (1.0f + expf(-x))) * g[n + i];
         o[i] = v;
@@ -269,6 +270,9 @@ __global__ void __launch_bounds__(kThreads) swiglu_quant_kernel(const float* __r
     const float scale = act_scale(block_max(am));
     quant_token<false>([&](int i) { return o[i]; }, n, scale, t, frag, nullptr, sum, scales, gsum);
 }
+
+// A block's threads for a call of T rows: a window's rows are few blocks, each row's time its block's own.
+unsigned row_threads(int64_t T) { return T <= kRows ? kWide : kThreads; }
 
 void need(bool ok, const char* what) {
     if (!ok) throw std::runtime_error(std::string("muse_glimmer ") + what + ": invalid arguments");
@@ -296,7 +300,7 @@ void residual_norm_quant(float* h, const float* upd, const float* post_gain, flo
 void wide_rows(const float* x, int64_t ld, int64_t T, int64_t K, const Act& act, void* stream) {
     if (T <= 0) return;
     need(K > 0 && K % kWGroup == 0 && K / kWGroup <= kMaxGroups && ld >= K && act.low, "wide_rows");
-    wide_rows_kernel<<<(unsigned) act_tokens(T), kThreads, 0, (cudaStream_t) stream>>>(x, ld, T, (int) K, act.frag, act.low,
+    wide_rows_kernel<<<(unsigned) act_tokens(T), row_threads(T), 0, (cudaStream_t) stream>>>(x, ld, T, (int) K, act.frag, act.low,
                                                                                         act.sum, act.scale);
     check("wide_rows");
 }
@@ -304,7 +308,7 @@ void wide_rows(const float* x, int64_t ld, int64_t T, int64_t K, const Act& act,
 void swiglu_wide(const float* gu, int64_t ld, int64_t T, int64_t n, const Act& act, void* stream) {
     if (T <= 0) return;
     need(n > 0 && n % kWGroup == 0 && n / kWGroup <= kMaxGroups && ld >= 2 * n && act.low, "swiglu_wide");
-    swiglu_wide_kernel<<<(unsigned) act_tokens(T), kThreads, 0, (cudaStream_t) stream>>>(gu, ld, T, (int) n, act.frag, act.low,
+    swiglu_wide_kernel<<<(unsigned) act_tokens(T), row_threads(T), 0, (cudaStream_t) stream>>>(gu, ld, T, (int) n, act.frag, act.low,
                                                                                           act.sum, act.scale);
     check("swiglu_wide");
 }
@@ -313,7 +317,7 @@ void gate_quant(const float* att, const float* gate, int64_t ld, int64_t T, int6
                 void* stream) {
     if (T <= 0) return;
     need(n > 0 && ld >= n && n % kWGroup == 0 && n / kWGroup <= kMaxGroups, "gate_quant");
-    gate_quant_kernel<<<(unsigned) act_tokens(T), kThreads, 0, (cudaStream_t) stream>>>(att, gate, ld, T, (int) n, og, act.frag,
+    gate_quant_kernel<<<(unsigned) act_tokens(T), row_threads(T), 0, (cudaStream_t) stream>>>(att, gate, ld, T, (int) n, og, act.frag,
                                                                                          act.sum, act.scale);
     check("gate_quant");
 }
@@ -321,7 +325,7 @@ void gate_quant(const float* att, const float* gate, int64_t ld, int64_t T, int6
 void swiglu_quant(const float* gu, int64_t ld, int64_t T, int64_t n, float* hh, const Act& act, void* stream) {
     if (T <= 0) return;
     need(n > 0 && ld >= 2 * n && n % kWGroup == 0 && n / kWGroup <= kMaxGroups, "swiglu_quant");
-    swiglu_quant_kernel<<<(unsigned) act_tokens(T), kThreads, 0, (cudaStream_t) stream>>>(gu, ld, T, (int) n, hh, act.frag,
+    swiglu_quant_kernel<<<(unsigned) act_tokens(T), row_threads(T), 0, (cudaStream_t) stream>>>(gu, ld, T, (int) n, hh, act.frag,
                                                                                            act.sum, act.scale);
     check("swiglu_quant");
 }

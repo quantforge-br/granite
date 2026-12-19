@@ -796,6 +796,17 @@ void bench() {
                     time_us([&] { gate_quant(d_att, d_gu, 2 * hf, T, qd, d_og, ao.a, nullptr); }, T > kRows ? 5 : 50));
         std::printf("bench swiglu_quant n=%-5lld T=%-4lld %10.1f us\n", (long long) hf, (long long) T,
                     time_us([&] { swiglu_quant(d_gu, 2 * hf, T, hf, d_hh, ah.a, nullptr); }, T > kRows ? 5 : 50));
+        {
+            const int64_t E = 6656;
+            float *d_h = dev(rnd((size_t) (T * E), -1, 1, 98)), *d_u = dev(rnd((size_t) (T * E), -1, 1, 99));
+            float* d_gain = dev(std::vector<float>((size_t) E, 1.0f));
+            DevAct ae(T, E);
+            std::printf("bench residual_norm_quant E=%-5lld T=%-4lld %10.1f us\n", (long long) E, (long long) T,
+                        time_us([&] { residual_norm_quant(d_h, d_u, d_gain, 1e-5f, d_gain, 1e-5f, T, E, ae.a, nullptr); },
+                                T > kRows ? 5 : 50));
+            for (void* q : {(void*) d_h, (void*) d_u, (void*) d_gain, (void*) ae.a.frag, (void*) ae.a.sum, (void*) ae.a.scale})
+                cudaFree(q);
+        }
         for (void* q : {(void*) d_att, (void*) d_gu, (void*) d_og, (void*) d_hh, (void*) ao.a.frag, (void*) ao.a.sum,
                         (void*) ao.a.scale, (void*) ah.a.frag, (void*) ah.a.sum, (void*) ah.a.scale})
             cudaFree(q);
