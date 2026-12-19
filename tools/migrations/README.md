@@ -18,3 +18,13 @@ is only read: it prints the new one, or writes it to a new file with `-o`.
 ```sh
 python3 tools/migrations/config_v1_to_v2.py granite_config.json -o granite_config.v2.json
 ```
+
+`mistral5_mxfp6.py` writes a migrated Nano pack again with the MXFP8 matrices of its blocks and its head rounded to
+MXFP6: E2M3 codes under a power-of-two scale per 32 values, in the layout `native_mxfp6_mmvq` reads
+([native_mmvq.hpp](../../include/granite/kernels/native_mmvq.hpp)). The rounding loses precision once (about 1.2% of the
+weights' RMS on the Nano Preview); every other tensor and section is copied, and the old file is only read. It needs
+numpy and free disk space for a second copy of the pack.
+
+```sh
+python3 tools/migrations/mistral5_mxfp6.py Nano.granite Nano-MXFP6.granite
+```
