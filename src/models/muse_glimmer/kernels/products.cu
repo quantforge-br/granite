@@ -118,6 +118,88 @@ __global__ void __launch_bounds__(32) fq4_rows_kernel(const uint4* __restrict__ 
     }
 }
 
+constexpr int kChunkTiles = 8;   // row tiles a block of a chunk's product takes, a warp each
+constexpr int kChunkSide = 8;    // blocks a side of the square of blocks that run together
+
+// A chunk's product. A block takes kChunkTiles row tiles, a warp each, for 64 tokens. The tokens' operands of a group
+// reach every warp of the block through shared memory, read once for all of them. The grid's x counts the blocks of a
+// square of kChunkSide row steps by kChunkSide token steps and its y the squares, so the blocks a card runs together
+// share their rows' weights and their tokens' operands: each is read from the card's memory once a square and from the
+// cache by the square's other blocks. A row's sums are fq4_rows_kernel's, in its order.
+__global__ void __launch_bounds__(32 * kChunkTiles) fq4_chunk_kernel(const uint4* __restrict__ wfrag,
+                                                                      const uint2* __restrict__ sfrag,
+                                                                      const uint4* __restrict__ afrag,
+                                                                      const float2* __restrict__ asum,
+                                                                      const float* __restrict__ sa, float* __restrict__ y,
+                                                                      int64_t ld, int K, int64_t T, int64_t tiles,
+                                                                      int squares_x) {
+    constexpr int NT = 8, kStage = NT * 4 * 32;   // a group's operands: [token tile][step][lane]
+    __shared__ uint4 stage[kStage];
+    const int lane = threadIdx.x & 31, gid = lane >> 2, tg = lane & 3;
+    const int G = K / kWGroup, KS = K / 64;
+    const int64_t bx = (int64_t) (blockIdx.y % squares_x) * kChunkSide + blockIdx.x % kChunkSide;
+    const int64_t by = (int64_t) (blockIdx.y / squares_x) * kChunkSide + blockIdx.x / kChunkSide;
+    if (bx * kChunkTiles >= tiles || by * 64 >= T) return;
+    const int64_t rt = bx * kChunkTiles + (threadIdx.x >> 5), tile0 = by * NT;
+    const bool live = rt < tiles;
+    const auto fetch = [&](int g) {
+        for (int n = threadIdx.x; n < kStage; n += 32 * kChunkTiles) {
+            const uint4* from = afrag + ((size_t) (tile0 + (n >> 7)) * KS + 4 * g + ((n >> 5) & 3)) * 32 + (n & 31);
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
+                         :: "r"((uint32_t) __cvta_generic_to_shared(&stage[n])), "l"(from) : "memory");
+        }
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+    float f[NT][4];
+#pragma unroll
+    for (int t = 0; t < NT; ++t) f[t][0] = f[t][1] = f[t][2] = f[t][3] = 0.0f;
+    const uint4* wp = wfrag + (size_t) (live ? rt : 0) * KS * 32 + lane;
+    const uint2* sp = sfrag + (size_t) (live ? rt : 0) * G * 8 + gid;
+    const float2* as = asum + (size_t) tile0 * G * 4 + tg;
+    for (int g = 0; g < G; ++g) {
+        fetch(g);
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        __syncthreads();
+        if (live) {
+            const uint4* ap = stage + lane;
+            uint4 w[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) w[j] = ld_stream(wp + (size_t) (4 * g + j) * 32);
+            const uint2 so = sp[(size_t) g * 8];
+            const float s0 = h2f(so.x & 0xffffu), o0 = h2f(so.x >> 16), s1 = h2f(so.y & 0xffffu), o1 = h2f(so.y >> 16);
+#pragma unroll
+            for (int t = 0; t < NT; ++t) {
+                int ch[4] = {0, 0, 0, 0}, cl[4] = {0, 0, 0, 0};
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const uint4 a = ap[(t * 4 + j) * 32];
+                    mma_u4s4(ch, w[j], a.x, a.y);
+                    mma_u4u4(cl, w[j], a.z, a.w);
+                }
+                const float2 sum = as[((size_t) t * G + g) * 4];
+                f[t][0] = __fmaf_rn(s0, __fmaf_rn(o0, sum.x, (float) (16 * ch[0] + cl[0])), f[t][0]);
+                f[t][1] = __fmaf_rn(s0, __fmaf_rn(o0, sum.y, (float) (16 * ch[1] + cl[1])), f[t][1]);
+                f[t][2] = __fmaf_rn(s1, __fmaf_rn(o1, sum.x, (float) (16 * ch[2] + cl[2])), f[t][2]);
+                f[t][3] = __fmaf_rn(s1, __fmaf_rn(o1, sum.y, (float) (16 * ch[3] + cl[3])), f[t][3]);
+            }
+        }
+        __syncthreads();   // every warp has read this group's operands before the next group's land on them
+    }
+    if (!live) return;
+    const int64_t r0 = rt * 16 + gid;
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+        const int64_t t0 = (tile0 + t) * 8 + 2 * tg;
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+            if (t0 + e >= T) continue;
+            const float a = sa[t0 + e];
+            y[(size_t) (t0 + e) * ld + r0] = f[t][e] * a;
+            y[(size_t) (t0 + e) * ld + r0 + 8] = f[t][2 + e] * a;
+        }
+    }
+}
+
 constexpr int kBfSlices = 16;  // warps a block of bf16_rows: each takes a slice of K
 
 __device__ __forceinline__ void mma_bf16(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
@@ -208,6 +290,14 @@ void fq4_rows(const Fq4& w, const Act& a, int64_t T, float* y, int64_t ld, void*
     const float2* as = reinterpret_cast<const float2*>(a.sum);
     const int64_t stride = ld > 0 ? ld : w.rows;
     const auto run = [&](auto kernel) { kernel<<<grid, 32, 0, st>>>(wf, sf, af, lf, as, a.scale, y, stride, (int) w.K, T, mult, cap); };
+    if (nt == 8 && !lf && cap <= 0.0f) {
+        const int64_t tiles = w.rows / 16, nx = (tiles + kChunkTiles - 1) / kChunkTiles, ny = pad / 64;
+        const int sx = (int) ((nx + kChunkSide - 1) / kChunkSide), sy = (int) ((ny + kChunkSide - 1) / kChunkSide);
+        const dim3 chunk(kChunkSide * kChunkSide, (unsigned) (sx * sy));
+        fq4_chunk_kernel<<<chunk, 32 * kChunkTiles, 0, st>>>(wf, sf, af, as, a.scale, y, stride, (int) w.K, T, tiles, sx);
+        check("fq4_rows");
+        return;
+    }
     if (lf) {
         switch (nt) {
             case 1: run(fq4_rows_kernel<1, true>); break;
