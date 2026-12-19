@@ -302,7 +302,8 @@ void Mistral5Model::place(core::LoadPlan& reads, int file, int reserve) {
         check(cudaSetDevice(cards[i].id));
         size_t free,total;
         check(cudaMemGetInfo(&free,&total));
-        size_t need=800*MiB + std::max(reserve,256)*MiB + ctx_*(672*pack_.geo.sdsa_layers()+4*kChunk);
+        // the session: a prompt chunk's rows, the caches and the indexer's scores of a chunk
+        size_t need=544*MiB + kChunk*MiB + std::max(reserve,256)*MiB + ctx_*(672*pack_.geo.sdsa_layers()+4*kChunk);
         if(!i) need+=encoder.region_bytes();
         if(free<=need) throw std::runtime_error("insufficient space for session and KV");
         budget[i]=free-need;

@@ -46,19 +46,22 @@ const std::vector<bool> kStageWaits{false,false,false,false,false,false,false,fa
 constexpr int kStamps=2048,kDecodeEvery=200,kChunkEvery=16;
 
 struct Experts {
-    float *lat,*hidden,*out;
-    void *xq,*hq,*table;
+    float *lat,*hidden=nullptr,*out;
+    void *xq=nullptr,*hq=nullptr,*table;
     uint16_t *x16,*h16;
     unsigned long long* ptr;
     int *ids,*start,*ng,*dst,*tok;
-    void init(Card& c) {
+    // `q8_1`: a layer's experts are not IQ3_XXS and take the q8_1 kernels' buffers.
+    void init(Card& c,bool q8_1) {
         lat=(float*)c.alloc(kChunk*L*4);
-        hidden=(float*)c.alloc(P*F*4);
         out=(float*)c.alloc(P*L*4);
-        hq=c.alloc(P*F/32*36);
-        xq=c.alloc(kChunk*L/32*36);
+        if(q8_1) {
+            hidden=(float*)c.alloc((size_t)P*F*4);
+            hq=c.alloc((size_t)P*F/32*36);
+            xq=c.alloc(kChunk*L/32*36);
+        }
         x16=(uint16_t*)c.alloc(kChunk*L*2);
-        h16=(uint16_t*)c.alloc(P*F*2);
+        h16=(uint16_t*)c.alloc((size_t)P*F*2);
         table=c.alloc(kExpertTableBytes);
         expert_table(table,c.stream);
         ptr=(unsigned long long*)c.alloc(NE*8);
@@ -354,7 +357,7 @@ public:
         for(int i:{0,1}){lanes[i].c=&m.cards[i];lanes[i].st=m.cards[i].stream;}
         each([&](Lane& l) {
             Card& c=*l.c;
-            l.ex.init(c);
+            l.ex.init(c,std::any_of(m.pack_.experts.begin(),m.pack_.experts.end(),[](const auto& e){return e.gu_type!=kIq3xxs;}));
             l.streams=l.rows(kStreams*E);l.xa=l.rows(E);l.upd=l.rows(E+L);l.routed=l.rows(E);
             l.ff=l.rows(ffw);l.proj=l.rows(projw);l.conv=l.rows(gs.conv_cols());
             l.ab=l.rows(gs.heads*(1+gs.n));l.go=l.rows(gs.out_cols());

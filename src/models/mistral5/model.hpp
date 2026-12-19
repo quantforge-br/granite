@@ -7,7 +7,7 @@
 #include <stdexcept>
 
 namespace granite::models::mistral5 {
-constexpr int kChunk = 256;
+constexpr int kChunk = 1024;   ///< rows of a prompt chunk: its experts' weights are decoded once for all of them
 /// An MXFP8 matrix (type 46) [rows][K] on a card: the card's rows of a matrix split by rows, its columns of one split
 /// by columns.
 struct Mx8 {
