@@ -1498,18 +1498,24 @@ class ProcessEngine:
         """Whether `slot` holds the start of a prompt of `size` tokens (`meet`: what each slot covers of it)."""
         return 0 < meet[slot] < size
 
+    def _send_text(self, head: str, body: bytes) -> None:
+        """A header line and the text it counts, the text's bytes written as they are."""
+        self.proc.stdin.flush()
+        pipe = self.proc.stdin.buffer
+        pipe.write(head.encode("utf-8") + b"\n")
+        pipe.write(body)
+        pipe.flush()
+
     def _hold_prompt(self, ids, embeddings):
         """Hand the engine the prompt once: its text to tokenize, or its ids (a picture's request, a continued one).
         The engine answers at once, whatever it is doing. Returns (handle, tokens)."""
         with self.prompt_lock:                  # the answers come in the order the prompts were sent
             try:
                 if isinstance(ids, PromptText):
-                    body = ids.text
-                    nbytes, spans = ids.byte_layout()
+                    body, spans = ids.encoded()
                     plain = " plain=" + ",".join(f"{a}:{b}" for a, b in spans) if spans else ""
                     with self.wlock:
-                        self.proc.stdin.write(f"PROMPT {nbytes}{plain}\n{body}")
-                        self.proc.stdin.flush()
+                        self._send_text(f"PROMPT {len(body)}{plain}", body)
                 else:
                     self._send("PROMPTI" + (" img" if embeddings else "") + " " + ",".join(str(int(t)) for t in ids))
             except (OSError, AttributeError):
@@ -1623,14 +1629,13 @@ class ProcessEngine:
         head = f"GENI {int(max_new)}{keys} {embeddings}" if embeddings else f"GEN {int(max_new)}{keys}"
         try:
             if text is not None:
-                body = text.text
-                nbytes, spans = text.byte_layout()
+                body, spans = text.encoded()
                 plain = " plain=" + ",".join(f"{a}:{b}" for a, b in spans) if spans else ""
                 clip = " clip=1" if text.clip else ""
-                self.proc.stdin.write(f"GENT {int(max_new)}{keys}{clip} {nbytes}{plain}\n{body}")
+                self._send_text(f"GENT {int(max_new)}{keys}{clip} {len(body)}{plain}", body)
             else:
                 self.proc.stdin.write(f"{head} {','.join(str(int(t)) for t in ids)}\n")
-            self.proc.stdin.flush()
+                self.proc.stdin.flush()
         except OSError:                                  # the pipe is gone: the engine died
             raise self._died() from None
         done = False

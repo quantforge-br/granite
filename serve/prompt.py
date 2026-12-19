@@ -58,14 +58,16 @@ class PromptText:
     def __add__(self, other):
         return self.ids() + list(other)
 
-    def byte_layout(self) -> tuple[int, list[tuple[int, int]]]:
-        """The UTF-8 text's byte count and the plain spans as byte offsets into it, the text encoded once."""
-        at, done, where = 0, 0, {}
+    def encoded(self) -> tuple[bytes, list[tuple[int, int]]]:
+        """The text as UTF-8 and the plain spans as byte offsets into it, from one encoding."""
+        parts, at, done, where = [], 0, 0, {}
         for cut in sorted({c for span in self.plain for c in span}):
-            at += len(self.body[done:cut].encode("utf-8"))
+            parts.append(self.body[done:cut].encode("utf-8"))
+            at += len(parts[-1])
             done = cut
             where[cut] = at
-        return at + len(self.text[done:].encode("utf-8")), [(where[a], where[b]) for a, b in self.plain]
+        parts.append(self.text[done:].encode("utf-8"))
+        return b"".join(parts), [(where[a], where[b]) for a, b in self.plain]
 
     def set_counted(self, n: int, max_new: int) -> None:
         self.n, self.max_new = n, max_new
