@@ -54,11 +54,23 @@ INKLING2_PATTERNS = [
     r"|\s+(?!\S)"
     r"|\s+",
 ]
-PRE_PATTERNS = {"inkling2": INKLING2_PATTERNS}
-PRE_SOURCES = {"inkling2": "GPT4O"}
+# `mistral5` (Mistral 5): the release's Tekken split (llama.cpp's LLAMA_VOCAB_PRE_TYPE_TEKKEN). The cased letter runs
+# of o200k without the contractions, and a digit run in groups of three from its end.
+MISTRAL5_PATTERNS = [
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+    r"|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))"
+    r"|\p{N}{1,2}"
+    r"| ?[^\s\p{L}\p{N}]+[\r\n/]*"
+    r"|\s*[\r\n]+"
+    r"|\s+(?!\S)"
+    r"|\s+",
+]
+PRE_PATTERNS = {"inkling2": INKLING2_PATTERNS, "mistral5": MISTRAL5_PATTERNS}
+PRE_SOURCES = {"inkling2": "GPT4O", "mistral5": "TEKKEN"}
 # pre-tokenizers whose checkpoint sets Hugging Face BPE's ignore_merges: a piece that is a vocabulary entry is that token
 # (llama.cpp sets ignore_merges for the same pre-types)
-IGNORE_MERGES = {"inkling2"}
+IGNORE_MERGES = {"inkling2", "mistral5"}
 
 
 class Tokenizer:
