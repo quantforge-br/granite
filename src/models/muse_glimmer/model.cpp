@@ -1,6 +1,8 @@
 // src/models/muse_glimmer/model.cpp - loads the pack: every tensor is read straight into the card that runs it.
 #include "models/muse_glimmer/model.hpp"
 
+#include "models/muse_glimmer/dflash2.hpp"
+
 #include "granite/core/card_pair.hpp"
 #include "granite/log.hpp"
 
@@ -72,6 +74,57 @@ void MuseModel::trunk(Card& c, core::LoadPlan& reads, int file) {
     c.head = share(c, "output" + card, g.n_vocab / 2, g.n_embd, reads, file);
 }
 
+// The pack's drafter on card `c`, and the other card's half of the vocabulary for its drafts' rows.
+void MuseModel::drafter(Card& c, core::LoadPlan& reads, int file) {
+    const Geometry& g = pack_.geo;
+    const DraftGeometry& d = g.draft;
+    const uint64_t E = (uint64_t) g.n_embd, V = (uint64_t) g.n_vocab, R = (uint64_t) d.rank;
+    const uint64_t G4 = 4 * (E / (uint64_t) d.conv_group);
+    const int64_t Q = (int64_t) d.n_head * kHeadDim, KV = (int64_t) d.n_kv * kHeadDim;
+    auto count = [](const std::vector<uint64_t>& shape) {
+        uint64_t n = 1;
+        for (const uint64_t v : shape) n *= v;
+        return n;
+    };
+    auto f32 = [&](const std::string& name, std::vector<uint64_t> shape) {
+        const uint64_t n = count(shape);
+        return static_cast<const float*>(read(c, name, kTypeF32, n * 4, std::move(shape), reads, file));
+    };
+    auto bf16 = [&](const std::string& name, std::vector<uint64_t> shape) {
+        const uint64_t n = count(shape);
+        return static_cast<const uint16_t*>(read(c, name, kTypeBf16, n * 2, std::move(shape), reads, file));
+    };
+    draft_ = std::make_unique<DraftWeights>();
+    DraftWeights& w = *draft_;
+    for (size_t k = 0; k < d.targets.size(); ++k)
+        w.fc.push_back(share(c, "dflash2.fc." + std::to_string(k), g.n_embd, g.n_embd, reads, file));
+    w.layers.assign((size_t) d.layers, DraftLayer{});
+    for (int l = 0; l < d.layers; ++l) {
+        DraftLayer& L = w.layers[(size_t) l];
+        const std::string b = "dflash2.blk." + std::to_string(l) + ".";
+        L.q = share(c, b + "q", Q, g.n_embd, reads, file);
+        L.k = share(c, b + "k", KV, g.n_embd, reads, file);
+        L.v = share(c, b + "v", KV, g.n_embd, reads, file);
+        L.o = share(c, b + "o", g.n_embd, Q, reads, file);
+        L.ffn_in = share(c, b + "ffn_in", 2 * (int64_t) d.n_ff, g.n_embd, reads, file);
+        L.ffn_out = share(c, b + "ffn_out", g.n_embd, d.n_ff, reads, file);
+        L.attn_conv = bf16(b + "attn_conv", {E, G4});
+        L.ffn_conv = bf16(b + "ffn_conv", {E, G4});
+        L.attn_base = f32(b + "attn_conv.base", {E, 2, 2});
+        L.ffn_base = f32(b + "ffn_conv.base", {E, 2, 2});
+        L.attn_norm = f32(b + "attn_norm", {E});
+        L.ffn_norm = f32(b + "ffn_norm", {E});
+        L.q_norm = f32(b + "q_norm", {(uint64_t) kHeadDim});
+        L.k_norm = f32(b + "k_norm", {(uint64_t) kHeadDim});
+    }
+    w.hidden_norm = f32("dflash2.hidden_norm", {E});
+    w.output_norm = f32("dflash2.output_norm", {E});
+    w.selector = bf16("dflash2.selector", {E, R});
+    w.pred = bf16("dflash2.selector.pred", {R, V});
+    w.succ = bf16("dflash2.selector.succ", {R, V});
+    w.head_peer = share(c, "output.1", g.n_vocab / 2, g.n_embd, reads, file);
+}
+
 uint64_t MuseModel::session_bytes(const Geometry& g, int64_t ctx) {
     const uint64_t E = (uint64_t) g.n_embd, qd = (uint64_t) g.n_head / 2 * kHeadDim, hf = (uint64_t) g.n_ff / 2;
     const uint64_t proj = 2 * qd + 2 * kHeadDim;
@@ -87,9 +140,11 @@ model::Result MuseModel::plan(const model::LoadRequest& req, core::LoadPlan& rea
     std::string err;
     const std::string& path = req.paths.front();
     if (!open_pack(path, pack_, err)) return {model::Status::Error, "muse_glimmer: " + err};
-    if (req.sessions != 1 || req.peer_devices.size() != 1 || req.spec > 1)
-        return {model::Status::Error, "muse_glimmer requires two GPUs, one session, and --spec 0"};
+    if (req.sessions != 1 || req.peer_devices.size() != 1)
+        return {model::Status::Error, "muse_glimmer requires two GPUs and one session"};
     const Geometry& g = pack_.geo;
+    if (req.spec >= 2 && g.draft.layers == 0) return {model::Status::Error, "muse_glimmer: --spec: the pack has no drafter"};
+    spec_ = req.spec >= 2 ? std::min(req.spec, g.draft.block) : 0;
     ctx_ = req.max_context > 0 ? req.max_context : 32768;
     if (ctx_ > g.context_length) return {model::Status::Error, "muse_glimmer: the context exceeds the model's limit"};
     check(cudaGetDevice(&cards[0].id));
@@ -112,10 +167,13 @@ model::Result MuseModel::plan(const model::LoadRequest& req, core::LoadPlan& rea
 
     const int file = reads.file(path);
     constexpr uint64_t MiB = 1 << 20;
-    const uint64_t session = session_bytes(g, ctx_) + (uint64_t) std::max(req.vram_reserve_mib, 256) * MiB;
+    const uint64_t reserve = (uint64_t) std::max(req.vram_reserve_mib, 256) * MiB;
     for (int i : {1, 0}) {
         Card& c = cards[i];
         trunk(c, reads, file);
+        const uint64_t before = c.bytes;
+        if (i == 0 && spec_) drafter(c, reads, file);
+        const uint64_t session = session_bytes(g, ctx_) + (i == 0 && spec_ ? Drafter::session_bytes(g) : 0) + reserve;
         check(cudaSetDevice(c.id));
         size_t free_b = 0, total_b = 0;
         check(cudaMemGetInfo(&free_b, &total_b));
@@ -123,6 +181,11 @@ model::Result MuseModel::plan(const model::LoadRequest& req, core::LoadPlan& rea
             return {model::Status::Error, "muse_glimmer: card " + std::to_string(c.id) + " has " + std::to_string(free_b / MiB) +
                                               " MiB left for " + std::to_string(ctx_) + " positions, which take " +
                                               std::to_string(session / MiB) + " MiB"};
+        if (i == 0 && spec_)
+            log::info("granite muse_glimmer", "drafter: DFlash 2, %d layers over blocks of %d rows reading the model's layers "
+                      "%d .. %d, %llu MiB on the first card",
+                      g.draft.layers, g.draft.block, g.draft.targets.front(), g.draft.targets.back(),
+                      (unsigned long long) ((c.bytes - before) / MiB));
     }
     log::info("granite muse_glimmer", "tensor parallel: %llu + %llu MiB of weights, %llu MiB a card for %lld positions",
               (unsigned long long) (cards[0].bytes / MiB), (unsigned long long) (cards[1].bytes / MiB),

@@ -1,0 +1,301 @@
+// src/models/muse_glimmer/dflash2.cpp - Muse Glimmer's DFlash 2 drafter (see dflash2.hpp). The 4-bit products run on
+// fq4_rows over 16-bit rows; bf16_rows takes the small BF16 projections; attn_qk_prepare rotates the heads and
+// writes the rings, gqa_window_attn reads them; dyn_conv2, row_logprobs and candidate_path are the shared kernels.
+#include "models/muse_glimmer/dflash2.hpp"
+
+#include "granite/kernels/dense_ops.hpp"
+#include "granite/kernels/elementwise.hpp"
+#include "granite/kernels/gqa_attn.hpp"
+#include "granite/kernels/logprobs.hpp"
+#include "granite/log.hpp"
+
+#include <algorithm>
+#include <string>
+
+namespace granite::models::muse_glimmer {
+namespace {
+
+namespace bk = granite::kernels;
+using model::Result;
+using model::Status;
+
+constexpr int kRingExtra = 64;   // a ring's cells past its window: a block's rows and a window's
+
+int64_t ring_cells(const DraftGeometry& d) { return (int64_t) d.window + kRingExtra; }
+
+bk::RopeSpec rope_of(const DraftGeometry& d) {
+    bk::RopeSpec r;
+    r.rot = kHeadDim;
+    r.theta = d.theta;
+    r.scaling.freq_base = d.theta;
+    return r;
+}
+
+size_t act_bytes(int64_t T, int64_t K, bool wide) {
+    return act_frag_bytes(T, K) * (wide ? 2 : 1) + act_sum_bytes(T, K) + (size_t) act_tokens(T) * 4;
+}
+
+}  // namespace
+
+uint64_t Drafter::session_bytes(const Geometry& g) {
+    const DraftGeometry& d = g.draft;
+    const uint64_t E = (uint64_t) g.n_embd, Q = (uint64_t) d.n_head * kHeadDim, KV = (uint64_t) d.n_kv * kHeadDim;
+    const uint64_t F = (uint64_t) d.n_ff, B = (uint64_t) d.block, V = (uint64_t) g.n_vocab;
+    const uint64_t context = (uint64_t) kChunk * (2 * E + 2 * KV + 3) * 4 + act_bytes(kChunk, (int64_t) E, true);
+    const uint64_t rings = (uint64_t) d.layers * 2 * (uint64_t) ring_cells(d) * KV * 2;
+    const uint64_t block = B * (5 * E + 4 * (E / (uint64_t) d.conv_group) + 3 * Q + 2 * KV + 2 * F) * 4 +
+                           bk::gqa_decode_scratch_floats(ring_cells(d), d.block, d.n_head, kHeadDim) * 4 +
+                           act_bytes(d.block, (int64_t) E, true) + act_bytes(d.block, (int64_t) Q, true) +
+                           act_bytes(d.block, (int64_t) F, true) + act_bytes(d.block, (int64_t) E, false);
+    const uint64_t drafts = B * V * 4 + (bk::row_logprobs_scratch_floats(d.block, g.n_vocab) + B * bk::kLogprobStride) * 4 +
+                            B * (uint64_t) d.rank * 4;
+    return context + rings + block + drafts + (1u << 20);
+}
+
+Drafter::Drafter(MuseModel& m)
+    : m_(m), g_(m.pack_.geo), d_(g_.draft), w_(*m.draft_), E_(g_.n_embd), Q_(d_.n_head * kHeadDim), KV_(d_.n_kv * kHeadDim),
+      F_(d_.n_ff), G_(g_.n_embd / d_.conv_group), V_(g_.n_vocab), cap_(ring_cells(d_)) {
+    MuseModel::Card& c = m_.cards[0];
+    const size_t B = (size_t) d_.block, D = B - 1;
+    auto floats = [&](size_t n) { return static_cast<float*>(c.alloc(n * 4)); };
+    auto ints = [&](size_t n) { return static_cast<int32_t*>(c.alloc(n * 4)); };
+    auto act = [&](int64_t T, int64_t K, bool wide) {
+        Act a;
+        a.frag = static_cast<uint32_t*>(c.alloc(act_frag_bytes(T, K)));
+        a.sum = static_cast<float*>(c.alloc(act_sum_bytes(T, K)));
+        a.scale = floats((size_t) act_tokens(T));
+        if (wide) a.low = static_cast<uint32_t*>(c.alloc(act_frag_bytes(T, K)));
+        return a;
+    };
+    const size_t ring_bytes = (size_t) d_.layers * 2 * (size_t) cap_ * (size_t) KV_ * 2;
+    rings_ = static_cast<uint16_t*>(c.alloc(ring_bytes));
+    check(cudaMemset(rings_, 0, ring_bytes));
+    ctx_ = floats((size_t) kChunk * E_);
+    tmp_ = floats((size_t) kChunk * E_);
+    kc_ = floats((size_t) kChunk * KV_);
+    vc_ = floats((size_t) kChunk * KV_);
+    pos_ = ints((size_t) kChunk * 3);
+    act_c_ = act(kChunk, E_, true);
+    meta_ = ints(2 + 3 * B);
+    x_ = floats(B * E_);
+    xn_ = floats(B * E_);
+    u_ = floats(B * E_);
+    out_ = floats(B * E_);
+    dyn_ = floats(B * 4 * G_);
+    mask_x_ = floats(D * E_);
+    q_ = floats(B * Q_);
+    qr_ = floats(B * Q_);
+    kb_ = floats(B * KV_);
+    vb_ = floats(B * KV_);
+    attn_ = floats(B * Q_);
+    att_scr_ = floats(bk::gqa_decode_scratch_floats(cap_, d_.block, d_.n_head, kHeadDim));
+    gu_ = floats(B * 2 * F_);
+    act_e_ = act(d_.block, E_, true);
+    act_o_ = act(d_.block, Q_, true);
+    act_h_ = act(d_.block, F_, true);
+    act_head_ = act(d_.block, E_, false);
+    logits_ = floats(D * V_);
+    lp_ = floats(bk::row_logprobs_scratch_floats((int) D, V_) + D * bk::kLogprobStride);
+    selh_ = floats(D * (size_t) d_.rank);
+    conf_ = floats(B);
+    picks_ = ints(B);
+    ids_ = ints(B);
+    check(cudaMemset(picks_, 0, B * 4));
+    // pinned: the block's words, the drafts and their chances, a forward's positions
+    const size_t words = 2 + 3 * B;
+    check(cudaMallocHost(reinterpret_cast<void**>(&meta_h_), (words + 2 * B + 3 * (size_t) kChunk) * 4));
+    ids_h_ = meta_h_ + words;
+    conf_h_ = reinterpret_cast<float*>(ids_h_ + B);
+    pos_h_ = ids_h_ + 2 * B;
+    graph_.assign((size_t) d_.layers + 1, nullptr);
+}
+
+Drafter::~Drafter() {
+    for (cudaGraphExec_t g : graph_)
+        if (g) cudaGraphExecDestroy(g);
+    if (meta_h_) cudaFreeHost(meta_h_);
+}
+
+int Drafter::slot_of(int l) const {
+    for (size_t k = 0; k < d_.targets.size(); ++k)
+        if (d_.targets[k] == l) return (int) k;
+    return -1;
+}
+
+uint16_t* Drafter::ring(int l, int kv) const {
+    return rings_ + (2 * (size_t) l + (size_t) kv) * (size_t) cap_ * (size_t) KV_;
+}
+
+void Drafter::tap(int slot, const float* h, int rows, cudaStream_t s) {
+    wide_rows(h, E_, rows, E_, act_c_, s);
+    fq4_rows(w_.fc[(size_t) slot], act_c_, rows, slot == 0 ? ctx_ : tmp_, 0, s);
+    if (slot > 0) bk::add_inplace(ctx_, tmp_, (int64_t) rows * E_, s);
+}
+
+void Drafter::commit(int64_t pos0, int rows, cudaStream_t s) {
+    for (int t = 0; t < rows; ++t) pos_h_[3 * t] = pos_h_[3 * t + 1] = pos_h_[3 * t + 2] = (int32_t) (pos0 + t);
+    check(cudaMemcpyAsync(pos_, pos_h_, (size_t) rows * 12, cudaMemcpyHostToDevice, s));
+    const bk::RopeSpec rope = rope_of(d_);
+    bk::rms_norm_rows(ctx_, w_.hidden_norm, tmp_, rows, E_, d_.eps, s);
+    wide_rows(tmp_, E_, rows, E_, act_c_, s);
+    for (int l = 0; l < d_.layers; ++l) {
+        const DraftLayer& L = w_.layers[(size_t) l];
+        fq4_rows(L.k, act_c_, rows, kc_, 0, s);
+        fq4_rows(L.v, act_c_, rows, vc_, 0, s);
+        bk::attn_qk_prepare(nullptr, kc_, vc_, nullptr, L.k_norm, d_.eps, rope, pos_, rows, 0, d_.n_kv, nullptr, ring(l, 0),
+                            ring(l, 1), pos0, s, kHeadDim, false, cap_);
+    }
+}
+
+void Drafter::note(int64_t pos0, int rows) {
+    if (rows <= 0) return;
+    if (pos0 > hi_ || pos0 + rows < lo_) lo_ = pos0;   // a gap or a jump back: the record starts again at this run
+    else lo_ = std::min(lo_, pos0);
+    hi_ = pos0 + rows;
+}
+
+// The rows up to hi_ and a block after them took the cells of the positions a ring's length before them.
+void Drafter::rewind(int64_t pos) {
+    if (hi_ <= pos) return;
+    lo_ = std::min(std::max(lo_, hi_ + d_.block - cap_), pos);
+    hi_ = pos;
+}
+
+void Drafter::forget(int64_t pos) {
+    lo_ = hi_ = pos;
+    pending_ = 0;
+}
+
+// The block's stage k (0 .. layers): the half after the attention of layer k - 1 and its MLP half (k > 0), then the half
+// before the attention of layer k (k < layers) or the drafts (k = layers). Everything a stage reads of the block's anchor
+// and position is on the device (meta_), so a stage is captured once and replayed.
+void Drafter::stage(int k, cudaStream_t s) {
+    const MuseModel::Card& c = m_.cards[0];
+    const int B = d_.block, D = B - 1, group = d_.conv_group;
+    const int64_t G4 = 4 * (int64_t) G_;
+    if (k == 0) {   // the anchor's row, then the mask's
+        check(cudaMemcpyAsync(x_ + E_, mask_x_, (size_t) D * E_ * 4, cudaMemcpyDeviceToDevice, s));
+        embed_rows(c.embd, c.embd_scale, c.embd_offset, meta_, 1, E_, d_.eps, x_, s, false);
+    }
+    if (k > 0) {
+        const DraftLayer& L = w_.layers[(size_t) k - 1];
+        // x += dconv(o attn, the attention half's second kernels)
+        wide_rows(attn_, Q_, B, Q_, act_o_, s);
+        fq4_rows(L.o, act_o_, B, out_, 0, s);
+        bk::dyn_conv2_add(out_, dyn_ + 2 * G_, G4, L.attn_base + 2 * E_, x_, B, E_, group, s);
+        // the MLP half: x += dconv(down(silu(gate u) * up u), its second kernels), u = dconv(norm(x), its first)
+        bk::rms_norm_rows(x_, L.ffn_norm, xn_, B, E_, d_.eps, s);
+        bf16_rows(xn_, E_, B, E_, L.ffn_conv, G4, dyn_, G4, s);
+        bk::dyn_conv2(xn_, dyn_, G4, L.ffn_base, u_, B, E_, group, s);
+        wide_rows(u_, E_, B, E_, act_e_, s);
+        fq4_rows(L.ffn_in, act_e_, B, gu_, 0, s);
+        swiglu_wide(gu_, 2 * (int64_t) F_, B, F_, act_h_, s);
+        fq4_rows(L.ffn_out, act_h_, B, out_, 0, s);
+        bk::dyn_conv2_add(out_, dyn_ + 2 * G_, G4, L.ffn_base + 2 * E_, x_, B, E_, group, s);
+    }
+    if (k < d_.layers) {   // u = dconv(norm(x), the first kernels); q, k, v of u; the block's keys and values to the ring
+        const DraftLayer& L = w_.layers[(size_t) k];
+        bk::rms_norm_rows(x_, L.attn_norm, xn_, B, E_, d_.eps, s);
+        bf16_rows(xn_, E_, B, E_, L.attn_conv, G4, dyn_, G4, s);
+        bk::dyn_conv2(xn_, dyn_, G4, L.attn_base, u_, B, E_, group, s);
+        wide_rows(u_, E_, B, E_, act_e_, s);
+        fq4_rows(L.q, act_e_, B, q_, 0, s);
+        fq4_rows(L.k, act_e_, B, kb_, 0, s);
+        fq4_rows(L.v, act_e_, B, vb_, 0, s);
+        bk::attn_qk_prepare(q_, kb_, vb_, L.q_norm, L.k_norm, d_.eps, rope_of(d_), meta_ + 2, B, d_.n_head, d_.n_kv, qr_,
+                            ring(k, 0), ring(k, 1), 0, s, kHeadDim, false, cap_, meta_ + 1);
+        return;
+    }
+    // the rows after the anchor: the model's head over every token, each row's likeliest; the selector's projection; one path
+    float* xd = x_ + E_;
+    const int64_t half = V_ / 2;
+    bk::rms_norm_rows(xd, w_.output_norm, xn_, D, E_, d_.eps, s);
+    residual_norm_quant(xd, nullptr, nullptr, 0.0f, w_.output_norm, d_.eps, D, E_, act_head_, s);
+    fq4_rows(c.head, act_head_, D, logits_, V_, s);
+    fq4_rows(w_.head_peer, act_head_, D, logits_ + half, V_, s);
+    float* lp_out = lp_ + bk::row_logprobs_scratch_floats(D, V_);
+    bk::row_logprobs(logits_, D, V_, picks_, d_.top_k, lp_out, lp_, s);
+    bf16_rows(xn_, E_, D, E_, w_.selector, d_.rank, selh_, d_.rank, s);
+    bk::candidate_path(lp_out, bk::kLogprobStride, d_.top_k, selh_, w_.pred, w_.succ, d_.rank, meta_, D, ids_, conf_,
+                       bk::CandidateDraw{}, s);
+    check(cudaMemcpyAsync(ids_h_, ids_, (size_t) D * 4, cudaMemcpyDeviceToHost, s));
+    check(cudaMemcpyAsync(conf_h_, conf_, (size_t) D * 4, cudaMemcpyDeviceToHost, s));
+}
+
+// Stage k as a graph: captured the first time, then launched. False when the stream cannot capture (the stage then runs
+// directly, and every later block's stages too).
+bool Drafter::stage_graph(int k, cudaStream_t s) {
+    cudaGraphExec_t& g = graph_[(size_t) k];
+    if (!g) {
+        cudaGraph_t graph = nullptr;
+        if (cudaStreamBeginCapture(s, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        stage(k, s);
+        const cudaError_t ce = cudaStreamEndCapture(s, &graph);
+        const cudaError_t ci = ce == cudaSuccess ? cudaGraphInstantiateWithFlags(&g, graph, 0) : ce;
+        if (graph) cudaGraphDestroy(graph);
+        if (ci != cudaSuccess) {
+            (void) cudaGetLastError();
+            g = nullptr;
+            log::warn("granite muse_glimmer", "drafter: a graph of its block failed (%s); it runs without graphs", cudaGetErrorString(ci));
+            return false;
+        }
+    }
+    return cudaGraphLaunch(g, s) == cudaSuccess;
+}
+
+Result Drafter::begin(int32_t anchor, int64_t pos, int n, cudaStream_t s) try {
+    pending_ = 0;
+    const int B = d_.block, D = B - 1;
+    // the block reads the context before it: the rings must hold the position before the anchor's
+    if (n < 1 || pos < 1 || pos > hi_ || pos - 1 < lo_ || pos + B > INT32_MAX || anchor < 0 || anchor >= V_) return {};
+    const MuseModel::Card& c = m_.cards[0];
+    if (!mask_set_) {   // the mask's rows once
+        for (int t = 0; t < D; ++t) ids_h_[t] = d_.mask_id;
+        check(cudaMemcpyAsync(ids_, ids_h_, (size_t) D * 4, cudaMemcpyHostToDevice, s));
+        embed_rows(c.embd, c.embd_scale, c.embd_offset, ids_, D, E_, d_.eps, mask_x_, s, false);
+        check(cudaStreamSynchronize(s));
+        mask_set_ = true;
+    }
+    meta_h_[0] = anchor;
+    meta_h_[1] = (int32_t) pos;
+    for (int t = 0; t < B; ++t) meta_h_[2 + 3 * t] = meta_h_[3 + 3 * t] = meta_h_[4 + 3 * t] = (int32_t) (pos + t);
+    check(cudaMemcpyAsync(meta_, meta_h_, (size_t) (2 + 3 * B) * 4, cudaMemcpyHostToDevice, s));
+    // the stages captured as graphs; the attention between them runs directly: its window follows the position, and
+    // stops at the first position the rings hold
+    const int64_t window = std::min<int64_t>(d_.window, pos - lo_ + 1);
+    const int64_t first = std::max<int64_t>(0, pos - window + 1);
+    const int64_t cells = std::min(cap_, pos + B - first + kRingExtra);
+    for (int k = 0; k <= d_.layers; ++k) {
+        if (k > 0)
+            bk::gqa_window_attn(qr_, ring(k - 1, 0), ring(k - 1, 1), d_.n_head, d_.n_kv, kHeadDim, pos, B, pos + B, window, cap_,
+                                att_scr_, cells, attn_, s);
+        if (!graphs_ || !stage_graph(k, s)) {
+            graphs_ = false;
+            stage(k, s);
+        }
+    }
+    check(cudaGetLastError());
+    pending_ = std::min(n, D);
+    return {};
+} catch (const std::exception& e) {
+    return {Status::Error, std::string("muse_glimmer: the drafter: ") + e.what()};
+}
+
+Result Drafter::end(int32_t* ids, float* conf, int max_n, int& n, cudaStream_t s) {
+    n = 0;
+    if (pending_ == 0) return {};
+    if (cudaStreamSynchronize(s) != cudaSuccess)
+        return {Status::Error, std::string("muse_glimmer: the drafter: ") + cudaGetErrorString(cudaGetLastError())};
+    n = std::min(pending_, max_n);
+    for (int i = 0; i < n; ++i) {
+        ids[i] = ids_h_[i];
+        conf[i] = conf_h_[i];
+    }
+    pending_ = 0;
+    return {};
+}
+
+}  // namespace granite::models::muse_glimmer

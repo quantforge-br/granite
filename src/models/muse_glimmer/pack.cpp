@@ -1,6 +1,7 @@
 // src/models/muse_glimmer/pack.cpp - reads the Muse Glimmer pack's meta section.
 #include "models/muse_glimmer/pack.hpp"
 
+#include "granite/kernels/logprobs.hpp"
 #include "granite/models/muse_glimmer/kernels.hpp"
 
 namespace granite::models::muse_glimmer {
@@ -67,6 +68,35 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         !(g.rope_base > 1) || !(g.output_mult > 0) || !(g.softcap > 0)) {
         err = path + ": a Muse Glimmer geometry this engine does not run";
         return false;
+    }
+    if (kv->get("muse_glimmer.dflash2.block_count")) {
+        DraftGeometry& d = g.draft;
+        d.layers = (int) num("dflash2.block_count");
+        d.block = (int) num("dflash2.block_size");
+        d.n_ff = (int) num("dflash2.feed_forward_length");
+        d.n_head = (int) num("dflash2.attention.head_count");
+        d.n_kv = (int) num("dflash2.attention.head_count_kv");
+        d.window = (int) num("dflash2.attention.sliding_window");
+        d.eps = (float) num("dflash2.attention.layer_norm_rms_epsilon");
+        d.theta = (float) num("dflash2.rope.freq_base");
+        d.mask_id = (int) num("dflash2.mask_token_id");
+        d.conv_group = (int) num("dflash2.conv_group_size");
+        d.rank = (int) num("dflash2.selector.rank");
+        d.top_k = (int) num("dflash2.selector.top_k");
+        const Json* targets = k("dflash2.target_layers");
+        if (targets && targets->is_array())
+            for (const Json& j : targets->items) d.targets.push_back(j.is_number() ? (int) j.num() : -1);
+        bool ordered = !d.targets.empty() && d.targets.size() <= 8 && d.targets.front() >= 0 && d.targets.back() < g.n_layers;
+        for (size_t i = 1; i < d.targets.size(); ++i) ordered = ordered && d.targets[i] > d.targets[i - 1];
+        // what the drafter's kernels run: a block within a window's rows, heads and widths in whole tiles and groups
+        if (!missing.empty() || !ordered || num("dflash2.attention.key_length") != kHeadDim || d.layers < 1 || d.layers > 15 ||
+            d.block < 2 || d.block > kRows || d.n_kv < 1 || d.n_head < d.n_kv || d.n_head % d.n_kv ||
+            (d.n_head * kHeadDim) % kWGroup || (d.n_kv * kHeadDim) % 64 || d.n_ff <= 0 || d.n_ff % kWGroup || d.n_ff > 32768 ||
+            d.window < 1 || d.window > 8192 || !(d.eps > 0) || !(d.theta > 1) || d.mask_id < 0 || d.mask_id >= g.n_vocab ||
+            d.conv_group < 1 || g.n_embd % d.conv_group || (g.n_embd / d.conv_group) % 4 || d.rank < 1 || d.rank % 16 || d.top_k < 1 || d.top_k > kernels::kLogprobMaxTop) {
+            err = path + ": a DFlash 2 drafter this engine does not run" + (missing.empty() ? "" : " (meta.gguf_kv lacks " + missing + ")");
+            return false;
+        }
     }
     const core::ModelFile::Section* sec = p.file.find("gguf");
     for (const auto& [name, t] : tj->members) {

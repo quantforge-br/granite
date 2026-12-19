@@ -27,6 +27,24 @@ struct LayerWeights {
     int state = 0;   ///< the layer's index among the window layers, or among the global ones
 };
 
+/// A layer of the pack's drafter: its projections whole, each convolution's kernel projection (BF16 [4 groups][n_embd])
+/// and base kernels ([2][2][n_embd]: the half before the products and the half after, two taps each), its norms.
+struct DraftLayer {
+    Fq4 q, k, v, o, ffn_in, ffn_out;
+    const uint16_t *attn_conv = nullptr, *ffn_conv = nullptr;
+    const float *attn_base = nullptr, *ffn_base = nullptr;
+    const float *attn_norm = nullptr, *ffn_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr;
+};
+
+/// The drafter on the first card, with the second card's half of the vocabulary beside the first's.
+struct DraftWeights {
+    std::vector<Fq4> fc;   ///< the feature projection's columns, a share per target layer
+    std::vector<DraftLayer> layers;
+    const float *hidden_norm = nullptr, *output_norm = nullptr;
+    const uint16_t *selector = nullptr, *pred = nullptr, *succ = nullptr;   ///< BF16 [rank][n_embd], [n_vocab][rank] twice
+    Fq4 head_peer;
+};
+
 class MuseModel final : public model::LoadedModel {
 public:
     ~MuseModel() override;
@@ -55,6 +73,8 @@ public:
     model::ModelDesc desc_;
     bool tp_check_ = false;
     int64_t ctx_ = 0;
+    std::unique_ptr<DraftWeights> draft_;   ///< a start that drafts
+    int spec_ = 0;                          ///< the rows a window of its drafts may hold
 
     /// What a session allocates on a card for `ctx` positions.
     static uint64_t session_bytes(const Geometry& g, int64_t ctx);
@@ -64,6 +84,7 @@ private:
                int file);
     Fq4 share(Card& c, const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file);
     void trunk(Card& c, core::LoadPlan& reads, int file);
+    void drafter(Card& c, core::LoadPlan& reads, int file);
 };
 
 inline void check(cudaError_t status) {

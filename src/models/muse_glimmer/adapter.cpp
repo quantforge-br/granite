@@ -56,8 +56,16 @@ public:
     bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int&) const override {
         return a != "--drafter" && model::parse_draft_flag(a, args, o);
     }
+    // the pack's drafter makes a whole block unless --spec caps the window or turns it off
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
-        if (!o.spec_given) o.spec = 0;
+        Pack p;
+        std::string err;
+        const int block = !o.model.empty() && open_pack(o.model, p, err) ? p.geo.draft.block : 0;
+        if (!o.spec_given) o.spec = block;
+        if (o.spec >= 2 && block == 0) {
+            granite::log::error("granite muse_glimmer", "--spec %d: the pack has no drafter", o.spec);
+            return 2;
+        }
         return std::nullopt;
     }
     // <|eot|> ends a turn (<|eom|> only a message of it), <|start|> opens a message and the word after it names who

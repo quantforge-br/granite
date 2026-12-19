@@ -10,6 +10,10 @@
 // A card keeps its own head of the attention's state. A window layer's keys and values are a ring of the last positions,
 // which a checkpoint carries (running_state); a global layer's are 4-bit cells by position (save_cells). The rings hold
 // more positions than a window reads, so the rows of the last windows can be dropped and read again.
+//
+// A start that drafts keeps the pack's drafter on the first card (dflash2.hpp): a forward leaves it the residual's rows
+// after the layers it reads, a decode window all of its rows and a prompt the last ones a drafter's window reaches.
+#include "models/muse_glimmer/dflash2.hpp"
 #include "models/muse_glimmer/model.hpp"
 
 #include "granite/core/card_pair.hpp"
@@ -33,9 +37,10 @@ using Card = MuseModel::Card;
 
 // --profile: the stages a forward's stamps close on each card. A wait stage holds the time a card's stream stands still
 // for the other card.
-enum Stage { kEmbed, kAttnIn, kAttend, kAttnOut, kFfnIn, kFfnOut, kNorm, kExchange, kHead, kStages };
-const std::vector<std::string> kStageNames{"embed", "attn-in", "attend", "attn-out", "ffn-in", "ffn-out", "norm", "exchange", "head"};
-const std::vector<bool> kStageWaits{false, false, false, false, false, false, false, true, false};
+enum Stage { kEmbed, kAttnIn, kAttend, kAttnOut, kFfnIn, kFfnOut, kNorm, kExchange, kHead, kContext, kStages };
+const std::vector<std::string> kStageNames{"embed", "attn-in", "attend", "attn-out", "ffn-in", "ffn-out", "norm", "exchange", "head",
+                                           "draft-context"};
+const std::vector<bool> kStageWaits{false, false, false, false, false, false, false, true, false, false};
 constexpr int kStamps = 2048, kDecodeEvery = 200, kChunkEvery = 16;
 constexpr int kCellFormat = 560;   // a parked conversation's cells: a card's kKvCell bytes a global layer, by position
 
@@ -73,6 +78,8 @@ class Session final : public model::ModelSession {
     int64_t hw = 0;    // the rings have been written up to here: a position they hold the window of is not below hw - slack
     bk::SamplerParams sampling;
     bool biased = false;
+    std::unique_ptr<Drafter> draft;   // a start that drafts
+    int64_t tap_from = 0;             // the drafter reads a forward's rows from this position on
     std::vector<uint8_t> seen[2];   // --diag-tp-check: a card's bytes read back
     core::StageClock clocks[2];     // decode windows, prompt chunks
     core::StageClock* clock = nullptr;
@@ -149,6 +156,16 @@ class Session final : public model::ModelSession {
         residual_norm_quant(l.h, l.upd, w.ffn_post_norm, g.post_eps, next, g.rms_eps, n, E, l.act_e, l.st);
         mark(l, kNorm);
     }
+    // The drafter's read of the residual after layer k, the first card's (its device current): the forward's rows from
+    // tap_from on, and after the last layer it reads their keys and values.
+    void tap(int k, int n) {
+        const int slot = draft->slot_of(k);
+        const int first = (int) std::clamp<int64_t>(tap_from - at, 0, n);
+        if (slot < 0 || first == n) return;
+        draft->tap(slot, a.h + (size_t) first * E, n - first, a.st);
+        if (slot == draft->slots() - 1) draft->commit(at + first, n - first, a.st);
+        mark(a, kContext);
+    }
     // `n` rows at the session's position; with `head`, the logits of every row of the window (n <= kRows).
     void forward(const int32_t* ids, int n, bool head) {
         clock = clocks[n > kRows].on() ? &clocks[n > kRows] : nullptr;
@@ -164,6 +181,7 @@ class Session final : public model::ModelSession {
         for (int k = 0; k < g.n_layers; ++k) {
             each([&](Lane& l) { attention(l, k, n); });
             each([&](Lane& l) { mlp(l, k, n); });
+            if (draft) tap(k, n);
         }
         // the second card's half of the vocabulary lands in the first card's logits before the first card's stream ends
         const int64_t half = V / 2;
@@ -179,6 +197,7 @@ class Session final : public model::ModelSession {
                 }
                 mark(l, kHead);
             });
+        if (const int64_t from = std::max(tap_from, at); draft && from < at + n) draft->note(from, (int) (at + n - from));
         at += n;
         hw = std::max(hw, at);
         each([&](Lane& l) { check(cudaStreamSynchronize(l.st)); });
@@ -213,6 +232,7 @@ class Session final : public model::ModelSession {
         if (p == 0) at = hw = 0;
         if (p < at && held(p)) at = p;
         if (at != p) return {Status::Refused, "restore the session's state before changing position"};
+        if (draft) draft->rewind(p);
         return {};
     }
     float* row(int r) const { return logits + (size_t) r * (size_t) V; }
@@ -270,6 +290,7 @@ public:
         mask = floats((size_t) V);
         lp = floats(bk::row_logprobs_scratch_floats(kRows, V) + (size_t) kRows * bk::kLogprobStride);
         picks = static_cast<int*>(a.c->alloc((size_t) kRows * 4));
+        if (m.draft_) draft = std::make_unique<Drafter>(m);
         if (core::diagnostics().profile)
             for (core::StageClock& c : clocks)
                 if (!c.init({devices[0], devices[1]}, kStageNames, kStageWaits, kStamps, err)) throw std::runtime_error(err);
@@ -280,15 +301,28 @@ public:
     }
 
     int prompt_tail_rows() const override { return kRows; }
-    // no drafter: the windows the prompt-lookup drafts fill
-    int max_window() const override { return kRows; }
+    // the drafter's block capped by --spec; without one, the windows the prompt-lookup drafts fill
+    int max_window() const override { return draft ? std::clamp(m.spec_, 1, kRows) : kRows; }
     bool copy_drafts() const override { return true; }
+    Result draft_begin(int32_t anchor, int64_t pos, int n) override try {
+        if (!draft) return {Status::NotImplemented, "this start has no drafter"};
+        check(cudaSetDevice(a.c->id));
+        return draft->begin(anchor, pos, n, st);
+    } catch (const std::exception& e) {
+        return {Status::Error, e.what()};
+    }
+    Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed&) override {
+        n = 0;
+        if (!draft) return {Status::NotImplemented, "this start has no drafter"};
+        return draft->end(ids, conf, max_n, n, st);
+    }
     bool takes_guess() const override { return true; }
     bool reads_ahead() const override { return true; }
     bool goes_back_to(int64_t p) const override { return p == at || (p >= 0 && p < at && held(p)); }
 
     Result prefill_chunk(const model::PrefillRequest& r) override try {
         if (Result z = begin(r.tokens, r.n_tokens, r.pos); !z.ok()) return z;
+        tap_from = r.pos + r.n_tokens - g.draft.window;   // the positions a block after the prompt can reach
         for (int i = 0; i < r.n_tokens; i += kChunk) {
             const int n = std::min(kChunk, r.n_tokens - i);
             forward(r.tokens + i, n, false);
@@ -303,6 +337,7 @@ public:
     Result decode_window(const model::DecodeRequest& r) override try {
         if (r.ahead && r.n_tokens > kRows) return {Status::Refused, "more rows read ahead than a window holds"};
         if (Result z = begin(r.tokens, r.n_tokens, r.pos); !z.ok()) return z;
+        tap_from = 0;
         heads = 0;
         for (int i = 0; i < r.n_tokens; i += kRows) {
             const int n = std::min(kRows, r.n_tokens - i);
@@ -401,6 +436,7 @@ public:
         at = p;
         hw = p + slack;
         heads = 0;
+        if (draft) draft->forget(p);
         return {};
     }
     size_t cells_bytes(int64_t p) const override { return 2 * (size_t) p * cell_stride; }

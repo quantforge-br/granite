@@ -1,0 +1,99 @@
+// src/models/muse_glimmer/dflash2.hpp - Muse Glimmer's DFlash 2 drafter (the pack's dflash2.* tensors) on the first card:
+// layers over a block of the anchor and mask rows, which read context keys and values made from the model's residual
+// after some of its layers, then the model's head and a candidate selector that walks one path through each row's
+// likeliest tokens. The reference is vLLM's qwen3_dflash2 model.
+//
+//   context   position p's features f = sum over slots k of fc_k h_k, h_k the residual's row after the slot's layer.
+//             c = rms(f) * hidden_norm; in layer l: key = rope(rms_head(k_l c) * k_norm_l, p), value = v_l c, into the
+//             layer's ring at cell p % cap.
+//   block     the anchor (the model's pick, not yet run) at position p, rows p .. p + block - 1: the anchor's embedding
+//             row as the model holds it (not normed), then the mask token's. Each layer, around its attention and again
+//             around its MLP: y = rms(x) * norm; d = conv y (four groups-wide columns a row);
+//             u = dconv(y, d[0 : 2g], base[0]); the half's products of u; x += dconv(out, d[2g : 4g], base[1]), with
+//             dconv(z, e, b)[t] = (b0 + e0[t]) z[t] + (b1 + e1[t]) z[t - 1] by channel group (z[-1] = 0). The attention:
+//             q, k and v, q and k normed per head and rotated; the block's keys and values go to the ring; row t attends
+//             positions [p + t - window + 1, p + block): the context and the whole block. The MLP: down(silu(gate) * up).
+//   drafts    the rows after the anchor: h = rms(x) * norm; the model's head over every token, each row's likeliest
+//             with their log probabilities; s = selector h; candidate_path walks one token a row from the anchor, each
+//             candidate scored by its log probability plus pred[prev] . s[row] * succ[cand].
+//
+// Numerics: the drafter's 4-bit projections were trained over floating point rows, so their inputs are rounded to 16
+// bits (wide_rows) and the products are exact from there; the kernel projections and the selector's are BF16 over fp32
+// rows; the head reads int8 rows as it does for the model; norms, convolutions and attention are fp32 over FP16 rings.
+// A draft only changes the speed: the model verifies every row.
+#pragma once
+
+#include "models/muse_glimmer/model.hpp"
+
+#include <cstdint>
+#include <vector>
+
+namespace granite::models::muse_glimmer {
+
+/// What a session holds of the drafter: the rings of the context's keys and values, the block's rows. Every call runs
+/// with the first card's device current.
+class Drafter {
+public:
+    explicit Drafter(MuseModel& m);
+    ~Drafter();
+    Drafter(const Drafter&) = delete;
+    Drafter& operator=(const Drafter&) = delete;
+
+    /// The device bytes a session's drafter takes.
+    static uint64_t session_bytes(const Geometry& g);
+
+    /// The rows a block holds: the anchor and its drafts.
+    int block() const { return d_.block; }
+    /// The slot the residual after layer `l` fills, or -1.
+    int slot_of(int l) const;
+    int slots() const { return (int) d_.targets.size(); }
+    /// `rows` rows of the residual after a slot's layer (n_embd floats apart) into the rows' features. A forward's
+    /// slots come in order, each over the same rows; commit() follows the last.
+    void tap(int slot, const float* h, int rows, cudaStream_t s);
+    /// The tapped rows' keys and values into the rings, the first row at position pos0.
+    void commit(int64_t pos0, int rows, cudaStream_t s);
+    /// The host's record of the same rows.
+    void note(int64_t pos0, int rows);
+    /// The record ends at `pos`: the session went back there.
+    void rewind(int64_t pos);
+    /// The record starts again at `pos`: the session took another conversation's state, which keeps no rings.
+    void forget(int64_t pos);
+
+    /// Queues the block after `anchor` at position `pos` when the rings hold the context before it (n drafts wanted).
+    model::Result begin(int32_t anchor, int64_t pos, int n, cudaStream_t s);
+    /// The block's drafts and each one's chance, at most `max_n`, once `s` has run.
+    model::Result end(int32_t* ids, float* conf, int max_n, int& n, cudaStream_t s);
+
+private:
+    void stage(int k, cudaStream_t s);
+    bool stage_graph(int k, cudaStream_t s);
+    uint16_t* ring(int l, int kv) const;
+
+    MuseModel& m_;
+    const Geometry& g_;
+    const DraftGeometry& d_;
+    const DraftWeights& w_;
+    const int E_, Q_, KV_, F_, G_, V_;
+    int64_t cap_ = 0;
+    uint16_t* rings_ = nullptr;   ///< fp16 [layers][key, value][cap][kv heads][128]
+    // the context of a forward's rows
+    float *ctx_ = nullptr, *tmp_ = nullptr, *kc_ = nullptr, *vc_ = nullptr;
+    int32_t* pos_ = nullptr;
+    Act act_c_;
+    // the block
+    int32_t* meta_ = nullptr;     ///< the anchor, the block's first position, its rows' positions [block][3]
+    float *x_ = nullptr, *xn_ = nullptr, *u_ = nullptr, *out_ = nullptr, *dyn_ = nullptr, *mask_x_ = nullptr;
+    float *q_ = nullptr, *qr_ = nullptr, *kb_ = nullptr, *vb_ = nullptr, *attn_ = nullptr, *att_scr_ = nullptr, *gu_ = nullptr;
+    Act act_e_, act_o_, act_h_, act_head_;
+    // the drafts
+    float *logits_ = nullptr, *lp_ = nullptr, *selh_ = nullptr, *conf_ = nullptr;
+    int32_t *picks_ = nullptr, *ids_ = nullptr;
+    int32_t *meta_h_ = nullptr, *ids_h_ = nullptr, *pos_h_ = nullptr;   ///< pinned
+    float* conf_h_ = nullptr;
+    std::vector<cudaGraphExec_t> graph_;
+    bool graphs_ = true, mask_set_ = false;
+    int64_t lo_ = 0, hi_ = 0;     ///< positions [lo_, hi_) have their context in the rings
+    int pending_ = 0;             ///< drafts of the block in flight
+};
+
+}  // namespace granite::models::muse_glimmer

@@ -11,9 +11,18 @@
 
 namespace granite::models::muse_glimmer {
 
-/// The pack's tensor types: ggml's F32 and F16, a card's share of a projection as the tensor cores take it (its codes,
-/// and its scales and offsets), and the embedding's codes row by row.
-constexpr int kTypeF32 = 0, kTypeF16 = 1, kTypeFragCodes = 1010, kTypeFragScales = 1011, kTypeRowCodes = 1012;
+/// The pack's tensor types: ggml's F32, F16 and BF16, a card's share of a projection as the tensor cores take it (its
+/// codes, and its scales and offsets), and the embedding's codes row by row.
+constexpr int kTypeF32 = 0, kTypeF16 = 1, kTypeBf16 = 30, kTypeFragCodes = 1010, kTypeFragScales = 1011, kTypeRowCodes = 1012;
+
+/// The pack's DFlash 2 drafter (its dflash2.* tensors); `layers` 0: the pack has none. Its width, its vocabulary and
+/// its heads' width are the model's.
+struct DraftGeometry {
+    int layers = 0, block = 0, n_ff = 0, n_head = 0, n_kv = 0, window = 0, mask_id = 0;
+    int conv_group = 0, rank = 0, top_k = 0;
+    float eps = 1e-5f, theta = 0.f;
+    std::vector<int> targets;   ///< the model's layers whose output rows it reads, in order
+};
 
 struct Geometry {
     int n_layers = 0, n_embd = 0, n_ff = 0, n_vocab = 0;
@@ -22,6 +31,7 @@ struct Geometry {
     float rms_eps = 1e-5f, post_eps = 1e-8f, qk_scale = 1.f, rope_base = 0.f;
     float output_mult = 1.f, softcap = 0.f;
     std::vector<bool> sliding;   ///< per layer: a sliding window with rotary positions; else every position, none
+    DraftGeometry draft;
 
     int window_layers() const {
         int n = 0;
