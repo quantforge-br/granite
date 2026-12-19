@@ -9,8 +9,8 @@
 //
 // One warp takes a tile of 16 rows through every group for a block of tokens: a group's four weight loads go out
 // together and stay in registers for all the block's token tiles. The weights are read once a block of tokens, in the
-// pack's order (a lane's 16 bytes are its operand); a tile's blocks of tokens run side by side and share its weights in
-// the cache. Each output sums its groups in order, so it does not depend on the tokens beside it.
+// pack's order (a lane's 16 bytes are its operand); the row tiles of one block of tokens run side by side and share the
+// tokens' operands in the cache. Each output sums its groups in order, so it does not depend on the tokens beside it.
 #include "granite/models/muse_glimmer/kernels.hpp"
 
 #include <cuda_fp16.h>
@@ -46,8 +46,9 @@ __device__ __forceinline__ void mma_u4u4(int (&c)[4], const uint4& a, unsigned b
 }
 __device__ __forceinline__ float h2f(unsigned bits) { return __half2float(__ushort_as_half((unsigned short) bits)); }
 
-// Block (x, y): row tile y for tokens 8 NT x .. 8 NT (x + 1). Lane 4 g + t holds rows g and g + 8 of the tile for the
-// tokens 2 t and 2 t + 1 of each token tile.
+// Block (x, y): row tile x for tokens 8 NT y .. 8 NT (y + 1), so the blocks that follow one another share their
+// tokens' operands and walk the weights. Lane 4 g + t holds rows g and g + 8 of the tile for the tokens 2 t and 2 t + 1
+// of each token tile.
 template <int NT>
 __global__ void __launch_bounds__(32) fq4_rows_kernel(const uint4* __restrict__ wfrag, const uint2* __restrict__ sfrag,
                                                        const uint4* __restrict__ afrag, const float2* __restrict__ asum,
@@ -55,7 +56,7 @@ __global__ void __launch_bounds__(32) fq4_rows_kernel(const uint4* __restrict__ 
                                                        int K, int64_t T, float mult, float cap) {
     const int lane = threadIdx.x, gid = lane >> 2, tg = lane & 3;
     const int G = K / kWGroup, KS = K / 64;
-    const int64_t rt = blockIdx.y, tile0 = (int64_t) blockIdx.x * NT;
+    const int64_t rt = blockIdx.x, tile0 = (int64_t) blockIdx.y * NT;
     float f[NT][4];
 #pragma unroll
     for (int t = 0; t < NT; ++t) f[t][0] = f[t][1] = f[t][2] = f[t][3] = 0.0f;
@@ -108,11 +109,11 @@ __global__ void __launch_bounds__(32) fq4_rows_kernel(const uint4* __restrict__ 
 
 void fq4_rows(const Fq4& w, const Act& a, int64_t T, float* y, int64_t ld, void* stream, float mult, float cap) {
     if (T <= 0) return;
-    if (!w.w || !w.s || w.rows <= 0 || w.rows % 16 || w.K <= 0 || w.K % kWGroup || w.rows / 16 > 65535)
+    if (!w.w || !w.s || w.rows <= 0 || w.rows % 16 || w.K <= 0 || w.K % kWGroup)
         throw std::runtime_error("muse_glimmer fq4_rows: a share that is not whole 16-row tiles and 256-column groups");
     const int64_t pad = act_tokens(T);
     const int nt = pad <= 32 ? (int) (pad / 8) : 8;
-    const dim3 grid((unsigned) (pad / (8 * nt)), (unsigned) (w.rows / 16));
+    const dim3 grid((unsigned) (w.rows / 16), (unsigned) (pad / (8 * nt)));
     const cudaStream_t st = (cudaStream_t) stream;
     const uint4* wf = reinterpret_cast<const uint4*>(w.w);
     const uint2* sf = reinterpret_cast<const uint2*>(w.s);
