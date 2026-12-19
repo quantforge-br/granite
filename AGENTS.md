@@ -1,12 +1,28 @@
 # AGENTS.md
 
-granite is a local inference engine for Inkling 2 Mini on NVIDIA RTX 30-series Ampere GPUs (sm_86), on Linux, forked from Basalt. The model runs on one RTX 3090, its least routed experts in RAM when the context leaves no room for them, or tensor parallel on two alike cards with peer-to-peer access. The C++/CUDA engine is in `src/` and `include/`, the model's own code under `src/models/inkling2`, and the Python server with an OpenAI- and Anthropic-compatible API is in `serve/`.
+Granite is a local inference engine forked from Basalt. Specialize inference for the exact model, weight quantization and hardware in use. The goal is to maximize end-to-end performance while preserving correctness and model quality.
+
+## Current support scope
+
+Maintain these models:
+
+- **Qwen4-35B-A3B GSQ-RCO IQ3_S** (`qwen4exp`). Both the base and Uncensored profiles use this quantization. The [hybrid pack](docs/models/qwen4exp.md#gsq-rco-iq3_s) pairs mixed IQ expert weights with a Q8_0 n-gram table.
+- **NemoChonk Nano 95B A7B** (`mistral5`), the Mistral 5 pack with its routed experts in tensor parallel.
+- **Muse Glimmer 1.5 30B INT4** (`muse_glimmer`). The pack keeps the release's trained recipe bit for bit: 4-bit weights in groups of 256, int8 activations per token and a 4-bit KV cache on the global layers.
+
+The target is one Linux workstation with **two NVIDIA GeForce RTX 3090s** (Ampere `sm_86`, 24 GiB of VRAM each), an **AMD Ryzen 9 9950X3D** and **64 GB of system RAM**. The GPUs run in tensor parallel (TP2) over PCIe with peer-to-peer access and no NVLink.
+
+Tune kernels, the placement of weights across both GPUs and host RAM, and speculative decoding for these packs on this machine. Measure prefill and decode, compare quality with the same weights and report any regressions.
+
+Other models and quantizations are outside the maintenance scope, even if the build still includes them. Do not add support for them or constrain a target's fast path to preserve their compatibility unless the operator explicitly expands the scope.
+
+Keep model-specific C++/CUDA code in `src/models/<arch>/` and shared primitives in `src/` and `include/`. The Python server in `serve/` provides the OpenAI and Anthropic APIs.
 
 ## Rules
 
-[CONTRIBUTING.md](CONTRIBUTING.md) is the project's rulebook and applies to agents in full: scope, platform and model layering, one fast path, what every change must include, benchmark hygiene, commits and docs. The rules below are only for agents.
+Follow [CONTRIBUTING.md](CONTRIBUTING.md) within the scope above. Its rules cover platform and model layering, one fast path, change requirements, benchmark hygiene, commits and docs. The rules below are only for agents.
 
-- **Design the end state first.** Before writing code, design the architecture properly and read similar code. If a model already implements the feature, reuse that logic or make it shared. Do not propose features or improvements before testing them and checking the architecture.
+- **Design the end state first.** Read similar code and plan the architecture before writing code. Reuse existing primitives where they fit the target. Do not propose features or improvements before testing them and checking the architecture.
 - **Flag odd numbers.** Sanity-check every result before reporting it (size against speed, run-to-run spread, earlier numbers) and report anything odd with its suspected cause.
 - **Read before answering.** Check the code, docs and existing results before stating a fact about granite.
 - **No amends, no force-pushes.** Always make new commits.
