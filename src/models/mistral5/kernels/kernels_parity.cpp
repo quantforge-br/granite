@@ -6,10 +6,11 @@
 //      gdp_gate_norm
 //   3. the sparse MQA: kv_store (FP8, int8) and sdsa_attend over the stored rows; idx_prepare, idx_scores, idx_topk
 //   4. the vision glue: v_qkv_rope, v_softmax_bf16, v_unfold2, v_swiglu
-//   5. the MXFP8 product (granite/kernels/native_mmvq.hpp): against the host, a column alone against the same column
-//      among others and a row range against the whole matrix (bitwise), the output stride
-//   6. the routed experts: expert_rows against the host's dequantized IQ3_XXS rows, an entry alone against the same
-//      entry in its group (bitwise)
+//   5. the MXFP8, MXFP6 and BF16 products (granite/kernels/native_mmvq.hpp): against the host, a column alone against
+//      the same column among others and a row range against the whole matrix (bitwise), the output stride, MXFP6 rows
+//      against MXFP8 rows of the same values (bitwise)
+//   6. the routed experts: their plan (moe_plan) of a window and of a chunk against the host; expert_rows against the
+//      host's dequantized IQ3_XXS rows, an entry alone against the same entry in its group (bitwise)
 #include "granite/models/mistral5/kernels.hpp"
 #include "granite/kernels/expert_plan.hpp"
 #include "granite/kernels/native_mmvq.hpp"
