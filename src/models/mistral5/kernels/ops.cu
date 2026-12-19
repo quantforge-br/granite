@@ -371,67 +371,75 @@ __global__ void __launch_bounds__(kGdpK) gdp_conv_prep_segs_kernel(const float* 
 }
 
 // The inputs of one row for one (head, value row) warp, in registers.
-template <int N>
-struct ScanRow {
-    float k[N][4], q[4], v[N], beta[N], decay;
-};
 
-template <int N>
-__device__ __forceinline__ void scan_load(ScanRow<N>& x, const float* __restrict__ cr, const float* __restrict__ abr, int heads,
-                                          int h, int v, int lane) {
-    const int qc = heads * kGdpK, kc = heads * N * kGdpK;
-#pragma unroll
-    for (int i = 0; i < 4; ++i) x.q[i] = cr[(size_t) h * kGdpK + lane + 32 * i];
-#pragma unroll
-    for (int j = 0; j < N; ++j) {
-#pragma unroll
-        for (int i = 0; i < 4; ++i) x.k[j][i] = cr[qc + ((size_t) h * N + j) * kGdpK + lane + 32 * i];
-        x.v[j] = cr[qc + kc + ((size_t) h * N + j) * kGdpV + v];
-        x.beta[j] = abr[heads + h * N + j];
-    }
-    x.decay = abr[h];
-}
-
-// A warp per (head, value row): the row of the state in registers (4 values a lane), the rows of the call in order, the
-// next row's inputs loaded while this one runs.
+// A warp per (head, value row): the row of the state in registers (4 values a lane), the rows of the call in order. A
+// block's warps share a head, so its records are read once for all of them: each warp stages one of the next kScanWarps
+// rows in the block's memory, a lane's four values of q and of every step's k side by side (one load a vector a row),
+// then every warp's v, the steps' betas and the decay.
 constexpr int kScanWarps = 8;
 template <int N>
 __device__ __forceinline__ void scan_rows(const float* __restrict__ conv, const float* __restrict__ ab, int64_t ld_ab,
                                           const float* __restrict__ state, float* __restrict__ state_out, int rows, int heads,
                                           float* __restrict__ out) {
-    const int lane = threadIdx.x & 31;
-    const int gw = blockIdx.x * kScanWarps + (threadIdx.x >> 5);   // head * kGdpV + v
+    constexpr int kVec = (1 + N) * 32, kRec = kVec + kScanWarps + 2;   // float4s: q and k; a warp's v; betas; the decay
+    __shared__ float4 s_rec[kScanWarps][kRec];
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    const int gw = blockIdx.x * kScanWarps + w;   // head * kGdpV + v
     if (gw >= heads * kGdpV) return;
     const int h = gw / kGdpV, v = gw % kGdpV;
-    const int cols = heads * kGdpK + heads * N * kGdpK + heads * N * kGdpV;
+    const int qc = heads * kGdpK, kc = heads * N * kGdpK, cols = qc + kc + heads * N * kGdpV;
     const float* srow = state + ((size_t) h * kGdpV + v) * kGdpK;
     float* orow = state_out + ((size_t) h * kGdpV + v) * kGdpK;
     float s[4];
 #pragma unroll
     for (int i = 0; i < 4; ++i) s[i] = srow[lane + 32 * i];
     const float qscale = 1.0f / sqrtf((float) kGdpK);
-    ScanRow<N> cur, nxt;
-    scan_load<N>(cur, conv, ab, heads, h, v, lane);
-    for (int r = 0; r < rows; ++r) {
-        if (r + 1 < rows) scan_load<N>(nxt, conv + (size_t) (r + 1) * cols, ab + (size_t) (r + 1) * ld_ab, heads, h, v, lane);
+    for (int r0 = 0; r0 < rows; r0 += kScanWarps) {
+        if (r0) __syncthreads();
+        if (r0 + w < rows) {
+            const float* cr = conv + (size_t) (r0 + w) * cols;
+            const float* abr = ab + (size_t) (r0 + w) * ld_ab;
+            float4* rec = s_rec[w];
 #pragma unroll
-        for (int i = 0; i < 4; ++i) s[i] *= cur.decay;
-#pragma unroll
-        for (int j = 0; j < N; ++j) {
-            float sk = 0.f;
-#pragma unroll
-            for (int i = 0; i < 4; ++i) sk += s[i] * cur.k[j][i];
-            sk = warp_sum(sk);
-            const float d = cur.beta[j] * (cur.v[j] - sk);
-#pragma unroll
-            for (int i = 0; i < 4; ++i) s[i] += d * cur.k[j][i];
+            for (int j = 0; j <= N; ++j) {
+                const float* x = cr + (j ? qc + ((size_t) h * N + j - 1) * kGdpK : (size_t) h * kGdpK) + lane;
+                rec[32 * j + lane] = make_float4(x[0], x[32], x[64], x[96]);
+            }
+            float* tail = reinterpret_cast<float*>(rec + kVec);
+            for (int x = lane; x < kScanWarps * N + N + 1; x += 32) {
+                const int j = x / kScanWarps, ww = x % kScanWarps;
+                if (j < N) tail[4 * ww + j] = cr[qc + kc + ((size_t) h * N + j) * kGdpV + v - w + ww];
+                else if (x < kScanWarps * N + N) tail[4 * kScanWarps + x - kScanWarps * N] = abr[heads + h * N + x - kScanWarps * N];
+                else tail[4 * kScanWarps + 4] = abr[h];
+            }
         }
-        float o = 0.f;
+        __syncthreads();
+        const int end = min(rows, r0 + kScanWarps);
+        for (int r = r0; r < end; ++r) {
+            const float4* rec = s_rec[r - r0];
+            const float4 q4 = rec[lane], v4 = rec[kVec + w], b4 = rec[kVec + kScanWarps];
+            const float decay = rec[kVec + kScanWarps + 1].x;
+            const float q[4] = {q4.x, q4.y, q4.z, q4.w}, vj[4] = {v4.x, v4.y, v4.z, v4.w}, beta[4] = {b4.x, b4.y, b4.z, b4.w};
 #pragma unroll
-        for (int i = 0; i < 4; ++i) o += s[i] * cur.q[i];
-        o = warp_sum(o);
-        if (lane == 0 && out) out[((size_t) r * heads + h) * kGdpV + v] = o * qscale;
-        cur = nxt;
+            for (int i = 0; i < 4; ++i) s[i] *= decay;
+#pragma unroll
+            for (int j = 0; j < N; ++j) {
+                const float4 k4 = rec[32 * (1 + j) + lane];
+                const float k[4] = {k4.x, k4.y, k4.z, k4.w};
+                float sk = 0.f;
+#pragma unroll
+                for (int i = 0; i < 4; ++i) sk += s[i] * k[i];
+                sk = warp_sum(sk);
+                const float d = beta[j] * (vj[j] - sk);
+#pragma unroll
+                for (int i = 0; i < 4; ++i) s[i] += d * k[i];
+            }
+            float o = 0.f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) o += s[i] * q[i];
+            o = warp_sum(o);
+            if (lane == 0 && out) out[((size_t) r * heads + h) * kGdpV + v] = o * qscale;
+        }
     }
 #pragma unroll
     for (int i = 0; i < 4; ++i) orow[lane + 32 * i] = s[i];
