@@ -167,23 +167,29 @@ std::vector<uint32_t> frag_scales(const Weights& w) {
 struct DevAct {
     Act a;
     int64_t T = 0, K = 0;
-    DevAct(int64_t tokens, int64_t width) : T(tokens), K(width) {
+    DevAct(int64_t tokens, int64_t width, bool wide = false) : T(tokens), K(width) {
         a.frag = zeros<uint32_t>(act_frag_bytes(T, K) / 4);
         a.sum = zeros<float>(act_sum_bytes(T, K) / 4);
         a.scale = zeros<float>((size_t) act_tokens(T));
+        if (wide) a.low = zeros<uint32_t>(act_frag_bytes(T, K) / 4);
     }
     // Token t's int8 values, as the fragments hold them.
     std::vector<int> values(int64_t t) const {
         const int64_t KS = K / 64;
         const auto frag = host(a.frag, act_frag_bytes(T, K) / 4);
+        const auto low = a.low ? host(a.low, act_frag_bytes(T, K) / 4) : std::vector<uint32_t>();
         std::vector<int> q((size_t) K);
         for (int64_t ks = 0; ks < KS; ++ks)
             for (int tg = 0; tg < 4; ++tg) {
-                const uint32_t* w = &frag[(size_t) ((((t >> 3) * KS + ks) * 32 + (t & 7) * 4 + tg) * 4)];
+                const size_t at = (size_t) ((((t >> 3) * KS + ks) * 32 + (t & 7) * 4 + tg) * 4);
+                const uint32_t* w = &frag[at];
                 for (int half = 0; half < 2; ++half)
                     for (int i = 0; i < 8; ++i) {
                         const int hi = (int) ((w[half] >> (4 * i)) & 15), lo = (int) ((w[2 + half] >> (4 * i)) & 15);
-                        q[(size_t) (ks * 64 + 8 * tg + 32 * half + i)] = 16 * (hi >= 8 ? hi - 16 : hi) + lo;
+                        int v = 16 * (hi >= 8 ? hi - 16 : hi) + lo;
+                        // a 16-bit call: the byte above is the high one
+                        if (a.low) v = 256 * v + 16 * (int) ((low[at + half] >> (4 * i)) & 15) + (int) ((low[at + 2 + half] >> (4 * i)) & 15);
+                        q[(size_t) (ks * 64 + 8 * tg + 32 * half + i)] = v;
                     }
             }
         return q;
@@ -304,6 +310,150 @@ void test_products() {
     }
 }
 
+// ---- 1a. the BF16 projections of a block's rows -----------------------------------------------------------------------
+void test_bf16_rows() {
+    const int64_t N = 48, K = 768, ld = K + 6, ld_y = N + 2;
+    const std::vector<float> wv = rnd((size_t) (N * K), -1, 1, 71);
+    std::vector<uint16_t> w((size_t) (N * K));
+    for (size_t i = 0; i < w.size(); ++i) w[i] = bk::bf16_from_f32(wv[i]);
+    const uint16_t* d_w = dev(w);
+    std::vector<float> first;
+    for (const int64_t T : {1, 7, 8, 9, 16}) {
+        std::vector<float> x = rnd((size_t) (16 * ld), -3, 3, 80);   // the same rows whatever T
+        for (int64_t t = 0; t < 16; ++t)
+            for (int64_t k = 0; k < K; ++k) x[(size_t) (t * ld + k)] *= t % 3 == 1 ? 1e-3f : 20.0f;
+        float* d_y = zeros<float>((size_t) (16 * ld_y));
+        bf16_rows(dev(x), ld, T, K, d_w, N, d_y, ld_y, nullptr);
+        const std::vector<float> y = host(d_y, (size_t) (16 * ld_y));
+        std::vector<float> got;
+        std::vector<double> ref;
+        bool kept = true;
+        for (int64_t t = 0; t < 16; ++t)
+            for (int64_t n = 0; n < ld_y; ++n) {
+                const float v = y[(size_t) (t * ld_y + n)];
+                if (t >= T || n >= N) {   // the rows past T and the stride's tail stay
+                    kept = kept && v == 0.0f;
+                    continue;
+                }
+                double s = 0;
+                for (int64_t k = 0; k < K; ++k)
+                    s += (double) bf16_round(x[(size_t) (t * ld + k)]) * (double) bk::f32_from_bf16(w[(size_t) (n * K + k)]);
+                got.push_back(v);
+                ref.push_back(s);
+            }
+        expect(kept, "bf16_rows writes only its rows' outputs");
+        below(scaled_err(got, ref), 2e-6, "bf16_rows against FP64 over the rounded rows");
+        // a row's bits do not depend on how many rows the call holds
+        if (T == 1) first = got;
+        else expect(std::equal(first.begin(), first.end(), got.begin()), "bf16_rows: a row's sums whatever the other rows");
+    }
+}
+
+// ---- 1b. the 16-bit rounding and its products ------------------------------------------------------------------------
+void test_wide() {
+    const int64_t rows = 32, K = 768, ld = K + 3, n = 512, ld_gu = 2 * n + 8;
+    const Weights w = random_weights(rows, K, 9);
+    const std::vector<uint32_t> wf = frag_codes(w), sf = frag_scales(w);
+    Fq4 m;
+    m.w = dev(wf);
+    m.s = dev(sf);
+    m.rows = rows;
+    m.K = K;
+    for (const int64_t T : {1, 5, 16, 24, 70}) {
+        std::vector<float> x = rnd((size_t) (T * ld), -3, 3, 50 + (unsigned) T);
+        for (int64_t t = 0; t < T; ++t)   // rows of very different sizes, and values far below a row's largest
+            for (int64_t k = 0; k < K; ++k) x[(size_t) (t * ld + k)] *= (t % 3 == 1 ? 1e-3f : 40.0f) * (k % 5 ? 1.0f : 1e-3f);
+        DevAct act(T, K, true);
+        wide_rows(dev(x), ld, T, K, act.a, nullptr);
+        const auto scales = host(act.a.scale, (size_t) act_tokens(T));
+        const auto sums = host(act.a.sum, act_sum_bytes(T, K) / 4);
+        std::vector<std::vector<int>> q((size_t) T);
+        bool quant_ok = true, pad_ok = true;
+        for (int64_t t = 0; t < T; ++t) {
+            q[(size_t) t] = act.values(t);
+            float mx = 0;
+            for (int64_t k = 0; k < K; ++k) mx = std::max(mx, std::fabs(x[(size_t) (t * ld + k)]));
+            const float sc = std::max(mx / 32767.0f, 0x1p-60f);
+            quant_ok = quant_ok && scales[(size_t) t] == sc;
+            for (int64_t g = 0; g < K / kWGroup; ++g) {
+                int s = 0;
+                for (int64_t k = g * kWGroup; k < (g + 1) * kWGroup; ++k) {
+                    const int want = (int) std::min(std::max(std::rint(x[(size_t) (t * ld + k)] / sc), -32767.0f), 32767.0f);
+                    quant_ok = quant_ok && q[(size_t) t][(size_t) k] == want;
+                    s += want;
+                }
+                quant_ok = quant_ok && act.sum(sums, t, g) == (float) s;
+            }
+        }
+        for (int64_t t = T; t < act_tokens(T); ++t) {
+            const std::vector<int> z = act.values(t);
+            pad_ok = pad_ok && scales[(size_t) t] == 0.0f && std::all_of(z.begin(), z.end(), [](int v) { return v == 0; });
+        }
+        expect(quant_ok, "wide_rows: the 16-bit values, their sums and the scale are the host's");
+        expect(pad_ok, "wide_rows: the tokens past the call's are zero");
+
+        float* d_y = zeros<float>((size_t) (T * rows));
+        fq4_rows(m, act.a, T, d_y, 0, nullptr);
+        const auto y = host(d_y, (size_t) (T * rows));
+        bool bits = true;
+        std::vector<float> got;
+        std::vector<double> ref, exact;
+        for (int64_t t = 0; t < T; ++t)
+            for (int64_t r = 0; r < rows; ++r) {
+                float f = 0.0f;
+                double d = 0.0, e = 0.0;
+                for (int64_t g = 0; g < K / kWGroup; ++g) {
+                    int dot = 0, s = 0;
+                    for (int64_t k = g * kWGroup; k < (g + 1) * kWGroup; ++k) {
+                        dot += w.code(r, k) * q[(size_t) t][(size_t) k];
+                        s += q[(size_t) t][(size_t) k];
+                        e += ((double) w.code(r, k) + w.o(r, g)) * w.s(r, g) * x[(size_t) (t * ld + k)];
+                    }
+                    f = std::fmaf(w.s(r, g), std::fmaf(w.o(r, g), (float) s, (float) dot), f);
+                    d += (double) w.s(r, g) * ((double) dot + (double) w.o(r, g) * s);
+                }
+                bits = bits && y[(size_t) (t * rows + r)] == f * scales[(size_t) t];
+                got.push_back(y[(size_t) (t * rows + r)]);
+                ref.push_back(d * scales[(size_t) t]);
+                exact.push_back(e);
+            }
+        expect(bits, "fq4_rows: a 16-bit call's integer dots in the kernel's fp32 order, bitwise");
+        below(scaled_err(got, ref), 2e-6, "fq4_rows: a 16-bit call against FP64");
+        below(scaled_err(got, exact), 2e-4, "fq4_rows: a 16-bit call against the product of the rows before rounding");
+    }
+    // the SwiGLU rounded the same way: the device's exp may move a value by one step
+    {
+        const int64_t T = 7;
+        const std::vector<float> gu = rnd((size_t) (T * ld_gu), -4, 4, 61);
+        DevAct act(T, n, true);
+        swiglu_wide(dev(gu), ld_gu, T, n, act.a, nullptr);
+        const auto scales = host(act.a.scale, (size_t) act_tokens(T));
+        const auto sums = host(act.a.sum, act_sum_bytes(T, n) / 4);
+        bool near = true, sum_ok = true, scale_ok = true;
+        for (int64_t t = 0; t < T; ++t) {
+            const std::vector<int> q = act.values(t);
+            std::vector<double> v((size_t) n);
+            double mx = 0;
+            for (int64_t i = 0; i < n; ++i) {
+                const double g = gu[(size_t) (t * ld_gu + i)];
+                v[(size_t) i] = g / (1.0 + std::exp(-g)) * gu[(size_t) (t * ld_gu + n + i)];
+                mx = std::max(mx, std::fabs(v[(size_t) i]));
+            }
+            const double sc = scales[(size_t) t];
+            scale_ok = scale_ok && std::fabs(sc - mx / 32767.0) <= mx / 32767.0 * 1e-5;
+            for (int64_t i = 0; i < n; ++i) near = near && std::fabs(q[(size_t) i] - v[(size_t) i] / sc) <= 1.0;
+            for (int64_t g = 0; g < n / kWGroup; ++g) {
+                int s = 0;
+                for (int64_t i = g * kWGroup; i < (g + 1) * kWGroup; ++i) s += q[(size_t) i];
+                sum_ok = sum_ok && act.sum(sums, t, g) == (float) s;
+            }
+        }
+        expect(scale_ok, "swiglu_wide: a token's scale is its largest magnitude over 32767");
+        expect(near, "swiglu_wide: the 16-bit values within a step of the host's");
+        expect(sum_ok, "swiglu_wide: the sums are those of the values held");
+    }
+}
+
 // ---- 2. the embedding rows, the residual's step ----------------------------------------------------------------------
 void test_residual() {
     const int64_t E = 768, V = 40, T = 11;
@@ -329,6 +479,16 @@ void test_residual() {
             for (double v : row) ref.push_back(v * r);
         }
         below(rel_err(h, ref, 1e-4), 1e-5, "embed_rows: the BF16 rows through the norm");
+        float* d_raw = zeros<float>((size_t) (T * E));
+        embed_rows(dev(emb.codes), dev(emb.scale), dev(emb.offset), dev(ids), T, E, eps, d_raw, nullptr, false);
+        const auto raw = host(d_raw, (size_t) (T * E));
+        bool held = true;
+        for (int64_t t = 0; t < T; ++t)
+            for (int64_t i = 0; i < E; ++i) {
+                const int64_t id = ids[(size_t) t];
+                held = held && raw[(size_t) (t * E + i)] == bf16_round(((float) emb.code(id, i) + emb.o(id, i / kWGroup)) * emb.s(id, i / kWGroup));
+            }
+        expect(held, "embed_rows: the rows as held, without the norm");
     }
     // the update through its norm into the residual, then the next read rounded to int8
     for (const bool with_update : {false, true}) {
@@ -613,6 +773,41 @@ void bench() {
         cudaFree(const_cast<uint32_t*>(m.w));
         cudaFree(const_cast<uint32_t*>(m.s));
     }
+    // a drafter's block: its 16-bit products and its BF16 projections
+    for (const Shape& s : {Shape{"ffn_in", 39936, 6656}, Shape{"ffn_out", 6656, 19968}, Shape{"head", 101024, 6656}}) {
+        const Weights w = random_weights(s.rows, s.K, 93);
+        Fq4 m;
+        m.w = dev(frag_codes(w));
+        m.s = dev(frag_scales(w));
+        m.rows = s.rows;
+        m.K = s.K;
+        const bool wide = s.rows < 65536;   // the head reads int8 rows
+        DevAct act(kRows, s.K, wide);
+        float *d_x = dev(rnd((size_t) (kRows * s.K), -1, 1, 94)), *d_am = dev(std::vector<float>((size_t) kRows * 4, 1.0f));
+        float* d_y = zeros<float>((size_t) (kRows * s.rows));
+        if (wide) wide_rows(d_x, s.K, kRows, s.K, act.a, nullptr);
+        else quant_rows(d_x, d_am, kRows, s.K, act.a, nullptr);
+        std::printf("bench fq4_rows %s %-8s %6lld x %5lld  T=%-4d %10.1f us\n", wide ? "16-bit" : "int8  ", s.name,
+                    (long long) s.rows, (long long) s.K, kRows, time_us([&] { fq4_rows(m, act.a, kRows, d_y, 0, nullptr); }, 50));
+        if (wide)
+            std::printf("bench wide_rows K=%-5lld T=%-4d %10.1f us\n", (long long) s.K, kRows,
+                        time_us([&] { wide_rows(d_x, s.K, kRows, s.K, act.a, nullptr); }, 50));
+        cudaFree(d_x);
+        cudaFree(d_am);
+        cudaFree(d_y);
+        cudaFree(const_cast<uint32_t*>(m.w));
+        cudaFree(const_cast<uint32_t*>(m.s));
+    }
+    for (const int64_t N : {1664, 256}) {
+        const int64_t K = 6656;
+        const uint16_t* d_w = dev(std::vector<uint16_t>((size_t) (N * K), bk::bf16_from_f32(0.25f)));
+        float *d_x = dev(rnd((size_t) (kRows * K), -1, 1, 95)), *d_y = zeros<float>((size_t) (kRows * N));
+        std::printf("bench bf16_rows %5lld x %5lld  T=%-4d %10.1f us\n", (long long) N, (long long) K, kRows,
+                    time_us([&] { bf16_rows(d_x, K, kRows, K, d_w, N, d_y, N, nullptr); }, 50));
+        cudaFree(const_cast<uint16_t*>(d_w));
+        cudaFree(d_x);
+        cudaFree(d_y);
+    }
     // the attention of a window's rows: a full window, and every position of a long context
     const int n_head = 16, window = 2048;
     const int64_t cap = window + kChunk, positions = 98304;
@@ -640,6 +835,8 @@ int main(int argc, char** argv) {
     }
     try {
         test_products();
+        test_bf16_rows();
+        test_wide();
         test_residual();
         test_attention(4, 24, 64, 256, {7, 16, 16, 16, 9, 16, 16, 16, 16, 5, 40, 33}, 1);
         test_attention(16, 300, 1024, 1300, {700, 500, 16, 3}, 23);

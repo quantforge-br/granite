@@ -40,12 +40,15 @@ struct Fq4 {
 /// tokens to act_tokens().
 ///   frag  [tiles][K / 64][32][4] words: lane 4 j + t holds token j's values from column 8 t and from column 32 + 8 t
 ///         of the step, their high nibbles (value >> 4) as two words, then their low nibbles (value & 15)
-///   sum   [tiles][K / 256][8]: token j's sum of the group's int8 values
+///   sum   [tiles][K / 256][8]: token j's sum of the group's values
 ///   scale [tokens]
+///   low   null, or the call's values hold 16 bits: frag is then their high byte and low their low byte, laid out as
+///         frag (the byte's high nibbles as two words, then its low ones)
 struct Act {
     uint32_t* frag = nullptr;
     float* sum = nullptr;
     float* scale = nullptr;
+    uint32_t* low = nullptr;
 };
 /// The tokens a call of T tokens is padded to: the products take 8, 16, 32 or blocks of 64.
 inline int64_t act_tokens(int64_t T) { return T <= 8 ? 8 : T <= 16 ? 16 : T <= 32 ? 32 : (T + 63) / 64 * 64; }
@@ -53,9 +56,9 @@ inline size_t act_frag_bytes(int64_t T, int64_t K) { return (size_t) act_tokens(
 inline size_t act_sum_bytes(int64_t T, int64_t K) { return (size_t) act_tokens(T) * (size_t) (K / kWGroup) * 4; }
 
 /// h[t] = rms_norm of token tokens[t]'s embedding row, its weights rounded to BF16 as the model holds them (no gain).
-/// codes [vocab][E / 2] (the even column low), scale and offset [vocab][E / 256] FP16.
+/// codes [vocab][E / 2] (the even column low), scale and offset [vocab][E / 256] FP16. `norm` false: the row as held.
 void embed_rows(const uint8_t* codes, const uint16_t* scale, const uint16_t* offset, const int32_t* tokens, int64_t T,
-                int64_t E, float eps, float* h, void* stream);
+                int64_t E, float eps, float* h, void* stream, bool norm = true);
 
 /// The step between two sublayers, a block a token: h[t] += rms_norm(upd[t], post_eps) * post_gain (upd null: h stays),
 /// then the next product's input rms_norm(h[t], eps) * gain rounded to int8 into `act`.
@@ -65,9 +68,22 @@ void residual_norm_quant(float* h, const float* upd, const float* post_gain, flo
 /// x's rows rounded to int8 by amax[t][0..1]'s larger value (each card's largest magnitude of the token's whole row).
 void quant_rows(const float* x, const float* amax, int64_t T, int64_t K, const Act& act, void* stream);
 
+/// x's rows (`ld` floats apart) rounded to 16 bits, each by its own largest magnitude over 32767, into a 16-bit `act`:
+/// the input of a product whose weights were trained over floating point rows.
+void wide_rows(const float* x, int64_t ld, int64_t T, int64_t K, const Act& act, void* stream);
+/// The rows silu(gu[t][i]) * gu[t][n + i], i < n (gu's rows `ld` apart), rounded as wide_rows.
+void swiglu_wide(const float* gu, int64_t ld, int64_t T, int64_t n, const Act& act, void* stream);
+
 /// y[t][r] = scale[t] * sum over groups of s[r][g] * (codes[r][g] . a[t][g] + offset[r][g] * sum[t][g]), exact integer
-/// dots; y's rows `ld` floats apart (0: w.rows). cap > 0: y = cap * tanh(y * mult / cap) (the head's soft cap).
+/// dots (of int8 values, or of a 16-bit call's); y's rows `ld` floats apart (0: w.rows). cap > 0:
+/// y = cap * tanh(y * mult / cap) (the head's soft cap).
 void fq4_rows(const Fq4& w, const Act& a, int64_t T, float* y, int64_t ld, void* stream, float mult = 1.0f, float cap = 0.0f);
+
+/// y[t][n] = x[t] . w[n] for a block's rows (T <= 16; x rows `ld` floats apart, y rows `ld_y`) against BF16 rows
+/// w [N][K], on the tensor cores with x rounded to BF16: the drafter's small projections. A row's sums are the same
+/// whatever the other rows hold. N a multiple of 16, K of 128.
+void bf16_rows(const float* x, int64_t ld, int64_t T, int64_t K, const uint16_t* w, int64_t N, float* y, int64_t ld_y,
+               void* stream);
 
 /// A sliding-window layer's cache of a card's key and value head: FP16 [cap][128] each, position p in cell p % cap.
 struct WindowCache {

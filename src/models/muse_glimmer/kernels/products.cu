@@ -7,12 +7,15 @@
 //
 //     y += scale * (16 * hi + lo + offset * sum(a))
 //
+// A 16-bit activation is four nibbles: its low byte's two products join the group's dot the same way, still in int32.
+//
 // One warp takes a tile of 16 rows through every group for a block of tokens: a group's four weight loads go out
 // together and stay in registers for all the block's token tiles. The weights are read once a block of tokens, in the
 // pack's order (a lane's 16 bytes are its operand); the row tiles of one block of tokens run side by side and share the
 // tokens' operands in the cache. Each output sums its groups in order, so it does not depend on the tokens beside it.
 #include "granite/models/muse_glimmer/kernels.hpp"
 
+#include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
@@ -49,11 +52,12 @@ __device__ __forceinline__ float h2f(unsigned bits) { return __half2float(__usho
 // Block (x, y): row tile x for tokens 8 NT y .. 8 NT (y + 1), so the blocks that follow one another share their
 // tokens' operands and walk the weights. Lane 4 g + t holds rows g and g + 8 of the tile for the tokens 2 t and 2 t + 1
 // of each token tile.
-template <int NT>
+template <int NT, bool WIDE>
 __global__ void __launch_bounds__(32) fq4_rows_kernel(const uint4* __restrict__ wfrag, const uint2* __restrict__ sfrag,
-                                                       const uint4* __restrict__ afrag, const float2* __restrict__ asum,
-                                                       const float* __restrict__ sa, float* __restrict__ y, int64_t ld,
-                                                       int K, int64_t T, float mult, float cap) {
+                                                       const uint4* __restrict__ afrag, const uint4* __restrict__ lfrag,
+                                                       const float2* __restrict__ asum, const float* __restrict__ sa,
+                                                       float* __restrict__ y, int64_t ld, int K, int64_t T, float mult,
+                                                       float cap) {
     const int lane = threadIdx.x, gid = lane >> 2, tg = lane & 3;
     const int G = K / kWGroup, KS = K / 64;
     const int64_t rt = blockIdx.x, tile0 = (int64_t) blockIdx.y * NT;
@@ -63,6 +67,7 @@ __global__ void __launch_bounds__(32) fq4_rows_kernel(const uint4* __restrict__ 
     const uint4* wp = wfrag + (size_t) rt * KS * 32 + lane;
     const uint2* sp = sfrag + (size_t) rt * G * 8 + gid;
     const uint4* ap = afrag + (size_t) tile0 * KS * 32 + lane;
+    const uint4* lp = lfrag + (size_t) tile0 * KS * 32 + lane;
     const float2* as = asum + (size_t) tile0 * G * 4 + tg;
     for (int g = 0; g < G; ++g) {
         uint4 w[4];
@@ -72,18 +77,26 @@ __global__ void __launch_bounds__(32) fq4_rows_kernel(const uint4* __restrict__ 
         const float s0 = h2f(so.x & 0xffffu), o0 = h2f(so.x >> 16), s1 = h2f(so.y & 0xffffu), o1 = h2f(so.y >> 16);
 #pragma unroll
         for (int t = 0; t < NT; ++t) {
-            int ch[4] = {0, 0, 0, 0}, cl[4] = {0, 0, 0, 0};
+            int ch[4] = {0, 0, 0, 0}, cl[4] = {0, 0, 0, 0}, dh[4] = {0, 0, 0, 0}, dl[4] = {0, 0, 0, 0};
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 const uint4 a = ap[((size_t) t * KS + 4 * g + j) * 32];
                 mma_u4s4(ch, w[j], a.x, a.y);
                 mma_u4u4(cl, w[j], a.z, a.w);
+                if (WIDE) {
+                    const uint4 b = lp[((size_t) t * KS + 4 * g + j) * 32];
+                    mma_u4u4(dh, w[j], b.x, b.y);
+                    mma_u4u4(dl, w[j], b.z, b.w);
+                }
             }
+            int dot[4];
+#pragma unroll
+            for (int e = 0; e < 4; ++e) dot[e] = WIDE ? 256 * (16 * ch[e] + cl[e]) + 16 * dh[e] + dl[e] : 16 * ch[e] + cl[e];
             const float2 sum = as[((size_t) t * G + g) * 4];
-            f[t][0] = __fmaf_rn(s0, __fmaf_rn(o0, sum.x, (float) (16 * ch[0] + cl[0])), f[t][0]);
-            f[t][1] = __fmaf_rn(s0, __fmaf_rn(o0, sum.y, (float) (16 * ch[1] + cl[1])), f[t][1]);
-            f[t][2] = __fmaf_rn(s1, __fmaf_rn(o1, sum.x, (float) (16 * ch[2] + cl[2])), f[t][2]);
-            f[t][3] = __fmaf_rn(s1, __fmaf_rn(o1, sum.y, (float) (16 * ch[3] + cl[3])), f[t][3]);
+            f[t][0] = __fmaf_rn(s0, __fmaf_rn(o0, sum.x, (float) dot[0]), f[t][0]);
+            f[t][1] = __fmaf_rn(s0, __fmaf_rn(o0, sum.y, (float) dot[1]), f[t][1]);
+            f[t][2] = __fmaf_rn(s1, __fmaf_rn(o1, sum.x, (float) dot[2]), f[t][2]);
+            f[t][3] = __fmaf_rn(s1, __fmaf_rn(o1, sum.y, (float) dot[3]), f[t][3]);
         }
     }
     const int64_t r0 = rt * 16 + gid;
@@ -105,7 +118,80 @@ __global__ void __launch_bounds__(32) fq4_rows_kernel(const uint4* __restrict__ 
     }
 }
 
+constexpr int kBfSlices = 16;  // warps a block of bf16_rows: each takes a slice of K
+
+__device__ __forceinline__ void mma_bf16(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+// Two floats as a BF16 pair, the first in the low half.
+__device__ __forceinline__ uint32_t bf16_pair(const float* p) {
+    const float2 v = *reinterpret_cast<const float2*>(p);
+    return (uint32_t) __bfloat16_as_ushort(__float2bfloat16_rn(v.x)) | ((uint32_t) __bfloat16_as_ushort(__float2bfloat16_rn(v.y)) << 16);
+}
+
+// A block: 16 outputs (two 8-output tiles) against the rows as the product's 16 rows; each warp sums a slice of K in k
+// order, and the slices are added in slice order. Thread (g, q) = (lane / 4, lane % 4) holds rows g and g + 8 at
+// columns 2q and 2q + 1 of a 16-wide step (and the 8 after), of x and of the sums; of w, output g's same columns.
+__global__ void __launch_bounds__(32 * kBfSlices) bf16_rows_kernel(const float* __restrict__ x, int64_t ld, int T, int K,
+                                                                   const uint16_t* __restrict__ w, float* __restrict__ y,
+                                                                   int64_t ld_y) {
+    __shared__ float part[kBfSlices][32][8];
+    const int lane = threadIdx.x & 31, slice = threadIdx.x >> 5, g = lane >> 2, q = lane & 3;
+    const int n0 = (int) blockIdx.x * 16, ks = K / kBfSlices, k0 = slice * ks;
+    const bool r0 = g < T, r1 = g + 8 < T;
+    const float* x0 = x + (size_t) g * ld + k0 + 2 * q;
+    const float* x1 = x + (size_t) (g + 8) * ld + k0 + 2 * q;
+    const uint16_t* w0 = w + (size_t) (n0 + g) * K + k0 + 2 * q;
+    const uint16_t* w1 = w0 + (size_t) 8 * K;
+    float c0[4] = {0.f, 0.f, 0.f, 0.f}, c1[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll 4
+    for (int k = 0; k < ks; k += 16) {
+        uint32_t a[4];
+        a[0] = r0 ? bf16_pair(x0 + k) : 0u;
+        a[1] = r1 ? bf16_pair(x1 + k) : 0u;
+        a[2] = r0 ? bf16_pair(x0 + k + 8) : 0u;
+        a[3] = r1 ? bf16_pair(x1 + k + 8) : 0u;
+        const uint32_t b00 = *reinterpret_cast<const uint32_t*>(w0 + k), b01 = *reinterpret_cast<const uint32_t*>(w0 + k + 8);
+        const uint32_t b10 = *reinterpret_cast<const uint32_t*>(w1 + k), b11 = *reinterpret_cast<const uint32_t*>(w1 + k + 8);
+        mma_bf16(c0, a, b00, b01);
+        mma_bf16(c1, a, b10, b11);
+    }
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        part[slice][lane][e] = c0[e];
+        part[slice][lane][4 + e] = c1[e];
+    }
+    __syncthreads();
+    if (slice != 0) return;
+    float s[8];
+#pragma unroll
+    for (int e = 0; e < 8; ++e) {
+        s[e] = part[0][lane][e];
+#pragma unroll
+        for (int i = 1; i < kBfSlices; ++i) s[e] += part[i][lane][e];
+    }
+    // sums 0, 1: row g, outputs 2q and 2q + 1 of a tile; 2, 3: row g + 8
+#pragma unroll
+    for (int tile = 0; tile < 2; ++tile) {
+        const int n = n0 + 8 * tile + 2 * q;
+        if (r0) *reinterpret_cast<float2*>(y + (size_t) g * ld_y + n) = make_float2(s[4 * tile], s[4 * tile + 1]);
+        if (r1) *reinterpret_cast<float2*>(y + (size_t) (g + 8) * ld_y + n) = make_float2(s[4 * tile + 2], s[4 * tile + 3]);
+    }
+}
+
 }  // namespace
+
+void bf16_rows(const float* x, int64_t ld, int64_t T, int64_t K, const uint16_t* w, int64_t N, float* y, int64_t ld_y,
+               void* stream) {
+    if (T <= 0) return;
+    if (T > 16 || N <= 0 || N % 16 || K <= 0 || K % (16 * kBfSlices) || ld % 2 || ld_y % 2)
+        throw std::runtime_error("muse_glimmer bf16_rows: at most 16 rows, outputs in whole 16s and K in whole 128s");
+    bf16_rows_kernel<<<(unsigned) (N / 16), 32 * kBfSlices, 0, (cudaStream_t) stream>>>(x, ld, (int) T, (int) K, w, y, ld_y);
+    check("bf16_rows");
+}
 
 void fq4_rows(const Fq4& w, const Act& a, int64_t T, float* y, int64_t ld, void* stream, float mult, float cap) {
     if (T <= 0) return;
@@ -118,13 +204,24 @@ void fq4_rows(const Fq4& w, const Act& a, int64_t T, float* y, int64_t ld, void*
     const uint4* wf = reinterpret_cast<const uint4*>(w.w);
     const uint2* sf = reinterpret_cast<const uint2*>(w.s);
     const uint4* af = reinterpret_cast<const uint4*>(a.frag);
+    const uint4* lf = reinterpret_cast<const uint4*>(a.low);
     const float2* as = reinterpret_cast<const float2*>(a.sum);
     const int64_t stride = ld > 0 ? ld : w.rows;
-    switch (nt) {
-        case 1: fq4_rows_kernel<1><<<grid, 32, 0, st>>>(wf, sf, af, as, a.scale, y, stride, (int) w.K, T, mult, cap); break;
-        case 2: fq4_rows_kernel<2><<<grid, 32, 0, st>>>(wf, sf, af, as, a.scale, y, stride, (int) w.K, T, mult, cap); break;
-        case 4: fq4_rows_kernel<4><<<grid, 32, 0, st>>>(wf, sf, af, as, a.scale, y, stride, (int) w.K, T, mult, cap); break;
-        default: fq4_rows_kernel<8><<<grid, 32, 0, st>>>(wf, sf, af, as, a.scale, y, stride, (int) w.K, T, mult, cap); break;
+    const auto run = [&](auto kernel) { kernel<<<grid, 32, 0, st>>>(wf, sf, af, lf, as, a.scale, y, stride, (int) w.K, T, mult, cap); };
+    if (lf) {
+        switch (nt) {
+            case 1: run(fq4_rows_kernel<1, true>); break;
+            case 2: run(fq4_rows_kernel<2, true>); break;
+            case 4: run(fq4_rows_kernel<4, true>); break;
+            default: run(fq4_rows_kernel<8, true>); break;
+        }
+    } else {
+        switch (nt) {
+            case 1: run(fq4_rows_kernel<1, false>); break;
+            case 2: run(fq4_rows_kernel<2, false>); break;
+            case 4: run(fq4_rows_kernel<4, false>); break;
+            default: run(fq4_rows_kernel<8, false>); break;
+        }
     }
     check("fq4_rows");
 }
