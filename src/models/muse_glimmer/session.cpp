@@ -2,8 +2,8 @@
 //
 // Each card runs every layer on the same rows: the residual and the norms whole, and its share of each projection
 // (model.hpp LayerWeights): its query heads over its own key and value head, its half of the MLP's hidden rows, its half
-// of the vocabulary. A projection back to the residual is each card's part of the rows; pair_sum adds the two on both
-// cards before the norm that reads the sum, so both hold the same bits of the residual. The input of such a projection
+// of the vocabulary. A projection back to the residual is each card's part of the rows; pair_sum_half adds the two, each
+// rounded to FP16, on both cards before the norm that reads the sum, so both hold the same bits of the residual. The input of such a projection
 // is rounded to int8 by the largest magnitude of the whole row, of which a card holds half: the cards exchange their
 // halves' first.
 //
@@ -93,8 +93,9 @@ class Session final : public model::ModelSession {
         return {k, k + (size_t) cap * kHeadDim, cap};
     }
     CellCache cells(const Lane& l, int state) const { return {l.cells + (size_t) state * kKvCell, (int64_t) cell_stride}; }
-    // y's `count` floats summed with the other card's part of them, on both cards.
-    void exchange(Lane& l, float* y, int64_t count) {
+    // y's `count` floats summed with the other card's part of them, on both cards. `half`: each part rounded to FP16
+    // before the sum, so half the bytes cross the link (a projection's rows; a row's largest magnitude crosses whole).
+    void exchange(Lane& l, float* y, int64_t count, bool half) {
         const int i = l.c->index, parity = l.exchanges++ & 1;
         bk::PairSum x;
         x.y = y;
@@ -104,7 +105,8 @@ class Session final : public model::ModelSession {
         x.x = words.of(i);
         x.sent = words.sent(i);
         x.arrivals = words.arrivals(i);
-        bk::pair_sum(x, l.st);
+        if (half) bk::pair_sum_half(x, l.st);
+        else bk::pair_sum(x, l.st);
         mark(l, kExchange);
     }
     // The attention of layer k: the card's heads read l.act_e, and the residual takes the cards' sum.
@@ -124,11 +126,11 @@ class Session final : public model::ModelSession {
         }
         mark(l, kAttend);
         gate_amax(l.att, l.proj + qd, ld, n, qd, l.c->index, l.og, l.amax, l.st);
-        exchange(l, l.amax, (int64_t) n * 4);
+        exchange(l, l.amax, (int64_t) n * 4, false);
         quant_rows(l.og, l.amax, n, qd, l.act_o, l.st);
         fq4_rows(w.attn_out, l.act_o, n, l.upd, 0, l.st);
         mark(l, kAttnOut);
-        exchange(l, l.upd, (int64_t) n * E);
+        exchange(l, l.upd, (int64_t) n * E, true);
         residual_norm_quant(l.h, l.upd, w.attn_post_norm, g.post_eps, w.ffn_norm, g.rms_eps, n, E, l.act_e, l.st);
         mark(l, kNorm);
     }
@@ -139,11 +141,11 @@ class Session final : public model::ModelSession {
         fq4_rows(w.ffn_in, l.act_e, n, l.gu, 0, l.st);
         swiglu_amax(l.gu, w.ffn_in.rows, n, hf, l.c->index, l.hh, l.amax, l.st);
         mark(l, kFfnIn);
-        exchange(l, l.amax, (int64_t) n * 4);
+        exchange(l, l.amax, (int64_t) n * 4, false);
         quant_rows(l.hh, l.amax, n, hf, l.act_d, l.st);
         fq4_rows(w.ffn_out, l.act_d, n, l.upd, 0, l.st);
         mark(l, kFfnOut);
-        exchange(l, l.upd, (int64_t) n * E);
+        exchange(l, l.upd, (int64_t) n * E, true);
         residual_norm_quant(l.h, l.upd, w.ffn_post_norm, g.post_eps, next, g.rms_eps, n, E, l.act_e, l.st);
         mark(l, kNorm);
     }
