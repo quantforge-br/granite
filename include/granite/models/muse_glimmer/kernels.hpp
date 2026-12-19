@@ -65,7 +65,8 @@ void embed_rows(const uint8_t* codes, const uint16_t* scale, const uint16_t* off
 void residual_norm_quant(float* h, const float* upd, const float* post_gain, float post_eps, const float* gain, float eps,
                          int64_t T, int64_t E, const Act& act, void* stream);
 
-/// x's rows rounded to int8 by amax[t][0..1]'s larger value (each card's largest magnitude of the token's whole row).
+/// x's rows rounded to int8 by amax[t][0..1]'s larger value (a card's largest magnitude of its part of the token's row,
+/// in the card's slot).
 void quant_rows(const float* x, const float* amax, int64_t T, int64_t K, const Act& act, void* stream);
 
 /// x's rows (`ld` floats apart) rounded to 16 bits, each by its own largest magnitude over 32767, into a 16-bit `act`:
