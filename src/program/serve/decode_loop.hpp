@@ -22,8 +22,9 @@ Flow Request::decode_loop(B& b) {
     draft_offered = 0;
     draft_accepted = 0;
     windows = 0;
-    window = std::vector<int32_t>((size_t) b.max_window());
-    outv = std::vector<int32_t>((size_t) b.max_window());
+    const size_t rows_most = (size_t) std::max<int64_t>(b.max_window(), n - fold_p0);   // the first window's prompt rows too
+    window = std::vector<int32_t>(rows_most);
+    outv = std::vector<int32_t>(rows_most);
     consumed.reserve((size_t) (n + max_new + b.max_window()));
     for (int64_t i = 0; i < fold_p0; ++i) consumed.push_back((int32_t) ids[(size_t) i]);
     finish = "length";
@@ -51,7 +52,9 @@ Flow Request::decode_loop(B& b) {
         const Clock::time_point round0 = Clock::now();
         if (p + T > runtime_.o.max_context) break;
         window[0] = x;
-        if constexpr (kSpec) b.fill_drafts(T, from_sfx);
+        if constexpr (kSpec) {
+            if (e0 == 0) b.fill_drafts(T, from_sfx);
+        }
         if (e0 > 0)
             for (int i = 1; i < T; ++i) window[(size_t) i] = (int32_t) ids[(size_t) (p + i)];
         if (ppl != nullptr)

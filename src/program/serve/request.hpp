@@ -151,6 +151,8 @@ protected:
     virtual void limit_parts() {}
     virtual void prompt_parts_begin() {}
     virtual Flow read_to(int64_t to) = 0;
+    /// The prompt's last rows the first window may hold with the last prompt token (ModelSession::prompt_tail_rows).
+    virtual int tail_rows() const { return 1; }
     virtual Flow prompt_end() { return Flow::proceed; }
     /// A template whose turn token opens the user's turn: the turn's checkpoint sits before the prompt's last token.
     virtual bool turn_checkpoint_at_last_token() const { return false; }

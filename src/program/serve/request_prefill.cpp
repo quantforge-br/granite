@@ -2,6 +2,8 @@
 #include "prompt_parts.hpp"
 #include "request.hpp"
 
+#include <algorithm>
+
 namespace granite::program::serve {
 
 Flow Request::read_prompt() {
@@ -69,12 +71,20 @@ Flow Request::read_prompt() {
     }
     limit_parts();
     at = read_from;
-    // the last window of the last windowed part carries the last prompt token too: the first generated
-    // token is sampled from it, and the draft layer takes its rows like any accepted window
+    // the first window carries the last prompt token: the first generated token is sampled from it, and the draft
+    // layer takes its rows like any accepted window.  A text tail short enough rides in that window too, one pass
+    // sooner to the first token; it takes no checkpoint, this close to the stop it follows.
     fold_p0 = n - 1;
+    const auto text_from = [&](int64_t from) {
+        return std::none_of(runtime_.req_imgs.begin(), runtime_.req_imgs.end(), [&](const ImgKey& k) { return k.start >= from; });
+    };
     prompt_parts_begin();
     for (const int64_t to : {root_at, media_at, turn_at, n - 1}) {
         if (to <= at) continue;
+        if (to == n - 1 && first_window_at(n, at, tail_rows(), text_from(at)) == at) {
+            fold_p0 = at;
+            break;
+        }
         const Flow flow = read_to(to);
         if (flow == Flow::quit) break;   // stopped while reading: the rest of the request runs, and ends as cancelled
         if (flow != Flow::proceed) return flow;
