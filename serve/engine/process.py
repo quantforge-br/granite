@@ -1505,10 +1505,10 @@ class ProcessEngine:
             try:
                 if isinstance(ids, PromptText):
                     body = ids.text
-                    spans = ids.byte_spans()
+                    nbytes, spans = ids.byte_layout()
                     plain = " plain=" + ",".join(f"{a}:{b}" for a, b in spans) if spans else ""
                     with self.wlock:
-                        self.proc.stdin.write(f"PROMPT {len(body.encode('utf-8'))}{plain}\n{body}")
+                        self.proc.stdin.write(f"PROMPT {nbytes}{plain}\n{body}")
                         self.proc.stdin.flush()
                 else:
                     self._send("PROMPTI" + (" img" if embeddings else "") + " " + ",".join(str(int(t)) for t in ids))
@@ -1624,11 +1624,10 @@ class ProcessEngine:
         try:
             if text is not None:
                 body = text.text
-                spans = text.byte_spans()
+                nbytes, spans = text.byte_layout()
                 plain = " plain=" + ",".join(f"{a}:{b}" for a, b in spans) if spans else ""
                 clip = " clip=1" if text.clip else ""
-                self.proc.stdin.write(f"GENT {int(max_new)}{keys}{clip} "
-                                      f"{len(body.encode('utf-8'))}{plain}\n{body}")
+                self.proc.stdin.write(f"GENT {int(max_new)}{keys}{clip} {nbytes}{plain}\n{body}")
             else:
                 self.proc.stdin.write(f"{head} {','.join(str(int(t)) for t in ids)}\n")
             self.proc.stdin.flush()
