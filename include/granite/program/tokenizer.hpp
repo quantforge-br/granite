@@ -37,7 +37,8 @@ public:
 
     /// Tokenizes UTF-8 `text` into `out`. Type-4 literals always become their token, type-3 ones only with
     /// `parse_special`; a literal that starts inside a `plain` span is text. False with `err` if a piece cannot be built
-    /// from the vocabulary.
+    /// from the vocabulary. A long span between literals that the last call read at the same place keeps its tokens: a
+    /// conversation's next prompt repeats its last one.
     bool encode(std::string_view text, bool parse_special, const std::vector<Span>& plain, std::vector<int32_t>& out,
                 std::string& err);
 
@@ -62,6 +63,9 @@ private:
         int distinct_first = 0;
         int single_first = -1;
     };
+    struct Kept {   // a plain span of the last text with long spans, and the tokens it gave (in kept_ids_)
+        size_t begin = 0, end = 0, ids = 0, n_ids = 0;
+    };
     struct MemoEntry {
         uint64_t hash = 0;
         uint32_t key_off = 0, key_len = 0, ids_off = 0, ids_len = 0;   // key_len 0: empty slot
@@ -83,6 +87,10 @@ private:
     size_t memo_used_ = 0;
     std::string memo_keys_;
     std::vector<int32_t> memo_ids_;
+
+    std::string kept_text_;
+    std::vector<Kept> kept_, kept_next_;
+    std::vector<int32_t> kept_ids_;
 
     PreTokenize pretokenize_ = nullptr;
     bool ignore_merges_ = false;

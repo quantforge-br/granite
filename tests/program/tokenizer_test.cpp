@@ -116,6 +116,28 @@ void synthetic() {
     CHECK((ids == std::vector<int32_t>{'a', 258, 'x'}));
     CHECK(whole.encode("x<|ctl|>y", true, {}, ids, err));
     CHECK((ids == std::vector<int32_t>{'x', 261, 'y'}));
+    // a long span between literals keeps its tokens for the next text: the ids are those of a tokenizer that kept none
+    const auto fresh = [&](const std::string& text, bool special) {
+        Tokenizer f;
+        std::string e;
+        std::vector<int32_t> out;
+        f.set_pretokenize(kQwen35);
+        CHECK(f.load(vocab, merges, types, e));
+        CHECK(f.encode(text, special, {}, out, e));
+        return out;
+    };
+    std::string body;
+    for (int i = 0; i < 3000; ++i) body += i % 7 ? "abc bc " : "aaa x ";
+    const std::string turn = "x<|ctl|>" + body + "<|ctl|>y";
+    std::string edited = turn, later = turn + "abc<|ctl|>" + body;
+    edited[turn.size() / 2] = 'q';
+    for (const std::string& text : {turn, turn, later, edited, "xx" + turn, turn, body, later}) {
+        CHECK(t.encode(text, true, {}, ids, err));
+        CHECK(ids == fresh(text, true));
+        CHECK(t.encode("abc", true, {}, ids, err));   // a short text between two long ones changes nothing
+    }
+    CHECK(t.encode(turn, false, {}, ids, err));
+    CHECK(ids == fresh(turn, false));
     std::string bad;
     CHECK(!t.load("{\"a\":1", "", "[]", bad));
 }

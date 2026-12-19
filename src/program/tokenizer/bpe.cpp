@@ -17,6 +17,7 @@ namespace {
 
 constexpr size_t kMemoMaxEntries = 200000;   // pieces remembered
 constexpr size_t kMemoMaxPiece = 64;         // longer pieces are merged each time
+constexpr size_t kKeepBytes = 4096;          // a span between literals this long keeps its tokens for the next text
 constexpr size_t kScanMaxSymbols = 48;       // up to here the merge loop rescans; beyond, a heap picks the pair
 
 // the byte-level spelling: a printable byte stands for itself, the others for U+0100 upward in byte order
@@ -361,6 +362,23 @@ bool Tokenizer::encode(std::string_view text, bool parse_special, const std::vec
     const LiteralSet& set = parse_special ? all_ : always_;
     size_t pos = 0, scan = 0;
     const size_t n = text.size();
+    kept_next_.clear();
+    size_t old = 0;
+    auto plain_span = [&](size_t begin, size_t end) {
+        const std::string_view span = text.substr(begin, end - begin);
+        if (span.size() < kKeepBytes) return encode_plain(span, out, err);
+        while (old < kept_.size() && kept_[old].begin < begin) ++old;
+        const size_t at = out.size();
+        if (old < kept_.size() && kept_[old].begin == begin && kept_[old].end == end &&
+            std::memcmp(kept_text_.data() + begin, span.data(), span.size()) == 0) {
+            const auto ids = kept_ids_.begin() + (std::ptrdiff_t) kept_[old].ids;
+            out.insert(out.end(), ids, ids + (std::ptrdiff_t) kept_[old].n_ids);
+        } else if (!encode_plain(span, out, err)) {
+            return false;
+        }
+        kept_next_.push_back({begin, end, at, out.size() - at});
+        return true;
+    };
     while (scan < n && !set.lits.empty()) {
         // the next position at which a literal starts
         size_t at = scan;
@@ -390,11 +408,16 @@ bool Tokenizer::encode(std::string_view text, bool parse_special, const std::vec
         for (const Span& s : plain) inside = inside || (s.begin <= at && at < s.end);
         scan = end;
         if (inside) continue;
-        if (at > pos && !encode_plain(text.substr(pos, at - pos), out, err)) return false;
+        if (at > pos && !plain_span(pos, at)) return false;
         out.push_back(hit->id);
         pos = end;
     }
-    if (pos < n && !encode_plain(text.substr(pos), out, err)) return false;
+    if (pos < n && !plain_span(pos, n)) return false;
+    if (!kept_next_.empty()) {   // a text of short spans leaves the last long one's kept
+        kept_text_.assign(text);
+        kept_ids_ = out;
+        kept_.swap(kept_next_);
+    }
     return true;
 }
 
