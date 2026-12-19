@@ -45,10 +45,7 @@ Q8_0 = 8
 ROWS_PER_JOB = 1 << 22
 EXPERTS_PER_JOB = 16
 E4M3 = S.fp8_e4m3_table()
-# the o200k split of the checkpoint's tokenizer.json
-INKLING2_HF_SPLIT = (r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
-                     r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
-                     r"|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+")
+INKLING2_HF_SPLIT = C.O200K_HF_SPLIT
 
 # checkpoint tensor after `model.llm.layers.N.` -> (GGUF name after `blk.N.`, form, transform)
 #   forms: Q8 (Q8_0 from BF16), BF16 (as stored), F32 (BF16 widened, or F32 as stored)

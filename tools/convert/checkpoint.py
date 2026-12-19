@@ -15,6 +15,10 @@ import model_sections as S
 UNUSED, NORMAL, CONTROL, USER_DEFINED = 5, 1, 3, 4
 # The tensors a file beside the model-NNNNN-of-NNNNN shards may hold: the drafter, vision, the experts, the n-gram table.
 SKIP = re.compile(r"^(mtp\.|model\.visual\.|model\.language_model\.layers\.\d+\.(mlp\.experts\.|ple\.ple_embedding\.))")
+# OpenAI's o200k split as a checkpoint's tokenizer.json carries it (Inkling 2, Muse Glimmer)
+O200K_HF_SPLIT = (r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
+                  r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?"
+                  r"|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+")
 
 
 class Checkpoint:
