@@ -179,8 +179,35 @@ Flow Request::complete() {
                  decode_ms > 0 ? 1000.0 * produced_n / decode_ms : 0.0, (long long) draft_accepted,
                  (long long) draft_offered, runtime_.checks.size(), cancelled ? " (cancelled)" : "");
     report_request(dc);
+    after_reply();
 
     return Flow::next;
+}
+
+// ---- the idle time after a reply: the next request of the conversation most likely sends the reply back, ends it and
+// opens a turn, so those rows - the reply's last token, the end token unless the reply stopped on it, and the turn's
+// opening - are read now, as a guess the next request settles (settle_ahead)
+void Request::after_reply() {
+    const bool stopped = std::strcmp(finish, "stop") == 0;
+    if (req_ahead.empty() || cancelled || ram_out || ppl != nullptr || in_slot || runtime_.batch_on() ||
+        !runtime_.live_ok || produced_n < 1 || (!stopped && std::strcmp(finish, "length") != 0))
+        return;
+    const int32_t end = req_ahead[0];
+    std::vector<int32_t> rows;
+    if (!stopped) rows.push_back(x);   // the last pick, which no window has read
+    if (stopped || x != end) rows.push_back(end);
+    const bool called = req_ahead.size() == 4 &&
+                        std::find(runtime_.live.begin() + (std::ptrdiff_t) std::min<int64_t>(n, (int64_t) runtime_.live.size()),
+                                  runtime_.live.end(), req_ahead[2]) != runtime_.live.end();
+    rows.push_back(called ? req_ahead[3] : req_ahead[1]);
+    const int64_t at = (int64_t) runtime_.live.size();
+    if ((int) rows.size() > ahead_rows() || at + (int64_t) rows.size() >= runtime_.o.max_context) return;
+    if (!read_ahead(rows, at)) {
+        runtime_.live_ok = false;   // the session may be anywhere in those rows
+        return;
+    }
+    runtime_.live.insert(runtime_.live.end(), rows.begin(), rows.end());
+    runtime_.ahead = (int64_t) rows.size();
 }
 
 }  // namespace granite::program::serve

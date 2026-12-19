@@ -649,6 +649,18 @@ private:
         return Flow::proceed;
     }
     bool turn_checkpoint_at_last_token() const override { return true; }
+    int ahead_rows() const override { return rt_.session().reads_ahead() ? rt_.session().prompt_tail_rows() : 0; }
+    bool read_ahead(const std::vector<int32_t>& rows, int64_t at) override {
+        granite::model::DecodeRequest d;
+        d.tokens = rows.data();
+        d.n_tokens = (int) rows.size();
+        d.pos = at;
+        d.ahead = true;
+        const granite::model::Result r = rt_.session().decode_window(d);
+        if (!r.ok()) granite::log::warn("granite serve", "reading ahead of the next prompt failed: %s", r.message.c_str());
+        return r.ok();
+    }
+    bool goes_back_to(int64_t p) const override { return rt_.session().goes_back_to(p); }
     DoneCounts done_counts() override {
         const granite::model::ModelSession::ExpertCounts c = rt_.session().expert_counts();
         DoneCounts dc;
