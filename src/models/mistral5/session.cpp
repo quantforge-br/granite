@@ -99,7 +99,7 @@ struct Lane {
     Experts ex;
     float *streams,*xa,*upd,*routed,*ff,*proj,*conv,*ab,*go;
     uint16_t *xab,*xrb,*xfb,*ffb,*hnb,*gnb;   // the products' activations their producers leave as BF16
-    float *states,*cst,*kw,*xln,*iq,*qf,*qw,*scores,*att,*rw,*rlog,*latn,*logits;
+    float *states,*cst,*held,*kw,*xln,*iq,*qf,*qw,*scores,*att,*rw,*rlog,*latn,*logits;
     float* recv[2];   // the other card's parts as FP16, by the exchange's parity
     int *sel,*tokens,*pos;
     std::vector<SdsaCache> caches;
@@ -132,6 +132,8 @@ class Session final:public model::ModelSession {
     size_t history_cap=0;
     int hist_len=0,heads=0;
     int64_t at=0;
+    int64_t held_at=-1;          // the position `held` is the state of; -1: no guess row is pending
+    std::vector<int> held_ids;   // the rows read from there before the guess
     bk::SamplerParams sampling;
     bool biased=false;
     std::vector<int> staging;
@@ -374,6 +376,7 @@ public:
             l.xb=l.halves(E);
             l.states=(float*)c.alloc(state_bytes);
             l.cst=(float*)c.alloc(conv_bytes);
+            l.held=(float*)c.alloc(state_bytes+conv_bytes);
             l.cells=(uint8_t*)c.alloc(cell_stride*m.ctx_);
             for(int j=0;j<g.sdsa_layers();++j) {
                 auto* p=l.cells+j*672;
@@ -392,9 +395,33 @@ public:
     ~Session() override {
         for(auto& c:clocks) if(c.on()) c.report("granite mistral5");
     }
+    // The state as it is before `n` rows and a guess row after them, so that the guess can be dropped.
+    void hold(const int* ids,int n) {
+        each([&](Lane& l) {
+            check(cudaMemcpyAsync(l.held,l.states,state_bytes,cudaMemcpyDeviceToDevice,l.st));
+            check(cudaMemcpyAsync((char*)l.held+state_bytes,l.cst,conv_bytes,cudaMemcpyDeviceToDevice,l.st));
+        });
+        held_at=at;
+        held_ids.assign(ids,ids+n);
+    }
+    // Leaves a pending guess row: kept when the conversation goes on after it, dropped (the rows before it read again
+    // from the held state) when it goes on at its position.
+    void settle(int64_t p) {
+        const bool drop=held_at>=0&&p==at-1;
+        held_at=-1;
+        if(!drop) return;
+        each([&](Lane& l) {
+            check(cudaMemcpyAsync(l.states,l.held,state_bytes,cudaMemcpyDeviceToDevice,l.st));
+            check(cudaMemcpyAsync(l.cst,(char*)l.held+state_bytes,conv_bytes,cudaMemcpyDeviceToDevice,l.st));
+        });
+        at=p-(int64_t)held_ids.size();
+        if(!held_ids.empty()) forward(held_ids.data(),(int)held_ids.size(),0);
+        heads=0;
+    }
     Result begin(const int* ids,int n,int64_t p) {
         if(!ids || p<0 || n<=0 || p>m.ctx_-n)return {Status::Refused,"invalid token range or context exhausted"};
         if(std::any_of(ids,ids+n,[&](int t){return t<0||t>=g.n_vocab;}))return {Status::Refused,"invalid token id"};
+        settle(p);
         if(!p) {
             each([&](Lane& l) {
                 check(cudaMemsetAsync(l.states,0,state_bytes,l.st));
@@ -438,11 +465,13 @@ public:
         return {};
     } catch(const std::exception& e){return {Status::Error,e.what()};}
     int prompt_tail_rows() const override{return kRows;}
+    bool takes_guess() const override{return true;}
     Result decode_window(const model::DecodeRequest& r) override try {
         if(auto z=begin(r.tokens,r.n_tokens,r.pos);!z.ok())return z;
         for(int i=0;i<r.n_tokens;i+=kRows) {
             int n=std::min(kRows,r.n_tokens-i);
             const bool last=i+n==r.n_tokens;
+            if(last&&r.guess) hold(r.tokens+i,n-1);
             forward(r.tokens+i,n,r.row_tokens?n:last&&(r.next_token||r.logits)?1:0);
             if(!heads)continue;
             sampling=r.sampling?*r.sampling:bk::SamplerParams{};
@@ -493,7 +522,8 @@ public:
         return {};
     }catch(const std::exception& e){return {Status::Error,e.what()};}
     size_t running_bytes()const override{return 2*(state_bytes+conv_bytes);}
-    Result running_state(int64_t p,bool save,core::RunningState& r) override {
+    Result running_state(int64_t p,bool save,core::RunningState& r) override try {
+        settle(save?p:-1);
         if(p<0||p>m.ctx_||(save&&p!=at))return {Status::Error,"invalid checkpoint position"};
         r.regions={{lanes[0].states,state_bytes},{lanes[0].cst,conv_bytes}};
         r.stream=lanes[0].st;
@@ -501,7 +531,7 @@ public:
         r.peer_stream=lanes[1].st;
         r.peer_device=lanes[1].c->id;
         return {};
-    }
+    }catch(const std::exception& e){return {Status::Error,e.what()};}
     Result running_restored(int64_t p,const uint8_t*)override{at=p;heads=0;return {};}
     size_t cells_bytes(int64_t p)const override{return p*cell_stride;}
     Result save_cells(std::vector<core::ConversationKv>& kv,int64_t p) override {
