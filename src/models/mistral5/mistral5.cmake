@@ -10,7 +10,7 @@ if(BUILD_TESTING)
   granite_gpu_test(NAME mistral5_kernels_parity COMMAND mistral5_kernels_parity)
 endif()
 add_library(model_mistral5 STATIC ${_m5}/adapter.cpp ${_m5}/pack.cpp ${_m5}/model.cpp
-  ${_m5}/session.cpp src/program/tokenizer/pretok_cased.cpp)
+  ${_m5}/session.cpp)
 target_include_directories(model_mistral5 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
   PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
 target_link_libraries(model_mistral5 PUBLIC model tokenizer engine_session mistral5_kernels kernels core ${_gpu_runtime_target})
