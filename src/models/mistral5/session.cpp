@@ -1,6 +1,8 @@
 #include "models/mistral5/model.hpp"
 #include "granite/core/checkpoint_regions.hpp"
 #include "granite/core/conversation_cache.hpp"
+#include "granite/core/diag.hpp"
+#include "granite/core/stage_clock.hpp"
 #include "granite/kernels/bf16_gemv.hpp"
 #include "granite/kernels/expert_plan.hpp"
 #include "granite/kernels/iq_kernels.hpp"
@@ -9,6 +11,7 @@
 #include "granite/kernels/router.hpp"
 #include "granite/kernels/row_norm.hpp"
 #include "granite/kernels/sampler.hpp"
+#include "granite/log.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -22,6 +25,17 @@ using model::Result;
 using model::Status;
 constexpr int E=3072,L=768,K=10,NE=512,F=4096,P=kChunk*K;
 using Card=Mistral5Model::Card;
+// --profile: the stages a forward's stamps close on each card. A wait stage holds the time a card's stream stands
+// still for the other card.
+enum Stage {
+    kEmbed,kStep,kRouter,kLatDown,kMixIn,kGdp,kIdx,kAttend,kMixOut,kMlpUp,kMlpDown,kExperts,kPeerWait,kCombine,kHead,
+    kXferIn,kXferOut,kStages
+};
+const std::vector<std::string> kStageNames{"embed","step","router","lat-down","mixer-in","gdp","indexer","attend",
+    "mixer-out","mlp-up","mlp-down","experts","peer-wait","combine","head","xfer-in","xfer-out"};
+const std::vector<bool> kStageWaits{false,false,false,false,false,false,false,false,false,false,false,false,true,false,
+    false,false,false};
+constexpr int kStamps=2048,kDecodeEvery=200,kChunkEvery=16;
 
 struct Experts {
     float *lat,*hidden,*out;
@@ -74,6 +88,10 @@ class Session final:public model::ModelSession {
     bk::SamplerParams sampling;
     bool biased=false;
     std::vector<int> staging;
+    core::StageClock clocks[2];   // decode windows, prompt chunks
+    core::StageClock* clock=nullptr;
+    void mark(int stage){if(clock)clock->stamp(0,stage,st);}
+    void mark_peer(int stage){if(clock)clock->stamp(1,stage,b.stream);}
     float* floats(size_t count){return (float*)a.alloc(count*4);}
     float* rows(int width){return floats(kChunk*width);}
     void mx(const Mx8& w,const float* x,int n,float* y) {
@@ -91,16 +109,20 @@ class Session final:public model::ModelSession {
         float* state=states+w.state*s.heads*kGdpV*kGdpK;
         float* history=cst+w.state*(s.conv-1)*cc;
         mx(d.in,xa,n,proj);
+        mark(kMixIn);
         bf(d.ab,xa,n,ab);
         gdp_conv_prep(proj,ld,d.conv,history,n,s,conv,nullptr,ab,d.ab.rows,d.a_log,d.dt_bias,st);
         gdp_conv_commit(proj,ld,0,history,1,n,s,st);
         gdp_scan(conv,ab,d.ab.rows,state,state,n,s,go,st);
         gdp_gate_norm(go,proj+cc,ld,d.norm,g.rms_eps,n,s,gn,nullptr,st);
+        mark(kGdp);
         mx(d.out,gn,n,upd);
+        mark(kMixOut);
     }
     void sdsa(const SdsaWeights& w,const SdsaCache& c,int n,int keys) {
         const int qd=g.n_head*g.head_dim,ld=w.qkv.rows;
         mx(w.qkv,xa,n,proj);
+        mark(kMixIn);
         bf(w.idx_kw,xa,n,kw);
         bk::layernorm_rows(xa,w.q_norm,w.q_norm_b,n,E,g.idx_eps,xln,st);
         mx(w.idx_q,xln,n,iq);
@@ -109,40 +131,62 @@ class Session final:public model::ModelSession {
                     1.f/std::sqrt(float(g.idx_dim*g.idx_heads)),c,qf,qw,st);
         idx_scores(qf,qw,pos,n,g.idx_heads,g.top_k,c,keys,scores,keys,st);
         idx_topk(scores,keys,pos,n,g.top_k,keys,sel,top_scr,st);
+        mark(kIdx);
         if(n<=kRows) sdsa_attend(proj,ld,pos,sel,n,g.n_head,g.top_k,1.f/16,c,keys,att_scr,att,st);
         else sdsa_attend_rows(proj,ld,pos,sel,n,g.n_head,g.top_k,1.f/16,c,att,st);
+        mark(kAttend);
         mx(w.out,att,n,upd);
+        mark(kMixOut);
     }
     // Transfer only the choices and latent rows, then merge in router order.
     void route(const MoeWeights& w,int n) {
         bk::RouterArgs ra{NE,E,K,g.routed_scale,bk::RouterGate::Sigmoid};
         bf(w.router,xr,n,rlog);
         bk::router_select(rlog,w.bias,n,ra,local.ids,rw,st);
+        mark(kRouter);
         bf(w.lat_down,xr,n,local.lat);
+        mark(kLatDown);
         const int type=m.pack_.experts[w.layer].gu_type;
         check(cudaEventRecord(a.ready,st));
         check(cudaSetDevice(b.id));
         check(cudaStreamWaitEvent(b.stream,a.ready));
+        mark_peer(kPeerWait);
         check(cudaMemcpyPeerAsync(peer.ids,b.id,local.ids,a.id,n*K*4,b.stream));
         check(cudaMemcpyPeerAsync(peer.lat,b.id,local.lat,a.id,n*L*4,b.stream));
+        mark_peer(kXferIn);
         peer.run(b,w.layer,type,n,g.clamp,m.tp_);
+        mark_peer(kExperts);
         check(cudaMemcpyPeerAsync(remote,a.id,peer.out,b.id,n*K*L*4,b.stream));
+        mark_peer(kXferOut);
         check(cudaEventRecord(b.ready,b.stream));
         check(cudaSetDevice(a.id));
         local.run(a,w.layer,type,n,g.clamp,m.tp_);
+        mark(kExperts);
     }
     void finish(const MoeWeights& w,int n) {
         check(cudaStreamWaitEvent(st,b.ready));
+        mark(kPeerWait);
         add(local.out,remote,combined,n*K*L,st);
         latent_combine(combined,rw,n,K,L,w.lat_norm,g.rms_eps,latn,st);
         bf(w.lat_up,latn,n,routed);
+        mark(kCombine);
     }
     void mlp(const Mx8& up,const Mx8& down,int n) {
         mx(up,xf,n,ff);
         relu2(ff,ff,n*up.rows,g.clamp,st);
+        mark(kMlpUp);
         mx(down,ff,n,upd);
+        mark(kMlpDown);
     }
     void forward(const int* ids,int n,int head,const float* image=nullptr) {
+        clock=clocks[n>kRows].on()?&clocks[n>kRows]:nullptr;
+        if(clock){
+            clock->record(n);
+            check(cudaSetDevice(b.id));
+            mark_peer(-1);
+            check(cudaSetDevice(a.id));
+            mark(-1);
+        }
         staging.resize(2*n);
         std::copy_n(ids,n,staging.begin());
         std::iota(staging.begin()+n,staging.end(),int(at));
@@ -152,6 +196,7 @@ class Session final:public model::ModelSession {
             check(cudaMemcpyAsync(xa,image,n*E*4,cudaMemcpyHostToDevice,st));
             replicate_streams(xa,n,E,streams,st);
         } else embed_streams(m.embd_dev_,tokens,n,E,streams,st);
+        mark(kEmbed);
         Ports pending{};
         bool dual=false;
         auto step=[&](StreamRead x,StreamRead y={}) {
@@ -159,6 +204,7 @@ class Session final:public model::ModelSession {
             stream_step(streams,pending.write?upd:nullptr,dual?routed:nullptr,pending.write,pending.retain,
                         g.max_forget,rd,y.out?2:1,g.rms_eps,n,E,st);
             dual=false;
+            mark(kStep);
         };
         for(const auto& w:m.blocks_) {
             if(w.b.kind==Kind::Mlp) {
@@ -184,9 +230,11 @@ class Session final:public model::ModelSession {
         }
         step({m.readout_,m.output_norm_,hn});
         if(head) mx(m.head_,hn+(n-head)*E,head,logits);
+        mark(kHead);
         heads=head;
         at+=n;
         check(cudaStreamSynchronize(st));
+        if(clock) clock->collect(n,n,"granite mistral5",n>kRows?kChunkEvery:kDecodeEvery);
     }
 public:
     explicit Session(Mistral5Model& model):m(model),g(m.pack_.geo),a(m.cards[0]),b(m.cards[1]),st(a.stream) {
@@ -215,6 +263,13 @@ public:
         logits=floats(kRows*g.n_vocab);
         bias=floats(g.n_vocab);mask=floats(g.n_vocab);
         lp=floats(bk::row_logprobs_scratch_floats(kRows,g.n_vocab)+kRows*bk::kLogprobStride);
+        if(core::diagnostics().profile) {
+            std::string err;
+            for(auto& c:clocks) if(!c.init({a.id,b.id},kStageNames,kStageWaits,kStamps,err)) throw std::runtime_error(err);
+        }
+    }
+    ~Session() override {
+        for(auto& c:clocks) if(c.on()) c.report("granite mistral5");
     }
     Result begin(const int* ids,int n,int64_t p) {
         if(!ids || p<0 || n<=0 || p>m.ctx_-n)return {Status::Refused,"invalid token range or context exhausted"};
