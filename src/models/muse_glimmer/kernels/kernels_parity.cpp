@@ -754,6 +754,27 @@ void test_glue() {
     expect(rounded(ah, hh), "swiglu_quant: the row rounded to int8 by its own largest magnitude, zeros past the call's tokens");
 }
 
+// ---- 6. a range of cells from one cache into another ------------------------------------------------------------------
+void test_cells_copy() {
+    const int64_t n = 1000, from = 37, width = 3 * kKvCell, src_stride = 3 * kKvCell, dst_stride = 7 * kKvCell, at = 2 * kKvCell;
+    std::mt19937 g(91);
+    std::vector<uint8_t> src((size_t) ((from + n) * src_stride)), dst((size_t) ((from + n + 1) * dst_stride));
+    for (uint8_t& b : src) b = (uint8_t) g();
+    for (uint8_t& b : dst) b = (uint8_t) g();
+    uint8_t *d_src = dev(src), *d_dst = dev(dst);
+    cells_copy(d_src + from * src_stride, src_stride, d_dst + from * dst_stride + at, dst_stride, width, n, nullptr);
+    std::vector<uint8_t> want = dst;
+    for (int64_t p = from; p < from + n; ++p)
+        std::copy_n(src.begin() + (size_t) (p * src_stride), (size_t) width, want.begin() + (size_t) (p * dst_stride + at));
+    expect(host(d_dst, dst.size()) == want, "cells_copy: the range's layers land in their place, every other byte stays");
+    // back out of the wide cache into a dense one
+    uint8_t* d_back = zeros<uint8_t>(src.size());
+    cells_copy(d_dst + from * dst_stride + at, dst_stride, d_back + from * src_stride, src_stride, width, n, nullptr);
+    std::vector<uint8_t> back = src;
+    std::fill(back.begin(), back.begin() + (size_t) (from * src_stride), (uint8_t) 0);
+    expect(host(d_back, src.size()) == back, "cells_copy: and back out of the wide cache");
+}
+
 // ---- the kernels a window and a chunk spend their time in --------------------------------------------------------------
 void bench() {
     struct Shape {
@@ -878,6 +899,7 @@ int main(int argc, char** argv) {
         test_attention(4, 24, 64, 256, {7, 16, 16, 16, 9, 16, 16, 16, 16, 5, 40, 33}, 1);
         test_attention(16, 300, 1024, 1300, {700, 500, 16, 3}, 23);
         test_glue();
+        test_cells_copy();
         if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) bench();
     } catch (const std::exception& e) {
         std::printf("FAIL %s\n", e.what());

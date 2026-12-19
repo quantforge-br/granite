@@ -113,6 +113,12 @@ void window_attn(const float* q, const WindowCache& c, int n_head, int64_t pos0,
 void cell_attn(const float* q, const CellCache& c, int n_head, int64_t pos0, int64_t T, float* scratch, float* out,
                void* stream);
 
+/// `n` positions' `width` bytes from src, `src_stride` bytes a position, to dst, `dst_stride` a position: some layers'
+/// cells of a range of positions from one cache into another, which may be the other card's. The widths and the strides
+/// are whole 16-byte words, the pointers aligned to them.
+void cells_copy(const uint8_t* src, int64_t src_stride, uint8_t* dst, int64_t dst_stride, int64_t width, int64_t n,
+                void* stream);
+
 /// A card's heads of the attention's output, a block a token: og[t][i] = att[t][i] * sigmoid(gate[t][i]) for i < n
 /// (gate's rows `ld` apart), and og's rows rounded to int8 into `act`, each by its own largest magnitude: the card's part
 /// of the token's row.

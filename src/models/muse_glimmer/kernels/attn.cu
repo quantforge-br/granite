@@ -330,6 +330,16 @@ __global__ void __launch_bounds__(kHeadDim) attend_merge_kernel(const float* __r
     out[at * kHeadDim + threadIdx.x] = a / l;
 }
 
+__global__ void __launch_bounds__(256) cells_copy_kernel(const uint4* __restrict__ src, int64_t src_ld, uint4* __restrict__ dst,
+                                                         int64_t dst_ld, int words, int64_t n) {
+    const int64_t total = n * words, step = (int64_t) gridDim.x * blockDim.x;
+    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < total; i += step) {
+        const int64_t p = i / words;
+        const int64_t w = i - p * words;
+        dst[p * dst_ld + w] = src[p * src_ld + w];
+    }
+}
+
 void need(bool ok, const char* what) {
     if (!ok) throw std::runtime_error(std::string("muse_glimmer ") + what + ": invalid arguments");
 }
@@ -387,6 +397,19 @@ void cell_attn(const float* q, const CellCache& c, int n_head, int64_t pos0, int
     if (T <= 0) return;
     need(n_head > 0 && n_head <= 16 && pos0 >= 0 && c.cells && c.stride >= kKvCell && scratch, "cell_attn");
     attend<true>(q, nullptr, &c, n_head, pos0, T, 0, scratch, out, (cudaStream_t) stream, "cell_attn");
+}
+
+void cells_copy(const uint8_t* src, int64_t src_stride, uint8_t* dst, int64_t dst_stride, int64_t width, int64_t n,
+                void* stream) {
+    if (n <= 0 || width <= 0) return;
+    need(src && dst && width % 16 == 0 && src_stride % 16 == 0 && dst_stride % 16 == 0 && src_stride >= width &&
+             dst_stride >= width && (uintptr_t) src % 16 == 0 && (uintptr_t) dst % 16 == 0,
+         "cells_copy");
+    const int64_t words = width / 16;
+    const unsigned blocks = (unsigned) std::min<int64_t>(4096, (n * words + 255) / 256);
+    cells_copy_kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(reinterpret_cast<const uint4*>(src), src_stride / 16,
+                                                                 reinterpret_cast<uint4*>(dst), dst_stride / 16, (int) words, n);
+    check("cells_copy");
 }
 
 }  // namespace granite::models::muse_glimmer
