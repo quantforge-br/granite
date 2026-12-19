@@ -280,6 +280,9 @@ public:
     }
 
     int prompt_tail_rows() const override { return kRows; }
+    // no drafter: the windows the prompt-lookup drafts fill
+    int max_window() const override { return kRows; }
+    bool copy_drafts() const override { return true; }
     bool takes_guess() const override { return true; }
     bool reads_ahead() const override { return true; }
     bool goes_back_to(int64_t p) const override { return p == at || (p >= 0 && p < at && held(p)); }
