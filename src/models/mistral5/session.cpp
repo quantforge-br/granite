@@ -3,8 +3,9 @@
 // Each card runs every block on the same rows with its own state: the residual streams, the router, the projection into
 // the latent, the indexer and the attention's caches whole (so both select the same experts and keys), and its share of
 // the rest (model.hpp Card). A projection back to the streams and the experts' weighted latent sum are each card's part
-// of the rows: pair_sum adds the two on both cards before the next read, so both hold the same bits of the streams. Each
-// card scores its half of the vocabulary into the first card's logits; the draws are the first card's.
+// of the rows: pair_sum_half adds the two, each rounded to FP16, on both cards before the next read, so both hold the
+// same bits of the streams. Each card scores its half of the vocabulary into the first card's logits; the draws are the
+// first card's.
 #include "models/mistral5/model.hpp"
 #include "granite/core/card_pair.hpp"
 #include "granite/core/checkpoint_regions.hpp"
@@ -99,7 +100,7 @@ struct Lane {
     float *streams,*xa,*upd,*routed,*ff,*proj,*conv,*ab,*go;
     uint16_t *xab,*xrb,*xfb,*ffb,*hnb,*gnb;   // the products' activations their producers leave as BF16
     float *states,*cst,*kw,*xln,*iq,*qf,*qw,*scores,*att,*rw,*rlog,*latn,*logits;
-    float* recv[2];   // the other card's parts, by the exchange's parity
+    float* recv[2];   // the other card's parts as FP16, by the exchange's parity
     int *sel,*tokens,*pos;
     std::vector<SdsaCache> caches;
     void *top_scr,*att_scr;
@@ -153,7 +154,7 @@ class Session final:public model::ModelSession {
     void bf(Lane& l,const Bf16& w,const uint16_t* x,int n,float* y) {
         bk::native_bf16_mmv(w.w,x,y,w.K,w.rows,n,l.st);
     }
-    // y's `count` floats summed with the other card's part of them, on both cards.
+    // y's `count` floats summed with the other card's part of them, each as FP16, on both cards.
     void exchange(Lane& l,float* y,int64_t count) {
         const int i=l.c->index,parity=l.exchanges++&1;
         bk::PairSum x;
@@ -164,7 +165,7 @@ class Session final:public model::ModelSession {
         x.x=words.of(i);
         x.sent=words.sent(i);
         x.arrivals=words.arrivals(i);
-        bk::pair_sum(x,l.st);
+        bk::pair_sum_half(x,l.st);
         mark(l,kExchange);
     }
     void gdp(Lane& l,const BlockWeights& w,int n) {
@@ -365,7 +366,7 @@ public:
             l.ffb=l.halves(ffw);l.gnb=l.halves(gs.out_cols());
             l.kw=l.rows(144);l.xln=l.rows(E);l.iq=l.rows(512);l.qf=l.rows(512);l.qw=l.rows(4);l.scores=l.rows(m.ctx_);
             l.att=l.rows(nh*g.head_dim);l.rw=l.rows(K);l.rlog=l.rows(NE);l.latn=l.rows(L);
-            for(auto& r:l.recv) r=l.rows(E+L);
+            for(auto& r:l.recv) r=(float*)l.halves(E+L);
             l.sel=(int*)c.alloc((size_t)kChunk*g.top_k*4);l.tokens=(int*)c.alloc(kChunk*4);l.pos=(int*)c.alloc(kChunk*4);
             l.top_scr=c.alloc(idx_topk_scratch_bytes(kChunk,g.top_k,m.ctx_));
             l.att_scr=c.alloc(attn_scratch_bytes(kRows,nh,g.top_k,m.ctx_));
