@@ -33,6 +33,7 @@ namespace {
 using model::Result;
 using model::Status;
 constexpr int E=3072,L=768,K=10,NE=512,F=4096,P=kChunk*K;
+constexpr int kIq3xxs=18;   // ggml's type of the IQ3_XXS rows
 using Card=Mistral5Model::Card;
 // --profile: the stages a forward's stamps close on each card. A wait stage holds the time a card's stream stands
 // still for the other card.
@@ -46,7 +47,8 @@ constexpr int kStamps=2048,kDecodeEvery=200,kChunkEvery=16;
 
 struct Experts {
     float *lat,*hidden,*out;
-    void *xq,*hq;
+    void *xq,*hq,*table;
+    uint16_t *x16,*h16;
     unsigned long long* ptr;
     int *ids,*start,*ng,*dst,*tok;
     void init(Card& c) {
@@ -55,6 +57,10 @@ struct Experts {
         out=(float*)c.alloc(P*L*4);
         hq=c.alloc(P*F/32*36);
         xq=c.alloc(kChunk*L/32*36);
+        x16=(uint16_t*)c.alloc(kChunk*L*2);
+        h16=(uint16_t*)c.alloc(P*F*2);
+        table=c.alloc(kExpertTableBytes);
+        expert_table(table,c.stream);
         ptr=(unsigned long long*)c.alloc(NE*8);
         ids=(int*)c.alloc(P*4);
         start=(int*)c.alloc((P+2)*4);
@@ -67,8 +73,16 @@ struct Experts {
         const int pairs=rows*K;
         auto st=c.stream;
         if(!tp) check(cudaMemsetAsync(out,0,pairs*L*4,st));
-        bk::native_quantize_q8_1(lat,xq,L,rows,st);
         bk::moe_plan(ids,rows,K,NE,c.table+layer*NE,ptr,start,ng,dst,tok,st);
+        if(type==kIq3xxs) {
+            half_rows(lat,x16,(int64_t)rows*L,st);
+            ExpertRun r;
+            r.ptr=ptr;r.start=start;r.n_groups=ng;r.tok=tok;r.dst=dst;
+            r.groups=std::min(pairs,NE);r.n_embd=L;r.n_ff=tp?F/2:F;r.cap=cap;r.table=table;
+            expert_rows(r,x16,h16,out,st);
+            return;
+        }
+        bk::native_quantize_q8_1(lat,xq,L,rows,st);
         auto layout=bk::native_expert_layout(type,type,L,tp?F/2:F);
         bk::native_gateless(layout,ptr,start,ng,dst,tok,std::min(pairs,NE),pairs,xq,hidden,hq,out,cap,st);
     }

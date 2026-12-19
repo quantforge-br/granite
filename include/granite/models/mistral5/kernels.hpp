@@ -64,6 +64,30 @@ void bf16_lo(const float* x, uint16_t* hi_lo, int64_t n, void* stream);
 void mtp_concat(const float* e, const float* h, const float* we, const float* wh, float eps, int rows, int width,
                 float* out, void* stream);
 
+// ---- the routed experts -------------------------------------------------------------------------------------------------
+
+/// Bytes of the IQ3_XXS operand table expert_rows reads.
+constexpr size_t kExpertTableBytes = 256 * 8;
+/// The operand table into `table` (kExpertTableBytes on the card).
+void expert_table(void* table, void* stream);
+/// y[i] = x[i] as FP16 (nearest, the finite range's ends for what lies past them), n values.
+void half_rows(const float* x, uint16_t* y, int64_t n, void* stream);
+/// A granite::kernels::moe_plan of (row, slot) pairs over IQ3_XXS experts: group g is the blob at ptr[g] (the card's
+/// n_ff up rows of n_embd values, then n_embd down rows of n_ff values) with entries start[g] .. start[g + 1); entry e
+/// reads row tok[e] and writes output row dst[e]. `groups` bounds the plan's group count (n_groups, on the card).
+struct ExpertRun {
+    const unsigned long long* ptr = nullptr;
+    const int32_t *start = nullptr, *n_groups = nullptr, *tok = nullptr, *dst = nullptr;
+    int groups = 0;
+    int n_embd = 0, n_ff = 0;
+    float cap = 0;                ///< the squared ReLU's clamp
+    const void* table = nullptr;  ///< expert_table's
+};
+/// out[dst[e]] = down relu(cap tanh(up x[tok[e]] / cap))^2 for every entry, on tensor cores with exact weights: x
+/// [rows][n_embd] FP16, `hidden` [entries][n_ff] FP16 of scratch, out [.][n_embd] fp32. An entry's bits do not depend on
+/// the plan's other entries.
+void expert_rows(const ExpertRun& r, const uint16_t* x, uint16_t* hidden, float* out, void* stream);
+
 // ---- the gated DeltaProduct ---------------------------------------------------------------------------------------------
 
 /// The shapes of one DeltaProduct layer.

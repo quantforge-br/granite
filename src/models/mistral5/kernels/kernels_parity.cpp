@@ -8,8 +8,14 @@
 //   4. the vision glue: v_qkv_rope, v_softmax_bf16, v_unfold2, v_swiglu
 //   5. the MXFP8 product (granite/kernels/native_mmvq.hpp): against the host, a column alone against the same column
 //      among others and a row range against the whole matrix (bitwise), the output stride
+//   6. the routed experts: expert_rows against the host's dequantized IQ3_XXS rows, an entry alone against the same
+//      entry in its group (bitwise)
 #include "granite/models/mistral5/kernels.hpp"
 #include "granite/kernels/native_mmvq.hpp"
+
+#define GGML_COMMON_DECL_CPP
+#define GGML_COMMON_IMPL_CPP
+#include "granite/ggml/ggml_common.h"
 
 #include <cuda_runtime.h>
 
@@ -1024,6 +1030,182 @@ void test_products() {
     cudaStreamDestroy(st);
 }
 
+// ---- 6. the routed experts -------------------------------------------------------------------------------------------
+float from_half(uint16_t h) {
+    _Float16 v;
+    std::memcpy(&v, &h, 2);
+    return (float) v;
+}
+uint16_t to_half(float f) {
+    const _Float16 v = (_Float16) std::min(std::max(f, -65504.f), 65504.f);
+    uint16_t h;
+    std::memcpy(&h, &v, 2);
+    return h;
+}
+// A row of `blocks` IQ3_XXS blocks, dequantized as the format defines it.
+void iq3xxs_row(const uint8_t* row, int blocks, double* w) {
+    for (int b = 0; b < blocks; ++b) {
+        const uint8_t* blk = row + 98 * b;
+        uint16_t dh;
+        std::memcpy(&dh, blk, 2);
+        const double d = from_half(dh);
+        for (int sb = 0; sb < 8; ++sb) {
+            uint32_t aux;
+            std::memcpy(&aux, blk + 66 + 4 * sb, 4);
+            const double db = d * (0.5 + (aux >> 28)) * 0.5;
+            for (int g = 0; g < 8; ++g) {
+                const uint32_t v = (aux >> (7 * (g >> 1))) & 127u;
+                const uint32_t signs = (v | ((uint32_t) (__builtin_popcount(v) & 1) << 7)) >> (4 * (g & 1));
+                const uint32_t m = iq3xxs_grid[blk[2 + 8 * sb + g]];
+                for (int j = 0; j < 4; ++j)
+                    w[256 * b + 32 * sb + 4 * g + j] = db * ((m >> (8 * j)) & 255u) * ((signs >> j) & 1u ? -1.0 : 1.0);
+            }
+        }
+    }
+}
+
+void test_experts() {
+    const int NE = 768, T = 40;   // the latent, rows
+    const float cap = 6.f;
+    void* table = zeros<uint8_t>(kExpertTableBytes);
+    expert_table(table, nullptr);
+    for (const int NF : {2048, 4096}) {
+        const size_t down_off = (size_t) NF * 294, down_row = (size_t) NF / 256 * 98, bytes = down_off + (size_t) NE * down_row;
+        const std::vector<int> sizes{1, 2, 9, 33, 40};
+        std::vector<std::vector<uint8_t>> blob(sizes.size(), std::vector<uint8_t>(bytes));
+        std::vector<unsigned long long> ptr;
+        std::vector<int32_t> start{0}, tok, dst;
+        std::mt19937 gen(91 + NF);
+        for (size_t x = 0; x < sizes.size(); ++x) {
+            for (auto& b : blob[x]) b = (uint8_t) gen();
+            for (size_t r = 0; r < bytes / 98; ++r) {   // a block's scale: a small positive FP16
+                const uint16_t d = to_half(0.002f + 0.004f * (float) (gen() & 255) / 255.f);
+                std::memcpy(blob[x].data() + r * 98, &d, 2);
+            }
+            ptr.push_back((unsigned long long) dev(blob[x]));
+            for (int i = 0; i < sizes[x]; ++i) tok.push_back((int32_t) ((i * 7 + 3 * x) % T));
+            start.push_back((int32_t) tok.size());
+        }
+        const int entries = (int) tok.size();
+        for (int e = 0; e < entries; ++e) dst.push_back((e * 37) % entries);
+        const auto lat = rnd((size_t) T * NE, -2, 2, 92);
+        float* d_lat = dev(lat);
+        uint16_t *d_x = zeros<uint16_t>((size_t) T * NE), *d_hid = zeros<uint16_t>((size_t) entries * NF);
+        float *d_out = zeros<float>((size_t) entries * NE), *d_one = zeros<float>(NE);
+        const std::vector<int32_t> ng{(int32_t) sizes.size()}, one_n{1}, zero{0};
+        ExpertRun run;
+        run.ptr = dev(ptr), run.start = dev(start), run.n_groups = dev(ng), run.tok = dev(tok), run.dst = dev(dst);
+        run.groups = (int) sizes.size(), run.n_embd = NE, run.n_ff = NF, run.cap = cap, run.table = table;
+        half_rows(d_lat, d_x, (int64_t) T * NE, nullptr);
+        expert_rows(run, d_x, d_hid, d_out, nullptr);
+        cudaDeviceSynchronize();
+        const auto x = host(d_x, (size_t) T * NE);
+        const auto out = host(d_out, (size_t) entries * NE);
+        bool halves = true;
+        for (size_t i = 0; i < x.size(); ++i) halves = halves && x[i] == to_half(lat[i]);
+        expect(halves, "half_rows rounds to the nearest FP16");
+        // the host: its own dequantized rows, the activations the card read
+        double worst = 0, scale = 0;
+        std::vector<double> w((size_t) std::max(NE, NF)), hid((size_t) NF);
+        for (size_t gi = 0; gi < sizes.size(); ++gi) {
+            std::vector<double> up((size_t) NF * NE), down((size_t) NE * NF);
+            for (int r = 0; r < NF; ++r) iq3xxs_row(blob[gi].data() + (size_t) r * 294, 3, up.data() + (size_t) r * NE);
+            for (int r = 0; r < NE; ++r) iq3xxs_row(blob[gi].data() + down_off + (size_t) r * down_row, NF / 256, down.data() + (size_t) r * NF);
+            for (int e = start[gi]; e < start[gi + 1]; ++e) {
+                for (int r = 0; r < NF; ++r) {
+                    double u = 0;
+                    for (int i = 0; i < NE; ++i) u += up[(size_t) r * NE + i] * from_half(x[(size_t) tok[e] * NE + i]);
+                    const float c = std::max(cap * std::tanh((float) u / cap), 0.f);
+                    hid[r] = from_half(to_half(c * c));
+                }
+                for (int r = 0; r < NE; ++r) {
+                    double o = 0;
+                    for (int i = 0; i < NF; ++i) o += down[(size_t) r * NF + i] * hid[i];
+                    worst = std::max(worst, std::fabs(o - out[(size_t) dst[e] * NE + r]));
+                    scale = std::max(scale, std::fabs(o));
+                }
+            }
+        }
+        expect(worst < 2e-3 * scale, "expert_rows against the host");
+        // an entry alone: the bits it has in its group, at any place of a pass
+        bool alone = true;
+        for (const int e : {0, 2, 3, 11, 12, 20, 43, 44, 45, 76, 77, 84}) {
+            size_t gi = 0;
+            while (start[gi + 1] <= e) ++gi;
+            const std::vector<unsigned long long> p1{ptr[gi]};
+            const std::vector<int32_t> s1{0, 1}, t1{tok[e]};
+            ExpertRun r1 = run;
+            r1.ptr = dev(p1), r1.start = dev(s1), r1.n_groups = dev(one_n), r1.tok = dev(t1), r1.dst = dev(zero), r1.groups = 1;
+            expert_rows(r1, d_x, d_hid, d_one, nullptr);
+            cudaDeviceSynchronize();
+            alone = alone && std::memcmp(host(d_one, NE).data(), out.data() + (size_t) dst[e] * NE, NE * 4) == 0;
+            for (const void* q : {(const void*) r1.ptr, (const void*) r1.start, (const void*) r1.n_groups, (const void*) r1.tok,
+                                  (const void*) r1.dst})
+                cudaFree(const_cast<void*>(q));
+        }
+        expect(alone, "expert_rows: an entry alone has its bits in its group");
+        for (const void* q : {(const void*) run.ptr, (const void*) run.start, (const void*) run.n_groups, (const void*) run.tok,
+                              (const void*) run.dst, (const void*) d_lat, (const void*) d_x, (const void*) d_hid,
+                              (const void*) d_out, (const void*) d_one})
+            cudaFree(const_cast<void*>(q));
+        for (const auto q : ptr) cudaFree((void*) q);
+    }
+    // a card's half of 512 experts: a window's row (10 experts) and a prompt chunk's rows (10 experts each, a few
+    // experts taking most rows)
+    {
+        const int NF = 2048, NX = 512, K = 10;
+        const size_t bytes = (size_t) NF * 294 + (size_t) NE * 784;
+        std::vector<uint8_t> blob(bytes);
+        std::mt19937 gen(93);
+        for (auto& b : blob) b = (uint8_t) gen();
+        uint8_t* d_blobs = nullptr;
+        cudaMalloc(&d_blobs, bytes * NX);
+        for (int x = 0; x < NX; ++x) cudaMemcpy(d_blobs + (size_t) x * bytes, blob.data(), bytes, cudaMemcpyHostToDevice);
+        for (const int rows : {1, 256}) {
+            std::vector<std::vector<int32_t>> by((size_t) NX);
+            std::uniform_real_distribution<float> u(0.f, 1.f);
+            for (int r = 0; r < rows; ++r) {
+                std::vector<int> chosen;
+                while ((int) chosen.size() < K) {
+                    const float v = u(gen);
+                    const int x = std::min(NX - 1, (int) (NX * v * v));
+                    if (std::find(chosen.begin(), chosen.end(), x) == chosen.end()) chosen.push_back(x);
+                }
+                for (int j = 0; j < K; ++j) by[(size_t) chosen[j]].push_back(r * K + j);
+            }
+            std::vector<unsigned long long> ptr;
+            std::vector<int32_t> start{0}, tok, dst;
+            size_t most = 0;
+            for (int x = 0; x < NX; ++x) {
+                if (by[(size_t) x].empty()) continue;
+                ptr.push_back((unsigned long long) (d_blobs + (size_t) x * bytes));
+                for (const int32_t pair : by[(size_t) x]) tok.push_back(pair / K), dst.push_back(pair);
+                start.push_back((int32_t) tok.size());
+                most = std::max(most, by[(size_t) x].size());
+            }
+            const std::vector<int32_t> ng{(int32_t) ptr.size()};
+            ExpertRun run;
+            run.ptr = dev(ptr), run.start = dev(start), run.n_groups = dev(ng), run.tok = dev(tok), run.dst = dev(dst);
+            run.groups = std::min(rows * K, NX), run.n_embd = NE, run.n_ff = NF, run.cap = cap, run.table = table;
+            uint16_t *d_x = zeros<uint16_t>((size_t) rows * NE), *d_hid = zeros<uint16_t>((size_t) rows * K * NF);
+            float* d_lat = dev(rnd((size_t) rows * NE, -2, 2, 94));
+            float* d_out = zeros<float>((size_t) rows * K * NE);
+            half_rows(d_lat, d_x, (int64_t) rows * NE, nullptr);
+            const double us = time_us([&] { expert_rows(run, d_x, d_hid, d_out, nullptr); }, 10);
+            std::printf("bench expert_rows %3d rows x %d experts (%zu groups, %zu entries at most): %8.1f us, %6.1f GiB/s of weights, "
+                        "%5.2f TFLOP/s\n",
+                        rows, K, ptr.size(), most, us, (double) ptr.size() * bytes / us * 1e6 / (1 << 30),
+                        4.0 * rows * K * NF * NE / us * 1e-6);
+            for (const void* q : {(const void*) run.ptr, (const void*) run.start, (const void*) run.n_groups, (const void*) run.tok,
+                                  (const void*) run.dst, (const void*) d_x, (const void*) d_hid, (const void*) d_lat,
+                                  (const void*) d_out})
+                cudaFree(const_cast<void*>(q));
+        }
+        cudaFree(d_blobs);
+    }
+    cudaFree(table);
+}
+
 }  // namespace
 
 int main() {
@@ -1040,6 +1222,7 @@ int main() {
         test_topk_split();
         test_vision();
         test_products();
+        test_experts();
     } catch (const std::exception& e) {
         std::printf("FAIL %s\n", e.what());
         return 1;
