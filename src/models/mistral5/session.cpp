@@ -133,8 +133,8 @@ class Session final:public model::ModelSession {
     int hist_len=0,heads=0;
     int skipped=0;   // the last window's rows before those with logits
     int64_t at=0;
-    int64_t held_at=-1;          // the position `held` is the state of; -1: no guess row is pending
-    std::vector<int> held_ids;   // the rows read from there before the guess
+    int64_t held_at=-1;          // the position `held` is the state of; -1: no droppable row is pending
+    std::vector<int> held_ids;   // the rows read from there that a later call may keep
     bk::SamplerParams sampling;
     bool biased=false;
     std::vector<int> staging;
@@ -396,7 +396,8 @@ public:
     ~Session() override {
         for(auto& c:clocks) if(c.on()) c.report("granite mistral5");
     }
-    // The state as it is before `n` rows and a guess row after them, so that the guess can be dropped.
+    // The state as it is before `n` rows a later call may keep (a guess row after them, or the last of rows read ahead),
+    // so that the rows can be dropped.
     void hold(const int* ids,int n) {
         each([&](Lane& l) {
             check(cudaMemcpyAsync(l.held,l.states,state_bytes,cudaMemcpyDeviceToDevice,l.st));
@@ -405,20 +406,23 @@ public:
         held_at=at;
         held_ids.assign(ids,ids+n);
     }
-    // Leaves a pending guess row: kept when the conversation goes on after it, dropped (the rows before it read again
-    // from the held state) when it goes on at its position.
+    // Leaves the pending droppable rows: kept when the conversation goes on after them, dropped from `p` on (the rows
+    // before it read again from the held state) when it goes on at one of their positions.
     void settle(int64_t p) {
-        const bool drop=held_at>=0&&p==at-1;
+        const bool drop=p<at&&goes_back_to(p);
+        const int64_t from=held_at;
         held_at=-1;
         if(!drop) return;
         each([&](Lane& l) {
             check(cudaMemcpyAsync(l.states,l.held,state_bytes,cudaMemcpyDeviceToDevice,l.st));
             check(cudaMemcpyAsync(l.cst,(char*)l.held+state_bytes,conv_bytes,cudaMemcpyDeviceToDevice,l.st));
         });
-        at=p-(int64_t)held_ids.size();
-        if(!held_ids.empty()) forward(held_ids.data(),(int)held_ids.size(),0);
+        at=from;
+        if(p>from) forward(held_ids.data(),(int)(p-from),0);
         heads=0;
     }
+    bool reads_ahead() const override{return true;}
+    bool goes_back_to(int64_t p) const override{return p==at||(held_at>=0&&p>=held_at&&p<at);}
     Result begin(const int* ids,int n,int64_t p) {
         if(!ids || p<0 || n<=0 || p>m.ctx_-n)return {Status::Refused,"invalid token range or context exhausted"};
         if(std::any_of(ids,ids+n,[&](int t){return t<0||t>=g.n_vocab;}))return {Status::Refused,"invalid token id"};
@@ -468,11 +472,12 @@ public:
     int prompt_tail_rows() const override{return kRows;}
     bool takes_guess() const override{return true;}
     Result decode_window(const model::DecodeRequest& r) override try {
+        if(r.ahead&&r.n_tokens>kRows)return {Status::Refused,"more rows read ahead than a window holds"};
         if(auto z=begin(r.tokens,r.n_tokens,r.pos);!z.ok())return z;
         for(int i=0;i<r.n_tokens;i+=kRows) {
             int n=std::min(kRows,r.n_tokens-i);
             const bool last=i+n==r.n_tokens;
-            if(last&&r.guess) hold(r.tokens+i,n-1);
+            if(last&&(r.guess||r.ahead)) hold(r.tokens+i,r.ahead?n:n-1);
             const int skip=std::clamp(r.forced-i,0,n-1);
             forward(r.tokens+i,n,r.row_tokens?n-skip:last&&(r.next_token||r.logits)?1:0);
             if(!heads)continue;

@@ -115,6 +115,9 @@ struct DecodeRequest {
     /// The window's last row is a guess of the pick before it (ModelSession::takes_guess): the conversation goes on either
     /// after the window or at that row's position, which drops the row.
     bool guess = false;
+    /// Every row is a guess of how the next prompt goes on (ModelSession::reads_ahead), read with no pick: the conversation
+    /// goes on after the window or at any of its rows' positions, which drops the rows from there on.
+    bool ahead = false;
 };
 
 struct PrefillRequest {
@@ -168,6 +171,11 @@ public:
     /// Whether the first decode window may end with a guess of the reply's first token (DecodeRequest::guess), one of
     /// its prompt_tail_rows(): a right guess gives the reply's second token in the prompt's own pass.
     virtual bool takes_guess() const { return false; }
+    /// Whether a decode window may be rows read ahead of the next prompt (DecodeRequest::ahead), up to prompt_tail_rows().
+    virtual bool reads_ahead() const { return false; }
+    /// Whether the conversation can go on at `p`: the session's own position, or one inside the rows a guess or a read
+    /// ahead left droppable.
+    virtual bool goes_back_to(int64_t p) const { (void) p; return false; }
     /// Whether the engine may fill a window with prompt-lookup drafts (CommonOptions::suffix_draft) in place of the
     /// drafter's: any window's rows are verified the same way, so only speed changes.
     virtual bool copy_drafts() const { return false; }
