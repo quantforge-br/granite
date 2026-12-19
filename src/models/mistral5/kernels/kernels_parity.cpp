@@ -963,6 +963,30 @@ void test_products() {
         exact = exact && each[r] == ((r & 0x7F) == 0x7F ? 0.f : std::ldexp(e4m3((uint8_t) r), 5 * (r % 7) - 17));
     expect(exact, "native_mxfp8_mmvq: every code times its scale is exact");
     cudaFree(d_codes);
+    // BF16 rows: the host's product of the values, and the bits of a column alone and of a few
+    const auto wb = rnd((size_t) R * K, -0.05f, 0.05f, 25);
+    uint16_t* d_wb = zeros<uint16_t>((size_t) R * K);
+    bk::native_bf16_rows(dev(wb), d_wb, (int64_t) R * K, st);
+    bk::native_bf16_rows(d_x, d_q, (int64_t) C * K, st);
+    bk::native_bf16_mmv(d_wb, d_q, d_wide, K, R, C, st);
+    bk::native_bf16_mmv(d_wb, d_q + (size_t) 33 * K, d_one, K, R, 1, st);
+    bk::native_bf16_mmv(d_wb, d_q, d_part, K, R, 12, st);
+    cudaStreamSynchronize(st);
+    const auto hw = host(d_wb, (size_t) R * K);
+    const auto yb = host(d_wide, (size_t) C * R);
+    double bworst = 0, bscale = 0;
+    for (int c = 0; c < C; ++c)
+        for (int r = 0; r < R; ++r) {
+            double acc = 0;
+            for (int i = 0; i < K; ++i) acc += (double) bf16(hw[(size_t) r * K + i]) * bf16(q[(size_t) c * K + i]);
+            bworst = std::max(bworst, std::fabs(yb[(size_t) c * R + r] - acc));
+            bscale = std::max(bscale, std::fabs(acc));
+        }
+    expect(bworst < 1e-5 * bscale, "native_bf16_mmv against the host");
+    expect(std::memcmp(host(d_one, R).data(), yb.data() + (size_t) 33 * R, R * 4) == 0 &&
+               std::memcmp(host(d_part, (size_t) 12 * R).data(), yb.data(), (size_t) 12 * R * 4) == 0,
+           "native_bf16_mmv: a column alone and a few have their bits among the others");
+    cudaFree(d_wb);
     expect(alone, "native_mxfp8_mmvq: a column alone has its bits among the others");
     expect(ranged, "native_mxfp8_mmvq: a row range has the whole matrix's bits");
     expect(strided, "native_mxfp8_mmvq: the output stride");
@@ -972,11 +996,13 @@ void test_products() {
     struct Shape {
         const char* what;
         int rows, k;
+        bool mx;
     };
-    for (const Shape& s : {Shape{"DeltaProduct in", 9216, 3072}, Shape{"shared expert up", 2048, 3072},
-                           Shape{"shared expert down", 3072, 2048}, Shape{"DeltaProduct out", 3072, 768},
-                           Shape{"head", 131072, 3072}}) {
-        const auto bw = mx_matrix(s.rows, s.k, 23);
+    for (const Shape& s : {Shape{"DeltaProduct in", 9216, 3072, true}, Shape{"shared expert up", 2048, 3072, true},
+                           Shape{"shared expert down", 3072, 2048, true}, Shape{"DeltaProduct out", 3072, 768, true},
+                           Shape{"head", 131072, 3072, true}, Shape{"router", 512, 3072, false},
+                           Shape{"latent down", 768, 3072, false}, Shape{"latent up", 3072, 768, false}}) {
+        const auto bw = s.mx ? mx_matrix(s.rows, s.k, 23) : std::vector<uint8_t>((size_t) s.rows * s.k * 2, 0x3C);
         uint8_t* b_w = dev(bw);
         for (int cols : {1, 16, 64, 256}) {
             if (s.rows > 65536 && cols > 16) continue;
@@ -984,9 +1010,13 @@ void test_products() {
             uint16_t* b_q = zeros<uint16_t>((size_t) cols * s.k);
             float* b_y = zeros<float>((size_t) cols * s.rows);
             bk::native_bf16_rows(b_x, b_q, (int64_t) cols * s.k, st);
-            const double us = time_us([&] { bk::native_mxfp8_mmvq(b_w, b_q, b_y, s.k, s.rows, cols, st); }, 10);
-            std::printf("bench native_mxfp8_mmvq %-18s [%6d][%4d] x %3d columns: %8.1f us, %6.1f GiB/s of weights, %6.2f TFLOP/s\n",
-                        s.what, s.rows, s.k, cols, us, bw.size() / us * 1e6 / (1 << 30), 2.0 * s.rows * s.k * cols / us * 1e-6);
+            const double us = time_us([&] {
+                if (s.mx) bk::native_mxfp8_mmvq(b_w, b_q, b_y, s.k, s.rows, cols, st);
+                else bk::native_bf16_mmv((const uint16_t*) b_w, b_q, b_y, s.k, s.rows, cols, st);
+            }, 10);
+            std::printf("bench %s %-18s [%6d][%4d] x %3d columns: %8.1f us, %6.1f GiB/s of weights, %6.2f TFLOP/s\n",
+                        s.mx ? "native_mxfp8_mmvq" : "native_bf16_mmv  ", s.what, s.rows, s.k, cols, us,
+                        bw.size() / us * 1e6 / (1 << 30), 2.0 * s.rows * s.k * cols / us * 1e-6);
             for (void* p : {(void*) b_x, (void*) b_q, (void*) b_y}) cudaFree(p);
         }
         cudaFree(b_w);

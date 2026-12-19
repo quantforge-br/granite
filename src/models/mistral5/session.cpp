@@ -123,13 +123,16 @@ class Session final:public model::ModelSession {
         for(int i:{1,0}){check(cudaSetDevice(lanes[i].c->id));f(lanes[i]);}
     }
     void mark(Lane& l,int stage){if(clock)clock->stamp(l.c->index,stage,l.st);}
-    void mx(Lane& l,const Mx8& w,const float* x,int n,float* y,int64_t ld=0) {
-        bk::native_bf16_rows(x,l.xb,(int64_t)n*w.K,l.st);
-        bk::native_mxfp8_mmvq(w.w,l.xb,y,w.K,w.rows,n,l.st,ld);
+    // The products' activations: x's values rounded to BF16, until the lane's next call.
+    const uint16_t* b16(Lane& l,const float* x,int64_t count) {
+        bk::native_bf16_rows(x,l.xb,count,l.st);
+        return l.xb;
     }
-    void bf(Lane& l,const Bf16& w,const float* x,int n,float* y) {
-        for(int i=0;i<n;i+=8)
-            bk::bf16_gemv_fp32_mmvf_multi(x+i*w.K,w.K,w.w,y+i*w.rows,w.rows,w.K,w.rows,std::min(8,n-i),l.st);
+    void mx(Lane& l,const Mx8& w,const uint16_t* x,int n,float* y,int64_t ld=0) {
+        bk::native_mxfp8_mmvq(w.w,x,y,w.K,w.rows,n,l.st,ld);
+    }
+    void bf(Lane& l,const Bf16& w,const uint16_t* x,int n,float* y) {
+        bk::native_bf16_mmv(w.w,x,y,w.K,w.rows,n,l.st);
     }
     // y's `count` floats summed with the other card's part of them, on both cards.
     void exchange(Lane& l,float* y,int64_t count) {
@@ -150,24 +153,26 @@ class Session final:public model::ModelSession {
         const int cc=gs.conv_cols(),ld=d.in.rows;
         float* state=l.states+w.state*gs.heads*kGdpV*kGdpK;
         float* history=l.cst+w.state*(gs.conv-1)*cc;
-        mx(l,d.in,l.xa,n,l.proj);
+        const uint16_t* x=b16(l,l.xa,(int64_t)n*E);
+        mx(l,d.in,x,n,l.proj);
         mark(l,kMixIn);
-        bf(l,d.ab,l.xa,n,l.ab);
+        bf(l,d.ab,x,n,l.ab);
         gdp_conv_prep(l.proj,ld,d.conv,history,n,gs,l.conv,nullptr,l.ab,d.ab.rows,d.a_log,d.dt_bias,l.st);
         gdp_conv_commit(l.proj,ld,0,history,1,n,gs,l.st);
         gdp_scan(l.conv,l.ab,d.ab.rows,state,state,n,gs,l.go,l.st);
         gdp_gate_norm(l.go,l.proj+cc,ld,d.norm,g.rms_eps,n,gs,l.gn,nullptr,l.st);
         mark(l,kGdp);
-        mx(l,d.out,l.gn,n,l.upd);
+        mx(l,d.out,b16(l,l.gn,(int64_t)n*d.out.K),n,l.upd);
         mark(l,kMixOut);
     }
     void sdsa(Lane& l,const SdsaWeights& w,const SdsaCache& c,int n,int keys) {
         const int qd=nh*g.head_dim,ld=w.qkv.rows;
-        mx(l,w.qkv,l.xa,n,l.proj);
+        const uint16_t* x=b16(l,l.xa,(int64_t)n*E);
+        mx(l,w.qkv,x,n,l.proj);
         mark(l,kMixIn);
-        bf(l,w.idx_kw,l.xa,n,l.kw);
+        bf(l,w.idx_kw,x,n,l.kw);
         bk::layernorm_rows(l.xa,w.q_norm,w.q_norm_b,n,E,g.idx_eps,l.xln,l.st);
-        mx(l,w.idx_q,l.xln,n,l.iq);
+        mx(l,w.idx_q,b16(l,l.xln,(int64_t)n*E),n,l.iq);
         kv_store(l.proj+qd,l.proj+qd+g.head_dim,ld,l.pos,n,c,l.st);
         idx_prepare(l.iq,l.kw,w.idx_kw.rows,w.k_norm,w.k_norm_b,g.idx_eps,l.pos,n,g.idx_heads,
                     1.f/std::sqrt(float(g.idx_dim*g.idx_heads)),c,l.qf,l.qw,l.st);
@@ -177,15 +182,16 @@ class Session final:public model::ModelSession {
         if(n<=kRows) sdsa_attend(l.proj,ld,l.pos,l.sel,n,nh,g.top_k,1.f/16,c,keys,l.att_scr,l.att,l.st);
         else sdsa_attend_rows(l.proj,ld,l.pos,l.sel,n,nh,g.top_k,1.f/16,c,l.att,l.st);
         mark(l,kAttend);
-        mx(l,w.out,l.att,n,l.upd);
+        mx(l,w.out,b16(l,l.att,(int64_t)n*w.out.K),n,l.upd);
         mark(l,kMixOut);
     }
     // The card's part of the chosen experts' weighted latent sum.
     void route(Lane& l,const MoeWeights& w,int n) {
         bk::RouterArgs ra{NE,E,K,g.routed_scale,bk::RouterGate::Sigmoid};
-        bf(l,w.router,l.xr,n,l.rlog);
+        const uint16_t* x=b16(l,l.xr,(int64_t)n*E);
+        bf(l,w.router,x,n,l.rlog);
         bk::router_select(l.rlog,w.bias,n,ra,l.ex.ids,l.rw,l.st);
-        bf(l,w.lat_down,l.xr,n,l.ex.lat);
+        bf(l,w.lat_down,x,n,l.ex.lat);
         mark(l,kRouter);
         l.ex.run(*l.c,w.layer,m.pack_.experts[w.layer].gu_type,n,g.clamp,m.tp_);
         latent_sum(l.ex.out,l.rw,n,K,L,l.latw,l.st);
@@ -194,14 +200,14 @@ class Session final:public model::ModelSession {
     void finish(Lane& l,const MoeWeights& w,int n) {
         exchange(l,l.latw,(int64_t)n*L);
         bk::rms_norm_rows(l.latw,w.lat_norm,n,L,g.rms_eps,l.latn,l.st);
-        bf(l,w.lat_up,l.latn,n,l.routed);
+        bf(l,w.lat_up,b16(l,l.latn,(int64_t)n*L),n,l.routed);
         mark(l,kCombine);
     }
     void mlp(Lane& l,const Mx8& up,const Mx8& down,int n) {
-        mx(l,up,l.xf,n,l.ff);
+        mx(l,up,b16(l,l.xf,(int64_t)n*E),n,l.ff);
         relu2(l.ff,l.ff,(int64_t)n*up.rows,g.clamp,l.st);
         mark(l,kMlpUp);
-        mx(l,down,l.ff,n,l.upd);
+        mx(l,down,b16(l,l.ff,(int64_t)n*down.K),n,l.upd);
         mark(l,kMlpDown);
     }
     void forward(const int* ids,int n,int head,const float* image=nullptr) {
@@ -270,7 +276,7 @@ class Session final:public model::ModelSession {
         each([&](Lane& l) {
             step(l,{l.c->readout,l.c->output_norm,l.hn});
             if(head) {
-                mx(l,l.c->head,l.hn+(size_t)(n-head)*E,head,l.logits,l.c->index?half:V);
+                mx(l,l.c->head,b16(l,l.hn+(size_t)(n-head)*E,(int64_t)head*E),head,l.logits,l.c->index?half:V);
                 if(l.c->index) {
                     check(cudaMemcpy2DAsync(logits+half,V*4,l.logits,half*4,half*4,head,cudaMemcpyDefault,l.st));
                     check(cudaEventRecord(l.c->ready,l.st));

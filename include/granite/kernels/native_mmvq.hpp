@@ -11,6 +11,8 @@ void native_bf16_rows(const float* x, uint16_t* y, int64_t n, void* stream);
 /// at y + c * ld (ld 0: n). A column's bits do not depend on the other columns or on how many there are, nor a row's
 /// on the rows beside it.
 void native_mxfp8_mmvq(const void* w, const uint16_t* x, float* y, int k, int n, int cols, void* stream, int64_t ld = 0);
+/// The same product, bit rules included, against `n` BF16 rows of `k` values (k a multiple of 32, n of 16).
+void native_bf16_mmv(const uint16_t* w, const uint16_t* x, float* y, int k, int n, int cols, void* stream, int64_t ld = 0);
 
 // Native GGUF Q2_0, Q4_0, Q5_0, Q8_0, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL
 // and IQ4_XS / CUDA Q8_1 adapters, pinned to llama.cpp
