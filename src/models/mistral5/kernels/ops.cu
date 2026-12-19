@@ -5,7 +5,6 @@
 
 #include "granite/kernels/pdl.hpp"
 #include <cuda_pipeline.h>
-#include "q8_1_put.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -89,11 +88,13 @@ __global__ void __launch_bounds__(kThreads) replicate_kernel(const float* __rest
     }
 }
 
-__global__ void relu2_kernel(const float* __restrict__ x, float* __restrict__ y, int64_t n, float cap) {
+__global__ void relu2_kernel(const float* __restrict__ x, float* __restrict__ y, uint16_t* __restrict__ yb, int64_t n,
+                             float cap) {
     bk::pdl_wait();
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
-        const float v = fmaxf(cap * tanhf(x[i] / cap), 0.0f);
-        y[i] = v * v;
+        const float v = fmaxf(cap * tanhf(x[i] / cap), 0.0f), r = v * v;
+        if (y) y[i] = r;
+        if (yb) yb[i] = __bfloat16_as_ushort(__float2bfloat16_rn(r));
     }
 }
 
@@ -458,7 +459,7 @@ __global__ void __launch_bounds__(kScanWarps * 32) gdp_scan_segs_kernel(int64_t 
 
 __global__ void gdp_gate_norm_kernel(const float* __restrict__ x, const float* __restrict__ gate, int64_t ld,
                                      const float* __restrict__ w, float eps, int heads, float* __restrict__ y,
-                                     Q81* __restrict__ yq) {
+                                     uint16_t* __restrict__ yb) {
     const int lane = threadIdx.x & 31;
     const int r = blockIdx.y, h = blockIdx.x * (blockDim.x / 32) + (threadIdx.x >> 5);
     float wn[2] = {0.f, 0.f};   // the norm's weights, read before the wait
@@ -477,12 +478,12 @@ __global__ void gdp_gate_norm_kernel(const float* __restrict__ x, const float* _
         ss += t[i] * t[i];
     }
     const float inv = 1.0f / sqrtf(warp_sum(ss) / (float) kGdpV + eps);
-    float* yr = y + ((size_t) r * heads + h) * kGdpV;
+    const size_t at = ((size_t) r * heads + h) * kGdpV + lane;
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
         const float v = t[i] * inv * wn[i];
-        yr[lane + 32 * i] = v;
-        if (yq) q8_1_put(v, yq, ((int64_t) r * heads + h) * kGdpV + lane + 32 * i);
+        if (y) y[at + 32 * i] = v;
+        if (yb) yb[at + 32 * i] = __bfloat16_as_ushort(__float2bfloat16_rn(v));
     }
 }
 
@@ -508,9 +509,9 @@ void replicate_streams(const float* x, int rows, int width, float* streams, void
     check("replicate_streams");
 }
 
-void relu2(const float* x, float* y, int64_t n, float cap, void* stream) {
+void relu2(const float* x, float* y, uint16_t* yb, int64_t n, float cap, void* stream) {
     if (n <= 0) return;
-    bk::launch_pdl(relu2_kernel, dim3(elems_grid(n)), dim3(256), 0, (cudaStream_t) stream, x, y, n, cap);
+    bk::launch_pdl(relu2_kernel, dim3(elems_grid(n)), dim3(256), 0, (cudaStream_t) stream, x, y, yb, n, cap);
     check("relu2");
 }
 
@@ -653,10 +654,10 @@ void gdp_scan(const float* conv, const float* ab, int64_t ld_ab, const float* st
 
 
 void gdp_gate_norm(const float* x, const float* gate, int64_t ld, const float* w, float eps, int rows, const GdpShape& s,
-                   float* y, void* yq, void* stream) {
+                   float* y, uint16_t* yb, void* stream) {
     if (rows <= 0) return;
     bk::launch_pdl(gdp_gate_norm_kernel, dim3((unsigned) ((s.heads + 7) / 8), (unsigned) rows), dim3(256), 0,
-        (cudaStream_t) stream, x, gate, ld, w, eps, s.heads, y, static_cast<Q81*>(yq));
+        (cudaStream_t) stream, x, gate, ld, w, eps, s.heads, y, yb);
     check("gdp_gate_norm");
 }
 

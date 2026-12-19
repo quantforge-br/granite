@@ -93,7 +93,8 @@ struct Lane {
     Card* c=nullptr;
     cudaStream_t st=nullptr;
     Experts ex;
-    float *streams,*xa,*xr,*xf,*upd,*routed,*ff,*hn,*proj,*conv,*ab,*go,*gn;
+    float *streams,*xa,*upd,*routed,*ff,*proj,*conv,*ab,*go;
+    uint16_t *xab,*xrb,*xfb,*ffb,*hnb,*gnb;   // the products' activations their producers leave as BF16
     float *states,*cst,*kw,*xln,*iq,*qf,*qw,*scores,*att,*rw,*rlog,*latw,*latn,*logits;
     float* recv[2];   // the other card's parts, by the exchange's parity
     int *sel,*tokens,*pos;
@@ -103,6 +104,7 @@ struct Lane {
     uint8_t* cells;
     unsigned exchanges=0;
     float* rows(int width){return (float*)c->alloc((size_t)kChunk*width*4);}
+    uint16_t* halves(int width){return (uint16_t*)c->alloc((size_t)kChunk*width*2);}
 };
 // The pending write of the streams: a block's port (its mixer's or its FFN's), with the routed experts' sum beside an FFN's.
 struct Write {
@@ -167,24 +169,22 @@ class Session final:public model::ModelSession {
         const int cc=gs.conv_cols(),ld=d.in.rows;
         float* state=l.states+w.state*gs.heads*kGdpV*kGdpK;
         float* history=l.cst+w.state*(gs.conv-1)*cc;
-        const uint16_t* x=b16(l,l.xa,(int64_t)n*E);
-        mx(l,d.in,x,n,l.proj);
+        mx(l,d.in,l.xab,n,l.proj);
         mark(l,kMixIn);
-        bf(l,d.ab,x,n,l.ab);
+        bf(l,d.ab,l.xab,n,l.ab);
         gdp_conv_prep(l.proj,ld,d.conv,history,n,gs,l.conv,nullptr,l.ab,d.ab.rows,d.a_log,d.dt_bias,l.st);
         gdp_conv_commit(l.proj,ld,0,history,1,n,gs,l.st);
         gdp_scan(l.conv,l.ab,d.ab.rows,state,state,n,gs,l.go,l.st);
-        gdp_gate_norm(l.go,l.proj+cc,ld,d.norm,g.rms_eps,n,gs,l.gn,nullptr,l.st);
+        gdp_gate_norm(l.go,l.proj+cc,ld,d.norm,g.rms_eps,n,gs,nullptr,l.gnb,l.st);
         mark(l,kGdp);
-        mx(l,d.out,b16(l,l.gn,(int64_t)n*d.out.K),n,l.upd);
+        mx(l,d.out,l.gnb,n,l.upd);
         mark(l,kMixOut);
     }
     void sdsa(Lane& l,const SdsaWeights& w,const SdsaCache& c,int n,int keys) {
         const int qd=nh*g.head_dim,ld=w.qkv.rows;
-        const uint16_t* x=b16(l,l.xa,(int64_t)n*E);
-        mx(l,w.qkv,x,n,l.proj);
+        mx(l,w.qkv,l.xab,n,l.proj);
         mark(l,kMixIn);
-        bf(l,w.idx_kw,x,n,l.kw);
+        bf(l,w.idx_kw,l.xab,n,l.kw);
         bk::layernorm_rows(l.xa,w.q_norm,w.q_norm_b,n,E,g.idx_eps,l.xln,l.st);
         mx(l,w.idx_q,b16(l,l.xln,(int64_t)n*E),n,l.iq);
         kv_store(l.proj+qd,l.proj+qd+g.head_dim,ld,l.pos,n,c,l.st);
@@ -202,10 +202,9 @@ class Session final:public model::ModelSession {
     // The card's part of the chosen experts' weighted latent sum.
     void route(Lane& l,const MoeWeights& w,int n) {
         bk::RouterArgs ra{NE,E,K,g.routed_scale,bk::RouterGate::Sigmoid};
-        const uint16_t* x=b16(l,l.xr,(int64_t)n*E);
-        bf(l,w.router,x,n,l.rlog);
+        bf(l,w.router,l.xrb,n,l.rlog);
         bk::router_select(l.rlog,w.bias,n,ra,l.ex.ids,l.rw,l.st);
-        bf(l,w.lat_down,x,n,l.ex.lat);
+        bf(l,w.lat_down,l.xrb,n,l.ex.lat);
         mark(l,kRouter);
         l.ex.run(*l.c,w.layer,m.pack_.experts[w.layer].gu_type,n,g.clamp,m.tp_);
         latent_sum(l.ex.out,l.rw,n,K,L,l.latw,l.st);
@@ -218,10 +217,10 @@ class Session final:public model::ModelSession {
         mark(l,kCombine);
     }
     void mlp(Lane& l,const Mx8& up,const Mx8& down,int n) {
-        mx(l,up,b16(l,l.xf,(int64_t)n*E),n,l.ff);
-        relu2(l.ff,l.ff,(int64_t)n*up.rows,g.clamp,l.st);
+        mx(l,up,l.xfb,n,l.ff);
+        relu2(l.ff,nullptr,l.ffb,(int64_t)n*up.rows,g.clamp,l.st);
         mark(l,kMlpUp);
-        mx(l,down,b16(l,l.ff,(int64_t)n*down.K),n,l.upd);
+        mx(l,down,l.ffb,n,l.upd);
         mark(l,kMlpDown);
     }
     void forward(const int* ids,int n,int head,const float* image=nullptr) {
@@ -249,7 +248,7 @@ class Session final:public model::ModelSession {
             }
             StreamRead rd[]={x,y};
             stream_step(l.streams,port?l.upd:nullptr,pending.routed?l.routed:nullptr,port?port->write:nullptr,
-                        port?port->retain:nullptr,g.max_forget,rd,y.out?2:1,g.rms_eps,n,E,l.st);
+                        port?port->retain:nullptr,g.max_forget,rd,y.logit?2:1,g.rms_eps,n,E,l.st);
             mark(l,kStep);
         };
         for(int k=0;k<(int)g.blocks.size();++k) {
@@ -257,7 +256,7 @@ class Session final:public model::ModelSession {
             if(b.kind==Kind::Mlp) {
                 each([&](Lane& l) {
                     const auto& w=l.c->blocks[k];
-                    step(l,{w.ffn.read,w.ffn_norm,l.xf});
+                    step(l,{w.ffn.read,w.ffn_norm,nullptr,l.xfb});
                     mlp(l,w.up,w.down,n);
                     exchange(l,l.upd,(int64_t)n*E);
                 });
@@ -266,10 +265,12 @@ class Session final:public model::ModelSession {
             }
             each([&](Lane& l) {
                 const auto& w=l.c->blocks[k];
+                // the sparse attention's indexer also normalizes the read itself
+                const StreamRead mixer{w.attn.read,w.attn_norm,b.kind==Kind::Gdp?nullptr:l.xa,l.xab};
                 if(b.moe>=0) {
-                    step(l,{w.moe.read,w.moe.norm,l.xr},{w.attn.read,w.attn_norm,l.xa});
+                    step(l,{w.moe.read,w.moe.norm,nullptr,l.xrb},mixer);
                     route(l,w.moe,n);
-                } else step(l,{w.attn.read,w.attn_norm,l.xa});
+                } else step(l,mixer);
                 if(b.kind==Kind::Gdp) gdp(l,w,n);
                 else sdsa(l,w.sdsa,l.caches[w.state],n,at+n);
                 exchange(l,l.upd,(int64_t)n*E);
@@ -278,7 +279,7 @@ class Session final:public model::ModelSession {
             if(b.moe<0) continue;
             each([&](Lane& l) {
                 const auto& w=l.c->blocks[k];
-                step(l,{w.ffn.read,w.ffn_norm,l.xf});
+                step(l,{w.ffn.read,w.ffn_norm,nullptr,l.xfb});
                 mlp(l,w.moe.sh_up,w.moe.sh_down,n);
                 exchange(l,l.upd,(int64_t)n*E);
                 finish(l,w.moe,n);
@@ -288,9 +289,9 @@ class Session final:public model::ModelSession {
         // the second card's half of the vocabulary lands in the first card's logits before the first card's stream ends
         const int64_t V=g.n_vocab,half=V/2;
         each([&](Lane& l) {
-            step(l,{l.c->readout,l.c->output_norm,l.hn});
+            step(l,{l.c->readout,l.c->output_norm,nullptr,l.hnb});
             if(head) {
-                mx(l,l.c->head,b16(l,l.hn+(size_t)(n-head)*E,(int64_t)head*E),head,l.logits,l.c->index?half:V);
+                mx(l,l.c->head,l.hnb+(size_t)(n-head)*E,head,l.logits,l.c->index?half:V);
                 if(l.c->index) {
                     check(cudaMemcpy2DAsync(logits+half,V*4,l.logits,half*4,half*4,head,cudaMemcpyDefault,l.st));
                     check(cudaEventRecord(l.c->ready,l.st));
@@ -323,7 +324,7 @@ class Session final:public model::ModelSession {
         };
         const Lane &x=lanes[0],&y=lanes[1];
         same("residual streams",x.streams,y.streams,(size_t)n*kStreams*E*4);
-        same("head input",x.hn,y.hn,(size_t)n*E*4);
+        same("head input",x.hnb,y.hnb,(size_t)n*E*2);
         same("attention caches",x.cells+(at-n)*cell_stride,y.cells+(at-n)*cell_stride,n*cell_stride);
         for(int i:{1,0}) {
             read(i,lanes[i].states,state_bytes);
@@ -353,16 +354,18 @@ public:
         each([&](Lane& l) {
             Card& c=*l.c;
             l.ex.init(c);
-            l.streams=l.rows(kStreams*E);l.xa=l.rows(E);l.xr=l.rows(E);l.xf=l.rows(E);l.upd=l.rows(E);l.routed=l.rows(E);
-            l.ff=l.rows(ffw);l.hn=l.rows(E);l.proj=l.rows(projw);l.conv=l.rows(gs.conv_cols());
-            l.ab=l.rows(gs.heads*(1+gs.n));l.go=l.rows(gs.out_cols());l.gn=l.rows(gs.out_cols());
+            l.streams=l.rows(kStreams*E);l.xa=l.rows(E);l.upd=l.rows(E);l.routed=l.rows(E);
+            l.ff=l.rows(ffw);l.proj=l.rows(projw);l.conv=l.rows(gs.conv_cols());
+            l.ab=l.rows(gs.heads*(1+gs.n));l.go=l.rows(gs.out_cols());
+            l.xab=l.halves(E);l.xrb=l.halves(E);l.xfb=l.halves(E);l.hnb=l.halves(E);
+            l.ffb=l.halves(ffw);l.gnb=l.halves(gs.out_cols());
             l.kw=l.rows(144);l.xln=l.rows(E);l.iq=l.rows(512);l.qf=l.rows(512);l.qw=l.rows(4);l.scores=l.rows(m.ctx_);
             l.att=l.rows(nh*g.head_dim);l.rw=l.rows(K);l.rlog=l.rows(NE);l.latw=l.rows(L);l.latn=l.rows(L);
             for(auto& r:l.recv) r=l.rows(E);
             l.sel=(int*)c.alloc((size_t)kChunk*g.top_k*4);l.tokens=(int*)c.alloc(kChunk*4);l.pos=(int*)c.alloc(kChunk*4);
             l.top_scr=c.alloc(idx_topk_scratch_bytes(kChunk,g.top_k,m.ctx_));
             l.att_scr=c.alloc(attn_scratch_bytes(kRows,nh,g.top_k,m.ctx_));
-            l.xb=(uint16_t*)c.alloc((size_t)kChunk*std::max(ffw,E)*2);
+            l.xb=l.halves(E);
             l.states=(float*)c.alloc(state_bytes);
             l.cst=(float*)c.alloc(conv_bytes);
             l.cells=(uint8_t*)c.alloc(cell_stride*m.ctx_);

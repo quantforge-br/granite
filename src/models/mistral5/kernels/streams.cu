@@ -1,12 +1,11 @@
 // src/models/mistral5/kernels/streams.cu - the wide residual's step: a sublayer's write into the streams and the next
-// reads through their norms, one launch; and the squared ReLU with its q8_1 codes
+// reads through their norms, one launch.
 // One block per row reduces the slices in a fixed order, independent of batch size.
 #include "granite/models/mistral5/kernels.hpp"
 
 #include "granite/kernels/pdl.hpp"
-#include "q8_1_put.cuh"
 
-#include <cuda_fp16.h>
+#include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
 #include <stdexcept>
@@ -112,33 +111,13 @@ __global__ void __launch_bounds__(kSplit * kThreads) step_rows_kernel(const Step
             if (tt + k * kThreads >= n) break;
             const int i = base + tt + k * kThreads;
             const float y = o[j][k] * inv[j] * rd.norm[i];
-            rd.out[(size_t) r * W + i] = y;
-            if (rd.out_q) q8_1_put(y, static_cast<Q81*>(rd.out_q) + (size_t) r * (W / 32), i);
+            if (rd.out) rd.out[(size_t) r * W + i] = y;
+            if (rd.out_b) rd.out_b[(size_t) r * W + i] = __bfloat16_as_ushort(__float2bfloat16_rn(y));
         }
     }
 }
 
-// y = relu(cap tanh(x / cap))^2 and its q8_1 codes: a warp a block of 32 values
-__global__ void relu2_q8_1_kernel(const float* __restrict__ x, float* __restrict__ y, Q81* __restrict__ yq, int64_t n,
-                                  float cap) {
-    bk::pdl_wait();
-    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;   // n is a multiple of 32: only whole warps return
-    const float v = fmaxf(cap * tanhf(x[i] / cap), 0.0f), r = v * v;
-    y[i] = r;
-    q8_1_put(r, yq, i);
-}
-
 }  // namespace
-
-void relu2_q8_1(const float* x, float* y, void* yq, int64_t n, float cap, void* stream) {
-    if (n <= 0) return;
-    if (n % 32 != 0) throw std::runtime_error("mistral5 relu2_q8_1: a multiple of 32 values");
-    bk::launch_pdl(relu2_q8_1_kernel, dim3((unsigned) ((n + 255) / 256)), dim3(256), 0, (cudaStream_t) stream, x, y,
-                   static_cast<Q81*>(yq), n, cap);
-    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
-        throw std::runtime_error(std::string("mistral5 relu2_q8_1: ") + cudaGetErrorString(e));
-}
 
 void stream_step(float* streams, const float* update, const float* update2, const float* write, const float* retain,
                  float max_forget, const StreamRead* reads, int n_reads, float eps, int rows, int width, void* stream) {

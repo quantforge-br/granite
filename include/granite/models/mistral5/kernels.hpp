@@ -33,13 +33,13 @@ void embed_streams(const uint16_t* table, const int32_t* tokens, int rows, int w
 void embed_rows(const uint16_t* table, const int32_t* tokens, int rows, int width, float* out, void* stream);
 /// streams[r][s] = x[r] for every stream s.
 void replicate_streams(const float* x, int rows, int width, float* streams, void* stream);
-/// A read of the streams through a norm: out[r] = rms(sum_s sigmoid(logit[s]) streams[r][s]) * norm, and with `out_q`
-/// its q8_1 codes (the bits of granite::kernels::native_quantize_q8_1 of out).
+/// A read of the streams through a norm: rms(sum_s sigmoid(logit[s]) streams[r][s]) * norm into `out`, and into `out_b`
+/// rounded to BF16 (the bits of granite::kernels::native_bf16_rows of out); either may be null.
 struct StreamRead {
     const float* logit = nullptr;
     const float* norm = nullptr;
     float* out = nullptr;
-    void* out_q = nullptr;
+    uint16_t* out_b = nullptr;
 };
 /// A sublayer's write, then up to two reads: with `write`, streams[r][s] = streams[r][s] (1 - max_forget
 /// sigmoid(-retain[s])) + 2 sigmoid(write[s]) (update[r] + update2[r]) (update2 may be null); then reads[0..n_reads)
@@ -49,10 +49,9 @@ void stream_step(float* streams, const float* update, const float* update2, cons
 
 // ---- glue -------------------------------------------------------------------------------------------------------------
 
-/// y = relu(cap tanh(x / cap))^2 over n values (the squared ReLU of the dense MLP and the shared expert).
-void relu2(const float* x, float* y, int64_t n, float cap, void* stream);
-/// relu2 and the q8_1 codes of y in `yq` (the bits of granite::kernels::native_quantize_q8_1 of y); n a multiple of 32.
-void relu2_q8_1(const float* x, float* y, void* yq, int64_t n, float cap, void* stream);
+/// relu(cap tanh(x / cap))^2 over n values (the squared ReLU of the dense MLP and the shared expert) into y, and into
+/// yb rounded to BF16 (the bits of granite::kernels::native_bf16_rows of y); either may be null.
+void relu2(const float* x, float* y, uint16_t* yb, int64_t n, float cap, void* stream);
 /// out[r] = sum_j w[r][j] e[r * k + j] (j in slot order): a card's part of the routed experts' weighted latent sum.
 void latent_sum(const float* e, const float* w, int rows, int k, int width, float* out, void* stream);
 /// y = a + b over n values.
@@ -145,10 +144,10 @@ void gdp_conv_prep_segs(const float* proj, int64_t ld, const float* w, int rows,
                         void* stream);
 /// gdp_scan of each segment's records from its kept state into its window's state, its rows' outputs into out at row0.
 void gdp_scan_segs(int64_t ld_ab, const GdpShape& s, float* out, const GdpSeg* segs, int nseg, const GdpOff& off, void* stream);
-/// y[r][h] = rms(x[r][h] * silu(gate[r][h])) * w[h] per head of kGdpV values (the gated group norm, eps); gate rows `ld`
-/// apart. With `yq`, also y's q8_1 codes (the bits of granite::kernels::native_quantize_q8_1 of y).
+/// rms(x[r][h] * silu(gate[r][h])) * w[h] per head of kGdpV values (the gated group norm, eps) into y, and into yb
+/// rounded to BF16 (the bits of granite::kernels::native_bf16_rows of y); either may be null. Gate rows `ld` apart.
 void gdp_gate_norm(const float* x, const float* gate, int64_t ld, const float* w, float eps, int rows, const GdpShape& s,
-                   float* y, void* yq, void* stream);
+                   float* y, uint16_t* yb, void* stream);
 
 // ---- the sparse MQA ---------------------------------------------------------------------------------------------------
 
