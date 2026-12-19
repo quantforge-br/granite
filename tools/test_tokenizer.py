@@ -131,6 +131,22 @@ class PieceMemo(unittest.TestCase):
         self.assertEqual(memo.encode("hello world")[-1] == -1, False)
 
 
+class PreTokenizers(unittest.TestCase):
+    def test_mistral5_splits_as_tekken(self):
+        tokens, merges, types = synthetic(CORPUS)
+        tk = T.Tokenizer(tokens, merges, types, pre="mistral5")
+        self.assertTrue(tk.ignore_merges)
+        self.assertEqual(tk._split("it's 1234567 MixedCASE 12\n\nx"),
+                         ["it", "'s", " ", "1", "234", "567", " Mixed", "CASE", " ", "12", "\n\n", "x"])
+        for s in CORPUS:
+            self.assertEqual("".join(tk._split(s)), s)
+            self.assertEqual(tk.decode(tk.encode(s)), s)
+
+    def test_a_pack_states_the_pattern_it_was_split_with(self):
+        self.assertEqual(set(T.PRE_PATTERNS), set(T.PRE_SOURCES))
+        self.assertLessEqual(T.IGNORE_MERGES, set(T.PRE_PATTERNS))
+
+
 class Extract(unittest.TestCase):
     def test_line_endings(self):
         # the engine splits merges.txt on LF: a CR left at a line's end would name a token outside the vocabulary
