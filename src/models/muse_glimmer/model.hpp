@@ -1,5 +1,6 @@
 // src/models/muse_glimmer/model.hpp - the Muse Glimmer model on two cards in tensor parallel: each card holds its share
-// of every projection as the pack stores it, and the embedding and the norms whole.
+// of every projection as the pack stores it, and the embedding and the norms whole. A long prompt crosses the layers in
+// two stages, a card each, so a card also holds the other card's shares of its stage's layers.
 #pragma once
 
 #include "granite/core/loader.hpp"
@@ -63,6 +64,12 @@ public:
         const uint8_t* embd = nullptr;          ///< the embedding's codes [n_vocab][n_embd / 2]
         const uint16_t *embd_scale = nullptr, *embd_offset = nullptr;
         std::vector<LayerWeights> layers;
+        /// The card's stage of a long prompt: the layers [first, last) it runs whole, with the other card's shares of
+        /// their projections (`whole`, by layer - first). Of those layers, the window layers' first state and their
+        /// count, and the global layers' the same.
+        int first = 0, last = 0;
+        std::vector<LayerWeights> whole;
+        int window_first = 0, windows = 0, global_first = 0, globals = 0;
         Fq4 head;                               ///< the card's half of the vocabulary's rows
         const float* output_norm = nullptr;
         void* alloc(size_t n);
@@ -76,14 +83,18 @@ public:
     std::unique_ptr<DraftWeights> draft_;   ///< a start that drafts
     int spec_ = 0;                          ///< the rows a window of its drafts may hold
 
-    /// What a session allocates on a card for `ctx` positions.
-    static uint64_t session_bytes(const Geometry& g, int64_t ctx);
+    /// What a session allocates on card `c`.
+    uint64_t session_bytes(const Card& c) const;
+    /// The layers of the second card's stage the drafter reads, the stage's last layer aside: their rows of a prompt's
+    /// piece cross to the first card with the residual.
+    int early_taps() const;
 
 private:
     void* read(Card& c, const std::string& name, int type, uint64_t bytes, std::vector<uint64_t> shape, core::LoadPlan& reads,
                int file);
     Fq4 share(Card& c, const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file);
     void trunk(Card& c, core::LoadPlan& reads, int file);
+    void stage(Card& c, const Card& other, core::LoadPlan& reads);
     void drafter(Card& c, core::LoadPlan& reads, int file);
 };
 

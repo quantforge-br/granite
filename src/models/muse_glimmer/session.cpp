@@ -11,6 +11,13 @@
 // which a checkpoint carries (running_state); a global layer's are 4-bit cells by position (save_cells). The rings hold
 // more positions than a window reads, so the rows of the last windows can be dropped and read again.
 //
+// A long prompt crosses the layers in two stages instead, a card each (stages()): the second card runs the first half of
+// the layers on a piece of rows, both cards' shares of each projection one after the other and pair_sum_half_local for
+// the sum, so the residual holds the bits tensor parallelism gives it and nothing crosses the link inside a layer. The
+// piece's residual goes to the first card, which runs the rest while the second card is on the next piece. A stage
+// writes both heads of its layers' keys and values, the other card's into a copy that card's head is read from, and the
+// cards trade those when the prompt ends.
+//
 // A start that drafts keeps the pack's drafter on the first card (dflash2.hpp): a forward leaves it the residual's rows
 // after the layers it reads, a decode window all of its rows and a prompt the last ones a drafter's window reaches.
 #include "models/muse_glimmer/dflash2.hpp"
@@ -42,6 +49,9 @@ const std::vector<std::string> kStageNames{"embed", "attn-in", "attend", "attn-o
                                            "draft-context"};
 const std::vector<bool> kStageWaits{false, false, false, false, false, false, false, true, false, false};
 constexpr int kStamps = 2048, kDecodeEvery = 200, kChunkEvery = 16;
+// A long prompt's rows cross the stages in pieces, the second card's stage a piece ahead of the first's; a prompt
+// shorter than kStagesFrom rows is sooner read in tensor parallel than through a pipeline it barely fills.
+constexpr int kPiece = 512, kStagesFrom = 3 * kPiece;
 constexpr int kCellFormat = 560;   // a parked conversation's cells: a card's kKvCell bytes a global layer, by position
 
 // A card's side of the conversation: its buffers and its head of the attention's state.
@@ -55,6 +65,11 @@ struct Lane {
     int32_t* tokens = nullptr;
     uint16_t* ring = nullptr;  // [window layers][key, value][cap][128]
     uint8_t* cells = nullptr;  // [positions][global layers][kKvCell]
+    // the other card's head of the layers of this card's stage: [its window layers][key, value][cap][128] and
+    // [positions][its global layers][kKvCell]
+    uint16_t* ring2 = nullptr;
+    uint8_t* cells2 = nullptr;
+    std::vector<float*> early;   // the rows the drafter reads of the second card's stage, a layer each
     unsigned exchanges = 0;
 };
 
@@ -68,6 +83,8 @@ class Session final : public model::ModelSession {
     const int E, nh, qd, hf, V;
     const int64_t cap, slack;
     size_t ring_bytes, cell_stride;
+    size_t layer_ring;    // a window layer's bytes of a ring
+    int64_t copied = 0;   // each card's cells of the other head hold the positions below this
     float *logits = nullptr, *bias = nullptr, *mask = nullptr, *lp = nullptr;
     int* picks = nullptr;
     int* history = nullptr;
@@ -100,6 +117,14 @@ class Session final : public model::ModelSession {
         return {k, k + (size_t) cap * kHeadDim, cap};
     }
     CellCache cells(const Lane& l, int state) const { return {l.cells + (size_t) state * kKvCell, (int64_t) cell_stride}; }
+    // The other card's head of a layer of the card's stage.
+    WindowCache ring2(const Lane& l, int state) const {
+        uint16_t* k = l.ring2 + (size_t) (state - l.c->window_first) * 2 * (size_t) cap * kHeadDim;
+        return {k, k + (size_t) cap * kHeadDim, cap};
+    }
+    CellCache cells2(const Lane& l, int state) const {
+        return {l.cells2 + (size_t) (state - l.c->global_first) * kKvCell, (int64_t) l.c->globals * kKvCell};
+    }
     // y's `count` floats summed with the other card's part of them, on both cards, each part rounded to FP16 before the
     // sum, so half the bytes cross the link.
     void exchange(Lane& l, float* y, int64_t count) {
@@ -115,52 +140,215 @@ class Session final : public model::ModelSession {
         bk::pair_sum_half(x, l.st);
         mark(l, kExchange);
     }
-    // The attention of layer k: the card's heads read l.act_e, and the residual takes the cards' sum.
-    void attention(Lane& l, int k, int n) {
-        const LayerWeights& w = l.c->layers[(size_t) k];
+    // A share's heads of a layer's attention at `pos`: they read l.act_e and the head's keys and values (a ring or
+    // cells, which take the rows' own first), and their part of the residual's update goes to `out`.
+    void attend(Lane& l, const LayerWeights& w, const WindowCache* r, const CellCache* c, int n, int64_t pos, float* out) {
         const int64_t ld = w.attn_in.rows;
         fq4_rows(w.attn_in, l.act_e, n, l.proj, 0, l.st);
         mark(l, kAttnIn);
-        if (w.sliding) {
-            const WindowCache c = ring(l, w.state);
-            attn_prepare(l.proj, ld, n, nh, at, g.rms_eps, g.qk_scale, l.inv_freq, l.q, &c, nullptr, l.st);
-            window_attn(l.q, c, nh, at, n, g.window, l.part, l.att, l.st);
-        } else {
-            const CellCache c = cells(l, w.state);
-            attn_prepare(l.proj, ld, n, nh, at, g.rms_eps, g.qk_scale, nullptr, l.q, nullptr, &c, l.st);
-            cell_attn(l.q, c, nh, at, n, l.part, l.att, l.st);
-        }
+        attn_prepare(l.proj, ld, n, nh, pos, g.rms_eps, g.qk_scale, r ? l.inv_freq : nullptr, l.q, r, c, l.st);
+        if (r) window_attn(l.q, *r, nh, pos, n, g.window, l.part, l.att, l.st);
+        else cell_attn(l.q, *c, nh, pos, n, l.part, l.att, l.st);
         mark(l, kAttend);
         gate_quant(l.att, l.proj + qd, ld, n, qd, l.og, l.act_o, l.st);
-        fq4_rows(w.attn_out, l.act_o, n, l.upd, 0, l.st);
+        fq4_rows(w.attn_out, l.act_o, n, out, 0, l.st);
         mark(l, kAttnOut);
+    }
+    // A share's hidden rows of a layer's MLP over l.act_e, and their part of the update.
+    void hidden(Lane& l, const LayerWeights& w, int n, float* out) {
+        fq4_rows(w.ffn_in, l.act_e, n, l.gu, 0, l.st);
+        swiglu_quant(l.gu, w.ffn_in.rows, n, hf, l.hh, l.act_d, l.st);
+        mark(l, kFfnIn);
+        fq4_rows(w.ffn_out, l.act_d, n, out, 0, l.st);
+        mark(l, kFfnOut);
+    }
+    // The norm a layer's MLP ends on: the next layer's read of the residual, or the head's.
+    const float* next_norm(const Lane& l, int k) const {
+        return k + 1 < g.n_layers ? l.c->layers[(size_t) k + 1].attn_norm : l.c->output_norm;
+    }
+    // The attention of layer k: the card's heads read l.act_e, and the residual takes the cards' sum.
+    void attention(Lane& l, int k, int n) {
+        const LayerWeights& w = l.c->layers[(size_t) k];
+        if (w.sliding) {
+            const WindowCache r = ring(l, w.state);
+            attend(l, w, &r, nullptr, n, at, l.upd);
+        } else {
+            const CellCache c = cells(l, w.state);
+            attend(l, w, nullptr, &c, n, at, l.upd);
+        }
         exchange(l, l.upd, (int64_t) n * E);
         residual_norm_quant(l.h, l.upd, w.attn_post_norm, g.post_eps, w.ffn_norm, g.rms_eps, n, E, l.act_e, l.st);
         mark(l, kNorm);
     }
-    // The MLP of layer k, and the read of the residual that follows it: the next layer's, or the head's.
+    // The MLP of layer k, and the read of the residual that follows it.
     void mlp(Lane& l, int k, int n) {
         const LayerWeights& w = l.c->layers[(size_t) k];
-        const float* next = k + 1 < g.n_layers ? l.c->layers[(size_t) k + 1].attn_norm : l.c->output_norm;
-        fq4_rows(w.ffn_in, l.act_e, n, l.gu, 0, l.st);
-        swiglu_quant(l.gu, w.ffn_in.rows, n, hf, l.hh, l.act_d, l.st);
-        mark(l, kFfnIn);
-        fq4_rows(w.ffn_out, l.act_d, n, l.upd, 0, l.st);
-        mark(l, kFfnOut);
+        hidden(l, w, n, l.upd);
         exchange(l, l.upd, (int64_t) n * E);
-        residual_norm_quant(l.h, l.upd, w.ffn_post_norm, g.post_eps, next, g.rms_eps, n, E, l.act_e, l.st);
+        residual_norm_quant(l.h, l.upd, w.ffn_post_norm, g.post_eps, next_norm(l, k), g.rms_eps, n, E, l.act_e, l.st);
         mark(l, kNorm);
     }
-    // The drafter's read of the residual after layer k, the first card's (its device current): the forward's rows from
-    // tap_from on, and after the last layer it reads their keys and values.
-    void tap(int k, int n) {
-        const int slot = draft->slot_of(k);
-        const int first = (int) std::clamp<int64_t>(tap_from - at, 0, n);
-        if (slot < 0 || first == n) return;
-        draft->tap(slot, a.h + (size_t) first * E, n - first, a.st);
-        if (slot == draft->slots() - 1) draft->commit(at + first, n - first, a.st);
+    // The drafter's read of `rows` rows of the residual after one of its layers, the first at position p; after its last
+    // layer it reads their keys and values. The first card's device is current.
+    void tap_rows(int slot, const float* h, int64_t p, int rows) {
+        draft->tap(slot, h, rows, a.st);
+        if (slot == draft->slots() - 1) draft->commit(p, rows, a.st);
         mark(a, kContext);
     }
+    // The first card's rows after layer k of `n` at `pos`: those from tap_from on.
+    void tap(int k, int n, int64_t pos) {
+        const int slot = draft->slot_of(k);
+        const int first = (int) std::clamp<int64_t>(tap_from - pos, 0, n);
+        if (slot < 0 || first == n) return;
+        tap_rows(slot, a.h + (size_t) first * E, pos + first, n - first);
+    }
+
+    // ---- a long prompt: pieces of its rows through two stages of the layers, a card each ---------------------------------
+    // Layer k whole on one card: both cards' shares of each projection one after the other, each over the head's own
+    // keys and values, and the sum of their parts as the two cards hold it in tensor parallel.
+    void whole_layer(Lane& l, int k, int n, int64_t pos) {
+        const LayerWeights& w = l.c->layers[(size_t) k];
+        const LayerWeights& o = l.c->whole[(size_t) (k - l.c->first)];
+        if (w.sliding) {
+            const WindowCache r = ring(l, w.state), r2 = ring2(l, w.state);
+            attend(l, w, &r, nullptr, n, pos, l.upd);
+            attend(l, o, &r2, nullptr, n, pos, l.recv[0]);
+        } else {
+            const CellCache c = cells(l, w.state), c2 = cells2(l, w.state);
+            attend(l, w, nullptr, &c, n, pos, l.upd);
+            attend(l, o, nullptr, &c2, n, pos, l.recv[0]);
+        }
+        bk::pair_sum_half_local(l.upd, l.recv[0], (int64_t) n * E, l.st);
+        residual_norm_quant(l.h, l.upd, w.attn_post_norm, g.post_eps, w.ffn_norm, g.rms_eps, n, E, l.act_e, l.st);
+        mark(l, kNorm);
+        hidden(l, w, n, l.upd);
+        hidden(l, o, n, l.recv[0]);
+        bk::pair_sum_half_local(l.upd, l.recv[0], (int64_t) n * E, l.st);
+        residual_norm_quant(l.h, l.upd, w.ffn_post_norm, g.post_eps, next_norm(l, k), g.rms_eps, n, E, l.act_e, l.st);
+        mark(l, kNorm);
+    }
+    // The second card's stage of a piece: its layers, then the residual's rows to the first card once that card has read
+    // the piece before, with the rows the drafter reads of this stage's layers.
+    void lower(const int32_t* ids, int n, int64_t pos) {
+        Lane& l = lanes[1];
+        const Card& c = *l.c;
+        const int first = (int) std::clamp<int64_t>(tap_from - pos, 0, n);
+        const size_t tapped = draft ? (size_t) (n - first) * E * 4 : 0;
+        check(cudaSetDevice(c.id));
+        mark(l, -1);
+        check(cudaMemcpyAsync(l.tokens, ids, (size_t) n * 4, cudaMemcpyHostToDevice, l.st));
+        embed_rows(c.embd, c.embd_scale, c.embd_offset, l.tokens, n, E, g.rms_eps, l.h, l.st);
+        residual_norm_quant(l.h, nullptr, nullptr, 0.f, c.layers[0].attn_norm, g.rms_eps, n, E, l.act_e, l.st);
+        mark(l, kEmbed);
+        size_t kept = 0;
+        for (int k = c.first; k < c.last; ++k) {
+            whole_layer(l, k, n, pos);
+            if (tapped && k + 1 < c.last && draft->slot_of(k) >= 0)
+                check(cudaMemcpyAsync(l.early[kept++], l.h + (size_t) first * E, tapped, cudaMemcpyDeviceToDevice, l.st));
+        }
+        check(cudaStreamWaitEvent(l.st, a.c->ready));
+        for (size_t j = 0; j < kept; ++j) check(cudaMemcpyPeerAsync(a.early[j], a.c->id, l.early[j], c.id, tapped, l.st));
+        check(cudaMemcpyPeerAsync(a.recv[1], a.c->id, l.h, c.id, (size_t) n * E * 4, l.st));
+        check(cudaEventRecord(c.ready, l.st));
+        mark(l, kExchange);
+    }
+    // The first card's stage of the piece: the second card's residual through the rest of the layers, the drafter reading
+    // both stages' rows.
+    void upper(int n, int64_t pos) {
+        Lane& l = a;
+        const Card& c = *l.c;
+        const int first = (int) std::clamp<int64_t>(tap_from - pos, 0, n);
+        check(cudaSetDevice(c.id));
+        mark(l, -1);
+        check(cudaStreamWaitEvent(l.st, lanes[1].c->ready));
+        check(cudaMemcpyAsync(l.h, l.recv[1], (size_t) n * E * 4, cudaMemcpyDeviceToDevice, l.st));
+        mark(l, kExchange);
+        if (draft && first < n) {
+            size_t kept = 0;
+            for (int k = 0; k < c.first; ++k)
+                if (const int slot = draft->slot_of(k); slot >= 0)
+                    tap_rows(slot, k + 1 < c.first ? l.early[kept++] : l.h + (size_t) first * E, pos + first, n - first);
+        }
+        check(cudaEventRecord(c.ready, l.st));
+        residual_norm_quant(l.h, nullptr, nullptr, 0.f, c.layers[(size_t) c.first].attn_norm, g.rms_eps, n, E, l.act_e, l.st);
+        mark(l, kNorm);
+        for (int k = c.first; k < c.last; ++k) {
+            whole_layer(l, k, n, pos);
+            if (draft) tap(k, n, pos);
+        }
+    }
+    // Each card's copy of the other card's head, for its stage's layers, up to position p: the rings as they are and the
+    // cells of the positions the copy lacks, from the card that owns the head.
+    void copies(int64_t p) {
+        if (p > 0)
+            for (int i : {1, 0}) {
+                Lane& l = lanes[i];
+                Lane& own = lanes[1 - i];
+                check(cudaSetDevice(own.c->id));
+                check(cudaMemcpyPeerAsync(l.ring2, l.c->id, reinterpret_cast<uint8_t*>(own.ring) + l.c->window_first * layer_ring,
+                                          own.c->id, l.c->windows * layer_ring, own.st));
+                const size_t stride = (size_t) l.c->globals * kKvCell;
+                cells_copy(own.cells + (size_t) copied * cell_stride + (size_t) l.c->global_first * kKvCell, (int64_t) cell_stride,
+                           l.cells2 + (size_t) copied * stride, (int64_t) stride, (int64_t) stride, p - copied, own.st);
+            }
+        each([&](Lane& l) { check(cudaStreamSynchronize(l.st)); });
+        copied = p;
+    }
+    // The other card's head of each stage's layers to the card that owns it: the rings, and the cells of [from, to).
+    void hand_over(int64_t from, int64_t to) {
+        for (int i : {1, 0}) {
+            Lane& l = lanes[i];
+            Lane& own = lanes[1 - i];
+            check(cudaSetDevice(l.c->id));
+            check(cudaMemcpyPeerAsync(reinterpret_cast<uint8_t*>(own.ring) + l.c->window_first * layer_ring, own.c->id, l.ring2,
+                                      l.c->id, l.c->windows * layer_ring, l.st));
+            const size_t stride = (size_t) l.c->globals * kKvCell;
+            cells_copy(l.cells2 + (size_t) from * stride, (int64_t) stride,
+                       own.cells + (size_t) from * cell_stride + (size_t) l.c->global_first * kKvCell, (int64_t) cell_stride,
+                       (int64_t) stride, to - from, l.st);
+        }
+        each([&](Lane& l) { check(cudaStreamSynchronize(l.st)); });
+    }
+    // A prompt's rows from the session's position, in pieces through the two stages. --profile runs a piece's stages one
+    // after the other: its stamps are read before the next piece's.
+    void stages(const model::PrefillRequest& r) {
+        const int32_t* ids = r.tokens;
+        const int total = r.n_tokens;
+        const int64_t p0 = at;
+        copies(p0);
+        clock = clocks[1].on() ? &clocks[1] : nullptr;
+        const auto rows = [&](int i) { return std::min(kPiece, total - i); };
+        int queued = 0, done = 0;
+        const auto ahead = [&] {
+            const int n = rows(queued);
+            if (clock) clock->record(n);
+            lower(ids + queued, n, p0 + queued);
+            queued += n;
+        };
+        if (!clock) ahead();
+        while (done < total) {
+            const int n = rows(done);
+            const int64_t pos = p0 + done;
+            if (clock) ahead();
+            upper(n, pos);
+            if (!clock && queued < total) ahead();
+            check(cudaSetDevice(a.c->id));
+            check(cudaStreamSynchronize(a.st));
+            if (clock) {
+                each([&](Lane& l) { check(cudaStreamSynchronize(l.st)); });
+                clock->collect(n, n, "granite muse_glimmer", kChunkEvery);
+            }
+            if (const int64_t from = std::max(tap_from, pos); draft && from < pos + n) draft->note(from, (int) (pos + n - from));
+            done += n;
+            if (r.progress) r.progress(done);
+            if (r.stop && r.stop()) break;
+        }
+        each([&](Lane& l) { check(cudaStreamSynchronize(l.st)); });
+        hand_over(p0, p0 + done);
+        at = copied = p0 + done;
+        hw = std::max(hw, p0 + queued);
+    }
+
     // `n` rows at the session's position; with `head`, the logits of every row of the window (n <= kRows).
     void forward(const int32_t* ids, int n, bool head) {
         clock = clocks[n > kRows].on() ? &clocks[n > kRows] : nullptr;
@@ -176,7 +364,7 @@ class Session final : public model::ModelSession {
         for (int k = 0; k < g.n_layers; ++k) {
             each([&](Lane& l) { attention(l, k, n); });
             each([&](Lane& l) { mlp(l, k, n); });
-            if (draft) tap(k, n);
+            if (draft) tap(k, n, at);
         }
         // the second card's half of the vocabulary lands in the first card's logits before the first card's stream ends
         const int64_t half = V / 2;
@@ -227,6 +415,7 @@ class Session final : public model::ModelSession {
         if (p == 0) at = hw = 0;
         if (p < at && held(p)) at = p;
         if (at != p) return {Status::Refused, "restore the session's state before changing position"};
+        copied = std::min(copied, at);
         if (draft) draft->rewind(p);
         return {};
     }
@@ -236,7 +425,8 @@ public:
     explicit Session(MuseModel& model)
         : m(model), g(m.pack_.geo), a(lanes[0]), st(m.cards[0].stream), E(g.n_embd), nh(g.n_head / 2), qd(nh * kHeadDim),
           hf(g.n_ff / 2), V(g.n_vocab), cap(ring_cap(g.window)), slack(cap - g.window) {
-        ring_bytes = (size_t) g.window_layers() * 2 * (size_t) cap * kHeadDim * 2;
+        layer_ring = 2 * (size_t) cap * kHeadDim * 2;
+        ring_bytes = (size_t) g.window_layers() * layer_ring;
         cell_stride = (size_t) g.global_layers() * kKvCell;
         const int devices[2] = {m.cards[0].id, m.cards[1].id};
         std::string err;
@@ -274,6 +464,9 @@ public:
             l.tokens = static_cast<int32_t*>(c.alloc((size_t) kChunk * 4));
             l.ring = static_cast<uint16_t*>(c.alloc(ring_bytes));
             l.cells = static_cast<uint8_t*>(c.alloc(cell_stride * (size_t) m.ctx_));
+            l.ring2 = static_cast<uint16_t*>(c.alloc((size_t) c.windows * layer_ring));
+            l.cells2 = static_cast<uint8_t*>(c.alloc((size_t) c.globals * kKvCell * (size_t) m.ctx_));
+            for (int j = 0; j < m.early_taps(); ++j) l.early.push_back(rows(E));
             l.inv_freq = static_cast<float*>(c.alloc(sizeof inv));
             check(cudaMemcpy(l.inv_freq, inv, sizeof inv, cudaMemcpyHostToDevice));
             l.logits = static_cast<float*>(c.alloc((size_t) kRows * (size_t) (c.index ? V / 2 : V) * 4));
@@ -317,6 +510,10 @@ public:
     Result prefill_chunk(const model::PrefillRequest& r) override try {
         if (Result z = begin(r.tokens, r.n_tokens, r.pos); !z.ok()) return z;
         tap_from = r.pos + r.n_tokens - g.draft.window;   // the positions a block after the prompt can reach
+        if (r.n_tokens >= kStagesFrom) {
+            stages(r);
+            return {};
+        }
         for (int i = 0; i < r.n_tokens; i += kChunk) {
             const int n = std::min(kChunk, r.n_tokens - i);
             forward(r.tokens + i, n, false);
@@ -428,6 +625,7 @@ public:
     // The rings hold the window of `p` and nothing known of the positions before it.
     Result running_restored(int64_t p, const uint8_t*) override {
         at = p;
+        copied = std::min(copied, p);
         hw = p + slack;
         heads = 0;
         if (draft) draft->forget(p);
@@ -469,6 +667,7 @@ public:
             });
         }
         check(cudaSetDevice(a.c->id));
+        copied = 0;
         if (!ok || kv[0].format == kv[1].format) return {Status::Error, "cache restore failed"};
         return {};
     } catch (const std::exception& e) {
