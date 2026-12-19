@@ -48,6 +48,11 @@ int main() {
 #else
     expect("mistral5", false);
 #endif
+#ifdef GRANITE_MODEL_MUSE_GLIMMER
+    expect("muse_glimmer", true);
+#else
+    expect("muse_glimmer", false);
+#endif
     check(model::adapter_names().size() == built, "registering twice keeps one adapter per name");
     return failures ? 1 : 0;
 }

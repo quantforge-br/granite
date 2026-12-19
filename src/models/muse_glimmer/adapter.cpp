@@ -1,0 +1,74 @@
+// Muse Glimmer adapter: registers the architecture, validates and describes the file from its `muse_glimmer.*`
+// metadata, and loads the pack into a MuseModel.
+#include "granite/artifact/gguf_reader.hpp"
+#include "granite/log.hpp"
+#include "granite/model/flags.hpp"
+#include "granite/program/options.hpp"
+#include "models/muse_glimmer/meta.hpp"
+#include "models/muse_glimmer/model.hpp"
+
+#include "pretok_cased.hpp"
+
+namespace granite::models::muse_glimmer {
+namespace {
+
+// The release's split is the cased-letter expression with the contractions, its digits in groups of three from the
+// run's start (program/tokenizer/pretok_cased.hpp).
+void pretok_muse_glimmer(const char* text, size_t size, std::vector<size_t>& ends) {
+    program::tokenizer::pretok_cased(text, size, ends, {true, false});
+}
+
+class Adapter final : public model::ModelAdapter {
+public:
+    const char* arch() const override { return kArch; }
+    std::string validate(const GgufFile& g) const override { return validate_meta(g); }
+    model::ModelDesc describe(const GgufFile& g) const override { return describe_meta(g); }
+    std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<MuseModel>(); }
+    model::TokenizerSpec tokenizer_spec() const override { return {"tokenizer.ggml.tokens", "muse_glimmer"}; }
+
+    // A call is its own message, addressed to the tool, of one block:
+    //   <atem:function_calls>\n<atem:invoke name="NAME">\n<atem:parameter name="P">VALUE</atem:parameter>\n</atem:invoke>\n
+    //   </atem:function_calls>
+    program::grammar::ToolForm tool_form() const override {
+        program::grammar::ToolForm f;
+        f.call_open = "<atem:function_calls>\n";
+        f.call_close = "</atem:function_calls>";
+        f.fn_open = "<atem:invoke name=\"";
+        f.fn_mid = "\">\n";
+        f.fn_close = "</atem:invoke>\n";
+        f.param_open = "<atem:parameter name=\"";
+        f.param_mid_text = f.param_mid_value = "\">";
+        f.param_close = "</atem:parameter>\n";
+        f.text_end = "</atem:parameter>";
+        f.trigger = "<atem:function_calls>";
+        return f;
+    }
+    PreTokenizer pretokenizer() const override {
+        PreTokenizer p;
+        p.name = "muse_glimmer";
+        p.split = pretok_muse_glimmer;
+        p.ignore_merges = true;
+        return p;
+    }
+    int max_expert_cards() const override { return 1; }   // the second card of tensor parallelism
+    const char* model_name() const override { return "Muse Glimmer 1.5 30B"; }
+    const char* community_quant() const override { return "INT4"; }
+    bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int&) const override {
+        return a != "--drafter" && model::parse_draft_flag(a, args, o);
+    }
+    std::optional<int> finish_flags(program::CommonOptions& o) const override {
+        if (!o.spec_given) o.spec = 0;
+        return std::nullopt;
+    }
+    // <|eot|> ends a turn (<|eom|> only a message of it), <|start|> opens a message and the word after it names who
+    // writes it, runs of <|patch|> hold a picture's rows.
+    model::TokenNames token_names() const override {
+        return {{"<|end_of_text|>", "<|eot|>"}, "<|start|>", "<|patch|>", "", "assistant"};
+    }
+};
+
+}  // namespace
+
+std::unique_ptr<model::ModelAdapter> make_adapter() { return std::make_unique<Adapter>(); }
+
+}  // namespace granite::models::muse_glimmer

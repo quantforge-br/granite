@@ -1,0 +1,640 @@
+// src/models/muse_glimmer/kernels/kernels_parity.cpp - GPU parity of the Muse Glimmer kernels
+// (granite/models/muse_glimmer/kernels.hpp) against host references, the row independence every kernel promises (a
+// row's bits the same alone, in a window or in a chunk), and one microbench line each for the kernels a window and a
+// prompt chunk spend their time in:
+//   1. quant_rows against the same fp32 steps on the host (bitwise), its padding; fq4_rows against the host's integer
+//      dots in the kernel's fp32 order (bitwise) and in FP64, its output stride, the head's soft cap
+//   2. embed_rows and residual_norm_quant against FP64, the int8 values within half a step of the reference
+//   3. attn_prepare: the heads' norm, scale and rotation against FP64; the ring's FP16 rows; the cells' codes within
+//      half a step of the reference with the scale and offset the recipe gives
+//   4. window_attn and cell_attn against FP64 attention over the rows the caches hold, across the ring's wrap
+//   5. gate_amax and swiglu_amax against FP64, the largest magnitude the exact one of the kernel's own values
+#include "granite/models/muse_glimmer/kernels.hpp"
+
+#include "granite/kernels/bf16_bits.hpp"
+#include "granite/kernels/f16_bits.hpp"
+
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <random>
+#include <stdexcept>
+#include <vector>
+
+namespace {
+using namespace granite::models::muse_glimmer;
+namespace bk = granite::kernels;
+
+int g_fail = 0;
+
+void expect(bool ok, const char* what) {
+    if (!ok) {
+        std::printf("FAIL %s\n", what);
+        ++g_fail;
+    }
+}
+
+std::vector<float> rnd(size_t n, float lo, float hi, unsigned seed) {
+    std::mt19937 g(seed);
+    std::uniform_real_distribution<float> d(lo, hi);
+    std::vector<float> v(n);
+    for (float& x : v) x = d(g);
+    return v;
+}
+
+template <class T>
+T* dev(const std::vector<T>& h) {
+    T* p = nullptr;
+    cudaMalloc(&p, std::max<size_t>(h.size() * sizeof(T), 16));
+    cudaMemcpy(p, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice);
+    return p;
+}
+template <class T>
+T* zeros(size_t n) {
+    T* p = nullptr;
+    cudaMalloc(&p, std::max<size_t>(n * sizeof(T), 16));
+    cudaMemset(p, 0, std::max<size_t>(n * sizeof(T), 16));
+    return p;
+}
+template <class T>
+std::vector<T> host(const T* p, size_t n) {
+    std::vector<T> h(n);
+    cudaMemcpy(h.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost);
+    return h;
+}
+
+// The largest |got - ref| / (|ref| + floor) over the values.
+double rel_err(const std::vector<float>& got, const std::vector<double>& ref, double floor) {
+    double m = 0;
+    for (size_t i = 0; i < ref.size(); ++i) m = std::max(m, std::fabs(got[i] - ref[i]) / (std::fabs(ref[i]) + floor));
+    return m;
+}
+
+// The largest |got - ref| over the largest |ref|: for sums whose terms cancel, where a value near zero carries the
+// rounding of its terms.
+double scaled_err(const std::vector<float>& got, const std::vector<double>& ref) {
+    double m = 0, top = 0;
+    for (size_t i = 0; i < ref.size(); ++i) {
+        m = std::max(m, std::fabs(got[i] - ref[i]));
+        top = std::max(top, std::fabs(ref[i]));
+    }
+    return m / (top + 1e-30);
+}
+
+void below(double v, double bound, const char* what) {
+    if (!(v < bound)) {
+        std::printf("FAIL %s: %.3g, bound %.3g\n", what, v, bound);
+        ++g_fail;
+    }
+}
+
+float h2f(uint32_t bits) { return bk::f32_from_f16((uint16_t) bits); }
+float bf16_round(float x) { return bk::f32_from_bf16(bk::bf16_from_f32(x)); }
+float act_scale(float amax) { return h2f(bk::f16_from_f32(std::max(amax / 127.0f, 0x1p-24f))); }
+
+template <class F>
+double time_us(F&& f, int reps = 20) {
+    f();
+    cudaDeviceSynchronize();
+    const auto t0 = std::chrono::steady_clock::now();
+    for (int i = 0; i < reps; ++i) f();
+    cudaDeviceSynchronize();
+    return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / reps;
+}
+
+// ---- a projection as the checkpoint stores it, and as the pack does ---------------------------------------------------
+struct Weights {
+    int64_t rows = 0, K = 0;
+    std::vector<uint8_t> codes;            // [rows][K / 2], the even column low
+    std::vector<uint16_t> scale, offset;   // [rows][K / 256] FP16
+    int code(int64_t r, int64_t k) const { return (codes[(size_t) (r * (K / 2) + k / 2)] >> (4 * (k & 1))) & 15; }
+    float s(int64_t r, int64_t g) const { return h2f(scale[(size_t) (r * (K / kWGroup) + g)]); }
+    float o(int64_t r, int64_t g) const { return h2f(offset[(size_t) (r * (K / kWGroup) + g)]); }
+};
+
+Weights random_weights(int64_t rows, int64_t K, unsigned seed) {
+    Weights w;
+    w.rows = rows;
+    w.K = K;
+    std::mt19937 g(seed);
+    w.codes.resize((size_t) (rows * K / 2));
+    for (uint8_t& b : w.codes) b = (uint8_t) g();
+    const size_t n = (size_t) (rows * (K / kWGroup));
+    std::uniform_real_distribution<float> ds(0.002f, 0.02f), dz(-9.0f, -6.0f);
+    w.scale.resize(n);
+    w.offset.resize(n);
+    for (size_t i = 0; i < n; ++i) {
+        w.scale[i] = bk::f16_from_f32(ds(g));
+        w.offset[i] = bk::f16_from_f32(dz(g));
+    }
+    return w;
+}
+
+// The pack's order of a share's codes and of its scales and offsets (tools/convert/checkpoint_muse_glimmer.py).
+std::vector<uint32_t> frag_codes(const Weights& w) {
+    const int64_t KS = w.K / 64;
+    std::vector<uint32_t> out((size_t) (w.rows / 16 * KS * 32 * 4));
+    for (int64_t tile = 0; tile < w.rows / 16; ++tile)
+        for (int64_t ks = 0; ks < KS; ++ks)
+            for (int lane = 0; lane < 32; ++lane)
+                for (int word = 0; word < 4; ++word) {
+                    const int64_t r = tile * 16 + (lane >> 2) + 8 * (word & 1);
+                    const int64_t c = ks * 64 + 8 * (lane & 3) + 32 * (word >> 1);
+                    uint32_t v;
+                    std::memcpy(&v, &w.codes[(size_t) (r * (w.K / 2) + c / 2)], 4);
+                    out[(size_t) (((tile * KS + ks) * 32 + lane) * 4 + word)] = v;
+                }
+    return out;
+}
+std::vector<uint32_t> frag_scales(const Weights& w) {
+    const int64_t G = w.K / kWGroup;
+    std::vector<uint32_t> out((size_t) (w.rows / 16 * G * 16));
+    for (int64_t tile = 0; tile < w.rows / 16; ++tile)
+        for (int64_t g = 0; g < G; ++g)
+            for (int gid = 0; gid < 8; ++gid)
+                for (int half = 0; half < 2; ++half) {
+                    const size_t at = (size_t) ((tile * 16 + gid + 8 * half) * G + g);
+                    out[(size_t) (((tile * G + g) * 8 + gid) * 2 + half)] = (uint32_t) w.scale[at] | (uint32_t) w.offset[at] << 16;
+                }
+    return out;
+}
+
+struct DevAct {
+    Act a;
+    int64_t T = 0, K = 0;
+    DevAct(int64_t tokens, int64_t width) : T(tokens), K(width) {
+        a.frag = zeros<uint32_t>(act_frag_bytes(T, K) / 4);
+        a.sum = zeros<float>(act_sum_bytes(T, K) / 4);
+        a.scale = zeros<float>((size_t) act_tokens(T));
+    }
+    // Token t's int8 values, as the fragments hold them.
+    std::vector<int> values(int64_t t) const {
+        const int64_t KS = K / 64;
+        const auto frag = host(a.frag, act_frag_bytes(T, K) / 4);
+        std::vector<int> q((size_t) K);
+        for (int64_t ks = 0; ks < KS; ++ks)
+            for (int tg = 0; tg < 4; ++tg) {
+                const uint32_t* w = &frag[(size_t) ((((t >> 3) * KS + ks) * 32 + (t & 7) * 4 + tg) * 4)];
+                for (int half = 0; half < 2; ++half)
+                    for (int i = 0; i < 8; ++i) {
+                        const int hi = (int) ((w[half] >> (4 * i)) & 15), lo = (int) ((w[2 + half] >> (4 * i)) & 15);
+                        q[(size_t) (ks * 64 + 8 * tg + 32 * half + i)] = 16 * (hi >= 8 ? hi - 16 : hi) + lo;
+                    }
+            }
+        return q;
+    }
+    float sum(const std::vector<float>& sums, int64_t t, int64_t g) const {
+        return sums[(size_t) ((((t >> 3) * (K / kWGroup)) + g) * 8 + (t & 7))];
+    }
+};
+
+// ---- 1. the int8 rounding and the products ---------------------------------------------------------------------------
+void test_products() {
+    const int64_t rows = 48, K = 512, ld = rows + 5;
+    const Weights w = random_weights(rows, K, 7);
+    const std::vector<uint32_t> wf = frag_codes(w), sf = frag_scales(w);
+    Fq4 m;
+    m.w = dev(wf);
+    m.s = dev(sf);
+    m.rows = rows;
+    m.K = K;
+    for (const int64_t T : {1, 5, 8, 13, 16, 24, 32, 70}) {
+        std::vector<float> x = rnd((size_t) (T * K), -3, 3, 20 + (unsigned) T), amax((size_t) T * 4, 0.0f);
+        for (int64_t t = 0; t < T; ++t) {
+            float mx = 0;
+            for (int64_t k = 0; k < K; ++k) mx = std::max(mx, std::fabs(x[(size_t) (t * K + k)]));
+            // the two cards' halves: the larger of the slots is the row's
+            amax[(size_t) t * 4 + (t & 1)] = mx;
+            amax[(size_t) t * 4 + 1 - (t & 1)] = mx * 0.5f;
+        }
+        float *d_x = dev(x), *d_amax = dev(amax);
+        DevAct act(T, K);
+        quant_rows(d_x, d_amax, T, K, act.a, nullptr);
+        const auto scales = host(act.a.scale, (size_t) act_tokens(T));
+        const auto sums = host(act.a.sum, act_sum_bytes(T, K) / 4);
+        std::vector<std::vector<int>> q((size_t) T);
+        bool quant_ok = true, pad_ok = true;
+        for (int64_t t = 0; t < T; ++t) {
+            q[(size_t) t] = act.values(t);
+            float mx = 0;
+            for (int64_t k = 0; k < K; ++k) mx = std::max(mx, std::fabs(x[(size_t) (t * K + k)]));
+            const float sc = act_scale(mx);
+            quant_ok = quant_ok && scales[(size_t) t] == sc;
+            for (int64_t g = 0; g < K / kWGroup; ++g) {
+                int s = 0;
+                for (int64_t k = g * kWGroup; k < (g + 1) * kWGroup; ++k) {
+                    const int want = (int) std::min(std::max(std::rint(x[(size_t) (t * K + k)] / sc), -127.0f), 127.0f);
+                    quant_ok = quant_ok && q[(size_t) t][(size_t) k] == want;
+                    s += want;
+                }
+                quant_ok = quant_ok && act.sum(sums, t, g) == (float) s;
+            }
+        }
+        for (int64_t t = T; t < act_tokens(T); ++t) {
+            const std::vector<int> z = act.values(t);
+            pad_ok = pad_ok && scales[(size_t) t] == 0.0f && std::all_of(z.begin(), z.end(), [](int v) { return v == 0; });
+        }
+        expect(quant_ok, "quant_rows: the int8 values, their sums and the scale are the host's");
+        expect(pad_ok, "quant_rows: the tokens past the call's are zero");
+
+        float* d_y = zeros<float>((size_t) (T * ld));
+        fq4_rows(m, act.a, T, d_y, ld, nullptr);
+        const auto y = host(d_y, (size_t) (T * ld));
+        bool bits = true, stride = true;
+        std::vector<float> got;
+        std::vector<double> ref;
+        for (int64_t t = 0; t < T; ++t) {
+            for (int64_t r = 0; r < rows; ++r) {
+                float f = 0.0f;
+                double d = 0.0;
+                for (int64_t g = 0; g < K / kWGroup; ++g) {
+                    int dot = 0, s = 0;
+                    for (int64_t k = g * kWGroup; k < (g + 1) * kWGroup; ++k) {
+                        dot += w.code(r, k) * q[(size_t) t][(size_t) k];
+                        s += q[(size_t) t][(size_t) k];
+                    }
+                    f = std::fmaf(w.s(r, g), std::fmaf(w.o(r, g), (float) s, (float) dot), f);
+                    d += (double) w.s(r, g) * ((double) dot + (double) w.o(r, g) * s);
+                }
+                const float v = y[(size_t) (t * ld + r)];
+                bits = bits && v == f * scales[(size_t) t];
+                got.push_back(v);
+                ref.push_back(d * scales[(size_t) t]);
+            }
+            for (int64_t r = rows; r < ld; ++r) stride = stride && y[(size_t) (t * ld + r)] == 0.0f;
+        }
+        expect(bits, "fq4_rows: the host's integer dots in the kernel's fp32 order, bitwise");
+        below(scaled_err(got, ref), 2e-6, "fq4_rows: against FP64");
+        expect(stride, "fq4_rows: nothing written past a row's outputs");
+
+        // a token alone against the same token among others
+        if (T > 1) {
+            const int64_t t = T - 1;
+            float* d_x1 = dev(std::vector<float>(x.begin() + (size_t) (t * K), x.begin() + (size_t) ((t + 1) * K)));
+            float* d_a1 = dev(std::vector<float>(amax.begin() + (size_t) t * 4, amax.begin() + (size_t) (t + 1) * 4));
+            DevAct one(1, K);
+            quant_rows(d_x1, d_a1, 1, K, one.a, nullptr);
+            float* d_y1 = zeros<float>((size_t) rows);
+            fq4_rows(m, one.a, 1, d_y1, 0, nullptr);
+            const auto y1 = host(d_y1, (size_t) rows);
+            bool same = true;
+            for (int64_t r = 0; r < rows; ++r) same = same && y1[(size_t) r] == y[(size_t) (t * ld + r)];
+            expect(same, "fq4_rows: a token alone holds the bits it has among others");
+        }
+        // the head's soft cap
+        if (T == 5) {
+            const float mult = 0.196f, cap = 20.0f;
+            float* d_c = zeros<float>((size_t) (T * ld));
+            fq4_rows(m, act.a, T, d_c, ld, nullptr, mult, cap);
+            const auto yc = host(d_c, (size_t) (T * ld));
+            std::vector<float> gc;
+            std::vector<double> rc;
+            for (int64_t t = 0; t < T; ++t)
+                for (int64_t r = 0; r < rows; ++r) {
+                    gc.push_back(yc[(size_t) (t * ld + r)]);
+                    rc.push_back((double) cap * std::tanh((double) y[(size_t) (t * ld + r)] * mult / cap));
+                }
+            below(rel_err(gc, rc, 1e-3), 1e-5, "fq4_rows: the soft cap");
+        }
+    }
+}
+
+// ---- 2. the embedding rows, the residual's step ----------------------------------------------------------------------
+void test_residual() {
+    const int64_t E = 768, V = 40, T = 11;
+    const float eps = 1e-5f, post_eps = 1e-8f;
+    const Weights emb = random_weights(V, E, 31);
+    std::vector<int32_t> ids((size_t) T);
+    for (int64_t t = 0; t < T; ++t) ids[(size_t) t] = (int32_t) ((t * 7 + 3) % V);
+    float* d_h = zeros<float>((size_t) (T * E));
+    embed_rows(dev(emb.codes), dev(emb.scale), dev(emb.offset), dev(ids), T, E, eps, d_h, nullptr);
+    std::vector<float> h = host(d_h, (size_t) (T * E));
+    {
+        std::vector<double> ref;
+        for (int64_t t = 0; t < T; ++t) {
+            std::vector<double> row((size_t) E);
+            double ss = 0;
+            for (int64_t i = 0; i < E; ++i) {
+                const int64_t id = ids[(size_t) t];
+                const float wv = ((float) emb.code(id, i) + emb.o(id, i / kWGroup)) * emb.s(id, i / kWGroup);
+                row[(size_t) i] = bf16_round(wv);
+                ss += row[(size_t) i] * row[(size_t) i];
+            }
+            const double r = 1.0 / std::sqrt(ss / (double) E + eps);
+            for (double v : row) ref.push_back(v * r);
+        }
+        below(rel_err(h, ref, 1e-4), 1e-5, "embed_rows: the BF16 rows through the norm");
+    }
+    // the update through its norm into the residual, then the next read rounded to int8
+    for (const bool with_update : {false, true}) {
+        const std::vector<float> upd = rnd((size_t) (T * E), -4e-3f, 4e-3f, 41), pg = rnd((size_t) E, 0.5f, 1.5f, 42),
+                                 gn = rnd((size_t) E, 0.5f, 1.5f, 43);
+        float* d_r = dev(h);
+        DevAct act(T, E);
+        residual_norm_quant(d_r, with_update ? dev(upd) : nullptr, with_update ? dev(pg) : nullptr, post_eps, dev(gn), eps, T, E,
+                            act.a, nullptr);
+        const auto h2 = host(d_r, (size_t) (T * E));
+        const auto scales = host(act.a.scale, (size_t) act_tokens(T));
+        std::vector<double> ref_h;
+        bool quant_ok = true, scale_ok = true;
+        for (int64_t t = 0; t < T; ++t) {
+            double su = 0, ss = 0, am = 0;
+            for (int64_t i = 0; i < E; ++i) su += (double) upd[(size_t) (t * E + i)] * upd[(size_t) (t * E + i)];
+            const double ru = 1.0 / std::sqrt(su / (double) E + post_eps);
+            std::vector<double> row((size_t) E), x((size_t) E);
+            for (int64_t i = 0; i < E; ++i) {
+                row[(size_t) i] = h[(size_t) (t * E + i)] + (with_update ? upd[(size_t) (t * E + i)] * ru * pg[(size_t) i] : 0.0);
+                ss += row[(size_t) i] * row[(size_t) i];
+            }
+            const double r = 1.0 / std::sqrt(ss / (double) E + eps);
+            for (int64_t i = 0; i < E; ++i) {
+                x[(size_t) i] = row[(size_t) i] * r * gn[(size_t) i];
+                am = std::max(am, std::fabs(x[(size_t) i]));
+                ref_h.push_back(row[(size_t) i]);
+            }
+            const float sc = scales[(size_t) t];
+            scale_ok = scale_ok && std::fabs(sc - am / 127.0) <= am / 127.0 * 2e-3;   // an FP16 step is 2^-10 of the value
+            const std::vector<int> q = act.values(t);
+            for (int64_t i = 0; i < E; ++i)
+                quant_ok = quant_ok && std::fabs(q[(size_t) i] * (double) sc - x[(size_t) i]) <= sc * 0.501 + 1e-5;
+        }
+        below(scaled_err(h2, ref_h), 2e-6, with_update ? "residual_norm_quant: the update through its norm" : "residual_norm_quant: the residual kept");
+        expect(scale_ok, "residual_norm_quant: a token's scale is its largest magnitude over 127 as FP16");
+        expect(quant_ok, "residual_norm_quant: the int8 values within half a step of the read");
+    }
+}
+
+// ---- 3 and 4. the heads, the caches and the attention ------------------------------------------------------------------
+struct CellValue {
+    float v[kHeadDim];
+};
+CellValue cell_values(const uint8_t* codes) {
+    CellValue c;
+    uint32_t words[kKvWords / 4];
+    std::memcpy(words, codes + kKvCodes, kKvWords);
+    for (int d = 0; d < kHeadDim; ++d) {
+        const int code = (codes[d / 2] >> (4 * (d & 1))) & 15;
+        c.v[d] = ((float) code + h2f(words[d / kKvGroup] >> 16)) * h2f(words[d / kKvGroup] & 0xffffu);
+    }
+    return c;
+}
+
+void test_attention() {
+    const int n_head = 4, window = 24;
+    const int64_t ld = (2 * n_head + 2) * kHeadDim + 16, cap = 64, positions = 200, stride = kKvCell + 32;
+    const float eps = 1e-5f, qk = 3.87f;
+    float inv[kHeadDim / 2];
+    for (int i = 0; i < kHeadDim / 2; ++i) inv[i] = 1.0f / std::pow(500000.0f, (float) (2 * i) / (float) kHeadDim);
+    float* d_inv = dev(std::vector<float>(inv, inv + kHeadDim / 2));
+    uint16_t *d_k = zeros<uint16_t>((size_t) (cap * kHeadDim)), *d_v = zeros<uint16_t>((size_t) (cap * kHeadDim));
+    uint8_t* d_cells = zeros<uint8_t>((size_t) (positions * stride));
+    const WindowCache ring{d_k, d_v, cap};
+    const CellCache cells{d_cells, stride};
+    // the rows the host keeps of every position: what the ring was given, and the heads
+    std::vector<std::vector<float>> all_k, all_v;
+    int64_t pos = 0;
+    for (const int T : {7, 16, 16, 16, 9, 16, 16, 16, 16, 5}) {
+        const std::vector<float> proj = rnd((size_t) (T * ld), -2, 2, 60 + (unsigned) pos);
+        float* d_proj = dev(proj);
+        float *d_q = zeros<float>((size_t) (T * n_head * kHeadDim)), *d_qg = zeros<float>((size_t) (T * n_head * kHeadDim));
+        attn_prepare(d_proj, ld, T, n_head, pos, eps, qk, d_inv, d_q, &ring, nullptr, nullptr);
+        attn_prepare(d_proj, ld, T, n_head, pos, eps, qk, nullptr, d_qg, nullptr, &cells, nullptr);
+        const auto q = host(d_q, (size_t) (T * n_head * kHeadDim)), qg = host(d_qg, (size_t) (T * n_head * kHeadDim));
+        const auto rk = host(d_k, (size_t) (cap * kHeadDim)), rv = host(d_v, (size_t) (cap * kHeadDim));
+        const auto cb = host(d_cells, (size_t) (positions * stride));
+        // a head through its norm, and rotated at a position
+        auto head = [&](int64_t t, int s, bool rotate, double scale) {
+            const float* x = &proj[(size_t) (t * ld + s * kHeadDim)];
+            double ss = 0;
+            for (int d = 0; d < kHeadDim; ++d) ss += (double) x[d] * x[d];
+            std::vector<double> y(kHeadDim);
+            for (int d = 0; d < kHeadDim; ++d) y[(size_t) d] = x[d] / std::sqrt(ss / kHeadDim + eps) * scale;
+            if (!rotate) return y;
+            std::vector<double> z(kHeadDim);
+            for (int i = 0; i < kHeadDim / 2; ++i) {
+                const float ang = (float) (pos + t) * inv[i];
+                const double cs = bf16_round(std::cos(ang)), sn = bf16_round(std::sin(ang));
+                z[(size_t) i] = y[(size_t) i] * cs - y[(size_t) i + 64] * sn;
+                z[(size_t) i + 64] = y[(size_t) i + 64] * cs + y[(size_t) i] * sn;
+            }
+            return z;
+        };
+        // the rotation's cosine and sine are rounded to BF16: a last-place difference of the host's can move one a step
+        double q_err = 0, qg_err = 0, k_err = 0, v_err = 0;
+        bool cell_ok = true;
+        for (int64_t t = 0; t < T; ++t) {
+            for (int s = 0; s < n_head; ++s) {
+                const auto ref = head(t, s, true, qk), ref_g = head(t, s, false, qk);
+                for (int d = 0; d < kHeadDim; ++d) {
+                    const size_t at = (size_t) ((t * n_head + s) * kHeadDim + d);
+                    q_err = std::max(q_err, std::fabs(q[at] - ref[(size_t) d]));
+                    qg_err = std::max(qg_err, std::fabs(qg[at] - ref_g[(size_t) d]));
+                }
+            }
+            const auto kr = head(t, 2 * n_head, true, 1.0), kg = head(t, 2 * n_head, false, 1.0);
+            const float* vx = &proj[(size_t) (t * ld + (2 * n_head + 1) * kHeadDim)];
+            const size_t cell = (size_t) (((pos + t) % cap) * kHeadDim);
+            std::vector<float> krow(kHeadDim), vrow(kHeadDim);
+            for (int d = 0; d < kHeadDim; ++d) {
+                krow[(size_t) d] = h2f(rk[cell + (size_t) d]);
+                vrow[(size_t) d] = h2f(rv[cell + (size_t) d]);
+                k_err = std::max(k_err, std::fabs(krow[(size_t) d] - kr[(size_t) d]));
+                v_err = std::max(v_err, std::fabs((double) vrow[(size_t) d] - vx[d]));
+            }
+            all_k.push_back(krow);
+            all_v.push_back(vrow);
+            // a cell's groups: the recipe's scale and offset of the group's range, each code within half a step
+            const uint8_t* c = &cb[(size_t) ((pos + t) * stride)];
+            for (int part = 0; part < 2; ++part) {
+                const uint8_t* codes = c + part * (kKvCodes + kKvWords);
+                const CellValue got = cell_values(codes);
+                uint32_t words[kKvWords / 4];
+                std::memcpy(words, codes + kKvCodes, kKvWords);
+                for (int gq = 0; gq < kHeadDim / kKvGroup; ++gq) {
+                    double lo = 1e30, hi = -1e30;
+                    for (int d = gq * kKvGroup; d < (gq + 1) * kKvGroup; ++d) {
+                        const double x = part ? (double) vx[d] : kg[(size_t) d];
+                        lo = std::min(lo, x);
+                        hi = std::max(hi, x);
+                    }
+                    const double sc = h2f(words[gq] & 0xffffu), want = (hi - lo) / 15.0;
+                    cell_ok = cell_ok && std::fabs(sc - want) <= want * 3e-3 && std::fabs(h2f(words[gq] >> 16) * sc - lo) <= sc * 0.02 + std::fabs(lo) * 3e-3;
+                    for (int d = gq * kKvGroup; d < (gq + 1) * kKvGroup; ++d) {
+                        const double x = part ? (double) vx[d] : kg[(size_t) d];
+                        cell_ok = cell_ok && std::fabs(got.v[d] - x) <= sc * 0.52 + 1e-5;
+                    }
+                }
+            }
+        }
+        expect(q_err < 0.05 && qg_err < 1e-4, "attn_prepare: the query heads' norm, scale and rotation");
+        expect(k_err < 0.02 && v_err < 2e-3, "attn_prepare: the ring's key (normed, rotated) and value as FP16");
+        expect(cell_ok, "attn_prepare: a cell's scale, offset and codes are the recipe's");
+
+        // the attention over what the caches hold
+        float *d_o = zeros<float>((size_t) (T * n_head * kHeadDim)), *d_og = zeros<float>((size_t) (T * n_head * kHeadDim));
+        window_attn(d_q, ring, n_head, pos, T, window, d_o, nullptr);
+        cell_attn(d_qg, cells, n_head, pos, T, d_og, nullptr);
+        const auto o = host(d_o, (size_t) (T * n_head * kHeadDim)), og = host(d_og, (size_t) (T * n_head * kHeadDim));
+        std::vector<double> ref_w, ref_g;
+        for (int64_t t = 0; t < T; ++t)
+            for (int s = 0; s < n_head; ++s)
+                for (int mode = 0; mode < 2; ++mode) {
+                    const int64_t p = pos + t, lo = mode ? 0 : std::max<int64_t>(0, p - window + 1);
+                    const float* qv = &(mode ? qg : q)[(size_t) ((t * n_head + s) * kHeadDim)];
+                    std::vector<double> sc;
+                    std::vector<CellValue> kv, vv;
+                    double top = -1e300;
+                    for (int64_t j = lo; j <= p; ++j) {
+                        CellValue kc, vc;
+                        if (mode) {
+                            kc = cell_values(&cb[(size_t) (j * stride)]);
+                            vc = cell_values(&cb[(size_t) (j * stride)] + kKvCodes + kKvWords);
+                        } else {
+                            std::copy(all_k[(size_t) j].begin(), all_k[(size_t) j].end(), kc.v);
+                            std::copy(all_v[(size_t) j].begin(), all_v[(size_t) j].end(), vc.v);
+                        }
+                        double d = 0;
+                        for (int i = 0; i < kHeadDim; ++i) d += (double) qv[i] * kc.v[i];
+                        sc.push_back(d / std::sqrt((double) kHeadDim));
+                        top = std::max(top, sc.back());
+                        vv.push_back(vc);
+                    }
+                    double total = 0;
+                    std::vector<double> acc(kHeadDim, 0.0);
+                    for (size_t j = 0; j < sc.size(); ++j) {
+                        const double pr = std::exp(sc[j] - top);
+                        total += pr;
+                        for (int i = 0; i < kHeadDim; ++i) acc[(size_t) i] += pr * vv[j].v[i];
+                    }
+                    for (int i = 0; i < kHeadDim; ++i) (mode ? ref_g : ref_w).push_back(acc[(size_t) i] / total);
+                }
+        below(rel_err(o, ref_w, 1e-2), 1e-4, "window_attn: against FP64 over the ring's rows, across its wrap");
+        below(rel_err(og, ref_g, 1e-2), 1e-4, "cell_attn: against FP64 over the cells");
+
+        // a row alone holds the bits it has in its window
+        if (T > 1) {
+            const int64_t t = T - 1;
+            float* d_o1 = zeros<float>((size_t) (n_head * kHeadDim));
+            window_attn(d_q + (size_t) (t * n_head * kHeadDim), ring, n_head, pos + t, 1, window, d_o1, nullptr);
+            const auto o1 = host(d_o1, (size_t) (n_head * kHeadDim));
+            expect(std::equal(o1.begin(), o1.end(), o.begin() + (size_t) (t * n_head * kHeadDim)), "window_attn: a row alone holds the bits it has in its window");
+        }
+        pos += T;
+    }
+}
+
+// ---- 5. the gate and the SwiGLU ----------------------------------------------------------------------------------------
+void test_glue() {
+    const int64_t T = 9, n = 640, ld = 2 * n + 24;
+    const std::vector<float> att = rnd((size_t) (T * n), -2, 2, 81), gate = rnd((size_t) (T * ld), -4, 4, 82);
+    for (const int card : {0, 1}) {
+        float *d_og = zeros<float>((size_t) (T * n)), *d_am = zeros<float>((size_t) T * 4);
+        gate_amax(dev(att), dev(gate), ld, T, n, card, d_og, d_am, nullptr);
+        const auto og = host(d_og, (size_t) (T * n));
+        const auto am = host(d_am, (size_t) T * 4);
+        float *d_hh = zeros<float>((size_t) (T * n)), *d_am2 = zeros<float>((size_t) T * 4);
+        swiglu_amax(dev(gate), ld, T, n, card, d_hh, d_am2, nullptr);
+        const auto hh = host(d_hh, (size_t) (T * n));
+        const auto am2 = host(d_am2, (size_t) T * 4);
+        std::vector<double> ref_og, ref_hh;
+        bool slots = true;
+        for (int64_t t = 0; t < T; ++t) {
+            float m1 = 0, m2 = 0;
+            for (int64_t i = 0; i < n; ++i) {
+                const double g = gate[(size_t) (t * ld + i)];
+                ref_og.push_back(att[(size_t) (t * n + i)] / (1.0 + std::exp(-g)));
+                ref_hh.push_back(g / (1.0 + std::exp(-g)) * gate[(size_t) (t * ld + n + i)]);
+                m1 = std::max(m1, std::fabs(og[(size_t) (t * n + i)]));
+                m2 = std::max(m2, std::fabs(hh[(size_t) (t * n + i)]));
+            }
+            for (int s = 0; s < 4; ++s) {
+                slots = slots && am[(size_t) t * 4 + (size_t) s] == (s == card ? m1 : 0.0f);
+                slots = slots && am2[(size_t) t * 4 + (size_t) s] == (s == card ? m2 : 0.0f);
+            }
+        }
+        below(rel_err(og, ref_og, 1e-4), 1e-5, "gate_amax: the gated heads");
+        below(rel_err(hh, ref_hh, 1e-4), 1e-5, "swiglu_amax: the gated hidden rows");
+        expect(slots, "gate_amax and swiglu_amax: the row's largest magnitude in the card's slot, zero in the others");
+    }
+}
+
+// ---- the kernels a window and a chunk spend their time in --------------------------------------------------------------
+void bench() {
+    struct Shape {
+        const char* name;
+        int64_t rows, K;
+    };
+    for (const Shape& s : {Shape{"attn_in", 4352, 6656}, Shape{"attn_out", 6656, 2048}, Shape{"ffn_in", 19968, 6656},
+                           Shape{"ffn_out", 6656, 9984}, Shape{"head", 101024, 6656}}) {
+        const Weights w = random_weights(s.rows, s.K, 91);
+        Fq4 m;
+        m.w = dev(frag_codes(w));
+        m.s = dev(frag_scales(w));
+        m.rows = s.rows;
+        m.K = s.K;
+        for (const int64_t T : {1, 16, 2048}) {
+            if (T > kRows && s.rows > 32768) continue;   // the head reads a window's rows only
+            DevAct act(T, s.K);
+            float *d_x = dev(rnd((size_t) (T * s.K), -1, 1, 92)), *d_am = dev(std::vector<float>((size_t) T * 4, 1.0f));
+            float* d_y = zeros<float>((size_t) (T * s.rows));
+            quant_rows(d_x, d_am, T, s.K, act.a, nullptr);
+            const double us = time_us([&] { fq4_rows(m, act.a, T, d_y, 0, nullptr); }, T > kRows ? 5 : 50);
+            std::printf("bench fq4_rows %-8s %6lld x %5lld  T=%-4lld %10.1f us  %7.1f Tops/s\n", s.name, (long long) s.rows,
+                        (long long) s.K, (long long) T, us, 2.0 * (double) (T * s.rows * s.K) / us * 1e-6);
+            if (T == 16 || T == 2048)
+                std::printf("bench quant_rows %-8s K=%-5lld T=%-4lld %10.1f us\n", s.name, (long long) s.K, (long long) T,
+                            time_us([&] { quant_rows(d_x, d_am, T, s.K, act.a, nullptr); }, T > kRows ? 5 : 50));
+            cudaFree(d_x);
+            cudaFree(d_am);
+            cudaFree(d_y);
+            cudaFree(act.a.frag);
+            cudaFree(act.a.sum);
+            cudaFree(act.a.scale);
+        }
+        cudaFree(const_cast<uint32_t*>(m.w));
+        cudaFree(const_cast<uint32_t*>(m.s));
+    }
+    // the attention of a window's rows: a full window, and every position of a long context
+    const int n_head = 16, window = 2048;
+    const int64_t cap = window + kChunk, positions = 98304;
+    uint16_t *d_k = dev(std::vector<uint16_t>((size_t) (cap * kHeadDim), bk::f16_from_f32(0.25f)));
+    uint16_t *d_v = dev(std::vector<uint16_t>((size_t) (cap * kHeadDim), bk::f16_from_f32(0.5f)));
+    uint8_t* d_cells = zeros<uint8_t>((size_t) (positions * kKvCell));
+    float *d_q = dev(rnd((size_t) kRows * n_head * kHeadDim, -1, 1, 93)), *d_o = zeros<float>((size_t) kRows * n_head * kHeadDim);
+    std::printf("bench window_attn T=%d heads=%d window=%d %10.1f us\n", kRows, n_head, window,
+                time_us([&] { window_attn(d_q, {d_k, d_v, cap}, n_head, 3 * cap, kRows, window, d_o, nullptr); }));
+    for (const int64_t at : {8192, 32768, 98304 - kRows})
+        std::printf("bench cell_attn   T=%d heads=%d positions=%-6lld %10.1f us\n", kRows, n_head, (long long) at,
+                    time_us([&] { cell_attn(d_q, {d_cells, kKvCell}, n_head, at, kRows, d_o, nullptr); }, 5));
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    int n = 0;
+    if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) {
+        std::printf("muse_glimmer_kernels_parity: no GPU\n");
+        return 1;
+    }
+    try {
+        test_products();
+        test_residual();
+        test_attention();
+        test_glue();
+        if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) bench();
+    } catch (const std::exception& e) {
+        std::printf("FAIL %s\n", e.what());
+        return 1;
+    }
+    if (const cudaError_t e = cudaDeviceSynchronize(); e != cudaSuccess) {
+        std::printf("FAIL %s\n", cudaGetErrorString(e));
+        return 1;
+    }
+    std::printf(g_fail ? "muse_glimmer_kernels_parity: %d failed\n" : "muse_glimmer_kernels_parity: all passed\n", g_fail);
+    return g_fail ? 1 : 0;
+}

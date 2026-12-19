@@ -1,0 +1,276 @@
+// src/models/muse_glimmer/kernels/ops.cu - the steps between the products (granite/models/muse_glimmer/kernels.hpp): the
+// embedding rows, the norms with the residual add and the int8 rounding that feeds the next product, the attention's
+// gate and the SwiGLU with each token's largest magnitude. A block a token, its sums in a fixed order.
+#include "granite/models/muse_glimmer/kernels.hpp"
+
+#include "granite/kernels/bf16_bits.hpp"
+
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+
+#include <stdexcept>
+#include <string>
+
+namespace granite::models::muse_glimmer {
+namespace {
+
+namespace bk = granite::kernels;
+
+constexpr int kThreads = 256;
+constexpr int kMaxGroups = 128;   // groups of a product's input at most (K <= 32768)
+
+void check(const char* what) {
+    if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
+        throw std::runtime_error(std::string("muse_glimmer ") + what + ": " + cudaGetErrorString(e));
+}
+
+__device__ __forceinline__ float warp_sum(float v) {
+#pragma unroll
+    for (int o = 16; o; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+}
+__device__ __forceinline__ float warp_max(float v) {
+#pragma unroll
+    for (int o = 16; o; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    return v;
+}
+
+// The block's sum of v (every thread gets it), in a fixed order.
+__device__ float block_sum(float v) {
+    __shared__ float part[kThreads / 32];
+    __shared__ float total;
+    v = warp_sum(v);
+    if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = v;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float s = 0.0f;
+        for (int i = 0; i < kThreads / 32; ++i) s += part[i];
+        total = s;
+    }
+    __syncthreads();
+    const float r = total;
+    __syncthreads();
+    return r;
+}
+// The block's largest v (every thread gets it).
+__device__ float block_max(float v) {
+    __shared__ float part[kThreads / 32];
+    __shared__ float total;
+    v = warp_max(v);
+    if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = v;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float s = part[0];
+        for (int i = 1; i < kThreads / 32; ++i) s = fmaxf(s, part[i]);
+        total = s;
+    }
+    __syncthreads();
+    const float r = total;
+    __syncthreads();
+    return r;
+}
+
+// A token's int8 scale: its largest magnitude over 127 as FP16, 2^-24 at least.
+__device__ __forceinline__ float act_scale(float amax) {
+    return __half2float(__float2half_rn(fmaxf(amax / 127.0f, 0x1p-24f)));
+}
+
+// Token t's values x(i), i < K, rounded to int8 by `scale` into its lanes of its tile's fragments, with the groups'
+// sums. gsum: kMaxGroups shared ints.
+template <class X>
+__device__ __forceinline__ void quant_token(const X& x, int K, float scale, int64_t t, uint32_t* frag, float* sum,
+                                            float* scales, int* gsum) {
+    const int KS = K / 64, G = K / kWGroup, items = KS * 4;
+    const int64_t tile = t >> 3;
+    const int j = (int) (t & 7);
+    for (int g = threadIdx.x; g < G; g += kThreads) gsum[g] = 0;
+    __syncthreads();
+    for (int m = threadIdx.x; m < items; m += kThreads) {
+        const int ks = m >> 2, tg = m & 3, c0 = ks * 64 + 8 * tg;
+        uint32_t wd[4] = {0u, 0u, 0u, 0u};
+        int s = 0;
+#pragma unroll
+        for (int half = 0; half < 2; ++half)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int q = (int) fminf(fmaxf(rintf(x(c0 + 32 * half + i) / scale), -127.0f), 127.0f);
+                s += q;
+                wd[half] |= (uint32_t) ((q >> 4) & 15) << (4 * i);
+                wd[2 + half] |= (uint32_t) (q & 15) << (4 * i);
+            }
+        reinterpret_cast<uint4*>(frag)[((size_t) tile * KS + ks) * 32 + j * 4 + tg] = make_uint4(wd[0], wd[1], wd[2], wd[3]);
+        atomicAdd(&gsum[ks >> 2], s);
+    }
+    __syncthreads();
+    for (int g = threadIdx.x; g < G; g += kThreads) sum[((size_t) tile * G + g) * 8 + j] = (float) gsum[g];
+    if (threadIdx.x == 0) scales[t] = scale;
+}
+
+// A token past the call's own: zeros, so the products' tiles are whole.
+__device__ __forceinline__ void pad_token(int K, int64_t t, uint32_t* frag, float* sum, float* scales) {
+    const int KS = K / 64, G = K / kWGroup, items = KS * 4;
+    const int64_t tile = t >> 3;
+    const int j = (int) (t & 7);
+    for (int m = threadIdx.x; m < items; m += kThreads)
+        reinterpret_cast<uint4*>(frag)[((size_t) tile * KS + (m >> 2)) * 32 + j * 4 + (m & 3)] = make_uint4(0u, 0u, 0u, 0u);
+    for (int g = threadIdx.x; g < G; g += kThreads) sum[((size_t) tile * G + g) * 8 + j] = 0.0f;
+    if (threadIdx.x == 0) scales[t] = 0.0f;
+}
+
+__global__ void __launch_bounds__(kThreads) embed_rows_kernel(const uint8_t* __restrict__ codes, const uint16_t* __restrict__ scale,
+                                                               const uint16_t* __restrict__ offset,
+                                                               const int32_t* __restrict__ tokens, int E, float eps,
+                                                               float* __restrict__ h) {
+    const int64_t t = blockIdx.x;
+    const size_t id = (size_t) tokens[t];
+    const uint8_t* c = codes + id * (size_t) (E / 2);
+    const uint16_t* sc = scale + id * (size_t) (E / kWGroup);
+    const uint16_t* of = offset + id * (size_t) (E / kWGroup);
+    float* out = h + (size_t) t * E;
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < E; i += kThreads) {
+        const int g = i / kWGroup;
+        const float code = (float) ((c[i >> 1] >> (4 * (i & 1))) & 15);
+        const float w = __fmul_rn(__fadd_rn(code, __half2float(__ushort_as_half(of[g]))), __half2float(__ushort_as_half(sc[g])));
+        const float v = bk::f32_from_bf16(bk::bf16_from_f32(w));
+        out[i] = v;
+        ss += v * v;
+    }
+    const float r = 1.0f / sqrtf(block_sum(ss) / (float) E + eps);
+    for (int i = threadIdx.x; i < E; i += kThreads) out[i] *= r;
+}
+
+__global__ void __launch_bounds__(kThreads) residual_norm_quant_kernel(float* __restrict__ h, const float* __restrict__ upd,
+                                                                        const float* __restrict__ post_gain, float post_eps,
+                                                                        const float* __restrict__ gain, float eps, int64_t T,
+                                                                        int E, uint32_t* __restrict__ frag,
+                                                                        float* __restrict__ sum, float* __restrict__ scales) {
+    __shared__ int gsum[kMaxGroups];
+    const int64_t t = blockIdx.x;
+    if (t >= T) {
+        pad_token(E, t, frag, sum, scales);
+        return;
+    }
+    float* hr = h + (size_t) t * E;
+    float ss = 0.0f;
+    if (upd) {
+        const float* u = upd + (size_t) t * E;
+        float su = 0.0f;
+        for (int i = threadIdx.x; i < E; i += kThreads) su += u[i] * u[i];
+        const float ru = 1.0f / sqrtf(block_sum(su) / (float) E + post_eps);
+        for (int i = threadIdx.x; i < E; i += kThreads) {
+            const float v = hr[i] + u[i] * ru * post_gain[i];
+            hr[i] = v;
+            ss += v * v;
+        }
+    } else {
+        for (int i = threadIdx.x; i < E; i += kThreads) ss += hr[i] * hr[i];
+    }
+    const float r = 1.0f / sqrtf(block_sum(ss) / (float) E + eps);
+    float am = 0.0f;
+    for (int i = threadIdx.x; i < E; i += kThreads) am = fmaxf(am, fabsf(hr[i] * r * gain[i]));
+    const float scale = act_scale(block_max(am));
+    quant_token([&](int i) { return hr[i] * r * gain[i]; }, E, scale, t, frag, sum, scales, gsum);
+}
+
+__global__ void __launch_bounds__(kThreads) quant_rows_kernel(const float* __restrict__ x, const float* __restrict__ amax,
+                                                               int64_t T, int K, uint32_t* __restrict__ frag,
+                                                               float* __restrict__ sum, float* __restrict__ scales) {
+    __shared__ int gsum[kMaxGroups];
+    const int64_t t = blockIdx.x;
+    if (t >= T) {
+        pad_token(K, t, frag, sum, scales);
+        return;
+    }
+    const float* xr = x + (size_t) t * K;
+    const float scale = act_scale(fmaxf(amax[4 * t], amax[4 * t + 1]));
+    quant_token([&](int i) { return xr[i]; }, K, scale, t, frag, sum, scales, gsum);
+}
+
+// The token's largest magnitude in its card's slot, zero in the others.
+__device__ __forceinline__ void put_amax(float* amax, int64_t t, int card, float a) {
+    if (threadIdx.x == 0) {
+        float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        (card ? v.y : v.x) = a;
+        reinterpret_cast<float4*>(amax)[t] = v;
+    }
+}
+
+__global__ void __launch_bounds__(kThreads) gate_amax_kernel(const float* __restrict__ att, const float* __restrict__ gate,
+                                                              int64_t ld, int n, int card, float* __restrict__ og,
+                                                              float* __restrict__ amax) {
+    const int64_t t = blockIdx.x;
+    const float* a = att + (size_t) t * n;
+    const float* g = gate + (size_t) t * ld;
+    float* o = og + (size_t) t * n;
+    float am = 0.0f;
+    for (int i = threadIdx.x; i < n; i += kThreads) {
+        const float v = a[i] * (1.0f / (1.0f + expf(-g[i])));
+        o[i] = v;
+        am = fmaxf(am, fabsf(v));
+    }
+    put_amax(amax, t, card, block_max(am));
+}
+
+__global__ void __launch_bounds__(kThreads) swiglu_amax_kernel(const float* __restrict__ gu, int64_t ld, int n, int card,
+                                                                float* __restrict__ hh, float* __restrict__ amax) {
+    const int64_t t = blockIdx.x;
+    const float* g = gu + (size_t) t * ld;
+    float* o = hh + (size_t) t * n;
+    float am = 0.0f;
+    for (int i = threadIdx.x; i < n; i += kThreads) {
+        const float x = g[i];
+        const float v = x * (1.0f / (1.0f + expf(-x))) * g[n + i];
+        o[i] = v;
+        am = fmaxf(am, fabsf(v));
+    }
+    put_amax(amax, t, card, block_max(am));
+}
+
+void need(bool ok, const char* what) {
+    if (!ok) throw std::runtime_error(std::string("muse_glimmer ") + what + ": invalid arguments");
+}
+
+}  // namespace
+
+void embed_rows(const uint8_t* codes, const uint16_t* scale, const uint16_t* offset, const int32_t* tokens, int64_t T,
+                int64_t E, float eps, float* h, void* stream) {
+    if (T <= 0) return;
+    need(E > 0 && E % kWGroup == 0, "embed_rows");
+    embed_rows_kernel<<<(unsigned) T, kThreads, 0, (cudaStream_t) stream>>>(codes, scale, offset, tokens, (int) E, eps, h);
+    check("embed_rows");
+}
+
+void residual_norm_quant(float* h, const float* upd, const float* post_gain, float post_eps, const float* gain, float eps,
+                         int64_t T, int64_t E, const Act& act, void* stream) {
+    if (T <= 0) return;
+    need(E > 0 && E % kWGroup == 0 && E / kWGroup <= kMaxGroups && (!upd || post_gain), "residual_norm_quant");
+    residual_norm_quant_kernel<<<(unsigned) act_tokens(T), kThreads, 0, (cudaStream_t) stream>>>(
+        h, upd, post_gain, post_eps, gain, eps, T, (int) E, act.frag, act.sum, act.scale);
+    check("residual_norm_quant");
+}
+
+void quant_rows(const float* x, const float* amax, int64_t T, int64_t K, const Act& act, void* stream) {
+    if (T <= 0) return;
+    need(K > 0 && K % kWGroup == 0 && K / kWGroup <= kMaxGroups, "quant_rows");
+    quant_rows_kernel<<<(unsigned) act_tokens(T), kThreads, 0, (cudaStream_t) stream>>>(x, amax, T, (int) K, act.frag, act.sum,
+                                                                                         act.scale);
+    check("quant_rows");
+}
+
+void gate_amax(const float* att, const float* gate, int64_t ld, int64_t T, int64_t n, int card, float* og, float* amax,
+               void* stream) {
+    if (T <= 0) return;
+    need(n > 0 && ld >= n && (card == 0 || card == 1), "gate_amax");
+    gate_amax_kernel<<<(unsigned) T, kThreads, 0, (cudaStream_t) stream>>>(att, gate, ld, (int) n, card, og, amax);
+    check("gate_amax");
+}
+
+void swiglu_amax(const float* gu, int64_t ld, int64_t T, int64_t n, int card, float* hh, float* amax, void* stream) {
+    if (T <= 0) return;
+    need(n > 0 && ld >= 2 * n && (card == 0 || card == 1), "swiglu_amax");
+    swiglu_amax_kernel<<<(unsigned) T, kThreads, 0, (cudaStream_t) stream>>>(gu, ld, (int) n, card, hh, amax);
+    check("swiglu_amax");
+}
+
+}  // namespace granite::models::muse_glimmer

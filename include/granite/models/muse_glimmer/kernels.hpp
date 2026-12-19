@@ -1,0 +1,104 @@
+// include/granite/models/muse_glimmer/kernels.hpp - the Muse Glimmer kernels: the products over the release's 4-bit
+// weights and int8 activations on the 4-bit tensor cores, the activation quantizers with the norms that feed them, the
+// attention's preparation and its two caches (an FP16 window ring, a 4-bit cache of every position).
+//
+// The model is trained with this arithmetic and the kernels keep it: a weight is (code + offset) * scale with a code
+// 0..15 and an FP16 scale and offset per 256 weights of a row; a product's input is each token's values rounded to int8
+// by one FP16 scale (the token's largest magnitude over 127); a global layer's keys and values are 4-bit codes with an
+// FP16 scale and offset per 32 values.
+//
+// Activations are fp32 rows ([rows][width], row-major) and every pointer device memory unless a comment says otherwise.
+// A row's result never depends on how many rows share its call or where it sits among them. `stream` may be null.
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+
+namespace granite::models::muse_glimmer {
+
+constexpr int kRows = 16;        ///< rows of a decode window
+constexpr int kChunk = 2048;     ///< rows of a prompt chunk
+constexpr int kHeadDim = 128;    ///< an attention head's width
+constexpr int kWGroup = 256;     ///< weights a scale and an offset cover
+constexpr int kKvGroup = 32;     ///< cache values a scale and an offset cover
+/// A global layer's cache cell of one head: the key's codes (two a byte, the even value low), its four groups' words
+/// (the scale's FP16 bits below the offset's), then the value's the same way.
+constexpr int kKvCodes = kHeadDim / 2, kKvWords = kHeadDim / kKvGroup * 4;
+constexpr int kKvCell = 2 * (kKvCodes + kKvWords);
+
+/// A card's share of a projection [rows][K]: the codes in the order the tensor cores take a 16-row operand
+/// ([rows / 16][K / 64][32][4] words) and a word per group and row beside them ([rows / 16][K / 256][8][2]), as the pack
+/// holds them (tools/convert/checkpoint_muse_glimmer.py).
+struct Fq4 {
+    const uint32_t* w = nullptr;
+    const uint32_t* s = nullptr;
+    int64_t rows = 0, K = 0;
+};
+
+/// A call's activations as the products read them. Tokens go in tiles of 8; a call's tokens are padded with zero
+/// tokens to act_tokens().
+///   frag  [tiles][K / 64][32][4] words: lane 4 j + t holds token j's values from column 8 t and from column 32 + 8 t
+///         of the step, their high nibbles (value >> 4) as two words, then their low nibbles (value & 15)
+///   sum   [tiles][K / 256][8]: token j's sum of the group's int8 values
+///   scale [tokens]
+struct Act {
+    uint32_t* frag = nullptr;
+    float* sum = nullptr;
+    float* scale = nullptr;
+};
+/// The tokens a call of T tokens is padded to: the products take 8, 16, 32 or blocks of 64.
+inline int64_t act_tokens(int64_t T) { return T <= 8 ? 8 : T <= 16 ? 16 : T <= 32 ? 32 : (T + 63) / 64 * 64; }
+inline size_t act_frag_bytes(int64_t T, int64_t K) { return (size_t) act_tokens(T) * (size_t) K; }
+inline size_t act_sum_bytes(int64_t T, int64_t K) { return (size_t) act_tokens(T) * (size_t) (K / kWGroup) * 4; }
+
+/// h[t] = rms_norm of token tokens[t]'s embedding row, its weights rounded to BF16 as the model holds them (no gain).
+/// codes [vocab][E / 2] (the even column low), scale and offset [vocab][E / 256] FP16.
+void embed_rows(const uint8_t* codes, const uint16_t* scale, const uint16_t* offset, const int32_t* tokens, int64_t T,
+                int64_t E, float eps, float* h, void* stream);
+
+/// The step between two sublayers, a block a token: h[t] += rms_norm(upd[t], post_eps) * post_gain (upd null: h stays),
+/// then the next product's input rms_norm(h[t], eps) * gain rounded to int8 into `act`.
+void residual_norm_quant(float* h, const float* upd, const float* post_gain, float post_eps, const float* gain, float eps,
+                         int64_t T, int64_t E, const Act& act, void* stream);
+
+/// x's rows rounded to int8 by amax[t][0..1]'s larger value (each card's largest magnitude of the token's whole row).
+void quant_rows(const float* x, const float* amax, int64_t T, int64_t K, const Act& act, void* stream);
+
+/// y[t][r] = scale[t] * sum over groups of s[r][g] * (codes[r][g] . a[t][g] + offset[r][g] * sum[t][g]), exact integer
+/// dots; y's rows `ld` floats apart (0: w.rows). cap > 0: y = cap * tanh(y * mult / cap) (the head's soft cap).
+void fq4_rows(const Fq4& w, const Act& a, int64_t T, float* y, int64_t ld, void* stream, float mult = 1.0f, float cap = 0.0f);
+
+/// A sliding-window layer's cache of a card's key and value head: FP16 [cap][128] each, position p in cell p % cap.
+struct WindowCache {
+    uint16_t* k = nullptr;
+    uint16_t* v = nullptr;
+    int64_t cap = 0;
+};
+/// A global layer's cache of a card's key and value head: position p's kKvCell bytes at cells + p * stride.
+struct CellCache {
+    uint8_t* cells = nullptr;
+    int64_t stride = 0;
+};
+
+/// A window's or chunk's heads out of the card's input projection. proj [T] rows `ld` apart: n_head query heads, their
+/// gates (n_head x 128), the key head, the value head. Each query head is RMS-normed and scaled by qk_scale, the key
+/// RMS-normed; with inv_freq (64 values) both rotate at position pos0 + t (pairs d and d + 64, cos and sin rounded to
+/// BF16 as the model computes them). q [T][n_head][128]. The key and the value go to position pos0 + t of `ring` (as
+/// FP16) or of `cells` (as 4-bit codes); exactly one of the two is given.
+void attn_prepare(const float* proj, int64_t ld, int64_t T, int n_head, int64_t pos0, float eps, float qk_scale,
+                  const float* inv_freq, float* q, const WindowCache* ring, const CellCache* cells, void* stream);
+
+/// Causal attention of rows at positions pos0 + t, scores scaled by 128^-1/2: over the window (pos0 + t - window,
+/// pos0 + t] of a ring, or over every position up to pos0 + t of a 4-bit cache. q and out [T][n_head][128].
+void window_attn(const float* q, const WindowCache& c, int n_head, int64_t pos0, int64_t T, int64_t window, float* out,
+                 void* stream);
+void cell_attn(const float* q, const CellCache& c, int n_head, int64_t pos0, int64_t T, float* out, void* stream);
+
+/// og[t][i] = att[t][i] * sigmoid(gate[t][i]) for i < n (gate's rows `ld` apart), and amax[t][4] = the row's largest
+/// magnitude in slot `card`, zero in the others: the two cards' slots summed give both.
+void gate_amax(const float* att, const float* gate, int64_t ld, int64_t T, int64_t n, int card, float* og, float* amax,
+               void* stream);
+/// hh[t][i] = silu(gu[t][i]) * gu[t][n + i] for i < n (gu's rows `ld` apart), and amax as gate_amax.
+void swiglu_amax(const float* gu, int64_t ld, int64_t T, int64_t n, int card, float* hh, float* amax, void* stream);
+
+}  // namespace granite::models::muse_glimmer
