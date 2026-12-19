@@ -432,6 +432,7 @@ public:
         }
         return {};
     } catch(const std::exception& e){return {Status::Error,e.what()};}
+    int prompt_tail_rows() const override{return kRows;}
     Result decode_window(const model::DecodeRequest& r) override try {
         if(auto z=begin(r.tokens,r.n_tokens,r.pos);!z.ok())return z;
         for(int i=0;i<r.n_tokens;i+=kRows) {
