@@ -48,26 +48,36 @@ layer, each part rounded to FP16 as it crosses the link. The input of such a pro
 half; the card rounds its half to int8 by that half's own largest magnitude, a step no coarser than the whole row's.
 Both cards end every layer with the same bits of the residual, which `--diag-tp-check` compares.
 
-A prompt is read in chunks of 2,048 rows. A chunk's products run eight tiles of rows a block over 64 tokens whose
-operands the block reads once, in squares of blocks that share what they read in the card's cache.
+A prompt of 1,536 rows or more crosses the layers in two stages instead, a card each. The second card runs the first
+26 layers on a piece of 512 rows, both cards' shares of each projection one after the other, and sends the piece's
+residual to the first card, which runs the other 26 while the second card is on the next piece. Nothing crosses the
+link inside a layer. The two shares' parts are rounded to FP16 and added as the link would have, so a staged prompt
+leaves the bits tensor parallelism leaves over the same pieces. A stage writes both heads of its layers' keys and
+values, and the cards trade the other card's head when the prompt ends. A shorter prompt is read in tensor parallel,
+in chunks of 2,048 rows.
+
+A chunk's products run eight tiles of rows a block over 64 tokens whose operands the block reads once, in squares of
+blocks that share what they read in the card's cache.
 
 `--gpu A,B` names the cards. The first holds the logits, the draws and the drafter, so name the card that drives no
 display first. One card is refused.
 
 ## Memory
 
-The weights take 7.2 GiB of each card and the drafter 2.0 GiB more of the first. `--max-context` defaults to 32,768 and
-goes up to the model's 1,048,576:
+A card's own shares take 7.2 GiB and the other card's shares of its stage's layers 3.0 GiB more, copied from that
+card when the pack is read. The drafter takes 2.0 GiB of the first card. `--max-context` defaults to 32,768 and goes up
+to the model's 1,048,576:
 
 | `--max-context` | MiB a card beside the weights |
 | ---: | ---: |
-| 32,768 | 732 |
-| 262,144 | 1,187 |
-| 524,288 | 1,707 |
-| 1,048,576 | 2,747 |
+| 32,768 | 909 |
+| 262,144 | 1,609 |
+| 524,288 | 2,409 |
+| 1,048,576 | 4,009 |
 
 A global layer keeps a position's keys and values as 4-bit cells; a sliding layer keeps a ring of its last positions in
-FP16, which a checkpoint carries.
+FP16, which a checkpoint carries. A card keeps its own head of every layer and the other card's head of its stage's
+layers.
 
 ## Drafting
 
@@ -104,22 +114,31 @@ top-p 0.95 and top-k 64.
 
 ## Measured
 
-Two RTX 3090 at a power limit of 270 W each, `granite-bench --gpu 1,0 -p 8192 -t conv,struct,prose --seed 7`:
+Two RTX 3090 at a power limit of 270 W each,
+`granite-bench --gpu 1,0 -p 8192,32768,131072 -t conv,struct,prose --seed 7`:
 
 | Test | tok/s | Drafts accepted | Drafts a window |
 | --- | ---: | ---: | ---: |
-| prompt of 8,192 tokens | 2,852 | | |
-| conversation | 155 | 48% | 4.1 |
-| structured output | 670 | 100% | 14.7 |
-| prose | 117 | 38% | 3.2 |
+| prompt of 7.4k tokens | 3,496 | | |
+| prompt of 29k tokens | 3,445 | | |
+| prompt of 116k tokens | 2,545 | | |
+| conversation | 163 | 47% | 4.3 |
+| structured output | 690 | 100% | 14.7 |
+| prose | 122 | 38% | 3.2 |
+
+Read in tensor parallel alone, the three prompts give 2,924, 2,731 and 2,144 tok/s.
 
 With `--spec 0` and prompt-lookup drafts alone the same tests give 83, 144 and 78 tok/s. A window of one row takes
 13.0 ms and one of 16 rows 18.4 ms; a block of drafts takes 4.4 ms.
 
 Where a window's time goes, one row: the MLP's two products 7.1 ms, the attention's two 2.1 ms, the norms 1.4 ms, the
 cards' two sums a layer 1.2 ms, the attention itself 1.0 ms and the head 0.4 ms. The products read 7.2 GiB of weights a
-window on each card. A chunk of a prompt spends a third of its time on the link: each sum moves the chunk's rows both
-ways.
+window on each card.
+
+A prompt in tensor parallel spends a third of its time on the link: each sum moves the chunk's rows both ways. A staged
+prompt spends none there, and both cards then draw their power limit from the first piece to the last: a stage of a
+512-row piece takes about 130 ms, four fifths of it in the products. Past 100k positions the global layers' attention over
+every earlier position takes a growing part.
 
 Teacher-forced against the checkpoint run in exact arithmetic, the engine picks the same likeliest token on 93.4% of
 7,474 rows of short replies and 89.4% of 4,151 rows of one long reply, at a mean KL divergence of 0.034 and 0.20. Two
