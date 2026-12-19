@@ -29,6 +29,8 @@ public:
     // A call is its own message, addressed to the tool, of one block:
     //   <atem:function_calls>\n<atem:invoke name="NAME">\n<atem:parameter name="P">VALUE</atem:parameter>\n</atem:invoke>\n
     //   </atem:function_calls>
+    // The block starts a call only as a message's whole body, right after its ` to=NAME` header (the control token
+    // between them is no text): the same words inside the reasoning are text.
     program::grammar::ToolForm tool_form() const override {
         program::grammar::ToolForm f;
         f.call_open = "<atem:function_calls>\n";
@@ -40,7 +42,8 @@ public:
         f.param_mid_text = f.param_mid_value = "\">";
         f.param_close = "</atem:parameter>\n";
         f.text_end = "</atem:parameter>";
-        f.trigger = "<atem:function_calls>";
+        f.trigger_pattern = " to=[^\\s<]+(<atem:function_calls>)";
+        f.trigger_reach = 256;
         return f;
     }
     PreTokenizer pretokenizer() const override {
