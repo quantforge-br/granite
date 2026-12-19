@@ -1,9 +1,9 @@
-// src/kernels/cuda/native_mmvq_mx.cu - dense MXFP8 (type 46) and BF16 rows against BF16 activations on tensor cores
-// (see include/granite/kernels/native_mmvq.hpp).
+// src/kernels/cuda/native_mmvq_mx.cu - dense MXFP8 (type 46), MXFP6 and BF16 rows against BF16 activations on tensor
+// cores (see include/granite/kernels/native_mmvq.hpp).
 //
 // The arithmetic: a block of 16 weight rows and 16 warps, warp p taking the rows' 32-value blocks u = p + 16 m in
-// turn; each block is two k16 MMAs on exact weights (BF16 as stored; E4M3 codes times their block's scale, as bf16)
-// and the activations' bf16 values, accumulated in fp32 on one of two chains (m mod 2). An output adds its warp's chains, then
+// turn; each block is two k16 MMAs on exact weights (BF16 as stored; E4M3 or E2M3 codes times their block's scale, as
+// bf16) and the activations' bf16 values, accumulated in fp32 on one of two chains (m mod 2). An output adds its warp's chains, then
 // warps p and p + 8, then those eight as ((s0 + s4) + (s2 + s6)) + ((s1 + s5) + (s3 + s7)). The column tiles a block
 // takes share the weights it converts and nothing else, so every output is bitwise identical across column counts: a
 // window's row and a prompt chunk's rows get the same bits.
@@ -23,8 +23,10 @@
 namespace granite::kernels {
 namespace {
 
-constexpr int kMxBlock = 132;   // block_mxfp8: 4 UE8M0 scales, then 128 E4M3 codes
+constexpr int kMxBlock = 132;    // block_mxfp8: 4 UE8M0 scales, then 128 E4M3 codes
+constexpr int kMx6Block = 100;   // MXFP6: 4 UE8M0 scales, then a 24-byte group of 32 E2M3 codes for each
 constexpr int kRowsBlock = 16;
+enum Rows { kBf16, kMxfp8, kMxfp6 };
 
 constexpr int kWarps = 16;
 constexpr int kThreads = 32 * kWarps;
@@ -38,16 +40,17 @@ __device__ __forceinline__ uint32_t ld_mx_u32(const void* p) {
 }
 #endif
 
-/// Rows [row0, row0 + 16) of W (MXFP8 blocks if MX, else BF16 values) times columns [col0, col0 + 8 CT) of X (column
-/// c's n_in bf16 values at X + c * n_in), written to Y + (col0 + col) * ld + row0 + row.
-template <int CT, bool MX>
+/// Rows [row0, row0 + 16) of W (F: MXFP8 blocks, MXFP6 blocks or BF16 values) times columns [col0, col0 + 8 CT) of X
+/// (column c's n_in bf16 values at X + c * n_in), written to Y + (col0 + col) * ld + row0 + row. `halves` is
+/// mxmma::e2m3_halves() for MXFP6.
+template <int CT, int F>
 __device__ __forceinline__ void mx_mmvq_stage(const uint8_t* __restrict__ W, const uint16_t* __restrict__ X,
                                               float* __restrict__ Y, int n_in, int ncols, int64_t ld, int row0, int col0,
-                                              int tid, float* s_part) {
+                                              int tid, float* s_part, const uint16_t* halves) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
     const int wp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
     const int nb = n_in / 32;
-    const int64_t rb = MX ? (int64_t) n_in / 128 * kMxBlock : (int64_t) n_in * 2;
+    const int64_t rb = F == kBf16 ? (int64_t) n_in * 2 : (int64_t) n_in / 128 * (F == kMxfp8 ? kMxBlock : kMx6Block);
     const uint8_t* wra = W + (int64_t) (row0 + g) * rb;
     const uint8_t* wrb = wra + 8 * rb;
     // the thread's activation column of each tile (B fragment column g), at its values 4 t .. 4 t + 3 of a block's halves
@@ -64,7 +67,26 @@ __device__ __forceinline__ void mx_mmvq_stage(const uint8_t* __restrict__ W, con
         if (u >= nb) break;   // warp-uniform: the warps past the row's last block
         const int s = m & 1;
         uint32_t a0[4], a1[4];
-        if constexpr (MX) {
+        if constexpr (F == kMxfp6) {
+            // a group: four words, then four halves; word t and half t hold, from the low bits, the codes of the
+            // group's values 4 t to 4 t + 3 and 16 + 4 t to 19 + 4 t
+            const uint8_t* ba = wra + (u >> 2) * kMx6Block;
+            const uint8_t* bb = wrb + (u >> 2) * kMx6Block;
+            const uint8_t* qa = ba + 4 + 24 * (u & 3);
+            const uint8_t* qb = bb + 4 + 24 * (u & 3);
+            const uint32_t la = ld_mx_u32(qa + 4 * t), lb = ld_mx_u32(qb + 4 * t);
+            const uint32_t ha = __ldg(reinterpret_cast<const uint16_t*>(qa + 16 + 2 * t));
+            const uint32_t hb = __ldg(reinterpret_cast<const uint16_t*>(qb + 16 + 2 * t));
+            const mxmma::MxScale sa = mxmma::mx6_scale(__ldg(ba + (u & 3))), sb = mxmma::mx6_scale(__ldg(bb + (u & 3)));
+            a0[0] = mxmma::e2m3x2_bf16x2(la & 0xFFFu, sa, halves);
+            a0[2] = mxmma::e2m3x2_bf16x2((la >> 12) & 0xFFFu, sa, halves);
+            a1[0] = mxmma::e2m3x2_bf16x2(((la >> 24) | (ha << 8)) & 0xFFFu, sa, halves);
+            a1[2] = mxmma::e2m3x2_bf16x2(ha >> 4, sa, halves);
+            a0[1] = mxmma::e2m3x2_bf16x2(lb & 0xFFFu, sb, halves);
+            a0[3] = mxmma::e2m3x2_bf16x2((lb >> 12) & 0xFFFu, sb, halves);
+            a1[1] = mxmma::e2m3x2_bf16x2(((lb >> 24) | (hb << 8)) & 0xFFFu, sb, halves);
+            a1[3] = mxmma::e2m3x2_bf16x2(hb >> 4, sb, halves);
+        } else if constexpr (F == kMxfp8) {
             const uint8_t* ba = wra + (u >> 2) * kMxBlock;
             const uint8_t* bb = wrb + (u >> 2) * kMxBlock;
             const uint8_t* qa = ba + 4 + 32 * (u & 3) + 4 * t;
@@ -123,19 +145,26 @@ __device__ __forceinline__ void mx_mmvq_stage(const uint8_t* __restrict__ W, con
     }
 #else
     (void) W; (void) X; (void) Y; (void) n_in; (void) ncols; (void) ld; (void) row0; (void) col0; (void) tid; (void) s_part;
+    (void) halves;
     __trap();
 #endif
 }
 
 /// Rows [16 blockIdx.x, + 16) times columns [8 CT blockIdx.y, + 8 CT).
-template <int CT, bool MX>
+template <int CT, int F>
 __global__ void __launch_bounds__(kThreads) mx_mmvq_kernel(const uint8_t* __restrict__ W, const uint16_t* __restrict__ X,
                                                            float* __restrict__ Y, int n_in, int64_t ld, int ncols) {
     __shared__ float s_part[8 * kRowsBlock * (kWarps + 1)];
+    __shared__ uint16_t s_halves[64];
     pdl_launch_dependents();
+    if constexpr (F == kMxfp6) {
+        static constexpr mxmma::E2m3Halves kHalves = mxmma::e2m3_halves();
+        if (threadIdx.x < 64) s_halves[threadIdx.x] = kHalves.v[threadIdx.x];
+        __syncthreads();
+    }
     pdl_wait();
-    mx_mmvq_stage<CT, MX>(W, X, Y, n_in, ncols, ld, (int) blockIdx.x * kRowsBlock, (int) blockIdx.y * 8 * CT,
-                          (int) threadIdx.x, s_part);
+    mx_mmvq_stage<CT, F>(W, X, Y, n_in, ncols, ld, (int) blockIdx.x * kRowsBlock, (int) blockIdx.y * 8 * CT,
+                         (int) threadIdx.x, s_part, s_halves);
 }
 
 __global__ void bf16_rows_kernel(const float* __restrict__ x, uint16_t* __restrict__ y, int64_t n) {
@@ -156,25 +185,28 @@ void native_bf16_rows(const float* x, uint16_t* y, int64_t n, void* stream) {
 
 namespace {
 // A block converts its rows' weights once for all its column tiles: more tiles as the call has more columns.
-template <bool MX>
+template <int F>
 void rows_product(const void* w, const uint16_t* x, float* y, int k, int n, int cols, void* stream, int64_t ld) {
-    if (k <= 0 || k % (MX ? 128 : 32) || n <= 0 || n % kRowsBlock || cols <= 0 || (ld != 0 && ld < n))
+    if (k <= 0 || k % (F == kBf16 ? 32 : 128) || n <= 0 || n % kRowsBlock || cols <= 0 || (ld != 0 && ld < n))
         throw std::invalid_argument("tensor-core row product geometry");
     const auto launch = [&](auto kernel, int tiles) {
         launch_pdl(kernel, dim3(n / kRowsBlock, (cols + 8 * tiles - 1) / (8 * tiles)), dim3(kThreads), 0,
                    static_cast<cudaStream_t>(stream), static_cast<const uint8_t*>(w), x, y, k, ld ? ld : (int64_t) n, cols);
     };
-    if (cols <= 8) launch(mx_mmvq_kernel<1, MX>, 1);
-    else if (cols <= 16) launch(mx_mmvq_kernel<2, MX>, 2);
-    else launch(mx_mmvq_kernel<8, MX>, 8);
+    if (cols <= 8) launch(mx_mmvq_kernel<1, F>, 1);
+    else if (cols <= 16) launch(mx_mmvq_kernel<2, F>, 2);
+    else launch(mx_mmvq_kernel<8, F>, 8);
     if (const auto e = cudaGetLastError(); e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));
 }
 } // namespace
 
 void native_mxfp8_mmvq(const void* w, const uint16_t* x, float* y, int k, int n, int cols, void* stream, int64_t ld) {
-    rows_product<true>(w, x, y, k, n, cols, stream, ld);
+    rows_product<kMxfp8>(w, x, y, k, n, cols, stream, ld);
+}
+void native_mxfp6_mmvq(const void* w, const uint16_t* x, float* y, int k, int n, int cols, void* stream, int64_t ld) {
+    rows_product<kMxfp6>(w, x, y, k, n, cols, stream, ld);
 }
 void native_bf16_mmv(const uint16_t* w, const uint16_t* x, float* y, int k, int n, int cols, void* stream, int64_t ld) {
-    rows_product<false>(w, x, y, k, n, cols, stream, ld);
+    rows_product<kBf16>(w, x, y, k, n, cols, stream, ld);
 }
 } // namespace granite::kernels

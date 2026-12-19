@@ -847,7 +847,7 @@ void test_vision() {
         cudaFree(x);
 }
 
-// ---- 5. the MXFP8 product ---------------------------------------------------------------------------------------------
+// ---- 5. the MXFP8, MXFP6 and BF16 products ------------------------------------------------------------------------------
 
 // An MXFP8 matrix [rows][k] of normal values as a converter leaves them: a block of 128 values is 4 UE8M0 scales (each a
 // power of two that puts its 32 values' largest under E4M3's 448), then the values' nearest E4M3 codes.
@@ -874,6 +874,65 @@ std::vector<uint8_t> mx_matrix(int rows, int k, unsigned seed) {
         }
     }
     return w;
+}
+
+float e2m3(uint8_t c) {
+    const int e = (c >> 3) & 3, m = c & 7;
+    const double v = e == 0 ? m / 8.0 : (1.0 + m / 8.0) * std::ldexp(1.0, e - 1);
+    return (float) (c & 32 ? -v : v);
+}
+// A group of 32 E2M3 codes as MXFP6 stores it: four words, then four halves; word t and half t hold, from the low bits,
+// the codes of values 4 t to 4 t + 3 and 16 + 4 t to 19 + 4 t.
+void pack_e2m3(const uint8_t* codes, uint8_t* group) {
+    for (int t = 0; t < 4; ++t) {
+        uint64_t bits = 0;
+        for (int j = 0; j < 8; ++j) bits |= (uint64_t) (codes[(j < 4 ? 4 * t : 12 + 4 * t) + j] & 63) << (6 * j);
+        const uint32_t lo = (uint32_t) bits;
+        const uint16_t hi = (uint16_t) (bits >> 32);
+        std::memcpy(group + 4 * t, &lo, 4);
+        std::memcpy(group + 16 + 2 * t, &hi, 2);
+    }
+}
+uint8_t e2m3_at(const uint8_t* group, int i) {
+    const int t = i % 16 / 4, j = (i < 16 ? 0 : 4) + i % 4;
+    uint32_t lo;
+    uint16_t hi;
+    std::memcpy(&lo, group + 4 * t, 4);
+    std::memcpy(&hi, group + 16 + 2 * t, 2);
+    return (uint8_t) ((((uint64_t) hi << 32 | lo) >> (6 * j)) & 63);
+}
+// An MXFP6 matrix [rows][k] as a converter leaves it (a block of 128 values is 4 UE8M0 scales, each a power of two that
+// puts its 32 values' largest under E2M3's 7.5, then a group of the values' nearest codes) and the same values as MXFP8.
+struct Mx6Matrix {
+    std::vector<uint8_t> w6, w8;
+};
+Mx6Matrix mx6_matrix(int rows, int k, unsigned seed) {
+    std::mt19937 g(seed);
+    std::normal_distribution<float> d(0.f, 0.02f);
+    Mx6Matrix m{std::vector<uint8_t>((size_t) rows * (k / 128) * 100), std::vector<uint8_t>((size_t) rows * (k / 128) * 132)};
+    float v[32];
+    uint8_t codes[32];
+    for (size_t b = 0; b < m.w6.size() / 100; ++b) {
+        uint8_t *p6 = m.w6.data() + b * 100, *p8 = m.w8.data() + b * 132;
+        for (int u = 0; u < 4; ++u) {
+            float top = 0.f;
+            for (float& x : v) top = std::max(top, std::fabs(x = d(g)));
+            const int e = (int) std::ceil(std::log2(top / 7.5f));
+            p6[u] = p8[u] = (uint8_t) (127 + e);
+            for (int i = 0; i < 32; ++i) {
+                const float a = std::min(7.5f, std::ldexp(std::fabs(v[i]), -e));
+                const int step = a < 2.f ? 0 : a < 4.f ? 1 : 2;   // eighths, quarters, halves
+                const int q = (int) std::lround(std::ldexp(a, 3 - step));
+                const int code = step == 0 ? q : 8 * (step + 1) + q - 8;
+                codes[i] = (uint8_t) (code | (v[i] < 0 ? 32 : 0));
+                int ex = 0;
+                const float fr = std::frexp(e2m3((uint8_t) code), &ex);   // as E4M3: (1 + m / 8) 2^(x - 7)
+                p8[4 + 32 * u + i] = code == 0 ? 0 : (uint8_t) ((ex + 6) << 3 | (int) ((fr * 2 - 1) * 8) | (v[i] < 0 ? 0x80 : 0));
+            }
+            pack_e2m3(codes, p6 + 4 + 24 * u);
+        }
+    }
+    return m;
 }
 
 void test_products() {
@@ -985,35 +1044,82 @@ void test_products() {
                std::memcmp(host(d_part, (size_t) 12 * R).data(), yb.data(), (size_t) 12 * R * 4) == 0,
            "native_bf16_mmv: a column alone and a few have their bits among the others");
     cudaFree(d_wb);
+    // MXFP6 rows: the host's product of the values, the bits of MXFP8 rows of the same values and of a column alone
+    const auto m6 = mx6_matrix(R, K, 26);
+    uint8_t *d_w6 = dev(m6.w6), *d_w8 = dev(m6.w8);
+    bk::native_mxfp8_mmvq(d_w8, d_q, d_wide, K, R, C, st);
+    bk::native_mxfp6_mmvq(d_w6, d_q, d_part, K, R, C, st);
+    bk::native_mxfp6_mmvq(d_w6, d_q + (size_t) 33 * K, d_one, K, R, 1, st);
+    cudaStreamSynchronize(st);
+    const auto y8 = host(d_wide, (size_t) C * R), y6 = host(d_part, (size_t) C * R);
+    double sworst = 0, sscale = 0;
+    for (int c = 0; c < C; ++c)
+        for (int r = 0; r < R; ++r) {
+            double acc = 0;
+            for (int u = 0; u < K / 32; ++u) {
+                const uint8_t* blk = m6.w6.data() + ((size_t) r * (K / 128) + u / 4) * 100;
+                double dot = 0;
+                for (int i = 0; i < 32; ++i)
+                    dot += (double) e2m3(e2m3_at(blk + 4 + 24 * (u & 3), i)) * bf16(q[(size_t) c * K + 32 * u + i]);
+                acc += dot * std::ldexp(1.0, blk[u & 3] - 127);
+            }
+            sworst = std::max(sworst, std::fabs(y6[(size_t) c * R + r] - acc));
+            sscale = std::max(sscale, std::fabs(acc));
+        }
+    expect(sworst < 1e-5 * sscale, "native_mxfp6_mmvq against the host");
+    expect(std::memcmp(y6.data(), y8.data(), y8.size() * 4) == 0, "native_mxfp6_mmvq: the bits of MXFP8 rows of the same values");
+    expect(std::memcmp(host(d_one, R).data(), y6.data() + (size_t) 33 * R, R * 4) == 0,
+           "native_mxfp6_mmvq: a column alone has its bits among the others");
+    // every code under a few scales, alone in its row against ones: the weight itself
+    std::vector<uint8_t> sixes((size_t) 64 * 100, 0);
+    for (int r = 0; r < 64; ++r) {
+        uint8_t* blk = sixes.data() + (size_t) r * 100;
+        uint8_t group[4][32] = {};
+        for (int u = 0; u < 4; ++u) blk[u] = (uint8_t) (110 + 5 * (r % 7));
+        group[r % 4][(r * 5) % 32] = (uint8_t) r;
+        for (int u = 0; u < 4; ++u) pack_e2m3(group[u], blk + 4 + 24 * u);
+    }
+    uint8_t* d_sixes = dev(sixes);
+    bk::native_bf16_rows(dev(std::vector<float>(128, 1.f)), d_q, 128, st);
+    bk::native_mxfp6_mmvq(d_sixes, d_q, d_wide, 128, 64, 1, st);
+    cudaStreamSynchronize(st);
+    const auto six = host(d_wide, 64);
+    bool six_exact = true;
+    for (int r = 0; r < 64; ++r) six_exact = six_exact && six[r] == std::ldexp(e2m3((uint8_t) r), 5 * (r % 7) - 17) + 0.f;
+    expect(six_exact, "native_mxfp6_mmvq: every code times its scale is exact");
+    for (void* p : {(void*) d_w6, (void*) d_w8, (void*) d_sixes}) cudaFree(p);
     expect(alone, "native_mxfp8_mmvq: a column alone has its bits among the others");
     expect(ranged, "native_mxfp8_mmvq: a row range has the whole matrix's bits");
     expect(strided, "native_mxfp8_mmvq: the output stride");
     for (void* p : {(void*) d_w, (void*) d_x, (void*) d_q, (void*) d_y, (void*) d_one, (void*) d_part, (void*) d_wide}) cudaFree(p);
 
     // a card's projections at a window's row and a prompt chunk's rows
+    enum { kBf16, kMxfp8, kMxfp6 };
     struct Shape {
         const char* what;
-        int rows, k;
-        bool mx;
+        int rows, k, type;
     };
-    for (const Shape& s : {Shape{"DeltaProduct in", 9216, 3072, true}, Shape{"shared expert up", 2048, 3072, true},
-                           Shape{"shared expert down", 3072, 2048, true}, Shape{"DeltaProduct out", 3072, 768, true},
-                           Shape{"head", 131072, 3072, true}, Shape{"router", 512, 3072, false},
-                           Shape{"latent down", 768, 3072, false}, Shape{"latent up", 3072, 768, false}}) {
-        const auto bw = s.mx ? mx_matrix(s.rows, s.k, 23) : std::vector<uint8_t>((size_t) s.rows * s.k * 2, 0x3C);
+    for (const Shape& s : {Shape{"DeltaProduct in", 9216, 3072, kMxfp6}, Shape{"shared expert up", 2048, 3072, kMxfp6},
+                           Shape{"shared expert down", 3072, 2048, kMxfp6}, Shape{"DeltaProduct out", 3072, 768, kMxfp6},
+                           Shape{"head", 131072, 3072, kMxfp6}, Shape{"DeltaProduct in", 9216, 3072, kMxfp8},
+                           Shape{"head", 131072, 3072, kMxfp8}, Shape{"router", 512, 3072, kBf16},
+                           Shape{"latent down", 768, 3072, kBf16}, Shape{"latent up", 3072, 768, kBf16}}) {
+        const auto bw = s.type == kMxfp6 ? mx6_matrix(s.rows, s.k, 23).w6 : s.type == kMxfp8 ? mx_matrix(s.rows, s.k, 23)
+                                         : std::vector<uint8_t>((size_t) s.rows * s.k * 2, 0x3C);
         uint8_t* b_w = dev(bw);
-        for (int cols : {1, 16, 64, 256}) {
+        for (int cols : {1, 16, 64, 256, 1024}) {
             if (s.rows > 65536 && cols > 16) continue;
             float* b_x = dev(rnd((size_t) cols * s.k, -3, 3, 24));
             uint16_t* b_q = zeros<uint16_t>((size_t) cols * s.k);
             float* b_y = zeros<float>((size_t) cols * s.rows);
             bk::native_bf16_rows(b_x, b_q, (int64_t) cols * s.k, st);
             const double us = time_us([&] {
-                if (s.mx) bk::native_mxfp8_mmvq(b_w, b_q, b_y, s.k, s.rows, cols, st);
+                if (s.type == kMxfp6) bk::native_mxfp6_mmvq(b_w, b_q, b_y, s.k, s.rows, cols, st);
+                else if (s.type == kMxfp8) bk::native_mxfp8_mmvq(b_w, b_q, b_y, s.k, s.rows, cols, st);
                 else bk::native_bf16_mmv((const uint16_t*) b_w, b_q, b_y, s.k, s.rows, cols, st);
             }, 10);
             std::printf("bench %s %-18s [%6d][%4d] x %3d columns: %8.1f us, %6.1f GiB/s of weights, %6.2f TFLOP/s\n",
-                        s.mx ? "native_mxfp8_mmvq" : "native_bf16_mmv  ", s.what, s.rows, s.k, cols, us,
+                        s.type == kMxfp6 ? "native_mxfp6_mmvq" : s.type == kMxfp8 ? "native_mxfp8_mmvq" : "native_bf16_mmv  ", s.what, s.rows, s.k, cols, us,
                         bw.size() / us * 1e6 / (1 << 30), 2.0 * s.rows * s.k * cols / us * 1e-6);
             for (void* p : {(void*) b_x, (void*) b_q, (void*) b_y}) cudaFree(p);
         }
