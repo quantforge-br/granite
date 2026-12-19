@@ -1153,7 +1153,7 @@ void test_experts() {
         uint8_t* d_blobs = nullptr;
         cudaMalloc(&d_blobs, bytes * NX);
         for (int x = 0; x < NX; ++x) cudaMemcpy(d_blobs + (size_t) x * bytes, blob.data(), bytes, cudaMemcpyHostToDevice);
-        for (const int rows : {1, 256}) {
+        for (const int rows : {1, 1024}) {
             std::vector<std::vector<int32_t>> by((size_t) NX);
             std::uniform_real_distribution<float> u(0.f, 1.f);
             for (int r = 0; r < rows; ++r) {
@@ -1184,7 +1184,7 @@ void test_experts() {
             float* d_out = zeros<float>((size_t) rows * K * NE);
             half_rows(d_lat, d_x, (int64_t) rows * NE, nullptr);
             const double us = time_us([&] { expert_rows(run, d_x, d_hid, d_out, nullptr); }, 10);
-            std::printf("bench expert_rows %3d rows x %d experts (%zu groups, %zu entries at most): %8.1f us, %6.1f GiB/s of weights, "
+            std::printf("bench expert_rows %4d rows x %d experts (%zu groups, %zu entries at most): %8.1f us, %6.1f GiB/s of weights, "
                         "%5.2f TFLOP/s\n",
                         rows, K, ptr.size(), most, us, (double) ptr.size() * bytes / us * 1e6 / (1 << 30),
                         4.0 * rows * K * NF * NE / us * 1e-6);

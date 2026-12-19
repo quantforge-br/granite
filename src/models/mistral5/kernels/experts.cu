@@ -32,7 +32,8 @@ void check(const char* what) {
 }
 
 constexpr int kBlockBytes = 98;   // block_iq3_xxs: d, 64 codebook indices, 8 words of signs and scale
-constexpr int kTiles = 4;         // column tiles of 8 entries a pass over a group's weights, at most
+constexpr int kTiles = 2;         // column tiles of 8 entries a pass over a group's weights, at most: more would
+                                  // share a decode further and leave fewer blocks on a multiprocessor
 constexpr int kRowsBlock = 16;
 constexpr float kHalfMax = 65504.0f;
 static_assert(sizeof(block_iq3_xxs) == kBlockBytes, "the IQ3_XXS block this reads");
@@ -95,7 +96,7 @@ __global__ void __launch_bounds__(32 * NB) expert_rows_kernel(const unsigned lon
     const int ng = *n_groups;
     if ((int) blockIdx.y >= ng) return;
     constexpr int K = 256 * NB, kRowBytes = kBlockBytes * NB, kImage = kRowsBlock * kRowBytes;
-    constexpr int CT = NB > 8 ? 2 : kTiles;   // column tiles a pass: what the block's shared memory holds
+    constexpr int CT = kTiles;
     __shared__ float s_part[CT * 8 * kRowsBlock * NB];
     __shared__ uint2 s_table[256];
     __shared__ __align__(16) uint8_t s_rows[kImage];
