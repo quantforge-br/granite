@@ -4,7 +4,9 @@
 #include <cstdint>
 
 namespace granite::kernels {
-void native_mxfp8_mmvq(const void* w, const void* x, float* y, int k, int n, int rows, void* stream);
+/// y[c][r] = W[r] . x[c] for `rows` columns of Q8_1 activations against `n` MXFP8 rows of `k` values (k a multiple of
+/// 128, n of 16); column c's outputs start at y + c * ld (ld 0: n).
+void native_mxfp8_mmvq(const void* w, const void* x, float* y, int k, int n, int rows, void* stream, int64_t ld = 0);
 
 // Native GGUF Q2_0, Q4_0, Q5_0, Q8_0, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL
 // and IQ4_XS / CUDA Q8_1 adapters, pinned to llama.cpp

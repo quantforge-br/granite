@@ -248,23 +248,24 @@ __device__ __forceinline__ void mx_mmvq_stage(const uint8_t* __restrict__ w_base
 /// X + 9 c (n_in / 32) words). TY 46: block_mxfp8 rows; TY 30: BF16 rows.
 template <int TY, int CT, int WPB, bool BF16_U4, int RPB = 16>
 __global__ void __launch_bounds__(32 * WPB) mx_mmvq_kernel(const uint8_t* __restrict__ W, const uint32_t* __restrict__ X,
-                                                           float* __restrict__ Y, int n_in, int n_out, int ncols) {
+                                                           float* __restrict__ Y, int n_in, int64_t ld, int ncols) {
     __shared__ float s_part[8 * RPB * (WPB + 1)];
     pdl_launch_dependents();
     pdl_wait();
     const int64_t x_col_words = (int64_t) (n_in / 32) * 9;
-    mx_mmvq_stage<TY, CT, WPB, BF16_U4, RPB>(W, X, Y, n_in, ncols, x_col_words, (int64_t) n_out,
+    mx_mmvq_stage<TY, CT, WPB, BF16_U4, RPB>(W, X, Y, n_in, ncols, x_col_words, ld,
                                              (int) blockIdx.x * RPB, (int) blockIdx.y * 8 * CT, (int) threadIdx.x,
                                              s_part);
 }
 
 } // namespace
 
-void native_mxfp8_mmvq(const void* w, const void* x, float* y, int k, int n, int rows, void* stream) {
-    if (k <= 0 || k % 128 || n <= 0 || n % 16 || rows <= 0)
+void native_mxfp8_mmvq(const void* w, const void* x, float* y, int k, int n, int rows, void* stream, int64_t ld) {
+    if (k <= 0 || k % 128 || n <= 0 || n % 16 || rows <= 0 || (ld != 0 && ld < n))
         throw std::invalid_argument("MXFP8 product geometry");
     launch_pdl(mx_mmvq_kernel<46, 1, 8, false>, dim3(n / 16, (rows + 7) / 8), dim3(256), 0,
-               static_cast<cudaStream_t>(stream), static_cast<const uint8_t*>(w), static_cast<const uint32_t*>(x), y, k, n, rows);
+               static_cast<cudaStream_t>(stream), static_cast<const uint8_t*>(w), static_cast<const uint32_t*>(x), y, k,
+               ld ? ld : (int64_t) n, rows);
     if (const auto e = cudaGetLastError(); e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));
 }
 } // namespace granite::kernels

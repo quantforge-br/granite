@@ -53,9 +53,8 @@ void stream_step(float* streams, const float* update, const float* update2, cons
 void relu2(const float* x, float* y, int64_t n, float cap, void* stream);
 /// relu2 and the q8_1 codes of y in `yq` (the bits of granite::kernels::native_quantize_q8_1 of y); n a multiple of 32.
 void relu2_q8_1(const float* x, float* y, void* yq, int64_t n, float cap, void* stream);
-/// out[r] = rms(sum_j w[r][j] e[r * k + j]) * norm (j in slot order): the routed experts' latent sum through its norm.
-void latent_combine(const float* e, const float* w, int rows, int k, int width, const float* norm, float eps, float* out,
-                    void* stream);
+/// out[r] = sum_j w[r][j] e[r * k + j] (j in slot order): a card's part of the routed experts' weighted latent sum.
+void latent_sum(const float* e, const float* w, int rows, int k, int width, float* out, void* stream);
 /// y = a + b over n values.
 void add(const float* a, const float* b, float* y, int64_t n, void* stream);
 /// lo[i] = bf16(x[i] - hi[i]) in place over hi[i] = bf16(x[i]): x's BF16 split hi + lo (about 16 significant bits), for
