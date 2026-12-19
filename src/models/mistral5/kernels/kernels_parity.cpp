@@ -641,6 +641,21 @@ void test_sdsa(KvFmt fmt) {
             expect(same, "sdsa caches in one range");
             for (void* q : {(void*) range, (void*) d_o3, (void*) d_o4, (void*) d_o5, (void*) d_sc2}) cudaFree(q);
         }
+        // The production session keeps KV rows interleaved but stores indexer rows in a
+        // contiguous per-layer table. The explicit index stride must preserve the scores.
+        {
+            uint8_t* idx_contig = zeros<uint8_t>((size_t) P * kIdxRowBytes);
+            SdsaCache c3 = c;
+            c3.idx = idx_contig;
+            c3.idx_cs = kIdxRowBytes;
+            idx_prepare(d_iq, d_kw, kIdxDim + ih, d_kn, d_kb, 1e-6f, d_pos, P, ih, 0.125f, c3, d_qf, d_qw, nullptr);
+            float* d_sc3 = zeros<float>((size_t) P * lds);
+            idx_scores(d_qf, d_qw, d_pos, P, ih, itop, c3, P, d_sc3, lds, nullptr);
+            const auto sc3 = host(d_sc3, (size_t) P * lds);
+            expect(sc3 == sc, "contiguous indexer cache");
+            cudaFree(d_sc3);
+            cudaFree(idx_contig);
+        }
         // microbench: 2,048 rows at the end of 16,384 keys
         const int64_t BK = 16384;
         const int BR = 2048;
@@ -656,6 +671,15 @@ void test_sdsa(KvFmt fmt) {
         void* b_top = zeros<uint8_t>(idx_topk_scratch_bytes(BR, 2048, BK));
         float *b_q = dev(rnd((size_t) BR * heads * D, -1, 1, 49)), *b_o = zeros<float>((size_t) BR * heads * D);
         void* b_scr = zeros<uint8_t>(attn_scratch_bytes(BR, heads, 2048, BK));
+        uint8_t* b_idx_strided = zeros<uint8_t>((size_t) BK * 672);
+        SdsaCache b_old = bc;
+        b_old.idx = b_idx_strided;
+        b_old.cs = 672;
+        SdsaCache b_contig = bc;
+        b_contig.idx_cs = kIdxRowBytes;
+        std::printf("bench idx_scores 2048 rows x 16384 keys, old stride 672: %.0f us, contiguous: %.0f us\n",
+                    time_us([&] { idx_scores(b_qf, b_qw, d_bp, BR, ih, 2048, b_old, BK, b_sc, BK, nullptr); }, 3),
+                    time_us([&] { idx_scores(b_qf, b_qw, d_bp, BR, ih, 2048, b_contig, BK, b_sc, BK, nullptr); }, 3));
         std::printf("bench idx_scores 2048 rows x 16384 keys: %.0f us\n",
                     time_us([&] { idx_scores(b_qf, b_qw, d_bp, BR, ih, 2048, bc, BK, b_sc, BK, nullptr); }, 3));
         for (const int64_t PK : {16384, 65536}) {
@@ -725,7 +749,7 @@ void test_sdsa(KvFmt fmt) {
         }
         for (void* p : {(void*) d_kw, (void*) d_kn, (void*) d_kb, (void*) d_iq, (void*) d_qf, (void*) d_qw, (void*) d_sc,
                         (void*) d_isel, (void*) bc.kv, (void*) bc.idx, (void*) d_bp, (void*) b_qf, (void*) b_qw,
-                        (void*) b_sc, (void*) b_sel, b_top, (void*) b_q, (void*) b_o, b_scr})
+                        (void*) b_sc, (void*) b_sel, b_top, (void*) b_q, (void*) b_o, b_scr, (void*) b_idx_strided})
             cudaFree(p);
     }
     for (void* p : {(void*) c.kv, (void*) c.idx, (void*) d_kv, (void*) d_pos, (void*) d_q, (void*) d_qp, (void*) d_sel, scr,

@@ -106,6 +106,7 @@ struct Lane {
     void *top_scr,*att_scr;
     uint16_t* xb;
     uint8_t* cells;
+    uint8_t* idx_cells;
     unsigned exchanges=0;
     float* rows(int width){return (float*)c->alloc((size_t)kChunk*width*4);}
     uint16_t* halves(int width){return (uint16_t*)c->alloc((size_t)kChunk*width*2);}
@@ -125,7 +126,7 @@ class Session final:public model::ModelSession {
     core::PairWords words;
     GdpShape gs;      // a card's DeltaProduct heads
     int nh;           // a card's query heads
-    size_t state_bytes,conv_bytes,cell_stride;
+    size_t state_bytes,conv_bytes,cell_stride,idx_layer_stride;
     float *logits,*bias,*mask,*lp;
     int *picks;
     int *history=nullptr;
@@ -339,6 +340,9 @@ class Session final:public model::ModelSession {
         same("residual streams",x.streams,y.streams,(size_t)n*kStreams*E*4);
         same("head input",x.hnb,y.hnb,(size_t)n*E*2);
         same("attention caches",x.cells+(at-n)*cell_stride,y.cells+(at-n)*cell_stride,n*cell_stride);
+        for(int j=0;j<g.sdsa_layers();++j)
+            same("indexer caches",x.idx_cells+(size_t)j*idx_layer_stride+(size_t)(at-n)*kIdxRowBytes,
+                 y.idx_cells+(size_t)j*idx_layer_stride+(size_t)(at-n)*kIdxRowBytes,(size_t)n*kIdxRowBytes);
         for(int i:{1,0}) {
             read(i,lanes[i].states,state_bytes);
             const auto* f=reinterpret_cast<const float*>(seen[i].data());
@@ -354,7 +358,11 @@ public:
         nh=g.n_head/2;
         state_bytes=(size_t)g.gdp_layers()*gs.heads*kGdpV*kGdpK*4;
         conv_bytes=(size_t)g.gdp_layers()*(gs.conv-1)*gs.conv_cols()*4;
-        cell_stride=672*g.sdsa_layers();
+        // KV rows remain interleaved by position so checkpoint copies stay coalesced. Indexer
+        // keys use a separate contiguous table, which removes the long per-layer cell stride
+        // from idx_scores' global loads.
+        cell_stride=kv_row_bytes(m.kv_)*g.sdsa_layers();
+        idx_layer_stride=(size_t)m.ctx_*kIdxRowBytes;
         int ffw=0,projw=0;
         for(const auto& w:m.cards[0].blocks) {
             ffw=std::max<int>(ffw,std::max(w.up.rows,w.moe.sh_up.rows));
@@ -383,9 +391,17 @@ public:
             l.cst=(float*)c.alloc(conv_bytes);
             l.held=(float*)c.alloc(state_bytes+conv_bytes);
             l.cells=(uint8_t*)c.alloc(cell_stride*m.ctx_);
+            l.idx_cells=(uint8_t*)c.alloc(idx_layer_stride*g.sdsa_layers());
             for(int j=0;j<g.sdsa_layers();++j) {
-                auto* p=l.cells+j*672;
-                l.caches.push_back({p,p+kv_row_bytes(m.kv_),m.kv_,(int64_t)cell_stride});
+                auto* p=l.cells+j*kv_row_bytes(m.kv_);
+                auto* idx=l.idx_cells+(size_t)j*idx_layer_stride;
+                SdsaCache cache;
+                cache.kv=p;
+                cache.idx=idx;
+                cache.fmt=m.kv_;
+                cache.cs=(int64_t)cell_stride;
+                cache.idx_cs=(int64_t)kIdxRowBytes;
+                l.caches.push_back(cache);
             }
             l.logits=(float*)c.alloc((size_t)kRows*(c.index?g.n_vocab/2:g.n_vocab)*4);
         });
@@ -548,25 +564,32 @@ public:
         return {};
     }catch(const std::exception& e){return {Status::Error,e.what()};}
     Result running_restored(int64_t p,const uint8_t*)override{at=p;heads=0;return {};}
-    size_t cells_bytes(int64_t p)const override{return p*cell_stride;}
+    size_t cells_bytes(int64_t p)const override{return (size_t)p*cell_stride+(size_t)p*kIdxRowBytes*g.sdsa_layers();}
     Result save_cells(std::vector<core::ConversationKv>& kv,int64_t p) override {
         if(p<0||p>at)return {Status::Error,"invalid cache position"};
         kv.clear();kv.emplace_back();
         auto& k=kv.back();
-        k.format=550+int(m.kv_);k.cells=p;k.page_size=1;k.head_dim=cell_stride;
+        k.format=560+int(m.kv_);k.cells=p;k.page_size=1;k.head_dim=cell_stride;
         k.k.resize_for_overwrite(cells_bytes(p));
-        if(!k.k.visit(0,k.k.size(),[&](auto* out,size_t n,size_t off){
+        const size_t kv_bytes=(size_t)p*cell_stride;
+        if(!k.k.visit(0,kv_bytes,[&](auto* out,size_t n,size_t off){
             return cudaMemcpy(out,a.cells+off,n,cudaMemcpyDeviceToHost)==cudaSuccess;
+        }) || !k.k.visit(kv_bytes,k.k.size()-kv_bytes,[&](auto* out,size_t n,size_t off){
+            return cudaMemcpy(out,a.idx_cells+off-kv_bytes,n,cudaMemcpyDeviceToHost)==cudaSuccess;
         }))return {Status::Error,"cache save failed"};
         return {};
     }
     Result restore_cells(const std::vector<core::ConversationKv>& kv,int64_t p) override try {
-        if(p<0||p>m.ctx_||kv.size()!=1||kv[0].format!=550+int(m.kv_)||kv[0].cells!=p||
+        if(p<0||p>m.ctx_||kv.size()!=1||kv[0].format!=560+int(m.kv_)||kv[0].cells!=p||
             kv[0].head_dim!=int64_t(cell_stride)||kv[0].k.size()<cells_bytes(p))return {Status::Error,"incompatible cache"};
         bool ok=true;
+        const size_t kv_bytes=(size_t)p*cell_stride;
         each([&](Lane& l) {
-            ok=ok&&kv[0].k.visit(0,cells_bytes(p),[&](auto* in,size_t n,size_t off){
+            ok=ok&&kv[0].k.visit(0,kv_bytes,[&](auto* in,size_t n,size_t off){
                 return cudaMemcpy(l.cells+off,in,n,cudaMemcpyHostToDevice)==cudaSuccess;
+            });
+            ok=ok&&kv[0].k.visit(kv_bytes,kv[0].k.size()-kv_bytes,[&](auto* in,size_t n,size_t off){
+                return cudaMemcpy(l.idx_cells+off-kv_bytes,in,n,cudaMemcpyHostToDevice)==cudaSuccess;
             });
         });
         if(!ok)return {Status::Error,"cache restore failed"};
