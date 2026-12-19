@@ -3,7 +3,8 @@
 // parity), the same with pair_send's LL words and a receiving kernel (ll_receive) in place of every other pair_sum, the
 // same from a CUDA graph replayed many times with an odd count of LL exchanges in it (the counts, and so the LL
 // buffers' parity, live on the cards), and one-sided exchanges of both kinds that must fall through and set the abort
-// word. Then µs per exchange, launched and from a graph, per width. Exit 77 without two cards that pair_cards accepts.
+// word; pair_sum_half against the host's sum of the shares rounded to FP16. Then µs per exchange, launched and from a
+// graph, per width. Exit 77 without two cards that pair_cards accepts.
 #include "granite/core/card_pair.hpp"
 #include "granite/kernels/pair_sum.hpp"
 #include "granite/kernels/peer_exchange.cuh"
@@ -12,6 +13,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -105,15 +107,18 @@ void receive(const Card (&c)[2], const granite::core::PairWords& w, int card, in
 }
 
 // Exchanges [0, count) of a run: each card's share from src, the sum to out. Both cards' launches interleaved by the host.
-// With `split`, three exchanges in four use pair_send and the receive.
-void enqueue(Card (&c)[2], const granite::core::PairWords& w, int count, int64_t (*n_of)(int), bool split = false) {
+// With `split`, three exchanges in four use pair_send and the receive; with `half`, every one is pair_sum_half.
+void enqueue(Card (&c)[2], const granite::core::PairWords& w, int count, int64_t (*n_of)(int), bool split = false,
+             bool half = false) {
     for (int k = 0; k < count; ++k)
         for (int d = 0; d < 2; ++d) {
             cudaSetDevice(c[d].dev);
             const int64_t n = n_of(k);
             cudaMemcpyAsync(c[d].y, c[d].src + (int64_t) k * kMaxN, n * 4, cudaMemcpyDeviceToDevice, c[d].s);
             const bk::PairSum a = args(c, w, d, n, k & 1);
-            if (split && (k % 4 != 0)) {
+            if (half) {
+                bk::pair_sum_half(a, c[d].s);
+            } else if (split && (k % 4 != 0)) {
                 bk::pair_send(a, c[d].s);
                 receive(c, w, d, n);
             } else {
@@ -123,8 +128,19 @@ void enqueue(Card (&c)[2], const granite::core::PairWords& w, int count, int64_t
         }
 }
 
-// Every sum of a run on both cards against the host's.
-bool check(Card (&c)[2], const std::vector<float> (&share)[2], int count, int64_t (*n_of)(int), const char* what) {
+// The nearest FP16 to f (ties to even), the finite range's ends for what lies past them.
+float half_round(float f) {
+    const float a = std::min(std::fabs(f), 65504.0f);
+    if (a < 0x1p-14f) return std::copysign(std::nearbyint(a * 0x1p24f) * 0x1p-24f, f);   // subnormal: steps of 2^-24
+    int e = 0;
+    (void) std::frexp(a, &e);
+    const float step = std::ldexp(1.0f, e - 11);   // eleven significant bits
+    return std::copysign(std::nearbyint(a / step) * step, f);
+}
+
+// Every sum of a run on both cards against the host's; with `half`, the host's sum of the shares rounded to FP16.
+bool check(Card (&c)[2], const std::vector<float> (&share)[2], int count, int64_t (*n_of)(int), const char* what,
+           bool half = false) {
     std::vector<float> got[2];
     for (int d = 0; d < 2; ++d) {
         got[d].resize((size_t) count * kMaxN);
@@ -136,7 +152,7 @@ bool check(Card (&c)[2], const std::vector<float> (&share)[2], int count, int64_
     for (int k = 0; k < count; ++k)
         for (int64_t i = 0; i < n_of(k); ++i) {
             const size_t at = (size_t) k * kMaxN + (size_t) i;
-            const float want = share[0][at] + share[1][at];
+            const float want = half ? half_round(share[0][at]) + half_round(share[1][at]) : share[0][at] + share[1][at];
             for (int d = 0; d < 2; ++d)
                 if (std::memcmp(&got[d][at], &want, 4) != 0) {
                     std::printf("FAIL %s: exchange %d (n %lld) card %d element %lld: %.9g, want %.9g\n", what, k, (long long) n_of(k), d,
@@ -205,6 +221,9 @@ int main() {
         c[d].dev = d;
         share[d].resize((size_t) kRun * kMaxN);
         for (float& v : share[d]) v = u(rng);
+        // past FP16's range, below its normals, a tie between two of its values
+        const float odd[] = {1e6f, -1e6f, 65520.0f, 3e-6f, -4.5e-8f, 0.0f, 1.0f + 0x1p-11f, -(1.0f + 3 * 0x1p-11f)};
+        std::copy(std::begin(odd), std::end(odd), share[d].begin() + 8 * d);
         cudaSetDevice(d);
         ok(cudaStreamCreateWithFlags(&c[d].s, cudaStreamNonBlocking), "stream");
         ok(cudaMalloc(&c[d].y, kMaxN * 4), "alloc");
@@ -229,6 +248,11 @@ int main() {
         check(c, share, kRun, width_of, "launched run with pair_send");
     }
     if (!fails) std::printf("ok   %d exchanges, three in four pair_send's LL words and their receive: the same sums\n", 4 * kRun);
+    for (int run = 0; run < 2 && !fails; ++run) {
+        enqueue(c, words, kRun, width_of, false, true);
+        check(c, share, kRun, width_of, "launched run of FP16 shares", true);
+    }
+    if (!fails) std::printf("ok   %d exchanges of FP16 shares: both cards hold the host's sum of the rounded shares bit for bit\n", 2 * kRun);
 
     // a graph of a decode step's exchanges at one width, replayed: the counts and the parity carry across replays, the
     // LL buffers' too (23 LL exchanges a replay)
@@ -280,6 +304,25 @@ int main() {
             const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / iters;
             if (warm) std::printf("bench rows %2d (%6.1f KiB a card): %6.2f us per exchange launched, %5.2f GB/s each way\n", rows,
                                   n * 4 / 1024.0, us, n * 4 / us / 1e3);
+        }
+    }
+    for (const int rows : {1, 64}) {
+        if (fails) break;
+        const int64_t n = (int64_t) rows * kWidth;
+        const int iters = 2000;
+        for (int warm = 0; warm < 2; ++warm) {
+            const auto t0 = std::chrono::steady_clock::now();
+            for (int k = 0; k < iters; ++k)
+                for (int d = 0; d < 2; ++d) {
+                    cudaSetDevice(d);
+                    bk::pair_sum_half(args(c, words, d, n, k & 1), c[d].s);
+                }
+            for (int d = 0; d < 2; ++d) {
+                cudaSetDevice(d);
+                ok(cudaStreamSynchronize(c[d].s), "bench");
+            }
+            const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / iters;
+            if (warm) std::printf("bench rows %2d as FP16 (%6.1f KiB a card): %6.2f us per exchange launched\n", rows, n * 2 / 1024.0, us);
         }
     }
     {
