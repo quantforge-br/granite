@@ -131,6 +131,7 @@ class Session final:public model::ModelSession {
     int *history=nullptr;
     size_t history_cap=0;
     int hist_len=0,heads=0;
+    int skipped=0;   // the last window's rows before those with logits
     int64_t at=0;
     int64_t held_at=-1;          // the position `held` is the state of; -1: no guess row is pending
     std::vector<int> held_ids;   // the rows read from there before the guess
@@ -472,20 +473,22 @@ public:
             int n=std::min(kRows,r.n_tokens-i);
             const bool last=i+n==r.n_tokens;
             if(last&&r.guess) hold(r.tokens+i,n-1);
-            forward(r.tokens+i,n,r.row_tokens?n:last&&(r.next_token||r.logits)?1:0);
+            const int skip=std::clamp(r.forced-i,0,n-1);
+            forward(r.tokens+i,n,r.row_tokens?n-skip:last&&(r.next_token||r.logits)?1:0);
             if(!heads)continue;
+            skipped=n-heads;
             sampling=r.sampling?*r.sampling:bk::SamplerParams{};
             if(!r.sampling){sampling.greedy=true;sampling.temperature=0;}
-            sampling.counter+=i;
+            sampling.counter+=i+skipped;
             sampling.logit_bias=biased?bias:nullptr;
             hist_len=r.history?r.history_len:0;
             if(hist_len>0) {
                 size_t bytes=(size_t)hist_len*heads*4;
                 if(bytes>history_cap){history=(int*)a.c->alloc(bytes);history_cap=bytes;}
-                check(cudaMemcpyAsync(history,r.history+(size_t)i*hist_len,bytes,cudaMemcpyHostToDevice,st));
+                check(cudaMemcpyAsync(history,r.history+(size_t)(i+skipped)*hist_len,bytes,cudaMemcpyHostToDevice,st));
             }
             bk::sample_tokens(logits,heads,g.n_vocab,hist_len?history:nullptr,hist_len,sampling,picks,st);
-            if(r.row_tokens)check(cudaMemcpyAsync(r.row_tokens+i,picks,n*4,cudaMemcpyDeviceToHost,st));
+            if(r.row_tokens)check(cudaMemcpyAsync(r.row_tokens+i+skipped,picks,heads*4,cudaMemcpyDeviceToHost,st));
             if(last&&r.next_token)check(cudaMemcpyAsync(r.next_token,picks+heads-1,4,cudaMemcpyDeviceToHost,st));
             if(last&&r.logits)check(cudaMemcpyAsync(r.logits,logits+(heads-1)*g.n_vocab,g.n_vocab*4,cudaMemcpyDeviceToHost,st));
             check(cudaStreamSynchronize(st));
@@ -498,6 +501,7 @@ public:
         return {};
     }catch(const std::exception& e){return {Status::Error,e.what()};}
     Result resample_row(int row,const float* src,int32_t& token) override try {
+        row-=skipped;
         if(row<0||row>=heads)return {Status::Error,"no logits for row"};
         auto sp=sampling;
         sp.counter+=row;
@@ -508,11 +512,13 @@ public:
         return {};
     }catch(const std::exception& e){return {Status::Error,e.what()};}
     Result copy_logits(int row,float* out) override try {
+        row-=skipped;
         if(row<0||row>=heads)return {Status::Error,"no logits for row"};
         check(cudaMemcpy(out,logits+row*g.n_vocab,g.n_vocab*4,cudaMemcpyDeviceToHost));
         return {};
     }catch(const std::exception& e){return {Status::Error,e.what()};}
     Result row_logprobs(int row,int n,const int* ids,int top,float* out) override try {
+        row-=skipped;
         if(row<0||n<1||row+n>heads||top<0||top>bk::kLogprobMaxTop)return {Status::Error,"invalid logprob range"};
         check(cudaMemcpyAsync(picks,ids,n*4,cudaMemcpyHostToDevice,st));
         auto* dest=lp+bk::row_logprobs_scratch_floats(n,g.n_vocab);

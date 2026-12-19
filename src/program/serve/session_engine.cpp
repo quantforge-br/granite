@@ -500,6 +500,7 @@ public:
         d.pos = p;
         d.drawn_drafts = own_drafts_ && e0 == 0 && ppl == nullptr && T > 1 && !guessed;
         d.guess = guessed;
+        d.forced = ppl == nullptr ? e0 : 0;
         (T > 1 ? d.row_tokens : d.next_token) = outv.data();
         d.sampling = &req_sp;
         d.history = hist_n > 0 ? history_.data() : nullptr;

@@ -110,6 +110,8 @@ struct DecodeRequest {
     /// Rows 1 .. n_tokens-1 are the drafts the session's own drafter left last (draft_end), in order. A sampled window may
     /// then keep each by the drafter's proposal (speculative sampling) instead of comparing it with its own draw.
     bool drawn_drafts = false;
+    /// The window's first rows that are prompt tokens: a session may leave their picks and logits out.
+    int forced = 0;
     /// The window's last row is a guess of the pick before it (ModelSession::takes_guess): the conversation goes on either
     /// after the window or at that row's position, which drops the row.
     bool guess = false;
