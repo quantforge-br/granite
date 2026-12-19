@@ -16,7 +16,7 @@ from serve import canary
 from serve.engine.errors import EngineDied, EngineError, EngineSilent, EngineStartError, EngineStarting, EngineStuck, GpuBusy, ModelBusy, WakeBlocked
 from serve.engine.console import engine_facts, hardware_view
 from serve.engine.mock import Engine
-from serve.engine.process import OPENING_KEY
+from serve.engine.process import AHEAD_KEY, OPENING_KEY
 from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY
 from serve.frontend import (LITERAL_TAGS, ChatTemplate, Event, effort_kwargs, images_of, mark_think_literals, media_of,
                             unmark_think_literals)
@@ -108,6 +108,7 @@ class Service:
         self.literals = self.dialect.literal_tags(control_literals(tokenizer))   # control texts that stay text inside a message
         self.marks = self._control_marks()            # control token id -> the mark the reply parser reads it by
         self.opening = self._opening_id()             # the token a thinking reply starts with, or None
+        self.ahead = self._ahead_ids()                # the tokens a next prompt goes on with after a reply, or none
         self.fit_max_tokens = fit_max_tokens          # clamp the output cap instead of a 400
         self.video_max_tokens = video_max_tokens      # one video's merged tokens over all its groups
         self.grammar = grammar                        # the `grammar` option: every tool or JSON request gets one
@@ -963,6 +964,11 @@ class Service:
         ids = self.tok.encode(tag, parse_special=True) if tag else []
         return ids[0] if len(ids) == 1 else None
 
+    def _ahead_ids(self) -> tuple[int, ...]:
+        """The ids of the dialect's next_turn, when the tokenizer has each as one token."""
+        ids = [self.tok.encode(tag, parse_special=True) for tag in self.dialect.next_turn]
+        return tuple(i[0] for i in ids) if all(len(i) == 1 for i in ids) else ()
+
     def as_written(self, text: str) -> str:
         """`text` as the reply parser reads the model's tokens of it (control tokens as their marks)."""
         if not self.marks:
@@ -1491,6 +1497,8 @@ class Service:
                         if capped:
                             cap = max(1, budget - thought)
                         sp = {**(sampling or {}), OPENING_KEY: self.opening} if prompt is ids and guess_opening else sampling
+                        if self.ahead and not capped:   # the reply ends in this pass, unless the server stops it
+                            sp = {**(sp or {}), AHEAD_KEY: self.ahead}
                         gen = self.engine.generate(prompt, cap, sp, cancel, embeddings=emb,
                                                    session=session, **more) if emb \
                             else self.engine.generate(prompt, cap, sp, cancel, session=session, **more)

@@ -6,7 +6,9 @@ Protocol (one line each):
     `RESUME <n>`, then `DONE ...` (its last field: the run's decode windows); `STOP` ends it early. With `logprobs=K` each `T` line follows its
     `P <id> <lp> [<id>:<lp> ...]` line (the pick's log probability and the K likeliest tokens). `opening=ID` names the token the reply most
     likely starts with: a model that can reads it ahead with the prompt's last tokens, and the reply's tokens are the same whether or not it
-    starts so. `ERR ...` is a failure; a prompt that does not fit the
+    starts so. `ahead=E,U[,C,R]` names how a next prompt most likely goes on after the reply: once the reply has ended by itself, a model
+    that can reads its last token, E (the reply's end) and U (a user turn's opening; R after a reply that holds C, a call and its
+    result's opening), and the next request keeps as many of those rows as its prompt goes on through. `ERR ...` is a failure; a prompt that does not fit the
     context is `ERR <context_overflow|context_no_room> prompt=N [max_new=N] context=N [slot=N]: <message>`.
   * any time after READY: `CONV parked=N bytes=N evictions=N [restored=N restored_ms=X]`, the conversation cache's
     figures after a park or a restore (never a reply line, like INFO).
@@ -163,6 +165,7 @@ def pump_lines(stream, sink) -> None:
 REQUEST_LINES = False    # --request-lines: echo each request's DONE figures on stdout
 PENALTY_LAST_N_DEFAULT = 64  # the penalty window of a request that sets a penalty but no penalty_last_n
 OPENING_KEY = "_opening"     # in a pass's sampling: the id of the token the reply most likely starts with
+AHEAD_KEY = "_ahead"         # in a reply's last pass: the ids of the tokens a next prompt most likely goes on with
 
 
 def _number(v) -> bool:
@@ -845,6 +848,13 @@ class ProcessEngine:
         the reply's first, in the pass of the prompt's last tokens."""
         first = sampling.get(OPENING_KEY)
         return f" opening={int(first)}" if isinstance(first, int) and not isinstance(first, bool) and first >= 0 else ""
+
+    @staticmethod
+    def ahead_key(sampling: dict) -> str:
+        """The GEN line's ` ahead=E,U[,C,R]` for a run that ends the reply: once it has, the engine reads how the next
+        prompt most likely goes on (the reply's last token, E, then U or, after a reply that holds C, R)."""
+        ids = sampling.get(AHEAD_KEY) or ()
+        return " ahead=" + ",".join(str(int(i)) for i in ids) if len(ids) in (2, 4) else ""
 
     @staticmethod
     def projection_key(sampling: dict) -> str:
@@ -1625,7 +1635,7 @@ class ProcessEngine:
         self.progress = None
         self._reset_read()
         self.prefill_tok_s_mean = None
-        keys = self.sampling_keys(sampling or {}) + self.opening_key(sampling or {})
+        keys = self.sampling_keys(sampling or {}) + self.opening_key(sampling or {}) + self.ahead_key(sampling or {})
         head = f"GENI {int(max_new)}{keys} {embeddings}" if embeddings else f"GEN {int(max_new)}{keys}"
         try:
             if text is not None:

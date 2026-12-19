@@ -6,7 +6,7 @@ import unittest
 import urllib.request
 
 from serve.engine.mock import MockEngine
-from serve.engine.process import OPENING_KEY, ProcessEngine
+from serve.engine.process import AHEAD_KEY, OPENING_KEY, ProcessEngine
 from serve.handler import serve
 from serve.models.mistral5 import EOS, Mistral5, Mistral5Template
 from serve.service import Service
@@ -30,12 +30,12 @@ ANSWER = "[THINK]Easy.[/THINK]It is 4."
 
 
 class Base(unittest.TestCase):
-    def serve(self, *scripts):
+    def serve(self, *scripts, dialect=None):
         tok = Tok()
         self.engine = MockEngine(tok, "x", max_context=8192)
         self.engine.scripts = [tok.encode(s + EOS, parse_special=True) for s in scripts]
         self.engine.script = self.engine.scripts[0]
-        dialect = Mistral5()
+        dialect = dialect or Mistral5()
         svc = Service(self.engine, tok, dialect.template(""), model_name="m5", dialect=dialect)
         self.httpd = serve(svc, port=0)
         self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
@@ -160,6 +160,40 @@ class Opening(Base):
         self.assertEqual(ProcessEngine.opening_key({OPENING_KEY: 34}), " opening=34")
         self.assertEqual(ProcessEngine.opening_key({}), "")
         self.assertNotIn("opening", ProcessEngine.sampling_keys({OPENING_KEY: 34}))
+
+
+class Ahead(Base):
+    """The pass that ends a reply names how a next prompt goes on after it, which the engine reads once the reply ends."""
+    MSG = [{"role": "user", "content": "x"}]
+
+    def ids(self, *tags):
+        return tuple(self.tok.encode(t, parse_special=True)[0] for t in tags)
+
+    def test_a_reply_names_its_end_and_the_turns_that_follow(self):
+        self.serve(ANSWER)
+        self.post({"messages": self.MSG})
+        self.assertEqual(self.engine.requests[-1][1].get(AHEAD_KEY), self.ids(EOS, "[INST]", "[TOOL_CALLS]", "[TOOL_RESULTS]"))
+
+    def test_a_dialect_that_names_no_next_turn_sends_none(self):
+        class Silent(Mistral5):
+            next_turn = ()
+        self.serve(ANSWER, dialect=Silent())
+        self.post({"messages": self.MSG})
+        self.assertNotIn(AHEAD_KEY, self.engine.requests[-1][1])
+
+    def test_a_tokenizer_without_one_of_the_tokens_sends_none(self):
+        class Other(Mistral5):
+            next_turn = (EOS, "[NO_SUCH_TOKEN]")
+        self.serve(ANSWER, dialect=Other())
+        self.post({"messages": self.MSG})
+        self.assertNotIn(AHEAD_KEY, self.engine.requests[-1][1])
+
+    def test_gen_line(self):
+        self.assertEqual(ProcessEngine.ahead_key({AHEAD_KEY: (2, 3, 14, 8)}), " ahead=2,3,14,8")
+        self.assertEqual(ProcessEngine.ahead_key({AHEAD_KEY: (2, 3)}), " ahead=2,3")
+        self.assertEqual(ProcessEngine.ahead_key({AHEAD_KEY: ()}), "")
+        self.assertEqual(ProcessEngine.ahead_key({}), "")
+        self.assertNotIn("ahead", ProcessEngine.sampling_keys({AHEAD_KEY: (2, 3)}))
 
 
 class Effort(Base):
