@@ -76,7 +76,7 @@ __device__ __forceinline__ void ldmatrix_x4(uint32_t (&r)[4], const void* smem) 
 // ---- encode -------------------------------------------------------------------------------------------------------------
 
 __global__ void __launch_bounds__(kThreads, 1) hc_prompt_encode_kernel(const HcReadArgs a, const Scratch sc) {
-    encode_stage(a, sc, (int) blockIdx.x);
+    encode_stage(a, sc, (int) blockIdx.x, false);
 }
 
 // ---- down: lo[t][r] = silu(sd[r] / 4 * sum_p scale[t][p] * (codes[t] . down[r]) over segment p) ------------------------
@@ -206,7 +206,7 @@ __global__ void __launch_bounds__(256) hc_prompt_lo_kernel(const float* __restri
             mx = fmaxf(mx, fabsf(v[k]));
         }
     }
-    mx = max_xor(mx);
+    mx = warp_amax(mx);
     if (lane == 0) s_max[w] = mx;
     __syncthreads();
     if (t >= T) return;

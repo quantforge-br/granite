@@ -9,11 +9,16 @@
 namespace granite::models::qwen4exp::kernels {
 namespace {
 
-constexpr int Words = kBasinSlots / 32;
+constexpr int Words = kBasinBank / 32;
 static_assert(Words == 1024 && KV_Q8_GROUP == 64 && kHeadDim == 256);
 
+__global__ void init_map(BasinKV b) {
+    const int page = blockIdx.x * blockDim.x + threadIdx.x, layer = blockIdx.y;
+    if (page < b.pages) b.map[layer * b.pages + page] = page < b.hot ? kBasinSlots + layer * b.hot + page : -1;
+}
+
 __global__ void invalidate(BasinKV b, int base, const int32_t* steps, int rows) {
-    const int first = steps[kStepPos] / 4;
+    const int first = max(b.hot, steps[kStepPos] / 4);
     const int last = steps[(rows - 1) * kStepCount + kStepPos] / 4;
     for (int page = first + threadIdx.x; page <= last; page += blockDim.x) {
         const int slot = b.map[base + page];
@@ -33,10 +38,12 @@ __global__ void collect(BasinKV b, int base, const int32_t* ids, const int32_t* 
     if (i >= steps[row * kStepCount + kStepWidth]) return;
     ids += row * cap;
     const int page = ids[i] / 4;
-    if (i && ids[i - 1] / 4 == page) return;
+    if (page < b.hot || (i && ids[i - 1] / 4 == page)) return;
     const int slot = atomicCAS(b.map + base + page, -1, -2);
-    if (slot == -1) b.queue[atomicAdd(b.state, 1)] = base + page;
-    else if (slot >= 0) atomicOr(b.protect + slot / 32, 1u << (slot % 32));
+    if (slot == -1) {
+        const int bank = page % kBasinBanks;
+        b.queue[bank * kBasinBank + atomicAdd(b.state + 3 * bank, 1)] = base + page;
+    } else if (slot >= 0) atomicOr(b.protect + slot / 32, 1u << (slot % 32));
 }
 
 // Exclusive prefix of both sweep counts packed into one integer. Each fits in 16 bits.
@@ -62,6 +69,9 @@ __device__ unsigned prefix(unsigned v, unsigned* sums) {
 }
 
 __global__ void assign_slots(BasinKV b) {
+    const int bank = blockIdx.x;
+    b.state += 3 * bank;
+    b.queue += bank * kBasinBank;
     __shared__ unsigned sums[32];
     __shared__ int misses, hand;
     if (threadIdx.x == 0) {
@@ -71,7 +81,7 @@ __global__ void assign_slots(BasinKV b) {
         b.state[0] = 0;
     }
     __syncthreads();
-    const int word = (hand + threadIdx.x) % Words;
+    const int word = bank * Words + (hand + threadIdx.x) % Words;
     const unsigned hits = b.protect[word], old = b.used[word];
     b.protect[word] = 0;
     const unsigned cold = ~(old | hits), warm = old & ~hits;
@@ -99,11 +109,13 @@ __global__ void assign_slots(BasinKV b) {
 
 // A CTA copies one complete page at a time, including the original fp16 scale bits.
 __global__ void fill(BasinKV b, int base, QsaAttnPools host) {
-    const int n = b.state[1];
+    const int bank = blockIdx.y;
+    b.queue += bank * kBasinBank;
+    const int n = b.state[bank * 3 + 1];
     const int vectors = b.heads * 4 * kHeadDim / 16;
     const int scales = b.heads * 4;
     for (int i = blockIdx.x; i < n; i += gridDim.x) {
-        const int page = b.queue[i], src = page - base, dst = b.map[page];
+        const int page = b.queue[i], src = page - base - b.hot, dst = b.map[page];
         for (int t = threadIdx.x; t < vectors; t += blockDim.x) {
             reinterpret_cast<uint4*>(b.k)[dst * vectors + t] = reinterpret_cast<const uint4*>(host.k_q)[src * vectors + t];
             reinterpret_cast<uint4*>(b.v)[dst * vectors + t] = reinterpret_cast<const uint4*>(host.v_q)[src * vectors + t];
@@ -118,19 +130,24 @@ __global__ void fill(BasinKV b, int base, QsaAttnPools host) {
 
 }  // namespace
 
+bool basin_init(BasinKV b, void* stream) {
+    init_map<<<dim3((b.pages + 255) / 256, b.layers), 256, 0, static_cast<cudaStream_t>(stream)>>>(b);
+    return cudaGetLastError() == cudaSuccess;
+}
+
 void basin_written(BasinKV b, int layer, const int32_t* steps, int rows, void* stream) {
     invalidate<<<1, 128, 0, static_cast<cudaStream_t>(stream)>>>(b, layer * b.pages, steps, rows);
 }
 
 QsaAttnPools basin_gather(BasinKV b, int layer, const QsaAttnPools& host, const int32_t* ids,
                           const int32_t* steps, int cap, int rows, void* stream, int prefix_cells) {
-    if (rows < 1 || rows > basin_batch(rows, prefix_cells) || cap != kIdxTopK + 3)
+    if (layer < 0 || layer >= b.layers || rows < 1 || rows > basin_batch(rows, prefix_cells) || cap != kIdxTopK + 3)
         throw std::invalid_argument("invalid BasinKV selection shape");
     const auto s = static_cast<cudaStream_t>(stream);
     const int base = layer * b.pages;
     collect<<<dim3((cap + 255) / 256, rows), 256, 0, s>>>(b, base, ids, steps, cap);
-    assign_slots<<<1, Words, 0, s>>>(b);
-    fill<<<256, 128, 0, s>>>(b, base, host);
+    assign_slots<<<kBasinBanks, Words, 0, s>>>(b);
+    fill<<<dim3(256 / kBasinBanks, kBasinBanks), 128, 0, s>>>(b, base, host);
     if (cudaError_t e = cudaGetLastError(); e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));
     return {b.k, b.v, b.ks, b.vs, b.map + base};
 }

@@ -44,7 +44,6 @@ namespace qk = granite::models::qwen4exp::kernels;
 namespace i8 = granite::prefill::i8;
 namespace mmq = granite::prefill::mmq;
 
-constexpr int P = kPromptChunk;
 constexpr int kTypeQ8_0 = 8;
 constexpr uint64_t kScoreBytes = 64ull << 20;   // the block scores of one batch of the attention's queries
 constexpr uint64_t kMmqSpare = 32ull << 20;     // MMQ's stream-k fixup pool
@@ -62,6 +61,7 @@ struct Stage {
     int tok, steps, pos_q, pos_k, pos_i, prev, pos3, grid, words;
 };
 Stage stage_of(const Geometry& g) {
+    const int P = prompt_capacity(kKvHeads / g.n_head_kv);
     Stage s;
     s.tok = 0;
     s.steps = s.tok + P;
@@ -79,8 +79,7 @@ Stage stage_of(const Geometry& g) {
 struct Bufs {
     int32_t* stage = nullptr;
     float *R = nullptr, *mixed = nullptr, *bo = nullptr, *inj = nullptr, *inj2 = nullptr;
-    float* recv[2] = {};
-    void *hc = nullptr, *plane = nullptr, *plane2 = nullptr;
+    void *hc = nullptr, *plane = nullptr;
     float* tap = nullptr;   // the drafter's rows of the chunk (the first card's, with a drafter)
     // the n-gram embedding (the embedding rows before the first layer)
     float *emb = nullptr, *ple_rows = nullptr, *ple_val = nullptr, *ple_key = nullptr, *ple_qn = nullptr, *ple_gate = nullptr;
@@ -104,6 +103,7 @@ struct Bufs {
 struct Shape {
     Geometry g;
     Dims d;
+    int chunk = 0, slice = 0;
     int64_t batch = 0;      // queries a score batch takes
     int64_t tap_rows = 0;   // the drafter's rows of a chunk (0: no drafter on this card)
     int64_t tap_ld = 0;
@@ -116,18 +116,19 @@ void lay(Bufs& b, uint8_t* base, const Shape& sh, uint64_t& total) {
     const uint64_t N = (uint64_t) g.n_embd, HN = (uint64_t) g.hc * N, C = (uint64_t) g.conv_channels(), V = (uint64_t) g.value_dim();
     const uint64_t HV = (uint64_t) g.ssm_v_heads, HD = (uint64_t) g.n_head * g.head_dim, KVW = (uint64_t) g.n_head_kv * g.head_dim;
     const uint64_t IQ = (uint64_t) g.idx_heads * g.idx_dim, F = (uint64_t) g.n_ff, E = (uint64_t) g.n_expert, K = (uint64_t) g.n_used;
-    const uint64_t R = P, pairs = R * K, nb = (uint64_t) sh.batch;
+    // Slices use the same compute stream. Only the exchange buffers, the
+    // residuals and the initial embeddings need the whole chunk at once.
+    const uint64_t P = sh.chunk, R = sh.slice, pairs = R * K, nb = (uint64_t) sh.batch;
     Carve c(base);
     b.stage = c.take<int32_t>((uint64_t) stage_of(g).words);
-    b.R = c.take<float>(R * HN);
-    b.mixed = c.take<float>(R * N);
-    b.bo = c.take<float>(R * N);
-    for (float*& r : b.recv) r = c.take<float>(R * N);
-    b.inj = c.take<float>(R * (uint64_t) g.hc);
-    b.inj2 = c.take<float>(R * (uint64_t) g.hc);
-    b.hc = c.take<uint8_t>(hc_prompt_scratch_bytes(P));
-    b.plane = c.take<uint8_t>(i8::plane_bytes(P, (int64_t) std::max({N, V, HD, F})));
-    b.plane2 = c.take<uint8_t>(i8::plane_bytes(P, (int64_t) std::max({V, HD, F})));
+    b.R = c.take<float>(P * HN);
+    b.mixed = c.take<float>(P * N);
+    b.bo = c.take<float>(P * N);
+    b.inj = c.take<float>(P * (uint64_t) g.hc);
+    b.inj2 = c.take<float>(P * (uint64_t) g.hc);
+
+    // Input and output projections on a slice consume the quantized plane in stream order.
+    b.plane = c.take<uint8_t>(i8::plane_bytes(R, (int64_t) std::max({N, V, HD, F})));
     b.tap = c.take<float>((uint64_t) sh.tap_rows * (uint64_t) sh.tap_ld);
     b.ident = c.take<int32_t>(pairs);   // written once, at the start
     const uint64_t at = (c.bytes() - 255 + 255) & ~uint64_t(255);
@@ -138,7 +139,12 @@ void lay(Bufs& b, uint8_t* base, const Shape& sh, uint64_t& total) {
         work = std::max(work, w.bytes());
     };
     phase([&](Carve& w) {
-        b.emb = w.take<float>(R * N);
+        b.hc = w.take<uint8_t>(hc_prompt_scratch_bytes(R));
+    });
+    phase([&](Carve& w) {
+        b.emb = w.take<float>(P * N);
+    });
+    phase([&](Carve& w) {
         b.ple_rows = w.take<float>(R * N);
         b.ple_val = w.take<float>(R * N);
         b.ple_key = w.take<float>(R * HN);
@@ -151,7 +157,7 @@ void lay(Bufs& b, uint8_t* base, const Shape& sh, uint64_t& total) {
         b.ab = w.take<float>(R * 2 * HV);
         b.gate = w.take<float>(R * HV);
         b.beta = w.take<float>(R * HV);
-        b.gdn_work = w.take<uint8_t>(bk::gdn_work_bytes(P, g.ssm_k_heads, g.ssm_v_heads));
+        b.gdn_work = w.take<uint8_t>(bk::gdn_work_bytes(R, g.ssm_k_heads, g.ssm_v_heads));
     });
     phase([&](Carve& w) {
         b.qfull = w.take<float>(R * HD * 2);
@@ -180,9 +186,10 @@ void lay(Bufs& b, uint8_t* base, const Shape& sh, uint64_t& total) {
         b.exp = w.take<int32_t>(pairs);
         b.sort = w.take<uint8_t>(mmq::sort_scratch((int) pairs, (int) E));
         b.xq = w.take<uint8_t>(mmq::q8_bytes((int64_t) pairs, (int64_t) std::max(N, F)));
-        b.gu = w.take<float>(pairs * 2 * F);
-        b.h = w.take<float>(pairs * F);
-        b.parts = w.take<float>(pairs * N);
+        // The down product starts only after the gate and up result and
+        // its activation have both been consumed by the quantizer.
+        b.parts = b.gu = w.take<float>(pairs * std::max(3 * F, N));
+        b.h = b.gu ? b.gu + pairs * 2 * F : nullptr;
         b.sgu = w.take<float>(R * 2 * F);
         b.hsh = w.take<float>(R * F);
         b.shared = w.take<float>(R * N);
@@ -208,10 +215,12 @@ Shape shape_of(const QwenModel& m, int card, int64_t context) {
     Shape sh;
     sh.g = m.card_geo();
     sh.d = dims_of(sh.g, context);
-    sh.batch = std::clamp<int64_t>((int64_t) (kScoreBytes / ((uint64_t) sh.d.max_blocks * 4)), 1, P);
+    sh.chunk = prompt_capacity(m.cards());
+    sh.slice = m.cards() == 2 ? sh.chunk / 2 : sh.chunk;
+    sh.batch = std::clamp<int64_t>((int64_t) (kScoreBytes / ((uint64_t) sh.d.max_blocks * 4)), 1, sh.slice);
     if (card == 0 && m.drafter()) {
         const Dflash2Weights& w = *m.drafter();
-        sh.tap_rows = std::min<int64_t>(P, w.meta.window);
+        sh.tap_rows = std::min<int64_t>(sh.chunk, w.meta.window);
         sh.tap_ld = (int64_t) w.meta.targets.size() * w.n_embd;
     }
     return sh;
@@ -279,7 +288,7 @@ public:
             k.mmq = std::make_unique<mmq::Context>();
             for (auto [type, rows] : products) mmq::load(type, rows);
             bk::gdn_prompt_warm();
-            mmq::iota(k.b.ident, (int64_t) P * g.n_used, nullptr);
+            mmq::iota(k.b.ident, (int64_t) k.shape.slice * g.n_used, nullptr);
             if (cudaDeviceSynchronize() != cudaSuccess) {
                 err = "the prompt path's setup failed" + at;
                 return false;
@@ -292,7 +301,8 @@ public:
 
     void read(const PromptTarget& t, const int32_t* tokens, int rows, int64_t pos, const int32_t prev[2]) override {
         std::lock_guard<std::mutex> lock(mu_);
-        if (rows < 1 || rows > P || tokens == nullptr) throw std::runtime_error("a prompt chunk holds 1 to " + std::to_string(P) + " rows");
+        if (rows < 1 || (rows > kPromptChunk && rows != prompt_capacity(n_)) || !tokens)
+            throw std::runtime_error("invalid prompt chunk size or token buffer");
         t_ = &t;
         T_ = rows;
         pos_ = pos;
@@ -320,7 +330,7 @@ public:
                 const bool fold = h == 1 || pending, fold_whole = h == 0 ? l <= pl : whole;
                 const auto pre = [&](int s) {
                     const Rows& r = slice[s];
-                    if (fold) receive(1 - h, s, r, fold_whole, h == 0 && l == pl);
+                    if (fold) receive(s, r, fold_whole, h == 0 && l == pl);
                     bool apply = fold;
                     if (h == 0 && l == pl) {
                         for (int c = 0; c < n_; ++c) ple(c, r, apply);
@@ -338,7 +348,7 @@ public:
                         else gdn(c, l, r, last);
                     }
                     if (h == 0) tap(l, r);
-                    if (!last) send(h, s, r, h == 0 ? whole : l + 1 <= pl);
+                    if (!last) send(s, r, h == 0 ? whole : l + 1 <= pl);
                 };
                 if (whole) {
                     for (int s = 0; s < ns; ++s) {
@@ -471,7 +481,7 @@ private:
         a.R = b.R + at * H * N;
         a.apply = apply;
         a.bo = b.bo + at * N;
-        if (apply && n_ > 1) a.bo_peer = b.recv[1 - half] + at * N;
+        if (apply && n_ > 1) a.bo_peer = b.mixed + at * N;
         // the write folded: layer l's mixer's, or the feed-forward's of the layer before
         if (const LayerWeights* from = half == 1 ? &m_.layer(l, c) : l > 0 ? &m_.layer(l - 1, c) : nullptr; apply && from) {
             a.edit = from->edit;
@@ -560,29 +570,31 @@ private:
         }
     }
 
-    /// Half h's part of slice r (bo) from each card to the other, on the card's copy stream once the part is written:
-    /// every row when the next read takes every row (`whole`), else the other card's own rows.
-    void send(int h, int s, const Rows& r, bool whole) {
+    /// Exchange the slice's parts after each card has consumed the previous
+    /// inputs. The next read encodes the sum before it writes mixed again.
+    void send(int s, const Rows& r, bool whole) {
         if (n_ < 2) return;
         for (int c = 0; c < n_; ++c) {
+            core::OnDevice on(card_[c].device);
+            if (cudaEventRecord(card_[c].ready, strm(c)) != cudaSuccess)
+                throw std::runtime_error("the prompt's exchange failed");
+        }
+        for (int c = 0; c < n_; ++c) {
             Card& k = card_[c];
+            Card& peer = card_[1 - c];
             const Rows o = whole ? r : own(1 - c, r);
             const size_t at = (size_t) o.off * g_.n_embd, bytes = (size_t) o.n * g_.n_embd * 4;
             core::OnDevice on(k.device);
-            if (cudaEventRecord(k.ready, strm(c)) != cudaSuccess || cudaStreamWaitEvent(k.copy, k.ready, 0) != cudaSuccess ||
-                (bytes > 0 && cudaMemcpyPeerAsync(card_[1 - c].b.recv[h] + at, card_[1 - c].device, k.b.bo + at, k.device,
-                                                  bytes, k.copy) != cudaSuccess) ||
+            if (cudaStreamWaitEvent(k.copy, k.ready, 0) != cudaSuccess ||
+                cudaStreamWaitEvent(k.copy, peer.ready, 0) != cudaSuccess ||
+                (bytes > 0 && cudaMemcpyPeerAsync(peer.b.mixed + at, peer.device, k.b.bo + at, k.device, bytes, k.copy) != cudaSuccess) ||
                 cudaEventRecord(k.sent[s], k.copy) != cudaSuccess)
                 throw std::runtime_error("the prompt's exchange failed");
         }
     }
 
-    /// Waits until the other card's part of slice r (every row when `whole`, else this card's own rows) is in half h's
-    /// receive buffer; the read that folds the write adds it to this card's part, or with `add` (the n-gram embedding's
-    /// write) it is added here. Both cards hold the same bits of a row's sum. The other card next writes these rows of
-    /// half h's receive buffer after it has waited for this card's part of the other half, which this card sends after
-    /// that read.
-    void receive(int h, int s, const Rows& r, bool whole, bool add) {
+    /// The read folds the peer's part. The n-gram embedding needs the sum here.
+    void receive(int s, const Rows& r, bool whole, bool add) {
         if (n_ < 2) return;
         for (int c = 0; c < n_; ++c) {
             Card& k = card_[c];
@@ -591,7 +603,7 @@ private:
             core::OnDevice on(k.device);
             if (cudaStreamWaitEvent(strm(c), card_[1 - c].sent[s], 0) != cudaSuccess || cudaStreamWaitEvent(strm(c), k.sent[s], 0) != cudaSuccess)
                 throw std::runtime_error("the prompt's exchange failed");
-            if (add && o.n > 0) bk::add_inplace(k.b.bo + at, k.b.recv[h] + at, (int64_t) o.n * g_.n_embd, strm(c));
+            if (add && o.n > 0) bk::add_inplace(k.b.bo + at, k.b.mixed + at, (int64_t) o.n * g_.n_embd, strm(c));
         }
     }
 
@@ -617,15 +629,15 @@ private:
         a.z = b.z;
         a.gamma = w.ssm_norm;
         a.work = b.gdn_work;
-        a.yq = static_cast<int8_t*>(b.plane2);
-        a.yq_scale = i8::plane_scales(b.plane2, T, V);
+        a.yq = static_cast<int8_t*>(b.plane);
+        a.yq_scale = i8::plane_scales(b.plane, T, V);
         a.h_k = g.ssm_k_heads;
         a.h_v = HV;
         a.eps = g.eps;
         bk::gdn_recurrence_bf16(a, T, s);
         if (last) return;
         const i8::Segment out{w.ssm_out.codes, N, b.bo + (size_t) r.off * N, N, w.ssm_out.scales};
-        i8::gemm_segmented(&out, 1, V, b.plane2, T, i8::Epilogue::Store, s);
+        i8::gemm_segmented(&out, 1, V, b.plane, T, i8::Epilogue::Store, s);
     }
 
     void attention(int c, int l, const Rows& r, bool last) {
@@ -648,7 +660,6 @@ private:
         i8::gemm_segmented(proj, 3, N, b.plane, T, i8::Epilogue::Store, s);
         qk::bf16_gemm_pair(mixed, N, w.idx_q, IQ, b.qidx, IQ, w.idx_k, ID, b.raw, ID, N, T, s);
         // the slice's keys and values into their cells, its indexer keys appended: every query below reads them
-        const uint64_t KVc = (uint64_t) d_.cells * KVW;
         qk::QsaDecKvPost kp;
         const int32_t* grid = t_->image || t_->offset ? b.stage + S.grid + 3 * r.off : nullptr;
         kp.grid = t_->image ? grid : nullptr;
@@ -657,17 +668,14 @@ private:
         kp.pos_k = b.stage + S.pos_k + (size_t) r.off * g.n_head_kv;
         kp.k_norm = w.k_norm;
         kp.steps = steps;
-        kp.k_q = sc.kq + qi * KVc;
-        kp.v_q = sc.vq + qi * KVc;
-        kp.k_scale = sc.ks + qi * KVc / qk::KV_Q8_GROUP;
-        kp.v_scale = sc.vs + qi * KVc / qk::KV_Q8_GROUP;
-        kp.page_table = sc.pages;
         kp.max_cells = (int) d_.cells;
         kp.pooled_stride = ID;
         kp.eps = g.eps;
         kp.part = 1;
+        const bool paged = sc.kv.basin.paged(pos_ + r.off + T);
+        const auto pools = sc.kv.bind(kp, qi, paged);
         qk::qsa_dec_kv_post(kp, T, shapes, rope_, s);
-        if (sc.basin.map) qk::basin_written(sc.basin, qi, steps, T, s);
+        if (paged) qk::basin_written(sc.kv.basin, qi, steps, T, s);
         const qk::QsaIndexerBuffers x = indexer_of(c, qi);
         qk::native_qsa_indexer_append_batch(b.raw, T, pos_ + r.off, 0, w.idx_k_norm, g.eps, x, shapes, d_.cells, rope_, s, grid);
         if (last) return;
@@ -682,12 +690,6 @@ private:
         qp.idx_q_norm = w.idx_q_norm;
         qp.eps = g.eps;
         qk::qsa_dec_q_post(qp, T, shapes, rope_, s);
-        qk::QsaAttnPools pools;
-        pools.k_q = kp.k_q;
-        pools.v_q = kp.v_q;
-        pools.k_scale = kp.k_scale;
-        pools.v_scale = kp.v_scale;
-        pools.page_table = sc.pages;
         // Score up to the last query's block. Keep full query tiles between batches where they fit.
         const int32_t* slice_last = &host_[S.steps + (r.off + T - 1) * qk::kStepCount];
         const int64_t stride = std::min<int64_t>(d_.max_blocks, ((int64_t) slice_last[qk::kStepNBid] + 32) & ~int64_t(31));
@@ -710,17 +712,17 @@ private:
         // the slice's rows at once, eight neighbours over the union of their selections
         const int prefix = slice_last[qk::kStepNKv];
         for (int off = 0; off < T;) {
-            const int rows = sc.basin.map ? qk::basin_batch(T - off, prefix) : T;
+            const int rows = paged ? qk::basin_batch(T - off, prefix) : T;
             const int32_t* selection = b.sel + off * d_.cap;
             const int32_t* batch = steps + off * qk::kStepCount;
-            const auto view = sc.basin.map ? qk::basin_gather(sc.basin, qi, pools, selection, batch, (int) d_.cap, rows, s, prefix) : pools;
+            const auto view = paged ? qk::basin_gather(sc.kv.basin, qi, pools, selection, batch, (int) d_.cap, rows, s, prefix) : pools;
             qk::qsa_prompt_attn(b.qcur + off * HD, b.qfull + off * Q, view, selection, batch, d_.cap, shapes,
-                                b.attn_scr, b.attn32 + off * HD, rows, s, T);
+                                b.attn_scr, b.attn32 + off * HD, rows, s, T_ > kPromptChunk ? kPromptChunk / 2 : T);
             off += rows;
         }
-        i8::quantize(b.attn32, i8::In::F32, T, HD, HD, b.plane2, s);
+        i8::quantize(b.attn32, i8::In::F32, T, HD, HD, b.plane, s);
         const i8::Segment out{w.o.codes, N, b.bo + (size_t) r.off * N, N, w.o.scales};
-        i8::gemm_segmented(&out, 1, HD, b.plane2, T, i8::Epilogue::Store, s);
+        i8::gemm_segmented(&out, 1, HD, b.plane, T, i8::Epilogue::Store, s);
     }
 
     void ffn(int c, int l, const Rows& r) {
@@ -770,9 +772,9 @@ private:
         const i8::Segment gu[2] = {{w.sh_gate.codes, F, b.sgu, 2 * F, w.sh_gate.scales}, {w.sh_up.codes, F, b.sgu + F, 2 * F, w.sh_up.scales}};
         i8::gemm_segmented(gu, 2, N, b.plane, T, i8::Epilogue::Store, s);
         mmq::swiglu(b.sgu, b.hsh, T, F, false, s);
-        i8::quantize(b.hsh, i8::In::F32, T, F, F, b.plane2, s);
+        i8::quantize(b.hsh, i8::In::F32, T, F, F, b.plane, s);
         const i8::Segment down{w.sh_down.codes, N, b.shared, N, w.sh_down.scales};
-        i8::gemm_segmented(&down, 1, F, b.plane2, T, i8::Epilogue::Store, s);
+        i8::gemm_segmented(&down, 1, F, b.plane, T, i8::Epilogue::Store, s);
         qk::CombineMore more;
         more.shared_gate = b.shg;
         qk::native_moe_combine_multi(b.parts, b.w, b.shared, b.bo + (size_t) r.off * N, N, K, T, s, more);

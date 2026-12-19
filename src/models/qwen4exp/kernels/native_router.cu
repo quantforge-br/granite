@@ -187,69 +187,83 @@ __global__ void route_plan1(const float* __restrict__ logits, int32_t* __restric
         counts[2] = 0;
     }
 }
-// A few tokens (every entry in one warp's lanes): a warp a token routing, then warp 0 planning. Fewer entries than a
-// group holds, so each expert has one group; groups follow their experts' first entries and an expert's entries keep
-// their order: the same plan as resident_plan_block's, with one block barrier
-__launch_bounds__(128, 1)
-__global__ void route_plan_few(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ weights,
-                               int n_tok, ResidentPlanArgs p) {
-    pdl_wait();
-    pdl_launch_dependents();   // as route_plan1: the experts' blocks wait for this grid in their own pdl_wait
-    const int lane = (int) threadIdx.x, w = (int) threadIdx.y;
-    route_row(logits + (size_t) w * kExperts, ids + (size_t) w * KT, weights + (size_t) w * KT, lane);
-    __syncthreads();   // the ids the warps wrote, read back by warp 0
-    if (w != 0) return;
-    const int n = n_tok * KT;
-    const int x = lane < n ? ids[lane] : -1;
-    const int32_t slot = lane < n && x >= 0 && x < p.n_expert ? p.res[x] : -1;
-    if (__ballot_sync(0xffffffffu, lane < n && slot < 0) != 0u) {   // an expert not in VRAM: the empty plan, and the host is told
-        if (lane == 0) {
+// Each row picks an expert at most once. A mask of its rows gives both
+// the expert's count and each entry's rank, in the original order. Warp
+// zero scans two picks per lane to place the groups by first occurrence.
+constexpr int kWindow = 8;
+static_assert(KT * kWindow == 64 && kWindow <= kGroupMaxEntries);
+
+__device__ __forceinline__ void window_plan(int lane, int row, int expert, int n, ResidentPlanArgs p) {
+    __shared__ unsigned rows[kExperts];
+    __shared__ int picked[KT * kWindow], base[kExperts];
+    const int tid = row * 32 + lane;
+    for (int i = tid; i < kExperts; i += blockDim.y * 32) rows[i] = 0;
+    const bool active = lane < KT;
+    const int slot = active && expert < p.n_expert ? p.res[expert] : -1;
+    __syncthreads();
+    if (active) {
+        picked[row * KT + lane] = expert;
+        atomicOr(&rows[expert], 1u << row);
+    }
+    if (__syncthreads_or(active && slot < 0)) {
+        if (tid == 0) {
             p.plan[0] = 0; p.plan[1] = 0; p.plan[2] = 0;
-            if (p.plan_err != nullptr) { *p.plan_err = 1; __threadfence_system(); }
+            if (p.plan_err) { *p.plan_err = 1; __threadfence_system(); }
         }
         return;
     }
-    unsigned same = __ballot_sync(0xffffffffu, lane < n);   // the lanes of x (resident_plan_block's ballots)
-#pragma unroll
-    for (int bit = 0; bit < 10; ++bit) {
-        const unsigned set = __ballot_sync(0xffffffffu, (x >> bit) & 1);
-        same &= (x >> bit) & 1 ? set : ~set;
-    }
-    const int first = lane < n ? __ffs(same) - 1 : 32;
-    const bool is_first = lane < n && first == lane;
-    const unsigned firsts = __ballot_sync(0xffffffffu, is_first);
-    int ent = 0;   // the entries of the experts whose first entry comes earlier
-    for (int i = 0; i < 32; ++i) {
-        const int fi = __shfl_sync(0xffffffffu, first, i);
-        ent += i < n && fi < first ? 1 : 0;
-    }
-    const long long capx = p.capx;
-    int32_t* counts = p.plan;
     int32_t* start = p.plan + 4;
-    int32_t* dst = start + capx + 1;
-    int32_t* tok = dst + capx;
-    const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
-    unsigned long long* ptr = (unsigned long long*) (p.plan + ptr_off);
-    int32_t* start2 = p.plan + ptr_off + 4 * capx;
-    if (is_first) {
-        const int grp = __popc(firsts & ((1u << lane) - 1u));
-        ptr[grp] = (unsigned long long) (p.cache_base + (p.slot_off ? (size_t) p.slot_off[slot] : (size_t) slot * (size_t) p.blob));
-        start[grp] = ent;
+    int32_t* dst = start + p.capx + 1;
+    int32_t* tok = dst + p.capx;
+    const long long ptr_off = (6 + 3 * p.capx) & ~1ll;
+    auto* ptr = reinterpret_cast<unsigned long long*>(p.plan + ptr_off);
+    if (row == 0) {
+        // Pack the counts of groups and entries in separate bytes.
+        int x[2], add[2];
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int j = lane * 2 + i;
+            x[i] = j < n ? picked[j] : 0;
+            const unsigned mask = rows[x[i]];
+            add[i] = j < n && __ffs(mask) - 1 == j / KT ? 256 + __popc(mask) : 0;
+        }
+        int sum = add[0] + add[1];
+#pragma unroll
+        for (int d = 1; d < 32; d <<= 1) {
+            const int v = __shfl_up_sync(0xffffffffu, sum, d);
+            if (lane >= d) sum += v;
+        }
+        if (add[0]) base[x[0]] = sum - add[0] - add[1];
+        if (add[1]) base[x[1]] = sum - add[1];
+        if (lane == 31) {
+            start[sum >> 8] = n;
+            p.plan[ptr_off + 4 * p.capx] = n;
+            p.plan[0] = sum >> 8; p.plan[1] = n; p.plan[2] = 0;
+        }
     }
-    if (lane < n) {
-        const int at = ent + __popc(same & ((1u << lane) - 1u));
-        dst[at] = lane;
-        tok[at] = lane / KT;
-    }
-    if (lane == 0) {
-        const int groups = __popc(firsts);
-        start[groups] = n;
-        start2[0] = n;
-        counts[0] = groups;
-        counts[1] = n;
-        counts[2] = 0;
+    __syncthreads();
+    if (active) {
+        const int rank = __popc(rows[expert] & ((1u << row) - 1));
+        const int pos = base[expert], at = (pos & 255) + rank;
+        if (rank == 0) {
+            start[pos >> 8] = at;
+            ptr[pos >> 8] = (unsigned long long) (p.cache_base + (p.slot_off ? p.slot_off[slot] : slot * p.blob));
+        }
+        dst[at] = row * KT + lane;
+        tok[at] = row;
     }
 }
+
+__launch_bounds__(32 * kWindow, 1)
+__global__ void route_plan_few(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ weights,
+                               int n_tok, ResidentPlanArgs p) {
+    pdl_wait();
+    pdl_launch_dependents();
+    const int lane = threadIdx.x, row = threadIdx.y;
+    const int expert = route_row(logits + row * kExperts, ids + row * KT, weights + row * KT, lane);
+    window_plan(lane, row, expert, n_tok * KT, p);
+}
+
 bool valid(const void* p, size_t bytes) {
     const auto address = reinterpret_cast<uintptr_t>(p);
     return p && address % 4 == 0 && bytes <= UINTPTR_MAX - address;
@@ -286,7 +300,7 @@ void native_router_plan(const float* logits, int32_t* ids, float* weights, int n
     const auto s = static_cast<cudaStream_t>(stream);
     if (n_tok == 1) {   // one warp, no block barrier: the same plan
         launch_pdl(route_plan1, dim3(1), dim3(32), 0, s, logits, ids, weights, plan);
-    } else if (n_tok * k <= 32) {   // every entry in one warp: one block barrier, the same plan
+    } else if (n_tok <= kWindow) {
         launch_pdl(route_plan_few, dim3(1), dim3(32, (unsigned) n_tok), 0, s, logits, ids, weights, n_tok, plan);
     } else {
         launch_pdl(route_plan, dim3(1), dim3(32, kRoutePlanMax / 32), 0, s, logits, ids, weights, n_tok, plan);

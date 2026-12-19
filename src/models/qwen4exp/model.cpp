@@ -250,7 +250,7 @@ model::Result QwenModel::plan(const model::LoadRequest& req, core::LoadPlan& rea
     if (!prompt_) granite::log::warn("granite qwen4exp", "prompts read a window at a time: %s", err.c_str());
     else
         for (int c = 0; c < cards_; ++c)
-            granite::log::info("granite qwen4exp", "the prompt path: chunks of %d rows, %.2f GiB on CUDA%d", kPromptChunk,
+            granite::log::info("granite qwen4exp", "the prompt path: chunks of %d rows, %.2f GiB on CUDA%d", prompt_capacity(cards_),
                                (double) prompt_bytes(*this, c, ctx_) / (double) kGiB, card_dev_[c]);
     for (uint64_t i = 0; i < n_sess; ++i) {
         std::unique_ptr<model::ModelSession> s = make_session(*this, err);
