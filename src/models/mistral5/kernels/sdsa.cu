@@ -232,21 +232,59 @@ __device__ __forceinline__ uint32_t order_key(float f) {
 // among the row's top_k is among the top_k of its own chunk, and the candidates stay in position order, so both ways give
 // the same keys in the same order.
 constexpr int kTopThreads = 512;
-constexpr int kTopChunkKeys = 32768;   // the keys of a chunk, at least
+constexpr int kTopChunkKeys = 16384;   // the keys of a chunk, at least
 constexpr int kTopMaxChunks = 64;
 
 struct TopShared {
     uint32_t hist[256];
     uint32_t prefix, want;
-    int warp_cnt[kTopThreads / 32];
-    int wt[kTopThreads / 32];
-    int base;
+    int warp_sum[kTopThreads / 32];
+    int cnt[kTopThreads];   // a round's (step, warp) counts in index order, then the sums of those before each
+    int total;
 };
+
+// The sum of `v` over the block's threads before this one.
+__device__ __forceinline__ int threads_before(TopShared& sm, int v) {
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    int s = v;
+#pragma unroll
+    for (int d = 1; d < 32; d <<= 1) {
+        const int o = __shfl_up_sync(0xffffffffu, s, d);
+        if (lane >= d) s += o;
+    }
+    if (lane == 31) sm.warp_sum[w] = s;
+    __syncthreads();
+    int before = s - v;
+    for (int j = 0; j < w; ++j) before += sm.warp_sum[j];
+    __syncthreads();
+    return before;
+}
+
+// A round of top_select: `bits` holds a flag per step of this thread's 32 elements. Leaves in sm.cnt, per (step, warp),
+// the flagged elements of the round before that step's warp in index order, and in sm.total all of them.
+__device__ __forceinline__ void flags_before(TopShared& sm, uint32_t bits) {
+    constexpr int W = kTopThreads / 32;
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
+    int mine = 0;
+    for (int j = 0; j < 32; ++j) {
+        const unsigned b = __ballot_sync(0xffffffffu, (bits >> j) & 1u);
+        if (lane == j) mine = __popc(b);
+    }
+    sm.cnt[lane * W + w] = mine;
+    __syncthreads();
+    const int v = sm.cnt[threadIdx.x];
+    const int before = threads_before(sm, v);
+    sm.cnt[threadIdx.x] = before;
+    if (threadIdx.x == kTopThreads - 1) sm.total = before + v;
+    __syncthreads();
+}
 
 // The `take` elements of the n that rank first (a larger key first, the lower index on a tie): out(rank, i) for each, ranks
 // in index order. elem(i, key) gives an element's key, or false for a hole.
 template <class Elem, class Out>
 __device__ __forceinline__ void top_select(TopShared& sm, int64_t n, uint32_t take, Elem elem, Out out) {
+    constexpr int W = kTopThreads / 32;
+    const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
     uint32_t pre = 0, mask = 0;
     uint32_t want = take;   // keys still to take at or below the prefix
     for (int shift = 24; shift >= 0; shift -= 8) {
@@ -257,13 +295,12 @@ __device__ __forceinline__ void top_select(TopShared& sm, int64_t n, uint32_t ta
             if (elem(i, k) && (k & mask) == pre) atomicAdd(&sm.hist[(k >> shift) & 255u], 1u);
         }
         __syncthreads();
-        if (threadIdx.x == 0) {
-            uint32_t acc = 0;
-            int d = 255;
-            for (; d > 0; --d) {
-                if (acc + sm.hist[d] >= want) break;
-                acc += sm.hist[d];
-            }
+        // the digit: the largest whose keys, with those of the digits above it, are `want` or more (else digit 0).
+        // Thread t holds digit 255 - t, so the threads before it hold the digits above.
+        const int d = 255 - (int) threadIdx.x;
+        const uint32_t h = d >= 0 ? sm.hist[d] : 0u;
+        const uint32_t acc = (uint32_t) threads_before(sm, (int) h);
+        if (d >= 0 && acc < want && (d == 0 || acc + h >= want)) {
             sm.prefix = pre | ((uint32_t) d << shift);
             sm.want = want - acc;
         }
@@ -273,42 +310,34 @@ __device__ __forceinline__ void top_select(TopShared& sm, int64_t n, uint32_t ta
         mask |= 255u << shift;
         __syncthreads();
     }
-    // pre: the threshold key; want: the ties to take (the lowest indices first)
+    // pre: the threshold key; want: the ties to take (the lowest indices first).  A round is 32 steps of the block's
+    // threads over the elements in index order: each thread flags what it keeps, and the flags before one give its rank.
     const uint32_t thr = pre;
-    if (threadIdx.x == 0) sm.base = 0;
-    __syncthreads();
-    int ties_taken = 0;   // block-uniform
-    for (int64_t c0 = 0; c0 < n; c0 += kTopThreads) {
-        const int64_t i = c0 + threadIdx.x;
-        uint32_t k = 0;
-        const bool valid = i < n && elem(i, k);
-        const bool above = valid && k > thr, tie = valid && k == thr;
-        // the ties before this one in the chunk
-        const unsigned tb = __ballot_sync(0xffffffffu, tie);
-        const int lane = threadIdx.x & 31, w = threadIdx.x >> 5;
-        if (lane == 0) sm.wt[w] = __popc(tb);
-        __syncthreads();
-        int before_t = 0, all_t = 0;
-        for (int j = 0; j < kTopThreads / 32; ++j) {
-            if (j < w) before_t += sm.wt[j];
-            all_t += sm.wt[j];
+    const unsigned lt = (1u << lane) - 1u;
+    int base = 0, ties_taken = 0;   // block-uniform
+    for (int64_t c0 = 0; c0 < n; c0 += 32 * kTopThreads) {
+        uint32_t keep = 0, tie = 0;
+        for (int j = 0; j < 32; ++j) {
+            const int64_t i = c0 + (int64_t) j * kTopThreads + threadIdx.x;
+            uint32_t k = 0;
+            const bool valid = i < n && elem(i, k);
+            keep |= (uint32_t) (valid && k > thr) << j;
+            tie |= (uint32_t) (valid && k == thr) << j;
         }
-        const unsigned lt = (1u << lane) - 1u;
-        const int my_t = ties_taken + before_t + __popc(tb & lt);
-        const bool keep = above || (tie && my_t < (int) want);
-        const unsigned kb = __ballot_sync(0xffffffffu, keep);
-        __syncthreads();
-        if (lane == 0) sm.warp_cnt[w] = __popc(kb);
-        __syncthreads();
-        int before = 0, total = 0;
-        for (int j = 0; j < kTopThreads / 32; ++j) {
-            if (j < w) before += sm.warp_cnt[j];
-            total += sm.warp_cnt[j];
+        flags_before(sm, tie);
+        const int ties = sm.total;
+        for (int j = 0; j < 32; ++j) {
+            const unsigned b = __ballot_sync(0xffffffffu, (tie >> j) & 1u);
+            if (((tie >> j) & 1u) && ties_taken + sm.cnt[j * W + w] + __popc(b & lt) < (int) want) keep |= 1u << j;
         }
-        if (keep) out(sm.base + before + __popc(kb & lt), i);
-        ties_taken += all_t;
         __syncthreads();
-        if (threadIdx.x == 0) sm.base += total;
+        flags_before(sm, keep);
+        for (int j = 0; j < 32; ++j) {
+            const unsigned b = __ballot_sync(0xffffffffu, (keep >> j) & 1u);
+            if ((keep >> j) & 1u) out(base + sm.cnt[j * W + w] + __popc(b & lt), c0 + (int64_t) j * kTopThreads + threadIdx.x);
+        }
+        base += sm.total;
+        ties_taken += ties;
         __syncthreads();
     }
 }
@@ -359,16 +388,11 @@ __global__ void __launch_bounds__(kTopThreads) idx_topk_merge_kernel(const int32
     if (n <= top_k) return;
     const int used = (int) ((n + chunk - 1) / chunk);
     const uint64_t* cr = cand + (size_t) r * chunks * top_k;
-    const int* nr = count + (size_t) r * chunks;
+    // a chunk holds top_k keys or more, so every chunk before the row's last gave top_k candidates
+    const int64_t cands = (int64_t) (used - 1) * top_k + count[(size_t) r * chunks + used - 1];
     __shared__ TopShared sm;
     top_select(
-        sm, (int64_t) used * top_k, (uint32_t) top_k,
-        [&](int64_t i, uint32_t& k) {
-            const int c = (int) (i / top_k), j = (int) (i - (int64_t) c * top_k);
-            if (j >= nr[c]) return false;
-            k = (uint32_t) (cr[i] >> 32);
-            return true;
-        },
+        sm, cands, (uint32_t) top_k, [&](int64_t i, uint32_t& k) { k = (uint32_t) (cr[i] >> 32); return true; },
         [&](int rank, int64_t i) { sel[(size_t) r * top_k + rank] = (int32_t) (cr[i] & 0xffffffffu); });
 }
 
@@ -806,16 +830,18 @@ static int multiprocessors() {
     return sms;
 }
 
-// The chunks a call's rows are split into: one when the rows already fill the card. Splitting is only chosen when the
-// call's blocks, rows times chunks, fit the card's multiprocessors, so the scratch below bounds every call.
-static int top_chunks(int rows, int64_t max_keys) {
+// The chunks a call's rows are split into: one when the rows already fill the card, or when a chunk would hold fewer
+// keys than a row selects. Splitting is only chosen when the call's blocks, rows times chunks, fit the card's
+// multiprocessors, so the scratch below bounds every call.
+static int top_chunks(int rows, int top_k, int64_t max_keys) {
+    if (2 * top_k > kTopChunkKeys) return 1;   // a chunk is half of kTopChunkKeys or more
     const int64_t by_keys = (max_keys + kTopChunkKeys - 1) / kTopChunkKeys;
     return (int) std::max<int64_t>(1, std::min<int64_t>({by_keys, multiprocessors() / std::max(rows, 1), kTopMaxChunks}));
 }
 
 size_t idx_topk_scratch_bytes(int rows, int top_k, int64_t max_keys) {
     const int64_t by_keys = std::min<int64_t>((max_keys + kTopChunkKeys - 1) / kTopChunkKeys, kTopMaxChunks);
-    if (by_keys < 2) return 0;   // any row count: a batch's segments, fewer rows each, split under its sizing
+    if (by_keys < 2 || 2 * top_k > kTopChunkKeys) return 0;   // any row count: a batch's segments, fewer rows each, split under its sizing
     const int64_t blocks = std::min<int64_t>(multiprocessors(), (int64_t) rows * by_keys);
     return (size_t) blocks * (top_k * sizeof(uint64_t) + sizeof(int)) + 256;
 }
@@ -824,7 +850,7 @@ void idx_topk(const float* scores, int64_t ld, const int32_t* pos, int rows, int
               void* scratch, void* stream) {
     if (rows <= 0 || max_keys <= top_k) return;
     const cudaStream_t st = (cudaStream_t) stream;
-    const int chunks = top_chunks(rows, max_keys);
+    const int chunks = top_chunks(rows, top_k, max_keys);
     if (chunks < 2) {
         bk::launch_pdl(idx_topk_kernel, dim3(rows), dim3(kTopThreads), 0, st, scores, ld, pos, top_k, sel);
     } else {
