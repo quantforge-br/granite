@@ -91,27 +91,32 @@ The weights take 19.4 GiB of the card. The n-gram table stays in RAM (10.7 GiB, 
 its mapping, 16 rows a token a layer. `--max-context` defaults to 8,192. With the int4 head an RTX 3090 that drives no
 display holds 262,144 tokens with `--spec 0`, and one that drives a desktop 253,952. With `head_i8`
 (0.2 GiB more) the full context needs 70 MiB more than an RTX 3090 leaves. The drafter takes 0.5 GiB of weights and its
-session's rings and scratch on the first card. The [prompt path](#prompts) takes 0.62 GiB of each card (0.77 with the
-drafter's tap) on one card, 0.52 and 0.45 on two. One RTX 3090 that drives no display holds 217,088 with `--spec 0` and
-151,552 with the drafter.
+session's rings and scratch on the first card. The loader sizes the [prompt path](#prompts) for the number of
+cards, context and drafter and reports the reservation separately for each device.
 
 ## Sparse KV offload
 
-The default `--kv int8` keeps K and V on the GPU. Use `--kv basinkv` to keep the same INT8 rows and FP16
-scales in pinned RAM. This native CUDA implementation of [BasinKV](https://github.com/zellige-ai/basinkv)
-uses the QSA indexer's selections in their original order. It needs no pack conversion or Python extension.
-It implements RAM offload only, without disk paging or further quantization.
+The default `--kv int8` keeps K and V on the GPU. With `--kv basinkv` each GPU keeps a prefix of up to
+65,536 tokens per sparse layer and backs the rest with pinned RAM. Granite's native CUDA implementation
+of [BasinKV](https://github.com/zellige-ai/basinkv) preserves the INT8 rows, FP16 scales, QSA selections
+and attention order. Both modes use the same pack. No disk paging or Python extension is involved.
 
-Each session on each card shares 32,768 four-token slots across the ten sparse layers. The GPU protects
-selected pages, evicts others with CLOCK and fetches missing pages over PCIe. Writes invalidate the
-affected slots, including partial pages rewritten after speculative decoding. Long prompts use smaller
-batches to bound the number of distinct pages.
+A window entirely in the prefix addresses GPU memory directly and has its own CUDA graph. An append
+across the boundary routes each row to its tier. For the suffix, four CLOCK banks share 131,072
+four-token slots across ten sparse layers per session and card. The page number modulo four selects
+the bank. All pages of one layer through 524,288 tokens fit even for disjoint selections. The GPU
+protects hits, assigns slots and fetches missing pages over PCIe before attention. Rewriting any part
+of a suffix page invalidates its slot, including after a speculative rejection.
 
-At 524,288 tokens the history takes 5,280 MiB of pinned RAM per session, split evenly across cards.
-The device cache including its page map takes 137.26 MiB on one card or 71.26 MiB per card on two,
-compared with 5,280 or 2,640 MiB respectively for resident K/V. The index and recurrent state stay on
-device. The n-gram table can use the freed space. PCIe transfers may reduce throughput, especially
-during long prefills. Session creation fails if the history cannot be pinned.
+| At 524,288 tokens | One GPU | Two GPUs, per GPU |
+|---|---:|---:|
+| Resident INT8 K/V | 5,280 MiB | 2,640 MiB |
+| BasinKV device cache including maps | 1,194.03 MiB | 600.03 MiB |
+| BasinKV pinned history | 4,620 MiB | 2,310 MiB |
+
+The index and recurrent state stay on device. The n-gram table can use freed VRAM, so check the
+load log for its actual split. PCIe transfers can reduce throughput for long prefixes. Session
+creation fails if the history cannot be pinned.
 
 ## Two cards
 
@@ -135,13 +140,16 @@ card's parts.
 ## Prompts
 
 In both prompt and decode, sparse attention ranks blocks of four cells. Short prefixes use a single
-radix selection per query. Longer prefixes first count score ranges across tiles and gather all blocks at
-or above the cutoff range in their original order. The exact selection uses the original FP32 scores
+radix selection per query. Longer prefixes count score ranges across tiles, using finer bins above 64.
+They gather every block at or above the cutoff range in its original order. The exact selection uses the original FP32 scores
 and the tail block's actual cell count. If the candidates exceed the buffer it reads the full row.
 Ties favor the earlier block. Short and long windows have separate graphs so a replay respects its bound.
 
-A prompt longer than a window is read in chunks of 2,048 rows, each through every layer at once on every card
-(`src/models/qwen4exp/prompt.cpp`, shared by the sessions); what is left over, at most 8 rows, runs as a window. The
+The [prompt path](../../src/models/qwen4exp/prompt.cpp) takes 2,048 rows at a time. On two GPUs it
+groups four complete text chunks into 8,192 rows. Images and tails use the basic chunk size. An
+ordinary text tail of up to eight rows runs as a decode window. The two slices share scratch in
+stream order. Each keeps the original eight-query tiles and the reduction split of a 1,024-row
+slice. Both devices finish reading the inputs before the exchange reuses that space. The
 hyper-connection reads keep the decode arithmetic (the encode bit for bit, the low-rank products on the f16 tensor cores
 from the exact E4M3 values); the dense int8-row matrices run on the int8 tensor cores against int8 activations a row,
 the BF16 matrices (router, indexer, n-gram value and key) as two BF16 terms of each FP32 activation; the Gated DeltaNet
@@ -153,8 +161,8 @@ selected 4-cell blocks, each block's keys and values expanded once for the eight
 not select it, so a row's softmax runs over its neighbours' stages and its bits depend on their selections. With two
 cards each card reads the hyper-connections of half the rows, from the n-gram embedding's layer on (the reads before it
 and the embedding take every row on both): a half's inputs cross to the other card before its mixer or FFN, and each
-card sends the other the parts of the other's rows and adds the other's parts of its own, in FP32. A chunk of 1,024 rows
-or more runs each half as two slices in row order, every slice read before any is mixed, so the copies run on a copy
+card sends the other the parts of the other's rows and adds the other's parts of its own, in FP32. With two cards, chunks of 1,024 rows
+or more run each half as two slices in row order, every slice read before any is mixed, so the copies run on a copy
 stream under the other slice's work. A row's hyper-connection arithmetic is the same wherever it runs: those bits are
 one card's reading every row in one call. The state a chunk leaves differs from the windows' only by those products'
 rounding: teacher-forced perplexity after a 4,500-token prompt read either way agrees within 0.2% (17,988 rows), and the
