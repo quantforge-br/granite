@@ -3,7 +3,8 @@
 // parity), the same with pair_send's LL words and a receiving kernel (ll_receive) in place of every other pair_sum, the
 // same from a CUDA graph replayed many times with an odd count of LL exchanges in it (the counts, and so the LL
 // buffers' parity, live on the cards), and one-sided exchanges of both kinds that must fall through and set the abort
-// word; pair_sum_half against the host's sum of the shares rounded to FP16. Then µs per exchange, launched and from a
+// word; pair_sum_half against the host's sum of the shares rounded to FP16, and pair_sum_half_local of the two shares on
+// one card against the same sum. Then µs per exchange, launched and from a
 // graph, per width. Exit 77 without two cards that pair_cards accepts.
 #include "granite/core/card_pair.hpp"
 #include "granite/kernels/pair_sum.hpp"
@@ -253,6 +254,26 @@ int main() {
         check(c, share, kRun, width_of, "launched run of FP16 shares", true);
     }
     if (!fails) std::printf("ok   %d exchanges of FP16 shares: both cards hold the host's sum of the rounded shares bit for bit\n", 2 * kRun);
+    // the same sum of two shares on one card
+    if (!fails) {
+        const int64_t n = kMaxN;
+        cudaSetDevice(0);
+        ok(cudaMemcpyAsync(c[0].y, share[0].data(), (size_t) n * 4, cudaMemcpyHostToDevice, c[0].s), "local upload");
+        ok(cudaMemcpyAsync(c[0].out, share[1].data(), (size_t) n * 4, cudaMemcpyHostToDevice, c[0].s), "local upload");
+        bk::pair_sum_half_local(c[0].y, c[0].out, n, c[0].s);
+        std::vector<float> got((size_t) n);
+        ok(cudaMemcpyAsync(got.data(), c[0].y, (size_t) n * 4, cudaMemcpyDeviceToHost, c[0].s), "local download");
+        ok(cudaStreamSynchronize(c[0].s), "local sum");
+        int64_t bad = -1;
+        for (int64_t i = 0; i < n && bad < 0; ++i) {
+            const float want = half_round(share[0][(size_t) i]) + half_round(share[1][(size_t) i]);
+            if (std::memcmp(&got[(size_t) i], &want, 4) != 0) bad = i;
+        }
+        if (bad >= 0) {
+            std::printf("FAIL pair_sum_half_local: element %lld\n", (long long) bad);
+            ++fails;
+        } else std::printf("ok   pair_sum_half_local: the sum of the rounded shares on one card, bit for bit\n");
+    }
 
     // a graph of a decode step's exchanges at one width, replayed: the counts and the parity carry across replays, the
     // LL buffers' too (23 LL exchanges a replay)

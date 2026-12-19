@@ -10,6 +10,8 @@
 // pair_sum_half: the same exchange with each share rounded to FP16 before the sum, so half the bytes cross the link.
 // Each card adds its own rounded share to the other's, the same two values on both.
 //
+// pair_sum_half_local: pair_sum_half's sum of two shares that one card holds, the same bits.
+//
 // pair_send: the card's share out to the other card as LL words (peer_exchange.hpp) and nothing else. The receiver
 // clears the consumed slots and counts the exchange. Both buffers must start at zero.
 #pragma once
@@ -38,6 +40,9 @@ void pair_sum(const PairSum& a, void* stream);
 /// pair_sum of the shares rounded to FP16 (the nearest; the finite range's ends for what lies past them): y the card's
 /// share in fp32 and the sum out, recv and peer_recv [n] FP16 values.
 void pair_sum_half(const PairSum& a, void* stream);
+/// y[i] = FP16(y[i]) + FP16(other[i]) for i < n (a multiple of 4), rounded as pair_sum_half rounds a share: what
+/// pair_sum_half leaves on both cards, of two shares on one.
+void pair_sum_half_local(float* y, const float* other, int64_t n, void* stream);
 /// The card's share out to the other card as LL words; `y` keeps the share (reads y, n, sent and peer_ll).
 void pair_send(const PairSum& a, void* stream);
 
