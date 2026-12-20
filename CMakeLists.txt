@@ -732,6 +732,7 @@ granite_gpu_test(NAME sampler_parity COMMAND sampler_parity --selftest)
 granite_gpu_test(NAME sampler_split_parity COMMAND sampler_parity --split)
 granite_gpu_test(NAME sampler_greedy_parity COMMAND sampler_parity --greedy)
 granite_gpu_test(NAME sampler_drawn_parity COMMAND sampler_parity --drawn)
+granite_gpu_test(NAME sampler_parts_parity COMMAND sampler_parity --parts)
 # a pick's log probability and the row's likeliest tokens (row_logprobs) against a double CPU reference
 add_executable(logprobs_parity tests/kernels/logprobs_parity.cpp)
 target_include_directories(logprobs_parity PRIVATE ${_gpu_include_directories})

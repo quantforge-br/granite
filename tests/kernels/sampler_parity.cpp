@@ -1316,18 +1316,164 @@ int greedy_parity(bool bench) {
     return bad;
 }
 
+// `--parts`: a row cut in two parts, each through sample_part, and sample_parts over their lists, against sample_tokens
+// over the whole row: the same picks and the same kept lists, bit for bit. Greedy rows and lists of 1 to 64 entries, with
+// exact ties, a wide tie and -inf runs, drawn drafts and draws at stated indices; the cut at half the vocabulary (two
+// cards' halves of a head), on a block's edge and anywhere. The second part's lists are made in place or apart and
+// copied in, as a second card's are.
+int parts_parity() {
+    using namespace granite::kernels;
+    int bad = 0, ncase = 0;
+    std::mt19937 rng(77);
+    cudaStream_t s = nullptr;
+    check(cudaStreamCreate(&s), "stream");
+    const int max_t = 16, NTOP = 8, Q = 16, max_lists = 64, max_nv = 262144;
+    float *d_l = nullptr, *d_qp = nullptr;
+    int *d_o[2] = {}, *d_top[2] = {}, *d_qi = nullptr, *d_d = nullptr, *d_at = nullptr;
+    int32_t *d_lists = nullptr, *d_own = nullptr;
+    check(cudaMalloc(&d_l, (size_t) max_t * max_nv * 4), "logits");
+    check(cudaMalloc(&d_qp, (size_t) max_t * Q * 4), "proposal");
+    check(cudaMalloc(&d_qi, (size_t) max_t * Q * 4), "proposal ids");
+    check(cudaMalloc(&d_d, (size_t) max_t * 4), "drafts");
+    check(cudaMalloc(&d_at, (size_t) max_t * 4), "draw_at");
+    check(cudaMalloc(&d_lists, (size_t) max_t * max_lists * kSamplerNarrowMax * 8), "lists");
+    check(cudaMalloc(&d_own, (size_t) max_t * max_lists * kSamplerNarrowMax * 8), "a part's lists");
+    for (int v = 0; v < 2; ++v) {
+        check(cudaMalloc(&d_o[v], (size_t) max_t * 4), "out");
+        check(cudaMalloc(&d_top[v], (size_t) max_t * NTOP * 4), "kept lists");
+    }
+    const int vocabs[] = {202048, 248320, 262144, 106299, 8193, 4097, 4096, 300, 20, 7};
+    for (int nv : vocabs) {
+        for (int c = 0; c < 48; ++c) {
+            const int T = 1 + (c * 7) % max_t;
+            std::normal_distribution<float> gauss(0.0f, c % 3 == 0 ? 1.0f : 4.0f);
+            std::vector<float> l((size_t) T * nv);
+            for (auto& x : l) x = gauss(rng);
+            if (c % 4 == 1) for (auto& x : l) x = std::round(x * 4.0f) / 4.0f;            // many exact ties
+            if (c % 7 == 2) for (size_t i = 0; i < l.size(); i += 3) l[i] = l[0];        // a wide tie
+            if (c % 9 == 4) for (size_t i = 0; i < l.size(); i += 5) l[i] = -std::numeric_limits<float>::infinity();
+            if (c % 11 == 6) std::fill(l.begin(), l.end(), -std::numeric_limits<float>::infinity());   // nothing to pick
+            SamplerParams p;
+            const int tk[] = {20, 64, 1, 5, 40, 63, 2, 20};
+            p.top_k = tk[c % 8];
+            p.top_p = (c % 5 == 0) ? 1.0f : (c % 5 == 3 ? 0.5f : 0.95f);
+            p.min_p = (c % 6 == 3) ? 0.05f : 0.0f;
+            p.temperature = (c % 4 == 2) ? 1.3f : 0.6f;
+            p.greedy = c % 5 == 4;
+            p.seed = 9000 + (uint64_t) c;
+            p.counter = (uint64_t) (rng() % 100000);
+            // the cut: the two cards' halves, a block's edge, anywhere; never more lists than a row's merge holds
+            int cut = nv / 2;
+            if (c % 3 == 1 && nv > 8192) cut = 4096 * (1 + (int) (rng() % (unsigned) ((nv - 1) / 4096)));
+            if (c % 3 == 2 && nv > 1) cut = 1 + (int) (rng() % (unsigned) (nv - 1));
+            if (cut >= nv) cut = nv / 2;
+            if (cut < 1) cut = 1;
+            if (nv == 7 && c % 3 == 0) cut = 3;
+            int nl0 = sampler_part_lists(cut), nl1 = sampler_part_lists(nv - cut);
+            if (nl0 + nl1 > max_lists) {
+                cut = 4096 * (nl0 - 1 > 0 ? nl0 - 1 : 1);
+                nl0 = sampler_part_lists(cut);
+                nl1 = sampler_part_lists(nv - cut);
+            }
+            const int rl = nl0 + nl1;
+            if (rl > max_lists || !sampler_parts_ok(p, nv)) {
+                ++bad;
+                std::printf("  FAIL nv %d case %d: %d lists a row, or the request cannot be read from parts\n", nv, c, rl);
+                continue;
+            }
+            const int k = sampler_part_entries(p, nv);
+            const bool drawn = !p.greedy && T > 1 && c % 4 == 3;
+            if (drawn) {   // rows t < T - 1 carry a draft drawn from a proposal over Q ids
+                std::vector<int> qi((size_t) T * Q), d((size_t) T);
+                std::vector<float> qp((size_t) T * Q);
+                for (int t = 0; t < T; ++t) {
+                    double sum = 0.0;
+                    for (int j = 0; j < Q; ++j) {
+                        int id;
+                        bool again;
+                        do {
+                            id = (int) (rng() % (unsigned) nv);
+                            again = false;
+                            for (int i = 0; i < j; ++i) again = again || qi[(size_t) t * Q + i] == id;
+                        } while (again && nv > Q);
+                        qi[(size_t) t * Q + j] = id;
+                        qp[(size_t) t * Q + j] = (float) (rng() % 1000 + 1);
+                        sum += qp[(size_t) t * Q + j];
+                    }
+                    for (int j = 0; j < Q; ++j) qp[(size_t) t * Q + j] = (float) (qp[(size_t) t * Q + j] / sum);
+                    d[(size_t) t] = qi[(size_t) t * Q + rng() % Q];
+                }
+                check(cudaMemcpy(d_qi, qi.data(), qi.size() * 4, cudaMemcpyHostToDevice), "proposal ids");
+                check(cudaMemcpy(d_qp, qp.data(), qp.size() * 4, cudaMemcpyHostToDevice), "proposal");
+                check(cudaMemcpy(d_d, d.data(), d.size() * 4, cudaMemcpyHostToDevice), "drafts");
+                p.q_ids = d_qi; p.q_p = d_qp; p.q_n = Q; p.drafts = d_d; p.n_drawn = T - 1;
+            }
+            if (c % 6 == 5) {   // the rows of a tree draw at their depths
+                std::vector<int> at((size_t) T);
+                for (auto& x : at) x = (int) (rng() % 6);
+                check(cudaMemcpy(d_at, at.data(), at.size() * 4, cudaMemcpyHostToDevice), "draw_at");
+                p.draw_at = d_at;
+            }
+            check(cudaMemcpy(d_l, l.data(), l.size() * 4, cudaMemcpyHostToDevice), "logits");
+            std::vector<int> o[2], top[2];
+            for (int v = 0; v < 2; ++v) {
+                check(cudaMemset(d_o[v], 0x7f, (size_t) max_t * 4), "out fill");
+                check(cudaMemset(d_top[v], 0x7f, (size_t) max_t * NTOP * 4), "kept lists fill");
+                SamplerParams pv = p;
+                if (!p.greedy) { pv.top_ids = d_top[v]; pv.n_top = NTOP; }
+                if (v == 0) {
+                    sample_tokens(d_l, T, nv, nullptr, 0, pv, d_o[v], s);
+                } else {
+                    check(cudaMemset(d_lists, 0x55, (size_t) max_t * max_lists * kSamplerNarrowMax * 8), "lists fill");
+                    sample_part(d_l, (size_t) nv, T, cut, 0, nv, pv, d_lists, rl, 0, s);
+                    if (c % 2 == 0) {
+                        sample_part(d_l + cut, (size_t) nv, T, nv - cut, cut, nv, pv, d_lists, rl, nl0, s);
+                    } else {   // a second card's lists: its own rows, then copied in after the first's
+                        sample_part(d_l + cut, (size_t) nv, T, nv - cut, cut, nv, pv, d_own, nl1, 0, s);
+                        check(cudaMemcpy2DAsync(d_lists + (size_t) nl0 * k * 2, (size_t) rl * k * 8, d_own, (size_t) nl1 * k * 8,
+                                                (size_t) nl1 * k * 8, (size_t) T, cudaMemcpyDeviceToDevice, s), "lists copy");
+                    }
+                    sample_parts(d_lists, rl, T, nv, pv, d_o[v], s);
+                }
+                check(cudaStreamSynchronize(s), "sync");
+                o[v].resize((size_t) T);
+                top[v].resize((size_t) T * NTOP);
+                check(cudaMemcpy(o[v].data(), d_o[v], (size_t) T * 4, cudaMemcpyDeviceToHost), "out");
+                check(cudaMemcpy(top[v].data(), d_top[v], top[v].size() * 4, cudaMemcpyDeviceToHost), "kept lists");
+            }
+            ++ncase;
+            if (o[1] != o[0] || top[1] != top[0]) {
+                ++bad;
+                std::printf("  FAIL nv %d case %d T %d top_k %d%s cut %d: the picks%s differ from the whole row's\n", nv, c, T, p.top_k,
+                            p.greedy ? " greedy" : drawn ? " drawn" : "", cut, top[1] != top[0] ? " or the kept lists" : "");
+            }
+        }
+    }
+    std::printf("parts: %d cases, %d failed\n", ncase, bad);
+    for (int v = 0; v < 2; ++v) { cudaFree(d_o[v]); cudaFree(d_top[v]); }
+    cudaFree(d_l); cudaFree(d_qp); cudaFree(d_qi); cudaFree(d_d); cudaFree(d_at); cudaFree(d_lists); cudaFree(d_own);
+    cudaStreamDestroy(s);
+    return bad;
+}
+
 int main(int argc, char** argv) {
-    bool selftest = false, bench = false, split = false, drawn = false, greedy = false;
+    bool selftest = false, bench = false, split = false, drawn = false, greedy = false, parts = false;
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) == "--selftest") selftest = true;
         else if (std::string(argv[i]) == "--bench") bench = true;
         else if (std::string(argv[i]) == "--split") split = true;
         else if (std::string(argv[i]) == "--drawn") drawn = true;
         else if (std::string(argv[i]) == "--greedy") greedy = true;
+        else if (std::string(argv[i]) == "--parts") parts = true;
         else {
-            std::fprintf(stderr, "usage: sampler_parity [--selftest] [--bench] [--split [--bench]] [--greedy [--bench]] [--drawn]\n");
+            std::fprintf(stderr, "usage: sampler_parity [--selftest] [--bench] [--split [--bench]] [--greedy [--bench]] [--drawn] [--parts]\n");
             return 2;
         }
+    }
+    if (parts) {
+        const int bad = parts_parity();
+        std::printf(bad ? "PARTS PARITY FAIL (%d)\n" : "PARTS PARITY OK\n", bad);
+        return bad ? 1 : 0;
     }
     if (greedy) {
         const int bad = greedy_parity(bench);

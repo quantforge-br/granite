@@ -80,6 +80,25 @@ void sample_tokens_split(int split, const float* logits, int n_tokens, int n_voc
                          int history_len, const SamplerParams& p, int* out, const int* query, int n_query, float* qprob,
                          void* stream);
 
+// A row whose logits lie in parts on more than one device (two cards that each hold part of the head): every part goes
+// through sample_part on its device, which keeps the first entries of each 4,096 of its logits, the parts' lists are
+// brought to one device and sample_parts picks from them.  The picks and the kept lists are sample_tokens' over the
+// whole row, bit for bit: the first entries of a row are among the first of its parts.  For a greedy request or a list
+// of kSamplerNarrowMax entries at most, with no penalty and no logit bias (sampler_parts_ok); every device array of
+// `p` (drawn drafts, draw_at, top_ids) is read by sample_parts alone.
+bool sampler_parts_ok(const SamplerParams& p, int n_vocab);
+// The entries a list holds, each a pair of int32 (the id, the value's bits), and the lists a part of `span` logits has.
+int sampler_part_entries(const SamplerParams& p, int n_vocab);
+int sampler_part_lists(int span);
+// `n_tokens` rows of `span` logits, `stride` floats apart (DEVICE), the tokens id0 .. id0 + span - 1 of `n_vocab`.  Row
+// t's lists go to lists[((t * row_lists + first) * entries + i) * 2], the part's sampler_part_lists(span) lists in
+// order: a row holds row_lists lists, every part's, and the parts fill them all.  One launch on `stream`.
+void sample_part(const float* logits, size_t stride, int n_tokens, int span, int id0, int n_vocab, const SamplerParams& p,
+                 int32_t* lists, int row_lists, int first, void* stream);
+// The rows' tokens from their lists (DEVICE, row_lists a row, at most 64).  One launch on `stream`.
+void sample_parts(const int32_t* lists, int row_lists, int n_tokens, int n_vocab, const SamplerParams& p, int* out,
+                  void* stream);
+
 // The wide path's buffers on `stream` (about 16 bytes per vocabulary entry plus the sort's), made now: false when the
 // memory cannot be had.  A request that samples a list longer than 64 entries reserves them before its first window.
 bool sampler_wide_reserve(int n_vocab, void* stream);

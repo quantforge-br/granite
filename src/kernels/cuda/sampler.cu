@@ -443,14 +443,18 @@ __device__ __forceinline__ void warp_merge_lists(const int2* lists, int nl, int 
 /// loads its 1,024 penalised logits once into registers (lane + 32 j: every load is one coalesced 128-byte line)
 /// and runs `k` warp-argmax rounds over them with the threshold of `sampler_one_block_kernel` - no shared memory
 /// and no block barrier per round.  Warp 0 then merges the four warp lists into the block's list in `cand`
-/// (row-major: row t, block b, entry i at `(t * n_blocks + b) * k + i`, as (id, value bits)).
+/// (row-major: row t, list b, entry i at `(t * row_lists + first + b) * k + i`, as (id, value bits)).
+/// The rows may be a part of the vocabulary's (`sample_part`): `span` logits a row, `stride` floats apart, which are
+/// the tokens id0 .. id0 + span - 1 of `n_vocab`; the whole row is span = stride = n_vocab at id0 = 0.  A list holds
+/// the tokens' own ids, so the lists of a row's parts merge as the lists of its blocks do.
 __global__ void __launch_bounds__(kSplitWarps * 32)
-sampler_split_part_kernel(const float* __restrict__ logits, int n_vocab, const int* __restrict__ history,
-                          int history_len, const SamplerParams p, int k, int n_blocks, int2* __restrict__ cand) {
+sampler_split_part_kernel(const float* __restrict__ logits, size_t stride, int span, int id0, int n_vocab,
+                          const int* __restrict__ history, int history_len, const SamplerParams p, int k, int row_lists,
+                          int first, int2* __restrict__ cand) {
     const int t = blockIdx.y;
-    const float* l = logits + (size_t) t * n_vocab;
+    const float* l = logits + (size_t) t * stride;
     const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
-    const int blo = (int) blockIdx.x * kSplitBlockSpan;
+    const int blo = (int) blockIdx.x * kSplitBlockSpan;   // within the part, as every index below until a list's ids
 
     const int* hrow = history ? history + (size_t) t * history_len : nullptr;
     int hlen = 0;
@@ -467,8 +471,8 @@ sampler_split_part_kernel(const float* __restrict__ logits, int n_vocab, const i
         for (int w = threadIdx.x; w < kSplitBlockSpan / 32; w += blockDim.x) bits[w] = 0u;
         __syncthreads();
         for (int i = threadIdx.x; i < hlen; i += blockDim.x) {
-            const int h = hrow[i];
-            if (h >= 0 && h < n_vocab && h >= blo && h - blo < kSplitBlockSpan)
+            const int h = hrow[i] - id0;
+            if (h >= 0 && h < span && h >= blo && h - blo < kSplitBlockSpan)
                 atomicOr(&bits[(h - blo) >> 5], 1u << ((h - blo) & 31));
         }
         __syncthreads();
@@ -481,14 +485,14 @@ sampler_split_part_kernel(const float* __restrict__ logits, int n_vocab, const i
 #pragma unroll
     for (int j = 0; j < kSplitPerLane; ++j) {
         const int v = lo + 32 * j + lane;
-        s[j] = v < n_vocab ? (p.logit_bias ? l[v] + p.logit_bias[v] : l[v]) : __int_as_float(0xff800000);
+        s[j] = v < span ? (p.logit_bias ? l[v] + p.logit_bias[id0 + v] : l[v]) : __int_as_float(0xff800000);
     }
     if (use_bits) {
 #pragma unroll
         for (int j = 0; j < kSplitPerLane; ++j) {
             const int v = lo + 32 * j + lane, b = v - blo;
-            if (v < n_vocab && (bits[b >> 5] & (1u << (b & 31))))
-                s[j] = apply_penalties(s[j], history_count(hrow, hlen, v), p);
+            if (v < span && (bits[b >> 5] & (1u << (b & 31))))
+                s[j] = apply_penalties(s[j], history_count(hrow, hlen, id0 + v), p);
         }
     }
 
@@ -511,14 +515,14 @@ sampler_split_part_kernel(const float* __restrict__ logits, int n_vocab, const i
         take_first(b0, i0, b1, i1);
         warp_first(b0, i0);
         if (i0 >= n_vocab) break;                // the same in every lane: nothing left in these 1,024 logits
-        if (lane == 0) wl[warp][i] = make_int2(i0, __float_as_int(b0));
+        if (lane == 0) wl[warp][i] = make_int2(id0 + i0, __float_as_int(b0));
         prev_v = b0;
         prev_i = i0;
     }
     for (int r = i + lane; r < k; r += 32) wl[warp][r] = make_int2(n_vocab, (int) 0xff800000u);   // sentinels
     __syncthreads();
     if (warp == 0) {
-        int2* dst = cand + ((size_t) t * n_blocks + blockIdx.x) * k;
+        int2* dst = cand + ((size_t) t * row_lists + first + blockIdx.x) * k;
         warp_merge_lists(&wl[0][0], kSplitWarps, kSelMax, k, n_vocab, [&](int r, float v, int id) {
             if (lane == 0) dst[r] = make_int2(id, __float_as_int(v));
         });
@@ -1086,6 +1090,22 @@ sampler_greedy_split_kernel(const float* __restrict__ logits, int n_vocab, const
     if (lane == 0) out[t] = best < n_vocab ? best : 0;
 }
 
+/// **THE GREEDY PICK FROM A ROW'S LISTS** (`sample_parts`): one warp a row takes the first of the lists' first
+/// entries, as the last block of `sampler_greedy_split_kernel` does of the blocks' candidates: the same token.
+__global__ void __launch_bounds__(32)
+sampler_greedy_lists_kernel(const int2* __restrict__ cand, int row_lists, int n_vocab, int* __restrict__ out) {
+    const int t = blockIdx.x, lane = (int) threadIdx.x;
+    const int2* src = cand + (size_t) t * row_lists;
+    float bv = __int_as_float(0xff800000);
+    int best = n_vocab;
+    for (int b = lane; b < row_lists; b += 32) {
+        const int2 c = src[b];
+        take_first(bv, best, __int_as_float(c.y), c.x);
+    }
+    warp_first(bv, best);
+    if (lane == 0) out[t] = best < n_vocab ? best : 0;
+}
+
 // A stream being captured into a graph must not reach `split_scratch` (cudaMalloc): it
 // gets the one-block kernel, which needs no memory of its own.  The legacy stream cannot be captured.
 bool stream_capturing(void* stream) {
@@ -1606,8 +1626,8 @@ void sample_tokens_impl(int split, const float* logits, int n_tokens, int n_voca
             sampler_fused_kernel<8, 16><<<grid, 512, 0, cs>>>(logits, n_vocab, history, history_len, p, k, n_blocks,
                                                               scratch, done, out, query, n_query, qprob);
         } else {
-            sampler_split_part_kernel<<<grid, kSplitWarps * 32, 0, cs>>>(logits, n_vocab, history, history_len, p, k,
-                                                                          n_blocks, scratch);
+            sampler_split_part_kernel<<<grid, kSplitWarps * 32, 0, cs>>>(logits, (size_t) n_vocab, n_vocab, 0, n_vocab,
+                                                                          history, history_len, p, k, n_blocks, 0, scratch);
             sampler_split_merge_kernel<<<(unsigned) n_tokens, 32, 0, cs>>>(scratch, n_blocks, n_vocab, p, k, out,
                                                                           query, n_query, qprob);
         }
@@ -1622,6 +1642,59 @@ void sample_tokens_impl(int split, const float* logits, int n_tokens, int n_voca
 
 }  // namespace
 
+bool sampler_parts_ok(const SamplerParams& p, int n_vocab) {
+    if (p.logit_bias != nullptr || p.penalty_last_n > 0) return false;
+    return p.greedy || p.temperature <= 0.0f || sampled_k(p.top_k, n_vocab) <= kSelMax;
+}
+int sampler_part_entries(const SamplerParams& p, int n_vocab) {
+    return p.greedy || p.temperature <= 0.0f ? 1 : sampled_k(p.top_k, n_vocab);
+}
+int sampler_part_lists(int span) { return (span + kSplitBlockSpan - 1) / kSplitBlockSpan; }
+void sample_part(const float* logits, size_t stride, int n_tokens, int span, int id0, int n_vocab, const SamplerParams& p,
+                 int32_t* lists, int row_lists, int first, void* stream) {
+    if (n_tokens <= 0 || span <= 0) return;
+    const int k = sampler_part_entries(p, n_vocab);
+    const int n_blocks = sampler_part_lists(span);
+    if (!sampler_parts_ok(p, n_vocab) || first < 0 || first + n_blocks > row_lists || id0 < 0 || id0 + span > n_vocab) {
+        granite::log::error("granite", "sample_part: a part of %d logits at %d of %d, lists %d + %d of %d, k %d", span, id0,
+                            n_vocab, first, n_blocks, row_lists, k);
+        std::exit(1);
+    }
+    SamplerParams q = p;   // the part reads no device array of the request's: its lists are the plain logits' firsts
+    q.drafts = nullptr;
+    q.q_ids = nullptr;
+    q.q_p = nullptr;
+    q.draw_at = nullptr;
+    q.top_ids = nullptr;
+    sampler_split_part_kernel<<<dim3((unsigned) n_blocks, (unsigned) n_tokens), kSplitWarps * 32, 0, (cudaStream_t) stream>>>(
+        logits, stride, span, id0, n_vocab, nullptr, 0, q, k, row_lists, first, reinterpret_cast<int2*>(lists));
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        granite::log::error("granite", "sample_part launch: %s", cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
+void sample_parts(const int32_t* lists, int row_lists, int n_tokens, int n_vocab, const SamplerParams& p, int* out,
+                  void* stream) {
+    if (n_tokens <= 0) return;
+    if (!sampler_parts_ok(p, n_vocab) || row_lists < 1 || row_lists > kSplitMaxBlocks) {
+        granite::log::error("granite", "sample_parts: %d lists a row (at most %d), a narrow list with no bias or penalty",
+                            row_lists, kSplitMaxBlocks);
+        std::exit(1);
+    }
+    const cudaStream_t cs = (cudaStream_t) stream;
+    const int2* cand = reinterpret_cast<const int2*>(lists);
+    if (p.greedy || p.temperature <= 0.0f)
+        sampler_greedy_lists_kernel<<<(unsigned) n_tokens, 32, 0, cs>>>(cand, row_lists, n_vocab, out);
+    else
+        sampler_split_merge_kernel<<<(unsigned) n_tokens, 32, 0, cs>>>(cand, row_lists, n_vocab, p,
+                                                                      sampled_k(p.top_k, n_vocab), out, nullptr, 0, nullptr);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        granite::log::error("granite", "sample_parts launch: %s", cudaGetErrorString(e));
+        std::exit(1);
+    }
+}
 void sample_tokens_probe(const float* logits, int n_tokens, int n_vocab, const int* history, int history_len,
                          const SamplerParams& p, int* out, const int* query, int n_query, float* qprob, void* stream) {
     sample_tokens_impl(kEngineSplit, logits, n_tokens, n_vocab, history, history_len, p, out, query, n_query, qprob,
