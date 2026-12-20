@@ -583,7 +583,11 @@ void test_sdsa(KvFmt fmt) {
                 sref.push_back(s);
                 sgot.push_back(sc[(size_t) r * lds + k]);
             }
-        expect(rel_err(std::vector<float>(sgot.begin(), sgot.end()), sref, 1e-1) < 1e-4, "idx_scores");
+        double score_abs = 0;
+        for (size_t i = 0; i < sref.size(); ++i) score_abs = std::max(score_abs, std::abs(sgot[i] - sref[i]));
+        const double score_rel = rel_err(std::vector<float>(sgot.begin(), sgot.end()), sref, 1e-1);
+        std::printf("idx_scores FP64: max abs %.8g, relative with floor 0.1 %.8g\n", score_abs, score_rel);
+        expect(score_rel < 1e-4, "idx_scores");
         {   // a row alone: the same bits
             float* d_one = zeros<float>((size_t) lds);
             bool same_s = true;
@@ -657,6 +661,14 @@ void test_sdsa(KvFmt fmt) {
             idx_scores(d_qf, d_qw, d_pos, P, ih, itop, c3, P, d_sc3, lds, nullptr);
             const auto sc3 = host(d_sc3, (size_t) P * lds);
             expect(sc3 == sc, "contiguous indexer cache");
+            for (int n : {1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 17}) {
+                const int r = P - n;
+                cudaMemset(d_sc3, 0, (size_t) n * lds * sizeof(float));
+                idx_scores(d_qf + (size_t) r * ih * kIdxDim, d_qw + (size_t) r * ih, d_pos + r, n,
+                           ih, itop, c3, P, d_sc3, lds, nullptr);
+                const auto tail = host(d_sc3, (size_t) n * lds);
+                expect(std::equal(tail.begin(), tail.end(), sc.begin() + (size_t) r * lds), "index window against prompt");
+            }
             cudaFree(d_sc3);
             cudaFree(idx_contig);
         }
@@ -765,19 +777,23 @@ void test_sdsa(KvFmt fmt) {
 // a row (`wide` rows fill any card, so those take the whole-row kernel).
 void test_topk_split() {
     const int top_k = 2048, wide = 512;
-    const int64_t LK = 200000;
+    const int64_t LK = 262144;
     struct Case {
         const char* name;
         int64_t n;
         int kind;
     };
     for (const Case cs : {Case{"random", 200000, 0}, Case{"ties", 150001, 1}, Case{"ties above the rest", 66000, 2},
-                          Case{"two chunks", 40000, 0}, Case{"one chunk", 20000, 0}}) {
+                          Case{"two chunks", 40000, 0}, Case{"one chunk", 15000, 0}, Case{"cut between buckets", 237471, 3},
+                          Case{"one bucket", 262144, 4}, Case{"tail", 2049, 0}}) {
         auto v = rnd((size_t) LK, -1, 1, 70 + cs.kind);
         if (cs.kind == 1)
             for (auto& x : v) x = std::floor(x * 8.f) / 8.f;
         if (cs.kind == 2)
             for (size_t i = 0; i < v.size(); i += 13) v[i] = 2.f;
+        if (cs.kind == 3)
+            for (size_t i = 0; i < v.size(); ++i) v[i] = i < top_k ? 1.f : -1.f;
+        if (cs.kind == 4) std::fill(v.begin(), v.end(), 1.f);
         float* d_s = dev(v);
         const std::vector<int32_t> p1(1, (int32_t) (cs.n - 1)), pw(wide, (int32_t) (cs.n - 1));
         int32_t *d_p1 = dev(p1), *d_pw = dev(pw);
