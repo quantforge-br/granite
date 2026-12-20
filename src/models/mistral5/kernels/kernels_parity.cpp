@@ -13,6 +13,7 @@
 //      host's dequantized IQ3_XXS rows, an entry alone against the same entry in its group (bitwise)
 #include "granite/models/mistral5/kernels.hpp"
 #include "granite/kernels/expert_plan.hpp"
+#include "granite/kernels/row_norm.hpp"
 #include "granite/kernels/native_mmvq.hpp"
 
 #define GGML_COMMON_DECL_CPP
@@ -37,6 +38,7 @@ namespace {
 using namespace granite::models::mistral5;
 
 int g_fail = 0;
+bool benchmarks = true;
 
 void expect(bool ok, const char* what) {
     if (!ok) {
@@ -105,6 +107,7 @@ float bf16(uint16_t b) {
 
 template <class F>
 double time_us(F&& f, int reps = 20) {
+    if (!benchmarks) return NAN;
     f();
     cudaDeviceSynchronize();
     const auto t0 = std::chrono::steady_clock::now();
@@ -114,6 +117,63 @@ double time_us(F&& f, int reps = 20) {
 }
 
 // ---- 1. the wide residual and the glue -------------------------------------------------------------------------------
+void test_norm_bf16() {
+    namespace bk = granite::kernels;
+    constexpr float eps = 1e-5f;
+    cudaStream_t st;
+    cudaStreamCreate(&st);
+    for (int n : {4, 768, 3072, 8192}) {
+        constexpr int rows = 17;
+        auto x = rnd(n * rows, -3.f, 3.f, 501);
+        auto w = rnd(n + 1, 0.5f, 1.5f, 502);
+        std::fill_n(x.begin(), n, 0.f);
+        auto* input = dev(x);
+        auto* weights = dev(w);
+        auto* tmp = zeros<float>(x.size());
+        auto *q = zeros<uint16_t>(x.size()), *ref = zeros<uint16_t>(x.size()), *one = zeros<uint16_t>(n);
+        auto unfused = [&](int count) {
+            bk::rms_norm_rows(input, weights + 1, count, n, eps, tmp, st);
+            bk::native_bf16_rows(tmp, ref, n * count, st);
+        };
+        auto fused = [&](int count) { bk::rms_norm_bf16(input, weights + 1, count, n, eps, q, st); };
+        unfused(rows);
+        fused(rows);
+        bk::rms_norm_bf16(input + n, weights + 1, 1, n, eps, one, st);
+        cudaStreamSynchronize(st);
+        const auto y = host(q, x.size()), single = host(one, n);
+        expect(y == host(ref, x.size()), "rms_norm_bf16 matches normalized then converted rows");
+        expect(std::equal(single.begin(), single.end(), y.begin() + n), "rms_norm_bf16 row independence");
+        double worst = 0, peak = 0;
+        for (int r = 0; r < rows; ++r) {
+            double ss = 0;
+            for (int i = r * n; i < (r + 1) * n; ++i) ss += double(x[i]) * x[i];
+            const double norm = 1.0 / std::sqrt(ss / n + eps);
+            for (int i = r * n; i < (r + 1) * n; ++i) {
+                const double z = double(x[i]) * norm * w[i % n + 1];
+                worst = std::max(worst, std::abs(z - bf16(y[i])));
+                peak = std::max(peak, std::abs(z));
+            }
+        }
+        std::printf("rms_norm_bf16 n=%d: max abs %.8g, relative to peak %.8g\n", n, worst, worst / peak);
+        expect(worst < 0.004 * peak, "rms_norm_bf16 against the host");
+        if (benchmarks && n == 768) {
+            for (int t = 0; t < 3; ++t) {
+                double separate = time_us([&] { unfused(1); }, 2048);
+                double together = time_us([&] { fused(1); }, 2048);
+                std::printf("bench rms_norm_bf16 n=768: separate %.3f us, fused %.3f us, %.2f GB/s\n",
+                            separate, together, 10.0 * n / together / 1e3);
+            }
+        }
+        cudaFree(input);
+        cudaFree(weights);
+        cudaFree(tmp);
+        cudaFree(q);
+        cudaFree(ref);
+        cudaFree(one);
+    }
+    cudaStreamDestroy(st);
+}
+
 void test_residual() {
     const int R = 5, W = 3072;
     const float eps = 1e-5f, mf = 0.1f;
@@ -544,6 +604,7 @@ void test_sdsa(KvFmt fmt) {
         float* d_o2 = zeros<float>((size_t) R * heads * D);
         sdsa_attend_rows(d_q, (int64_t) heads * D, d_qp, d_sel, R, heads, topk, scale, c, d_o2, nullptr);
         const auto o2 = host(d_o2, (size_t) R * heads * D);
+        cudaFree(d_o2);
         const double rerr = rel_err(o2, oref, 1.0);
         std::vector<double> ow(o.begin(), o.end());
         const double werr = rel_err(o2, ow, 1.0);
@@ -580,7 +641,11 @@ void test_sdsa(KvFmt fmt) {
                 sref.push_back(s);
                 sgot.push_back(sc[(size_t) r * lds + k]);
             }
-        expect(rel_err(std::vector<float>(sgot.begin(), sgot.end()), sref, 1e-1) < 1e-4, "idx_scores");
+        double score_abs = 0;
+        for (size_t i = 0; i < sref.size(); ++i) score_abs = std::max(score_abs, std::abs(sgot[i] - sref[i]));
+        const double score_rel = rel_err(std::vector<float>(sgot.begin(), sgot.end()), sref, 1e-1);
+        std::printf("idx_scores FP64: max abs %.8g, relative with floor 0.1 %.8g\n", score_abs, score_rel);
+        expect(score_rel < 1e-4, "idx_scores");
         {   // a row alone: the same bits
             float* d_one = zeros<float>((size_t) lds);
             bool same_s = true;
@@ -641,6 +706,30 @@ void test_sdsa(KvFmt fmt) {
             expect(same, "sdsa caches in one range");
             for (void* q : {(void*) range, (void*) d_o3, (void*) d_o4, (void*) d_o5, (void*) d_sc2}) cudaFree(q);
         }
+        // The production session keeps KV rows interleaved but stores indexer rows in a
+        // contiguous per-layer table. The explicit index stride must preserve the scores.
+        {
+            uint8_t* idx_contig = zeros<uint8_t>((size_t) P * kIdxRowBytes);
+            SdsaCache c3 = c;
+            c3.idx = idx_contig;
+            c3.cs = 8 * kv_row_bytes(fmt);
+            c3.idx_cs = kIdxRowBytes;
+            idx_prepare(d_iq, d_kw, kIdxDim + ih, d_kn, d_kb, 1e-6f, d_pos, P, ih, 0.125f, c3, d_qf, d_qw, nullptr);
+            float* d_sc3 = zeros<float>((size_t) P * lds);
+            idx_scores(d_qf, d_qw, d_pos, P, ih, itop, c3, P, d_sc3, lds, nullptr);
+            const auto sc3 = host(d_sc3, (size_t) P * lds);
+            expect(sc3 == sc, "contiguous indexer cache");
+            for (int n : {1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 17}) {
+                const int r = P - n;
+                cudaMemset(d_sc3, 0, (size_t) n * lds * sizeof(float));
+                idx_scores(d_qf + (size_t) r * ih * kIdxDim, d_qw + (size_t) r * ih, d_pos + r, n,
+                           ih, itop, c3, P, d_sc3, lds, nullptr);
+                const auto tail = host(d_sc3, (size_t) n * lds);
+                expect(std::equal(tail.begin(), tail.end(), sc.begin() + (size_t) r * lds), "index window against prompt");
+            }
+            cudaFree(d_sc3);
+            cudaFree(idx_contig);
+        }
         // microbench: 2,048 rows at the end of 16,384 keys
         const int64_t BK = 16384;
         const int BR = 2048;
@@ -656,6 +745,15 @@ void test_sdsa(KvFmt fmt) {
         void* b_top = zeros<uint8_t>(idx_topk_scratch_bytes(BR, 2048, BK));
         float *b_q = dev(rnd((size_t) BR * heads * D, -1, 1, 49)), *b_o = zeros<float>((size_t) BR * heads * D);
         void* b_scr = zeros<uint8_t>(attn_scratch_bytes(BR, heads, 2048, BK));
+        uint8_t* b_idx_strided = zeros<uint8_t>((size_t) BK * 5376);
+        SdsaCache b_old = bc;
+        b_old.idx = b_idx_strided;
+        b_old.cs = 5376;
+        SdsaCache b_contig = bc;
+        b_contig.idx_cs = kIdxRowBytes;
+        std::printf("bench idx_scores 2048 rows x 16384 keys, old stride 5376: %.0f us, contiguous: %.0f us\n",
+                    time_us([&] { idx_scores(b_qf, b_qw, d_bp, BR, ih, 2048, b_old, BK, b_sc, BK, nullptr); }, 3),
+                    time_us([&] { idx_scores(b_qf, b_qw, d_bp, BR, ih, 2048, b_contig, BK, b_sc, BK, nullptr); }, 3));
         std::printf("bench idx_scores 2048 rows x 16384 keys: %.0f us\n",
                     time_us([&] { idx_scores(b_qf, b_qw, d_bp, BR, ih, 2048, bc, BK, b_sc, BK, nullptr); }, 3));
         for (const int64_t PK : {16384, 65536}) {
@@ -695,7 +793,7 @@ void test_sdsa(KvFmt fmt) {
         }
         std::printf("bench sdsa_attend_rows 2048 rows x 2048 keys x 16 heads: %.0f us\n",
                     time_us([&] { sdsa_attend_rows(b_q, (int64_t) heads * D, d_bp, b_sel, BR, heads, 2048, scale, bc, b_o, nullptr); }, 3));
-        for (const int64_t LK : {16384, 65536}) {   // a decode window at a long context: its rows are the last positions
+        for (const int64_t LK : {16354, 61925, 121991, 237471}) {   // a decode window at a long context: its rows are the last positions
             const int jh = 4;
             SdsaCache lc;
             lc.kv = zeros<uint8_t>((size_t) LK * kv_row_bytes(KvFmt::Fp8));
@@ -725,7 +823,7 @@ void test_sdsa(KvFmt fmt) {
         }
         for (void* p : {(void*) d_kw, (void*) d_kn, (void*) d_kb, (void*) d_iq, (void*) d_qf, (void*) d_qw, (void*) d_sc,
                         (void*) d_isel, (void*) bc.kv, (void*) bc.idx, (void*) d_bp, (void*) b_qf, (void*) b_qw,
-                        (void*) b_sc, (void*) b_sel, b_top, (void*) b_q, (void*) b_o, b_scr})
+                        (void*) b_sc, (void*) b_sel, b_top, (void*) b_q, (void*) b_o, b_scr, (void*) b_idx_strided})
             cudaFree(p);
     }
     for (void* p : {(void*) c.kv, (void*) c.idx, (void*) d_kv, (void*) d_pos, (void*) d_q, (void*) d_qp, (void*) d_sel, scr,
@@ -737,19 +835,23 @@ void test_sdsa(KvFmt fmt) {
 // a row (`wide` rows fill any card, so those take the whole-row kernel).
 void test_topk_split() {
     const int top_k = 2048, wide = 512;
-    const int64_t LK = 200000;
+    const int64_t LK = 262144;
     struct Case {
         const char* name;
         int64_t n;
         int kind;
     };
     for (const Case cs : {Case{"random", 200000, 0}, Case{"ties", 150001, 1}, Case{"ties above the rest", 66000, 2},
-                          Case{"two chunks", 40000, 0}, Case{"one chunk", 20000, 0}}) {
+                          Case{"two chunks", 40000, 0}, Case{"one chunk", 15000, 0}, Case{"cut between buckets", 237471, 3},
+                          Case{"one bucket", 262144, 4}, Case{"tail", 2049, 0}}) {
         auto v = rnd((size_t) LK, -1, 1, 70 + cs.kind);
         if (cs.kind == 1)
             for (auto& x : v) x = std::floor(x * 8.f) / 8.f;
         if (cs.kind == 2)
             for (size_t i = 0; i < v.size(); i += 13) v[i] = 2.f;
+        if (cs.kind == 3)
+            for (size_t i = 0; i < v.size(); ++i) v[i] = i < top_k ? 1.f : -1.f;
+        if (cs.kind == 4) std::fill(v.begin(), v.end(), 1.f);
         float* d_s = dev(v);
         const std::vector<int32_t> p1(1, (int32_t) (cs.n - 1)), pw(wide, (int32_t) (cs.n - 1));
         int32_t *d_p1 = dev(p1), *d_pw = dev(pw);
@@ -1095,6 +1197,7 @@ void test_products() {
     expect(strided, "native_mxfp8_mmvq: the output stride");
     for (void* p : {(void*) d_w, (void*) d_x, (void*) d_q, (void*) d_y, (void*) d_one, (void*) d_part, (void*) d_wide}) cudaFree(p);
 
+    if (!benchmarks) { cudaStreamDestroy(st); return; }
     // a card's projections at a window's row and a prompt chunk's rows
     enum { kBf16, kMxfp8, kMxfp6 };
     struct Shape {
@@ -1264,6 +1367,7 @@ void test_experts() {
                 }
             }
         }
+        std::printf("expert_rows K=%d: max abs %.8g, relative to peak %.8g\n", NF, worst, worst / scale);
         expect(worst < 2e-3 * scale, "expert_rows against the host");
         // an entry alone: the bits it has in its group, at any place of a pass
         bool alone = true;
@@ -1288,6 +1392,7 @@ void test_experts() {
             cudaFree(const_cast<void*>(q));
         for (const auto q : ptr) cudaFree((void*) q);
     }
+    if (!benchmarks) { cudaFree(table); return; }
     // a card's half of 512 experts: a window's row (10 experts) and a prompt chunk's rows (10 experts each, a few
     // experts taking most rows)
     {
@@ -1346,7 +1451,9 @@ void test_experts() {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--check-only") == 0) benchmarks = false;
+    else if (argc != 1) return 2;
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) {
         std::printf("mistral5_kernels_parity: no GPU\n");
@@ -1354,6 +1461,7 @@ int main() {
     }
     try {
         test_residual();
+        test_norm_bf16();
         test_gdp();
         test_sdsa(KvFmt::Fp8);
         test_sdsa(KvFmt::Int8);

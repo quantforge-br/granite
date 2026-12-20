@@ -50,7 +50,7 @@ struct Card {
 };
 
 int64_t width_of(int k) {
-    static const int64_t ns[] = {kWidth, 4, 2 * kWidth, kWidth + 4, 8 * kWidth, 16 * kWidth, 3 * kWidth, 64 * kWidth, 1028};
+    static const int64_t ns[] = {kWidth, 4, 3072, 3840, 4096, 4100, 2 * kWidth, kWidth + 4, 8 * kWidth, 16 * kWidth, 3 * kWidth, 64 * kWidth, 1028};
     return ns[k % (int) (sizeof(ns) / sizeof(ns[0]))];
 }
 
@@ -198,7 +198,9 @@ void test_bits(Card (&c)[2], const granite::core::PairWords& w) {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    const bool checks_only = argc == 2 && std::strcmp(argv[1], "--check-only") == 0;
+    if (argc != 1 && !checks_only) return 2;
     int count = 0;
     if (cudaGetDeviceCount(&count) != cudaSuccess || count < 2) {
         std::printf("SKIP: needs two cards\n");
@@ -306,6 +308,7 @@ int main() {
     }
     if (!fails) std::printf("ok   %d graph replays of %d exchanges: the same sums every replay\n", kReplays, kGraph);
 
+    if (checks_only) return fails ? 1 : 0;
     // µs per exchange
     for (const int rows : {1, 4, 8, 16, 64}) {
         if (fails) break;
@@ -327,9 +330,8 @@ int main() {
                                   n * 4 / 1024.0, us, n * 4 / us / 1e3);
         }
     }
-    for (const int rows : {1, 64}) {
+    for (const int64_t n : {2048, 3072, 3840, 4096, 64 * kWidth}) {
         if (fails) break;
-        const int64_t n = (int64_t) rows * kWidth;
         const int iters = 2000;
         for (int warm = 0; warm < 2; ++warm) {
             const auto t0 = std::chrono::steady_clock::now();
@@ -343,7 +345,7 @@ int main() {
                 ok(cudaStreamSynchronize(c[d].s), "bench");
             }
             const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / iters;
-            if (warm) std::printf("bench rows %2d as FP16 (%6.1f KiB a card): %6.2f us per exchange launched\n", rows, n * 2 / 1024.0, us);
+            if (warm) std::printf("bench %6lld values as FP16 (%6.1f KiB a card): %6.2f us per exchange launched\n", (long long) n, n * 2 / 1024.0, us);
         }
     }
     {

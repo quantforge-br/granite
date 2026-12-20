@@ -148,18 +148,18 @@ __global__ void idx_prepare_kernel(const float* __restrict__ q, const float* __r
 // tile and the head sum the same two additions, so a row's scores do not depend on the rows beside it.
 constexpr int kIdxHeads = 4;
 constexpr int kScoreWarps = 8;
-template <int CT>
+template <int CT, bool SINGLE = false>
 __global__ void __launch_bounds__(kScoreWarps * 32) idx_scores_kernel(const float* __restrict__ qf, const float* __restrict__ qw,
                                                                       const int32_t* __restrict__ pos, int rows, int top_k,
                                                                       const uint8_t* __restrict__ idx, int64_t cs,
                                                                       float* __restrict__ scores, int64_t ld) {
     bk::pdl_wait();
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
-    const int r0 = blockIdx.y * 2 * CT;
+    const int r0 = SINGLE ? 0 : blockIdx.y * 2 * CT;
     const int64_t key0 = ((int64_t) blockIdx.x * kScoreWarps + warp) * 16;
     int64_t most = 0;   // the most keys a scored row of the block has
 #pragma unroll
-    for (int i = 0; i < 2 * CT; ++i) {
+    for (int i = 0; i < (SINGLE ? 1 : 2 * CT); ++i) {
         const int64_t n = r0 + i < rows ? (int64_t) pos[r0 + i] + 1 : 0;
         if (n > top_k && n > most) most = n;
     }
@@ -189,9 +189,9 @@ __global__ void __launch_bounds__(kScoreWarps * 32) idx_scores_kernel(const floa
         for (int ct = 0; ct < CT; ++ct) {
             if (ct > 0 && r0 + 2 * ct >= rows) break;   // block-uniform: the tiles past the call's rows
             // column g of the tile: row g / 4 of its two, head g % 4
-            const int r = r0 + 2 * ct + (g >> 2);
+            const int r = SINGLE ? 0 : r0 + 2 * ct + (g >> 2);
             float4 v0 = make_float4(0.f, 0.f, 0.f, 0.f), v1 = v0;
-            if (r < rows) {
+            if (SINGLE || r < rows) {
                 const float* q = qf + ((size_t) r * kIdxHeads + (g & 3)) * kIdxDim + at;
                 v0 = __ldg(reinterpret_cast<const float4*>(q));
                 v1 = __ldg(reinterpret_cast<const float4*>(q + 16));
@@ -206,15 +206,15 @@ __global__ void __launch_bounds__(kScoreWarps * 32) idx_scores_kernel(const floa
 #pragma unroll
     for (int ct = 0; ct < CT; ++ct) {
         if (ct > 0 && r0 + 2 * ct >= rows) break;   // block-uniform
-        const int r = r0 + 2 * ct + (t >> 1), h = 2 * (t & 1);
-        const bool live = r < rows && (int64_t) pos[r < rows ? r : 0] + 1 > top_k;
+        const int r = SINGLE ? 0 : r0 + 2 * ct + (t >> 1), h = 2 * (t & 1);
+        const bool live = SINGLE || (r < rows && (int64_t) pos[r < rows ? r : 0] + 1 > top_k);
         const int64_t n = live ? (int64_t) pos[r] + 1 : 0;
         const float w0 = live ? qw[(size_t) r * kIdxHeads + h] : 0.f, w1 = live ? qw[(size_t) r * kIdxHeads + h + 1] : 0.f;
         float va = __fadd_rn(__fmul_rn(w0, fmaxf(acc[ct][0], 0.f)), __fmul_rn(w1, fmaxf(acc[ct][1], 0.f)));
         float vb = __fadd_rn(__fmul_rn(w0, fmaxf(acc[ct][2], 0.f)), __fmul_rn(w1, fmaxf(acc[ct][3], 0.f)));
         va = __fadd_rn(va, __shfl_xor_sync(0xffffffffu, va, 1));
         vb = __fadd_rn(vb, __shfl_xor_sync(0xffffffffu, vb, 1));
-        if (t & 1) continue;
+        if (SINGLE ? t != 0 : (t & 1)) continue;
         if (key0 + g < n) scores[(size_t) r * ld + key0 + g] = __fmul_rn(va, ksa);
         if (key0 + g + 8 < n) scores[(size_t) r * ld + key0 + g + 8] = __fmul_rn(vb, ksb);
     }
@@ -302,11 +302,13 @@ __device__ __forceinline__ void top_select(TopShared& sm, int64_t n, uint32_t ta
         const uint32_t acc = (uint32_t) threads_before(sm, (int) h);
         if (d >= 0 && acc < want && (d == 0 || acc + h >= want)) {
             sm.prefix = pre | ((uint32_t) d << shift);
-            sm.want = want - acc;
+            // A full bucket leaves no ties to break. Its prefix is already an inclusive lower bound.
+            sm.want = acc + h == want ? 0 : want - acc;
         }
         __syncthreads();
         pre = sm.prefix;
         want = sm.want;
+        if (want == 0) break;
         mask |= 255u << shift;
         __syncthreads();
     }
@@ -321,16 +323,19 @@ __device__ __forceinline__ void top_select(TopShared& sm, int64_t n, uint32_t ta
             const int64_t i = c0 + (int64_t) j * kTopThreads + threadIdx.x;
             uint32_t k = 0;
             const bool valid = i < n && elem(i, k);
-            keep |= (uint32_t) (valid && k > thr) << j;
+            keep |= (uint32_t) (valid && (want ? k > thr : k >= thr)) << j;
             tie |= (uint32_t) (valid && k == thr) << j;
         }
-        flags_before(sm, tie);
-        const int ties = sm.total;
-        for (int j = 0; j < 32; ++j) {
-            const unsigned b = __ballot_sync(0xffffffffu, (tie >> j) & 1u);
-            if (((tie >> j) & 1u) && ties_taken + sm.cnt[j * W + w] + __popc(b & lt) < (int) want) keep |= 1u << j;
+        int ties = 0;
+        if (want) {
+            flags_before(sm, tie);
+            ties = sm.total;
+            for (int j = 0; j < 32; ++j) {
+                const unsigned b = __ballot_sync(0xffffffffu, (tie >> j) & 1u);
+                if (((tie >> j) & 1u) && ties_taken + sm.cnt[j * W + w] + __popc(b & lt) < (int) want) keep |= 1u << j;
+            }
+            __syncthreads();
         }
-        __syncthreads();
         flags_before(sm, keep);
         for (int j = 0; j < 32; ++j) {
             const unsigned b = __ballot_sync(0xffffffffu, (keep >> j) & 1u);
@@ -809,13 +814,17 @@ void idx_scores(const float* qf, const float* qw, const int32_t* pos, int rows, 
                 int64_t max_keys, float* scores, int64_t ld, void* stream) {
     if (rows <= 0 || max_keys <= top_k) return;
     if (heads != kIdxHeads) throw std::runtime_error("mistral5 idx_scores: the indexer has 4 heads");
-    const int tiles = rows <= 2 ? 1 : 8;
+    const int tiles = rows <= 8 ? (rows + 1) / 2 : 8;
     const dim3 grid((unsigned) ((max_keys + 16 * kScoreWarps - 1) / (16 * kScoreWarps)), (unsigned) ((rows + 2 * tiles - 1) / (2 * tiles)));
     const auto launch = [&](auto kernel) {
         bk::launch_pdl(kernel, grid, dim3(kScoreWarps * 32), 0, (cudaStream_t) stream, qf, qw, pos, rows, top_k, c.idx,
                        idx_stride(c), scores, ld);
     };
-    if (tiles == 1) launch(idx_scores_kernel<1>);
+    if (rows == 1) launch(idx_scores_kernel<1, true>);
+    else if (tiles == 1) launch(idx_scores_kernel<1>);
+    else if (tiles == 2) launch(idx_scores_kernel<2>);
+    else if (tiles == 3) launch(idx_scores_kernel<3>);
+    else if (tiles == 4) launch(idx_scores_kernel<4>);
     else launch(idx_scores_kernel<8>);
     check("idx_scores");
 }

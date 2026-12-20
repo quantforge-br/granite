@@ -33,18 +33,18 @@ __device__ __forceinline__ void send_range(const PairSum& a, int64_t lo, int64_t
     const float4* const y = reinterpret_cast<const float4*>(a.y);
     if constexpr (HALF) {
         uint2* const to = reinterpret_cast<uint2*>(a.peer_recv);
-        for (int64_t i = lo + threadIdx.x; i < hi; i += kThreads) {
+        for (int64_t i = lo + threadIdx.x; i < hi; i += blockDim.x) {
             const float4 v = y[i];
             to[i] = make_uint2(half_bits(v.x) | half_bits(v.y) << 16, half_bits(v.z) | half_bits(v.w) << 16);
         }
     } else {
         float4* const to = reinterpret_cast<float4*>(a.peer_recv);
-        for (int64_t i = lo + threadIdx.x; i < hi; i += kThreads) to[i] = y[i];
+        for (int64_t i = lo + threadIdx.x; i < hi; i += blockDim.x) to[i] = y[i];
     }
 }
 
 // Block b: its float4 range of the share out to the other card, then, once the other card's share is in, the sum.
-template <bool HALF>
+template <bool HALF, bool SINGLE = false>
 __device__ void pair_sum_stage(const PairSum& a, int b, int blocks) {
     __shared__ uint32_t want;
     int64_t lo, hi;
@@ -55,19 +55,25 @@ __device__ void pair_sum_stage(const PairSum& a, int b, int blocks) {
     send_range<HALF>(a, lo, hi);
     __syncthreads();
     if (threadIdx.x == 0) {
-        __threadfence_system();   // the block's part is out before it counts
-        if (atomicAdd(a.arrivals, 1u) == (uint32_t) blocks - 1) {
-            __threadfence_system();
-            *a.arrivals = 0;
+        // A single block has already published all its stores to the signalling thread at the barrier.
+        if constexpr (SINGLE) {
             *a.sent = want;
             st_release_sys(a.x.peer_box, want);
+        } else {
+            __threadfence_system();   // the block's part is out before it counts
+            if (atomicAdd(a.arrivals, 1u) == (uint32_t) blocks - 1) {
+                __threadfence_system();
+                *a.arrivals = 0;
+                *a.sent = want;
+                st_release_sys(a.x.peer_box, want);
+            }
         }
         exchange_wait(a.x, want);
     }
     __syncthreads();
     if constexpr (HALF) {
         const uint2* const r = reinterpret_cast<const uint2*>(a.recv);
-        for (int64_t i = lo + threadIdx.x; i < hi; i += kThreads) {
+        for (int64_t i = lo + threadIdx.x; i < hi; i += blockDim.x) {
             float4 v = y[i];
             const uint2 w = __ldcg(r + i);   // written over the link: read past L1
             v.x = half_value(half_bits(v.x)) + half_value(w.x & 0xffffu);
@@ -78,7 +84,7 @@ __device__ void pair_sum_stage(const PairSum& a, int b, int blocks) {
         }
     } else {
         const float4* const r = reinterpret_cast<const float4*>(a.recv);
-        for (int64_t i = lo + threadIdx.x; i < hi; i += kThreads) {
+        for (int64_t i = lo + threadIdx.x; i < hi; i += blockDim.x) {
             float4 v = y[i];
             const float4 w = __ldcg(r + i);   // written over the link: read past L1
             v.x += w.x;
@@ -88,6 +94,10 @@ __device__ void pair_sum_stage(const PairSum& a, int b, int blocks) {
             y[i] = v;
         }
     }
+}
+
+__global__ void __launch_bounds__(1024) pair_half_row_kernel(PairSum a) {
+    pair_sum_stage<true, true>(a, 0, 1);
 }
 
 template <bool HALF>
@@ -133,7 +143,8 @@ void pair_sum(const PairSum& a, void* stream) {
 }
 
 void pair_sum_half(const PairSum& a, void* stream) {
-    pair_sum_kernel<true><<<blocks_of(a.n), kThreads, 0, (cudaStream_t) stream>>>(a);
+    if (a.n <= 4096) pair_half_row_kernel<<<1, 1024, 0, (cudaStream_t) stream>>>(a);
+    else pair_sum_kernel<true><<<blocks_of(a.n), kThreads, 0, (cudaStream_t) stream>>>(a);
 }
 
 void pair_sum_half_local(float* y, const float* other, int64_t n, void* stream) {
