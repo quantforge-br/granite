@@ -13,6 +13,7 @@
 //      host's dequantized IQ3_XXS rows, an entry alone against the same entry in its group (bitwise)
 #include "granite/models/mistral5/kernels.hpp"
 #include "granite/kernels/expert_plan.hpp"
+#include "granite/kernels/row_norm.hpp"
 #include "granite/kernels/native_mmvq.hpp"
 
 #define GGML_COMMON_DECL_CPP
@@ -116,6 +117,63 @@ double time_us(F&& f, int reps = 20) {
 }
 
 // ---- 1. the wide residual and the glue -------------------------------------------------------------------------------
+void test_norm_bf16() {
+    namespace bk = granite::kernels;
+    constexpr float eps = 1e-5f;
+    cudaStream_t st;
+    cudaStreamCreate(&st);
+    for (int n : {4, 768, 3072, 8192}) {
+        constexpr int rows = 17;
+        auto x = rnd(n * rows, -3.f, 3.f, 501);
+        auto w = rnd(n + 1, 0.5f, 1.5f, 502);
+        std::fill_n(x.begin(), n, 0.f);
+        auto* input = dev(x);
+        auto* weights = dev(w);
+        auto* tmp = zeros<float>(x.size());
+        auto *q = zeros<uint16_t>(x.size()), *ref = zeros<uint16_t>(x.size()), *one = zeros<uint16_t>(n);
+        auto unfused = [&](int count) {
+            bk::rms_norm_rows(input, weights + 1, count, n, eps, tmp, st);
+            bk::native_bf16_rows(tmp, ref, n * count, st);
+        };
+        auto fused = [&](int count) { bk::rms_norm_bf16(input, weights + 1, count, n, eps, q, st); };
+        unfused(rows);
+        fused(rows);
+        bk::rms_norm_bf16(input + n, weights + 1, 1, n, eps, one, st);
+        cudaStreamSynchronize(st);
+        const auto y = host(q, x.size()), single = host(one, n);
+        expect(y == host(ref, x.size()), "rms_norm_bf16 matches normalized then converted rows");
+        expect(std::equal(single.begin(), single.end(), y.begin() + n), "rms_norm_bf16 row independence");
+        double worst = 0, peak = 0;
+        for (int r = 0; r < rows; ++r) {
+            double ss = 0;
+            for (int i = r * n; i < (r + 1) * n; ++i) ss += double(x[i]) * x[i];
+            const double norm = 1.0 / std::sqrt(ss / n + eps);
+            for (int i = r * n; i < (r + 1) * n; ++i) {
+                const double z = double(x[i]) * norm * w[i % n + 1];
+                worst = std::max(worst, std::abs(z - bf16(y[i])));
+                peak = std::max(peak, std::abs(z));
+            }
+        }
+        std::printf("rms_norm_bf16 n=%d: max abs %.8g, relative to peak %.8g\n", n, worst, worst / peak);
+        expect(worst < 0.004 * peak, "rms_norm_bf16 against the host");
+        if (benchmarks && n == 768) {
+            for (int t = 0; t < 3; ++t) {
+                double separate = time_us([&] { unfused(1); }, 2048);
+                double together = time_us([&] { fused(1); }, 2048);
+                std::printf("bench rms_norm_bf16 n=768: separate %.3f us, fused %.3f us, %.2f GB/s\n",
+                            separate, together, 10.0 * n / together / 1e3);
+            }
+        }
+        cudaFree(input);
+        cudaFree(weights);
+        cudaFree(tmp);
+        cudaFree(q);
+        cudaFree(ref);
+        cudaFree(one);
+    }
+    cudaStreamDestroy(st);
+}
+
 void test_residual() {
     const int R = 5, W = 3072;
     const float eps = 1e-5f, mf = 0.1f;
@@ -1403,6 +1461,7 @@ int main(int argc, char** argv) {
     }
     try {
         test_residual();
+        test_norm_bf16();
         test_gdp();
         test_sdsa(KvFmt::Fp8);
         test_sdsa(KvFmt::Int8);

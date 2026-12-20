@@ -99,7 +99,7 @@ struct Lane {
     Experts ex;
     float *streams,*xa,*upd,*routed,*ff,*proj,*conv,*ab,*go;
     uint16_t *xab,*xrb,*xfb,*ffb,*hnb,*gnb;   // the products' activations their producers leave as BF16
-    float *states,*cst,*held,*kw,*xln,*iq,*qf,*qw,*scores,*att,*rw,*rlog,*latn,*logits;
+    float *states,*cst,*held,*kw,*xln,*iq,*qf,*qw,*scores,*att,*rw,*rlog,*logits;
     float* recv[2];   // the other card's parts as FP16, by the exchange's parity
     int *sel,*tokens,*pos;
     std::vector<SdsaCache> caches;
@@ -226,8 +226,8 @@ class Session final:public model::ModelSession {
         mark(l,kExperts);
     }
     void finish(Lane& l,const MoeWeights& w,int n) {
-        bk::rms_norm_rows(latent(l,n),w.lat_norm,n,L,g.rms_eps,l.latn,l.st);
-        bf(l.st,w.lat_up,b16(l,l.latn,(int64_t)n*L),n,l.routed);
+        bk::rms_norm_bf16(latent(l,n),w.lat_norm,n,L,g.rms_eps,l.xb,l.st);
+        bf(l.st,w.lat_up,l.xb,n,l.routed);
         mark(l,kCombine);
     }
     void mlp(Lane& l,const Mx& up,const Mx& down,int n) {
@@ -390,7 +390,7 @@ public:
             l.xab=l.halves(E);l.xrb=l.halves(E);l.xfb=l.halves(E);l.hnb=l.halves(E);
             l.ffb=l.halves(ffw);l.gnb=l.halves(gs.out_cols());
             l.kw=l.rows(144);l.xln=l.rows(E);l.iq=l.rows(512);l.qf=l.rows(512);l.qw=l.rows(4);l.scores=l.rows((int)std::min(m.ctx_,kScoreKeys));
-            l.att=l.rows(nh*g.head_dim);l.rw=l.rows(K);l.rlog=l.rows(NE);l.latn=l.rows(L);
+            l.att=l.rows(nh*g.head_dim);l.rw=l.rows(K);l.rlog=l.rows(NE);
             for(auto& r:l.recv) r=(float*)l.halves(E+L);
             l.sel=(int*)c.alloc((size_t)kChunk*g.top_k*4);l.tokens=(int*)c.alloc(kChunk*4);l.pos=(int*)c.alloc(kChunk*4);
             l.top_scr=c.alloc(idx_topk_scratch_bytes(kChunk,g.top_k,m.ctx_));

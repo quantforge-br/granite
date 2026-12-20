@@ -5,7 +5,9 @@
 
 #include "granite/kernels/mhc.hpp"
 
+#include <cuda_bf16.h>
 #include <cuda_runtime.h>
+#include <type_traits>
 
 #include <stdexcept>
 
@@ -23,8 +25,9 @@ __device__ __forceinline__ float warp_sum(float v) {
 
 // Stage: normalise the row held in v (this thread's float4 columns threadIdx.x + c*kThreads) and write it. The sum
 // of squares runs warp then block in a fixed order.
+template <class T>
 __device__ __forceinline__ void rms_scale_store(float4 (&v)[kMaxVec], int n, const float* __restrict__ w, float eps,
-                                                float* __restrict__ out, float* red) {
+                                                T* __restrict__ out, float* red) {
     const int n4 = n >> 2;
     float ss = 0.f;
 #pragma unroll
@@ -49,15 +52,24 @@ __device__ __forceinline__ void rms_scale_store(float4 (&v)[kMaxVec], int n, con
         if (i < n4) {
             // the weight row has no 16-byte alignment guarantee
             const float4 wv = make_float4(w[4 * i], w[4 * i + 1], w[4 * i + 2], w[4 * i + 3]);
-            reinterpret_cast<float4*>(out)[i] =
+            const float4 y =
                 make_float4(v[c].x * scale * wv.x, v[c].y * scale * wv.y, v[c].z * scale * wv.z, v[c].w * scale * wv.w);
+            if constexpr (std::is_same_v<T, float>) {
+                reinterpret_cast<float4*>(out)[i] = y;
+            } else {
+                out[4 * i] = __bfloat16_as_ushort(__float2bfloat16_rn(y.x));
+                out[4 * i + 1] = __bfloat16_as_ushort(__float2bfloat16_rn(y.y));
+                out[4 * i + 2] = __bfloat16_as_ushort(__float2bfloat16_rn(y.z));
+                out[4 * i + 3] = __bfloat16_as_ushort(__float2bfloat16_rn(y.w));
+            }
         }
     }
 }
 
+template <class T>
 __global__ void __launch_bounds__(kThreads)
 rms_norm_rows_kernel(const float* __restrict__ x, const float* __restrict__ w, int n, float eps,
-                     float* __restrict__ out) {
+                     T* __restrict__ out) {
     __shared__ float red[kThreads / 32];
     const int n4 = n >> 2;
     const float4* xr = reinterpret_cast<const float4*>(x + (size_t) blockIdx.x * n);
@@ -160,6 +172,12 @@ void check_geometry(int n) {
 }  // namespace
 
 void rms_norm_rows(const float* x, const float* w, int n_tokens, int n, float eps, float* out, void* stream) {
+    check_geometry(n);
+    rms_norm_rows_kernel<<<n_tokens, kThreads, 0, (cudaStream_t) stream>>>(x, w, n, eps, out);
+    if (!stream) cudaStreamSynchronize(nullptr);
+}
+
+void rms_norm_bf16(const float* x, const float* w, int n_tokens, int n, float eps, uint16_t* out, void* stream) {
     check_geometry(n);
     rms_norm_rows_kernel<<<n_tokens, kThreads, 0, (cudaStream_t) stream>>>(x, w, n, eps, out);
     if (!stream) cudaStreamSynchronize(nullptr);
