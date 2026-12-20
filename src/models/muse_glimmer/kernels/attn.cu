@@ -110,7 +110,7 @@ __global__ void __launch_bounds__(kHeadDim) attn_prepare_kernel(const float* __r
 constexpr int kTile = 64;                    // positions a block holds in shared memory at a time
 constexpr int kSplits = 64;                  // the blocks a window's rows deal their tiles to
 constexpr int kChunkBlocks = 164;            // the blocks a chunk's launch aims at
-constexpr int kPart = kHeadDim + 2;          // a block's partial of a head: the largest score, the sum, the 128 sums
+constexpr int kPart = kHeadDim + 4;          // a block's partial of a head: the 128 sums, the largest score, the sum; 16-byte words
 constexpr int kKeyLd = kHeadDim / 2 + 4;     // words between a tile's keys: a product's lanes read 32 banks
 constexpr int kValLd = kTile + 8;            // halves between a tile's value columns, for the same reason
 constexpr float kNeg = -1e30f;
@@ -146,7 +146,7 @@ __device__ __forceinline__ uint4 cell8(const uint8_t* part, int j) {
 // positions each warp takes the scores Q K^T, an online softmax a head (the probabilities rounded to FP16, their sum
 // the rounded ones') and P V into the head's 128 sums, all accumulated in fp32. A position outside a row's range has
 // probability zero, and one outside every row's is staged as zeros. With `part` the block writes each head's
-// {largest score, sum, sums} for the merge; without (one split) the sums over the sum to `out`.
+// {sums, largest score, sum} for the merge; without (one split) the sums over the sum to `out`.
 //
 // Only `slots` of the splits are launched, block y the split (rot + y) % splits: a window's positions reach a run of
 // tiles, and a split none of them falls in would stage nothing and hand the merge zeros.
@@ -322,20 +322,22 @@ __global__ void __launch_bounds__(256, CELLS ? 2 : 0) attend_kernel(const float*
 #pragma unroll
     for (int hr = 0; hr < 2; ++hr) {
         const int h = g + 8 * hr;
-        if (h >= n_head) continue;
+        const bool mine = h < n_head;
         const float m = hr ? m1 : m0, l = hr ? l1 : l0;
         if (part) {
-            float* o = part + (((size_t) t * n_head + h) * slots + blockIdx.y) * kPart;
-            if (c == 0) {
-                o[0] = m;
-                o[1] = l;
+            float* o = part + (((size_t) t * n_head + (mine ? h : 0)) * slots + blockIdx.y) * kPart;
+            if (mine && c == 0) {
+                o[kHeadDim] = m;
+                o[kHeadDim + 1] = l;
             }
+            // a lane and the next hold four sums in a row: the even lane stores them as one word
 #pragma unroll
             for (int n = 0; n < kHeadDim / 8; ++n) {
-                o[2 + 8 * n + 2 * c] = acc[n][2 * hr];
-                o[3 + 8 * n + 2 * c] = acc[n][2 * hr + 1];
+                const float x = acc[n][2 * hr], y = acc[n][2 * hr + 1];
+                const float px = __shfl_xor_sync(0xffffffffu, x, 1), py = __shfl_xor_sync(0xffffffffu, y, 1);
+                if (mine && (c & 1) == 0) *reinterpret_cast<float4*>(o + 8 * n + 2 * c) = make_float4(x, y, px, py);
             }
-        } else {
+        } else if (mine) {
             float* o = out + ((size_t) t * n_head + h) * kHeadDim;
 #pragma unroll
             for (int n = 0; n < kHeadDim / 8; ++n) {
@@ -358,7 +360,7 @@ __global__ void __launch_bounds__(kHeadDim) attend_merge_kernel(const float* __r
     for (int i = 0; i < slots; i += 8) {
         float v[8];
 #pragma unroll
-        for (int e = 0; e < 8; ++e) v[e] = i + e < slots ? p[(size_t) (i + e) * kPart] : kNeg;
+        for (int e = 0; e < 8; ++e) v[e] = i + e < slots ? p[(size_t) (i + e) * kPart + kHeadDim] : kNeg;
 #pragma unroll
         for (int e = 0; e < 8; ++e) m = fmaxf(m, v[e]);
     }
@@ -370,9 +372,9 @@ __global__ void __launch_bounds__(kHeadDim) attend_merge_kernel(const float* __r
             if (i + e >= slots) continue;
             const int b = start + i + e < slots ? start + i + e : start + i + e - slots;
             const float* pb = p + (size_t) b * kPart;
-            pm[e] = pb[0];
-            pl[e] = pb[1];
-            pa[e] = pb[2 + threadIdx.x];
+            pm[e] = pb[kHeadDim];
+            pl[e] = pb[kHeadDim + 1];
+            pa[e] = pb[threadIdx.x];
         }
 #pragma unroll
         for (int e = 0; e < 8; ++e) {
@@ -429,6 +431,7 @@ void attend(const float* q, const WindowCache* ring, const CellCache* cells, int
             int64_t window, float* scratch, float* out, cudaStream_t s, const char* what, const int32_t* tree) {
     const int splits = attn_splits(T);
     float* part = splits > 1 ? scratch : nullptr;
+    need(!part || (reinterpret_cast<uintptr_t>(part) & 15) == 0, what);
     // a window's rows reach the tiles from the first row's first position to the last row's own: where those are fewer
     // than the splits, each is a split's only tile and the other splits are left out
     int slots = splits, rot = 0;
