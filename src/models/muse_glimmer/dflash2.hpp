@@ -3,6 +3,10 @@
 // after some of its layers, then the model's head and a candidate selector that walks one path through each row's
 // likeliest tokens. The reference is vLLM's qwen3_dflash2 model.
 //
+// The head is the model's, half of the vocabulary on each card: the second card reads the first's input of the head,
+// runs its half over the drafts' rows while the first runs its own, and sends back what the first needs to rank the
+// rows (head()). The rest of the block is the first card's alone.
+//
 //   context   position p's features f = sum over slots k of fc_k h_k, h_k the residual's row after the slot's layer.
 //             c = rms(f) * hidden_norm; in layer l: key = rope(rms_head(k_l c) * k_norm_l, p), value = v_l c, into the
 //             layer's ring at cell p % cap.
@@ -42,13 +46,15 @@ namespace granite::models::muse_glimmer {
 /// with the first card's device current.
 class Drafter {
 public:
-    explicit Drafter(MuseModel& m);
+    /// `peer`: the second card's stream, which a block's head queues on.
+    Drafter(MuseModel& m, cudaStream_t peer);
     ~Drafter();
     Drafter(const Drafter&) = delete;
     Drafter& operator=(const Drafter&) = delete;
 
-    /// The device bytes a session's drafter takes.
+    /// The device bytes a session's drafter takes on the first card, and on the second.
     static uint64_t session_bytes(const Geometry& g);
+    static uint64_t peer_bytes(const Geometry& g);
 
     /// The rows a block holds: the anchor and its drafts.
     int block() const { return d_.block; }
@@ -95,6 +101,7 @@ public:
 
 private:
     void stage(int k, cudaStream_t s);
+    void head(cudaStream_t s);
     void path(cudaStream_t s);
     bool stage_graph(int k, cudaStream_t s);
     uint16_t* ring(int l, int kv) const;
@@ -117,6 +124,13 @@ private:
     Act act_e_, act_o_, act_h_, act_head_;
     // the drafts
     float *logits_ = nullptr, *lp_ = nullptr, *selh_ = nullptr, *conf_ = nullptr;
+    // the second card's half of the head: the first's input of it (head_bytes_ in one piece on both), its logits
+    // [block - 1][its half] and its chunks' scratch; what the cards wait for of each other
+    cudaStream_t peer_ = nullptr;
+    size_t head_bytes_ = 0;
+    Act act_peer_;
+    float *logits_peer_ = nullptr, *lp_peer_ = nullptr;
+    cudaEvent_t sent_ = nullptr, ranked_ = nullptr;
     int32_t *picks_ = nullptr, *ids_ = nullptr, *q_ids_ = nullptr;
     float* q_p_ = nullptr;        ///< with q_ids_: [block - 1][top_k], the proposal a drawn block's drafts came from
     float draw_temp_ = 0.0f;

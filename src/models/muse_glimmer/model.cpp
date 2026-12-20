@@ -154,7 +154,6 @@ void MuseModel::drafter(Card& c, core::LoadPlan& reads, int file) {
     w.selector = bf16("dflash2.selector", {E, R});
     w.pred = bf16("dflash2.selector.pred", {R, V});
     w.succ = bf16("dflash2.selector.succ", {R, V});
-    w.head_peer = share(c, "output.1", g.n_vocab / 2, g.n_embd, reads, file);
 }
 
 int MuseModel::early_taps() const {
@@ -227,7 +226,8 @@ model::Result MuseModel::plan(const model::LoadRequest& req, core::LoadPlan& rea
         Card& c = cards[i];
         const uint64_t before = c.bytes;
         if (i == 0 && spec_) drafter(c, reads, file);
-        const uint64_t session = session_bytes(c) + (i == 0 && spec_ ? Drafter::session_bytes(g) : 0) + reserve;
+        const uint64_t session =
+            session_bytes(c) + (spec_ ? (i == 0 ? Drafter::session_bytes(g) : Drafter::peer_bytes(g)) : 0) + reserve;
         check(cudaSetDevice(c.id));
         size_t free_b = 0, total_b = 0;
         check(cudaMemGetInfo(&free_b, &total_b));

@@ -37,13 +37,12 @@ struct DraftLayer {
     const float *attn_norm = nullptr, *ffn_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr;
 };
 
-/// The drafter on the first card, with the second card's half of the vocabulary beside the first's.
+/// The drafter on the first card. Its head is the model's, each card's half where the model holds it.
 struct DraftWeights {
     std::vector<Fq4> fc;   ///< the feature projection's columns, a share per target layer
     std::vector<DraftLayer> layers;
     const float *hidden_norm = nullptr, *output_norm = nullptr;
     const uint16_t *selector = nullptr, *pred = nullptr, *succ = nullptr;   ///< BF16 [rank][n_embd], [n_vocab][rank] twice
-    Fq4 head_peer;
 };
 
 class MuseModel final : public model::LoadedModel {

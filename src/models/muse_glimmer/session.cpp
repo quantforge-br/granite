@@ -640,7 +640,7 @@ public:
         mask = floats((size_t) V);
         lp = floats(bk::row_logprobs_scratch_floats(kRows, V) + (size_t) kRows * bk::kLogprobStride);
         picks = static_cast<int*>(a.c->alloc((size_t) kRows * 4));
-        if (m.draft_) draft = std::make_unique<Drafter>(m);
+        if (m.draft_) draft = std::make_unique<Drafter>(m, lanes[1].st);
         tree_h.assign((size_t) kRows * (kTreeSlots + 1), 0);
         if (core::diagnostics().profile)
             for (core::StageClock& c : clocks)
