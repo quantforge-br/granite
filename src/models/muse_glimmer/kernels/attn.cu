@@ -148,6 +148,9 @@ __device__ __forceinline__ uint4 cell8(const uint8_t* part, int j) {
 // probability zero, and one outside every row's is staged as zeros. With `part` the block writes each head's
 // {largest score, sum, sums} for the merge; without (one split) the sums over the sum to `out`.
 //
+// Only `slots` of the splits are launched, block y the split (rot + y) % splits: a window's positions reach a run of
+// tiles, and a split none of them falls in would stage nothing and hand the merge zeros.
+//
 // A tree window's rows (`tree`, kTreeSlots words a row) sit at their depths and read the window's own positions from
 // their ancestors' cells: in a tile that reaches those positions the rows take the 16s before them together, then each
 // row in turn has its path staged over the window's positions and takes the rest. A row's sums are then those of a
@@ -156,8 +159,8 @@ template <bool CELLS, bool TREE>
 __global__ void __launch_bounds__(256, CELLS ? 2 : 0) attend_kernel(const float* __restrict__ q, const uint16_t* __restrict__ rk,
                                                       const uint16_t* __restrict__ rv, int64_t cap,
                                                       const uint8_t* __restrict__ cells, int64_t stride, int n_head,
-                                                      int64_t pos0, int64_t T, int64_t window, int splits,
-                                                      float* __restrict__ part, float* __restrict__ out,
+                                                      int64_t pos0, int64_t T, int64_t window, int splits, int slots,
+                                                      int rot, float* __restrict__ part, float* __restrict__ out,
                                                       const int32_t* __restrict__ tree) {
     __shared__ __align__(16) uint32_t ks[kTile][kKeyLd];
     __shared__ __align__(16) uint16_t vt[kHeadDim][kValLd];
@@ -200,8 +203,8 @@ __global__ void __launch_bounds__(256, CELLS ? 2 : 0) attend_kernel(const float*
 #pragma unroll
     for (int n = 0; n < kHeadDim / 8; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.0f;
 
-    const int64_t first = blo / kTile;
-    for (int64_t tile = first + ((int64_t) blockIdx.y - first % splits + splits) % splits; tile * kTile < bhi; tile += splits) {
+    const int64_t first = blo / kTile, split = (rot + (int64_t) blockIdx.y) % splits;
+    for (int64_t tile = first + (split - first % splits + splits) % splits; tile * kTile < bhi; tile += splits) {
         const int64_t base = tile * kTile;
         const int64_t ring0 = CELLS ? 0 : base % cap;
         // The tile is staged as it is stored and every row takes the positions before the window's own. A tree's rows
@@ -322,7 +325,7 @@ __global__ void __launch_bounds__(256, CELLS ? 2 : 0) attend_kernel(const float*
         if (h >= n_head) continue;
         const float m = hr ? m1 : m0, l = hr ? l1 : l0;
         if (part) {
-            float* o = part + (((size_t) t * n_head + h) * splits + blockIdx.y) * kPart;
+            float* o = part + (((size_t) t * n_head + h) * slots + blockIdx.y) * kPart;
             if (c == 0) {
                 o[0] = m;
                 o[1] = l;
@@ -344,19 +347,40 @@ __global__ void __launch_bounds__(256, CELLS ? 2 : 0) attend_kernel(const float*
 }
 
 // Block (head, row), a thread a value: the row's splits as one softmax, in the splits' order. A split that held none
-// of the row's positions adds exact zeros.
-__global__ void __launch_bounds__(kHeadDim) attend_merge_kernel(const float* __restrict__ part, int n_head, int splits,
-                                                                 float* __restrict__ out) {
+// of the row's positions adds exact zeros, and so does one that was not launched: the `slots` that were are taken
+// from `start` on and around, which is their splits' order. Eight slots' values are read before the first is added:
+// the sums are a chain, the reads are not.
+__global__ void __launch_bounds__(kHeadDim) attend_merge_kernel(const float* __restrict__ part, int n_head, int slots,
+                                                                 int start, float* __restrict__ out) {
     const size_t at = (size_t) blockIdx.y * n_head + blockIdx.x;
-    const float* p = part + at * splits * kPart;
+    const float* p = part + at * slots * kPart;
     float m = kNeg;
-    for (int b = 0; b < splits; ++b) m = fmaxf(m, p[(size_t) b * kPart]);
+    for (int i = 0; i < slots; i += 8) {
+        float v[8];
+#pragma unroll
+        for (int e = 0; e < 8; ++e) v[e] = i + e < slots ? p[(size_t) (i + e) * kPart] : kNeg;
+#pragma unroll
+        for (int e = 0; e < 8; ++e) m = fmaxf(m, v[e]);
+    }
     float l = 0.0f, a = 0.0f;
-    for (int b = 0; b < splits; ++b) {
-        const float* pb = p + (size_t) b * kPart;
-        const float w = exp2f(pb[0] - m);
-        l = fmaf(pb[1], w, l);
-        a = fmaf(pb[2 + threadIdx.x], w, a);
+    for (int i = 0; i < slots; i += 8) {
+        float pm[8], pl[8], pa[8];
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            if (i + e >= slots) continue;
+            const int b = start + i + e < slots ? start + i + e : start + i + e - slots;
+            const float* pb = p + (size_t) b * kPart;
+            pm[e] = pb[0];
+            pl[e] = pb[1];
+            pa[e] = pb[2 + threadIdx.x];
+        }
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+            if (i + e >= slots) continue;
+            const float w = exp2f(pm[e] - m);
+            l = fmaf(pl[e], w, l);
+            a = fmaf(pa[e], w, a);
+        }
     }
     out[at * kHeadDim + threadIdx.x] = a / l;
 }
@@ -405,17 +429,29 @@ void attend(const float* q, const WindowCache* ring, const CellCache* cells, int
             int64_t window, float* scratch, float* out, cudaStream_t s, const char* what, const int32_t* tree) {
     const int splits = attn_splits(T);
     float* part = splits > 1 ? scratch : nullptr;
-    const dim3 grid((unsigned) ((T + 7) / 8), (unsigned) splits);
+    // a window's rows reach the tiles from the first row's first position to the last row's own: where those are fewer
+    // than the splits, each is a split's only tile and the other splits are left out
+    int slots = splits, rot = 0;
+    if (T <= kRows) {
+        const int64_t first = (window > 0 ? std::max<int64_t>(0, pos0 + 1 - window) : 0) / kTile, last = (pos0 + T - 1) / kTile;
+        if (last - first + 1 < splits) {
+            slots = (int) (last - first + 1);
+            rot = (int) (first % splits);
+        }
+    }
+    const dim3 grid((unsigned) ((T + 7) / 8), (unsigned) slots);
     const auto launch = [&](auto kernel) {
         kernel<<<grid, 256, 0, s>>>(q, ring ? ring->k : nullptr, ring ? ring->v : nullptr, ring ? ring->cap : 1,
-                                    cells ? cells->cells : nullptr, cells ? cells->stride : 0, n_head, pos0, T, window, splits, part, out,
-                                    tree);
+                                    cells ? cells->cells : nullptr, cells ? cells->stride : 0, n_head, pos0, T, window, splits, slots,
+                                    rot, part, out, tree);
     };
     if (tree) launch(attend_kernel<CELLS, true>);
     else launch(attend_kernel<CELLS, false>);
     check(what);
     if (!part) return;
-    attend_merge_kernel<<<dim3((unsigned) n_head, (unsigned) T), kHeadDim, 0, s>>>(part, n_head, splits, out);
+    // the launched splits in their order: the ones past the turn of the splits' count first
+    const int start = rot + slots > splits ? splits - rot : 0;
+    attend_merge_kernel<<<dim3((unsigned) n_head, (unsigned) T), kHeadDim, 0, s>>>(part, n_head, slots, start, out);
     check(what);
 }
 

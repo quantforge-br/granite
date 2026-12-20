@@ -1026,6 +1026,12 @@ int main(int argc, char** argv) {
         test_residual();
         test_attention(4, 24, 64, 256, {7, 16, 16, 16, 9, 16, 16, 16, 16, 5, 40, 33}, 1);
         test_attention(16, 300, 1024, 1300, {700, 500, 16, 3}, 23);
+        {
+            // windows of 16 rows whose tiles pass the turn of the splits' count (tile 64): the launched splits wrap
+            std::vector<int> calls{2000, 2000};
+            calls.insert(calls.end(), 26, 16);
+            test_attention(16, 300, 2304, 4500, calls, 23);
+        }
         test_glue();
         test_cells_copy();
         test_tree(4, 24, 64, 60, 0, 1);       // the window's rows wrap the ring and straddle two tiles
