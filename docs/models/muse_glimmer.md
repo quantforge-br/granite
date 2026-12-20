@@ -95,6 +95,11 @@ in its next window, so a draft changes the speed and never what the text is draw
   drafts are kept than where the model's own draw must be the drafter's best guess.
 - A request with a `seed`, a greedy one or one with a wider list keeps the drafter's best guesses and the model's own
   draws: the same seed gives the same reply whatever the windows were.
+- For those requests the selector also grows its candidates into a tree: the block's likeliest drafts, several of which
+  may follow one token. Where the tree's first drafts promise more tokens per ms than the path, they are the window's
+  rows: each row sits at its depth, reads its ancestors' keys and values and holds the bits of a window whose rows are
+  its path. The window keeps the path the model's picks follow and moves its keys and values to that path's positions.
+  `--draft-log` marks such a window with 2.
 - A restored checkpoint starts the drafter's context again: its first windows after a restore draft from less.
 
 The drafter's 4-bit projections were trained over floating point rows, so their inputs are rounded to 16 bits and
@@ -123,24 +128,28 @@ top-p 0.95 and top-k 64.
 Two RTX 3090 at a power limit of 270 W each,
 `granite-bench --gpu 1,0 -p 8192,32768,131072 -t conv,struct,prose --seed 7`:
 
-| Test | tok/s | Drafts accepted | Drafts a window |
+| Test | tok/s | Tokens a window | Rows a window |
 | --- | ---: | ---: | ---: |
 | prompt of 7.4k tokens | 3,496 | | |
 | prompt of 29k tokens | 3,445 | | |
 | prompt of 116k tokens | 2,545 | | |
-| conversation | 163 | 47% | 4.3 |
-| structured output | 690 | 100% | 14.7 |
-| prose | 122 | 38% | 3.2 |
+| conversation | 186 | 3.9 | 12.9 |
+| structured output | 704 | 15.9 | 15.9 |
+| prose | 128 | 2.5 | 7.5 |
+
+With paths alone and no tree the three replies give 164, 696 and 123 tok/s, the same tokens. At temperature 1 and top-k
+64 over three seeds the tree gives the conversation 175 tok/s against 158 and the prose 130 against 119.
 
 Read in tensor parallel alone, the three prompts give 2,924, 2,731 and 2,144 tok/s.
 
-Without `--seed` the drafter draws its drafts ([drafting](#drafting)) and the text differs from run to run. Three runs
-each (temperature 0.6, top-k 20): the conversation 167 tok/s against 154 with the drafter's best guesses, the prose
-115 against 115. At temperature 1 and top-k 64: the conversation 169 against 142 (three runs each), the prose 118
-against 110 (twelve replies each).
+Without `--seed` the drafter draws its drafts ([drafting](#drafting)), a window's rows are a path and the text differs
+from run to run. Three runs each at temperature 1 and top-k 64: the conversation 172 tok/s, the prose 121. Before the
+tree, against the drafter's best guesses on a path: the conversation 169 against 142 (three runs each), the prose 118
+against 110 (twelve replies each); at temperature 0.6 and top-k 20, 167 against 154 and 115 against 115.
 
 With `--spec 0` and prompt-lookup drafts alone the same tests give 83, 144 and 78 tok/s. A window of one row takes
-13.0 ms and one of 16 rows 18.4 ms; a block of drafts takes 4.4 ms.
+13.0 ms and one of 16 rows 18.4 ms; a block of drafts takes 4.4 ms. A tree's window takes 0.2 to 0.3 ms more than a
+path's of as many rows.
 
 Where a window's time goes, one row: the MLP's two products 7.1 ms, the attention's two 2.1 ms, the norms 1.4 ms, the
 cards' two sums a layer 1.2 ms, the attention itself 1.0 ms and the head 0.4 ms. The products read 7.2 GiB of weights a
