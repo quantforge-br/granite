@@ -37,6 +37,7 @@ namespace {
 using namespace granite::models::mistral5;
 
 int g_fail = 0;
+bool benchmarks = true;
 
 void expect(bool ok, const char* what) {
     if (!ok) {
@@ -105,6 +106,7 @@ float bf16(uint16_t b) {
 
 template <class F>
 double time_us(F&& f, int reps = 20) {
+    if (!benchmarks) return NAN;
     f();
     cudaDeviceSynchronize();
     const auto t0 = std::chrono::steady_clock::now();
@@ -544,6 +546,7 @@ void test_sdsa(KvFmt fmt) {
         float* d_o2 = zeros<float>((size_t) R * heads * D);
         sdsa_attend_rows(d_q, (int64_t) heads * D, d_qp, d_sel, R, heads, topk, scale, c, d_o2, nullptr);
         const auto o2 = host(d_o2, (size_t) R * heads * D);
+        cudaFree(d_o2);
         const double rerr = rel_err(o2, oref, 1.0);
         std::vector<double> ow(o.begin(), o.end());
         const double werr = rel_err(o2, ow, 1.0);
@@ -1120,6 +1123,7 @@ void test_products() {
     expect(strided, "native_mxfp8_mmvq: the output stride");
     for (void* p : {(void*) d_w, (void*) d_x, (void*) d_q, (void*) d_y, (void*) d_one, (void*) d_part, (void*) d_wide}) cudaFree(p);
 
+    if (!benchmarks) { cudaStreamDestroy(st); return; }
     // a card's projections at a window's row and a prompt chunk's rows
     enum { kBf16, kMxfp8, kMxfp6 };
     struct Shape {
@@ -1289,6 +1293,7 @@ void test_experts() {
                 }
             }
         }
+        std::printf("expert_rows K=%d: max abs %.8g, relative to peak %.8g\n", NF, worst, worst / scale);
         expect(worst < 2e-3 * scale, "expert_rows against the host");
         // an entry alone: the bits it has in its group, at any place of a pass
         bool alone = true;
@@ -1313,6 +1318,7 @@ void test_experts() {
             cudaFree(const_cast<void*>(q));
         for (const auto q : ptr) cudaFree((void*) q);
     }
+    if (!benchmarks) { cudaFree(table); return; }
     // a card's half of 512 experts: a window's row (10 experts) and a prompt chunk's rows (10 experts each, a few
     // experts taking most rows)
     {
@@ -1371,7 +1377,9 @@ void test_experts() {
 
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--check-only") == 0) benchmarks = false;
+    else if (argc != 1) return 2;
     int n = 0;
     if (cudaGetDeviceCount(&n) != cudaSuccess || n == 0) {
         std::printf("mistral5_kernels_parity: no GPU\n");
