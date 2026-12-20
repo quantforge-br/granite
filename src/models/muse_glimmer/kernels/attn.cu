@@ -152,9 +152,9 @@ __device__ __forceinline__ uint4 cell8(const uint8_t* part, int j) {
 // tiles, and a split none of them falls in would stage nothing and hand the merge zeros.
 //
 // A tree window's rows (`tree`, kTreeSlots words a row) sit at their depths and read the window's own positions from
-// their ancestors' cells: in a tile that reaches those positions the rows take the 16s before them together, then each
-// row in turn has its path staged over the window's positions and takes the rest. A row's sums are then those of a
-// window whose rows are its path.
+// their ancestors' cells. A block whose tile reaches those positions also stages the window's rows' own keys and
+// values, a node each, and a row takes each position from pos0 to its own from the node its path has there instead of
+// from the tile. A row's sums are then those of a window whose rows are its path.
 template <bool CELLS, bool TREE>
 __global__ void __launch_bounds__(256, CELLS ? 2 : 0) attend_kernel(const float* __restrict__ q, const uint16_t* __restrict__ rk,
                                                       const uint16_t* __restrict__ rv, int64_t cap,
@@ -164,6 +164,10 @@ __global__ void __launch_bounds__(256, CELLS ? 2 : 0) attend_kernel(const float*
                                                       const int32_t* __restrict__ tree) {
     __shared__ __align__(16) uint32_t ks[kTile][kKeyLd];
     __shared__ __align__(16) uint16_t vt[kHeadDim][kValLd];
+    // a tree's nodes: a row's key as a tile's, its value as the row it is stored as (8 halves more: a lane's four
+    // positions read four nodes' rows, and 32 banks)
+    __shared__ __align__(16) uint32_t nk[TREE ? kRows : 1][kKeyLd];
+    __shared__ __align__(16) uint16_t nv[TREE ? kRows : 1][kHeadDim + 8];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, c = lane & 3;
     const int64_t t0 = (int64_t) blockIdx.x * 8, t = t0 + warp, tl = min(t0 + 7, T - 1);
     const bool live = t < T;
@@ -207,43 +211,34 @@ __global__ void __launch_bounds__(256, CELLS ? 2 : 0) attend_kernel(const float*
     for (int64_t tile = first + (split - first % splits + splits) % splits; tile * kTile < bhi; tile += splits) {
         const int64_t base = tile * kTile;
         const int64_t ring0 = CELLS ? 0 : base % cap;
-        // The tile is staged as it is stored and every row takes the positions before the window's own. A tree's rows
-        // then take theirs a row at a time (`view`): the row's path replaces the positions from pos0 to the row's.
+        // The tile is staged as it is stored. A tree's rows take the 16s from the one that holds pos0 on with their
+        // paths' nodes over the window's own positions.
         const int own = TREE && base + kTile > pos0 ? (int) (max(pos0 - base, (int64_t) 0) >> 4) : kTile / 16;
-        const int views = own < kTile / 16 ? (int) min((int64_t) 8, T - t0) : 0;
-        for (int view = -1; view < views; ++view) {
-        const int32_t* tab = view < 0 ? nullptr : tree + (t0 + view) * kTreeSlots;
-        const int64_t s0 = view < 0 ? base : max(pos0, base);
-        const int n = view < 0 ? kTile : (int) (min(pos0 + tab[0] + 1, base + kTile) - s0);
-        if (n <= 0) continue;
-        const int k0 = (int) (s0 - base);
         // keys: 16 lanes a position, 8 values each
-        for (int i = tid; i < n * 16; i += 256) {
-            const int key = k0 + (i >> 4), j = i & 15;
+        for (int i = tid; i < kTile * 16; i += 256) {
+            const int key = i >> 4, j = i & 15;
             const int64_t p = base + key;
             uint4 w = make_uint4(0u, 0u, 0u, 0u);
             if (p >= blo && p < bhi) {
-                const int64_t at = view < 0 ? p : pos0 + tab[1 + (p - pos0)];
                 if constexpr (CELLS) {
-                    w = cell8(cells + (size_t) at * stride, j);
+                    w = cell8(cells + (size_t) p * stride, j);
                 } else {
-                    const int64_t r = view >= 0 ? at % cap : ring0 + key < cap ? ring0 + key : ring0 + key - cap;
+                    const int64_t r = ring0 + key < cap ? ring0 + key : ring0 + key - cap;
                     w = reinterpret_cast<const uint4*>(rk + (size_t) r * kHeadDim)[j];
                 }
             }
             *reinterpret_cast<uint4*>(&ks[key][4 * j]) = w;
         }
         // values: a lane a position, its 8 values into their columns
-        for (int i = tid; i < n * 16; i += 256) {
-            const int j = view < 0 ? i >> 6 : i & 15, key = view < 0 ? i & 63 : k0 + (i >> 4);
+        for (int i = tid; i < kTile * 16; i += 256) {
+            const int j = i >> 6, key = i & 63;
             const int64_t p = base + key;
             uint4 w = make_uint4(0u, 0u, 0u, 0u);
             if (p >= blo && p < bhi) {
-                const int64_t at = view < 0 ? p : pos0 + tab[1 + (p - pos0)];
                 if constexpr (CELLS) {
-                    w = cell8(cells + (size_t) at * stride + kKvCodes + kKvWords, j);
+                    w = cell8(cells + (size_t) p * stride + kKvCodes + kKvWords, j);
                 } else {
-                    const int64_t r = view >= 0 ? at % cap : ring0 + key < cap ? ring0 + key : ring0 + key - cap;
+                    const int64_t r = ring0 + key < cap ? ring0 + key : ring0 + key - cap;
                     w = reinterpret_cast<const uint4*>(rv + (size_t) r * kHeadDim)[j];
                 }
             }
@@ -254,14 +249,44 @@ __global__ void __launch_bounds__(256, CELLS ? 2 : 0) attend_kernel(const float*
                 vt[8 * j + 2 * e + 1][key] = (uint16_t) (ws[e] >> 16);
             }
         }
+        if constexpr (TREE) {
+            // the window's nodes, 16 lanes a node: row u's key and value are at pos0 + u
+            if (own < kTile / 16)
+                for (int i = tid; i < (int) T * 16; i += 256) {
+                    const int u = i >> 4, j = i & 15;
+                    const int64_t at = pos0 + u;
+                    uint4 wk, wv;
+                    if constexpr (CELLS) {
+                        wk = cell8(cells + (size_t) at * stride, j);
+                        wv = cell8(cells + (size_t) at * stride + kKvCodes + kKvWords, j);
+                    } else {
+                        const int64_t r = at % cap;
+                        wk = reinterpret_cast<const uint4*>(rk + (size_t) r * kHeadDim)[j];
+                        wv = reinterpret_cast<const uint4*>(rv + (size_t) r * kHeadDim)[j];
+                    }
+                    *reinterpret_cast<uint4*>(&nk[u][4 * j]) = wk;
+                    *reinterpret_cast<uint4*>(&nv[u][8 * j]) = wv;
+                }
+        }
         __syncthreads();
-        if (live && (view < 0 || warp == view)) {
-            for (int sub = view < 0 ? 0 : own; sub < (view < 0 ? own : kTile / 16); ++sub) {
+        if (live) {
+            for (int sub = 0; sub < kTile / 16; ++sub) {
                 const int64_t sb = base + 16 * sub;
                 if (sb >= hi || sb + 16 <= lo) continue;
                 float s0[4] = {0.0f, 0.0f, 0.0f, 0.0f}, s1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
                 const uint32_t* k0 = ks[16 * sub + g];
                 const uint32_t* k1 = ks[16 * sub + 8 + g];
+                // a tree's row from pos0 to its own position: the node its path has there
+                const bool path = TREE && sub >= own;
+                const int32_t* tab = nullptr;
+                if constexpr (TREE) {
+                    tab = tree + t * kTreeSlots;
+                    if (path) {
+                        const int64_t p0 = sb + g, p1 = sb + 8 + g;
+                        if (p0 >= pos0 && p0 < hi) k0 = nk[tab[1 + (p0 - pos0)]];
+                        if (p1 >= pos0 && p1 < hi) k1 = nk[tab[1 + (p1 - pos0)]];
+                    }
+                }
 #pragma unroll
                 for (int s = 0; s < kHeadDim / 16; ++s) {
                     mma_f16(s0, qa[s], k0[8 * s + c], k0[8 * s + 4 + c]);
@@ -304,15 +329,33 @@ __global__ void __launch_bounds__(256, CELLS ? 2 : 0) attend_kernel(const float*
                 }
                 const uint32_t pa[4] = {*reinterpret_cast<const uint32_t*>(&p00), *reinterpret_cast<const uint32_t*>(&p10),
                                         *reinterpret_cast<const uint32_t*>(&p01), *reinterpret_cast<const uint32_t*>(&p11)};
+                if (path) {
+                    // the lane's four positions (2 c, 2 c + 1 and those 8 on), each from the tile's column or from a
+                    // node's row: value 8 n + g is `step` halves on from value g
+                    const uint16_t* vp[4];
+                    int step[4];
 #pragma unroll
-                for (int n = 0; n < kHeadDim / 8; ++n) {
-                    const uint32_t* vr = reinterpret_cast<const uint32_t*>(vt[8 * n + g]);
-                    mma_f16(acc[n], pa, vr[8 * sub + c], vr[8 * sub + 4 + c]);
+                    for (int e = 0; e < 4; ++e) {
+                        const int q = 16 * sub + 2 * c + (e & 1) + (e & 2) * 4;
+                        const int64_t p = base + q;
+                        const bool node = p >= pos0 && p < hi;
+                        vp[e] = node ? &nv[tab[1 + (node ? p - pos0 : 0)]][g] : &vt[g][q];
+                        step[e] = node ? 8 : 8 * kValLd;
+                    }
+#pragma unroll
+                    for (int n = 0; n < kHeadDim / 8; ++n)
+                        mma_f16(acc[n], pa, (uint32_t) vp[0][n * step[0]] | (uint32_t) vp[1][n * step[1]] << 16,
+                                (uint32_t) vp[2][n * step[2]] | (uint32_t) vp[3][n * step[3]] << 16);
+                } else {
+#pragma unroll
+                    for (int n = 0; n < kHeadDim / 8; ++n) {
+                        const uint32_t* vr = reinterpret_cast<const uint32_t*>(vt[8 * n + g]);
+                        mma_f16(acc[n], pa, vr[8 * sub + c], vr[8 * sub + 4 + c]);
+                    }
                 }
             }
         }
         __syncthreads();
-        }
     }
     l0 += __shfl_xor_sync(0xffffffffu, l0, 1);
     l1 += __shfl_xor_sync(0xffffffffu, l1, 1);
