@@ -111,4 +111,22 @@ void candidate_path(const float* lp_rows, int stride, int top, const float* h, c
                     int rank, const int32_t* anchor, int n, int32_t* ids, float* conf, const CandidateDraw& draw,
                     void* stream);
 
+/// A block drafter's drafts as a tree: node 0 the anchor, node i > 0 a candidate of row depth[i] - 1 that follows node
+/// parent[i] < i. The nodes are in best-first order, so the first n of them are a tree for any n.
+constexpr int kDraftTreeNodes = 32;
+struct DraftTree {
+    int32_t tokens[kDraftTreeNodes];
+    int32_t parent[kDraftTreeNodes];   ///< parent[0] = -1
+    int32_t depth[kDraftTreeNodes];    ///< depth[0] = 0
+    float chance[kDraftTreeNodes];     ///< the node's share of its row's candidates after its parent, as candidate_path's conf
+    int32_t n_nodes;
+};
+/// The `n_nodes` (at most kDraftTreeNodes) likeliest nodes of the tree whose node at depth d + 1 is a candidate of row
+/// d < max_depth, over candidate_path's rows and scores: a node's score is the sum along its path of
+/// log softmax(scale * score) over the row's candidates given the node before, and the tree grows by its best open
+/// candidate (the lower node, then the lower candidate, first among equals). scale < 1 spends the nodes nearer the
+/// anchor. Writes *out (device).
+void candidate_tree(const float* lp_rows, int stride, int top, const float* h, const uint16_t* pred, const uint16_t* succ,
+                    int rank, const int32_t* anchor, int max_depth, int n_nodes, float scale, DraftTree* out, void* stream);
+
 }  // namespace granite::kernels

@@ -565,6 +565,136 @@ __global__ void candidate_path_kernel(const float* __restrict__ lp_rows, int str
     }
 }
 
+// One block of `rank` threads grows the tree a node at a time: the node's row of predecessor times h into shared memory,
+// each warp scores its candidates as candidate_path_kernel does, one thread turns them into the node's open candidates
+// (the path's score plus the candidate's log share), then every thread looks for the best open candidate.
+__global__ void candidate_tree_kernel(const float* __restrict__ lp_rows, int stride, int top, const float* __restrict__ h,
+                                      const uint16_t* __restrict__ pred, const uint16_t* __restrict__ succ, int rank,
+                                      const int32_t* __restrict__ anchor, int max_depth, int n_nodes, float scale,
+                                      DraftTree* __restrict__ out) {
+    extern __shared__ float ph[];   // [rank]
+    __shared__ float score[64];
+    __shared__ float open_score[kDraftTreeNodes * 64];
+    __shared__ float open_chance[kDraftTreeNodes * 64];
+    __shared__ int32_t open_tok[kDraftTreeNodes * 64];
+    __shared__ float warp_score[32];
+    __shared__ int warp_at[32];
+    __shared__ float node_score[kDraftTreeNodes];
+    __shared__ float node_chance[kDraftTreeNodes];
+    __shared__ int32_t node_tok[kDraftTreeNodes], node_par[kDraftTreeNodes], node_dep[kDraftTreeNodes];
+    const int r = threadIdx.x, lane = r & 31, warp = r >> 5, warps = blockDim.x >> 5;
+    constexpr float kShut = -INFINITY;   // an open candidate that is taken, or that the row lacks
+    if (r == 0) {
+        node_tok[0] = *anchor;
+        node_par[0] = -1;
+        node_dep[0] = 0;
+        node_score[0] = 0.0f;
+        node_chance[0] = 1.0f;
+    }
+    __syncthreads();
+    for (int node = 0; node + 1 < n_nodes; ++node) {
+        // node's candidates open, when a row follows it
+        const int p = node_dep[node];
+        const bool grows = p < max_depth && node_score[node] > kShut;
+        if (grows) {
+            const int32_t prev = node_tok[node];
+            const float* row = lp_rows + (size_t) p * stride;
+            ph[r] = __uint_as_float((uint32_t) pred[(size_t) prev * rank + r] << 16) * h[(size_t) p * rank + r];
+            __syncthreads();
+            for (int k = warp; k < top; k += warps) {
+                const int32_t cand = __float_as_int(row[2 + 2 * k]);
+                float v = 0.0f;
+                if (cand >= 0)
+                    for (int i = lane; i < rank; i += 32) v += ph[i] * __uint_as_float((uint32_t) succ[(size_t) cand * rank + i] << 16);
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+                if (lane == 0) score[k] = cand >= 0 ? row[3 + 2 * k] + v : -1e30f;
+            }
+            __syncthreads();
+            if (r == 0) {
+                int best = 0;
+                for (int k = 1; k < top; ++k)
+                    if (score[k] > score[best]) best = k;
+                float z = 0.0f, zs = 0.0f;
+                for (int k = 0; k < top; ++k) {
+                    z += expf(score[k] - score[best]);
+                    zs += expf((score[k] - score[best]) * scale);
+                }
+                const float lz = logf(zs);
+                for (int k = 0; k < top; ++k) {
+                    const int32_t cand = __float_as_int(row[2 + 2 * k]);
+                    open_score[node * top + k] = cand >= 0 ? node_score[node] + ((score[k] - score[best]) * scale - lz) : kShut;
+                    open_chance[node * top + k] = expf(score[k] - score[best]) / z;
+                    open_tok[node * top + k] = cand;
+                }
+            }
+        } else {
+            for (int k = r; k < top; k += blockDim.x) open_score[node * top + k] = kShut;
+        }
+        __syncthreads();
+        // the best open candidate becomes the next node
+        float bs = kShut;
+        int bi = -1;
+        for (int i = r; i < (node + 1) * top; i += blockDim.x)
+            if (open_score[i] > bs) {
+                bs = open_score[i];
+                bi = i;
+            }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) {
+            const float os = __shfl_xor_sync(0xffffffffu, bs, o);
+            const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+            if (oi >= 0 && (os > bs || (os == bs && (bi < 0 || oi < bi)))) {
+                bs = os;
+                bi = oi;
+            }
+        }
+        if (lane == 0) {
+            warp_score[warp] = bs;
+            warp_at[warp] = bi;
+        }
+        __syncthreads();
+        if (r == 0) {
+            float s = kShut;
+            int at = -1;
+            for (int w = 0; w < warps; ++w)
+                if (warp_at[w] >= 0 && (warp_score[w] > s || (warp_score[w] == s && (at < 0 || warp_at[w] < at)))) {
+                    s = warp_score[w];
+                    at = warp_at[w];
+                }
+            const int next = node + 1;
+            if (at >= 0) {
+                const int par = at / top;
+                node_tok[next] = open_tok[at];
+                node_par[next] = par;
+                node_dep[next] = node_dep[par] + 1;
+                node_score[next] = s;
+                node_chance[next] = open_chance[at];
+                open_score[at] = kShut;
+            } else {   // nothing is open: the tree ends before this node
+                node_tok[next] = 0;
+                node_par[next] = 0;
+                node_dep[next] = 1;
+                node_score[next] = kShut;
+                node_chance[next] = 0.0f;
+            }
+        }
+        __syncthreads();
+    }
+    if (r == 0) {
+        int n = 1;
+        while (n < n_nodes && node_score[n] > kShut) ++n;
+        out->n_nodes = n;
+        for (int i = 0; i < kDraftTreeNodes; ++i) {
+            const bool held = i < n;
+            out->tokens[i] = held ? node_tok[i] : 0;
+            out->parent[i] = held ? node_par[i] : -1;
+            out->depth[i] = held ? node_dep[i] : 0;
+            out->chance[i] = held ? node_chance[i] : 0.0f;
+        }
+    }
+}
+
 __global__ void attn_gate_kernel(const float* __restrict__ attn, const float* __restrict__ q_full, float* __restrict__ out,
                                  int64_t n, int n_head) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -835,6 +965,16 @@ void candidate_path(const float* lp_rows, int stride, int top, const float* h, c
     }
     candidate_path_kernel<<<1, rank, (size_t) rank * sizeof(float), (cudaStream_t) stream>>>(lp_rows, stride, top, h, pred, succ, rank, anchor, n, ids, conf, draw);
     check("candidate_path");
+}
+
+void candidate_tree(const float* lp_rows, int stride, int top, const float* h, const uint16_t* pred, const uint16_t* succ,
+                    int rank, const int32_t* anchor, int max_depth, int n_nodes, float scale, DraftTree* out, void* stream) {
+    if (top < 1 || top > 64 || rank % 32 || rank > 1024 || max_depth < 0 || n_nodes < 1 || n_nodes > kDraftTreeNodes || !(scale > 0.0f)) {
+        granite::log::error("granite", "candidate_tree: %d nodes over %d candidates of rank %d", n_nodes, top, rank);
+        std::exit(1);
+    }
+    candidate_tree_kernel<<<1, rank, (size_t) rank * sizeof(float), (cudaStream_t) stream>>>(lp_rows, stride, top, h, pred, succ, rank, anchor, max_depth, n_nodes, scale, out);
+    check("candidate_tree");
 }
 
 void attn_gate(const float* attn, const float* q_full, float* out, int64_t T, int n_head, void* stream) {

@@ -240,6 +240,94 @@ int main() {
         if (differ) ++fails;
         report("candidate_path conf", gc, wc, 1e-4);
     }
+    {   // candidate_tree against the same growth on the CPU
+        namespace gk = granite::kernels;
+        const int V = 4096, R = 256, K = 16, P = 15;
+        std::vector<uint16_t> pred((size_t) V * R), succ((size_t) V * R);
+        for (auto& v : pred) v = bf(0.3f * nd(rng));
+        for (auto& v : succ) v = bf(0.3f * nd(rng));
+        auto h = randn((size_t) P * R, 0.3f);
+        std::vector<float> lp((size_t) P * gk::kLogprobStride, 0.f);
+        for (int p = 0; p < P; ++p)
+            for (int k = 0; k < K; ++k) {
+                int32_t id = (int32_t) (rng() % V);
+                std::memcpy(&lp[(size_t) p * gk::kLogprobStride + 2 + 2 * k], &id, 4);
+                lp[(size_t) p * gk::kLogprobStride + 3 + 2 * k] = -0.3f * k + 0.1f * nd(rng);
+            }
+        const int32_t anchor = 23;
+        float *dlp = up(lp), *dh = up(h);
+        uint16_t *dp = up(pred), *ds = up(succ);
+        int32_t* da = up(std::vector<int32_t>{anchor});
+        gk::DraftTree* dtree = nullptr;
+        cudaMalloc(&dtree, sizeof(gk::DraftTree));
+        for (const float scale : {1.0f, 0.6f})
+            for (const int NN : {16, 32, 3}) {
+                gk::candidate_tree(dlp, gk::kLogprobStride, K, dh, dp, ds, R, da, P, NN, scale, dtree, S);
+                gk::DraftTree got;
+                cudaStreamSynchronize(S);
+                cudaMemcpy(&got, dtree, sizeof got, cudaMemcpyDeviceToHost);
+                struct Open {
+                    double score, chance;
+                    int32_t tok;
+                    int node;
+                };
+                std::vector<Open> open;
+                std::vector<double> score{0.0}, chance{1.0};
+                std::vector<int32_t> tok{anchor}, par{-1}, dep{0};
+                for (int node = 0; node + 1 < NN; ++node) {
+                    if (dep[(size_t) node] < P) {
+                        const int p = dep[(size_t) node];
+                        std::vector<double> sc(K);
+                        std::vector<int32_t> cd(K);
+                        double best = -1e300, z = 0, zs = 0;
+                        for (int k = 0; k < K; ++k) {
+                            std::memcpy(&cd[(size_t) k], &lp[(size_t) p * gk::kLogprobStride + 2 + 2 * k], 4);
+                            double d = 0;
+                            for (int r = 0; r < R; ++r)
+                                d += (double) fb(pred[(size_t) tok[(size_t) node] * R + r]) * h[(size_t) p * R + r] * fb(succ[(size_t) cd[(size_t) k] * R + r]);
+                            sc[(size_t) k] = lp[(size_t) p * gk::kLogprobStride + 3 + 2 * k] + d;
+                            best = std::max(best, sc[(size_t) k]);
+                        }
+                        for (double v : sc) {
+                            z += std::exp(v - best);
+                            zs += std::exp((v - best) * scale);
+                        }
+                        for (int k = 0; k < K; ++k)
+                            open.push_back({score[(size_t) node] + (sc[(size_t) k] - best) * scale - std::log(zs), std::exp(sc[(size_t) k] - best) / z,
+                                            cd[(size_t) k], node});
+                    }
+                    size_t at = 0;
+                    for (size_t i = 1; i < open.size(); ++i)
+                        if (open[i].score > open[at].score) at = i;
+                    const Open o = open[at];
+                    open[at].score = -1e300;
+                    score.push_back(o.score);
+                    chance.push_back(o.chance);
+                    tok.push_back(o.tok);
+                    par.push_back(o.node);
+                    dep.push_back(dep[(size_t) o.node] + 1);
+                }
+                int differ = got.n_nodes != NN;
+                std::vector<float> gc;
+                std::vector<double> wc;
+                for (int i = 0; i < NN && !differ; ++i) {
+                    differ += got.tokens[i] != tok[(size_t) i] || got.parent[i] != par[(size_t) i] || got.depth[i] != dep[(size_t) i];
+                    gc.push_back(got.chance[i]);
+                    wc.push_back(chance[(size_t) i]);
+                }
+                std::printf("candidate_tree          %2d nodes, scale %.1f: nodes differing from the CPU's: %d\n", NN, (double) scale, differ);
+                if (differ) ++fails;
+                else report("candidate_tree chance", gc, wc, 1e-4);
+            }
+        // more nodes than the rows have candidates for: the tree ends where nothing is open
+        gk::candidate_tree(dlp, gk::kLogprobStride, 1, dh, dp, ds, R, da, 2, 8, 1.0f, dtree, S);
+        gk::DraftTree got;
+        cudaStreamSynchronize(S);
+        cudaMemcpy(&got, dtree, sizeof got, cudaMemcpyDeviceToHost);
+        const bool short_ok = got.n_nodes == 3 && got.parent[1] == 0 && got.parent[2] == 1 && got.depth[2] == 2;
+        std::printf("candidate_tree          a tree of two rows of one candidate holds %d nodes%s\n", got.n_nodes, short_ok ? "" : "  FAIL");
+        if (!short_ok) ++fails;
+    }
     // gqa_window_attn: the DFlash 2 drafter's shape (8 non-causal rows over a 2048-cell window, each row its own), then
     // Inkling 2's DSpark (24 query heads, every row of the block in the anchor's 1,024-position window); both caches wrap
     struct WinCase {
