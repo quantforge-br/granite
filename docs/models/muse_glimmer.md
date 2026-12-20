@@ -136,7 +136,8 @@ Read in tensor parallel alone, the three prompts give 2,924, 2,731 and 2,144 tok
 
 Without `--seed` the drafter draws its drafts ([drafting](#drafting)) and the text differs from run to run. Three runs
 each (temperature 0.6, top-k 20): the conversation 167 tok/s against 154 with the drafter's best guesses, the prose
-115 against 115.
+115 against 115. At temperature 1 and top-k 64: the conversation 169 against 142 (three runs each), the prose 118
+against 110 (twelve replies each).
 
 With `--spec 0` and prompt-lookup drafts alone the same tests give 83, 144 and 78 tok/s. A window of one row takes
 13.0 ms and one of 16 rows 18.4 ms; a block of drafts takes 4.4 ms.
