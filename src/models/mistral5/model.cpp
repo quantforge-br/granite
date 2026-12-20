@@ -191,7 +191,7 @@ bool Mistral5Model::trunk(Card& c, core::LoadPlan& reads, int file, std::string&
 }
 
 model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan& reads,
-                                  std::vector<std::unique_ptr<model::ModelSession>>&) try {
+                                  std::vector<std::unique_ptr<model::ModelSession>>& sessions) try {
     if (req.paths.empty()) return {model::Status::Error, "mistral5: no model path"};
     std::string err;
     path_ = req.paths.front();
@@ -238,17 +238,19 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     const int file = reads.file(path);
     const int64_t E = g.n_embd, V = g.n_vocab;
 
-    // the token embedding: BF16 rows in mapped host memory, gathered by the cards
-    {
-        const TensorRef* t = pack_.find("token_embd");
-        if (!t || t->type != kTypeBF16 || t->bytes != (uint64_t) V * E * 2) return fail("token_embd is not BF16 [n_vocab][n_embd]");
+    const TensorRef* embd = pack_.find("token_embd");
+    if (!embd || embd->type != kTypeBF16 || embd->bytes != (uint64_t) V * E * 2)
+        return fail("token_embd is not BF16 [n_vocab][n_embd]");
+    if (tp_) {
+        for (auto& c : cards)
+            c.embd = static_cast<const uint16_t*>(part(c, *embd, E * 2, {}, reads, file));
+    } else {
         core::LoadItem it;
         it.file = file;
-        it.off = t->offset;
-        it.bytes = t->bytes;
-
+        it.off = embd->offset;
+        it.bytes = embd->bytes;
         it.host = static_cast<uint8_t*>(pin(it.bytes));
-        embd_dev_ = reinterpret_cast<uint16_t*>(it.host);
+        for (auto& c : cards) c.embd = reinterpret_cast<const uint16_t*>(it.host);
         reads.add(it);
     }
     for (Card& c : cards)
@@ -264,15 +266,16 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         if (f.fd<0 || !encoder.stage(pack_,f.fd,err)) return fail("vision: "+err);
         log::info("granite mistral5","Pixtral: %zu MiB pinned, up to %zu MiB scratch",encoder.weights_bytes()>>20,encoder.region_bytes()>>20);
     }
+    // Size placement from the space left by the actual session, including both caches and the prompt scratch.
+    sessions.push_back(make_session(*this));
     place(reads, file, req.vram_reserve_mib);
     check(cudaSetDevice(cards[0].id));
     return {};
 } catch (const std::exception& e) { return {model::Status::Error,e.what()}; }
 
-model::Result Mistral5Model::attach(const model::LoadRequest&, std::vector<std::unique_ptr<model::ModelSession>>& sessions) try {
-    sessions.push_back(make_session(*this));
+model::Result Mistral5Model::attach(const model::LoadRequest&, std::vector<std::unique_ptr<model::ModelSession>>&) {
     return {};
-} catch (const std::exception& e) { return {model::Status::Error,e.what()}; }
+}
 
 void* Mistral5Model::Card::alloc(size_t n) {
     void* p;
@@ -307,8 +310,7 @@ void Mistral5Model::place(core::LoadPlan& reads, int file, int reserve) {
         check(cudaSetDevice(cards[i].id));
         size_t free,total;
         check(cudaMemGetInfo(&free,&total));
-        // the session: a prompt chunk's rows, the caches and the indexer's scores of a chunk
-        size_t need=544*MiB + kChunk*MiB + std::max(reserve,256)*MiB + ctx_*672*pack_.geo.sdsa_layers() + std::min(ctx_,kScoreKeys)*4*kChunk;
+        size_t need=std::max(reserve,256)*MiB;
         if(!i) need+=encoder.region_bytes();
         if(free<=need) throw std::runtime_error("insufficient space for session and KV");
         budget[i]=free-need;
@@ -318,7 +320,13 @@ void Mistral5Model::place(core::LoadPlan& reads, int file, int reserve) {
     for(auto& t:table)t.resize(layers.size()*512);
     std::vector<uint8_t> buf,part;
     std::string err;
-    if(tp_) { buf.resize(16*layers.front().blob_bytes);part.resize(buf.size()/2); }
+    if(tp_) {
+        size_t bytes=0;
+        for(const auto& layer:layers) bytes+=512*(layer.blob_bytes/2);
+        if(bytes>std::min(budget[0],budget[1]))
+            throw std::runtime_error("insufficient device memory for tensor-parallel experts");
+        log::info("granite mistral5","token embedding: %zu MiB per device",size_t(desc_.n_vocab*desc_.n_embd*2)/MiB);
+    }
     for(size_t l=0;l<layers.size();++l) {
         const auto& layer=layers[l];
         size_t unit=layer.blob_bytes/(tp_?2:1);
@@ -327,7 +335,7 @@ void Mistral5Model::place(core::LoadPlan& reads, int file, int reserve) {
             auto& c=cards[i];
             check(cudaSetDevice(c.id));
             const int base=tp_||!i?0:n0, count=tp_?512:i?512-n0:n0;
-            const int on=std::min<int>(count,budget[i]/((layers.size()-l)*unit));
+            const int on=tp_?count:std::min<int>(count,budget[i]/((layers.size()-l)*unit));
             for(int start=0;start<count;) {
                 const bool gpu=start<on;
                 int n=(gpu?on:count)-start;
@@ -355,8 +363,7 @@ void Mistral5Model::place(core::LoadPlan& reads, int file, int reserve) {
                             for(int row=0;row<768;++row)
                                 std::memcpy(dst+unit/2+row*pitch/2,src+unit+row*pitch+i*pitch/2,pitch/2);
                         }
-                        if(gpu)check(cudaMemcpy(dest+b*unit,part.data(),batch*unit,cudaMemcpyHostToDevice));
-                        else std::memcpy(dest+b*unit,part.data(),batch*unit);
+                        check(cudaMemcpy(dest+b*unit,part.data(),batch*unit,cudaMemcpyHostToDevice));
                     }
                 }
                 start+=n;

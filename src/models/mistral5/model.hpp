@@ -75,6 +75,7 @@ public:
         unsigned long long* table = nullptr;
         uint64_t bytes = 0;
         std::vector<BlockWeights> blocks;
+        const uint16_t* embd = nullptr;
         Mx head;                 ///< the card's half of the vocabulary's rows
         float *readout = nullptr, *output_norm = nullptr;
         void* alloc(size_t n);
@@ -104,7 +105,6 @@ public:
     Pack pack_;
     ImageEncoder encoder;
     model::ModelDesc desc_;
-    uint16_t* embd_dev_ = nullptr;
     std::string path_;
     std::vector<uint8_t> staged_;   ///< a column-split matrix on its way to a card
     KvFmt kv_ = KvFmt::Fp8;

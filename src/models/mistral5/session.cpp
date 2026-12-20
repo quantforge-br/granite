@@ -54,7 +54,7 @@ struct Experts {
     unsigned long long* ptr;
     int *ids,*start,*ng,*dst,*tok;
     // `q8_1`: a layer's experts are not IQ3_XXS and take the q8_1 kernels' buffers.
-    void init(Card& c,bool q8_1) {
+    void init(Card& c,bool tp,bool q8_1) {
         lat=(float*)c.alloc(kChunk*L*4);
         out=(float*)c.alloc(P*L*4);
         if(q8_1) {
@@ -63,7 +63,7 @@ struct Experts {
             xq=c.alloc(kChunk*L/32*36);
         }
         x16=(uint16_t*)c.alloc(kChunk*L*2);
-        h16=(uint16_t*)c.alloc((size_t)P*F*2);
+        h16=(uint16_t*)c.alloc((size_t)P*(tp?F/2:F)*2);
         table=c.alloc(kExpertTableBytes);
         expert_table(table,c.stream);
         ptr=(unsigned long long*)c.alloc(NE*8);
@@ -251,7 +251,7 @@ class Session final:public model::ModelSession {
             if(image) {
                 check(cudaMemcpyAsync(l.xa,image,(size_t)n*E*4,cudaMemcpyHostToDevice,l.st));
                 replicate_streams(l.xa,n,E,l.streams,l.st);
-            } else embed_streams(m.embd_dev_,l.tokens,n,E,l.streams,l.st);
+            } else embed_streams(l.c->embd,l.tokens,n,E,l.streams,l.st);
             mark(l,kEmbed);
         });
         Write pending;
@@ -375,7 +375,7 @@ public:
         for(int i:{0,1}){lanes[i].c=&m.cards[i];lanes[i].st=m.cards[i].stream;}
         each([&](Lane& l) {
             Card& c=*l.c;
-            l.ex.init(c,std::any_of(m.pack_.experts.begin(),m.pack_.experts.end(),[](const auto& e){return e.gu_type!=kIq3xxs;}));
+            l.ex.init(c,m.tp_,std::any_of(m.pack_.experts.begin(),m.pack_.experts.end(),[](const auto& e){return e.gu_type!=kIq3xxs;}));
             l.streams=l.rows(kStreams*E);l.xa=l.rows(E);l.upd=l.rows(E+L);l.routed=l.rows(E);
             l.ff=l.rows(ffw);l.proj=l.rows(projw);l.conv=l.rows(gs.conv_cols());
             l.ab=l.rows(gs.heads*(1+gs.n));l.go=l.rows(gs.out_cols());
@@ -464,10 +464,13 @@ public:
         check(cudaSetDevice(a.c->id));
         grid={};
         std::vector<float> brk(E),end(E);
-        for(int i=0;i<E;++i){
-            brk[i]=std::bit_cast<float>(uint32_t(m.embd_dev_[g.img_break*E+i])<<16);
-            end[i]=std::bit_cast<float>(uint32_t(m.embd_dev_[g.img_end*E+i])<<16);
-        }
+        std::vector<uint16_t> row(E);
+        auto read=[&](int token,float* dst){
+            check(cudaMemcpy(row.data(),a.c->embd+(size_t)token*E,E*2,cudaMemcpyDefault));
+            for(int i=0;i<E;++i)dst[i]=std::bit_cast<float>(uint32_t(row[i])<<16);
+        };
+        read(g.img_break,brk.data());
+        read(g.img_end,end.data());
         std::string err;
         if(!m.encoder.encode(data,bytes,brk.data(),end.data(),out,n,err))return {Status::Error,err};
         return {};
