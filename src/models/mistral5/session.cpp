@@ -74,9 +74,8 @@ struct Experts {
         tok=(int*)c.alloc(P*4);
     }
     // The card's part of every chosen expert: a row a (row, slot) pair, zero where the card holds none of the expert.
-    void run(Card& c,int layer,int type,int rows,float cap,bool tp) {
+    void run(Card& c,int layer,int type,int rows,float cap,bool tp,cudaStream_t st) {
         const int pairs=rows*K;
-        auto st=c.stream;
         if(!tp) check(cudaMemsetAsync(out,0,pairs*L*4,st));
         bk::moe_plan(ids,rows,K,NE,c.table+layer*NE,ptr,start,ng,dst,tok,st);
         if(type==kIq3xxs) {
@@ -157,8 +156,8 @@ class Session final:public model::ModelSession {
         if(w.six) bk::native_mxfp6_mmvq(w.w,x,y,w.K,w.rows,n,l.st,ld);
         else bk::native_mxfp8_mmvq(w.w,x,y,w.K,w.rows,n,l.st,ld);
     }
-    void bf(Lane& l,const Bf16& w,const uint16_t* x,int n,float* y) {
-        bk::native_bf16_mmv(w.w,x,y,w.K,w.rows,n,l.st);
+    void bf(cudaStream_t stream,const Bf16& w,const uint16_t* x,int n,float* y) {
+        bk::native_bf16_mmv(w.w,x,y,w.K,w.rows,n,stream);
     }
     // y's `count` floats summed with the other card's part of them, each as FP16, on both cards.
     void exchange(Lane& l,float* y,int64_t count) {
@@ -181,7 +180,7 @@ class Session final:public model::ModelSession {
         float* history=l.cst+w.state*(gs.conv-1)*cc;
         mx(l,d.in,l.xab,n,l.proj);
         mark(l,kMixIn);
-        bf(l,d.ab,l.xab,n,l.ab);
+        bf(l.st,d.ab,l.xab,n,l.ab);
         gdp_conv_prep(l.proj,ld,d.conv,history,n,gs,l.conv,nullptr,l.ab,d.ab.rows,d.a_log,d.dt_bias,l.st);
         gdp_conv_commit(l.proj,ld,0,history,1,n,gs,l.st);
         gdp_scan(l.conv,l.ab,d.ab.rows,state,state,n,gs,l.go,l.st);
@@ -194,7 +193,7 @@ class Session final:public model::ModelSession {
         const int qd=nh*g.head_dim,ld=w.qkv.rows;
         mx(l,w.qkv,l.xab,n,l.proj);
         mark(l,kMixIn);
-        bf(l,w.idx_kw,l.xab,n,l.kw);
+        bf(l.st,w.idx_kw,l.xab,n,l.kw);
         bk::layernorm_rows(l.xa,w.q_norm,w.q_norm_b,n,E,g.idx_eps,l.xln,l.st);
         mx(l,w.idx_q,b16(l,l.xln,(int64_t)n*E),n,l.iq);
         kv_store(l.proj+qd,l.proj+qd+g.head_dim,ld,l.pos,n,c,l.st);
@@ -216,19 +215,19 @@ class Session final:public model::ModelSession {
     // The card's part of the chosen experts' weighted latent sum, behind the rows' updates: the shared expert's
     // exchange carries both.
     float* latent(Lane& l,int n){return l.upd+(size_t)n*E;}
-    void route(Lane& l,const MoeWeights& w,int n) {
+    void route(Lane& l,const MoeWeights& w,int n,cudaStream_t stream) {
         bk::RouterArgs ra{NE,E,K,g.routed_scale,bk::RouterGate::Sigmoid};
-        bf(l,w.router,l.xrb,n,l.rlog);
-        bk::router_select(l.rlog,w.bias,n,ra,l.ex.ids,l.rw,l.st);
-        bf(l,w.lat_down,l.xrb,n,l.ex.lat);
+        bf(stream,w.router,l.xrb,n,l.rlog);
+        bk::router_select(l.rlog,w.bias,n,ra,l.ex.ids,l.rw,stream);
+        bf(stream,w.lat_down,l.xrb,n,l.ex.lat);
         mark(l,kRouter);
-        l.ex.run(*l.c,w.layer,m.pack_.experts[w.layer].gu_type,n,g.clamp,m.tp_);
-        latent_sum(l.ex.out,l.rw,n,K,L,latent(l,n),l.st);
+        l.ex.run(*l.c,w.layer,m.pack_.experts[w.layer].gu_type,n,g.clamp,m.tp_,stream);
+        latent_sum(l.ex.out,l.rw,n,K,L,latent(l,n),stream);
         mark(l,kExperts);
     }
     void finish(Lane& l,const MoeWeights& w,int n) {
         bk::rms_norm_rows(latent(l,n),w.lat_norm,n,L,g.rms_eps,l.latn,l.st);
-        bf(l,w.lat_up,b16(l,l.latn,(int64_t)n*L),n,l.routed);
+        bf(l.st,w.lat_up,b16(l,l.latn,(int64_t)n*L),n,l.routed);
         mark(l,kCombine);
     }
     void mlp(Lane& l,const Mx& up,const Mx& down,int n) {
@@ -254,6 +253,9 @@ class Session final:public model::ModelSession {
             } else embed_streams(l.c->embd,l.tokens,n,E,l.streams,l.st);
             mark(l,kEmbed);
         });
+        // The experts read xrb and write past the mixer's update. The shared MLP joins both
+        // streams before exchanging the update and routed sum. The stage clock records serial work.
+        const bool overlap = m.tp_ && n <= kRows && !clock;
         Write pending;
         auto step=[&](Lane& l,StreamRead x,StreamRead y={}) {
             const Ports* port=nullptr;
@@ -284,7 +286,12 @@ class Session final:public model::ModelSession {
                 const StreamRead mixer{w.attn.read,w.attn_norm,b.kind==Kind::Gdp?nullptr:l.xa,l.xab};
                 if(b.moe>=0) {
                     step(l,{w.moe.read,w.moe.norm,nullptr,l.xrb},mixer);
-                    route(l,w.moe,n);
+                    if (overlap) {
+                        check(cudaEventRecord(l.c->route_input,l.st));
+                        check(cudaStreamWaitEvent(l.c->routed,l.c->route_input));
+                        route(l,w.moe,n,l.c->routed);
+                        check(cudaEventRecord(l.c->route_output,l.c->routed));
+                    } else route(l,w.moe,n,l.st);
                 } else step(l,mixer);
                 if(b.kind==Kind::Gdp) gdp(l,w,n);
                 else sdsa(l,w.sdsa,l.caches[w.state],n,at+n);
@@ -296,6 +303,7 @@ class Session final:public model::ModelSession {
                 const auto& w=l.c->blocks[k];
                 step(l,{w.ffn.read,w.ffn_norm,nullptr,l.xfb});
                 mlp(l,w.moe.sh_up,w.moe.sh_down,n);
+                if (overlap) check(cudaStreamWaitEvent(l.st,l.c->route_output));
                 exchange(l,l.upd,(int64_t)n*(E+L));
                 finish(l,w.moe,n);
             });

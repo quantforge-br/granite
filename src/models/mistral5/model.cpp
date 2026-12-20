@@ -213,6 +213,9 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         check(cudaSetDevice(c.id));
         check(cudaStreamCreateWithFlags(&c.stream, cudaStreamNonBlocking));
         check(cudaEventCreateWithFlags(&c.ready, cudaEventDisableTiming));
+        check(cudaStreamCreateWithFlags(&c.routed, cudaStreamNonBlocking));
+        check(cudaEventCreateWithFlags(&c.route_input, cudaEventDisableTiming));
+        check(cudaEventCreateWithFlags(&c.route_output, cudaEventDisableTiming));
     }
     if (req.spec < 2) pack_.experts.resize(pack_.geo.n_moe);   // nothing reads the MTP block's experts without the drafter
     kv_ = req.kv == "int8" ? KvFmt::Int8 : KvFmt::Fp8;
@@ -287,6 +290,10 @@ Mistral5Model::Card::~Card() {
     if (id < 0) return;
     cudaSetDevice(id);
     if (stream) cudaStreamSynchronize(stream);
+    if (routed) cudaStreamSynchronize(routed);
+    if (route_input) cudaEventDestroy(route_input);
+    if (route_output) cudaEventDestroy(route_output);
+    if (routed) cudaStreamDestroy(routed);
     for (auto p:allocations) cudaFree(p);
     if (ready) cudaEventDestroy(ready);
     if (stream) cudaStreamDestroy(stream);
@@ -298,7 +305,11 @@ void* Mistral5Model::pin(size_t bytes) {
     return p;
 }
 Mistral5Model::~Mistral5Model() {
-    for(auto& c: cards) if(c.stream) {cudaSetDevice(c.id);cudaStreamSynchronize(c.stream);}
+    for(auto& c: cards) if(c.stream) {
+        cudaSetDevice(c.id);
+        cudaStreamSynchronize(c.stream);
+        if(c.routed) cudaStreamSynchronize(c.routed);
+    }
     for(auto p:pinned) cudaFreeHost(p);
 }
 

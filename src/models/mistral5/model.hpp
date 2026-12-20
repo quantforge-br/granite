@@ -71,6 +71,8 @@ public:
         int id = -1, index = 0;
         cudaStream_t stream = nullptr;
         cudaEvent_t ready = nullptr;
+        cudaStream_t routed = nullptr;
+        cudaEvent_t route_input = nullptr, route_output = nullptr;
         std::vector<void*> allocations;
         unsigned long long* table = nullptr;
         uint64_t bytes = 0;
