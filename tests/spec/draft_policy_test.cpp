@@ -20,6 +20,11 @@
 // A drafter's drafts as a tree (tree_window):
 //  14. a tree that is a path gets the path's window; a second draft after a token adds its chance to the window's;
 //  15. the drafts that are not the first after their token are rated apart from a path's.
+// Drafts drawn from the drafter's distribution (window(.., drawn), speculative sampling):
+//  16. a drawn window is settled by the chances up to its last draft's and the one after: no chance past them moves
+//      it, where the window with the most tokens per ms over every size is moved by them;
+//  17. drawn drafts have rates of their own;
+//  18. choose_over weighs a lookup proposal against a stated rate.
 #include "granite/spec/draft_policy.hpp"
 
 #include <cmath>
@@ -226,6 +231,40 @@ int main() {
         }
         check(p.other_rate(0.4f) < 0.1 && std::fabs(p.chance_rate(0.4f) - 0.4) < 1e-6, "tree: its other drafts are rated apart");
         check(p.tree_window(tc, tu, 3, &rate) >= 1 && rate < p.window_rate(pc, 2) * 1.02, "tree: a draft that never pays stops adding");
+    }
+    {   // drawn drafts
+        DraftPolicy p(8);
+        for (int i = 0; i < 7; ++i)
+            for (int t = 1; t <= 8; ++t) p.observe(false, t, 0, 0, ds_cost(t) + (t == 3 ? 9.0 : 0.0));   // three rows measured dear
+        float ch[7] = {0.9f, 0.9f, 0.9f, 0.9f, 0.9f, 0.9f, 0.9f};
+        const int best = p.window(ch, 7), drawn = p.window(ch, 7, true);
+        check(best >= 4 && drawn == 2, "drawn: the first draft that does not pay ends the window");
+        for (int i = drawn; i < 7; ++i) ch[i] = 0.01f;
+        check(p.window(ch, 7, true) == drawn && p.window(ch, 7) < best, "drawn: no chance past the window's moves it");
+        // any costs, any chances: the window reads chance[0 .. t - 1] alone
+        std::mt19937 rng(11);
+        std::uniform_real_distribution<float> u(0.0f, 1.0f);
+        bool settled = true;
+        for (int k = 0; k < 400; ++k) {
+            DraftPolicy q(16);
+            for (int i = 0; i < 7; ++i)
+                for (int t = 1; t <= 16; ++t) q.observe(false, t, 0, 0, 13.0 + 0.4 * t + 6.0 * u(rng));
+            float c[15], c2[15];
+            for (int i = 0; i < 15; ++i) c[i] = c2[i] = 0.3f + 0.7f * u(rng);
+            const int t = q.window(c, 15, true);
+            for (int i = t; i < 15; ++i) c2[i] = u(rng);
+            settled = settled && q.window(c2, 15, true) == t;
+        }
+        check(settled, "drawn: the window is settled by the chances it has read");
+        DraftPolicy r(8);
+        const float half[5] = {0.5f, 0.5f, 0.5f, 0.5f, 0.5f};
+        for (int i = 0; i < 300; ++i) r.observe_window(half, 6, 5, ds_cost(6), true);
+        check(r.drawn_rate(0.5f) > 0.9 && std::fabs(r.chance_rate(0.5f) - 0.5) < 1e-6, "drawn: rated apart from the best guesses");
+        check(r.window(half, 5, true) > r.window(half, 5), "drawn: drafts kept more often take a wider window");
+        check(!r.choose_over(4, 0.2, 0, 0).lookup && r.choose_over(4, 0.2, 0, 0).t == 4, "choose_over: no proposal keeps the window");
+        for (int i = 0; i < 60; ++i) r.observe(true, 8, 7, 40, ds_cost(8));   // long copies that hold
+        check(r.choose_over(3, 2.0 / ds_cost(3), 7, 40).lookup, "choose_over: a reliable copy beats a slow window");
+        check(!r.choose_over(8, 100.0, 7, 40).lookup, "choose_over: and loses to a rate it cannot reach");
     }
     {   // an untimed policy ignores round times: the same outcomes give the same picks whatever the clock said
         DraftPolicy fast(8, 0.03, false), slow(8, 0.03, false);

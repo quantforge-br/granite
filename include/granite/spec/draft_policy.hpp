@@ -57,7 +57,12 @@ public:
     void observe(bool lookup, int t, int accepted, int match, double round_ms);
 
     /// A drafter with stated chances: the window (1 + up to `n` drafts) with the most expected tokens per ms.
-    int window(const float* chance, int n) const;
+    /// `drawn`: the drafts are draws from the drafter's own distribution, which a window keeps by speculative sampling,
+    /// and chance[i] is known before draft i is drawn. They have rates of their own (a draw is kept more often than a
+    /// best guess of the same chance), and the window grows a draft at a time, draft i taken by chance[0..i] alone and
+    /// the first that does not pay ending it. The window with the most tokens per ms over every size would leave a
+    /// draw untested because of what was drawn after it, and the token there would not have the model's distribution.
+    int window(const float* chance, int n, bool drawn = false) const;
     /// Whether window(chance, n) can hold draft `j` (from 0) when only the chances of drafts 0..j are known: the later
     /// ones are taken at the best rate a stated chance can have. False means every window of those drafts leaves draft j
     /// out, so a drafter that makes its drafts in turn can stop before it.
@@ -65,10 +70,12 @@ public:
     /// The same drafter's window against a lookup proposal of `lookup_k` tokens behind a match of `match`: the lookup
     /// window when its expected tokens per ms beat the drafter's best by the margin.
     Pick choose_window(const float* chance, int n, int lookup_k, int match) const;
+    /// The same lookup proposal against any window of `t` rows that expects `rate` tokens per ms.
+    Pick choose_over(int t, double rate, int lookup_k, int match) const;
     /// After such a window: the chances of its t - 1 drafts, the drafts accepted, and the round's time.
-    void observe_window(const float* chance, int t, int accepted, double round_ms);
-    /// The expected tokens per ms of window(chance, n).
-    double window_rate(const float* chance, int n) const;
+    void observe_window(const float* chance, int t, int accepted, double round_ms, bool drawn = false);
+    /// The expected tokens per ms of window(chance, n, drawn).
+    double window_rate(const float* chance, int n, bool drawn = false) const;
     /// The same drafter's drafts as a tree: draft i follows draft parent[i] < i (-1: the token before the drafts), and
     /// the first t - 1 are a tree for every t. The window (1 + up to `n` drafts) with the most expected tokens per ms,
     /// and with `rate` that expectation.
@@ -79,6 +86,7 @@ public:
     double lookup_rate(int match) const;   // current q for a match length
     double chance_rate(float chance) const;   // current q for a draft stated at `chance`
     double other_rate(float chance) const;    // current q for a tree's draft that is not the first after its token
+    double drawn_rate(float chance) const;    // current q for a drawn draft whose row's best guess has `chance`
     double cost_ms(int t) const;           // measured or scaled round time of a window of t tokens
 
 private:
@@ -94,7 +102,7 @@ private:
     double base_from(int t, bool lately) const;   // t's base from the other (recent) sizes; < 0 without any
     double mtp_tokens(int t) const;
     Pick lookup_over(int t, double rate, int lookup_k, int match) const;   // the lookup window, if it beats `rate` at t
-    double drafter_tokens(const float* chance, int t) const;               // expected tokens of a drafter window of t
+    double drafter_tokens(const float* chance, int t, bool drawn = false) const;   // expected tokens of a drafter window of t
 
     int max_t_;
     double margin_;
@@ -107,6 +115,7 @@ private:
     std::array<double, kBuckets> ok_{}, bad_{};            // lookup drafts accepted / windows cut short, decayed
     std::array<double, kChanceBins> c_ok_{}, c_n_{};       // drafter drafts accepted / tested, by stated chance, decayed
     std::array<double, kOtherBins> o_ok_{}, o_n_{};        // the same for a tree's other drafts after a token
+    std::array<double, kChanceBins> d_ok_{}, d_n_{};       // the same for drawn drafts, by their row's best chance
 };
 
 }  // namespace granite::spec

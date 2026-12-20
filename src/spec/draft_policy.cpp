@@ -62,6 +62,12 @@ double DraftPolicy::chance_rate(float chance) const {
     return (c_ok_[b] + kChancePriorN * c) / (c_n_[b] + kChancePriorN);
 }
 
+double DraftPolicy::drawn_rate(float chance) const {
+    const int b = chance_bin(chance);
+    const double c = std::clamp((double) chance, 0.0, 1.0);
+    return (d_ok_[b] + kChancePriorN * c) / (d_n_[b] + kChancePriorN);
+}
+
 int DraftPolicy::other_bin(float chance) {
     int b = 0;
     while (b < kOtherBins - 1 && chance >= kOtherEdge[b]) ++b;
@@ -146,10 +152,20 @@ DraftPolicy::Pick DraftPolicy::choose_window(const float* chance, int n, int loo
     return lookup_over(p.t, drafter_tokens(chance, p.t) / cost_ms(p.t), lookup_k, match);
 }
 
-double DraftPolicy::drafter_tokens(const float* chance, int t) const {
+DraftPolicy::Pick DraftPolicy::choose_over(int t, double rate, int lookup_k, int match) const {
+    t = std::clamp(t, 1, max_t_);
+    if (lookup_k <= 0) {
+        Pick p;
+        p.t = t;
+        return p;
+    }
+    return lookup_over(t, rate, lookup_k, match);
+}
+
+double DraftPolicy::drafter_tokens(const float* chance, int t, bool drawn) const {
     double e = 1.0, all = 1.0;
     for (int i = 0; i + 1 < t; ++i) {
-        all *= chance_rate(chance[i]);
+        all *= drawn ? drawn_rate(chance[i]) : chance_rate(chance[i]);
         e += all;
     }
     return e;
@@ -184,29 +200,30 @@ DraftPolicy::Pick DraftPolicy::lookup_over(int t, double base, int lookup_k, int
     return p;
 }
 
-int DraftPolicy::window(const float* chance, int n) const {
+int DraftPolicy::window(const float* chance, int n, bool drawn) const {
     const int most = std::clamp(n + 1, 1, max_t_);
     double e = 1.0, all = 1.0, best = 1.0 / cost_ms(1);
     int best_t = 1;
     for (int t = 2; t <= most; ++t) {
-        all *= chance_rate(chance[t - 2]);
+        all *= drawn ? drawn_rate(chance[t - 2]) : chance_rate(chance[t - 2]);
         e += all;
         const double r = e / cost_ms(t);
         if (r > best) { best = r; best_t = t; }
+        else if (drawn) break;   // a draw's place is settled by the chances up to its own
     }
     // as for lookup windows: a size whose cost is only guessed (or old) is tried a few times when its drafts are
     // likely accepted, so a guessed or stale cost cannot keep the window from ever growing
     if (best_t < most && unmeasured(best_t + 1)) {
         double joint = 1.0;
-        for (int i = 0; i < best_t; ++i) joint *= chance_rate(chance[i]);
+        for (int i = 0; i < best_t; ++i) joint *= drawn ? drawn_rate(chance[i]) : chance_rate(chance[i]);
         if (joint >= kProbeChance) ++best_t;
     }
     return best_t;
 }
 
-double DraftPolicy::window_rate(const float* chance, int n) const {
-    const int t = window(chance, n);
-    return drafter_tokens(chance, t) / cost_ms(t);
+double DraftPolicy::window_rate(const float* chance, int n, bool drawn) const {
+    const int t = window(chance, n, drawn);
+    return drafter_tokens(chance, t, drawn) / cost_ms(t);
 }
 
 int DraftPolicy::tree_window(const float* chance, const int* parent, int n, double* rate) const {
@@ -266,14 +283,16 @@ bool DraftPolicy::may_verify(const float* chance, int j, int n) const {
     return best_t == j + 1 && unmeasured(j + 2) && joint >= kProbeChance;
 }
 
-void DraftPolicy::observe_window(const float* chance, int t, int accepted, double round_ms) {
+void DraftPolicy::observe_window(const float* chance, int t, int accepted, double round_ms, bool drawn) {
     // drafts 0..accepted-1 were accepted given their prefix and draft `accepted` (if the window had it) was not; the
     // drafts after it were never tested
     const int tested = std::min(t - 1, accepted + 1);
     for (int i = 0; i < tested; ++i) {
         const int b = chance_bin(chance[i]);
-        c_ok_[b] = kChanceDecay * c_ok_[b] + (i < accepted ? 1.0 : 0.0);
-        c_n_[b] = kChanceDecay * c_n_[b] + 1.0;
+        double& ok = drawn ? d_ok_[b] : c_ok_[b];
+        double& n = drawn ? d_n_[b] : c_n_[b];
+        ok = kChanceDecay * ok + (i < accepted ? 1.0 : 0.0);
+        n = kChanceDecay * n + 1.0;
     }
     observe(false, t, accepted, 0, round_ms);
 }
