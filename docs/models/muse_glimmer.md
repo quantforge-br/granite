@@ -48,6 +48,12 @@ layer, each part rounded to FP16 as it crosses the link. The input of such a pro
 half; the card rounds its half to int8 by that half's own largest magnitude, a step no coarser than the whole row's.
 Both cards end every layer with the same bits of the residual, which `--diag-tp-check` compares.
 
+A window's logits stay on the card that made them. For a greedy request, or a sampled one with `top_k` up to 64, no
+`logit_bias` and no penalty, each card lists the first entries of its half of the vocabulary, the second card sends
+its lists and the first card draws from the two: the picks a whole row gives, bit for bit, for 205 KB over the link
+where 16 rows of logits are 6.5 MB. The second card's logits cross only when a row is read whole: `logprobs`, a
+grammar's masked redraw, a penalty, a wider list.
+
 A prompt of 1,536 rows or more crosses the layers in two stages instead, a card each. The second card runs the first
 26 layers on a piece of 512 rows, both cards' shares of each projection one after the other, and sends the piece's
 residual to the first card, which runs the other 26 while the second card is on the next piece. Nothing crosses the
@@ -59,7 +65,7 @@ in chunks of 2,048 rows.
 A chunk's products run eight tiles of rows a block over 64 tokens whose operands the block reads once, in squares of
 blocks that share what they read in the card's cache.
 
-`--gpu A,B` names the cards. The first holds the logits, the draws and the drafter, so name the card that drives no
+`--gpu A,B` names the cards. The first makes the draws and holds the drafter, so name the card that drives no
 display first. One card is refused.
 
 ## Memory
@@ -136,11 +142,12 @@ Two RTX 3090 at a power limit of 270 W each,
 | prompt of 7.4k tokens | 3,496 | | |
 | prompt of 29k tokens | 3,445 | | |
 | prompt of 116k tokens | 2,545 | | |
-| conversation | 186 | 3.9 | 12.9 |
-| structured output | 704 | 15.9 | 15.9 |
-| prose | 128 | 2.5 | 7.5 |
+| conversation | 188 | 3.9 | 13.1 |
+| structured output | 712 | 15.9 | 15.9 |
+| prose | 130 | 2.5 | 8.9 |
 
-With paths alone and no tree the three replies give 164, 696 and 123 tok/s, the same tokens. At temperature 1 and top-k
+With paths alone and no tree the three replies gave 164, 696 and 123 tok/s, the same tokens, where the logits still
+crossed the link; the lists are 3, 14 and 1 tok/s of the table's numbers. At temperature 1 and top-k
 64 over three seeds the tree gives the conversation 175 tok/s against 158 and the prose 130 against 119.
 
 Read in tensor parallel alone, the three prompts give 2,924, 2,731 and 2,144 tok/s.
@@ -153,7 +160,7 @@ rows are always the drawn path. 48 replies of up to 1,200 tokens to each prompt 
 167 against 154 and 115 against 115.
 
 With `--spec 0` and prompt-lookup drafts alone the same tests give 83, 144 and 78 tok/s. A window of one row takes
-13.0 ms and one of 16 rows 18.4 ms; a block of drafts takes 4.4 ms. A tree's window takes 0.2 to 0.3 ms more than a
+12.9 ms and one of 16 rows 17.3 ms; a block of drafts takes 4.4 ms. A tree's window takes 0.2 to 0.3 ms more than a
 path's of as many rows.
 
 Where a window's time goes, one row: the MLP's two products 7.1 ms, the attention's two 2.1 ms, the norms 1.4 ms, the
