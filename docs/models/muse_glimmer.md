@@ -151,20 +151,22 @@ Two RTX 3090 at a power limit of 270 W each,
 | prompt of 7.4k tokens | 3,496 | | |
 | prompt of 29k tokens | 3,445 | | |
 | prompt of 116k tokens | 2,545 | | |
-| conversation | 207 | 4.0 | 13.7 |
-| structured output | 782 | 15.9 | 15.9 |
-| prose | 140 | 2.5 | 8.8 |
+| conversation | 208 | 4.0 | 13.7 |
+| structured output | 796 | 15.9 | 15.9 |
+| prose | 141 | 2.5 | 8.8 |
 
 With paths alone and no tree the three replies gave 164, 696 and 123 tok/s and with the tree 186, 704 and 128. The
 rest is the round's cost, each step with the same tokens: the picks from each card's lists (188, 712, 130), each
 card's half of the head over the drafter's block (193, 729, 132), the drafter's BF16 weights in the product's order
-(195, 743, 136) and the attention's launched splits (the table). When the tree landed, at temperature 1 and top-k 64
-over three seeds, it gave the conversation 175 tok/s against 158 and the prose 130 against 119.
+(195, 743, 136), the attention's launched splits (207, 782, 140) and its partial sums stored as 16-byte words (the
+table). When the tree landed, at temperature 1 and top-k 64 over three seeds, it gave the conversation 175 tok/s
+against 158 and the prose 130 against 119.
 
 Read in tensor parallel alone, the three prompts give 2,924, 2,731 and 2,144 tok/s.
 
 Without `--seed` the drafter draws its drafts ([drafting](#drafting)) and the text differs from run to run. Six runs
-each at temperature 1 and top-k 64: the conversation 199 tok/s (185 to 213) and the prose 139 (135 to 147).
+each at temperature 1 and top-k 64, before the last of the steps above: the conversation 199 tok/s (185 to 213) and
+the prose 139 (135 to 147).
 
 The pairs below were each measured on one earlier build. The tree against windows whose rows are always the drawn
 path, six runs each: the conversation 177 tok/s against 160 and the prose 129 against 119; 48 replies of up to 1,200
@@ -173,12 +175,13 @@ drafter's best guesses on a path, before the tree: the conversation 169 against 
 against 110 (twelve replies each); at temperature 0.6 and top-k 20, 167 against 154 and 115 against 115.
 
 With `--spec 0` and prompt-lookup drafts alone the same tests gave 83, 144 and 78 tok/s. A window of one row takes
-12.6 ms and one of 16 rows 16.1 ms; a block of drafts takes 3.7 ms.
+12.6 ms and one of 16 rows 16.0 ms; a block of drafts takes 3.7 ms.
 
 Where a window's time goes, one row: the MLP's two products 7.0 ms, the attention's two 2.0 ms, the norms 1.4 ms, the
 cards' two sums a layer 1.0 ms, the attention itself 0.75 ms and the head 0.4 ms. The products read 7.2 GiB of weights
-a window on each card. At 16 rows the products and the norms take 5 to 10% more, the sums 2.8 ms (213 KB each way
-a sum) and the attention itself 1.8 ms.
+a window on each card. At 16 rows the products and the norms take 5 to 10% more, the sums 2.8 ms and the attention
+itself 1.5 ms. A sum is 7 us and 213 KB each way at 16 rows, which cross at 12 GB/s: the link's rate, whatever the
+width of the stores.
 
 A prompt in tensor parallel spends a third of its time on the link: each sum moves the chunk's rows both ways. A staged
 prompt spends none there, and both cards then draw their power limit from the first piece to the last: a stage of a
