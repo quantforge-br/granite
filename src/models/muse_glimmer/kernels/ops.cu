@@ -17,7 +17,8 @@ namespace {
 namespace bk = granite::kernels;
 
 constexpr int kThreads = 256;
-constexpr int kWide = 1024;   // threads of a block that holds a window's whole row and sums nothing in fp32
+constexpr int kWide = 1024;   // threads of a block that holds a window's whole row
+constexpr int kOwn = 26;      // a thread's elements of a row of the model's width: kOwn x kThreads = 6,656
 constexpr int kMaxGroups = 128;   // groups of a product's input at most (K <= 32768)
 
 void check(const char* what) {
@@ -184,6 +185,64 @@ __global__ void __launch_bounds__(kThreads) residual_norm_quant_kernel(float* __
     quant_token<false>([&](int i) { return hr[i] * r * gain[i]; }, E, scale, t, frag, nullptr, sum, scales, gsum);
 }
 
+// The same step for a window's row of the model's width (kOwn x kThreads values): a thread reads its own elements of
+// every array at the start, all at once, and the sums above go on over registers in the same order. The values to
+// round wait in shared memory.
+__global__ void __launch_bounds__(kThreads) residual_norm_quant_own_kernel(float* __restrict__ h, const float* __restrict__ upd,
+                                                                            const float* __restrict__ post_gain, float post_eps,
+                                                                            const float* __restrict__ gain, float eps, int64_t T,
+                                                                            uint32_t* __restrict__ frag, float* __restrict__ sum,
+                                                                            float* __restrict__ scales) {
+    constexpr int E = kOwn * kThreads;
+    __shared__ int gsum[kMaxGroups];
+    __shared__ __align__(16) float xs[E];
+    const int64_t t = blockIdx.x;
+    if (t >= T) {
+        pad_token(E, t, frag, sum, scales);
+        return;
+    }
+    const int tid = (int) threadIdx.x;
+    float* hr = h + (size_t) t * E;
+    float a[kOwn], g[kOwn];
+#pragma unroll
+    for (int k = 0; k < kOwn; ++k) a[k] = hr[tid + k * kThreads];
+#pragma unroll
+    for (int k = 0; k < kOwn; ++k) g[k] = gain[tid + k * kThreads];
+    float ss = 0.0f;
+    if (upd) {
+        const float* ur = upd + (size_t) t * E;
+        float u[kOwn], pg[kOwn];
+#pragma unroll
+        for (int k = 0; k < kOwn; ++k) u[k] = ur[tid + k * kThreads];
+#pragma unroll
+        for (int k = 0; k < kOwn; ++k) pg[k] = post_gain[tid + k * kThreads];
+        float su = 0.0f;
+#pragma unroll
+        for (int k = 0; k < kOwn; ++k) su += u[k] * u[k];
+        const float ru = 1.0f / sqrtf(block_sum(su) / (float) E + post_eps);
+#pragma unroll
+        for (int k = 0; k < kOwn; ++k) {
+            const float v = a[k] + u[k] * ru * pg[k];
+            hr[tid + k * kThreads] = v;
+            a[k] = v;
+            ss += v * v;
+        }
+    } else {
+#pragma unroll
+        for (int k = 0; k < kOwn; ++k) ss += a[k] * a[k];
+    }
+    const float r = 1.0f / sqrtf(block_sum(ss) / (float) E + eps);
+    float am = 0.0f;
+#pragma unroll
+    for (int k = 0; k < kOwn; ++k) {
+        const float x = a[k] * r * g[k];
+        xs[tid + k * kThreads] = x;
+        am = fmaxf(am, fabsf(x));
+    }
+    const float scale = act_scale(block_max(am));
+    quant_token<false>([&](int i) { return xs[i]; }, E, scale, t, frag, nullptr, sum, scales, gsum);
+}
+
 // A 16-bit token's scale: its largest magnitude over 32767.
 __device__ __forceinline__ float wide_scale(float amax) { return fmaxf(amax / 32767.0f, 0x1p-60f); }
 
@@ -292,8 +351,12 @@ void residual_norm_quant(float* h, const float* upd, const float* post_gain, flo
                          int64_t T, int64_t E, const Act& act, void* stream) {
     if (T <= 0) return;
     need(E > 0 && E % kWGroup == 0 && E / kWGroup <= kMaxGroups && (!upd || post_gain), "residual_norm_quant");
-    residual_norm_quant_kernel<<<(unsigned) act_tokens(T), kThreads, 0, (cudaStream_t) stream>>>(
-        h, upd, post_gain, post_eps, gain, eps, T, (int) E, act.frag, act.sum, act.scale);
+    if (T <= kRows && E == kOwn * kThreads)
+        residual_norm_quant_own_kernel<<<(unsigned) act_tokens(T), kThreads, 0, (cudaStream_t) stream>>>(
+            h, upd, post_gain, post_eps, gain, eps, T, act.frag, act.sum, act.scale);
+    else
+        residual_norm_quant_kernel<<<(unsigned) act_tokens(T), kThreads, 0, (cudaStream_t) stream>>>(
+            h, upd, post_gain, post_eps, gain, eps, T, (int) E, act.frag, act.sum, act.scale);
     check("residual_norm_quant");
 }
 

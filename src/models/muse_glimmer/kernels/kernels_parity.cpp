@@ -9,6 +9,8 @@
 //      half a step of the reference with the scale and offset the recipe gives
 //   4. window_attn and cell_attn against FP64 attention over the rows the caches hold, across the ring's wrap
 //   5. gate_quant and swiglu_quant against FP64, their int8 rows the host's rounding of the kernel's own values
+//   5a. residual_norm_quant, gate_quant and swiglu_quant: a row holds the same bits in a window's call and in a
+//      longer one, whose kernels and blocks differ, at the model's width and at another
 //   6. cells_copy between caches of different strides
 //   7. a tree window's rows (kTreeSlots) hold the bits of their rows in a window of their path, and tree_keep leaves the
 //      caches as that window does
@@ -771,6 +773,82 @@ void test_glue() {
     expect(rounded(ah, hh), "swiglu_quant: the row rounded to int8 by its own largest magnitude, zeros past the call's tokens");
 }
 
+// ---- 5a. a row in a window's call and in a longer one -----------------------------------------------------------------
+// Everything a call left for row t: the values `out` holds, the row's scale, its int8 values and its groups' sums.
+struct RowBits {
+    std::vector<float> out, sums;
+    std::vector<int> q;
+    float scale = 0.0f;
+    bool operator==(const RowBits& o) const {
+        return scale == o.scale && q == o.q && out.size() == o.out.size() && sums.size() == o.sums.size() &&
+               std::memcmp(out.data(), o.out.data(), out.size() * 4) == 0 && std::memcmp(sums.data(), o.sums.data(), sums.size() * 4) == 0;
+    }
+};
+RowBits row_bits(const float* d_out, const DevAct& a, int64_t t, int64_t n) {
+    RowBits r;
+    r.out = host(d_out + (size_t) (t * n), (size_t) n);
+    r.q = a.values(t);
+    r.scale = host(a.a.scale, (size_t) act_tokens(a.T))[(size_t) t];
+    const auto sums = host(a.a.sum, act_sum_bytes(a.T, a.K) / 4);
+    for (int64_t g = 0; g < n / kWGroup; ++g) r.sums.push_back(a.sum(sums, t, g));
+    return r;
+}
+// `call(first, rows, out, act)` runs rows [first, first + rows) of the same T rows into out (rows x n) and act.
+template <class Call>
+bool calls_alike(int64_t T, int64_t n, const Call& call) {
+    float* d_all = zeros<float>((size_t) (T * n));
+    DevAct all(T, n);
+    call(0, T, d_all, all);
+    bool same = true;
+    const int64_t sizes[] = {kRows, 1, 7, kRows, 3};
+    int64_t t0 = 0;
+    for (int k = 0; t0 < T; ++k) {
+        const int64_t rows = std::min<int64_t>(sizes[k % 5], T - t0);
+        float* d_part = zeros<float>((size_t) (rows * n));
+        DevAct part(rows, n);
+        call(t0, rows, d_part, part);
+        for (int64_t t = 0; t < rows; ++t) same = same && row_bits(d_part, part, t, n) == row_bits(d_all, all, t0 + t, n);
+        t0 += rows;
+    }
+    return same;
+}
+void test_row_calls() {
+    const int64_t T = 2 * kRows + 11;
+    const float eps = 1e-5f, post_eps = 1e-8f;
+    // the residual's step, with and without an update: the model's width, whose window rows have their own kernel,
+    // and another
+    for (const int64_t E : {(int64_t) 6656, (int64_t) 12032}) {
+        const std::vector<float> h = rnd((size_t) (T * E), -2.0f, 2.0f, 91), upd = rnd((size_t) (T * E), -4e-3f, 4e-3f, 92),
+                                 pg = rnd((size_t) E, 0.5f, 1.5f, 93), gn = rnd((size_t) E, 0.5f, 1.5f, 94);
+        const float *d_pg = dev(pg), *d_gn = dev(gn);
+        for (const bool with_update : {false, true}) {
+            const bool same = calls_alike(T, E, [&](int64_t first, int64_t rows, float* out, DevAct& act) {
+                const std::vector<float> hs(h.begin() + (size_t) (first * E), h.begin() + (size_t) ((first + rows) * E)),
+                    us(upd.begin() + (size_t) (first * E), upd.begin() + (size_t) ((first + rows) * E));
+                float* d_h = dev(hs);
+                residual_norm_quant(d_h, with_update ? dev(us) : nullptr, with_update ? d_pg : nullptr, post_eps, d_gn, eps, rows, E,
+                                    act.a, nullptr);
+                cudaMemcpy(out, d_h, (size_t) (rows * E) * 4, cudaMemcpyDeviceToDevice);
+            });
+            expect(same, with_update ? "residual_norm_quant: a row's bits in a window's call and in a longer one, with an update"
+                                     : "residual_norm_quant: a row's bits in a window's call and in a longer one");
+        }
+    }
+    for (const int64_t n : {(int64_t) 2048, (int64_t) 9984, (int64_t) 12032}) {
+        const int64_t ld = 2 * n + 64;
+        const std::vector<float> att = rnd((size_t) (T * n), -2, 2, 95), gate = rnd((size_t) (T * ld), -4, 4, 96);
+        const float *d_att = dev(att), *d_gate = dev(gate);
+        expect(calls_alike(T, n, [&](int64_t first, int64_t rows, float* out, DevAct& act) {
+                   gate_quant(d_att + (size_t) (first * n), d_gate + (size_t) (first * ld), ld, rows, n, out, act.a, nullptr);
+               }),
+               "gate_quant: a row's bits in a window's call and in a longer one");
+        expect(calls_alike(T, n, [&](int64_t first, int64_t rows, float* out, DevAct& act) {
+                   swiglu_quant(d_gate + (size_t) (first * ld), ld, rows, n, out, act.a, nullptr);
+               }),
+               "swiglu_quant: a row's bits in a window's call and in a longer one");
+    }
+}
+
 // ---- 6. a range of cells from one cache into another ------------------------------------------------------------------
 void test_cells_copy() {
     const int64_t n = 1000, from = 37, width = 3 * kKvCell, src_stride = 3 * kKvCell, dst_stride = 7 * kKvCell, at = 2 * kKvCell;
@@ -1033,6 +1111,7 @@ int main(int argc, char** argv) {
             test_attention(16, 300, 2304, 4500, calls, 23);
         }
         test_glue();
+        test_row_calls();
         test_cells_copy();
         test_tree(4, 24, 64, 60, 0, 1);       // the window's rows wrap the ring and straddle two tiles
         test_tree(4, 24, 64, 126, 2, 2);
