@@ -87,8 +87,8 @@ public:
     model::Result begin(int32_t anchor, int64_t pos, int n, cudaStream_t s);
     /// The block's drafts and each one's chance, at most `max_n`, once `s` has run.
     model::Result end(int32_t* ids, float* conf, int max_n, int& n, cudaStream_t s);
-    /// The last block as a tree of drafts (its nodes at most the rows a window holds), once its stream has run: the block
-    /// that followed `anchor` at `pos`, when its drafts were best candidates. Null otherwise.
+    /// The last block as a tree of best candidates (its nodes at most the rows a window holds), once its stream has run:
+    /// the block that followed `anchor` at `pos`, whether its path was drawn or not. Null otherwise.
     const kernels::DraftTree* tree(int32_t anchor, int64_t pos) const;
     /// The same tree, of whichever block came last.
     const kernels::DraftTree* last_tree() const { return tree_pos_ >= 0 ? tree_h_ : nullptr; }

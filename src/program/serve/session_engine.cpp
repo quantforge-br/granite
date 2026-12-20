@@ -469,11 +469,15 @@ public:
         }
     }
     int max_window() const { return rt_.session().max_window(); }
-    // the drafter's path or, where it left one that promises more tokens per ms, its tree
+    // The drafter's path or, where it left one that promises more tokens per ms, its tree. A path of drawn drafts is
+    // kept by speculative sampling, which gives the model's distribution only where no draw goes untested because of
+    // its own value or of what was drawn after it: such a window grows a draft at a time, and nothing else about the
+    // round is chosen by the draws.
     int draft_window() {
-        int T = rt_.policy->window(conf_.data(), n_draft_);
+        drawn_ = n_draft_ > 0 && rt_.session().drafts_drawn();
+        int T = rt_.policy->window(conf_.data(), n_draft_, drawn_);
         tree_ = false;
-        if (n_tree_ > 0) {
+        if (n_tree_ > 0 && hist_n == 0 && !drawn_) {   // the penalties count over a path's rows
             double rate = 0.0;
             const int Tt = rt_.policy->tree_window(tree_conf_.data(), tree_up_.data(), n_tree_, &rate);
             if (rate > rt_.policy->window_rate(conf_.data(), n_draft_)) {
@@ -484,15 +488,25 @@ public:
         return (int) std::max<int64_t>(1, std::min<int64_t>(T, runtime_.o.max_context - p));
     }
     // a lookup proposal takes the window when its first token is the drafter's (or the drafter has none) and the policy
-    // expects more tokens per ms from it
+    // expects more tokens per ms from it. Against drawn drafts the drafter's side is its tree of best guesses, its
+    // first draft and its rate, which no draw moves
     void lookup_window(int& T, bool& from_sfx, int& sfx_match) {
         if (!rt_.sfx || first_window || ppl != nullptr) return;
         const int most = (int) std::min<int64_t>(max_window(), runtime_.o.max_context - p);
         if (most < 2) return;
         const int k = rt_.sfx->propose(most - 1, sbuf_.data());
         sfx_match = rt_.sfx->last_match();
-        if (k <= 0 || (n_draft_ > 0 && sbuf_[0] != drafts_[0])) return;
-        const granite::spec::DraftPolicy::Pick pk = rt_.policy->choose_window(conf_.data(), n_draft_, k, sfx_match);
+        if (k <= 0) return;
+        granite::spec::DraftPolicy::Pick pk;
+        if (drawn_) {
+            if (n_tree_ > 0 && sbuf_[0] != tree_ids_[0]) return;
+            double rate = 0.0;
+            const int Tt = rt_.policy->tree_window(tree_conf_.data(), tree_up_.data(), n_tree_, &rate);
+            pk = rt_.policy->choose_over(Tt, rate, k, sfx_match);
+        } else {
+            if (n_draft_ > 0 && sbuf_[0] != drafts_[0]) return;
+            pk = rt_.policy->choose_window(conf_.data(), n_draft_, k, sfx_match);
+        }
         if (pk.lookup) {
             T = std::min(pk.t, most);
             from_sfx = true;
@@ -571,6 +585,7 @@ public:
     }
     void note_draft_probs(bool from_sfx) {
         window_tree_ = tree_ && !from_sfx;
+        window_drawn_ = drawn_ && !tree_ && !from_sfx;
         if (from_sfx) window_conf_.clear();
         else if (window_tree_) {
             window_conf_.assign(tree_conf_.begin(), tree_conf_.begin() + n_tree_);
@@ -607,8 +622,8 @@ public:
             runtime_.err = r.message;
             return false;
         }
-        // the same block as a tree, where the session leaves one: the penalties count over a path's rows
-        if (n_draft_ > 0 && hist_n == 0 && ppl == nullptr)
+        // the same block as a tree, where the session leaves one
+        if (n_draft_ > 0 && ppl == nullptr)
             n_tree_ = rt_.session().draft_tree(tree_ids_.data(), tree_up_.data(), tree_conf_.data(), max_window() - 1);
         return true;
     }
@@ -625,7 +640,7 @@ public:
         if (ppl != nullptr) return;   // a quality gate's windows are forced, not drafted
         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - round0).count();
         if (from_sfx) rt_.policy->observe(true, T, a, sfx_match, ms);
-        else if (!window_tree_) rt_.policy->observe_window(window_conf_.data(), T, a, ms);
+        else if (!window_tree_) rt_.policy->observe_window(window_conf_.data(), T, a, ms, window_drawn_);
         else if (tree_kept_ >= 0) rt_.policy->observe_tree(window_conf_.data(), window_up_.data(), kept_.data(), T, a, ms);
         else rt_.policy->observe(false, T, a, 0, ms);   // the session read the tree's rows as a path
     }
@@ -738,6 +753,8 @@ private:
     std::vector<float> tree_conf_;
     int n_tree_ = 0;
     bool tree_ = false;          // the window's drafts are the tree's first
+    bool drawn_ = false;         // the block's path is of drawn drafts (ModelSession::drafts_drawn)
+    bool window_drawn_ = false;  // and the last window's drafts were that path
     bool window_tree_ = false;   // and so were the last window's
     int tree_kept_ = -1;         // the drafts the session kept of them; -1: it read the rows as a path
     std::array<bool, granite::spec::DraftPolicy::kMaxT> kept_{};   // which
@@ -752,6 +769,7 @@ private:
 struct SlotWin {
     int T = 1;
     bool from_sfx = false;   // the drafts are a lookup proposal behind a match of `match` tokens
+    bool drawn = false;      // the drafter's drafts are draws from its distribution (ModelSession::drafts_drawn)
     int match = 0;
     std::vector<int32_t> win, out, history;
     float chance[granite::spec::DraftPolicy::kMaxT] = {};
@@ -769,13 +787,15 @@ struct SlotWin {
 void SessionRuntime::slot_window_begin(int b, SlotWin& w, int limit) {
     BSlot& sl = bs[(size_t) b];
     const int most = (int) std::min<int64_t>({(int64_t) sessions_[(size_t) b]->max_window(), o.max_context - sl.p, (int64_t) std::size(sl.dr) + 1, (int64_t) limit});
-    w.T = std::max(1, std::min(bpolicy->window(sl.dprob, sl.n_dr), most));
+    // drawn drafts, as in the solo loop: the window grows a draft at a time and no lookup is weighed against the draws
+    w.drawn = sl.n_dr > 0 && sessions_[(size_t) b]->drafts_drawn();
+    w.T = std::max(1, std::min(bpolicy->window(sl.dprob, sl.n_dr, w.drawn), most));
     w.from_sfx = false;
     w.match = 0;
     if (sl.sfx && most >= 2) {   // a lookup proposal, as in the solo loop
         const int k = sl.sfx->propose(most - 1, sl.sbuf);
         w.match = sl.sfx->last_match();
-        if (k > 0 && (sl.n_dr == 0 || sl.sbuf[0] == sl.dr[0])) {
+        if (k > 0 && !w.drawn && (sl.n_dr == 0 || sl.sbuf[0] == sl.dr[0])) {
             const granite::spec::DraftPolicy::Pick pk = bpolicy->choose_window(sl.dprob, std::min(sl.n_dr, most - 1), k, w.match);
             if (pk.lookup) {
                 w.T = std::min(pk.t, most);
@@ -920,7 +940,7 @@ bool SessionRuntime::slot_window_end(int b, SlotWin& w) {
         if (const granite::model::Result r = session().draft_end(sl.dr, sl.dprob, max_n, sl.n_dr, need); !r.ok()) return failed(r.message);
         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - w.round0).count();
         if (w.from_sfx) bpolicy->observe(true, T, a, w.match, ms);
-        else bpolicy->observe_window(w.chance, T, a, ms);
+        else bpolicy->observe_window(w.chance, T, a, ms, w.drawn);
     }
     if (fin != nullptr) {
         std::printf("BDONE %d %lld %s %.1f %lld %lld %lld\n", b, (long long) sl.produced, fin,

@@ -251,9 +251,9 @@ void Drafter::path(cudaStream_t s) {
     bk::candidate_path(rows, bk::kLogprobStride, d_.top_k, selh_, w_.pred, w_.succ, d_.rank, meta_, D, ids_, conf_, draw, s);
     check(cudaMemcpyAsync(ids_h_, ids_, (size_t) D * 4, cudaMemcpyDeviceToHost, s));
     check(cudaMemcpyAsync(conf_h_, conf_, (size_t) D * 4, cudaMemcpyDeviceToHost, s));
-    // the same candidates as a tree, for a window that tests more than one continuation: drawn drafts are kept by their
-    // proposal, which a tree's nodes do not have
-    if (!drawn_ && tree_nodes_ > 2) {
+    // the same candidates as a tree of best guesses, for a window that tests more than one continuation. A block that
+    // draws its path leaves it too: no draw moves it, so it is what a round may be chosen by
+    if (tree_nodes_ > 2) {
         bk::candidate_tree(rows, bk::kLogprobStride, d_.top_k, selh_, w_.pred, w_.succ, d_.rank, meta_, D, tree_nodes_, tree_scale_,
                            tree_, s);
         check(cudaMemcpyAsync(tree_h_, tree_, sizeof(bk::DraftTree), cudaMemcpyDeviceToHost, s));

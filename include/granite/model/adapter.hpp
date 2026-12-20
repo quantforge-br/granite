@@ -194,13 +194,18 @@ public:
             if (Result r = peers[i]->draft_begin(anchors[i], pos[i], n[i]); !r.ok()) return r;
         return {};
     }
-    /// Whether draft `j` (from 0) of `n` can be in the next window, from the chances of drafts 0..j (the later ones not
-    /// known yet).
+    /// Whether the drafts draft_end last read are draws from the drafter's own distribution, which a window keeps by
+    /// speculative sampling (DecodeRequest::drawn_drafts), and not its best guesses. The tokens then have the model's
+    /// distribution only where no draw is left untested because of its own value or of a draw after it: a caller sizes
+    /// such a window a draft at a time and chooses nothing else by the draws.
+    virtual bool drafts_drawn() const { return false; }
     /// The block draft_end last read as a tree of drafts, where the drafter leaves one: at most `max_n` drafts in an order
     /// whose every prefix is a tree, draft i following draft parent[i] (-1: the token the block follows), with its chance
     /// of being the pick after that one. Returns their count, 0 without a tree. A window of its first drafts asks for
     /// DecodeRequest::tree_accepted.
     virtual int draft_tree(int32_t* ids, int32_t* parent, float* chance, int max_n) { (void) ids; (void) parent; (void) chance; (void) max_n; return 0; }
+    /// Whether draft `j` (from 0) of `n` can be in the next window, from the chances of drafts 0..j (the later ones not
+    /// known yet).
     using DraftNeed = std::function<bool(const float* chance, int j, int n)>;
     /// The drafts draft_begin started: `n` tokens and each one's estimated chance of acceptance, at most `max_n`. A
     /// session that makes its drafts in turn may stop before the first draft `need` rules out (when set): no window

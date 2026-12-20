@@ -610,6 +610,7 @@ public:
         if (!draft) return {Status::NotImplemented, "this start has no drafter"};
         return draft->end(ids, conf, max_n, n, st);
     }
+    bool drafts_drawn() const override { return draft && draft->drawn(); }
     int draft_tree(int32_t* ids, int32_t* parent, float* chance, int max_n) override {
         const bk::DraftTree* tr = draft ? draft->last_tree() : nullptr;
         if (!tr) return 0;
