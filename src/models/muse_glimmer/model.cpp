@@ -174,7 +174,8 @@ uint64_t MuseModel::session_bytes(const Card& c) const {
     // the card's head of every layer, and the other card's of its stage's layers
     const uint64_t ring = 2 * (uint64_t) ring_cap(g.window) * kHeadDim * 2;
     return rows * kChunk + (uint64_t) (g.window_layers() + c.windows) * ring +
-           (uint64_t) (g.global_layers() + c.globals) * kKvCell * (uint64_t) ctx_ + (uint64_t) kRows * (uint64_t) g.n_vocab * 4 * 2;
+           (uint64_t) (g.global_layers() + c.globals) * kKvCell * (uint64_t) ctx_ + (uint64_t) kRows * (uint64_t) g.n_vocab * 4 * 2 +
+           (uint64_t) kRows * 64 * 64 * 8;   // a window's candidate lists: at most 64 a row of 64 entries
 }
 
 model::Result MuseModel::plan(const model::LoadRequest& req, core::LoadPlan& reads,

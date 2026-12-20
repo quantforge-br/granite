@@ -74,6 +74,8 @@ struct Lane {
     uint16_t* ring2 = nullptr;
     uint8_t* cells2 = nullptr;
     int32_t* tree = nullptr;     // a tree window's rows: [kRows][kTreeSlots], then their depths [kRows]
+    int32_t* lists = nullptr;    // a window's candidates by span of the vocabulary (sample_part): the first card's hold
+                                 // every list of a row, the second card's its own
     std::vector<float*> early;   // the rows the drafter reads of the second card's stage, a layer each
     unsigned exchanges = 0;
 };
@@ -105,6 +107,10 @@ class Session final : public model::ModelSession {
     bool tree_rows = false;           // the forward's rows are a tree's nodes: the lanes' tables say how
     std::vector<int32_t> tree_h;      // the tables' host copy
     TreePath kept{};                  // the last tree window's kept path while its logits' rows are where they were read
+    // A window whose picks need no whole row of logits (lists_ok) draws from each card's lists of its half of the
+    // vocabulary: the second card's half of the logits then stays on it, `apart` rows of them, until a row is read whole.
+    int apart = 0;
+    int row_lists = 0, list_len = 0;  // the lists a row has over both halves; the entries of the last window's
     std::vector<uint8_t> seen[2];   // --diag-tp-check: a card's bytes read back
     core::StageClock clocks[2];     // decode windows, prompt chunks
     core::StageClock* clock = nullptr;
@@ -358,8 +364,10 @@ class Session final : public model::ModelSession {
         hw = std::max(hw, p0 + queued);
     }
 
-    // `n` rows at the session's position; with `head`, the logits of every row of the window (n <= kRows).
-    void forward(const int32_t* ids, int n, bool head) {
+    // `n` rows at the session's position; with `head`, the logits of every row of the window (n <= kRows). With `lists`,
+    // the request's draws, each card leaves its half's candidates for them instead and the second card's go to the first:
+    // a few hundred bytes a row over the link, where its half of the logits is 400 KB.
+    void forward(const int32_t* ids, int n, bool head, const bk::SamplerParams* lists = nullptr) {
         clock = clocks[n > kRows].on() ? &clocks[n > kRows] : nullptr;
         if (clock) clock->record(n);
         each([&](Lane& l) {
@@ -376,20 +384,35 @@ class Session final : public model::ModelSession {
             each([&](Lane& l) { mlp(l, k, n); });
             if (draft) tap(k, n, at);
         }
-        // the second card's half of the vocabulary lands in the first card's logits before the first card's stream ends
+        // the second card's half of the vocabulary lands in the first card's logits before the first card's stream ends,
+        // or its lists in the first card's
         const int64_t half = V / 2;
-        if (head)
+        apart = 0;
+        if (head) {
+            const int own = bk::sampler_part_lists(V - (int) half);   // the second card's lists, after the first's
+            list_len = lists ? bk::sampler_part_entries(*lists, V) : 0;
+            const size_t entry = (size_t) list_len * 8;   // a list's bytes
             each([&](Lane& l) {
                 fq4_rows(l.c->head, l.act_e, n, l.logits, l.c->index ? half : V, l.st, g.output_mult, g.softcap);
+                if (lists) {
+                    if (l.c->index) bk::sample_part(l.logits, (size_t) half, n, V - (int) half, (int) half, V, *lists, l.lists, own, 0, l.st);
+                    else bk::sample_part(l.logits, (size_t) V, n, (int) half, 0, V, *lists, l.lists, row_lists, 0, l.st);
+                }
                 if (l.c->index) {
-                    check(cudaMemcpy2DAsync(logits + half, (size_t) V * 4, l.logits, (size_t) half * 4, (size_t) half * 4,
-                                            (size_t) n, cudaMemcpyDefault, l.st));
+                    if (lists)
+                        check(cudaMemcpy2DAsync(a.lists + (size_t) (row_lists - own) * list_len * 2, (size_t) row_lists * entry, l.lists,
+                                                (size_t) own * entry, (size_t) own * entry, (size_t) n, cudaMemcpyDefault, l.st));
+                    else
+                        check(cudaMemcpy2DAsync(logits + half, (size_t) V * 4, l.logits, (size_t) half * 4, (size_t) half * 4,
+                                                (size_t) n, cudaMemcpyDefault, l.st));
                     check(cudaEventRecord(l.c->ready, l.st));
                 } else {
                     check(cudaStreamWaitEvent(l.st, lanes[1].c->ready));
                 }
                 mark(l, kHead);
             });
+            if (lists) apart = n;
+        }
         if (const int64_t from = std::max(tap_from, at); draft && !tree_rows && from < at + n)
             draft->note(from, (int) (at + n - from));
         at += n;
@@ -398,6 +421,26 @@ class Session final : public model::ModelSession {
         if (words.aborted()) throw std::runtime_error("an exchange between the cards timed out");
         if (clock) clock->collect(n, n, "granite muse_glimmer", n > kRows ? kChunkEvery : kDecodeEvery);
         if (m.tp_check_) cards_agree(n);
+    }
+    // Whether a window's picks can come from the cards' lists (sampler.hpp, sample_part): a greedy request or a narrow
+    // list, with no bias and no penalty, whose caller reads no row of logits with the picks. `sp` is then what the lists
+    // are made by.
+    bool lists_ok(const model::DecodeRequest& r, bk::SamplerParams& sp) const {
+        if (biased || r.logits || (r.history && r.history_len > 0)) return false;
+        sp = r.sampling ? *r.sampling : bk::SamplerParams{};
+        if (!r.sampling) {
+            sp.greedy = true;
+            sp.temperature = 0;
+        }
+        sp.logit_bias = nullptr;
+        return bk::sampler_parts_ok(sp, V);
+    }
+    // The picks of `n` rows of the last forward from its row `first`, by `sampling`.
+    void pick_rows(int first, int n, int hist) {
+        if (apart > 0)
+            bk::sample_parts(a.lists + (size_t) first * row_lists * list_len * 2, row_lists, n, V, sampling, picks, st);
+        else
+            bk::sample_tokens(row(first), n, V, hist ? history : nullptr, hist, sampling, picks, st);
     }
     // A window's draws from its row `first` on, and how the drafter's next blocks pick their drafts. Speculative sampling
     // (sampler.hpp): for a sampled request on the narrow lists that gives no seed the drafter draws its drafts from its
@@ -449,11 +492,12 @@ class Session final : public model::ModelSession {
             bool& on;
             ~Rows() { on = false; }
         } rows{tree_rows = true};
-        forward(r.tokens, N, true);
+        bk::SamplerParams sp;
+        forward(r.tokens, N, true, lists_ok(r, sp) ? &sp : nullptr);
         draws_from(r, 0);
         sampling.draw_at = a.tree + (size_t) kRows * kTreeSlots;
         int32_t pick[kRows];
-        bk::sample_tokens(row(0), N, V, nullptr, 0, sampling, picks, st);
+        pick_rows(0, N, 0);
         sampling.draw_at = nullptr;
         check(cudaMemcpyAsync(pick, picks, (size_t) N * 4, cudaMemcpyDeviceToHost, st));
         check(cudaStreamSynchronize(st));
@@ -486,8 +530,18 @@ class Session final : public model::ModelSession {
         }
         return true;
     }
-    // The last tree window's logits to the rows of its kept path, for a read of them by row.
+    // The last window's logits whole and, after a tree's, at the rows of its kept path, for a read of them by row.
     void settle() {
+        if (apart > 0) {
+            Lane& l = lanes[1];
+            const int64_t half = V / 2;
+            check(cudaSetDevice(l.c->id));
+            check(cudaMemcpy2DAsync(logits + half, (size_t) V * 4, l.logits, (size_t) half * 4, (size_t) half * 4, (size_t) apart,
+                                    cudaMemcpyDefault, l.st));
+            check(cudaStreamSynchronize(l.st));
+            check(cudaSetDevice(a.c->id));
+            apart = 0;
+        }
         for (int k = 1; k < kept.len; ++k)
             if (kept.row[k] != k)
                 check(cudaMemcpyAsync(row(k), row(kept.row[k]), (size_t) V * 4, cudaMemcpyDeviceToDevice, st));
@@ -543,6 +597,7 @@ public:
             lanes[i].c = &m.cards[i];
             lanes[i].st = m.cards[i].stream;
         }
+        row_lists = bk::sampler_part_lists(V / 2) + bk::sampler_part_lists(V - V / 2);
         each([&](Lane& l) {
             Card& c = *l.c;
             auto rows = [&](int64_t width) { return static_cast<float*>(c.alloc((size_t) kChunk * (size_t) width * 4)); };
@@ -575,6 +630,8 @@ public:
             l.inv_freq = static_cast<float*>(c.alloc(sizeof inv));
             check(cudaMemcpy(l.inv_freq, inv, sizeof inv, cudaMemcpyHostToDevice));
             l.tree = static_cast<int32_t*>(c.alloc((size_t) kRows * (kTreeSlots + 1) * 4));
+            l.lists = static_cast<int32_t*>(
+                c.alloc((size_t) kRows * (size_t) (c.index ? bk::sampler_part_lists(V - V / 2) : row_lists) * bk::kSamplerNarrowMax * 8));
             l.logits = static_cast<float*>(c.alloc((size_t) kRows * (size_t) (c.index ? V / 2 : V) * 4));
         });
         logits = a.logits;
@@ -656,7 +713,8 @@ public:
             const bool last = i + n == r.n_tokens;
             const int skip = std::clamp(r.forced - i, 0, n - 1);
             const int drawn = r.row_tokens ? n - skip : last && (r.next_token || r.logits) ? 1 : 0;
-            forward(r.tokens + i, n, drawn > 0);
+            bk::SamplerParams sp;
+            forward(r.tokens + i, n, drawn > 0, drawn > 0 && lists_ok(r, sp) ? &sp : nullptr);
             heads = drawn;
             if (!heads) continue;
             skipped = n - heads;
@@ -676,7 +734,7 @@ public:
                 }
                 check(cudaMemcpyAsync(history, r.history + (size_t) (i + skipped) * hist_len, bytes, cudaMemcpyHostToDevice, st));
             }
-            bk::sample_tokens(row(skipped), heads, V, hist_len ? history : nullptr, hist_len, sampling, picks, st);
+            pick_rows(skipped, heads, hist_len);
             if (r.row_tokens) check(cudaMemcpyAsync(r.row_tokens + i + skipped, picks, (size_t) heads * 4, cudaMemcpyDeviceToHost, st));
             if (last && r.next_token) check(cudaMemcpyAsync(r.next_token, picks + heads - 1, 4, cudaMemcpyDeviceToHost, st));
             if (last && r.logits) check(cudaMemcpyAsync(r.logits, row(n - 1), (size_t) V * 4, cudaMemcpyDeviceToHost, st));
