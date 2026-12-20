@@ -62,7 +62,7 @@ public:
     void forget(int64_t pos);
 
     /// How the blocks queued from now on pick each row's draft: its best candidate (temperature 0), or a draw from the
-    /// softmax of the row's scores at `temperature`, on the draft stream of `seed` at the draft's position.
+    /// softmax of the row's scores at `temperature`, on the draft stream of `seed` at indices no other block draws at.
     void set_draw(float temperature, uint64_t seed) {
         draw_temp_ = temperature;
         draw_seed_ = seed;
@@ -82,7 +82,7 @@ public:
 
 private:
     void stage(int k, cudaStream_t s);
-    void path(int64_t pos, cudaStream_t s);
+    void path(cudaStream_t s);
     bool stage_graph(int k, cudaStream_t s);
     uint16_t* ring(int l, int kv) const;
 
@@ -108,6 +108,7 @@ private:
     float* q_p_ = nullptr;        ///< with q_ids_: [block - 1][top_k], the proposal a drawn block's drafts came from
     float draw_temp_ = 0.0f;
     uint64_t draw_seed_ = 0;
+    uint64_t draw_at_ = 0;        ///< the draft stream's next index
     bool drawn_ = false;
     int32_t *meta_h_ = nullptr, *ids_h_ = nullptr, *pos_h_ = nullptr;   ///< pinned
     float* conf_h_ = nullptr;

@@ -221,15 +221,18 @@ void Drafter::stage(int k, cudaStream_t s) {
     bf16_rows(xn_, E_, D, E_, w_.selector, d_.rank, selh_, d_.rank, s);
 }
 
-// One path through the rows' candidates, outside the graphs: a draw follows the request and the block's position.
-void Drafter::path(int64_t pos, cudaStream_t s) {
+// One path through the rows' candidates, outside the graphs: a draw follows the request. Each block draws at its own
+// indices of the draft stream: the window policy sizes a window by every draft of its block, the ones it leaves out
+// too, so a draw made again for the same position would not be independent of where the next block starts.
+void Drafter::path(cudaStream_t s) {
     const int D = d_.block - 1;
     bk::CandidateDraw draw;
     drawn_ = draw_temp_ > 0.0f;
     if (drawn_) {
         draw.temperature = draw_temp_;
         draw.seed = draw_seed_;
-        draw.pos0 = pos + 1;
+        draw.pos0 = (int64_t) draw_at_;
+        draw_at_ += (uint64_t) D;
         draw.q_ids = q_ids_;
         draw.q_p = q_p_;
     }
@@ -294,7 +297,7 @@ Result Drafter::begin(int32_t anchor, int64_t pos, int n, cudaStream_t s) try {
             stage(k, s);
         }
     }
-    path(pos, s);
+    path(s);
     check(cudaGetLastError());
     pending_ = std::min(n, D);
     return {};
