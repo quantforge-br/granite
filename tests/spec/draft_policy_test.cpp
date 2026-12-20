@@ -17,8 +17,12 @@
 // A drafter with stated chances against a lookup proposal (choose_window):
 //  12. no proposal keeps the drafter's window; a long, reliable copy takes a wider window than confident drafts would;
 //  13. a short copy that keeps failing loses to confident drafts; windows past 8 rows stay within the cap.
+// A drafter's drafts as a tree (tree_window):
+//  14. a tree that is a path gets the path's window; a second draft after a token adds its chance to the window's;
+//  15. the drafts that are not the first after their token are rated apart from a path's.
 #include "granite/spec/draft_policy.hpp"
 
+#include <cmath>
 #include <cstdio>
 #include <random>
 
@@ -202,6 +206,26 @@ int main() {
         check(p.window(lo, 2) <= 2 && !p.may_verify(lo, 1, 2), "may_verify: a weak second draft is not made");
         const float none[1] = {0.0f};
         check(!p.may_verify(none, 0, 0) && !p.may_verify(none, 5, 5), "may_verify: no draft past the drafts or the cap");
+    }
+    {   // a drafter's tree
+        DraftPolicy p(8);
+        for (int i = 0; i < 7; ++i)
+            for (int t = 1; t <= 8; ++t) p.observe(false, t, 0, 0, ds_cost(t));   // every size's cost is measured
+        const float ch[5] = {0.9f, 0.8f, 0.7f, 0.6f, 0.5f};
+        const int line[5] = {-1, 0, 1, 2, 3};
+        double rate = 0.0;
+        const int t = p.tree_window(ch, line, 5, &rate);
+        check(t == p.window(ch, 5) && std::fabs(rate - p.window_rate(ch, 5)) < 1e-12, "tree: a path's tree is the path's window");
+        // A and B after the first token, C after A; the path is A then C
+        const float tc[3] = {0.5f, 0.4f, 0.5f}, pc[2] = {0.5f, 0.5f};
+        const int tu[3] = {-1, -1, 0};
+        check(p.tree_window(tc, tu, 3, &rate) >= 3 && rate > p.window_rate(pc, 2), "tree: a second draft after a token adds its chance");
+        for (int i = 0; i < 200; ++i) {   // B is never the pick
+            const bool kept[3] = {i % 2 == 0, false, i % 4 == 0};
+            p.observe_tree(tc, tu, kept, 4, kept[0] + kept[2], ds_cost(4));
+        }
+        check(p.other_rate(0.4f) < 0.1 && std::fabs(p.chance_rate(0.4f) - 0.4) < 1e-6, "tree: its other drafts are rated apart");
+        check(p.tree_window(tc, tu, 3, &rate) >= 1 && rate < p.window_rate(pc, 2) * 1.02, "tree: a draft that never pays stops adding");
     }
     {   // an untimed policy ignores round times: the same outcomes give the same picks whatever the clock said
         DraftPolicy fast(8, 0.03, false), slow(8, 0.03, false);

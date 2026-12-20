@@ -35,6 +35,8 @@ constexpr float kChanceEdge[] = {0.3f, 0.5f, 0.7f, 0.8f, 0.9f, 0.95f, 0.98f, 0.9
 constexpr double kChanceDecay = 0.98;
 constexpr double kChancePriorN = 10.0;
 constexpr double kProbeChance = 0.85;   // the joint chance at which a drafter window one row past the best is probed
+// A tree's drafts that are not the first after their token: stated under a half, so their bins are finest low.
+constexpr float kOtherEdge[] = {0.02f, 0.05f, 0.1f, 0.2f, 0.35f};
 
 }  // namespace
 
@@ -58,6 +60,18 @@ double DraftPolicy::chance_rate(float chance) const {
     const int b = chance_bin(chance);
     const double c = std::clamp((double) chance, 0.0, 1.0);
     return (c_ok_[b] + kChancePriorN * c) / (c_n_[b] + kChancePriorN);
+}
+
+int DraftPolicy::other_bin(float chance) {
+    int b = 0;
+    while (b < kOtherBins - 1 && chance >= kOtherEdge[b]) ++b;
+    return b;
+}
+
+double DraftPolicy::other_rate(float chance) const {
+    const int b = other_bin(chance);
+    const double c = std::clamp((double) chance, 0.0, 1.0);
+    return (o_ok_[b] + kChancePriorN * c) / (o_n_[b] + kChancePriorN);
 }
 
 // each bin's rate at its top edge (a chance of 1 in the last bin): no stated chance gets more
@@ -188,6 +202,45 @@ int DraftPolicy::window(const float* chance, int n) const {
         if (joint >= kProbeChance) ++best_t;
     }
     return best_t;
+}
+
+double DraftPolicy::window_rate(const float* chance, int n) const {
+    const int t = window(chance, n);
+    return drafter_tokens(chance, t) / cost_ms(t);
+}
+
+int DraftPolicy::tree_window(const float* chance, const int* parent, int n, double* rate) const {
+    const int most = std::clamp(n + 1, 1, max_t_);
+    double joint[kMaxT] = {};
+    double e = 1.0, best = 1.0 / cost_ms(1);
+    int best_t = 1;
+    for (int t = 2; t <= most; ++t) {
+        const int i = t - 2, up = parent[i];
+        bool first = true;   // the first draft after its token is the path's guess there
+        for (int j = 0; j < i && first; ++j) first = parent[j] != up;
+        joint[i] = (up < 0 ? 1.0 : joint[up]) * (first ? chance_rate(chance[i]) : other_rate(chance[i]));
+        e += joint[i];
+        const double r = e / cost_ms(t);
+        if (r > best) { best = r; best_t = t; }
+    }
+    if (rate) *rate = best;
+    return best_t;
+}
+
+void DraftPolicy::observe_tree(const float* chance, const int* parent, const bool* kept, int t, int accepted, double round_ms) {
+    // a draft is tested where the draft it follows was kept
+    for (int i = 0; i < t - 1; ++i) {
+        const int up = parent[i];
+        if (up >= 0 && !kept[up]) continue;
+        bool first = true;
+        for (int j = 0; j < i && first; ++j) first = parent[j] != up;
+        const int b = first ? chance_bin(chance[i]) : other_bin(chance[i]);
+        double& ok = first ? c_ok_[b] : o_ok_[b];
+        double& n = first ? c_n_[b] : o_n_[b];
+        ok = kChanceDecay * ok + (kept[i] ? 1.0 : 0.0);
+        n = kChanceDecay * n + 1.0;
+    }
+    observe(false, t, accepted, 0, round_ms);
 }
 
 // window()'s choice with draft j's chance known and the later ones at best_rate(): the windows without draft j are
