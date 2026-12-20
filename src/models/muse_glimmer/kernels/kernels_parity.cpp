@@ -256,6 +256,36 @@ void test_products() {
         }
         expect(quant_ok, "gate_quant: the int8 values, their sums and the scale are the host's");
         expect(pad_ok, "gate_quant: the tokens past the call's are zero");
+        if (T == 16) {
+            // values whose quotient by the scale sits at a half or a few steps of a float from one: the kernel rounds
+            // most values by a product and must give the division's integer on every one of these
+            std::vector<float> xt((size_t) (T * K));
+            for (int64_t t = 0; t < T; ++t) {
+                const float mx = 3.0f * (1.0f + (float) t / 7.0f), sc = act_scale(mx);
+                for (int64_t k = 0; k < K; ++k) {
+                    float v = ((float) ((k * 37 + t * 11) % 253 - 126) + 0.5f) * sc;
+                    const int steps = (int) (k % 9) - 4;
+                    for (int i = 0; i < std::abs(steps); ++i) v = std::nextafter(v, steps > 0 ? 1e9f : -1e9f);
+                    xt[(size_t) (t * K + k)] = v;
+                }
+                xt[(size_t) (t * K)] = mx;
+            }
+            DevAct at(T, K);
+            quant(dev(xt), T, K, at.a);
+            const auto st = host(at.a.scale, (size_t) act_tokens(T));
+            bool tie_ok = true;
+            int at_half = 0;
+            for (int64_t t = 0; t < T; ++t) {
+                const std::vector<int> qt = at.values(t);
+                for (int64_t k = 0; k < K; ++k) {
+                    const float quot = xt[(size_t) (t * K + k)] / st[(size_t) t];
+                    at_half += std::fabs(quot - std::trunc(quot)) == 0.5f;
+                    tie_ok = tie_ok && qt[(size_t) k] == (int) std::min(std::max(std::rint(quot), -127.0f), 127.0f);
+                }
+            }
+            expect(tie_ok, "gate_quant: values at and beside a half round as the host's division does");
+            expect(at_half > 100, "gate_quant: the test's values reach exact halves");
+        }
 
         float* d_y = zeros<float>((size_t) (T * ld));
         fq4_rows(m, act.a, T, d_y, ld, nullptr);
