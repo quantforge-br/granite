@@ -29,6 +29,8 @@ struct SamplerParams {
     float penalty_present = 0.0f;
     uint64_t seed = 0;           // drives Philox, which is counter-based on (seed, token index)
     uint64_t counter = 0;        // absolute draw index of row 0; advance across decode calls
+    const int* draw_at = nullptr;   // optional device array [n_tokens]: row t draws at index counter + draw_at[t] instead
+                                    // of counter + t (the rows of a tree of drafts draw at their depths)
     bool greedy = false;
     const float* logit_bias = nullptr;   // optional device array [n_vocab] added to the logits first; -inf bans
     int* top_ids = nullptr;      // optional device array [n_tokens][n_top]: the sampled path's kept list, best first,

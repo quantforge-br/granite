@@ -174,6 +174,11 @@ __device__ __forceinline__ void warp_first(float& bv, int& bi) {
     }
 }
 
+/// The index row t draws at: the call's rows in order from p.counter, or where p.draw_at puts each.
+__device__ __forceinline__ uint64_t draw_index(const SamplerParams& p, int t) {
+    return p.counter + (uint64_t) (p.draw_at != nullptr ? p.draw_at[t] : t);
+}
+
 /// Row t's token under a drawn draft (one thread, after the row's final distribution: prob(i) for ids[0 .. n), n > 0):
 /// the draft kept with probability min(1, p(d) / q(d)) on the keep stream, else the residual max(p - q, 0) drawn with the
 /// row's own uniform.  `pick`, the plain draw, stands when the residual has no mass left (only by rounding: an empty
@@ -192,12 +197,12 @@ __device__ int drawn_pick(const int* ids, Prob prob, int n, const SamplerParams&
     for (int i = 0; i < n; ++i)
         if (ids[i] == d) { pd = prob(i); break; }
     const double qd = q_of(d);
-    const float keep = philox_uniform(p.seed, p.counter + (uint64_t) t, kPhiloxKeep);
+    const float keep = philox_uniform(p.seed, draw_index(p, t), kPhiloxKeep);
     if (qd > 0.0 && (pd >= qd || (double) keep * qd < pd)) return d;
     double mass = 0.0;
     for (int i = 0; i < n; ++i) mass += fmax(prob(i) - q_of(ids[i]), 0.0);
     if (!(mass > 0.0)) return pick;
-    const double thr = (double) philox_uniform(p.seed, p.counter + (uint64_t) t) * mass;
+    const double thr = (double) philox_uniform(p.seed, draw_index(p, t)) * mass;
     double cum = 0.0;
     int last = -1;
     for (int i = 0; i < n; ++i) {
@@ -271,7 +276,7 @@ __device__ void sampled_tail_warp(const int* sel_ids, const float* sel_logit, in
     for (int i = lane; i < n_keep; i += 32) ex[i] = ex[i] / sum;
     __syncwarp();
     if (lane == 0) {
-        const float u = philox_uniform(p.seed, p.counter + (uint64_t) t);
+        const float u = philox_uniform(p.seed, draw_index(p, t));
         double cum = 0.0;
         int pi = n_keep > 0 ? n_keep - 1 : 0;
         int pick = sel_ids[pi];
@@ -877,7 +882,7 @@ __device__ void sampled_tail_pair(TailShared& ts, int k, const SamplerParams& p,
     if (lane < n_keep) ts.e2[lane] = ts.e2[lane] / sum2;
     __syncwarp();
     if (lane == 0) {
-        const float u = philox_uniform(p.seed, p.counter + (uint64_t) t);
+        const float u = philox_uniform(p.seed, draw_index(p, t));
         int pi = n_keep > 0 ? n_keep - 1 : 0;
         bool found = false;
         ordered_scan(ts.e2, n_keep, [&](int i, double cum) {
@@ -1337,7 +1342,7 @@ sampler_wide_search_kernel(const unsigned* __restrict__ keys, const int* __restr
         }
         return;
     }
-    const double thr = (double) philox_uniform(p.seed, p.counter + (uint64_t) t) * r.total2;
+    const double thr = (double) philox_uniform(p.seed, draw_index(p, t)) * r.total2;
     double cum = pre[(size_t) t * kWideChunks + c];
     for (int i = lo; i < hi; ++i) {
         cum += er[i];
@@ -1481,7 +1486,8 @@ void sample_wide(const float* logits, int n_tokens, int n_vocab, const int* hist
     for (int t0 = 0; t0 < n_tokens; t0 += kWideRows) {
         const int R = n_tokens - t0 < kWideRows ? n_tokens - t0 : kWideRows;
         SamplerParams pr = p;
-        pr.counter = p.counter + (uint64_t) t0;   // row t0 + t draws Philox(seed, counter + t0 + t)
+        if (p.draw_at != nullptr) pr.draw_at = p.draw_at + t0;
+        else pr.counter = p.counter + (uint64_t) t0;   // row t0 + t draws Philox(seed, counter + t0 + t)
         sampler_wide_keys_kernel<<<dim3((unsigned) nb, (unsigned) R), kWideKeyThreads, 0, cs>>>(
             logits + (size_t) t0 * n_vocab, n_vocab, hist ? history + (size_t) t0 * history_len : nullptr, history_len,
             pr, k, w.keys_in, w.ids_in, w.rows);

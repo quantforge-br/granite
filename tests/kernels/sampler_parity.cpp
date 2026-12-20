@@ -1092,6 +1092,50 @@ int drawn_parity() {
     return bad;
 }
 
+// Rows that draw where draw_at puts them: each row's pick is the pick of the row alone at that index, on the one-launch
+// splits and on the wide path.
+int draw_at_parity() {
+    int bad = 0;
+    const int vocab = 202048, rows = 12;
+    std::mt19937 rng(4321);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    std::vector<float> l((size_t) rows * vocab);
+    for (float& v : l) v = 2.5f * nd(rng);
+    const std::vector<int> at = {0, 1, 1, 2, 2, 2, 3, 1, 4, 5, 3, 0};
+    float* dl = nullptr;
+    int *dat = nullptr, *dout = nullptr;
+    check(cudaMalloc(&dl, l.size() * sizeof(float)), "draw_at logits");
+    check(cudaMalloc(&dat, rows * sizeof(int)), "draw_at");
+    check(cudaMalloc(&dout, rows * sizeof(int)), "draw_at out");
+    check(cudaMemcpy(dl, l.data(), l.size() * sizeof(float), cudaMemcpyHostToDevice), "draw_at logits upload");
+    check(cudaMemcpy(dat, at.data(), rows * sizeof(int), cudaMemcpyHostToDevice), "draw_at upload");
+    for (const int top_k : {20, 64, 3000}) {
+        granite::kernels::SamplerParams p;
+        p.top_k = top_k;
+        p.top_p = 0.95f;
+        p.temperature = 1.3f;
+        p.seed = 77;
+        p.counter = 9000;
+        p.draw_at = dat;
+        std::vector<int> got((size_t) rows), want((size_t) rows), plain((size_t) rows);
+        granite::kernels::sample_tokens(dl, rows, vocab, nullptr, 0, p, dout, nullptr);
+        check(cudaMemcpy(got.data(), dout, rows * sizeof(int), cudaMemcpyDeviceToHost), "draw_at read");
+        p.draw_at = nullptr;
+        granite::kernels::sample_tokens(dl, rows, vocab, nullptr, 0, p, dout, nullptr);
+        check(cudaMemcpy(plain.data(), dout, rows * sizeof(int), cudaMemcpyDeviceToHost), "draw_at read");
+        for (int t = 0; t < rows; ++t) {
+            p.counter = 9000 + (uint64_t) at[(size_t) t];
+            granite::kernels::sample_tokens(dl + (size_t) t * vocab, 1, vocab, nullptr, 0, p, dout, nullptr);
+            check(cudaMemcpy(&want[(size_t) t], dout, sizeof(int), cudaMemcpyDeviceToHost), "draw_at read");
+        }
+        const bool ok = got == want && got != plain;
+        std::printf("draw_at: top_k %d  rows drawn at their indices%s\n", top_k, ok ? "" : "  FAIL");
+        bad += ok ? 0 : 1;
+    }
+    cudaFree(dl); cudaFree(dat); cudaFree(dout);
+    return bad;
+}
+
 // `reps` of sample_tokens' greedy pick on `s` captured into a graph: a stream under capture takes the one-block argmax
 cudaGraphExec_t greedy_graph(const float* l, int T, int nv, const int* h, int H, const granite::kernels::SamplerParams& p,
                              int* o, cudaStream_t s, int reps) {
@@ -1291,7 +1335,7 @@ int main(int argc, char** argv) {
         return bad ? 1 : 0;
     }
     if (drawn) {
-        const int bad = drawn_parity();
+        const int bad = drawn_parity() + draw_at_parity();
         std::printf(bad ? "DRAWN PARITY FAIL (%d)\n" : "DRAWN PARITY OK\n", bad);
         return bad ? 1 : 0;
     }
