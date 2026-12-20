@@ -18,6 +18,8 @@
 //             candidate scored by its log probability plus pred[prev] . s[row] * succ[cand]. A row's draft is its best
 //             candidate, or for a sampled request a draw from the softmax of the row's scores at the request's
 //             temperature: the window then keeps each draft by that proposal (speculative sampling, sampler.hpp).
+//   tree      beside a path of best candidates, candidate_tree grows the block's likeliest nodes over the same rows and
+//             scores: a window of them tests several continuations of a token at once (session.cpp).
 //
 // Numerics: the drafter's 4-bit projections were trained over floating point rows, so their inputs are rounded to 16
 // bits (wide_rows) and the products are exact from there; the kernel projections and the selector's are BF16 over fp32
@@ -29,6 +31,10 @@
 
 #include <cstdint>
 #include <vector>
+
+namespace granite::kernels {
+struct DraftTree;
+}
 
 namespace granite::models::muse_glimmer {
 
@@ -60,6 +66,8 @@ public:
     void rewind(int64_t pos);
     /// The record starts again at `pos`: the session took another conversation's state, which keeps no rings.
     void forget(int64_t pos);
+    /// The tapped rows row[k] (rising, row[k] >= k) to rows k < n: commit() then reads those.
+    void keep(const int32_t* row, int n, cudaStream_t s);
 
     /// How the blocks queued from now on pick each row's draft: its best candidate (temperature 0), or a draw from the
     /// softmax of the row's scores at `temperature`, on the draft stream of `seed` at indices no other block draws at.
@@ -79,6 +87,11 @@ public:
     model::Result begin(int32_t anchor, int64_t pos, int n, cudaStream_t s);
     /// The block's drafts and each one's chance, at most `max_n`, once `s` has run.
     model::Result end(int32_t* ids, float* conf, int max_n, int& n, cudaStream_t s);
+    /// The last block as a tree of drafts (its nodes at most the rows a window holds), once its stream has run: the block
+    /// that followed `anchor` at `pos`, when its drafts were best candidates. Null otherwise.
+    const kernels::DraftTree* tree(int32_t anchor, int64_t pos) const;
+    /// The same tree, of whichever block came last.
+    const kernels::DraftTree* last_tree() const { return tree_pos_ >= 0 ? tree_h_ : nullptr; }
 
 private:
     void stage(int k, cudaStream_t s);
@@ -116,6 +129,11 @@ private:
     bool graphs_ = true, mask_set_ = false;
     int64_t lo_ = 0, hi_ = 0;     ///< positions [lo_, hi_) have their context in the rings
     int pending_ = 0;             ///< drafts of the block in flight
+    kernels::DraftTree *tree_ = nullptr, *tree_h_ = nullptr;   ///< the last block's tree: device, pinned
+    int tree_nodes_ = 0;          ///< the nodes a tree holds; under 3 no tree is made
+    float tree_scale_ = 0.6f;     ///< the tree's scale of the candidates' scores: under 1 it grows wider than deep
+    int64_t tree_pos_ = -1;       ///< the block tree_h_ is of: its anchor's position (-1: none) and its anchor
+    int32_t tree_anchor_ = -1;
 };
 
 }  // namespace granite::models::muse_glimmer

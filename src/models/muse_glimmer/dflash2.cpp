@@ -1,6 +1,7 @@
 // src/models/muse_glimmer/dflash2.cpp - Muse Glimmer's DFlash 2 drafter (see dflash2.hpp). The 4-bit products run on
 // fq4_rows over 16-bit rows; bf16_rows takes the small BF16 projections; attn_qk_prepare rotates the heads and
-// writes the rings, gqa_window_attn reads them; dyn_conv2, row_logprobs and candidate_path are the shared kernels.
+// writes the rings, gqa_window_attn reads them; dyn_conv2, row_logprobs, candidate_path and candidate_tree are the
+// shared kernels.
 #include "models/muse_glimmer/dflash2.hpp"
 
 #include "granite/kernels/dense_ops.hpp"
@@ -103,6 +104,9 @@ Drafter::Drafter(MuseModel& m)
     q_ids_ = ints(D * (size_t) d_.top_k);
     q_p_ = floats(D * (size_t) d_.top_k);
     check(cudaMemset(picks_, 0, B * 4));
+    tree_ = static_cast<bk::DraftTree*>(c.alloc(sizeof(bk::DraftTree)));
+    tree_nodes_ = std::min({d_.block, kRows, m_.spec_, bk::kDraftTreeNodes});
+    check(cudaMallocHost(reinterpret_cast<void**>(&tree_h_), sizeof(bk::DraftTree)));
     // pinned: the block's words, the drafts and their chances, a forward's positions
     const size_t words = 2 + 3 * B;
     check(cudaMallocHost(reinterpret_cast<void**>(&meta_h_), (words + 2 * B + 3 * (size_t) kChunk) * 4));
@@ -116,6 +120,7 @@ Drafter::~Drafter() {
     for (cudaGraphExec_t g : graph_)
         if (g) cudaGraphExecDestroy(g);
     if (meta_h_) cudaFreeHost(meta_h_);
+    if (tree_h_) cudaFreeHost(tree_h_);
 }
 
 int Drafter::slot_of(int l) const {
@@ -132,6 +137,12 @@ void Drafter::tap(int slot, const float* h, int rows, cudaStream_t s) {
     wide_rows(h, E_, rows, E_, act_c_, s);
     fq4_rows(w_.fc[(size_t) slot], act_c_, rows, slot == 0 ? ctx_ : tmp_, 0, s);
     if (slot > 0) bk::add_inplace(ctx_, tmp_, (int64_t) rows * E_, s);
+}
+
+void Drafter::keep(const int32_t* row, int n, cudaStream_t s) {
+    for (int k = 0; k < n; ++k)
+        if (row[k] != k)
+            check(cudaMemcpyAsync(ctx_ + (size_t) k * E_, ctx_ + (size_t) row[k] * E_, (size_t) E_ * 4, cudaMemcpyDeviceToDevice, s));
 }
 
 void Drafter::commit(int64_t pos0, int rows, cudaStream_t s) {
@@ -236,10 +247,23 @@ void Drafter::path(cudaStream_t s) {
         draw.q_ids = q_ids_;
         draw.q_p = q_p_;
     }
-    bk::candidate_path(lp_ + bk::row_logprobs_scratch_floats(D, V_), bk::kLogprobStride, d_.top_k, selh_, w_.pred, w_.succ,
-                       d_.rank, meta_, D, ids_, conf_, draw, s);
+    const float* rows = lp_ + bk::row_logprobs_scratch_floats(D, V_);
+    bk::candidate_path(rows, bk::kLogprobStride, d_.top_k, selh_, w_.pred, w_.succ, d_.rank, meta_, D, ids_, conf_, draw, s);
     check(cudaMemcpyAsync(ids_h_, ids_, (size_t) D * 4, cudaMemcpyDeviceToHost, s));
     check(cudaMemcpyAsync(conf_h_, conf_, (size_t) D * 4, cudaMemcpyDeviceToHost, s));
+    // the same candidates as a tree, for a window that tests more than one continuation: drawn drafts are kept by their
+    // proposal, which a tree's nodes do not have
+    if (!drawn_ && tree_nodes_ > 2) {
+        bk::candidate_tree(rows, bk::kLogprobStride, d_.top_k, selh_, w_.pred, w_.succ, d_.rank, meta_, D, tree_nodes_, tree_scale_,
+                           tree_, s);
+        check(cudaMemcpyAsync(tree_h_, tree_, sizeof(bk::DraftTree), cudaMemcpyDeviceToHost, s));
+        tree_pos_ = meta_h_[1];
+        tree_anchor_ = meta_h_[0];
+    }
+}
+
+const bk::DraftTree* Drafter::tree(int32_t anchor, int64_t pos) const {
+    return tree_pos_ >= 0 && tree_pos_ == pos && tree_anchor_ == anchor ? tree_h_ : nullptr;
 }
 
 // Stage k as a graph: captured the first time, then launched. False when the stream cannot capture (the stage then runs
@@ -268,6 +292,7 @@ bool Drafter::stage_graph(int k, cudaStream_t s) {
 
 Result Drafter::begin(int32_t anchor, int64_t pos, int n, cudaStream_t s) try {
     pending_ = 0;
+    tree_pos_ = -1;
     const int B = d_.block, D = B - 1;
     // the block reads the context before it: the rings must hold the position before the anchor's
     if (n < 1 || pos < 1 || pos > hi_ || pos - 1 < lo_ || pos + B > INT32_MAX || anchor < 0 || anchor >= V_) return {};
