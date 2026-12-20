@@ -93,13 +93,16 @@ in its next window, so a draft changes the speed and never what the text is draw
   the request's temperature. The window keeps a draft with probability min(1, p / q), p the model's chance of it and
   q the selector's, and draws from what is left of p otherwise: every token has the model's distribution, and more
   drafts are kept than where the model's own draw must be the drafter's best guess.
+- That holds only where no draw goes untested because of its own value or of a draw after it. A window of drawn
+  drafts therefore grows a draft at a time, by the chances of the drafts before, and nothing else about the round is
+  chosen by the draws: a lookup draft and the tree below are weighed against what the drafter's best guesses promise.
 - A request with a `seed`, a greedy one or one with a wider list keeps the drafter's best guesses and the model's own
   draws: the same seed gives the same reply whatever the windows were.
-- For those requests the selector also grows its candidates into a tree: the block's likeliest drafts, several of which
-  may follow one token. Where the tree's first drafts promise more tokens per ms than the path, they are the window's
-  rows: each row sits at its depth, reads its ancestors' keys and values and holds the bits of a window whose rows are
-  its path. The window keeps the path the model's picks follow and moves its keys and values to that path's positions.
-  `--draft-log` marks such a window with 2.
+- The selector also grows its candidates into a tree: the block's likeliest drafts, several of which may follow one
+  token. Where the tree's first drafts promise more tokens per ms than the path, they are the window's rows: each row
+  sits at its depth, reads its ancestors' keys and values and holds the bits of a window whose rows are its path. The
+  window keeps the path the model's picks follow and moves its keys and values to that path's positions. A tree's
+  rows draw as the model does, with or without a `seed`. `--draft-log` marks such a window with 2.
 - A restored checkpoint starts the drafter's context again: its first windows after a restore draft from less.
 
 The drafter's 4-bit projections were trained over floating point rows, so their inputs are rounded to 16 bits and
@@ -142,10 +145,12 @@ With paths alone and no tree the three replies give 164, 696 and 123 tok/s, the 
 
 Read in tensor parallel alone, the three prompts give 2,924, 2,731 and 2,144 tok/s.
 
-Without `--seed` the drafter draws its drafts ([drafting](#drafting)), a window's rows are a path and the text differs
-from run to run. Three runs each at temperature 1 and top-k 64: the conversation 172 tok/s, the prose 121. Before the
-tree, against the drafter's best guesses on a path: the conversation 169 against 142 (three runs each), the prose 118
-against 110 (twelve replies each); at temperature 0.6 and top-k 20, 167 against 154 and 115 against 115.
+Without `--seed` the drafter draws its drafts ([drafting](#drafting)) and the text differs from run to run. Six runs
+each at temperature 1 and top-k 64: the conversation 177 tok/s and the prose 129, against 160 and 119 where a window's
+rows are always the drawn path. 48 replies of up to 1,200 tokens to each prompt in one `--serve` process: 163 against
+156 and 123 against 118. Drawn paths against the drafter's best guesses on a path, before the tree: the conversation
+169 against 142 (three runs each), the prose 118 against 110 (twelve replies each); at temperature 0.6 and top-k 20,
+167 against 154 and 115 against 115.
 
 With `--spec 0` and prompt-lookup drafts alone the same tests give 83, 144 and 78 tok/s. A window of one row takes
 13.0 ms and one of 16 rows 18.4 ms; a block of drafts takes 4.4 ms. A tree's window takes 0.2 to 0.3 ms more than a
