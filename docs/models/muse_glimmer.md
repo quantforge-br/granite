@@ -84,11 +84,17 @@ layers.
 The pack's drafter is the release's assistant: five layers over a block of 16 rows, the model's last pick and 15 mask
 rows, which read keys and values made from the model's residual after layers 1, 13, 25, 37 and 49. The block's rows go
 through the model's own output head and a candidate selector that walks one token a row. The model verifies the drafts
-in its next window, so a draft changes the speed and never the text.
+in its next window, so a draft changes the speed and never what the text is drawn from.
 
 - `--spec N` caps the window at N rows, `--spec 0` turns the drafter off. The default is the block, 16.
 - The engine picks each window's size from the drafts' stated chances and the measured cost of a window.
 - Where a prompt-lookup draft is likelier to pay, the window takes it instead.
+- A sampled request with `top_k` up to 64 and no `seed` has the selector draw each draft from its own distribution at
+  the request's temperature. The window keeps a draft with probability min(1, p / q), p the model's chance of it and
+  q the selector's, and draws from what is left of p otherwise: every token has the model's distribution, and more
+  drafts are kept than where the model's own draw must be the drafter's best guess.
+- A request with a `seed`, a greedy one or one with a wider list keeps the drafter's best guesses and the model's own
+  draws: the same seed gives the same reply whatever the windows were.
 - A restored checkpoint starts the drafter's context again: its first windows after a restore draft from less.
 
 The drafter's 4-bit projections were trained over floating point rows, so their inputs are rounded to 16 bits and
@@ -127,6 +133,10 @@ Two RTX 3090 at a power limit of 270 W each,
 | prose | 122 | 38% | 3.2 |
 
 Read in tensor parallel alone, the three prompts give 2,924, 2,731 and 2,144 tok/s.
+
+Without `--seed` the drafter draws its drafts ([drafting](#drafting)) and the text differs from run to run. Three runs
+each (temperature 0.6, top-k 20): the conversation 167 tok/s against 154 with the drafter's best guesses, the prose
+115 against 115.
 
 With `--spec 0` and prompt-lookup drafts alone the same tests give 83, 144 and 78 tok/s. A window of one row takes
 13.0 ms and one of 16 rows 18.4 ms; a block of drafts takes 4.4 ms.

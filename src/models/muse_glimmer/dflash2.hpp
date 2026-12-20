@@ -15,7 +15,9 @@
 //             positions [p + t - window + 1, p + block): the context and the whole block. The MLP: down(silu(gate) * up).
 //   drafts    the rows after the anchor: h = rms(x) * norm; the model's head over every token, each row's likeliest
 //             with their log probabilities; s = selector h; candidate_path walks one token a row from the anchor, each
-//             candidate scored by its log probability plus pred[prev] . s[row] * succ[cand].
+//             candidate scored by its log probability plus pred[prev] . s[row] * succ[cand]. A row's draft is its best
+//             candidate, or for a sampled request a draw from the softmax of the row's scores at the request's
+//             temperature: the window then keeps each draft by that proposal (speculative sampling, sampler.hpp).
 //
 // Numerics: the drafter's 4-bit projections were trained over floating point rows, so their inputs are rounded to 16
 // bits (wide_rows) and the products are exact from there; the kernel projections and the selector's are BF16 over fp32
@@ -59,6 +61,20 @@ public:
     /// The record starts again at `pos`: the session took another conversation's state, which keeps no rings.
     void forget(int64_t pos);
 
+    /// How the blocks queued from now on pick each row's draft: its best candidate (temperature 0), or a draw from the
+    /// softmax of the row's scores at `temperature`, on the draft stream of `seed` at the draft's position.
+    void set_draw(float temperature, uint64_t seed) {
+        draw_temp_ = temperature;
+        draw_seed_ = seed;
+    }
+    /// Whether the last block's drafts were drawn; then, on the device: its drafts in order, and each one's row of
+    /// candidates ([block - 1][candidates()]) with the distribution the draft was drawn from.
+    bool drawn() const { return drawn_; }
+    const int32_t* drafts() const { return ids_; }
+    const int32_t* proposal_ids() const { return q_ids_; }
+    const float* proposal() const { return q_p_; }
+    int candidates() const { return d_.top_k; }
+
     /// Queues the block after `anchor` at position `pos` when the rings hold the context before it (n drafts wanted).
     model::Result begin(int32_t anchor, int64_t pos, int n, cudaStream_t s);
     /// The block's drafts and each one's chance, at most `max_n`, once `s` has run.
@@ -66,6 +82,7 @@ public:
 
 private:
     void stage(int k, cudaStream_t s);
+    void path(int64_t pos, cudaStream_t s);
     bool stage_graph(int k, cudaStream_t s);
     uint16_t* ring(int l, int kv) const;
 
@@ -87,7 +104,11 @@ private:
     Act act_e_, act_o_, act_h_, act_head_;
     // the drafts
     float *logits_ = nullptr, *lp_ = nullptr, *selh_ = nullptr, *conf_ = nullptr;
-    int32_t *picks_ = nullptr, *ids_ = nullptr;
+    int32_t *picks_ = nullptr, *ids_ = nullptr, *q_ids_ = nullptr;
+    float* q_p_ = nullptr;        ///< with q_ids_: [block - 1][top_k], the proposal a drawn block's drafts came from
+    float draw_temp_ = 0.0f;
+    uint64_t draw_seed_ = 0;
+    bool drawn_ = false;
     int32_t *meta_h_ = nullptr, *ids_h_ = nullptr, *pos_h_ = nullptr;   ///< pinned
     float* conf_h_ = nullptr;
     std::vector<cudaGraphExec_t> graph_;

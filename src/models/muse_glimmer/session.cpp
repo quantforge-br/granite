@@ -546,6 +546,23 @@ public:
             }
             sampling.counter += (uint64_t) (i + skipped);
             sampling.logit_bias = biased ? bias : nullptr;
+            // Speculative sampling (sampler.hpp): for a sampled request on the narrow lists that gives no seed the drafter
+            // draws its drafts from its own distribution, and a window of them keeps each by min(1, p / q), else draws
+            // the residual: the tokens are distributed as the model's, and more drafts are kept than where the row's
+            // own draw must be the drafter's best guess. Greedy requests, the wide lists and a request with its own
+            // seed keep the best guesses and the plain draws.
+            if (draft) {
+                const bool draws = !sampling.greedy && sampling.temperature > 0.0f && sampling.draw_drafts &&
+                                   bk::sampler_list_len(sampling.top_k, V) <= bk::kSamplerNarrowMax;
+                if (draws && r.drawn_drafts && draft->drawn() && i == 0 && skipped == 0 && heads > 1) {
+                    sampling.drafts = draft->drafts();
+                    sampling.q_ids = draft->proposal_ids();
+                    sampling.q_p = draft->proposal();
+                    sampling.q_n = draft->candidates();
+                    sampling.n_drawn = heads - 1;
+                }
+                draft->set_draw(draws ? sampling.temperature : 0.0f, sampling.seed);
+            }
             hist_len = r.history ? r.history_len : 0;
             if (hist_len > 0) {
                 const size_t bytes = (size_t) hist_len * heads * 4;
@@ -577,6 +594,7 @@ public:
         if (r < skipped || r >= skipped + heads) return {Status::Error, "no logits for row"};
         bk::SamplerParams sp = sampling;
         sp.counter += (uint64_t) (r - skipped);
+        sp.n_drawn = 0;   // the row is drawn again, whatever its draft was
         if (src) {
             check(cudaMemcpyAsync(mask, src, (size_t) V * 4, cudaMemcpyHostToDevice, st));
             sp.logit_bias = mask;

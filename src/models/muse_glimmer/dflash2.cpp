@@ -48,7 +48,7 @@ uint64_t Drafter::session_bytes(const Geometry& g) {
                            act_bytes(d.block, (int64_t) E, true) + act_bytes(d.block, (int64_t) Q, true) +
                            act_bytes(d.block, (int64_t) F, true) + act_bytes(d.block, (int64_t) E, false);
     const uint64_t drafts = B * V * 4 + (bk::row_logprobs_scratch_floats(d.block, g.n_vocab) + B * bk::kLogprobStride) * 4 +
-                            B * (uint64_t) d.rank * 4;
+                            B * (uint64_t) d.rank * 4 + B * (uint64_t) d.top_k * 8;
     return context + rings + block + drafts + (1u << 20);
 }
 
@@ -100,6 +100,8 @@ Drafter::Drafter(MuseModel& m)
     conf_ = floats(B);
     picks_ = ints(B);
     ids_ = ints(B);
+    q_ids_ = ints(D * (size_t) d_.top_k);
+    q_p_ = floats(D * (size_t) d_.top_k);
     check(cudaMemset(picks_, 0, B * 4));
     // pinned: the block's words, the drafts and their chances, a forward's positions
     const size_t words = 2 + 3 * B;
@@ -167,8 +169,9 @@ void Drafter::forget(int64_t pos) {
 }
 
 // The block's stage k (0 .. layers): the half after the attention of layer k - 1 and its MLP half (k > 0), then the half
-// before the attention of layer k (k < layers) or the drafts (k = layers). Everything a stage reads of the block's anchor
-// and position is on the device (meta_), so a stage is captured once and replayed.
+// before the attention of layer k (k < layers) or the drafts' rows (k = layers): each row's candidates and the
+// selector's projection. Everything a stage reads of the block's anchor and position is on the device (meta_), so a
+// stage is captured once and replayed.
 void Drafter::stage(int k, cudaStream_t s) {
     const MuseModel::Card& c = m_.cards[0];
     const int B = d_.block, D = B - 1, group = d_.conv_group;
@@ -206,7 +209,7 @@ void Drafter::stage(int k, cudaStream_t s) {
                             ring(k, 0), ring(k, 1), 0, s, kHeadDim, false, cap_, meta_ + 1);
         return;
     }
-    // the rows after the anchor: the model's head over every token, each row's likeliest; the selector's projection; one path
+    // the rows after the anchor: the model's head over every token, each row's likeliest; the selector's projection
     float* xd = x_ + E_;
     const int64_t half = V_ / 2;
     bk::rms_norm_rows(xd, w_.output_norm, xn_, D, E_, d_.eps, s);
@@ -216,8 +219,22 @@ void Drafter::stage(int k, cudaStream_t s) {
     float* lp_out = lp_ + bk::row_logprobs_scratch_floats(D, V_);
     bk::row_logprobs(logits_, D, V_, picks_, d_.top_k, lp_out, lp_, s);
     bf16_rows(xn_, E_, D, E_, w_.selector, d_.rank, selh_, d_.rank, s);
-    bk::candidate_path(lp_out, bk::kLogprobStride, d_.top_k, selh_, w_.pred, w_.succ, d_.rank, meta_, D, ids_, conf_,
-                       bk::CandidateDraw{}, s);
+}
+
+// One path through the rows' candidates, outside the graphs: a draw follows the request and the block's position.
+void Drafter::path(int64_t pos, cudaStream_t s) {
+    const int D = d_.block - 1;
+    bk::CandidateDraw draw;
+    drawn_ = draw_temp_ > 0.0f;
+    if (drawn_) {
+        draw.temperature = draw_temp_;
+        draw.seed = draw_seed_;
+        draw.pos0 = pos + 1;
+        draw.q_ids = q_ids_;
+        draw.q_p = q_p_;
+    }
+    bk::candidate_path(lp_ + bk::row_logprobs_scratch_floats(D, V_), bk::kLogprobStride, d_.top_k, selh_, w_.pred, w_.succ,
+                       d_.rank, meta_, D, ids_, conf_, draw, s);
     check(cudaMemcpyAsync(ids_h_, ids_, (size_t) D * 4, cudaMemcpyDeviceToHost, s));
     check(cudaMemcpyAsync(conf_h_, conf_, (size_t) D * 4, cudaMemcpyDeviceToHost, s));
 }
@@ -277,6 +294,7 @@ Result Drafter::begin(int32_t anchor, int64_t pos, int n, cudaStream_t s) try {
             stage(k, s);
         }
     }
+    path(pos, s);
     check(cudaGetLastError());
     pending_ = std::min(n, D);
     return {};
