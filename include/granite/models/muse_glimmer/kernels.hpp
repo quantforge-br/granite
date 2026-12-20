@@ -94,13 +94,21 @@ struct CellCache {
     int64_t stride = 0;
 };
 
+/// A tree window's rows (decode, T <= kRows): row t is a node of a tree of drafts whose root is row 0, at position
+/// pos0 + depth, and what it reads from pos0 on are its ancestors' keys and values and its own. Row t's kTreeSlots words
+/// at tree + t * kTreeSlots: [0] its depth, [1 + j] the row that is its ancestor at depth j (itself at its own depth).
+/// A row's key and value stay in the cell of position pos0 + t, so a row reads position pos0 + j from the cell of
+/// pos0 + [1 + j]: the same positions in the same tiles as a window whose rows are the row's path, whose bits it gets.
+constexpr int kTreeSlots = 1 + kRows;
+
 /// A window's or chunk's heads out of the card's input projection. proj [T] rows `ld` apart: n_head query heads, their
 /// gates (n_head x 128), the key head, the value head. Each query head is RMS-normed and scaled by qk_scale, the key
 /// RMS-normed; with inv_freq (64 values) both rotate at position pos0 + t (pairs d and d + 64, cos and sin rounded to
 /// BF16 as the model computes them). q [T][n_head][128]. The key and the value go to position pos0 + t of `ring` (as
-/// FP16) or of `cells` (as 4-bit codes); exactly one of the two is given.
+/// FP16) or of `cells` (as 4-bit codes); exactly one of the two is given. With `tree` a row rotates at its own position.
 void attn_prepare(const float* proj, int64_t ld, int64_t T, int n_head, int64_t pos0, float eps, float qk_scale,
-                  const float* inv_freq, float* q, const WindowCache* ring, const CellCache* cells, void* stream);
+                  const float* inv_freq, float* q, const WindowCache* ring, const CellCache* cells, void* stream,
+                  const int32_t* tree = nullptr);
 
 /// Causal attention of rows at positions pos0 + t, scores scaled by 128^-1/2: over the window (pos0 + t - window,
 /// pos0 + t] of a ring, or over every position up to pos0 + t of a 4-bit cache. q and out [T][n_head][128], n_head at
@@ -109,8 +117,19 @@ void attn_prepare(const float* proj, int64_t ld, int64_t T, int n_head, int64_t 
 /// their last bits with the chunk's size.
 size_t attn_scratch_floats();
 void window_attn(const float* q, const WindowCache& c, int n_head, int64_t pos0, int64_t T, int64_t window, float* scratch,
-                 float* out, void* stream);
+                 float* out, void* stream, const int32_t* tree = nullptr);
 void cell_attn(const float* q, const CellCache& c, int n_head, int64_t pos0, int64_t T, float* scratch, float* out,
+               void* stream, const int32_t* tree = nullptr);
+
+/// A tree window's kept path into place: the key and value of row path[k] (the cell of position pos0 + path[k]) to the
+/// cell of pos0 + k, for k = 1 .. len - 1 in order, in every plane of `ring` (`planes` of [cap][128] FP16: a card's
+/// window layers' keys and values) and in a position's `cells` (`stride` bytes: every global layer's cell). path[k] >= k
+/// and rising, so no cell is read after it is written.
+struct TreePath {
+    int32_t row[kRows];
+    int32_t len;
+};
+void tree_keep(uint16_t* ring, int planes, int64_t cap, uint8_t* cells, int64_t stride, int64_t pos0, const TreePath& path,
                void* stream);
 
 /// `n` positions' `width` bytes from src, `src_stride` bytes a position, to dst, `dst_stride` a position: some layers'

@@ -63,10 +63,11 @@ __global__ void __launch_bounds__(kHeadDim) attn_prepare_kernel(const float* __r
                                                                  int64_t pos0, float eps, float qk_scale,
                                                                  const float* __restrict__ inv_freq, float* __restrict__ q,
                                                                  uint16_t* __restrict__ rk, uint16_t* __restrict__ rv,
-                                                                 int64_t cap, uint8_t* __restrict__ cells, int64_t stride) {
+                                                                 int64_t cap, uint8_t* __restrict__ cells, int64_t stride,
+                                                                 const int32_t* __restrict__ tree) {
     __shared__ float x[kHeadDim];
     __shared__ float part[kHeadDim / 32];
-    const int64_t t = blockIdx.x, pos = pos0 + t;
+    const int64_t t = blockIdx.x, at = pos0 + t, pos = tree ? pos0 + tree[t * kTreeSlots] : at;
     const int s = blockIdx.y, d = threadIdx.x;
     const bool key = s == n_head;
     const float* row = proj + (size_t) t * ld;
@@ -94,12 +95,12 @@ __global__ void __launch_bounds__(kHeadDim) attn_prepare_kernel(const float* __r
     }
     const float vv = row[(2 * n_head + 1) * kHeadDim + d];
     if (rk) {
-        const size_t cell = (size_t) (pos % cap) * kHeadDim + d;
+        const size_t cell = (size_t) (at % cap) * kHeadDim + d;
         rk[cell] = (uint16_t) f2h(xv);
         rv[cell] = (uint16_t) f2h(vv);
         return;
     }
-    uint8_t* c = cells + (size_t) pos * stride;
+    uint8_t* c = cells + (size_t) at * stride;
     const int g = d >> 5;
     kv_group(xv, c + 16 * g, reinterpret_cast<uint32_t*>(c + kKvCodes) + g);
     kv_group(vv, c + kKvCodes + kKvWords + 16 * g, reinterpret_cast<uint32_t*>(c + 2 * kKvCodes + kKvWords) + g);
@@ -146,19 +147,36 @@ __device__ __forceinline__ uint4 cell8(const uint8_t* part, int j) {
 // the rounded ones') and P V into the head's 128 sums, all accumulated in fp32. A position outside a row's range has
 // probability zero, and one outside every row's is staged as zeros. With `part` the block writes each head's
 // {largest score, sum, sums} for the merge; without (one split) the sums over the sum to `out`.
-template <bool CELLS>
-__global__ void __launch_bounds__(256) attend_kernel(const float* __restrict__ q, const uint16_t* __restrict__ rk,
+//
+// A tree window's rows (`tree`, kTreeSlots words a row) sit at their depths and read the window's own positions from
+// their ancestors' cells: in a tile that reaches those positions the rows take the 16s before them together, then each
+// row in turn has its path staged over the window's positions and takes the rest. A row's sums are then those of a
+// window whose rows are its path.
+template <bool CELLS, bool TREE>
+__global__ void __launch_bounds__(256, CELLS ? 2 : 0) attend_kernel(const float* __restrict__ q, const uint16_t* __restrict__ rk,
                                                       const uint16_t* __restrict__ rv, int64_t cap,
                                                       const uint8_t* __restrict__ cells, int64_t stride, int n_head,
                                                       int64_t pos0, int64_t T, int64_t window, int splits,
-                                                      float* __restrict__ part, float* __restrict__ out) {
+                                                      float* __restrict__ part, float* __restrict__ out,
+                                                      const int32_t* __restrict__ tree) {
     __shared__ __align__(16) uint32_t ks[kTile][kKeyLd];
     __shared__ __align__(16) uint16_t vt[kHeadDim][kValLd];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, c = lane & 3;
     const int64_t t0 = (int64_t) blockIdx.x * 8, t = t0 + warp, tl = min(t0 + 7, T - 1);
     const bool live = t < T;
-    const int64_t hi = pos0 + t + 1, lo = window > 0 ? max((int64_t) 0, hi - window) : 0;
-    const int64_t bhi = pos0 + tl + 1, blo = window > 0 ? max((int64_t) 0, pos0 + t0 + 1 - window) : 0;
+    // the rows' depths past pos0: a window's rows are a path, a tree's say theirs
+    int64_t dt = t, dlo = t0, dhi = tl;
+    if constexpr (TREE) {
+        dt = tree[(live ? t : t0) * kTreeSlots];
+        dlo = dhi = tree[t0 * kTreeSlots];
+        for (int64_t u = t0 + 1; u <= tl; ++u) {
+            const int64_t du = tree[u * kTreeSlots];
+            dlo = min(dlo, du);
+            dhi = max(dhi, du);
+        }
+    }
+    const int64_t hi = pos0 + dt + 1, lo = window > 0 ? max((int64_t) 0, hi - window) : 0;
+    const int64_t bhi = pos0 + dhi + 1, blo = window > 0 ? max((int64_t) 0, pos0 + dlo + 1 - window) : 0;
 
     uint32_t qa[kHeadDim / 16][4];
     {
@@ -186,31 +204,43 @@ __global__ void __launch_bounds__(256) attend_kernel(const float* __restrict__ q
     for (int64_t tile = first + ((int64_t) blockIdx.y - first % splits + splits) % splits; tile * kTile < bhi; tile += splits) {
         const int64_t base = tile * kTile;
         const int64_t ring0 = CELLS ? 0 : base % cap;
+        // The tile is staged as it is stored and every row takes the positions before the window's own. A tree's rows
+        // then take theirs a row at a time (`view`): the row's path replaces the positions from pos0 to the row's.
+        const int own = TREE && base + kTile > pos0 ? (int) (max(pos0 - base, (int64_t) 0) >> 4) : kTile / 16;
+        const int views = own < kTile / 16 ? (int) min((int64_t) 8, T - t0) : 0;
+        for (int view = -1; view < views; ++view) {
+        const int32_t* tab = view < 0 ? nullptr : tree + (t0 + view) * kTreeSlots;
+        const int64_t s0 = view < 0 ? base : max(pos0, base);
+        const int n = view < 0 ? kTile : (int) (min(pos0 + tab[0] + 1, base + kTile) - s0);
+        if (n <= 0) continue;
+        const int k0 = (int) (s0 - base);
         // keys: 16 lanes a position, 8 values each
-        for (int i = tid; i < kTile * 16; i += 256) {
-            const int key = i >> 4, j = i & 15;
+        for (int i = tid; i < n * 16; i += 256) {
+            const int key = k0 + (i >> 4), j = i & 15;
             const int64_t p = base + key;
             uint4 w = make_uint4(0u, 0u, 0u, 0u);
             if (p >= blo && p < bhi) {
+                const int64_t at = view < 0 ? p : pos0 + tab[1 + (p - pos0)];
                 if constexpr (CELLS) {
-                    w = cell8(cells + (size_t) p * stride, j);
+                    w = cell8(cells + (size_t) at * stride, j);
                 } else {
-                    const int64_t r = ring0 + key < cap ? ring0 + key : ring0 + key - cap;
+                    const int64_t r = view >= 0 ? at % cap : ring0 + key < cap ? ring0 + key : ring0 + key - cap;
                     w = reinterpret_cast<const uint4*>(rk + (size_t) r * kHeadDim)[j];
                 }
             }
             *reinterpret_cast<uint4*>(&ks[key][4 * j]) = w;
         }
         // values: a lane a position, its 8 values into their columns
-        for (int i = tid; i < kTile * 16; i += 256) {
-            const int j = i >> 6, key = i & 63;
+        for (int i = tid; i < n * 16; i += 256) {
+            const int j = view < 0 ? i >> 6 : i & 15, key = view < 0 ? i & 63 : k0 + (i >> 4);
             const int64_t p = base + key;
             uint4 w = make_uint4(0u, 0u, 0u, 0u);
             if (p >= blo && p < bhi) {
+                const int64_t at = view < 0 ? p : pos0 + tab[1 + (p - pos0)];
                 if constexpr (CELLS) {
-                    w = cell8(cells + (size_t) p * stride + kKvCodes + kKvWords, j);
+                    w = cell8(cells + (size_t) at * stride + kKvCodes + kKvWords, j);
                 } else {
-                    const int64_t r = ring0 + key < cap ? ring0 + key : ring0 + key - cap;
+                    const int64_t r = view >= 0 ? at % cap : ring0 + key < cap ? ring0 + key : ring0 + key - cap;
                     w = reinterpret_cast<const uint4*>(rv + (size_t) r * kHeadDim)[j];
                 }
             }
@@ -222,8 +252,8 @@ __global__ void __launch_bounds__(256) attend_kernel(const float* __restrict__ q
             }
         }
         __syncthreads();
-        if (live) {
-            for (int sub = 0; sub < kTile / 16; ++sub) {
+        if (live && (view < 0 || warp == view)) {
+            for (int sub = view < 0 ? 0 : own; sub < (view < 0 ? own : kTile / 16); ++sub) {
                 const int64_t sb = base + 16 * sub;
                 if (sb >= hi || sb + 16 <= lo) continue;
                 float s0[4] = {0.0f, 0.0f, 0.0f, 0.0f}, s1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
@@ -279,6 +309,7 @@ __global__ void __launch_bounds__(256) attend_kernel(const float* __restrict__ q
             }
         }
         __syncthreads();
+        }
     }
     l0 += __shfl_xor_sync(0xffffffffu, l0, 1);
     l1 += __shfl_xor_sync(0xffffffffu, l1, 1);
@@ -340,6 +371,23 @@ __global__ void __launch_bounds__(256) cells_copy_kernel(const uint4* __restrict
     }
 }
 
+// Thread i a 16-byte word: of a ring plane's cell (kHeadDim FP16), then of a position's cells.
+__global__ void __launch_bounds__(256) tree_keep_kernel(uint4* __restrict__ ring, int planes, int64_t cap, uint4* __restrict__ cells,
+                                                        int64_t words, int64_t pos0, TreePath path) {
+    constexpr int kCellWords = kHeadDim / 8;
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x, in_ring = (int64_t) planes * kCellWords;
+    if (i < in_ring) {
+        uint4* plane = ring + (i / kCellWords) * cap * kCellWords;
+        const int64_t w = i % kCellWords;
+        for (int k = 1; k < path.len; ++k)
+            if (path.row[k] != k) plane[((pos0 + k) % cap) * kCellWords + w] = plane[((pos0 + path.row[k]) % cap) * kCellWords + w];
+    } else if (i - in_ring < words) {
+        const int64_t w = i - in_ring;
+        for (int k = 1; k < path.len; ++k)
+            if (path.row[k] != k) cells[(pos0 + k) * words + w] = cells[(pos0 + path.row[k]) * words + w];
+    }
+}
+
 void need(bool ok, const char* what) {
     if (!ok) throw std::runtime_error(std::string("muse_glimmer ") + what + ": invalid arguments");
 }
@@ -354,13 +402,17 @@ int attn_splits(int64_t T) {
 
 template <bool CELLS>
 void attend(const float* q, const WindowCache* ring, const CellCache* cells, int n_head, int64_t pos0, int64_t T,
-            int64_t window, float* scratch, float* out, cudaStream_t s, const char* what) {
+            int64_t window, float* scratch, float* out, cudaStream_t s, const char* what, const int32_t* tree) {
     const int splits = attn_splits(T);
     float* part = splits > 1 ? scratch : nullptr;
     const dim3 grid((unsigned) ((T + 7) / 8), (unsigned) splits);
-    attend_kernel<CELLS><<<grid, 256, 0, s>>>(q, ring ? ring->k : nullptr, ring ? ring->v : nullptr, ring ? ring->cap : 1,
-                                              cells ? cells->cells : nullptr, cells ? cells->stride : 0, n_head, pos0, T,
-                                              window, splits, part, out);
+    const auto launch = [&](auto kernel) {
+        kernel<<<grid, 256, 0, s>>>(q, ring ? ring->k : nullptr, ring ? ring->v : nullptr, ring ? ring->cap : 1,
+                                    cells ? cells->cells : nullptr, cells ? cells->stride : 0, n_head, pos0, T, window, splits, part, out,
+                                    tree);
+    };
+    if (tree) launch(attend_kernel<CELLS, true>);
+    else launch(attend_kernel<CELLS, false>);
     check(what);
     if (!part) return;
     attend_merge_kernel<<<dim3((unsigned) n_head, (unsigned) T), kHeadDim, 0, s>>>(part, n_head, splits, out);
@@ -372,31 +424,47 @@ void attend(const float* q, const WindowCache* ring, const CellCache* cells, int
 size_t attn_scratch_floats() { return (size_t) kRows * 16 * kSplits * kPart; }
 
 void attn_prepare(const float* proj, int64_t ld, int64_t T, int n_head, int64_t pos0, float eps, float qk_scale,
-                  const float* inv_freq, float* q, const WindowCache* ring, const CellCache* cells, void* stream) {
+                  const float* inv_freq, float* q, const WindowCache* ring, const CellCache* cells, void* stream,
+                  const int32_t* tree) {
     if (T <= 0) return;
     need(n_head > 0 && ld >= (int64_t) (2 * n_head + 2) * kHeadDim && pos0 >= 0 && (ring != nullptr) != (cells != nullptr) &&
-             (!ring || (ring->cap > 0 && ring->k && ring->v)) && (!cells || (cells->cells && cells->stride >= kKvCell)),
+             (!ring || (ring->cap > 0 && ring->k && ring->v)) && (!cells || (cells->cells && cells->stride >= kKvCell)) &&
+             (!tree || T <= kRows),
          "attn_prepare");
     const dim3 grid((unsigned) T, (unsigned) (n_head + 1));
     attn_prepare_kernel<<<grid, kHeadDim, 0, (cudaStream_t) stream>>>(
         proj, ld, n_head, pos0, eps, qk_scale, inv_freq, q, ring ? ring->k : nullptr, ring ? ring->v : nullptr,
-        ring ? ring->cap : 1, cells ? cells->cells : nullptr, cells ? cells->stride : 0);
+        ring ? ring->cap : 1, cells ? cells->cells : nullptr, cells ? cells->stride : 0, tree);
     check("attn_prepare");
 }
 
 void window_attn(const float* q, const WindowCache& c, int n_head, int64_t pos0, int64_t T, int64_t window, float* scratch,
-                 float* out, void* stream) {
+                 float* out, void* stream, const int32_t* tree) {
     if (T <= 0) return;
-    need(n_head > 0 && n_head <= 16 && pos0 >= 0 && window > 0 && c.cap >= window + T - 1 && c.k && c.v && scratch,
+    need(n_head > 0 && n_head <= 16 && pos0 >= 0 && window > 0 && c.cap >= window + T - 1 && c.k && c.v && scratch &&
+             (!tree || T <= kRows),
          "window_attn");
-    attend<false>(q, &c, nullptr, n_head, pos0, T, window, scratch, out, (cudaStream_t) stream, "window_attn");
+    attend<false>(q, &c, nullptr, n_head, pos0, T, window, scratch, out, (cudaStream_t) stream, "window_attn", tree);
 }
 
 void cell_attn(const float* q, const CellCache& c, int n_head, int64_t pos0, int64_t T, float* scratch, float* out,
-               void* stream) {
+               void* stream, const int32_t* tree) {
     if (T <= 0) return;
-    need(n_head > 0 && n_head <= 16 && pos0 >= 0 && c.cells && c.stride >= kKvCell && scratch, "cell_attn");
-    attend<true>(q, nullptr, &c, n_head, pos0, T, 0, scratch, out, (cudaStream_t) stream, "cell_attn");
+    need(n_head > 0 && n_head <= 16 && pos0 >= 0 && c.cells && c.stride >= kKvCell && scratch && (!tree || T <= kRows),
+         "cell_attn");
+    attend<true>(q, nullptr, &c, n_head, pos0, T, 0, scratch, out, (cudaStream_t) stream, "cell_attn", tree);
+}
+
+void tree_keep(uint16_t* ring, int planes, int64_t cap, uint8_t* cells, int64_t stride, int64_t pos0, const TreePath& path,
+               void* stream) {
+    if (path.len < 2) return;
+    need(ring && planes > 0 && cap > 0 && cells && stride > 0 && stride % 16 == 0 && (uintptr_t) ring % 16 == 0 &&
+             (uintptr_t) cells % 16 == 0 && pos0 >= 0 && path.len <= kRows,
+         "tree_keep");
+    const int64_t words = (int64_t) planes * (kHeadDim / 8) + stride / 16;
+    tree_keep_kernel<<<(unsigned) ((words + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+        reinterpret_cast<uint4*>(ring), planes, cap, reinterpret_cast<uint4*>(cells), stride / 16, pos0, path);
+    check("tree_keep");
 }
 
 void cells_copy(const uint8_t* src, int64_t src_stride, uint8_t* dst, int64_t dst_stride, int64_t width, int64_t n,

@@ -9,6 +9,9 @@
 //      half a step of the reference with the scale and offset the recipe gives
 //   4. window_attn and cell_attn against FP64 attention over the rows the caches hold, across the ring's wrap
 //   5. gate_quant and swiglu_quant against FP64, their int8 rows the host's rounding of the kernel's own values
+//   6. cells_copy between caches of different strides
+//   7. a tree window's rows (kTreeSlots) hold the bits of their rows in a window of their path, and tree_keep leaves the
+//      caches as that window does
 #include "granite/models/muse_glimmer/kernels.hpp"
 
 #include "granite/kernels/bf16_bits.hpp"
@@ -775,6 +778,99 @@ void test_cells_copy() {
     expect(host(d_back, src.size()) == back, "cells_copy: and back out of the wide cache");
 }
 
+// ---- 7. a tree window's rows against windows of their paths -----------------------------------------------------------
+// `before` positions are in the caches; `shape` 0: each node follows one of the three before it, 1: every node follows
+// the first, 2: any earlier node.
+void test_tree(int n_head, int window, int64_t cap, int64_t before, int shape, unsigned seed) {
+    const int64_t ld = (2 * n_head + 2) * kHeadDim + 16, stride = kKvCell + 32;
+    const float eps = 1e-5f, qk = 3.87f;
+    const size_t head = (size_t) n_head * kHeadDim, ring_n = (size_t) (2 * cap * kHeadDim), cells_n = (size_t) ((before + kRows) * stride);
+    float inv[kHeadDim / 2];
+    for (int i = 0; i < kHeadDim / 2; ++i) inv[i] = 1.0f / std::pow(500000.0f, (float) (2 * i) / (float) kHeadDim);
+    float* d_inv = dev(std::vector<float>(inv, inv + kHeadDim / 2));
+    uint16_t* d_ring = zeros<uint16_t>(ring_n);
+    uint8_t* d_cells = zeros<uint8_t>(cells_n);
+    const WindowCache ring{d_ring, d_ring + cap * kHeadDim, cap};
+    const CellCache cells{d_cells, stride};
+    float* d_part = zeros<float>(attn_scratch_floats());
+    float *d_q = zeros<float>(40 * head), *d_qg = zeros<float>(40 * head);
+    float *d_o = zeros<float>(kRows * head), *d_og = zeros<float>(kRows * head);
+    float* d_proj = zeros<float>((size_t) (40 * ld));
+    for (int64_t p = 0; p < before; p += 40) {
+        const int64_t T = std::min<int64_t>(40, before - p);
+        const std::vector<float> proj = rnd((size_t) (T * ld), -2, 2, seed * 1000 + (unsigned) p);
+        cudaMemcpy(d_proj, proj.data(), proj.size() * 4, cudaMemcpyHostToDevice);
+        attn_prepare(d_proj, ld, T, n_head, p, eps, qk, d_inv, d_q, &ring, nullptr, nullptr);
+        attn_prepare(d_proj, ld, T, n_head, p, eps, qk, nullptr, d_qg, nullptr, &cells, nullptr);
+    }
+    const auto ring0 = host(d_ring, ring_n);
+    const auto cells0 = host(d_cells, cells_n);
+    const auto put = [&](const std::vector<uint16_t>& r, const std::vector<uint8_t>& c) {
+        cudaMemcpy(d_ring, r.data(), ring_n * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(d_cells, c.data(), cells_n, cudaMemcpyHostToDevice);
+    };
+    std::mt19937 gen(seed);
+    const int N = kRows;
+    int parent[kRows] = {-1}, depth[kRows] = {0};
+    for (int t = 1; t < N; ++t) {
+        parent[t] = shape == 1 ? 0 : shape == 2 ? (int) (gen() % (unsigned) t) : std::max(0, t - 1 - (int) (gen() % 3));
+        depth[t] = depth[parent[t]] + 1;
+    }
+    std::vector<int32_t> tab((size_t) N * kTreeSlots, 0);
+    for (int t = 0; t < N; ++t) {
+        tab[(size_t) t * kTreeSlots] = depth[t];
+        for (int u = t; u >= 0; u = parent[u]) tab[(size_t) t * kTreeSlots + 1 + depth[u]] = u;
+    }
+    const int32_t* d_tab = dev(tab);
+    const std::vector<float> proj = rnd((size_t) (N * ld), -2, 2, seed * 1000 + 999);
+    cudaMemcpy(d_proj, proj.data(), proj.size() * 4, cudaMemcpyHostToDevice);
+    attn_prepare(d_proj, ld, N, n_head, before, eps, qk, d_inv, d_q, &ring, nullptr, nullptr, d_tab);
+    attn_prepare(d_proj, ld, N, n_head, before, eps, qk, nullptr, d_qg, nullptr, &cells, nullptr, d_tab);
+    window_attn(d_q, ring, n_head, before, N, window, d_part, d_o, nullptr, d_tab);
+    cell_attn(d_qg, cells, n_head, before, N, d_part, d_og, nullptr, d_tab);
+    const auto o = host(d_o, N * head), og = host(d_og, N * head);
+    const auto ring_t = host(d_ring, ring_n);
+    const auto cells_t = host(d_cells, cells_n);
+    bool same_w = true, same_g = true, kept_ring = true, kept_cells = true;
+    for (int t = 0; t < N; ++t) {
+        // the window whose rows are node t's path, over the caches as the tree's window found them
+        const int L = depth[t] + 1;
+        TreePath path{};
+        path.len = L;
+        for (int u = t; u >= 0; u = parent[u]) path.row[depth[u]] = u;
+        std::vector<float> rows((size_t) (L * ld));
+        for (int k = 0; k < L; ++k) std::copy_n(proj.begin() + (size_t) (path.row[k] * ld), (size_t) ld, rows.begin() + (size_t) (k * ld));
+        put(ring0, cells0);
+        cudaMemcpy(d_proj, rows.data(), rows.size() * 4, cudaMemcpyHostToDevice);
+        attn_prepare(d_proj, ld, L, n_head, before, eps, qk, d_inv, d_q, &ring, nullptr, nullptr);
+        attn_prepare(d_proj, ld, L, n_head, before, eps, qk, nullptr, d_qg, nullptr, &cells, nullptr);
+        window_attn(d_q, ring, n_head, before, L, window, d_part, d_o, nullptr);
+        cell_attn(d_qg, cells, n_head, before, L, d_part, d_og, nullptr);
+        const auto po = host(d_o, L * head), pog = host(d_og, L * head);
+        for (int k = 0; k < L; ++k) {
+            same_w = same_w && std::equal(po.begin() + (size_t) k * head, po.begin() + (size_t) (k + 1) * head, o.begin() + (size_t) path.row[k] * head);
+            same_g = same_g && std::equal(pog.begin() + (size_t) k * head, pog.begin() + (size_t) (k + 1) * head, og.begin() + (size_t) path.row[k] * head);
+        }
+        // the tree's caches with the path kept hold what the path's window left at its rows
+        const auto ring_p = host(d_ring, ring_n);
+        const auto cells_p = host(d_cells, cells_n);
+        put(ring_t, cells_t);
+        tree_keep(d_ring, 2, cap, d_cells, stride, before, path, nullptr);
+        const auto ring_k = host(d_ring, ring_n);
+        const auto cells_k = host(d_cells, cells_n);
+        for (int k = 0; k < L; ++k) {
+            const size_t cell = (size_t) ((before + k) % cap) * kHeadDim, at = (size_t) ((before + k) * stride);
+            for (const size_t plane : {(size_t) 0, (size_t) (cap * kHeadDim)})
+                kept_ring = kept_ring && std::equal(ring_k.begin() + plane + cell, ring_k.begin() + plane + cell + kHeadDim, ring_p.begin() + plane + cell);
+            kept_cells = kept_cells && std::equal(cells_k.begin() + at, cells_k.begin() + at + (size_t) stride, cells_p.begin() + at);
+        }
+    }
+    expect(same_w, "window_attn: a tree's row holds the bits of its row in a window of its path");
+    expect(same_g, "cell_attn: a tree's row holds the bits of its row in a window of its path");
+    expect(kept_ring, "tree_keep: the ring holds the kept path's keys and values where its window leaves them");
+    expect(kept_cells, "tree_keep: the cells hold the kept path's where its window leaves them");
+}
+
 // ---- the kernels a window and a chunk spend their time in --------------------------------------------------------------
 void bench() {
     struct Shape {
@@ -881,6 +977,20 @@ void bench() {
         for (const int64_t T : {(int64_t) 1, (int64_t) kRows, (int64_t) kChunk})
             std::printf("bench cell_attn   T=%-4lld heads=%d positions=%-6lld %10.1f us\n", (long long) T, n_head, (long long) at,
                         time_us([&] { cell_attn(d_q, {d_cells, kKvCell}, n_head, at - T, T, d_part, d_o, nullptr); }, T > kRows ? 3 : 20));
+    // a tree window: each row after the first follows one of the two rows before it
+    std::vector<int32_t> tab((size_t) kRows * kTreeSlots, 0);
+    for (int t = 1, depth[kRows] = {0}, up[kRows] = {-1}; t < kRows; ++t) {
+        up[t] = std::max(0, t - 1 - t % 2);
+        depth[t] = depth[up[t]] + 1;
+        tab[(size_t) t * kTreeSlots] = depth[t];
+        for (int u = t; u >= 0; u = up[u]) tab[(size_t) t * kTreeSlots + 1 + depth[u]] = u;
+    }
+    const int32_t* d_tab = dev(tab);
+    std::printf("bench window_attn T=%-4d heads=%d window=%d, a tree %10.1f us\n", kRows, n_head, window,
+                time_us([&] { window_attn(d_q, {d_k, d_v, cap}, n_head, 3 * cap, kRows, window, d_part, d_o, nullptr, d_tab); }, 50));
+    for (const int64_t at : {8192, 32768, 98304})
+        std::printf("bench cell_attn   T=%-4d heads=%d positions=%-6lld, a tree %10.1f us\n", kRows, n_head, (long long) at,
+                    time_us([&] { cell_attn(d_q, {d_cells, kKvCell}, n_head, at - kRows, kRows, d_part, d_o, nullptr, d_tab); }, 20));
 }
 
 }  // namespace
@@ -900,6 +1010,12 @@ int main(int argc, char** argv) {
         test_attention(16, 300, 1024, 1300, {700, 500, 16, 3}, 23);
         test_glue();
         test_cells_copy();
+        test_tree(4, 24, 64, 60, 0, 1);       // the window's rows wrap the ring and straddle two tiles
+        test_tree(4, 24, 64, 126, 2, 2);
+        test_tree(4, 24, 64, 5, 1, 3);        // fewer positions before than a window reads
+        test_tree(16, 300, 1024, 1210, 0, 4);
+        test_tree(16, 2048, 2304, 5000, 2, 5);
+        test_tree(16, 2048, 2304, 4090, 0, 6);
         if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) bench();
     } catch (const std::exception& e) {
         std::printf("FAIL %s\n", e.what());
