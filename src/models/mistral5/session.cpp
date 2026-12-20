@@ -7,6 +7,7 @@
 // same bits of the streams. Each card scores its half of the vocabulary into the first card's logits; the draws are the
 // first card's.
 #include "models/mistral5/model.hpp"
+#include "models/mistral5/cell_image.hpp"
 #include "granite/core/card_pair.hpp"
 #include "granite/core/checkpoint_regions.hpp"
 #include "granite/core/conversation_cache.hpp"
@@ -567,29 +568,17 @@ public:
     size_t cells_bytes(int64_t p)const override{return (size_t)p*cell_stride+(size_t)p*kIdxRowBytes*g.sdsa_layers();}
     Result save_cells(std::vector<core::ConversationKv>& kv,int64_t p) override {
         if(p<0||p>at)return {Status::Error,"invalid cache position"};
-        kv.clear();kv.emplace_back();
-        auto& k=kv.back();
-        k.format=560+int(m.kv_);k.cells=p;k.page_size=1;k.head_dim=cell_stride;
-        k.k.resize_for_overwrite(cells_bytes(p));
-        const size_t kv_bytes=(size_t)p*cell_stride;
-        if(!k.k.visit(0,kv_bytes,[&](auto* out,size_t n,size_t off){
-            return cudaMemcpy(out,a.cells+off,n,cudaMemcpyDeviceToHost)==cudaSuccess;
-        }) || !k.k.visit(kv_bytes,k.k.size()-kv_bytes,[&](auto* out,size_t n,size_t off){
-            return cudaMemcpy(out,a.idx_cells+off-kv_bytes,n,cudaMemcpyDeviceToHost)==cudaSuccess;
+        if(!CellImage{a.caches}.save(kv,p,[](auto* out,auto* in,size_t n){
+            return cudaMemcpy(out,in,n,cudaMemcpyDeviceToHost)==cudaSuccess;
         }))return {Status::Error,"cache save failed"};
         return {};
     }
     Result restore_cells(const std::vector<core::ConversationKv>& kv,int64_t p) override try {
-        if(p<0||p>m.ctx_||kv.size()!=1||kv[0].format!=560+int(m.kv_)||kv[0].cells!=p||
-            kv[0].head_dim!=int64_t(cell_stride)||kv[0].k.size()<cells_bytes(p))return {Status::Error,"incompatible cache"};
+        if(p<0||p>m.ctx_||!CellImage{a.caches}.compatible(kv,p))return {Status::Error,"incompatible cache"};
         bool ok=true;
-        const size_t kv_bytes=(size_t)p*cell_stride;
         each([&](Lane& l) {
-            ok=ok&&kv[0].k.visit(0,kv_bytes,[&](auto* in,size_t n,size_t off){
-                return cudaMemcpy(l.cells+off,in,n,cudaMemcpyHostToDevice)==cudaSuccess;
-            });
-            ok=ok&&kv[0].k.visit(kv_bytes,kv[0].k.size()-kv_bytes,[&](auto* in,size_t n,size_t off){
-                return cudaMemcpy(l.idx_cells+off-kv_bytes,in,n,cudaMemcpyHostToDevice)==cudaSuccess;
+            ok=ok&&CellImage{l.caches}.restore(kv,p,[](auto* out,auto* in,size_t n){
+                return cudaMemcpy(out,in,n,cudaMemcpyHostToDevice)==cudaSuccess;
             });
         });
         if(!ok)return {Status::Error,"cache restore failed"};

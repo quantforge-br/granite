@@ -647,6 +647,7 @@ void test_sdsa(KvFmt fmt) {
             uint8_t* idx_contig = zeros<uint8_t>((size_t) P * kIdxRowBytes);
             SdsaCache c3 = c;
             c3.idx = idx_contig;
+            c3.cs = 8 * kv_row_bytes(fmt);
             c3.idx_cs = kIdxRowBytes;
             idx_prepare(d_iq, d_kw, kIdxDim + ih, d_kn, d_kb, 1e-6f, d_pos, P, ih, 0.125f, c3, d_qf, d_qw, nullptr);
             float* d_sc3 = zeros<float>((size_t) P * lds);
@@ -671,13 +672,13 @@ void test_sdsa(KvFmt fmt) {
         void* b_top = zeros<uint8_t>(idx_topk_scratch_bytes(BR, 2048, BK));
         float *b_q = dev(rnd((size_t) BR * heads * D, -1, 1, 49)), *b_o = zeros<float>((size_t) BR * heads * D);
         void* b_scr = zeros<uint8_t>(attn_scratch_bytes(BR, heads, 2048, BK));
-        uint8_t* b_idx_strided = zeros<uint8_t>((size_t) BK * 672);
+        uint8_t* b_idx_strided = zeros<uint8_t>((size_t) BK * 5376);
         SdsaCache b_old = bc;
         b_old.idx = b_idx_strided;
-        b_old.cs = 672;
+        b_old.cs = 5376;
         SdsaCache b_contig = bc;
         b_contig.idx_cs = kIdxRowBytes;
-        std::printf("bench idx_scores 2048 rows x 16384 keys, old stride 672: %.0f us, contiguous: %.0f us\n",
+        std::printf("bench idx_scores 2048 rows x 16384 keys, old stride 5376: %.0f us, contiguous: %.0f us\n",
                     time_us([&] { idx_scores(b_qf, b_qw, d_bp, BR, ih, 2048, b_old, BK, b_sc, BK, nullptr); }, 3),
                     time_us([&] { idx_scores(b_qf, b_qw, d_bp, BR, ih, 2048, b_contig, BK, b_sc, BK, nullptr); }, 3));
         std::printf("bench idx_scores 2048 rows x 16384 keys: %.0f us\n",
@@ -719,7 +720,7 @@ void test_sdsa(KvFmt fmt) {
         }
         std::printf("bench sdsa_attend_rows 2048 rows x 2048 keys x 16 heads: %.0f us\n",
                     time_us([&] { sdsa_attend_rows(b_q, (int64_t) heads * D, d_bp, b_sel, BR, heads, 2048, scale, bc, b_o, nullptr); }, 3));
-        for (const int64_t LK : {16384, 65536}) {   // a decode window at a long context: its rows are the last positions
+        for (const int64_t LK : {16354, 61925, 121991, 237471}) {   // a decode window at a long context: its rows are the last positions
             const int jh = 4;
             SdsaCache lc;
             lc.kv = zeros<uint8_t>((size_t) LK * kv_row_bytes(KvFmt::Fp8));
