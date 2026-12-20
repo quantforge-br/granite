@@ -110,6 +110,11 @@ struct DecodeRequest {
     /// Rows 1 .. n_tokens-1 are the drafts the session's own drafter left last (draft_end), in order. A sampled window may
     /// then keep each by the drafter's proposal (speculative sampling) instead of comparing it with its own draw.
     bool drawn_drafts = false;
+    /// Rows 1 .. n_tokens-1 are the first drafts of the tree the session's drafter left last (draft_tree), in its order. A
+    /// session that reads them as a tree writes the number of drafts it kept here: row_tokens[0 .. kept] then holds the
+    /// picks after the token before the drafts and after each kept draft (so its first `kept` are the kept drafts), and
+    /// the session stands as after a window of those rows alone. Left as it was, the rows were read as a path.
+    int* tree_accepted = nullptr;
     /// The window's first rows that are prompt tokens: a session may leave their picks and logits out.
     int forced = 0;
     /// The window's last row is a guess of the pick before it (ModelSession::takes_guess): the conversation goes on either
@@ -191,6 +196,11 @@ public:
     }
     /// Whether draft `j` (from 0) of `n` can be in the next window, from the chances of drafts 0..j (the later ones not
     /// known yet).
+    /// The block draft_end last read as a tree of drafts, where the drafter leaves one: at most `max_n` drafts in an order
+    /// whose every prefix is a tree, draft i following draft parent[i] (-1: the token the block follows), with its chance
+    /// of being the pick after that one. Returns their count, 0 without a tree. A window of its first drafts asks for
+    /// DecodeRequest::tree_accepted.
+    virtual int draft_tree(int32_t* ids, int32_t* parent, float* chance, int max_n) { (void) ids; (void) parent; (void) chance; (void) max_n; return 0; }
     using DraftNeed = std::function<bool(const float* chance, int j, int n)>;
     /// The drafts draft_begin started: `n` tokens and each one's estimated chance of acceptance, at most `max_n`. A
     /// session that makes its drafts in turn may stop before the first draft `need` rules out (when set): no window

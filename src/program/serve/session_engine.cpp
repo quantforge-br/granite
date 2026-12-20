@@ -14,6 +14,7 @@
 #include "granite/vision/ffmpeg_api.hpp"
 #include "granite/vision/video.hpp"
 
+#include <array>
 #include <iterator>
 #include <sstream>
 
@@ -449,6 +450,11 @@ public:
         drafts_.assign((size_t) max_window(), 0);
         conf_.assign((size_t) max_window(), 0.0f);
         sbuf_.assign((size_t) max_window(), 0);
+        n_tree_ = 0;
+        tree_ = false;
+        tree_ids_.assign((size_t) max_window(), 0);
+        tree_up_.assign((size_t) max_window(), -1);
+        tree_conf_.assign((size_t) max_window(), 0.0f);
         if (rt_.sfx) {
             rt_.sfx->reset();
             for (int64_t t : ids) rt_.sfx->append((int32_t) t);
@@ -463,8 +469,18 @@ public:
         }
     }
     int max_window() const { return rt_.session().max_window(); }
+    // the drafter's path or, where it left one that promises more tokens per ms, its tree
     int draft_window() {
-        const int T = rt_.policy->window(conf_.data(), n_draft_);
+        int T = rt_.policy->window(conf_.data(), n_draft_);
+        tree_ = false;
+        if (n_tree_ > 0) {
+            double rate = 0.0;
+            const int Tt = rt_.policy->tree_window(tree_conf_.data(), tree_up_.data(), n_tree_, &rate);
+            if (rate > rt_.policy->window_rate(conf_.data(), n_draft_)) {
+                T = Tt;
+                tree_ = true;
+            }
+        }
         return (int) std::max<int64_t>(1, std::min<int64_t>(T, runtime_.o.max_context - p));
     }
     // a lookup proposal takes the window when its first token is the drafter's (or the drafter has none) and the policy
@@ -483,7 +499,9 @@ public:
         }
     }
     void fill_drafts(int T, bool from_sfx) {
-        for (int i = 1; i < T; ++i) window[(size_t) i] = from_sfx ? sbuf_[(size_t) i - 1] : drafts_[(size_t) i - 1];
+        tree_ = tree_ && !from_sfx;
+        const std::vector<int32_t>& src = from_sfx ? sbuf_ : tree_ ? tree_ids_ : drafts_;
+        for (int i = 1; i < T; ++i) window[(size_t) i] = src[(size_t) i - 1];
         own_drafts_ = !from_sfx;
     }
     int before_window(int, int64_t) { return 0; }
@@ -498,7 +516,10 @@ public:
         d.tokens = window.data();
         d.n_tokens = T;
         d.pos = p;
-        d.drawn_drafts = own_drafts_ && e0 == 0 && ppl == nullptr && T > 1 && !guessed;
+        const bool own = own_drafts_ && e0 == 0 && ppl == nullptr && T > 1 && !guessed;
+        d.drawn_drafts = own && !tree_;
+        tree_kept_ = -1;
+        if (own && tree_) d.tree_accepted = &tree_kept_;
         d.guess = guessed;
         d.forced = ppl == nullptr ? e0 : 0;
         (T > 1 ? d.row_tokens : d.next_token) = outv.data();
@@ -509,6 +530,19 @@ public:
         forced_ = e0;
         const granite::model::Result r = rt_.session().decode_window(d);
         if (!r.ok()) error_ = r.message;
+        if (r.ok() && tree_kept_ >= 0) {
+            // the kept drafts: each the draft after the one before whose token is the pick there; the window's rows
+            // become that path, as the session holds it
+            kept_.fill(false);
+            for (int k = 0, up = -1; k < tree_kept_; ++k)
+                for (int i = up + 1; i < T - 1 && i < (int) kept_.size(); ++i)
+                    if (tree_up_[(size_t) i] == up && tree_ids_[(size_t) i] == outv[(size_t) k]) {
+                        kept_[(size_t) i] = true;
+                        up = i;
+                        break;
+                    }
+            for (int i = 1; i <= tree_kept_; ++i) window[(size_t) i] = outv[(size_t) i - 1];
+        }
         return r.ok();
     }
     bool take_held(int) { return false; }
@@ -517,6 +551,7 @@ public:
     const char* window_error() const { return error_.c_str(); }
     void relax_note_forced(int) {}
     int accept_drafts(int T) {
+        if (tree_kept_ >= 0) return tree_kept_;
         int a = 0;
         while (a < T - 1 && window[(size_t) a + 1] == outv[(size_t) a]) ++a;
         return a;
@@ -535,8 +570,12 @@ public:
         return true;
     }
     void note_draft_probs(bool from_sfx) {
+        window_tree_ = tree_ && !from_sfx;
         if (from_sfx) window_conf_.clear();
-        else window_conf_.assign(conf_.begin(), conf_.begin() + n_draft_);
+        else if (window_tree_) {
+            window_conf_.assign(tree_conf_.begin(), tree_conf_.begin() + n_tree_);
+            window_up_.assign(tree_up_.begin(), tree_up_.begin() + n_tree_);
+        } else window_conf_.assign(conf_.begin(), conf_.begin() + n_draft_);
     }
     void stamp_before_commit() {}
     // each row's pick is the draw of its own index, whatever the width of the window
@@ -552,6 +591,7 @@ public:
     template <class After>
     bool draft_next(int T, int a, int, int, bool, bool, bool will_draft, After& after_launch) {
         n_draft_ = 0;
+        n_tree_ = 0;
         if (!will_draft || max_window() < 2) return true;
         const int n = drafts_ahead(T, max_window());
         if (granite::model::Result r = rt_.session().draft_begin(outv[(size_t) a], p + a + 1, n); !r.ok()) {
@@ -567,13 +607,17 @@ public:
             runtime_.err = r.message;
             return false;
         }
+        // the same block as a tree, where the session leaves one: the penalties count over a path's rows
+        if (n_draft_ > 0 && hist_n == 0 && ppl == nullptr)
+            n_tree_ = rt_.session().draft_tree(tree_ids_.data(), tree_up_.data(), tree_conf_.data(), max_window() - 1);
         return true;
     }
     bool draft_fatal() const { return false; }
     void window_timing(int T, int a, bool from_sfx, Clock::time_point round0, Clock::time_point tw0, Clock::time_point tw1, Clock::time_point) {
         if (draft_log_ == nullptr) return;
         const auto msd = [](Clock::time_point x, Clock::time_point y) { return std::chrono::duration<double, std::milli>(y - x).count(); };
-        std::fprintf(draft_log_, "W %d %d %d %.3f %.3f %.3f", T, a, from_sfx ? 1 : 0, msd(round0, tw0), msd(tw0, tw1), msd(tw1, Clock::now()));
+        std::fprintf(draft_log_, "W %d %d %d %.3f %.3f %.3f", T, a, from_sfx ? 1 : window_tree_ ? 2 : 0, msd(round0, tw0), msd(tw0, tw1),
+                     msd(tw1, Clock::now()));
         for (float c : window_conf_) std::fprintf(draft_log_, " %.4f", (double) c);
         std::fputc('\n', draft_log_);
     }
@@ -581,7 +625,9 @@ public:
         if (ppl != nullptr) return;   // a quality gate's windows are forced, not drafted
         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - round0).count();
         if (from_sfx) rt_.policy->observe(true, T, a, sfx_match, ms);
-        else rt_.policy->observe_window(window_conf_.data(), T, a, ms);
+        else if (!window_tree_) rt_.policy->observe_window(window_conf_.data(), T, a, ms);
+        else if (tree_kept_ >= 0) rt_.policy->observe_tree(window_conf_.data(), window_up_.data(), kept_.data(), T, a, ms);
+        else rt_.policy->observe(false, T, a, 0, ms);   // the session read the tree's rows as a path
     }
     void mark_after_window() {}
     void mark_loop_end() {}
@@ -687,6 +733,14 @@ private:
     std::vector<int32_t> drafts_, sbuf_;
     std::vector<float> conf_, window_conf_;
     int n_draft_ = 0;
+    // the same block as a tree (ModelSession::draft_tree): its drafts, the draft each follows, their chances
+    std::vector<int32_t> tree_ids_, tree_up_, window_up_;
+    std::vector<float> tree_conf_;
+    int n_tree_ = 0;
+    bool tree_ = false;          // the window's drafts are the tree's first
+    bool window_tree_ = false;   // and so were the last window's
+    int tree_kept_ = -1;         // the drafts the session kept of them; -1: it read the rows as a path
+    std::array<bool, granite::spec::DraftPolicy::kMaxT> kept_{};   // which
     FILE* draft_log_ = nullptr;
     granite::model::ModelSession::ExpertCounts counts0_;
     std::string error_;
