@@ -28,11 +28,12 @@ struct LayerWeights {
     int state = 0;   ///< the layer's index among the window layers, or among the global ones
 };
 
-/// A layer of the pack's drafter: its projections whole, each convolution's kernel projection (BF16 [4 groups][n_embd])
-/// and base kernels ([2][2][n_embd]: the half before the products and the half after, two taps each), its norms.
+/// A layer of the pack's drafter: its projections whole, each convolution's kernel projection (BF16 [4 groups][n_embd],
+/// in bf16_rows' order once the model is attached) and base kernels ([2][2][n_embd]: the half before the products and
+/// the half after, two taps each), its norms.
 struct DraftLayer {
     Fq4 q, k, v, o, ffn_in, ffn_out;
-    const uint16_t *attn_conv = nullptr, *ffn_conv = nullptr;
+    const uint32_t *attn_conv = nullptr, *ffn_conv = nullptr;
     const float *attn_base = nullptr, *ffn_base = nullptr;
     const float *attn_norm = nullptr, *ffn_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr;
 };
@@ -42,7 +43,9 @@ struct DraftWeights {
     std::vector<Fq4> fc;   ///< the feature projection's columns, a share per target layer
     std::vector<DraftLayer> layers;
     const float *hidden_norm = nullptr, *output_norm = nullptr;
-    const uint16_t *selector = nullptr, *pred = nullptr, *succ = nullptr;   ///< BF16 [rank][n_embd], [n_vocab][rank] twice
+    const uint32_t* selector = nullptr;                 ///< BF16 [rank][n_embd], in bf16_rows' order once attached
+    const uint16_t *pred = nullptr, *succ = nullptr;    ///< BF16 [n_vocab][rank] each
+    bool packed = false;                                ///< the BF16 projections are in bf16_rows' order
 };
 
 class MuseModel final : public model::LoadedModel {
@@ -95,6 +98,7 @@ private:
     void trunk(Card& c, core::LoadPlan& reads, int file);
     void stage(Card& c, const Card& other, core::LoadPlan& reads);
     void drafter(Card& c, core::LoadPlan& reads, int file);
+    void pack_drafter();
 };
 
 inline void check(cudaError_t status) {

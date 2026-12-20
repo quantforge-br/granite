@@ -120,6 +120,7 @@ private:
     // the block
     int32_t* meta_ = nullptr;     ///< the anchor, the block's first position, its rows' positions [block][3]
     float *x_ = nullptr, *xn_ = nullptr, *u_ = nullptr, *out_ = nullptr, *dyn_ = nullptr, *mask_x_ = nullptr;
+    uint32_t* bf_ = nullptr;      ///< bf16_rows' scratch: a projection's rows rounded once
     float *q_ = nullptr, *qr_ = nullptr, *kb_ = nullptr, *vb_ = nullptr, *attn_ = nullptr, *att_scr_ = nullptr, *gu_ = nullptr;
     Act act_e_, act_o_, act_h_, act_head_;
     // the drafts

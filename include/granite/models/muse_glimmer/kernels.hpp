@@ -78,9 +78,13 @@ void fq4_rows(const Fq4& w, const Act& a, int64_t T, float* y, int64_t ld, void*
 
 /// y[t][n] = x[t] . w[n] for a block's rows (T <= 16; x rows `ld` floats apart, y rows `ld_y`) against BF16 rows
 /// w [N][K], on the tensor cores with x rounded to BF16: the drafter's small projections. A row's sums are the same
-/// whatever the other rows hold. N a multiple of 16, K of 128.
-void bf16_rows(const float* x, int64_t ld, int64_t T, int64_t K, const uint16_t* w, int64_t N, float* y, int64_t ld_y,
-               void* stream);
+/// whatever the other rows hold. N a multiple of 16, K of 256. `w` is in the product's order (bf16_pack); `frag` is
+/// K * 32 bytes of scratch for the rows rounded once. Two launches.
+void bf16_rows(const float* x, int64_t ld, int64_t T, int64_t K, const uint32_t* w, int64_t N, float* y, int64_t ld_y,
+               uint32_t* frag, void* stream);
+/// BF16 rows w [N][K] into the order bf16_rows reads them, N * K * 2 bytes at `packed` (not `w`): by 16 outputs and
+/// 16 columns, a thread's two pairs of each of its two outputs together, so a warp's step is one line of loads.
+void bf16_pack(const uint16_t* w, int64_t N, int64_t K, uint32_t* packed, void* stream);
 
 /// A sliding-window layer's cache of a card's key and value head: FP16 [cap][128] each, position p in cell p % cap.
 struct WindowCache {

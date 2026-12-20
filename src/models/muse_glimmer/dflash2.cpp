@@ -44,7 +44,7 @@ uint64_t Drafter::session_bytes(const Geometry& g) {
     const uint64_t F = (uint64_t) d.n_ff, B = (uint64_t) d.block, V = (uint64_t) g.n_vocab;
     const uint64_t context = (uint64_t) kChunk * (2 * E + 2 * KV + 3) * 4 + act_bytes(kChunk, (int64_t) E, true);
     const uint64_t rings = (uint64_t) d.layers * 2 * (uint64_t) ring_cells(d) * KV * 2;
-    const uint64_t block = B * (5 * E + 4 * (E / (uint64_t) d.conv_group) + 3 * Q + 2 * KV + 2 * F) * 4 +
+    const uint64_t block = B * (5 * E + 4 * (E / (uint64_t) d.conv_group) + 3 * Q + 2 * KV + 2 * F) * 4 + E * 32 +
                            bk::gqa_decode_scratch_floats(ring_cells(d), d.block, d.n_head, kHeadDim) * 4 +
                            act_bytes(d.block, (int64_t) E, true) + act_bytes(d.block, (int64_t) Q, true) +
                            act_bytes(d.block, (int64_t) F, true) + act_bytes(d.block, (int64_t) E, false);
@@ -90,6 +90,7 @@ Drafter::Drafter(MuseModel& m, cudaStream_t peer)
     u_ = floats(B * E_);
     out_ = floats(B * E_);
     dyn_ = floats(B * 4 * G_);
+    bf_ = static_cast<uint32_t*>(c.alloc((size_t) E_ * 32));
     mask_x_ = floats(D * E_);
     q_ = floats(B * Q_);
     qr_ = floats(B * Q_);
@@ -232,7 +233,7 @@ void Drafter::stage(int k, cudaStream_t s) {
         bk::dyn_conv2_add(out_, dyn_ + 2 * G_, G4, L.attn_base + 2 * E_, x_, B, E_, group, s);
         // the MLP half: x += dconv(down(silu(gate u) * up u), its second kernels), u = dconv(norm(x), its first)
         bk::rms_norm_rows(x_, L.ffn_norm, xn_, B, E_, d_.eps, s);
-        bf16_rows(xn_, E_, B, E_, L.ffn_conv, G4, dyn_, G4, s);
+        bf16_rows(xn_, E_, B, E_, L.ffn_conv, G4, dyn_, G4, bf_, s);
         bk::dyn_conv2(xn_, dyn_, G4, L.ffn_base, u_, B, E_, group, s);
         wide_rows(u_, E_, B, E_, act_e_, s);
         fq4_rows(L.ffn_in, act_e_, B, gu_, 0, s);
@@ -243,7 +244,7 @@ void Drafter::stage(int k, cudaStream_t s) {
     if (k < d_.layers) {   // u = dconv(norm(x), the first kernels); q, k, v of u; the block's keys and values to the ring
         const DraftLayer& L = w_.layers[(size_t) k];
         bk::rms_norm_rows(x_, L.attn_norm, xn_, B, E_, d_.eps, s);
-        bf16_rows(xn_, E_, B, E_, L.attn_conv, G4, dyn_, G4, s);
+        bf16_rows(xn_, E_, B, E_, L.attn_conv, G4, dyn_, G4, bf_, s);
         bk::dyn_conv2(xn_, dyn_, G4, L.attn_base, u_, B, E_, group, s);
         wide_rows(u_, E_, B, E_, act_e_, s);
         fq4_rows(L.q, act_e_, B, q_, 0, s);
@@ -257,7 +258,7 @@ void Drafter::stage(int k, cudaStream_t s) {
     float* xd = x_ + E_;
     bk::rms_norm_rows(xd, w_.output_norm, xn_, D, E_, d_.eps, s);
     residual_norm_quant(xd, nullptr, nullptr, 0.0f, w_.output_norm, d_.eps, D, E_, act_head_, s);
-    bf16_rows(xn_, E_, D, E_, w_.selector, d_.rank, selh_, d_.rank, s);
+    bf16_rows(xn_, E_, D, E_, w_.selector, d_.rank, selh_, d_.rank, bf_, s);
 }
 
 namespace {

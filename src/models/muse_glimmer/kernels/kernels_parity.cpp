@@ -322,14 +322,28 @@ void test_bf16_rows() {
     const std::vector<float> wv = rnd((size_t) (N * K), -1, 1, 71);
     std::vector<uint16_t> w((size_t) (N * K));
     for (size_t i = 0; i < w.size(); ++i) w[i] = bk::bf16_from_f32(wv[i]);
-    const uint16_t* d_w = dev(w);
+    uint32_t* d_w = zeros<uint32_t>((size_t) (N * K) / 2);
+    bf16_pack(dev(w), N, K, d_w, nullptr);
+    // the packed order: tile n / 16, step k / 16, lane (g, q), then outputs g and g + 8 at columns 2q and 2q + 8 of the step
+    const std::vector<uint32_t> pk = host(d_w, (size_t) (N * K) / 2);
+    bool placed = true;
+    for (int64_t tile = 0; tile < N / 16; ++tile)
+        for (int64_t step = 0; step < K / 16; ++step)
+            for (int lane = 0; lane < 32; ++lane)
+                for (int e = 0; e < 4; ++e) {
+                    const int64_t n = tile * 16 + lane / 4 + 8 * (e / 2), k = step * 16 + 2 * (lane % 4) + 8 * (e % 2);
+                    const uint32_t want = (uint32_t) w[(size_t) (n * K + k)] | ((uint32_t) w[(size_t) (n * K + k + 1)] << 16);
+                    placed = placed && pk[(size_t) (((tile * (K / 16) + step) * 32 + lane) * 4 + e)] == want;
+                }
+    expect(placed, "bf16_pack: every pair at its place");
+    uint32_t* d_f = zeros<uint32_t>((size_t) K * 8);
     std::vector<float> first;
     for (const int64_t T : {1, 7, 8, 9, 16}) {
         std::vector<float> x = rnd((size_t) (16 * ld), -3, 3, 80);   // the same rows whatever T
         for (int64_t t = 0; t < 16; ++t)
             for (int64_t k = 0; k < K; ++k) x[(size_t) (t * ld + k)] *= t % 3 == 1 ? 1e-3f : 20.0f;
         float* d_y = zeros<float>((size_t) (16 * ld_y));
-        bf16_rows(dev(x), ld, T, K, d_w, N, d_y, ld_y, nullptr);
+        bf16_rows(dev(x), ld, T, K, d_w, N, d_y, ld_y, d_f, nullptr);
         const std::vector<float> y = host(d_y, (size_t) (16 * ld_y));
         std::vector<float> got;
         std::vector<double> ref;
@@ -955,10 +969,14 @@ void bench() {
     for (const int64_t N : {1664, 256}) {
         const int64_t K = 6656;
         const uint16_t* d_w = dev(std::vector<uint16_t>((size_t) (N * K), bk::bf16_from_f32(0.25f)));
+        uint32_t *d_p = zeros<uint32_t>((size_t) (N * K) / 2), *d_f = zeros<uint32_t>((size_t) K * 8);
+        bf16_pack(d_w, N, K, d_p, nullptr);
         float *d_x = dev(rnd((size_t) (kRows * K), -1, 1, 95)), *d_y = zeros<float>((size_t) (kRows * N));
         std::printf("bench bf16_rows %5lld x %5lld  T=%-4d %10.1f us\n", (long long) N, (long long) K, kRows,
-                    time_us([&] { bf16_rows(d_x, K, kRows, K, d_w, N, d_y, N, nullptr); }, 50));
+                    time_us([&] { bf16_rows(d_x, K, kRows, K, d_p, N, d_y, N, d_f, nullptr); }, 50));
         cudaFree(const_cast<uint16_t*>(d_w));
+        cudaFree(d_p);
+        cudaFree(d_f);
         cudaFree(d_x);
         cudaFree(d_y);
     }

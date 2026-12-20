@@ -214,32 +214,53 @@ __device__ __forceinline__ uint32_t bf16_pair(const float* p) {
     return (uint32_t) __bfloat16_as_ushort(__float2bfloat16_rn(v.x)) | ((uint32_t) __bfloat16_as_ushort(__float2bfloat16_rn(v.y)) << 16);
 }
 
+// The rows as the product's first operand, rounded once: step k / 16's thread (g, q) = (lane / 4, lane % 4) gets rows g
+// and g + 8 at columns 2q and 2q + 1 of the step and the 8 after, zero past T. One thread a (step, lane).
+__global__ void __launch_bounds__(256) bf16_frag_kernel(const float* __restrict__ x, int64_t ld, int T, int K,
+                                                        uint4* __restrict__ frag) {
+    const int i = (int) blockIdx.x * 256 + (int) threadIdx.x;
+    if (i >= K * 2) return;   // K / 16 steps of 32 lanes
+    const int k = (i >> 5) * 16, lane = i & 31, g = lane >> 2, q = lane & 3;
+    const bool r0 = g < T, r1 = g + 8 < T;
+    const float* x0 = x + (size_t) g * ld + k + 2 * q;
+    const float* x1 = x + (size_t) (g + 8) * ld + k + 2 * q;
+    frag[i] = make_uint4(r0 ? bf16_pair(x0) : 0u, r1 ? bf16_pair(x1) : 0u, r0 ? bf16_pair(x0 + 8) : 0u, r1 ? bf16_pair(x1 + 8) : 0u);
+}
+
+// Rows w [N][K] into the product's order: tile n / 16, step k / 16, then a thread's four words, outputs g and g + 8 of
+// the tile at its columns of the step and the 8 after. One thread a word group.
+__global__ void __launch_bounds__(256) bf16_pack_kernel(const uint16_t* __restrict__ w, int64_t N, int K, uint4* __restrict__ out) {
+    const int64_t i = (int64_t) blockIdx.x * 256 + (int64_t) threadIdx.x;
+    const int64_t steps = K / 16;
+    if (i >= N / 16 * steps * 32) return;
+    const int lane = (int) (i & 31), g = lane >> 2, q = lane & 3;
+    const int64_t step = (i >> 5) % steps, tile = (i >> 5) / steps;
+    const uint16_t* w0 = w + (size_t) (tile * 16 + g) * (size_t) K + (size_t) step * 16 + 2 * q;
+    const uint16_t* w1 = w0 + (size_t) 8 * (size_t) K;
+    out[i] = make_uint4(*reinterpret_cast<const uint32_t*>(w0), *reinterpret_cast<const uint32_t*>(w0 + 8),
+                        *reinterpret_cast<const uint32_t*>(w1), *reinterpret_cast<const uint32_t*>(w1 + 8));
+}
+
 // A block: 16 outputs (two 8-output tiles) against the rows as the product's 16 rows; each warp sums a slice of K in k
-// order, and the slices are added in slice order. Thread (g, q) = (lane / 4, lane % 4) holds rows g and g + 8 at
-// columns 2q and 2q + 1 of a 16-wide step (and the 8 after), of x and of the sums; of w, output g's same columns.
-__global__ void __launch_bounds__(32 * kBfSlices) bf16_rows_kernel(const float* __restrict__ x, int64_t ld, int T, int K,
-                                                                   const uint16_t* __restrict__ w, float* __restrict__ y,
+// order, and the slices are added in slice order. Both operands come in the product's order, a 16-byte load a thread a
+// step each: a warp's loads are whole lines of one stream, where rows read in place are 16 lines of 16 bytes.
+__global__ void __launch_bounds__(32 * kBfSlices) bf16_rows_kernel(const uint4* __restrict__ frag, int T, int K,
+                                                                   const uint4* __restrict__ w, float* __restrict__ y,
                                                                    int64_t ld_y) {
     __shared__ float part[kBfSlices][32][8];
     const int lane = threadIdx.x & 31, slice = threadIdx.x >> 5, g = lane >> 2, q = lane & 3;
-    const int n0 = (int) blockIdx.x * 16, ks = K / kBfSlices, k0 = slice * ks;
+    const int n0 = (int) blockIdx.x * 16, steps = K / 16, ss = steps / kBfSlices, s0 = slice * ss;
     const bool r0 = g < T, r1 = g + 8 < T;
-    const float* x0 = x + (size_t) g * ld + k0 + 2 * q;
-    const float* x1 = x + (size_t) (g + 8) * ld + k0 + 2 * q;
-    const uint16_t* w0 = w + (size_t) (n0 + g) * K + k0 + 2 * q;
-    const uint16_t* w1 = w0 + (size_t) 8 * K;
+    const uint4* f = frag + (size_t) s0 * 32 + lane;
+    const uint4* b = w + ((size_t) blockIdx.x * steps + s0) * 32 + lane;
     float c0[4] = {0.f, 0.f, 0.f, 0.f}, c1[4] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll 4
-    for (int k = 0; k < ks; k += 16) {
-        uint32_t a[4];
-        a[0] = r0 ? bf16_pair(x0 + k) : 0u;
-        a[1] = r1 ? bf16_pair(x1 + k) : 0u;
-        a[2] = r0 ? bf16_pair(x0 + k + 8) : 0u;
-        a[3] = r1 ? bf16_pair(x1 + k + 8) : 0u;
-        const uint32_t b00 = *reinterpret_cast<const uint32_t*>(w0 + k), b01 = *reinterpret_cast<const uint32_t*>(w0 + k + 8);
-        const uint32_t b10 = *reinterpret_cast<const uint32_t*>(w1 + k), b11 = *reinterpret_cast<const uint32_t*>(w1 + k + 8);
-        mma_bf16(c0, a, b00, b01);
-        mma_bf16(c1, a, b10, b11);
+    for (int s = 0; s < ss; ++s) {
+        const uint4 v = f[(size_t) s * 32];
+        const uint4 u = b[(size_t) s * 32];
+        const uint32_t a[4] = {v.x, v.y, v.z, v.w};
+        mma_bf16(c0, a, u.x, u.y);
+        mma_bf16(c1, a, u.z, u.w);
     }
 #pragma unroll
     for (int e = 0; e < 4; ++e) {
@@ -266,12 +287,24 @@ __global__ void __launch_bounds__(32 * kBfSlices) bf16_rows_kernel(const float* 
 
 }  // namespace
 
-void bf16_rows(const float* x, int64_t ld, int64_t T, int64_t K, const uint16_t* w, int64_t N, float* y, int64_t ld_y,
-               void* stream) {
+void bf16_pack(const uint16_t* w, int64_t N, int64_t K, uint32_t* packed, void* stream) {
+    if (N <= 0 || N % 16 || K <= 0 || K % (16 * kBfSlices))
+        throw std::runtime_error("muse_glimmer bf16_pack: outputs in whole 16s and K in whole 256s");
+    const int64_t groups = N / 16 * (K / 16) * 32;
+    bf16_pack_kernel<<<(unsigned) ((groups + 255) / 256), 256, 0, (cudaStream_t) stream>>>(w, N, (int) K,
+                                                                                         reinterpret_cast<uint4*>(packed));
+    check("bf16_pack");
+}
+
+void bf16_rows(const float* x, int64_t ld, int64_t T, int64_t K, const uint32_t* w, int64_t N, float* y, int64_t ld_y,
+               uint32_t* frag, void* stream) {
     if (T <= 0) return;
     if (T > 16 || N <= 0 || N % 16 || K <= 0 || K % (16 * kBfSlices) || ld % 2 || ld_y % 2)
-        throw std::runtime_error("muse_glimmer bf16_rows: at most 16 rows, outputs in whole 16s and K in whole 128s");
-    bf16_rows_kernel<<<(unsigned) (N / 16), 32 * kBfSlices, 0, (cudaStream_t) stream>>>(x, ld, (int) T, (int) K, w, y, ld_y);
+        throw std::runtime_error("muse_glimmer bf16_rows: at most 16 rows, outputs in whole 16s and K in whole 256s");
+    const cudaStream_t st = (cudaStream_t) stream;
+    uint4* f = reinterpret_cast<uint4*>(frag);
+    bf16_frag_kernel<<<(unsigned) ((K * 2 + 255) / 256), 256, 0, st>>>(x, ld, (int) T, (int) K, f);
+    bf16_rows_kernel<<<(unsigned) (N / 16), 32 * kBfSlices, 0, st>>>(f, (int) T, (int) K, reinterpret_cast<const uint4*>(w), y, ld_y);
     check("bf16_rows");
 }
 

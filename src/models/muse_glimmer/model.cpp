@@ -140,8 +140,8 @@ void MuseModel::drafter(Card& c, core::LoadPlan& reads, int file) {
         L.o = share(c, b + "o", g.n_embd, Q, reads, file);
         L.ffn_in = share(c, b + "ffn_in", 2 * (int64_t) d.n_ff, g.n_embd, reads, file);
         L.ffn_out = share(c, b + "ffn_out", g.n_embd, d.n_ff, reads, file);
-        L.attn_conv = bf16(b + "attn_conv", {E, G4});
-        L.ffn_conv = bf16(b + "ffn_conv", {E, G4});
+        L.attn_conv = reinterpret_cast<const uint32_t*>(bf16(b + "attn_conv", {E, G4}));
+        L.ffn_conv = reinterpret_cast<const uint32_t*>(bf16(b + "ffn_conv", {E, G4}));
         L.attn_base = f32(b + "attn_conv.base", {E, 2, 2});
         L.ffn_base = f32(b + "ffn_conv.base", {E, 2, 2});
         L.attn_norm = f32(b + "attn_norm", {E});
@@ -151,7 +151,7 @@ void MuseModel::drafter(Card& c, core::LoadPlan& reads, int file) {
     }
     w.hidden_norm = f32("dflash2.hidden_norm", {E});
     w.output_norm = f32("dflash2.output_norm", {E});
-    w.selector = bf16("dflash2.selector", {E, R});
+    w.selector = reinterpret_cast<const uint32_t*>(bf16("dflash2.selector", {E, R}));
     w.pred = bf16("dflash2.selector.pred", {R, V});
     w.succ = bf16("dflash2.selector.succ", {R, V});
 }
@@ -251,7 +251,34 @@ model::Result MuseModel::plan(const model::LoadRequest& req, core::LoadPlan& rea
     return {model::Status::Error, std::string("muse_glimmer: ") + e.what()};
 }
 
+// The drafter's BF16 projections, which the pack holds as rows, into the order their product reads them (bf16_pack):
+// in place, through a scratch of the widest of them.
+void MuseModel::pack_drafter() {
+    DraftWeights& w = *draft_;
+    const Geometry& g = pack_.geo;
+    const int64_t E = g.n_embd, G4 = 4 * (E / g.draft.conv_group), R = g.draft.rank;
+    Card& c = cards[0];
+    check(cudaSetDevice(c.id));
+    struct Scratch {
+        void* p = nullptr;
+        ~Scratch() { cudaFree(p); }
+    } tmp;
+    check(cudaMalloc(&tmp.p, (size_t) std::max(G4, R) * (size_t) E * 2));
+    auto pack = [&](const uint32_t* rows, int64_t n) {
+        check(cudaMemcpyAsync(tmp.p, rows, (size_t) n * (size_t) E * 2, cudaMemcpyDeviceToDevice, c.stream));
+        bf16_pack(static_cast<const uint16_t*>(tmp.p), n, E, const_cast<uint32_t*>(rows), c.stream);
+    };
+    for (const DraftLayer& L : w.layers) {
+        pack(L.attn_conv, G4);
+        pack(L.ffn_conv, G4);
+    }
+    pack(w.selector, R);
+    check(cudaStreamSynchronize(c.stream));
+    w.packed = true;
+}
+
 model::Result MuseModel::attach(const model::LoadRequest&, std::vector<std::unique_ptr<model::ModelSession>>& sessions) try {
+    if (draft_ && !draft_->packed) pack_drafter();
     sessions.push_back(make_session(*this));
     return {};
 } catch (const std::exception& e) {
