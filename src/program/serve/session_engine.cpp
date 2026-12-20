@@ -472,18 +472,34 @@ public:
     // The drafter's path or, where it left one that promises more tokens per ms, its tree. A path of drawn drafts is
     // kept by speculative sampling, which gives the model's distribution only where no draw goes untested because of
     // its own value or of what was drawn after it: such a window grows a draft at a time, and nothing else about the
-    // round is chosen by the draws.
+    // round is chosen by the draws. The tree of best guesses is weighed against such a path by what the draws do not
+    // move: the rate drawn drafts would have along the tree's own first guesses. A tree's rows draw as the model does.
     int draft_window() {
         drawn_ = n_draft_ > 0 && rt_.session().drafts_drawn();
         int T = rt_.policy->window(conf_.data(), n_draft_, drawn_);
         tree_ = false;
-        if (n_tree_ > 0 && hist_n == 0 && !drawn_) {   // the penalties count over a path's rows
-            double rate = 0.0;
+        fixed_t_ = 1;
+        fixed_rate_ = 0.0;
+        if (n_tree_ > 0 || drawn_) {
+            double rate = 0.0, path = 0.0;
             const int Tt = rt_.policy->tree_window(tree_conf_.data(), tree_up_.data(), n_tree_, &rate);
-            if (rate > rt_.policy->window_rate(conf_.data(), n_draft_)) {
+            if (drawn_) {
+                std::array<float, granite::spec::DraftPolicy::kMaxT> guess{};
+                int n = 0;   // each draft the first after the one before
+                for (int i = 0, up = -1; i < n_tree_ && n < (int) guess.size(); ++i)
+                    if (tree_up_[(size_t) i] == up) {
+                        guess[(size_t) n++] = tree_conf_[(size_t) i];
+                        up = i;
+                    }
+                path = rt_.policy->window_rate(guess.data(), n, true);
+            } else path = rt_.policy->window_rate(conf_.data(), n_draft_);
+            const bool rows = hist_n == 0;   // the penalties count over a path's rows
+            if (rows && n_tree_ > 0 && rate > path) {
                 T = Tt;
                 tree_ = true;
             }
+            fixed_t_ = Tt;
+            fixed_rate_ = rows ? std::max(rate, path) : path;
         }
         return (int) std::max<int64_t>(1, std::min<int64_t>(T, runtime_.o.max_context - p));
     }
@@ -500,9 +516,7 @@ public:
         granite::spec::DraftPolicy::Pick pk;
         if (drawn_) {
             if (n_tree_ > 0 && sbuf_[0] != tree_ids_[0]) return;
-            double rate = 0.0;
-            const int Tt = rt_.policy->tree_window(tree_conf_.data(), tree_up_.data(), n_tree_, &rate);
-            pk = rt_.policy->choose_over(Tt, rate, k, sfx_match);
+            pk = rt_.policy->choose_over(fixed_t_, fixed_rate_, k, sfx_match);
         } else {
             if (n_draft_ > 0 && sbuf_[0] != drafts_[0]) return;
             pk = rt_.policy->choose_window(conf_.data(), n_draft_, k, sfx_match);
@@ -754,6 +768,8 @@ private:
     int n_tree_ = 0;
     bool tree_ = false;          // the window's drafts are the tree's first
     bool drawn_ = false;         // the block's path is of drawn drafts (ModelSession::drafts_drawn)
+    int fixed_t_ = 1;            // then the round's window and rate by what no draw moves, which a lookup is weighed
+    double fixed_rate_ = 0.0;    // against
     bool window_drawn_ = false;  // and the last window's drafts were that path
     bool window_tree_ = false;   // and so were the last window's
     int tree_kept_ = -1;         // the drafts the session kept of them; -1: it read the rows as a path
