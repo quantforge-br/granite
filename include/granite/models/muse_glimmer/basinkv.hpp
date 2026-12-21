@@ -1,6 +1,11 @@
-// include/granite/models/muse_glimmer/basinkv.hpp - BasinKV for the global layers: every cell of a card's head lies in
-// pinned host memory as the model was trained to read it, and the card holds the leading tiles of each layer and a cache
-// of the others (basin_clock.cuh). A page is a tile of kBasinTile positions, what a block of the attention stages.
+// include/granite/models/muse_glimmer/basinkv.hpp - BasinKV for the global layers, in two forms.
+//
+// --kv basinkv moves only what no decode window reads: a stage's copy of the other card's head, which a long prompt goes
+// through (session.cpp). It is exact at any length and is basin_prompt_attn alone.
+//
+// --kv basinkv-lossy, the rest of this file: every cell of a card's head lies in pinned host memory as the model was
+// trained to read it, and the card holds the leading tiles of each layer and a cache of the others (basin_clock.cuh). A
+// page is a tile of kBasinTile positions, what a block of the attention stages.
 //
 // A prompt's chunk reads every position: the tiles past the resident ones cross the link in segments and a row's sums
 // go on from one segment to the next, so the bits are those of a cache wholly on the card. A decode window reads the
@@ -75,8 +80,10 @@ struct BasinStage {
     float* sums = nullptr;                ///< basin_sums_floats()
     void* copies = nullptr;               ///< the segments' own stream
     void *landed[2] = {}, *spent[2] = {}; ///< events, a buffer each
+    static size_t bytes();                ///< what a card holds for it
 };
 size_t basin_sums_floats();
+inline size_t BasinStage::bytes() { return 2 * (size_t) (kTiles * kBasinTileBytes) + basin_sums_floats() * 4; }
 /// cell_attn's bits for any T <= kChunk, the cells of positions 0 .. resident - 1 read from `near` (null: none) and the
 /// rest from `host`, one layer's mapped cells [positions][kKvCell].
 void basin_prompt_attn(const BasinStage& s, const uint8_t* near, int64_t resident, const uint8_t* host, const float* q,

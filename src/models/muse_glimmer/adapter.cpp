@@ -66,12 +66,12 @@ public:
     }
     // the pack's drafter makes a whole block unless --spec caps the window or turns it off
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
-        if (!o.kv.empty() && o.kv != "basinkv") {
+        if (!o.kv.empty() && o.kv != "basinkv" && o.kv != "basinkv-lossy") {
             granite::log::error("granite muse_glimmer", "--kv %s: the cache has the one form the model was trained with; "
-                                "basinkv keeps most of it in RAM", o.kv.c_str());
+                                "basinkv keeps in RAM what only prompts read of it, basinkv-lossy most of it", o.kv.c_str());
             return 2;
         }
-        if (constexpr int64_t whole = (int64_t) (kBasinHot + kBasinSlots) * kBasinTile; !o.kv.empty() && o.max_context > whole)
+        if (constexpr int64_t whole = (int64_t) (kBasinHot + kBasinSlots) * kBasinTile; o.kv == "basinkv-lossy" && o.max_context > whole)
             o.lossy.push_back({"--kv", "past " + std::to_string(whole) + " tokens a reply reads " +
                                            std::to_string((int64_t) (kBasinHot + kBasinPick) * kBasinTile) +
                                            " positions of the global layers, most of them chosen for it (prompts are read whole)"});

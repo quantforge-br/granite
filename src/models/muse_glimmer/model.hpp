@@ -101,7 +101,8 @@ public:
     Edit edit_;
     model::ModelDesc desc_;
     bool tp_check_ = false;
-    bool basin_ = false;                    ///< --kv basinkv: the global layers' cells in pinned RAM (basinkv.hpp)
+    bool far_copy_ = false;                 ///< --kv basinkv: a stage's cells of the other card's head in pinned RAM
+    bool lossy_ = false;                    ///< --kv basinkv-lossy: every global layer's cells there (basinkv.hpp)
     int64_t ctx_ = 0;
     std::unique_ptr<DraftWeights> draft_;   ///< a start that drafts
     /// The drafter's ffn_out of each layer as the pack holds it, codes and words, until settle_drafter() splits its
@@ -110,7 +111,7 @@ public:
     int spec_ = 0;                          ///< the rows a window of its drafts may hold
     ImageEncoder encoder;                   ///< --vision: on the first card, a picture's region kept free for it
 
-    /// --kv basinkv: the shape of a card's side of it, with no memory yet, and the VRAM that takes.
+    /// --kv basinkv-lossy: the shape of a card's side of it, with no memory yet, and the VRAM that takes.
     BasinKV basin() const;
     static uint64_t basin_bytes(const BasinKV& b);
     /// What a session allocates on card `c`.
