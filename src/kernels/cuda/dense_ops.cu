@@ -588,7 +588,7 @@ __global__ void candidate_tree_kernel(const float* __restrict__ lp_rows, int str
     __shared__ float node_chance[kDraftTreeNodes];
     __shared__ int32_t node_tok[kDraftTreeNodes], node_par[kDraftTreeNodes], node_dep[kDraftTreeNodes];
     const int r = threadIdx.x, lane = r & 31, warp = r >> 5, warps = blockDim.x >> 5;
-    constexpr float kShut = -INFINITY;   // an open candidate that is taken, or that the row lacks
+    const float kShut = -INFINITY;   // an open candidate that is taken, or that the row lacks
     if (r == 0) {
         node_tok[0] = *anchor;
         node_par[0] = -1;
