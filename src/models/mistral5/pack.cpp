@@ -13,6 +13,12 @@ double num_or(const Json* j, double d) { return j && j->is_number() ? j->num() :
 
 constexpr int kTypeMxfp4 = 39;
 
+bool image_tokens_ok(const Geometry& g) {
+    for (int id : {g.img_token, g.img_break, g.img_end})
+        if (id < 0 || id >= g.n_vocab) return false;
+    return true;
+}
+
 }  // namespace
 
 bool parse_pattern(const std::string& pattern, std::vector<Block>& blocks, int& n_moe, std::string& err) {
@@ -143,10 +149,8 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         err = path + ": a Mistral 5 geometry this engine does not run";
         return false;
     }
-    if (g.vision && (g.v_width<=0 || g.v_width>8192 || g.v_ff<=0 || g.v_ff>32768 || g.v_layers<=0 || g.v_layers>64 ||
-        g.v_image<=0 || g.v_image>4096 || g.v_patch!=14 || g.img_break<0 || g.img_break>=g.n_vocab ||
-        g.img_end<0 || g.img_end>=g.n_vocab || g.v_width % 256 || g.v_heads <= 0 || g.v_width / g.v_heads != 128 || g.v_merge != 2)) {
-        err = path + ": a vision tower this engine does not run";
+    if (g.vision && !image_tokens_ok(g)) {
+        err = path + ": image token ids outside the vocabulary";
         return false;
     }
     if (!read_tensors(p.file, *tj, "gguf", p.tensors, err)) return false;
@@ -183,6 +187,30 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         expected += layer.blob_bytes * g.n_expert;
     }
     if (p.experts_range.bytes != expected) { err = "experts.layout: wrong section size"; return false; }
+    return true;
+}
+
+bool image_tokens(Pack& p, std::string& err) {
+    std::vector<uint8_t> text;
+    Json vocab;
+    if (!p.file.read("tokenizer/vocab.json", text, err) || !core::parse_json((const char*) text.data(), text.size(), vocab, err)) {
+        err = "the image tokens' ids: " + err;
+        return false;
+    }
+    Geometry& g = p.geo;
+    const std::pair<const char*, int*> want[] = {{"[IMG]", &g.img_token}, {"[IMG_BREAK]", &g.img_break}, {"[IMG_END]", &g.img_end}};
+    for (const auto& [name, id] : want) {
+        const Json* v = vocab.get(name);
+        if (!v || !v->is_number()) {
+            err = std::string("the tokenizer has no ") + name + " token";
+            return false;
+        }
+        *id = (int) v->u64();
+    }
+    if (!image_tokens_ok(g)) {
+        err = "image token ids outside the vocabulary";
+        return false;
+    }
     return true;
 }
 
