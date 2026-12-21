@@ -88,6 +88,10 @@ struct Pack {
 /// The blocks of a layer pattern (M, *, - and E letters); false with `err` on a letter or order this engine does not run.
 bool parse_pattern(const std::string& pattern, std::vector<Block>& blocks, int& n_moe, std::string& err);
 
+/// The tensors a meta section's table lists (type_id, shape, bytes, offset), their offsets from `section`'s start.
+bool read_tensors(const core::ModelFile& file, const core::Json& table, const std::string& section,
+                  std::map<std::string, TensorRef>& tensors, std::string& err);
+
 /// Opens the pack and fills `p`. False with `err` when it is not a Mistral 5 pack, is malformed or has a layout this engine
 /// does not run.
 bool open_pack(const std::string& path, Pack& p, std::string& err);

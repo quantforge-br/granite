@@ -39,6 +39,26 @@ bool parse_pattern(const std::string& pattern, std::vector<Block>& blocks, int& 
     return true;
 }
 
+bool read_tensors(const core::ModelFile& file, const core::Json& table, const std::string& section,
+                  std::map<std::string, TensorRef>& tensors, std::string& err) {
+    const core::ModelFile::Section* sec = file.find(section);
+    for (const auto& [name, t] : table.members) {
+        TensorRef r;
+        r.name = name;
+        r.type = t.get("type_id") ? (int) t.get("type_id")->num() : 0;
+        if (const Json* sh = t.get("shape"))
+            for (const Json& dd : sh->items) r.shape.push_back(dd.u64());
+        r.bytes = t.get("bytes") ? (uint64_t) t.get("bytes")->num() : 0;
+        if (!sec || !t.get("offset") || !r.bytes || t.get("offset")->u64() > sec->bytes || r.bytes > sec->bytes - t.get("offset")->u64()) {
+            err = file.path() + ": tensor " + name + " has no place in the " + section + " section";
+            return false;
+        }
+        r.offset = sec->offset + t.get("offset")->u64();
+        tensors.emplace(name, std::move(r));
+    }
+    return true;
+}
+
 bool open_pack(const std::string& path, Pack& p, std::string& err) {
     if (!p.file.open(path, err) || !p.file.load_meta(err)) return false;
     const Json& meta = p.file.meta();
@@ -129,21 +149,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         err = path + ": a vision tower this engine does not run";
         return false;
     }
-    for (const auto& [name, t] : tj->members) {
-        TensorRef r;
-        r.name = name;
-        r.type = t.get("type_id") ? (int) t.get("type_id")->num() : 0;
-        if (const Json* sh = t.get("shape"))
-            for (const Json& dd : sh->items) r.shape.push_back(dd.u64());
-        r.bytes = t.get("bytes") ? (uint64_t) t.get("bytes")->num() : 0;
-        const core::ModelFile::Section* sec = p.file.find("gguf");
-        if (!sec || !t.get("offset") || !r.bytes || t.get("offset")->u64() > sec->bytes || r.bytes > sec->bytes - t.get("offset")->u64()) {
-            err = path + ": tensor " + name + " has no place in the gguf section";
-            return false;
-        }
-        r.offset = sec->offset + t.get("offset")->u64();
-        p.tensors.emplace(name, std::move(r));
-    }
+    if (!read_tensors(p.file, *tj, "gguf", p.tensors, err)) return false;
 
     p.experts_range = p.file.range("experts");
     std::vector<uint8_t> text;

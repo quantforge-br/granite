@@ -6,8 +6,13 @@
 // of the rows: pair_sum_half adds the two, each rounded to FP16, on both cards before the next read, so both hold the
 // same bits of the streams. Each card scores its half of the vocabulary into the first card's logits; the draws are the
 // first card's.
+//
+// A start with a drafter (dflash2.hpp) runs windows of drafts: the drafter reads the first card's rows of a forward, a
+// decode window all of them and a prompt the last ones a block can reach. A window whose rows may be dropped keeps each
+// DeltaProduct layer's prepared rows, so the rows kept of it are scanned again from the held state without a forward.
 #include "models/mistral5/model.hpp"
 #include "models/mistral5/cell_image.hpp"
+#include "models/mistral5/dflash2.hpp"
 #include "granite/core/card_pair.hpp"
 #include "granite/core/checkpoint_regions.hpp"
 #include "granite/core/conversation_cache.hpp"
@@ -100,6 +105,8 @@ struct Lane {
     float *streams,*xa,*upd,*routed,*ff,*proj,*conv,*ab,*go;
     uint16_t *xab,*xrb,*xfb,*ffb,*hnb,*gnb;   // the products' activations their producers leave as BF16
     float *states,*cst,*held,*kw,*xln,*iq,*qf,*qw,*scores,*att,*rw,*rlog,*logits;
+    // a droppable window's rows of every DeltaProduct layer: the convolution's inputs, its prepared rows, their decays and betas
+    float *rin=nullptr,*rconv=nullptr,*rab=nullptr;
     float* recv[2];   // the other card's parts as FP16, by the exchange's parity
     int *sel,*tokens,*pos;
     std::vector<SdsaCache> caches;
@@ -142,6 +149,10 @@ class Session final:public model::ModelSession {
     std::vector<uint8_t> seen[2];   // --diag-tp-check: a card's bytes read back
     core::StageClock clocks[2];   // decode windows, prompt chunks
     core::StageClock* clock=nullptr;
+    std::unique_ptr<Drafter> draft;   // a start that drafts
+    int64_t tap_from=0;               // the drafter reads a forward's rows from this position on
+    bool rec=false;                   // the forward keeps its DeltaProduct rows (Lane::rconv)
+    int abw=0;                        // a card's decays and betas a row
     // Each card in turn, its device current; the first card's is current after.
     template<class Fn> void each(Fn&& f) {
         for(int i:{1,0}){check(cudaSetDevice(lanes[i].c->id));f(lanes[i]);}
@@ -178,12 +189,13 @@ class Session final:public model::ModelSession {
         const int cc=gs.conv_cols(),ld=d.in.rows;
         float* state=l.states+w.state*gs.heads*kGdpV*kGdpK;
         float* history=l.cst+w.state*(gs.conv-1)*cc;
+        float *conv=rec?l.rconv+(size_t)w.state*kRows*cc:l.conv, *ab=rec?l.rab+(size_t)w.state*kRows*abw:l.ab;
         mx(l,d.in,l.xab,n,l.proj);
         mark(l,kMixIn);
-        bf(l.st,d.ab,l.xab,n,l.ab);
-        gdp_conv_prep(l.proj,ld,d.conv,history,n,gs,l.conv,nullptr,l.ab,d.ab.rows,d.a_log,d.dt_bias,l.st);
+        bf(l.st,d.ab,l.xab,n,ab);
+        gdp_conv_prep(l.proj,ld,d.conv,history,n,gs,conv,rec?l.rin+(size_t)w.state*kRows*cc:nullptr,ab,d.ab.rows,d.a_log,d.dt_bias,l.st);
         gdp_conv_commit(l.proj,ld,0,history,1,n,gs,l.st);
-        gdp_scan(l.conv,l.ab,d.ab.rows,state,state,n,gs,l.go,l.st);
+        gdp_scan(conv,ab,d.ab.rows,state,state,n,gs,l.go,l.st);
         gdp_gate_norm(l.go,l.proj+cc,ld,d.norm,g.rms_eps,n,gs,nullptr,l.gnb,l.st);
         mark(l,kGdp);
         mx(l,d.out,l.gnb,n,l.upd);
@@ -256,6 +268,10 @@ class Session final:public model::ModelSession {
         // The experts read xrb and write past the mixer's update. The shared MLP joins both
         // streams before exchanging the update and routed sum. The stage clock records serial work.
         const bool overlap = m.tp_ && n <= kRows && !clock;
+        rec=draft&&n<=kRows;
+        // the drafter reads the first card's rows from `first` on: the mixers' inputs its slots name, then the head's
+        const int first=draft?(int)std::clamp<int64_t>(tap_from-at,0,n):n;
+        int mixer=0;
         Write pending;
         auto step=[&](Lane& l,StreamRead x,StreamRead y={}) {
             const Ports* port=nullptr;
@@ -280,6 +296,7 @@ class Session final:public model::ModelSession {
                 pending={k,true,false};
                 continue;
             }
+            const int mixer_at=mixer++;
             each([&](Lane& l) {
                 const auto& w=l.c->blocks[k];
                 // the sparse attention's indexer also normalizes the read itself
@@ -293,6 +310,8 @@ class Session final:public model::ModelSession {
                         check(cudaEventRecord(l.c->route_output,l.c->routed));
                     } else route(l,w.moe,n,l.st);
                 } else step(l,mixer);
+                if(first<n&&!l.c->index)
+                    if(const int slot=draft->slot_before(mixer_at);slot>=0) draft->tap(slot,l.xab+(size_t)first*E,n-first);
                 if(b.kind==Kind::Gdp) gdp(l,w,n);
                 else sdsa(l,w.sdsa,l.caches[w.state],n,at+n);
                 exchange(l,l.upd,(int64_t)n*E);
@@ -321,11 +340,16 @@ class Session final:public model::ModelSession {
                 } else check(cudaStreamWaitEvent(l.st,lanes[1].c->ready));
             }
             mark(l,kHead);
+            if(first<n&&!l.c->index) {   // the rows' keys and values into the drafter's rings, behind the head
+                draft->tap(draft->slots()-1,l.hnb+(size_t)first*E,n-first);
+                draft->commit(at+first,n-first,{l.xa,l.xb,l.proj});
+            }
         });
         heads=head;
         at+=n;
         each([&](Lane& l){check(cudaStreamSynchronize(l.st));});
         if(words.aborted()) throw std::runtime_error("an exchange between the cards timed out");
+        if(first<n) draft->note(at-n+first,n-first);
         if(clock) clock->collect(n,n,"granite mistral5",n>kRows?kChunkEvery:kDecodeEvery);
         if(m.tp_check_) cards_agree(n);
     }
@@ -415,6 +439,17 @@ public:
             l.logits=(float*)c.alloc((size_t)kRows*(c.index?g.n_vocab/2:g.n_vocab)*4);
         });
         logits=a.logits;
+        if(m.draft_) {
+            abw=gs.heads*(1+gs.n);
+            if(projw<2*m.draft_->geo.n_kv*kDraftHeadDim) throw std::runtime_error("the drafter's keys and values pass the session's rows");
+            each([&](Lane& l) {
+                const size_t rows=(size_t)g.gdp_layers()*kRows;
+                l.rin=(float*)l.c->alloc(rows*gs.conv_cols()*4);
+                l.rconv=(float*)l.c->alloc(rows*gs.conv_cols()*4);
+                l.rab=(float*)l.c->alloc(rows*abw*4);
+            });
+            draft=std::make_unique<Drafter>(m,lanes[0].st,lanes[1].st);
+        }
         auto floats=[&](size_t count){return (float*)a.c->alloc(count*4);};
         bias=floats(g.n_vocab);mask=floats(g.n_vocab);
         lp=floats(bk::row_logprobs_scratch_floats(kRows,g.n_vocab)+kRows*bk::kLogprobStride);
@@ -447,8 +482,23 @@ public:
             check(cudaMemcpyAsync(l.cst,(char*)l.held+state_bytes,conv_bytes,cudaMemcpyDeviceToDevice,l.st));
         });
         at=from;
-        if(p>from) forward(held_ids.data(),(int)(p-from),0);
+        if(p>from&&draft) replay((int)(p-from));
+        else if(p>from) forward(held_ids.data(),(int)(p-from),0);
         heads=0;
+    }
+    // The held window's first `k` rows again from the held state, by the rows each DeltaProduct layer kept of them: the
+    // states and the histories a forward of those rows leaves. Their cache rows are the window's own.
+    void replay(int k) {
+        const int cc=gs.conv_cols();
+        each([&](Lane& l) {
+            for(const auto& w:l.c->blocks) {
+                if(w.b.kind!=Kind::Gdp) continue;
+                float* state=l.states+w.state*gs.heads*kGdpV*kGdpK;
+                gdp_scan(l.rconv+(size_t)w.state*kRows*cc,l.rab+(size_t)w.state*kRows*abw,abw,state,state,k,gs,nullptr,l.st);
+                gdp_conv_commit(l.rin+(size_t)w.state*kRows*cc,cc,0,l.cst+w.state*(gs.conv-1)*cc,1,k,gs,l.st);
+            }
+        });
+        at+=k;
     }
     bool reads_ahead() const override{return true;}
     bool goes_back_to(int64_t p) const override{return p==at||(held_at>=0&&p>=held_at&&p<at);}
@@ -465,7 +515,20 @@ public:
         }
         check(cudaSetDevice(a.c->id));
         if(at!=p)return {Status::Refused,"restore the recurrent state before changing position"};
+        if(draft) draft->rewind(p);
         return {};
+    }
+    // the drafter's block capped by --spec
+    int max_window() const override{return draft?std::clamp(m.spec_,1,kRows):1;}
+    Result draft_begin(int32_t anchor,int64_t pos,int n) override try {
+        if(!draft)return {Status::NotImplemented,"this start has no drafter"};
+        check(cudaSetDevice(a.c->id));
+        return draft->begin(anchor,pos,n);
+    } catch(const std::exception& e){return {Status::Error,e.what()};}
+    Result draft_end(int32_t* ids,float* conf,int max_n,int& n,const DraftNeed&) override {
+        n=0;
+        if(!draft)return {Status::NotImplemented,"this start has no drafter"};
+        return draft->end(ids,conf,max_n,n);
     }
     Result encode_image(const uint8_t* data,size_t bytes,std::vector<float>& out,int& n,model::ImageGrid& grid) override try {
         if(!m.encoder.staged())return {Status::Refused,"start mistral5 with --vision for images"};
@@ -487,12 +550,14 @@ public:
         if(!image||!m.encoder.staged()||n<1||p<0||p>m.ctx_-n)return {Status::Refused,"invalid Pixtral input or context exhausted"};
         const int zero=0;
         if(auto z=begin(&zero,1,p);!z.ok())return z;
+        tap_from=0;
         std::vector<int> pads(kChunk,g.img_token);
         for(int i=0;i<n;i+=kChunk)forward(pads.data(),std::min(kChunk,n-i),0,image+i*E);
         return {};
     }catch(const std::exception& e){return {Status::Error,e.what()};}
     Result prefill_chunk(const model::PrefillRequest& r) override try {
         if(auto z=begin(r.tokens,r.n_tokens,r.pos);!z.ok())return z;
+        if(draft) tap_from=r.pos+r.n_tokens-draft->reach();   // the positions a block after the prompt can reach
         for(int i=0;i<r.n_tokens;i+=kChunk){
             int n=std::min(kChunk,r.n_tokens-i);
             forward(r.tokens+i,n,0);
@@ -506,10 +571,12 @@ public:
     Result decode_window(const model::DecodeRequest& r) override try {
         if(r.ahead&&r.n_tokens>kRows)return {Status::Refused,"more rows read ahead than a window holds"};
         if(auto z=begin(r.tokens,r.n_tokens,r.pos);!z.ok())return z;
+        tap_from=0;
         for(int i=0;i<r.n_tokens;i+=kRows) {
             int n=std::min(kRows,r.n_tokens-i);
             const bool last=i+n==r.n_tokens;
-            if(last&&(r.guess||r.ahead)) hold(r.tokens+i,r.ahead?n:n-1);
+            // a window of drafts is dropped from the first draft the picks do not keep
+            if(last&&(r.guess||r.ahead||(draft&&r.row_tokens&&n>1))) hold(r.tokens+i,r.ahead?n:n-1);
             const int skip=std::clamp(r.forced-i,0,n-1);
             forward(r.tokens+i,n,r.row_tokens?n-skip:last&&(r.next_token||r.logits)?1:0);
             if(!heads)continue;
@@ -575,7 +642,12 @@ public:
         r.peer_device=lanes[1].c->id;
         return {};
     }catch(const std::exception& e){return {Status::Error,e.what()};}
-    Result running_restored(int64_t p,const uint8_t*)override{at=p;heads=0;return {};}
+    Result running_restored(int64_t p,const uint8_t*)override {
+        at=p;
+        heads=0;
+        if(draft) draft->forget(p);
+        return {};
+    }
     size_t cells_bytes(int64_t p)const override{return (size_t)p*cell_stride+(size_t)p*kIdxRowBytes*g.sdsa_layers();}
     Result save_cells(std::vector<core::ConversationKv>& kv,int64_t p) override {
         if(p<0||p>at)return {Status::Error,"invalid cache position"};

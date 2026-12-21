@@ -1,0 +1,81 @@
+# NemoChonk Nano 95B A7B
+
+Granite's `mistral5` path runs the NemoChonk Nano 95B A7B Mistral 5 pack in tensor parallel over two sm_86 cards: routed
+experts in IQ3_XXS, the trunk in MXFP6. It needs two cards and one session. What granite supports: [models](index.md).
+
+## Drafting
+
+The pack carries no drafter. The release's DFlash 2 drafter is a file of its own, converted once and given with
+`--drafter`:
+
+```sh
+python3 tools/convert/mistral5_dflash2.py NemoChonk-Nano-95B-A7B-DFlash2 drafter.granite
+bin/granite --serve --model model.granite --drafter drafter.granite \
+  --gpu 1,0 --expert-mode tp --kv fp8 --max-context 262144
+```
+
+`mistral5_dflash2.py` reads the checkpoint's `config.json` and `model.safetensors` and writes a `dflash2` section of
+tensors and the geometry the engine checks against the pack. The projections are rounded to MXFP6 (`--codes e2m3`, the
+default; 946 MB, 2.8% relative RMS error) or MXFP8 (`--codes e4m3`; 1.1 GB, 2.7%); the selector's tables, the
+convolutions' kernel projections, the norms and the base kernels keep the checkpoint's values. The drafter reuses the
+pack's token embedding and output head.
+
+- `--drafter FILE` alone verifies windows of at most 8 rows; `--spec N` sets the cap, up to the drafter's block of 16.
+  `--spec 0` turns the drafter off, and `--spec` above 1 without the file is refused.
+- The drafter is five layers over a block of 16 rows: the model's last pick and 15 mask rows. They read keys and values
+  made from the model's residual after mixers 0, 10, 19, 29 and 39, kept per layer in a ring: the last 4,096 positions
+  for four layers and the last 16,384 for the fifth, whose heads are not rotated.
+- Each layer wraps its attention and its MLP in a four-tap convolution over the block's rows, whose kernel is the
+  layer's base kernel plus one the rows project themselves.
+- The block's rows after the pick go through the model's head. A selector then walks one token a row through each
+  row's 20 likeliest tokens (the release walks 32).
+- The model verifies the drafts in its next window, so a draft changes the speed and never the text: a greedy reply is
+  the reply `--spec 0` gives.
+- The engine sizes each window from the drafts' stated chances and the measured cost of a window. Drafts are the
+  selector's best guesses; windows are paths, not trees.
+- A prompt leaves the drafter the context of its last 16,384 positions. A restored checkpoint starts that context
+  again.
+
+### Two cards
+
+The layers run on the first card. A layer's MLP is two halves of its hidden rows, a card each: the second card reads
+the MLP's input from the first and sends back its part of the output. The head is the model's, half of the vocabulary on
+each card; the first card ranks and merges the rows' candidates. The selector's tables and its walk are the second
+card's. That split leaves both cards room for 262,144 positions with an fp8 cache: 22.9 and 23.2 GiB at the peak against
+22.4 and 22.5 GiB without the drafter.
+
+A window of drafts may be dropped from its first wrong draft. The session holds the recurrent state before such a
+window and keeps each DeltaProduct layer's prepared rows, so the rows it keeps are scanned again from the held state
+instead of run through the model.
+
+### Measured
+
+Two RTX 3090 at 270 W, IQ3_XXS experts, MXFP6 trunk and drafter, fp8 cache, `--spec 8` against `--spec 0`, runs in ABBA
+order, greedy or seeded so both sides write the same tokens.
+
+| | `--spec 0` | `--spec 8` | drafts kept |
+| --- | --- | --- | --- |
+| `granite-bench` conversation | 159 tok/s | 305 tok/s | 70% |
+| `granite-bench` structured output | 155 tok/s | 665 tok/s | 100% |
+| `granite-bench` prose | 157 tok/s | 535 tok/s | 94% |
+| eight chat prompts, 600 tokens each, 262,144 context | 158.4 tok/s | 210.2 tok/s | 59% |
+| after 8k tokens of code | 153.6 tok/s | 170.4 tok/s | 54% |
+| after 32k tokens of code | 148.4 tok/s | 142.7 tok/s | 39% |
+| after 97k tokens of code | 144.8 tok/s | 147.8 tok/s | 47% |
+| after 228k tokens of code | 136.0 tok/s | 144.2 tok/s | 41% |
+
+On the chat prompts the first draft is kept 62.6% of the time and a window yields 2.2 tokens; the release states 68.2%
+and 2.57 tokens on its greedy prompts for the unquantized model. The drafter's pass takes 2.2 ms while its rings are short and 3.0 ms once they are
+full, beside a decode step of 6.3 to 7.4 ms: the attention over the rings 1.5 ms, the MLPs 1.0 ms and the head 0.6 ms.
+Where few drafts are kept, as after the 32k prompt, the pass costs more than its drafts save.
+
+`--spec 12` and `--spec 16` only gain on the structured fixture (853 and 1,036 tok/s) and lose 2% on the chat prompts.
+An MXFP8 drafter is no faster (566 against 573 tok/s over the three fixtures).
+
+### Limits
+
+- A reply the client cuts before the end of the last window (a thinking budget, a stop string) is read again from the
+  prompt's checkpoint: a conversation resumes at a checkpoint or where the session stands, which is the window's end.
+  The rows read that way differ from decode rows in their last bits, so the text after such a cut can differ from
+  `--spec 0`.
+- No drawn drafts and no draft trees: a sampled request keeps a draft only where the model's own draw is that token.

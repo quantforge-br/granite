@@ -63,14 +63,14 @@ public:
             tp_ = mode == "tp";
             return true;
         }
-        return a != "--drafter" && model::parse_draft_flag(a, args, o);
+        return model::parse_draft_flag(a, args, o);
     }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
         if (!o.kv.empty() && o.kv != "fp8" && o.kv != "int8") {
             log::error("granite mistral5", "--kv requires fp8 or int8");
             return 2;
         }
-        if (!o.spec_given) o.spec = 0;
+        if (!o.spec_given) o.spec = o.drafter.empty() ? 0 : 8;
         return std::nullopt;
     }
     model::TokenNames token_names() const override { return {{"</s>"}, "[INST]", "[IMG]", "", ""}; }

@@ -43,8 +43,8 @@ void gdn_gating_proj(const uint16_t* x, const uint16_t* w_ab, const float* dt, c
                      int64_t T, int64_t HV, int64_t K, void* stream);
 
 /// The rotary part of a gated GQA attention layer: `rot` leading dims of each head rotate NeoX-style (pairs i and
-/// i + rot/2) with inverse frequency theta^(-2i/rot); pair i takes its position from axis `axis[i]` (0 t, 1 h, 2 w:
-/// interleaved M-RoPE; all 0 for plain rope).  `scaling` (rope_scaling.hpp; none by default) blends each pair's
+/// i + rot/2; rot 0: the heads are not rotated) with inverse frequency theta^(-2i/rot); pair i takes its position from
+/// axis `axis[i]` (0 t, 1 h, 2 w: interleaved M-RoPE; all 0 for plain rope).  `scaling` (rope_scaling.hpp; none by default) blends each pair's
 /// frequency between the trained one and the interpolated one by its pair index, whatever its axis, and scales cos and
 /// sin by its magnitude correction.
 struct RopeSpec {
@@ -93,6 +93,11 @@ void dyn_conv2(const float* x, const float* dyn, int64_t ld_dyn, const float* ba
                int group, void* stream);
 /// dyn_conv2 added into `out` (bitwise dyn_conv2 then an add).
 void dyn_conv2_add(const float* x, const float* dyn, int64_t ld_dyn, const float* base, float* out, int64_t T, int64_t H,
+                   int group, void* stream);
+/// The same convolution over four taps: o in {0 .. 3}, x[t - o] = 0 before the block's first row; base [4][H].
+void dyn_conv4(const float* x, const float* dyn, int64_t ld_dyn, const float* base, float* out, int64_t T, int64_t H,
+               int group, void* stream);
+void dyn_conv4_add(const float* x, const float* dyn, int64_t ld_dyn, const float* base, float* out, int64_t T, int64_t H,
                    int group, void* stream);
 /// How candidate_path picks: temperature <= 0 the best score; above 0 a draw from softmax(score / temperature) on
 /// Philox's draft stream at (seed, pos0 + position).  q_ids / q_p (optional, device [n][top]): the candidates and the
