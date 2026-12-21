@@ -109,9 +109,10 @@ Saída: `tools/check_model_layering.sh`, `tools/check_cu_includes.sh` e
   `src/models/qwen4exp/kernels/dense_i8row.cu` (`i8row_*`, `dense_i8row.hpp`, teste `qwen4exp_i8row_parity`). Ficam ao
   lado de `dense_w8a8.cu`, e não dentro dele, porque compilam com `--use_fast_math`. O despacho compartilhado
   `native_mmvq` não aceita mais o tipo int8-row. O quantizador `q8_1` das ativações continua compartilhado até a Fase 3.
-- [ ] CMake: dividir a biblioteca `kernels` em `kernels_infra` (`pair_sum`, `sampler`, `logprobs`, `elementwise`,
-  `row_norm`, `gqa_attn`, `dense_ops`), linkada por todos, e `kernels_legacy_gguf` (`iq_kernels`, `native_mmvq`,
-  `native_bf16`, `nvfp4_planes`, `router`), linkada só por `inkling2` e, até a Fase 3, `qwen4exp`.
+- [x] CMake: a biblioteca `kernels` virou `kernels_infra` (`pair_sum`, `sampler`, `logprobs`, `elementwise`,
+  `row_norm`, `gqa_attn`, `dense_ops`, `router`), linkada por todos, e `kernels_legacy_gguf` (`iq_kernels`,
+  `native_mmvq`, `native_bf16`, `nvfp4_planes`, `expert_halves`), que só existe quando `inkling2` ou `qwen4exp` está
+  no build e é linkada só por eles (`qwen4exp` até a Fase 3). Os testes dos kernels legados seguem a mesma condição.
 
 Saída: paridade bit a bit preservada (`tools/greedy_identity.py` e todos os `*_parity` na GPU); os builds de
 `muse_glimmer` e `mistral5` não compilam mais `iq_kernels.cu` nem `native_mmvq.cu`; `OTHER_KERNEL_HEADERS` sem entrada

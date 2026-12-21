@@ -53,8 +53,10 @@ A new model follows Muse Glimmer (`src/models/muse_glimmer/kernels/`): its hot k
 - Nothing of the model goes into `src/kernels/cuda/` or `src/prefill/`: no weight format and no fast path for its
   widths.
 - From the shared folders the model includes the infrastructure (`pair_sum`, `sampler`, `logprobs`, `elementwise`,
-  `row_norm`, `gqa_attn`, `dense_ops`) and the header-only device primitives. `SHARED_KERNEL_HEADERS` in
+  `row_norm`, `gqa_attn`, `dense_ops`, `router`) and the header-only device primitives. `SHARED_KERNEL_HEADERS` in
   `tools/check_model_layering.py` is the list, and the check fails on any other header of those folders.
+- The model's libraries link `kernels_infra`. `kernels_legacy_gguf` (the GGUF-format kernels) is built only for the
+  models that still run on it and takes no new one.
 - A step two models need is a `__device__` function in a `.cuh` under `include/granite/kernels/`, with no `__global__`
   kernel in it, which each model's kernel inlines.
 - One `.cu` per heavy variant, each about a minute or two alone ([contributing](../CONTRIBUTING.md#code-structure)).

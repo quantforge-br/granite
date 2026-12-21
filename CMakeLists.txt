@@ -146,11 +146,11 @@ add_library(model_inkling2 STATIC src/models/inkling2/adapter.cpp src/models/ink
   src/models/inkling2/prompt.cpp src/models/inkling2/vision.cpp src/models/inkling2/vision_encoder.cpp
   src/models/inkling2/dspark.cpp src/models/inkling2/spill.cpp src/models/inkling2/cpu_experts.cpp)
 target_include_directories(model_inkling2 PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
-target_link_libraries(model_inkling2 PUBLIC model tokenizer engine_session inkling2_kernels tiers kernels kernels_cpu window_gemm mmq core vision_cuda ${_gpu_runtime_target})
+target_link_libraries(model_inkling2 PUBLIC model tokenizer engine_session inkling2_kernels tiers kernels_legacy_gguf kernels_infra kernels_cpu window_gemm mmq core vision_cuda ${_gpu_runtime_target})
 if(BUILD_TESTING)
   add_executable(inkling2_kernels_parity src/models/inkling2/kernels/kernels_parity.cpp)
   target_include_directories(inkling2_kernels_parity PRIVATE ${_gpu_include_directories})
-  target_link_libraries(inkling2_kernels_parity PRIVATE inkling2_kernels kernels ggml_quants ${_gpu_runtime_target})
+  target_link_libraries(inkling2_kernels_parity PRIVATE inkling2_kernels kernels_legacy_gguf ggml_quants ${_gpu_runtime_target})
   granite_gpu_test(NAME inkling2_kernels_parity COMMAND inkling2_kernels_parity)
   add_executable(inkling2_dspark_parity src/models/inkling2/kernels/dspark_parity.cpp)
   target_include_directories(inkling2_dspark_parity PRIVATE ${_gpu_include_directories})
@@ -158,7 +158,7 @@ if(BUILD_TESTING)
   granite_gpu_test(NAME inkling2_dspark_parity COMMAND inkling2_dspark_parity)
   add_executable(inkling2_prompt_parity src/models/inkling2/kernels/prompt_parity.cpp)
   target_include_directories(inkling2_prompt_parity PRIVATE ${_gpu_include_directories})
-  target_link_libraries(inkling2_prompt_parity PRIVATE inkling2_kernels kernels mmq ggml_quants ${_gpu_runtime_target})
+  target_link_libraries(inkling2_prompt_parity PRIVATE inkling2_kernels kernels_legacy_gguf mmq ggml_quants ${_gpu_runtime_target})
   granite_gpu_test(NAME inkling2_prompt_parity COMMAND inkling2_prompt_parity)
   add_executable(inkling2_pretok_test src/models/inkling2/pretok_test.cpp src/models/inkling2/pretok_inkling2.cpp)
   target_include_directories(inkling2_pretok_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
@@ -227,7 +227,7 @@ add_library(qwen4exp_kernels STATIC
   ${_q4k}/dense_i8row.cu
   ${_q4k}/ple.cpp ${_q4k}/ple_dev.cu ${_q4k}/native_ple_postops.cu)
 target_include_directories(qwen4exp_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
-target_link_libraries(qwen4exp_kernels PUBLIC kernels core ${_gpu_runtime_target})
+target_link_libraries(qwen4exp_kernels PUBLIC kernels_legacy_gguf kernels_infra core ${_gpu_runtime_target})
 # the arithmetic contract each kernel's parity was taken under (i8_gemm.cu without fast math: the activation scale's
 # amax / 127 is an exact division)
 set_source_files_properties(${_q4k}/native_qsa.cu ${_q4k}/native_rope.cu ${_q4k}/native_qsa_indexer.cu ${_q4k}/qsa_dec_fused.cu
@@ -237,14 +237,14 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
   src/models/qwen4exp/session.cpp src/models/qwen4exp/ngram.cpp src/models/qwen4exp/dflash2.cpp
   src/models/qwen4exp/prompt.cpp src/models/qwen4exp/vision_encoder.cpp)
 target_include_directories(model_qwen4exp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
-target_link_libraries(model_qwen4exp PUBLIC model tokenizer engine_session qwen4exp_kernels window_gemm mmq kernels core vision_cuda ${_gpu_runtime_target})
+target_link_libraries(model_qwen4exp PUBLIC model tokenizer engine_session qwen4exp_kernels window_gemm mmq core vision_cuda ${_gpu_runtime_target})
 if(BUILD_TESTING)
   # (i8row: the int8-row matrices against a CPU dot, and every column count, the multi-matrix and the segment launches
   # bitwise their own calls)
   foreach(_t hc hc_prompt bf16_gemm qsa ffn gdn basinkv i8row)
     add_executable(qwen4exp_${_t}_parity ${_q4k}/${_t}_parity.cpp)
     target_include_directories(qwen4exp_${_t}_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
-    target_link_libraries(qwen4exp_${_t}_parity PRIVATE qwen4exp_kernels kernels ${_gpu_runtime_target})
+    target_link_libraries(qwen4exp_${_t}_parity PRIVATE qwen4exp_kernels ${_gpu_runtime_target})
     granite_gpu_test(NAME qwen4exp_${_t}_parity COMMAND qwen4exp_${_t}_parity)
     set_tests_properties(qwen4exp_${_t}_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   endforeach()
@@ -252,7 +252,7 @@ if(BUILD_TESTING)
   # against i8::quantize, a token's rows across call lengths and two calls on the chunk grid against one, bitwise
   add_executable(qwen4exp_gdn_prompt_parity ${_q4k}/gdn_prompt_parity.cpp)
   target_include_directories(qwen4exp_gdn_prompt_parity PRIVATE ${_gpu_include_directories})
-  target_link_libraries(qwen4exp_gdn_prompt_parity PRIVATE qwen4exp_kernels kernels ${_gpu_runtime_target})
+  target_link_libraries(qwen4exp_gdn_prompt_parity PRIVATE qwen4exp_kernels ${_gpu_runtime_target})
   granite_gpu_test(NAME qwen4exp_gdn_prompt_parity COMMAND qwen4exp_gdn_prompt_parity)
   set_tests_properties(qwen4exp_gdn_prompt_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
   # the int8 prompt GEMM: every route (gemv, the tile shapes, split-K, stream-K) bitwise against a CPU reference and
@@ -263,7 +263,7 @@ if(BUILD_TESTING)
   set_tests_properties(qwen4exp_i8_gemm_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   add_executable(qwen4exp_ple_parity ${_q4k}/ple_parity.cpp src/models/qwen4exp/ngram.cpp)
   target_include_directories(qwen4exp_ple_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
-  target_link_libraries(qwen4exp_ple_parity PRIVATE qwen4exp_kernels kernels core ${_gpu_runtime_target})
+  target_link_libraries(qwen4exp_ple_parity PRIVATE qwen4exp_kernels core ${_gpu_runtime_target})
   granite_gpu_test(NAME qwen4exp_ple_parity COMMAND qwen4exp_ple_parity)
   set_tests_properties(qwen4exp_ple_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   # the pack as the loader reads it (skipped without the model file)
@@ -352,26 +352,32 @@ add_executable(granite-device src/program/device_main.cpp)
 target_link_libraries(granite-device PRIVATE core)
 
 # ---- kernels ----
-# Naive first, each with a parity test against a reference that was itself validated against ggml.  The
-# kernels link `artifact` for the scalar dequantizers, because using the VALIDATED scalar path as the
-# reference is the whole point - a kernel checked against another copy of itself proves nothing.
-add_library(kernels STATIC src/kernels/cuda/sampler.cu
-                        src/kernels/cuda/logprobs.cu
-                        src/kernels/cuda/elementwise.cu
-                        src/kernels/cuda/native_mmvq.cu
-                        src/kernels/cuda/native_bf16.cu
-                        src/kernels/cuda/iq_kernels.cu
-                        src/kernels/cuda/dense_ops.cu
-                        src/kernels/cuda/gqa_attn.cu
-                        src/kernels/cuda/nvfp4_planes.cu
-                        src/kernels/cuda/router.cu
-                        src/kernels/cuda/row_norm.cu
-                        src/kernels/cuda/expert_halves.cpp
-                        src/kernels/cuda/pair_sum.cu)
-target_link_libraries(kernels PUBLIC core artifact)
-# Match the pinned llama.cpp CUDA arithmetic contract for these kernels only.
-set_source_files_properties(src/kernels/cuda/native_mmvq.cu src/kernels/cuda/native_bf16.cu
-    PROPERTIES COMPILE_OPTIONS "--use_fast_math")
+# Naive first, each with a parity test against a reference that was itself validated against ggml.
+# kernels_infra is what every model links: sampling, log-probabilities, elementwise and row operations, the dense
+# attention and its products, the router and the two cards' sum.
+add_library(kernels_infra STATIC src/kernels/cuda/sampler.cu
+                              src/kernels/cuda/logprobs.cu
+                              src/kernels/cuda/elementwise.cu
+                              src/kernels/cuda/dense_ops.cu
+                              src/kernels/cuda/gqa_attn.cu
+                              src/kernels/cuda/router.cu
+                              src/kernels/cuda/row_norm.cu
+                              src/kernels/cuda/pair_sum.cu)
+target_link_libraries(kernels_infra PUBLIC core)
+# kernels_legacy_gguf is the GGUF-format kernels (native MMVQ, the IQ experts, BF16 GEMV, NVFP4 planes): only the models
+# that still run on them build it. It links `artifact` for the scalar dequantizers, because using the VALIDATED scalar
+# path as the reference is the whole point - a kernel checked against another copy of itself proves nothing.
+if(GRANITE_MODEL_INKLING2 OR GRANITE_MODEL_QWEN4EXP)
+  add_library(kernels_legacy_gguf STATIC src/kernels/cuda/native_mmvq.cu
+                                      src/kernels/cuda/native_bf16.cu
+                                      src/kernels/cuda/iq_kernels.cu
+                                      src/kernels/cuda/nvfp4_planes.cu
+                                      src/kernels/cuda/expert_halves.cpp)
+  target_link_libraries(kernels_legacy_gguf PUBLIC kernels_infra core artifact)
+  # Match the pinned llama.cpp CUDA arithmetic contract for these kernels only.
+  set_source_files_properties(src/kernels/cuda/native_mmvq.cu src/kernels/cuda/native_bf16.cu
+      PROPERTIES COMPILE_OPTIONS "--use_fast_math")
+endif()
 
 # ---- engine -----------------------------------------------------
 # The COMPOSED layer lives here and not in `core`, because it calls kernels and `kernels`
@@ -381,7 +387,7 @@ set_source_files_properties(src/kernels/cuda/native_mmvq.cu src/kernels/cuda/nat
 # ---- tiers: what the models share of VRAM slots and conversation storage (expert cache, conversation store) ----
 add_library(tiers STATIC src/core/expert_cache.cpp src/core/conversation_store.cpp src/core/conversation_memory.cpp)
 target_include_directories(tiers PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-target_link_libraries(tiers PUBLIC core kernels kernels_cpu ${_gpu_runtime_target})
+target_link_libraries(tiers PUBLIC core kernels_infra kernels_cpu ${_gpu_runtime_target})
 if(BUILD_TESTING)
 
   add_executable(host_registration_test tests/core/host_registration_test.cpp)
@@ -578,17 +584,19 @@ endif()
 # the route tail skip against a plain CPU rule: which entries it drops over random windows, tables and ranks at each MoE
 # model's geometry (GPU, synthetic, no model; --bench times the window kernel)
 add_executable(dense_ops_parity tests/kernels/dense_ops_parity.cpp)
-target_link_libraries(dense_ops_parity PRIVATE kernels ${_gpu_runtime_target})
+target_link_libraries(dense_ops_parity PRIVATE kernels_infra ${_gpu_runtime_target})
 granite_gpu_test(NAME dense_ops_parity COMMAND dense_ops_parity)
 set_tests_properties(dense_ops_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
-add_executable(nvfp4_planes_test tests/kernels/nvfp4_planes_test.cpp)
-target_link_libraries(nvfp4_planes_test PRIVATE kernels ${_gpu_runtime_target})
-granite_gpu_test(NAME nvfp4_planes_test COMMAND nvfp4_planes_test)
-set_tests_properties(nvfp4_planes_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
-add_executable(window_gemm_parity tests/kernels/window_gemm_parity.cpp)
-target_link_libraries(window_gemm_parity PRIVATE window_gemm kernels ${_gpu_runtime_target})
-granite_gpu_test(NAME window_gemm_parity COMMAND window_gemm_parity)
-set_tests_properties(window_gemm_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
+if(TARGET kernels_legacy_gguf)
+  add_executable(nvfp4_planes_test tests/kernels/nvfp4_planes_test.cpp)
+  target_link_libraries(nvfp4_planes_test PRIVATE kernels_legacy_gguf ${_gpu_runtime_target})
+  granite_gpu_test(NAME nvfp4_planes_test COMMAND nvfp4_planes_test)
+  set_tests_properties(nvfp4_planes_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  add_executable(window_gemm_parity tests/kernels/window_gemm_parity.cpp)
+  target_link_libraries(window_gemm_parity PRIVATE window_gemm kernels_legacy_gguf ${_gpu_runtime_target})
+  granite_gpu_test(NAME window_gemm_parity COMMAND window_gemm_parity)
+  set_tests_properties(window_gemm_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
+endif()
 # the FP4 codes and their UE4M3 scales as bf16x2 (narrow_bf16.cuh) against the host's values, every input
 add_executable(narrow_bf16_parity tests/kernels/narrow_bf16_parity.cu)
 target_include_directories(narrow_bf16_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
@@ -601,22 +609,24 @@ granite_gpu_test(NAME p2p_exchange_test COMMAND p2p_exchange_test)
 set_tests_properties(p2p_exchange_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 # the two cards' sum (pair_sum): every sum bit for bit on both cards, launched and from a graph, and the abort word
 add_executable(pair_sum_test tests/kernels/pair_sum_test.cu)
-target_link_libraries(pair_sum_test PRIVATE kernels ${_gpu_runtime_target})
+target_link_libraries(pair_sum_test PRIVATE kernels_infra ${_gpu_runtime_target})
 granite_gpu_test(NAME pair_sum_test COMMAND pair_sum_test)
 set_tests_properties(pair_sum_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 add_executable(gqa_attn_parity tests/kernels/gqa_attn_parity.cpp)
-target_link_libraries(gqa_attn_parity PRIVATE kernels ${_gpu_runtime_target})
+target_link_libraries(gqa_attn_parity PRIVATE kernels_infra ${_gpu_runtime_target})
 granite_gpu_test(NAME gqa_attn_parity COMMAND gqa_attn_parity)
 set_tests_properties(gqa_attn_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 # a cache split in two places (K/V streaming): every attention kernel and the cache writes bitwise their one-buffer launches
 add_executable(gqa_far_parity tests/kernels/gqa_far_parity.cpp)
-target_link_libraries(gqa_far_parity PRIVATE kernels ${_gpu_runtime_target})
+target_link_libraries(gqa_far_parity PRIVATE kernels_infra ${_gpu_runtime_target})
 granite_gpu_test(NAME gqa_far_parity COMMAND gqa_far_parity)
 set_tests_properties(gqa_far_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
-add_executable(iq_parity tests/kernels/iq_parity.cpp)
-target_include_directories(iq_parity PRIVATE ${_gpu_include_directories})
-target_link_libraries(iq_parity PRIVATE kernels ${_gpu_runtime_target})
-granite_embed_manifest(iq_parity)
+if(TARGET kernels_legacy_gguf)
+  add_executable(iq_parity tests/kernels/iq_parity.cpp)
+  target_include_directories(iq_parity PRIVATE ${_gpu_include_directories})
+  target_link_libraries(iq_parity PRIVATE kernels_legacy_gguf ${_gpu_runtime_target})
+  granite_embed_manifest(iq_parity)
+endif()
 # the i-quant fixtures are generated, not shipped.  tools/iq_fixture.py needs python3 + numpy
 # and the repository's vendored gguf-py (no pip installs); it writes deterministic fixtures into the
 # BUILD directory (the source tree is not touched).  The CTest fixture makes generation-to-test order
@@ -684,8 +694,10 @@ if(NOT _iq_python STREQUAL "")
                    --out ${CMAKE_CURRENT_BINARY_DIR}/iq_fixture)
   # exit 3: numpy or the vendored gguf-py is missing (a trimmed checkout) - a skip, not a failure
   set_tests_properties(iq_parity_fixtures PROPERTIES FIXTURES_SETUP iq_fixture_data SKIP_RETURN_CODE 3)
-  granite_gpu_test(NAME iq_parity COMMAND iq_parity ${CMAKE_CURRENT_BINARY_DIR}/iq_fixture)
-  set_tests_properties(iq_parity PROPERTIES FIXTURES_REQUIRED iq_fixture_data SKIP_RETURN_CODE 3)
+  if(TARGET iq_parity)
+    granite_gpu_test(NAME iq_parity COMMAND iq_parity ${CMAKE_CURRENT_BINARY_DIR}/iq_fixture)
+    set_tests_properties(iq_parity PROPERTIES FIXTURES_REQUIRED iq_fixture_data SKIP_RETURN_CODE 3)
+  endif()
   # the converter's own tests (the checkpoint repack, the pack sections, the requantizers): plain unittest, host only
   granite_cpu_test(NAME convert_tests COMMAND ${_iq_python} -m unittest discover -s tools/convert -p "test_*.py"
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
@@ -698,22 +710,24 @@ else()
                  "were probed) - the iq_parity fixtures and its test and the converter tests are not registered; "
                  "they need python3 with numpy and gguf-py")
 endif()
-# native_mmvq's multi_exact contract, bitwise: a T-column call against T single-column calls on the same Q8_1
-# bytes, with the flag off as the negative control (synthetic, GPU, no model; the control assumes 32-lane warps)
-add_executable(mmvq_multi_parity tests/kernels/mmvq_multi_parity.cpp)
-target_include_directories(mmvq_multi_parity PRIVATE ${_gpu_include_directories})
-target_link_libraries(mmvq_multi_parity PRIVATE kernels ${_gpu_runtime_target})
-granite_gpu_test(NAME mmvq_multi_parity COMMAND mmvq_multi_parity)
-# the IQ kernels that decode a weight part once for every column/entry, bitwise vs the per-column ones
-# (GPU, synthetic, no model; --bench adds old/new timings)
-add_executable(iq_multi_parity tests/kernels/iq_multi_parity.cpp)
-target_include_directories(iq_multi_parity PRIVATE ${_gpu_include_directories})
-target_link_libraries(iq_multi_parity PRIVATE kernels ${_gpu_runtime_target})
-granite_gpu_test(NAME iq_multi_parity COMMAND iq_multi_parity)
+if(TARGET kernels_legacy_gguf)
+  # native_mmvq's multi_exact contract, bitwise: a T-column call against T single-column calls on the same Q8_1
+  # bytes, with the flag off as the negative control (synthetic, GPU, no model; the control assumes 32-lane warps)
+  add_executable(mmvq_multi_parity tests/kernels/mmvq_multi_parity.cpp)
+  target_include_directories(mmvq_multi_parity PRIVATE ${_gpu_include_directories})
+  target_link_libraries(mmvq_multi_parity PRIVATE kernels_legacy_gguf ${_gpu_runtime_target})
+  granite_gpu_test(NAME mmvq_multi_parity COMMAND mmvq_multi_parity)
+  # the IQ kernels that decode a weight part once for every column/entry, bitwise vs the per-column ones
+  # (GPU, synthetic, no model; --bench adds old/new timings)
+  add_executable(iq_multi_parity tests/kernels/iq_multi_parity.cpp)
+  target_include_directories(iq_multi_parity PRIVATE ${_gpu_include_directories})
+  target_link_libraries(iq_multi_parity PRIVATE kernels_legacy_gguf ${_gpu_runtime_target})
+  granite_gpu_test(NAME iq_multi_parity COMMAND iq_multi_parity)
+endif()
 
 add_executable(sampler_parity tests/kernels/sampler_parity.cpp)
 target_include_directories(sampler_parity PRIVATE ${_gpu_include_directories})
-target_link_libraries(sampler_parity PRIVATE kernels ${_gpu_runtime_target})
+target_link_libraries(sampler_parity PRIVATE kernels_infra ${_gpu_runtime_target})
 granite_gpu_test(NAME sampler_parity COMMAND sampler_parity --selftest)
 granite_gpu_test(NAME sampler_split_parity COMMAND sampler_parity --split)
 granite_gpu_test(NAME sampler_greedy_parity COMMAND sampler_parity --greedy)
@@ -722,12 +736,12 @@ granite_gpu_test(NAME sampler_parts_parity COMMAND sampler_parity --parts)
 # a pick's log probability and the row's likeliest tokens (row_logprobs) against a double CPU reference
 add_executable(logprobs_parity tests/kernels/logprobs_parity.cpp)
 target_include_directories(logprobs_parity PRIVATE ${_gpu_include_directories})
-target_link_libraries(logprobs_parity PRIVATE kernels ${_gpu_runtime_target})
+target_link_libraries(logprobs_parity PRIVATE kernels_infra ${_gpu_runtime_target})
 granite_gpu_test(NAME logprobs_parity COMMAND logprobs_parity)
 
 add_executable(elementwise_parity tests/kernels/elementwise_parity.cpp)
 target_include_directories(elementwise_parity PRIVATE ${_gpu_include_directories})
-target_link_libraries(elementwise_parity PRIVATE kernels ${_gpu_runtime_target})
+target_link_libraries(elementwise_parity PRIVATE kernels_infra ${_gpu_runtime_target})
 granite_gpu_test(NAME elementwise_parity COMMAND elementwise_parity --selftest)
 
 # working-set lock of a host region (CPU only).
@@ -1092,22 +1106,22 @@ if(BUILD_TESTING)
   granite_cpu_test(NAME nvfp4_format_test COMMAND nvfp4_format_test)
   set_tests_properties(nvfp4_format_test PROPERTIES TIMEOUT 60)
 endif()
-if(BUILD_TESTING)
+if(BUILD_TESTING AND TARGET kernels_legacy_gguf)
   add_executable(iq3s_down_parity tests/kernels/iq3s_down_parity.cpp)
   target_include_directories(iq3s_down_parity PRIVATE ${_gpu_include_directories})
-  target_link_libraries(iq3s_down_parity PRIVATE kernels ggml_quants ${_gpu_runtime_target})
+  target_link_libraries(iq3s_down_parity PRIVATE kernels_legacy_gguf ggml_quants ${_gpu_runtime_target})
   granite_gpu_test(NAME iq3s_down_parity COMMAND iq3s_down_parity)
   add_executable(native_expert_parity tests/kernels/native_expert_parity.cpp)
   target_include_directories(native_expert_parity PRIVATE ${_gpu_include_directories})
-  target_link_libraries(native_expert_parity PRIVATE kernels kernels_cpu artifact ${_gpu_runtime_target})
+  target_link_libraries(native_expert_parity PRIVATE kernels_legacy_gguf kernels_cpu artifact ${_gpu_runtime_target})
   add_executable(native_expert_bench tests/kernels/native_expert_bench.cpp)
   target_include_directories(native_expert_bench PRIVATE ${_gpu_include_directories})
-  target_link_libraries(native_expert_bench PRIVATE kernels kernels_cpu artifact ${_gpu_runtime_target})
+  target_link_libraries(native_expert_bench PRIVATE kernels_legacy_gguf kernels_cpu artifact ${_gpu_runtime_target})
   # IQ1_S and the limited-SwiGLU expert pairs at the DeepSeek geometry, GPU and CPU tiers against a double reference
   add_executable(iq1s_parity tests/kernels/iq1s_parity.cpp)
   target_include_directories(iq1s_parity PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src)
   target_compile_definitions(iq1s_parity PRIVATE GRANITE_IQ1S_GPU)
-  target_link_libraries(iq1s_parity PRIVATE kernels kernels_cpu ${_gpu_runtime_target})
+  target_link_libraries(iq1s_parity PRIVATE kernels_legacy_gguf kernels_cpu ${_gpu_runtime_target})
   granite_gpu_test(NAME iq1s_parity COMMAND iq1s_parity)
   set_tests_properties(iq1s_parity PROPERTIES TIMEOUT 300)
   granite_cpu_test(NAME iq1s_parity_cpu COMMAND iq1s_parity --cpu)

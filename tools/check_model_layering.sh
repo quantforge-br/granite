@@ -45,7 +45,7 @@ fi
 
 # 4. CMake: shared libraries do not link a model library (any model in GRANITE_BUILTIN_MODELS)
 models=$(sed -nE 's/^set\(GRANITE_BUILTIN_MODELS[[:space:]]+([^)]*)\).*/\1/p' cmake/models.cmake | tr ' ' '|')
-hits=$(grep -nE "target_link_libraries\((core|engine|kernels|kernels_cpu|prefill|spec|model|platform|artifact)[[:space:]].*model_(${models})\b" CMakeLists.txt || true)
+hits=$(grep -nE "target_link_libraries\((core|engine|kernels_infra|kernels_legacy_gguf|kernels_cpu|prefill|spec|model|platform|artifact)[[:space:]].*model_(${models})\b" CMakeLists.txt || true)
 if [[ -n "${hits}" ]]; then
   echo "model layering: a shared library links a model library:" >&2
   echo "${hits}" >&2

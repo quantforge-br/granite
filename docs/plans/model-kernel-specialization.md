@@ -24,6 +24,7 @@ Preparar o `granite` para ciclos agressivos de ultra-otimização específicos p
 - `CONTRIBUTING.md` declarava *"Logic exists once. What two models need lives in shared code and takes each model's numbers as parameters"*.
 - `AGENTS.md` determina o oposto para o escopo atual: *"Specialize inference for the exact model, weight quantization and hardware in use"* e *"Do not ... constrain a target's fast path to preserve their compatibility"*.
 - Resolvido na Fase 1: `CONTRIBUTING.md` e `docs/adding-a-model.md` descrevem as duas camadas da seção 3, e `tools/check_model_layering.py` as verifica.
+- Resolvido na Fase 2: os kernels de consumidor único da tabela abaixo (`mistral5`: produto MXFP e plano dos experts; `qwen4exp`: GDN, `i8_gemm`, int8-row) estão em `src/models/<arch>/kernels/`, e a biblioteca `kernels` foi dividida em `kernels_infra` e `kernels_legacy_gguf`. O estado de cada item está no [roadmap](../../ROADMAP.md).
 
 ### 2.2. Mapa real de acoplamento a kernels compartilhados
 

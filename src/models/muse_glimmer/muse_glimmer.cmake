@@ -19,5 +19,5 @@ add_library(model_muse_glimmer STATIC ${_mg}/adapter.cpp ${_mg}/pack.cpp ${_mg}/
   ${_mg}/dflash2.cpp ${_mg}/vision.cpp)
 target_include_directories(model_muse_glimmer PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
   PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
-target_link_libraries(model_muse_glimmer PUBLIC model tokenizer engine_session muse_glimmer_kernels kernels core vision_core ${_gpu_blas_target}
+target_link_libraries(model_muse_glimmer PUBLIC model tokenizer engine_session muse_glimmer_kernels kernels_infra core vision_core ${_gpu_blas_target}
   ${_gpu_runtime_target})
