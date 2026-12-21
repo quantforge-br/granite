@@ -18,6 +18,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <stdexcept>
 #include <string>
 
@@ -111,8 +112,7 @@ constexpr int kTile = 64;                    // positions a block holds in share
 constexpr int kSplits = 64;                  // the blocks a window's rows deal their tiles to
 constexpr int kChunkBlocks = 164;            // the blocks a chunk's launch aims at
 constexpr int kPart = kHeadDim + 4;          // a block's partial of a head: the 128 sums, the largest score, the sum; 16-byte words
-constexpr int kKeyLd = kHeadDim / 2 + 4;     // words between a tile's keys: a product's lanes read 32 banks
-constexpr int kValLd = kTile + 8;            // halves between a tile's value columns, for the same reason
+constexpr int kRowLd = kHeadDim / 2 + 4;     // words between a tile's rows of keys or values: a read's lanes take 32 banks
 constexpr float kNeg = -1e30f;
 constexpr float kScoreLog2 = 0.08838834764831845f * 1.4426950408889634f;   // 128^-1/2 log2(e)
 
@@ -128,10 +128,20 @@ __device__ __forceinline__ void mma_f16(float (&c)[4], const uint32_t (&a)[4], u
 }
 __device__ __forceinline__ uint32_t half2_bits(float lo, float hi) { return f2h(lo) | f2h(hi) << 16; }
 
-// 8 values of a cell's key or value (codes at `part`, its groups' words after them) from value 8 j, as FP16.
-__device__ __forceinline__ uint4 cell8(const uint8_t* part, int j) {
-    const uint32_t cb = reinterpret_cast<const uint32_t*>(part)[j];
-    const uint32_t word = reinterpret_cast<const uint32_t*>(part + kKvCodes)[j >> 2];
+// Two products' operands from shared memory in one read: four 8 x 8 FP16 matrices, lane 8 m + r giving the address of
+// matrix m's row r (16 bytes). Lane 4 g + c takes of each matrix row g's columns 2 c, 2 c + 1 (ROWS4): the two words
+// of a b whose columns are the rows read. Transposed (COLS4) it takes column g's rows 2 c, 2 c + 1: the words of a b
+// whose rows are the rows read. The one read costs a processor half of what the four words read apart do.
+// `bytes` is a literal: the read's address is the lane's one register and that offset.
+#define GRANITE_ROWS4(w, addr, bytes)                                                                          \
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4+" #bytes "];\n"                   \
+                 : "=r"((w)[0]), "=r"((w)[1]), "=r"((w)[2]), "=r"((w)[3]) : "r"(addr))
+#define GRANITE_COLS4(w, addr, bytes)                                                                          \
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4+" #bytes "];\n"             \
+                 : "=r"((w)[0]), "=r"((w)[1]), "=r"((w)[2]), "=r"((w)[3]) : "r"(addr))
+
+// 8 values of a cell's key or value as FP16, from their codes and their group's word.
+__device__ __forceinline__ uint4 cell8(uint32_t cb, uint32_t word) {
     const float sc = h2f(word & 0xffffu), of = h2f(word >> 16);
     uint32_t w[4];
 #pragma unroll
@@ -139,14 +149,24 @@ __device__ __forceinline__ uint4 cell8(const uint8_t* part, int j) {
         w[e] = half2_bits(((float) ((cb >> (8 * e)) & 15u) + of) * sc, ((float) ((cb >> (8 * e + 4)) & 15u) + of) * sc);
     return make_uint4(w[0], w[1], w[2], w[3]);
 }
+// The same of a cell's part (codes at `part`, its groups' words after them) from value 8 j.
+__device__ __forceinline__ uint4 cell8(const uint8_t* part, int j) {
+    return cell8(reinterpret_cast<const uint32_t*>(part)[j], reinterpret_cast<const uint32_t*>(part + kKvCodes)[j >> 2]);
+}
 
 // Block (rows 8 x, split y), a warp a row: the row's query heads are a product's 16 rows. The block walks the tiles of
-// kTile positions whose index is y past a multiple of `splits`, from the first its rows read: the tile's keys go to
-// shared memory as FP16 rows and its values as FP16 columns (a cell's decoded once for the block's rows), then per 16
-// positions each warp takes the scores Q K^T, an online softmax a head (the probabilities rounded to FP16, their sum
-// the rounded ones') and P V into the head's 128 sums, all accumulated in fp32. A position outside a row's range has
-// probability zero, and one outside every row's is staged as zeros. With `part` the block writes each head's
-// {sums, largest score, sum} for the merge; without (one split) the sums over the sum to `out`.
+// kTile positions whose index is y past a multiple of `splits`, from the first its rows read: the tile's keys and
+// values go to shared memory as FP16 rows (a cell's decoded once for the block's rows; a thread asks the card's memory
+// for its four of the keys together, then for its four of the values), then per 16 positions each warp takes the
+// scores Q K^T, an online softmax a head (the probabilities rounded to FP16, their sum the rounded ones') and P V into
+// the head's 128 sums, all accumulated in fp32. A position outside a row's range has probability zero, and one outside
+// every row's is staged as zeros. With `part` the block writes each head's {sums, largest score, sum} for the merge;
+// without (one split) the sums over the sum to `out`.
+//
+// What a block reads from shared memory bounds it before its products do: two products' operands are one read
+// (rows4, cols4), of rows that are the tile's or a tree's nodes'.
+//
+// Positions are 32-bit here: the registers hold the sums.
 //
 // Only `slots` of the splits are launched, block y the split (rot + y) % splits: a window's positions reach a run of
 // tiles, and a split none of them falls in would stage nothing and hand the merge zeros.
@@ -156,34 +176,37 @@ __device__ __forceinline__ uint4 cell8(const uint8_t* part, int j) {
 // values, a node each, and a row takes each position from pos0 to its own from the node its path has there instead of
 // from the tile. A row's sums are then those of a window whose rows are its path.
 template <bool CELLS, bool TREE>
-__global__ void __launch_bounds__(256, CELLS ? 2 : 0) attend_kernel(const float* __restrict__ q, const uint16_t* __restrict__ rk,
-                                                      const uint16_t* __restrict__ rv, int64_t cap,
-                                                      const uint8_t* __restrict__ cells, int64_t stride, int n_head,
-                                                      int64_t pos0, int64_t T, int64_t window, int splits, int slots,
+__global__ void __launch_bounds__(256, 2) attend_kernel(const float* __restrict__ q, const uint16_t* __restrict__ rk,
+                                                      const uint16_t* __restrict__ rv, int cap,
+                                                      const uint8_t* __restrict__ cells, int stride, int n_head,
+                                                      int pos0, int T, int window, int splits, int slots,
                                                       int rot, float* __restrict__ part, float* __restrict__ out,
                                                       const int32_t* __restrict__ tree) {
-    __shared__ __align__(16) uint32_t ks[kTile][kKeyLd];
-    __shared__ __align__(16) uint16_t vt[kHeadDim][kValLd];
-    // a tree's nodes: a row's key as a tile's, its value as the row it is stored as (8 halves more: a lane's four
-    // positions read four nodes' rows, and 32 banks)
-    __shared__ __align__(16) uint32_t nk[TREE ? kRows : 1][kKeyLd];
-    __shared__ __align__(16) uint16_t nv[TREE ? kRows : 1][kHeadDim + 8];
+    __shared__ __align__(16) uint32_t ks[kTile][kRowLd];
+    __shared__ __align__(16) uint32_t vs[kTile][kRowLd];
+    // a tree's nodes: a row's key and value as a tile's
+    __shared__ __align__(16) uint32_t nk[TREE ? kRows : 1][kRowLd];
+    __shared__ __align__(16) uint32_t nv[TREE ? kRows : 1][kRowLd];
+    // a tile's cells as they are stored, kRawWords words of 16 bytes a position: keys then values, or one of them (a
+    // tree's block has the nodes to hold and asks for the values once the keys are decoded)
+    constexpr int kPartWords = (kKvCodes + kKvWords) / 16, kRawWords = TREE ? kPartWords : 2 * kPartWords;
+    __shared__ uint4 raw[CELLS ? kTile * kRawWords : 1];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, c = lane & 3;
-    const int64_t t0 = (int64_t) blockIdx.x * 8, t = t0 + warp, tl = min(t0 + 7, T - 1);
+    const int t0 = (int) blockIdx.x * 8, t = t0 + warp, tl = min(t0 + 7, T - 1);
     const bool live = t < T;
     // the rows' depths past pos0: a window's rows are a path, a tree's say theirs
-    int64_t dt = t, dlo = t0, dhi = tl;
+    int dt = t, dlo = t0, dhi = tl;
     if constexpr (TREE) {
         dt = tree[(live ? t : t0) * kTreeSlots];
         dlo = dhi = tree[t0 * kTreeSlots];
-        for (int64_t u = t0 + 1; u <= tl; ++u) {
-            const int64_t du = tree[u * kTreeSlots];
+        for (int u = t0 + 1; u <= tl; ++u) {
+            const int du = tree[u * kTreeSlots];
             dlo = min(dlo, du);
             dhi = max(dhi, du);
         }
     }
-    const int64_t hi = pos0 + dt + 1, lo = window > 0 ? max((int64_t) 0, hi - window) : 0;
-    const int64_t bhi = pos0 + dhi + 1, blo = window > 0 ? max((int64_t) 0, pos0 + dlo + 1 - window) : 0;
+    const int hi = pos0 + dt + 1, lo = window > 0 ? max(0, hi - window) : 0;
+    const int bhi = pos0 + dhi + 1, blo = window > 0 ? max(0, pos0 + dlo + 1 - window) : 0;
 
     uint32_t qa[kHeadDim / 16][4];
     {
@@ -207,97 +230,130 @@ __global__ void __launch_bounds__(256, CELLS ? 2 : 0) attend_kernel(const float*
 #pragma unroll
     for (int n = 0; n < kHeadDim / 8; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.0f;
 
-    const int64_t first = blo / kTile, split = (rot + (int64_t) blockIdx.y) % splits;
-    for (int64_t tile = first + (split - first % splits + splits) % splits; tile * kTile < bhi; tile += splits) {
-        const int64_t base = tile * kTile;
-        const int64_t ring0 = CELLS ? 0 : base % cap;
+    const int first = blo / kTile, split = (rot + (int) blockIdx.y) % splits;
+    const int tile0 = first + (split - first % splits + splits) % splits;
+    // Asks the card's memory for part `from` (0 keys, 1 values) on of the cells of the tile at `at`, into raw. The
+    // block's rows read none of a position outside their range, and it may be one the cache does not hold.
+    const auto ask = [&](int at, int from) {
+        if constexpr (CELLS) {
+            for (int i = tid; i < kTile * kRawWords; i += 256) {
+                const int p = at + i / kRawWords;
+                if (p < blo || p >= bhi) continue;
+                const uint4* src = reinterpret_cast<const uint4*>(cells + (size_t) p * stride) + from * kPartWords + i % kRawWords;
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
+                             :: "r"((uint32_t) __cvta_generic_to_shared(raw + i)), "l"(src) : "memory");
+            }
+            asm volatile("cp.async.commit_group;" ::: "memory");
+        }
+    };
+    const auto landed = [&] {
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        __syncthreads();
+    };
+    // The thread's four of a tile's keys (kv 0) or values: 16 lanes a position, 8 values each, positions 16 apart. A
+    // cell's are decoded from raw part `in`; a ring's are asked for where they are read.
+    const auto stage = [&](int base, int kv, int in) {
+        const int key = tid >> 4, j = tid & 15;
+        uint32_t (*const rows)[kRowLd] = kv ? vs : ks;
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const int at = key + 16 * u;
+            const int p = base + at;
+            uint4* dst = reinterpret_cast<uint4*>(&rows[at][4 * j]);
+            if (p < blo || p >= bhi) {
+                *dst = make_uint4(0u, 0u, 0u, 0u);
+            } else if constexpr (CELLS) {
+                const uint32_t* cell = reinterpret_cast<const uint32_t*>(raw + at * kRawWords + in * kPartWords);
+                *dst = cell8(cell[j], cell[kKvCodes / 4 + (j >> 2)]);
+            } else {
+                const int r = base % cap + at;
+                const uint4* src = reinterpret_cast<const uint4*>((kv ? rv : rk) + (size_t) (r < cap ? r : r - cap) * kHeadDim) + j;
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
+                             :: "r"((uint32_t) __cvta_generic_to_shared(dst)), "l"(src) : "memory");
+            }
+        }
+    };
+    if (tile0 * kTile < bhi) ask(tile0 * kTile, 0);
+    for (int tile = tile0; tile * kTile < bhi; tile += splits) {
+        const int base = tile * kTile;
         // The tile is staged as it is stored. A tree's rows take the 16s from the one that holds pos0 on with their
         // paths' nodes over the window's own positions.
-        const int own = TREE && base + kTile > pos0 ? (int) (max(pos0 - base, (int64_t) 0) >> 4) : kTile / 16;
-        // keys: 16 lanes a position, 8 values each
-        for (int i = tid; i < kTile * 16; i += 256) {
-            const int key = i >> 4, j = i & 15;
-            const int64_t p = base + key;
-            uint4 w = make_uint4(0u, 0u, 0u, 0u);
-            if (p >= blo && p < bhi) {
-                if constexpr (CELLS) {
-                    w = cell8(cells + (size_t) p * stride, j);
-                } else {
-                    const int64_t r = ring0 + key < cap ? ring0 + key : ring0 + key - cap;
-                    w = reinterpret_cast<const uint4*>(rk + (size_t) r * kHeadDim)[j];
-                }
+        const int own = TREE && base + kTile > pos0 ? max(pos0 - base, 0) >> 4 : kTile / 16;
+        if constexpr (CELLS) {
+            landed();   // the tile's cells, asked for while the tile before was multiplied
+            stage(base, 0, 0);
+            if constexpr (TREE) {
+                __syncthreads();
+                ask(base, 1);
+                landed();
             }
-            *reinterpret_cast<uint4*>(&ks[key][4 * j]) = w;
-        }
-        // values: a lane a position, its 8 values into their columns
-        for (int i = tid; i < kTile * 16; i += 256) {
-            const int j = i >> 6, key = i & 63;
-            const int64_t p = base + key;
-            uint4 w = make_uint4(0u, 0u, 0u, 0u);
-            if (p >= blo && p < bhi) {
-                if constexpr (CELLS) {
-                    w = cell8(cells + (size_t) p * stride + kKvCodes + kKvWords, j);
-                } else {
-                    const int64_t r = ring0 + key < cap ? ring0 + key : ring0 + key - cap;
-                    w = reinterpret_cast<const uint4*>(rv + (size_t) r * kHeadDim)[j];
-                }
-            }
-            const uint32_t ws[4] = {w.x, w.y, w.z, w.w};
-#pragma unroll
-            for (int e = 0; e < 4; ++e) {
-                vt[8 * j + 2 * e][key] = (uint16_t) (ws[e] & 0xffffu);
-                vt[8 * j + 2 * e + 1][key] = (uint16_t) (ws[e] >> 16);
-            }
+            stage(base, 1, TREE ? 0 : 1);
+        } else {
+            stage(base, 0, 0);
+            stage(base, 1, 0);
+            asm volatile("cp.async.commit_group;" ::: "memory");
         }
         if constexpr (TREE) {
             // the window's nodes, 16 lanes a node: row u's key and value are at pos0 + u
             if (own < kTile / 16)
                 for (int i = tid; i < (int) T * 16; i += 256) {
                     const int u = i >> 4, j = i & 15;
-                    const int64_t at = pos0 + u;
+                    const int at = pos0 + u;
                     uint4 wk, wv;
                     if constexpr (CELLS) {
                         wk = cell8(cells + (size_t) at * stride, j);
                         wv = cell8(cells + (size_t) at * stride + kKvCodes + kKvWords, j);
                     } else {
-                        const int64_t r = at % cap;
+                        const int r = at % cap;
                         wk = reinterpret_cast<const uint4*>(rk + (size_t) r * kHeadDim)[j];
                         wv = reinterpret_cast<const uint4*>(rv + (size_t) r * kHeadDim)[j];
                     }
                     *reinterpret_cast<uint4*>(&nk[u][4 * j]) = wk;
-                    *reinterpret_cast<uint4*>(&nv[u][8 * j]) = wv;
+                    *reinterpret_cast<uint4*>(&nv[u][4 * j]) = wv;
                 }
         }
-        __syncthreads();
+        landed();
+        if (tile + splits < (bhi + kTile - 1) / kTile) ask((tile + splits) * kTile, 0);   // lands while this tile is multiplied
         if (live) {
             for (int sub = 0; sub < kTile / 16; ++sub) {
-                const int64_t sb = base + 16 * sub;
+                const int sb = base + 16 * sub;
                 if (sb >= hi || sb + 16 <= lo) continue;
                 float s0[4] = {0.0f, 0.0f, 0.0f, 0.0f}, s1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-                const uint32_t* k0 = ks[16 * sub + g];
-                const uint32_t* k1 = ks[16 * sub + 8 + g];
-                // a tree's row from pos0 to its own position: the node its path has there
-                const bool path = TREE && sub >= own;
-                const int32_t* tab = nullptr;
+                // The lane's rows of the 16 positions' keys and values: for the scores row r of the first 8 positions
+                // (lanes 0 to 15) and of the last (16 on), a lane's 8 values and the next 8 lanes' 8 after them; for the
+                // sums row r of the first 8 positions and of the last by turns of 8 lanes, the later 16 lanes 8 values
+                // on. A tree's row from pos0 to its own position reads the node its path has there.
+                const int r = lane & 7, m = lane >> 3;
+                const int at_k = 16 * sub + r + 8 * (m >> 1), at_v = 16 * sub + r + 8 * (m & 1);
+                const uint32_t* row_k = ks[at_k];
+                const uint32_t* row_v = vs[at_v];
                 if constexpr (TREE) {
-                    tab = tree + t * kTreeSlots;
-                    if (path) {
-                        const int64_t p0 = sb + g, p1 = sb + 8 + g;
-                        if (p0 >= pos0 && p0 < hi) k0 = nk[tab[1 + (p0 - pos0)]];
-                        if (p1 >= pos0 && p1 < hi) k1 = nk[tab[1 + (p1 - pos0)]];
+                    if (sub >= own) {
+                        const int32_t* tab = tree + t * kTreeSlots;
+                        const int pk = base + at_k, pv = base + at_v;
+                        if (pk >= pos0 && pk < hi) row_k = nk[tab[1 + (pk - pos0)]];
+                        if (pv >= pos0 && pv < hi) row_v = nv[tab[1 + (pv - pos0)]];
                     }
                 }
-#pragma unroll
-                for (int s = 0; s < kHeadDim / 16; ++s) {
-                    mma_f16(s0, qa[s], k0[8 * s + c], k0[8 * s + 4 + c]);
-                    mma_f16(s1, qa[s], k1[8 * s + c], k1[8 * s + 4 + c]);
-                }
+                const uint32_t ka = (uint32_t) __cvta_generic_to_shared(row_k + 4 * (m & 1));
+                const uint32_t va = (uint32_t) __cvta_generic_to_shared(row_v + 4 * (m >> 1));
+                // step s: the 16 values from 16 s of both halves of the 16 positions
+#define GRANITE_SCORES(s)                                                                                      \
+    {                                                                                                          \
+        uint32_t kb[4];                                                                                        \
+        GRANITE_ROWS4(kb, ka, 32 * s);                                                                         \
+        mma_f16(s0, qa[s], kb[0], kb[1]);                                                                      \
+        mma_f16(s1, qa[s], kb[2], kb[3]);                                                                      \
+    }
+                GRANITE_SCORES(0) GRANITE_SCORES(1) GRANITE_SCORES(2) GRANITE_SCORES(3)
+                GRANITE_SCORES(4) GRANITE_SCORES(5) GRANITE_SCORES(6) GRANITE_SCORES(7)
+#undef GRANITE_SCORES
                 // the lane's positions 2 c, 2 c + 1, 8 + 2 c, 9 + 2 c of the 16: head g's scores, then head g + 8's
                 float x[8] = {s0[0], s0[1], s1[0], s1[1], s0[2], s0[3], s1[2], s1[3]};
                 if (sb < lo || sb + 16 > hi) {
 #pragma unroll
                     for (int e = 0; e < 4; ++e) {
-                        const int64_t p = sb + 2 * c + (e & 1) + (e & 2) * 4;
+                        const int p = sb + 2 * c + (e & 1) + (e & 2) * 4;
                         if (p < lo || p >= hi) x[e] = x[e + 4] = -INFINITY;
                     }
                 }
@@ -329,33 +385,20 @@ __global__ void __launch_bounds__(256, CELLS ? 2 : 0) attend_kernel(const float*
                 }
                 const uint32_t pa[4] = {*reinterpret_cast<const uint32_t*>(&p00), *reinterpret_cast<const uint32_t*>(&p10),
                                         *reinterpret_cast<const uint32_t*>(&p01), *reinterpret_cast<const uint32_t*>(&p11)};
-                if (path) {
-                    // the lane's four positions (2 c, 2 c + 1 and those 8 on), each from the tile's column or from a
-                    // node's row: value 8 n + g is `step` halves on from value g
-                    const uint16_t* vp[4];
-                    int step[4];
-#pragma unroll
-                    for (int e = 0; e < 4; ++e) {
-                        const int q = 16 * sub + 2 * c + (e & 1) + (e & 2) * 4;
-                        const int64_t p = base + q;
-                        const bool node = p >= pos0 && p < hi;
-                        vp[e] = node ? &nv[tab[1 + (node ? p - pos0 : 0)]][g] : &vt[g][q];
-                        step[e] = node ? 8 : 8 * kValLd;
-                    }
-#pragma unroll
-                    for (int n = 0; n < kHeadDim / 8; ++n)
-                        mma_f16(acc[n], pa, (uint32_t) vp[0][n * step[0]] | (uint32_t) vp[1][n * step[1]] << 16,
-                                (uint32_t) vp[2][n * step[2]] | (uint32_t) vp[3][n * step[3]] << 16);
-                } else {
-#pragma unroll
-                    for (int n = 0; n < kHeadDim / 8; ++n) {
-                        const uint32_t* vr = reinterpret_cast<const uint32_t*>(vt[8 * n + g]);
-                        mma_f16(acc[n], pa, vr[8 * sub + c], vr[8 * sub + 4 + c]);
-                    }
-                }
+                // pair i: the sums of the 16 values from 16 i
+#define GRANITE_SUMS(i)                                                                                        \
+    {                                                                                                          \
+        uint32_t vb[4];                                                                                        \
+        GRANITE_COLS4(vb, va, 32 * i);                                                                         \
+        mma_f16(acc[2 * i], pa, vb[0], vb[1]);                                                                 \
+        mma_f16(acc[2 * i + 1], pa, vb[2], vb[3]);                                                             \
+    }
+                GRANITE_SUMS(0) GRANITE_SUMS(1) GRANITE_SUMS(2) GRANITE_SUMS(3)
+                GRANITE_SUMS(4) GRANITE_SUMS(5) GRANITE_SUMS(6) GRANITE_SUMS(7)
+#undef GRANITE_SUMS
             }
         }
-        __syncthreads();
+        if constexpr (!CELLS) __syncthreads();   // a cell's block meets where its next tile has landed
     }
     l0 += __shfl_xor_sync(0xffffffffu, l0, 1);
     l1 += __shfl_xor_sync(0xffffffffu, l1, 1);
@@ -473,6 +516,8 @@ template <bool CELLS>
 void attend(const float* q, const WindowCache* ring, const CellCache* cells, int n_head, int64_t pos0, int64_t T,
             int64_t window, float* scratch, float* out, cudaStream_t s, const char* what, const int32_t* tree) {
     const int splits = attn_splits(T);
+    need(pos0 + T + kTile < INT32_MAX && window < INT32_MAX && (!ring || ring->cap < INT32_MAX) && (!cells || cells->stride < INT32_MAX),
+         what);
     float* part = splits > 1 ? scratch : nullptr;
     need(!part || (reinterpret_cast<uintptr_t>(part) & 15) == 0, what);
     // a window's rows reach the tiles from the first row's first position to the last row's own: where those are fewer
@@ -487,9 +532,9 @@ void attend(const float* q, const WindowCache* ring, const CellCache* cells, int
     }
     const dim3 grid((unsigned) ((T + 7) / 8), (unsigned) slots);
     const auto launch = [&](auto kernel) {
-        kernel<<<grid, 256, 0, s>>>(q, ring ? ring->k : nullptr, ring ? ring->v : nullptr, ring ? ring->cap : 1,
-                                    cells ? cells->cells : nullptr, cells ? cells->stride : 0, n_head, pos0, T, window, splits, slots,
-                                    rot, part, out, tree);
+        kernel<<<grid, 256, 0, s>>>(q, ring ? ring->k : nullptr, ring ? ring->v : nullptr, ring ? (int) ring->cap : 1,
+                                    cells ? cells->cells : nullptr, cells ? (int) cells->stride : 0, n_head, (int) pos0, (int) T,
+                                    (int) window, splits, slots, rot, part, out, tree);
     };
     if (tree) launch(attend_kernel<CELLS, true>);
     else launch(attend_kernel<CELLS, false>);
@@ -532,7 +577,8 @@ void window_attn(const float* q, const WindowCache& c, int n_head, int64_t pos0,
 void cell_attn(const float* q, const CellCache& c, int n_head, int64_t pos0, int64_t T, float* scratch, float* out,
                void* stream, const int32_t* tree) {
     if (T <= 0) return;
-    need(n_head > 0 && n_head <= 16 && pos0 >= 0 && c.cells && c.stride >= kKvCell && scratch && (!tree || T <= kRows),
+    need(n_head > 0 && n_head <= 16 && pos0 >= 0 && c.cells && c.stride >= kKvCell && c.stride % 16 == 0 &&
+             (uintptr_t) c.cells % 16 == 0 && scratch && (!tree || T <= kRows),
          "cell_attn");
     attend<true>(q, nullptr, &c, n_head, pos0, T, 0, scratch, out, (cudaStream_t) stream, "cell_attn", tree);
 }
