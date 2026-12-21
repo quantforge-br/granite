@@ -281,17 +281,20 @@ class Vision(Tmp):
             modelfile.model_config(modelfile.ModelSpec(path, vision="dynamic"), str(self.engine_bin))
 
     def test_an_encoder_only_in_the_engine_takes_dynamic_alone(self):
-        # Muse Glimmer's tower is a vision/mmproj section only its engine encoder reads
+        # Muse Glimmer's tower is Meta's mmproj (or a vision/mmproj section), which only its engine encoder reads
         (self.engine_bin.parent / "granite-vision").write_text("")
-        path = self.build(vision=True, meta=self.arch_meta("muse_glimmer"))
-        self.assertEqual(modelfile.model_config(modelfile.ModelSpec(path, vision="dynamic"), str(self.engine_bin))["args"],
-                         ["--model", path, "--vision"])
-        for mode in ("cpu", "0"):
-            with self.assertRaisesRegex(ValueError, f"--vision dynamic, not {mode}"):
-                modelfile.model_config(modelfile.ModelSpec(path, vision=mode), str(self.engine_bin))
-        path = self.build(meta=self.arch_meta("muse_glimmer"))          # a pack written before the tower was kept
+        path = self.build(meta=self.arch_meta("muse_glimmer"))          # the pack: text weights only
         with self.assertRaisesRegex(ValueError, "no image encoder .*--mmproj FILE gives one"):
             modelfile.model_config(modelfile.ModelSpec(path, vision="dynamic"), str(self.engine_bin))
+        words = ("--mmproj", "/m/mmproj-Muse-Glimmer-1.5-30B-INT4.gguf")
+        self.assertEqual(modelfile.model_config(modelfile.ModelSpec(path, vision="dynamic", engine_words=words),
+                                                str(self.engine_bin))["args"], ["--model", path, *words, "--vision"])
+        for mode in ("cpu", "0"):
+            with self.assertRaisesRegex(ValueError, f"--vision dynamic, not {mode}"):
+                modelfile.model_config(modelfile.ModelSpec(path, vision=mode, engine_words=words), str(self.engine_bin))
+        path = self.build(vision=True, meta=self.arch_meta("muse_glimmer"))   # a section of the same projector
+        self.assertEqual(modelfile.model_config(modelfile.ModelSpec(path, vision="dynamic"), str(self.engine_bin))["args"],
+                         ["--model", path, "--vision"])
 
     def test_error_when_the_sidecar_is_missing(self):
         path = self.build(vision=True)
