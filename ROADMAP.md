@@ -50,13 +50,13 @@ extensão Python.
 - Docs no mesmo change: guia do modelo (seção de memória), linha `--kv` de `docs/models/index.md` e
   `docs/configuration/index.md`, `docs/configuration/models.md` e o help da CLI.
 - Infraestrutura comum (alocação pinned, mapa de páginas, bancos CLOCK) só vai para `src/` se dois modelos usarem a
-  mesma forma. Os kernels quentes ficam em `src/models/<arch>/kernels/` ([plano](PLAN_OTIMIZACAO_MODELOS_E_KERNELS.md)).
+  mesma forma. Os kernels quentes ficam em `src/models/<arch>/kernels/` ([plano](docs/plans/model-kernel-specialization.md)).
 
 ## Kernels especializados por modelo e quantização
 
 Objetivo: cada modelo mantido dono do seu caminho quente, para otimizar por modelo + quantização sem mudar bits ou
 desempenho de outra arquitetura. Diagnóstico completo e mapa de acoplamento em
-[PLAN_OTIMIZACAO_MODELOS_E_KERNELS.md](PLAN_OTIMIZACAO_MODELOS_E_KERNELS.md).
+[docs/plans/model-kernel-specialization.md](docs/plans/model-kernel-specialization.md).
 
 Fronteira de duas camadas:
 
