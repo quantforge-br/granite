@@ -148,7 +148,7 @@ By Ian Ranson and the Infernix contributors.
 
 The int8 prompt-attention kernel adapts ideas and code from Infernix (src/ops/qsa/qsa_prompt.cu): the
 per-warp 16-cell tiles with one merge, the k-step query ordering, and the exact int8 widening to FP16.
-The chunked gated delta rule in src/kernels/cuda/gdn_prompt.cu adapts the Infernix chunked formulation
+The chunked gated delta rule in src/models/qwen4exp/kernels/gdn_prompt.cu adapts the Infernix chunked formulation
 (src/ops/linear_attention/gated_delta_net/chunked/).
 The GDN a/b projection with fused gating in src/kernels/cuda/dense_ops.cu (gdn_gating_proj) adapts Infernix's
 bf16_gdn_gating_proj_gemm_mma (src/ops/gdn_gating_proj/bf16/bf16_gdn_gating_proj_gemm_mma.cuh, bf16_gdn_gating_proj_kernels.cu):
@@ -386,7 +386,7 @@ The int8 W8A8 prompt GEMM in src/models/qwen4exp/kernels/i8_gemm.cu adapts ninfe
 (src/ops/linear/kernels/fp8/fp8_a8_tma_mma.cuh, fp8_a8_mma_common.cuh, fp8_schedule.cuh) to the int8 tensor cores, here
 with cp.async stages in place of TMA. Licensed under the Apache License, Version 2.0, reproduced above.
 
-The GDN prompt recurrence in src/kernels/cuda/gdn_prompt.cu (gdn_chunk_kernel, pick_stripe) adapts ninfer's
+The GDN prompt recurrence in src/models/qwen4exp/kernels/gdn_prompt.cu (gdn_chunk_kernel, pick_stripe) adapts ninfer's
 src/ops/linear_attention/gated_delta_net/recurrence/rtx5090/chunk_recurrence.cuh (the producer warp and mbarrier
 ring, the warp-local state with movmatrix transposes) and recurrence/rtx5090/plan.cpp (the stripe-width cost model),
 and its per key head prepare follows recurrence/rtx5090/chunk_prepare.cuh. Licensed under the Apache License,
