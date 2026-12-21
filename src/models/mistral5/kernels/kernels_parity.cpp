@@ -1470,6 +1470,28 @@ void test_experts() {
         }
         std::printf("expert_rows K=%d: max abs %.8g, relative to peak %.8g\n", NF, worst, worst / scale);
         expect(worst < 2e-3 * scale, "expert_rows against the host");
+        // blobs off the 16-byte and the 4-byte boundaries: the bits of the aligned ones
+        bool placed = true;
+        for (const size_t shift : {(size_t) 4, (size_t) 2}) {
+            std::vector<unsigned long long> moved;
+            std::vector<uint8_t*> held;
+            for (const auto& b : blob) {
+                std::vector<uint8_t> room(bytes + 16);
+                std::memcpy(room.data() + shift, b.data(), bytes);
+                held.push_back(dev(room));
+                moved.push_back((unsigned long long) (held.back() + shift));
+            }
+            ExpertRun r2 = run;
+            r2.ptr = dev(moved);
+            float* d_moved = zeros<float>((size_t) entries * NE);
+            expert_rows(r2, d_x, d_hid, d_moved, nullptr);
+            cudaDeviceSynchronize();
+            placed = placed && host(d_moved, (size_t) entries * NE) == out;
+            for (uint8_t* q : held) cudaFree(q);
+            cudaFree(const_cast<unsigned long long*>(r2.ptr));
+            cudaFree(d_moved);
+        }
+        expect(placed, "expert_rows: blobs off the 16-byte and 4-byte boundaries have the aligned bits");
         // an entry alone: the bits it has in its group, at any place of a pass
         bool alone = true;
         for (const int e : {0, 2, 3, 11, 12, 20, 43, 44, 45, 76, 77, 84}) {

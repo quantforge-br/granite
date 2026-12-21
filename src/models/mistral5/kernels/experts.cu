@@ -61,6 +61,14 @@ __device__ __forceinline__ void mma_f16_k16(float (&d)[4], const uint32_t (&a)[4
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "f"(c[0]), "f"(c[1]), "f"(c[2]), "f"(c[3]));
 }
 
+// 16 bytes of global memory into shared memory, past the thread's registers; copies_wait() before they are read.
+__device__ __forceinline__ void copy16(void* shared, const void* global) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" :: "r"((unsigned) __cvta_generic_to_shared(shared)), "l"(global) : "memory");
+}
+__device__ __forceinline__ void copies_wait() {
+    asm volatile("cp.async.commit_group;\ncp.async.wait_group 0;\n" ::: "memory");
+}
+
 // A signed FP16 quad: the four sign bits of codebook word w (0..7) of a 32-value group, from its 7 sign bits and their
 // parity.
 __device__ __forceinline__ uint2 signed_quad(uint2 q, uint32_t aux, int w) {
@@ -81,7 +89,8 @@ __device__ __forceinline__ void quads(const uint8_t* blk, int sb, int t, const u
 }
 
 // Grid (blocks of 16 rows, groups): rows [16 blockIdx.x, + 16) of each of the block's groups' matrices at `w_off` in
-// their blobs (NB 256-value blocks a row), copied whole into shared memory (its lanes' reads of the blob side by side),
+// their blobs (NB 256-value blocks a row), copied whole into shared memory (its lanes' reads of the blob side by side;
+// asynchronous copies when the rows start on a 16-byte boundary, which leave the processor's issue slots to the decode),
 // against the group's entries' activations, up to 8 kTiles entries a pass.
 // UP: an entry's activations are row ent[e] of x and its values go through the squared ReLU into y as FP16,
 // [entries][rows]; else they are row e of x and its values go to row ent[e] of y, fp32 [.][rows].
@@ -107,7 +116,10 @@ __global__ void __launch_bounds__(32 * NB) expert_rows_kernel(const unsigned lon
     const uint8_t* wb = wa + 8 * kRowBytes;
     for (int gi = blockIdx.y; gi < ng; gi += gridDim.y) {
         const uint8_t* w = reinterpret_cast<const uint8_t*>(grp_ptr[gi]) + w_off + (size_t) row0 * kRowBytes;
-        if (((size_t) w & 3) == 0) {
+        if (((size_t) w & 15) == 0) {
+            for (int i = tid; i < kImage / 16; i += 32 * NB) copy16(s_rows + 16 * i, w + 16 * i);
+            copies_wait();
+        } else if (((size_t) w & 3) == 0) {
             for (int i = tid; i < kImage / 4; i += 32 * NB)
                 reinterpret_cast<uint32_t*>(s_rows)[i] = __ldg(reinterpret_cast<const uint32_t*>(w) + i);
         } else {
