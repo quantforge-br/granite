@@ -21,8 +21,9 @@ Preparar o `granite` para ciclos agressivos de ultra-otimização específicos p
 
 ### 2.1. Conflito de política entre documentos
 
-- `CONTRIBUTING.md` ainda declara *"Logic exists once. What two models need lives in shared code and takes each model's numbers as parameters"* e refere-se ao projeto no singular (*"keep its model fast"*).
+- `CONTRIBUTING.md` declarava *"Logic exists once. What two models need lives in shared code and takes each model's numbers as parameters"*.
 - `AGENTS.md` determina o oposto para o escopo atual: *"Specialize inference for the exact model, weight quantization and hardware in use"* e *"Do not ... constrain a target's fast path to preserve their compatibility"*.
+- Resolvido na Fase 1: `CONTRIBUTING.md` e `docs/adding-a-model.md` descrevem as duas camadas da seção 3, e `tools/check_model_layering.py` as verifica.
 
 ### 2.2. Mapa real de acoplamento a kernels compartilhados
 
@@ -171,3 +172,6 @@ Toda mudança nas Fases 2 e 3 segue as regras de `CONTRIBUTING.md`:
 | `docs/models/mistral5.md` | Não documentava visão (`--vision dynamic`) nem `reasoning_effort`. | **Corrigido** |
 | `docs/model-file.md` | Introdução citava apenas Inkling 2 Mini / DSpark. | **Corrigido** |
 | `CMakeLists.txt` | Comentários nas linhas 1 e 79 contradiziam `cmake/models.cmake`. | **Corrigido** |
+| `CONTRIBUTING.md` | Declarava "Logic exists once", o oposto do `AGENTS.md`. | **Corrigido** |
+| `docs/adding-a-model.md` | Mandava os kernels para `src/kernels/`. | **Corrigido** |
+| `docs/precision/` | Sem página para `mistral5` e `muse_glimmer`. | **Corrigido** |

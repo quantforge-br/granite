@@ -75,17 +75,18 @@ Fronteira de duas camadas:
 - [x] Docs alinhadas ao escopo mantido: `README.md`, `docs/models/index.md`, `docs/building.md`,
   `docs/configuration/*`, `docs/running.md`, `docs/models/mistral5.md`, `docs/model-file.md`,
   `docs/precision/index.md`.
-- [ ] `docs/precision/mistral5.md` e `docs/precision/muse_glimmer.md` no formato de `docs/precision/qwen4exp.md`.
-- [ ] `CONTRIBUTING.md`: trocar "Logic exists once" pela fronteira Camada A / Camada B, alinhada ao `AGENTS.md`.
-- [ ] `docs/adding-a-model.md`: novos modelos seguem o padrão `muse_glimmer`, sem formatos ou caminhos quentes em
+- [x] `docs/precision/mistral5.md` e `docs/precision/muse_glimmer.md` no formato de `docs/precision/qwen4exp.md`.
+- [x] `CONTRIBUTING.md`: trocar "Logic exists once" pela fronteira Camada A / Camada B, alinhada ao `AGENTS.md`.
+- [x] `docs/adding-a-model.md`: novos modelos seguem o padrão `muse_glimmer`, sem formatos ou caminhos quentes em
   `src/kernels/cuda/`.
 - [x] `CMakeLists.txt`: comentários da linha 1 e do `include(cmake/models.cmake)` alinhados ao default real
-  (`inkling2`).
+  (`maintained`).
 - [x] `cmake/models.cmake`: preset `maintained` (`qwen4exp;mistral5;muse_glimmer`) como default; `all` continua
   construindo os quatro modelos.
-- [ ] `tools/check_model_layering.py`: incluir `mistral5` e `muse_glimmer` em `NAMES` e `WIDTHS`, e uma allowlist
+- [x] `tools/check_model_layering.py`: incluir `mistral5` e `muse_glimmer` em `NAMES` e `WIDTHS`, e uma allowlist
   dos headers compartilhados que impeça `muse_glimmer`, `mistral5` (após a Fase 2) e `qwen4exp` (após a Fase 3) de
-  voltar a incluir `iq_kernels.hpp`, `native_mmvq.hpp` ou `moe_mmq.hpp`.
+  voltar a incluir `iq_kernels.hpp`, `native_mmvq.hpp` ou `moe_mmq.hpp`. `SHARED_KERNEL_HEADERS` é a Camada A;
+  `OTHER_KERNEL_HEADERS` lista o que `mistral5` e `qwen4exp` ainda incluem fora dela e só pode encolher.
 
 Saída: `tools/check_model_layering.sh`, `tools/check_cu_includes.sh` e
 `python3 -m unittest discover -s serve/tests -t .` verdes; nenhum arquivo em `docs/` acima de 300 linhas.
@@ -96,6 +97,9 @@ Saída: `tools/check_model_layering.sh`, `tools/check_cu_includes.sh` e
   `src/kernels/cuda/expert_plan.cu` para `src/models/mistral5/kernels/`, com seus testes de paridade. `mx_mma.cuh`
   fica compartilhado, ou vai para `mistral5` se nenhum outro modelo usar MXFP.
 - [ ] `mistral5`: tirar `native_gateless` (`iq_kernels.hpp`, fallback MXFP4) do caminho quente do pack `IQ3_XXS`.
+- [ ] `mistral5`: a sessão chama `router_select` (`src/kernels/cuda/router.cu`) e inclui `bf16_gemv.hpp` sem usar
+  nada dele. Dar ao modelo o seu roteador (como `qwen4exp/kernels/native_router.cu`) ou manter `router` em
+  `kernels_infra`, e remover o include morto.
 - [ ] `qwen4exp`: mover `src/kernels/cuda/gdn_window.cu` e `gdn_prompt.cu` para `src/models/qwen4exp/kernels/`, e
   resolver a cópia divergente de `gdn_commit.cu` que ainda existe em `src/kernels/cuda/`.
 - [ ] `qwen4exp`: mover `src/prefill/i8_gemm.cu` (e o target `i8_gemm`) para `src/models/qwen4exp/kernels/`.
@@ -106,7 +110,8 @@ Saída: `tools/check_model_layering.sh`, `tools/check_cu_includes.sh` e
   `native_bf16`, `nvfp4_planes`, `router`), linkada só por `inkling2` e, até a Fase 3, `qwen4exp`.
 
 Saída: paridade bit a bit preservada (`tools/greedy_identity.py` e todos os `*_parity` na GPU); os builds de
-`muse_glimmer` e `mistral5` não compilam mais `iq_kernels.cu` nem `native_mmvq.cu`.
+`muse_glimmer` e `mistral5` não compilam mais `iq_kernels.cu` nem `native_mmvq.cu`; `OTHER_KERNEL_HEADERS` sem entrada
+para `mistral5` e sem os headers `gdn_*` e `i8_gemm.hpp` em `qwen4exp`.
 
 ### Fase 3: especialização por modelo
 
