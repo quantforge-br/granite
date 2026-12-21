@@ -1,9 +1,44 @@
 #include "help.hpp"
 
 #include "granite/log.hpp"
+#include "granite/model/adapter.hpp"
 #include "granite/program/options.hpp"
 
+#include <string>
+#include <vector>
+
 namespace granite::program::cli {
+namespace {
+
+// Which of --vision, --mmproj and --vision-external each model of this build takes (ModelAdapter::image_input),
+// wrapped under the options' text column.
+std::string image_flags_by_model() {
+    std::vector<std::string> words = {"Of", "these", "three,", "each", "model", "of", "this", "build", "takes:"};
+    const std::vector<std::string> names = model::adapter_names();
+    for (size_t i = 0; i < names.size(); ++i) {
+        const model::ModelAdapter::ImageInput in = model::find_adapter(names[i])->image_input();
+        std::vector<std::string> flags;
+        if (in.encoder) flags.push_back("--vision");
+        if (in.projector_file) flags.push_back("--mmproj");
+        if (in.rows) flags.push_back("--vision-external");
+        if (flags.empty()) flags.push_back("none");
+        words.push_back(names[i]);
+        for (size_t f = 0; f < flags.size(); ++f)
+            words.push_back(flags[f] + (f + 1 < flags.size() ? "," : i + 1 < names.size() ? ";" : ""));
+    }
+    const std::string indent(23, ' ');
+    std::string text, line = indent;
+    for (const std::string& w : words) {
+        if (line.size() > indent.size() && line.size() + 1 + w.size() > 101) {
+            text += line + "\n";
+            line = indent;
+        }
+        line += (line.size() > indent.size() ? " " : "") + w;
+    }
+    return text + line + "\n";
+}
+
+}  // namespace
 
 void usage() {
     granite::log::raw("granite serve --config FILE [--python PY] [server args...]\n"
@@ -23,7 +58,9 @@ void usage() {
                  "                       instead of the engine's own for the model\n"
                  "  --tokens LIST        the prompt as comma-separated token IDS (required)\n"
                  "  --tokens-file PATH   pretokenized prompt, commas or whitespace (alternative to --tokens)\n"
-                 "  --kv fp16|fp8|int8   attention cache storage. Qwen4: int8 (default) or basinkv (INT8 in pinned RAM)\n"
+                 "  --kv FORMAT          attention cache storage: fp16, fp8, int8 or basinkv (INT8 in pinned RAM);\n"
+                 "                       which forms and which default are the model's (docs/models); a model whose\n"
+                 "                       cache has one trained form refuses the flag\n"
                  "  --serve              stay resident and take requests on stdin (the server's mode)\n"
                  "  --gpu A,B,..|auto    the GPUs to use, as nvidia-smi numbers them (within CUDA_VISIBLE_DEVICES when\n"
                  "                       set): exactly these, the first the main card; a second card runs tensor\n"
@@ -35,13 +72,18 @@ void usage() {
                  "                       long (default 2048, 0 = never)\n"
                  "  --max-new N          tokens to generate (default 16)\n"
                  "  --max-context N      KV/state capacity (default %lld)\n"
-                 "  --vision             --serve takes images, encoded in this process (it reads the model file's\n"
-                 "                       vision/mmproj in place): ENC requests borrow the encoder's region from the\n"
-                 "                       experts and give it back\n"
+                 "  --vision             --serve takes images, encoded in this process by the model's own encoder: one\n"
+                 "                       that reads a projector GGUF (the model file's vision/mmproj or --mmproj, in\n"
+                 "                       place) borrows its region from the experts for each ENC request and gives it\n"
+                 "                       back; one whose weights the pack carries keeps them in pinned RAM and its\n"
+                 "                       region on the main card.  A model with no encoder in the engine refuses it\n"
                  "  --mmproj FILE        the vision projector GGUF for --vision instead of the model file's (the\n"
-                 "                       mmproj of llama.cpp's GGUF releases of the model)\n"
+                 "                       mmproj of llama.cpp's GGUF releases of the model); a model whose encoder\n"
+                 "                       reads no projector file refuses it\n"
                  "  --vision-external    --serve takes images whose embeddings come from granite-vision --model FILE\n"
-                 "                       (GENI requests)\n"
+                 "                       (GENI requests; the server's --vision cpu or a GPU number); a model that\n"
+                 "                       takes no images refuses it\n"
+                 "%s"
                  "  --prompt-cache N     --serve: keep N conversation checkpoints between requests (default 6;\n"
                  "                       0 = read every prompt from the start)\n"
                  "  --conversation-cache-mib N  --serve: RAM budget for parked conversations (default 0 = off)\n"
@@ -62,7 +104,7 @@ void usage() {
                  "  --spec N             speculative decoding: verify windows of at most N tokens (the last accepted\n"
                  "                       token plus up to N-1 drafts, sized per window by the drafts' joint chance\n"
                  "                       of acceptance against a threshold adapted per request); 0 or 1 = no\n"
-                 "                       speculation (default: the drafter decides, 8 with a DSpark drafter;\n"
+                 "                       speculation (default: the window the drafter names, 8 with most drafters;\n"
                  "                       0 without a drafter)\n"
                  "  --grammar on|off     --serve: enforce a request's \"grammar\" (tool-call, JSON-schema or JSON-object\n"
                  "                       grammar) on the sampled tokens; the vocabulary comes from the pack.  Default off\n"
@@ -83,7 +125,8 @@ void usage() {
                  "  --pool-affinity MODE Which cores size the worker pool (workers are not pinned): all (one\n"
                  "                       worker per physical core), auto (hybrid CPUs: the P-cores minus the\n"
                  "                       host's, plus half the E-cores) or p-cores (the P-cores minus the host's).\n"
-                 "                       Auto when not set.\n", (long long) granite::program::kDefaultContext);
+                 "                       Auto when not set.\n", (long long) granite::program::kDefaultContext,
+                 image_flags_by_model().c_str());
 }
 
 }  // namespace granite::program::cli

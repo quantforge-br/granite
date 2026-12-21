@@ -379,6 +379,13 @@ public:
         (void) o; (void) main_gbps; (void) peer_gbps;
         return false;
     }
+    /// What the model does with pictures. A start with a picture flag the model has no use for stops (program/cli).
+    struct ImageInput {
+        bool rows = false;            ///< it reads a picture's embedding rows (--vision-external: granite-vision's)
+        bool encoder = false;         ///< it encodes pictures in the engine (--vision)
+        bool projector_file = false;  ///< that encoder reads its projector from --mmproj
+    };
+    virtual ImageInput image_input() const { return {}; }
     virtual TokenNames token_names() const = 0;
     /// The pre-tokenizer's name in the pack's tokenizer.json and its rule. `ignore_merges`: a piece that is itself a
     /// vocabulary entry is that token, not merged from its bytes (Hugging Face BPE's ignore_merges; llama.cpp ties it to

@@ -292,7 +292,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     staged_ = {};
     check(cudaSetDevice(cards[0].id));
     if (req.vision) {
-        if (!g.vision || !req.mmproj.empty()) return fail("vision requires the embedded Pixtral encoder");
+        if (!g.vision) return fail("vision requires the embedded Pixtral encoder");
         struct File {
             int fd;
             ~File(){ if(fd>=0) platform::close_fd(fd); }
