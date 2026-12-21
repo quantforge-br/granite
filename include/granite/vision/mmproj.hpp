@@ -1,7 +1,8 @@
 // granite/vision/mmproj.hpp - the vision projector file (GGUF, architecture "clip"): hyper-parameters and tensors.
 //
-// Opened read-only and mapped; tensor data stays in the mapping.  Only the layout the Qwen3-VL style encoder uses
-// is checked, and a file that does not match is refused with the reason.
+// Opened read-only and mapped; tensor data stays in the mapping.  The header checks the common clip hyper-parameters;
+// each encoder checks the tensors and the metadata of its own projector type, and a file that does not match is refused
+// with the reason.
 #pragma once
 
 #include "granite/core/model_file.hpp"
@@ -16,7 +17,7 @@ namespace granite::vision {
 
 struct TensorRef {
     std::string name;
-    uint32_t type = 0;               ///< ggml type id: 0 F32, 1 F16, 30 BF16
+    uint32_t type = 0;               ///< ggml type id: 0 F32, 1 F16, 30 BF16, 2 Q4_0, 3 Q4_1, 8 Q8_0
     std::vector<int64_t> ne;         ///< ggml order: ne[0] is the contiguous axis
     const void* data = nullptr;
     size_t bytes = 0;
@@ -48,6 +49,10 @@ public:
     const Hparams& hp() const { return hp_; }
     /// The `projector` the file was opened as (the name its model asked for).
     const std::string& projector() const { return projector_; }
+    /// A numeric metadata value, or `def` when the key is absent or not one number.
+    double meta(const std::string& key, double def) const;
+    /// A numeric metadata value or array of numbers (one element for a single number); null when absent.
+    const std::vector<double>* meta(const std::string& key) const;
     /// A tensor by name; null when absent.
     const TensorRef* find(const std::string& name) const;
     /// A required tensor of the given type and element count (ne product); null with `err` set otherwise.
@@ -59,6 +64,7 @@ private:
     bool mapped_ = false;   ///< `map_` is a file mapping (else allocated memory the file was read into)
     size_t size_ = 0;
     Hparams hp_;
+    std::map<std::string, std::vector<double>> meta_;   ///< numeric metadata, a single number as one element
     std::string projector_;
     std::map<std::string, TensorRef> tensors_;
 };
