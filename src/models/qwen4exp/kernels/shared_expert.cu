@@ -4,6 +4,7 @@
 // for the down projection; the scalar gate is the BF16 MMVF of the unrounded input, then an FP32 sigmoid that scales
 // the down output.
 #include "granite/models/qwen4exp/kernels/shared_expert.hpp"
+#include "granite/models/qwen4exp/kernels/dense_i8row.hpp"
 #include "granite/kernels/bf16_gemv.hpp"
 #include "granite/kernels/native_mmvq.hpp"
 #include "granite/kernels/pdl.hpp"
@@ -36,33 +37,39 @@ __global__ void sigmoid_scale_rows_kernel(float* __restrict__ out, const float* 
     }
 }
 
+// A projection of either form: the int8 rows here, any other type on the shared kernels.
+void mmvq(int type, const void* w, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream) {
+    if (type == kI8RowType) return i8row_mmvq(w, x_q8_1, y, n_in, n_out, ncols, stream);
+    gk::native_mmvq(type, w, x_q8_1, y, n_in, n_out, ncols, stream);
+}
+
 // silu(gate) * up into the down projection: one launch where the down rows are int8 (each block quantizes the input
 // itself, the same bits), else the q8_1 kernel and the projection
 void swiglu_down(const NativeSharedWeights& nw, const float* gate, const float* up, float* out, int64_t n_ff,
                  int64_t n_embd, int n_tok, void* stream) {
-    if (nw.down_type == gk::kNativeI8Row && gk::native_i8row_swiglu_down_supported((int) n_ff, n_tok, nw.down_data)) {
-        gk::native_i8row_swiglu_down(gate, up, nw.down_data, out, (int) n_ff, (int) n_embd, n_tok, stream);
+    if (nw.down_type == kI8RowType && i8row_swiglu_down_supported((int) n_ff, n_tok, nw.down_data)) {
+        i8row_swiglu_down(gate, up, nw.down_data, out, (int) n_ff, (int) n_embd, n_tok, stream);
         return;
     }
     gk::native_swiglu_quantize_q8_1(gate, up, nw.q8_1, (int) n_ff, n_tok, stream);
-    gk::native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
+    mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
 }
 
 // gate and up of the q8_1 rows in nw.q8_1: one launch where both are int8 rows
 void gate_up(const NativeSharedWeights& nw, float* gate, float* up, int64_t n_embd, int64_t n_ff, int n_tok, void* stream,
              void* stream2, void* join) {
-    if (nw.gate_type == gk::kNativeI8Row && nw.up_type == gk::kNativeI8Row) {
-        const gk::I8RowMat m[2] = {{nw.gate_data, gate, (int) n_ff}, {nw.up_data, up, (int) n_ff}};
-        gk::native_i8row_mmvq_multi(m, 2, nw.q8_1, (int) n_embd, n_tok, stream);
+    if (nw.gate_type == kI8RowType && nw.up_type == kI8RowType) {
+        const I8RowMat m[2] = {{nw.gate_data, gate, (int) n_ff}, {nw.up_data, up, (int) n_ff}};
+        i8row_mmvq_multi(m, 2, nw.q8_1, (int) n_embd, n_tok, stream);
         return;
     }
-    gk::native_mmvq(nw.gate_type, nw.gate_data, nw.q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);
+    mmvq(nw.gate_type, nw.gate_data, nw.q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);
     if (stream2 != nullptr) {
-        gk::native_mmvq(nw.up_type, nw.up_data, nw.q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream2);
+        mmvq(nw.up_type, nw.up_data, nw.q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream2);
         cudaEventRecord((cudaEvent_t) join, (cudaStream_t) stream2);
         cudaStreamWaitEvent((cudaStream_t) stream, (cudaEvent_t) join, 0);
     } else {
-        gk::native_mmvq(nw.up_type, nw.up_data, nw.q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream);
+        mmvq(nw.up_type, nw.up_data, nw.q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream);
     }
 }
 

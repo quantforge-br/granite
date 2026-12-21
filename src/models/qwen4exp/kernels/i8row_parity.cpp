@@ -1,18 +1,18 @@
-// tests/kernels/native_i8row_parity.cpp - the int8-row native MMVQ (kNativeI8Row) and the BF16 MMVF pair against plain
+// src/models/qwen4exp/kernels/i8row_parity.cpp - the int8-row MMVQ (kI8RowType) and the BF16 MMVF pair against plain
 // CPU references (double accumulation) and against each other bitwise:
 //
-//   - native_i8row_mmvq against the CPU dot of the int8 rows with the q8_1 columns (the very bytes the GPU read) times
+//   - i8row_mmvq against the CPU dot of the int8 rows with the q8_1 columns (the very bytes the GPU read) times
 //     the row scale, at the dense projections' widths, 1 to 320 columns (each column kernel the launcher picks);
 //   - a column's bits the same at every column count (one column against the same column in a window of 2..320);
-//   - native_mmvq's kNativeI8Row entry, the weight bytes it reports, the multi-matrix launch, the row-range segments
-//     and the fused SwiGLU + down projection against their own calls;
+//   - the multi-matrix launch, the row-range segments and the fused SwiGLU + down projection against their own calls;
 //   - bf16_gemv_fp32_mmvf_pair against two bf16_gemv_fp32_mmvf calls bitwise, and against the CPU.
 //
-//     native_i8row_parity [--bench]      --bench: more timing iterations
+//     qwen4exp_i8row_parity [--bench]      --bench: more timing iterations
 //
 // Exit 0 on pass, 1 on a failure, 77 without a GPU.
 #include "granite/kernels/bf16_gemv.hpp"
 #include "granite/kernels/native_mmvq.hpp"
+#include "granite/models/qwen4exp/kernels/dense_i8row.hpp"
 
 #include <cuda_runtime.h>
 
@@ -27,6 +27,7 @@
 #include <vector>
 
 namespace bk = granite::kernels;
+namespace qk = granite::models::qwen4exp::kernels;
 
 namespace {
 
@@ -160,7 +161,7 @@ std::vector<double> i8row_ref(const I8Plane& w, const std::vector<uint8_t>& q81,
     return y;
 }
 
-// ---- native_i8row_mmvq ---------------------------------------------------------------------------------------------
+// ---- qk::i8row_mmvq ---------------------------------------------------------------------------------------------
 
 void test_i8row(int n_in, int n_out, cudaStream_t st) {
     const int kMaxCols = 320;
@@ -180,7 +181,7 @@ void test_i8row(int n_in, int n_out, cudaStream_t st) {
     // every column alone: the reference bits of each column
     std::vector<float> single((size_t) kMaxCols * n_out);
     for (int c = 0; c < kMaxCols; ++c) {
-        bk::native_i8row_mmvq(dw, dq + (size_t) c * col_q, dy1, n_in, n_out, 1, st);
+        qk::i8row_mmvq(dw, dq + (size_t) c * col_q, dy1, n_in, n_out, 1, st);
         cudaMemcpyAsync(single.data() + (size_t) c * n_out, dy1, 4 * (size_t) n_out, cudaMemcpyDeviceToHost, st);
     }
     cudaStreamSynchronize(st);
@@ -192,7 +193,7 @@ void test_i8row(int n_in, int n_out, cudaStream_t st) {
     }
     for (int nc : {2, 3, 4, 5, 6, 7, 8, 12, 16, 33, 64, 200, 320}) {
         cudaMemsetAsync(dy, 0xff, 4 * (size_t) kMaxCols * n_out, st);
-        bk::native_i8row_mmvq(dw, dq, dy, n_in, n_out, nc, st);
+        qk::i8row_mmvq(dw, dq, dy, n_in, n_out, nc, st);
         cudaStreamSynchronize(st);
         const std::vector<float> got = host(dy, (size_t) nc * n_out);
         if (nc == 8 || nc == 320) {
@@ -203,19 +204,9 @@ void test_i8row(int n_in, int n_out, cudaStream_t st) {
         std::snprintf(what, sizeof what, "  %d columns vs each column alone", nc);
         same_bits(what, got.data(), single.data(), 4 * got.size());
     }
-    // the dispatch entry
-    {
-        expect("native_mmvq_supported(kNativeI8Row)", bk::native_mmvq_supported(bk::kNativeI8Row));
-        expect("native_mmvq_weight_bytes(kNativeI8Row)",
-               bk::native_mmvq_weight_bytes(bk::kNativeI8Row, n_in, n_out) == wb.size());
-        bk::native_mmvq(bk::kNativeI8Row, dw, dq, dy, n_in, n_out, 5, st);
-        cudaStreamSynchronize(st);
-        const std::vector<float> got = host(dy, (size_t) 5 * n_out);
-        same_bits("  native_mmvq(kNativeI8Row) vs native_i8row", got.data(), single.data(), 4 * got.size());
-    }
     // timing: the weight bytes a call reads, one column and eight
     for (int nc : {1, 8}) {
-        const double us = time_us([&] { bk::native_i8row_mmvq(dw, dq, dy, n_in, n_out, nc, st); });
+        const double us = time_us([&] { qk::i8row_mmvq(dw, dq, dy, n_in, n_out, nc, st); });
         std::printf("  i8row %d->%d, %d column%s: %.2f us, %.0f GB/s\n", n_in, n_out, nc, nc > 1 ? "s" : "", us,
                     (double) wb.size() / us / 1e3);
     }
@@ -236,15 +227,15 @@ void test_multi_segments(cudaStream_t st) {
     float *rg = zeros<float>(8 * n_ff), *ru = zeros<float>(8 * n_ff), *rt = zeros<float>(8 * 1024);
     char what[96];
     for (int nc : {1, 2, 3, 4, 5, 6, 7, 8}) {
-        bk::native_i8row_mmvq(dg, dq, rg, n_in, n_ff, nc, st);
-        bk::native_i8row_mmvq(du, dq, ru, n_in, n_ff, nc, st);
-        bk::native_i8row_mmvq(dt, dq, rt, n_in, 1024, nc, st);
-        const bk::I8RowMat m[3] = {{dg, yg, n_ff}, {du, yu, n_ff}, {dt, yt, 1024}};
+        qk::i8row_mmvq(dg, dq, rg, n_in, n_ff, nc, st);
+        qk::i8row_mmvq(du, dq, ru, n_in, n_ff, nc, st);
+        qk::i8row_mmvq(dt, dq, rt, n_in, 1024, nc, st);
+        const qk::I8RowMat m[3] = {{dg, yg, n_ff}, {du, yu, n_ff}, {dt, yt, 1024}};
         for (int n : {2, 3}) {
             cudaMemsetAsync(yg, 0xff, 4 * 8 * n_ff, st);
             cudaMemsetAsync(yu, 0xff, 4 * 8 * n_ff, st);
             cudaMemsetAsync(yt, 0xff, 4 * 8 * 1024, st);
-            bk::native_i8row_mmvq_multi(m, n, dq, n_in, nc, st);
+            qk::i8row_mmvq_multi(m, n, dq, n_in, nc, st);
             cudaStreamSynchronize(st);
             bool same = host(yg, (size_t) nc * n_ff) == host(rg, (size_t) nc * n_ff) &&
                         host(yu, (size_t) nc * n_ff) == host(ru, (size_t) nc * n_ff);
@@ -279,10 +270,10 @@ void test_multi_segments(cudaStream_t st) {
             seg.y[i] = ys[i];
         }
         for (int nc : {1, 2, 3}) {
-            bk::native_i8row_mmvq_segments(db, total, seg, n_in, nc, st);
+            qk::i8row_mmvq_segments(db, total, seg, n_in, nc, st);
             bool same = true;
             for (int i = 0; i < 3; ++i) {
-                bk::native_i8row_mmvq(dsub[i], seg.x[i], yr[i], n_in, nout[i], nc, st);
+                qk::i8row_mmvq(dsub[i], seg.x[i], yr[i], n_in, nout[i], nc, st);
                 cudaStreamSynchronize(st);
                 same = same && host(ys[i], (size_t) nc * nout[i]) == host(yr[i], (size_t) nc * nout[i]);
             }
@@ -300,11 +291,11 @@ void test_multi_segments(cudaStream_t st) {
         const std::vector<float> g = randn((size_t) 3 * ff), u = randn((size_t) 3 * ff);
         float *dgv = dev(g), *duv = dev(u), *y = zeros<float>((size_t) 3 * emb), *r = zeros<float>((size_t) 3 * emb);
         uint8_t* dh = zeros<uint8_t>(bk::native_q8_1_bytes(ff, 3));
-        expect("native_i8row_swiglu_down_supported", bk::native_i8row_swiglu_down_supported(ff, 3, dd));
+        expect("qk::i8row_swiglu_down_supported", qk::i8row_swiglu_down_supported(ff, 3, dd));
         for (int nc : {1, 2, 3}) {
-            bk::native_i8row_swiglu_down(dgv, duv, dd, y, ff, emb, nc, st);
+            qk::i8row_swiglu_down(dgv, duv, dd, y, ff, emb, nc, st);
             bk::native_swiglu_quantize_q8_1(dgv, duv, dh, ff, nc, st);
-            bk::native_i8row_mmvq(dd, dh, r, ff, emb, nc, st);
+            qk::i8row_mmvq(dd, dh, r, ff, emb, nc, st);
             cudaStreamSynchronize(st);
             std::snprintf(what, sizeof what, "i8row swiglu_down %d->%d (%d col) vs two", ff, emb, nc);
             const std::vector<float> a = host(y, (size_t) nc * emb), b = host(r, (size_t) nc * emb);

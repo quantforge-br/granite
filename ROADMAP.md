@@ -105,8 +105,10 @@ Saída: `tools/check_model_layering.sh`, `tools/check_cu_includes.sh` e
   foi unido ao `gdn_commit.cu` do modelo; não há mais cópia em `src/kernels/cuda/`.
 - [x] `qwen4exp`: `i8_gemm.cu`, seus headers (`i8_gemm.hpp`, `i8_rows.cuh`) e seu teste (`qwen4exp_i8_gemm_test`) estão
   em `src/models/qwen4exp/kernels/`; o target `i8_gemm` foi absorvido por `qwen4exp_kernels`, sem fast math.
-- [ ] `qwen4exp`: absorver as variantes `native_i8row_mmvq*` em `dense_w8a8.cu`, tirando `native_mmvq.cu` do decode
-  do tronco denso.
+- [x] `qwen4exp`: as variantes `native_i8row_mmvq*` saíram de `native_mmvq.cu` para
+  `src/models/qwen4exp/kernels/dense_i8row.cu` (`i8row_*`, `dense_i8row.hpp`, teste `qwen4exp_i8row_parity`). Ficam ao
+  lado de `dense_w8a8.cu`, e não dentro dele, porque compilam com `--use_fast_math`. O despacho compartilhado
+  `native_mmvq` não aceita mais o tipo int8-row. O quantizador `q8_1` das ativações continua compartilhado até a Fase 3.
 - [ ] CMake: dividir a biblioteca `kernels` em `kernels_infra` (`pair_sum`, `sampler`, `logprobs`, `elementwise`,
   `row_norm`, `gqa_attn`, `dense_ops`), linkada por todos, e `kernels_legacy_gguf` (`iq_kernels`, `native_mmvq`,
   `native_bf16`, `nvfp4_planes`, `router`), linkada só por `inkling2` e, até a Fase 3, `qwen4exp`.

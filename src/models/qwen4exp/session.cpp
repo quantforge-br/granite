@@ -37,6 +37,7 @@
 #include "granite/kernels/rope_scaling.hpp"
 #include "granite/kernels/sampler.hpp"
 #include "granite/log.hpp"
+#include "granite/models/qwen4exp/kernels/dense_i8row.hpp"
 #include "granite/models/qwen4exp/kernels/dense_w8a8.hpp"
 #include "granite/models/qwen4exp/kernels/hc_read.hpp"
 #include "granite/models/qwen4exp/kernels/kv_q8.hpp"
@@ -1009,8 +1010,8 @@ private:
         const LayerWeights& w = m_.layer(l, c);
         const int gi = of_[(size_t) l], N = g.n_embd, C = g.conv_channels(), V = g.value_dim(), HV = g.ssm_v_heads;
         float* qkv = b.qkv + (size_t) gi * kMaxRows * C;
-        const bk::I8RowMat mats[2] = {{w.qkv.codes, qkv, C}, {w.z.codes, b.z, V}};
-        bk::native_i8row_mmvq_multi(mats, 2, b.xq, N, T, s);
+        const qk::I8RowMat mats[2] = {{w.qkv.codes, qkv, C}, {w.z.codes, b.z, V}};
+        qk::i8row_mmvq_multi(mats, 2, b.xq, N, T, s);
         qk::DecRecArgs a;
         a.state = b.gdn + (size_t) gi * d_.gdn_floats;
         a.qkv = qkv;
@@ -1035,7 +1036,7 @@ private:
         a.single_in_place = T == 1;   // the row of a one-row window is kept (settle refuses to drop it)
         qk::dec_gdn_rec_split(a, T, s);
         qk::dec_gdn_rec_norm(a, T, s);
-        bk::native_i8row_mmvq(w.ssm_out.codes, b.xq, b.bo, V, N, T, s);
+        qk::i8row_mmvq(w.ssm_out.codes, b.xq, b.bo, V, N, T, s);
         exchange(c, T, parity);
     }
 
@@ -1052,8 +1053,8 @@ private:
         float* raw = b.idx_raw + (size_t) qi * kMaxRows * ID;
         fork(k);
         bk::bf16_gemv_fp32_mmvf_pair(b.mixed, N, w.idx_q, b.qidx, IQ, IQ, w.idx_k, raw, ID, ID, N, T, k.side);
-        const bk::I8RowMat mats[3] = {{w.q.codes, b.qfull, Q}, {w.k.codes, b.kcur, KVW}, {w.v.codes, b.vcur, KVW}};
-        bk::native_i8row_mmvq_multi(mats, 3, b.xq, N, T, s);
+        const qk::I8RowMat mats[3] = {{w.q.codes, b.qfull, Q}, {w.k.codes, b.kcur, KVW}, {w.v.codes, b.vcur, KVW}};
+        qk::i8row_mmvq_multi(mats, 3, b.xq, N, T, s);
         join(k);
         qk::QsaDecQPost qp;
         qp.q_full = b.qfull;
@@ -1092,7 +1093,7 @@ private:
             pools = qk::basin_gather(b.kv.basin, qi, pools, b.sel, steps, (int) d_.cap, T, s);
         }
         qk::qsa_dec_attn(b.qcur, pools, b.sel, steps, d_.cap, shapes_, b.attn_scr, b.attn, T, s, b.qfull, b.attn32, b.xq);
-        bk::native_i8row_mmvq(w.o.codes, b.xq, b.bo, g.n_head * g.head_dim, N, T, s);
+        qk::i8row_mmvq(w.o.codes, b.xq, b.bo, g.n_head * g.head_dim, N, T, s);
         exchange(c, T, parity);
     }
 
@@ -1105,7 +1106,7 @@ private:
         const int N = g.n_embd;
         // the shared expert runs beside the router and the routed experts; its gate is applied in the combine
         qk::NativeSharedWeights nw;
-        nw.gate_type = nw.up_type = nw.down_type = bk::kNativeI8Row;
+        nw.gate_type = nw.up_type = nw.down_type = qk::kI8RowType;
         nw.gate_data = w.sh_gate.codes;
         nw.up_data = w.sh_up.codes;
         nw.down_data = w.sh_down.codes;

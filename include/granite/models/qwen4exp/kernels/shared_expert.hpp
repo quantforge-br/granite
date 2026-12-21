@@ -12,8 +12,8 @@
 
 namespace granite::models::qwen4exp::kernels {
 
-/// The three projections as native MMVQ weights (granite::kernels::native_mmvq types; kNativeI8Row is the fast path)
-/// and the caller's q8_1 scratch for n_tok rows of n_embd (granite::kernels::native_q8_1_bytes). The device storage
+/// The three projections as native MMVQ weights (granite::kernels::native_mmvq types; kI8RowType of dense_i8row.hpp is
+/// the fast path) and the caller's q8_1 scratch for n_tok rows of n_embd (granite::kernels::native_q8_1_bytes). The device storage
 /// outlives the graph that uses it.
 struct NativeSharedWeights {
     int gate_type = -1, up_type = -1, down_type = -1;

@@ -8,6 +8,7 @@
 #include "granite/kernels/bf16_gemv.hpp"
 #include "granite/kernels/logprobs.hpp"
 #include "granite/kernels/native_mmvq.hpp"
+#include "granite/models/qwen4exp/kernels/dense_i8row.hpp"
 #include "granite/models/qwen4exp/kernels/dense_w8a8.hpp"
 #include "granite/models/qwen4exp/kernels/native_moe.hpp"
 #include "granite/models/qwen4exp/kernels/native_router.hpp"
@@ -34,6 +35,7 @@
 using namespace granite::models::qwen4exp;
 using namespace granite::models::qwen4exp::kernels;
 namespace bk = granite::kernels;
+namespace qk = granite::models::qwen4exp::kernels;
 
 namespace {
 
@@ -124,7 +126,7 @@ float bf16_to_float(uint16_t b) {
     return f;
 }
 
-// An int8-row plane (kNativeI8Row): codes [n_out][n_in], then the FP32 row scales.
+// An int8-row plane (kI8RowType): codes [n_out][n_in], then the FP32 row scales.
 struct I8Plane {
     int n_in, n_out;
     std::vector<int8_t> codes;
@@ -428,7 +430,7 @@ void test_shared_expert(cudaStream_t st) {
     uint16_t* dgin = dev(gin);
     const std::vector<float> x = randn((size_t) T * E);
     float* dx = dev(x);
-    NativeSharedWeights nw{bk::kNativeI8Row, bk::kNativeI8Row, bk::kNativeI8Row, dg, du, dd,
+    NativeSharedWeights nw{qk::kI8RowType, qk::kI8RowType, qk::kI8RowType, dg, du, dd,
                            zeros<uint8_t>(bk::native_q8_1_bytes(E, T))};
     float *sg = zeros<float>((size_t) T * FF), *su = zeros<float>((size_t) T * FF), *g = zeros<float>(T);
     float* out = zeros<float>((size_t) T * E);
