@@ -163,6 +163,15 @@ files load too, narrowed to BF16 (an F16 file has already lost the values past F
 quantized tensor or a shape the encoder does not run stops the start. The sidecar modes are refused. Pictures appear as
 `[IMG]` tokens expanded by the server into the engine's rows. Without `--vision`, image requests are refused.
 
+The encoder's weights wait in page-locked RAM (3.2 GiB). An encode works in the first card's forward buffers, which
+nothing reads between forwards: 1,199 MiB of them at 262,144 positions in `tp`, against the 874 MiB the largest picture
+(1540×1540, 3,080 rows) takes. Vision therefore leaves the experts' placement as it is, and `--expert-mode tp` with the
+drafter starts at 262,144 with the same 454 MiB free on the tighter card. A start with smaller buffers (a short context)
+takes the rest of an encode's memory beside them. A 432-row picture encodes in 0.34 s and the largest in 3.2 s. Two RTX
+3090 at 270 W, `tp`, `--spec 8`, greedy, ABBA against a start without `--vision`: decode 179.7 against 178.9, 174.8
+against 174.2 and 185.3 against 186.0 tok/s on three chat prompts, 157.9 against 158.5 tok/s after a 40,512-token prompt
+and its cold read 3,100 against 3,108 tok/s; the replies are the same tokens.
+
 ## Residual refusal edit
 
 The optional `--edit` flag loads an OpenUncensored safetensors residual edit. It does not rewrite the `.granite` file or the IQ3_XXS expert bytes. The edit is applied after each block's dense residual writer and is copied to both cards. `--edit-strength` accepts one value or three comma-separated values for the rank-3 basis; without it the file's own gains apply.

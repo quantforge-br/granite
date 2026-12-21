@@ -152,6 +152,7 @@ public:
     std::unique_ptr<DraftWeights> draft_;   ///< a start with --drafter: the DFlash 2 drafter's weights (dflash2.hpp)
     int spec_ = 0;                          ///< the rows a window of drafts may hold
     ImageEncoder encoder;
+    size_t image_lend_ = 0;   ///< the first card's forward buffers a session lends an image encode, in bytes
     bool images_ = false;   ///< --vision or --vision-external: prompts may carry image rows
     model::ModelDesc desc_;
     std::string path_;
