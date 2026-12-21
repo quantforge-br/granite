@@ -24,11 +24,11 @@ read them:
 | output head | two shares, half of the vocabulary each |
 | token embedding | 4-bit codes row by row with their group scales and offsets, on both cards |
 | norms | F32 |
-| `dflash2.*` | the drafter ([drafting](#drafting)), with `--drafter` |
+| `dflash2.*` | the drafter ([drafting](#drafting)), with the converter's `--drafter` |
 | `tokenizer/*` | the release's tokenizer and chat template |
 
-`--drafter DIR` is the assistant checkpoint's directory. Without it the pack is 13.4 GiB and the engine drafts from the
-prompt only ([drafting](#drafting)).
+The converter's `--drafter DIR` is the assistant checkpoint's directory. Without it the pack is 13.4 GiB and the engine
+drafts from the prompt only ([drafting](#drafting)). The engine takes no `--drafter`: the drafter comes from the pack.
 
 ## Architecture
 
@@ -88,7 +88,7 @@ display first. One card is refused.
 A card's own shares take 7.2 GiB and the other card's shares of its stage's layers 3.0 GiB more, copied from that
 card when the pack is read. The drafter takes 1.2 GiB of the first card and 0.5 GiB of the second: its head is the
 model's, a half on each card, and the second card holds half of each layer's MLP.
-`--max-context` defaults to 32,768 and goes up to the model's 1,048,576:
+`--max-context` defaults to 8,192 and goes up to the model's 1,048,576:
 
 | `--max-context` | MiB a card beside the weights |
 | ---: | ---: |
@@ -169,13 +169,13 @@ bin/granite --serve \
   --edit-strength 1.0 --gpu 1,0 --spec 0
 ```
 
-The loader accepts the 52-layer, width-6656 F32 format and ignores auxiliary tensors in the safetensors file. Strength is
-limited to `[0, 2]`. Strength zero leaves edit pointers disabled and is the baseline control. The source pack remains
+The loader accepts the 52-layer, width-6656 F32 format and ignores auxiliary tensors in the safetensors file. Without
+`--edit-strength` the file's own gains apply; a given strength replaces every gain and is limited to `[0, 2]`. Strength
+zero leaves edit pointers disabled and is the baseline control. The source pack remains
 reusable and rollback is a command-line or profile change. Record the edit SHA-256 alongside the pack provenance.
 
 For a short comparison, run the same `conv`, `struct` and `prose` fixtures with base, zero, `0.75`, `1.0` and `1.15`,
-`--spec 0`, seed 42 and a 16k prefill. The run used for this implementation is stored under
-`~/.local/state/model-loader/tuning/muse-unc-20261221-final2`.
+`--spec 0`, seed 42 and a 16k prefill.
 
 ## Measured
 
@@ -234,5 +234,5 @@ runs of the reference with different arithmetic differ from each other by as muc
 ## Limits
 
 - Two cards, one session: one card, or more than one session, is refused.
-- No images or video.
+- No images or video: every `--vision` mode, and the engine's `--vision`, `--vision-external` and `--mmproj`, stop the start.
 - The key and value cache has one form, the trained one.

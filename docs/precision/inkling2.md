@@ -43,7 +43,7 @@ BF16 instead of Q8_0 scored 0.00218 for 1.2 GB more reads a token; it was not ta
 | Q8_0 projections, head | Q8_0 | q8_1 activations (decode); MMQ (prompt); fp32 logits, softcap 30 |
 | Router | F32 | fp32 sigmoid, top 8 |
 | Attention-residual mixes, controllers, norms | F32, BF16 weights | fp32 |
-| Attention caches | fp16 (`--kv fp8`: E4M3, unit scale) | decode: fp32 scores and softmax; prompt: fp16 tensor cores, fp32 accumulation |
+| Attention caches | fp16 (`--kv fp8`: E4M3, unit scale; `--kv int8`: int8, an fp16 scale per 64 values) | decode: fp32 scores and softmax; prompt: fp16 tensor cores, fp32 accumulation |
 | Short-convolution state | fp32 | fp32 |
 
 A decode row's arithmetic does not depend on how many rows share its window. Prompt chunks round differently from decoded rows.
@@ -75,6 +75,7 @@ two terms at 0.00264 and MMQ at 0.00252.
 - **`--kv fp16` (default):** keys and values as fp16.
 - **`--kv fp8`:** E4M3 codes with a unit scale. Keys are L2-clipped and values RMS-normed by construction, so they fit E4M3's
   range without a scale. It halves a position's bytes.
+- **`--kv int8`:** int8 codes with an fp16 scale per group of 64 values of a head, about half a position's fp16 bytes.
 
 ## Against the reference
 

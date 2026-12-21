@@ -4,7 +4,9 @@ The [hybrid pack](../models/qwen4exp.md#gsq-rco-iq3_s) preserves every gate, up 
 of the 40 target layers, 256 experts each. Gate and up use the same format in a layer, one of IQ1_M, IQ2_XXS,
 IQ2_XS, IQ2_S, IQ3_XXS and IQ3_S. Down uses IQ2_S, IQ3_XXS or IQ3_S. The original Q8_0 n-gram table is
 read directly. The other weights come from Basalt, including its int8 dense projections and head, Q8_0
-embedding and FP8 hyper-connections. The attention cache uses int8.
+embedding and FP8 hyper-connections. The attention cache uses int8. `--kv basinkv` moves part of it to pinned RAM and
+keeps the same rows, scales, selections and attention order: `qwen4exp_basinkv_parity` checks prompt and decode
+attention through it bit for bit against the resident cache, including eviction, CUDA graph replay and rewritten tails.
 
 ## Validation on two RTX 3090 cards at 270 W each
 

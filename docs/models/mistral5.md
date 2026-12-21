@@ -1,6 +1,31 @@
 # NemoChonk Nano 95B A7B
 
-Granite's `mistral5` path runs the NemoChonk Nano 95B A7B hybrid Mistral 5 pack in tensor parallel over two sm_86 cards. The supported local pack keeps routed experts in IQ3_XXS and the trunk in MXFP6.
+Granite's `mistral5` path runs the NemoChonk Nano 95B A7B hybrid Mistral 5 pack in tensor parallel over two sm_86 cards,
+built with `-DGRANITE_MODELS=mistral5` or `all` ([building](../building.md#models-in-the-build)). The supported local pack
+keeps routed experts in IQ3_XXS and the trunk in MXFP6. What granite supports: [models](index.md).
+
+## Pack
+
+One `.granite` file. Two migrations write the supported form from a migrated Nano pack (MXFP4 routed experts, MXFP8
+blocks and head):
+
+```sh
+python3 tools/migrations/mistral5_iq3.py Nano.granite IQ3_XXS.gguf Nano-IQ3_XXS.granite
+python3 tools/migrations/mistral5_mxfp6.py Nano-IQ3_XXS.granite model.granite
+python3 tools/model_file.py verify model.granite
+```
+
+`mistral5_iq3.py` checks the GGUF against the SHA-256 it pins and every MoE layer's router rows against the pack, then
+copies the 28 routed layers' IQ3_XXS experts unchanged. The MTP layer's experts stay MXFP4; nothing reads them.
+`mistral5_mxfp6.py` rounds the blocks' MXFP8 matrices and the head once to MXFP6 ([migration](../../tools/migrations/README.md)).
+The engine also loads routed experts that are still MXFP4.
+
+## Architecture
+
+Width 3,072, vocabulary 262,144. 40 mixers: 32 DeltaProduct layers (24 heads, three Householder steps, a four-tap
+convolution) with a fixed recurrent state, and 8 sparse attention layers whose 16 query heads share one key and value
+head and read the 2,048 positions a four-head indexer selects. 28 mixers are followed by 512 routed experts (top 10) and a
+shared expert, 4 by a dense MLP. `--kv` stores the sparse layers' keys and values: `fp8` (the default) or `int8`.
 
 ## Running the pack
 
@@ -12,7 +37,21 @@ bin/granite --serve \
   --gpu 1,0 --expert-mode tp --kv fp8 --spec 0 --max-context 262144
 ```
 
-`--expert-mode peer` keeps whole experts on cards. `tp` splits each expert across the pair. The Mistral 5 path requires two cards and one session; `--spec 0` is the default without a [drafter](#drafting).
+The path requires two cards and one session; `--spec 0` is the default without a [drafter](#drafting).
+
+## Two cards
+
+`--gpu A,B` names the pair, the first the main card. One card, a third card or a second session stops the start. Both
+cards read the residual streams, route and run the indexer whole. Each holds half the DeltaProduct heads, half the
+attention's query heads with the one key and value head, half the rows of every up projection and of the head, and half
+the columns of every projection back to the streams.
+
+`--expert-mode` places the routed experts:
+
+- `peer` (the default): whole experts, up to half of each layer's on the first card and the rest on the second; what
+  does not fit stays in mapped page-locked RAM.
+- `tp`: every expert split across the pair (up by rows, down by blocks of columns). All of them must fit on the cards,
+  or the start stops.
 
 ## Drafting
 
@@ -52,9 +91,9 @@ pack's token embedding and output head.
 - A prompt leaves the drafter the context of its last 16,384 positions. A restored checkpoint starts that context
   again.
 
-### Two cards
+### Drafter on two cards
 
-The layers run on the first card. A layer's MLP is two halves of its hidden rows, a card each: the second card reads
+The drafter's layers run on the first card. A layer's MLP is two halves of its hidden rows, a card each: the second card reads
 the MLP's input from the first and sends back its part of the output. The head is the model's, half of the vocabulary on
 each card; the first card ranks and merges the rows' candidates. The selector's tables and its walk are the second
 card's. That split leaves both cards room for 262,144 positions with an fp8 cache: 22.9 and 23.2 GiB at the peak against
@@ -70,7 +109,7 @@ Two RTX 3090 at 270 W, IQ3_XXS experts, MXFP6 trunk and drafter, fp8 cache, `--s
 order, greedy or seeded so both sides write the same tokens.
 
 | | `--spec 0` | `--spec 8` | drafts kept |
-| --- | --- | --- | --- |
+| --- | ---: | ---: | ---: |
 | `granite-bench` conversation | 159 tok/s | 305 tok/s | 70% |
 | `granite-bench` structured output | 155 tok/s | 665 tok/s | 100% |
 | `granite-bench` prose | 157 tok/s | 535 tok/s | 94% |
@@ -97,19 +136,41 @@ An MXFP8 drafter is no faster (566 against 573 tok/s over the three fixtures).
   bits, so the text after such a cut can differ from `--spec 0`.
 - No draft trees: the DeltaProduct layers hold one recurrent state, which a window's rows follow in order.
 
+## Chat, thinking and tools
+
+The server uses the `mistral5` encoder (`serve/models/mistral5.py`, following the release's v15 instruct tokenizer; there
+is no Jinja template). Reasoning uses `[THINK]` ... `[/THINK]` and calls use `[TOOL_CALLS]NAME[ARGS]{json}`.
+
+The encoder accepts three `reasoning_effort` settings (`low`, `high` as the release default, and `max`). There is no
+switch to turn reasoning off, so `enable_thinking: false` renders as `low`. Numeric effort values are refused.
+
+| Client effort | Encoder setting |
+| --- | --- |
+| `none`, `minimal`, `low` | `low` |
+| `medium`, `high` | `high` |
+| `xhigh`, `max` | `max` |
+
+## Images
+
+Enable in-engine vision with `--vision dynamic` (config: `"vision": "dynamic"`). `src/models/mistral5/vision.cpp`
+implements the release's image preprocessing (`mistral_common` normalization and bicubic resizing) and runs the encoder
+on the main card using cuBLAS (BF16 in, FP32 out), streaming the encoder's BF16 weights one layer at a time from
+page-locked RAM. The pack's `mistral5.vision.block_count` says it carries the encoder; a pack without it refuses
+`--vision dynamic` at start. The encoder must be the pack's own: `--mmproj` and the sidecar modes are refused. Pictures
+appear as `[IMG]` tokens expanded by the server into the engine's rows. Without `--vision`, image requests are refused.
+
 ## Residual refusal edit
 
-The optional `--edit` flag loads an OpenUncensored safetensors residual edit. It does not rewrite the `.granite` file or the IQ3_XXS expert bytes. The edit is applied after each block's dense residual writer and is copied to both cards. `--edit-strength` accepts one value or three comma-separated values for the rank-3 basis.
+The optional `--edit` flag loads an OpenUncensored safetensors residual edit. It does not rewrite the `.granite` file or the IQ3_XXS expert bytes. The edit is applied after each block's dense residual writer and is copied to both cards. `--edit-strength` accepts one value or three comma-separated values for the rank-3 basis; without it the file's own gains apply.
 
 ```sh
 bin/granite --serve \
   --model /models/NemoChonk-Nano-95B-A7B-IQ3_XXS-MXFP6-Granite/model.granite \
   --edit /models/OpenUncensored/abliteration_edit.safetensors \
-  --edit-strength 1.0 \
-  --gpu 1,0 --expert-mode tp --kv fp8 --spec 0 --max-context 262144
+  --edit-strength 1.0 --gpu 1,0 --expert-mode tp --kv fp8 --spec 0 --max-context 262144
 ```
 
-The edit loader accepts the rank-3, width-3072, block-8-to-35 file format. It verifies finite values and orthonormal bases before allocating the edit. Strength zero leaves all edit pointers disabled, which is the force-zero control. Strength values are limited to `[0, 2]`.
+The edit loader accepts the rank-3, width-3072 file format for mixers 8 to 35. It verifies finite values and orthonormal bases before allocating the edit. Strength zero leaves all edit pointers disabled, which is the force-zero control. Strength values are limited to `[0, 2]`. A pack that carries its own `residual_edit` section in this format applies it, and `--edit` is then refused.
 
 The projection's sums run in a fixed order, so a row holds the same bits in every run and in a window of any width: greedy replies repeat, and the drafter keeps the text of `--spec 0` with the edit on (12 of 12 turns, 156.8 against 213.4 tok/s).
 
@@ -117,7 +178,7 @@ The external edit is intentional. It keeps the source pack reusable and makes ro
 
 ## Validation
 
-Start with the short smoke test from the `local-abliteration` skill. Compare the base, force-zero, `0.75`, `1.0` and `1.15` variants with `--spec 0`, temperature zero and the same prompt set. Run the full quality and capability evaluation only after selecting a candidate. The current pack has no BF16 quality reference in this backend, so report paired task deltas and benign-prompt KL separately.
+Start with the short smoke test below. Compare the base, force-zero, `0.75`, `1.0` and `1.15` variants with `--spec 0`, temperature zero and the same prompt set. Run the full quality and capability evaluation only after selecting a candidate. The current pack has no BF16 quality reference in this backend, so report paired task deltas and benign-prompt KL separately.
 
 The repository includes a wrapper for the fixed Granite fixtures:
 

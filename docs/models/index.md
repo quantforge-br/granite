@@ -1,24 +1,31 @@
 # Models
 
-A model is one `.granite` file. The server reads the architecture from the file and picks the chat format, tool syntax and thinking switch. granite builds Inkling 2 Mini by default and Qwen4-35B-A3B, Muse Glimmer 1.5 30B and NemoChonk Nano 95B A7B on request ([building](../building.md#models-in-the-build)); several packs can share one address ([router](../configuration/models.md)). What it supports:
+A model is one `.granite` file (Inkling 2 Mini also opens llama.cpp GGUFs directly). The server reads the architecture
+from the file and picks the chat format, tool syntax and thinking switch. granite builds `inkling2` by default and
+`qwen4exp`, `mistral5`, and `muse_glimmer` on request (`-DGRANITE_MODELS=all`; see
+[building](../building.md#models-in-the-build)); several packs can share one address ([router](../configuration/models.md)).
 
-| | Inkling 2 Mini | Qwen4-35B-A3B (experimental) | Muse Glimmer 1.5 30B | NemoChonk Nano 95B A7B (experimental) |
+Active maintenance covers `qwen4exp` (GSQ-RCO IQ3_S), `mistral5`, and `muse_glimmer` ([AGENTS.md](../../AGENTS.md)).
+`inkling2` remains buildable but is outside active maintenance.
+
+| | Inkling 2 Mini | Qwen4-35B-A3B | Muse Glimmer 1.5 30B | NemoChonk Nano 95B A7B |
 | --- | --- | --- | --- | --- |
 | Architecture id | `inkling2` | `qwen4exp` | `muse_glimmer` | `mistral5` |
-| Packs | `Inkling-2-Mini-NVFP4-DQ8`, built from the official release or converted once from upstream's [Hugging Face](https://huggingface.co/jesdga/Inkling-2-Mini-Basalt) `.basalt` ([guide](inkling2.md#pack)) | `Qwen4-35B-A3B-NVFP4`, Basalt's pack with its container renamed ([guide](qwen4exp.md#pack)) | `Muse-Glimmer-1.5-30B-INT4`, built from the release and its assistant ([guide](muse_glimmer.md#pack)) | NemoChonk Nano `.granite` packs with IQ3_XXS routed experts and an MXFP6 trunk ([guide](mistral5.md)) |
-| Layers, experts | 24 visited 48 times a token (a core of 12 run three times; 4 full attention, 20 sliding-window); 128 per layer, top-8 | 40 (30 Gated DeltaNet, 10 sparse attention); 256 per layer, top-8, and a shared expert | 52 (13 global attention, 39 sliding-window); dense | Mistral 5 hybrid layers; 512 experts per MoE layer, top-10, and a shared expert |
-| Context | default 8,192; `--max-context` sets it, up to 1,048,576 | default 8,192; up to 245,760 on a 24 GB card, 262,144 on two | default 32,768; up to 1,048,576 | default 32,768; up to 1,048,576 |
-| Drafting | DSpark drafter in the pack, on; `--spec` default 8 | DFlash 2 drafter in the pack, on; `--spec` default 8 | DFlash 2 drafter in the pack, on; `--spec` default 16 | DFlash 2 drafter in a file of its own (`--drafter`); `--spec` default 8 with it, 0 without |
-| Chat, tools, thinking | yes; JSON tool calls | yes; Qwen4's encoder, `<tool_call>` XML calls | yes; messages by recipient, `<atem:function_calls>` calls | yes; `[TOOL_CALLS]` calls and `[THINK]` reasoning |
-| Reasoning effort | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or 1 to 100 | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` | `low`, `medium`, `high`, `xhigh`; `none` and `minimal` are `low`, `max` is `xhigh` |
-| Images | `--vision dynamic` only | no | no |
-| Video | no | no | no |
-| `--kv` | fp16 (default), fp8 | int8 | the trained 4-bit cells, no flag | fp8 (default) or int8 |
-| Cards | one sm_86 card, experts in RAM when the context needs their room; or two alike cards as one tensor-parallel pair ([GPUs](../configuration/gpus.md#two-cards)) | one sm_86 card, or two alike cards in tensor parallel ([guide](qwen4exp.md#two-cards)); Q8_0 n-gram rows can span both cards and RAM | two alike cards in tensor parallel, always ([guide](muse_glimmer.md#two-cards)) | two alike cards in tensor parallel, with `--expert-mode tp` or `peer` |
-| Parallel slots | not measured | no | no |
-| Lossy flags | none | none | none |
-| Prompt skip | no | no | no |
-| Idle sleep, wake | yes | not measured | not measured |
-| `granite-bench --quality` | yes | no | no | pending a BF16 reference |
+| Packs | `Inkling-2-Mini-NVFP4-DQ8` (`.granite` or GGUF, [guide](inkling2.md#pack)) | `GSQ-RCO IQ3_S` hybrid pack (maintained), `NVFP4`, or `GPTQ` ([guide](qwen4exp.md#pack)) | `Muse-Glimmer-1.5-30B-INT4`, built from the release and its assistant ([guide](muse_glimmer.md#pack)) | NemoChonk Nano `.granite` packs with IQ3_XXS routed experts and an MXFP6 trunk ([guide](mistral5.md#pack)) |
+| Layers, experts | 24 visited 48 times a token (core of 12 run three times; 4 full attention, 20 sliding-window); 128 per layer, top-8 | 40 (30 Gated DeltaNet, 10 sparse attention); 256 per layer, top-8, and a shared expert | 52 (13 global attention, 39 sliding-window); dense | 40 mixers (32 DeltaProduct, 8 sparse MQA attention), 28 with routed experts; 512 per layer, top-10, and a shared expert |
+| Context | default 8,192; `--max-context` up to 1,048,576 | default 8,192; up to 262,144 on one 24 GB card (`head_i4`, `--spec 0`), tested to 524,288 on two | default 8,192; up to 1,048,576 | default 8,192; up to 1,048,576 |
+| Drafting | DSpark drafter in the pack or `--drafter`; `--spec` default 8 | DFlash 2 drafter in the pack; `--spec` default 8 | DFlash 2 drafter in the pack (path and tree); `--spec` default 16 | External DFlash 2 drafter (`--drafter`); `--spec` default 8 with it, 0 without |
+| Chat, tools, thinking | yes; JSON tool calls | yes; Qwen4 encoder, `<tool_call>` XML calls | yes; messages by recipient, `<atem:function_calls>` calls | yes; `[TOOL_CALLS]` calls and `[THINK]` reasoning |
+| Reasoning effort | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or 1 to 100 | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` | `low`, `medium`, `high`, `xhigh`; `none` and `minimal` map to `low`, `max` to `xhigh` | `low`, `high`, `max`; `none` and `minimal` map to `low`, `medium` to `high`, `xhigh` to `max` |
+| Images | `--vision dynamic` | `--vision cpu` (`granite-vision` sidecar) | no | `--vision dynamic` |
+| Video | no | no | no | no |
+| `--kv` | `fp16` (default), `fp8`, `int8` | `int8` (default), `basinkv` | fixed trained 4-bit global / FP16 sliding (no `--kv` flag) | `fp8` (default), `int8` |
+| Cards | one `sm_86` card (experts in RAM if needed), or two alike cards in TP2 ([GPUs](../configuration/gpus.md#two-cards)) | one `sm_86` card, or two alike cards in TP2 ([guide](qwen4exp.md#two-cards)); Q8_0 n-gram rows can span both cards and RAM | two alike cards in TP2, always ([guide](muse_glimmer.md#two-cards)) | two alike cards in TP2, always; `--expert-mode peer` (default) or `tp` ([guide](mistral5.md#two-cards)) |
+| Residual edits | no | packed (`residual_edit` section) | runtime `--edit` / `--edit-strength` | runtime `--edit` / `--edit-strength`, or a packed `residual_edit` section |
+| Parallel slots | yes, batched (not measured) | yes, one slot's window at a time (not measured) | no | no |
+| Lossy flags | none | none | none | none |
+| Prompt skip | no | no | no | no |
+| Idle sleep, wake | yes | no (the engine refuses `SLEEP`) | no (the engine refuses `SLEEP`) | no (the engine refuses `SLEEP`) |
+| `granite-bench --quality` | yes | no BF16 base; paired teacher-forced validation against llama.cpp ([precision](../precision/qwen4exp.md)) | no BF16 base; teacher-forced against exact reference arithmetic ([guide](muse_glimmer.md#measured)) | pending a BF16 reference ([validation](mistral5.md#validation)) |
 | Guide | [guide](inkling2.md) | [guide](qwen4exp.md) | [guide](muse_glimmer.md) | [guide](mistral5.md) |
-| Precision | [precision](../precision/inkling2.md) | Basalt's pack as it ships | the release's own 4-bit weights and int8 rows | IQ3_XXS experts and MXFP6 trunk are preserved by the residual edit |
+| Precision | [precision](../precision/inkling2.md) | [precision](../precision/qwen4exp.md) | [measured](muse_glimmer.md#measured) | [validation](mistral5.md#validation) |
