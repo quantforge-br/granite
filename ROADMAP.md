@@ -135,7 +135,15 @@ para `mistral5` e sem os headers `gdn_*` e `i8_gemm.hpp` em `qwen4exp`.
   para as duas larguras (`K=2048` e `K=256`). As três projeções no caminho crítico rodam entre 56% e 74% do limite
   de memória e somam 12% do tempo de GPU do decode; no limite das três o passo ganharia cerca de 4%, abaixo do
   ruído de medição. `pair_send` é 0,8% do tempo de GPU: fundi-lo nos epílogos não foi implementado.
-- [ ] Trocar `src/prefill/moe_mmq.cu` por um prefill MoE dedicado ao GSQ-RCO, sem a biblioteca `mmq`.
+- [x] Os experts roteados do prompt rodam em `src/models/qwen4exp/kernels/gsq_prompt*.cu`, sem a biblioteca `mmq`
+  (que fica para o `inkling2`): os seis formatos do pack, um só tile de 128 x 128, cada linha arredondada uma vez e
+  copiada para seus pares, pesos, ativações e codebook copiados para a shared memory um passo à frente (`cp.async`),
+  quatro tiles de linhas por bloco no down e a saída escrita em colunas inteiras. Mesmos bits do `mul_mat_q` nos
+  seis formatos e mesmo texto greedy em uma e duas placas (teste `qwen4exp_gsq_prompt_parity`). Por produto, 1,21x a
+  1,30x no gate/up e 1,27x a 1,35x no down; o prefill ganha 1,08x em 16k, 1,08x em 32k e 1,07x em 128k (1,12x em
+  uma placa), com o decode dentro do ruído. Em chunks de até 300 linhas os produtos empatam com a biblioteca (0,93x
+  a 1,05x). O gate/up roda a 50% do limite de memória e o down a 52%. Rejeitados: tiles menores na biblioteca (1% a
+  5% mais lento) e 16 warps por bloco (4% a 5% mais lento).
 - [x] O gather `Q8_0` do embedding é do modelo: `embed_rows` em `src/models/qwen4exp/kernels/window_inputs.cu`, com os
   mesmos bits de `iq_embed_rows` (teste `qwen4exp_ple_parity`).
 
