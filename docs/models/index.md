@@ -1,6 +1,6 @@
 # Models
 
-A model is one `.granite` file. The server reads the architecture from the file and picks the chat format, tool syntax and thinking switch. granite builds Inkling 2 Mini by default and Qwen4-35B-A3B and Muse Glimmer 1.5 30B on request ([building](../building.md#models-in-the-build)); several packs can share one address ([router](../configuration/models.md)). What it supports:
+A model is one `.granite` file. The server reads the architecture from the file and picks the chat format, tool syntax and thinking switch. granite builds Inkling 2 Mini by default and Qwen4-35B-A3B, Muse Glimmer 1.5 30B and NemoChonk Nano 95B A7B on request ([building](../building.md#models-in-the-build)); several packs can share one address ([router](../configuration/models.md)). What it supports:
 
 | | Inkling 2 Mini | Qwen4-35B-A3B (experimental) | Muse Glimmer 1.5 30B | NemoChonk Nano 95B A7B (experimental) |
 | --- | --- | --- | --- | --- |
