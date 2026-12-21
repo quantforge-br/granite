@@ -45,7 +45,8 @@ struct StreamRead {
 /// sigmoid(-retain[s])) + 2 sigmoid(write[s]) (update[r] + update2[r]) (update2 may be null); then reads[0..n_reads)
 /// of the streams as written. Rows of up to 4,096 values, a multiple of 32.
 void stream_step(float* streams, const float* update, const float* update2, const float* write, const float* retain,
-                 float max_forget, const StreamRead* reads, int n_reads, float eps, int rows, int width, void* stream);
+                 float max_forget, const StreamRead* reads, int n_reads, float eps, int rows, int width, void* stream,
+                 const float* edit = nullptr);
 
 // ---- glue -------------------------------------------------------------------------------------------------------------
 

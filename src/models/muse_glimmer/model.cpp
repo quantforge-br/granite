@@ -265,6 +265,7 @@ model::Result MuseModel::plan(const model::LoadRequest& req, core::LoadPlan& rea
     std::string err;
     const std::string& path = req.paths.front();
     if (!open_pack(path, pack_, err)) return {model::Status::Error, "muse_glimmer: " + err};
+    if (!read_edit(pack_, edit_options_, edit_, err)) return {model::Status::Error, "muse_glimmer: " + err};
     if (req.sessions != 1 || req.peer_devices.size() != 1)
         return {model::Status::Error, "muse_glimmer requires two GPUs and one session"};
     const Geometry& g = pack_.geo;
@@ -303,7 +304,38 @@ model::Result MuseModel::plan(const model::LoadRequest& req, core::LoadPlan& rea
             else (sliding ? c.windows : c.globals)++;
         }
     for (int i : {1, 0}) trunk(cards[i], reads, file);
+    if (!edit_.data.empty()) {
+        for (Card& c : cards) {
+            check(cudaSetDevice(c.id));
+            c.edit = static_cast<float*>(c.alloc(edit_.data.size() * sizeof(float)));
+            check(cudaMemcpy(c.edit, edit_.data.data(), edit_.data.size() * sizeof(float), cudaMemcpyHostToDevice));
+            for (int layer = 0; layer < g.n_layers; ++layer) {
+                LayerWeights& w = c.layers[(size_t) layer];
+                const float* e = c.edit + (size_t) layer * kEditStride;
+                w.edit_attn = e;
+                w.edit_attn_s = edit_.data[(size_t) layer * kEditStride + kEditWidth];
+                w.edit_mlp = e + kEditWidth + 1;
+                w.edit_mlp_s = edit_.data[(size_t) layer * kEditStride + kEditWidth + 1 + kEditWidth];
+            }
+        }
+    }
     for (int i : {1, 0}) stage(cards[i], cards[1 - i], reads);
+    // `stage` copies the projection weights from the peer card, including the
+    // LayerWeights metadata by value.  Residual-edit pointers must instead
+    // refer to the edit buffer resident on the card executing the whole layer.
+    // Rebind them after staging to avoid dereferencing peer-device addresses.
+    if (!edit_.data.empty()) {
+        for (Card& c : cards) {
+            for (int layer = c.first; layer < c.last; ++layer) {
+                LayerWeights& w = c.whole[(size_t) (layer - c.first)];
+                const float* e = c.edit + (size_t) layer * kEditStride;
+                w.edit_attn = e;
+                w.edit_attn_s = edit_.data[(size_t) layer * kEditStride + kEditWidth];
+                w.edit_mlp = e + kEditWidth + 1;
+                w.edit_mlp_s = edit_.data[(size_t) layer * kEditStride + kEditWidth + 1 + kEditWidth];
+            }
+        }
+    }
     const uint64_t before[2] = {cards[0].bytes, cards[1].bytes};
     if (spec_) drafter(reads, file);
     for (int i : {1, 0}) {

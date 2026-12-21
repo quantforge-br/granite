@@ -3,6 +3,7 @@
 #include "granite/model/adapter.hpp"
 #include "granite/core/loader.hpp"
 #include "models/mistral5/pack.hpp"
+#include "models/mistral5/edit.hpp"
 #include <cuda_runtime.h>
 #include <stdexcept>
 
@@ -56,7 +57,7 @@ struct BlockWeights {
 };
 class Mistral5Model final : public model::LoadedModel {
 public:
-    explicit Mistral5Model(bool tp) : tp_(tp) {}
+    explicit Mistral5Model(bool tp, EditOptions edit) : tp_(tp), edit_options_(std::move(edit)) {}
     ~Mistral5Model() override;
     model::Result plan(const model::LoadRequest& req, core::LoadPlan& reads,
                        std::vector<std::unique_ptr<model::ModelSession>>& sessions) override;
@@ -74,6 +75,7 @@ public:
         cudaStream_t routed = nullptr;
         cudaEvent_t route_input = nullptr, route_output = nullptr;
         std::vector<void*> allocations;
+        float* edit = nullptr;
         unsigned long long* table = nullptr;
         uint64_t bytes = 0;
         std::vector<BlockWeights> blocks;
@@ -87,6 +89,8 @@ public:
     using Parts = std::vector<std::pair<int64_t, int64_t>>;
     Card cards[2];
     bool tp_;
+    EditOptions edit_options_;
+    Edit edit_;
     bool tp_check_ = false;
     std::vector<void*> pinned;
     void* pin(size_t bytes);

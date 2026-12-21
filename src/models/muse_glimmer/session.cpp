@@ -192,7 +192,8 @@ class Session final : public model::ModelSession {
             attend(l, w, nullptr, &c, n, at, l.upd);
         }
         exchange(l, l.upd, (int64_t) n * E);
-        residual_norm_quant(l.h, l.upd, w.attn_post_norm, g.post_eps, w.ffn_norm, g.rms_eps, n, E, l.act_e, l.st);
+        residual_norm_quant(l.h, l.upd, w.attn_post_norm, g.post_eps, w.ffn_norm, g.rms_eps, n, E, l.act_e, l.st,
+                            w.edit_attn, w.edit_attn_s);
         mark(l, kNorm);
     }
     // The MLP of layer k, and the read of the residual that follows it.
@@ -200,7 +201,8 @@ class Session final : public model::ModelSession {
         const LayerWeights& w = l.c->layers[(size_t) k];
         hidden(l, w, n, l.upd);
         exchange(l, l.upd, (int64_t) n * E);
-        residual_norm_quant(l.h, l.upd, w.ffn_post_norm, g.post_eps, next_norm(l, k), g.rms_eps, n, E, l.act_e, l.st);
+        residual_norm_quant(l.h, l.upd, w.ffn_post_norm, g.post_eps, next_norm(l, k), g.rms_eps, n, E, l.act_e, l.st,
+                            w.edit_mlp, w.edit_mlp_s);
         mark(l, kNorm);
     }
     // The drafter's read of `rows` rows of the residual after one of its layers, the first at position p; after its last
@@ -234,12 +236,14 @@ class Session final : public model::ModelSession {
             attend(l, o, nullptr, &c2, n, pos, l.recv[0]);
         }
         bk::pair_sum_half_local(l.upd, l.recv[0], (int64_t) n * E, l.st);
-        residual_norm_quant(l.h, l.upd, w.attn_post_norm, g.post_eps, w.ffn_norm, g.rms_eps, n, E, l.act_e, l.st);
+        residual_norm_quant(l.h, l.upd, w.attn_post_norm, g.post_eps, w.ffn_norm, g.rms_eps, n, E, l.act_e, l.st,
+                            w.edit_attn, w.edit_attn_s);
         mark(l, kNorm);
         hidden(l, w, n, l.upd);
         hidden(l, o, n, l.recv[0]);
         bk::pair_sum_half_local(l.upd, l.recv[0], (int64_t) n * E, l.st);
-        residual_norm_quant(l.h, l.upd, w.ffn_post_norm, g.post_eps, next_norm(l, k), g.rms_eps, n, E, l.act_e, l.st);
+        residual_norm_quant(l.h, l.upd, w.ffn_post_norm, g.post_eps, next_norm(l, k), g.rms_eps, n, E, l.act_e, l.st,
+                            w.edit_mlp, w.edit_mlp_s);
         mark(l, kNorm);
     }
     // The second card's stage of a piece: its layers, then the residual's rows to the first card once that card has read
