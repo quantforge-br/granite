@@ -30,19 +30,27 @@ struct LayerWeights {
     int state = 0;   ///< the layer's index among the window layers, or among the global ones
 };
 
+/// The hidden rows of the drafter's MLP the second card runs, whole groups of them, the first card the rest: half, where a
+/// block of drafts takes the least.
+inline int draft_peer_ff(const DraftGeometry& d) { return d.n_ff / kWGroup / 2 * kWGroup; }
+
 /// A layer of the pack's drafter: its projections whole (the queries', keys' and values' as one, qkv: q's rows, then k's,
-/// then v's; kv is its keys' and values' rows), each convolution's kernel projection (BF16 [4 groups][n_embd],
+/// then v's; kv is its keys' and values' rows) but the MLP's, which are two parts of its hidden rows, the first card's
+/// and the second's (ffn_in[i]: the part's gate rows, then its up rows; ffn_out[i]: its columns), each convolution's
+/// kernel projection (BF16 [4 groups][n_embd],
 /// in bf16_rows' order once the model is attached) and base kernels ([2][2][n_embd]: the half before the products and
 /// the half after, two taps each), its norms.
 struct DraftLayer {
-    Fq4 qkv, kv, o, ffn_in, ffn_out;
+    Fq4 qkv, kv, o, ffn_in[2], ffn_out[2];
     const uint32_t *attn_conv = nullptr, *ffn_conv = nullptr;
     const float *attn_base = nullptr, *ffn_base = nullptr;
     const float *attn_norm = nullptr, *ffn_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr;
 };
 
-/// The drafter on the first card. Its head is the model's, each card's half where the model holds it.
+/// The drafter on the first card, but the second part of each MLP. Its head is the model's, each card's half where the
+/// model holds it.
 struct DraftWeights {
+    int ff[2] = {};        ///< the MLP's hidden rows of each part
     std::vector<Fq4> fc;   ///< the feature projection's columns, a share per target layer
     std::vector<DraftLayer> layers;
     const float *hidden_norm = nullptr, *output_norm = nullptr;
@@ -86,6 +94,9 @@ public:
     bool tp_check_ = false;
     int64_t ctx_ = 0;
     std::unique_ptr<DraftWeights> draft_;   ///< a start that drafts
+    /// The drafter's ffn_out of each layer as the pack holds it, codes and words, until settle_drafter() splits its
+    /// columns between the cards: a tile of rows holds every column, so a part is not a range of the file.
+    std::vector<std::vector<uint8_t>> draft_host_;
     int spec_ = 0;                          ///< the rows a window of its drafts may hold
 
     /// What a session allocates on card `c`.
@@ -95,6 +106,8 @@ public:
     int early_taps() const;
 
 private:
+    void range(const Card& c, const std::string& name, int type, uint64_t whole, std::vector<uint64_t> shape, uint64_t off,
+               uint64_t bytes, void* dev, uint8_t* host, core::LoadPlan& reads, int file);
     void* read(Card& c, const std::string& name, int type, uint64_t bytes, std::vector<uint64_t> shape, core::LoadPlan& reads,
                int file, void* into = nullptr);
     Fq4 share(Card& c, const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file);
@@ -102,8 +115,8 @@ private:
                core::LoadPlan& reads, int file);
     void trunk(Card& c, core::LoadPlan& reads, int file);
     void stage(Card& c, const Card& other, core::LoadPlan& reads);
-    void drafter(Card& c, core::LoadPlan& reads, int file);
-    void pack_drafter();
+    void drafter(core::LoadPlan& reads, int file);
+    void settle_drafter();
 };
 
 inline void check(cudaError_t status) {

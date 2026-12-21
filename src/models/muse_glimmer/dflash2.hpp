@@ -5,7 +5,9 @@
 //
 // The head is the model's, half of the vocabulary on each card: the second card reads the first's input of the head,
 // runs its half over the drafts' rows while the first runs its own, and sends back what the first needs to rank the
-// rows (head()). The rest of the block is the first card's alone.
+// rows (head()). A layer's MLP is two parts of its hidden rows the same way: the second card reads the MLP's input,
+// runs its part and sends its rows of the output, which the first adds to its own (mlp_peer()). The rest of the block
+// is the first card's alone.
 //
 //   context   position p's features f = sum over slots k of fc_k h_k, h_k the residual's row after the slot's layer.
 //             c = rms(f) * hidden_norm; in layer l: key = rope(rms_head(k_l c) * k_norm_l, p), value = v_l c, into the
@@ -100,17 +102,19 @@ public:
     const kernels::DraftTree* last_tree() const { return tree_pos_ >= 0 ? tree_h_ : nullptr; }
 
 private:
-    void stage(int k, cudaStream_t s);
+    void stage(int k, int piece, cudaStream_t s);
+    void run(int k, int piece, cudaStream_t s);
+    void mlp_peer(int l, cudaStream_t s);
     void head(cudaStream_t s);
     void path(cudaStream_t s);
-    bool stage_graph(int k, cudaStream_t s);
+    bool stage_graph(int k, int piece, cudaStream_t s);
     uint16_t* ring(int l, int kv) const;
 
     MuseModel& m_;
     const Geometry& g_;
     const DraftGeometry& d_;
     const DraftWeights& w_;
-    const int E_, Q_, KV_, F_, G_, V_;
+    const int E_, Q_, KV_, F0_, F1_, G_, V_;   ///< F0_, F1_: the MLP's hidden rows on the first card and on the second
     int64_t cap_ = 0;
     uint16_t* rings_ = nullptr;   ///< fp16 [layers][key, value][cap][kv heads][128]
     // the context of a forward's rows
@@ -120,17 +124,21 @@ private:
     // the block
     int32_t* meta_ = nullptr;     ///< the anchor, the block's first position, its rows' positions [block][3]
     float *x_ = nullptr, *xn_ = nullptr, *u_ = nullptr, *out_ = nullptr, *dyn_ = nullptr, *mask_x_ = nullptr;
+    float* out_peer_ = nullptr;   ///< the second card's part of an MLP's output rows
     uint32_t* bf_ = nullptr;      ///< bf16_rows' scratch: a projection's rows rounded once
     float *qkv_ = nullptr;        ///< the block's rows of a layer's queries, keys and values [block][q | k | v]
     float *qr_ = nullptr, *attn_ = nullptr, *att_scr_ = nullptr, *gu_ = nullptr;
-    Act act_e_, act_o_, act_h_, act_head_;
+    Act act_e_, act_o_, act_h_, act_head_;   ///< act_e_ in one piece (mlp_bytes_): it crosses to the second card
     // the drafts
     float *logits_ = nullptr, *lp_ = nullptr, *selh_ = nullptr, *conf_ = nullptr;
     // the second card's half of the head: the first's input of it (head_bytes_ in one piece on both), its logits
     // [block - 1][its half] and its chunks' scratch; what the cards wait for of each other
     cudaStream_t peer_ = nullptr;
-    size_t head_bytes_ = 0;
+    size_t head_bytes_ = 0, mlp_bytes_ = 0;
     Act act_peer_;
+    // the second card's part of an MLP: its input, the part's gate and up rows, their product's rows and its output
+    Act act_e_peer_, act_h1_;
+    float *gu1_ = nullptr, *out1_ = nullptr;
     float *logits_peer_ = nullptr, *lp_peer_ = nullptr;
     cudaEvent_t sent_ = nullptr, ranked_ = nullptr;
     int32_t *picks_ = nullptr, *ids_ = nullptr, *q_ids_ = nullptr;

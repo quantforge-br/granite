@@ -10,24 +10,31 @@
 
 namespace granite::models::muse_glimmer {
 
-// The tensor `name` whole in the card's memory, or at `into` of it; it throws when the pack holds another type, shape or
-// size.
-void* MuseModel::read(Card& c, const std::string& name, int type, uint64_t bytes, std::vector<uint64_t> shape,
-                      core::LoadPlan& reads, int file, void* into) {
+// Bytes [off, off + bytes) of the tensor `name` of `whole` bytes to `dev` in the card's memory, or to `host`; it throws
+// when the pack holds another type, shape or size.
+void MuseModel::range(const Card& c, const std::string& name, int type, uint64_t whole, std::vector<uint64_t> shape,
+                      uint64_t off, uint64_t bytes, void* dev, uint8_t* host, core::LoadPlan& reads, int file) {
     const TensorRef* t = pack_.find(name);
     if (!t) throw std::runtime_error(name + " is missing");
-    if (t->type != type || t->bytes != bytes || t->shape != shape)
+    if (t->type != type || t->bytes != whole || t->shape != shape || off + bytes > whole)
         throw std::runtime_error(name + " is not the tensor this engine reads (type " + std::to_string(t->type) + ", " +
                                  std::to_string(t->bytes) + " bytes)");
-    check(cudaSetDevice(c.id));
-    void* p = into ? into : c.alloc(bytes);
     core::LoadItem it;
     it.file = file;
-    it.off = t->offset;
+    it.off = t->offset + off;
     it.bytes = bytes;
-    it.dev = p;
+    it.dev = dev;
+    it.host = host;
     it.device = c.id;
     reads.add(it);
+}
+
+// The tensor `name` whole in the card's memory, or at `into` of it.
+void* MuseModel::read(Card& c, const std::string& name, int type, uint64_t bytes, std::vector<uint64_t> shape,
+                      core::LoadPlan& reads, int file, void* into) {
+    check(cudaSetDevice(c.id));
+    void* p = into ? into : c.alloc(bytes);
+    range(c, name, type, bytes, std::move(shape), 0, bytes, p, nullptr, reads, file);
     if (!into) c.bytes += bytes;
     return p;
 }
@@ -54,22 +61,32 @@ static Fq4 part(const Fq4& m, int64_t first, int64_t rows) {
     return p;
 }
 
+// A projection of `rows` by `K` in the card's memory, to be filled.
+static Fq4 blank(MuseModel::Card& c, int64_t rows, int64_t K) {
+    if (rows <= 0 || rows % 16 || K <= 0 || K % kWGroup) throw std::runtime_error("a projection that is not whole tiles and groups");
+    Fq4 m;
+    m.rows = rows;
+    m.K = K;
+    const uint64_t codes = (uint64_t) rows * (uint64_t) K / 2, words = (uint64_t) rows * (uint64_t) (K / kWGroup) * 4;
+    check(cudaSetDevice(c.id));
+    m.w = static_cast<const uint32_t*>(c.alloc(codes));
+    m.s = static_cast<const uint32_t*>(c.alloc(words));
+    c.bytes += codes + words;
+    return m;
+}
+
 // The projections `prefix` + a part's name, of the part's rows by `K`, as one projection of all their rows in the
 // parts' order: one product then runs them.
 Fq4 MuseModel::joined(Card& c, const std::string& prefix, std::initializer_list<std::pair<const char*, int64_t>> parts,
                       int64_t K, core::LoadPlan& reads, int file) {
     if (K <= 0 || K % kWGroup) throw std::runtime_error(prefix + ": not whole groups");
-    Fq4 m;
-    m.K = K;
+    int64_t rows = 0;
     for (const auto& p : parts) {
         if (p.second <= 0 || p.second % 16) throw std::runtime_error(prefix + p.first + ": not whole tiles");
-        m.rows += p.second;
+        rows += p.second;
     }
-    const uint64_t k = (uint64_t) K, groups = k / kWGroup, codes = (uint64_t) m.rows * k / 2, words = (uint64_t) m.rows * groups * 4;
-    check(cudaSetDevice(c.id));
-    m.w = static_cast<const uint32_t*>(c.alloc(codes));
-    m.s = static_cast<const uint32_t*>(c.alloc(words));
-    c.bytes += codes + words;
+    const Fq4 m = blank(c, rows, K);
+    const uint64_t k = (uint64_t) K, groups = k / kWGroup;
     int64_t first = 0;
     for (const auto& p : parts) {
         const Fq4 at = part(m, first, p.second);
@@ -144,8 +161,9 @@ void MuseModel::stage(Card& c, const Card& other, core::LoadPlan& reads) {
     }
 }
 
-// The pack's drafter on card `c`, and the other card's half of the vocabulary for its drafts' rows.
-void MuseModel::drafter(Card& c, core::LoadPlan& reads, int file) {
+// The pack's drafter on the first card, and on the second its part of each layer's MLP.
+void MuseModel::drafter(core::LoadPlan& reads, int file) {
+    Card& c = cards[0];
     const Geometry& g = pack_.geo;
     const DraftGeometry& d = g.draft;
     const uint64_t E = (uint64_t) g.n_embd, V = (uint64_t) g.n_vocab, R = (uint64_t) d.rank;
@@ -166,6 +184,21 @@ void MuseModel::drafter(Card& c, core::LoadPlan& reads, int file) {
     };
     draft_ = std::make_unique<DraftWeights>();
     DraftWeights& w = *draft_;
+    const int64_t F = d.n_ff;
+    w.ff[1] = draft_peer_ff(d);
+    w.ff[0] = d.n_ff - w.ff[1];
+    if (F % kWGroup || w.ff[0] <= 0 || w.ff[1] <= 0) throw std::runtime_error("dflash2: an MLP that does not split in groups");
+    // rows [first, first + rows) of the projection `name`, `all` rows by the destination's columns in the pack, to the
+    // destination's rows from `at`: a tile's codes and words are together, the tiles in the rows' order
+    auto rows_of = [&](Card& card, const std::string& name, int64_t all, int64_t first, int64_t rows, const Fq4& to, int64_t at) {
+        const uint64_t k = (uint64_t) to.K, groups = k / kWGroup, a = (uint64_t) all;
+        const Fq4 dst = part(to, at, rows);
+        range(card, name, kTypeFragCodes, a * k / 2, {k, a}, (uint64_t) first * k / 2, (uint64_t) rows * k / 2,
+              const_cast<uint32_t*>(dst.w), nullptr, reads, file);
+        range(card, name + ".s", kTypeFragScales, a * groups * 4, {groups, a}, (uint64_t) first * groups * 4,
+              (uint64_t) rows * groups * 4, const_cast<uint32_t*>(dst.s), nullptr, reads, file);
+    };
+    draft_host_.assign(2 * (size_t) d.layers, {});
     for (size_t k = 0; k < d.targets.size(); ++k)
         w.fc.push_back(share(c, "dflash2.fc." + std::to_string(k), g.n_embd, g.n_embd, reads, file));
     w.layers.assign((size_t) d.layers, DraftLayer{});
@@ -175,8 +208,20 @@ void MuseModel::drafter(Card& c, core::LoadPlan& reads, int file) {
         L.qkv = joined(c, b, {{"q", Q}, {"k", KV}, {"v", KV}}, g.n_embd, reads, file);
         L.kv = part(L.qkv, Q, 2 * KV);
         L.o = share(c, b + "o", g.n_embd, Q, reads, file);
-        L.ffn_in = share(c, b + "ffn_in", 2 * (int64_t) d.n_ff, g.n_embd, reads, file);
-        L.ffn_out = share(c, b + "ffn_out", g.n_embd, d.n_ff, reads, file);
+        // the MLP's hidden rows in two parts: of ffn_in a part's gate rows and its up rows, of ffn_out its columns
+        for (int i = 0; i < 2; ++i) {
+            const int64_t n = w.ff[i], first = i ? w.ff[0] : 0;
+            L.ffn_in[i] = blank(cards[i], 2 * n, g.n_embd);
+            rows_of(cards[i], b + "ffn_in", 2 * F, first, n, L.ffn_in[i], 0);
+            rows_of(cards[i], b + "ffn_in", 2 * F, F + first, n, L.ffn_in[i], n);
+            L.ffn_out[i] = blank(cards[i], g.n_embd, n);
+        }
+        std::vector<uint8_t>&codes = draft_host_[2 * (size_t) l], &words = draft_host_[2 * (size_t) l + 1];
+        const uint64_t f = (uint64_t) F, groups = f / kWGroup;
+        codes.resize(E * f / 2);
+        words.resize(E * groups * 4);
+        range(c, b + "ffn_out", kTypeFragCodes, E * f / 2, {f, E}, 0, E * f / 2, nullptr, codes.data(), reads, file);
+        range(c, b + "ffn_out.s", kTypeFragScales, E * groups * 4, {groups, E}, 0, E * groups * 4, nullptr, words.data(), reads, file);
         L.attn_conv = reinterpret_cast<const uint32_t*>(bf16(b + "attn_conv", {E, G4}));
         L.ffn_conv = reinterpret_cast<const uint32_t*>(bf16(b + "ffn_conv", {E, G4}));
         L.attn_base = f32(b + "attn_conv.base", {E, 2, 2});
@@ -259,10 +304,10 @@ model::Result MuseModel::plan(const model::LoadRequest& req, core::LoadPlan& rea
         }
     for (int i : {1, 0}) trunk(cards[i], reads, file);
     for (int i : {1, 0}) stage(cards[i], cards[1 - i], reads);
+    const uint64_t before[2] = {cards[0].bytes, cards[1].bytes};
+    if (spec_) drafter(reads, file);
     for (int i : {1, 0}) {
         Card& c = cards[i];
-        const uint64_t before = c.bytes;
-        if (i == 0 && spec_) drafter(c, reads, file);
         const uint64_t session =
             session_bytes(c) + (spec_ ? (i == 0 ? Drafter::session_bytes(g) : Drafter::peer_bytes(g)) : 0) + reserve;
         check(cudaSetDevice(c.id));
@@ -274,9 +319,10 @@ model::Result MuseModel::plan(const model::LoadRequest& req, core::LoadPlan& rea
                                               std::to_string(session / MiB) + " MiB"};
         if (i == 0 && spec_)
             log::info("granite muse_glimmer", "drafter: DFlash 2, %d layers over blocks of %d rows reading the model's layers "
-                      "%d .. %d, %llu MiB on the first card",
+                      "%d .. %d, %llu MiB on the first card and %llu on the second",
                       g.draft.layers, g.draft.block, g.draft.targets.front(), g.draft.targets.back(),
-                      (unsigned long long) ((c.bytes - before) / MiB));
+                      (unsigned long long) ((cards[0].bytes - before[0]) / MiB),
+                      (unsigned long long) ((cards[1].bytes - before[1]) / MiB));
     }
     log::info("granite muse_glimmer", "tensor parallel: %llu + %llu MiB of weights, %llu + %llu MiB for %lld positions",
               (unsigned long long) (cards[0].bytes / MiB), (unsigned long long) (cards[1].bytes / MiB),
@@ -288,12 +334,25 @@ model::Result MuseModel::plan(const model::LoadRequest& req, core::LoadPlan& rea
     return {model::Status::Error, std::string("muse_glimmer: ") + e.what()};
 }
 
-// The drafter's BF16 projections, which the pack holds as rows, into the order their product reads them (bf16_pack):
-// in place, through a scratch of the widest of them.
-void MuseModel::pack_drafter() {
+// What the drafter's weights need once the pack is read. Each ffn_out's columns to the cards' parts: a tile of 16 rows
+// holds its columns in order, codes and words. The BF16 projections, which the pack holds as rows, into the order
+// their product reads them (bf16_pack): in place, through a scratch of the widest of them.
+void MuseModel::settle_drafter() {
     DraftWeights& w = *draft_;
     const Geometry& g = pack_.geo;
-    const int64_t E = g.n_embd, G4 = 4 * (E / g.draft.conv_group), R = g.draft.rank;
+    const int64_t E = g.n_embd, G4 = 4 * (E / g.draft.conv_group), R = g.draft.rank, F = g.draft.n_ff;
+    for (size_t l = 0; l < w.layers.size(); ++l)
+        for (int i = 0; i < 2; ++i) {
+            const Fq4& m = w.layers[l].ffn_out[i];
+            const size_t first = i ? (size_t) w.ff[0] : 0, n = (size_t) w.ff[i], tiles = (size_t) E / 16;
+            check(cudaSetDevice(cards[i].id));
+            // a tile: 8 bytes of codes a column, 64 bytes of words a group of columns
+            check(cudaMemcpy2D(const_cast<uint32_t*>(m.w), 8 * n, draft_host_[2 * l].data() + 8 * first, 8 * (size_t) F, 8 * n, tiles,
+                               cudaMemcpyHostToDevice));
+            check(cudaMemcpy2D(const_cast<uint32_t*>(m.s), n / kWGroup * 64, draft_host_[2 * l + 1].data() + first / kWGroup * 64,
+                               (size_t) F / kWGroup * 64, n / kWGroup * 64, tiles, cudaMemcpyHostToDevice));
+        }
+    draft_host_ = {};
     Card& c = cards[0];
     check(cudaSetDevice(c.id));
     struct Scratch {
@@ -315,7 +374,7 @@ void MuseModel::pack_drafter() {
 }
 
 model::Result MuseModel::attach(const model::LoadRequest&, std::vector<std::unique_ptr<model::ModelSession>>& sessions) try {
-    if (draft_ && !draft_->packed) pack_drafter();
+    if (draft_ && !draft_->packed) settle_drafter();
     sessions.push_back(make_session(*this));
     return {};
 } catch (const std::exception& e) {

@@ -41,10 +41,10 @@ size_t act_bytes(int64_t T, int64_t K, bool wide) {
 uint64_t Drafter::session_bytes(const Geometry& g) {
     const DraftGeometry& d = g.draft;
     const uint64_t E = (uint64_t) g.n_embd, Q = (uint64_t) d.n_head * kHeadDim, KV = (uint64_t) d.n_kv * kHeadDim;
-    const uint64_t F = (uint64_t) d.n_ff, B = (uint64_t) d.block, V = (uint64_t) g.n_vocab;
+    const uint64_t F = (uint64_t) (d.n_ff - draft_peer_ff(d)), B = (uint64_t) d.block, V = (uint64_t) g.n_vocab;
     const uint64_t context = (uint64_t) kChunk * (2 * E + 2 * KV + 3) * 4 + act_bytes(kChunk, (int64_t) E, true);
     const uint64_t rings = (uint64_t) d.layers * 2 * (uint64_t) ring_cells(d) * KV * 2;
-    const uint64_t block = B * (5 * E + 4 * (E / (uint64_t) d.conv_group) + 3 * Q + 2 * KV + 2 * F) * 4 + E * 32 +
+    const uint64_t block = B * (6 * E + 4 * (E / (uint64_t) d.conv_group) + 3 * Q + 2 * KV + 2 * F) * 4 + E * 32 +
                            bk::gqa_decode_scratch_floats(ring_cells(d), d.block, d.n_head, kHeadDim) * 4 +
                            act_bytes(d.block, (int64_t) E, true) + act_bytes(d.block, (int64_t) Q, true) +
                            act_bytes(d.block, (int64_t) F, true) + act_bytes(d.block, (int64_t) E, false);
@@ -55,14 +55,16 @@ uint64_t Drafter::session_bytes(const Geometry& g) {
 
 uint64_t Drafter::peer_bytes(const Geometry& g) {
     const DraftGeometry& d = g.draft;
-    const uint64_t D = (uint64_t) d.block - 1, V = (uint64_t) g.n_vocab;
+    const uint64_t B = (uint64_t) d.block, D = B - 1, V = (uint64_t) g.n_vocab, E = (uint64_t) g.n_embd;
+    const uint64_t F = (uint64_t) draft_peer_ff(d);
+    const uint64_t mlp = act_bytes(d.block, (int64_t) E, true) + act_bytes(d.block, (int64_t) F, true) + B * (2 * F + E) * 4;
     return act_bytes(d.block, (int64_t) g.n_embd, false) + D * (V - V / 2) * 4 +
-           bk::row_logprobs_scratch_floats(d.block, g.n_vocab) * 4 + (1u << 20);
+           bk::row_logprobs_scratch_floats(d.block, g.n_vocab) * 4 + mlp + (1u << 20);
 }
 
 Drafter::Drafter(MuseModel& m, cudaStream_t peer)
     : m_(m), g_(m.pack_.geo), d_(g_.draft), w_(*m.draft_), E_(g_.n_embd), Q_(d_.n_head * kHeadDim), KV_(d_.n_kv * kHeadDim),
-      F_(d_.n_ff), G_(g_.n_embd / d_.conv_group), V_(g_.n_vocab), cap_(ring_cells(d_)), peer_(peer) {
+      F0_(w_.ff[0]), F1_(w_.ff[1]), G_(g_.n_embd / d_.conv_group), V_(g_.n_vocab), cap_(ring_cells(d_)), peer_(peer) {
     MuseModel::Card& c = m_.cards[0];
     const size_t B = (size_t) d_.block, D = B - 1;
     auto floats = [&](size_t n) { return static_cast<float*>(c.alloc(n * 4)); };
@@ -95,10 +97,23 @@ Drafter::Drafter(MuseModel& m, cudaStream_t peer)
     qr_ = floats(B * Q_);
     attn_ = floats(B * Q_);
     att_scr_ = floats(bk::gqa_decode_scratch_floats(cap_, d_.block, d_.n_head, kHeadDim));
-    gu_ = floats(B * 2 * F_);
-    act_e_ = act(d_.block, E_, true);
+    gu_ = floats(B * 2 * F0_);
+    out_peer_ = floats(B * E_);
+    // a layer's input of its products in one piece: the MLP's crosses to the second card whole
+    const size_t mlp_frag = act_frag_bytes(d_.block, E_), mlp_sum = act_sum_bytes(d_.block, E_);
+    mlp_bytes_ = 2 * mlp_frag + mlp_sum + (size_t) act_tokens(d_.block) * 4;
+    auto mlp_act = [&](MuseModel::Card& card) {
+        uint8_t* p = static_cast<uint8_t*>(card.alloc(mlp_bytes_));
+        Act a;
+        a.frag = reinterpret_cast<uint32_t*>(p);
+        a.low = reinterpret_cast<uint32_t*>(p + mlp_frag);
+        a.sum = reinterpret_cast<float*>(p + 2 * mlp_frag);
+        a.scale = reinterpret_cast<float*>(p + 2 * mlp_frag + mlp_sum);
+        return a;
+    };
+    act_e_ = mlp_act(c);
     act_o_ = act(d_.block, Q_, true);
-    act_h_ = act(d_.block, F_, true);
+    act_h_ = act(d_.block, F0_, true);
     // the head's input in one piece: it crosses to the second card whole
     const size_t head_frag = act_frag_bytes(d_.block, E_), head_sum = act_sum_bytes(d_.block, E_);
     head_bytes_ = head_frag + head_sum + (size_t) act_tokens(d_.block) * 4;
@@ -129,7 +144,7 @@ Drafter::Drafter(MuseModel& m, cudaStream_t peer)
     ids_h_ = meta_h_ + words;
     conf_h_ = reinterpret_cast<float*>(ids_h_ + B);
     pos_h_ = ids_h_ + 2 * B;
-    graph_.assign((size_t) d_.layers + 1, nullptr);
+    graph_.assign(3 * ((size_t) d_.layers + 1), nullptr);
     check(cudaEventCreateWithFlags(&sent_, cudaEventDisableTiming));
     // the second card's half of the head over the drafts' rows
     MuseModel::Card& c1 = m_.cards[1];
@@ -137,6 +152,14 @@ Drafter::Drafter(MuseModel& m, cudaStream_t peer)
     act_peer_ = head_act(c1);
     logits_peer_ = static_cast<float*>(c1.alloc(D * (size_t) (V_ - V_ / 2) * 4));
     lp_peer_ = static_cast<float*>(c1.alloc(bk::row_logprobs_scratch_floats((int) D, V_) * 4));
+    // and its part of a layer's MLP over the block
+    act_e_peer_ = mlp_act(c1);
+    act_h1_.frag = static_cast<uint32_t*>(c1.alloc(act_frag_bytes(d_.block, F1_)));
+    act_h1_.low = static_cast<uint32_t*>(c1.alloc(act_frag_bytes(d_.block, F1_)));
+    act_h1_.sum = static_cast<float*>(c1.alloc(act_sum_bytes(d_.block, F1_)));
+    act_h1_.scale = static_cast<float*>(c1.alloc((size_t) act_tokens(d_.block) * 4));
+    gu1_ = static_cast<float*>(c1.alloc(B * 2 * (size_t) F1_ * 4));
+    out1_ = static_cast<float*>(c1.alloc(B * (size_t) E_ * 4));
     check(cudaEventCreateWithFlags(&ranked_, cudaEventDisableTiming));
     check(cudaSetDevice(c.id));
 }
@@ -211,30 +234,39 @@ void Drafter::forget(int64_t pos) {
 
 // The block's stage k (0 .. layers): the half after the attention of layer k - 1 and its MLP half (k > 0), then the half
 // before the attention of layer k (k < layers) or the drafts' rows (k = layers): the head's input and the selector's
-// projection. Everything a stage reads of the block's anchor and position is on the device (meta_), so a stage is
-// captured once and replayed.
-void Drafter::stage(int k, cudaStream_t s) {
+// projection. A stage after the first is three pieces, each the first card's alone: up to the MLP's input (0), which
+// then crosses to the second card (mlp_peer); this card's part of the MLP (1), run while the second card runs its own;
+// and the rest (2), from the sum of the two parts' output on. Everything a piece reads of the block's anchor and
+// position is on the device (meta_), so a piece is captured once and replayed.
+void Drafter::stage(int k, int piece, cudaStream_t s) {
     const MuseModel::Card& c = m_.cards[0];
     const int B = d_.block, D = B - 1, group = d_.conv_group;
     const int64_t G4 = 4 * (int64_t) G_;
+    if (piece < 2) {
+        const DraftLayer& L = w_.layers[(size_t) k - 1];
+        if (piece == 0) {
+            // x += dconv(o attn, the attention half's second kernels)
+            wide_rows(attn_, Q_, B, Q_, act_o_, s);
+            fq4_rows(L.o, act_o_, B, out_, 0, s);
+            bk::dyn_conv2_add(out_, dyn_ + 2 * G_, G4, L.attn_base + 2 * E_, x_, B, E_, group, s);
+            // the MLP half's input: u = dconv(norm(x), its first kernels)
+            bk::rms_norm_rows(x_, L.ffn_norm, xn_, B, E_, d_.eps, s);
+            bf16_rows(xn_, E_, B, E_, L.ffn_conv, G4, dyn_, G4, bf_, s);
+            bk::dyn_conv2(xn_, dyn_, G4, L.ffn_base, u_, B, E_, group, s);
+            wide_rows(u_, E_, B, E_, act_e_, s);
+        } else {   // this card's hidden rows of down(silu(gate u) * up u)
+            fq4_rows(L.ffn_in[0], act_e_, B, gu_, 0, s);
+            swiglu_wide(gu_, 2 * (int64_t) F0_, B, F0_, act_h_, s);
+            fq4_rows(L.ffn_out[0], act_h_, B, out_, 0, s);
+        }
+        return;
+    }
     if (k == 0) {   // the anchor's row, then the mask's
         check(cudaMemcpyAsync(x_ + E_, mask_x_, (size_t) D * E_ * 4, cudaMemcpyDeviceToDevice, s));
         embed_rows(c.embd, c.embd_scale, c.embd_offset, meta_, 1, E_, d_.eps, x_, s, false);
-    }
-    if (k > 0) {
+    } else {   // x += dconv(the two parts' output, the MLP half's second kernels)
         const DraftLayer& L = w_.layers[(size_t) k - 1];
-        // x += dconv(o attn, the attention half's second kernels)
-        wide_rows(attn_, Q_, B, Q_, act_o_, s);
-        fq4_rows(L.o, act_o_, B, out_, 0, s);
-        bk::dyn_conv2_add(out_, dyn_ + 2 * G_, G4, L.attn_base + 2 * E_, x_, B, E_, group, s);
-        // the MLP half: x += dconv(down(silu(gate u) * up u), its second kernels), u = dconv(norm(x), its first)
-        bk::rms_norm_rows(x_, L.ffn_norm, xn_, B, E_, d_.eps, s);
-        bf16_rows(xn_, E_, B, E_, L.ffn_conv, G4, dyn_, G4, bf_, s);
-        bk::dyn_conv2(xn_, dyn_, G4, L.ffn_base, u_, B, E_, group, s);
-        wide_rows(u_, E_, B, E_, act_e_, s);
-        fq4_rows(L.ffn_in, act_e_, B, gu_, 0, s);
-        swiglu_wide(gu_, 2 * (int64_t) F_, B, F_, act_h_, s);
-        fq4_rows(L.ffn_out, act_h_, B, out_, 0, s);
+        bk::add_inplace(out_, out_peer_, (int64_t) B * E_, s);
         bk::dyn_conv2_add(out_, dyn_ + 2 * G_, G4, L.ffn_base + 2 * E_, x_, B, E_, group, s);
     }
     if (k < d_.layers) {   // u = dconv(norm(x), the first kernels); q, k, v of u; the block's keys and values to the ring
@@ -264,6 +296,23 @@ struct OnCard {
     ~OnCard() { cudaSetDevice(back); }
 };
 }  // namespace
+
+// The second card's part of layer l's MLP, outside the graphs (a graph is one card's): it reads the first card's input
+// of the MLP, rounds its own hidden rows by their own largest, and its output rows cross back for the first card's sum.
+void Drafter::mlp_peer(int l, cudaStream_t s) {
+    const MuseModel::Card &c = m_.cards[0], &c1 = m_.cards[1];
+    const DraftLayer& L = w_.layers[(size_t) l];
+    const int B = d_.block;
+    check(cudaMemcpyPeerAsync(act_e_peer_.frag, c1.id, act_e_.frag, c.id, mlp_bytes_, s));
+    check(cudaEventRecord(sent_, s));
+    const OnCard on(c1.id, c.id);
+    check(cudaStreamWaitEvent(peer_, sent_));
+    fq4_rows(L.ffn_in[1], act_e_peer_, B, gu1_, 0, peer_);
+    swiglu_wide(gu1_, 2 * (int64_t) F1_, B, F1_, act_h1_, peer_);
+    fq4_rows(L.ffn_out[1], act_h1_, B, out1_, 0, peer_);
+    check(cudaMemcpyPeerAsync(out_peer_, c.id, out1_, c1.id, (size_t) B * E_ * 4, peer_));
+    check(cudaEventRecord(ranked_, peer_));
+}
 
 // The drafts' rows through the model's head over every token, then each row's likeliest. Each card runs its half of
 // the vocabulary: the second reads the first's input of the head and ranks the chunks of its half (row_logprobs'
@@ -335,17 +384,17 @@ const bk::DraftTree* Drafter::tree(int32_t anchor, int64_t pos) const {
     return tree_pos_ >= 0 && tree_pos_ == pos && tree_anchor_ == anchor ? tree_h_ : nullptr;
 }
 
-// Stage k as a graph: captured the first time, then launched. False when the stream cannot capture (the stage then runs
-// directly, and every later block's stages too).
-bool Drafter::stage_graph(int k, cudaStream_t s) {
-    cudaGraphExec_t& g = graph_[(size_t) k];
+// A piece of stage k as a graph: captured the first time, then launched. False when the stream cannot capture (the
+// piece then runs directly, and every later one too).
+bool Drafter::stage_graph(int k, int piece, cudaStream_t s) {
+    cudaGraphExec_t& g = graph_[3 * (size_t) k + (size_t) piece];
     if (!g) {
         cudaGraph_t graph = nullptr;
         if (cudaStreamBeginCapture(s, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
             (void) cudaGetLastError();
             return false;
         }
-        stage(k, s);
+        stage(k, piece, s);
         const cudaError_t ce = cudaStreamEndCapture(s, &graph);
         const cudaError_t ci = ce == cudaSuccess ? cudaGraphInstantiateWithFlags(&g, graph, 0) : ce;
         if (graph) cudaGraphDestroy(graph);
@@ -357,6 +406,12 @@ bool Drafter::stage_graph(int k, cudaStream_t s) {
         }
     }
     return cudaGraphLaunch(g, s) == cudaSuccess;
+}
+
+void Drafter::run(int k, int piece, cudaStream_t s) {
+    if (graphs_ && stage_graph(k, piece, s)) return;
+    graphs_ = false;
+    stage(k, piece, s);
 }
 
 Result Drafter::begin(int32_t anchor, int64_t pos, int n, cudaStream_t s) try {
@@ -383,13 +438,15 @@ Result Drafter::begin(int32_t anchor, int64_t pos, int n, cudaStream_t s) try {
     const int64_t first = std::max<int64_t>(0, pos - window + 1);
     const int64_t cells = std::min(cap_, pos + B - first + kRingExtra);
     for (int k = 0; k <= d_.layers; ++k) {
-        if (k > 0)
+        if (k > 0) {
             bk::gqa_window_attn(qr_, ring(k - 1, 0), ring(k - 1, 1), d_.n_head, d_.n_kv, kHeadDim, pos, B, pos + B, window, cap_,
                                 att_scr_, cells, attn_, s);
-        if (!graphs_ || !stage_graph(k, s)) {
-            graphs_ = false;
-            stage(k, s);
+            run(k, 0, s);
+            mlp_peer(k - 1, s);
+            run(k, 1, s);
+            check(cudaStreamWaitEvent(s, ranked_));
         }
+        run(k, 2, s);
     }
     head(s);
     path(s);
