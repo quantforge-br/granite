@@ -18,7 +18,6 @@
 #include "granite/core/conversation_cache.hpp"
 #include "granite/core/diag.hpp"
 #include "granite/core/stage_clock.hpp"
-#include "granite/kernels/bf16_gemv.hpp"
 #include "granite/kernels/logprobs.hpp"
 #include "granite/kernels/pair_sum.hpp"
 #include "granite/kernels/router.hpp"

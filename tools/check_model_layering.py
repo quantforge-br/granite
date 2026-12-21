@@ -115,14 +115,13 @@ fail("the server names a model outside serve/models", hits)
 # model's hot kernels are its own (src/models/<arch>/kernels), so a model includes nothing else of these folders.
 SHARED_KERNEL_HEADERS = {"granite/kernels/" + h for h in (
     "pair_sum.hpp", "sampler.hpp", "logprobs.hpp", "elementwise.hpp", "row_norm.hpp", "gqa_attn.hpp", "dense_ops.hpp",
+    "router.hpp",
     "pdl.hpp", "peer_exchange.cuh", "peer_exchange.hpp", "prefetch_l2.cuh", "dp4a.hpp", "mx_mma.cuh", "narrow_bf16.cuh",
     "bf16_bits.hpp", "f16_bits.hpp", "q8_1_finite.hpp", "packed_byte.hpp", "window_segs.hpp", "rope_scaling.hpp")}
 # What a model includes beyond those until its kernels are its own. An entry leaves the list with the include, and the
 # list takes no new one. A model with no entry includes the shared headers alone; None is a model that is not checked.
 OTHER_KERNEL_HEADERS = {
     "inkling2": None,
-    "mistral5": {"granite/kernels/" + h for h in (
-        "bf16_gemv.hpp", "router.hpp")},
     "qwen4exp": {"granite/kernels/" + h for h in (
         "bf16_gemv.hpp", "expert_halves.hpp", "gdn_commit.cuh", "gdn_prompt.hpp", "gdn_window.hpp", "iq_kernels.hpp",
         "native_mmvq.hpp", "nvfp4_planes.hpp", "window_gemm.hpp")} | {"granite/prefill/i8_gemm.hpp", "granite/prefill/moe_mmq.hpp"},

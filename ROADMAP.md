@@ -98,9 +98,8 @@ Saída: `tools/check_model_layering.sh`, `tools/check_cu_includes.sh` e
   `mistral5_kernels_parity`. `mx_mma.cuh` fica compartilhado como primitiva de dispositivo.
 - [x] `mistral5`: o fallback MXFP4 (`native_gateless`, `iq_kernels.hpp`) saiu da sessão. O carregamento recusa um pack
   cujos experts roteados não sejam `IQ3_XXS`.
-- [ ] `mistral5`: a sessão chama `router_select` (`src/kernels/cuda/router.cu`) e inclui `bf16_gemv.hpp` sem usar
-  nada dele. Dar ao modelo o seu roteador (como `qwen4exp/kernels/native_router.cu`) ou manter `router` em
-  `kernels_infra`, e remover o include morto.
+- [x] `mistral5`: o include morto de `bf16_gemv.hpp` foi removido. `router_select` tem mais de um consumidor
+  (`inkling2`, `qwen4exp`, `mistral5`) e fica na Camada A (`router.hpp` em `SHARED_KERNEL_HEADERS`).
 - [ ] `qwen4exp`: mover `src/kernels/cuda/gdn_window.cu` e `gdn_prompt.cu` para `src/models/qwen4exp/kernels/`, e
   resolver a cópia divergente de `gdn_commit.cu` que ainda existe em `src/kernels/cuda/`.
 - [ ] `qwen4exp`: mover `src/prefill/i8_gemm.cu` (e o target `i8_gemm`) para `src/models/qwen4exp/kernels/`.
