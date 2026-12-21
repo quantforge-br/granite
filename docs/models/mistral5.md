@@ -85,10 +85,11 @@ An MXFP8 drafter is no faster (566 against 573 tok/s over the three fixtures).
 
 ### Limits
 
-- A reply the client cuts before the end of the last window (a thinking budget, a stop string) is read again from the
-  prompt's checkpoint: a conversation resumes at a checkpoint or where the session stands, which is the window's end.
-  The rows read that way differ from decode rows in their last bits, so the text after such a cut can differ from
-  `--spec 0`.
+- A thinking budget caps the pass itself, so the reply goes on from the rows the session holds. A reply cut any other
+  way before the end of the last window (a stop string, a client that leaves, a budget on a request whose output cap
+  the engine fits to the context) is read again from the prompt's checkpoint: a conversation resumes at a checkpoint
+  or where the session stands, which is the window's end. The rows read that way differ from decode rows in their last
+  bits, so the text after such a cut can differ from `--spec 0`.
 - No drawn drafts and no draft trees: a sampled request keeps a draft only where the model's own draw is that token.
 
 ## Residual refusal edit
@@ -104,6 +105,8 @@ bin/granite --serve \
 ```
 
 The edit loader accepts the rank-3, width-3072, block-8-to-35 file format. It verifies finite values and orthonormal bases before allocating the edit. Strength zero leaves all edit pointers disabled, which is the force-zero control. Strength values are limited to `[0, 2]`.
+
+The projection's sums run in a fixed order, so a row holds the same bits in every run and in a window of any width: greedy replies repeat, and the drafter keeps the text of `--spec 0` with the edit on (12 of 12 turns, 156.8 against 213.4 tok/s).
 
 The external edit is intentional. It keeps the source pack reusable and makes rollback a profile or command-line change. Record the edit hash with the pack hash in the experiment provenance.
 

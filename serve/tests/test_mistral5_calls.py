@@ -71,6 +71,64 @@ class Base(unittest.TestCase):
         return reasoning, content, [(names[i], args[i]) for i in sorted(names)], finish
 
 
+class ContinuingEngine(MockEngine):
+    """Writes one reply over several passes: each pass goes on where its prompt ends. Records the prompts and caps."""
+
+    def __init__(self, tok, reply):
+        super().__init__(tok, "x", max_context=8192)
+        self.reply = tok.encode(reply + EOS, parse_special=True)
+        self.prompts, self.caps, self.first = [], [], None
+
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None, session=None):
+        self.prompts.append(list(ids))
+        self.caps.append(max_new)
+        if self.first is None:
+            self.first = len(ids)
+        held = list(ids[self.first:])
+        close = self.tok.encode("[/THINK]", parse_special=True)[0]
+        rest = self.reply[len(held):] if self.reply[:len(held)] == held else self.reply[self.reply.index(close) + 1:]
+        for t in rest[:max_new]:
+            if cancel.is_set():
+                return
+            yield t
+
+
+class ThinkingBudget(Base):
+    """The model opens its thinking itself: the budget still caps the engine's passes, so no pass writes past it."""
+    MSG = [{"role": "user", "content": "2+2?"}]
+    THOUGHT = "Let me think step by step about two plus two. " * 4
+
+    def serve_reply(self, reply):
+        tok = Tok()
+        self.engine = ContinuingEngine(tok, reply)
+        dialect = Mistral5()
+        svc = Service(self.engine, tok, dialect.template(""), model_name="m5", dialect=dialect)
+        self.httpd = serve(svc, port=0)
+        self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+        self.tok = tok
+        self.addCleanup(self.httpd.server_close)
+        self.addCleanup(self.httpd.shutdown)
+
+    def test_the_budget_caps_the_pass_that_opens_the_thinking(self):
+        """The first pass asks for the budget's tokens only, the opening among them: the engine stops on the last one
+        and the next pass extends what it holds."""
+        self.serve_reply("[THINK]" + self.THOUGHT + "[/THINK]It is 4.")
+        m = self.post({"messages": self.MSG, "reasoning_budget_tokens": 20})["choices"][0]["message"]
+        self.assertEqual((m["reasoning_content"], m["content"]), (self.THOUGHT[:19], "It is 4."))
+        self.assertEqual(self.engine.caps[0], 20)
+        first, second = self.engine.prompts
+        kept = self.tok.encode("[THINK]", parse_special=True) + self.tok.encode(self.THOUGHT[:19])
+        self.assertEqual(second, first + kept + self.tok.encode("[/THINK]", parse_special=True))
+
+    def test_a_reply_without_thinking_goes_on_after_the_capped_pass(self):
+        answer = "It is 4, as two and two make four in every base above four. " * 2
+        self.serve_reply(answer)
+        m = self.post({"messages": self.MSG, "reasoning_budget_tokens": 20})["choices"][0]["message"]
+        self.assertEqual(m["content"], answer)
+        self.assertEqual(self.engine.caps[0], 20)
+        self.assertEqual(len(self.engine.prompts), 2)       # the capped pass, then the rest in one
+
+
 class Replies(Base):
     MSG = [{"role": "user", "content": "weather in Paris and the time?"}]
 
