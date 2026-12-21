@@ -22,11 +22,10 @@ The build fetches nothing. The ggml and llama.cpp parts granite uses (quantizati
 ## Models in the build
 
 granite includes four architectures: Inkling 2 Mini (`inkling2`), Qwen4-35B-A3B (`qwen4exp`), NemoChonk Nano 95B A7B
-(`mistral5`), and Muse Glimmer 1.5 30B (`muse_glimmer`). `-DGRANITE_MODELS` is a semicolon list of architecture ids, or
-`all`; the CMake default is `inkling2` (use `-DGRANITE_MODELS=all` or
-`-DGRANITE_MODELS="qwen4exp;mistral5;muse_glimmer"` for the actively maintained models). An unknown id or an empty list
-stops the configure and names the valid ids. A pack of an architecture the build left out fails at load: no model
-adapter is registered for it.
+(`mistral5`), and Muse Glimmer 1.5 30B (`muse_glimmer`). `-DGRANITE_MODELS` is `maintained` (the default: `qwen4exp`,
+`mistral5` and `muse_glimmer`), `all`, or a semicolon list of architecture ids; Inkling 2 Mini needs `all` or
+`inkling2` in the list. An unknown id or an empty list stops the configure and names the valid ids. A pack of an
+architecture the build left out fails at load: no model adapter is registered for it.
 
 ## Tests
 

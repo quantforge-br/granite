@@ -7,8 +7,8 @@ Anthropic APIs.
 
 ## Supported models
 
-The codebase builds four architectures (`-DGRANITE_MODELS=all`, or a semicolon list; default `inkling2`). Active
-maintenance and tuning ([AGENTS.md](AGENTS.md)) focus on three models and quantizations:
+The codebase builds four architectures (`-DGRANITE_MODELS=all`, or a semicolon list; default `maintained`, the three
+below). Active maintenance and tuning ([AGENTS.md](AGENTS.md)) focus on three models and quantizations:
 
 - **Qwen4-35B-A3B** (`qwen4exp`): hybrid 40-layer Gated DeltaNet + sparse attention MoE, targeting the GSQ-RCO IQ3_S
   pack with a Q8_0 n-gram table (also supports NVFP4 and GPTQ packs), DFlash 2 drafting, `--kv int8|basinkv`, and vision

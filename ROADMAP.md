@@ -81,8 +81,8 @@ Fronteira de duas camadas:
   `src/kernels/cuda/`.
 - [x] `CMakeLists.txt`: comentários da linha 1 e do `include(cmake/models.cmake)` alinhados ao default real
   (`inkling2`).
-- [ ] `cmake/models.cmake`: preset `maintained` (`qwen4exp;mistral5;muse_glimmer`) e decisão de trocar o default para
-  `maintained` ou `all`.
+- [x] `cmake/models.cmake`: preset `maintained` (`qwen4exp;mistral5;muse_glimmer`) como default; `all` continua
+  construindo os quatro modelos.
 - [ ] `tools/check_model_layering.py`: incluir `mistral5` e `muse_glimmer` em `NAMES` e `WIDTHS`, e uma allowlist
   dos headers compartilhados que impeça `muse_glimmer`, `mistral5` (após a Fase 2) e `qwen4exp` (após a Fase 3) de
   voltar a incluir `iq_kernels.hpp`, `native_mmvq.hpp` ou `moe_mmq.hpp`.

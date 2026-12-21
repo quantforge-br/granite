@@ -78,7 +78,7 @@ endif()
 # The `warnings` and `platform` targets, one file shared with the standalone `tools/vision` configuration.
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/platform.cmake)
 
-# GRANITE_MODELS: which models this build contains (Inkling 2 Mini alone by default, `all` for every model).
+# GRANITE_MODELS: which models this build contains (the maintained models by default, `all` for every model).
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/models.cmake)
 
 # The application manifest, for every program that names a file path in its command line. Windows decodes argv and

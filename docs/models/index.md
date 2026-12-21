@@ -1,8 +1,8 @@
 # Models
 
 A model is one `.granite` file (Inkling 2 Mini also opens llama.cpp GGUFs directly). The server reads the architecture
-from the file and picks the chat format, tool syntax and thinking switch. granite builds `inkling2` by default and
-`qwen4exp`, `mistral5`, and `muse_glimmer` on request (`-DGRANITE_MODELS=all`; see
+from the file and picks the chat format, tool syntax and thinking switch. granite builds `qwen4exp`, `mistral5`, and
+`muse_glimmer` by default and `inkling2` on request (`-DGRANITE_MODELS=all`; see
 [building](../building.md#models-in-the-build)); several packs can share one address ([router](../configuration/models.md)).
 
 Active maintenance covers `qwen4exp` (GSQ-RCO IQ3_S), `mistral5`, and `muse_glimmer` ([AGENTS.md](../../AGENTS.md)).

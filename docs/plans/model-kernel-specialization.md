@@ -74,7 +74,7 @@ Todo kernel no caminho crítico de **GEMV, GEMM, MoE, atenção, recorrência (G
    - Formalizar em `CONTRIBUTING.md` a distinção entre **Camada A (infra + `.cuh`)** e **Camada B (hot kernels privativos por modelo)**.
    - Atualizar `docs/adding-a-model.md` para orientar novos modelos a seguir o padrão `muse_glimmer` (não adicionar formatos ou paths quentes em `src/kernels/cuda/`).
 3. **Alinhar CMake e `tools/check_model_layering.py`:**
-   - Adicionar em `cmake/models.cmake` o preset `maintained` (`qwen4exp;mistral5;muse_glimmer`), avaliando trocar o default de `inkling2` para `maintained` (ou `all`).
+   - Adicionar em `cmake/models.cmake` o preset `maintained` (`qwen4exp;mistral5;muse_glimmer`) e torná-lo o default no lugar de `inkling2`; `all` continua construindo os quatro modelos.
    - Atualizar `NAMES` e `WIDTHS` em `tools/check_model_layering.py` para incluir `mistral5` e `muse_glimmer` (hoje ausentes na regex).
    - Adicionar uma checagem em `tools/check_model_layering.py` com **allowlist explícita** dos headers compartilhados permitidos para novos modelos, impedindo que `muse_glimmer`, `mistral5` (pós-Fase 2) e `qwen4exp` (pós-Fase 3) voltem a incluir `iq_kernels.hpp`, `native_mmvq.hpp` ou `moe_mmq.hpp`.
 
