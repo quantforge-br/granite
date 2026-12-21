@@ -26,6 +26,6 @@ Active maintenance covers `qwen4exp` (GSQ-RCO IQ3_S), `mistral5`, and `muse_glim
 | Lossy flags | none | none | none | none |
 | Prompt skip | no | no | no | no |
 | Idle sleep, wake | yes | no (the engine refuses `SLEEP`) | no (the engine refuses `SLEEP`) | no (the engine refuses `SLEEP`) |
-| `granite-bench --quality` | yes | no BF16 base; paired teacher-forced validation against llama.cpp ([precision](../precision/qwen4exp.md)) | no BF16 base; teacher-forced against exact reference arithmetic ([guide](muse_glimmer.md#measured)) | pending a BF16 reference ([validation](mistral5.md#validation)) |
+| `granite-bench --quality` | yes | no BF16 base; paired teacher-forced validation against llama.cpp ([precision](../precision/qwen4exp.md)) | no BF16 base; teacher-forced against exact reference arithmetic ([precision](../precision/muse_glimmer.md#validation)) | pending a BF16 reference ([precision](../precision/mistral5.md)) |
 | Guide | [guide](inkling2.md) | [guide](qwen4exp.md) | [guide](muse_glimmer.md) | [guide](mistral5.md) |
-| Precision | [precision](../precision/inkling2.md) | [precision](../precision/qwen4exp.md) | [measured](muse_glimmer.md#measured) | [validation](mistral5.md#validation) |
+| Precision | [precision](../precision/inkling2.md) | [precision](../precision/qwen4exp.md) | [precision](../precision/muse_glimmer.md) | [precision](../precision/mistral5.md) |

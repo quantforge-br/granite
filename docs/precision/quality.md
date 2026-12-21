@@ -30,8 +30,8 @@ A gate score is against the original model in BF16:
 
 The maintained models have no BF16 base here. Qwen4-35B-A3B is checked against llama.cpp running ISTA-DASLab's IQ3_S
 GGUF ([precision](qwen4exp.md)), Muse Glimmer 1.5 30B against its checkpoint in exact arithmetic
-([measured](../models/muse_glimmer.md#measured)), and NemoChonk Nano 95B A7B by paired smoke runs
-([validation](../models/mistral5.md#validation)).
+([precision](muse_glimmer.md#validation)), and NemoChonk Nano 95B A7B by kernel parity, greedy identity and paired
+smoke runs ([precision](mistral5.md)).
 
 The upstream bases are published as the [basalt-kld-bases](https://huggingface.co/datasets/jesdga/basalt-kld-bases) dataset on
 Hugging Face, with checksums: pass one to `granite-bench --quality --kld-base FILE` to score a build or a self-converted pack.

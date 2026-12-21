@@ -3,7 +3,7 @@
 Meta's Muse Glimmer 1.5 30B INT4 (architecture id `muse_glimmer`), built with `-DGRANITE_MODELS=muse_glimmer` or `all`
 ([building](../building.md#models-in-the-build)). It runs on two alike cards in tensor parallel, always, with the pack's
 DFlash 2 drafter on the first card. It reads pictures with the release's vision tower. What granite supports:
-[models](index.md).
+[models](index.md). Rounding and validation: [precision](../precision/muse_glimmer.md).
 
 ## Pack
 
@@ -176,8 +176,7 @@ The loader accepts the 52-layer, width-6656 F32 format and ignores auxiliary ten
 zero leaves edit pointers disabled and is the baseline control. The source pack remains
 reusable and rollback is a command-line or profile change. Record the edit SHA-256 alongside the pack provenance.
 
-For a short comparison, run the same `conv`, `struct` and `prose` fixtures with base, zero, `0.75`, `1.0` and `1.15`,
-`--spec 0`, seed 42 and a 16k prefill.
+A short comparison of strengths: [precision](../precision/muse_glimmer.md#residual-edit).
 
 ## Measured
 
@@ -229,9 +228,7 @@ prompt spends none there, and both cards then draw their power limit from the fi
 512-row piece takes about 105 ms, four fifths of it in the products. Past 100k positions the global layers' attention over
 every earlier position takes a growing part.
 
-Teacher-forced against the checkpoint run in exact arithmetic, the engine picks the same likeliest token on 93.4% of
-7,474 rows of short replies and 89.4% of 4,151 rows of one long reply, at a mean KL divergence of 0.034 and 0.20. Two
-runs of the reference with different arithmetic differ from each other by as much.
+Quality against the checkpoint in exact arithmetic: [precision](../precision/muse_glimmer.md#validation).
 
 ## Images
 
@@ -245,9 +242,8 @@ resizes it, to a grid of 28-pixel cells under 4,096 tokens, and its rows replace
 writes for it between `<|image_start|>` and `<|image_end|>`. The tower's 50 layers run on the first card: weights wait
 in page-locked RAM (1.55 GiB) and stream a layer at a time through BF16 products with an FP32 residual, and an 845 MiB
 region stays free on that card, which leaves the 1,048,576-position context in place. A 640×488 picture (374 rows)
-takes 0.2 s, a 2875×1500 one (4,048 rows) 2.9 s. Against the release in FP32 the rows agree to a cosine of 0.992 to
-0.9995; the release's own BF16 run agrees less (0.977 to 0.998), because a few channels of the last layers reach 2e5.
-Videos are not read.
+takes 0.2 s, a 2875×1500 one (4,048 rows) 2.9 s. How its rows compare with the release's:
+[precision](../precision/muse_glimmer.md#images). Videos are not read.
 
 ## Limits
 
