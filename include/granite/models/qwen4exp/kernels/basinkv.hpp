@@ -3,6 +3,7 @@
 // mapped host memory. Each CLOCK bank serves one residue of the page number.
 #pragma once
 
+#include "granite/kernels/basin_clock.cuh"
 #include "granite/models/qwen4exp/kernels/qsa_dec_attn.hpp"
 #include "granite/models/qwen4exp/kernels/kv_q8.hpp"
 
@@ -30,7 +31,7 @@ struct BasinKV {
     int32_t* queue = nullptr;     // [slots], unique misses
     uint32_t* used = nullptr;     // [slots / 32], CLOCK reference bits
     uint32_t* protect = nullptr;  // [slots / 32], selected hits for this call
-    int32_t* state = nullptr;     // per bank: queued count, fill count, clock word
+    int32_t* state = nullptr;     // per bank: queued count, fill count, clock word (basin_clock.cuh)
     int8_t *k = nullptr, *v = nullptr;
     uint16_t *ks = nullptr, *vs = nullptr;
     int layers = 0;
@@ -38,6 +39,7 @@ struct BasinKV {
     int heads = 0;               // on this card
     int hot = 0;                 // leading pages per layer kept outside CLOCK
 
+    GRANITE_BASIN_BOTH granite::kernels::BasinClock clock() const { return {map, owner, queue, used, protect, state}; }
     int hot_cells() const { return 4 * hot; }
     int slots() const { return kBasinSlots + layers * hot; }
     bool paged(int64_t end) const { return map && end > hot_cells(); }

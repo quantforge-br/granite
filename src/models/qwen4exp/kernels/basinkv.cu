@@ -2,6 +2,7 @@
 // quantized rows and top-k order intact, changing only the physical page table.
 #include "granite/models/qwen4exp/kernels/basinkv.hpp"
 #include "granite/models/qwen4exp/kernels/kv_q8.hpp"
+#include "granite/kernels/basin_clock.cuh"
 
 #include <cuda_runtime.h>
 #include <stdexcept>
@@ -20,14 +21,7 @@ __global__ void init_map(BasinKV b) {
 __global__ void invalidate(BasinKV b, int base, const int32_t* steps, int rows) {
     const int first = max(b.hot, steps[kStepPos] / 4);
     const int last = steps[(rows - 1) * kStepCount + kStepPos] / 4;
-    for (int page = first + threadIdx.x; page <= last; page += blockDim.x) {
-        const int slot = b.map[base + page];
-        if (slot >= 0) {
-            b.owner[slot] = 0;
-            b.map[base + page] = -1;
-            atomicAnd(b.used + slot / 32, ~(1u << (slot % 32)));
-        }
-    }
+    for (int page = first + threadIdx.x; page <= last; page += blockDim.x) granite::kernels::clock_drop(b.clock(), base + page);
 }
 
 // Consecutive cells of a page are adjacent even when top-k truncates a tie.
@@ -39,73 +33,11 @@ __global__ void collect(BasinKV b, int base, const int32_t* ids, const int32_t* 
     ids += row * cap;
     const int page = ids[i] / 4;
     if (page < b.hot || (i && ids[i - 1] / 4 == page)) return;
-    const int slot = atomicCAS(b.map + base + page, -1, -2);
-    if (slot == -1) {
-        const int bank = page % kBasinBanks;
-        b.queue[bank * kBasinBank + atomicAdd(b.state + 3 * bank, 1)] = base + page;
-    } else if (slot >= 0) atomicOr(b.protect + slot / 32, 1u << (slot % 32));
+    const int bank = page % kBasinBanks;
+    granite::kernels::clock_want(b.clock(), base + page, bank, bank * kBasinBank);
 }
 
-// Exclusive prefix of both sweep counts packed into one integer. Each fits in 16 bits.
-__device__ unsigned prefix(unsigned v, unsigned* sums) {
-    const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
-    unsigned sum = v;
-    for (int d = 1; d < 32; d *= 2) {
-        const unsigned x = __shfl_up_sync(0xffffffff, sum, d);
-        if (lane >= d) sum += x;
-    }
-    if (lane == 31) sums[warp] = sum;
-    __syncthreads();
-    if (warp == 0) {
-        unsigned x = sums[lane];
-        for (int d = 1; d < 32; d *= 2) {
-            const unsigned y = __shfl_up_sync(0xffffffff, x, d);
-            if (lane >= d) x += y;
-        }
-        sums[lane] = x;
-    }
-    __syncthreads();
-    return sum - v + (warp ? sums[warp - 1] : 0);
-}
-
-__global__ void assign_slots(BasinKV b) {
-    const int bank = blockIdx.x;
-    b.state += 3 * bank;
-    b.queue += bank * kBasinBank;
-    __shared__ unsigned sums[32];
-    __shared__ int misses, hand;
-    if (threadIdx.x == 0) {
-        misses = b.state[0];
-        hand = b.state[2];
-        b.state[1] = misses;
-        b.state[0] = 0;
-    }
-    __syncthreads();
-    const int word = bank * Words + (hand + threadIdx.x) % Words;
-    const unsigned hits = b.protect[word], old = b.used[word];
-    b.protect[word] = 0;
-    const unsigned cold = ~(old | hits), warm = old & ~hits;
-    const unsigned before = prefix(__popc(cold) + (__popc(warm) << 16), sums);
-    const int total_cold = sums[31] & 65535;
-    unsigned keep = hits;
-    if (misses <= total_cold && (int)(before & 65535) >= misses) keep |= old;
-    for (int sweep = 0; sweep < 2; ++sweep) {
-        int rank = sweep ? total_cold + (before >> 16) : before & 65535;
-        unsigned mask = sweep ? warm : cold;
-        while (mask && rank < misses) {
-            const int bit = __ffs(mask) - 1;
-            mask &= mask - 1;
-            const int slot = word * 32 + bit;
-            const int victim = b.owner[slot], page = b.queue[rank++];
-            if (victim) b.map[victim - 1] = -1;
-            b.owner[slot] = page + 1;
-            b.map[page] = slot;
-            keep |= 1u << bit;
-            if (rank == misses) b.state[2] = (word + 1) % Words;
-        }
-    }
-    b.used[word] = keep;
-}
+__global__ void assign_slots(BasinKV b) { granite::kernels::clock_assign<Words>(b.clock(), blockIdx.x); }
 
 // A CTA copies one complete page at a time, including the original fp16 scale bits.
 __global__ void fill(BasinKV b, int base, QsaAttnPools host) {

@@ -116,7 +116,7 @@ fail("the server names a model outside serve/models", hits)
 SHARED_KERNEL_HEADERS = {"granite/kernels/" + h for h in (
     "pair_sum.hpp", "sampler.hpp", "logprobs.hpp", "elementwise.hpp", "row_norm.hpp", "gqa_attn.hpp", "dense_ops.hpp",
     "router.hpp",
-    "pdl.hpp", "peer_exchange.cuh", "peer_exchange.hpp", "prefetch_l2.cuh", "dp4a.hpp", "mx_mma.cuh", "narrow_bf16.cuh",
+    "basin_clock.cuh", "pdl.hpp", "peer_exchange.cuh", "peer_exchange.hpp", "prefetch_l2.cuh", "dp4a.hpp", "mx_mma.cuh", "narrow_bf16.cuh",
     "bf16_bits.hpp", "f16_bits.hpp", "q8_1_finite.hpp", "packed_byte.hpp", "window_segs.hpp", "rope_scaling.hpp")}
 # What a model includes beyond those until its kernels are its own. An entry leaves the list with the include, and the
 # list takes no new one. A model with no entry includes the shared headers alone; None is a model that is not checked.
