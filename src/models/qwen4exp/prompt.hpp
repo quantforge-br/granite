@@ -8,7 +8,8 @@
 // rows' inputs cross before the mixer or the feed-forward, and each card adds the other's parts of its own rows (peer
 // copies on its copy stream). A chunk of 1,024 rows or more runs each half as two slices in row order, so one slice's
 // copies cross while the other slice is read or computed.
-// The routed experts run as MMQ products over the chunk's (row, expert) pairs sorted by expert; the dense matrices on
+// The routed experts run as int8 tensor-core products over the chunk's (row, expert) pairs sorted by expert
+// (kernels/gsq_prompt.hpp); the dense matrices on
 // the int8 tensor cores (i8_gemm.hpp), the BF16 ones on the BF16 tensor cores (bf16_gemm.hpp). The drafter takes the
 // chunk's last rows (as many as its window reads), committed a window's rows at a time.
 #pragma once

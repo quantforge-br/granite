@@ -123,7 +123,7 @@ SHARED_KERNEL_HEADERS = {"granite/kernels/" + h for h in (
 OTHER_KERNEL_HEADERS = {
     "inkling2": None,
     "qwen4exp": {"granite/kernels/" + h for h in (
-        "bf16_gemv.hpp", "expert_halves.hpp", "native_mmvq.hpp", "nvfp4_planes.hpp", "window_gemm.hpp")} | {"granite/prefill/moe_mmq.hpp"},
+        "bf16_gemv.hpp", "expert_halves.hpp", "native_mmvq.hpp", "nvfp4_planes.hpp", "window_gemm.hpp")},
 }
 INCLUDE = re.compile(r'#\s*include\s*"(granite/(?:kernels|prefill)/[^"]+)"')
 for m in MODELS:

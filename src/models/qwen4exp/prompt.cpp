@@ -11,6 +11,7 @@
 #include "granite/kernels/rope_scaling.hpp"
 #include "granite/models/qwen4exp/kernels/bf16_gemm.hpp"
 #include "granite/models/qwen4exp/kernels/gr.hpp"
+#include "granite/models/qwen4exp/kernels/gsq_prompt.hpp"
 #include "granite/models/qwen4exp/kernels/hc_prompt.hpp"
 #include "granite/models/qwen4exp/kernels/kv_q8.hpp"
 #include "granite/models/qwen4exp/kernels/native_moe.hpp"
@@ -24,7 +25,6 @@
 #include "granite/models/qwen4exp/kernels/qsa_select.hpp"
 #include "granite/models/qwen4exp/kernels/window_inputs.hpp"
 #include "granite/models/qwen4exp/kernels/i8_gemm.hpp"
-#include "granite/prefill/moe_mmq.hpp"
 
 #include <cuda_runtime.h>
 
@@ -41,10 +41,9 @@ namespace {
 namespace bk = granite::kernels;
 namespace qk = granite::models::qwen4exp::kernels;
 namespace i8 = granite::models::qwen4exp::kernels::i8;
-namespace mmq = granite::prefill::mmq;
+namespace gp = granite::models::qwen4exp::kernels::gsq_prompt;
 
 constexpr uint64_t kScoreBytes = 64ull << 20;   // the block scores of one batch of the attention's queries
-constexpr uint64_t kMmqSpare = 32ull << 20;     // MMQ's stream-k fixup pool
 /// On two cards a chunk of at least this many rows runs as two slices, so one slice's parts cross while the other's
 /// are computed.
 constexpr int kSplitRows = 1024;
@@ -93,8 +92,8 @@ struct Bufs {
     // feed-forward
     float *rlog = nullptr, *shg = nullptr, *w = nullptr, *gu = nullptr, *h = nullptr, *parts = nullptr;
     float *sgu = nullptr, *hsh = nullptr, *shared = nullptr;
-    int32_t *ids = nullptr, *bounds = nullptr, *tok = nullptr, *dst = nullptr, *exp = nullptr, *ident = nullptr;
-    void *sort = nullptr, *xq = nullptr;
+    int32_t *ids = nullptr, *bounds = nullptr, *tok = nullptr, *dst = nullptr, *exp = nullptr, *ident = nullptr, *map = nullptr;
+    void *sort = nullptr, *xq = nullptr, *xt = nullptr;
 };
 
 /// The sizes the buffers follow from.
@@ -182,8 +181,10 @@ void lay(Bufs& b, uint8_t* base, const Shape& sh, uint64_t& total) {
         b.tok = w.take<int32_t>(pairs);
         b.dst = w.take<int32_t>(pairs);
         b.exp = w.take<int32_t>(pairs);
-        b.sort = w.take<uint8_t>(mmq::sort_scratch((int) pairs, (int) E));
-        b.xq = w.take<uint8_t>(mmq::q8_bytes((int64_t) pairs, (int64_t) std::max(N, F)));
+        b.map = w.take<int32_t>(gp::map_entries((int64_t) pairs, (int) E));
+        b.sort = w.take<uint8_t>(gp::sort_scratch((int) pairs, (int) E));
+        b.xq = w.take<uint8_t>(gp::q8_bytes((int64_t) pairs, (int64_t) std::max(N, F)));
+        b.xt = w.take<uint8_t>(gp::q8_bytes((int64_t) R, (int64_t) N));
         // The down product starts only after the gate and up result and
         // its activation have both been consumed by the quantizer.
         b.parts = b.gu = w.take<float>(pairs * std::max(3 * F, N));
@@ -199,7 +200,7 @@ void lay(Bufs& b, uint8_t* base, const Shape& sh, uint64_t& total) {
 bool supported(const QwenModel& m, std::string& err) {
     const Geometry& g = m.card_geo();
     const auto rows128 = [](int64_t n) { return n > 0 && n % 128 == 0; };
-    if (!qk::gdn_prompt_supported(g.ssm_state, g.ssm_k_heads, g.ssm_v_heads, g.ssm_conv) || !mmq::built() ||
+    if (!qk::gdn_prompt_supported(g.ssm_state, g.ssm_k_heads, g.ssm_v_heads, g.ssm_conv) ||
         !qk::native_router_supported(g.n_expert, g.n_used) || !g.norm_topk ||
         !rows128(g.conv_channels()) || !rows128(g.value_dim()) || !rows128(g.n_head * g.head_dim) ||
         !rows128(g.n_head_kv * g.head_dim) || !rows128(g.n_ff) || !rows128(g.n_embd)) {
@@ -232,7 +233,6 @@ public:
         for (int c = 0; c < n_; ++c) {
             Card& k = card_[c];
             core::OnDevice on(k.device);
-            k.mmq.reset();
             for (cudaEvent_t e : {k.ready, k.sent[0], k.sent[1], k.gathered[0], k.gathered[1]})
                 if (e) cudaEventDestroy(e);
             if (k.copy) cudaStreamDestroy(k.copy);
@@ -244,11 +244,11 @@ public:
     bool init(std::string& err) {
         const Geometry& g = g_;
         if (!supported(m_, err)) return false;
-        std::set<std::pair<int, int>> products;
+        std::set<int> formats;
         for (int l = 0; l < g.n_layers; ++l) {
             const auto& layout = m_.layer(l).layout;
-            products.emplace(layout.gu_type, 2 * g.n_ff);
-            products.emplace(layout.d_type, g.n_embd);
+            formats.insert(layout.gu_type);
+            formats.insert(layout.d_type);
         }
         if (cudaHostAlloc((void**) &host_, (size_t) stage_of(g).words * 4, cudaHostAllocPortable) != cudaSuccess) {
             err = "cannot pin the prompt's staging memory";
@@ -259,9 +259,9 @@ public:
             k.device = m_.card_device(c);
             core::OnDevice on(k.device);
             const std::string at = " on CUDA" + std::to_string(k.device);
-            for (auto [type, rows] : products) {
-                if (!mmq::supported(type) || !mmq::fits(type, rows)) {
-                    err = "MMQ has no tile for expert type " + std::to_string(type) + at;
+            for (int type : formats) {
+                if (!gp::supported(type)) {
+                    err = "the prompt path has no product for expert type " + std::to_string(type) + at;
                     return false;
                 }
             }
@@ -283,10 +283,12 @@ public:
                 err = "cannot create the prompt's streams" + at;
                 return false;
             }
-            k.mmq = std::make_unique<mmq::Context>();
-            for (auto [type, rows] : products) mmq::load(type, rows);
+            if (!gp::warm()) {
+                err = "cannot ready the experts' prompt kernels" + at;
+                return false;
+            }
             qk::gdn_prompt_warm();
-            mmq::iota(k.b.ident, (int64_t) k.shape.slice * g.n_used, nullptr);
+            gp::iota(k.b.ident, (int64_t) k.shape.slice * g.n_used, nullptr);
             if (cudaDeviceSynchronize() != cudaSuccess) {
                 err = "the prompt path's setup failed" + at;
                 return false;
@@ -380,7 +382,6 @@ private:
         cudaEvent_t ready = nullptr;       // a slice's part is written
         cudaEvent_t sent[2] = {};          // slice s's part is on the other card
         cudaEvent_t gathered[2] = {};      // slice s's own rows' inputs are on the other card
-        std::unique_ptr<mmq::Context> mmq;
     };
 
     cudaStream_t strm(int c) const { return static_cast<cudaStream_t>(t_->card[c].stream); }
@@ -735,28 +736,28 @@ private:
         // the routed experts: the chunk's pairs by expert, gate and up in one product, SwiGLU, down into each pair's row
         qk::bf16_gemm_pair(mixed, N, w.router, E, b.rlog, E, w.sh_gate_inp, 1, b.shg, 1, N, T, s);
         qk::native_router_multi(b.rlog, b.ids, b.w, T, E, K, s, true);
-        mmq::sort(b.ids, T, K, E, b.sort, b.bounds, b.tok, b.dst, b.exp, s);
-        mmq::quantize(mixed, b.tok, b.xq, w.layout.gu_type, N, N, pairs, s);
-        mmq::Product p;
+        gp::sort(b.ids, T, K, E, b.sort, b.bounds, b.tok, b.dst, b.exp, s);
+        // a row is rounded once and its blocks copied to each of its pairs: the bytes rounding it a pair gives
+        gp::quantize(mixed, b.xt, N, T, s);
+        gp::gather(b.xt, T, b.tok, b.xq, pairs, N, s);
+        gp::Product p;
         p.w = w.experts;
         p.type = w.layout.gu_type;
         p.w_rows = 2 * F;
         p.w_cols = N;
         p.expert_bytes = w.layout.bytes;
-        p.n = E;
+        p.n_expert = E;
         p.xq = b.xq;
         p.bounds = b.bounds;
         p.ids = b.ident;
         p.total_rows = pairs;
-        p.max_rows = T;
-        p.opt_rows = (pairs + E - 1) / E;
-        p.compact = true;
+        p.map = b.map;
         p.dst = b.gu;
         p.ld_dst = 2 * F;
-        k.mmq->run(p, s);
-        mmq::swiglu(b.gu, b.h, pairs, F, false, s);
-        mmq::quantize(b.h, nullptr, b.xq, w.layout.d_type, F, F, pairs, s);
-        mmq::Product d = p;
+        gp::product(p, s);
+        gp::swiglu(b.gu, b.h, pairs, F, s);
+        gp::quantize(b.h, b.xq, F, pairs, s);
+        gp::Product d = p;
         d.w = w.experts + w.layout.down_off;
         d.type = w.layout.d_type;
         d.w_rows = N;
@@ -764,12 +765,12 @@ private:
         d.ids = b.dst;
         d.dst = b.parts;
         d.ld_dst = N;
-        k.mmq->run(d, s);
+        gp::product(d, s);
         // the shared expert on the int8 tensor cores; its gate is applied in the combine
         i8::quantize(mixed, i8::In::F32, T, N, N, b.plane, s);
         const i8::Segment gu[2] = {{w.sh_gate.codes, F, b.sgu, 2 * F, w.sh_gate.scales}, {w.sh_up.codes, F, b.sgu + F, 2 * F, w.sh_up.scales}};
         i8::gemm_segmented(gu, 2, N, b.plane, T, i8::Epilogue::Store, s);
-        mmq::swiglu(b.sgu, b.hsh, T, F, false, s);
+        gp::swiglu(b.sgu, b.hsh, T, F, s);
         i8::quantize(b.hsh, i8::In::F32, T, F, F, b.plane, s);
         const i8::Segment down{w.sh_down.codes, N, b.shared, N, w.sh_down.scales};
         i8::gemm_segmented(&down, 1, F, b.plane, T, i8::Epilogue::Store, s);
@@ -820,7 +821,7 @@ uint64_t prompt_bytes(const QwenModel& m, int card, int64_t context) {
     Bufs b;
     uint64_t bytes = 0;
     lay(b, nullptr, shape_of(m, card, context), bytes);
-    return bytes + 256 + kMmqSpare;
+    return bytes + 256;
 }
 
 }  // namespace granite::models::qwen4exp

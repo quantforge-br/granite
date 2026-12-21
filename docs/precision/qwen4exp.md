@@ -31,7 +31,9 @@ Run the converter tests with `python3 -m unittest discover -s tools/convert`. Wi
 `qwen4exp_gsq_moe_parity` compares every gate/up and down format at both row widths with CPU dequantization and
 checks exact agreement across group sizes 1 through 8 and for a plan with more groups than block rows.
 `qwen4exp_ple_parity` covers both table formats.
-`prefill_mmq_q4_0_test` exercises mixed strides and partial tiles. Run `qwen4exp_pack_test PACK` on the
+`qwen4exp_gsq_prompt_parity` compares the prompt path's products in every format and both shapes with CPU
+dequantization over partial and full tiles, and checks exact agreement across the order of an expert's entries and
+between a row's copied activation blocks and the pairs rounded one by one. Run `qwen4exp_pack_test PACK` on the
 converted file. The short-row kernel and the original warp kernel also agreed on all 768 greedy IDs from
 `tools/greedy_identity.py` with 256 tokens per fixture, TP2, int8 KV and DFlash 2 at window 8.
 

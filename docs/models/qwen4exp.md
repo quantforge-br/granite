@@ -158,8 +158,9 @@ slice. Both devices finish reading the inputs before the exchange reuses that sp
 hyper-connection reads keep the decode arithmetic (the encode bit for bit, the low-rank products on the f16 tensor cores
 from the exact E4M3 values); the dense int8-row matrices run on the int8 tensor cores against int8 activations a row,
 the BF16 matrices (router, indexer, n-gram value and key) as two BF16 terms of each FP32 activation; the Gated DeltaNet
-takes its 16-row chunks on the tensor cores; the routed experts run as MMQ products over the chunk's (row, expert) pairs
-sorted by expert, on a grid of only the tiles that hold rows; the indexer's block scores run on the BF16 tensor cores
+takes its 16-row chunks on the tensor cores; the routed experts run on the model's int8 tensor-core products
+(`gsq_prompt`) over the chunk's (row, expert) pairs sorted by expert, each row rounded once to q8_1 blocks that its
+pairs copy, on a grid of only the tiles that hold pairs; the indexer's block scores run on the BF16 tensor cores
 (queries and keys rounded to BF16, so a near-tie can select differently); the top-k and the indexer append are the
 decode kernels over the chunk's queries; the attention takes eight adjacent rows a block over the union of their
 selected 4-cell blocks, each block's keys and values expanded once for the eight and a cell masked for the rows that did
