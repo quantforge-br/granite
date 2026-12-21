@@ -27,6 +27,7 @@ struct StepArgs {
     const float *update, *update2, *write, *retain;
     float max_forget, eps;
     int width, reads;
+    const float* edit;
     StreamRead read[2];
 };
 
@@ -39,6 +40,38 @@ __global__ void __launch_bounds__(kSplit * kThreads) step_rows_kernel(const Step
     float* x = a.streams + (size_t) r * kStreams * W;
     float v[kStreams][kPer];
     float wr[kStreams], ret[kStreams];
+    __shared__ float proj[2][3];
+    if (a.edit && a.update) {
+        if (threadIdx.x < 6) ((float*) proj)[threadIdx.x] = 0.f;
+        __syncthreads();
+        float local[2][3] = {};
+        for (int k = 0; k < kPer; ++k) {
+            const int i = base + tt + k * kThreads;
+            if (tt + k * kThreads >= n) break;
+            for (int j = 0; j < 3; ++j) {
+                local[0][j] += a.update[(size_t) r * W + i] * a.edit[(size_t) j * W + i];
+                if (a.update2) local[1][j] += a.update2[(size_t) r * W + i] * a.edit[(size_t) j * W + i];
+            }
+        }
+        for (int j = 0; j < 3; ++j)
+            for (int q = 16; q; q >>= 1) {
+                local[0][j] += __shfl_xor_sync(0xffffffffu, local[0][j], q);
+                local[1][j] += __shfl_xor_sync(0xffffffffu, local[1][j], q);
+            }
+        if ((tt & 31) == 0) {
+            for (int j = 0; j < 3; ++j) {
+                atomicAdd(&proj[0][j], local[0][j]);
+                atomicAdd(&proj[1][j], local[1][j]);
+            }
+        }
+        __syncthreads();
+    }
+    if (tt == 0 && a.edit && a.update)
+        for (int j = 0; j < 3; ++j) {
+            proj[0][j] *= a.edit[(size_t) (3 * W) + j];
+            proj[1][j] *= a.edit[(size_t) (3 * W) + j];
+        }
+    __syncthreads();
     if (a.write) {
 #pragma unroll
         for (int s = 0; s < kStreams; ++s) {
@@ -53,16 +86,19 @@ __global__ void __launch_bounds__(kSplit * kThreads) step_rows_kernel(const Step
         float u = 0.f;
         if (a.write) {
             u = a.update[(size_t) r * W + i];
-            if (a.update2) u += a.update2[(size_t) r * W + i];
-        }
-#pragma unroll
-        for (int s = 0; s < kStreams; ++s) {
-            float xs = x[(size_t) s * W + i];
-            if (a.write) {
-                xs = xs * ret[s] + u * wr[s];
-                x[(size_t) s * W + i] = xs;
+            if (a.edit)
+                for (int j = 0; j < 3; ++j) u -= a.edit[(size_t) j * W + i] * proj[0][j];
+            if (a.update2) {
+                float u2 = a.update2[(size_t) r * W + i];
+                if (a.edit)
+                    for (int j = 0; j < 3; ++j) u2 -= a.edit[(size_t) j * W + i] * proj[1][j];
+                u += u2;
             }
-            v[s][k] = xs;
+
+        }
+        for (int ss = 0; ss < kStreams; ++ss) {
+            if (a.write) x[(size_t) ss * W + i] = x[(size_t) ss * W + i] * ret[ss] + u * wr[ss];
+            v[ss][k] = x[(size_t) ss * W + i];
         }
     }
     bk::pdl_launch_dependents();
@@ -120,12 +156,12 @@ __global__ void __launch_bounds__(kSplit * kThreads) step_rows_kernel(const Step
 }  // namespace
 
 void stream_step(float* streams, const float* update, const float* update2, const float* write, const float* retain,
-                 float max_forget, const StreamRead* reads, int n_reads, float eps, int rows, int width, void* stream) {
+                 float max_forget, const StreamRead* reads, int n_reads, float eps, int rows, int width, void* stream, const float* edit) {
     if (rows <= 0) return;
     if (width % (kSplit * 32) != 0 || width > kSplit * kThreads * kPer || n_reads < 0 || n_reads > 2 ||
         (write && !update))
         throw std::runtime_error("mistral5 stream_step: width, reads or update");
-    StepArgs a{streams, update, update2, write, retain, max_forget, eps, width, n_reads, {}};
+    StepArgs a{streams, update, update2, write, retain, max_forget, eps, width, n_reads, edit, {}};
     for (int j = 0; j < n_reads; ++j) a.read[j] = reads[j];
         bk::launch_pdl(step_rows_kernel, dim3((unsigned) rows), dim3(kSplit * kThreads), 0, (cudaStream_t) stream, a);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
