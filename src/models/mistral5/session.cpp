@@ -13,6 +13,8 @@
 #include "models/mistral5/model.hpp"
 #include "models/mistral5/cell_image.hpp"
 #include "models/mistral5/dflash2.hpp"
+#include "granite/models/mistral5/basinkv.hpp"
+#include "granite/platform/memory.hpp"
 #include "granite/core/card_pair.hpp"
 #include "granite/core/checkpoint_regions.hpp"
 #include "granite/core/conversation_cache.hpp"
@@ -105,6 +107,9 @@ struct Lane {
     float* recv[2];   // the other card's parts as FP16, by the exchange's parity
     int *sel,*tokens,*pos;
     std::vector<SdsaCache> caches;
+    BasinKV basin;        // --kv basinkv: the cache rows are its own, and `caches` name them
+    int* placed=nullptr;  // where each selected row is on the card
+    BasinCount* counts=nullptr;
     void *top_scr,*att_scr;
     uint16_t* xb;
     uint8_t* cells;
@@ -141,6 +146,8 @@ class Session final:public model::ModelSession {
     bk::SamplerParams sampling;
     bool biased=false;
     std::vector<int> staging;
+    std::vector<BasinCount> batch;
+    void* history_ram=nullptr;   // --kv basinkv: the rows past the resident positions, one copy for both cards
     std::vector<uint8_t> seen[2];   // --diag-tp-check: a card's bytes read back
     core::StageClock clocks[2];   // decode windows, prompt chunks
     core::StageClock* clock=nullptr;
@@ -196,7 +203,35 @@ class Session final:public model::ModelSession {
         mx(l,d.out,l.gnb,n,l.upd);
         mark(l,kMixOut);
     }
-    void sdsa(Lane& l,const SdsaWeights& w,const SdsaCache& c,int n,int keys) {
+    // The attention of `n` rows of which some lie past the resident positions: the rows their selection reads come to
+    // the card, for as many rows at a time as have room whatever they select.
+    void attend_paged(Lane& l,int layer,int64_t ld,int n,int keys) {
+        SdsaCache c=l.caches[layer];
+        c.kv=l.basin.rows;
+        c.cs=(int64_t)kv_row_bytes(c.fmt);
+        c.far=nullptr;
+        basin_written(l.basin,layer,l.pos,n,l.st);
+        if(n<=kRows) {
+            basin_gather(l.basin,layer,l.sel,n,l.placed,l.st);
+            sdsa_attend(l.proj,ld,l.pos,l.placed,n,nh,g.top_k,1.f/16,c,keys,l.att_scr,l.att,l.st);
+            return;
+        }
+        const bool whole=l.basin.holds(keys);
+        if(!whole) {
+            batch.resize(n);
+            basin_count(l.basin,l.sel,n,l.counts,l.st);
+            check(cudaMemcpyAsync(batch.data(),l.counts,n*sizeof(BasinCount),cudaMemcpyDeviceToHost,l.st));
+            check(cudaStreamSynchronize(l.st));
+        }
+        for(int r=0,m=n;r<n;r+=m) {
+            if(!whole) m=basin_take(batch.data(),r,n);
+            int* at=l.placed+(size_t)r*g.top_k;
+            basin_gather(l.basin,layer,l.sel+(size_t)r*g.top_k,m,at,l.st);
+            sdsa_attend_rows(l.proj+(size_t)r*ld,ld,l.pos+r,at,m,nh,g.top_k,1.f/16,c,l.att+(size_t)r*nh*g.head_dim,l.st);
+        }
+    }
+    void sdsa(Lane& l,const SdsaWeights& w,int layer,int n,int keys) {
+        const SdsaCache& c=l.caches[layer];
         const int qd=nh*g.head_dim,ld=w.qkv.rows;
         mx(l,w.qkv,l.xab,n,l.proj);
         mark(l,kMixIn);
@@ -213,7 +248,8 @@ class Session final:public model::ModelSession {
             idx_topk(l.scores,keys,l.pos+r,rows,g.top_k,keys,l.sel+(size_t)r*g.top_k,l.top_scr,l.st);
         }
         mark(l,kIdx);
-        if(n<=kRows) sdsa_attend(l.proj,ld,l.pos,l.sel,n,nh,g.top_k,1.f/16,c,keys,l.att_scr,l.att,l.st);
+        if(l.basin.host&&l.basin.paged(keys)) attend_paged(l,layer,ld,n,keys);
+        else if(n<=kRows) sdsa_attend(l.proj,ld,l.pos,l.sel,n,nh,g.top_k,1.f/16,c,keys,l.att_scr,l.att,l.st);
         else sdsa_attend_rows(l.proj,ld,l.pos,l.sel,n,nh,g.top_k,1.f/16,c,l.att,l.st);
         mark(l,kAttend);
         mx(l,w.out,b16(l,l.att,(int64_t)n*w.out.K),n,l.upd);
@@ -311,7 +347,7 @@ class Session final:public model::ModelSession {
                 if(first<n&&!l.c->index)
                     if(const int slot=draft->slot_before(mixer_at);slot>=0) draft->tap(slot,l.xab+(size_t)first*E,n-first);
                 if(b.kind==Kind::Gdp) gdp(l,w,n);
-                else sdsa(l,w.sdsa,l.caches[w.state],n,at+n);
+                else sdsa(l,w.sdsa,w.state,n,at+n);
                 exchange(l,l.upd,(int64_t)n*E);
             });
             pending={k,false,false};
@@ -370,7 +406,9 @@ class Session final:public model::ModelSession {
         const Lane &x=lanes[0],&y=lanes[1];
         same("residual streams",x.streams,y.streams,(size_t)n*kStreams*E*4);
         same("head input",x.hnb,y.hnb,(size_t)n*E*2);
-        same("attention caches",x.cells+(at-n)*cell_stride,y.cells+(at-n)*cell_stride,n*cell_stride);
+        // BasinKV's rows past the resident positions are one copy
+        const int64_t kept=std::min<int64_t>(x.basin.host?x.basin.hot:at,at)-(at-n);
+        if(kept>0) same("attention caches",x.cells+(at-n)*cell_stride,y.cells+(at-n)*cell_stride,kept*cell_stride);
         for(int j=0;j<g.sdsa_layers();++j)
             same("indexer caches",x.idx_cells+(size_t)j*idx_layer_stride+(size_t)(at-n)*kIdxRowBytes,
                  y.idx_cells+(size_t)j*idx_layer_stride+(size_t)(at-n)*kIdxRowBytes,(size_t)n*kIdxRowBytes);
@@ -403,6 +441,7 @@ public:
         std::string err;
         if(!words.init(devices,err)) throw std::runtime_error(err);
         for(int i:{0,1}){lanes[i].c=&m.cards[i];lanes[i].st=m.cards[i].stream;}
+        if(m.basin_) plan_basin();
         auto carve=[&](Lane& l) {
             l.work.bytes=0;
             l.ex.carve(l.work,m.tp_);
@@ -417,6 +456,10 @@ public:
             l.sel=(int*)l.work.take((size_t)kChunk*g.top_k*4);l.tokens=(int*)l.work.take(kChunk*4);l.pos=(int*)l.work.take(kChunk*4);
             l.top_scr=l.work.take(idx_topk_scratch_bytes(kChunk,g.top_k,m.ctx_));
             l.att_scr=l.work.take(attn_scratch_bytes(kRows,nh,g.top_k,m.ctx_));
+            if(l.basin.host) {
+                l.placed=(int*)l.work.take((size_t)kChunk*g.top_k*4);
+                l.counts=(BasinCount*)l.work.take(kChunk*sizeof(BasinCount));
+            }
             l.xb=l.halves(E);
         };
         each([&](Lane& l) {
@@ -428,7 +471,20 @@ public:
             l.states=(float*)c.alloc(state_bytes);
             l.cst=(float*)c.alloc(conv_bytes);
             l.held=(float*)c.alloc(state_bytes+conv_bytes);
-            l.cells=(uint8_t*)c.alloc(cell_stride*m.ctx_);
+            if(m.basin_) {
+                l.basin.rows=(uint8_t*)c.alloc(l.basin.device_bytes());
+                l.cells=l.basin.rows;
+                if(l.basin.host) {
+                    auto& k=l.basin.clock;
+                    k.map=(int32_t*)c.alloc((size_t)l.basin.layers*m.ctx_*4);
+                    k.owner=(int32_t*)c.alloc(kBasinSlots*4);
+                    k.queue=(int32_t*)c.alloc(kBasinSlots*4);
+                    k.used=(uint32_t*)c.alloc(kBasinSlots/8);
+                    k.protect=(uint32_t*)c.alloc(kBasinSlots/8);
+                    k.state=(int32_t*)c.alloc(kBasinBanks*granite::kernels::kBasinState*4);
+                    basin_reset(l.basin,l.st);
+                }
+            } else l.cells=(uint8_t*)c.alloc(cell_stride*m.ctx_);
             l.idx_cells=(uint8_t*)c.alloc(idx_layer_stride*g.sdsa_layers());
             for(int j=0;j<g.sdsa_layers();++j) {
                 auto* p=l.cells+j*kv_row_bytes(m.kv_);
@@ -439,6 +495,10 @@ public:
                 cache.fmt=m.kv_;
                 cache.cs=(int64_t)cell_stride;
                 cache.idx_cs=(int64_t)kIdxRowBytes;
+                if(l.basin.host) {
+                    cache.far=l.basin.host+j*kv_row_bytes(m.kv_);
+                    cache.near=l.basin.hot;
+                }
                 l.caches.push_back(cache);
             }
             l.logits=(float*)c.alloc((size_t)kRows*(c.index?g.n_vocab/2:g.n_vocab)*4);
@@ -465,6 +525,36 @@ public:
     }
     ~Session() override {
         for(auto& c:clocks) if(c.on()) c.report("granite mistral5");
+        if(history_ram) {
+            for(auto& l:lanes) if(!cudaSetDevice(l.c->id)) cudaStreamSynchronize(l.st);
+            cudaFreeHost(history_ram);
+        }
+    }
+    // --kv basinkv: which positions stay on the cards, and the pinned rows of the rest. Both cards hold the same bits of
+    // every row, so there is one copy: each card writes a row before it reads it, and what the other one writes there
+    // is the same.
+    void plan_basin() {
+        BasinKV b;
+        b.layers=g.sdsa_layers();
+        b.ctx=(int)m.ctx_;
+        b.hot=BasinKV::hot_of(m.ctx_,kChunk);
+        b.fmt=m.kv_;
+        if(g.top_k!=kBasinTopK) throw std::runtime_error("--kv basinkv: the indexer selects "+std::to_string(g.top_k)+" keys a row");
+        if(b.hot<b.ctx) {
+            bool known=false;
+            const uint64_t budget=platform::ram_budget(&known);
+            if(known&&b.host_bytes()>budget)
+                throw std::runtime_error("BasinKV needs "+std::to_string(b.host_bytes()>>20)+" MiB of pinned RAM, only "+
+                                         std::to_string(budget>>20)+" MiB available after the RAM reserve");
+            void* mapped=nullptr;
+            if(cudaHostAlloc(&history_ram,b.host_bytes(),cudaHostAllocMapped|cudaHostAllocPortable)!=cudaSuccess||
+               cudaHostGetDevicePointer(&mapped,history_ram,0)!=cudaSuccess)
+                throw std::runtime_error("cannot pin BasinKV's "+std::to_string(b.host_bytes()>>20)+" MiB of host memory");
+            b.host=(uint8_t*)mapped;
+        }
+        for(auto& l:lanes) l.basin=b;
+        log::info("granite mistral5","BasinKV: %zu MiB pinned for both cards, %d resident positions, %zu MiB of rows a card",
+                  b.host?b.host_bytes()>>20:0,b.hot,b.device_bytes()>>20);
     }
     // The state as it is before `n` rows a later call may keep (a guess row after them, or the last of rows read ahead),
     // so that the rows can be dropped.
@@ -679,7 +769,7 @@ public:
     Result save_cells(std::vector<core::ConversationKv>& kv,int64_t p) override {
         if(p<0||p>at)return {Status::Error,"invalid cache position"};
         if(!CellImage{a.caches}.save(kv,p,[](auto* out,auto* in,size_t n){
-            return cudaMemcpy(out,in,n,cudaMemcpyDeviceToHost)==cudaSuccess;
+            return cudaMemcpy(out,in,n,cudaMemcpyDefault)==cudaSuccess;
         }))return {Status::Error,"cache save failed"};
         return {};
     }
@@ -687,9 +777,12 @@ public:
         if(p<0||p>m.ctx_||!CellImage{a.caches}.compatible(kv,p))return {Status::Error,"incompatible cache"};
         bool ok=true;
         each([&](Lane& l) {
-            ok=ok&&CellImage{l.caches}.restore(kv,p,[](auto* out,auto* in,size_t n){
-                return cudaMemcpy(out,in,n,cudaMemcpyHostToDevice)==cudaSuccess;
+            const uint8_t* ram=l.basin.host;
+            ok=ok&&CellImage{l.caches}.restore(kv,p,[&](uint8_t* out,const uint8_t* in,size_t n){
+                if(ram&&l.c->index==0&&out>=ram&&out<ram+l.basin.host_bytes()) return true;   // the other card's pass wrote it
+                return cudaMemcpy(out,in,n,cudaMemcpyDefault)==cudaSuccess;
             });
+            if(ram) basin_reset(l.basin,l.st);
         });
         if(!ok)return {Status::Error,"cache restore failed"};
         return {};

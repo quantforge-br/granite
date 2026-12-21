@@ -77,7 +77,8 @@ __device__ float int8_group(const float (&x)[4], uint8_t* codes, int lane) {
 
 // A warp per (row, group of 128): groups 0, 1 the key's, 2, 3 the value's.
 __global__ void kv_store_kernel(const float* __restrict__ k, const float* __restrict__ v, int64_t ld,
-                                const int32_t* __restrict__ pos, uint8_t* __restrict__ cache, int64_t cs, int fmt) {
+                                const int32_t* __restrict__ pos, uint8_t* cache, int64_t cs, int fmt, uint8_t* far,
+                                int64_t near) {
     bk::pdl_wait();
     const int r = blockIdx.x, g = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const float* src = (g < 2 ? k : v) + (size_t) r * ld + (g & 1) * 128;
@@ -85,7 +86,8 @@ __global__ void kv_store_kernel(const float* __restrict__ k, const float* __rest
 #pragma unroll
     for (int i = 0; i < 4; ++i) x[i] = src[lane + 32 * i];
     const KvFmt f = (KvFmt) fmt;
-    uint8_t* row = cache + (size_t) pos[r] * cs;
+    const int64_t p = pos[r];
+    uint8_t* row = far && p >= near ? far + (size_t) (p - near) * cs : cache + (size_t) p * cs;
     if (f == KvFmt::Bf16) {
         uint16_t* b = reinterpret_cast<uint16_t*>(row) + g * 128;
 #pragma unroll
@@ -796,7 +798,8 @@ int attn_chunks(int top_k, int64_t max_keys) {
 
 void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, const SdsaCache& c, void* stream) {
     if (rows <= 0) return;
-    bk::launch_pdl(kv_store_kernel, dim3(rows), dim3(128), 0, (cudaStream_t) stream, k, v, ld, pos, c.kv, kv_stride(c), (int) c.fmt);
+    bk::launch_pdl(kv_store_kernel, dim3(rows), dim3(128), 0, (cudaStream_t) stream, k, v, ld, pos, c.kv, kv_stride(c), (int) c.fmt,
+                   c.far, c.near);
     check("kv_store");
 }
 

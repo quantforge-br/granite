@@ -1,6 +1,6 @@
 set(_m5 src/models/mistral5)
 add_library(mistral5_kernels STATIC ${_m5}/kernels/experts.cu ${_m5}/kernels/expert_plan.cu ${_m5}/kernels/mxfp_mmvq.cu
-  ${_m5}/kernels/ops.cu ${_m5}/kernels/sdsa.cu ${_m5}/kernels/streams.cu ${_m5}/kernels/vision.cu)
+  ${_m5}/kernels/ops.cu ${_m5}/kernels/sdsa.cu ${_m5}/kernels/basinkv.cu ${_m5}/kernels/streams.cu ${_m5}/kernels/vision.cu)
 target_include_directories(mistral5_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(mistral5_kernels PUBLIC ${_gpu_runtime_target})
 if(BUILD_TESTING)
@@ -8,6 +8,12 @@ if(BUILD_TESTING)
   target_include_directories(mistral5_kernels_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(mistral5_kernels_parity PRIVATE mistral5_kernels kernels_infra ${_gpu_runtime_target})
   granite_gpu_test(NAME mistral5_kernels_parity COMMAND mistral5_kernels_parity)
+  # BasinKV against a cache wholly on the card, bit for bit
+  add_executable(mistral5_basinkv_parity ${_m5}/kernels/basinkv_parity.cpp)
+  target_include_directories(mistral5_basinkv_parity PRIVATE ${_gpu_include_directories})
+  target_link_libraries(mistral5_basinkv_parity PRIVATE mistral5_kernels ${_gpu_runtime_target})
+  granite_gpu_test(NAME mistral5_basinkv_parity COMMAND mistral5_basinkv_parity)
+  set_tests_properties(mistral5_basinkv_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 endif()
 add_library(model_mistral5 STATIC ${_m5}/adapter.cpp ${_m5}/dflash2.cpp ${_m5}/pack.cpp ${_m5}/model.cpp
   ${_m5}/session.cpp ${_m5}/edit.cpp)

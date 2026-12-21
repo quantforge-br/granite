@@ -69,8 +69,8 @@ public:
         return model::parse_draft_flag(a, args, o);
     }
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
-        if (!o.kv.empty() && o.kv != "fp8" && o.kv != "int8") {
-            log::error("granite mistral5", "--kv requires fp8 or int8");
+        if (!o.kv.empty() && o.kv != "fp8" && o.kv != "int8" && o.kv != "basinkv") {
+            log::error("granite mistral5", "--kv %s: expected fp8, int8 or basinkv", o.kv.c_str());
             return 2;
         }
         if (!o.spec_given) o.spec = o.drafter.empty() ? 0 : 8;

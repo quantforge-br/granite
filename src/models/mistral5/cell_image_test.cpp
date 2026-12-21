@@ -37,6 +37,33 @@ int main() {
     image.back().k.pop_back();
     if (layout.compatible(image,2049)) return 6;
     if (!layout.save(image,0,copy) || !layout.compatible(image,0) || !layout.restore(image,0,copy)) return 7;
+    // BasinKV: the KV rows past the resident positions apart. The same image goes out of either layout into the other.
+    constexpr size_t near=3000;
+    std::vector<uint8_t> on(near*stride,255), ram((ctx-near)*stride,255);
+    auto split=caches;
+    for (size_t j=0; j<layers; ++j) {
+        split[j].kv=on.data()+j*kv_row_bytes(KvFmt::Fp8);
+        split[j].far=ram.data()+j*kv_row_bytes(KvFmt::Fp8);
+        split[j].near=near;
+    }
+    for (size_t i=0; i<kv.size(); ++i) kv[i]=uint8_t(i%249);
+    CellImage paged{split};
+    CellImage::Image back;
+    for (const size_t p : {size_t(17), near, prefix}) {
+        if (!layout.save(image,p,copy) || !paged.compatible(image,p) || !paged.restore(image,p,copy)) return 9;
+        for (size_t i=0; i<kv.size(); ++i)
+            if ((i<near*stride ? on[i] : ram[i-near*stride])!=(i<p*stride ? i%249 : 255)) return 10;
+        if (!paged.save(back,p,copy)) return 11;
+        for (size_t i=0; i<image.size(); ++i) {
+            std::vector<uint8_t> x(image[i].k.size()), y(back[i].k.size());
+            const auto flat=[](auto& k, std::vector<uint8_t>& to) {
+                k.visit(0,to.size(),[&](auto* in, size_t n, size_t off) { std::memcpy(to.data()+off,in,n); return true; });
+            };
+            flat(image[i].k,x); flat(back[i].k,y);
+            if (x!=y) return 12;
+        }
+    }
+    if (!layout.save(image,0,copy)) return 13;
     image[0].format=560;
     if (layout.compatible(image,0)) return 8;
     std::puts("mistral5 cell image: all passed");

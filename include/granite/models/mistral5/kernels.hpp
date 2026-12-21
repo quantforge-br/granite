@@ -202,11 +202,16 @@ struct SdsaCache {
     /// Optional indexer-only stride. This lets the indexer use a contiguous key table while
     /// the KV rows retain the conversation cache's interleaved layout.
     int64_t idx_cs = 0;
+    /// BasinKV (basinkv.hpp): the rows of positions `near` on go to `far` + (p - near) * kv_stride() instead, mapped host
+    /// memory. `near` 0: every row is at kv.
+    uint8_t* far = nullptr;
+    int64_t near = 0;
 };
 constexpr int64_t kv_stride(const SdsaCache& c) { return c.cs ? c.cs : (int64_t) kv_row_bytes(c.fmt); }
 constexpr int64_t idx_stride(const SdsaCache& c) { return c.idx_cs ? c.idx_cs : (c.cs ? c.cs : (int64_t) kIdxRowBytes); }
 
-/// The rows' keys and values (k, v: 256 values each at row r * ld) into their positions' cache rows.
+/// The rows' keys and values (k, v: 256 values each at row r * ld) into their positions' cache rows, on either side of
+/// `near`.
 void kv_store(const float* k, const float* v, int64_t ld, const int32_t* pos, int rows, const SdsaCache& c, void* stream);
 
 /// The indexer's inputs of the rows: k = layernorm(kw[r][0..128)) (weights, biases, eps) to the positions' indexer rows;

@@ -243,6 +243,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
             return model::Result{model::Status::Error, "mistral5: the routed experts are not IQ3_XXS; write the pack "
                                                        "with tools/migrations/mistral5_iq3.py"};
     kv_ = req.kv == "int8" ? KvFmt::Int8 : KvFmt::Fp8;
+    basin_ = req.kv == "basinkv";
     tp_check_ = req.diag_tp_check;
     const Geometry& g = pack_.geo;
     if (!edit_.data.empty()) {

@@ -158,6 +158,7 @@ public:
     std::string path_;
     std::vector<uint8_t> staged_;   ///< a column-split matrix on its way to a card
     KvFmt kv_ = KvFmt::Fp8;
+    bool basin_ = false;      ///< --kv basinkv: the FP8 rows past the resident positions in pinned RAM (basinkv.hpp)
     int device_ = 0;
     int64_t ctx_ = 0;
 };

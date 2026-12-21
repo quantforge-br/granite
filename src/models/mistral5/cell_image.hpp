@@ -2,6 +2,8 @@
 #include "granite/core/conversation_cache.hpp"
 #include "granite/models/mistral5/kernels.hpp"
 
+#include <algorithm>
+
 namespace granite::models::mistral5 {
 
 // A parked conversation may be cut at any position. Each buffer must have a constant number
@@ -9,6 +11,17 @@ namespace granite::models::mistral5 {
 struct CellImage {
     using Image = std::vector<core::ConversationKv>;
     const std::vector<SdsaCache>& layers;
+
+    // The KV rows of the positions `near` on lie apart (BasinKV): copy(position's byte, its address, n) for each side of
+    // the bytes [off, off + n) of image i.
+    template<class Side>
+    bool sides(size_t i, size_t off, size_t n, Side side) const {
+        const auto& c = layers.front();
+        const size_t edge = i || !c.far ? off + n : size_t(c.near) * width(0);
+        const size_t on = off < edge ? std::min(n, edge - off) : 0;
+        if (on && !side(size_t(0), data(i) + off, on)) return false;
+        return on == n || side(on, c.far + (off + on - edge), n - on);
+    }
 
     size_t width(size_t i) const { return i ? kIdxRowBytes : kv_stride(layers.front()); }
     uint8_t* data(size_t i) const { return i ? layers[i-1].idx : layers.front().kv; }
@@ -23,7 +36,9 @@ struct CellImage {
             k.format=format(i); k.cells=p; k.page_size=1; k.head_dim=width(i);
             k.k.resize_for_overwrite(p * width(i));
             if (!k.k.visit(0, k.k.size(), [&](auto* out, size_t n, size_t off) {
-                return copy(out, data(i)+off, n);
+                return sides(i, off, n, [&](size_t at, const uint8_t* cells, size_t m) {
+                    return copy(reinterpret_cast<uint8_t*>(out)+at, cells, m);
+                });
             })) return false;
         }
         return true;
@@ -44,7 +59,9 @@ struct CellImage {
     bool restore(const Image& image, int64_t p, Copy copy) const {
         for (size_t i=0; i<image.size(); ++i) {
             if (!image[i].k.visit(0, p * width(i), [&](auto* in, size_t n, size_t off) {
-                return copy(data(i)+off, in, n);
+                return sides(i, off, n, [&](size_t at, uint8_t* cells, size_t m) {
+                    return copy(cells, reinterpret_cast<const uint8_t*>(in)+at, m);
+                });
             })) return false;
         }
         return true;
