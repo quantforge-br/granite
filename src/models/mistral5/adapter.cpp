@@ -26,7 +26,7 @@ public:
     const char* arch() const override { return kArch; }
     std::string validate(const GgufFile& g) const override { return validate_meta(g); }
     model::ModelDesc describe(const GgufFile& g) const override { return describe_meta(g); }
-    std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<Mistral5Model>(tp_); }
+    std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<Mistral5Model>(tp_, edit_); }
     model::TokenizerSpec tokenizer_spec() const override { return {"tokenizer.ggml.tokens", "mistral5"}; }
 
     // A call: [TOOL_CALLS]NAME[ARGS]{json arguments}, each call with its own [TOOL_CALLS].
@@ -56,6 +56,8 @@ public:
     int max_expert_cards() const override { return 1; }
     const char* model_name() const override { return "NemoChonk Nano 95B A7B Preview"; }
     bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int&) const override {
+        if (a == "--edit") { edit_.path = args.next("--edit"); return true; }
+        if (a == "--edit-strength") { edit_.strength = args.next("--edit-strength"); return true; }
         if (a == "--kv") { o.kv = args.next("--kv"); return true; }
         if (a == "--expert-mode") {
             const std::string mode = args.next("--expert-mode");
@@ -76,6 +78,7 @@ public:
     model::TokenNames token_names() const override { return {{"</s>"}, "[INST]", "[IMG]", "", ""}; }
 private:
     mutable bool tp_ = false;
+    mutable EditOptions edit_;
 };
 
 }  // namespace

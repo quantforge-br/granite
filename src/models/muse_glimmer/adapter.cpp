@@ -23,7 +23,7 @@ public:
     const char* arch() const override { return kArch; }
     std::string validate(const GgufFile& g) const override { return validate_meta(g); }
     model::ModelDesc describe(const GgufFile& g) const override { return describe_meta(g); }
-    std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<MuseModel>(); }
+    std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<MuseModel>(edit_); }
     model::TokenizerSpec tokenizer_spec() const override { return {"tokenizer.ggml.tokens", "muse_glimmer"}; }
 
     // A call is its own message, addressed to the tool, of one block:
@@ -57,6 +57,8 @@ public:
     const char* model_name() const override { return "Muse Glimmer 1.5 30B"; }
     const char* community_quant() const override { return "INT4"; }
     bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int&) const override {
+        if (a == "--edit") { edit_.path = args.next("--edit"); return true; }
+        if (a == "--edit-strength") { edit_.strength = args.next("--edit-strength"); return true; }
         return a != "--drafter" && model::parse_draft_flag(a, args, o);
     }
     // the pack's drafter makes a whole block unless --spec caps the window or turns it off
@@ -76,6 +78,7 @@ public:
     model::TokenNames token_names() const override {
         return {{"<|end_of_text|>", "<|eot|>"}, "<|start|>", "<|patch|>", "", "assistant"};
     }
+    mutable EditOptions edit_;
 };
 
 }  // namespace

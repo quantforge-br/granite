@@ -7,8 +7,10 @@ if(BUILD_TESTING)
   target_include_directories(muse_glimmer_kernels_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(muse_glimmer_kernels_parity PRIVATE muse_glimmer_kernels ${_gpu_runtime_target})
   granite_gpu_test(NAME muse_glimmer_kernels_parity COMMAND muse_glimmer_kernels_parity)
+  add_executable(muse_glimmer_edit_test ${_mg}/edit_test.cpp)
+  target_link_libraries(muse_glimmer_edit_test PRIVATE model_muse_glimmer)
 endif()
-add_library(model_muse_glimmer STATIC ${_mg}/adapter.cpp ${_mg}/pack.cpp ${_mg}/model.cpp ${_mg}/session.cpp
+add_library(model_muse_glimmer STATIC ${_mg}/adapter.cpp ${_mg}/pack.cpp ${_mg}/model.cpp ${_mg}/session.cpp ${_mg}/edit.cpp
   ${_mg}/dflash2.cpp)
 target_include_directories(model_muse_glimmer PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
   PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)

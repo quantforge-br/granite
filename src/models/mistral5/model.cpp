@@ -214,6 +214,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     path_ = req.paths.front();
     const std::string& path = path_;
     if (!open_pack(path, pack_, err)) return {model::Status::Error, "mistral5: " + err};
+    if (!read_edit(pack_, edit_options_, edit_, err)) return {model::Status::Error, "mistral5: " + err};
 
     if (req.sessions != 1 || req.peer_devices.size() != 1)
         return {model::Status::Error, "mistral5 requires two GPUs and one session"};
@@ -240,6 +241,13 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     kv_ = req.kv == "int8" ? KvFmt::Int8 : KvFmt::Fp8;
     tp_check_ = req.diag_tp_check;
     const Geometry& g = pack_.geo;
+    if (!edit_.data.empty()) {
+        for (Card& c : cards) {
+            check(cudaSetDevice(c.id));
+            c.edit = static_cast<float*>(c.alloc(edit_.data.size() * sizeof(float)));
+            check(cudaMemcpy(c.edit, edit_.data.data(), edit_.data.size() * sizeof(float), cudaMemcpyHostToDevice));
+        }
+    }
     auto fail = [&](const std::string& e) { return model::Result{model::Status::Error, "mistral5: " + e}; };
     if (g.gdp.heads % 2 || g.n_head % 2 || g.n_vocab % 32 || g.n_ff % 256 || g.n_embd % 64)
         return fail("the heads, the vocabulary or the widths do not split over two cards");

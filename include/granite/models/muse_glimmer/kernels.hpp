@@ -63,7 +63,7 @@ void embed_rows(const uint8_t* codes, const uint16_t* scale, const uint16_t* off
 /// The step between two sublayers, a block a token: h[t] += rms_norm(upd[t], post_eps) * post_gain (upd null: h stays),
 /// then the next product's input rms_norm(h[t], eps) * gain rounded to int8 into `act`.
 void residual_norm_quant(float* h, const float* upd, const float* post_gain, float post_eps, const float* gain, float eps,
-                         int64_t T, int64_t E, const Act& act, void* stream);
+                         int64_t T, int64_t E, const Act& act, void* stream, const float* edit = nullptr, float edit_s = 0);
 
 /// x's rows (`ld` floats apart) rounded to 16 bits, each by its own largest magnitude over 32767, into a 16-bit `act`:
 /// the input of a product whose weights were trained over floating point rows.

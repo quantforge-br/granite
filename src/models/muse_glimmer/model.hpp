@@ -7,6 +7,7 @@
 #include "granite/model/adapter.hpp"
 #include "granite/models/muse_glimmer/kernels.hpp"
 #include "models/muse_glimmer/pack.hpp"
+#include "models/muse_glimmer/edit.hpp"
 
 #include <cuda_runtime.h>
 
@@ -26,6 +27,8 @@ constexpr int64_t ring_cap(int window) { return window + kChunk; }
 struct LayerWeights {
     Fq4 attn_in, attn_out, ffn_in, ffn_out;
     const float *attn_norm = nullptr, *attn_post_norm = nullptr, *ffn_norm = nullptr, *ffn_post_norm = nullptr;
+    const float *edit_attn = nullptr, *edit_mlp = nullptr;
+    float edit_attn_s = 0, edit_mlp_s = 0;
     bool sliding = false;
     int state = 0;   ///< the layer's index among the window layers, or among the global ones
 };
@@ -61,6 +64,7 @@ struct DraftWeights {
 
 class MuseModel final : public model::LoadedModel {
 public:
+    explicit MuseModel(EditOptions edit) : edit_options_(std::move(edit)) {}
     ~MuseModel() override;
     model::Result plan(const model::LoadRequest& req, core::LoadPlan& reads,
                        std::vector<std::unique_ptr<model::ModelSession>>& sessions) override;
@@ -73,6 +77,7 @@ public:
         cudaStream_t stream = nullptr;
         cudaEvent_t ready = nullptr;
         std::vector<void*> allocations;
+        float* edit = nullptr;
         uint64_t bytes = 0;
         const uint8_t* embd = nullptr;          ///< the embedding's codes [n_vocab][n_embd / 2]
         const uint16_t *embd_scale = nullptr, *embd_offset = nullptr;
@@ -90,6 +95,8 @@ public:
     };
     Card cards[2];
     Pack pack_;
+    EditOptions edit_options_;
+    Edit edit_;
     model::ModelDesc desc_;
     bool tp_check_ = false;
     int64_t ctx_ = 0;

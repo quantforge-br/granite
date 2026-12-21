@@ -280,8 +280,11 @@ class Session final:public model::ModelSession {
                 port=pending.ffn?&w.ffn:&w.attn;
             }
             StreamRead rd[]={x,y};
+            const int edit_offset = pending.block >= 0 && pending.block < (int) m.edit_.offsets.size()
+                                      ? m.edit_.offsets[pending.block] : -1;
+            const float* edit = l.c->edit && edit_offset >= 0 ? l.c->edit + edit_offset : nullptr;
             stream_step(l.streams,port?l.upd:nullptr,pending.routed?l.routed:nullptr,port?port->write:nullptr,
-                        port?port->retain:nullptr,g.max_forget,rd,y.logit?2:1,g.rms_eps,n,E,l.st);
+                        port?port->retain:nullptr,g.max_forget,rd,y.logit?2:1,g.rms_eps,n,E,l.st,edit);
             mark(l,kStep);
         };
         for(int k=0;k<(int)g.blocks.size();++k) {
