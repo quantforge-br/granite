@@ -12,7 +12,9 @@ the tool NAME and ` to=user<|message|>` the answer. `<|eom|>` ends a message, th
     </atem:function_calls>
 
 with a string written as it is and any other value as JSON. The template takes `reasoning_effort` as low, medium, high
-or xhigh and has no switch that turns the reasoning off. Text only: the template's picture and video marks are not read.
+or xhigh and has no switch that turns the reasoning off. A picture is the template's `<|patch|>`, which the server
+writes as the processor does: `<|image_start|>`, a `<|patch|>` for each of its rows, `<|image_end|>`. Videos are not
+read.
 """
 from __future__ import annotations
 
@@ -25,6 +27,7 @@ from serve.frontend import Event, ToolCall
 from serve.models import Dialect
 
 BOS, END = "<|begin_of_text|>", "<|end_of_text|>"
+PATCH, IMAGE_START, IMAGE_END = "<|patch|>", "<|image_start|>", "<|image_end|>"
 START, MESSAGE, EOM, EOT = "<|start|>", "<|message|>", "<|eom|>", "<|eot|>"
 OPENER = START + "assistant"            # opens every message of a reply; the prompt ends with the first one
 CALLS, CALLS_END = "<atem:function_calls>", "</atem:function_calls>"
@@ -285,6 +288,10 @@ class MuseGlimmer(Dialect):
     reasoning_close = EOM + OPENER      # ends the reasoning and opens the message that follows it
     call_newlines = 0
     minimal_effort = True               # minimal is the template's low, not thinking off
+    image_pad = PATCH
+    image_start = ""                    # every <|patch|> the template writes is a picture
+    image_wrap = (IMAGE_START, IMAGE_END)
+    in_engine_vision = True             # only the engine runs its encoder
     # chat_template.jinja: tools, one call a message and several messages a turn, the efforts low to xhigh, a leading
     # system turn, and every assistant message's reasoning kept in the prompt
     caps = {"supports_tool_calls": True, "supports_parallel_tool_calls": True, "supports_reasoning_effort": True,

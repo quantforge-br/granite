@@ -557,8 +557,8 @@ def build_parser() -> argparse.ArgumentParser:
                          "every model that takes it, a model entry that model's own; a list gives a flag several "
                          "values; the command line wins over it, for every model")
     ap.add_argument("--vision", nargs="?", const="", default="off", type=vision_setting, metavar="MODE|GPU",
-                    help="image input: off (default), dynamic (the encoder inside the engine, for a model that has one: "
-                         "Inkling 2 borrows expert-cache slots on the main GPU while it reads an image, NemoChonk keeps "
+                    help="image input: off (default), dynamic (the model's own encoder inside the engine, every model; "
+                         "Inkling 2 borrows expert-cache slots on the main GPU while it reads an image, the others keep "
                          "a region on it), cpu (no VRAM, slow) or a GPU number, as nvidia-smi numbers them: the "
                          "granite-vision sidecar, always on that card, for Qwen4. A mode the model cannot take stops "
                          "the start")

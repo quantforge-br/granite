@@ -261,22 +261,37 @@ class Vision(Tmp):
         self.assertEqual(cfg["vision"], {"mode": "dynamic", "gpu": True})
         with self.assertRaisesRegex(ValueError, "--vision dynamic, not cpu"):
             modelfile.model_config(modelfile.ModelSpec(path, vision="cpu"), str(self.engine_bin))
-        path = self.build(meta=self.arch_meta("mistral5"))              # a text-only pack
-        with self.assertRaisesRegex(ValueError, r"no image encoder \(mistral5.vision.block_count\); drop --vision"):
+        path = self.build(meta=self.arch_meta("mistral5"))              # a text-only pack: the projector file gives one
+        with self.assertRaisesRegex(ValueError, r"no image encoder \(vision/mmproj\): --mmproj FILE gives one"):
             modelfile.model_config(modelfile.ModelSpec(path, vision="dynamic"), str(self.engine_bin))
+        spec = modelfile.ModelSpec(path, vision="dynamic", engine_words=("--mmproj", "/m/pixtral.gguf"))
+        self.assertEqual(modelfile.model_config(spec, str(self.engine_bin))["args"][-1], "--vision")
 
-    def test_dynamic_is_refused_without_an_encoder_in_the_engine(self):
-        # Qwen4's pictures come from the sidecar alone: the start names the modes it takes instead of failing per image
+    def test_dynamic_or_the_sidecar_where_it_reads_the_projector(self):
+        # Qwen4 encodes in the engine or in granite-vision, from the same vision/mmproj
         (self.engine_bin.parent / "granite-vision").write_text("")
         path = self.build(vision=True, meta=self.arch_meta("qwen4exp"))
-        with self.assertRaisesRegex(ValueError, "--vision cpu or a GPU number"):
-            modelfile.model_config(modelfile.ModelSpec(path, vision="dynamic"), str(self.engine_bin))
+        cfg = modelfile.model_config(modelfile.ModelSpec(path, vision="dynamic"), str(self.engine_bin))
+        self.assertEqual(cfg["args"], ["--model", path, "--vision"])
+        self.assertEqual(cfg["vision"], {"mode": "dynamic", "gpu": True})
         self.assertEqual(modelfile.model_config(modelfile.ModelSpec(path, vision="cpu"), str(self.engine_bin))["args"],
                          ["--model", path, "--vision-external"])
-        path = self.build(meta=self.arch_meta("muse_glimmer"))          # text only: no mode at all
-        for mode in ("dynamic", "cpu", "0"):
-            with self.assertRaisesRegex(ValueError, "no vision projector .*; drop --vision"):
+        path = self.build(meta=self.arch_meta("qwen4exp"))              # no projector anywhere
+        with self.assertRaisesRegex(ValueError, "--mmproj FILE gives one"):
+            modelfile.model_config(modelfile.ModelSpec(path, vision="dynamic"), str(self.engine_bin))
+
+    def test_an_encoder_only_in_the_engine_takes_dynamic_alone(self):
+        # Muse Glimmer's tower is a vision/mmproj section only its engine encoder reads
+        (self.engine_bin.parent / "granite-vision").write_text("")
+        path = self.build(vision=True, meta=self.arch_meta("muse_glimmer"))
+        self.assertEqual(modelfile.model_config(modelfile.ModelSpec(path, vision="dynamic"), str(self.engine_bin))["args"],
+                         ["--model", path, "--vision"])
+        for mode in ("cpu", "0"):
+            with self.assertRaisesRegex(ValueError, f"--vision dynamic, not {mode}"):
                 modelfile.model_config(modelfile.ModelSpec(path, vision=mode), str(self.engine_bin))
+        path = self.build(meta=self.arch_meta("muse_glimmer"))          # a pack written before the tower was kept
+        with self.assertRaisesRegex(ValueError, "no image encoder .*--mmproj FILE gives one"):
+            modelfile.model_config(modelfile.ModelSpec(path, vision="dynamic"), str(self.engine_bin))
 
     def test_error_when_the_sidecar_is_missing(self):
         path = self.build(vision=True)

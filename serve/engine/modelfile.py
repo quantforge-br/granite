@@ -130,9 +130,9 @@ class ModelSpec:
 
 def model_config(spec: ModelSpec, engine_bin: str) -> dict:
     """The engine settings a model implies; its `engine_words` follow its arguments as given (the engine's parser lets
-    a later flag win). Its `vision` adds the in-engine encoder ("dynamic") for a model whose encoder lives in the
-    engine, which reads the pack's own encoder weights, the model file's projector or the --mmproj file; for any other
-    model the sidecar ("cpu" or a GPU number), which reads the model file's projector. ValueError for a mode the model
+    a later flag win). Its `vision` adds the model's own encoder inside the engine ("dynamic", every model), which reads
+    the pack's own encoder weights, the model file's projector or the --mmproj file; or, for a model whose projector the
+    sidecar reads, the sidecar ("cpu" or a GPU number) on the model file's projector. ValueError for a mode the model
     cannot take or an encoder that cannot be set up."""
     path, vision = spec.path, spec.vision
     inputs = read_inputs(path)
@@ -150,22 +150,17 @@ def model_config(spec: ModelSpec, engine_bin: str) -> dict:
     if not vision:
         return cfg
     dialect = dialect_for(cfg["arch"])
-    if dialect.in_engine_vision:
-        if vision != "dynamic":
-            raise ValueError(f"this model's images are encoded in the engine: --vision dynamic, not {vision}")
-        if dialect.vision_layers_key:                   # the encoder's weights are the pack's own, not vision/mmproj
-            if not (meta.get("gguf_kv") or {}).get(dialect.vision_layers_key):
-                raise ValueError(f"this model file has no image encoder ({dialect.vision_layers_key}); drop --vision")
-        elif not inputs.projector and flag_value(words, "--mmproj") is None:
-            raise ValueError("this model file has no vision projector (vision/mmproj): --mmproj FILE gives one, or drop --vision")
+    if vision == "dynamic":
+        own = bool(dialect.vision_layers_key and (meta.get("gguf_kv") or {}).get(dialect.vision_layers_key))
+        if not (own or inputs.projector or flag_value(words, "--mmproj") is not None):
+            raise ValueError("this model file has no image encoder (vision/mmproj): --mmproj FILE gives one, or drop --vision")
         args.append("--vision")
         cfg["vision"] = {"mode": "dynamic", "gpu": True}
         return cfg
+    if dialect.in_engine_vision:
+        raise ValueError(f"this model's images are encoded in the engine: --vision dynamic, not {vision}")
     if not inputs.projector:
         raise ValueError("this model file has no vision projector (vision/mmproj); drop --vision")
-    if vision == "dynamic":
-        raise ValueError("this model has no image encoder in the engine: --vision cpu or a GPU number (the granite-vision "
-                         "sidecar), not dynamic")
     v = vision_config(path, engine_bin)
     v["mode"] = vision
     v["gpu"] = vision != "cpu"
