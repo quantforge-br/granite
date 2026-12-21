@@ -131,7 +131,10 @@ para `mistral5` e sem os headers `gdn_*` e `i8_gemm.hpp` em `qwen4exp`.
 - [x] Fundir `SwiGLU + quantize_q8_1` na saída do gate/up ou na entrada do down: não vale o custo. O kernel do
   SwiGLU é 1,7% do tempo de GPU da janela, abaixo do ruído de medição do passo, e a mesma fusão já perdeu no
   `inkling2`.
-- [ ] Especializar `dense_w8a8.cu` para as larguras das projeções GDN e QSA e fundir `pair_send` nos epílogos.
+- [x] Projeções densas da janela (`dense_i8row.cu`, ao lado de `dense_w8a8.cu`): `i8row_tile_kernel` já é compilado
+  para as duas larguras (`K=2048` e `K=256`). As três projeções no caminho crítico rodam entre 56% e 74% do limite
+  de memória e somam 12% do tempo de GPU do decode; no limite das três o passo ganharia cerca de 4%, abaixo do
+  ruído de medição. `pair_send` é 0,8% do tempo de GPU: fundi-lo nos epílogos não foi implementado.
 - [ ] Trocar `src/prefill/moe_mmq.cu` por um prefill MoE dedicado ao GSQ-RCO, sem a biblioteca `mmq`.
 - [x] O gather `Q8_0` do embedding é do modelo: `embed_rows` em `src/models/qwen4exp/kernels/window_inputs.cu`, com os
   mesmos bits de `iq_embed_rows` (teste `qwen4exp_ple_parity`).
