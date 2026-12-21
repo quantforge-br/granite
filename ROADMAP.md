@@ -138,13 +138,22 @@ para `mistral5` e sem os headers `gdn_*` e `i8_gemm.hpp` em `qwen4exp`.
 
 `mistral5` (experts `IQ3_XXS`, tronco `MXFP6`, TP2):
 
-- [ ] `mxfp_mmvq.cu` só para MXFP6 (`E2M3`), com as dimensões do tronco (`E=3072`, `L=768`, `F=4096`) em template e
-  sem dispatch MXFP8/BF16 no caminho quente. Avaliar fundir o epílogo com a conversão FP16 e a escrita P2P
-  (`pair_sum_half`).
-- [ ] `experts.cu`: `L=768` e `F/2=2048` em compile-time; perfilar registradores em `sm_86` e testar `cp.async` e
-  double-buffering da tabela de codebook em shared memory para janelas de 8 a 16 linhas.
-- [ ] Drafter DFlash 2: a atenção sobre os anéis é cerca de metade do passe do drafter; avaliar uma atenção privativa
-  no lugar do `gqa_window_attn` compartilhado.
+- [x] `mxfp_mmvq.cu`: o produto MXFP6 (`E2M3`) tem kernels com o comprimento da linha em template para as três
+  larguras do tronco (`E=3072`, `F/2=2048`, `L=768`); o formato já era parâmetro de template, então não há dispatch
+  MXFP8/BF16 dentro do kernel. Mesmos bits. No kernel isolado, 1,13x em `[3072][2048]` com 8 colunas e 1,28x em
+  `[3072][768]` com 16; as demais formas não mudam, e o passo inteiro fica dentro do ruído. Fundir o epílogo com a
+  conversão FP16 e a escrita P2P (`pair_sum_half`): não implementado. A troca é limitada pelo enlace, e no limite
+  dele o passo ganharia menos de 5%, abaixo do ruído de medição.
+- [x] `experts.cu`: `L=768` e `F/2=2048` já eram constantes de template. O perfil mostra um kernel limitado pelo que
+  executa, não pela memória: com os pesos no cache L2 uma janela cai só de 104 para 87 µs, e a decodificação é
+  limitada pelas leituras em shared memory com índice aleatório. A cópia do bloco de linhas por `cp.async` rende
+  1,05x a 1,07x no kernel com os mesmos bits, e 1,01x a 1,015x no decode junto com o produto do tronco. Rejeitados:
+  `cp.async` na tabela de codebook (0,89x), tabela de máscaras de sinal (0,77x), tabela em dois planos de 32 bits
+  (0,97x) e menos colunas de grupos no grid (sem ganho). Índices sem conflito de banco renderiam no máximo 1,11x,
+  o que pede outro layout de pack.
+- [x] Drafter DFlash 2: a atenção sobre os anéis fica no `gqa_window_attn` compartilhado. Ela é 5,6% do tempo de GPU
+  do decode (cerca de um quarto do passe do drafter), e mesmo no limite de memória das duas formas de anel o passo
+  ganharia menos de 5%, abaixo do ruído de medição.
 
 `muse_glimmer` (denso, largura 6.656, MLP 19.968, grupos de 256, TP2):
 
