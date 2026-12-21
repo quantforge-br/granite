@@ -25,6 +25,7 @@ public:
     model::ModelDesc describe(const GgufFile& g) const override { return describe_meta(g); }
     std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<MuseModel>(edit_); }
     model::TokenizerSpec tokenizer_spec() const override { return {"tokenizer.ggml.tokens", "muse_glimmer"}; }
+    ImageInput image_input() const override { return {true, true, true}; }
 
     // A call is its own message, addressed to the tool, of one block:
     //   <atem:function_calls>\n<atem:invoke name="NAME">\n<atem:parameter name="P">VALUE</atem:parameter>\n</atem:invoke>\n

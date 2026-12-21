@@ -38,3 +38,15 @@ disk space for a second copy of the pack.
 ```sh
 python3 tools/migrations/mistral5_iq3.py Nano.granite Nano-IQ3_XXS.gguf Nano-IQ3_XXS.granite
 ```
+
+`muse_glimmer_vision.py` adds the vision tower to a Muse Glimmer 1.5 pack written before the converter carried it. The
+release directory the pack was built from (checked by its `config.json` SHA-256 and shard sizes) gives the tower, its
+adapter and the projection, written as `vision/mmproj` exactly as `tools/convert/checkpoint_muse_glimmer.py` writes it:
+llama.cpp's clip GGUF (projector `muse-glimmer-1.5`) with the release's 4-bit and 8-bit weights as Q4_1 and Q8_0, the
+same bits. Every other section is copied byte for byte and checked against the SHA-256 in the old file's table. It
+needs numpy and free disk space for a second copy of the pack.
+
+```sh
+python3 tools/migrations/muse_glimmer_vision.py Muse-Glimmer-1.5-30B-INT4.granite \
+    meta-models/Muse-Glimmer-1.5-30B-INT4 Muse-Glimmer-1.5-30B-INT4-vision.granite
+```

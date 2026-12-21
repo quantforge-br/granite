@@ -13,7 +13,13 @@ only changes their order, so the engine reads them without a copy:
     offsets beside them as one word per group and row (FRAG_SCALES).
 
 The token embedding is copied as stored: a row is looked up, never multiplied. The norms are FP32, the block norms as
-the gain the model applies (1 + weight). The vision tower is not converted. Needs numpy.
+the gain the model applies (1 + weight). Needs numpy.
+
+The vision tower, its adapter and the model's `vision_projection` go to the `vision/mmproj` section as llama.cpp's
+clip GGUF (projector muse-glimmer-1.5: the tensor names, shapes and keys of its converter). The release's 4-bit
+affine projections (q, k, out, fc1) are ggml's Q4_1 with the same bits (d the scale, m the minimum), its 8-bit ones
+(v, fc2) Q8_0; q and k rows go from Hugging Face's half-split order to the interleaved one. The adapter and projection
+stay BF16 as stored; vectors, the position table and the two temporal slabs of the patch embedding become F32 (exact).
 
 --drafter DIR adds the release's DFlash 2 assistant (its own repository: config.json and one model.safetensors) to the
 same pack as `dflash2.*`: its 4-bit projections whole, in the same operand order (the feature projection as one share
@@ -31,6 +37,7 @@ import numpy as np
 
 import checkpoint as C
 import model_sections as S
+from gguf_writer import GGUFWriter
 from model_file import TENSOR_ALIGN, ModelWriter, Stream
 
 ARCH = "muse_glimmer"
@@ -45,6 +52,10 @@ GROUP = 256
 CARDS = 2
 LM = "model.language_model."
 CHUNK = 64 << 20
+VT = "model.vision_tower."
+PROJECTOR = "muse-glimmer-1.5"
+VGROUP = 32                                     # the vision tower's quantization group: one Q4_1 / Q8_0 block
+MOSTLY_Q4_1 = 3                                 # llama.cpp's file type of a GGUF most of whose matrices are Q4_1
 
 
 def frag_codes(packed: np.ndarray) -> np.ndarray:
@@ -345,6 +356,161 @@ def model_kv(ck: C.Checkpoint, name: str) -> dict:
     return kv
 
 
+def q4_1(packed: np.ndarray, scale: np.ndarray, low: np.ndarray) -> np.ndarray:
+    """int4_affine rows ([rows][K / 2] codes, column 2i the low nibble of byte i; fp16 scale and minimum per 32 columns)
+    -> ggml Q4_1 blocks [rows][K / 32][20]: d, m, then byte j holds column j low and column j + 16 high."""
+    rows, groups = scale.shape
+    codes = np.stack([packed & 15, packed >> 4], -1).reshape(rows, groups, 2, 16)
+    out = np.empty((rows, groups, 20), np.uint8)
+    out[..., 0:2] = scale.view(np.uint8).reshape(rows, groups, 2)
+    out[..., 2:4] = low.view(np.uint8).reshape(rows, groups, 2)
+    out[..., 4:] = codes[:, :, 0] | (codes[:, :, 1] << 4)
+    return out
+
+
+def q8_0(weight: np.ndarray, scale: np.ndarray) -> np.ndarray:
+    """int8_symmetric rows ([rows][K] int8, fp16 scale per 32 columns) -> ggml Q8_0 blocks [rows][K / 32][34]."""
+    rows, groups = scale.shape
+    out = np.empty((rows, groups, 34), np.uint8)
+    out[..., 0:2] = scale.view(np.uint8).reshape(rows, groups, 2)
+    out[..., 2:] = weight.view(np.uint8).reshape(rows, groups, VGROUP)
+    return out
+
+
+def interleave(rows: int, heads: int) -> np.ndarray:
+    """Row i of the interleaved order is this row of Hugging Face's half-split one (llama.cpp's _unpermute_for_rope)."""
+    return np.arange(rows).reshape(heads, 2, rows // heads // 2).transpose(0, 2, 1).reshape(-1)
+
+
+class Vision:
+    """The release's vision tower, adapter and projection, checked against the encoder llama.cpp's muse-glimmer-1.5
+    projector runs; write() makes its clip GGUF."""
+
+    def __init__(self, ck: C.Checkpoint):
+        c, vc = ck.config, ck.config.get("vision_config")
+        self.ck = ck
+        if not isinstance(vc, dict) or vc.get("model_type") != "muse_glimmer_vision":
+            raise S.ConvertError("config.json: no muse_glimmer_vision tower")
+        try:
+            h, ffn, L = int(vc["hidden_size"]), int(vc["intermediate_size"]), int(vc["num_hidden_layers"])
+            heads, patch, merge = int(vc["num_attention_heads"]), int(vc["patch_size"]), int(vc["merge_size"])
+            ph, pw, pt = int(vc["pos_emb_height"]), int(vc["pos_emb_width"]), int(vc["patch_temporal"])
+            P, out = int(c["projector_hidden_size"]), int(ck.text["hidden_size"])
+            theta = float(vc["rope_parameters"]["rope_theta"])
+        except (KeyError, TypeError, ValueError) as e:
+            raise S.ConvertError(f"config.json: a vision setting is missing or malformed ({e})") from None
+        sparse = ["full_attention" if l == L - 1 or (l + 1) % 4 == 0 else "window_attention" for l in range(L)]
+        if not vc.get("use_ij_pos_encoding") or int(vc.get("video_compression_ratio", 0)) != 4 or pt != 2:
+            raise S.ConvertError("config.json: a vision tower other than Muse Glimmer 1.5's (ij positions, video "
+                                 "compression 4, two temporal slabs)")
+        if vc.get("layer_types") != sparse or ph != pw or theta != 10000.0 or \
+                vc["rope_parameters"].get("rope_type") != "default" or h % heads or (h // heads) % 4:
+            raise S.ConvertError("config.json: a vision tower whose window layers, position table or rotary positions "
+                                 "are not the ones of llama.cpp's muse-glimmer-1.5 encoder")
+        if vc.get("hidden_act") != "gelu" or c.get("projector_hidden_act") != "gelu":
+            raise S.ConvertError("config.json: a vision tower or adapter whose activation is not GELU")
+        if h % VGROUP or ffn % VGROUP:
+            raise S.ConvertError("config.json: vision widths that are not whole 32-column groups")
+        self.h, self.ffn, self.L, self.heads, self.patch, self.merge, self.side = h, ffn, L, heads, patch, merge, ph
+        self.P, self.out, self.eps = P, out, C.f32(vc["layer_norm_eps"])
+        pp = json.loads((ck.dir / "processor_config.json").read_text(encoding="utf-8")).get("image_processor", {}) \
+            if (ck.dir / "processor_config.json").is_file() else {}
+        if "image_mean" not in pp or "image_std" not in pp:
+            raise S.ConvertError("processor_config.json: no image_processor image_mean / image_std")
+        self.mean, self.std = [float(x) for x in pp["image_mean"]], [float(x) for x in pp["image_std"]]
+        self.used: set[str] = set()
+        self._need(VT + "patch_embedder.patch_embedding.weight", "BF16", [h, pt * 3 * patch * patch])
+        self._need(VT + "patch_embedder.position_embedding_table.weight", "BF16", [ph * pw, h])
+        for n in ("ln_pre", "ln_post"):
+            for s in ("weight", "bias"):
+                self._need(f"{VT}{n}.{s}", "BF16", [h])
+        for l in range(L):
+            p = f"{VT}layers.{l}."
+            for n in ("norm1", "norm2"):
+                for s in ("weight", "bias"):
+                    self._need(f"{p}{n}.{s}", "BF16", [h])
+            for n, rows, cols in (("attn.q_proj", h, h), ("attn.k_proj", h, h), ("attn.proj", h, h), ("mlp.fc1", ffn, h)):
+                self._need(p + n + ".weight_packed", "U8", [rows, cols // 2])
+                self._need(p + n + ".weight_scale", "F16", [rows, cols // VGROUP])
+                self._need(p + n + ".weight_min", "F16", [rows, cols // VGROUP])
+                self._need(p + n + ".bias", "BF16", [rows])
+            for n, rows, cols in (("attn.v_proj", h, h), ("mlp.fc2", h, ffn)):
+                self._need(p + n + ".weight", "I8", [rows, cols])
+                self._need(p + n + ".weight_scale", "F16", [rows, cols // VGROUP])
+                self._need(p + n + ".bias", "BF16", [rows])
+        self._need("model.vision_adapter.fc1.weight", "BF16", [P, h * merge * merge])
+        self._need("model.vision_adapter.fc2.weight", "BF16", [P, P])
+        self._need("model.vision_projection.weight", "BF16", [out, P])
+        left = sorted(k for k in ck.t if k.startswith(("model.vision_tower.", "model.vision_adapter.", "model.vision_projection."))
+                      and k not in self.used)
+        if left:
+            raise S.ConvertError(f"vision tensors llama.cpp's muse-glimmer-1.5 encoder has no place for: {', '.join(left[:4])}")
+
+    def _need(self, name: str, dtype: str, shape) -> None:
+        self.ck.need(name, dtype, shape)
+        self.used.add(name)
+
+    def kv(self, name: str, license: str = "") -> list:
+        """The GGUF's keys as (key, value, type), those of llama.cpp's converter."""
+        return [("general.architecture", "clip", "string"), ("general.type", "mmproj", "string"),
+                ("general.name", name + " (mmproj)", "string")] + \
+            ([("general.license", license, "string")] if license else []) + \
+            [("general.file_type", MOSTLY_Q4_1, "u32"), ("clip.has_vision_encoder", True, "bool"),
+             ("clip.vision.projection_dim", self.out, "u32"),
+             ("clip.vision.image_size", self.side * self.patch * self.merge, "u32"),
+             ("clip.vision.patch_size", self.patch, "u32"), ("clip.vision.embedding_length", self.h, "u32"),
+             ("clip.vision.feed_forward_length", self.ffn, "u32"), ("clip.vision.block_count", self.L, "u32"),
+             ("clip.vision.attention.head_count", self.heads, "u32"),
+             ("clip.vision.image_mean", self.mean, "array:f32"), ("clip.vision.image_std", self.std, "array:f32"),
+             ("clip.vision.projector_type", PROJECTOR, "string"),
+             ("clip.vision.attention.layer_norm_epsilon", self.eps, "f32"),
+             ("clip.vision.spatial_merge_size", self.merge, "u32"), ("general.quantization_version", 2, "u32")]
+
+    def write(self, out: pathlib.Path, name: str, license: str = "") -> None:
+        ck, h, patch = self.ck, self.h, self.patch
+        w = GGUFWriter()
+        for k, v, t in self.kv(name, license):
+            w.add(k, v, t)
+
+        def f32(gname, src, perm=None):
+            x = ck.values(src)
+            w.add_raw(gname, list(reversed(x.shape)), "F32", np.ascontiguousarray(x if perm is None else x[perm], "<f4").tobytes())
+
+        def raw(src, dtype, shape):
+            return ck.raw(src).view(dtype).reshape(shape)
+
+        pe = ck.values(VT + "patch_embedder.patch_embedding.weight").reshape(h, 2, 3, patch, patch)
+        for t, suffix in ((0, ""), (1, ".1")):
+            w.add_raw("v.patch_embd.weight" + suffix, [patch, patch, 3, h], "F32", np.ascontiguousarray(pe[:, t], "<f4").tobytes())
+        f32("v.position_embd.weight", VT + "patch_embedder.position_embedding_table.weight")
+        f32("v.pre_ln.weight", VT + "ln_pre.weight")
+        f32("v.pre_ln.bias", VT + "ln_pre.bias")
+        rope = interleave(h, self.heads)
+        for l in range(self.L):
+            p, b = f"{VT}layers.{l}.", f"v.blk.{l}."
+            for g, src in (("ln1", "norm1"), ("ln2", "norm2")):
+                f32(b + g + ".weight", p + src + ".weight")
+                f32(b + g + ".bias", p + src + ".bias")
+            for g, src, rows, cols in (("attn_q", "attn.q_proj", h, h), ("attn_k", "attn.k_proj", h, h),
+                                       ("attn_out", "attn.proj", h, h), ("ffn_up", "mlp.fc1", self.ffn, h)):
+                perm = rope if g in ("attn_q", "attn_k") else slice(None)
+                blocks = q4_1(raw(p + src + ".weight_packed", np.uint8, [rows, cols // 2])[perm],
+                              raw(p + src + ".weight_scale", "<u2", [rows, cols // VGROUP])[perm],
+                              raw(p + src + ".weight_min", "<u2", [rows, cols // VGROUP])[perm])
+                w.add_raw(b + g + ".weight", [cols, rows], "Q4_1", blocks.tobytes())
+                f32(b + g + ".bias", p + src + ".bias", perm)
+            for g, src, rows, cols in (("attn_v", "attn.v_proj", h, h), ("ffn_down", "mlp.fc2", h, self.ffn)):
+                blocks = q8_0(raw(p + src + ".weight", np.int8, [rows, cols]), raw(p + src + ".weight_scale", "<u2", [rows, cols // VGROUP]))
+                w.add_raw(b + g + ".weight", [cols, rows], "Q8_0", blocks.tobytes())
+                f32(b + g + ".bias", p + src + ".bias")
+        f32("v.post_ln.weight", VT + "ln_post.weight")
+        f32("v.post_ln.bias", VT + "ln_post.bias")
+        for i, src in enumerate(("model.vision_adapter.fc1.weight", "model.vision_adapter.fc2.weight", "model.vision_projection.weight")):
+            rows, cols = ck.t[src][3]
+            w.add_raw(f"mm.{i}.weight", [cols, rows], "BF16", ck.raw(src).tobytes())
+        w.write(out)
+
+
 def build(a, Job, fingerprint, die) -> None:
     import os
     import tempfile
@@ -357,6 +523,7 @@ def build(a, Job, fingerprint, die) -> None:
         ck = C.Checkpoint(a.checkpoint)
         dk = C.Checkpoint(a.drafter, single=True) if a.drafter else None
         plan = Plan(ck, dk)
+        vision = Vision(ck)
         name = a.name or "Muse Glimmer 1.5 30B INT4"
         kv = model_kv(ck, name)
         kv.update(plan.drafter_kv)
@@ -376,6 +543,9 @@ def build(a, Job, fingerprint, die) -> None:
             names = list(plan.tensors)
             offs = w.add_parts("gguf", (plan.tensors[n].part() for n in names), TENSOR_ALIGN)
             job._report("gguf", w.entries[-1][2], time.time() - t)
+            mp = pathlib.Path(tmp) / "mmproj.gguf"
+            vision.write(mp, name, kv.get("general.license", ""))
+            job.file("vision/mmproj", mp)
             tens = {n: {"type": TYPE_NAME[plan.tensors[n].type_id], "type_id": plan.tensors[n].type_id,
                         "shape": plan.tensors[n].shape, "bytes": plan.tensors[n].bytes, "offset": off}
                     for n, off in zip(names, offs)}
@@ -390,14 +560,17 @@ def build(a, Job, fingerprint, die) -> None:
                 "tensors": tens,
                 "license": {"name": lic},
                 "hf_config": ck.config,
+                "vision": {"projector": PROJECTOR,
+                           "source": "the release's vision tower, adapter and vision_projection: int4_affine as Q4_1, "
+                                     "int8_symmetric as Q8_0 (the same bits), BF16 matrices as stored, vectors and "
+                                     "embeddings F32"},
                 "checkpoint": {
                     "dir": pathlib.Path(a.checkpoint).name,
                     "config_sha256": hashlib.sha256((ck.dir / "config.json").read_bytes()).hexdigest(),
                     "quantization_spec": json.loads((ck.dir / "qat_quantization_spec.json").read_text(encoding="utf-8")),
                     "weights": "the release's 4-bit codes, fp16 scales and fractional offsets as stored; a projection "
                                "is the two cards' shares, codes in the tensor cores' operand order",
-                    "norms": "FP32; a block norm as 1 + weight",
-                    "vision": "not converted"},
+                    "norms": "FP32; a block norm as 1 + weight"},
             }
             if dk:
                 meta["drafter"] = {
