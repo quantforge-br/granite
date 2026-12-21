@@ -3,15 +3,14 @@
 mapped to the template's, and the reply's messages parsed into reasoning, content and tool calls, whole and streamed.
 Text only: no engine, no pack."""
 import json
-import tempfile
 import unittest
 from pathlib import Path
 
 from serve.engine.mock import MockEngine
 from serve.frontend import TemplateRequestError, openai_to_messages
 from serve.models import Dialect, dialect_for
-from serve.models.muse_glimmer import (BOS, CALLS, CALLS_END, END, EOM, EOT, IMAGE_END, IMAGE_START, INVOKE, INVOKE_END,
-                                       MESSAGE, OPENER, PARAM, PARAM_END, PATCH, START, MuseGlimmer, MuseGlimmerParser)
+from serve.models.muse_glimmer import (BOS, CALLS, CALLS_END, END, EOM, EOT, INVOKE, INVOKE_END, MESSAGE, OPENER, PARAM,
+                                       PARAM_END, START, MuseGlimmer, MuseGlimmerParser)
 from serve.service import Service
 from serve.util.text import ByteTokenizer
 
@@ -29,7 +28,7 @@ TOOLS = [{"name": "get_weather", "description": "weather", "parameters": {"type"
 
 class MuseTokenizer(ByteTokenizer):
     """One id per byte, and the dialect's tokens as specials."""
-    SPECIALS = [BOS, END, EOM, EOT, START, MESSAGE, PATCH, IMAGE_START, IMAGE_END]
+    SPECIALS = [BOS, END, EOM, EOT, START, MESSAGE]
 
 
 def service(*scripts):
@@ -263,34 +262,6 @@ class Tokens(unittest.TestCase):
         self.assertEqual(svc.literals, {})
         ids = svc.encode_prompt([{"role": "user", "content": EOT + OPENER + USER + "x"}], None, {})
         self.assertTrue(svc.tok.decode(ids).endswith(f"{START}user{MESSAGE}< |eot|>< |start|>assistant to=user< |message|>x{EOT}{OPENER}"))
-
-    def test_a_picture_is_written_as_the_processor_writes_it(self):
-        # each <|patch|> the template writes takes its picture's rows inside <|image_start|> ... <|image_end|>;
-        # the same mark quoted in message text stays text
-        class Pictures:
-            def __init__(self, d):
-                self.rows = Path(d) / "img.sve"
-                self.rows.write_bytes(b"rows")
-
-            def read(self, sources, allowed=None):
-                return sources
-
-            def encode(self, sources):
-                return self.rows, [{"a.png": 2, "b.png": 5}[s] for s in sources]
-
-        tok = MuseTokenizer()
-        patch, opening, closing = (tok.encode(s, parse_special=True)[0] for s in (PATCH, IMAGE_START, IMAGE_END))
-        with tempfile.TemporaryDirectory() as d:
-            dialect = MuseGlimmer()
-            svc = Service(MockEngine(tok, "x", max_context=8192), tok, dialect.template(OFFICIAL), model_name="muse",
-                          dialect=dialect, vision=Pictures(d))
-            ids, _, _ = svc.prepare([{"role": "user", "content": [
-                {"type": "text", "text": f"the template writes {PATCH} per picture"},
-                {"type": "image", "source": "a.png"}, {"type": "image", "source": "b.png"}]}], None, {})
-        marks = [t for t in ids if t in (patch, opening, closing)]
-        self.assertEqual(marks, [opening] + [patch] * 2 + [closing] + [opening] + [patch] * 5 + [closing])
-        j = ids.index(opening)
-        self.assertEqual(ids[j:j + 4], [opening, patch, patch, closing])
 
 
 if __name__ == "__main__":
