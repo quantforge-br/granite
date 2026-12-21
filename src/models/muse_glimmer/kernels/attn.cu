@@ -671,17 +671,32 @@ void basin_attn(const BasinKV& b, int layer, int listed, const float* q, int n_h
 // A call's rows by its splits are at most a chunk's rows and one split more of each block's eight.
 size_t basin_sums_floats() { return (size_t) (kChunk + 8 * kChunkBlocks) * 16 * kSumPart; }
 
+static void ok(cudaError_t e) {
+    if (e != cudaSuccess) throw std::runtime_error(std::string("muse_glimmer basin_prompt_attn: ") + cudaGetErrorString(e));
+}
+// The tiles [first, last) of `host` into buffer i once what it holds is spent.
+static void send_segment(const BasinStage& s, int i, const uint8_t* host, int first, int last) {
+    const auto copies = (cudaStream_t) s.copies;
+    ok(cudaStreamWaitEvent(copies, (cudaEvent_t) s.spent[i]));
+    ok(cudaMemcpyAsync(s.buffer[i], host + (size_t) first * kBasinTileBytes, (size_t) (last - first) * kBasinTileBytes,
+                       cudaMemcpyHostToDevice, copies));
+    ok(cudaEventRecord((cudaEvent_t) s.landed[i], copies));
+}
+
+bool basin_prompt_ahead(const BasinStage& s, const uint8_t* host, int64_t pos0) {
+    if (pos0 < (int64_t) BasinStage::kTiles * kTile) return false;
+    send_segment(s, 0, host, 0, BasinStage::kTiles);
+    return true;
+}
+
 void basin_prompt_attn(const BasinStage& s, const uint8_t* near, int64_t resident, const uint8_t* host, const float* q,
-                       int n_head, int64_t pos0, int64_t T, float* scratch, float* out, void* stream) {
+                       int n_head, int64_t pos0, int64_t T, float* scratch, float* out, void* stream, bool ahead) {
     if (T <= 0) return;
     const int splits = attn_splits(T), tiles = (int) ((pos0 + T - 1) / kTile) + 1;
     need(n_head > 0 && n_head <= 16 && pos0 >= 0 && host && scratch && resident % kTile == 0 &&
-             (size_t) T * n_head * splits * kSumPart <= basin_sums_floats(),
+             (size_t) T * n_head * splits * kSumPart <= basin_sums_floats() && !(ahead && near),
          "basin_prompt_attn");
-    const auto st = (cudaStream_t) stream, copies = (cudaStream_t) s.copies;
-    const auto ok = [](cudaError_t e) {
-        if (e != cudaSuccess) throw std::runtime_error(std::string("muse_glimmer basin_prompt_attn: ") + cudaGetErrorString(e));
-    };
+    const auto st = (cudaStream_t) stream;
     Paged p;
     p.sums = s.sums;
     const auto walk = [&](const uint8_t* cells, int first, int last) {
@@ -695,15 +710,12 @@ void basin_prompt_attn(const BasinStage& s, const uint8_t* near, int64_t residen
     if (held > 0) walk(near, 0, held);
     if (held == tiles) return;
     // the rows' own cells are in host memory once the stream is here
-    ok(cudaEventRecord((cudaEvent_t) s.spent[0], st));
+    if (!ahead) ok(cudaEventRecord((cudaEvent_t) s.spent[0], st));
     ok(cudaEventRecord((cudaEvent_t) s.spent[1], st));
     int i = 0;
     for (int first = held; first < tiles; first += BasinStage::kTiles, i ^= 1) {
         const int last = std::min(tiles, first + BasinStage::kTiles);
-        ok(cudaStreamWaitEvent(copies, (cudaEvent_t) s.spent[i]));
-        ok(cudaMemcpyAsync(s.buffer[i], host + (size_t) first * kBasinTileBytes, (size_t) (last - first) * kBasinTileBytes,
-                           cudaMemcpyHostToDevice, copies));
-        ok(cudaEventRecord((cudaEvent_t) s.landed[i], copies));
+        if (!ahead || first > 0) send_segment(s, i, host, first, last);
         ok(cudaStreamWaitEvent(st, (cudaEvent_t) s.landed[i]));
         walk(s.buffer[i], first, last);
         ok(cudaEventRecord((cudaEvent_t) s.spent[i], st));

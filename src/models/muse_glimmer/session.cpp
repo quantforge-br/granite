@@ -125,6 +125,7 @@ class Session final : public model::ModelSession {
     std::unique_ptr<Drafter> draft;   // a start that drafts
     int64_t tap_from = 0;             // the drafter reads a forward's rows from this position on
     bool staged = false;              // the rows are a piece of a long prompt in its stages
+    bool far_ahead = false;           // the layer's cells of the other head are on their way (basin_prompt_ahead)
     bool tree_rows = false;           // the forward's rows are a tree's nodes: the lanes' tables say how
     std::vector<int32_t> tree_h;      // the tables' host copy
     TreePath kept{};                  // the last tree window's kept path while its logits' rows are where they were read
@@ -192,7 +193,7 @@ class Session final : public model::ModelSession {
         if (c.cells && !b.paged(pos + n)) {
             cell_attn(l.q, c, nh, pos, n, l.part, l.att, l.st, tree);
         } else if (staged || n > kRows) {
-            basin_prompt_attn(l.stage, c.cells, c.resident, c.host, l.q, nh, pos, n, l.part, l.att, l.st);
+            basin_prompt_attn(l.stage, c.cells, c.resident, c.host, l.q, nh, pos, n, l.part, l.att, l.st, far_ahead && !c.cells);
         } else {
             const int last = (int) ((pos + n - 1) / kBasinTile) + 1;
             basin_index(b, state, (int) (std::min(settled, pos) / kBasinTile), last, pos + n, l.st);
@@ -279,8 +280,11 @@ class Session final : public model::ModelSession {
             attend(l, o, &r2, nullptr, n, pos, l.recv[0]);
         } else {
             const CellCache c = cells(l, w.state), c2 = cells2(l, w.state);
+            // the other head's first segment crosses the link while the card runs its own head
+            far_ahead = l.far2 && basin_prompt_ahead(l.stage, c2.host, pos);
             attend(l, w, nullptr, &c, n, pos, l.upd);
             attend(l, o, nullptr, &c2, n, pos, l.recv[0]);
+            far_ahead = false;
         }
         bk::pair_sum_half_local(l.upd, l.recv[0], (int64_t) n * E, l.st);
         residual_norm_quant(l.h, l.upd, w.attn_post_norm, g.post_eps, w.ffn_norm, g.rms_eps, n, E, l.act_e, l.st,

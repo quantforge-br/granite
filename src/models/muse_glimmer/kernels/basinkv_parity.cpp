@@ -113,12 +113,13 @@ struct Test {
         check(cudaMemcpy(y.data(), got, n * 4, cudaMemcpyDeviceToHost));
         return std::all_of(x.begin(), x.end(), [](float v) { return std::isfinite(v); }) && std::memcmp(x.data(), y.data(), n * 4) == 0;
     }
-    void chunk(int l, int64_t pos0, int T, bool near) {
+    void chunk(int l, int64_t pos0, int T, bool near, bool early = false) {
+        const bool ahead = early && basin_prompt_ahead(stage, b.host_layer(l), pos0);
         rows(l, pos0, T);
         cell_attn(q, on_card(l), kHeads, pos0, T, scratch, ref, st);
         basin_prompt_attn(stage, near ? b.resident(l).cells : nullptr, near ? b.hot_cells() : 0, b.host_layer(l), q, kHeads, pos0, T,
-                          scratch, got, st);
-        expect(same(T), "a chunk of " + std::to_string(T) + " at " + std::to_string(pos0) + (near ? "" : ", all from the host"));
+                          scratch, got, st, ahead);
+        expect(same(T) && ahead == (early && pos0 >= 65536), "a chunk of " + std::to_string(T) + " at " + std::to_string(pos0) + (near ? "" : ", all from the host") + (early ? ", asked for early" : ""));
     }
     int indexed = 0;
     int window(int l, int64_t pos0, int T, const int32_t* tr = nullptr) {
@@ -215,6 +216,8 @@ int main() {
     t.chunk(0, 1000, 512, true);
     t.chunk(1, 1000, 512, false);
     t.chunk(1, 250003, 512, false);
+    for (int64_t p : {65535, 65536, 250003}) t.chunk(p == 65536, p, 512, false, true);
+    t.chunk(0, 70000, 300, false, true);
 
     std::vector<int32_t> tab(kRows * kTreeSlots, 0);
     // two branches from the root: 0-1-2-..-7 and 0-8-9-..-15

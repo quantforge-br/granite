@@ -87,7 +87,11 @@ inline size_t BasinStage::bytes() { return 2 * (size_t) (kTiles * kBasinTileByte
 /// cell_attn's bits for any T <= kChunk, the cells of positions 0 .. resident - 1 read from `near` (null: none) and the
 /// rest from `host`, one layer's mapped cells [positions][kKvCell].
 void basin_prompt_attn(const BasinStage& s, const uint8_t* near, int64_t resident, const uint8_t* host, const float* q,
-                       int n_head, int64_t pos0, int64_t T, float* scratch, float* out, void* stream);
+                       int n_head, int64_t pos0, int64_t T, float* scratch, float* out, void* stream, bool ahead = false);
+/// Starts the first segment of a basin_prompt_attn to come (near null, the same host) on its way, for the card to have it
+/// once it is done with what is on its stream. That call is the stage's next, and says it was asked for with `ahead`.
+/// False when the segment holds cells of positions from pos0 on, which are not written yet: nothing is on its way.
+bool basin_prompt_ahead(const BasinStage& s, const uint8_t* host, int64_t pos0);
 
 /// tree_keep for the cells: in host memory, and on the card where the position is a resident one.
 void basin_keep(const BasinKV& b, int64_t pos0, const TreePath& path, void* stream);
