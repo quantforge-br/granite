@@ -10,7 +10,9 @@
 
 #include <cuda_runtime.h>
 
+#include <initializer_list>
 #include <stdexcept>
+#include <utility>
 
 namespace granite::models::muse_glimmer {
 
@@ -28,11 +30,12 @@ struct LayerWeights {
     int state = 0;   ///< the layer's index among the window layers, or among the global ones
 };
 
-/// A layer of the pack's drafter: its projections whole, each convolution's kernel projection (BF16 [4 groups][n_embd],
+/// A layer of the pack's drafter: its projections whole (the queries', keys' and values' as one, qkv: q's rows, then k's,
+/// then v's; kv is its keys' and values' rows), each convolution's kernel projection (BF16 [4 groups][n_embd],
 /// in bf16_rows' order once the model is attached) and base kernels ([2][2][n_embd]: the half before the products and
 /// the half after, two taps each), its norms.
 struct DraftLayer {
-    Fq4 q, k, v, o, ffn_in, ffn_out;
+    Fq4 qkv, kv, o, ffn_in, ffn_out;
     const uint32_t *attn_conv = nullptr, *ffn_conv = nullptr;
     const float *attn_base = nullptr, *ffn_base = nullptr;
     const float *attn_norm = nullptr, *ffn_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr;
@@ -93,8 +96,10 @@ public:
 
 private:
     void* read(Card& c, const std::string& name, int type, uint64_t bytes, std::vector<uint64_t> shape, core::LoadPlan& reads,
-               int file);
+               int file, void* into = nullptr);
     Fq4 share(Card& c, const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file);
+    Fq4 joined(Card& c, const std::string& prefix, std::initializer_list<std::pair<const char*, int64_t>> parts, int64_t K,
+               core::LoadPlan& reads, int file);
     void trunk(Card& c, core::LoadPlan& reads, int file);
     void stage(Card& c, const Card& other, core::LoadPlan& reads);
     void drafter(Card& c, core::LoadPlan& reads, int file);

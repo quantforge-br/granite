@@ -114,14 +114,15 @@ private:
     int64_t cap_ = 0;
     uint16_t* rings_ = nullptr;   ///< fp16 [layers][key, value][cap][kv heads][128]
     // the context of a forward's rows
-    float *ctx_ = nullptr, *tmp_ = nullptr, *kc_ = nullptr, *vc_ = nullptr;
+    float *ctx_ = nullptr, *tmp_ = nullptr, *kvc_ = nullptr;   ///< kvc_ [rows][keys | values]
     int32_t* pos_ = nullptr;
     Act act_c_;
     // the block
     int32_t* meta_ = nullptr;     ///< the anchor, the block's first position, its rows' positions [block][3]
     float *x_ = nullptr, *xn_ = nullptr, *u_ = nullptr, *out_ = nullptr, *dyn_ = nullptr, *mask_x_ = nullptr;
     uint32_t* bf_ = nullptr;      ///< bf16_rows' scratch: a projection's rows rounded once
-    float *q_ = nullptr, *qr_ = nullptr, *kb_ = nullptr, *vb_ = nullptr, *attn_ = nullptr, *att_scr_ = nullptr, *gu_ = nullptr;
+    float *qkv_ = nullptr;        ///< the block's rows of a layer's queries, keys and values [block][q | k | v]
+    float *qr_ = nullptr, *attn_ = nullptr, *att_scr_ = nullptr, *gu_ = nullptr;
     Act act_e_, act_o_, act_h_, act_head_;
     // the drafts
     float *logits_ = nullptr, *lp_ = nullptr, *selh_ = nullptr, *conf_ = nullptr;

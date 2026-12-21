@@ -417,16 +417,19 @@ __global__ void __launch_bounds__(HDW) attn_qk_prepare_kernel(const In* q_full, 
                                                             const float* __restrict__ k_norm, float eps, RopeSpec rope,
                                                             const int32_t* pos, int n_head, int n_kv, QO* q_out,
                                                             __half* k_cache, __half* v_cache, int64_t cell0, int q_stride,
-                                                            int64_t cap, const int32_t* cell0_dev, KvInt8 q8, KvFar far_kv) {
+                                                            int64_t cap, const int32_t* cell0_dev, KvInt8 q8, KvFar far_kv,
+                                                            int64_t in_ld) {
     pdl_launch_dependents();
     pdl_wait();
     __shared__ float red[HDW / 32];
     __shared__ float xs[HDW], ks8[HDW], vs8[HDW];
+    // a row's heads follow one another; the rows do too unless they are parts of wider rows, in_ld apart
+    const int64_t q_ld = in_ld > 0 ? in_ld : (int64_t) n_head * q_stride, kv_ld = in_ld > 0 ? in_ld : (int64_t) n_kv * HDW;
     const int64_t t = blockIdx.x;
     const int j = blockIdx.y, d = threadIdx.x;
     const bool is_q = j < n_head;
     const int head = is_q ? j : j - n_head;
-    const float x = is_q ? ldf(q_full + (t * n_head + head) * q_stride + d) : ldf(k + (t * n_kv + head) * HDW + d);
+    const float x = is_q ? ldf(q_full + t * q_ld + head * q_stride + d) : ldf(k + t * kv_ld + head * HDW + d);
     const float inv = rsqrtf(block_sum(x * x, red) / (float) HDW + eps);
     float y = x * inv * (is_q ? q_norm[d] : k_norm[d]);
     const int half = rope.rot / 2;
@@ -453,7 +456,7 @@ __global__ void __launch_bounds__(HDW) attn_qk_prepare_kernel(const In* q_full, 
     const bool fa = cell >= far_kv.at;   // a split cache's far cell: its row in the far buffers
     if (fa) cell -= far_kv.at;
     const int64_t at = (cell * n_kv + head) * HDW + d;
-    const float vv = ldf(v + (t * n_kv + head) * HDW + d);
+    const float vv = ldf(v + t * kv_ld + head * HDW + d);
     if (!q8.k) {
         (fa ? (__half*) far_kv.k : k_cache)[at] = __float2half_rn(y);
         (fa ? (__half*) far_kv.v : v_cache)[at] = __float2half_rn(vv);
@@ -905,7 +908,7 @@ RopeSpec rope_tables(const RopeSpec& rope) {
 void attn_qk_prepare(const float* q_full, const float* k, const float* v, const float* q_norm, const float* k_norm,
                      float eps, const RopeSpec& rope, const int32_t* pos, int64_t T, int n_head, int n_kv,
                      float* q_out, uint16_t* k_cache, uint16_t* v_cache, int64_t cell0, void* stream, int hd, bool gated,
-                     int64_t cap, const int32_t* cell0_dev, KvInt8 q8, KvFar far_kv) {
+                     int64_t cap, const int32_t* cell0_dev, KvInt8 q8, KvFar far_kv, int64_t in_ld) {
     if (T <= 0) return;
     if (rope.rot <= 0 || rope.rot > hd || rope.rot % 2 || (hd != 128 && hd != 256)) {
         granite::log::error("granite", "attn_qk_prepare: a rotary width of %d in %d-wide heads", rope.rot, hd);
@@ -916,10 +919,10 @@ void attn_qk_prepare(const float* q_full, const float* k, const float* v, const 
     const RopeSpec r = rope_tables(rope);
     if (hd == 256)
         launch_pdl(attn_qk_prepare_kernel<256>, grid, dim3(256), 0, (cudaStream_t) stream, q_full, k, v, q_norm, k_norm, eps, r,
-                   pos, n_head, n_kv, q_out, (__half*) k_cache, (__half*) v_cache, cell0, qs, cap, cell0_dev, q8, far_kv);
+                   pos, n_head, n_kv, q_out, (__half*) k_cache, (__half*) v_cache, cell0, qs, cap, cell0_dev, q8, far_kv, in_ld);
     else
         launch_pdl(attn_qk_prepare_kernel<128>, grid, dim3(128), 0, (cudaStream_t) stream, q_full, k, v, q_norm, k_norm, eps, r,
-                   pos, n_head, n_kv, q_out, (__half*) k_cache, (__half*) v_cache, cell0, qs, cap, cell0_dev, q8, far_kv);
+                   pos, n_head, n_kv, q_out, (__half*) k_cache, (__half*) v_cache, cell0, qs, cap, cell0_dev, q8, far_kv, in_ld);
     check("attn_qk_prepare");
 }
 
@@ -938,7 +941,7 @@ void attn_qk_prepare_bf16(const uint16_t* q_full, const uint16_t* k, const uint1
     const __nv_bfloat16* vv = reinterpret_cast<const __nv_bfloat16*>(v);
     launch_pdl(attn_qk_prepare_kernel<256, __nv_bfloat16, __nv_bfloat16>, grid, dim3(256), 0, (cudaStream_t) stream, qf, kk, vv,
                q_norm, k_norm, eps, r, pos, n_head, n_kv, reinterpret_cast<__nv_bfloat16*>(q_out), (__half*) k_cache, (__half*) v_cache, cell0, 512, (int64_t) 0,
-               (const int32_t*) nullptr, q8, far_kv);
+               (const int32_t*) nullptr, q8, far_kv, (int64_t) 0);
     check("attn_qk_prepare_bf16");
 }
 

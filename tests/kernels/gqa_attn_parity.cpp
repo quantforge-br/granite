@@ -12,6 +12,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -137,6 +138,31 @@ int main(int argc, char** argv) {
         std::vector<uint16_t> kc((size_t) (cell0 + T) * NKV * HD);
         ck(cudaMemcpy(qo.data(), d_qo, qo.size() * 4, cudaMemcpyDeviceToHost), "copy");
         ck(cudaMemcpy(kc.data(), d_kc, kc.size() * 2, cudaMemcpyDeviceToHost), "copy");
+        {   // the same rows as parts of wider rows (in_ld): the same bits
+            const size_t q_row = (size_t) NH * 2 * HD, kv_row = (size_t) NKV * HD, ld = q_row + 2 * kv_row + 7;
+            std::vector<float> wide((size_t) T * ld, 1e9f);
+            for (int t = 0; t < T; ++t) {
+                std::copy_n(&qf[(size_t) t * q_row], q_row, &wide[(size_t) t * ld]);
+                std::copy_n(&k[(size_t) t * kv_row], kv_row, &wide[(size_t) t * ld + q_row]);
+                std::copy_n(&v[(size_t) t * kv_row], kv_row, &wide[(size_t) t * ld + q_row + kv_row]);
+            }
+            float *d_w = dev<float>(wide.size()), *d_qo2 = dev<float>(qo.size());
+            uint16_t *d_kc2 = dev<uint16_t>(kc.size()), *d_vc2 = dev<uint16_t>(kc.size());
+            ck(cudaMemcpy(d_w, wide.data(), wide.size() * 4, cudaMemcpyHostToDevice), "copy");
+            granite::kernels::attn_qk_prepare(d_w, d_w + q_row, d_w + q_row + kv_row, d_qn, d_kn, 1e-6f, rope, d_pos, T, NH, NKV,
+                                              d_qo2, d_kc2, d_vc2, cell0, nullptr, 256, true, 0, nullptr, {}, {}, (int64_t) ld);
+            std::vector<float> qo2(qo.size());
+            std::vector<uint16_t> vc(kc.size()), kc2(kc.size()), vc2(kc.size());
+            ck(cudaMemcpy(qo2.data(), d_qo2, qo2.size() * 4, cudaMemcpyDeviceToHost), "copy");
+            ck(cudaMemcpy(vc.data(), d_vc, vc.size() * 2, cudaMemcpyDeviceToHost), "copy");
+            ck(cudaMemcpy(kc2.data(), d_kc2, kc2.size() * 2, cudaMemcpyDeviceToHost), "copy");
+            ck(cudaMemcpy(vc2.data(), d_vc2, vc2.size() * 2, cudaMemcpyDeviceToHost), "copy");
+            const size_t c0 = (size_t) cell0 * NKV * HD, cells = (size_t) T * NKV * HD * 2;
+            const bool same = std::memcmp(qo.data(), qo2.data(), qo.size() * 4) == 0 &&
+                              std::memcmp(&kc[c0], &kc2[c0], cells) == 0 && std::memcmp(&vc[c0], &vc2[c0], cells) == 0;
+            std::printf("attn_qk_prepare%s over parts of wider rows: %s\n", yarn ? " (YaRN x2)" : "", same ? "the same bits" : "FAIL");
+            if (!same) ++fails;
+        }
         Err eq, ek;
         for (int t = 0; t < T; ++t)
             for (int j = 0; j < NH + NKV; ++j) {

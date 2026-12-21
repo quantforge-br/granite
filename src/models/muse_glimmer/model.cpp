@@ -10,16 +10,17 @@
 
 namespace granite::models::muse_glimmer {
 
-// The tensor `name` whole in the card's memory; it throws when the pack holds another type, shape or size.
+// The tensor `name` whole in the card's memory, or at `into` of it; it throws when the pack holds another type, shape or
+// size.
 void* MuseModel::read(Card& c, const std::string& name, int type, uint64_t bytes, std::vector<uint64_t> shape,
-                      core::LoadPlan& reads, int file) {
+                      core::LoadPlan& reads, int file, void* into) {
     const TensorRef* t = pack_.find(name);
     if (!t) throw std::runtime_error(name + " is missing");
     if (t->type != type || t->bytes != bytes || t->shape != shape)
         throw std::runtime_error(name + " is not the tensor this engine reads (type " + std::to_string(t->type) + ", " +
                                  std::to_string(t->bytes) + " bytes)");
     check(cudaSetDevice(c.id));
-    void* p = c.alloc(bytes);
+    void* p = into ? into : c.alloc(bytes);
     core::LoadItem it;
     it.file = file;
     it.off = t->offset;
@@ -27,7 +28,7 @@ void* MuseModel::read(Card& c, const std::string& name, int type, uint64_t bytes
     it.dev = p;
     it.device = c.id;
     reads.add(it);
-    c.bytes += bytes;
+    if (!into) c.bytes += bytes;
     return p;
 }
 
@@ -40,6 +41,43 @@ Fq4 MuseModel::share(Card& c, const std::string& name, int64_t rows, int64_t K, 
     m.s = static_cast<const uint32_t*>(read(c, name + ".s", kTypeFragScales, r * (k / kWGroup) * 4, {k / kWGroup, r}, reads, file));
     m.rows = rows;
     m.K = K;
+    return m;
+}
+
+// Rows [first, first + rows) of a projection as one: a tile's codes and words are together, the tiles in the rows' order.
+static Fq4 part(const Fq4& m, int64_t first, int64_t rows) {
+    Fq4 p;
+    p.w = m.w + first * m.K / 8;
+    p.s = m.s + first * (m.K / kWGroup);
+    p.rows = rows;
+    p.K = m.K;
+    return p;
+}
+
+// The projections `prefix` + a part's name, of the part's rows by `K`, as one projection of all their rows in the
+// parts' order: one product then runs them.
+Fq4 MuseModel::joined(Card& c, const std::string& prefix, std::initializer_list<std::pair<const char*, int64_t>> parts,
+                      int64_t K, core::LoadPlan& reads, int file) {
+    if (K <= 0 || K % kWGroup) throw std::runtime_error(prefix + ": not whole groups");
+    Fq4 m;
+    m.K = K;
+    for (const auto& p : parts) {
+        if (p.second <= 0 || p.second % 16) throw std::runtime_error(prefix + p.first + ": not whole tiles");
+        m.rows += p.second;
+    }
+    const uint64_t k = (uint64_t) K, groups = k / kWGroup, codes = (uint64_t) m.rows * k / 2, words = (uint64_t) m.rows * groups * 4;
+    check(cudaSetDevice(c.id));
+    m.w = static_cast<const uint32_t*>(c.alloc(codes));
+    m.s = static_cast<const uint32_t*>(c.alloc(words));
+    c.bytes += codes + words;
+    int64_t first = 0;
+    for (const auto& p : parts) {
+        const Fq4 at = part(m, first, p.second);
+        const uint64_t r = (uint64_t) p.second;
+        read(c, prefix + p.first, kTypeFragCodes, r * k / 2, {k, r}, reads, file, const_cast<uint32_t*>(at.w));
+        read(c, prefix + p.first + ".s", kTypeFragScales, r * groups * 4, {groups, r}, reads, file, const_cast<uint32_t*>(at.s));
+        first += p.second;
+    }
     return m;
 }
 
@@ -134,9 +172,8 @@ void MuseModel::drafter(Card& c, core::LoadPlan& reads, int file) {
     for (int l = 0; l < d.layers; ++l) {
         DraftLayer& L = w.layers[(size_t) l];
         const std::string b = "dflash2.blk." + std::to_string(l) + ".";
-        L.q = share(c, b + "q", Q, g.n_embd, reads, file);
-        L.k = share(c, b + "k", KV, g.n_embd, reads, file);
-        L.v = share(c, b + "v", KV, g.n_embd, reads, file);
+        L.qkv = joined(c, b, {{"q", Q}, {"k", KV}, {"v", KV}}, g.n_embd, reads, file);
+        L.kv = part(L.qkv, Q, 2 * KV);
         L.o = share(c, b + "o", g.n_embd, Q, reads, file);
         L.ffn_in = share(c, b + "ffn_in", 2 * (int64_t) d.n_ff, g.n_embd, reads, file);
         L.ffn_out = share(c, b + "ffn_out", g.n_embd, d.n_ff, reads, file);

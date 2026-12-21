@@ -80,8 +80,7 @@ Drafter::Drafter(MuseModel& m, cudaStream_t peer)
     check(cudaMemset(rings_, 0, ring_bytes));
     ctx_ = floats((size_t) kChunk * E_);
     tmp_ = floats((size_t) kChunk * E_);
-    kc_ = floats((size_t) kChunk * KV_);
-    vc_ = floats((size_t) kChunk * KV_);
+    kvc_ = floats((size_t) kChunk * 2 * KV_);
     pos_ = ints((size_t) kChunk * 3);
     act_c_ = act(kChunk, E_, true);
     meta_ = ints(2 + 3 * B);
@@ -92,10 +91,8 @@ Drafter::Drafter(MuseModel& m, cudaStream_t peer)
     dyn_ = floats(B * 4 * G_);
     bf_ = static_cast<uint32_t*>(c.alloc((size_t) E_ * 32));
     mask_x_ = floats(D * E_);
-    q_ = floats(B * Q_);
+    qkv_ = floats(B * (Q_ + 2 * KV_));
     qr_ = floats(B * Q_);
-    kb_ = floats(B * KV_);
-    vb_ = floats(B * KV_);
     attn_ = floats(B * Q_);
     att_scr_ = floats(bk::gqa_decode_scratch_floats(cap_, d_.block, d_.n_head, kHeadDim));
     gu_ = floats(B * 2 * F_);
@@ -187,10 +184,9 @@ void Drafter::commit(int64_t pos0, int rows, cudaStream_t s) {
     wide_rows(tmp_, E_, rows, E_, act_c_, s);
     for (int l = 0; l < d_.layers; ++l) {
         const DraftLayer& L = w_.layers[(size_t) l];
-        fq4_rows(L.k, act_c_, rows, kc_, 0, s);
-        fq4_rows(L.v, act_c_, rows, vc_, 0, s);
-        bk::attn_qk_prepare(nullptr, kc_, vc_, nullptr, L.k_norm, d_.eps, rope, pos_, rows, 0, d_.n_kv, nullptr, ring(l, 0),
-                            ring(l, 1), pos0, s, kHeadDim, false, cap_);
+        fq4_rows(L.kv, act_c_, rows, kvc_, 0, s);
+        bk::attn_qk_prepare(nullptr, kvc_, kvc_ + KV_, nullptr, L.k_norm, d_.eps, rope, pos_, rows, 0, d_.n_kv, nullptr,
+                            ring(l, 0), ring(l, 1), pos0, s, kHeadDim, false, cap_, nullptr, {}, {}, 2 * (int64_t) KV_);
     }
 }
 
@@ -247,11 +243,10 @@ void Drafter::stage(int k, cudaStream_t s) {
         bf16_rows(xn_, E_, B, E_, L.attn_conv, G4, dyn_, G4, bf_, s);
         bk::dyn_conv2(xn_, dyn_, G4, L.attn_base, u_, B, E_, group, s);
         wide_rows(u_, E_, B, E_, act_e_, s);
-        fq4_rows(L.q, act_e_, B, q_, 0, s);
-        fq4_rows(L.k, act_e_, B, kb_, 0, s);
-        fq4_rows(L.v, act_e_, B, vb_, 0, s);
-        bk::attn_qk_prepare(q_, kb_, vb_, L.q_norm, L.k_norm, d_.eps, rope_of(d_), meta_ + 2, B, d_.n_head, d_.n_kv, qr_,
-                            ring(k, 0), ring(k, 1), 0, s, kHeadDim, false, cap_, meta_ + 1);
+        fq4_rows(L.qkv, act_e_, B, qkv_, 0, s);
+        bk::attn_qk_prepare(qkv_, qkv_ + Q_, qkv_ + Q_ + KV_, L.q_norm, L.k_norm, d_.eps, rope_of(d_), meta_ + 2, B, d_.n_head,
+                            d_.n_kv, qr_, ring(k, 0), ring(k, 1), 0, s, kHeadDim, false, cap_, meta_ + 1, {}, {},
+                            (int64_t) Q_ + 2 * KV_);
         return;
     }
     // the rows after the anchor: the input of the model's head, which head() runs; the selector's projection
