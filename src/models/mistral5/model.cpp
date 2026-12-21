@@ -335,7 +335,8 @@ void Mistral5Model::place(core::LoadPlan& reads, int file, int reserve) {
         size_t bytes=0;
         for(const auto& layer:layers) bytes+=512*(layer.blob_bytes/2);
         if(bytes>std::min(budget[0],budget[1]))
-            throw std::runtime_error("insufficient device memory for tensor-parallel experts");
+            throw std::runtime_error("insufficient device memory for tensor-parallel experts: "+std::to_string(bytes/MiB)+
+                                     " MiB a card, "+std::to_string(budget[0]/MiB)+" and "+std::to_string(budget[1]/MiB)+" MiB free");
         log::info("granite mistral5","token embedding: %zu MiB per device",size_t(desc_.n_vocab*desc_.n_embd*2)/MiB);
     }
     for(size_t l=0;l<layers.size();++l) {
