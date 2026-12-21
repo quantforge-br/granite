@@ -66,12 +66,15 @@ leaves the bits tensor parallelism leaves over the same pieces. A stage writes b
 values, and the cards trade the other card's head when the prompt ends. A shorter prompt is read in tensor parallel,
 in chunks of 2,048 rows.
 
-A chunk's products run eight tiles of rows a block over 64 tokens whose operands the block reads once, in squares of
-blocks that share what they read in the card's cache.
+A chunk's products run sixteen tiles of rows a block, a warp each, over 64 tokens whose operands the block reads once,
+in squares of blocks that share what they read in the card's cache. A block asks for the next group's weights and
+operands while it runs the products of the group it is on.
 
 The attention deals its positions in tiles of 64 to 64 splits, a block a split for each eight rows, and a second
 kernel merges the splits' sums. A decode window launches only the splits its positions fall in: 33 or 34 for a
-sliding layer's 2,048 positions.
+sliding layer's 2,048 positions. A block stages a tile's keys and values in shared memory as FP16 rows, which the
+tensor cores' operands are read from with `ldmatrix`; a global layer's next tile of cells arrives while a tile is
+computed.
 
 Between the products a row is one block. A window's residual norm reads each thread's elements of the update, the
 residual and the gains at once and keeps its sums in the order a longer call's have: a row holds the same bits in
@@ -83,7 +86,8 @@ display first. One card is refused.
 ## Memory
 
 A card's own shares take 7.2 GiB and the other card's shares of its stage's layers 3.0 GiB more, copied from that
-card when the pack is read. The drafter takes 1.6 GiB of the first card: its head is the model's, a half on each card.
+card when the pack is read. The drafter takes 1.2 GiB of the first card and 0.5 GiB of the second: its head is the
+model's, a half on each card, and the second card holds half of each layer's MLP.
 `--max-context` defaults to 32,768 and goes up to the model's 1,048,576:
 
 | `--max-context` | MiB a card beside the weights |
@@ -124,7 +128,12 @@ in its next window, so a draft changes the speed and never what the text is draw
 - A restored checkpoint starts the drafter's context again: its first windows after a restore draft from less.
 
 The drafter's 4-bit projections were trained over floating point rows, so their inputs are rounded to 16 bits and
-multiplied as four 4-bit planes. Its small BF16 projections run on the BF16 tensor cores, their weights put in the
+multiplied as four 4-bit planes. A layer's query, key and value projections are one product: their rows are loaded one
+after the other, and the three small products each waited on its few warps' reads. A layer's MLP is two halves of its
+hidden rows, a card each: the second card reads the MLP's input from the first, rounds its own hidden rows by their
+own largest value and sends its part of the output, which the first card adds to its own. The pack holds the drafter
+whole; the halves are cut when it is read. Its small BF16 projections run on the BF16 tensor cores, their weights put
+in the
 product's order when the model is attached: a thread's four pairs of a step are one 16-byte load.
 
 ## Chat, tools and thinking
@@ -152,22 +161,25 @@ Two RTX 3090 at a power limit of 270 W each,
 
 | Test | tok/s | Tokens a window | Rows a window |
 | --- | ---: | ---: | ---: |
-| prompt of 7.4k tokens | 3,517 | | |
-| prompt of 29k tokens | 3,466 | | |
-| prompt of 116k tokens | 2,651 | | |
-| conversation | 211 | 3.9 | 13.0 |
-| structured output | 814 | 15.9 | 15.9 |
-| prose | 146 | 2.5 | 9.6 |
+| prompt of 7.4k tokens | 4,090 | | |
+| prompt of 29k tokens | 3,991 | | |
+| prompt of 116k tokens | 2,973 | | |
+| conversation | 223 | 3.9 | 13.3 |
+| structured output | 844 | 15.9 | 15.9 |
+| prose | 151 | 2.5 | 8.7 |
 
 With paths alone and no tree the three replies gave 164, 696 and 123 tok/s and with the tree 186, 704 and 128. The
 rest is the round's cost, each step with the same tokens: the picks from each card's lists (188, 712, 130), each
 card's half of the head over the drafter's block (193, 729, 132), the drafter's BF16 weights in the product's order
 (195, 743, 136), the attention's launched splits (207, 782, 140), its partial sums stored as 16-byte words (208,
-796, 141), a tree's nodes staged once for its rows (208, 797, 143) and the residual norm's reads made at once (the
-table). When the tree landed, at temperature 1 and top-k 64 over three seeds, it gave the conversation 175 tok/s
+796, 141), a tree's nodes staged once for its rows (208, 797, 143), the residual norm's reads made at once (211,
+814, 146), the drafter's query, key and value projections as one product and its MLP on both cards (223, 844,
+151). When the tree landed, at temperature 1 and top-k 64 over three seeds, it gave the conversation 175 tok/s
 against 158 and the prose 130 against 119.
 
-Read in tensor parallel alone, the three prompts give 2,924, 2,731 and 2,144 tok/s.
+The prompts read 3,479, 3,403 and 2,524 tok/s before a chunk's products asked for their next group ahead and ran
+sixteen warps a block and the attention read its operands with `ldmatrix` (the table). Read in tensor
+parallel alone, on the build before those two, they gave 2,924, 2,731 and 2,144 tok/s.
 
 Without `--seed` the drafter draws its drafts ([drafting](#drafting)) and the text differs from run to run. Six runs
 each at temperature 1 and top-k 64: the conversation 204 tok/s (189 to 221) and the prose 154 (146 to 158).
@@ -179,7 +191,7 @@ drafter's best guesses on a path, before the tree: the conversation 169 against 
 against 110 (twelve replies each); at temperature 0.6 and top-k 20, 167 against 154 and 115 against 115.
 
 With `--spec 0` and prompt-lookup drafts alone the same tests gave 83, 144 and 78 tok/s. A window of one row takes
-12.2 ms and one of 16 rows 16.0 ms; a block of drafts takes 3.7 ms.
+12.2 ms and one of 16 rows 16.0 ms; a block of drafts takes 2.9 ms.
 
 Where a window's time goes, one row: the MLP's two products 7.0 ms, the attention's two 2.0 ms, the norms 0.9 ms, the
 cards' two sums a layer 1.0 ms, the attention itself 0.75 ms and the head 0.4 ms. The products read 7.2 GiB of weights
@@ -189,7 +201,7 @@ width of the stores.
 
 A prompt in tensor parallel spends a third of its time on the link: each sum moves the chunk's rows both ways. A staged
 prompt spends none there, and both cards then draw their power limit from the first piece to the last: a stage of a
-512-row piece takes about 130 ms, four fifths of it in the products. Past 100k positions the global layers' attention over
+512-row piece takes about 105 ms, four fifths of it in the products. Past 100k positions the global layers' attention over
 every earlier position takes a growing part.
 
 Teacher-forced against the checkpoint run in exact arithmetic, the engine picks the same likeliest token on 93.4% of
