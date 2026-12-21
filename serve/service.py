@@ -1489,15 +1489,20 @@ class Service:
                         # A thinking budget caps the pass itself, so the engine stops on the budget's token and holds
                         # exactly what was kept: the next pass extends its live state instead of reading the overshoot
                         # again through the prompt path (which rounds differently from decoding).
-                        if thinking and not budget_ready and not isinstance(ids, PromptText):
+                        # Where the model writes the thinking's opening itself (the dialect's reply_opening), the
+                        # reply's first pass starts before it and is capped the same way.
+                        # A text prompt the engine may clip has its budget once the engine has settled the cap.
+                        if thinking and not budget_ready and not (isinstance(ids, PromptText) and ids.clip):
                             budget = self.answer_budget(budget_req, max_new, budget)
                             budget_ready = True
                         cap = max_new - n
-                        capped = bool(budget) and parser.state == "reasoning" and budget - thought < cap
+                        own_opening = prompt is ids and bool(self.dialect.reply_opening)
+                        capped = bool(budget) and (parser.state == "reasoning" or own_opening) and budget - thought < cap
                         if capped:
                             cap = max(1, budget - thought)
                         sp = {**(sampling or {}), OPENING_KEY: self.opening} if prompt is ids and guess_opening else sampling
-                        if self.ahead and not capped:   # the reply ends in this pass, unless the server stops it
+                        # the reply ends in this pass, unless the server stops it or the thinking fills its budget
+                        if self.ahead and not (capped and parser.state == "reasoning"):
                             sp = {**(sp or {}), AHEAD_KEY: self.ahead}
                         gen = self.engine.generate(prompt, cap, sp, cancel, embeddings=emb,
                                                    session=session, **more) if emb \

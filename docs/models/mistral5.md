@@ -39,11 +39,16 @@ pack's token embedding and output head.
 - Each layer wraps its attention and its MLP in a four-tap convolution over the block's rows, whose kernel is the
   layer's base kernel plus one the rows project themselves.
 - The block's rows after the pick go through the model's head. A selector then walks one token a row through each
-  row's 20 likeliest tokens (the release walks 32).
+  row's 20 likeliest tokens. The release walks 32; here the width does not move the drafts kept (1,005 of 1,902 with
+  20, 1,003 of 1,917 with 12 and 1,009 of 1,973 with 6, over 12 greedy turns).
 - The model verifies the drafts in its next window, so a draft changes the speed and never the text: a greedy reply is
   the reply `--spec 0` gives.
-- The engine sizes each window from the drafts' stated chances and the measured cost of a window. Drafts are the
-  selector's best guesses; windows are paths, not trees.
+- The engine sizes each window from the drafts' stated chances and the measured cost of a window. Windows are paths,
+  not trees.
+- A greedy request's drafts are the selector's best guesses. A sampled request that gives no seed has its drafts
+  drawn from the selector's scores at the request's temperature, and a window keeps each by speculative sampling, so
+  the tokens keep the model's distribution: at temperature 0.7 that is 205.6 against 199.6 tok/s for the best guesses
+  (three runs each of 12 turns). A request with a seed keeps the best guesses, and its reply is `--spec 0`'s.
 - A prompt leaves the drafter the context of its last 16,384 positions. A restored checkpoint starts that context
   again.
 
@@ -85,11 +90,12 @@ An MXFP8 drafter is no faster (566 against 573 tok/s over the three fixtures).
 
 ### Limits
 
-- A reply the client cuts before the end of the last window (a thinking budget, a stop string) is read again from the
-  prompt's checkpoint: a conversation resumes at a checkpoint or where the session stands, which is the window's end.
-  The rows read that way differ from decode rows in their last bits, so the text after such a cut can differ from
-  `--spec 0`.
-- No drawn drafts and no draft trees: a sampled request keeps a draft only where the model's own draw is that token.
+- A thinking budget caps the pass itself, so the reply goes on from the rows the session holds. A reply cut any other
+  way before the end of the last window (a stop string, a client that leaves, a budget on a request whose output cap
+  the engine fits to the context) is read again from the prompt's checkpoint: a conversation resumes at a checkpoint
+  or where the session stands, which is the window's end. The rows read that way differ from decode rows in their last
+  bits, so the text after such a cut can differ from `--spec 0`.
+- No draft trees: the DeltaProduct layers hold one recurrent state, which a window's rows follow in order.
 
 ## Residual refusal edit
 
@@ -104,6 +110,8 @@ bin/granite --serve \
 ```
 
 The edit loader accepts the rank-3, width-3072, block-8-to-35 file format. It verifies finite values and orthonormal bases before allocating the edit. Strength zero leaves all edit pointers disabled, which is the force-zero control. Strength values are limited to `[0, 2]`.
+
+The projection's sums run in a fixed order, so a row holds the same bits in every run and in a window of any width: greedy replies repeat, and the drafter keeps the text of `--spec 0` with the edit on (12 of 12 turns, 156.8 against 213.4 tok/s).
 
 The external edit is intentional. It keeps the source pack reusable and makes rollback a profile or command-line change. Record the edit hash with the pack hash in the experiment provenance.
 

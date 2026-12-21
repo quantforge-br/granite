@@ -528,6 +528,7 @@ public:
         check(cudaSetDevice(a.c->id));
         return draft->begin(anchor,pos,n);
     } catch(const std::exception& e){return {Status::Error,e.what()};}
+    bool drafts_drawn() const override{return draft&&draft->drawn();}
     Result draft_end(int32_t* ids,float* conf,int max_n,int& n,const DraftNeed&) override {
         n=0;
         if(!draft)return {Status::NotImplemented,"this start has no drafter"};
@@ -588,6 +589,21 @@ public:
             if(!r.sampling){sampling.greedy=true;sampling.temperature=0;}
             sampling.counter+=i+skipped;
             sampling.logit_bias=biased?bias:nullptr;
+            // Speculative sampling (sampler.hpp): for a sampled request on the narrow lists that gives no seed, the
+            // drafter draws its next drafts from its own distribution and a window of them keeps each by
+            // min(1, p / q), else draws the residual, so the tokens are distributed as the model's.
+            if(draft) {
+                const bool draws=!sampling.greedy&&sampling.temperature>0.0f&&sampling.draw_drafts&&
+                                 bk::sampler_list_len(sampling.top_k,g.n_vocab)<=bk::kSamplerNarrowMax;
+                if(draws&&r.drawn_drafts&&draft->drawn()&&i==0&&skipped==0&&heads>1) {
+                    sampling.drafts=draft->draft_ids();
+                    sampling.q_ids=draft->proposal_ids();
+                    sampling.q_p=draft->proposal();
+                    sampling.q_n=draft->candidates();
+                    sampling.n_drawn=heads-1;
+                }
+                draft->set_draw(draws?sampling.temperature:0.0f,sampling.seed);
+            }
             hist_len=r.history?r.history_len:0;
             if(hist_len>0) {
                 size_t bytes=(size_t)hist_len*heads*4;
@@ -612,6 +628,7 @@ public:
         if(row<0||row>=heads)return {Status::Error,"no logits for row"};
         auto sp=sampling;
         sp.counter+=row;
+        sp.n_drawn=0;   // the row is drawn again, whatever its draft was
         if(src){check(cudaMemcpyAsync(mask,src,g.n_vocab*4,cudaMemcpyHostToDevice,st));sp.logit_bias=mask;}
         bk::sample_tokens(logits+row*g.n_vocab,1,g.n_vocab,hist_len?history+row*hist_len:nullptr,hist_len,sp,picks,st);
         check(cudaMemcpyAsync(&token,picks,4,cudaMemcpyDeviceToHost,st));

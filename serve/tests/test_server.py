@@ -3205,6 +3205,7 @@ class ThinkingBudget(unittest.TestCase):
         from serve.service import REASONING_CLOSE
         self.engine.THOUGHT = ThinkingEngine.THOUGHT * 4
         self.engine.takes_text = True
+        self.svc.fit_max_tokens = True                  # the engine clips only a cap it is asked to fit
         original = self.engine.generate
 
         effective_cap = 1024
@@ -3278,6 +3279,16 @@ class ThinkingBudget(unittest.TestCase):
         code, b = self.openai(max_tokens=1000, thinking_budget_tokens=5000)
         self.assertEqual(code, 200, b)
         self.assertLessEqual(b["usage"]["completion_tokens"], 1000)
+
+    def test_answer_room_caps_the_first_pass_of_a_text_prompt_the_engine_does_not_clip(self):
+        # the request's own max_tokens is the cap, so the room left for the answer is known before the first pass
+        self.engine.max_context = 16384
+        self.engine.THOUGHT = ThinkingEngine.THOUGHT * 40
+        self._pt_engine()
+        code, b = self.openai(max_tokens=2048)
+        self.assertEqual(code, 200, b)
+        self.assertEqual(self.engine.caps[0], 1536)
+        self.assertEqual(b["choices"][0]["message"]["content"], ThinkingEngine.ANSWER)
 
     def test_thinking_budget_on_the_anthropic_route_keeps_max_tokens(self):
         self.engine.max_context = 16384
