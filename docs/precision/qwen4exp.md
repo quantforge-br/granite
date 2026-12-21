@@ -28,8 +28,9 @@ corpus. The strict per-corpus test failed. This measures the combined effect of 
 the different execution paths. It does not establish BF16 fidelity or cover long-prompt prefill.
 
 Run the converter tests with `python3 -m unittest discover -s tools/convert`. With testing enabled,
-`iq3s_down_parity` compares both row widths with CPU dequantization and checks exact agreement with the
-per-entry path and across group sizes 1 through 8. `qwen4exp_ple_parity` covers both table formats.
+`qwen4exp_gsq_moe_parity` compares every gate/up and down format at both row widths with CPU dequantization and
+checks exact agreement across group sizes 1 through 8 and for a plan with more groups than block rows.
+`qwen4exp_ple_parity` covers both table formats.
 `prefill_mmq_q4_0_test` exercises mixed strides and partial tiles. Run `qwen4exp_pack_test PACK` on the
 converted file. The short-row kernel and the original warp kernel also agreed on all 768 greedy IDs from
 `tools/greedy_identity.py` with 256 tokens per fixture, TP2, int8 KV and DFlash 2 at window 8.

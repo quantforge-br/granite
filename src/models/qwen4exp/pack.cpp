@@ -17,7 +17,6 @@ using core::Json;
 
 constexpr int kTypeQ8_0 = 8;
 constexpr int kTypeIq4Nl = 20;
-constexpr int kTypeNvfp4 = 40;
 // The GSQ allocation uses one format for both input projections and an independent down format.
 bool iq_pair(int gu, int down) {
     if (down != GGML_TYPE_IQ3_S && down != GGML_TYPE_IQ3_XXS && down != GGML_TYPE_IQ2_S) return false;
@@ -170,15 +169,15 @@ bool read_experts(const core::ModelFile& f, const Geometry& g, std::vector<Exper
             err = "experts.layout: bad line '" + line + "'";
             return false;
         }
-        const bool uniform = e.gu_type == e.d_type && (e.gu_type == kTypeNvfp4 || e.gu_type == GGML_TYPE_Q4_0);
         int ge, gb, de, db;
-        if ((!uniform && !iq_pair(e.gu_type, e.d_type)) || !block_geometry(e.gu_type, ge, gb) ||
-            !block_geometry(e.d_type, de, db) || g.n_embd % ge || g.n_ff % de) {
-            err = "experts.layout: unsupported projection types at layer " + std::to_string(l);
+        if (!iq_pair(e.gu_type, e.d_type) || !block_geometry(e.gu_type, ge, gb) || !block_geometry(e.d_type, de, db) ||
+            g.n_embd % ge || g.n_ff % de) {
+            err = "experts.layout: layer " + std::to_string(l) + "'s projections are not a GSQ-RCO pair (gate and up IQ1_M, IQ2_XXS, "
+                  "IQ2_XS, IQ2_S, IQ3_XXS or IQ3_S; down IQ2_S, IQ3_XXS or IQ3_S)";
             return false;
         }
         const uint64_t matrix = (uint64_t) g.n_embd * g.n_ff;
-        const uint64_t want = 2 * (matrix / ge * gb) + matrix / de * db + (e.gu_type == kTypeNvfp4 ? 16 : 0);
+        const uint64_t want = 2 * (matrix / ge * gb) + matrix / de * db;
         if (seen[(size_t) l] || e.offset % 16 || e.offset > sec->bytes || e.blob_bytes != want ||
             (uint64_t) g.n_expert * want > sec->bytes - e.offset) {
             err = "experts.layout: layer " + std::to_string(l) + " blobs of " + std::to_string(e.blob_bytes) +

@@ -552,7 +552,7 @@ model::Result QwenModel::place_experts(int file, core::LoadPlan& reads, uint64_t
             const ExpertLayer& e = pack_.experts[(size_t) l];
             layers_[0][(size_t) l].experts = base + (e.offset - s->offset);
             auto& layout = layers_[0][(size_t) l].layout;
-            layout = bk::native_expert_layout(e.gu_type, e.d_type, g.n_embd, g.n_ff);
+            layout = qk::gsq_layout(e.gu_type, e.d_type, g.n_ff);
             if (layout.bytes != e.blob_bytes) return fail("expert blob size disagrees with the native layout");
         }
         return {};
@@ -586,7 +586,8 @@ model::Result QwenModel::place_experts(int file, core::LoadPlan& reads, uint64_t
             const bk::ExpertHalfRows hr = bk::expert_half_rows(L, c, H.n_ff);
             LayerWeights& w = layers_[c][(size_t) l];
             w.experts = base + at;
-            w.layout = H;
+            w.layout = qk::gsq_layout(el.gu_type, el.d_type, card_geo_.n_ff);
+            if (w.layout.bytes != H.bytes) return fail("layer " + std::to_string(l) + "'s expert halves disagree with the kernels' layout");
             for (int e = 0; e < ne; ++e) {
                 const uint64_t blob = el.offset + (uint64_t) e * el.blob_bytes;
                 uint8_t* h = base + at + (uint64_t) e * H.bytes;

@@ -2,8 +2,9 @@
 
 Qwen's Qwen4-35B-A3B (architecture id `qwen4exp`), built with `-DGRANITE_MODELS=qwen4exp` or `all`
 ([building](../building.md#models-in-the-build)). One card or two in tensor parallel, the pack's DFlash 2 drafter on the
-first card, the prompt read in chunks of 2,048 rows. The maintained pack is the [GSQ-RCO IQ3_S](#gsq-rco-iq3_s) hybrid;
-the NVFP4 and GPTQ packs below still load. What granite supports: [models](index.md).
+first card, the prompt read in chunks of 2,048 rows. The engine runs the [GSQ-RCO IQ3_S](#gsq-rco-iq3_s) hybrid pack,
+built from the Basalt file below; a pack whose routed experts are in another format stops the start. What granite
+supports: [models](index.md).
 
 ## Pack
 
@@ -59,7 +60,9 @@ The split stays fixed until the next load. Neither the row format nor the reques
 
 Each layer records its gate/up type, down type and byte stride. TP2 splits every routed expert across
 the two cards along its 512-wide intermediate dimension. Both prefill and decode use that layer's layout.
-At decode each warp computes four down rows, eight lanes each, for the 256- and 512-wide IQ products.
+The decode kernels are the model's own (`src/models/qwen4exp/kernels/gsq_moe_*.cu`): gate and up rows in
+IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS or IQ3_S, down rows in IQ2_S, IQ3_XXS or IQ3_S, at widths 256 and 512.
+Each warp computes four down rows, eight lanes each.
 
 ### Residual edits
 

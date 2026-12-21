@@ -1,7 +1,6 @@
 // Qwen4-35B-A3B adapter: registers the architecture, validates and describes the file from its `qwen4exp.*` metadata,
 // and loads the pack into a QwenModel.
 #include "granite/artifact/gguf_reader.hpp"
-#include "granite/ggml/ggml.h"
 #include "granite/log.hpp"
 #include "granite/model/flags.hpp"
 #include "granite/program/options.hpp"
@@ -49,16 +48,7 @@ public:
         std::string err;
         const bool opened = !o.model.empty() && open_pack(o.model, p, err);
         const bool present = opened && p.dflash2.present;
-        if (opened && !p.experts.empty()) {
-            const auto family = [](int type) {
-                if (type == GGML_TYPE_NVFP4 || type == GGML_TYPE_Q4_0) return type;
-                return -1;  // the IQ pairs accepted by read_experts
-            };
-            const int first = family(p.experts.front().gu_type);
-            o.community_quant = first == GGML_TYPE_NVFP4 ? "NVFP4" : first == GGML_TYPE_Q4_0 ? "Q4_0" : "GSQ-RCO-IQ3_S";
-            for (const auto& layer : p.experts)
-                if (family(layer.gu_type) != first) o.community_quant = "mixed";
-        }
+        if (opened && !p.experts.empty()) o.community_quant = "GSQ-RCO-IQ3_S";   // the IQ pairs read_experts accepts
         if (!o.spec_given) o.spec = present ? kDfBlock : 0;
         if (o.spec >= 2 && !present) {
             granite::log::warn("granite qwen4exp", "--spec %d off: the pack has no DFlash 2 drafter", o.spec);

@@ -12,6 +12,7 @@
 #include "granite/core/card_pair.hpp"
 #include "granite/core/weights.hpp"
 #include "granite/kernels/expert_halves.hpp"
+#include "granite/models/qwen4exp/kernels/gsq_moe.hpp"
 #include "granite/model/adapter.hpp"
 #include "granite/models/qwen4exp/kernels/ple_dev.hpp"
 #include "models/qwen4exp/dflash2.hpp"
@@ -80,7 +81,7 @@ struct LayerWeights {
     const uint16_t* sh_gate_inp = nullptr;   ///< BF16 [n_embd]: the shared expert's sigmoid gate
     I8Dev sh_gate, sh_up, sh_down;
     const uint8_t* experts = nullptr;   ///< n_expert blobs of layout.bytes, the card's rows of each
-    kernels::NativeExpertLayout layout{};
+    kernels::GsqLayout layout{};
     // the residual edit of the layer's block outputs (pack.hpp ResidualEdit), or null
     const float* edit = nullptr;        ///< F32 [n_embd][kEditRank]
     float edit_scale = 0.f;
@@ -167,7 +168,7 @@ private:
     uint8_t* embd_[2] = {};
     std::vector<std::unique_ptr<uint8_t[]>> stage_;   ///< matrices whose card rows are cut from RAM (gathers_)
     std::vector<Gather> gathers_;
-    kernels::DownHalves down_halves_;
+    granite::kernels::DownHalves down_halves_;
     PleTable ple_table_;               ///< the suffix that occupies page-locked RAM
     uint8_t* ple_cards_[2] = {};
     uint64_t ple_rows_per_card_ = 0;

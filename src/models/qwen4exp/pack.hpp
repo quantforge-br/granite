@@ -64,8 +64,7 @@ struct GgufTensor {
 };
 
 /// A layer's experts: n_expert blobs of `blob_bytes` from `offset` (absolute), each its gate rows, its up rows and its
-/// down rows, NVFP4, Q4_0 or per-projection IQ; NVFP4's end in a 16-byte FP32 tail {s_gate, s_up, s_down, 0}
-/// (native_expert_layout).
+/// down rows, in the layer's gate/up and down IQ types (kernels/gsq_moe.hpp).
 struct ExpertLayer {
     int gu_type = 0, d_type = 0;
     uint64_t offset = 0, blob_bytes = 0;

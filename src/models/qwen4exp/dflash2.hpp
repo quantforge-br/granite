@@ -148,7 +148,7 @@ private:
     const Dflash2Weights* w_ = nullptr;
     void* arena_ = nullptr;
     Dflash2Bufs b_;
-    kernels::wgemm::Workspace ws_;
+    granite::kernels::wgemm::Workspace ws_;
     int32_t *meta_h_ = nullptr, *ids_h_ = nullptr;   ///< pinned: meta's words, the drafts
     float* conf_h_ = nullptr;
     int64_t cap_ = 0;
