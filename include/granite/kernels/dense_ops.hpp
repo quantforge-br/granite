@@ -43,8 +43,8 @@ void gdn_gating_proj(const uint16_t* x, const uint16_t* w_ab, const float* dt, c
                      int64_t T, int64_t HV, int64_t K, void* stream);
 
 /// The rotary part of a gated GQA attention layer: `rot` leading dims of each head rotate NeoX-style (pairs i and
-/// i + rot/2) with inverse frequency theta^(-2i/rot); pair i takes its position from axis `axis[i]` (0 t, 1 h, 2 w:
-/// interleaved M-RoPE; all 0 for plain rope).  `scaling` (rope_scaling.hpp; none by default) blends each pair's
+/// i + rot/2; rot 0: the heads are not rotated) with inverse frequency theta^(-2i/rot); pair i takes its position from
+/// axis `axis[i]` (0 t, 1 h, 2 w: interleaved M-RoPE; all 0 for plain rope).  `scaling` (rope_scaling.hpp; none by default) blends each pair's
 /// frequency between the trained one and the interpolated one by its pair index, whatever its axis, and scales cos and
 /// sin by its magnitude correction.
 struct RopeSpec {

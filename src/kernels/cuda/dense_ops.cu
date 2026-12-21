@@ -912,7 +912,7 @@ void attn_qk_prepare(const float* q_full, const float* k, const float* v, const 
                      float* q_out, uint16_t* k_cache, uint16_t* v_cache, int64_t cell0, void* stream, int hd, bool gated,
                      int64_t cap, const int32_t* cell0_dev, KvInt8 q8, KvFar far_kv, int64_t in_ld) {
     if (T <= 0) return;
-    if (rope.rot <= 0 || rope.rot > hd || rope.rot % 2 || (hd != 128 && hd != 256)) {
+    if (rope.rot < 0 || rope.rot > hd || rope.rot % 2 || (hd != 128 && hd != 256)) {
         granite::log::error("granite", "attn_qk_prepare: a rotary width of %d in %d-wide heads", rope.rot, hd);
         std::exit(1);
     }

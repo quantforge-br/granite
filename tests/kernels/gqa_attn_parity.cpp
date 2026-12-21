@@ -85,8 +85,12 @@ int main(int argc, char** argv) {
 
     // ---- attn_qk_prepare: q/k norm, partial rope with M-RoPE axes, cache write; unscaled, then under YaRN x2 past the
     // trained 262,144 against transformers' YaRN (_compute_yarn_parameters: the frequency blend by pair index, cos and sin
-    // times 0.1 ln(factor) + 1), the angle rounded as the kernel takes it (fp32 position times fp32 frequency)
-    for (const bool yarn : {false, true}) {
+    // times 0.1 ln(factor) + 1), the angle rounded as the kernel takes it (fp32 position times fp32 frequency); then
+    // heads that are not rotated
+    for (const int mode : {0, 1, 2}) {
+        const bool yarn = mode == 1;
+        const int rot = mode == 2 ? 0 : ROT;
+        const char* tag = yarn ? " (YaRN x2)" : rot ? "" : " (not rotated)";
         const int T = 3;
         std::vector<float> qf((size_t) T * NH * 2 * HD), k((size_t) T * NKV * HD), v(k.size()), qn(HD), kn(HD);
         for (auto& x : qf) x = nd(rng);
@@ -97,9 +101,9 @@ int main(int argc, char** argv) {
         std::vector<int32_t> pos = {5, 5, 5, 6, 9, 11, 7, 7, 7};   // a text row, an image row (t, h, w), a text row
         if (yarn) pos = {300001, 300001, 300001, 400000, 400003, 400005, 524287, 524287, 524287};
         granite::kernels::RopeSpec rope;
-        rope.rot = ROT;
+        rope.rot = rot;
         rope.theta = 1e7f;
-        for (int i = 0; i < ROT / 2; ++i) rope.axis[i] = (int8_t) (i % 3 == 1 && i < 33 ? 1 : i % 3 == 2 && i < 30 ? 2 : 0);
+        for (int i = 0; i < rot / 2; ++i) rope.axis[i] = (int8_t) (i % 3 == 1 && i < 33 ? 1 : i % 3 == 2 && i < 30 ? 2 : 0);
         const double factor = 2.0, orig = 262144.0, base = 1e7;
         std::vector<double> inv_freq(ROT / 2);
         double mscale = 1.0;
@@ -160,7 +164,7 @@ int main(int argc, char** argv) {
             const size_t c0 = (size_t) cell0 * NKV * HD, cells = (size_t) T * NKV * HD * 2;
             const bool same = std::memcmp(qo.data(), qo2.data(), qo.size() * 4) == 0 &&
                               std::memcmp(&kc[c0], &kc2[c0], cells) == 0 && std::memcmp(&vc[c0], &vc2[c0], cells) == 0;
-            std::printf("attn_qk_prepare%s over parts of wider rows: %s\n", yarn ? " (YaRN x2)" : "", same ? "the same bits" : "FAIL");
+            std::printf("attn_qk_prepare%s over parts of wider rows: %s\n", tag, same ? "the same bits" : "FAIL");
             if (!same) ++fails;
         }
         Err eq, ek;
@@ -175,20 +179,20 @@ int main(int argc, char** argv) {
                 std::vector<double> y(HD);
                 for (int i = 0; i < HD; ++i) y[(size_t) i] = x[i] * inv * w[i];
                 std::vector<double> r = y;
-                for (int i = 0; i < ROT / 2; ++i) {
+                for (int i = 0; i < rot / 2; ++i) {
                     const int32_t p = pos[(size_t) t * 3 + rope.axis[i]];
                     const double f = yarn ? (double) ((float) p * (float) inv_freq[(size_t) i]) : inv_freq[(size_t) i] * p;
                     const double c = std::cos(f) * mscale, sn = std::sin(f) * mscale;
-                    r[(size_t) i] = y[(size_t) i] * c - y[(size_t) i + ROT / 2] * sn;
-                    r[(size_t) i + ROT / 2] = y[(size_t) i + ROT / 2] * c + y[(size_t) i] * sn;
+                    r[(size_t) i] = y[(size_t) i] * c - y[(size_t) i + rot / 2] * sn;
+                    r[(size_t) i + rot / 2] = y[(size_t) i + rot / 2] * c + y[(size_t) i] * sn;
                 }
                 for (int i = 0; i < HD; ++i) {
                     if (isq) eq.add(qo[((size_t) t * NH + j) * HD + i], r[(size_t) i]);
                     else ek.add(h2f(kc[(((size_t) cell0 + t) * NKV + (j - NH)) * HD + i]), r[(size_t) i]);
                 }
             }
-        std::printf("attn_qk_prepare%s: q max abs %.3g rel %.3g; k (fp16 cache) max abs %.3g rel %.3g\n", yarn ? " (YaRN x2)" : "",
-                    eq.abs, eq.rel, ek.abs, ek.rel);
+        std::printf("attn_qk_prepare%s: q max abs %.3g rel %.3g; k (fp16 cache) max abs %.3g rel %.3g\n", tag, eq.abs, eq.rel,
+                    ek.abs, ek.rel);
         if (eq.abs > 1e-3 || ek.rel > 2e-3) ++fails;
     }
 
