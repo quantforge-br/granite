@@ -270,6 +270,12 @@ model::Result MuseModel::plan(const model::LoadRequest& req, core::LoadPlan& rea
         return {model::Status::Error, "muse_glimmer requires two GPUs and one session"};
     const Geometry& g = pack_.geo;
     if (req.spec >= 2 && g.draft.layers == 0) return {model::Status::Error, "muse_glimmer: --spec: the pack has no drafter"};
+    if (req.vision && g.image_token < 0)
+        return {model::Status::Error, "muse_glimmer: pictures need the <|patch|> token, which the pack's vocabulary lacks"};
+    const core::FileRange projector = req.mmproj.empty() ? pack_.vision : core::FileRange(req.mmproj);
+    if (req.vision_encoder && projector.empty())
+        return {model::Status::Error, "muse_glimmer: --vision: " + path + " has no vision/mmproj section (tools/migrations/"
+                                      "muse_glimmer_vision.py adds it); give the projector GGUF with --mmproj FILE"};
     spec_ = req.spec >= 2 ? std::min(req.spec, g.draft.block) : 0;
     ctx_ = req.max_context > 0 ? req.max_context : 32768;
     if (ctx_ > g.context_length) return {model::Status::Error, "muse_glimmer: the context exceeds the model's limit"};
@@ -338,10 +344,20 @@ model::Result MuseModel::plan(const model::LoadRequest& req, core::LoadPlan& rea
     }
     const uint64_t before[2] = {cards[0].bytes, cards[1].bytes};
     if (spec_) drafter(reads, file);
+    if (req.vision_encoder) {
+        check(cudaSetDevice(cards[0].id));
+        if (!encoder.stage(projector, g.n_embd, g.rms_eps, req.diag_dump, err))
+            return {model::Status::Error, "muse_glimmer: --vision: " + (req.mmproj.empty() ? path : req.mmproj) + ": " + err};
+        // what the region costs the context: the first card's cells of a position, its global layers' and its stage's
+        const uint64_t cell = (uint64_t) (g.global_layers() + cards[0].globals) * kKvCell;
+        log::info("granite muse_glimmer", "image encoder: %llu MiB staged in page-locked RAM, %llu MiB of the first card kept "
+                  "for a picture (the cells of %llu positions)", (unsigned long long) (encoder.weights_bytes() / MiB),
+                  (unsigned long long) (encoder.region_bytes() / MiB), (unsigned long long) (encoder.region_bytes() / cell));
+    }
     for (int i : {1, 0}) {
         Card& c = cards[i];
-        const uint64_t session =
-            session_bytes(c) + (spec_ ? (i == 0 ? Drafter::session_bytes(g) : Drafter::peer_bytes(g)) : 0) + reserve;
+        const uint64_t session = session_bytes(c) + (spec_ ? (i == 0 ? Drafter::session_bytes(g) : Drafter::peer_bytes(g)) : 0) +
+                                 (i == 0 ? encoder.region_bytes() : 0) + reserve;
         check(cudaSetDevice(c.id));
         size_t free_b = 0, total_b = 0;
         check(cudaMemGetInfo(&free_b, &total_b));

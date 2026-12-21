@@ -114,6 +114,17 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         r.offset = sec->offset + t.get("offset")->u64();
         p.tensors.emplace(name, std::move(r));
     }
+    // the picture token's id from the tokenizer's vocabulary (meta keeps only the head of the token list)
+    std::vector<uint8_t> raw;
+    Json vocab;
+    if (p.file.find("tokenizer/vocab.json") &&
+        (!p.file.read("tokenizer/vocab.json", raw, err) || !parse_json((const char*) raw.data(), raw.size(), vocab, err))) {
+        err = path + ": tokenizer/vocab.json: " + err;
+        return false;
+    }
+    if (const Json* id = vocab.get("<|patch|>"); id && id->type == Json::Type::Int && !id->neg && id->u < (uint64_t) g.n_vocab)
+        g.image_token = (int) id->u;
+    p.vision = p.file.range("vision/mmproj");
     return true;
 }
 

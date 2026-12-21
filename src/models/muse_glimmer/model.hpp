@@ -8,6 +8,7 @@
 #include "granite/models/muse_glimmer/kernels.hpp"
 #include "models/muse_glimmer/pack.hpp"
 #include "models/muse_glimmer/edit.hpp"
+#include "models/muse_glimmer/vision.hpp"
 
 #include <cuda_runtime.h>
 
@@ -105,6 +106,7 @@ public:
     /// columns between the cards: a tile of rows holds every column, so a part is not a range of the file.
     std::vector<std::vector<uint8_t>> draft_host_;
     int spec_ = 0;                          ///< the rows a window of its drafts may hold
+    ImageEncoder encoder;                   ///< --vision: on the first card, a picture's region kept free for it
 
     /// What a session allocates on card `c`.
     uint64_t session_bytes(const Card& c) const;
