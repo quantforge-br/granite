@@ -92,6 +92,18 @@ __device__ __forceinline__ void mx_operands(const uint8_t* wra, const uint8_t* w
 }
 #endif
 
+// Four 16-by-8 tiles give each thread one output to reduce. Keep the single tile for narrow calls.
+template <int CT>
+constexpr int kReductionTiles = CT >= 4 ? 4 : 1;
+
+template <int CT>
+__device__ __forceinline__ int partial_slot(int idx) {
+    // Fold the column pair into the low bits so both the fragment stores and contiguous reads
+    // visit distinct banks. The permutation stays within each 128-element tile.
+    if constexpr (kReductionTiles<CT> > 1) return idx ^ ((idx >> 2) & 24);
+    return idx;
+}
+
 /// Rows [row0, row0 + 16 RT) of W (F: MXFP8 blocks, MXFP6 blocks or BF16 values) times columns [col0, col0 + 8 CT) of
 /// X (column c's n_in bf16 values at X + c * n_in), written to Y + (col0 + col) * ld + row0 + row. `halves` is
 /// mxmma::e2m3_halves() for MXFP6.
@@ -137,21 +149,28 @@ __device__ __forceinline__ void mx_mmvq_stage(const uint8_t* __restrict__ W, con
             }
         }
     }
+    constexpr int tiles = kReductionTiles<CT>, tile = 8 * kRowsBlock;
+    static_assert(CT % tiles == 0 && tiles * tile <= kThreads);
 #pragma unroll
-    for (int rc = 0; rc < RT * CT; ++rc) {
-        const int rt = rc / CT, ct = rc % CT;
-        if (ct > 0 && col0 + 8 * ct >= ncols) continue;   // block-uniform
-        if (rc > 0) __syncthreads();
+    for (int first = 0; first < RT * CT; first += tiles) {
+        const int rt = first / CT, ct0 = first % CT;
+        if (ct0 > 0 && col0 + 8 * ct0 >= ncols) continue;   // block-uniform
+        if (first > 0) __syncthreads();
 #pragma unroll
-        for (int q = 0; q < 4; ++q) {
-            const int col = 2 * t + (q & 1), row = 8 * (q >> 1) + g;
-            s_part[(col * kRowsBlock + row) * (kWarps + 1) + wp] = __fadd_rn(acc[rt][ct][0][q], acc[rt][ct][1][q]);
+        for (int i = 0; i < tiles; ++i) {
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                const int col = 2 * t + (q & 1), row = 8 * (q >> 1) + g;
+                const int slot = partial_slot<CT>(i * tile + col * kRowsBlock + row);
+                s_part[slot * (kWarps + 1) + wp] = __fadd_rn(acc[rt][ct0 + i][0][q], acc[rt][ct0 + i][1][q]);
+            }
         }
         __syncthreads();
-        for (int idx = tid; idx < 8 * kRowsBlock; idx += kThreads) {
-            const int row = idx & (kRowsBlock - 1), col = idx / kRowsBlock;
+        if (tid < tiles * tile) {
+            const int ct = ct0 + tid / tile;
+            const int row = tid % kRowsBlock, col = (tid % tile) / kRowsBlock;
             if (col0 + 8 * ct + col >= ncols) continue;
-            const float* p = s_part + (col * kRowsBlock + row) * (kWarps + 1);
+            const float* p = s_part + partial_slot<CT>(tid) * (kWarps + 1);
             float wv[8];
 #pragma unroll
             for (int w = 0; w < 8; ++w) wv[w] = __fadd_rn(p[w], p[8 + w]);
@@ -171,7 +190,7 @@ __device__ __forceinline__ void mx_mmvq_stage(const uint8_t* __restrict__ W, con
 template <int CT, int F, int RT>
 __global__ void __launch_bounds__(kThreads) mx_mmvq_kernel(const uint8_t* __restrict__ W, const uint16_t* __restrict__ X,
                                                            float* __restrict__ Y, int n_in, int64_t ld, int ncols) {
-    __shared__ float s_part[8 * kRowsBlock * (kWarps + 1)];
+    __shared__ float s_part[kReductionTiles<CT> * 8 * kRowsBlock * (kWarps + 1)];
     __shared__ uint16_t s_halves[64];
     pdl_launch_dependents();
     if constexpr (F == kMxfp6) {
@@ -180,8 +199,10 @@ __global__ void __launch_bounds__(kThreads) mx_mmvq_kernel(const uint8_t* __rest
         __syncthreads();
     }
     pdl_wait();
-    mx_mmvq_stage<CT, F, RT>(W, X, Y, n_in, ncols, ld, (int) blockIdx.x * kRowsBlock * RT, (int) blockIdx.y * 8 * CT,
-                         (int) threadIdx.x, s_part, s_halves);
+    int group = (int) blockIdx.x;
+    if constexpr (F == kMxfp6 && CT == 4) group += gridDim.x * blockIdx.z;
+    mx_mmvq_stage<CT, F, RT>(W, X, Y, n_in, ncols, ld, group * kRowsBlock * RT, (int) blockIdx.y * 8 * CT,
+                             (int) threadIdx.x, s_part, s_halves);
 }
 
 __global__ void bf16_rows_kernel(const float* __restrict__ x, uint16_t* __restrict__ y, int64_t n) {
@@ -209,7 +230,13 @@ void rows_product(const void* w, const uint16_t* x, float* y, int k, int n, int 
     if (k <= 0 || k % (F == kBf16 ? 32 : 128) || n <= 0 || n % kRowsBlock || cols <= 0 || (ld != 0 && ld < n))
         throw std::invalid_argument("tensor-core row product geometry");
     const auto launch = [&](auto kernel, int tiles, int rt = 1) {
-        launch_pdl(kernel, dim3(n / (kRowsBlock * rt), (cols + 8 * tiles - 1) / (8 * tiles)), dim3(kThreads), 0,
+        const int groups = n / (kRowsBlock * rt);
+        // Reuse a stripe of weights across activation tiles before advancing to the next stripe.
+        constexpr int stripe = 32;
+        const bool split = F == kMxfp6 && tiles == 4 && k == 3072 && groups >= 192 &&
+                           groups % stripe == 0 && groups / stripe <= 65535;
+        const int grid_x = split ? stripe : groups;
+        launch_pdl(kernel, dim3(grid_x, (cols + 8 * tiles - 1) / (8 * tiles), groups / grid_x), dim3(kThreads), 0,
                    static_cast<cudaStream_t>(stream), static_cast<const uint8_t*>(w), x, y, k, ld ? ld : (int64_t) n, cols);
     };
     if (cols <= 8) launch(mx_mmvq_kernel<1, F, 1>, 1);

@@ -1039,11 +1039,11 @@ Mx6Matrix mx6_matrix(int rows, int k, unsigned seed) {
     return m;
 }
 
-void test_products() {
+void test_products(int K) {
     namespace bk = granite::kernels;
     cudaStream_t st = nullptr;
     cudaStreamCreate(&st);
-    const int R = 64, K = 768, C = 70;   // rows, values a row, activation columns
+    constexpr int R = 64, C = 70;   // weight rows and activation columns
     const auto w = mx_matrix(R, K, 21);
     const auto x = rnd((size_t) C * K, -3, 3, 22);
     uint8_t* d_w = dev(w);
@@ -1115,7 +1115,8 @@ void test_products() {
         blk[4 + r % 128] = (r & 0x7F) == 0x7F ? 0 : (uint8_t) r;
     }
     uint8_t* d_codes = dev(codes);
-    bk::native_bf16_rows(dev(std::vector<float>(128, 1.f)), d_q, 128, st);
+    float* d_ones = dev(std::vector<float>(128, 1.f));
+    bk::native_bf16_rows(d_ones, d_q, 128, st);
     bk::native_mxfp8_mmvq(d_codes, d_q, d_wide, 128, 256, 1, st);
     cudaStreamSynchronize(st);
     const auto each = host(d_wide, 256);
@@ -1124,11 +1125,38 @@ void test_products() {
         exact = exact && each[r] == ((r & 0x7F) == 0x7F ? 0.f : std::ldexp(e4m3((uint8_t) r), 5 * (r % 7) - 17));
     expect(exact, "native_mxfp8_mmvq: every code times its scale is exact");
     cudaFree(d_codes);
+    // Check both row tilings, partial groups and the output stride against independent narrow calls.
+    auto prompt_tiles = [&](auto product, const char* label) {
+        constexpr int ld = R + 7;
+        for (int c = 0; c < C; c += 8)
+            product(d_q + (size_t) c * K, d_y + (size_t) c * R, R, std::min(8, C - c), R);
+        cudaStreamSynchronize(st);
+        const auto narrow = host(d_y, (size_t) C * R);
+        for (int rows : {48, R}) {
+            for (int cols : {17, 31, 32, 33, 63, 64, 65, C}) {
+                cudaMemsetAsync(d_wide, 0xff, (size_t) C * ld * sizeof(float), st);
+                product(d_q, d_wide, rows, cols, ld);
+                cudaStreamSynchronize(st);
+                const auto out = host(d_wide, (size_t) C * ld);
+                bool same = true;
+                for (int c = 0; c < C; ++c) {
+                    const float* row = out.data() + (size_t) c * ld;
+                    if (c < cols) same &= std::memcmp(row, narrow.data() + (size_t) c * R, rows * sizeof(float)) == 0;
+                    for (int j = c < cols ? rows : 0; j < ld; ++j) same &= std::isnan(row[j]);
+                }
+                expect(same, label);
+            }
+        }
+    };
+    bk::native_bf16_rows(d_x, d_q, (int64_t) C * K, st);
+    prompt_tiles([&](const uint16_t* a, float* b, int n, int c, int ld) {
+        bk::native_mxfp8_mmvq(d_w, a, b, K, n, c, st, ld);
+    }, "native_mxfp8_mmvq: prompt tails and stride");
     // BF16 rows: the host's product of the values, and the bits of a column alone and of a few
     const auto wb = rnd((size_t) R * K, -0.05f, 0.05f, 25);
     uint16_t* d_wb = zeros<uint16_t>((size_t) R * K);
-    bk::native_bf16_rows(dev(wb), d_wb, (int64_t) R * K, st);
-    bk::native_bf16_rows(d_x, d_q, (int64_t) C * K, st);
+    float* d_b = dev(wb);
+    bk::native_bf16_rows(d_b, d_wb, (int64_t) R * K, st);
     bk::native_bf16_mmv(d_wb, d_q, d_wide, K, R, C, st);
     bk::native_bf16_mmv(d_wb, d_q + (size_t) 33 * K, d_one, K, R, 1, st);
     bk::native_bf16_mmv(d_wb, d_q, d_part, K, R, 12, st);
@@ -1147,6 +1175,10 @@ void test_products() {
     expect(std::memcmp(host(d_one, R).data(), yb.data() + (size_t) 33 * R, R * 4) == 0 &&
                std::memcmp(host(d_part, (size_t) 12 * R).data(), yb.data(), (size_t) 12 * R * 4) == 0,
            "native_bf16_mmv: a column alone and a few have their bits among the others");
+    prompt_tiles([&](const uint16_t* a, float* b, int n, int c, int ld) {
+        bk::native_bf16_mmv(d_wb, a, b, K, n, c, st, ld);
+    }, "native_bf16_mmv: prompt tails and stride");
+    cudaFree(d_b);
     cudaFree(d_wb);
     // MXFP6 rows: the host's product of the values, the bits of MXFP8 rows of the same values and of a column alone
     const auto m6 = mx6_matrix(R, K, 26);
@@ -1174,6 +1206,11 @@ void test_products() {
     expect(std::memcmp(y6.data(), y8.data(), y8.size() * 4) == 0, "native_mxfp6_mmvq: the bits of MXFP8 rows of the same values");
     expect(std::memcmp(host(d_one, R).data(), y6.data() + (size_t) 33 * R, R * 4) == 0,
            "native_mxfp6_mmvq: a column alone has its bits among the others");
+    prompt_tiles([&](const uint16_t* a, float* b, int n, int c, int ld) {
+        bk::native_mxfp6_mmvq(d_w6, a, b, K, n, c, st, ld);
+    }, "native_mxfp6_mmvq: prompt tails and stride");
+    std::printf("row products K=%d vs FP64 (abs, relative to peak): MXFP8 %.8g %.8g, BF16 %.8g %.8g, MXFP6 %.8g %.8g\n",
+                K, worst, worst / scale, bworst, bworst / bscale, sworst, sworst / sscale);
     // every code under a few scales, alone in its row against ones: the weight itself
     std::vector<uint8_t> sixes((size_t) 64 * 100, 0);
     for (int r = 0; r < 64; ++r) {
@@ -1184,9 +1221,10 @@ void test_products() {
         for (int u = 0; u < 4; ++u) pack_e2m3(group[u], blk + 4 + 24 * u);
     }
     uint8_t* d_sixes = dev(sixes);
-    bk::native_bf16_rows(dev(std::vector<float>(128, 1.f)), d_q, 128, st);
+    bk::native_bf16_rows(d_ones, d_q, 128, st);
     bk::native_mxfp6_mmvq(d_sixes, d_q, d_wide, 128, 64, 1, st);
     cudaStreamSynchronize(st);
+    cudaFree(d_ones);
     const auto six = host(d_wide, 64);
     bool six_exact = true;
     for (int r = 0; r < 64; ++r) six_exact = six_exact && six[r] == std::ldexp(e2m3((uint8_t) r), 5 * (r % 7) - 17) + 0.f;
@@ -1197,7 +1235,7 @@ void test_products() {
     expect(strided, "native_mxfp8_mmvq: the output stride");
     for (void* p : {(void*) d_w, (void*) d_x, (void*) d_q, (void*) d_y, (void*) d_one, (void*) d_part, (void*) d_wide}) cudaFree(p);
 
-    if (!benchmarks) { cudaStreamDestroy(st); return; }
+    if (!benchmarks || K != 3072) { cudaStreamDestroy(st); return; }
     // a card's projections at a window's row and a prompt chunk's rows
     enum { kBf16, kMxfp8, kMxfp6 };
     struct Shape {
@@ -1212,7 +1250,7 @@ void test_products() {
         const auto bw = s.type == kMxfp6 ? mx6_matrix(s.rows, s.k, 23).w6 : s.type == kMxfp8 ? mx_matrix(s.rows, s.k, 23)
                                          : std::vector<uint8_t>((size_t) s.rows * s.k * 2, 0x3C);
         uint8_t* b_w = dev(bw);
-        for (int cols : {1, 16, 64, 256, 1024}) {
+        for (int cols : {1, 16, 64, 256, 1024, 2048}) {
             if (s.rows > 65536 && cols > 16) continue;
             float* b_x = dev(rnd((size_t) cols * s.k, -3, 3, 24));
             uint16_t* b_q = zeros<uint16_t>((size_t) cols * s.k);
@@ -1231,6 +1269,29 @@ void test_products() {
         cudaFree(b_w);
     }
     cudaStreamDestroy(st);
+}
+
+// Large prompt projections cover several row stripes. Compare every output with the same
+// weights and activations in a narrow window, including a partial final column tile.
+void test_projection_stripes() {
+    namespace bk = granite::kernels;
+    constexpr int K = 3072, R = 9216, C = 65, ld = R + 3;
+    auto* w = dev(mx6_matrix(R, K, 341).w6);
+    auto* x = dev(rnd((size_t) C * K, -3, 3, 342));
+    auto* q = zeros<uint16_t>((size_t) C * K);
+    auto* wide = zeros<float>((size_t) C * ld);
+    auto* narrow = zeros<float>((size_t) C * ld);
+    bk::native_bf16_rows(x, q, (int64_t) C * K, nullptr);
+    for (int n : {6144, 6176, R}) {
+        cudaMemset(wide, 0xff, (size_t) C * ld * sizeof(float));
+        cudaMemset(narrow, 0xff, (size_t) C * ld * sizeof(float));
+        bk::native_mxfp6_mmvq(w, q, wide, K, n, C, nullptr, ld);
+        for (int i = 0; i < C; i += 8)
+            bk::native_mxfp6_mmvq(w, q + i * K, narrow + i * ld, K, n, std::min(C - i, 8), nullptr, ld);
+        const auto a = host(wide, (size_t) C * ld), b = host(narrow, (size_t) C * ld);
+        expect(std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0, "MXFP6 projection stripes and tail");
+    }
+    for (void* p : {(void*) w, (void*) x, (void*) q, (void*) wide, (void*) narrow}) cudaFree(p);
 }
 
 // ---- 6. the routed experts -------------------------------------------------------------------------------------------
@@ -1460,6 +1521,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     try {
+        test_projection_stripes();
         test_residual();
         test_norm_bf16();
         test_gdp();
@@ -1467,7 +1529,8 @@ int main(int argc, char** argv) {
         test_sdsa(KvFmt::Int8);
         test_topk_split();
         test_vision();
-        test_products();
+        test_products(768);
+        test_products(3072);
         test_plan();
         test_experts();
     } catch (const std::exception& e) {
