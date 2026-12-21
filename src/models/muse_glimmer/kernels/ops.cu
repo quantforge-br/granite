@@ -156,7 +156,8 @@ __global__ void __launch_bounds__(kThreads) residual_norm_quant_kernel(float* __
                                                                         const float* __restrict__ post_gain, float post_eps,
                                                                         const float* __restrict__ gain, float eps, int64_t T,
                                                                         int E, uint32_t* __restrict__ frag,
-                                                                        float* __restrict__ sum, float* __restrict__ scales) {
+                                                                        float* __restrict__ sum, float* __restrict__ scales,
+                                                                        const float* __restrict__ edit, float edit_s) {
     __shared__ int gsum[kMaxGroups];
     const int64_t t = blockIdx.x;
     if (t >= T) {
@@ -167,11 +168,18 @@ __global__ void __launch_bounds__(kThreads) residual_norm_quant_kernel(float* __
     float ss = 0.0f;
     if (upd) {
         const float* u = upd + (size_t) t * E;
+        float dot = 0.0f;
+        if (edit) for (int i = threadIdx.x; i < E; i += kThreads) dot += u[i] * edit[i];
+        if (edit) dot = block_sum(dot);
         float su = 0.0f;
-        for (int i = threadIdx.x; i < E; i += kThreads) su += u[i] * u[i];
+        for (int i = threadIdx.x; i < E; i += kThreads) {
+            const float z = edit ? u[i] - edit_s * edit[i] * dot : u[i];
+            su += z * z;
+        }
         const float ru = 1.0f / sqrtf(block_sum(su) / (float) E + post_eps);
         for (int i = threadIdx.x; i < E; i += kThreads) {
-            const float v = hr[i] + u[i] * ru * post_gain[i];
+            const float z = edit ? u[i] - edit_s * edit[i] * dot : u[i];
+            const float v = hr[i] + z * ru * post_gain[i];
             hr[i] = v;
             ss += v * v;
         }
@@ -192,7 +200,8 @@ __global__ void __launch_bounds__(kThreads) residual_norm_quant_own_kernel(float
                                                                             const float* __restrict__ post_gain, float post_eps,
                                                                             const float* __restrict__ gain, float eps, int64_t T,
                                                                             uint32_t* __restrict__ frag, float* __restrict__ sum,
-                                                                            float* __restrict__ scales) {
+                                                                            float* __restrict__ scales, const float* __restrict__ edit,
+                                                                            float edit_s) {
     constexpr int E = kOwn * kThreads;
     __shared__ int gsum[kMaxGroups];
     __shared__ __align__(16) float xs[E];
@@ -216,9 +225,16 @@ __global__ void __launch_bounds__(kThreads) residual_norm_quant_own_kernel(float
         for (int k = 0; k < kOwn; ++k) u[k] = ur[tid + k * kThreads];
 #pragma unroll
         for (int k = 0; k < kOwn; ++k) pg[k] = post_gain[tid + k * kThreads];
+        float dot = 0.0f;
+#pragma unroll
+        for (int k = 0; k < kOwn; ++k) if (edit) dot += u[k] * edit[tid + k * kThreads];
+        if (edit) dot = block_sum(dot);
         float su = 0.0f;
 #pragma unroll
-        for (int k = 0; k < kOwn; ++k) su += u[k] * u[k];
+        for (int k = 0; k < kOwn; ++k) {
+            if (edit) u[k] -= edit_s * edit[tid + k * kThreads] * dot;
+            su += u[k] * u[k];
+        }
         const float ru = 1.0f / sqrtf(block_sum(su) / (float) E + post_eps);
 #pragma unroll
         for (int k = 0; k < kOwn; ++k) {
@@ -348,15 +364,15 @@ void embed_rows(const uint8_t* codes, const uint16_t* scale, const uint16_t* off
 }
 
 void residual_norm_quant(float* h, const float* upd, const float* post_gain, float post_eps, const float* gain, float eps,
-                         int64_t T, int64_t E, const Act& act, void* stream) {
+                         int64_t T, int64_t E, const Act& act, void* stream, const float* edit, float edit_s) {
     if (T <= 0) return;
     need(E > 0 && E % kWGroup == 0 && E / kWGroup <= kMaxGroups && (!upd || post_gain), "residual_norm_quant");
     if (T <= kRows && E == kOwn * kThreads)
         residual_norm_quant_own_kernel<<<(unsigned) act_tokens(T), kThreads, 0, (cudaStream_t) stream>>>(
-            h, upd, post_gain, post_eps, gain, eps, T, act.frag, act.sum, act.scale);
+            h, upd, post_gain, post_eps, gain, eps, T, act.frag, act.sum, act.scale, edit, edit_s);
     else
         residual_norm_quant_kernel<<<(unsigned) act_tokens(T), kThreads, 0, (cudaStream_t) stream>>>(
-            h, upd, post_gain, post_eps, gain, eps, T, (int) E, act.frag, act.sum, act.scale);
+            h, upd, post_gain, post_eps, gain, eps, T, (int) E, act.frag, act.sum, act.scale, edit, edit_s);
     check("residual_norm_quant");
 }
 

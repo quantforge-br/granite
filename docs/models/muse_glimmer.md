@@ -154,6 +154,29 @@ The template names four reasoning efforts, `low`, `medium`, `high` and `xhigh`, 
 reasoning off. `none` and `minimal` are served as `low`, `max` as `xhigh`. The release's sampling is temperature 1,
 top-p 0.95 and top-k 64.
 
+## Residual refusal edit
+
+Granite can apply the residual edit published with
+[`OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored`](https://huggingface.co/OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored)
+without changing the INT4 pack. The edit is loaded at runtime and projected out of the attention and MLP updates before
+the post-residual norm. Its two rank-1 bases per layer remain separate from the quantized weights and are copied to both
+cards.
+
+```sh
+bin/granite --serve \
+  --model /models/Muse-Glimmer-1.5-30B-INT4.granite \
+  --edit /models/OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored/abliteration_edit.safetensors \
+  --edit-strength 1.0 --gpu 1,0 --spec 0
+```
+
+The loader accepts the 52-layer, width-6656 F32 format and ignores auxiliary tensors in the safetensors file. Strength is
+limited to `[0, 2]`. Strength zero leaves edit pointers disabled and is the baseline control. The source pack remains
+reusable and rollback is a command-line or profile change. Record the edit SHA-256 alongside the pack provenance.
+
+For a short comparison, run the same `conv`, `struct` and `prose` fixtures with base, zero, `0.75`, `1.0` and `1.15`,
+`--spec 0`, seed 42 and a 16k prefill. The run used for this implementation is stored under
+`~/.local/state/model-loader/tuning/muse-unc-20261221-final2`.
+
 ## Measured
 
 Two RTX 3090 at a power limit of 270 W each,
