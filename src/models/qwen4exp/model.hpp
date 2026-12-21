@@ -17,6 +17,7 @@
 #include "models/qwen4exp/dflash2.hpp"
 #include "models/qwen4exp/ngram.hpp"
 #include "models/qwen4exp/pack.hpp"
+#include "models/qwen4exp/vision_encoder.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -122,6 +123,9 @@ public:
     const model::LoadRequest& flags() const { return flags_; }
     /// The prompt path the sessions share (prompt.hpp), or null when the pack's layers have none.
     PromptPath* prompt() const { return prompt_.get(); }
+    /// The image encoder on the first card: staged with --vision, else it refuses pictures. One per model; ENC runs
+    /// between requests.
+    ImageEncoder& encoder() { return vis_; }
 
 private:
     /// A copy the load leaves for after its reads: a card's rows of a matrix that the file holds side by side.
@@ -176,6 +180,7 @@ private:
     std::unique_ptr<Dflash2Weights> drafter_;
     PleWeights ple_[2];
     std::unique_ptr<PromptPath> prompt_;
+    ImageEncoder vis_;
 };
 
 /// A session over `model`; null with `err` set.

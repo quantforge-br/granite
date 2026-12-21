@@ -442,6 +442,28 @@ public:
         return cards_agree(0, pos + count);
     }
 
+    // --vision: the encoder on the first card, as granite-vision runs it; its rows go to prefill_embeddings
+    bool reads_patches() const override { return m_.encoder().staged(); }
+
+    model::Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid& grid) override {
+        const core::OnDevice on(m_.device());
+        std::string err;
+        if (!m_.encoder().encode(data, bytes, rows, n_rows, grid, err)) return fail(err);
+        return {};
+    }
+
+    model::Result encode_patches(const std::vector<float>& patches, int w, int h, std::vector<float>& rows) override {
+        const core::OnDevice on(m_.device());
+        std::string err;
+        if (!m_.encoder().encode_patches(patches, w, h, rows, err)) return fail(err);
+        return {};
+    }
+
+    void images_done() override {
+        const core::OnDevice on(m_.device());
+        m_.encoder().release();
+    }
+
     model::Result prefill_chunk(const model::PrefillRequest& r) override {
         if (r.n_tokens <= 0) return {};
         if (r.tokens == nullptr || r.pos < 0 || r.pos + r.n_tokens > ctx_) return fail("the prompt passes the context");

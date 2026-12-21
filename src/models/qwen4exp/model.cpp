@@ -222,21 +222,35 @@ model::Result QwenModel::plan(const model::LoadRequest& req, core::LoadPlan& rea
         }
     cudaSetDevice(device_);
 
-    // the context: what the weights leave on each card, less its spare
+    // the image encoder (--vision) staged in page-locked RAM before the context is sized: what staging leaves on the
+    // card (its kernels, stream and product handle) is gone from what the context sees, and a request's pictures take
+    // a region of the first card that the sessions and the n-gram table leave free
+    if (req.vision_encoder) {
+        const core::FileRange projector = req.mmproj.empty() ? pack_.file.range("vision/mmproj") : core::FileRange(req.mmproj);
+        if (!vis_.stage(projector, g.n_embd, err)) return fail("vision: " + err);
+        granite::log::info("granite qwen4exp", "image encoder: %.2f GiB staged in page-locked RAM, %.2f GiB of CUDA%d kept free for a "
+                           "request's pictures",
+                           (double) vis_.weights_bytes() / (double) kGiB, (double) vis_.region_bytes() / (double) kGiB, device_);
+    }
+
+    // the context: what the weights leave on each card, less its spare (and on the first, the pictures' region)
     const int64_t want = req.max_context > 0 ? req.max_context : kDefaultContext;
     if (want < 1024 || (g.context_length > 0 && want > g.context_length))
         return fail("--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length));
     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
     for (int c = 0; c < cards_; ++c) {
         const uint64_t drafter = c == 0 && drafter_ ? dflash2_session_bytes(*drafter_) : 0;
-        const uint64_t need = (session_bytes(card_geo_, want, req.kv == "basinkv") + drafter) * n_sess + prompt_bytes(*this, c, want) + kCardSpare;
+        const uint64_t pictures = c == 0 ? vis_.region_bytes() : 0;
+        const uint64_t need = (session_bytes(card_geo_, want, req.kv == "basinkv") + drafter) * n_sess + prompt_bytes(*this, c, want) +
+                              kCardSpare + pictures;
         size_t free_b = 0, total_b = 0;
         cudaSetDevice(card_dev_[c]);
         cudaMemGetInfo(&free_b, &total_b);
         if (need > free_b) {
             cudaSetDevice(device_);
             return fail("--max-context " + std::to_string(want) + " needs " + std::to_string(need / kMiB) + " MiB beside the weights on CUDA" +
-                        std::to_string(card_dev_[c]) + ", " + std::to_string(free_b / kMiB) + " MiB are free");
+                        std::to_string(card_dev_[c]) + (pictures ? " (" + std::to_string(pictures / kMiB) + " MiB of it the pictures' region)" : "") +
+                        ", " + std::to_string(free_b / kMiB) + " MiB are free");
         }
     }
     cudaSetDevice(device_);
@@ -266,16 +280,17 @@ model::Result QwenModel::place_table(int file, core::LoadPlan& reads) {
     if (!rows || rows > (uint64_t) UINT32_MAX + 1) return fail("n-gram table row count is out of range");
     const uint64_t width = t.bytes / rows;
     // Reserve the same number of whole rows on each peer after the sessions. Leave space for
-    // lazy modules, graphs and staging on top of any explicit reserve.
+    // lazy modules, graphs and staging on top of any explicit reserve, and on the first card the pictures' region.
     std::string err;
     if (cards_ == 2 && width == PLE_Q8_ROW_BYTES) {
-        const uint64_t keep = 2 * kGiB + (uint64_t) std::max(flags_.vram_reserve_mib, 0) * kMiB;
+        const uint64_t reserve = 2 * kGiB + (uint64_t) std::max(flags_.vram_reserve_mib, 0) * kMiB;
+        const uint64_t keep[2] = {reserve + vis_.region_bytes(), reserve};
         constexpr uint64_t step = 256 * kMiB;
         uint64_t budget = (rows / 2 * width + step - 1) / step * step;
-        for (int dev : card_dev_) {
+        for (int c = 0; c < 2; ++c) {
             uint64_t available, total;
-            if (!core::device_memory(dev, available, total, err)) return fail(err);
-            budget = std::min(budget, available > keep ? available - keep : 0);
+            if (!core::device_memory(card_dev_[c], available, total, err)) return fail(err);
+            budget = std::min(budget, available > keep[c] ? available - keep[c] : 0);
         }
 
         // Memory can change between the query and cudaMalloc. Publish no read until both
@@ -297,7 +312,7 @@ model::Result QwenModel::place_table(int file, core::LoadPlan& reads) {
                 buffers[c].reset(p);
                 uint64_t available, total;
                 if (!core::device_memory(-1, available, total, err)) return fail(err);
-                if (available < keep) {
+                if (available < keep[c]) {
                     buffers[c].reset();
                     break;
                 }
