@@ -7,7 +7,7 @@
 // against the same row in windows of other widths, bit for bit; then the kernels timed.  Exit 77 without a GPU.
 #include "granite/kernels/bf16_bits.hpp"
 #include "granite/kernels/f16_bits.hpp"
-#include "granite/kernels/gdn_window.hpp"
+#include "granite/models/qwen4exp/kernels/gdn_window.hpp"
 #include "granite/models/qwen4exp/kernels/gdn_commit.hpp"
 #include "granite/models/qwen4exp/shape.hpp"
 
@@ -35,7 +35,7 @@ constexpr int HV = qm::kA3b.gdn_v;
 constexpr int S = qm::kGdnHeadDim;
 constexpr int C = qm::kA3b.conv();
 constexpr int ZV = qm::kA3b.value();
-constexpr int MT = bk::kDecMaxT;
+constexpr int MT = qk::kDecMaxT;
 constexpr float EPS = 1e-6f;
 constexpr size_t SS = (size_t) S * HV * S;    // floats of one layer's recurrent state
 constexpr size_t SST = SS + (size_t) C * 3;   // ... and its conv history
@@ -334,8 +334,8 @@ struct Net {   // L layers' constants and window inputs (MT rows each)
         put(z, r.z, (size_t) l * MT * ZV);
     }
     // layer l's window over its input rows [row0, ...) from `state` (null: the net's), into `out`'s rows [0, ...)
-    bk::DecRecArgs args(int l, const Outs& out, int row0 = 0, const float* state = nullptr) const {
-        bk::DecRecArgs a;
+    qk::DecRecArgs args(int l, const Outs& out, int row0 = 0, const float* state = nullptr) const {
+        qk::DecRecArgs a;
         a.state = (state ? state : st) + (size_t) l * SST;
         a.qkv = qkv + ((size_t) l * MT + row0) * C;
         a.conv_w = cw + (size_t) l * C * 4;
@@ -361,15 +361,15 @@ struct Net {   // L layers' constants and window inputs (MT rows each)
     }
     void window(const Outs& out, int T, cudaStream_t s, int row0 = 0, const float* state = nullptr) const {
         for (int l = 0; l < L; ++l) {
-            const bk::DecRecArgs a = args(l, out, row0, state);
-            bk::dec_gdn_rec_split(a, T, s);
-            bk::dec_gdn_rec_norm(a, T, s);
-            bk::dec_gdn_gates(a, T, out.gates + (size_t) l * 2 * MT * HV, s);
+            const qk::DecRecArgs a = args(l, out, row0, state);
+            qk::dec_gdn_rec_split(a, T, s);
+            qk::dec_gdn_rec_norm(a, T, s);
+            qk::dec_gdn_gates(a, T, out.gates + (size_t) l * 2 * MT * HV, s);
         }
     }
     // the commit of every layer of `state` from `out`'s window rows
-    bk::GdnCommitLayers commit(const Outs& out, float* state, const int32_t* in_place = nullptr) const {
-        bk::GdnCommitLayers c;
+    qk::GdnCommitLayers commit(const Outs& out, float* state, const int32_t* in_place = nullptr) const {
+        qk::GdnCommitLayers c;
         c.state = state;
         c.h = out.h;
         c.qkv = qkv;
@@ -479,10 +479,10 @@ void test_windows() {
 
         net.set_keep(keep);
         cudaMemcpy(plain, net.st, (size_t) L * SST * 4, cudaMemcpyDeviceToDevice);
-        bk::gdn_commit_layers(net.commit(out, plain), s1);
-        const bk::GdnCommitLayers ca = net.commit(out, net.st);
+        qk::gdn_commit_layers(net.commit(out, plain), s1);
+        const qk::GdnCommitLayers ca = net.commit(out, net.st);
         if (v == 0) {
-            bk::gdn_commit_layers(ca, s1);
+            qk::gdn_commit_layers(ca, s1);
         } else if (v == 1) {
             sc.begin(s1);
             qk::gdn_commit_layers_dyn(ca, sc.ctl, s1);
@@ -576,7 +576,7 @@ void test_width() {
     for (int r = 1; r < MT; ++r) {
         cudaMemcpy(work, net.st, SST * 4, cudaMemcpyDeviceToDevice);
         net.set_keep(r);
-        bk::gdn_commit_layers(net.commit(a, work), s);
+        qk::gdn_commit_layers(net.commit(a, work), s);
         b.poison(1);
         net.window(b, 1, s, r, work);
         if (!cuda_ok("gdn width")) return;
@@ -608,10 +608,10 @@ void test_gates_batch() {
     float* g37 = zeros<float>((size_t) 2 * R * HV);
     float* g5 = zeros<float>((size_t) 2 * 5 * HV);
     const Outs o(1);
-    bk::DecRecArgs a = net.args(0, o);
+    qk::DecRecArgs a = net.args(0, o);
     a.x = dx;
-    bk::dec_gdn_gates(a, R, g37, nullptr);
-    bk::dec_gdn_gates(a, 5, g5, nullptr);
+    qk::dec_gdn_gates(a, R, g37, nullptr);
+    qk::dec_gdn_gates(a, 5, g5, nullptr);
     if (!cuda_ok("dec_gdn_gates")) return;
     const std::vector<float> got = host(g37, (size_t) 2 * R * HV), five = host(g5, (size_t) 2 * 5 * HV);
     std::vector<double> ref((size_t) 2 * R * HV);
@@ -659,7 +659,7 @@ void test_in_place() {
     float* work = zeros<float>((size_t) L * SST);
     int32_t* ip = zeros<int32_t>(L);
     cudaMemcpy(plain, net.st, (size_t) L * SST * 4, cudaMemcpyDeviceToDevice);
-    bk::gdn_commit_layers(net.commit(out, plain), nullptr);
+    qk::gdn_commit_layers(net.commit(out, plain), nullptr);
     if (!cuda_ok("gdn in place")) return;
     const std::vector<float> pre = host(net.st, (size_t) L * SST), done = host(plain, (size_t) L * SST);
     Same same;
@@ -667,7 +667,7 @@ void test_in_place() {
     auto run = [&](std::vector<int32_t> which, int how) {
         put(ip, which);
         cudaMemcpy(work, net.st, (size_t) L * SST * 4, cudaMemcpyDeviceToDevice);
-        const bk::GdnCommitLayers ca = net.commit(out, work, ip);
+        const qk::GdnCommitLayers ca = net.commit(out, work, ip);
         sc.begin(nullptr);
         if (how == 0) qk::gdn_commit_layers_dyn(ca, sc.ctl, nullptr);
         if (how == 1) {
@@ -714,16 +714,16 @@ void test_single_in_place() {
         plain_out.poison(L);
         own_out.poison(L);
         net.window(plain_out, 1, nullptr);
-        bk::gdn_commit_layers(net.commit(plain_out, net.st), nullptr);
+        qk::gdn_commit_layers(net.commit(plain_out, net.st), nullptr);
         for (int l = 0; l < L; ++l) {
-            bk::DecRecArgs a = net.args(l, own_out, 0, own);
+            qk::DecRecArgs a = net.args(l, own_out, 0, own);
             a.single_in_place = true;
-            bk::dec_gdn_rec_split(a, 1, nullptr);
-            bk::dec_gdn_rec_norm(a, 1, nullptr);
+            qk::dec_gdn_rec_split(a, 1, nullptr);
+            qk::dec_gdn_rec_norm(a, 1, nullptr);
         }
-        bk::GdnCommitLayers c = net.commit(own_out, own);
+        qk::GdnCommitLayers c = net.commit(own_out, own);
         c.conv_only = 1;
-        bk::gdn_commit_layers(c, nullptr);
+        qk::gdn_commit_layers(c, nullptr);
         if (!cuda_ok("gdn single in place")) return;
         const HostOuts a(plain_out, L), b(own_out, L);
         for (int l = 0; l < L; ++l) {
@@ -777,32 +777,32 @@ void bench() {
     const double fixed = (double) SST * 4 + (double) C * 16 + 2.0 * HV * N * 2;
     std::printf("gdn timing (%d layers cycled):\n", L);
     for (const int T : {1, 4, 8}) {
-        const double split = time_us(s, n, [&](int i) { bk::dec_gdn_rec_split(net.args(i % L, out), T, s); });
-        const double norm = time_us(s, n, [&](int i) { bk::dec_gdn_rec_norm(net.args(i % L, out), T, s); });
+        const double split = time_us(s, n, [&](int i) { qk::dec_gdn_rec_split(net.args(i % L, out), T, s); });
+        const double norm = time_us(s, n, [&](int i) { qk::dec_gdn_rec_norm(net.args(i % L, out), T, s); });
         std::printf("  T=%d  dec_gdn_rec_split %6.2f us (%4.0f GB/s of state and weights)  dec_gdn_rec_norm %5.2f us\n", T,
                     split, fixed / split * 1e-3, norm);
     }
     const double own = time_us(s, n, [&](int i) {
-        bk::DecRecArgs a = net.args(i % L, out);
+        qk::DecRecArgs a = net.args(i % L, out);
         a.single_in_place = true;
-        bk::dec_gdn_rec_split(a, 1, s);
+        qk::dec_gdn_rec_split(a, 1, s);
     });
     std::printf("  T=1  dec_gdn_rec_split in place %6.2f us (%4.0f GB/s of state and weights, the state written back too)\n", own,
                 (fixed + (double) SS * 4) / own * 1e-3);
     const double gates = time_us(s, n, [&](int i) {
-        bk::dec_gdn_gates(net.args(i % L, out), MT, out.gates + (size_t) (i % L) * 2 * MT * HV, s);
+        qk::dec_gdn_gates(net.args(i % L, out), MT, out.gates + (size_t) (i % L) * 2 * MT * HV, s);
     });
     std::printf("  T=8  dec_gdn_gates %6.2f us\n", gates);
     net.set_keep(MT);
     for (const int blocks : {32, 82, 164}) {
-        const double us = time_us(s, 20, [&](int) { bk::gdn_commit_layers(net.commit(out, net.st), s, blocks); });
+        const double us = time_us(s, 20, [&](int) { qk::gdn_commit_layers(net.commit(out, net.st), s, blocks); });
         std::printf("  gdn_commit_layers, 8 layers, 8 rows, %3d blocks: %6.2f us a layer (%4.0f GB/s of state)\n", blocks,
                     us / L, 2.0 * SS * 4 * L / us * 1e-3);
     }
     net.set_keep(1);
-    bk::GdnCommitLayers conv = net.commit(out, net.st);
+    qk::GdnCommitLayers conv = net.commit(out, net.st);
     conv.conv_only = 1;
-    const double cus = time_us(s, 20, [&](int) { bk::gdn_commit_layers(conv, s, 164); });
+    const double cus = time_us(s, 20, [&](int) { qk::gdn_commit_layers(conv, s, 164); });
     std::printf("  gdn_commit_layers conv_only, 8 layers, 1 row, 164 blocks: %5.2f us a layer\n", cus / L);
     cuda_ok("gdn timing");
     cudaStreamDestroy(s);

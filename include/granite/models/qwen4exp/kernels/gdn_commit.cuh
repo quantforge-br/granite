@@ -1,6 +1,6 @@
-// include/granite/kernels/gdn_commit.cuh - the GDN commit's device code (no kernels): the conv history and the
+// include/granite/models/qwen4exp/kernels/gdn_commit.cuh - the GDN commit's device code (no kernels): the conv history and the
 // recurrent state replayed over a window's accepted rows, from the rows dec_gdn_rec_split stored (gdn_window.hpp).
-// Shared by the plain commit (src/kernels/cuda/gdn_commit.cu) and the commit variants a model schedules itself.
+// Shared by the plain commit and the variants the decode loop schedules (gdn_commit.cu).
 //
 // Work items: per layer, h_v * 4 state items (a value head's 32-column quarter, block (32, 4): thread (c, rg) owns rows
 // [32 rg, 32 rg + 32) of column 32 * quarter + c) followed by the conv items (128 channels each).  The state sums are the
@@ -8,14 +8,14 @@
 // recurrence reached, bit for bit.
 #pragma once
 
-#include "granite/kernels/gdn_window.hpp"
+#include "granite/models/qwen4exp/kernels/gdn_window.hpp"
 
 #include <cuda_runtime.h>
 
 #include <cstddef>
 #include <cstdint>
 
-namespace granite::kernels::gdn_dev {
+namespace granite::models::qwen4exp::kernels::gdn_dev {
 
 constexpr int S = 128;          // GDN state size
 constexpr int RG = 4;
@@ -134,4 +134,4 @@ __device__ __forceinline__ void commit_layers_body(const GdnCommitLayers& a, int
     }
 }
 
-}  // namespace granite::kernels::gdn_dev
+}  // namespace granite::models::qwen4exp::kernels::gdn_dev

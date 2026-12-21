@@ -1,4 +1,4 @@
-// tests/kernels/gdn_prompt_parity.cpp - the prompt path's GDN (gdn_prompt.hpp) at the geometries a card runs, 16 key /
+// src/models/qwen4exp/kernels/gdn_prompt_parity.cpp - the prompt path's GDN (gdn_prompt.hpp) at the geometries a card runs, 16 key /
 // 32 value heads (one card) and 8 / 16 (a tensor-parallel card's half), from a random state and conv history:
 //
 //   - T rows (1, 15, 16, 17, 100, 2048, and 2048 in two calls on and off the 16-token grid) through gdn_recurrence_bf16
@@ -16,8 +16,8 @@
 //
 // Exit 0 on pass, 1 on a failure, 77 without a GPU.
 #include "granite/kernels/bf16_bits.hpp"
-#include "granite/kernels/gdn_prompt.hpp"
-#include "granite/kernels/gdn_window.hpp"
+#include "granite/models/qwen4exp/kernels/gdn_prompt.hpp"
+#include "granite/models/qwen4exp/kernels/gdn_window.hpp"
 #include "granite/prefill/i8_gemm.hpp"
 
 #include <cuda_runtime.h>
@@ -32,6 +32,7 @@
 #include <vector>
 
 namespace bk = granite::kernels;
+namespace qk = granite::models::qwen4exp::kernels;
 namespace i8 = granite::prefill::i8;
 
 namespace {
@@ -40,7 +41,7 @@ constexpr int S = 128;
 constexpr int N = 2048;              // the block width the decode path's gates read
 constexpr int TMAX = 2048;
 constexpr float EPS = 1e-6f;
-constexpr int MT = bk::kDecMaxT;
+constexpr int MT = qk::kDecMaxT;
 
 std::mt19937 rng(43);
 int failures = 0;
@@ -192,8 +193,8 @@ struct Net {
             cudaFree(p);
     }
     // the decode window's arguments over rows [t0, ...) from `state`, its outputs into the scratch
-    bk::DecRecArgs dec_args(float* state, int t0, float* h, float* gt, float* bt, float* o, float* y, void* yq) const {
-        bk::DecRecArgs a;
+    qk::DecRecArgs dec_args(float* state, int t0, float* h, float* gt, float* bt, float* o, float* y, void* yq) const {
+        qk::DecRecArgs a;
         a.state = state;
         a.qkv = d_qkv + (size_t) t0 * g.C();
         a.conv_w = d_cw;
@@ -220,10 +221,10 @@ struct Net {
     // the gates of every row, as the decode window computes them (dec_gdn_gates)
     void make_gates() {
         const int HV = g.hv;
-        float* tmp = zeros<float>((size_t) 2 * bk::kDecBatchRows * HV);
-        for (int t0 = 0; t0 < TMAX; t0 += bk::kDecBatchRows) {
-            const int n = std::min(bk::kDecBatchRows, TMAX - t0);
-            bk::dec_gdn_gates(dec_args(nullptr, t0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr), n, tmp, nullptr);
+        float* tmp = zeros<float>((size_t) 2 * qk::kDecBatchRows * HV);
+        for (int t0 = 0; t0 < TMAX; t0 += qk::kDecBatchRows) {
+            const int n = std::min(qk::kDecBatchRows, TMAX - t0);
+            qk::dec_gdn_gates(dec_args(nullptr, t0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr), n, tmp, nullptr);
             cudaMemcpy(d_gate + (size_t) t0 * HV, tmp, (size_t) n * HV * 4, cudaMemcpyDeviceToDevice);
             cudaMemcpy(d_beta + (size_t) t0 * HV, tmp + (size_t) n * HV, (size_t) n * HV * 4, cudaMemcpyDeviceToDevice);
         }
@@ -328,10 +329,10 @@ struct DecBufs {
 };
 // one window of n rows at t0 and its commit
 void dec_window(const Net& net, const DecBufs& b, int t0, int n, cudaStream_t s) {
-    const bk::DecRecArgs a = net.dec_args(b.state, t0, b.h, b.gt, b.bt, b.o, b.y + (size_t) t0 * net.g.V(), b.yq);
-    bk::dec_gdn_rec_split(a, n, s);
-    bk::dec_gdn_rec_norm(a, n, s);
-    bk::GdnCommitLayers c;
+    const qk::DecRecArgs a = net.dec_args(b.state, t0, b.h, b.gt, b.bt, b.o, b.y + (size_t) t0 * net.g.V(), b.yq);
+    qk::dec_gdn_rec_split(a, n, s);
+    qk::dec_gdn_rec_norm(a, n, s);
+    qk::GdnCommitLayers c;
     c.state = b.state;
     c.h = b.h;
     c.qkv = a.qkv;
@@ -345,7 +346,7 @@ void dec_window(const Net& net, const DecBufs& b, int t0, int n, cudaStream_t s)
     c.h_v = net.g.hv;
     c.n_layers = 1;
     c.n_keep = b.keep;
-    bk::gdn_commit_layers(c, s);
+    qk::gdn_commit_layers(c, s);
 }
 DecRun decode_run(const Net& net, const DecBufs& b, const std::vector<int>& marks) {
     DecRun r;
@@ -372,7 +373,7 @@ struct PromptBufs {
     int8_t* yq;
     float *scale, *yn;
     explicit PromptBufs(const Geo& g)
-        : state(zeros<float>(g.SST())), work(zeros<uint8_t>(bk::gdn_work_bytes(TMAX, g.hk, g.hv))),
+        : state(zeros<float>(g.SST())), work(zeros<uint8_t>(qk::gdn_work_bytes(TMAX, g.hk, g.hv))),
           yq(zeros<int8_t>((size_t) TMAX * g.V())), scale(zeros<float>(TMAX)), yn(zeros<float>((size_t) TMAX * g.V())) {}
     ~PromptBufs() {
         for (void* p : {(void*) state, work, (void*) yq, (void*) scale, (void*) yn}) cudaFree(p);
@@ -385,7 +386,7 @@ struct PromptBufs {
 };
 // rows [t0, t0 + T) through the prompt path from the state in b.state, outputs at rows t0.. of the buffers
 void prompt_call(const Net& net, const PromptBufs& b, int t0, int T, cudaStream_t s, bool yn = true) {
-    bk::GdnPromptArgs a;
+    qk::GdnPromptArgs a;
     a.state = b.state;
     a.qkv = net.d_qkv16 + (size_t) t0 * net.g.C();
     a.conv_w = net.d_cw;
@@ -400,7 +401,7 @@ void prompt_call(const Net& net, const PromptBufs& b, int t0, int T, cudaStream_
     a.h_k = net.g.hk;
     a.h_v = net.g.hv;
     a.eps = EPS;
-    bk::gdn_recurrence_bf16(a, T, s);
+    qk::gdn_recurrence_bf16(a, T, s);
 }
 
 struct PromptOut {
@@ -446,7 +447,7 @@ constexpr double kStateTol = 1e-2, kRowsTol = 1e-2, kWorstRowTol = 4e-2;
 
 void test_geometry(const Geo& g) {
     std::printf("geometry: %d key heads, %d value heads (C = %d)\n", g.hk, g.hv, g.C());
-    if (!bk::gdn_prompt_supported(S, g.hk, g.hv, 4)) {
+    if (!qk::gdn_prompt_supported(S, g.hk, g.hv, 4)) {
         std::printf("  gdn_prompt_supported                         FAIL\n");
         ++failures;
         return;
@@ -546,7 +547,7 @@ void test_gates() {
         put(d_ab, ab);
         put(d_dt, dt);
         put(d_sa, sa);
-        bk::gdn_gates(d_ab, d_dt, d_sa, d_g, d_b, R, HV, nullptr);
+        qk::gdn_gates(d_ab, d_dt, d_sa, d_g, d_b, R, HV, nullptr);
         if (!cuda_ok("gdn_gates")) return;
         const std::vector<float> g = host(d_g, (size_t) R * HV), b = host(d_b, (size_t) R * HV);
         std::vector<double> rg((size_t) R * HV), rb((size_t) R * HV);
@@ -597,7 +598,7 @@ void bench(const Geo& g) {
     put(db.state, net.st0);
     cudaStream_t s;
     cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking);
-    bk::gdn_prompt_warm();
+    qk::gdn_prompt_warm();
     const double bytes = (double) TMAX * g.C() * 2 + (double) TMAX * g.V() * 2 + (double) TMAX * g.hv * 8 + 2.0 * g.SST() * 4 +
                          (double) TMAX * (g.V() + 4);
     const double us = time_us(s, 50, [&] { prompt_call(net, pb, 0, TMAX, s, false); });

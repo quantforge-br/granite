@@ -1,4 +1,4 @@
-// src/kernels/cuda/gdn_prompt.cu - the prompt path's GDN (include/granite/kernels/gdn_prompt.hpp): gates, conv, and the
+// src/models/qwen4exp/kernels/gdn_prompt.cu - the prompt path's GDN (include/granite/models/qwen4exp/kernels/gdn_prompt.hpp): gates, conv, and the
 // gated delta rule in chunks of 16 tokens on the tensor cores.
 // Per chunk and key head, gdn_prepare_kernel convolves q/k and builds the L2-normalized BF16 q/k packet, and per value
 // head the within-chunk solve (I + L)^-1 diag(beta), the decayed q.k products and the cumulative decays;
@@ -9,7 +9,7 @@
 //
 // Not a fast-math file: the conv's SiLU, the gates and the norm divide as the decode window does (gdn_window.cu), and
 // the plane's scale is i8::quantize's.
-#include "granite/kernels/gdn_prompt.hpp"
+#include "granite/models/qwen4exp/kernels/gdn_prompt.hpp"
 #include "granite/prefill/i8_rows.cuh"
 
 #include <cuda_bf16.h>
@@ -20,7 +20,7 @@
 #include <cstdlib>
 #include "granite/log.hpp"
 
-namespace granite::kernels {
+namespace granite::models::qwen4exp::kernels {
 namespace {
 
 constexpr int S = 128;
@@ -727,4 +727,4 @@ void gdn_prompt_warm() {
     (void) cudaGetLastError();
 }
 
-}  // namespace granite::kernels
+}  // namespace granite::models::qwen4exp::kernels

@@ -1,4 +1,4 @@
-// include/granite/kernels/gdn_window.hpp - the gated delta-net (GDN) block of a decode window, and its commit.
+// include/granite/models/qwen4exp/kernels/gdn_window.hpp - the gated delta-net (GDN) block of a decode window, and its commit.
 //
 //   dec_gdn_rec_split  conv1d + SiLU + q/k L2 norm, the alpha/beta gates and the delta-rule recurrence over the window
 //                      from the untouched state; writes the raw (pre-norm) output
@@ -19,7 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace granite::kernels {
+namespace granite::models::qwen4exp::kernels {
 
 constexpr int kDecMaxT = 8;          // rows of one window (and of one commit's kept rows)
 constexpr int kDecBatchRows = 256;   // rows one dec_gdn_gates call takes
@@ -77,4 +77,4 @@ struct GdnCommitLayers {
 /// From `blocks` persistent blocks (grid-stride); each loads its next item while the current one runs.
 void gdn_commit_layers(const GdnCommitLayers& a, void* stream, int blocks = 32);
 
-}  // namespace granite::kernels
+}  // namespace granite::models::qwen4exp::kernels

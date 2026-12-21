@@ -1,10 +1,11 @@
 // src/models/qwen4exp/kernels/gdn_commit.cu - see include/granite/models/qwen4exp/kernels/gdn_commit.hpp.
 //
-// The items and their arithmetic are the plain commit's (granite/kernels/gdn_commit.cuh); only who claims them differs,
-// so every schedule leaves the state bitwise what gdn_commit_layers leaves.
+// The plain commit (gdn_commit_layers, gdn_window.hpp) and the scheduled ones. The items and their arithmetic are
+// gdn_commit.cuh's for all of them; only who claims them differs, so every schedule leaves the state bitwise what
+// gdn_commit_layers leaves.
 #include "granite/models/qwen4exp/kernels/gdn_commit.hpp"
 
-#include "granite/kernels/gdn_commit.cuh"
+#include "granite/models/qwen4exp/kernels/gdn_commit.cuh"
 
 #include <cuda_runtime.h>
 
@@ -14,18 +15,26 @@
 namespace granite::models::qwen4exp::kernels {
 namespace {
 
-using granite::kernels::kDecMaxT;
-using granite::kernels::gdn_dev::CommitPre;
-using granite::kernels::gdn_dev::commit_pre_load;
-using granite::kernels::gdn_dev::commit_pre_run;
-using granite::kernels::gdn_dev::gdn_conv_commit_n;
-using granite::kernels::gdn_dev::RG;
-using granite::kernels::gdn_dev::S;
+using gdn_dev::commit_layers_body;
+using gdn_dev::CommitPre;
+using gdn_dev::commit_pre_load;
+using gdn_dev::commit_pre_run;
+using gdn_dev::gdn_conv_commit_n;
+using gdn_dev::RG;
+using gdn_dev::S;
 
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { granite::log::error("granite", "%s: %s", what, cudaGetErrorString(e)); std::exit(1); }
 }
+
+// ---- the plain commit: every block takes the items of its turn.
+__global__ void __launch_bounds__(32 * RG) gdn_commit_layers_pipe_kernel(GdnCommitLayers a, int conv_blocks) {
+    const int n = min(*a.n_keep, kDecMaxT);
+    if (n <= 0) return;
+    commit_layers_body<kDecMaxT>(a, n, conv_blocks);
+}
+
 
 // ---- the commit's items claimed from a device counter: the commit kernel and the finisher share them.
 // A counter set is four words on four lines: claim, done, started (the epoch whose begin kernel ran), pre (the epoch
@@ -236,6 +245,14 @@ int conv_blocks_of(const GdnCommitLayers& a) { return (a.C + 32 * RG - 1) / (32 
 unsigned grid_of(int blocks) { return (unsigned) (blocks > 0 ? blocks : 1); }
 
 }  // namespace
+
+void gdn_commit_layers(const GdnCommitLayers& a, void* stream, int blocks) {
+    if (a.n_layers <= 0) return;
+    const int conv_blocks = (a.C + 32 * RG - 1) / (32 * RG);
+    const dim3 grid((unsigned) (blocks > 0 ? blocks : 1)), block(32, RG);
+    gdn_commit_layers_pipe_kernel<<<grid, block, 0, (cudaStream_t) stream>>>(a, conv_blocks);
+    check("gdn_commit_layers");
+}
 
 void gdn_commit_begin(CommitCtl* ctl, const int32_t* epoch, uint32_t* begun, void* stream) {
     gdn_commit_begin_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(ctl, epoch, begun);

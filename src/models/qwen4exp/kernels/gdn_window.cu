@@ -1,4 +1,4 @@
-// src/kernels/cuda/gdn_window.cu - see include/granite/kernels/gdn_window.hpp: the recurrence stage.
+// src/models/qwen4exp/kernels/gdn_window.cu - see include/granite/models/qwen4exp/kernels/gdn_window.hpp: the recurrence stage.
 //
 // Not a fast-math file.  The q8_1 of the norm's output is native_quantize_q8_1's (a fast-math file), its two divisions
 // written as the instruction that file compiles them to, so the out projection reads the same blocks either way.
@@ -8,7 +8,7 @@
 // four 32-row fmaf chains added in row-group order.  Every block of a head computes the head's gates and its key head's
 // conv and L2 norm itself (no cross-block exchange); the state and every constant are loaded before the grid
 // dependency wait (the window never writes the state).
-#include "granite/kernels/gdn_window.hpp"
+#include "granite/models/qwen4exp/kernels/gdn_window.hpp"
 #include "granite/kernels/pdl.hpp"
 #include "granite/kernels/q8_1_finite.hpp"
 
@@ -18,8 +18,14 @@
 #include <cstdlib>
 #include "granite/log.hpp"
 
-namespace granite::kernels {
+namespace granite::models::qwen4exp::kernels {
 namespace {
+
+using granite::kernels::launch_pdl;
+using granite::kernels::pdl_launch_dependents;
+using granite::kernels::pdl_wait;
+using granite::kernels::q8_1_ds;
+using granite::kernels::q8_1_finite;
 
 constexpr int S = 128;   // state size
 constexpr int RG = 4;    // row groups
@@ -336,4 +342,4 @@ void dec_gdn_rec_norm(const DecRecArgs& a, int n_tok, void* stream) {
     if (e != cudaSuccess) { granite::log::error("granite", "dec_gdn_rec_norm: %s", cudaGetErrorString(e)); std::exit(1); }
 }
 
-}  // namespace granite::kernels
+}  // namespace granite::models::qwen4exp::kernels

@@ -6,13 +6,12 @@
 // epoch) is read from device memory, so every launch can be captured.
 #pragma once
 
-#include "granite/kernels/gdn_window.hpp"
+#include "granite/models/qwen4exp/kernels/gdn_window.hpp"
 
 #include <cstdint>
 
 namespace granite::models::qwen4exp::kernels {
 
-using granite::kernels::GdnCommitLayers;
 
 /// Counters of the commit's claimed items, two sets used by epoch parity (claim, done, started, pre; one line each), then
 /// the newest epoch, the last epoch a finisher finished and the lazy layers' claims.  Zeroed once (then

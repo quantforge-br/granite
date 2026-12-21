@@ -1,4 +1,4 @@
-// include/granite/kernels/gdn_prompt.hpp - the gated delta-net (GDN) layer of a prompt chunk, between its projections.
+// include/granite/models/qwen4exp/kernels/gdn_prompt.hpp - the gated delta-net (GDN) layer of a prompt chunk, between its projections.
 //
 //   gdn_gates            the alpha/beta gates of the chunk's rows from their projections
 //   gdn_recurrence_bf16  the conv, the q/k L2 norm, the delta rule and the gated RMS norm into an i8_gemm plane
@@ -16,7 +16,7 @@
 
 #include <cstdint>
 
-namespace granite::kernels {
+namespace granite::models::qwen4exp::kernels {
 
 struct GdnPromptArgs {
     float* state = nullptr;          // [S rows][h_v][S cols] fp32, then the conv history [C][3]: read and written
@@ -48,4 +48,4 @@ void gdn_recurrence_bf16(const GdnPromptArgs& a, int64_t T, void* stream);
 /// does it, inside the first prompt).
 void gdn_prompt_warm();
 
-}  // namespace granite::kernels
+}  // namespace granite::models::qwen4exp::kernels

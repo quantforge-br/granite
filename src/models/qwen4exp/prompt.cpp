@@ -7,7 +7,7 @@
 
 #include "granite/core/on_device.hpp"
 #include "granite/kernels/elementwise.hpp"
-#include "granite/kernels/gdn_prompt.hpp"
+#include "granite/models/qwen4exp/kernels/gdn_prompt.hpp"
 #include "granite/kernels/iq_kernels.hpp"
 #include "granite/kernels/rope_scaling.hpp"
 #include "granite/models/qwen4exp/kernels/bf16_gemm.hpp"
@@ -157,7 +157,7 @@ void lay(Bufs& b, uint8_t* base, const Shape& sh, uint64_t& total) {
         b.ab = w.take<float>(R * 2 * HV);
         b.gate = w.take<float>(R * HV);
         b.beta = w.take<float>(R * HV);
-        b.gdn_work = w.take<uint8_t>(bk::gdn_work_bytes(R, g.ssm_k_heads, g.ssm_v_heads));
+        b.gdn_work = w.take<uint8_t>(qk::gdn_work_bytes(R, g.ssm_k_heads, g.ssm_v_heads));
     });
     phase([&](Carve& w) {
         b.qfull = w.take<float>(R * HD * 2);
@@ -201,7 +201,7 @@ void lay(Bufs& b, uint8_t* base, const Shape& sh, uint64_t& total) {
 bool supported(const QwenModel& m, std::string& err) {
     const Geometry& g = m.card_geo();
     const auto rows128 = [](int64_t n) { return n > 0 && n % 128 == 0; };
-    if (!bk::gdn_prompt_supported(g.ssm_state, g.ssm_k_heads, g.ssm_v_heads, g.ssm_conv) || !mmq::built() ||
+    if (!qk::gdn_prompt_supported(g.ssm_state, g.ssm_k_heads, g.ssm_v_heads, g.ssm_conv) || !mmq::built() ||
         !qk::native_router_supported(g.n_expert, g.n_used) || !g.norm_topk ||
         !rows128(g.conv_channels()) || !rows128(g.value_dim()) || !rows128(g.n_head * g.head_dim) ||
         !rows128(g.n_head_kv * g.head_dim) || !rows128(g.n_ff) || !rows128(g.n_embd)) {
@@ -287,7 +287,7 @@ public:
             }
             k.mmq = std::make_unique<mmq::Context>();
             for (auto [type, rows] : products) mmq::load(type, rows);
-            bk::gdn_prompt_warm();
+            qk::gdn_prompt_warm();
             mmq::iota(k.b.ident, (int64_t) k.shape.slice * g.n_used, nullptr);
             if (cudaDeviceSynchronize() != cudaSuccess) {
                 err = "the prompt path's setup failed" + at;
@@ -619,8 +619,8 @@ private:
         const i8::Segment proj[2] = {{w.qkv.codes, C, b.qkv, C, w.qkv.scales}, {w.z.codes, V, b.z, V, w.z.scales}};
         i8::gemm_segmented(proj, 2, N, b.plane, T, i8::Epilogue::StoreBF16, s);
         qk::bf16_gemm_pair(mixed, N, w.alpha, HV, b.ab, 2 * HV, w.beta, HV, b.ab + HV, 2 * HV, N, T, s);
-        bk::gdn_gates(b.ab, w.dt_bias, w.ssm_a, b.gate, b.beta, T, HV, s);
-        bk::GdnPromptArgs a;
+        qk::gdn_gates(b.ab, w.dt_bias, w.ssm_a, b.gate, b.beta, T, HV, s);
+        qk::GdnPromptArgs a;
         a.state = st(c).gdn + (size_t) of_[(size_t) l] * d_.gdn_floats;
         a.qkv = b.qkv;
         a.conv_w = w.conv1d;
@@ -634,7 +634,7 @@ private:
         a.h_k = g.ssm_k_heads;
         a.h_v = HV;
         a.eps = g.eps;
-        bk::gdn_recurrence_bf16(a, T, s);
+        qk::gdn_recurrence_bf16(a, T, s);
         if (last) return;
         const i8::Segment out{w.ssm_out.codes, N, b.bo + (size_t) r.off * N, N, w.ssm_out.scales};
         i8::gemm_segmented(&out, 1, V, b.plane, T, i8::Epilogue::Store, s);

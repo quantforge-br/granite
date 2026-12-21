@@ -100,8 +100,9 @@ Saída: `tools/check_model_layering.sh`, `tools/check_cu_includes.sh` e
   cujos experts roteados não sejam `IQ3_XXS`.
 - [x] `mistral5`: o include morto de `bf16_gemv.hpp` foi removido. `router_select` tem mais de um consumidor
   (`inkling2`, `qwen4exp`, `mistral5`) e fica na Camada A (`router.hpp` em `SHARED_KERNEL_HEADERS`).
-- [ ] `qwen4exp`: mover `src/kernels/cuda/gdn_window.cu` e `gdn_prompt.cu` para `src/models/qwen4exp/kernels/`, e
-  resolver a cópia divergente de `gdn_commit.cu` que ainda existe em `src/kernels/cuda/`.
+- [x] `qwen4exp`: `gdn_window.cu` e `gdn_prompt.cu` estão em `src/models/qwen4exp/kernels/`, com seus headers em
+  `granite/models/qwen4exp/kernels/` e o teste `qwen4exp_gdn_prompt_parity`. O commit simples (`gdn_commit_layers`)
+  foi unido ao `gdn_commit.cu` do modelo; não há mais cópia em `src/kernels/cuda/`.
 - [ ] `qwen4exp`: mover `src/prefill/i8_gemm.cu` (e o target `i8_gemm`) para `src/models/qwen4exp/kernels/`.
 - [ ] `qwen4exp`: absorver as variantes `native_i8row_mmvq*` em `dense_w8a8.cu`, tirando `native_mmvq.cu` do decode
   do tronco denso.

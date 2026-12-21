@@ -30,7 +30,7 @@
 #include "granite/kernels/pair_sum.hpp"
 
 #include "granite/kernels/bf16_gemv.hpp"
-#include "granite/kernels/gdn_window.hpp"
+#include "granite/models/qwen4exp/kernels/gdn_window.hpp"
 #include "granite/kernels/iq_kernels.hpp"
 #include "granite/kernels/logprobs.hpp"
 #include "granite/kernels/native_mmvq.hpp"
@@ -72,7 +72,7 @@ namespace {
 namespace bk = granite::kernels;
 namespace qk = granite::models::qwen4exp::kernels;
 
-constexpr int kMaxRows = bk::kDecMaxT;          // rows of one window
+constexpr int kMaxRows = qk::kDecMaxT;          // rows of one window
 constexpr int kPlanEntries = kMaxRows * kTopK;  // routed (row, expert) entries of one window
 constexpr int kTypeQ8_0 = 8;
 constexpr int kStageSlots = 8;                  // staging slots in flight before the host waits for the oldest
@@ -270,7 +270,7 @@ public:
 
     bool init(std::string& err) {
         const Geometry& g = g_;
-        if (!bk::dec_gdn_rec_supported(g.n_embd) || !qk::native_router_supported(g.n_expert, g.n_used) ||
+        if (!qk::dec_gdn_rec_supported(g.n_embd) || !qk::native_router_supported(g.n_expert, g.n_used) ||
             !qk::qsa_dec_fused_supported(shapes_)) {
             err = "the decode kernels are not built for this geometry";
             return false;
@@ -864,7 +864,7 @@ private:
                 cudaEventRecord(ln.slot_ev[i], s) != cudaSuccess)
                 throw std::runtime_error("the commit's inputs did not reach the card");
             if (k > 0) {
-                bk::GdnCommitLayers gc;
+                qk::GdnCommitLayers gc;
                 gc.state = b.gdn;
                 gc.h = b.h;
                 gc.qkv = b.qkv;
@@ -879,7 +879,7 @@ private:
                 gc.n_layers = d_.n_gdn;
                 gc.n_keep = dev + kStKeep;
                 gc.conv_only = rows_ == 1;   // a one-row window wrote its state (gdn)
-                bk::gdn_commit_layers(gc, s, ln.commit_blocks);
+                qk::gdn_commit_layers(gc, s, ln.commit_blocks);
             }
             if (k < rows_) {
                 // the window appended every row: back to the tail it started from, then the kept rows again
@@ -1011,7 +1011,7 @@ private:
         float* qkv = b.qkv + (size_t) gi * kMaxRows * C;
         const bk::I8RowMat mats[2] = {{w.qkv.codes, qkv, C}, {w.z.codes, b.z, V}};
         bk::native_i8row_mmvq_multi(mats, 2, b.xq, N, T, s);
-        bk::DecRecArgs a;
+        qk::DecRecArgs a;
         a.state = b.gdn + (size_t) gi * d_.gdn_floats;
         a.qkv = qkv;
         a.conv_w = w.conv1d;
@@ -1033,8 +1033,8 @@ private:
         a.h_v = HV;
         a.eps = g.eps;
         a.single_in_place = T == 1;   // the row of a one-row window is kept (settle refuses to drop it)
-        bk::dec_gdn_rec_split(a, T, s);
-        bk::dec_gdn_rec_norm(a, T, s);
+        qk::dec_gdn_rec_split(a, T, s);
+        qk::dec_gdn_rec_norm(a, T, s);
         bk::native_i8row_mmvq(w.ssm_out.codes, b.xq, b.bo, V, N, T, s);
         exchange(c, T, parity);
     }
