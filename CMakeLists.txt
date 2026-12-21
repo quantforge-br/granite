@@ -1,4 +1,4 @@
-# granite: an Inkling 2 Mini inference engine for two RTX 3090s (sm_86).
+# granite: an inference engine for Qwen4-35B-A3B, NemoChonk Nano, Muse Glimmer and Inkling 2 Mini on two RTX 3090s (sm_86).
 cmake_minimum_required(VERSION 3.24)
 if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
   set(CMAKE_CUDA_ARCHITECTURES 86 CACHE STRING "CUDA architectures" FORCE)
@@ -78,7 +78,7 @@ endif()
 # The `warnings` and `platform` targets, one file shared with the standalone `tools/vision` configuration.
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/platform.cmake)
 
-# GRANITE_MODELS: which models this build contains (all of them by default).
+# GRANITE_MODELS: which models this build contains (Inkling 2 Mini alone by default, `all` for every model).
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/models.cmake)
 
 # The application manifest, for every program that names a file path in its command line. Windows decodes argv and

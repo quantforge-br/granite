@@ -99,7 +99,7 @@ __global__ void q8_to_planes_kernel(const uint8_t* __restrict__ blocks, int64_t 
     const __nv_fp8_storage_t sb = __nv_cvt_float_to_fp8(m / (6.0f * gs), __NV_SATFINITE, __NV_E4M3);
     const float sd = __half2float(__half(__nv_cvt_fp8_to_halfraw(sb, __NV_E4M3)));
     const float inv = sd > 0.0f ? 1.0f / (sd * gs) : 0.0f;
-    // E2M1 to nearest, ties to the even code, saturating (this file builds for sm_120, without the FP4 converts)
+    // E2M1 to nearest, ties to the even code, saturating (this file builds for sm_86, which has no FP4 converts)
     auto e2m1 = [](float x) -> uint32_t {
         const float a = fabsf(x);
         const uint32_t c = a <= 0.25f ? 0 : a < 0.75f ? 1 : a <= 1.25f ? 2 : a < 1.75f ? 3 : a <= 2.5f ? 4 : a < 3.5f ? 5 : a <= 5.0f ? 6 : 7;
