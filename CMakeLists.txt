@@ -1,4 +1,4 @@
-# granite: an Inkling 2 Mini inference engine for two RTX 3090s (sm_86).
+# granite: an inference engine for Qwen4-35B-A3B, NemoChonk Nano, Muse Glimmer and Inkling 2 Mini on two RTX 3090s (sm_86).
 cmake_minimum_required(VERSION 3.24)
 if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
   set(CMAKE_CUDA_ARCHITECTURES 86 CACHE STRING "CUDA architectures" FORCE)
@@ -78,7 +78,7 @@ endif()
 # The `warnings` and `platform` targets, one file shared with the standalone `tools/vision` configuration.
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/platform.cmake)
 
-# GRANITE_MODELS: which models this build contains (all of them by default).
+# GRANITE_MODELS: which models this build contains (Inkling 2 Mini alone by default, `all` for every model).
 include(${CMAKE_CURRENT_LIST_DIR}/cmake/models.cmake)
 
 # The application manifest, for every program that names a file path in its command line. Windows decodes argv and
@@ -233,9 +233,9 @@ set_source_files_properties(${_q4k}/native_qsa.cu ${_q4k}/native_rope.cu ${_q4k}
   PROPERTIES COMPILE_OPTIONS "--use_fast_math")
 add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwen4exp/pack.cpp src/models/qwen4exp/model.cpp
   src/models/qwen4exp/session.cpp src/models/qwen4exp/ngram.cpp src/models/qwen4exp/dflash2.cpp
-  src/models/qwen4exp/prompt.cpp)
+  src/models/qwen4exp/prompt.cpp src/models/qwen4exp/vision_encoder.cpp)
 target_include_directories(model_qwen4exp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
-target_link_libraries(model_qwen4exp PUBLIC model tokenizer engine_session qwen4exp_kernels i8_gemm window_gemm mmq kernels core ${_gpu_runtime_target})
+target_link_libraries(model_qwen4exp PUBLIC model tokenizer engine_session qwen4exp_kernels i8_gemm window_gemm mmq kernels core vision_cuda ${_gpu_runtime_target})
 if(BUILD_TESTING)
   foreach(_t hc hc_prompt bf16_gemm qsa ffn gdn basinkv)
     add_executable(qwen4exp_${_t}_parity ${_q4k}/${_t}_parity.cpp)

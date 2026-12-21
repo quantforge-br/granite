@@ -370,8 +370,9 @@ class Session final : public model::ModelSession {
 
     // `n` rows at the session's position; with `head`, the logits of every row of the window (n <= kRows). With `lists`,
     // the request's draws, each card leaves its half's candidates for them instead and the second card's go to the first:
-    // a few hundred bytes a row over the link, where its half of the logits is 400 KB.
-    void forward(const int32_t* ids, int n, bool head, const bk::SamplerParams* lists = nullptr) {
+    // a few hundred bytes a row over the link, where its half of the logits is 400 KB. With `image`, host rows [n][E]
+    // stand in for the tokens' embeddings, as the release scatters a picture's rows over its normed token embeddings.
+    void forward(const int32_t* ids, int n, bool head, const bk::SamplerParams* lists = nullptr, const float* image = nullptr) {
         clock = clocks[n > kRows].on() ? &clocks[n > kRows] : nullptr;
         if (clock) clock->record(n);
         each([&](Lane& l) {
@@ -379,7 +380,8 @@ class Session final : public model::ModelSession {
             mark(l, -1);
             check(cudaMemcpyAsync(l.tokens, ids, (size_t) n * 4, cudaMemcpyHostToDevice, l.st));
             if (tree_rows) check(cudaMemcpyAsync(l.tree, tree_h.data(), tree_h.size() * 4, cudaMemcpyHostToDevice, l.st));
-            embed_rows(c.embd, c.embd_scale, c.embd_offset, l.tokens, n, E, g.rms_eps, l.h, l.st);
+            if (image) check(cudaMemcpyAsync(l.h, image, (size_t) n * E * 4, cudaMemcpyHostToDevice, l.st));
+            else embed_rows(c.embd, c.embd_scale, c.embd_offset, l.tokens, n, E, g.rms_eps, l.h, l.st);
             residual_norm_quant(l.h, nullptr, nullptr, 0.f, c.layers[0].attn_norm, g.rms_eps, n, E, l.act_e, l.st);
             mark(l, kEmbed);
         });
@@ -700,6 +702,30 @@ public:
             if (r.progress) r.progress(i + n);
             if (r.stop && r.stop()) break;
         }
+        return {};
+    } catch (const std::exception& e) {
+        return {Status::Error, e.what()};
+    }
+
+    // ---- pictures: the encoder's rows on the first card (--vision), or rows from outside (--vision-external)
+    Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid& grid) override try {
+        if (!m.encoder.staged()) return {Status::Refused, "start muse_glimmer with --vision to encode pictures"};
+        check(cudaSetDevice(a.c->id));
+        grid = {};
+        std::string err;
+        if (!m.encoder.encode(data, bytes, rows, n_rows, err)) return {Status::Error, "muse_glimmer: " + err};
+        return {};
+    } catch (const std::exception& e) {
+        return {Status::Error, e.what()};
+    }
+    void images_done() override { m.encoder.release(); }
+    // A picture's rows at positions pos..: the token there is <|patch|>, the rows the embeddings, a prompt chunk at a time.
+    Result prefill_embeddings(const float* rows, int n, int64_t pos, model::ImageGrid) override try {
+        if (!rows || n < 1) return {Status::Refused, "muse_glimmer: no picture rows"};
+        const std::vector<int32_t> pads((size_t) n, g.image_token);
+        if (Result z = begin(pads.data(), n, pos); !z.ok()) return z;
+        tap_from = pos + n - g.draft.window;
+        for (int i = 0; i < n; i += kChunk) forward(pads.data() + i, std::min(kChunk, n - i), false, nullptr, rows + (size_t) i * E);
         return {};
     } catch (const std::exception& e) {
         return {Status::Error, e.what()};

@@ -1,6 +1,7 @@
 """Tests for checkpoint_muse_glimmer.py (convert.py --checkpoint DIR on a muse_glimmer checkpoint) on a tiny synthetic
 checkpoint shaped as Meta's INT4 release: two layers (a sliding-window one, a full-attention one), every projection as
-packed 4-bit codes with an fp16 scale and offset per 256 weights, BF16 norms, the quantization spec and tokenizer files;
+packed 4-bit codes with an fp16 scale and offset per 256 weights, BF16 norms, the quantization spec and tokenizer files,
+and a four-layer vision tower quantized as the release's (int4_affine and int8_symmetric per 32 weights);
 and with --drafter on a tiny DFlash 2 assistant of two layers shaped as the release's.
 
     python3 tools/convert/test_checkpoint_muse_glimmer.py
@@ -19,6 +20,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))
 import checkpoint as C  # noqa: E402
 import checkpoint_muse_glimmer as M  # noqa: E402
+from gguf_reader import GGUFFile  # noqa: E402
 from model_file import ModelFile  # noqa: E402
 from test_checkpoint import write_safetensors  # noqa: E402
 
@@ -32,6 +34,11 @@ PROJECTIONS = (("self_attn.q_proj", QD, E), ("self_attn.gate_proj", QD, E), ("se
                ("self_attn.v_proj", NKV * HD, E), ("self_attn.o_proj", E, QD), ("mlp.gate_proj", F, E),
                ("mlp.up_proj", F, E), ("mlp.down_proj", E, F))
 NORMS = ("input_layernorm", "post_attention_layernorm", "pre_feedforward_layernorm", "post_feedforward_layernorm")
+VH, VFFN, VL, VHEADS, VP, PATCH, MERGE, SIDE = 64, 128, 4, 2, 96, 14, 2, 2
+VT = "model.vision_tower."
+INT4 = (("attn.q_proj", VH, VH), ("attn.k_proj", VH, VH), ("attn.proj", VH, VH), ("mlp.fc1", VFFN, VH))
+INT8 = (("attn.v_proj", VH, VH), ("mlp.fc2", VH, VFFN))
+VISION_TYPES = ["window_attention"] * 3 + ["full_attention"]
 
 
 def spec(group=256, kv_layers=(1,)):
@@ -41,14 +48,61 @@ def spec(group=256, kv_layers=(1,)):
             "kv_cache": {"format": "fractional_q4", "bits": 4, "group_size": 32, "layer_indices": list(kv_layers)}}
 
 
-def config(rope=(500000.0, 0)):
+def config(rope=(500000.0, 0), vision_types=VISION_TYPES):
     text = {"hidden_size": E, "intermediate_size": F, "vocab_size": V, "num_attention_heads": NH, "num_key_value_heads": NKV,
             "head_dim": HD, "num_hidden_layers": LAYERS, "hidden_activation": "silu", "attention_bias": False,
             "layer_types": TYPES, "layer_rope_theta": list(rope), "rope_parameters": {"rope_theta": 500000.0, "rope_type": "default"},
             "max_position_embeddings": 4096, "rms_norm_eps": 1e-5, "post_norm_eps": 1e-8, "qk_scale_factor": 3.87,
             "sliding_window": 64, "output_multiplier": 0.25, "final_logit_softcapping": 20.0, "eos_token_id": 17,
             "bos_token_id": 16}
-    return {"model_type": "muse_glimmer", "text_config": text}
+    vision = {"model_type": "muse_glimmer_vision", "hidden_act": "gelu", "hidden_size": VH, "intermediate_size": VFFN,
+              "layer_norm_eps": 1e-5, "layer_types": list(vision_types), "merge_size": MERGE, "num_attention_heads": VHEADS,
+              "num_hidden_layers": VL, "patch_size": PATCH, "patch_temporal": 2, "pos_emb_height": SIDE,
+              "pos_emb_width": SIDE, "rope_parameters": {"rope_theta": 10000.0, "rope_type": "default"},
+              "use_ij_pos_encoding": True, "video_compression_ratio": 4}
+    return {"model_type": "muse_glimmer", "text_config": text, "vision_config": vision, "projector_hidden_act": "gelu",
+            "projector_hidden_size": VP}
+
+
+def bf16_bits(x: np.ndarray) -> np.ndarray:
+    """float32 -> bfloat16 bits, round to nearest even (torch's .to(torch.bfloat16) for finite values)."""
+    u = np.ascontiguousarray(x, np.float32).view(np.uint32).astype(np.uint64)
+    return ((u + 0x7FFF + ((u >> 16) & 1)) >> 16).astype(np.uint16)
+
+
+def release_int4(codes, scale, low):
+    """packed_quant_config.json's int4_affine dequant before the bf16 rounding: q * scale + min, fp32."""
+    rows, cols = codes.shape
+    return (codes.astype(np.float32).reshape(rows, cols // 32, 32) * scale.astype(np.float32)[..., None]
+            + low.astype(np.float32)[..., None]).reshape(rows, cols)
+
+
+def release_int8(weight, scale):
+    rows, cols = weight.shape
+    return (weight.astype(np.float32).reshape(rows, cols // 32, 32) * scale.astype(np.float32)[..., None]).reshape(rows, cols)
+
+
+def ggml_q4_1(raw: bytes, rows: int, cols: int) -> np.ndarray:
+    """ggml's dequantize_row_q4_1 over block_q4_1 {half d; half m; uint8 qs[16]}: y[j] = (qs[j] & 15) * d + m,
+    y[j + 16] = (qs[j] >> 4) * d + m."""
+    b = np.frombuffer(raw, np.uint8).reshape(rows, cols // 32, 20)
+    d = b[..., 0:2].copy().view("<f2")[..., 0].astype(np.float32)
+    m = b[..., 2:4].copy().view("<f2")[..., 0].astype(np.float32)
+    q = np.concatenate([b[..., 4:] & 15, b[..., 4:] >> 4], -1).astype(np.float32)
+    return (q * d[..., None] + m[..., None]).reshape(rows, cols)
+
+
+def ggml_q8_0(raw: bytes, rows: int, cols: int) -> np.ndarray:
+    """ggml's dequantize_row_q8_0 over block_q8_0 {half d; int8 qs[32]}: y[j] = qs[j] * d."""
+    b = np.frombuffer(raw, np.uint8).reshape(rows, cols // 32, 34)
+    d = b[..., 0:2].copy().view("<f2")[..., 0].astype(np.float32)
+    return (b[..., 2:].copy().view(np.int8).astype(np.float32) * d[..., None]).reshape(rows, cols)
+
+
+def interleaved(x: np.ndarray, heads: int) -> np.ndarray:
+    """llama.cpp's _unpermute_for_rope: rows of each head from half-split order (x0..x47, y0..y47) to pairs."""
+    rows = x.shape[0]
+    return x.reshape(heads, 2, rows // heads // 2, *x.shape[1:]).swapaxes(1, 2).reshape(x.shape)
 
 
 class Fixture:
@@ -66,10 +120,13 @@ class Fixture:
             for name in NORMS:
                 self.bf16(p + name + ".weight")
         self.bf16(LM + "norm.weight")
+        self.vision()
         names = list(self.tens)
         write_safetensors(d / "model-00001-of-00002.safetensors", {k: self.tens[k] for k in names[:len(names) // 2]})
         write_safetensors(d / "model-00002-of-00002.safetensors", {k: self.tens[k] for k in names[len(names) // 2:]})
         (d / "config.json").write_text(json.dumps(config()))
+        (d / "processor_config.json").write_text(json.dumps({"image_processor": {
+            "image_mean": [0.25, 0.5, 0.75], "image_std": [0.5, 0.125, 0.5], "merge_size": MERGE, "patch_size": PATCH}}))
         (d / "qat_quantization_spec.json").write_text(json.dumps(spec()))
         (d / "generation_config.json").write_text(json.dumps({"temperature": 1.0, "top_p": 0.95, "top_k": 64, "eos_token_id": [17, 19]}))
         (d / "README.md").write_text("---\nlicense: other\n---\n# card\n")
@@ -95,6 +152,44 @@ class Fixture:
         x = (self.rng.integers(-64, 64, size=(E,)) / 64).astype(np.float32)
         self.norm[name] = x
         self.tens[name] = ("BF16", (E,), (x.view(np.uint32) >> 16).astype("<u2").tobytes())
+
+    def vision(self):
+        """The vision tower as the release stores it, with fp16 scales and minimums of every sign and size."""
+        self.vq = {}
+        for l in range(VL):
+            p = f"{VT}layers.{l}."
+            for name, rows, cols in INT4:
+                codes = self.rng.integers(0, 16, size=(rows, cols), dtype=np.uint8)
+                scale = self.rng.uniform(1e-4, 0.05, size=(rows, cols // 32)).astype("<f2")
+                low = self.rng.uniform(-0.4, 0.1, size=(rows, cols // 32)).astype("<f2")
+                self.vq[p + name] = (codes, scale, low)
+                self.tens[p + name + ".weight_packed"] = ("U8", (rows, cols // 2), (codes[:, 0::2] | (codes[:, 1::2] << 4)).tobytes())
+                self.tens[p + name + ".weight_scale"] = ("F16", scale.shape, scale.tobytes())
+                self.tens[p + name + ".weight_min"] = ("F16", low.shape, low.tobytes())
+                self.vbf16(p + name + ".bias", (rows,))
+            for name, rows, cols in INT8:
+                weight = self.rng.integers(-127, 128, size=(rows, cols), dtype=np.int8)
+                scale = self.rng.uniform(1e-4, 0.01, size=(rows, cols // 32)).astype("<f2")
+                self.vq[p + name] = (weight, scale)
+                self.tens[p + name + ".weight"] = ("I8", (rows, cols), weight.tobytes())
+                self.tens[p + name + ".weight_scale"] = ("F16", scale.shape, scale.tobytes())
+                self.vbf16(p + name + ".bias", (rows,))
+            for name in ("norm1", "norm2"):
+                self.vbf16(p + name + ".weight", (VH,))
+                self.vbf16(p + name + ".bias", (VH,))
+        for name in ("ln_pre", "ln_post"):
+            self.vbf16(VT + name + ".weight", (VH,))
+            self.vbf16(VT + name + ".bias", (VH,))
+        self.vbf16(VT + "patch_embedder.patch_embedding.weight", (VH, 2 * 3 * PATCH * PATCH))
+        self.vbf16(VT + "patch_embedder.position_embedding_table.weight", (SIDE * SIDE, VH))
+        self.vbf16("model.vision_adapter.fc1.weight", (VP, VH * MERGE * MERGE))
+        self.vbf16("model.vision_adapter.fc2.weight", (VP, VP))
+        self.vbf16("model.vision_projection.weight", (E, VP))
+
+    def vbf16(self, name, shape):
+        x = (self.rng.integers(-64, 64, size=shape) / 64).astype(np.float32)
+        self.norm[name] = x
+        self.tens[name] = ("BF16", shape, (x.view(np.uint32) >> 16).astype("<u2").tobytes())
 
 
 def share_codes(raw: bytes, rows: int, cols: int) -> np.ndarray:
@@ -284,8 +379,99 @@ class ConvertTest(unittest.TestCase):
             for word, (row, col) in enumerate(((g, 8 * t), (g + 8, 8 * t), (g, 32 + 8 * t), (g + 8, 32 + 8 * t))):
                 self.assertEqual(int(w[0, 0, lane, word]), int(packed[row, col // 2:col // 2 + 4].view("<u4")[0]))
 
+    def vision(self):
+        """The pack's vision/mmproj section parsed, its tensors by name, and a tensor's bytes."""
+        cls = type(self)
+        if "_vision" not in cls.__dict__:
+            p = Path(cls.tmp.name) / "mmproj.gguf"
+            p.write_bytes(cls.mf.read("vision/mmproj"))
+            g = GGUFFile(p)
+            cls._vision = (g, {t.name: t for t in g.tensors}, p.read_bytes())
+        return cls._vision
+
+    def vtensor(self, name, type_name, shape):
+        g, ts, data = self.vision()
+        t = ts[name]
+        self.assertEqual((t.type_name, t.shape), (type_name, shape), name)
+        return data[g.data_start + t.offset:g.data_start + t.offset + t.expected_bytes()]
+
+    def test_a_q4_1_or_q8_0_block_is_the_release_formula_bit_for_bit(self):
+        # scales and minimums over every finite fp16 (subnormals, both signs, the largest), codes at both ends: q * d
+        # is exact in fp32 (15 and 19 significant bits), so ggml's dequant and the release's agree before the rounding
+        rng = np.random.default_rng(5)
+        rows, cols = 16, 256
+        codes = rng.integers(0, 16, size=(rows, cols), dtype=np.uint8)
+        codes[0], codes[1] = 0, 15
+        scale = rng.integers(0, 0x7C00, size=(rows, cols // 32), dtype=np.uint16).view("<f2")
+        low = (rng.integers(0, 0x7C00, size=(rows, cols // 32), dtype=np.uint16) |
+               (rng.integers(0, 2, size=(rows, cols // 32), dtype=np.uint16) << 15)).view("<f2")
+        got = ggml_q4_1(M.q4_1(codes[:, 0::2] | (codes[:, 1::2] << 4), scale, low).tobytes(), rows, cols)
+        want = release_int4(codes, scale, low)
+        np.testing.assert_array_equal(got, want)
+        np.testing.assert_array_equal(bf16_bits(got), bf16_bits(want))
+        weight = rng.integers(-127, 128, size=(rows, cols), dtype=np.int8)
+        weight[0], weight[1] = -127, 127
+        got = ggml_q8_0(M.q8_0(weight, scale).tobytes(), rows, cols)
+        want = release_int8(weight, scale)
+        np.testing.assert_array_equal(got, want)
+        np.testing.assert_array_equal(bf16_bits(got), bf16_bits(want))
+
+    def test_the_vision_section_is_llama_cpps_clip_gguf(self):
+        g, ts, _ = self.vision()
+        kv = g.metadata
+        self.assertEqual((kv["general.architecture"], kv["general.type"], kv["clip.vision.projector_type"]),
+                         ("clip", "mmproj", "muse-glimmer-1.5"))
+        self.assertTrue(kv["clip.has_vision_encoder"])
+        self.assertEqual([kv["clip.vision." + k] for k in ("projection_dim", "image_size", "patch_size", "embedding_length",
+                                                            "feed_forward_length", "block_count", "attention.head_count",
+                                                            "spatial_merge_size")],
+                         [E, SIDE * PATCH * MERGE, PATCH, VH, VFFN, VL, VHEADS, MERGE])
+        self.assertEqual((kv["clip.vision.image_mean"], kv["clip.vision.image_std"]), ([0.25, 0.5, 0.75], [0.5, 0.125, 0.5]))
+        self.assertAlmostEqual(kv["clip.vision.attention.layer_norm_epsilon"], 1e-5)
+        want = {"v.patch_embd.weight", "v.patch_embd.weight.1", "v.position_embd.weight", "v.pre_ln.weight", "v.pre_ln.bias",
+                "v.post_ln.weight", "v.post_ln.bias", "mm.0.weight", "mm.1.weight", "mm.2.weight"}
+        for l in range(VL):
+            for t in ("ln1", "ln2", "attn_q", "attn_k", "attn_v", "attn_out", "ffn_up", "ffn_down"):
+                want |= {f"v.blk.{l}.{t}.weight", f"v.blk.{l}.{t}.bias"}
+        self.assertEqual(set(ts), want)
+        self.assertEqual(self.meta["vision"]["projector"], "muse-glimmer-1.5")
+
+    def test_the_vision_tensors_keep_the_release_bits(self):
+        fx = self.fx
+
+        def f32(name, src, shape):
+            np.testing.assert_array_equal(np.frombuffer(self.vtensor(name, "F32", shape), "<f4").reshape(src.shape), src, name)
+
+        for l in range(VL):
+            p, b = f"{VT}layers.{l}.", f"v.blk.{l}."
+            for (name, rows, cols), g in zip(INT4, ("attn_q", "attn_k", "attn_out", "ffn_up")):
+                want, bias = release_int4(*fx.vq[p + name]), fx.norm[p + name + ".bias"]
+                if g in ("attn_q", "attn_k"):
+                    want, bias = interleaved(want, VHEADS), interleaved(bias, VHEADS)
+                got = ggml_q4_1(self.vtensor(b + g + ".weight", "Q4_1", [cols, rows]), rows, cols)
+                np.testing.assert_array_equal(bf16_bits(got), bf16_bits(want), b + g)
+                f32(b + g + ".bias", bias, [rows])
+            for (name, rows, cols), g in zip(INT8, ("attn_v", "ffn_down")):
+                got = ggml_q8_0(self.vtensor(b + g + ".weight", "Q8_0", [cols, rows]), rows, cols)
+                np.testing.assert_array_equal(bf16_bits(got), bf16_bits(release_int8(*fx.vq[p + name])), b + g)
+                f32(b + g + ".bias", fx.norm[p + name + ".bias"], [rows])
+            for g, src in (("ln1", "norm1"), ("ln2", "norm2")):
+                for s in ("weight", "bias"):
+                    f32(f"{b}{g}.{s}", fx.norm[f"{p}{src}.{s}"], [VH])
+        for g, src in (("pre_ln", "ln_pre"), ("post_ln", "ln_post")):
+            for s in ("weight", "bias"):
+                f32(f"v.{g}.{s}", fx.norm[f"{VT}{src}.{s}"], [VH])
+        pe = fx.norm[VT + "patch_embedder.patch_embedding.weight"].reshape(VH, 2, 3, PATCH, PATCH)
+        f32("v.patch_embd.weight", pe[:, 0], [PATCH, PATCH, 3, VH])
+        f32("v.patch_embd.weight.1", pe[:, 1], [PATCH, PATCH, 3, VH])
+        f32("v.position_embd.weight", fx.norm[VT + "patch_embedder.position_embedding_table.weight"], [VH, SIDE * SIDE])
+        for i, (src, rows, cols) in enumerate((("model.vision_adapter.fc1.weight", VP, VH * MERGE * MERGE),
+                                               ("model.vision_adapter.fc2.weight", VP, VP),
+                                               ("model.vision_projection.weight", E, VP))):
+            self.assertEqual(self.vtensor(f"mm.{i}.weight", "BF16", [cols, rows]), fx.tens[src][2])
+
     def test_another_recipe_is_refused(self):
-        for change in ("weights", "kv_layers", "rope"):
+        for change in ("weights", "kv_layers", "rope", "vision"):
             with tempfile.TemporaryDirectory() as tmp:
                 d = Path(tmp) / "ckpt"
                 d.mkdir()
@@ -295,8 +481,10 @@ class ConvertTest(unittest.TestCase):
                     (d / "qat_quantization_spec.json").write_text(json.dumps(spec(group=128)))
                 elif change == "kv_layers":
                     (d / "qat_quantization_spec.json").write_text(json.dumps(spec(kv_layers=(0,))))
-                else:
+                elif change == "rope":
                     (d / "config.json").write_text(json.dumps(config(rope=(500000.0, 500000.0))))
+                else:
+                    (d / "config.json").write_text(json.dumps(config(vision_types=["window_attention"] * VL)))
                 r = convert(d, Path(tmp) / "out.granite")
                 self.assertNotEqual(r.returncode, 0, change)
                 self.assertFalse((Path(tmp) / "out.granite").exists(), change)

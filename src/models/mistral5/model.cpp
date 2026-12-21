@@ -291,14 +291,25 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     }
     staged_ = {};
     check(cudaSetDevice(cards[0].id));
-    if (req.vision) {
-        if (!g.vision || !req.mmproj.empty()) return fail("vision requires the embedded Pixtral encoder");
-        struct File {
-            int fd;
-            ~File(){ if(fd>=0) platform::close_fd(fd); }
-        } f{platform::open_fd_utf8(path)};
-        if (f.fd<0 || !encoder.stage(pack_,f.fd,err)) return fail("vision: "+err);
-        log::info("granite mistral5","Pixtral: %zu MiB pinned, up to %zu MiB scratch",encoder.weights_bytes()>>20,encoder.region_bytes()>>20);
+    images_ = req.vision;
+    if (req.vision && !g.vision && !image_tokens(pack_, err)) return fail(err);
+    if (req.vision_encoder) {
+        if (!req.mmproj.empty()) {
+            if (!encoder.stage(req.mmproj, (int) E, err)) return fail("--mmproj " + req.mmproj + ": " + err);
+        } else {
+            if (!g.vision)
+                return fail("--vision: the pack carries no image encoder (mistral5.vision.*); --mmproj FILE gives one");
+            struct File {
+                int fd;
+                ~File(){ if(fd>=0) platform::close_fd(fd); }
+            } f{platform::open_fd_utf8(path)};
+            if (f.fd < 0) return fail("--vision: cannot open " + path);
+            if (!encoder.stage(pack_, f.fd, err)) return fail("--vision: " + err);
+        }
+        log::info("granite mistral5", "Pixtral from %s: %zu MiB pinned, up to %zu MiB scratch",
+                  req.mmproj.empty() ? "the pack" : req.mmproj.c_str(), encoder.weights_bytes() >> 20, encoder.region_bytes() >> 20);
+    } else if (req.vision) {
+        log::info("granite mistral5", "--vision-external: image rows come from outside, no encoder staged");
     }
     // Size placement from the space left by the actual session, including both caches and the prompt scratch.
     sessions.push_back(make_session(*this));

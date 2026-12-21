@@ -557,9 +557,11 @@ def build_parser() -> argparse.ArgumentParser:
                          "every model that takes it, a model entry that model's own; a list gives a flag several "
                          "values; the command line wins over it, for every model")
     ap.add_argument("--vision", nargs="?", const="", default="off", type=vision_setting, metavar="MODE|GPU",
-                    help="image input: off (default), dynamic (inside the engine: it borrows expert-cache slots "
-                         "on the main GPU while it reads an image, no standing VRAM), cpu (no VRAM, slow) or a "
-                         "GPU number, as nvidia-smi numbers them: the encoder sidecar, always on that card")
+                    help="image input: off (default), dynamic (the model's own encoder inside the engine, every model; "
+                         "Inkling 2 borrows expert-cache slots on the main GPU while it reads an image, the others keep "
+                         "a region on it), cpu (no VRAM, slow) or a GPU number, as nvidia-smi numbers them: the "
+                         "granite-vision sidecar, always on that card, for Qwen4. A mode the model cannot take stops "
+                         "the start")
     ap.add_argument("--image-url-host", action="append", default=[], metavar="HOST[:PORT]", type=image_url_host,
                     help="let requests from other machines name http(s) image URLs on exactly this host (repeatable; "
                          "without a port, 80 and 443). A name must resolve to public addresses; an IP address is "
@@ -579,7 +581,7 @@ def build_parser() -> argparse.ArgumentParser:
                          "them in turn and the last one repeats")
     ap.add_argument("--port", type=int, default=8080, help="the TCP port to listen on (default 8080)")
     ap.add_argument("--gpu", help="the GPUs to use, as nvidia-smi numbers them: exactly these, the first is the main "
-                                  "card and the engine gives the rest their roles (\"0,1\"); auto = every Blackwell "
+                                  "card and the engine gives the rest their roles (\"0,1\"); auto = every sm_86 "
                                   "card, the fastest as main (default: GPU 0 alone)")
     ap.add_argument("--tokenizer", default=str(ROOT / "pack/full/tokenizer"),
                     help="tokenizer directory for the mock engine (a byte tokenizer if absent)")

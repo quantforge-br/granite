@@ -30,6 +30,7 @@ struct Geometry {
     int64_t context_length = 0;
     float rms_eps = 1e-5f, post_eps = 1e-8f, qk_scale = 1.f, rope_base = 0.f;
     float output_mult = 1.f, softcap = 0.f;
+    int image_token = -1;        ///< <|patch|>: the token a picture's rows stand in for (-1: the vocabulary has none)
     std::vector<bool> sliding;   ///< per layer: a sliding window with rotary positions; else every position, none
     DraftGeometry draft;
 
@@ -53,6 +54,7 @@ struct Pack {
     core::ModelFile file;
     Geometry geo;
     std::map<std::string, TensorRef> tensors;
+    core::FileRange vision;   ///< the vision/mmproj section: the image encoder's projector (empty: the pack has none)
 
     const TensorRef* find(const std::string& n) const {
         auto it = tensors.find(n);

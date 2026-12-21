@@ -1,8 +1,9 @@
 # Qwen4-35B-A3B
 
 Qwen's Qwen4-35B-A3B (architecture id `qwen4exp`), built with `-DGRANITE_MODELS=qwen4exp` or `all`
-([building](../building.md#models-in-the-build)). It is experimental: one card or two in tensor parallel, the pack's
-DFlash 2 drafter on the first card, the prompt read in chunks of 2,048 rows. What granite supports: [models](index.md).
+([building](../building.md#models-in-the-build)). One card or two in tensor parallel, the pack's DFlash 2 drafter on the
+first card, the prompt read in chunks of 2,048 rows. The maintained pack is the [GSQ-RCO IQ3_S](#gsq-rco-iq3_s) hybrid;
+the NVFP4 and GPTQ packs below still load. What granite supports: [models](index.md).
 
 ## Pack
 
@@ -19,15 +20,15 @@ One file, `Qwen4-35B-A3B-NVFP4.granite` (34.4 GB), Basalt's `Qwen4-35B-A3B-NVFP4
 | `hc_fp8` | 0.3 | hyper-connection low-rank matrices, E4M3 with BF16 row scales |
 | `dense` | 0.1 | norms, gates, router and small matrices, BF16 and F32 |
 | `dflash2`, `mtp/*` | 0.8 | the DFlash 2 drafter ([drafting](#drafting)) and the MTP drafter (not run) |
-| `vision/*` | 0.9 | vision encoder for the CPU sidecar |
+| `vision/*` | 0.9 | vision encoder (Qwen3-VL tower and merger) for the engine or the sidecar |
 
 `tools/convert/gptq_pack.py --pack IN.granite --checkpoint DIR --out OUT.granite` writes the pack again with the routed
 experts and the output head of a GPTQ checkpoint (int4, symmetric, group 32, no act-order): the experts as Q4_0, each
 group's codes and fp16 scale moved into a block unchanged, at NVFP4's size; the head as `head_i4` (0.27 GiB) in place of
 `head_i8`, the same codes and scales with its rows in blocks of 32. Both are the checkpoint's values exactly. Every
-other section is copied byte for byte. This is the pack to run, written from the AutoRound checkpoint
-`Qwen4-35B-A3B-AutoRound-W4G32-SM86-Fast`: against that checkpoint served by vLLM, the NVFP4 experts read Danish prose
-about 1.9% worse in perplexity, the GPTQ pack within noise in English, Danish and code.
+other section is copied byte for byte. Written from the AutoRound checkpoint `Qwen4-35B-A3B-AutoRound-W4G32-SM86-Fast`
+and compared with that checkpoint served by vLLM, the NVFP4 experts read Danish prose about 1.9% worse in perplexity,
+the GPTQ pack within noise in English, Danish and code.
 
 ### GSQ-RCO IQ3_S
 
@@ -78,9 +79,9 @@ and checks it against the SHA-256 in the file's table.
 
 40 layers: 30 Gated DeltaNet layers and 10 sparse-attention (QSA) layers, each QSA layer's lightning indexer picking the
 blocks of the int8 cache a query reads. Four hyper-connection streams carry the residual; a layer reads them through a
-low-rank mix and writes back with a gate. Every layer adds a per-layer n-gram embedding: sixteen rows of the table,
-hashed from the token and its two predecessors. 256 routed experts, top 8, and a gated shared expert; vocabulary
-248,320.
+low-rank mix and writes back with a gate. Layer 1 adds an n-gram embedding: sixteen rows of the table (eight for the
+bigram, eight for the trigram), hashed from the token and its two predecessors. 256 routed experts, top 8, and a gated
+shared expert; vocabulary 248,320.
 
 ## Memory
 
@@ -88,7 +89,7 @@ The following sizes refer to the NVFP4 and GPTQ packs. For the mixed IQ pack, se
 [GSQ-RCO IQ3_S](#gsq-rco-iq3_s).
 
 The weights take 19.4 GiB of the card. The n-gram table stays in RAM (10.7 GiB, page-locked), read by the card through
-its mapping, 16 rows a token a layer. `--max-context` defaults to 8,192. With the int4 head an RTX 3090 that drives no
+its mapping, 16 rows a token. `--max-context` defaults to 8,192. With the int4 head an RTX 3090 that drives no
 display holds 262,144 tokens with `--spec 0`, and one that drives a desktop 253,952. With `head_i8`
 (0.2 GiB more) the full context needs 70 MiB more than an RTX 3090 leaves. The drafter takes 0.5 GiB of weights and its
 session's rings and scratch on the first card. The loader sizes the [prompt path](#prompts) for the number of
@@ -97,7 +98,7 @@ cards, context and drafter and reports the reservation separately for each devic
 ## Sparse KV offload
 
 The default `--kv int8` keeps K and V on the GPU. With `--kv basinkv` each GPU keeps a prefix of up to
-65,536 tokens per sparse layer and backs the rest with pinned RAM. Granite's native CUDA implementation
+65,536 tokens (at most half the context) per sparse layer and backs the rest with pinned RAM. Granite's native CUDA implementation
 of [BasinKV](https://github.com/zellige-ai/basinkv) preserves the INT8 rows, FP16 scales, QSA selections
 and attention order. Both modes use the same pack. No disk paging or Python extension is involved.
 
@@ -116,7 +117,8 @@ of a suffix page invalidates its slot, including after a speculative rejection.
 
 The index and recurrent state stay on device. The n-gram table can use freed VRAM, so check the
 load log for its actual split. PCIe transfers can reduce throughput for long prefixes. Session
-creation fails if the history cannot be pinned.
+creation fails if the history does not fit in RAM beside `--ram-reserve-mib` or cannot be pinned.
+`--kv basinkv` exists for this architecture only.
 
 ## Two cards
 
@@ -217,12 +219,14 @@ so markup quoted in a message stays text.
 
 ## Images
 
-Use `granite serve --model PACK --vision cpu` with `granite-vision` beside the engine.
-The sidecar reads the embedded projector. Send an OpenAI `image_url` content part with a
-base64 PNG or JPEG data URL. The prompt workspace must fit on both cards.
+The pack's projector (`vision/mmproj`, a `qwen3vl_merger` GGUF) runs in one of two places, with the same rows bit for
+bit. `--vision dynamic` runs it in the engine (`--vision`): its weights wait in page-locked RAM, and each request's
+pictures take a 1.5 GiB region of the main card, kept free at start from the n-gram table's VRAM share, and give it back.
+`--vision cpu` or a GPU number runs it in the `granite-vision` sidecar (`--vision-external`). `--mmproj FILE` gives the
+engine another file of the same projector type; another type stops the start. Send an OpenAI `image_url` content part
+with a base64 PNG or JPEG data URL. The prompt workspace must fit on both cards.
 The target replaces image pad embeddings with projected rows and applies interleaved
 rotary positions to the attention and sparse indexer. The n-gram history keeps pad IDs.
-The in-engine `dynamic` encoder is unavailable for this architecture.
 
 ## Limits
 

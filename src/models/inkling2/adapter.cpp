@@ -48,6 +48,7 @@ public:
     PreTokenizer pretokenizer() const override { return {"inkling2", pretok_inkling2, kIgnoreMerges}; }
     int max_expert_cards() const override { return 1; }   // a second card: tensor parallelism (model.cpp plan_cards)
     const char* model_name() const override { return "Inkling-2-Mini"; }
+    ImageInput image_input() const override { return {true, true, true}; }
     const char* community_quant() const override { return "NVFP4"; }   // the pack's NVFP4 experts, Q8_0 dense
 
     // --kv: the attention caches as fp16 (the default), fp8, or int8; --spec, --drafter, --draft-log: the drafter's

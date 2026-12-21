@@ -2,11 +2,12 @@
 
 Meta's Muse Glimmer 1.5 30B INT4 (architecture id `muse_glimmer`), built with `-DGRANITE_MODELS=muse_glimmer` or `all`
 ([building](../building.md#models-in-the-build)). It runs on two alike cards in tensor parallel, always, with the pack's
-DFlash 2 drafter on the first card. Text only. What granite supports: [models](index.md).
+DFlash 2 drafter on the first card. It reads pictures with the release's vision tower. What granite supports:
+[models](index.md).
 
 ## Pack
 
-One file, `Muse-Glimmer-1.5-30B-INT4.granite` (15.0 GiB), built from the release's directory and its assistant's:
+One file, `Muse-Glimmer-1.5-30B-INT4.granite` (16.6 GiB), built from the release's directory and its assistant's:
 
 ```sh
 python3 tools/convert/convert.py --checkpoint Muse-Glimmer-1.5-30B-INT4 \
@@ -24,11 +25,14 @@ read them:
 | output head | two shares, half of the vocabulary each |
 | token embedding | 4-bit codes row by row with their group scales and offsets, on both cards |
 | norms | F32 |
-| `dflash2.*` | the drafter ([drafting](#drafting)), with `--drafter` |
+| `dflash2.*` | the drafter ([drafting](#drafting)), with the converter's `--drafter` |
 | `tokenizer/*` | the release's tokenizer and chat template |
+| `vision/mmproj` | the vision tower as llama.cpp's clip GGUF (projector `muse-glimmer-1.5`): its 4-bit weights as Q4_1 and its int8 weights as Q8_0, the same bits; adapter and projection BF16; vectors, the position table and the patch embedding F32 ([images](#images)) |
 
-`--drafter DIR` is the assistant checkpoint's directory. Without it the pack is 13.4 GiB and the engine drafts from the
-prompt only ([drafting](#drafting)).
+The converter's `--drafter DIR` is the assistant checkpoint's directory. Without it the pack is 15.0 GiB and the engine
+drafts from the prompt only ([drafting](#drafting)). The engine takes no `--drafter`: the drafter comes from the pack.
+A pack written before the tower was kept gets it with
+`python3 tools/migrations/muse_glimmer_vision.py PACK RELEASE_DIR OUT`, which copies every other section byte for byte.
 
 ## Architecture
 
@@ -88,7 +92,7 @@ display first. One card is refused.
 A card's own shares take 7.2 GiB and the other card's shares of its stage's layers 3.0 GiB more, copied from that
 card when the pack is read. The drafter takes 1.2 GiB of the first card and 0.5 GiB of the second: its head is the
 model's, a half on each card, and the second card holds half of each layer's MLP.
-`--max-context` defaults to 32,768 and goes up to the model's 1,048,576:
+`--max-context` defaults to 8,192 and goes up to the model's 1,048,576:
 
 | `--max-context` | MiB a card beside the weights |
 | ---: | ---: |
@@ -169,13 +173,13 @@ bin/granite --serve \
   --edit-strength 1.0 --gpu 1,0 --spec 0
 ```
 
-The loader accepts the 52-layer, width-6656 F32 format and ignores auxiliary tensors in the safetensors file. Strength is
-limited to `[0, 2]`. Strength zero leaves edit pointers disabled and is the baseline control. The source pack remains
+The loader accepts the 52-layer, width-6656 F32 format and ignores auxiliary tensors in the safetensors file. Without
+`--edit-strength` the file's own gains apply; a given strength replaces every gain and is limited to `[0, 2]`. Strength
+zero leaves edit pointers disabled and is the baseline control. The source pack remains
 reusable and rollback is a command-line or profile change. Record the edit SHA-256 alongside the pack provenance.
 
 For a short comparison, run the same `conv`, `struct` and `prose` fixtures with base, zero, `0.75`, `1.0` and `1.15`,
-`--spec 0`, seed 42 and a 16k prefill. The run used for this implementation is stored under
-`~/.local/state/model-loader/tuning/muse-unc-20261221-final2`.
+`--spec 0`, seed 42 and a 16k prefill.
 
 ## Measured
 
@@ -231,8 +235,20 @@ Teacher-forced against the checkpoint run in exact arithmetic, the engine picks 
 7,474 rows of short replies and 89.4% of 4,151 rows of one long reply, at a mean KL divergence of 0.034 and 0.20. Two
 runs of the reference with different arithmetic differ from each other by as much.
 
+## Images
+
+Enable the tower with `--vision dynamic` (config: `"vision": "dynamic"`); the sidecar modes are refused. It reads
+`vision/mmproj`, or `--mmproj FILE` with another file of the same projector. A pack without the section refuses
+`--vision` unless `--mmproj` names one. A picture is resized with Lanczos, as the release's processor resizes it, to a
+grid of 28-pixel cells under 4,096 tokens, and its rows replace the `<|patch|>` tokens the server writes for it between
+`<|image_start|>` and `<|image_end|>`. The tower's 50 layers run on the first card: weights wait in page-locked RAM
+(1.55 GiB) and stream a layer at a time through BF16 products with an FP32 residual, and an 845 MiB region stays free on
+that card, which leaves the 1,048,576-position context in place. A 640×488 picture (374 rows) takes 0.2 s, a 2875×1500
+one (4,048 rows) 2.9 s. Against the release in FP32 the rows agree to a cosine of 0.992 to 0.9995; the release's own
+BF16 run agrees less (0.977 to 0.998), because a few channels of the last layers reach 2e5. Videos are not read.
+
 ## Limits
 
 - Two cards, one session: one card, or more than one session, is refused.
-- No images or video.
+- No video.
 - The key and value cache has one form, the trained one.

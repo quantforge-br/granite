@@ -551,7 +551,8 @@ public:
         return {};
     } catch(const std::exception& e){return {Status::Error,e.what()};}
     Result prefill_embeddings(const float* image,int n,int64_t p,model::ImageGrid) override try {
-        if(!image||!m.encoder.staged()||n<1||p<0||p>m.ctx_-n)return {Status::Refused,"invalid Pixtral input or context exhausted"};
+        if(!m.images_)return {Status::Refused,"start mistral5 with --vision or --vision-external for images"};
+        if(!image||n<1||p<0||p>m.ctx_-n)return {Status::Refused,"invalid Pixtral input or context exhausted"};
         const int zero=0;
         if(auto z=begin(&zero,1,p);!z.ok())return z;
         tap_from=0;

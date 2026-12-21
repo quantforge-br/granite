@@ -12,7 +12,9 @@ the tool NAME and ` to=user<|message|>` the answer. `<|eom|>` ends a message, th
     </atem:function_calls>
 
 with a string written as it is and any other value as JSON. The template takes `reasoning_effort` as low, medium, high
-or xhigh and has no switch that turns the reasoning off. Text only: the template's picture and video marks are not read.
+or xhigh and has no switch that turns the reasoning off. A picture is the `<|patch|>` the template writes for it, laid
+out as the release's processor lays it out: `<|image_start|>`, one `<|patch|>` per row of the engine's encoder (the
+server expands it), `<|image_end|>`. The template's video mark is not read.
 """
 from __future__ import annotations
 
@@ -27,6 +29,8 @@ from serve.models import Dialect
 BOS, END = "<|begin_of_text|>", "<|end_of_text|>"
 START, MESSAGE, EOM, EOT = "<|start|>", "<|message|>", "<|eom|>", "<|eot|>"
 OPENER = START + "assistant"            # opens every message of a reply; the prompt ends with the first one
+PATCH, IMAGE_START, IMAGE_END = "<|patch|>", "<|image_start|>", "<|image_end|>"
+PICTURE = IMAGE_START + PATCH + IMAGE_END   # a picture as the processor writes it, before the server's expansion
 CALLS, CALLS_END = "<atem:function_calls>", "</atem:function_calls>"
 INVOKE, INVOKE_END = "<atem:invoke", "</atem:invoke>"
 PARAM, PARAM_END = "<atem:parameter", "</atem:parameter>"
@@ -275,8 +279,9 @@ class MuseGlimmerTemplate:
             else:
                 calls, n = (m.get("tool_calls") or []) if m.get("role") == "assistant" else [], 0
             out.append(m)
+        # the template escapes `<|` in all text, so each <|patch|> left is a picture's
         return self.inner.render(out, tools=tools, add_generation_prompt=add_generation_prompt, bos_token=BOS,
-                                 strftime_now=_now, **kwargs)
+                                 strftime_now=_now, **kwargs).replace(PATCH, PICTURE)
 
 
 class MuseGlimmer(Dialect):
@@ -285,6 +290,9 @@ class MuseGlimmer(Dialect):
     reasoning_close = EOM + OPENER      # ends the reasoning and opens the message that follows it
     call_newlines = 0
     minimal_effort = True               # minimal is the template's low, not thinking off
+    image_pad = PATCH
+    image_start = IMAGE_START
+    in_engine_vision = True             # the engine's encoder reads the pack's vision/mmproj (or --mmproj)
     # chat_template.jinja: tools, one call a message and several messages a turn, the efforts low to xhigh, a leading
     # system turn, and every assistant message's reasoning kept in the prompt
     caps = {"supports_tool_calls": True, "supports_parallel_tool_calls": True, "supports_reasoning_effort": True,

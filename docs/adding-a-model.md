@@ -1,7 +1,7 @@
 # Adding a model
 
-A model lives in `src/models/<arch>/` and `include/granite/models/<arch>/`. Shared code never names it
-(`tools/check_model_layering.sh` checks this).
+A model lives in `src/models/<arch>/` and `include/granite/models/<arch>/`. Shared code never names it;
+`tools/check_model_layering.sh` checks that shared code includes no model header and links no model library.
 
 ## What a model writes
 
@@ -11,13 +11,15 @@ A model lives in `src/models/<arch>/` and `include/granite/models/<arch>/`. Shar
   A model whose conversations resume from checkpoints lists its running state in `running_state` (device regions, in a fixed
   order, and a host head) and takes the head back in `running_restored`; the shared engine copies it through page-locked blocks
   (`core/checkpoint_transfer.hpp`) and never reads the model's memory itself.
-- A dialect in `serve/models/`: prompt rendering, output parsing, stop texts.
+- A dialect in `serve/models/`: prompt rendering, output parsing, stop texts. `dialect_for` (`serve/models/__init__.py`)
+  maps the architecture id to it.
 
 Registering it is one word: the id in `GRANITE_BUILTIN_MODELS` (`cmake/models.cmake`), which adds it to `-DGRANITE_MODELS`
 ([building](building.md#models-in-the-build)) and to the registration in `src/models/builtin.cpp`. Everything of the model in
-`CMakeLists.txt` (its libraries, kernels, tests and tools) sits under `if(GRANITE_MODEL_<ARCH>)`, so a build without it compiles none of it.
+the build (its libraries, kernels, tests and tools, in `CMakeLists.txt` or in its own `src/models/<arch>/<arch>.cmake`) sits
+under `if(GRANITE_MODEL_<ARCH>)`, so a build without it compiles none of it.
 
-The router then needs one config entry. Nothing in the server names a model.
+The router then needs one config entry. Nothing in the server outside `serve/models/` names a model.
 
 ## Fixtures, flags and loading
 
@@ -39,5 +41,4 @@ The router then needs one config entry. Nothing in the server names a model.
 - Conversations: `save_cells` and `restore_cells` give the RAM and disk tiers what they need.
 - `--parallel` slots in one pass through the weights: derive the session from `model::BatchSession`, write its hooks and run
   the batch check, see [batched decoding](design/batching.md#adding-batching-to-a-model).
-- A model with its own fast path derives from `serve::Runtime` and `serve::Request`.
 - Kernels: shared kernels stay in `src/kernels/`. Every new kernel gets a parity test and a microbench line.

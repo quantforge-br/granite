@@ -16,7 +16,15 @@ Tune kernels, the placement of weights across both GPUs and host RAM, and specul
 
 Other models and quantizations are outside the maintenance scope, even if the build still includes them. Do not add support for them or constrain a target's fast path to preserve their compatibility unless the operator explicitly expands the scope.
 
-Keep model-specific C++/CUDA code in `src/models/<arch>/` and shared primitives in `src/` and `include/`. The Python server in `serve/` provides the OpenAI and Anthropic APIs.
+Keep model-specific C++/CUDA code in `src/models/<arch>/` and shared infrastructure or header-only device primitives in `src/` and `include/`. The Python server in `serve/` provides the OpenAI and Anthropic APIs.
+
+## Kernel creation and tuning
+
+- **Isolate hot kernels per model.** Place hot `__global__` kernels (GEMV/GEMM, MoE, attention, recurrence, P2P/epilogue fusions) in `src/models/<arch>/kernels/`. Do not add model-specific fast paths to shared monoliths (`iq_kernels.cu`, `native_mmvq.cu`, `moe_mmq.cu`).
+- **Restrict shared kernels to infra and `.cuh` primitives.** `src/kernels/cuda/` holds only model-agnostic infrastructure (`pair_sum`, `sampler`, `logprobs`, cold/drafter helpers). Share low-level math and P2P mechanics as header-only `__device__` functions in `include/granite/kernels/*.cuh` (no `__global__`) so each model inlines and specializes at zero runtime cost.
+- **Specialize for exact geometry and quantization.** Use `constexpr` model dimensions (`n_embd`, `n_ff`, `head_dim`, TP2 halves) and only the maintained pack's weight formats. Tune tiling, register pressure, cache hints, fusions and per-TU `--use_fast_math` per model without constraining any other architecture.
+- **Keep TUs fast and clean.** Split heavy template variants into separate `.cu` files (~1-2 min `nvcc` compile each). Run `tools/check_model_layering.sh` and `tools/check_cu_includes.sh`.
+- **Prove every kernel change.** Require (1) parity test against double-precision CPU reference, window-position invariance and clean `compute-sanitizer`, (2) microbench (µs and achieved GB/s or TFLOP/s vs `sm_86` limits) plus same-session ABBA `granite-bench` at fixed 270 W/GPU reporting `ms/window`, `passes/s` and `tok/s` (prefill gains must not regress decode), and (3) greedy identity (bitwise-neutral) or PPL/KLD comparison (numeric changes).
 
 ## Rules
 

@@ -107,14 +107,12 @@ def read_inputs(path: str) -> ModelInputs:
     return ModelInputs({"name": md.get("general.name"), "gguf_kv": md}, key, files, False)
 
 
-def vision_config(path: str, projector: bool, engine_bin: str, sidecar: bool = True) -> dict:
+def vision_config(path: str, engine_bin: str) -> dict:
     """The vision sidecar's config, which names the model file (the sidecar opens `vision/mmproj` inside it);
-    ValueError names what is missing."""
+    ValueError when the sidecar is missing."""
     engine = Path(engine_bin).resolve()
     side = engine.parent / (VISION_EXE + engine.suffix)   # with the engine's suffix: granite-vision.exe on Windows
-    if not projector:
-        raise ValueError("this model file has no vision projector (vision/mmproj); drop --vision")
-    if sidecar and not side.is_file():
+    if not side.is_file():
         raise ValueError(f"{side} not found (build the vision sidecar), or drop --vision")
     return {"vision_bin": str(side), "model": os.path.abspath(path)}
 
@@ -132,8 +130,10 @@ class ModelSpec:
 
 def model_config(spec: ModelSpec, engine_bin: str) -> dict:
     """The engine settings a model implies; its `engine_words` follow its arguments as given (the engine's parser lets
-    a later flag win), its `vision` adds the sidecar or, "dynamic", the in-engine encoder, which reads the model file's
-    projector or the --mmproj file (ValueError if it cannot be set up)."""
+    a later flag win). Its `vision` adds the model's own encoder inside the engine ("dynamic", every model), which reads
+    the pack's own encoder weights, the model file's projector or the --mmproj file; or, for a model whose projector the
+    sidecar reads, the sidecar ("cpu" or a GPU number) on the model file's projector. ValueError for a mode the model
+    cannot take or an encoder that cannot be set up."""
     path, vision = spec.path, spec.vision
     inputs = read_inputs(path)
     meta = inputs.meta
@@ -147,23 +147,24 @@ def model_config(spec: ModelSpec, engine_bin: str) -> dict:
            "sampling": sampling_defaults(meta),
            "arch": (meta.get("gguf_kv") or {}).get("general.architecture"), "log": str(cdir / "engine.log"),
            "tokenizer": inputs.tokenizer}
-    if vision and dialect_for(cfg["arch"]).in_engine_vision:
-        if vision != "dynamic":
-            raise ValueError(f"this model's images are encoded in the engine: --vision dynamic, not {vision}")
-        if not inputs.projector and flag_value(words, "--mmproj") is None:
-            raise ValueError("this model file has no vision projector (vision/mmproj): --mmproj FILE gives one, or drop --vision")
+    if not vision:
+        return cfg
+    dialect = dialect_for(cfg["arch"])
+    if vision == "dynamic":
+        own = bool(dialect.vision_layers_key and (meta.get("gguf_kv") or {}).get(dialect.vision_layers_key))
+        if not (own or inputs.projector or flag_value(words, "--mmproj") is not None):
+            raise ValueError("this model file has no image encoder (vision/mmproj): --mmproj FILE gives one, or drop --vision")
         args.append("--vision")
         cfg["vision"] = {"mode": "dynamic", "gpu": True}
         return cfg
-    v = vision_config(path, inputs.projector, engine_bin, sidecar=vision != "dynamic") if vision else None
-    if v:
-        v["mode"] = vision
-        v["gpu"] = vision != "cpu"
-        cfg["vision"] = v
-        # dynamic: the engine encodes, opening the projector inside the model file itself; else the sidecar's
-        # embeddings come in with each image
-        if vision == "dynamic" and "--vision" not in args:
-            args.append("--vision")
-        elif vision != "dynamic" and "--vision-external" not in args:
-            args.append("--vision-external")
+    if dialect.in_engine_vision:
+        raise ValueError(f"this model's images are encoded in the engine: --vision dynamic, not {vision}")
+    if not inputs.projector:
+        raise ValueError("this model file has no vision projector (vision/mmproj); drop --vision")
+    v = vision_config(path, engine_bin)
+    v["mode"] = vision
+    v["gpu"] = vision != "cpu"
+    cfg["vision"] = v
+    if "--vision-external" not in args:                 # the sidecar's embeddings come in with each image
+        args.append("--vision-external")
     return cfg

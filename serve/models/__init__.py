@@ -20,7 +20,8 @@ class Dialect:
     image_start = "<|vision_start|>"        # the token an image's pad run follows ("" : every pad is an image row)
     video_pad = ""                          # the prompt token for one row of a video group ("": the model reads no video)
     video_marker = ""                       # what the template writes for a video, replaced by video_text
-    in_engine_vision = False                # the image encoder always lives in the engine (only --vision dynamic)
+    in_engine_vision = False                # granite-vision cannot run its encoder: only --vision dynamic
+    vision_layers_key = ""                  # a meta key that says the pack carries that encoder's own weights (no vision/mmproj)
     effort_turn = ""                        # a trailing turn that states the reasoning effort ("{}" for its text)
     marked_controls: tuple[str, ...] = ()   # control tokens the reply parser reads by id, as the Detokenizer's marks
     thinks_in_blocks = False                # its thinking is a block of its reply: the grammar is told when it is off

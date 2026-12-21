@@ -1,7 +1,8 @@
 # Inkling 2 Mini
 
-Thinking Machines Lab's Inkling 2 Mini (Apache-2.0), the model granite runs: `granite serve PACK`. What granite supports:
-[models](index.md). Rounding and quality: [precision](../precision/inkling2.md).
+Thinking Machines Lab's Inkling 2 Mini (Apache-2.0, architecture id `inkling2`): `granite serve PACK`. granite builds it by
+default; it is outside active maintenance ([AGENTS.md](../../AGENTS.md)). What granite supports: [models](index.md).
+Rounding and quality: [precision](../precision/inkling2.md).
 
 Numbers marked upstream are Basalt's own, measured on Blackwell cards (RTX 5090, RTX 5060 Ti) before the fork, where the
 prompt path ran the NVFP4 experts on FP4 tensor cores; granite runs them through MMQ ([long prompts](#long-prompts)).
@@ -106,7 +107,7 @@ the text model.
   embedding (0.86 GiB) stays in page-locked RAM and the card gathers its rows. Two cards:
   [half of every expert on each](#two-cards).
 - **Context:** `--max-context` from 1,024 to 1,048,576, default 8,192.
-- **Per position:** the 8 full-attention visits keep every position, 32 KiB with `--kv fp16`, 16 KiB with `--kv fp8`, plus the
+- **Per position:** the 8 full-attention visits keep every position, 32 KiB with `--kv fp16`, 16 KiB with `--kv fp8`, 16.5 KiB with `--kv int8`, plus the
   drafter's full layer; the window layers' rings do not grow.
 - **Experts in RAM when the context needs the room:** when the asked context does not fit beside every expert, the least
   routed experts (by the shipped profile `data/profiles/inkling2-24x128.prof`) are planned into page-locked RAM, just enough,

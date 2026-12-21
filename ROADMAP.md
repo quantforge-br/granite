@@ -1,0 +1,151 @@
+# Roadmap
+
+Itens planejados para os modelos do escopo de manutenção ([AGENTS.md](AGENTS.md)): `qwen4exp` (GSQ-RCO IQ3_S),
+`mistral5` (NemoChonk Nano 95B A7B) e `muse_glimmer` (Muse Glimmer 1.5 30B INT4), em 2x RTX 3090 TP2.
+
+## BasinKV em todos os modelos suportados
+
+Objetivo: `--kv basinkv` em todos os modelos mantidos, como implementação CUDA nativa do Granite de
+[BasinKV](https://github.com/zellige-ai/basinkv). Cada GPU mantém um prefixo do KV residente e o resto do histórico em
+RAM pinned. As páginas que a atenção precisa são buscadas por PCIe antes da atenção, sem paginação em disco e sem
+extensão Python.
+
+| Modelo | KV que cresce com o contexto | `--kv` hoje | BasinKV |
+| --- | --- | --- | --- |
+| `qwen4exp` | 10 camadas de sparse attention (QSA, seleção top-k nativa); as 30 Gated DeltaNet têm estado fixo | `int8` (default), `basinkv` | Feito: `src/models/qwen4exp/kernels/basinkv.cu`, [guia](docs/models/qwen4exp.md#sparse-kv-offload) |
+| `mistral5` | camadas de sparse MQA com indexer top-k (`sdsa_attend`, `idx_topk`); as DeltaProduct têm estado fixo | `fp8` (default), `int8` | Pendente |
+| `muse_glimmer` | 13 camadas globais densas, sem rotary, KV 4-bit em grupos de 32; as 39 sliding (janela de 2.048, FP16) ficam no anel | fixo, rejeita `--kv` | Pendente |
+
+### `mistral5`
+
+- Mesmo desenho do `qwen4exp`: prefixo residente, sufixo em RAM pinned, bancos CLOCK por sessão e card, páginas
+  escolhidas pela seleção do indexer. As linhas `fp8`/`int8`, as escalas, a seleção e a ordem da atenção não mudam,
+  então a saída deve ser bit a bit a mesma de `--kv fp8`/`int8` com o mesmo pack.
+- O índice do indexer, os estados DeltaProduct e os anéis do drafter DFlash 2 ficam no device.
+- Invalidar o slot de qualquer página de sufixo reescrita: rejeição especulativa, checkpoint restaurado, prompt relido.
+- Respeitar a divisão TP2 atual (atenção no primeiro card, MLP e experts nos dois) e as duas formas de
+  `--expert-mode` (`tp`, `peer`).
+
+### `muse_glimmer`
+
+- Sem indexer nativo: as camadas globais leem todas as posições, então escolher páginas exige um scorer de blocos
+  (Quest ou `SphereIndex` do BasinKV) no device. Isso torna a atenção global aproximada.
+- Pré-condição: o guia declara uma única forma de cache (a treinada) e nenhum flag com perda. Um modo com perda precisa
+  da aprovação do operador antes da implementação, e precisa ser opt-in.
+- O histórico em RAM guarda as células 4-bit treinadas como estão, sem requantizar para INT8 ou WHT-INT4. As camadas
+  sliding continuam no anel FP16 do device.
+- As camadas globais não têm posições próprias, então o peso de raio parcial-RoPE (`alpha`) do Quest não se aplica:
+  calibrar o scorer para cabeças só NoPE.
+- Respeitar o layout TP2 por estágio: cada card guarda a própria cabeça de cada camada e a cabeça do outro card nas
+  camadas do seu estágio.
+
+### Aceite (por modelo)
+
+- Paridade: `mistral5` bit a bit contra o `--kv` default. `muse_glimmer` via `granite-bench --quality`
+  teacher-forced contra a referência exata, mais recuperação de agulhas/RULER em 262.144, 524.288 e 1.048.576 tokens.
+- Medidas em 2x RTX 3090, ABBA contra o `--kv` default: VRAM de pico por card, RAM pinned, prefill e decode por
+  profundidade de contexto e aceitação do drafter.
+- Orçamento de RAM: o histórico pinned cabe nos 64 GB do host junto com o que o modelo já põe em RAM (linhas n-gram
+  do `qwen4exp`, experts). Se não couber, a criação da sessão falha com o motivo.
+- Docs no mesmo change: guia do modelo (seção de memória), linha `--kv` de `docs/models/index.md` e
+  `docs/configuration/index.md`, `docs/configuration/models.md` e o help da CLI.
+- Infraestrutura comum (alocação pinned, mapa de páginas, bancos CLOCK) só vai para `src/` se dois modelos usarem a
+  mesma forma. Os kernels quentes ficam em `src/models/<arch>/kernels/` ([plano](PLAN_OTIMIZACAO_MODELOS_E_KERNELS.md)).
+
+## Kernels especializados por modelo e quantização
+
+Objetivo: cada modelo mantido dono do seu caminho quente, para otimizar por modelo + quantização sem mudar bits ou
+desempenho de outra arquitetura. Diagnóstico completo e mapa de acoplamento em
+[PLAN_OTIMIZACAO_MODELOS_E_KERNELS.md](PLAN_OTIMIZACAO_MODELOS_E_KERNELS.md).
+
+Fronteira de duas camadas:
+
+- **Camada A, compartilhada** (`src/kernels/cuda/`, `include/granite/kernels/`): infraestrutura agnóstica a modelo e
+  quantização (`pair_sum`, `sampler`, `logprobs`; `elementwise`, `row_norm`, `gqa_attn`, `dense_ops` enquanto não
+  pedirem fusão por modelo) e primitivas `__device__` header-only sem `__global__` (`pdl.hpp`, `peer_exchange.cuh`,
+  `prefetch_l2.cuh`, `dp4a.hpp`, `mx_mma.cuh`, `narrow_bf16.cuh`, `bf16_bits.hpp`, `f16_bits.hpp`,
+  `q8_1_finite.hpp`, `packed_byte.hpp`, `window_segs.hpp`, `rope_scaling.hpp`).
+- **Camada B, privativa** (`src/models/<arch>/kernels/`): todo GEMV, GEMM, MoE, atenção, recorrência (GDN,
+  DeltaProduct) e fusão com P2P ou residual. Dimensões como parâmetros de template (`constexpr`), só os formatos do
+  pack mantido, um TU por família de formato, e `--use_fast_math`, `__launch_bounds__`, shared memory e hints de
+  cache escolhidos por modelo. `muse_glimmer` já segue esse padrão e é a referência.
+
+### Fase 1: governança, docs e guardrails
+
+- [x] Docs alinhadas ao escopo mantido: `README.md`, `docs/models/index.md`, `docs/building.md`,
+  `docs/configuration/*`, `docs/running.md`, `docs/models/mistral5.md`, `docs/model-file.md`,
+  `docs/precision/index.md`.
+- [ ] `docs/precision/mistral5.md` e `docs/precision/muse_glimmer.md` no formato de `docs/precision/qwen4exp.md`.
+- [ ] `CONTRIBUTING.md`: trocar "Logic exists once" pela fronteira Camada A / Camada B, alinhada ao `AGENTS.md`.
+- [ ] `docs/adding-a-model.md`: novos modelos seguem o padrão `muse_glimmer`, sem formatos ou caminhos quentes em
+  `src/kernels/cuda/`.
+- [x] `CMakeLists.txt`: comentários da linha 1 e do `include(cmake/models.cmake)` alinhados ao default real
+  (`inkling2`).
+- [ ] `cmake/models.cmake`: preset `maintained` (`qwen4exp;mistral5;muse_glimmer`) e decisão de trocar o default para
+  `maintained` ou `all`.
+- [ ] `tools/check_model_layering.py`: incluir `mistral5` e `muse_glimmer` em `NAMES` e `WIDTHS`, e uma allowlist
+  dos headers compartilhados que impeça `muse_glimmer`, `mistral5` (após a Fase 2) e `qwen4exp` (após a Fase 3) de
+  voltar a incluir `iq_kernels.hpp`, `native_mmvq.hpp` ou `moe_mmq.hpp`.
+
+Saída: `tools/check_model_layering.sh`, `tools/check_cu_includes.sh` e
+`python3 -m unittest discover -s serve/tests -t .` verdes; nenhum arquivo em `docs/` acima de 300 linhas.
+
+### Fase 2: kernels falso-compartilhados (um único consumidor)
+
+- [ ] `mistral5`: mover `src/kernels/cuda/native_mmvq_mx.cu` para `src/models/mistral5/kernels/mxfp_mmvq.cu` e
+  `src/kernels/cuda/expert_plan.cu` para `src/models/mistral5/kernels/`, com seus testes de paridade. `mx_mma.cuh`
+  fica compartilhado, ou vai para `mistral5` se nenhum outro modelo usar MXFP.
+- [ ] `mistral5`: tirar `native_gateless` (`iq_kernels.hpp`, fallback MXFP4) do caminho quente do pack `IQ3_XXS`.
+- [ ] `qwen4exp`: mover `src/kernels/cuda/gdn_window.cu` e `gdn_prompt.cu` para `src/models/qwen4exp/kernels/`, e
+  resolver a cópia divergente de `gdn_commit.cu` que ainda existe em `src/kernels/cuda/`.
+- [ ] `qwen4exp`: mover `src/prefill/i8_gemm.cu` (e o target `i8_gemm`) para `src/models/qwen4exp/kernels/`.
+- [ ] `qwen4exp`: absorver as variantes `native_i8row_mmvq*` em `dense_w8a8.cu`, tirando `native_mmvq.cu` do decode
+  do tronco denso.
+- [ ] CMake: dividir a biblioteca `kernels` em `kernels_infra` (`pair_sum`, `sampler`, `logprobs`, `elementwise`,
+  `row_norm`, `gqa_attn`, `dense_ops`), linkada por todos, e `kernels_legacy_gguf` (`iq_kernels`, `native_mmvq`,
+  `native_bf16`, `nvfp4_planes`, `router`), linkada só por `inkling2` e, até a Fase 3, `qwen4exp`.
+
+Saída: paridade bit a bit preservada (`tools/greedy_identity.py` e todos os `*_parity` na GPU); os builds de
+`muse_glimmer` e `mistral5` não compilam mais `iq_kernels.cu` nem `native_mmvq.cu`.
+
+### Fase 3: especialização por modelo
+
+`qwen4exp` (GSQ-RCO IQ3_S, `n_embd=2048`, `n_ff=512`, `n_ff_half=256` em TP2):
+
+- [ ] Trocar `native_expert_grouped` de `iq_kernels.cu` por `src/models/qwen4exp/kernels/gsq_moe_*.cu`, só com os
+  formatos do pack (`IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`) e `K=2048`, `N_FF_HALF=256` em
+  `constexpr`. Avaliar descompressão dos codebooks IQ direto para operandos de Tensor Core (`mma.sync` FP16 ou
+  INT8), como em `mistral5/kernels/experts.cu`.
+- [ ] Fundir `SwiGLU + quantize_q8_1` na saída do gate/up ou na entrada do down.
+- [ ] Especializar `dense_w8a8.cu` para as larguras das projeções GDN e QSA e fundir `pair_send` nos epílogos.
+- [ ] Trocar `src/prefill/moe_mmq.cu` por um prefill MoE dedicado ao GSQ-RCO, sem a biblioteca `mmq`.
+- [ ] Trocar `iq_embed_rows` por um gather `Q8_0` em `qwen4exp/kernels/`, o último símbolo de `iq_kernels.cu`.
+
+`mistral5` (experts `IQ3_XXS`, tronco `MXFP6`, TP2):
+
+- [ ] `mxfp_mmvq.cu` só para MXFP6 (`E2M3`), com as dimensões do tronco (`E=3072`, `L=768`, `F=4096`) em template e
+  sem dispatch MXFP8/BF16 no caminho quente. Avaliar fundir o epílogo com a conversão FP16 e a escrita P2P
+  (`pair_sum_half`).
+- [ ] `experts.cu`: `L=768` e `F/2=2048` em compile-time; perfilar registradores em `sm_86` e testar `cp.async` e
+  double-buffering da tabela de codebook em shared memory para janelas de 8 a 16 linhas.
+- [ ] Drafter DFlash 2: a atenção sobre os anéis é cerca de metade do passe do drafter; avaliar uma atenção privativa
+  no lugar do `gqa_window_attn` compartilhado.
+
+`muse_glimmer` (denso, largura 6.656, MLP 19.968, grupos de 256, TP2):
+
+- [ ] MLP (`products.cu`, a maior parte de uma janela de uma linha): eficiência em janelas de 8 a 16 linhas (árvore
+  DFlash 2), `ld.global.nc.L1::no_allocate`, prefetch L2 por grupo de 256 e `norm + int8 quantize` fundidos no
+  epílogo.
+- [ ] P2P (`pair_sum_half`): sobrepor a escrita P2P ao fim de `fq4_rows` com um epílogo sobre `peer_exchange.cuh`.
+- [ ] Drafter DFlash 2: perfilar `gqa_window_attn` e `dyn_conv2` em `dflash2.cpp`; internalizar só se o
+  microbenchmark mostrar ganho acima do ruído.
+
+### Portões de promoção (Fases 2 e 3)
+
+| Portão | Ferramenta | Critério |
+| --- | --- | --- |
+| Isolamento e build | `tools/check_model_layering.sh`, `tools/check_cu_includes.sh`, `nvcc --time` | Zero violações; nenhum `.cu` novo acima de 2 min isolado; build Release completo abaixo de 10 min. |
+| Paridade numérica | `<model>_*_parity`, `compute-sanitizer` (`memcheck`, `racecheck`) | Zero erros; invariância por posição na janela (`T=1..8/16`); erro máximo contra a referência CPU `double`. |
+| Qualidade | `tools/greedy_identity.py`, `tools/ppl_gate.py` | Mudança bit-neutra: 100% de identidade greedy. Mudança numérica: PPL, KLD médio e top-1 contra o baseline, e `docs/precision/<model>.md` atualizado. |
+| Desempenho | `granite-bench` em ABBA na mesma sessão, 270 W por RTX 3090 | `ms/window`, `passes/s`, `tok/s` (`conv`, `struct`, `prose`) e prefill em 16k, 32k e 128k. Ganho de prefill não pode regredir o decode. |
+| Servidor | `python3 -m unittest discover -s serve/tests -t .` | Verde. |

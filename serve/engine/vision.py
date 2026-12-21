@@ -417,8 +417,8 @@ class Vision:
 
 
 class EngineVision(Vision):
-    """The encoder inside the engine process (`--vision dynamic`): `ENC` lines go over the engine's own pipe, the engine
-    borrows expert-cache slots for the encode and gives them back. Same cache, same files as the sidecar's."""
+    """The encoder inside the engine process (`--vision dynamic`): `ENC` lines go over the engine's own pipe and the
+    model's own encoder answers them. Same cache, same files as the sidecar's."""
     in_engine = True
 
     def __init__(self, cfg: dict):

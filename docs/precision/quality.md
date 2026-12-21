@@ -10,7 +10,7 @@ granite scores a model against a full-precision reference on the same text, thro
 
 - **Text:** wikitext-2 in 512-token chunks. The first 256 tokens of each chunk are prefilled.
 - **Scored rows:** 256 to 510, through the decode path in verify windows of `--quality-t` tokens (default 3), capped at the
-  widest window the model scores: Inkling 2 Mini scores one token a window. The window tokens are the reference text, so the
+  widest window the model scores: every model in the build scores one token a window. The window tokens are the reference text, so the
   drafter's output is not used.
 - **Reference:** a llama.cpp KL-divergence base file (`--kl-divergence-base`).
 - **KLD** is KL(base || test) over the full vocabulary, from the fp32 log-softmax, summed in double. Base terms at log-probability -16 or
@@ -22,11 +22,16 @@ granite scores a model against a full-precision reference on the same text, thro
 
 ## The BF16 reference
 
-Every score is against the original model in BF16:
+A gate score is against the original model in BF16:
 
 | Model | Base | Base PPL |
 | --- | --- | --- |
 | Inkling 2 Mini | the official release with its experts dequantized to BF16 (no BF16 checkpoint exists; the release ships NVFP4 and MXFP8 experts): a BF16 GGUF from `convert_hf_to_gguf --outtype bf16` (llama.cpp 29b52d398), through `llama-perplexity`, wikitext-2, 100 chunks of 512, `-b 8192 -ub 8192`; `inkling2-bf16-base.kld`. Not comparable with a true BF16 base | 7.0714 (upstream's) |
+
+The maintained models have no BF16 base here. Qwen4-35B-A3B is checked against llama.cpp running ISTA-DASLab's IQ3_S
+GGUF ([precision](qwen4exp.md)), Muse Glimmer 1.5 30B against its checkpoint in exact arithmetic
+([measured](../models/muse_glimmer.md#measured)), and NemoChonk Nano 95B A7B by paired smoke runs
+([validation](../models/mistral5.md#validation)).
 
 The upstream bases are published as the [basalt-kld-bases](https://huggingface.co/datasets/jesdga/basalt-kld-bases) dataset on
 Hugging Face, with checksums: pass one to `granite-bench --quality --kld-base FILE` to score a build or a self-converted pack.
@@ -38,10 +43,15 @@ Numerics changes: report PPL, mean KLD and top-1 next to the previous build. Bit
 
 ## Greedy identity
 
-Pin the placement first, or experts moving between the CPU and the card will round differently: every expert on the card, or a
-static spill (a fixed `--expert-cache N`, or a context of at most 32,768; [guide](../models/inkling2.md#memory)).
+Pin the placement first where experts can move between the CPU and the card (Inkling 2 Mini), or they will round
+differently: every expert on the card, or a static spill (a fixed `--expert-cache N`, or a context of at most 32,768;
+[guide](../models/inkling2.md#memory)).
 
-Drafting on and off, token by token: one engine session per configuration over `--serve`:
+Two builds: `python3 tools/greedy_identity.py REF_BIN NEW_BIN --model MODEL.granite [-- ENGINE ARGS...]` runs the bench
+fixtures greedy through each and prints `GREEDY IDENTICAL` or the first difference.
+
+Drafting on and off, token by token: one engine session per configuration over `--serve`, with the model's cards
+(`--gpu 0,1` for `mistral5` and `muse_glimmer`, which need two):
 
 ```sh
 bin/granite --serve --model MODEL.granite {--spec 0 | --spec 8} --gpu 0 --max-context 8192

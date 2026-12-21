@@ -33,12 +33,17 @@ struct Cursor {
     }
 };
 
-size_t scalar_size(uint32_t t) {
-    switch (t) {
-        case 0: case 1: case 7: return 1;
-        case 2: case 3: return 2;
-        case 4: case 5: case 6: return 4;
-        case 10: case 11: case 12: return 8;
+// Bytes of `elems` values of a ggml tensor type, 0 for a type the encoders do not read: F32, F16, BF16 and the block
+// types Q4_0, Q4_1 and Q8_0 (32 values a block; a row must be whole blocks).
+size_t tensor_bytes(uint32_t type, int64_t elems, int64_t row) {
+    switch (type) {
+        case 0: return (size_t) elems * 4;
+        case 1: case 30: return (size_t) elems * 2;
+        case 2: case 3: case 8: {
+            if (row % 32 != 0) return 0;
+            const size_t block = type == 2 ? 18 : type == 3 ? 20 : 34;
+            return (size_t) (elems / 32) * block;
+        }
         default: return 0;
     }
 }
@@ -77,7 +82,6 @@ Value read_value(Cursor& c, uint32_t t) {
         case 12: v.d = c.get<double>(); break;
         default: c.ok = false;
     }
-    (void) scalar_size;
     return v;
 }
 
@@ -89,6 +93,7 @@ void Mmproj::release() {
     mapped_ = false;
     map_ = nullptr;
     tensors_.clear();
+    meta_.clear();
 }
 
 Mmproj::~Mmproj() { release(); }
@@ -148,7 +153,10 @@ bool Mmproj::open(const core::FileRange& range, std::string& err, const char* pr
             else if (key == "clip.projector_type" || key == "clip.vision.projector_type") proj_type = s;
             continue;
         }
-        kv[key] = read_value(c, t);
+        Value v = read_value(c, t);
+        if (v.num) meta_[key] = {v.d};
+        else if (!v.arr.empty()) meta_[key] = v.arr;
+        kv[key] = std::move(v);
     }
     if (!c.ok) { err = "truncated GGUF metadata"; return false; }
     if (arch != "clip" || proj_type != projector) {
@@ -201,9 +209,8 @@ bool Mmproj::open(const core::FileRange& range, std::string& err, const char* pr
         r.name = t.name;
         r.type = t.type;
         r.ne = t.ne;
-        const size_t esz = t.type == 0 ? 4 : (t.type == 1 || t.type == 30) ? 2 : 0;
-        if (esz == 0) { err = "tensor " + t.name + " has an unsupported type " + std::to_string(t.type); return false; }
-        r.bytes = (size_t) r.elems() * esz;
+        r.bytes = tensor_bytes(t.type, r.elems(), r.ne.empty() ? 0 : r.ne[0]);
+        if (r.bytes == 0) { err = "tensor " + t.name + " has an unsupported type " + std::to_string(t.type); return false; }
         if (data0 + t.off + r.bytes > size_) { err = "tensor " + t.name + " runs past the end of the file"; return false; }
         r.data = base + data0 + t.off;
         tensors_[t.name] = std::move(r);
@@ -214,6 +221,16 @@ bool Mmproj::open(const core::FileRange& range, std::string& err, const char* pr
 const TensorRef* Mmproj::find(const std::string& name) const {
     auto it = tensors_.find(name);
     return it == tensors_.end() ? nullptr : &it->second;
+}
+
+const std::vector<double>* Mmproj::meta(const std::string& key) const {
+    auto it = meta_.find(key);
+    return it == meta_.end() ? nullptr : &it->second;
+}
+
+double Mmproj::meta(const std::string& key, double def) const {
+    const std::vector<double>* v = meta(key);
+    return v && v->size() == 1 ? (*v)[0] : def;
 }
 
 const TensorRef* Mmproj::need(const std::string& name, uint32_t type, int64_t elems, std::string& err) const {

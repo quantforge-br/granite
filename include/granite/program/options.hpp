@@ -93,11 +93,13 @@ struct CommonOptions {
     /// The vision path: keep a per-cell (t, h, w) rotary position table so --serve can take GENI requests (--vision and
     /// --vision-external).
     bool vision = false;
-    /// --vision (not --vision-external): the image encoder runs in this process on the model's GPU.  It reads the
-    /// model file's `vision/mmproj` section, or the --mmproj file, in place; its weights stay in pinned host memory; each
-    /// ENC command borrows expert-cache slots, encodes in them and refills them.
+    /// --vision (not --vision-external): the model's own image encoder runs in this process (ModelAdapter::image_input;
+    /// a model without one refuses the flag).  An encoder that reads a projector GGUF (the model file's `vision/mmproj`
+    /// section, or the --mmproj file) reads it in place, keeps its weights in pinned host memory, and each ENC command
+    /// borrows expert-cache slots, encodes in them and refills them.
     bool vision_in_engine = false;
-    /// --mmproj FILE: the vision projector GGUF for --vision (empty: the model file's `vision/mmproj` section).
+    /// --mmproj FILE: the vision projector GGUF for --vision (empty: the model file's `vision/mmproj` section); only a
+    /// model whose encoder reads one takes it.
     std::string mmproj;
     /// --serve: how many conversation checkpoints to keep between requests (0 = every request reads its whole prompt
     /// again).  One is the GDN recurrence of the 36 layers, the QSA indexer tails and the PLE history (~118 MB of host

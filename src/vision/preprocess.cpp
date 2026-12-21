@@ -83,14 +83,15 @@ Size fit_size(int w, int h, const Geometry& g) {
 
 namespace {
 
-// Taps of a separable bicubic resample (a = -0.5) from `in` to `out` samples, 22-bit fixed point.
+// Taps of a separable Pillow resample from `in` to `out` samples, 22-bit fixed point: `filter` of `reach` samples each
+// side, widened by the scale when the picture shrinks.
 struct Taps {
     int ksize = 0;
     std::vector<int> start, count;
     std::vector<int32_t> w;
 };
 
-double cubic(double x) {
+double cubic(double x) {   // Pillow's bicubic, a = -0.5
     constexpr double a = -0.5;
     x = std::fabs(x);
     if (x < 1.0) return ((a + 2.0) * x - (a + 3.0)) * x * x + 1;
@@ -98,11 +99,21 @@ double cubic(double x) {
     return 0.0;
 }
 
-Taps make_taps(int in, int out) {
+double sinc(double x) {
+    if (x == 0.0) return 1.0;
+    x *= 3.14159265358979323846;
+    return std::sin(x) / x;
+}
+
+double lanczos(double x) {   // Pillow's: a sinc truncated by a sinc three times as wide
+    return -3.0 <= x && x < 3.0 ? sinc(x) * sinc(x / 3) : 0.0;
+}
+
+Taps make_taps(int in, int out, double (*filter)(double), double reach) {
     constexpr int kBits = 22;
     const double scale = (double) in / out;
     const double fscale = std::max(1.0, scale);
-    const double support = 2.0 * fscale;
+    const double support = reach * fscale;
     Taps t;
     t.ksize = (int) std::ceil(support) * 2 + 1;
     t.start.resize(out);
@@ -118,7 +129,7 @@ Taps make_taps(int in, int out) {
         const double ss = 1.0 / fscale;
         double sum = 0.0;
         for (int i = 0; i < hi; ++i) {
-            tmp[i] = cubic((i + lo - center + 0.5) * ss);
+            tmp[i] = filter((i + lo - center + 0.5) * ss);
             sum += tmp[i];
         }
         for (int i = 0; i < hi; ++i) {
@@ -174,27 +185,31 @@ std::vector<uint8_t> resample_y(const uint8_t* src, int iw, int oh, const Taps& 
     return dst;
 }
 
-Image resize_bicubic(const Image& s, int ow, int oh) {
+Image resize_with(const Image& s, int ow, int oh, double (*filter)(double), double reach) {
     Image d;
     d.w = ow;
     d.h = oh;
     const bool hx = ow != s.w, hy = oh != s.h;
     if (hx && hy) {
-        const auto mid = resample_x(s.rgb.data(), s.w, s.h, ow, make_taps(s.w, ow));
-        d.rgb = resample_y(mid.data(), ow, oh, make_taps(s.h, oh));
+        const auto mid = resample_x(s.rgb.data(), s.w, s.h, ow, make_taps(s.w, ow, filter, reach));
+        d.rgb = resample_y(mid.data(), ow, oh, make_taps(s.h, oh, filter, reach));
     } else if (hx) {
-        d.rgb = resample_x(s.rgb.data(), s.w, s.h, ow, make_taps(s.w, ow));
+        d.rgb = resample_x(s.rgb.data(), s.w, s.h, ow, make_taps(s.w, ow, filter, reach));
     } else if (hy) {
-        d.rgb = resample_y(s.rgb.data(), s.w, oh, make_taps(s.h, oh));
+        d.rgb = resample_y(s.rgb.data(), s.w, oh, make_taps(s.h, oh, filter, reach));
     } else {
         d.rgb = s.rgb;
     }
     return d;
 }
 
+Image resize_bicubic(const Image& s, int ow, int oh) { return resize_with(s, ow, oh, cubic, 2.0); }
+
 }  // namespace
 
 Image resize_bicubic_to(const Image& src, int w, int h) { return resize_bicubic(src, w, h); }
+
+Image resize_lanczos_to(const Image& src, int w, int h) { return resize_with(src, w, h, lanczos, 3.0); }
 
 Image to_canvas(const Image& src, Size target) {
     return resize_bicubic(src, target.w, target.h);

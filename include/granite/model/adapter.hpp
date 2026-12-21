@@ -81,7 +81,8 @@ struct LoadRequest {
     std::vector<int> peer_devices;    ///< CUDA devices of the expert tier cards after the main one
     int64_t max_context = 0;          ///< --max-context, or the default every model shares
     int sessions = 1;                 ///< sessions the model will be asked for (--batch)
-    bool vision = false;              ///< --vision: requests may carry images (each slot keeps buffers for one)
+    bool vision = false;              ///< --vision or --vision-external: requests may carry images (each slot keeps buffers for one)
+    bool vision_encoder = false;      ///< --vision: the model's own encoder runs in the engine (--vision-external: rows only)
     std::string mmproj;               ///< --mmproj: the vision projector's file (empty: the model file's own section)
     std::string expert_profile;       ///< the routing order of the experts (empty: the file's own order)
     int expert_cache = 0;             ///< VRAM expert slots over all layers (0 or -1: from the free memory)
@@ -379,6 +380,13 @@ public:
         (void) o; (void) main_gbps; (void) peer_gbps;
         return false;
     }
+    /// What the model does with pictures. A start with a picture flag the model has no use for stops (program/cli).
+    struct ImageInput {
+        bool rows = false;            ///< it reads a picture's embedding rows (--vision-external: granite-vision's)
+        bool encoder = false;         ///< it encodes pictures in the engine (--vision)
+        bool projector_file = false;  ///< that encoder reads its projector from --mmproj
+    };
+    virtual ImageInput image_input() const { return {}; }
     virtual TokenNames token_names() const = 0;
     /// The pre-tokenizer's name in the pack's tokenizer.json and its rule. `ignore_merges`: a piece that is itself a
     /// vocabulary entry is that token, not merged from its bytes (Hugging Face BPE's ignore_merges; llama.cpp ties it to

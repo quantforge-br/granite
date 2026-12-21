@@ -14,6 +14,28 @@
 #include <sstream>
 
 namespace granite::program::cli {
+namespace {
+
+// A picture flag the model has no use for stops the start: an encoder it lacks, rows it cannot read, a projector file
+// it never opens.
+std::optional<int> check_image_flags(const CommonOptions& o, const model::ModelAdapter& adapter) {
+    const model::ModelAdapter::ImageInput in = adapter.image_input();
+    const std::string arch = adapter.arch();
+    std::string why;
+    if (o.vision && !in.rows)
+        why = std::string(o.vision_in_engine ? "--vision" : "--vision-external") + ": " + arch + " takes no images";
+    else if (o.vision_in_engine && !in.encoder)
+        why = "--vision: " + arch + " has no image encoder in the engine; its images come from granite-vision "
+              "(--vision-external)";
+    else if (!o.mmproj.empty() && !in.projector_file)
+        why = "--mmproj: " + arch + (in.encoder ? " encodes with its pack's own encoder" : " opens no projector file");
+    if (why.empty()) return std::nullopt;
+    granite::log::error("granite", "%s", why.c_str());
+    return 2;
+}
+
+}  // namespace
+
 std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const model::ModelAdapter* adapter) {
     bool have_tokens = false;
     for (int i = 1; i < argc; ++i) {
@@ -130,8 +152,10 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
     granite::platform::set_ram_reserve((uint64_t) o.ram_reserve_mib << 20);
     if (o.serve && o.ram_reserve_mib == 0 && !o.gpu_plan)
         granite::log::warn("granite", "RAM guard off (--ram-reserve-mib 0): low RAM can stop the engine or the machine");
-    if (adapter != nullptr)
+    if (adapter != nullptr) {
+        if (const std::optional<int> code = check_image_flags(o, *adapter)) return code;
         if (const std::optional<int> code = adapter->finish_flags(o)) return code;
+    }
     if (!o.lossy.empty()) {
         granite::log::warn("granite", "lossy flags enabled, these flags will affect the accuracy of the served model");
         for (const auto& f : o.lossy) granite::log::warn("granite", "%s", f.effect.c_str());

@@ -1,6 +1,6 @@
 # Contributing to granite
 
-granite is a local inference engine for NVIDIA RTX 30-series Ampere GPUs (sm_86), forked from Basalt. Every rule below exists to keep its model fast and correct on that one target.
+granite is a local inference engine for NVIDIA RTX 30-series Ampere GPUs (sm_86), forked from Basalt. Every rule below exists to keep its models fast and correct on that one target.
 
 ## Scope
 
@@ -56,7 +56,7 @@ granite is a local inference engine for NVIDIA RTX 30-series Ampere GPUs (sm_86)
 ## Other ways to help
 
 - Cannot contribute code? Add a benchmark run from your hardware to the community table (details in [community runs](docs/community.md)):
-  1. Run `granite-bench --community --model PACK --submitter YourName`. It adds the row to `docs/community/benchmarks.json` ([building](docs/building.md)).
+  1. Run `granite-bench --community --model PACK --submitter YourName` with an Inkling 2 Mini pack. It adds the row to `docs/community/benchmarks.json` ([building](docs/building.md)).
   2. Review the row. After a hand edit, format and check it with `python3 tools/check_benchmarks.py --fix docs/community/benchmarks.json`.
   3. Commit it.
   4. Open a pull request; the `community` workflow runs the same check.

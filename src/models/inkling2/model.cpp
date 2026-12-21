@@ -275,7 +275,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
     // kernels, stream and product handle) comes out of the card's spare, which is there for the kernels' modules. Tensor
     // parallelism has no expert memory to lend: the first card keeps the region free.
     uint64_t vision_modules = 0;
-    if (req.vision) {
+    if (req.vision_encoder) {
         size_t before = 0, after = 0, total_b = 0;
         cudaMemGetInfo(&before, &total_b);
         const core::FileRange projector = req.mmproj.empty() ? pack_.vision : core::FileRange(req.mmproj);
@@ -313,7 +313,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
                 cudaSetDevice(card_device(c));
                 size_t fb = 0, tb = 0;
                 cudaMemGetInfo(&fb, &tb);
-                const uint64_t pictures = req.vision ? vis_.region_bytes() : 0;   // [vision]
+                const uint64_t pictures = req.vision_encoder ? vis_.region_bytes() : 0;   // [vision]
                 const uint64_t need = (c == 0 ? bytes_at(want) : session_bytes(g, want, kv_, cards())) * n_sess +
                                       (c == 0 ? shared + spare + pictures : shared_bytes(g, false) + kCardSpare);
                 if (need > fb) {

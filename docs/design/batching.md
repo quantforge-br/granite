@@ -5,7 +5,7 @@ How several conversations share one pass through the weights, for engine contrib
 
 ## The idea
 
-Every model already runs windows of 2 to 8 rows for speculative verify: the anchor and its drafts go through the weights in
+Every model already runs windows of 2 to 16 rows for speculative verify: the anchor and its drafts go through the weights in
 one pass. The products, the experts, the head, the norms and the mixes are row-agnostic: a row's result does not depend on
 the other rows of its call. A batch is the same window with rows from several conversations. Only what a row reads of its
 own conversation differs:
@@ -18,8 +18,8 @@ own conversation differs:
 ## The interface
 
 The interface exists today (`include/granite/model/adapter.hpp`); the shared serve engine
-(`src/program/serve/session_engine.cpp`) drives it. Every model batches through it: one batching path, no model-specific
-runtime or mode.
+(`src/program/serve/session_engine.cpp`) drives it. A model that batches does so through it: one batching path, no
+model-specific runtime or mode. A model whose `batch_rows()` is 0 still serves slots, one session's window at a time.
 
 - **Sessions are slots.** A model makes one `ModelSession` per slot (`LoadRequest::sessions`). A session owns its
   conversation's state: caches, rings, recurrent state, the drafter's context, its sampler and its last logits.

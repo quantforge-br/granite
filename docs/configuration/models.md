@@ -11,8 +11,8 @@ by its file name, so each entry needs its own file.
   "version": 2,
   "engine": { "idle-sleep": 300 },
   "models": [
-    { "alias": "Inkling", "model": "inkling2.granite", "gpu": "0,1", "max-context": 262144, "vision": "dynamic" },
-    { "alias": "Inkling-1M", "model": "inkling2-1m.granite", "gpu": "0", "kv": "fp8", "max-context": 1048576 }
+    { "alias": "Qwen4", "model": "qwen4-gsq.granite", "gpu": "0,1", "kv": "int8", "max-context": 262144 },
+    { "alias": "Muse", "model": "Muse-Glimmer-1.5-30B-INT4.granite", "gpu": "0,1", "max-context": 262144 }
   ],
   "server": { "host": "127.0.0.1", "port": 8080 }
 }
@@ -22,8 +22,8 @@ by its file name, so each entry needs its own file.
 - `engine`: applies to every model that takes it. An entry's own value wins.
 - `server`: shared by the whole server: `host`, `port`, `allowed-host`, `cors-origin`, `image-url-host`, `image-dir`,
   `image-remote-only`, `max-payload-mib`, `lazy`, `open`, `debug`, `request-lines`, `start-canary`.
-- An entry takes engine flags and these server options: `gpu`, `vision`, `parallel`, `slot-full-context`, `idle-sleep`,
-  `idle-unload`, `min-free-vram-mib`, `fit-max-tokens`, `grammar`, the reasoning settings and the sampling defaults.
+- An entry takes engine flags and these server options: `gpu`, `vision`, `video-max-tokens`, `parallel`, `slot-full-context`,
+  `idle-sleep`, `idle-unload`, `min-free-vram-mib`, `fit-max-tokens`, `grammar`, the reasoning settings and the sampling defaults.
 - `version` is `2`. A file in the old shape (no `models`) is refused.
 - The command line wins for every model.
 
@@ -37,7 +37,8 @@ Each entry is checked before anything loads, by the engine's own rules:
 | Value the model refuses (`max-context` past its maximum) | stops the start | stops the start |
 | Unknown name | stops the start | stops the start |
 
-`kv` takes the forms the model has (Inkling 2 Mini: `fp16`, `fp8`; Qwen4-35B-A3B: `int8`); another value stops the start.
+`kv` takes the forms the model has (`inkling2`: `fp16`, `fp8`, `int8`; `qwen4exp`: `int8`, `basinkv`; `mistral5`:
+`fp8`, `int8`; `muse_glimmer` has a fixed KV format and accepts no `--kv` flag); another value stops the start.
 Two entries that answer to the same name (an alias, or the same file), or two entries sharing a conversation folder on disk,
 stop the start too. Copies of one pack share a cache folder, so with
 `conversation-cache-disk-mib` each needs its own `conversation-cache-dir`.
@@ -60,10 +61,11 @@ Clients wait through a swap; they do not get a 503 for it. A streamed response s
 | | Across a swap |
 |---|---|
 | Conversations on disk | kept in each model's folder |
-| Conversations in RAM and slots | written to disk at exit when `conversation-cache-disk-mib` is on; otherwise lost |
+| Conversations in RAM and slots | written to disk at exit when `conversation-cache-disk-mib` is on (not `qwen4exp`, which parks none); otherwise lost |
 | Sleeping engine | wakes on the next request for it |
 | `POST /v1/vram` | the machine's; a model loaded later applies the last reserve too |
 | Metrics | per model (`GET /metrics?model=NAME`) |
 
-`POST /v1/load` with `{"model": NAME}` swaps ahead of a request. `/health` and `/metrics` show the swap's progress. The console prints
-`[server] swap Inkling -> Inkling-1M (2 waiting)`, then `[server] swap: Inkling-1M ready in N s`.
+`POST /v1/load` with `{"model": NAME}` swaps ahead of a request, and `POST /v1/unload` unloads a model that runs nothing.
+`/health` and `/metrics` show the swap's progress. The console prints `[server] swap Qwen4 -> Muse (2 waiting)`, then
+`[server] swap: Muse ready in N s`.
