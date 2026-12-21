@@ -17,7 +17,9 @@
 //             the context and the whole block. The MLP: down(silu(gate) * up).
 //   drafts    the rows after the anchor: h = rms(x) * norm; the model's head over every token, each row's likeliest
 //             with their log probabilities; s = selector h; candidate_path walks one token a row from the anchor, each
-//             candidate scored by its log probability plus pred[prev] . s[row] * succ[cand].
+//             candidate scored by its log probability plus pred[prev] . s[row] * succ[cand]. The path takes each row's
+//             best candidate, or for a sampled request a draw from the softmax of the row's scores at the request's
+//             temperature: the window then keeps each draft by that proposal (speculative sampling, sampler.hpp).
 //
 // The head is the model's, half of the vocabulary on each card, and a layer's MLP is half of its hidden rows on each:
 // the second card reads the first's input, runs its part and sends back what the first needs. The selector's tables
@@ -80,6 +82,19 @@ public:
     model::Result begin(int32_t anchor, int64_t pos, int n);
     /// The block's drafts and each one's chance, at most `max_n`, once the streams have run.
     model::Result end(int32_t* ids, float* conf, int max_n, int& n);
+    /// How the blocks queued from now on pick each row's draft: its best candidate (temperature 0), or a draw from the
+    /// softmax of the row's scores at `temperature`, on the draft stream of `seed` at indices no other block draws at.
+    void set_draw(float temperature, uint64_t seed) {
+        draw_temp_ = temperature;
+        draw_seed_ = seed;
+    }
+    /// Whether the last block's drafts were drawn; then, on the first card: its drafts in order, and each one's row of
+    /// candidates ([drafts()][candidates()]) with the distribution the draft was drawn from.
+    bool drawn() const { return drawn_; }
+    const int32_t* draft_ids() const { return ids0_; }
+    const int32_t* proposal_ids() const { return q_ids_; }
+    const float* proposal() const { return q_p_; }
+    int candidates() const { return top_; }
 
 private:
     void mx(const Mx& w, const uint16_t* x, int rows, float* y, cudaStream_t s, int64_t ld = 0) const;
@@ -120,6 +135,13 @@ private:
     int64_t lo_ = 0, hi_ = 0;         ///< positions [lo_, hi_) have their context in the rings ...
     int64_t peak_ = 0;                ///< ... but for a ring's cells that positions up to this one took again
     int pending_ = 0;                 ///< drafts of the block in flight
+    // a drawn block: its proposal on the second card, then with its drafts on the first, whose sampler reads them
+    int32_t *q_ids1_ = nullptr, *q_ids_ = nullptr, *ids0_ = nullptr;
+    float *q_p1_ = nullptr, *q_p_ = nullptr;
+    float draw_temp_ = 0.0f;
+    uint64_t draw_seed_ = 0;
+    uint64_t draw_at_ = 0;            ///< the draft stream's next index
+    bool drawn_ = false;
 };
 
 }  // namespace granite::models::mistral5

@@ -186,6 +186,9 @@ Drafter::Drafter(Mistral5Model& m, cudaStream_t s0, cudaStream_t s1)
     logits_ = floats(c, D * V_);
     lp_ = floats(c, bk::row_logprobs_scratch_floats((int) D, V_) + D * bk::kLogprobStride);
     picks_ = ints(B);
+    ids0_ = ints(D);
+    q_ids_ = ints(D * (size_t) top_);
+    q_p_ = floats(c, D * (size_t) top_);
     check(cudaMemset(picks_, 0, B * 4));
     check(cudaEventCreateWithFlags(&sent_, cudaEventDisableTiming));
     // pinned: the block's tokens and positions, the drafts and their chances, a forward's positions
@@ -204,6 +207,8 @@ Drafter::Drafter(Mistral5Model& m, cudaStream_t s0, cudaStream_t s1)
     rows1_ = floats(c1, D * bk::kLogprobStride);
     selh_ = floats(c1, D * (size_t) d_.rank);
     conf_ = floats(c1, B);
+    q_ids1_ = static_cast<int32_t*>(c1.alloc(D * (size_t) top_ * 4));
+    q_p1_ = floats(c1, D * (size_t) top_);
     ids_ = static_cast<int32_t*>(c1.alloc(B * 4));
     anchor1_ = static_cast<int32_t*>(c1.alloc(4));
     check(cudaEventCreateWithFlags(&back_, cudaEventDisableTiming));
@@ -373,7 +378,24 @@ void Drafter::head() {
     check(cudaEventRecord(sent_, s0_));
     const OnCard on(c1.id, c.id);
     check(cudaStreamWaitEvent(s1_, sent_));
-    bk::candidate_path(rows1_, bk::kLogprobStride, top_, selh_, w_.pred, w_.succ, d_.rank, anchor1_, D, ids_, conf_, {}, s1_);
+    // a draw follows the request; each block draws at its own indices of the draft stream
+    bk::CandidateDraw draw;
+    drawn_ = draw_temp_ > 0.0f;
+    if (drawn_) {
+        draw.temperature = draw_temp_;
+        draw.seed = draw_seed_;
+        draw.pos0 = (int64_t) draw_at_;
+        draw_at_ += (uint64_t) D;
+        draw.q_ids = q_ids1_;
+        draw.q_p = q_p1_;
+    }
+    bk::candidate_path(rows1_, bk::kLogprobStride, top_, selh_, w_.pred, w_.succ, d_.rank, anchor1_, D, ids_, conf_, draw, s1_);
+    if (drawn_) {
+        const size_t q = (size_t) D * (size_t) top_ * 4;
+        check(cudaMemcpyPeerAsync(ids0_, c.id, ids_, c1.id, (size_t) D * 4, s1_));
+        check(cudaMemcpyPeerAsync(q_ids_, c.id, q_ids1_, c1.id, q, s1_));
+        check(cudaMemcpyPeerAsync(q_p_, c.id, q_p1_, c1.id, q, s1_));
+    }
     check(cudaMemcpyAsync(ids_h_, ids_, (size_t) D * 4, cudaMemcpyDeviceToHost, s1_));
     check(cudaMemcpyAsync(conf_h_, conf_, (size_t) D * 4, cudaMemcpyDeviceToHost, s1_));
 }
