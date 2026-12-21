@@ -557,9 +557,11 @@ def build_parser() -> argparse.ArgumentParser:
                          "every model that takes it, a model entry that model's own; a list gives a flag several "
                          "values; the command line wins over it, for every model")
     ap.add_argument("--vision", nargs="?", const="", default="off", type=vision_setting, metavar="MODE|GPU",
-                    help="image input: off (default), dynamic (inside the engine: it borrows expert-cache slots "
-                         "on the main GPU while it reads an image, no standing VRAM), cpu (no VRAM, slow) or a "
-                         "GPU number, as nvidia-smi numbers them: the encoder sidecar, always on that card")
+                    help="image input: off (default), dynamic (the encoder inside the engine, for a model that has one: "
+                         "Inkling 2 borrows expert-cache slots on the main GPU while it reads an image, NemoChonk keeps "
+                         "a region on it), cpu (no VRAM, slow) or a GPU number, as nvidia-smi numbers them: the "
+                         "granite-vision sidecar, always on that card, for Qwen4. A mode the model cannot take stops "
+                         "the start")
     ap.add_argument("--image-url-host", action="append", default=[], metavar="HOST[:PORT]", type=image_url_host,
                     help="let requests from other machines name http(s) image URLs on exactly this host (repeatable; "
                          "without a port, 80 and 443). A name must resolve to public addresses; an IP address is "
