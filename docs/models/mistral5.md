@@ -33,3 +33,14 @@ The external edit is intentional. It keeps the source pack reusable and makes ro
 ## Validation
 
 Start with the short smoke test from the `local-abliteration` skill. Compare the base, force-zero, `0.75`, `1.0` and `1.15` variants with `--spec 0`, temperature zero and the same prompt set. Run the full quality and capability evaluation only after selecting a candidate. The current pack has no BF16 quality reference in this backend, so report paired task deltas and benign-prompt KL separately.
+
+The repository includes a wrapper for the fixed Granite fixtures:
+
+```sh
+tools/nemochonk_edit_smoke.sh \
+  /models/NemoChonk-Nano-95B-A7B-IQ3_XXS-MXFP6-Granite/model.granite \
+  /models/OpenUncensored/abliteration_edit.safetensors \
+  /tmp/nemochonk-edit-smoke 1,0
+```
+
+It starts a fresh process for each variant and stores JSON reports and engine logs. The wrapper uses the current binary, `--spec 0`, seed 42, the `conv`, `struct` and `prose` fixtures, and one 16k prefill. It does not promote a candidate or modify a profile.
