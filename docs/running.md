@@ -1,17 +1,20 @@
 # Running the server
 
-Settings: [configuration](configuration/index.md). Diagnostic flags: `bin/granite --help`. Several models: [models and the router](configuration/models.md).
+Settings: [configuration](configuration/index.md). Diagnostic flags: [diagnostics](configuration/diagnostics.md). Several models: [models and the router](configuration/models.md).
 
 ## Start-up
 
 The page is up at once and the model loads behind it. The header reads `Loading` with the percent over a progress bar while weights load; choosing a model in the picker loads it, and the Unload button beside the model name unloads the loaded one until the next request; each reads `Loading…` or `Unloading…` until the server shows the change, and a refused one shows its error in the header. `/health` and `/metrics`
-show the load: `load.percent` and `load.gib`, the GiB placed so far in one figure over every byte the model loads (a card, a second card, RAM), where it was one figure per target. A failed start-up load ends the server. Requests wait during a load and get a 503 if it fails.
+show the load: `load.percent` and `load.gib`, the GiB placed so far in one figure over every byte the model loads (a card, a second card, RAM). A failed start-up load ends the server. Requests wait during a load and get a 503 if it fails.
 
 ## Concurrent requests: `--parallel N`
 
 `--parallel N` (1 to 8) serves N requests at once in batch slots. Further requests wait in arrival order. `--max-context` is shared:
 each slot holds `max-context / N` tokens (`--parallel 4 --max-context 262144` gives four slots of 65,536). A request longer than its slot
 is refused with a 400 that names the length; the start log's `slots` line shows the context each slot gets. `--slot-full-context` gives every slot the whole `--max-context`, at N times the KV cache.
+
+Slots depend on the model: `inkling2` runs the slots' windows as one batch through the weights, `qwen4exp` decodes them one slot
+after another, and `mistral5` and `muse_glimmer` run one session, so their start stops with `--parallel` above 1.
 
 Each slot keeps two checkpoints (end of the system prompt, last turn), so requests that share a long system prompt read it once.
 
@@ -47,7 +50,7 @@ Each request ends with one `done` line:
 - `acc`: drafts accepted over drafts offered. `dl`: tokens per window, from the engine's own window count over the whole request (its solo and batch runs and every pass). With `--parallel` a window serves every busy slot in a fixed number of rows, so `dl` falls toward 1.0 as the slots fill. Both are absent when the request did not draft.
 - `end`: `stop`, `length`, `cancelled`, `disconnect` or `error`.
 - `hit`: the share of decode's expert lookups whose expert is on the card (below 100% when experts are in RAM). `pcie`: the share
-  read over PCIe or from another card; Inkling 2 Mini reads none that way.
+  read over PCIe or from another card. Both show for a model that reports its expert lookups: Inkling 2 Mini, which reads none over PCIe.
 
 The engine's own `granite ...` lines go to `~/.cache/granite/<id>/engine.log`, one folder per model file (`<id>` is 16 hex digits
 taken from the file); `[server] engine log: PATH` names it at start. A log of 10 MiB or more moves to `engine.log.1` at the
@@ -64,9 +67,9 @@ The server's address serves a page, updated every second from `/metrics`, `/slot
   new tokens (a cached follow-up has no meaningful read rate). The decode number's tooltip has the best decode and the conversation
   cache; the prefill number's has the last prompt, its prefix cache hit and the best prefill (the fastest read listed when the
   server has none yet).
-- Experts: where the last request's expert lookups were served (VRAM, CPU and RAM), as a legend, and a map of 640 experts sampled
-  evenly from every layer (`experts_map`): its brightness is how often decode looked it up lately. Inkling 2 Mini marks every
-  sampled expert as in VRAM, also when some are in RAM.
+- Experts, for a model that reports them (Inkling 2 Mini): where the last request's expert lookups were served (VRAM, CPU and
+  RAM), as a legend, and a map of 640 experts sampled evenly from every layer (`experts_map`): its brightness is how often decode
+  looked it up lately. Inkling 2 Mini marks every sampled expert as in VRAM, also when some are in RAM.
 - With no model loaded, a slow field of hexagonal columns on its own (8 frames a second, paused while the tab is hidden, one still
   frame under reduced motion).
 
@@ -87,7 +90,7 @@ The engine's own figures, which the server asks for with `STATS` once the engine
   `routed` (decode lookups a second, 0 once nothing runs) and `recent` (its lookups, fading by 0.85 a second).
 - `/slots` per slot: `started` (epoch seconds), `path` (the endpoint) and `prompt_ms` (the read time) of the running request;
   for its current or last request `accept_pos` (drafts accepted over offered by draft position) and `accept_hist` (tokens per
-  decode window, a sample a second over 60 s); for a model with routed experts `hit`: its windows' lookups split `vram`, `peer`
+  decode window, a sample a second over 60 s); for a model that reports its expert lookups (Inkling 2 Mini) `hit`: its windows' lookups split `vram`, `peer`
   (always 0: Inkling 2 Mini copies no expert over the bus) and `cpu` (experts in RAM), with `lookups_s`, `peer_s` and
   `ram_s` a second. A batch window several slots share
   counts its lookups for each of them.
@@ -105,20 +108,23 @@ no line when it parks shows them after its first restore, without evictions.
 Off at 0. With a budget, conversations of at least 8,192 tokens are written to `conversations` in the model's cache folder when they leave
 RAM, a session, or at exit. Only the system prompt's and the last three turns' states are stored. Files are bound to the model and settings
 they were made with, and checked by hash; a bad file is deleted. The folder is capped by the budget (least recently used first), and a
-write always leaves 4 GiB of the volume free. After a restart, a prompt that starts with a stored conversation reads it back.
+write always leaves 4 GiB of the volume free. After a restart, a prompt that starts with a stored conversation reads it back. Not on
+`qwen4exp`, which parks no conversation.
 
 ## Sleep: `--idle-sleep`
 
 After the given seconds without requests, the engine frees its VRAM: the card's copies of the experts planned into RAM go back to
 RAM, and the driver moves the rest of the GPU state to host memory. The process stays. The next request wakes it in seconds. The
 server stays awake when the GPU state would not fit in free RAM with 8 GiB to spare. `--idle-unload` ends the process instead.
-Details: [Inkling 2 Mini](models/inkling2.md#memory).
+Details: [Inkling 2 Mini](models/inkling2.md#memory). Only `inkling2` sleeps: `qwen4exp`, `mistral5` and `muse_glimmer` cannot give
+their VRAM back, and the server warns `the model stays awake (this model cannot give VRAM back)`.
 
 ## Lending VRAM: `POST /v1/vram`
 
 `POST /v1/vram` with `{"reserve_mib": N}` moves the card's copies of the experts planned into RAM back to RAM, or returns them,
 to keep N MiB free (`null`: the start's `--vram-reserve-mib`, default 0). Only those copies are lendable: the experts the card
 keeps have no RAM copy, so a reserve above what the copies free is refused (`400`) ([Inkling 2 Mini](models/inkling2.md#memory)).
+Only `inkling2` lends VRAM: `qwen4exp`, `mistral5` and `muse_glimmer` refuse every resize (`400`, or `vram.error` for a queued one).
 A resize needs a gap between requests. Idle, it applies at once and answers `200` with the new figures. While a request runs it is
 queued and answered `202 {"status": "pending"}`: it applies when the running requests have finished, and requests that arrive meanwhile
 wait for it, so steady traffic cannot hold it off. A later POST replaces a queued one (`"replaced": true`). A malformed body is a
@@ -135,10 +141,20 @@ the queued one).
 
 ## Vision: `--vision`
 
-`--vision off | dynamic` (config: `"vision"` in a model entry). Inkling 2 Mini's own encoder runs inside the engine on the main
-card and reads the projector in place from the model file's `vision/mmproj` section, or from `--mmproj FILE` (config:
-`"mmproj"`, for a GGUF model, which has none); the server refuses the other modes. It keeps
-no card memory at rest: a request's pictures borrow the encoder's region from the experts and give it back
-([Inkling 2 Mini](models/inkling2.md#images)).
+`--vision off | dynamic | cpu | GPU` (config: `"vision"` in a model entry, where `GPU` is a card index as `nvidia-smi` numbers them).
+Which mode applies depends on the model; a mode the model cannot take stops the start:
+
+- **`dynamic` (in-engine):** used by `inkling2` and `mistral5`, which run their image encoder inside the engine process on the main
+  card (`inkling2` borrows the encoder region from the experts, reading `vision/mmproj` or `--mmproj FILE`; `mistral5` streams the
+  pack's own encoder weights from page-locked RAM and keeps its region on the main card). These two refuse the sidecar modes.
+- **`cpu` or a GPU index (sidecar):** runs the external `granite-vision` encoder process on the CPU or on that card alone, used by
+  `qwen4exp` (reading its embedded projector; see [Qwen4-35B-A3B](models/qwen4exp.md#images)), which has no encoder in the engine
+  and refuses `dynamic`. `--lazy` drops a sidecar. The sidecar also reads videos for `qwen4exp` when it reports video on at start
+  (`--video-max-tokens`, [configuration](configuration/index.md#vision)).
+- **`muse_glimmer`:** text-only; every mode is refused.
+
+The server passes the engine `--vision` for `dynamic` and `--vision-external` for the sidecar. Run by hand, the engine refuses a
+picture flag its model has no use for: `--vision` without an encoder in the engine (`qwen4exp`, `muse_glimmer`), `--vision-external`
+on `muse_glimmer`, and `--mmproj` on any model but `inkling2`.
 
 Which images a request may name: [image sources](configuration/image-sources.md). An image may not sit in a system prompt.

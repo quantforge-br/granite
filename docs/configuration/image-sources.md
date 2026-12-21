@@ -14,8 +14,8 @@ Limits for every source: 32 MiB and 64 megapixels per image, 60 s per read, regu
 **This machine** means a loopback peer with no forwarding header, no non-local `Host`, and no `Origin` or `Sec-Fetch-Site` other than
 `none` (any web page counts as remote, including the server's own page). `--image-remote-only` makes every request remote.
 
-- `--image-url-host HOST[:PORT]`: exactly that host. A name must resolve only to public addresses. An IP address is taken as written, so
-  `192.168.1.20:8000` works for a machine on the network.
+- `--image-url-host HOST[:PORT]`: exactly that host; without a port, the URL's default port (80, or 443 for `https`). A name must
+  resolve only to public addresses. An IP address is taken as written, so `192.168.1.20:8000` works for a machine on the network.
 - `--image-dir DIR`: the resolved path must stay under `DIR`, after symlinks and `..`.
 
 **Forwarders:** anything on this machine that passes on other people's requests (nginx by default, `ssh -L`, `socat`, LiteLLM and similar)

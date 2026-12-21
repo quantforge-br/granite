@@ -2,10 +2,35 @@
 
 Start with `bin/granite serve --config config.json`. Model paths are relative to the file. Settings: [configuration](index.md).
 
-## One card
+## Qwen4-35B-A3B on two cards
 
-Every expert sits on the card while the context leaves room; past that the least routed go to page-locked RAM and the CPU
-computes them ([guide](../models/inkling2.md#memory)).
+```json
+{
+  "version": 2,
+  "models": [{ "model": "Qwen4-35B-A3B-GSQ-RCO-IQ3_S.granite", "gpu": "0,1", "kv": "int8", "max-context": 262144, "vision": "cpu" }],
+  "server": { "host": "127.0.0.1", "port": 8080 }
+}
+```
+
+Both cards run every layer ([guide](../models/qwen4exp.md#two-cards)). The packed DFlash 2 drafter is on by default, and the
+`granite-vision` sidecar reads images on the CPU ([images](../models/qwen4exp.md#images)). `"kv": "basinkv"` keeps the attention
+cache in page-locked RAM instead ([sparse KV offload](../models/qwen4exp.md#sparse-kv-offload)).
+
+## NemoChonk Nano 95B A7B
+
+Like the first, with the Mistral 5 pack, `"kv": "fp8"`, `"expert-mode": "tp"` (every expert split across both cards) and
+`"vision": "dynamic"` (the encoder runs in the engine). The pack carries no drafter: `"drafter": "drafter.granite"` adds the
+converted DFlash 2 file ([drafting](../models/mistral5.md#drafting)). Two cards and one slot only.
+
+## Muse Glimmer 1.5 30B
+
+Like the first, with the Muse Glimmer pack and no `kv` or `vision` key: its KV format is fixed and it reads text only
+([guide](../models/muse_glimmer.md)). Two cards and one slot only.
+
+## Inkling 2 Mini on one card
+
+`inkling2` is outside the maintained scope. On one card every expert sits on the card while the context leaves room; past that
+the least routed go to page-locked RAM and the CPU computes them ([guide](../models/inkling2.md#memory)).
 
 ```json
 {
@@ -14,14 +39,5 @@ computes them ([guide](../models/inkling2.md#memory)).
   "server": { "host": "127.0.0.1", "port": 8080 }
 }
 ```
-
-## Long context on one card
-
-Like the first, with `"kv": "fp8"` (half the full-attention caches) and `"max-context": 1048576`.
-
-## Two cards
-
-Like the first, with `"gpu": "0,1"` and `"max-context": 262144`: both cards run every token, each with half of every expert
-([GPUs](gpus.md#two-cards)). The context must fit on both cards; on two 24 GiB cards with images on, 262,144 positions fit.
 
 Several models: [models and the router](models.md).

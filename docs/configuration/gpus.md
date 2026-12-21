@@ -1,8 +1,10 @@
 # GPUs
 
-granite's kernels are built for sm_86 (RTX 30-series Ampere) only. Inkling 2 Mini runs on one card, or on two alike cards
-with peer access as one tensor-parallel pair, half of every expert on each
-([Inkling 2 Mini](../models/inkling2.md#two-cards)).
+granite's kernels are built for `sm_86` (RTX 30-series Ampere) only. Two alike cards with peer-to-peer access run as one
+tensor-parallel pair (`TP2`). Card requirements depend on the model:
+
+- **`qwen4exp`** and **`inkling2`**: run on one card or two alike cards in tensor parallel.
+- **`mistral5`** and **`muse_glimmer`**: require two alike cards in tensor parallel; single-card starts are refused.
 
 One setting picks the cards: `gpu`. It means the same in the server (`--gpu`, or `"gpu"` in a model entry or the top-level
 `engine` of the config), in `granite` itself and in `granite-bench`.
@@ -15,25 +17,23 @@ One setting picks the cards: `gpu`. It means the same in the server (`--gpu`, or
 
 Cards are numbered as `nvidia-smi` numbers them. When `CUDA_VISIBLE_DEVICES` is set, the numbers count within its list
 (`CUDA_VISIBLE_DEVICES=1,0` makes `gpu 0` the card `nvidia-smi` calls 1), and its numbers are read as `nvidia-smi`'s
-too. A number past the visible cards, a card listed twice, or a card that is not sm_86 stops the start with an error.
+too. A number past the visible cards, a card listed twice, or a card that is not `sm_86` stops the start with an error.
 With one card (unset, or one number) no other card is visible to the process.
 
 ## Two cards
 
-The start prints a `gpus:` line with the cards, then Inkling 2 Mini's own line says what the second card does.
+The start prints a `gpus:` line with the cards, followed by the model's own tensor-parallel layout line. The main card
+(first listed) runs the sampler and hosts the drafter, so name the card that drives no display first.
 
-- **Tensor parallel:** `tensor parallelism on CUDA0 and CUDA1: each holds every dense weight and half of every expert`. Both
-  cards run every layer on the same rows. In a decode window each runs the attention of half of the heads with the output
-  projection over their columns, then its half of every routed expert; after each, it writes its sum into the other's
-  memory, and both add the two sums in the same order, so both hold the same bits. Prompt chunks split the attention the
-  same way: each card computes its heads' projection rows, their attention and its groups' caches. Each card runs half of
-  the head's rows and the second copies its logits into the first card's, which alone runs the sampler and the image
-  encoder. The first card also runs the drafter, except its full layer's attention: that layer's cache and attention are
-  split by key/value group, the second half on the second card (about 0.27 GiB there at 262,144 positions). When the
-  second card lacks room for it, the start logs `drafter: its full layer stays whole on the first card (...)`.
-- **Runs alone:** a warning, `CUDA1 idles (...): CUDA0 runs alone`, with the reason: no peer access both ways, SM counts
-  or shared memory per block that differ, or `--expert-cache` given (a one-card diagnostic). Qwen4-35B-A3B stops the
-  start instead ([Qwen4](../models/qwen4exp.md#two-cards)).
-- **Context:** it must fit beside the weights on both cards. Two cards keep no experts in RAM; the start says how much is
-  missing when the context does not fit.
-- **More cards:** Inkling 2 Mini uses at most two. A third card listed stays idle.
+- **Tensor parallel:** both cards run every layer on the same rows (long prompts in `muse_glimmer` switch to a two-stage
+  pipeline across the two cards), exchanging partial sums over PCIe P2P so both cards hold identical residual bits.
+  See each model's guide for exact weight splits and memory budgets:
+  [Qwen4-35B-A3B](../models/qwen4exp.md#two-cards),
+  [NemoChonk Nano 95B A7B](../models/mistral5.md#two-cards),
+  [Muse Glimmer 1.5 30B](../models/muse_glimmer.md#two-cards), and
+  [Inkling 2 Mini](../models/inkling2.md#two-cards).
+- **Invalid pair:** when two named cards lack bidirectional peer access or differ in SM count or shared memory per block,
+  `qwen4exp`, `mistral5`, and `muse_glimmer` stop the start with an error. `inkling2` falls back to running on the first
+  card alone (`CUDA1 idles (...): CUDA0 runs alone`, also triggered by `--expert-cache`).
+- **More cards:** current models use at most two cards in one TP2 pair. With a third card listed, `qwen4exp` and `inkling2`
+  leave it idle; `mistral5` and `muse_glimmer` stop the start (they take exactly two).
