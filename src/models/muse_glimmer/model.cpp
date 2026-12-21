@@ -274,8 +274,8 @@ model::Result MuseModel::plan(const model::LoadRequest& req, core::LoadPlan& rea
         return {model::Status::Error, "muse_glimmer: pictures need the <|patch|> token, which the pack's vocabulary lacks"};
     const core::FileRange projector = req.mmproj.empty() ? pack_.vision : core::FileRange(req.mmproj);
     if (req.vision_encoder && projector.empty())
-        return {model::Status::Error, "muse_glimmer: --vision: " + path + " has no vision/mmproj section (tools/migrations/"
-                                      "muse_glimmer_vision.py adds it); give the projector GGUF with --mmproj FILE"};
+        return {model::Status::Error, "muse_glimmer: --vision: " + path + " has no vision/mmproj section; give the "
+                                      "projector GGUF with --mmproj FILE (mmproj-Muse-Glimmer-1.5-30B-INT4.gguf)"};
     spec_ = req.spec >= 2 ? std::min(req.spec, g.draft.block) : 0;
     ctx_ = req.max_context > 0 ? req.max_context : 32768;
     if (ctx_ > g.context_length) return {model::Status::Error, "muse_glimmer: the context exceeds the model's limit"};
