@@ -157,12 +157,17 @@ para `mistral5` e sem os headers `gdn_*` e `i8_gemm.hpp` em `qwen4exp`.
 
 `muse_glimmer` (denso, largura 6.656, MLP 19.968, grupos de 256, TP2):
 
-- [ ] MLP (`products.cu`, a maior parte de uma janela de uma linha): eficiência em janelas de 8 a 16 linhas (árvore
-  DFlash 2), `ld.global.nc.L1::no_allocate`, prefetch L2 por grupo de 256 e `norm + int8 quantize` fundidos no
-  epílogo.
-- [ ] P2P (`pair_sum_half`): sobrepor a escrita P2P ao fim de `fq4_rows` com um epílogo sobre `peer_exchange.cuh`.
-- [ ] Drafter DFlash 2: perfilar `gqa_window_attn` e `dyn_conv2` em `dflash2.cpp`; internalizar só se o
-  microbenchmark mostrar ganho acima do ruído.
+- [x] MLP (`products.cu`): `fq4_rows` é 59% do tempo de GPU do decode e já lê os pesos com
+  `ld.global.nc.L1::no_allocate`, com um kernel por tamanho de janela. Em janelas de 16 linhas o produto de entrada
+  do MLP roda a 87% do limite de memória da placa e os demais entre 75% e 80%: só menos bytes mudam isso. Pedir os
+  pesos alguns grupos à frente e ler os operandos do próximo tile antes dos MMAs deixaram os produtos grandes mais
+  lentos. `norm + int8 quantize` não cabe no epílogo do produto em TP2, porque a soma das duas placas vem antes da
+  norma; a troca e a norma em um só lançamento já perdeu (0,99x).
+- [x] P2P (`pair_sum_half`): a escrita P2P de dentro do kernel do produto não foi refeita. Stores de 2 bytes
+  espalhados pelo enlace travam o kernel que os emite (0,95x na tentativa anterior), a troca de uma janela de 16
+  linhas roda a 72% do limite do enlace, e nesse limite o passo ganharia menos de 5%.
+- [x] Drafter DFlash 2: ficam os kernels compartilhados. No decode, `gqa_window_attn` é 1,3% do tempo de GPU da
+  primeira placa e `dyn_conv2` 0,3%, abaixo do ruído de medição do passo.
 
 ### Portões de promoção (Fases 2 e 3)
 
