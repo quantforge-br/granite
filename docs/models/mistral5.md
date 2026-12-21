@@ -155,9 +155,13 @@ switch to turn reasoning off, so `enable_thinking: false` renders as `low`. Nume
 Enable in-engine vision with `--vision dynamic` (config: `"vision": "dynamic"`). `src/models/mistral5/vision.cpp`
 implements the release's image preprocessing (`mistral_common` normalization and bicubic resizing) and runs the encoder
 on the main card using cuBLAS (BF16 in, FP32 out), streaming the encoder's BF16 weights one layer at a time from
-page-locked RAM. The pack's `mistral5.vision.block_count` says it carries the encoder; a pack without it refuses
-`--vision dynamic` at start. The encoder must be the pack's own: `--mmproj` and the sidecar modes are refused. Pictures
-appear as `[IMG]` tokens expanded by the server into the engine's rows. Without `--vision`, image requests are refused.
+page-locked RAM. The pack's `mistral5.vision.block_count` says it carries the encoder. `--mmproj FILE` reads it from
+llama.cpp's Pixtral projector instead, such as `mmproj-BF16.gguf` from
+[unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF](https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF):
+its 277 tensors are the pack's encoder byte for byte, and a pack without the encoder takes pictures with it. F32 and F16
+files load too, narrowed to BF16 (an F16 file has already lost the values past F16's range). Another projector type, a
+quantized tensor or a shape the encoder does not run stops the start. The sidecar modes are refused. Pictures appear as
+`[IMG]` tokens expanded by the server into the engine's rows. Without `--vision`, image requests are refused.
 
 ## Residual refusal edit
 

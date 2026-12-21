@@ -17,8 +17,8 @@ Active maintenance covers `qwen4exp` (GSQ-RCO IQ3_S), `mistral5`, and `muse_glim
 | Drafting | DSpark drafter in the pack or `--drafter`; `--spec` default 8 | DFlash 2 drafter in the pack; `--spec` default 8 | DFlash 2 drafter in the pack (path and tree); `--spec` default 16 | External DFlash 2 drafter (`--drafter`); `--spec` default 8 with it, 0 without |
 | Chat, tools, thinking | yes; JSON tool calls | yes; Qwen4 encoder, `<tool_call>` XML calls | yes; messages by recipient, `<atem:function_calls>` calls | yes; `[TOOL_CALLS]` calls and `[THINK]` reasoning |
 | Reasoning effort | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, or 1 to 100 | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` | `low`, `medium`, `high`, `xhigh`; `none` and `minimal` map to `low`, `max` to `xhigh` | `low`, `high`, `max`; `none` and `minimal` map to `low`, `medium` to `high`, `xhigh` to `max` |
-| Images | `--vision dynamic` | `--vision cpu` (`granite-vision` sidecar) | no | `--vision dynamic` |
-| Video | no | no | no | no |
+| Images | `--vision dynamic` | `--vision dynamic` (in the engine) or `--vision cpu` (`granite-vision` sidecar) | `--vision dynamic` | `--vision dynamic` (the pack's encoder or a Pixtral `--mmproj`) |
+| Video | no | yes (`--video-max-tokens`) | no | no |
 | `--kv` | `fp16` (default), `fp8`, `int8` | `int8` (default), `basinkv` | fixed trained 4-bit global / FP16 sliding (no `--kv` flag) | `fp8` (default), `int8` |
 | Cards | one `sm_86` card (experts in RAM if needed), or two alike cards in TP2 ([GPUs](../configuration/gpus.md#two-cards)) | one `sm_86` card, or two alike cards in TP2 ([guide](qwen4exp.md#two-cards)); Q8_0 n-gram rows can span both cards and RAM | two alike cards in TP2, always ([guide](muse_glimmer.md#two-cards)) | two alike cards in TP2, always; `--expert-mode peer` (default) or `tp` ([guide](mistral5.md#two-cards)) |
 | Residual edits | no | packed (`residual_edit` section) | runtime `--edit` / `--edit-strength` | runtime `--edit` / `--edit-strength`, or a packed `residual_edit` section |

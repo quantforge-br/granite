@@ -24,8 +24,8 @@ converted DFlash 2 file ([drafting](../models/mistral5.md#drafting)). Two cards 
 
 ## Muse Glimmer 1.5 30B
 
-Like the first, with the Muse Glimmer pack and no `kv` or `vision` key: its KV format is fixed and it reads text only
-([guide](../models/muse_glimmer.md)). Two cards and one slot only.
+Like the first, with the Muse Glimmer pack, no `kv` key (its KV format is fixed) and `"vision": "dynamic"` for pictures
+([images](../models/muse_glimmer.md#images)). Two cards and one slot only.
 
 ## Inkling 2 Mini on one card
 
