@@ -5,6 +5,7 @@
 
 #include "granite/core/loader.hpp"
 #include "granite/model/adapter.hpp"
+#include "granite/models/muse_glimmer/basinkv.hpp"
 #include "granite/models/muse_glimmer/kernels.hpp"
 #include "models/muse_glimmer/pack.hpp"
 #include "models/muse_glimmer/edit.hpp"
@@ -100,6 +101,7 @@ public:
     Edit edit_;
     model::ModelDesc desc_;
     bool tp_check_ = false;
+    bool basin_ = false;                    ///< --kv basinkv: the global layers' cells in pinned RAM (basinkv.hpp)
     int64_t ctx_ = 0;
     std::unique_ptr<DraftWeights> draft_;   ///< a start that drafts
     /// The drafter's ffn_out of each layer as the pack holds it, codes and words, until settle_drafter() splits its
@@ -108,6 +110,9 @@ public:
     int spec_ = 0;                          ///< the rows a window of its drafts may hold
     ImageEncoder encoder;                   ///< --vision: on the first card, a picture's region kept free for it
 
+    /// --kv basinkv: the shape of a card's side of it, with no memory yet, and the VRAM that takes.
+    BasinKV basin() const;
+    static uint64_t basin_bytes(const BasinKV& b);
     /// What a session allocates on card `c`.
     uint64_t session_bytes(const Card& c) const;
     /// The layers of the second card's stage the drafter reads, the stage's last layer aside: their rows of a prompt's

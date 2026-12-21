@@ -96,6 +96,10 @@ struct WindowCache {
 struct CellCache {
     uint8_t* cells = nullptr;
     int64_t stride = 0;
+    /// BasinKV (basinkv.hpp): attn_prepare also writes position p's cell to host + p * kKvCell, mapped host memory, and
+    /// to `cells` for the positions below `resident` alone.
+    uint8_t* host = nullptr;
+    int64_t resident = 0;
 };
 
 /// A tree window's rows (decode, T <= kRows): row t is a node of a tree of drafts whose root is row 0, at position
@@ -127,7 +131,8 @@ void cell_attn(const float* q, const CellCache& c, int n_head, int64_t pos0, int
 
 /// A tree window's kept path into place: the key and value of row path[k] (the cell of position pos0 + path[k]) to the
 /// cell of pos0 + k, for k = 1 .. len - 1 in order, in every plane of `ring` (`planes` of [cap][128] FP16: a card's
-/// window layers' keys and values) and in a position's `cells` (`stride` bytes: every global layer's cell). path[k] >= k
+/// window layers' keys and values) and in a position's `cells` (`stride` bytes: every global layer's cell; null with
+/// `stride` 0: the ring alone). path[k] >= k
 /// and rising, so no cell is read after it is written.
 struct TreePath {
     int32_t row[kRows];

@@ -18,6 +18,10 @@
 // writes both heads of its layers' keys and values, the other card's into a copy that card's head is read from, and the
 // cards trade those when the prompt ends.
 //
+// With --kv basinkv the global layers' cells lie in pinned host memory, each card's head apart, and a card keeps the
+// leading tiles of its own and a cache of the others (basinkv.hpp). A prompt reads all of them, a stage the other head's
+// straight from there; a decode window past what the card holds reads the tiles chosen for it.
+//
 // A start that drafts keeps the pack's drafter on the first card (dflash2.hpp): a forward leaves it the residual's rows
 // after the layers it reads, a decode window all of its rows and a prompt the last ones a drafter's window reaches.
 //
@@ -35,9 +39,12 @@
 #include "granite/kernels/logprobs.hpp"
 #include "granite/kernels/pair_sum.hpp"
 #include "granite/kernels/sampler.hpp"
+#include "granite/log.hpp"
+#include "granite/platform/memory.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 
 namespace granite::models::muse_glimmer {
 namespace bk = granite::kernels;
@@ -56,6 +63,7 @@ constexpr int kStamps = 2048, kDecodeEvery = 200, kChunkEvery = 16;
 // A long prompt's rows cross the stages in pieces, the second card's stage a piece ahead of the first's; a prompt
 // shorter than kStagesFrom rows is sooner read in tensor parallel than through a pipeline it barely fills.
 constexpr int kPiece = 512, kStagesFrom = 3 * kPiece;
+constexpr int kBasinFormat = 565;  // the same with --kv basinkv: a layer's cells of a card's head, layer by layer
 constexpr int kCellFormat = 560;   // a parked conversation's cells: a card's kKvCell bytes a global layer, by position
 
 // A card's side of the conversation: its buffers and its head of the attention's state.
@@ -78,6 +86,10 @@ struct Lane {
                                  // every list of a row, the second card's its own
     std::vector<float*> early;   // the rows the drafter reads of the second card's stage, a layer each
     unsigned exchanges = 0;
+    // --kv basinkv: the global layers' cells of the card's head. `cells` and `cells2` are then not there: the other head's
+    // are in host memory, which both cards read.
+    BasinKV basin;
+    BasinStage stage;
 };
 
 class Session final : public model::ModelSession {
@@ -99,11 +111,14 @@ class Session final : public model::ModelSession {
     int hist_len = 0, heads = 0;
     int skipped = 0;   // the last window's rows before those the draws read
     int64_t at = 0;
+    int64_t settled = 0;   // --kv basinkv: the tiles' index and slots hold the positions below this
+    void* history_ram[2] = {};
     int64_t hw = 0;    // the rings have been written up to here: a position they hold the window of is not below hw - slack
     bk::SamplerParams sampling;
     bool biased = false;
     std::unique_ptr<Drafter> draft;   // a start that drafts
     int64_t tap_from = 0;             // the drafter reads a forward's rows from this position on
+    bool staged = false;              // the rows are a piece of a long prompt in its stages
     bool tree_rows = false;           // the forward's rows are a tree's nodes: the lanes' tables say how
     std::vector<int32_t> tree_h;      // the tables' host copy
     TreePath kept{};                  // the last tree window's kept path while its logits' rows are where they were read
@@ -130,13 +145,20 @@ class Session final : public model::ModelSession {
         uint16_t* k = l.ring + (size_t) state * 2 * (size_t) cap * kHeadDim;
         return {k, k + (size_t) cap * kHeadDim, cap};
     }
-    CellCache cells(const Lane& l, int state) const { return {l.cells + (size_t) state * kKvCell, (int64_t) cell_stride}; }
+    CellCache cells(const Lane& l, int state) const {
+        if (!m.basin_) return {l.cells + (size_t) state * kKvCell, (int64_t) cell_stride};
+        CellCache c = l.basin.resident(state);
+        c.host = l.basin.host_layer(state);
+        c.resident = l.basin.hot_cells();
+        return c;
+    }
     // The other card's head of a layer of the card's stage.
     WindowCache ring2(const Lane& l, int state) const {
         uint16_t* k = l.ring2 + (size_t) (state - l.c->window_first) * 2 * (size_t) cap * kHeadDim;
         return {k, k + (size_t) cap * kHeadDim, cap};
     }
     CellCache cells2(const Lane& l, int state) const {
+        if (m.basin_) return {nullptr, kKvCell, lanes[1 - l.c->index].basin.host_layer(state), 0};
         return {l.cells2 + (size_t) (state - l.c->global_first) * kKvCell, (int64_t) l.c->globals * kKvCell};
     }
     // y's `count` floats summed with the other card's part of them, on both cards, each part rounded to FP16 before the
@@ -154,6 +176,21 @@ class Session final : public model::ModelSession {
         bk::pair_sum_half(x, l.st);
         mark(l, kExchange);
     }
+    // --kv basinkv: the attention over the cells of layer `state`, whose rows' own are written. A prompt's rows read every
+    // position, a window's past the resident ones the tiles chosen for them.
+    void paged_attn(Lane& l, int state, const CellCache& c, int n, int64_t pos, const int32_t* tree) {
+        const BasinKV& b = l.basin;
+        if (c.cells && !b.paged(pos + n)) {
+            cell_attn(l.q, c, nh, pos, n, l.part, l.att, l.st, tree);
+        } else if (staged || n > kRows) {
+            basin_prompt_attn(l.stage, c.cells, c.resident, c.host, l.q, nh, pos, n, l.part, l.att, l.st);
+        } else {
+            const int last = (int) ((pos + n - 1) / kBasinTile) + 1;
+            basin_index(b, state, (int) (std::min(settled, pos) / kBasinTile), last, pos + n, l.st);
+            const int listed = basin_select(b, state, l.q, nh, pos, n, l.st);
+            basin_attn(b, state, listed, l.q, nh, pos, n, l.part, l.att, l.st, tree);
+        }
+    }
     // A share's heads of a layer's attention at `pos`: they read l.act_e and the head's keys and values (a ring or
     // cells, which take the rows' own first), and their part of the residual's update goes to `out`.
     void attend(Lane& l, const LayerWeights& w, const WindowCache* r, const CellCache* c, int n, int64_t pos, float* out) {
@@ -163,6 +200,7 @@ class Session final : public model::ModelSession {
         const int32_t* tree = tree_rows ? l.tree : nullptr;
         attn_prepare(l.proj, ld, n, nh, pos, g.rms_eps, g.qk_scale, r ? l.inv_freq : nullptr, l.q, r, c, l.st, tree);
         if (r) window_attn(l.q, *r, nh, pos, n, g.window, l.part, l.att, l.st, tree);
+        else if (c->host) paged_attn(l, w.state, *c, n, pos, tree);
         else cell_attn(l.q, *c, nh, pos, n, l.part, l.att, l.st, tree);
         mark(l, kAttend);
         gate_quant(l.att, l.proj + qd, ld, n, qd, l.og, l.act_o, l.st);
@@ -306,6 +344,7 @@ class Session final : public model::ModelSession {
                 check(cudaSetDevice(own.c->id));
                 check(cudaMemcpyPeerAsync(l.ring2, l.c->id, reinterpret_cast<uint8_t*>(own.ring) + l.c->window_first * layer_ring,
                                           own.c->id, l.c->windows * layer_ring, own.st));
+                if (m.basin_) continue;
                 const size_t stride = (size_t) l.c->globals * kKvCell;
                 cells_copy(own.cells + (size_t) copied * cell_stride + (size_t) l.c->global_first * kKvCell, (int64_t) cell_stride,
                            l.cells2 + (size_t) copied * stride, (int64_t) stride, (int64_t) stride, p - copied, own.st);
@@ -321,12 +360,27 @@ class Session final : public model::ModelSession {
             check(cudaSetDevice(l.c->id));
             check(cudaMemcpyPeerAsync(reinterpret_cast<uint8_t*>(own.ring) + l.c->window_first * layer_ring, own.c->id, l.ring2,
                                       l.c->id, l.c->windows * layer_ring, l.st));
+            if (m.basin_) continue;
             const size_t stride = (size_t) l.c->globals * kKvCell;
             cells_copy(l.cells2 + (size_t) from * stride, (int64_t) stride,
                        own.cells + (size_t) from * cell_stride + (size_t) l.c->global_first * kKvCell, (int64_t) cell_stride,
                        (int64_t) stride, to - from, l.st);
         }
         each([&](Lane& l) { check(cudaStreamSynchronize(l.st)); });
+        // the resident cells of the layers the other card ran, from host memory
+        if (m.basin_)
+            for (int i : {1, 0}) reload(lanes[i], lanes[1 - i].c->global_first, lanes[1 - i].c->globals, from, to);
+    }
+    // --kv basinkv: the resident cells of [from, to) of a card's layers from host memory.
+    void reload(Lane& l, int first, int layers, int64_t from, int64_t to) {
+        to = std::min(to, l.basin.hot_cells());
+        if (to <= from) return;
+        check(cudaSetDevice(l.c->id));
+        for (int k = first; k < first + layers; ++k)
+            check(cudaMemcpyAsync(l.basin.resident(k).cells + (size_t) from * kKvCell, l.basin.host_layer(k) + (size_t) from * kKvCell,
+                                  (size_t) (to - from) * kKvCell, cudaMemcpyHostToDevice, l.st));
+        check(cudaStreamSynchronize(l.st));
+        check(cudaSetDevice(a.c->id));
     }
     // A prompt's rows from the session's position, in pieces through the two stages. --profile runs a piece's stages one
     // after the other: its stamps are read before the next piece's.
@@ -335,6 +389,11 @@ class Session final : public model::ModelSession {
         const int total = r.n_tokens;
         const int64_t p0 = at;
         copies(p0);
+        settled = std::min(settled, p0);
+        struct Stages {   // the rows are a prompt's pieces until the prompt ends, however it ends
+            bool& on;
+            ~Stages() { on = false; }
+        } pieces{staged = true};
         clock = clocks[1].on() ? &clocks[1] : nullptr;
         const auto rows = [&](int i) { return std::min(kPiece, total - i); };
         int queued = 0, done = 0;
@@ -375,9 +434,11 @@ class Session final : public model::ModelSession {
     void forward(const int32_t* ids, int n, bool head, const bk::SamplerParams* lists = nullptr, const float* image = nullptr) {
         clock = clocks[n > kRows].on() ? &clocks[n > kRows] : nullptr;
         if (clock) clock->record(n);
+        const bool window = m.basin_ && n <= kRows && lanes[0].basin.paged(at + n);
         each([&](Lane& l) {
             const Card& c = *l.c;
             mark(l, -1);
+            if (window) basin_retire(l.basin, (int) (std::min(settled, at) / kBasinTile), l.st);
             check(cudaMemcpyAsync(l.tokens, ids, (size_t) n * 4, cudaMemcpyHostToDevice, l.st));
             if (tree_rows) check(cudaMemcpyAsync(l.tree, tree_h.data(), tree_h.size() * 4, cudaMemcpyHostToDevice, l.st));
             if (image) check(cudaMemcpyAsync(l.h, image, (size_t) n * E * 4, cudaMemcpyHostToDevice, l.st));
@@ -421,6 +482,7 @@ class Session final : public model::ModelSession {
         }
         if (const int64_t from = std::max(tap_from, at); draft && !tree_rows && from < at + n)
             draft->note(from, (int) (at + n - from));
+        settled = window ? at : std::min(settled, at);   // the window's own rows may be written again
         at += n;
         hw = std::max(hw, at);
         each([&](Lane& l) { check(cudaStreamSynchronize(l.st)); });
@@ -517,7 +579,10 @@ class Session final : public model::ModelSession {
         }
         const int L = kept.len;
         if (kept.row[L - 1] != L - 1) {
-            each([&](Lane& l) { tree_keep(l.ring, 2 * g.window_layers(), cap, l.cells, (int64_t) cell_stride, r.pos, kept, l.st); });
+            each([&](Lane& l) {
+                tree_keep(l.ring, 2 * g.window_layers(), cap, l.cells, m.basin_ ? 0 : (int64_t) cell_stride, r.pos, kept, l.st);
+                if (m.basin_) basin_keep(l.basin, r.pos, kept, l.st);
+            });
             draft->keep(kept.row, L, st);
         } else {
             kept.len = 0;   // the rows are in place
@@ -629,9 +694,13 @@ public:
             for (float*& r : l.recv) r = rows(E);
             l.tokens = static_cast<int32_t*>(c.alloc((size_t) kChunk * 4));
             l.ring = static_cast<uint16_t*>(c.alloc(ring_bytes));
-            l.cells = static_cast<uint8_t*>(c.alloc(cell_stride * (size_t) m.ctx_));
             l.ring2 = static_cast<uint16_t*>(c.alloc((size_t) c.windows * layer_ring));
-            l.cells2 = static_cast<uint8_t*>(c.alloc((size_t) c.globals * kKvCell * (size_t) m.ctx_));
+            if (m.basin_) {
+                make_basin(l);
+            } else {
+                l.cells = static_cast<uint8_t*>(c.alloc(cell_stride * (size_t) m.ctx_));
+                l.cells2 = static_cast<uint8_t*>(c.alloc((size_t) c.globals * kKvCell * (size_t) m.ctx_));
+            }
             for (int j = 0; j < m.early_taps(); ++j) l.early.push_back(rows(E));
             l.inv_freq = static_cast<float*>(c.alloc(sizeof inv));
             check(cudaMemcpy(l.inv_freq, inv, sizeof inv, cudaMemcpyHostToDevice));
@@ -655,6 +724,55 @@ public:
     ~Session() override {
         for (core::StageClock& c : clocks)
             if (c.on()) c.report("granite muse_glimmer");
+        if (!m.basin_) return;
+        for (Lane& l : lanes) {
+            if (cudaSetDevice(l.c->id) != cudaSuccess) continue;
+            cudaStreamSynchronize(l.st);
+            for (void* e : {l.stage.landed[0], l.stage.landed[1], l.stage.spent[0], l.stage.spent[1]})
+                if (e) cudaEventDestroy(static_cast<cudaEvent_t>(e));
+            if (l.stage.copies) cudaStreamDestroy(static_cast<cudaStream_t>(l.stage.copies));
+        }
+        for (void* p : history_ram) cudaFreeHost(p);
+    }
+    // --kv basinkv: a card's pinned cells and what it holds of them.
+    void make_basin(Lane& l) {
+        Card& c = *l.c;
+        BasinKV& b = l.basin;
+        b = m.basin();
+        bool known = false;
+        const uint64_t budget = platform::ram_budget(&known);
+        if (known && b.host_bytes() > budget)
+            throw std::runtime_error("BasinKV needs " + std::to_string(b.host_bytes() >> 20) + " MiB of pinned RAM a card, only " +
+                                     std::to_string(budget >> 20) + " MiB available after the RAM reserve");
+        void* mapped = nullptr;
+        if (cudaHostAlloc(&history_ram[c.index], b.host_bytes(), cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+            cudaHostGetDevicePointer(&mapped, history_ram[c.index], 0) != cudaSuccess)
+            throw std::runtime_error("cannot pin BasinKV's " + std::to_string(b.host_bytes() >> 20) + " MiB of host memory");
+        b.host = static_cast<uint8_t*>(mapped);
+        const auto ints = [&](size_t n) { return static_cast<int32_t*>(c.alloc(n * 4)); };
+        const size_t slots = (size_t) b.layers * kBasinSlots;
+        b.pool = static_cast<uint8_t*>(c.alloc(b.pool_bytes()));
+        b.index = static_cast<uint16_t*>(c.alloc(b.index_bytes()));
+        b.scores = static_cast<float*>(c.alloc(b.score_floats() * 4));
+        b.list = ints((size_t) b.hot + kBasinSlots);
+        b.clock.map = ints((size_t) b.layers * b.tiles);
+        b.clock.owner = ints(slots);
+        b.clock.queue = ints(slots);
+        b.clock.used = static_cast<uint32_t*>(c.alloc(slots / 8));
+        b.clock.protect = static_cast<uint32_t*>(c.alloc(slots / 8));
+        b.clock.state = ints((size_t) b.layers * bk::kBasinState);
+        basin_reset(b, l.st);
+        BasinStage& s = l.stage;
+        for (uint8_t*& x : s.buffer) x = static_cast<uint8_t*>(c.alloc((size_t) BasinStage::kTiles * kBasinTileBytes));
+        s.sums = static_cast<float*>(c.alloc(basin_sums_floats() * 4));
+        cudaStream_t copies = nullptr;
+        check(cudaStreamCreateWithFlags(&copies, cudaStreamNonBlocking));
+        s.copies = copies;
+        for (void** e : {&s.landed[0], &s.landed[1], &s.spent[0], &s.spent[1]})
+            check(cudaEventCreateWithFlags(reinterpret_cast<cudaEvent_t*>(e), cudaEventDisableTiming));
+        log::info("granite muse_glimmer", "BasinKV CUDA%d: %zu MiB pinned, %llu MiB on the card, %lld resident positions, windows exact up to %lld",
+                  c.id, b.host_bytes() >> 20, (unsigned long long) (MuseModel::basin_bytes(b) >> 20), (long long) b.hot_cells(),
+                  (long long) std::min(b.whole(), b.ctx));
     }
 
     int prompt_tail_rows() const override { return kRows; }
@@ -849,6 +967,25 @@ public:
     Result save_cells(std::vector<core::ConversationKv>& kv, int64_t p) override try {
         if (p < 0 || p > at) return {Status::Error, "invalid cache position"};
         kv.clear();
+        if (m.basin_) {
+            each([&](Lane& l) { check(cudaStreamSynchronize(l.st)); });
+            for (const Lane& l : lanes)
+                for (int k = 0; k < l.basin.layers; ++k) {
+                    kv.emplace_back();
+                    core::ConversationKv& x = kv.back();
+                    x.format = kBasinFormat + l.c->index;
+                    x.cells = p;
+                    x.page_size = 1;
+                    x.head_dim = kKvCell;
+                    x.k.resize_for_overwrite((size_t) p * kKvCell);
+                    const uint8_t* cells = l.basin.host_layer(k);
+                    x.k.visit(0, x.k.size(), [&](auto* out, size_t n, size_t off) {
+                        std::memcpy(out, cells + off, n);
+                        return true;
+                    });
+                }
+            return {};
+        }
         bool ok = true;
         for (int i : {1, 0}) {
             check(cudaSetDevice(lanes[i].c->id));
@@ -869,7 +1006,27 @@ public:
         return {Status::Error, e.what()};
     }
     Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t p) override try {
-        if (p < 0 || p > m.ctx_ || kv.size() != 2) return {Status::Error, "incompatible cache"};
+        if (p < 0 || p > m.ctx_) return {Status::Error, "incompatible cache"};
+        if (m.basin_) {
+            const int layers = a.basin.layers;
+            bool fits = kv.size() == (size_t) (2 * layers);
+            for (size_t i = 0; i < kv.size() && fits; ++i)
+                fits = kv[i].format == kBasinFormat + (int) i / layers && kv[i].cells == p && kv[i].page_size == 1 &&
+                       kv[i].head_dim == kKvCell && kv[i].k.size() >= (size_t) p * kKvCell;
+            if (!fits) return {Status::Error, "incompatible cache"};
+            each([&](Lane& l) { check(cudaStreamSynchronize(l.st)); });
+            for (size_t i = 0; i < kv.size(); ++i) {
+                uint8_t* cells = lanes[i / layers].basin.host_layer((int) i % layers);
+                kv[i].k.visit(0, (size_t) p * kKvCell, [&](auto* in, size_t n, size_t off) {
+                    std::memcpy(cells + off, in, n);
+                    return true;
+                });
+            }
+            for (Lane& l : lanes) reload(l, 0, layers, 0, p);
+            settled = copied = 0;
+            return {};
+        }
+        if (kv.size() != 2) return {Status::Error, "incompatible cache"};
         bool ok = true;
         for (const core::ConversationKv& k : kv) {
             const int i = k.format - kCellFormat;
@@ -887,7 +1044,9 @@ public:
     } catch (const std::exception& e) {
         return {Status::Error, e.what()};
     }
-    int64_t kv_bytes() const override { return (int64_t) (ring_bytes + cell_stride * (size_t) m.ctx_); }
+    int64_t kv_bytes() const override {
+        return (int64_t) (ring_bytes + (m.basin_ ? a.basin.pool_bytes() : cell_stride * (size_t) m.ctx_));
+    }
 };
 
 }  // namespace

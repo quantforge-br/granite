@@ -4,6 +4,7 @@
 #include "granite/log.hpp"
 #include "granite/model/flags.hpp"
 #include "granite/program/options.hpp"
+#include "granite/models/muse_glimmer/basinkv.hpp"
 #include "models/muse_glimmer/meta.hpp"
 #include "models/muse_glimmer/model.hpp"
 
@@ -60,10 +61,20 @@ public:
     bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int&) const override {
         if (a == "--edit") { edit_.path = args.next("--edit"); return true; }
         if (a == "--edit-strength") { edit_.strength = args.next("--edit-strength"); return true; }
+        if (a == "--kv") { o.kv = args.next("--kv"); return true; }
         return a != "--drafter" && model::parse_draft_flag(a, args, o);
     }
     // the pack's drafter makes a whole block unless --spec caps the window or turns it off
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
+        if (!o.kv.empty() && o.kv != "basinkv") {
+            granite::log::error("granite muse_glimmer", "--kv %s: the cache has the one form the model was trained with; "
+                                "basinkv keeps most of it in RAM", o.kv.c_str());
+            return 2;
+        }
+        if (constexpr int64_t whole = (int64_t) (kBasinHot + kBasinSlots) * kBasinTile; !o.kv.empty() && o.max_context > whole)
+            o.lossy.push_back({"--kv", "past " + std::to_string(whole) + " tokens a reply reads " +
+                                           std::to_string((int64_t) (kBasinHot + kBasinPick) * kBasinTile) +
+                                           " positions of the global layers, most of them chosen for it (prompts are read whole)"});
         Pack p;
         std::string err;
         const int block = !o.model.empty() && open_pack(o.model, p, err) ? p.geo.draft.block : 0;
