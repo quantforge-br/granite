@@ -91,7 +91,7 @@ struct WeightRef {
     const void* native_data = nullptr;
     void* native_q8_1 = nullptr;
     int native_type = -1;
-    /// The int8 form of a projection (the pack's dense_i8 section, prefill/i8_gemm.hpp): codes [ne1][ne0], FP32 row
+    /// The int8 form of a projection (the pack's dense_i8 section): codes [ne1][ne0], FP32 row
     /// scales [ne1]; null when the pack has none for this tensor.
     const void* i8 = nullptr;
     const void* i8_scales = nullptr;

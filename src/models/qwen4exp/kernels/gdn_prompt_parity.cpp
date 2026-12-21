@@ -18,7 +18,7 @@
 #include "granite/kernels/bf16_bits.hpp"
 #include "granite/models/qwen4exp/kernels/gdn_prompt.hpp"
 #include "granite/models/qwen4exp/kernels/gdn_window.hpp"
-#include "granite/prefill/i8_gemm.hpp"
+#include "granite/models/qwen4exp/kernels/i8_gemm.hpp"
 
 #include <cuda_runtime.h>
 
@@ -33,7 +33,7 @@
 
 namespace bk = granite::kernels;
 namespace qk = granite::models::qwen4exp::kernels;
-namespace i8 = granite::prefill::i8;
+namespace i8 = granite::models::qwen4exp::kernels::i8;
 
 namespace {
 

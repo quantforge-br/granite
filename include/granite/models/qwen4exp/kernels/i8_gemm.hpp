@@ -1,4 +1,4 @@
-// include/granite/prefill/i8_gemm.hpp - products against int8 matrices on the int8 tensor cores (W8A8, mma m16n8k32 s8).
+// include/granite/models/qwen4exp/kernels/i8_gemm.hpp - products against int8 matrices on the int8 tensor cores (W8A8, mma m16n8k32 s8).
 // Weights and activations are planes of one form: symmetric int8 codes [rows][cols] (16-byte padded), then one FP32
 // scale per row, s = amax / 127 over the row, q = rint(x / s) clamped to +-127. A product sums each output in int32
 // over the whole K (exact) and scales it once, (float) sum * s_token * s_row, so its bits depend on neither the token
@@ -8,7 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 
-namespace granite::prefill::i8 {
+namespace granite::models::qwen4exp::kernels::i8 {
 
 /// Bytes of a plane of `rows` rows of `cols` values: the codes, then the scales.
 size_t plane_bytes(int64_t rows, int64_t cols);
@@ -51,4 +51,4 @@ void gemv_segmented(const Segment* seg, int nseg, int64_t w_cols, const void* ac
 void gemm(const void* w, int64_t w_rows, int64_t w_cols, const void* act, int64_t tokens, float* dst, int64_t ld_dst,
           Epilogue epi, void* stream);
 
-}  // namespace granite::prefill::i8
+}  // namespace granite::models::qwen4exp::kernels::i8

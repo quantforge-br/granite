@@ -24,7 +24,7 @@
 #include "granite/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
 #include "granite/models/qwen4exp/kernels/qsa_select.hpp"
 #include "granite/models/qwen4exp/kernels/window_inputs.hpp"
-#include "granite/prefill/i8_gemm.hpp"
+#include "granite/models/qwen4exp/kernels/i8_gemm.hpp"
 #include "granite/prefill/moe_mmq.hpp"
 
 #include <cuda_runtime.h>
@@ -41,7 +41,7 @@ namespace {
 
 namespace bk = granite::kernels;
 namespace qk = granite::models::qwen4exp::kernels;
-namespace i8 = granite::prefill::i8;
+namespace i8 = granite::models::qwen4exp::kernels::i8;
 namespace mmq = granite::prefill::mmq;
 
 constexpr int kTypeQ8_0 = 8;

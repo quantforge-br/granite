@@ -1,12 +1,12 @@
-// src/prefill/i8_gemm.cu - see include/granite/prefill/i8_gemm.hpp.
+// src/models/qwen4exp/kernels/i8_gemm.cu - see include/granite/models/qwen4exp/kernels/i8_gemm.hpp.
 // Adapted from NInfer (Neroued and the ninfer contributors), Apache-2.0: see THIRD_PARTY_LICENSES. Its files
 // src/ops/linear/kernels/fp8/fp8_a8_tma_mma.cuh, fp8_a8_mma_common.cuh and fp8_schedule.cuh (the row-scaled A8
 // schedule): the CTA streams 128-byte-swizzled tiles of the activations and the weights through a ring of cp.async
 // stages, the warps ping-pong their ldmatrix fragments over the k32 steps of a stage and accumulate the whole K in
 // registers; the token and row scales are applied once at the end.
 // Here on the int8 mma (m16n8k32 s8, int32 accumulators: exact over any K the models have).
-#include "granite/prefill/i8_gemm.hpp"
-#include "granite/prefill/i8_rows.cuh"
+#include "granite/models/qwen4exp/kernels/i8_gemm.hpp"
+#include "granite/models/qwen4exp/kernels/i8_rows.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -19,7 +19,7 @@
 
 #include "granite/log.hpp"
 
-namespace granite::prefill::i8 {
+namespace granite::models::qwen4exp::kernels::i8 {
 namespace {
 
 constexpr int BK = 128;   // K per stage (one 128-byte swizzle row)
@@ -659,4 +659,4 @@ void gemm(const void* w, int64_t w_rows, int64_t w_cols, const void* act, int64_
     gemm_segmented(&s, 1, w_cols, act, tokens, epi, stream, nullptr, 0);
 }
 
-}  // namespace granite::prefill::i8
+}  // namespace granite::models::qwen4exp::kernels::i8

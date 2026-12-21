@@ -1,10 +1,10 @@
-// tests/prefill/i8_gemm_test.cu - the int8 products (granite/prefill/i8_gemm.hpp) against a CPU reference, bit for bit:
+// src/models/qwen4exp/kernels/i8_gemm_test.cu - the int8 products (i8_gemm.hpp) against a CPU reference, bit for bit:
 // the CPU sums each output exactly in int32 and applies the kernels' float expression, (float) sum * s_token * s_row
 // (then + prev for Add, rounded to BF16 for StoreBF16). Random weights and activations at real widths, every epilogue,
 // several segments in one call, a row map, split-K scratch on and off; a token's outputs must not depend on how many
 // tokens share the call. quantize / quantize_into against the CPU's rounding (codes and scales exact).
 // --bench: a microbench line per shape instead (us, TOPS, GB/s). Exit 77 without a GPU.
-#include "granite/prefill/i8_gemm.hpp"
+#include "granite/models/qwen4exp/kernels/i8_gemm.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -20,7 +20,7 @@
 #include <thread>
 #include <vector>
 
-namespace i8 = granite::prefill::i8;
+namespace i8 = granite::models::qwen4exp::kernels::i8;
 
 namespace {
 

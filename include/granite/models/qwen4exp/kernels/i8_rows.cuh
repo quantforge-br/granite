@@ -1,4 +1,4 @@
-// include/granite/prefill/i8_rows.cuh - device helpers that write activation rows straight into an i8_gemm plane, for
+// include/granite/models/qwen4exp/kernels/i8_rows.cuh - device helpers that write activation rows straight into an i8_gemm plane, for
 // the kernel that produces the rows (its epilogue), in place of a separate quantize pass over them.
 //
 // A plane row is one token's K values: codes q = rint(x / s) clamped to +-127, s = amax / 127 over the whole row (0 when
@@ -14,7 +14,7 @@
 #include <cuda_fp16.h>
 #include <cstdint>
 
-namespace granite::prefill::i8 {
+namespace granite::models::qwen4exp::kernels::i8 {
 
 __device__ __forceinline__ float round_f16(float v) { return __half2float(__float2half_rn(v)); }
 
@@ -65,4 +65,4 @@ __device__ __forceinline__ void emit_row(const float (&v)[V], int col, bool live
     if (threadIdx.x == 0) *scale = row_scale(amax);
 }
 
-}  // namespace granite::prefill::i8
+}  // namespace granite::models::qwen4exp::kernels::i8

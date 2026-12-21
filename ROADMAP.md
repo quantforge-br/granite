@@ -103,7 +103,8 @@ Saída: `tools/check_model_layering.sh`, `tools/check_cu_includes.sh` e
 - [x] `qwen4exp`: `gdn_window.cu` e `gdn_prompt.cu` estão em `src/models/qwen4exp/kernels/`, com seus headers em
   `granite/models/qwen4exp/kernels/` e o teste `qwen4exp_gdn_prompt_parity`. O commit simples (`gdn_commit_layers`)
   foi unido ao `gdn_commit.cu` do modelo; não há mais cópia em `src/kernels/cuda/`.
-- [ ] `qwen4exp`: mover `src/prefill/i8_gemm.cu` (e o target `i8_gemm`) para `src/models/qwen4exp/kernels/`.
+- [x] `qwen4exp`: `i8_gemm.cu`, seus headers (`i8_gemm.hpp`, `i8_rows.cuh`) e seu teste (`qwen4exp_i8_gemm_test`) estão
+  em `src/models/qwen4exp/kernels/`; o target `i8_gemm` foi absorvido por `qwen4exp_kernels`, sem fast math.
 - [ ] `qwen4exp`: absorver as variantes `native_i8row_mmvq*` em `dense_w8a8.cu`, tirando `native_mmvq.cu` do decode
   do tronco denso.
 - [ ] CMake: dividir a biblioteca `kernels` em `kernels_infra` (`pair_sum`, `sampler`, `logprobs`, `elementwise`,

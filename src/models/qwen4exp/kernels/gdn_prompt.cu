@@ -10,7 +10,7 @@
 // Not a fast-math file: the conv's SiLU, the gates and the norm divide as the decode window does (gdn_window.cu), and
 // the plane's scale is i8::quantize's.
 #include "granite/models/qwen4exp/kernels/gdn_prompt.hpp"
-#include "granite/prefill/i8_rows.cuh"
+#include "granite/models/qwen4exp/kernels/i8_rows.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -492,7 +492,7 @@ __global__ void __launch_bounds__((DV / 8 + 1) * 32) gdn_chunk_kernel(float* __r
 __device__ __forceinline__ float sigm(float x) { return 1.0f / (1.0f + __expf(-x)); }
 
 // The output norm rms_norm(o) * gamma * sigmoid(z) over each head's 128 columns, a block per token over all its heads,
-// into the token's row of an i8_gemm plane (prefill/i8_rows.cuh: the codes at codes + t * HV * S, the scale at
+// into the token's row of an i8_gemm plane (i8_rows.cuh: the codes at codes + t * HV * S, the scale at
 // scales[t]) and, when set, the FP32 row.  A warp takes a head at a time, lane l holding columns l, l + 32, l + 64 and
 // l + 96; the sum of squares adds the four 32-column warp sums in order, as the decode window's norm does.
 constexpr int kNormWarps = 16;
@@ -533,21 +533,21 @@ __global__ void __launch_bounds__(kNormWarps * 32) gdn_out_norm_kernel(const __n
             m = fmaxf(m, fabsf(val));
         }
     }
-    m = prefill::i8::warp_amax(m);
+    m = i8::warp_amax(m);
     if (lane == 0) red[warp] = m;
     __syncthreads();
     float amax = 0.0f;
 #pragma unroll
     for (int i = 0; i < kNormWarps; ++i) amax = fmaxf(amax, red[i]);
-    if (threadIdx.x == 0) scales[t] = prefill::i8::row_scale(amax);
-    const float q = prefill::i8::row_inv(amax);
+    if (threadIdx.x == 0) scales[t] = i8::row_scale(amax);
+    const float q = i8::row_inv(amax);
 #pragma unroll
     for (int i = 0; i < kNormHeads; ++i) {
         const int head = warp + i * kNormWarps;
         if (head >= HV) break;
         int8_t* row = codes + (size_t) t * HV * S + (size_t) head * S;
 #pragma unroll
-        for (int k = 0; k < 4; ++k) row[lane + 32 * k] = prefill::i8::code(v[i][k], q);
+        for (int k = 0; k < 4; ++k) row[lane + 32 * k] = i8::code(v[i][k], q);
     }
 }
 

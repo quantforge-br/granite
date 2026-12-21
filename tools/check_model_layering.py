@@ -124,8 +124,7 @@ OTHER_KERNEL_HEADERS = {
     "inkling2": None,
     "qwen4exp": {"granite/kernels/" + h for h in (
         "bf16_gemv.hpp", "expert_halves.hpp", "iq_kernels.hpp",
-        "native_mmvq.hpp", "nvfp4_planes.hpp", "window_gemm.hpp")} | {
-        "granite/prefill/i8_gemm.hpp", "granite/prefill/i8_rows.cuh", "granite/prefill/moe_mmq.hpp"},
+        "native_mmvq.hpp", "nvfp4_planes.hpp", "window_gemm.hpp")} | {"granite/prefill/moe_mmq.hpp"},
 }
 INCLUDE = re.compile(r'#\s*include\s*"(granite/(?:kernels|prefill)/[^"]+)"')
 for m in MODELS:
