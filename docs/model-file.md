@@ -59,7 +59,9 @@ python3 tools/convert/convert.py --checkpoint Inkling-2-Mini --out Inkling-2-Min
   padded rows past the real vocabulary (200,058 of 201,024) dropped, the engine rounding the head to Q8_0 as it loads; the loop
   controllers BF16 as stored; norms, the block-residual and message queries, the router and its bias, the short-convolution taps,
   the relative-bias tables and the clip scales F32 (exact). The drafter's tensors are in it as `dspark.*`, BF16 and F32 as stored.
-- `vision/mmproj`: the vision tower as llama.cpp's clip GGUF (projector `inkling2v`), BF16 and F32 as stored.
+- `vision/mmproj`: the vision tower as llama.cpp's clip GGUF (projector `inkling2v`), BF16 and F32 as stored. The other packs that
+  carry a tower write it the same way, each with its own projector: `qwen3vl_merger` ([Qwen4](models/qwen4exp.md#images)) and
+  `muse-glimmer-1.5` ([Muse Glimmer](models/muse_glimmer.md#pack)); NemoChonk's encoder is in its own tensors instead.
 - `tokenizer/*` and `meta`: the release's tokenizer files and chat template, its geometry (24 layers, the prelude, core and coda
   ranges, the loop's passes, the experts) and its license; the pretokenizer is the checkpoint's o200k split.
 - 18.38 GiB: experts 14.71, `gguf` 3.03 (drafter included), vision 0.60. Every rounding is deterministic and runs once, in pieces by

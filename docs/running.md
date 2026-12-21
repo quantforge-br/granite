@@ -142,19 +142,19 @@ the queued one).
 ## Vision: `--vision`
 
 `--vision off | dynamic | cpu | GPU` (config: `"vision"` in a model entry, where `GPU` is a card index as `nvidia-smi` numbers them).
-Which mode applies depends on the model; a mode the model cannot take stops the start:
+Every model takes `dynamic`; a mode the model cannot take stops the start:
 
-- **`dynamic` (in-engine):** used by `inkling2` and `mistral5`, which run their image encoder inside the engine process on the main
-  card (`inkling2` borrows the encoder region from the experts, reading `vision/mmproj` or `--mmproj FILE`; `mistral5` streams the
-  pack's own encoder weights from page-locked RAM and keeps its region on the main card). These two refuse the sidecar modes.
-- **`cpu` or a GPU index (sidecar):** runs the external `granite-vision` encoder process on the CPU or on that card alone, used by
-  `qwen4exp` (reading its embedded projector; see [Qwen4-35B-A3B](models/qwen4exp.md#images)), which has no encoder in the engine
-  and refuses `dynamic`. `--lazy` drops a sidecar. The sidecar also reads videos for `qwen4exp` when it reports video on at start
+- **`dynamic` (in-engine):** the model's own image encoder runs inside the engine process on the main card, from the pack's
+  weights, its `vision/mmproj` section or `--mmproj FILE`. `inkling2` borrows the encoder region from the experts for each
+  request; `qwen4exp`, `mistral5` and `muse_glimmer` stream the encoder's weights from page-locked RAM and keep its region on the
+  main card. A pack with no encoder needs `--mmproj FILE`.
+- **`cpu` or a GPU index (sidecar):** runs the external `granite-vision` encoder process on the CPU or on that card alone. Only
+  `qwen4exp` takes it ([Qwen4-35B-A3B](models/qwen4exp.md#images)): the sidecar runs its `qwen3vl_merger` projector and nobody
+  else's. `--lazy` drops a sidecar. The sidecar also reads videos for `qwen4exp` when it reports video on at start
   (`--video-max-tokens`, [configuration](configuration/index.md#vision)).
-- **`muse_glimmer`:** text-only; every mode is refused.
 
-The server passes the engine `--vision` for `dynamic` and `--vision-external` for the sidecar. Run by hand, the engine refuses a
-picture flag its model has no use for: `--vision` without an encoder in the engine (`qwen4exp`, `muse_glimmer`), `--vision-external`
-on `muse_glimmer`, and `--mmproj` on any model but `inkling2`.
+The server passes the engine `--vision` for `dynamic` and `--vision-external` for the sidecar. Run by hand, the engine also
+takes `--vision-external` on every model, with rows from another encoder, and refuses a projector file its encoder does not
+run.
 
 Which images a request may name: [image sources](configuration/image-sources.md). An image may not sit in a system prompt.

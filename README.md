@@ -11,14 +11,14 @@ The codebase builds four architectures (`-DGRANITE_MODELS=all`, or a semicolon l
 maintenance and tuning ([AGENTS.md](AGENTS.md)) focus on three models and quantizations:
 
 - **Qwen4-35B-A3B** (`qwen4exp`): hybrid 40-layer Gated DeltaNet + sparse attention MoE, targeting the GSQ-RCO IQ3_S
-  pack with a Q8_0 n-gram table (also supports NVFP4 and GPTQ packs), DFlash 2 drafting, `--kv int8|basinkv`, and CPU
-  sidecar vision (`--vision cpu`).
+  pack with a Q8_0 n-gram table (also supports NVFP4 and GPTQ packs), DFlash 2 drafting, `--kv int8|basinkv`, and vision
+  in the engine (`--vision dynamic`) or in the sidecar (`--vision cpu`).
 - **NemoChonk Nano 95B A7B** (`mistral5`): Mistral 5 hybrid MoE with IQ3_XXS routed experts and an MXFP6 trunk, two
-  cards in tensor parallel, optional external DFlash 2 drafter (`--drafter`), in-engine vision (`--vision dynamic`),
-  and runtime residual edits (`--edit`).
+  cards in tensor parallel, optional external DFlash 2 drafter (`--drafter`), in-engine vision (`--vision dynamic`,
+  the pack's encoder or a Pixtral `--mmproj`), and runtime residual edits (`--edit`).
 - **Muse Glimmer 1.5 30B** (`muse_glimmer`): dense 52-layer INT4 model running its trained 4-bit weight / int8
-  activation / 4-bit global KV arithmetic on two cards in tensor parallel, with DFlash 2 tree drafting and runtime
-  residual edits (`--edit`).
+  activation / 4-bit global KV arithmetic on two cards in tensor parallel, with DFlash 2 tree drafting, in-engine
+  vision (`--vision dynamic`) and runtime residual edits (`--edit`).
 
 The build also retains **Inkling 2 Mini** (`inkling2`, NVFP4-DQ8 pack and `inkling2_loop` GGUFs, DSpark drafter,
 `--vision dynamic`), which is outside the active maintenance scope.
