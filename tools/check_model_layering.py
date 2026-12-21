@@ -88,7 +88,6 @@ WIDTH_OK = {
     "include/granite/kernels/cpu/expert.hpp": "the capacity of the Q8_1 activation block, not a model width",
     "include/granite/kernels/cpu/native_expert.hpp": "3072 bytes of a quantized activation, not a model width",
     "include/granite/kernels/router.hpp": "the widest input the router takes, a capacity",
-    "src/kernels/cuda/native_mmvq_mx.cu": "a shared kernel's instance for this width; other widths take the other path",
     "src/vision/vision_kernels.cuh": "an image encoder's fused q, k and v row, not a model width",
 }
 hits = []
@@ -123,7 +122,7 @@ SHARED_KERNEL_HEADERS = {"granite/kernels/" + h for h in (
 OTHER_KERNEL_HEADERS = {
     "inkling2": None,
     "mistral5": {"granite/kernels/" + h for h in (
-        "bf16_gemv.hpp", "expert_plan.hpp", "iq_kernels.hpp", "native_mmvq.hpp", "router.hpp")},
+        "bf16_gemv.hpp", "iq_kernels.hpp", "native_mmvq.hpp", "router.hpp")},
     "qwen4exp": {"granite/kernels/" + h for h in (
         "bf16_gemv.hpp", "expert_halves.hpp", "gdn_commit.cuh", "gdn_prompt.hpp", "gdn_window.hpp", "iq_kernels.hpp",
         "native_mmvq.hpp", "nvfp4_planes.hpp", "window_gemm.hpp")} | {"granite/prefill/i8_gemm.hpp", "granite/prefill/moe_mmq.hpp"},

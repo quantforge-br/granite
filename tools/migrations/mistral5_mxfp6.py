@@ -9,7 +9,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from model_file import TENSOR_ALIGN, ModelFile, ModelWriter, Stream
 
-TYPE_ID = 1002                                 # kNativeMxfp6 (include/granite/kernels/native_mmvq.hpp)
+TYPE_ID = 1002                                 # kMxfp6Type (include/granite/models/mistral5/kernels.hpp)
 HOW = "MXFP8 rounded once to E2M3 under a power-of-two scale per 32 values, of two scales the one of the lower squared error"
 BLOCKS = 1 << 18                               # blocks of 128 values a pass
 E4M3 = np.array([m / 8 * 2.0 ** -6 if e == 0 else (1 + m / 8) * 2.0 ** (e - 7) for e in range(16) for m in range(8)],

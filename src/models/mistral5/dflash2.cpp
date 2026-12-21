@@ -7,7 +7,6 @@
 #include "granite/kernels/elementwise.hpp"
 #include "granite/kernels/gqa_attn.hpp"
 #include "granite/kernels/logprobs.hpp"
-#include "granite/kernels/native_mmvq.hpp"
 #include "granite/kernels/row_norm.hpp"
 
 #include <algorithm>
@@ -231,8 +230,8 @@ int Drafter::slot_before(int mixer) const {
 }
 
 void Drafter::mx(const Mx& w, const uint16_t* x, int rows, float* y, cudaStream_t s, int64_t ld) const {
-    if (w.six) bk::native_mxfp6_mmvq(w.w, x, y, (int) w.K, (int) w.rows, rows, s, ld);
-    else bk::native_mxfp8_mmvq(w.w, x, y, (int) w.K, (int) w.rows, rows, s, ld);
+    if (w.six) mxfp6_mmvq(w.w, x, y, (int) w.K, (int) w.rows, rows, s, ld);
+    else mxfp8_mmvq(w.w, x, y, (int) w.K, (int) w.rows, rows, s, ld);
 }
 
 void Drafter::tap(int slot, const uint16_t* x, int rows) {
@@ -285,10 +284,10 @@ void Drafter::forget(int64_t pos) {
 void Drafter::attention(int l, int64_t pos) {
     const DraftLayer& L = w_.layers[(size_t) l];
     const int B = d_.block;
-    bk::native_bf16_rows(x_, xb_, (int64_t) B * E_, s0_);
-    bk::native_bf16_mmv(L.attn_conv.w, xb_, dyn_, E_, C_, B, s0_);
+    bf16_rows(x_, xb_, (int64_t) B * E_, s0_);
+    bf16_mmv(L.attn_conv.w, xb_, dyn_, E_, C_, B, s0_);
     bk::dyn_conv4(x_, dyn_, C_, L.attn_base, xc_, B, E_, d_.conv_group, s0_);
-    bk::native_bf16_rows(xc_, xb_, (int64_t) B * E_, s0_);
+    bf16_rows(xc_, xb_, (int64_t) B * E_, s0_);
     mx(L.qkv, xb_, B, qkv_, s0_);
     bk::attn_qk_prepare(qkv_, qkv_ + Q_, qkv_ + Q_ + KV_, L.q_norm, L.k_norm, d_.eps, rope_of(d_, l), meta_ + B, B, d_.n_head,
                         d_.n_kv, q_, ring(l, 0), ring(l, 1), pos, s0_, kDraftHeadDim, false, cap_[(size_t) l], nullptr, {}, {},
@@ -301,7 +300,7 @@ void Drafter::attention(int l, int64_t pos) {
     const int rows = l + 1 < d_.layers ? B : n_ + 1;
     bk::gqa_window_attn(q_, ring(l, 0), ring(l, 1), d_.n_head, d_.n_kv, kDraftHeadDim, pos, rows, pos + B, window,
                         cap_[(size_t) l], att_scr_, pos + B - first, attn_, s0_);
-    bk::native_bf16_rows(attn_, ab_, (int64_t) B * Q_, s0_);
+    bf16_rows(attn_, ab_, (int64_t) B * Q_, s0_);
     mx(L.out, ab_, B, y_, s0_);
     bk::dyn_conv4_add(y_, dyn_ + C_ / 2, C_, L.attn_base + (size_t) kDraftTaps * E_, resid_, B, E_, d_.conv_group, s0_);
     bk::rms_norm_rows(resid_, L.ffn_norm, B, E_, d_.eps, x_, s0_);
@@ -313,10 +312,10 @@ void Drafter::mlp(int l) {
     const DraftLayer& L = w_.layers[(size_t) l];
     const Mistral5Model::Card &c = m_.cards[0], &c1 = m_.cards[1];
     const int B = d_.block;
-    bk::native_bf16_rows(x_, xb_, (int64_t) B * E_, s0_);
-    bk::native_bf16_mmv(L.ffn_conv.w, xb_, dyn_, E_, C_, B, s0_);
+    bf16_rows(x_, xb_, (int64_t) B * E_, s0_);
+    bf16_mmv(L.ffn_conv.w, xb_, dyn_, E_, C_, B, s0_);
     bk::dyn_conv4(x_, dyn_, C_, L.ffn_base, xc_, B, E_, d_.conv_group, s0_);
-    bk::native_bf16_rows(xc_, xb_, (int64_t) B * E_, s0_);
+    bf16_rows(xc_, xb_, (int64_t) B * E_, s0_);
     check(cudaMemcpyPeerAsync(xb1_, c1.id, xb_, c.id, (size_t) B * E_ * 2, s0_));
     check(cudaEventRecord(sent_, s0_));
     {
@@ -349,13 +348,13 @@ void Drafter::head() {
     const int nc = bk::row_logprobs_chunks(V_);
     const int c_low = (int) (half / bk::kLogprobChunk), c_high = (int) ((half + bk::kLogprobChunk - 1) / bk::kLogprobChunk);
     const size_t part = (size_t) bk::kLogprobPart * 4;
-    bk::native_bf16_rows(x_ + E_, hb_, (int64_t) D * E_, s0_);
+    bf16_rows(x_ + E_, hb_, (int64_t) D * E_, s0_);
     check(cudaMemcpyPeerAsync(hb1_, c1.id, hb_, c.id, (size_t) D * E_ * 2, s0_));
     check(cudaEventRecord(sent_, s0_));
     {
         const OnCard on(c1.id, c.id);
         check(cudaStreamWaitEvent(s1_, sent_));
-        bk::native_bf16_mmv(w_.selector.w, hb1_, selh_, E_, d_.rank, D, s1_);
+        bf16_mmv(w_.selector.w, hb1_, selh_, E_, d_.rank, D, s1_);
         mx(c1.head, hb1_, D, logits1_, s1_, rest);
         bk::row_logprobs_chunks_at(logits1_, (size_t) rest, (int) half, D, V_, c_high, nc, top_, lp1_, s1_);
         if (c_high < nc)

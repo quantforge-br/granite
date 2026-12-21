@@ -6,15 +6,13 @@
 //      gdp_gate_norm
 //   3. the sparse MQA: kv_store (FP8, int8) and sdsa_attend over the stored rows; idx_prepare, idx_scores, idx_topk
 //   4. the vision glue: v_qkv_rope, v_softmax_bf16, v_unfold2, v_swiglu
-//   5. the MXFP8, MXFP6 and BF16 products (granite/kernels/native_mmvq.hpp): against the host, a column alone against
+//   5. the MXFP8, MXFP6 and BF16 products: against the host, a column alone against
 //      the same column among others and a row range against the whole matrix (bitwise), the output stride, MXFP6 rows
 //      against MXFP8 rows of the same values (bitwise)
 //   6. the routed experts: their plan (moe_plan) of a window and of a chunk against the host; expert_rows against the
 //      host's dequantized IQ3_XXS rows, an entry alone against the same entry in its group (bitwise)
 #include "granite/models/mistral5/kernels.hpp"
-#include "granite/kernels/expert_plan.hpp"
 #include "granite/kernels/row_norm.hpp"
-#include "granite/kernels/native_mmvq.hpp"
 
 #define GGML_COMMON_DECL_CPP
 #define GGML_COMMON_IMPL_CPP
@@ -133,7 +131,7 @@ void test_norm_bf16() {
         auto *q = zeros<uint16_t>(x.size()), *ref = zeros<uint16_t>(x.size()), *one = zeros<uint16_t>(n);
         auto unfused = [&](int count) {
             bk::rms_norm_rows(input, weights + 1, count, n, eps, tmp, st);
-            bk::native_bf16_rows(tmp, ref, n * count, st);
+            bf16_rows(tmp, ref, n * count, st);
         };
         auto fused = [&](int count) { bk::rms_norm_bf16(input, weights + 1, count, n, eps, q, st); };
         unfused(rows);
@@ -217,8 +215,8 @@ void test_residual() {
     };
     expect(rel_err(host(d_out, (size_t) R * W), read_ref(lg, w), 1e-2) < 1e-4, "stream_step read 0");
     expect(rel_err(host(d_out2, (size_t) R * W), read_ref(lg2, w2), 1e-2) < 1e-4, "stream_step read 1");
-    granite::kernels::native_bf16_rows(d_out2, d_qref, (int64_t) qb, nullptr);
-    expect(host(d_q, qb) == host(d_qref, qb), "stream_step: a read's BF16 rounding is native_bf16_rows' bits");
+    bf16_rows(d_out2, d_qref, (int64_t) qb, nullptr);
+    expect(host(d_q, qb) == host(d_qref, qb), "stream_step: a read's BF16 rounding is bf16_rows' bits");
     {   // the rounding alone: the same bits
         StreamRead only = rd[1];
         only.out = nullptr, only.out_b = d_qref;
@@ -318,8 +316,8 @@ void test_residual() {
         r2[i] = v * v;
     }
     expect(rel_err(host(d_y, r2.size()), r2, 1e-3) < 1e-5, "relu2");
-    granite::kernels::native_bf16_rows(d_y, d_rqr, (int64_t) x.size(), nullptr);
-    expect(host(d_rq, x.size()) == host(d_rqr, x.size()), "relu2: the BF16 rounding is native_bf16_rows' bits");
+    bf16_rows(d_y, d_rqr, (int64_t) x.size(), nullptr);
+    expect(host(d_rq, x.size()) == host(d_rqr, x.size()), "relu2: the BF16 rounding is bf16_rows' bits");
     relu2(d_x, nullptr, d_rqr, (int64_t) x.size(), 16.f, nullptr);
     expect(host(d_rq, x.size()) == host(d_rqr, x.size()), "relu2: the BF16 rounding alone");
     std::printf("bench relu2 to BF16, 4096 values (the shared expert's window row): %.1f us\n",
@@ -522,8 +520,8 @@ void test_gdp() {
     const size_t gq = (size_t) R * H * kGdpV;
     uint16_t *d_gq = zeros<uint16_t>(gq), *d_gqr = zeros<uint16_t>(gq);
     gdp_gate_norm(d_out, d_g, ld, d_gw, 1e-5f, R, s, d_y, d_gq, nullptr);
-    granite::kernels::native_bf16_rows(d_y, d_gqr, (int64_t) gq, nullptr);
-    expect(host(d_gq, gq) == host(d_gqr, gq), "gdp_gate_norm: the BF16 rounding is native_bf16_rows' bits");
+    bf16_rows(d_y, d_gqr, (int64_t) gq, nullptr);
+    expect(host(d_gq, gq) == host(d_gqr, gq), "gdp_gate_norm: the BF16 rounding is bf16_rows' bits");
     gdp_gate_norm(d_out, d_g, ld, d_gw, 1e-5f, R, s, nullptr, d_gqr, nullptr);
     expect(host(d_gq, gq) == host(d_gqr, gq), "gdp_gate_norm: the BF16 rounding alone");
     cudaFree(d_gq);
@@ -1094,8 +1092,8 @@ void test_products(int K) {
     uint16_t* d_q = zeros<uint16_t>((size_t) C * K);
     float *d_y = zeros<float>((size_t) C * R), *d_one = zeros<float>(R), *d_part = zeros<float>((size_t) C * R);
     float* d_wide = zeros<float>((size_t) C * 2 * R);
-    bk::native_bf16_rows(d_x, d_q, (int64_t) C * K, st);
-    bk::native_mxfp8_mmvq(d_w, d_q, d_y, K, R, C, st);
+    bf16_rows(d_x, d_q, (int64_t) C * K, st);
+    mxfp8_mmvq(d_w, d_q, d_y, K, R, C, st);
     cudaStreamSynchronize(st);
     const auto q = host(d_q, (size_t) C * K);
     const auto y = host(d_y, (size_t) C * R);
@@ -1106,7 +1104,7 @@ void test_products(int K) {
         std::memcpy(&bits, &x[i], 4);
         nearest = nearest && q[i] == (uint16_t) ((bits + 0x7FFFu + ((bits >> 16) & 1u)) >> 16);
     }
-    expect(nearest, "native_bf16_rows rounds to nearest even");
+    expect(nearest, "bf16_rows rounds to nearest even");
     std::vector<double> ref((size_t) C * R);
     for (int c = 0; c < C; ++c)
         for (int r = 0; r < R; ++r) {
@@ -1129,27 +1127,27 @@ void test_products(int K) {
         worst = std::max(worst, std::fabs(y[i] - ref[i]));
         scale = std::max(scale, std::fabs(ref[i]));
     }
-    expect(worst < 1e-5 * scale, "native_mxfp8_mmvq against the host");
+    expect(worst < 1e-5 * scale, "mxfp8_mmvq against the host");
     // a column alone, a row range alone and a wider output stride: the bits of the whole call
     bool alone = true, ranged = true, strided = true;
     for (int c : {0, 7, 8, 15, 33, C - 1}) {
-        bk::native_mxfp8_mmvq(d_w, d_q + (size_t) c * K, d_one, K, R, 1, st);
+        mxfp8_mmvq(d_w, d_q + (size_t) c * K, d_one, K, R, 1, st);
         cudaStreamSynchronize(st);
         const auto one = host(d_one, R);
         alone = alone && std::memcmp(one.data(), y.data() + (size_t) c * R, R * 4) == 0;
     }
-    bk::native_mxfp8_mmvq(d_w + (size_t) 16 * (K / 128) * 132, d_q, d_part, K, 32, C, st);
-    bk::native_mxfp8_mmvq(d_w, d_q, d_wide, K, R, C, st, 2 * R);
+    mxfp8_mmvq(d_w + (size_t) 16 * (K / 128) * 132, d_q, d_part, K, 32, C, st);
+    mxfp8_mmvq(d_w, d_q, d_wide, K, R, C, st, 2 * R);
     cudaStreamSynchronize(st);
     const auto part = host(d_part, (size_t) C * 32), wide = host(d_wide, (size_t) C * 2 * R);
     for (int c = 0; c < C; ++c) {
         ranged = ranged && std::memcmp(part.data() + (size_t) c * 32, y.data() + (size_t) c * R + 16, 32 * 4) == 0;
         strided = strided && std::memcmp(wide.data() + (size_t) c * 2 * R, y.data() + (size_t) c * R, R * 4) == 0;
     }
-    bk::native_mxfp8_mmvq(d_w, d_q, d_part, K, R, 12, st);
+    mxfp8_mmvq(d_w, d_q, d_part, K, R, 12, st);
     cudaStreamSynchronize(st);
     const bool few = std::memcmp(host(d_part, (size_t) 12 * R).data(), y.data(), (size_t) 12 * R * 4) == 0;
-    expect(few, "native_mxfp8_mmvq: a few columns have their bits among the others");
+    expect(few, "mxfp8_mmvq: a few columns have their bits among the others");
     // every finite code under a few scales, alone in its row against ones: the weight itself
     std::vector<uint8_t> codes((size_t) 256 * 132, 0);
     for (int r = 0; r < 256; ++r) {
@@ -1159,14 +1157,14 @@ void test_products(int K) {
     }
     uint8_t* d_codes = dev(codes);
     float* d_ones = dev(std::vector<float>(128, 1.f));
-    bk::native_bf16_rows(d_ones, d_q, 128, st);
-    bk::native_mxfp8_mmvq(d_codes, d_q, d_wide, 128, 256, 1, st);
+    bf16_rows(d_ones, d_q, 128, st);
+    mxfp8_mmvq(d_codes, d_q, d_wide, 128, 256, 1, st);
     cudaStreamSynchronize(st);
     const auto each = host(d_wide, 256);
     bool exact = true;
     for (int r = 0; r < 256; ++r)
         exact = exact && each[r] == ((r & 0x7F) == 0x7F ? 0.f : std::ldexp(e4m3((uint8_t) r), 5 * (r % 7) - 17));
-    expect(exact, "native_mxfp8_mmvq: every code times its scale is exact");
+    expect(exact, "mxfp8_mmvq: every code times its scale is exact");
     cudaFree(d_codes);
     // Check both row tilings, partial groups and the output stride against independent narrow calls.
     auto prompt_tiles = [&](auto product, const char* label) {
@@ -1191,18 +1189,18 @@ void test_products(int K) {
             }
         }
     };
-    bk::native_bf16_rows(d_x, d_q, (int64_t) C * K, st);
+    bf16_rows(d_x, d_q, (int64_t) C * K, st);
     prompt_tiles([&](const uint16_t* a, float* b, int n, int c, int ld) {
-        bk::native_mxfp8_mmvq(d_w, a, b, K, n, c, st, ld);
-    }, "native_mxfp8_mmvq: prompt tails and stride");
+        mxfp8_mmvq(d_w, a, b, K, n, c, st, ld);
+    }, "mxfp8_mmvq: prompt tails and stride");
     // BF16 rows: the host's product of the values, and the bits of a column alone and of a few
     const auto wb = rnd((size_t) R * K, -0.05f, 0.05f, 25);
     uint16_t* d_wb = zeros<uint16_t>((size_t) R * K);
     float* d_b = dev(wb);
-    bk::native_bf16_rows(d_b, d_wb, (int64_t) R * K, st);
-    bk::native_bf16_mmv(d_wb, d_q, d_wide, K, R, C, st);
-    bk::native_bf16_mmv(d_wb, d_q + (size_t) 33 * K, d_one, K, R, 1, st);
-    bk::native_bf16_mmv(d_wb, d_q, d_part, K, R, 12, st);
+    bf16_rows(d_b, d_wb, (int64_t) R * K, st);
+    bf16_mmv(d_wb, d_q, d_wide, K, R, C, st);
+    bf16_mmv(d_wb, d_q + (size_t) 33 * K, d_one, K, R, 1, st);
+    bf16_mmv(d_wb, d_q, d_part, K, R, 12, st);
     cudaStreamSynchronize(st);
     const auto hw = host(d_wb, (size_t) R * K);
     const auto yb = host(d_wide, (size_t) C * R);
@@ -1214,21 +1212,21 @@ void test_products(int K) {
             bworst = std::max(bworst, std::fabs(yb[(size_t) c * R + r] - acc));
             bscale = std::max(bscale, std::fabs(acc));
         }
-    expect(bworst < 1e-5 * bscale, "native_bf16_mmv against the host");
+    expect(bworst < 1e-5 * bscale, "bf16_mmv against the host");
     expect(std::memcmp(host(d_one, R).data(), yb.data() + (size_t) 33 * R, R * 4) == 0 &&
                std::memcmp(host(d_part, (size_t) 12 * R).data(), yb.data(), (size_t) 12 * R * 4) == 0,
-           "native_bf16_mmv: a column alone and a few have their bits among the others");
+           "bf16_mmv: a column alone and a few have their bits among the others");
     prompt_tiles([&](const uint16_t* a, float* b, int n, int c, int ld) {
-        bk::native_bf16_mmv(d_wb, a, b, K, n, c, st, ld);
-    }, "native_bf16_mmv: prompt tails and stride");
+        bf16_mmv(d_wb, a, b, K, n, c, st, ld);
+    }, "bf16_mmv: prompt tails and stride");
     cudaFree(d_b);
     cudaFree(d_wb);
     // MXFP6 rows: the host's product of the values, the bits of MXFP8 rows of the same values and of a column alone
     const auto m6 = mx6_matrix(R, K, 26);
     uint8_t *d_w6 = dev(m6.w6), *d_w8 = dev(m6.w8);
-    bk::native_mxfp8_mmvq(d_w8, d_q, d_wide, K, R, C, st);
-    bk::native_mxfp6_mmvq(d_w6, d_q, d_part, K, R, C, st);
-    bk::native_mxfp6_mmvq(d_w6, d_q + (size_t) 33 * K, d_one, K, R, 1, st);
+    mxfp8_mmvq(d_w8, d_q, d_wide, K, R, C, st);
+    mxfp6_mmvq(d_w6, d_q, d_part, K, R, C, st);
+    mxfp6_mmvq(d_w6, d_q + (size_t) 33 * K, d_one, K, R, 1, st);
     cudaStreamSynchronize(st);
     const auto y8 = host(d_wide, (size_t) C * R), y6 = host(d_part, (size_t) C * R);
     double sworst = 0, sscale = 0;
@@ -1245,13 +1243,13 @@ void test_products(int K) {
             sworst = std::max(sworst, std::fabs(y6[(size_t) c * R + r] - acc));
             sscale = std::max(sscale, std::fabs(acc));
         }
-    expect(sworst < 1e-5 * sscale, "native_mxfp6_mmvq against the host");
-    expect(std::memcmp(y6.data(), y8.data(), y8.size() * 4) == 0, "native_mxfp6_mmvq: the bits of MXFP8 rows of the same values");
+    expect(sworst < 1e-5 * sscale, "mxfp6_mmvq against the host");
+    expect(std::memcmp(y6.data(), y8.data(), y8.size() * 4) == 0, "mxfp6_mmvq: the bits of MXFP8 rows of the same values");
     expect(std::memcmp(host(d_one, R).data(), y6.data() + (size_t) 33 * R, R * 4) == 0,
-           "native_mxfp6_mmvq: a column alone has its bits among the others");
+           "mxfp6_mmvq: a column alone has its bits among the others");
     prompt_tiles([&](const uint16_t* a, float* b, int n, int c, int ld) {
-        bk::native_mxfp6_mmvq(d_w6, a, b, K, n, c, st, ld);
-    }, "native_mxfp6_mmvq: prompt tails and stride");
+        mxfp6_mmvq(d_w6, a, b, K, n, c, st, ld);
+    }, "mxfp6_mmvq: prompt tails and stride");
     std::printf("row products K=%d vs FP64 (abs, relative to peak): MXFP8 %.8g %.8g, BF16 %.8g %.8g, MXFP6 %.8g %.8g\n",
                 K, worst, worst / scale, bworst, bworst / bscale, sworst, sworst / sscale);
     // every code under a few scales, alone in its row against ones: the weight itself
@@ -1264,18 +1262,18 @@ void test_products(int K) {
         for (int u = 0; u < 4; ++u) pack_e2m3(group[u], blk + 4 + 24 * u);
     }
     uint8_t* d_sixes = dev(sixes);
-    bk::native_bf16_rows(d_ones, d_q, 128, st);
-    bk::native_mxfp6_mmvq(d_sixes, d_q, d_wide, 128, 64, 1, st);
+    bf16_rows(d_ones, d_q, 128, st);
+    mxfp6_mmvq(d_sixes, d_q, d_wide, 128, 64, 1, st);
     cudaStreamSynchronize(st);
     cudaFree(d_ones);
     const auto six = host(d_wide, 64);
     bool six_exact = true;
     for (int r = 0; r < 64; ++r) six_exact = six_exact && six[r] == std::ldexp(e2m3((uint8_t) r), 5 * (r % 7) - 17) + 0.f;
-    expect(six_exact, "native_mxfp6_mmvq: every code times its scale is exact");
+    expect(six_exact, "mxfp6_mmvq: every code times its scale is exact");
     for (void* p : {(void*) d_w6, (void*) d_w8, (void*) d_sixes}) cudaFree(p);
-    expect(alone, "native_mxfp8_mmvq: a column alone has its bits among the others");
-    expect(ranged, "native_mxfp8_mmvq: a row range has the whole matrix's bits");
-    expect(strided, "native_mxfp8_mmvq: the output stride");
+    expect(alone, "mxfp8_mmvq: a column alone has its bits among the others");
+    expect(ranged, "mxfp8_mmvq: a row range has the whole matrix's bits");
+    expect(strided, "mxfp8_mmvq: the output stride");
     for (void* p : {(void*) d_w, (void*) d_x, (void*) d_q, (void*) d_y, (void*) d_one, (void*) d_part, (void*) d_wide}) cudaFree(p);
 
     if (!benchmarks || K != 3072) { cudaStreamDestroy(st); return; }
@@ -1298,14 +1296,14 @@ void test_products(int K) {
             float* b_x = dev(rnd((size_t) cols * s.k, -3, 3, 24));
             uint16_t* b_q = zeros<uint16_t>((size_t) cols * s.k);
             float* b_y = zeros<float>((size_t) cols * s.rows);
-            bk::native_bf16_rows(b_x, b_q, (int64_t) cols * s.k, st);
+            bf16_rows(b_x, b_q, (int64_t) cols * s.k, st);
             const double us = time_us([&] {
-                if (s.type == kMxfp6) bk::native_mxfp6_mmvq(b_w, b_q, b_y, s.k, s.rows, cols, st);
-                else if (s.type == kMxfp8) bk::native_mxfp8_mmvq(b_w, b_q, b_y, s.k, s.rows, cols, st);
-                else bk::native_bf16_mmv((const uint16_t*) b_w, b_q, b_y, s.k, s.rows, cols, st);
+                if (s.type == kMxfp6) mxfp6_mmvq(b_w, b_q, b_y, s.k, s.rows, cols, st);
+                else if (s.type == kMxfp8) mxfp8_mmvq(b_w, b_q, b_y, s.k, s.rows, cols, st);
+                else bf16_mmv((const uint16_t*) b_w, b_q, b_y, s.k, s.rows, cols, st);
             }, 10);
             std::printf("bench %s %-18s [%6d][%4d] x %3d columns: %8.1f us, %6.1f GiB/s of weights, %6.2f TFLOP/s\n",
-                        s.type == kMxfp6 ? "native_mxfp6_mmvq" : s.type == kMxfp8 ? "native_mxfp8_mmvq" : "native_bf16_mmv  ", s.what, s.rows, s.k, cols, us,
+                        s.type == kMxfp6 ? "mxfp6_mmvq" : s.type == kMxfp8 ? "mxfp8_mmvq" : "bf16_mmv  ", s.what, s.rows, s.k, cols, us,
                         bw.size() / us * 1e6 / (1 << 30), 2.0 * s.rows * s.k * cols / us * 1e-6);
             for (void* p : {(void*) b_x, (void*) b_q, (void*) b_y}) cudaFree(p);
         }
@@ -1324,13 +1322,13 @@ void test_projection_stripes() {
     auto* q = zeros<uint16_t>((size_t) C * K);
     auto* wide = zeros<float>((size_t) C * ld);
     auto* narrow = zeros<float>((size_t) C * ld);
-    bk::native_bf16_rows(x, q, (int64_t) C * K, nullptr);
+    bf16_rows(x, q, (int64_t) C * K, nullptr);
     for (int n : {6144, 6176, R}) {
         cudaMemset(wide, 0xff, (size_t) C * ld * sizeof(float));
         cudaMemset(narrow, 0xff, (size_t) C * ld * sizeof(float));
-        bk::native_mxfp6_mmvq(w, q, wide, K, n, C, nullptr, ld);
+        mxfp6_mmvq(w, q, wide, K, n, C, nullptr, ld);
         for (int i = 0; i < C; i += 8)
-            bk::native_mxfp6_mmvq(w, q + i * K, narrow + i * ld, K, n, std::min(C - i, 8), nullptr, ld);
+            mxfp6_mmvq(w, q + i * K, narrow + i * ld, K, n, std::min(C - i, 8), nullptr, ld);
         const auto a = host(wide, (size_t) C * ld), b = host(narrow, (size_t) C * ld);
         expect(std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0, "MXFP6 projection stripes and tail");
     }
@@ -1387,7 +1385,7 @@ void test_plan() {
         int32_t *d_ids = dev(ids), *d_start = zeros<int32_t>(n + 2), *d_ng = zeros<int32_t>(1), *d_dst = zeros<int32_t>(n),
                 *d_tok = zeros<int32_t>(n);
         unsigned long long* d_ptr = zeros<unsigned long long>(n);
-        bk::moe_plan(d_ids, rows, K, NE, d_blobs, d_ptr, d_start, d_ng, d_dst, d_tok, nullptr);
+        moe_plan(d_ids, rows, K, NE, d_blobs, d_ptr, d_start, d_ng, d_dst, d_tok, nullptr);
         cudaDeviceSynchronize();
         std::vector<unsigned long long> ptr;
         std::vector<int32_t> start, dst, tok;

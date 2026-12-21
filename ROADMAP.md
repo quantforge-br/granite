@@ -93,9 +93,9 @@ Saída: `tools/check_model_layering.sh`, `tools/check_cu_includes.sh` e
 
 ### Fase 2: kernels falso-compartilhados (um único consumidor)
 
-- [ ] `mistral5`: mover `src/kernels/cuda/native_mmvq_mx.cu` para `src/models/mistral5/kernels/mxfp_mmvq.cu` e
-  `src/kernels/cuda/expert_plan.cu` para `src/models/mistral5/kernels/`, com seus testes de paridade. `mx_mma.cuh`
-  fica compartilhado, ou vai para `mistral5` se nenhum outro modelo usar MXFP.
+- [x] `mistral5`: o produto MXFP8/MXFP6/BF16 está em `src/models/mistral5/kernels/mxfp_mmvq.cu` e o plano dos experts
+  em `src/models/mistral5/kernels/expert_plan.cu`, declarados em `granite/models/mistral5/kernels.hpp` e cobertos por
+  `mistral5_kernels_parity`. `mx_mma.cuh` fica compartilhado como primitiva de dispositivo.
 - [ ] `mistral5`: tirar `native_gateless` (`iq_kernels.hpp`, fallback MXFP4) do caminho quente do pack `IQ3_XXS`.
 - [ ] `mistral5`: a sessão chama `router_select` (`src/kernels/cuda/router.cu`) e inclui `bf16_gemv.hpp` sem usar
   nada dele. Dar ao modelo o seu roteador (como `qwen4exp/kernels/native_router.cu`) ou manter `router` em

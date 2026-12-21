@@ -4,22 +4,6 @@
 #include <cstdint>
 
 namespace granite::kernels {
-/// y[i] = x[i] rounded to BF16 (nearest even), n values: the activations native_mxfp8_mmvq reads.
-void native_bf16_rows(const float* x, uint16_t* y, int64_t n, void* stream);
-/// y[c][r] = W[r] . x[c] for `cols` columns of BF16 activations (x is [cols][k]) against `n` MXFP8 rows of `k` values
-/// (k a multiple of 128, n of 16), on tensor cores with exact weights and fp32 accumulation; column c's outputs start
-/// at y + c * ld (ld 0: n). A column's bits do not depend on the other columns or on how many there are, nor a row's
-/// on the rows beside it.
-void native_mxfp8_mmvq(const void* w, const uint16_t* x, float* y, int k, int n, int cols, void* stream, int64_t ld = 0);
-/// The same product, bit rules included, against `n` MXFP6 rows of `k` values: a row's block of 128 values is 4 UE8M0
-/// scales, then a 24-byte group of 32 E2M3 codes for each. A group is four little-endian 32-bit words, then four
-/// 16-bit ones; word t and half t together hold, from the low bits, the six-bit codes of the group's values 4 t to
-/// 4 t + 3 and 16 + 4 t to 19 + 4 t. The outputs have the bits of native_mxfp8_mmvq over the same values.
-constexpr int kNativeMxfp6 = 1002;   ///< the layout as a pack's tensor type
-void native_mxfp6_mmvq(const void* w, const uint16_t* x, float* y, int k, int n, int cols, void* stream, int64_t ld = 0);
-/// The same product, bit rules included, against `n` BF16 rows of `k` values (k a multiple of 32, n of 16).
-void native_bf16_mmv(const uint16_t* w, const uint16_t* x, float* y, int k, int n, int cols, void* stream, int64_t ld = 0);
-
 // Native GGUF Q2_0, Q4_0, Q5_0, Q8_0, Q3_K, Q4_K, Q5_K, Q6_K, IQ4_NL
 // and IQ4_XS / CUDA Q8_1 adapters, pinned to llama.cpp
 // 3cf03257f219afbe7334045ff7c6a06ac68c627d, generic MMVQ.

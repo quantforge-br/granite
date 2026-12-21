@@ -19,7 +19,6 @@
 #include "granite/core/diag.hpp"
 #include "granite/core/stage_clock.hpp"
 #include "granite/kernels/bf16_gemv.hpp"
-#include "granite/kernels/expert_plan.hpp"
 #include "granite/kernels/iq_kernels.hpp"
 #include "granite/kernels/logprobs.hpp"
 #include "granite/kernels/native_mmvq.hpp"
@@ -92,7 +91,7 @@ struct Experts {
     void run(Card& c,int layer,int type,int rows,float cap,bool tp,cudaStream_t st) {
         const int pairs=rows*K;
         if(!tp) check(cudaMemsetAsync(out,0,pairs*L*4,st));
-        bk::moe_plan(ids,rows,K,NE,c.table+layer*NE,ptr,start,ng,dst,tok,st);
+        moe_plan(ids,rows,K,NE,c.table+layer*NE,ptr,start,ng,dst,tok,st);
         if(type==kIq3xxs) {
             half_rows(lat,x16,(int64_t)rows*L,st);
             ExpertRun r;
@@ -171,15 +170,15 @@ class Session final:public model::ModelSession {
     void mark(Lane& l,int stage){if(clock)clock->stamp(l.c->index,stage,l.st);}
     // The products' activations: x's values rounded to BF16, until the lane's next call.
     const uint16_t* b16(Lane& l,const float* x,int64_t count) {
-        bk::native_bf16_rows(x,l.xb,count,l.st);
+        bf16_rows(x,l.xb,count,l.st);
         return l.xb;
     }
     void mx(Lane& l,const Mx& w,const uint16_t* x,int n,float* y,int64_t ld=0) {
-        if(w.six) bk::native_mxfp6_mmvq(w.w,x,y,w.K,w.rows,n,l.st,ld);
-        else bk::native_mxfp8_mmvq(w.w,x,y,w.K,w.rows,n,l.st,ld);
+        if(w.six) mxfp6_mmvq(w.w,x,y,w.K,w.rows,n,l.st,ld);
+        else mxfp8_mmvq(w.w,x,y,w.K,w.rows,n,l.st,ld);
     }
     void bf(cudaStream_t stream,const Bf16& w,const uint16_t* x,int n,float* y) {
-        bk::native_bf16_mmv(w.w,x,y,w.K,w.rows,n,stream);
+        bf16_mmv(w.w,x,y,w.K,w.rows,n,stream);
     }
     // y's `count` floats summed with the other card's part of them, each as FP16, on both cards.
     void exchange(Lane& l,float* y,int64_t count) {

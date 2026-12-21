@@ -14,7 +14,7 @@ constexpr int kChunk = 2048;   ///< rows of a prompt chunk: its experts' weights
 /// The keys a chunk's rows are scored over at once. With more keys before them the indexer takes the rows in slices, so
 /// its scores take the same room at any context.
 constexpr int64_t kScoreKeys = 65536;
-/// An MXFP8 (type 46) or MXFP6 (kNativeMxfp6) matrix [rows][K] on a card: the card's rows of a matrix split by rows,
+/// An MXFP8 (type 46) or MXFP6 (kMxfp6Type) matrix [rows][K] on a card: the card's rows of a matrix split by rows,
 /// its columns of one split by columns.
 struct Mx {
     const uint8_t* w = nullptr;

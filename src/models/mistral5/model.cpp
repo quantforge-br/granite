@@ -3,7 +3,6 @@
 #include "models/mistral5/model.hpp"
 #include "models/mistral5/dflash2.hpp"
 #include "granite/core/card_pair.hpp"
-#include "granite/kernels/native_mmvq.hpp"
 #include "granite/log.hpp"
 #include <algorithm>
 
@@ -11,7 +10,7 @@ namespace granite::models::mistral5 {
 constexpr int kTypeF32 = 0;
 constexpr int kTypeBF16 = 30;
 constexpr int kTypeMxfp8 = 46;
-constexpr int kTypeMxfp6 = kernels::kNativeMxfp6;
+constexpr int kTypeMxfp6 = kMxfp6Type;
 
 bool mx_type(int type) { return type == kTypeMxfp8 || type == kTypeMxfp6; }
 uint64_t mx_bytes(int type, int64_t rows, int64_t K) {
