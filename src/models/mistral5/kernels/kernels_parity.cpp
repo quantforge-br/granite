@@ -1476,8 +1476,9 @@ void test_experts() {
             std::vector<unsigned long long> moved;
             std::vector<uint8_t*> held;
             for (const auto& b : blob) {
-                std::vector<uint8_t> room(bytes + 16);
-                std::memcpy(room.data() + shift, b.data(), bytes);
+                std::vector<uint8_t> room(shift);
+                room.insert(room.end(), b.begin(), b.end());
+                room.resize(b.size() + 16);
                 held.push_back(dev(room));
                 moved.push_back((unsigned long long) (held.back() + shift));
             }
