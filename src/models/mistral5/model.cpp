@@ -11,6 +11,7 @@ constexpr int kTypeF32 = 0;
 constexpr int kTypeBF16 = 30;
 constexpr int kTypeMxfp8 = 46;
 constexpr int kTypeMxfp6 = kMxfp6Type;
+constexpr int kTypeIq3xxs = 18;   // ggml's type of the IQ3_XXS rows
 
 bool mx_type(int type) { return type == kTypeMxfp8 || type == kTypeMxfp6; }
 uint64_t mx_bytes(int type, int64_t rows, int64_t K) {
@@ -237,6 +238,10 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         check(cudaEventCreateWithFlags(&c.route_output, cudaEventDisableTiming));
     }
     pack_.experts.resize(pack_.geo.n_moe);   // nothing reads the MTP block's experts
+    for (const ExpertLayer& e : pack_.experts)
+        if (e.gu_type != kTypeIq3xxs || e.d_type != kTypeIq3xxs)
+            return model::Result{model::Status::Error, "mistral5: the routed experts are not IQ3_XXS; write the pack "
+                                                       "with tools/migrations/mistral5_iq3.py"};
     kv_ = req.kv == "int8" ? KvFmt::Int8 : KvFmt::Fp8;
     tp_check_ = req.diag_tp_check;
     const Geometry& g = pack_.geo;

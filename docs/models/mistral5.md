@@ -19,7 +19,7 @@ python3 tools/model_file.py verify model.granite
 `mistral5_iq3.py` checks the GGUF against the SHA-256 it pins and every MoE layer's router rows against the pack, then
 copies the 28 routed layers' IQ3_XXS experts unchanged. The MTP layer's experts stay MXFP4; nothing reads them.
 `mistral5_mxfp6.py` rounds the blocks' MXFP8 matrices and the head once to MXFP6 ([migration](../../tools/migrations/README.md)).
-The engine also loads routed experts that are still MXFP4.
+A pack whose routed experts are still MXFP4 is refused.
 
 ## Architecture
 

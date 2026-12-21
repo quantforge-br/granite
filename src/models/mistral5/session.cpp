@@ -19,9 +19,7 @@
 #include "granite/core/diag.hpp"
 #include "granite/core/stage_clock.hpp"
 #include "granite/kernels/bf16_gemv.hpp"
-#include "granite/kernels/iq_kernels.hpp"
 #include "granite/kernels/logprobs.hpp"
-#include "granite/kernels/native_mmvq.hpp"
 #include "granite/kernels/pair_sum.hpp"
 #include "granite/kernels/router.hpp"
 #include "granite/kernels/row_norm.hpp"
@@ -39,7 +37,6 @@ namespace {
 using model::Result;
 using model::Status;
 constexpr int E=3072,L=768,K=10,NE=512,F=4096,P=kChunk*K;
-constexpr int kIq3xxs=18;   // ggml's type of the IQ3_XXS rows
 using Card=Mistral5Model::Card;
 // --profile: the stages a forward's stamps close on each card. A wait stage holds the time a card's stream stands
 // still for the other card.
@@ -60,20 +57,15 @@ struct Work {
 };
 
 struct Experts {
-    float *lat,*hidden=nullptr,*out;
-    void *xq=nullptr,*hq=nullptr,*table;
+    float *lat,*out;
+    void* table;
     uint16_t *x16,*h16;
     unsigned long long* ptr;
     int *ids,*start,*ng,*dst,*tok;
-    // A call's buffers. `q8_1`: a layer's experts are not IQ3_XXS and take the q8_1 kernels' buffers.
-    void carve(Work& w,bool tp,bool q8_1) {
+    // A call's buffers.
+    void carve(Work& w,bool tp) {
         lat=(float*)w.take(kChunk*L*4);
         out=(float*)w.take(P*L*4);
-        if(q8_1) {
-            hidden=(float*)w.take((size_t)P*F*4);
-            hq=w.take((size_t)P*F/32*36);
-            xq=w.take(kChunk*L/32*36);
-        }
         x16=(uint16_t*)w.take(kChunk*L*2);
         h16=(uint16_t*)w.take((size_t)P*(tp?F/2:F)*2);
         ptr=(unsigned long long*)w.take(NE*8);
@@ -88,21 +80,15 @@ struct Experts {
         expert_table(table,c.stream);
     }
     // The card's part of every chosen expert: a row a (row, slot) pair, zero where the card holds none of the expert.
-    void run(Card& c,int layer,int type,int rows,float cap,bool tp,cudaStream_t st) {
+    void run(Card& c,int layer,int rows,float cap,bool tp,cudaStream_t st) {
         const int pairs=rows*K;
         if(!tp) check(cudaMemsetAsync(out,0,pairs*L*4,st));
         moe_plan(ids,rows,K,NE,c.table+layer*NE,ptr,start,ng,dst,tok,st);
-        if(type==kIq3xxs) {
-            half_rows(lat,x16,(int64_t)rows*L,st);
-            ExpertRun r;
-            r.ptr=ptr;r.start=start;r.n_groups=ng;r.tok=tok;r.dst=dst;
-            r.groups=std::min(pairs,NE);r.n_embd=L;r.n_ff=tp?F/2:F;r.cap=cap;r.table=table;
-            expert_rows(r,x16,h16,out,st);
-            return;
-        }
-        bk::native_quantize_q8_1(lat,xq,L,rows,st);
-        auto layout=bk::native_expert_layout(type,type,L,tp?F/2:F);
-        bk::native_gateless(layout,ptr,start,ng,dst,tok,std::min(pairs,NE),pairs,xq,hidden,hq,out,cap,st);
+        half_rows(lat,x16,(int64_t)rows*L,st);
+        ExpertRun r;
+        r.ptr=ptr;r.start=start;r.n_groups=ng;r.tok=tok;r.dst=dst;
+        r.groups=std::min(pairs,NE);r.n_embd=L;r.n_ff=tp?F/2:F;r.cap=cap;r.table=table;
+        expert_rows(r,x16,h16,out,st);
     }
 };
 
@@ -243,7 +229,7 @@ class Session final:public model::ModelSession {
         bk::router_select(l.rlog,w.bias,n,ra,l.ex.ids,l.rw,stream);
         bf(stream,w.lat_down,l.xrb,n,l.ex.lat);
         mark(l,kRouter);
-        l.ex.run(*l.c,w.layer,m.pack_.experts[w.layer].gu_type,n,g.clamp,m.tp_,stream);
+        l.ex.run(*l.c,w.layer,n,g.clamp,m.tp_,stream);
         latent_sum(l.ex.out,l.rw,n,K,L,latent(l,n),stream);
         mark(l,kExperts);
     }
@@ -418,10 +404,9 @@ public:
         std::string err;
         if(!words.init(devices,err)) throw std::runtime_error(err);
         for(int i:{0,1}){lanes[i].c=&m.cards[i];lanes[i].st=m.cards[i].stream;}
-        const bool q8_1=std::any_of(m.pack_.experts.begin(),m.pack_.experts.end(),[](const auto& e){return e.gu_type!=kIq3xxs;});
         auto carve=[&](Lane& l) {
             l.work.bytes=0;
-            l.ex.carve(l.work,m.tp_,q8_1);
+            l.ex.carve(l.work,m.tp_);
             l.streams=l.rows(kStreams*E);l.xa=l.rows(E);l.upd=l.rows(E+L);l.routed=l.rows(E);
             l.ff=l.rows(ffw);l.proj=l.rows(projw);l.conv=l.rows(gs.conv_cols());
             l.ab=l.rows(gs.heads*(1+gs.n));l.go=l.rows(gs.out_cols());
