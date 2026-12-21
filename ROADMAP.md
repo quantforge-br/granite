@@ -122,11 +122,15 @@ para `mistral5` e sem os headers `gdn_*` e `i8_gemm.hpp` em `qwen4exp`.
 
 `qwen4exp` (GSQ-RCO IQ3_S, `n_embd=2048`, `n_ff=512`, `n_ff_half=256` em TP2):
 
-- [ ] Trocar `native_expert_grouped` de `iq_kernels.cu` por `src/models/qwen4exp/kernels/gsq_moe_*.cu`, só com os
-  formatos do pack (`IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`) e `K=2048`, `N_FF_HALF=256` em
-  `constexpr`. Avaliar descompressão dos codebooks IQ direto para operandos de Tensor Core (`mma.sync` FP16 ou
-  INT8), como em `mistral5/kernels/experts.cu`.
-- [ ] Fundir `SwiGLU + quantize_q8_1` na saída do gate/up ou na entrada do down.
+- [x] Os experts roteados da janela rodam em `src/models/qwen4exp/kernels/gsq_moe_*.cu`, só com os formatos do pack
+  (`IQ1_M`, `IQ2_XXS`, `IQ2_XS`, `IQ2_S`, `IQ3_XXS`, `IQ3_S`), `K=2048` e `n_ff` 256 ou 512 em `constexpr`, com os
+  mesmos bits de `native_expert_grouped` (teste `qwen4exp_gsq_moe_parity`). O modelo recusa packs com experts NVFP4
+  ou Q4_0. Operandos de Tensor Core no gate/up (`mma.sync` INT8, `IQ3_XXS`): rejeitado. Só ganha com quatro ou mais
+  entradas por expert (1,11x com quatro, 1,58x com oito) e perde com uma ou duas (0,67x e 0,84x), que são cerca
+  de 80% dos grupos de uma janela de oito linhas.
+- [x] Fundir `SwiGLU + quantize_q8_1` na saída do gate/up ou na entrada do down: não vale o custo. O kernel do
+  SwiGLU é 1,7% do tempo de GPU da janela, abaixo do ruído de medição do passo, e a mesma fusão já perdeu no
+  `inkling2`.
 - [ ] Especializar `dense_w8a8.cu` para as larguras das projeções GDN e QSA e fundir `pair_send` nos epílogos.
 - [ ] Trocar `src/prefill/moe_mmq.cu` por um prefill MoE dedicado ao GSQ-RCO, sem a biblioteca `mmq`.
 - [x] O gather `Q8_0` do embedding é do modelo: `embed_rows` em `src/models/qwen4exp/kernels/window_inputs.cu`, com os
