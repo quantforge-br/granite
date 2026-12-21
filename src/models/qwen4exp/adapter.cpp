@@ -26,7 +26,7 @@ public:
     PreTokenizer pretokenizer() const override { return {"qwen4", program::tokenizer::pretok_qwen35, true}; }
     int max_expert_cards() const override { return 1; }
     const char* model_name() const override { return "Qwen4-35B-A3B"; }
-    ImageInput image_input() const override { return {true, false, false}; }   // granite-vision's rows only
+    ImageInput image_input() const override { return {true, true, true}; }
     const char* community_quant() const override { return "NVFP4"; }
     const char* community_kv() const override { return "int8"; }
     model::TokenNames token_names() const override { return program::qwen_token_names(); }

@@ -20,7 +20,7 @@ One file, `Qwen4-35B-A3B-NVFP4.granite` (34.4 GB), Basalt's `Qwen4-35B-A3B-NVFP4
 | `hc_fp8` | 0.3 | hyper-connection low-rank matrices, E4M3 with BF16 row scales |
 | `dense` | 0.1 | norms, gates, router and small matrices, BF16 and F32 |
 | `dflash2`, `mtp/*` | 0.8 | the DFlash 2 drafter ([drafting](#drafting)) and the MTP drafter (not run) |
-| `vision/*` | 0.9 | vision encoder for the CPU sidecar |
+| `vision/*` | 0.9 | vision encoder (Qwen3-VL tower and merger) for the engine or the sidecar |
 
 `tools/convert/gptq_pack.py --pack IN.granite --checkpoint DIR --out OUT.granite` writes the pack again with the routed
 experts and the output head of a GPTQ checkpoint (int4, symmetric, group 32, no act-order): the experts as Q4_0, each
@@ -219,13 +219,14 @@ so markup quoted in a message stays text.
 
 ## Images
 
-Use `granite serve --model PACK --vision cpu` with `granite-vision` beside the engine.
-The sidecar reads the embedded projector. Send an OpenAI `image_url` content part with a
-base64 PNG or JPEG data URL. The prompt workspace must fit on both cards.
+The pack's projector (`vision/mmproj`, a `qwen3vl_merger` GGUF) runs in one of two places, with the same rows bit for
+bit. `--vision dynamic` runs it in the engine (`--vision`): its weights wait in page-locked RAM, and each request's
+pictures take a 1.5 GiB region of the main card, kept free at start from the n-gram table's VRAM share, and give it back.
+`--vision cpu` or a GPU number runs it in the `granite-vision` sidecar (`--vision-external`). `--mmproj FILE` gives the
+engine another file of the same projector type; another type stops the start. Send an OpenAI `image_url` content part
+with a base64 PNG or JPEG data URL. The prompt workspace must fit on both cards.
 The target replaces image pad embeddings with projected rows and applies interleaved
 rotary positions to the attention and sparse indexer. The n-gram history keeps pad IDs.
-This architecture has no encoder in the engine: the server refuses `--vision dynamic` at start and the engine refuses
-`--vision` and `--mmproj`.
 
 ## Limits
 
