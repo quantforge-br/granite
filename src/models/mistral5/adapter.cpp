@@ -55,7 +55,7 @@ public:
     }
     int max_expert_cards() const override { return 1; }
     const char* model_name() const override { return "NemoChonk Nano 95B A7B Preview"; }
-    ImageInput image_input() const override { return {true, true, false}; }   // the pack's own Pixtral encoder
+    ImageInput image_input() const override { return {true, true, true}; }   // Pixtral: the pack's or a pixtral --mmproj
     bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int&) const override {
         if (a == "--edit") { edit_.path = args.next("--edit"); return true; }
         if (a == "--edit-strength") { edit_.strength = args.next("--edit-strength"); return true; }

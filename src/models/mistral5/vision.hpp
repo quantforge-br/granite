@@ -45,6 +45,10 @@ public:
 
     /// Stages the pack's v.* tensors (read from `fd`).
     bool stage(const Pack& pack, int fd, std::string& err);
+    /// Stages a projector GGUF in llama.cpp's pixtral layout (--mmproj): q, k, v and gate, up joined into the encoder's
+    /// fused matrices, F16 and F32 matrices rounded to BF16, norms and the patch embedding widened to fp32. `n_embd`: the
+    /// text model's width the projector must end at.
+    bool stage(const std::string& projector, int n_embd, std::string& err);
     bool staged() const { return impl_ != nullptr; }
     uint64_t weights_bytes() const;
     /// The device bytes an encode of the largest picture takes.

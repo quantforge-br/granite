@@ -41,11 +41,12 @@ struct Geometry {
     float routed_scale = 1.f, clamp = 16.f;
     // MTP
     int mtp_layers = 0, mtp_depth = 0;
-    // vision
+    // vision: the tower's numbers from mistral5.vision.* (`vision`: the pack carries the tower); the image tokens' ids from
+    // there too, else from the tokenizer (image_tokens)
     bool vision = false;
     int v_layers = 0, v_width = 0, v_ff = 0, v_heads = 0, v_patch = 0, v_image = 0, v_merge = 0;
     float v_theta = 10000.f;
-    int img_token = 10, img_break = 12, img_end = 13;
+    int img_token = -1, img_break = -1, img_end = -1;
 
     int sdsa_layers() const {
         int n = 0;
@@ -95,5 +96,8 @@ bool read_tensors(const core::ModelFile& file, const core::Json& table, const st
 /// Opens the pack and fills `p`. False with `err` when it is not a Mistral 5 pack, is malformed or has a layout this engine
 /// does not run.
 bool open_pack(const std::string& path, Pack& p, std::string& err);
+/// The ids of [IMG], [IMG_BREAK] and [IMG_END] from the pack's tokenizer/vocab.json into `p.geo`, for a pack whose metadata
+/// names none (no mistral5.vision.*). False with `err` when the vocabulary lacks one.
+bool image_tokens(Pack& p, std::string& err);
 
 }  // namespace granite::models::mistral5
