@@ -4,7 +4,9 @@
 #include "granite/core/loader.hpp"
 #include "models/mistral5/pack.hpp"
 #include <cuda_runtime.h>
+#include <memory>
 #include <stdexcept>
+#include <vector>
 
 namespace granite::models::mistral5 {
 constexpr int kChunk = 2048;   ///< rows of a prompt chunk: its experts' weights are decoded once for all of them
@@ -54,6 +56,34 @@ struct BlockWeights {
     Mx up, down;     ///< a dense MLP block's
     MoeWeights moe;   ///< layer -1: none
 };
+/// The DFlash 2 drafter's shape (the drafter file's meta, dflash2.hpp).
+struct DraftGeometry {
+    int layers = 0, block = 0, mask_id = 0;
+    int n_head = 0, n_kv = 0, n_ff = 0;
+    int conv_group = 0;             ///< channels that share a dynamic kernel
+    int rank = 0, top_k = 0;        ///< the selector's width, the candidates it walks a row
+    float eps = 0, theta = 0;
+    std::vector<int> targets;       ///< a slot's mixer: the slot reads the residual after that mixer's block
+    std::vector<int> windows;       ///< a layer's positions back from a row
+    std::vector<int> rope;          ///< whether a layer rotates its heads
+};
+/// A drafter layer: the attention half and the kernel projections on the first card, a half of the MLP's hidden rows
+/// on each.
+struct DraftLayer {
+    Mx qkv, kv, out;                ///< kv: qkv's key and value rows, what the context runs
+    Mx gate_up[2], down[2];         ///< by card: its gate rows then its up rows; its columns of down
+    Bf16 attn_conv, ffn_conv;       ///< a half's kernel projection: [2 sides][taps][groups] a row
+    const float *attn_norm = nullptr, *ffn_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr;
+    const float *attn_base = nullptr, *ffn_base = nullptr;   ///< [2 sides][taps][n_embd]
+};
+struct DraftWeights {
+    DraftGeometry geo;
+    Mx fc;                          ///< [n_embd][slots * n_embd]
+    const float *hidden_norm = nullptr, *norm = nullptr;
+    Bf16 selector;                  ///< the second card's, like its tables
+    const uint16_t *pred = nullptr, *succ = nullptr;   ///< the selector's tables, BF16 [n_vocab][rank]
+    std::vector<DraftLayer> layers;
+};
 class Mistral5Model final : public model::LoadedModel {
 public:
     explicit Mistral5Model(bool tp) : tp_(tp) {}
@@ -92,19 +122,31 @@ public:
     void* pin(size_t bytes);
     void place(core::LoadPlan& reads, int file, int reserve);
     void* part(Card& c, const TensorRef& t, uint64_t unit, const Parts& parts, core::LoadPlan& reads, int file);
+    /// A tensor of the pack by name, or `t` of the plan's file `file` (null: missing) with `name` for the error.
     float* small(Card& c, const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, std::string& err,
                  uint64_t unit = 1, const Parts& parts = {});
+    float* small(Card& c, const TensorRef* t, const std::string& name, uint64_t floats, core::LoadPlan& reads, int file,
+                 std::string& err, uint64_t unit = 1, const Parts& parts = {});
     bool mx(Card& c, const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mx& m,
              std::string& err, const Parts& parts = {});
+    bool mx(Card& c, const TensorRef* t, const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file,
+             Mx& m, std::string& err, const Parts& parts = {});
     bool mx_cols(Card& c, const std::string& name, int64_t rows, int64_t K, Mx& m, std::string& err);
+    /// `t` of the file at `path`.
+    bool mx_cols(Card& c, const TensorRef* t, const std::string& path, const std::string& name, int64_t rows, int64_t K,
+                 Mx& m, std::string& err);
     bool bf16(Card& c, const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Bf16& m,
               std::string& err, const Parts& parts = {});
+    bool bf16(Card& c, const TensorRef* t, const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file,
+              Bf16& m, std::string& err, const Parts& parts = {});
     bool ports(Card& c, const std::string& b, const char* port, core::LoadPlan& reads, int file, Ports& p, std::string& err);
     bool sdsa(Card& c, const std::string& b, core::LoadPlan& reads, int file, SdsaWeights& w, std::string& err);
     bool moe(Card& c, const std::string& b, int layer, core::LoadPlan& reads, int file, MoeWeights& w, std::string& err);
     bool trunk(Card& c, core::LoadPlan& reads, int file, std::string& err);
 
     Pack pack_;
+    std::unique_ptr<DraftWeights> draft_;   ///< a start with --drafter: the DFlash 2 drafter's weights (dflash2.hpp)
+    int spec_ = 0;                          ///< the rows a window of drafts may hold
     ImageEncoder encoder;
     model::ModelDesc desc_;
     std::string path_;

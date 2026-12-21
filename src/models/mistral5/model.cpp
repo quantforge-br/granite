@@ -1,6 +1,7 @@
 #include "granite/platform/file.hpp"
 #include <cstring>
 #include "models/mistral5/model.hpp"
+#include "models/mistral5/dflash2.hpp"
 #include "granite/core/card_pair.hpp"
 #include "granite/kernels/native_mmvq.hpp"
 #include "granite/log.hpp"
@@ -41,7 +42,11 @@ void* Mistral5Model::part(Card& c, const TensorRef& t, uint64_t unit, const Part
 
 float* Mistral5Model::small(Card& c, const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, std::string& err,
                             uint64_t unit, const Parts& parts) {
-    const TensorRef* t = pack_.find(name);
+    return small(c, pack_.find(name), name, floats, reads, file, err, unit, parts);
+}
+
+float* Mistral5Model::small(Card& c, const TensorRef* t, const std::string& name, uint64_t floats, core::LoadPlan& reads,
+                            int file, std::string& err, uint64_t unit, const Parts& parts) {
     if (!t || t->type != kTypeF32 || t->bytes != floats * 4) {
         err = name + (t ? " is not F32 of " + std::to_string(floats) + " values" : " is missing");
         return nullptr;
@@ -51,7 +56,11 @@ float* Mistral5Model::small(Card& c, const std::string& name, uint64_t floats, c
 
 bool Mistral5Model::mx(Card& c, const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mx& m,
                         std::string& err, const Parts& parts) {
-    const TensorRef* t = pack_.find(name);
+    return mx(c, pack_.find(name), name, rows, K, reads, file, m, err, parts);
+}
+
+bool Mistral5Model::mx(Card& c, const TensorRef* t, const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads,
+                        int file, Mx& m, std::string& err, const Parts& parts) {
     if (!t || t->shape != std::vector<uint64_t>{(uint64_t)K,(uint64_t)rows} || !mx_type(t->type) || K % 128 || rows % 16 || t->bytes != mx_bytes(t->type, rows, K)) {
         err = name + (t ? " is not MXFP8 or MXFP6 [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
         return false;
@@ -65,7 +74,11 @@ bool Mistral5Model::mx(Card& c, const std::string& name, int64_t rows, int64_t K
 
 // The card's half of every row's columns, repacked through host memory: a row's blocks of 128 values are whole on a card.
 bool Mistral5Model::mx_cols(Card& c, const std::string& name, int64_t rows, int64_t K, Mx& m, std::string& err) {
-    const TensorRef* t = pack_.find(name);
+    return mx_cols(c, pack_.find(name), path_, name, rows, K, m, err);
+}
+
+bool Mistral5Model::mx_cols(Card& c, const TensorRef* t, const std::string& path, const std::string& name, int64_t rows,
+                            int64_t K, Mx& m, std::string& err) {
     if (!t || t->shape != std::vector<uint64_t>{(uint64_t)K,(uint64_t)rows} || !mx_type(t->type) || K % 256 || rows % 16 || t->bytes != mx_bytes(t->type, rows, K)) {
         err = name + (t ? " is not MXFP8 or MXFP6 [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
         return false;
@@ -73,7 +86,7 @@ bool Mistral5Model::mx_cols(Card& c, const std::string& name, int64_t rows, int6
     const uint64_t row = mx_bytes(t->type, 1, K), half = row / 2;
     staged_.resize(t->bytes + (uint64_t) rows * half);
     uint8_t* mine = staged_.data() + t->bytes;
-    if (!core::read_range_at(core::FileRange(path_, t->offset, t->bytes), 0, staged_.data(), t->bytes, err)) return false;
+    if (!core::read_range_at(core::FileRange(path, t->offset, t->bytes), 0, staged_.data(), t->bytes, err)) return false;
     for (int64_t r = 0; r < rows; ++r) std::memcpy(mine + r * half, staged_.data() + r * row + c.index * half, half);
     check(cudaSetDevice(c.id));
     void* p = c.alloc((uint64_t) rows * half);
@@ -84,7 +97,11 @@ bool Mistral5Model::mx_cols(Card& c, const std::string& name, int64_t rows, int6
 
 bool Mistral5Model::bf16(Card& c, const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Bf16& m,
                          std::string& err, const Parts& parts) {
-    const TensorRef* t = pack_.find(name);
+    return bf16(c, pack_.find(name), name, rows, K, reads, file, m, err, parts);
+}
+
+bool Mistral5Model::bf16(Card& c, const TensorRef* t, const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads,
+                         int file, Bf16& m, std::string& err, const Parts& parts) {
     if (!t || t->shape != std::vector<uint64_t>{(uint64_t)K,(uint64_t)rows} || t->type != kTypeBF16 || t->bytes != (uint64_t) rows * K * 2) {
         err = name + (t ? " is not BF16 [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
         return false;
@@ -198,8 +215,10 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     const std::string& path = path_;
     if (!open_pack(path, pack_, err)) return {model::Status::Error, "mistral5: " + err};
 
-    if (req.sessions != 1 || req.peer_devices.size() != 1 || req.spec > 1)
-        return {model::Status::Error, "mistral5 requires two GPUs, one session, and --spec 0"};
+    if (req.sessions != 1 || req.peer_devices.size() != 1)
+        return {model::Status::Error, "mistral5 requires two GPUs and one session"};
+    if (req.spec > 1 && req.drafter.empty())
+        return {model::Status::Error, "mistral5: --spec above 1 takes the drafter's file (--drafter)"};
     ctx_ = req.max_context > 0 ? req.max_context : 32768;
     if (ctx_ > pack_.geo.context_length) return {model::Status::Error, "context exceeds model limit"};
     check(cudaGetDevice(&device_));
@@ -217,7 +236,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         check(cudaEventCreateWithFlags(&c.route_input, cudaEventDisableTiming));
         check(cudaEventCreateWithFlags(&c.route_output, cudaEventDisableTiming));
     }
-    if (req.spec < 2) pack_.experts.resize(pack_.geo.n_moe);   // nothing reads the MTP block's experts without the drafter
+    pack_.experts.resize(pack_.geo.n_moe);   // nothing reads the MTP block's experts
     kv_ = req.kv == "int8" ? KvFmt::Int8 : KvFmt::Fp8;
     tp_check_ = req.diag_tp_check;
     const Geometry& g = pack_.geo;
@@ -258,6 +277,10 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     }
     for (Card& c : cards)
         if (!trunk(c, reads, file, err)) return fail(err);
+    if (req.spec > 1) {
+        if (!load_drafter(*this, req.drafter, reads, err)) return fail("--drafter: " + err);
+        spec_ = req.spec;
+    }
     staged_ = {};
     check(cudaSetDevice(cards[0].id));
     if (req.vision) {
