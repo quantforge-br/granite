@@ -15,14 +15,16 @@ The rows submitted to upstream Basalt before the fork, of its models and cards, 
 3. Review the row in `docs/community/benchmarks.json`, commit it and open a pull request. If the file already has a row of your setup (see below), the bench replaces that row in place, keeps its `notes` and says so; check the notes still apply. If the bench could not write the file, it prints the row and says where to paste it.
 
 The row records `model` (`Inkling-2-Mini`, the name the model's adapter reports for the pack's architecture, not its file
-name), `quant` and `kv`, the KV cache format the run used: Inkling 2 Mini runs its default, `fp16`. Rows of different models
+name), `quant` and `kv`, the KV cache format the run used: the preset passes `--kv int8` where the model takes it, as Inkling
+2 Mini does, else the format the model's adapter names for community rows, else the model's default. Rows of different models
 are not comparable. `quant` is the format word at the end of the pack's name, or the adapter's `NVFP4` for the Inkling pack,
 whose name has none. For a GGUF it is the part of the file name after its `general.basename` (`Inkling-2-Mini-UD-Q4_K_XL.gguf`
 records `Q4_K_XL`, `Inkling-2-Mini-GSQ-RCO-IQ3_XS.gguf` records `GSQ-RCO-IQ3_XS`), since a GGUF's metadata does not name its
 mix; otherwise `unknown`.
 
-The bench refuses a row when the engine reports experts read from the SSD. Inkling 2 Mini reports none: its experts sit on the
-card or in page-locked RAM.
+The bench refuses a row when the engine reports experts read from the SSD, or does not report where its experts live. Inkling
+2 Mini reports none read from the SSD: its experts sit on the card or in page-locked RAM. The engines of the other models do
+not report it, so the bench writes no row for them.
 
 Optional fields, recorded by `--community` before the engine starts (`granite-bench --hardware` prints them alone):
 

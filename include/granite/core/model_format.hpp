@@ -23,7 +23,6 @@
 //   gguf                     every non-expert tensor of the source GGUFs (token_embd.weight,
 //                            per_layer_token_embd.weight, ...), raw bytes, each starting at a multiple of
 //                            kTensorAlign within the section; meta.tensors[name].offset is relative to the section
-//   engram                   an Engram table alone, rows of 256 IQ4_NL values; meta.engram has the geometry
 //   mtp/dense, mtp/dense.index, mtp/experts, mtp/draft_vocab
 //                            the drafter (the files of an mtp runtime directory)
 //   hc8                      the 8-bit copies of the hyper-connection matrices (model_file.hpp), when the pack has
@@ -34,6 +33,8 @@
 //   head_i4                  the output head as int4 codes with an FP16 scale a group of 32, its rows in blocks of 32, in
 //                            place of head_i8; meta.head_i4 maps it
 //   dflash2                  a block drafter's safetensors, whole; meta.dflash2 maps it
+//   residual_edit            a residual edit: its projector bases, F32, which meta.residual_edit maps, or the whole edit
+//                            file a pack carries in place of --edit; the model's adapter says which
 //   vision/mmproj            the vision projector GGUF, whole
 //   vision/<name>            anything else the vision sidecar reads
 #include <cstdint>

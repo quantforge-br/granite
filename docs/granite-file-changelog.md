@@ -16,7 +16,7 @@ which writes the `.granite` pack from it: every other section byte for byte, not
   safetensors, whole), each mapped by the `meta` record of its name with section-relative offsets. A pack with `hc_fp8`
   carries no `hc8`: `hc8` is required only without it. `residual_edit` (Qwen4-35B-A3B: a rank-2 projector basis a
   listed layer, F32, with its scale in the `meta` record) edits the layer's block outputs
-  ([Qwen4-35B-A3B](models/qwen4exp.md#pack)); an engine without it ignores the section and runs the model unedited.
+  ([Qwen4-35B-A3B](models/qwen4exp.md#residual-edits)); an engine without it ignores the section and runs the model unedited.
 
 ## Basalt version 2
 

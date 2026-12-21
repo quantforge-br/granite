@@ -1,20 +1,24 @@
 # `.granite` model file
 
-One file holds everything the engine and the server load: weights, tokenizer and chat template, DSpark drafter,
-vision projector, and the GGUF metadata with default sampling. Flags and the expert profile are
-not in it.
+One file holds everything the engine and the server load for a model: weights, tokenizer and chat template (when used),
+optional drafter (`dspark` or `dflash2`), optional vision projector, optional packed `residual_edit`, and GGUF metadata
+with default sampling. Flags and expert profiles are not stored in the file.
 
 - **Layout:** a 64 KiB header (magic `GRANITMF`, version 2, up to 511 named sections with offset, size and SHA-256), then sections aligned
   to 2 MiB. Authoritative: [model_format.hpp](../include/granite/core/model_format.hpp).
 - **Versions:** the engine reads version 2 only. An upstream Basalt pack (`.basalt`, magic `BASALTMF`) is the same container
   under other names: the engine refuses it, and [tools/migrations/pack_to_granite.py](../tools/migrations/README.md) writes
   the `.granite` from it once, without a download. What changed: [file format changes](granite-file-changelog.md).
+- **Optional architecture sections:** `dense_i8`, `head_i8` or `head_i4`, `hc_fp8`, `dflash2`, and `residual_edit` are
+  described in [granite-file-changelog.md](granite-file-changelog.md) and in each model's pack section:
+  [Qwen4-35B-A3B](models/qwen4exp.md#pack), [NemoChonk Nano 95B A7B](models/mistral5.md), and
+  [Muse Glimmer 1.5 30B](models/muse_glimmer.md#pack).
 
 ## `NVFP4_PLANES` (tensor type 45)
 
 An NVFP4 matrix of `rows` x `K` (rows a multiple of 128, K of 64) as two planes in one tensor, 36 bytes per 64 values like
-ggml's NVFP4 blocks (NInfer's and Infernix's `block_scale_k16_m128x4` layout without its FP32 word). The Inkling 2 Mini pack
-stores no such tensor; the engine rounds the DSpark drafter's Q8_0 block products to this layout in memory at load:
+ggml's NVFP4 blocks (NInfer's and Infernix's `block_scale_k16_m128x4` layout without its FP32 word). The Inkling 2 Mini and
+Qwen4-35B-A3B packs store no such tensor; the engine rounds their drafter block products to this layout in memory at load:
 
 - **Codes**, `rows * K / 2` bytes from the tensor's start: row-major, byte `b` of a row holds value `2b` in its low nibble and
   `2b + 1` in its high nibble (E2M1, as NVIDIA's checkpoints store them).
