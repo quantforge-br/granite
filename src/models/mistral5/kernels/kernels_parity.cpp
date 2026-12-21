@@ -18,9 +18,11 @@
 #define GGML_COMMON_IMPL_CPP
 #include "granite/ggml/ggml_common.h"
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -1337,15 +1339,12 @@ void test_projection_stripes() {
 
 // ---- 6. the routed experts -------------------------------------------------------------------------------------------
 float from_half(uint16_t h) {
-    _Float16 v;
-    std::memcpy(&v, &h, 2);
-    return (float) v;
+    __half_raw r;
+    r.x = h;
+    return __half2float(__half(r));
 }
 uint16_t to_half(float f) {
-    const _Float16 v = (_Float16) std::min(std::max(f, -65504.f), 65504.f);
-    uint16_t h;
-    std::memcpy(&h, &v, 2);
-    return h;
+    return static_cast<__half_raw>(__float2half(std::min(std::max(f, -65504.f), 65504.f))).x;
 }
 // A row of `blocks` IQ3_XXS blocks, dequantized as the format defines it.
 void iq3xxs_row(const uint8_t* row, int blocks, double* w) {
@@ -1360,7 +1359,7 @@ void iq3xxs_row(const uint8_t* row, int blocks, double* w) {
             const double db = d * (0.5 + (aux >> 28)) * 0.5;
             for (int g = 0; g < 8; ++g) {
                 const uint32_t v = (aux >> (7 * (g >> 1))) & 127u;
-                const uint32_t signs = (v | ((uint32_t) (__builtin_popcount(v) & 1) << 7)) >> (4 * (g & 1));
+                const uint32_t signs = (v | ((uint32_t) (std::popcount(v) & 1) << 7)) >> (4 * (g & 1));
                 const uint32_t m = iq3xxs_grid[blk[2 + 8 * sb + g]];
                 for (int j = 0; j < 4; ++j)
                     w[256 * b + 32 * sb + 4 * g + j] = db * ((m >> (8 * j)) & 255u) * ((signs >> j) & 1u ? -1.0 : 1.0);
