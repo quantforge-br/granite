@@ -235,6 +235,49 @@ void test_residual() {
     std::printf("bench stream_step write + 2 reads + BF16, 1 row: %.1f us\n",
                 time_us([&] { stream_step(d_st, d_up, d_up2, d_wl, d_rl, mf, rd, 2, eps, 1, W, nullptr); }));
 
+    {   // the residual edit: each update less its part along three directions, times their strengths
+        auto ed = rnd((size_t) 3 * W + 3, -0.03f, 0.03f, 21);
+        ed[(size_t) 3 * W] = 0.75f, ed[(size_t) 3 * W + 1] = 1.0f, ed[(size_t) 3 * W + 2] = 1.15f;
+        float *d_ed = dev(ed), *e_st = dev(st), *e_st2 = dev(st);
+        stream_step(e_st, d_up, d_up2, d_wl, d_rl, mf, nullptr, 0, eps, R, W, nullptr, d_ed);
+        std::vector<double> re(st.size());
+        for (int r = 0; r < R; ++r) {
+            double dot[2][3] = {};
+            for (int j = 0; j < 3; ++j)
+                for (int i = 0; i < W; ++i) {
+                    dot[0][j] += (double) up[(size_t) r * W + i] * ed[(size_t) j * W + i];
+                    dot[1][j] += (double) up2[(size_t) r * W + i] * ed[(size_t) j * W + i];
+                }
+            for (int i = 0; i < W; ++i) {
+                double u = (double) up[(size_t) r * W + i] + up2[(size_t) r * W + i];
+                for (int j = 0; j < 3; ++j) u -= ed[(size_t) j * W + i] * ed[(size_t) 3 * W + j] * (dot[0][j] + dot[1][j]);
+                for (int s = 0; s < kStreams; ++s) {
+                    const size_t at = ((size_t) r * kStreams + s) * W + i;
+                    re[at] = st[at] * (1 - mf * sig(-rl[s])) + 2 * sig(wl[s]) * u;
+                }
+            }
+        }
+        const auto e_got = host(e_st, re.size());
+        std::printf("stream_step edit: %.2e of FP64\n", rel_err(e_got, re, 1e-2));
+        expect(rel_err(e_got, re, 1e-2) < 3e-5, "stream_step edit");
+        bool same = true;
+        for (int t = 0; t < 200 && same; ++t) {   // the same bits every time
+            cudaMemcpy(e_st2, st.data(), st.size() * sizeof(float), cudaMemcpyHostToDevice);
+            stream_step(e_st2, d_up, d_up2, d_wl, d_rl, mf, nullptr, 0, eps, R, W, nullptr, d_ed);
+            same = host(e_st2, re.size()) == e_got;
+        }
+        expect(same, "stream_step edit: the same bits every time");
+        cudaMemcpy(e_st2, st.data(), st.size() * sizeof(float), cudaMemcpyHostToDevice);
+        stream_step(e_st2 + (size_t) 3 * kStreams * W, d_up + (size_t) 3 * W, d_up2 + (size_t) 3 * W, d_wl, d_rl, mf, nullptr, 0,
+                    eps, 1, W, nullptr, d_ed);
+        const auto e_one = host(e_st2 + (size_t) 3 * kStreams * W, (size_t) kStreams * W);
+        expect(std::equal(e_one.begin(), e_one.end(), e_got.begin() + (size_t) 3 * kStreams * W),
+               "stream_step edit: a row alone is bitwise the call");
+        std::printf("bench stream_step write + 2 reads + BF16 with the edit, 1 row: %.1f us\n",
+                    time_us([&] { stream_step(e_st, d_up, d_up2, d_wl, d_rl, mf, rd, 2, eps, 1, W, nullptr, d_ed); }));
+        for (void* q : {(void*) d_ed, (void*) e_st, (void*) e_st2}) cudaFree(q);
+    }
+
     {   // a prompt chunk's rows (a block a row) are bitwise the rows one launch each (a cluster a row)
         const int RB = 512, WB = 4096;
         auto sb = rnd((size_t) RB * kStreams * WB, -2, 2, 41), ub = rnd((size_t) RB * WB, -1, 1, 42), u2 = rnd((size_t) RB * WB, -1, 1, 43);

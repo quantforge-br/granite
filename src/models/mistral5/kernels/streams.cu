@@ -40,10 +40,10 @@ __global__ void __launch_bounds__(kSplit * kThreads) step_rows_kernel(const Step
     float* x = a.streams + (size_t) r * kStreams * W;
     float v[kStreams][kPer];
     float wr[kStreams], ret[kStreams];
+    // the edit: each update less its part along three directions, the dots summed a warp at a time and the warps in order
+    __shared__ float dots[2][3][kSplit * kThreads / 32];
     __shared__ float proj[2][3];
     if (a.edit && a.update) {
-        if (threadIdx.x < 6) ((float*) proj)[threadIdx.x] = 0.f;
-        __syncthreads();
         float local[2][3] = {};
         for (int k = 0; k < kPer; ++k) {
             const int i = base + tt + k * kThreads;
@@ -58,20 +58,20 @@ __global__ void __launch_bounds__(kSplit * kThreads) step_rows_kernel(const Step
                 local[0][j] += __shfl_xor_sync(0xffffffffu, local[0][j], q);
                 local[1][j] += __shfl_xor_sync(0xffffffffu, local[1][j], q);
             }
-        if ((tt & 31) == 0) {
+        if ((threadIdx.x & 31) == 0)
             for (int j = 0; j < 3; ++j) {
-                atomicAdd(&proj[0][j], local[0][j]);
-                atomicAdd(&proj[1][j], local[1][j]);
+                dots[0][j][threadIdx.x >> 5] = local[0][j];
+                dots[1][j][threadIdx.x >> 5] = local[1][j];
             }
+        __syncthreads();
+        if (threadIdx.x < 6) {
+            const int u = threadIdx.x / 3, j = threadIdx.x % 3;
+            float t = 0.f;
+            for (int w = 0; w < kSplit * kThreads / 32; ++w) t += dots[u][j][w];
+            proj[u][j] = t * a.edit[(size_t) (3 * W) + j];
         }
         __syncthreads();
     }
-    if (tt == 0 && a.edit && a.update)
-        for (int j = 0; j < 3; ++j) {
-            proj[0][j] *= a.edit[(size_t) (3 * W) + j];
-            proj[1][j] *= a.edit[(size_t) (3 * W) + j];
-        }
-    __syncthreads();
     if (a.write) {
 #pragma unroll
         for (int s = 0; s < kStreams; ++s) {
