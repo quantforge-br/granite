@@ -8,7 +8,6 @@
 #include "granite/core/on_device.hpp"
 #include "granite/kernels/elementwise.hpp"
 #include "granite/models/qwen4exp/kernels/gdn_prompt.hpp"
-#include "granite/kernels/iq_kernels.hpp"
 #include "granite/kernels/rope_scaling.hpp"
 #include "granite/models/qwen4exp/kernels/bf16_gemm.hpp"
 #include "granite/models/qwen4exp/kernels/gr.hpp"
@@ -44,7 +43,6 @@ namespace qk = granite::models::qwen4exp::kernels;
 namespace i8 = granite::models::qwen4exp::kernels::i8;
 namespace mmq = granite::prefill::mmq;
 
-constexpr int kTypeQ8_0 = 8;
 constexpr uint64_t kScoreBytes = 64ull << 20;   // the block scores of one batch of the attention's queries
 constexpr uint64_t kMmqSpare = 32ull << 20;     // MMQ's stream-k fixup pool
 /// On two cards a chunk of at least this many rows runs as two slices, so one slice's parts cross while the other's
@@ -444,7 +442,7 @@ private:
                 if (cudaMemcpyAsync(b.emb, t_->image, (size_t) T_ * N * sizeof(float), cudaMemcpyHostToDevice, strm(c)) != cudaSuccess)
                     throw std::runtime_error("cannot upload image embeddings");
             } else {
-                bk::iq_embed_rows(kTypeQ8_0, m_.embedding(c), (size_t) N / 32 * 34, b.stage + S.tok, T_, N, b.emb, strm(c));
+                embed_rows(m_.embedding(c), b.stage + S.tok, T_, N, b.emb, strm(c));
             }
             broadcast_streams(b.emb, b.R, N, g_.hc, T_, strm(c));
         }

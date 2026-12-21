@@ -129,7 +129,8 @@ para `mistral5` e sem os headers `gdn_*` e `i8_gemm.hpp` em `qwen4exp`.
 - [ ] Fundir `SwiGLU + quantize_q8_1` na saída do gate/up ou na entrada do down.
 - [ ] Especializar `dense_w8a8.cu` para as larguras das projeções GDN e QSA e fundir `pair_send` nos epílogos.
 - [ ] Trocar `src/prefill/moe_mmq.cu` por um prefill MoE dedicado ao GSQ-RCO, sem a biblioteca `mmq`.
-- [ ] Trocar `iq_embed_rows` por um gather `Q8_0` em `qwen4exp/kernels/`, o último símbolo de `iq_kernels.cu`.
+- [x] O gather `Q8_0` do embedding é do modelo: `embed_rows` em `src/models/qwen4exp/kernels/window_inputs.cu`, com os
+  mesmos bits de `iq_embed_rows` (teste `qwen4exp_ple_parity`).
 
 `mistral5` (experts `IQ3_XXS`, tronco `MXFP6`, TP2):
 

@@ -10,7 +10,6 @@
 #include "granite/core/model_file.hpp"
 #include "granite/kernels/bf16_gemv.hpp"
 #include "granite/kernels/f16_bits.hpp"
-#include "granite/kernels/iq_kernels.hpp"
 #include "granite/models/qwen4exp/kernels/native_ple_postops.hpp"
 #include "granite/models/qwen4exp/kernels/ple.hpp"
 #include "granite/models/qwen4exp/kernels/ple_dev.hpp"
@@ -925,10 +924,10 @@ void test_embedding() {
     float* x1 = zeros<float>((size_t) T * N);
     float* R = zeros<float>((size_t) T * D);
     float* R1 = zeros<float>((size_t) T * D);
-    bk::iq_embed_rows(8, d_table, row_bytes, d_toks, T, N, x, st);
+    embed_rows(d_table, d_toks, T, N, x, st);
     broadcast_streams(x, R, N, H, T, st);
     for (int t = 0; t < T; ++t) {
-        bk::iq_embed_rows(8, d_table, row_bytes, d_toks + t, 1, N, x1 + (size_t) t * N, st);
+        embed_rows(d_table, d_toks + t, 1, N, x1 + (size_t) t * N, st);
         broadcast_streams(x1 + (size_t) t * N, R1 + (size_t) t * D, N, H, 1, st);
     }
     cudaStreamSynchronize(st);
@@ -945,12 +944,12 @@ void test_embedding() {
         for (int s = 0; s < H; ++s)
             for (int i = 0; i < N; ++i) rR[(size_t) t * D + (size_t) s * N + i] = rx[(size_t) t * N + i];
     const std::vector<float> X = host(x, (size_t) T * N), RR = host(R, (size_t) T * D);
-    report("iq_embed_rows Q8_0", X, rx, 0.0);
+    report("embed_rows Q8_0", X, rx, 0.0);
     report("broadcast_streams", RR, rR, 0.0);
     same_bits("token rows 1 vs 8", host(x1, (size_t) T * N), X);
     same_bits("broadcast_streams 1 vs 8", host(R1, (size_t) T * D), RR);
-    timing("iq_embed_rows + broadcast, 8 rows", time_us([&] {
-               bk::iq_embed_rows(8, d_table, row_bytes, d_toks, T, N, x, st);
+    timing("embed_rows + broadcast, 8 rows", time_us([&] {
+               embed_rows(d_table, d_toks, T, N, x, st);
                broadcast_streams(x, R, N, H, T, st);
            }));
     for (void* p : {(void*) d_table, (void*) d_toks, (void*) x, (void*) x1, (void*) R, (void*) R1}) cudaFree(p);

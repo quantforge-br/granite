@@ -7,12 +7,12 @@
 
 #include "granite/kernels/dense_ops.hpp"
 #include "granite/kernels/gqa_attn.hpp"
-#include "granite/kernels/iq_kernels.hpp"
 #include "granite/kernels/logprobs.hpp"
 #include "granite/kernels/native_mmvq.hpp"
 #include "granite/kernels/nvfp4_planes.hpp"
 #include "granite/log.hpp"
 #include "granite/models/qwen4exp/kernels/dense_w8a8.hpp"
+#include "granite/models/qwen4exp/kernels/window_inputs.hpp"
 #include "models/qwen4exp/carve.hpp"
 
 #include <algorithm>
@@ -424,7 +424,7 @@ void Dflash2Hook::stage(int k, cudaStream_t s) {
     };
     if (k == 0) {   // the anchor's row, then the mask's
         cudaMemcpyAsync(b_.x + N, b_.mask_x, (size_t) kDrafts * N * 4, cudaMemcpyDeviceToDevice, s);
-        bk::iq_embed_rows(kTypeQ8_0, w.embedding, (size_t) N / 32 * 34, b_.meta, 1, N, b_.x, s);
+        embed_rows(w.embedding, b_.meta, 1, N, b_.x, s);
     }
     if (k > 0) {
         const Dflash2Layer& L = w.layer[(size_t) k - 1];
@@ -531,7 +531,7 @@ model::Result Dflash2Hook::draft_begin(int32_t anchor, int64_t pos, int n, const
     if (!mask_set_) {   // the mask's rows once, from the target's embedding (in place once the start has run)
         for (int t = 0; t < kDrafts; ++t) ids_h_[t] = d.mask_id;
         cudaMemcpyAsync(b_.ids, ids_h_, (size_t) kDrafts * 4, cudaMemcpyHostToDevice, s);
-        bk::iq_embed_rows(kTypeQ8_0, w_->embedding, (size_t) w_->n_embd / 32 * 34, b_.ids, kDrafts, w_->n_embd, b_.mask_x, s);
+        embed_rows(w_->embedding, b_.ids, kDrafts, w_->n_embd, b_.mask_x, s);
         if (cudaStreamSynchronize(s) != cudaSuccess)
             return {model::Status::Error, std::string("qwen4exp: the drafter's mask rows: ") + cudaGetErrorString(cudaGetLastError())};
         mask_set_ = true;

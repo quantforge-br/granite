@@ -75,7 +75,6 @@ namespace qk = granite::models::qwen4exp::kernels;
 
 constexpr int kMaxRows = qk::kDecMaxT;          // rows of one window
 constexpr int kPlanEntries = kMaxRows * kTopK;  // routed (row, expert) entries of one window
-constexpr int kTypeQ8_0 = 8;
 constexpr int kStageSlots = 8;                  // staging slots in flight before the host waits for the oldest
 constexpr int kProfileEvery = 200;              // --profile: windows a report sums
 
@@ -1216,7 +1215,7 @@ private:
             const Lane& k = lane_[c];
             core::OnDevice on(k.device);
             mark(c, -1);
-            bk::iq_embed_rows(kTypeQ8_0, m_.embedding(c), (size_t) N / 32 * 34, k.b.stage + kStTok, T, N, k.b.emb, k.s);
+            embed_rows(m_.embedding(c), k.b.stage + kStTok, T, N, k.b.emb, k.s);
             broadcast_streams(k.b.emb, k.b.R, N, g.hc, T, k.s);
             mark(c, kProfEmbed);
         }
