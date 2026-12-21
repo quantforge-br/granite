@@ -26,6 +26,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <random>
@@ -1051,7 +1052,8 @@ void bench() {
             cudaFree(q);
     }
     // a drafter's block: its 16-bit products and its BF16 projections
-    for (const Shape& s : {Shape{"ffn_in", 39936, 6656}, Shape{"ffn_out", 6656, 19968}, Shape{"head", 101024, 6656}}) {
+    for (const Shape& s : {Shape{"qkv", 4608, 6656}, Shape{"kv", 512, 6656}, Shape{"o", 6656, 4096}, Shape{"ffn_in", 39936, 6656},
+                           Shape{"ffn_out", 6656, 19968}, Shape{"head", 101024, 6656}}) {
         const Weights w = random_weights(s.rows, s.K, 93);
         Fq4 m;
         m.w = dev(frag_codes(w));
@@ -1119,6 +1121,59 @@ void bench() {
                     time_us([&] { cell_attn(d_q, {d_cells, kKvCell}, n_head, at - kRows, kRows, d_part, d_o, nullptr, d_tab); }, 20));
 }
 
+// ---- a layer's four products over a piece's rows, run long enough for the card to settle at its power limit -------------
+void sustained(double seconds, int64_t T) {
+    struct Shape {
+        const char* name;
+        int64_t rows, K;
+    };
+    const Shape shapes[] = {{"attn_in", 4352, 6656}, {"attn_out", 6656, 2048}, {"ffn_in", 19968, 6656}, {"ffn_out", 6656, 9984}};
+    struct Run {
+        Fq4 m;
+        Act a;
+        float* y;
+        double ops;
+    };
+    std::vector<Run> runs;
+    double ops = 0;
+    for (const Shape& s : shapes) {
+        const Weights w = random_weights(s.rows, s.K, 91);
+        Run r;
+        r.m.w = dev(frag_codes(w));
+        r.m.s = dev(frag_scales(w));
+        r.m.rows = s.rows;
+        r.m.K = s.K;
+        DevAct act(T, s.K);
+        float* d_x = dev(rnd((size_t) (T * s.K), -1, 1, 92));
+        quant(d_x, T, s.K, act.a);
+        r.a = act.a;
+        r.y = zeros<float>((size_t) (T * s.rows));
+        r.ops = 2.0 * (double) (T * s.rows * s.K);
+        ops += r.ops;
+        runs.push_back(r);
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto since = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(); };
+    std::vector<double> per;   // a round's seconds, by when it ended
+    std::vector<double> ends;
+    while (since() < seconds) {
+        const double a = since();
+        for (int i = 0; i < 8; ++i)
+            for (const Run& r : runs) fq4_rows(r.m, r.a, T, r.y, 0, nullptr);
+        cudaDeviceSynchronize();
+        ends.push_back(since());
+        per.push_back((ends.back() - a) / 8);
+    }
+    double late = 0, early = 0;
+    int nl = 0, ne = 0;
+    for (size_t i = 0; i < per.size(); ++i) {
+        if (ends[i] > seconds / 2) late += per[i], ++nl;
+        if (ends[i] < 1.0) early += per[i], ++ne;
+    }
+    std::printf("sustained fq4_rows, a layer's four products, T=%lld: %.1f Tops/s over the first second, %.1f Tops/s over the last %.0f s\n",
+                (long long) T, ne ? ops / (early / ne) * 1e-12 : 0.0, nl ? ops / (late / nl) * 1e-12 : 0.0, seconds / 2);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1128,6 +1183,10 @@ int main(int argc, char** argv) {
         return 1;
     }
     try {
+        if (argc > 1 && std::strcmp(argv[1], "--sustained") == 0) {
+            sustained(argc > 2 ? std::atof(argv[2]) : 20.0, argc > 3 ? std::atoll(argv[3]) : 512);
+            return 0;
+        }
         test_products();
         test_bf16_rows();
         test_wide();
