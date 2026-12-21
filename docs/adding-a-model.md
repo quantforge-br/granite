@@ -1,7 +1,8 @@
 # Adding a model
 
 A model lives in `src/models/<arch>/` and `include/granite/models/<arch>/`. Shared code never names it;
-`tools/check_model_layering.sh` checks that shared code includes no model header and links no model library.
+`tools/check_model_layering.sh` checks that shared code includes no model header, links no model library and holds no
+model's name or width, and that a model includes no shared kernel beyond the [shared layer](#kernels).
 
 ## What a model writes
 
@@ -41,4 +42,20 @@ The router then needs one config entry. Nothing in the server outside `serve/mod
 - Conversations: `save_cells` and `restore_cells` give the RAM and disk tiers what they need.
 - `--parallel` slots in one pass through the weights: derive the session from `model::BatchSession`, write its hooks and run
   the batch check, see [batched decoding](design/batching.md#adding-batching-to-a-model).
-- Kernels: shared kernels stay in `src/kernels/`. Every new kernel gets a parity test and a microbench line.
+
+## Kernels
+
+A new model follows Muse Glimmer (`src/models/muse_glimmer/kernels/`): its hot kernels are its own.
+
+- Every product, MoE, attention, recurrence and fusion with the link or the residual is a `.cu` in
+  `src/models/<arch>/kernels/`, declared in `include/granite/models/<arch>/kernels.hpp`, with the model's dimensions as
+  `constexpr` and only its pack's weight formats.
+- Nothing of the model goes into `src/kernels/cuda/` or `src/prefill/`: no weight format and no fast path for its
+  widths.
+- From the shared folders the model includes the infrastructure (`pair_sum`, `sampler`, `logprobs`, `elementwise`,
+  `row_norm`, `gqa_attn`, `dense_ops`) and the header-only device primitives. `SHARED_KERNEL_HEADERS` in
+  `tools/check_model_layering.py` is the list, and the check fails on any other header of those folders.
+- A step two models need is a `__device__` function in a `.cuh` under `include/granite/kernels/`, with no `__global__`
+  kernel in it, which each model's kernel inlines.
+- One `.cu` per heavy variant, each about a minute or two alone ([contributing](../CONTRIBUTING.md#code-structure)).
+- Every new kernel gets a parity test and a microbench line.
