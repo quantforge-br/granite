@@ -33,6 +33,7 @@ enum Rows { kBf16, kMxfp8, kMxfp6 };
 
 constexpr int kWarps = 16;
 constexpr int kThreads = 32 * kWarps;
+constexpr int kTrunkWidth = 3072, kMlpHalf = 2048, kLatent = 768;
 
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
 /// A read-only weight word, with a 256-byte L2 prefetch hint: a block walks its rows' codes in order.
@@ -108,12 +109,14 @@ __device__ __forceinline__ int partial_slot(int idx) {
 
 /// Rows [row0, row0 + 16 RT) of W (F: MXFP8 blocks, MXFP6 blocks or BF16 values) times columns [col0, col0 + 8 CT) of
 /// X (column c's n_in bf16 values at X + c * n_in), written to Y + (col0 + col) * ld + row0 + row. `halves` is
-/// mxmma::e2m3_halves() for MXFP6.
-template <int CT, int F, int RT>
+/// mxmma::e2m3_halves() for MXFP6. K > 0: the rows are K values long (n_values is not read), so every warp's turns
+/// are known when the kernel is built.
+template <int CT, int F, int RT, int K = 0>
 __device__ __forceinline__ void mx_mmvq_stage(const uint8_t* __restrict__ W, const uint16_t* __restrict__ X,
-                                              float* __restrict__ Y, int n_in, int ncols, int64_t ld, int row0, int col0,
-                                              int tid, float* s_part, const uint16_t* halves) {
+                                              float* __restrict__ Y, int n_values, int ncols, int64_t ld, int row0,
+                                              int col0, int tid, float* s_part, const uint16_t* halves) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const int n_in = K > 0 ? K : n_values;
     const int wp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
     const int nb = n_in / 32;
     const int64_t rb = F == kBf16 ? (int64_t) n_in * 2 : (int64_t) n_in / 128 * (F == kMxfp8 ? kMxBlock : kMx6Block);
@@ -128,7 +131,8 @@ __device__ __forceinline__ void mx_mmvq_stage(const uint8_t* __restrict__ W, con
         xg[ct] = cg < ncols ? X + (int64_t) cg * n_in + 4 * t : nullptr;
     }
     float acc[RT][CT][2][4] = {};
-#pragma unroll 4
+    constexpr int kTurns = K > 0 ? (K / 32 + kWarps - 1) / kWarps : 4;   // of a warp, when the row length is fixed
+#pragma unroll kTurns
     for (int m = 0; m < (nb + kWarps - 1) / kWarps; ++m) {
         const int u = wp + kWarps * m;
         if (u >= nb) break;   // warp-uniform: the warps past the row's last block
@@ -182,14 +186,14 @@ __device__ __forceinline__ void mx_mmvq_stage(const uint8_t* __restrict__ W, con
         }
     }
 #else
-    (void) W; (void) X; (void) Y; (void) n_in; (void) ncols; (void) ld; (void) row0; (void) col0; (void) tid; (void) s_part;
+    (void) W; (void) X; (void) Y; (void) n_values; (void) ncols; (void) ld; (void) row0; (void) col0; (void) tid; (void) s_part;
     (void) halves;
     __trap();
 #endif
 }
 
-/// Rows [16 RT blockIdx.x, + 16 RT) times columns [8 CT blockIdx.y, + 8 CT).
-template <int CT, int F, int RT>
+/// Rows [16 RT blockIdx.x, + 16 RT) times columns [8 CT blockIdx.y, + 8 CT). K: mx_mmvq_stage's.
+template <int CT, int F, int RT, int K = 0>
 __global__ void __launch_bounds__(kThreads) mx_mmvq_kernel(const uint8_t* __restrict__ W, const uint16_t* __restrict__ X,
                                                            float* __restrict__ Y, int n_in, int64_t ld, int ncols) {
     __shared__ float s_part[kReductionTiles<CT> * 8 * kRowsBlock * (kWarps + 1)];
@@ -203,7 +207,7 @@ __global__ void __launch_bounds__(kThreads) mx_mmvq_kernel(const uint8_t* __rest
     bk::pdl_wait();
     int group = (int) blockIdx.x;
     if constexpr (F == kMxfp6 && CT == 4) group += gridDim.x * blockIdx.z;
-    mx_mmvq_stage<CT, F, RT>(W, X, Y, n_in, ncols, ld, group * kRowsBlock * RT, (int) blockIdx.y * 8 * CT,
+    mx_mmvq_stage<CT, F, RT, K>(W, X, Y, n_in, ncols, ld, group * kRowsBlock * RT, (int) blockIdx.y * 8 * CT,
                              (int) threadIdx.x, s_part, s_halves);
 }
 
@@ -241,10 +245,19 @@ void rows_product(const void* w, const uint16_t* x, float* y, int k, int n, int 
         bk::launch_pdl(kernel, dim3(grid_x, (cols + 8 * tiles - 1) / (8 * tiles), groups / grid_x), dim3(kThreads), 0,
                    static_cast<cudaStream_t>(stream), static_cast<const uint8_t*>(w), x, y, k, ld ? ld : (int64_t) n, cols);
     };
-    if (cols <= 8) launch(mx_mmvq_kernel<1, F, 1>, 1);
-    else if (cols <= 16) launch(mx_mmvq_kernel<2, F, 1>, 2);
-    else if (F != kMxfp8 && n % (2 * kRowsBlock) == 0) launch(mx_mmvq_kernel<4, F, 2>, 4, 2);
-    else launch(mx_mmvq_kernel<8, F, 1>, 8);
+    const auto shaped = [&]<int K>() {
+        if (cols <= 8) launch(mx_mmvq_kernel<1, F, 1, K>, 1);
+        else if (cols <= 16) launch(mx_mmvq_kernel<2, F, 1, K>, 2);
+        else if (F != kMxfp8 && n % (2 * kRowsBlock) == 0) launch(mx_mmvq_kernel<4, F, 2, K>, 4, 2);
+        else launch(mx_mmvq_kernel<8, F, 1, K>, 8);
+    };
+    // the trunk's MXFP6 row lengths (the model's width, a card's half of the MLP, the latent) have kernels of their own
+    if constexpr (F == kMxfp6) {
+        if (k == kTrunkWidth) return shaped.template operator()<kTrunkWidth>();
+        if (k == kMlpHalf) return shaped.template operator()<kMlpHalf>();
+        if (k == kLatent) return shaped.template operator()<kLatent>();
+    }
+    shaped.template operator()<0>();
     if (const auto e = cudaGetLastError(); e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));
 }
 } // namespace

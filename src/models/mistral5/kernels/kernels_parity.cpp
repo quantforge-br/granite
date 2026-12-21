@@ -1570,6 +1570,7 @@ int main(int argc, char** argv) {
         test_topk_split();
         test_vision();
         test_products(768);
+        test_products(2048);
         test_products(3072);
         test_plan();
         test_experts();
