@@ -239,7 +239,8 @@ struct ImageEncoder::Impl {
         host_bytes = g_bytes + (uint64_t) layers * ls.bytes;
         return cuda_ok(cudaHostAlloc((void**) &host, host_bytes, cudaHostAllocPortable), "pinning the encoder's weights", err);
     }
-    // the work buffers of n patches, carved in order
+    // the work buffers of n patches, carved in order: each from the lent bytes while it fits there, else from `base`
+    // (`bytes`: what base holds)
     struct Region {
         float* x;
         uint16_t *h, *q, *k, *v;
@@ -250,12 +251,16 @@ struct ImageEncoder::Impl {
         void* ws;
         uint64_t bytes;
     };
-    Region carve(uint8_t* base, int n) const {
+    Region carve(uint8_t* base, int n, Lent lent) const {
         Region r{};
-        uint64_t o = 0;
+        uint64_t o = 0, lo = 0;
         auto take = [&](uint64_t b) {
-            uint8_t* p = base ? base + o : nullptr;
-            o += align(b);
+            b = align(b);
+            const bool own = lo + b > lent.bytes;
+            uint8_t* from = own ? base : lent.p;
+            uint64_t& at = own ? o : lo;
+            uint8_t* p = from ? from + at : nullptr;
+            at += b;
             return p;
         };
         r.x = (float*) take((uint64_t) n * W * 4);
@@ -281,7 +286,9 @@ ImageEncoder::~ImageEncoder() = default;
 
 uint64_t ImageEncoder::weights_bytes() const { return impl_ ? impl_->host_bytes : 0; }
 
-uint64_t ImageEncoder::region_bytes() const { return impl_ ? impl_->carve(nullptr, impl_->max_patches()).bytes : 0; }
+uint64_t ImageEncoder::region_bytes(uint64_t lent) const {
+    return impl_ ? impl_->carve(nullptr, impl_->max_patches(), {nullptr, lent}).bytes : 0;
+}
 
 bool ImageEncoder::stage(const Pack& pack, int fd, std::string& err) {
     const Geometry& g = pack.geo;
@@ -436,7 +443,7 @@ bool ImageEncoder::stage(const std::string& projector, int n_embd, std::string& 
 }
 
 bool ImageEncoder::encode(const uint8_t* data, size_t bytes, const float* brk, const float* end, std::vector<float>& rows,
-                          int& n_rows, std::string& err) {
+                          int& n_rows, std::string& err, Lent lent) {
     if (!impl_) {
         err = "no image encoder";
         return false;
@@ -456,7 +463,7 @@ bool ImageEncoder::encode(const uint8_t* data, size_t bytes, const float* brk, c
     std::vector<float> planar;
     preprocess(img, p, planar);
     std::vector<float> cells;
-    if (!run(planar, p, cells, err)) return false;
+    if (!run(planar, p, cells, err, lent)) return false;
     const int E = impl_->E;
     n_rows = p.block_rows();
     rows.resize((size_t) n_rows * E);
@@ -470,7 +477,8 @@ bool ImageEncoder::encode(const uint8_t* data, size_t bytes, const float* brk, c
     return true;
 }
 
-bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std::vector<float>& out, std::string& err) {
+bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std::vector<float>& out, std::string& err,
+                       Lent lent) {
     const Impl& m = *impl_;
     const int gx = p.cols * 2, gy = p.rows * 2, n = gx * gy, W = m.W, F = m.F, E = m.E, H = m.heads, hd = m.hd;
     const int pp = 3 * m.patch * m.patch, nm = n / 4;
@@ -478,12 +486,12 @@ bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std
         err = "a picture outside the encoder's plan";
         return false;
     }
-    Impl::Region r = m.carve(nullptr, n);
+    Impl::Region r = m.carve(nullptr, n, lent);
     uint8_t* base = nullptr;
     cudaStream_t s = nullptr, cs = nullptr;
     cudaEvent_t ready[2] = {}, freed[2] = {};
     cublasHandle_t blas = nullptr;
-    bool ok = cuda_ok(cudaMalloc((void**) &base, r.bytes), "the encoder's buffers", err) &&
+    bool ok = (!r.bytes || cuda_ok(cudaMalloc((void**) &base, r.bytes), "the encoder's buffers", err)) &&
               cuda_ok(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "stream", err) &&
               cuda_ok(cudaStreamCreateWithFlags(&cs, cudaStreamNonBlocking), "stream", err);
     for (int i = 0; ok && i < 2; ++i)
@@ -491,7 +499,7 @@ bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std
              cuda_ok(cudaEventCreateWithFlags(&freed[i], cudaEventDisableTiming), "event", err);
     ok = ok && blas_ok(cublasCreate(&blas), "cublasCreate", err);
     if (ok) {
-        r = m.carve(base, n);
+        r = m.carve(base, n, lent);
         cublasSetStream(blas, s);
         cublasSetWorkspace(blas, r.ws, kCublasWorkspace);
         cublasSetMathMode(blas, CUBLAS_DEFAULT_MATH);

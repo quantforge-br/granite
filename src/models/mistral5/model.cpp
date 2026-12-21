@@ -306,13 +306,16 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
             if (f.fd < 0) return fail("--vision: cannot open " + path);
             if (!encoder.stage(pack_, f.fd, err)) return fail("--vision: " + err);
         }
-        log::info("granite mistral5", "Pixtral from %s: %zu MiB pinned, up to %zu MiB scratch",
-                  req.mmproj.empty() ? "the pack" : req.mmproj.c_str(), encoder.weights_bytes() >> 20, encoder.region_bytes() >> 20);
+        log::info("granite mistral5", "Pixtral from %s: %zu MiB pinned", req.mmproj.empty() ? "the pack" : req.mmproj.c_str(),
+                  encoder.weights_bytes() >> 20);
     } else if (req.vision) {
         log::info("granite mistral5", "--vision-external: image rows come from outside, no encoder staged");
     }
     // Size placement from the space left by the actual session, including both caches and the prompt scratch.
     sessions.push_back(make_session(*this));
+    if (encoder.staged())
+        log::info("granite mistral5", "an image encode works in the session's %zu MiB of forward buffers and up to %zu MiB more",
+                  image_lend_ >> 20, (size_t) encoder.region_bytes(image_lend_) >> 20);
     place(reads, file, req.vram_reserve_mib);
     check(cudaSetDevice(cards[0].id));
     return {};
@@ -364,7 +367,7 @@ void Mistral5Model::place(core::LoadPlan& reads, int file, int reserve) {
         size_t free,total;
         check(cudaMemGetInfo(&free,&total));
         size_t need=std::max(reserve,256)*MiB;
-        if(!i) need+=encoder.region_bytes();
+        if(!i) need+=encoder.region_bytes(image_lend_);
         if(free<=need) throw std::runtime_error("insufficient space for session and KV");
         budget[i]=free-need;
     }

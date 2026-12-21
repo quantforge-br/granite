@@ -52,31 +52,41 @@ const std::vector<std::string> kStageNames{"embed","step","router","experts","co
 const std::vector<bool> kStageWaits{false,false,false,false,false,false,false,false,false,false,false,false,true,false};
 constexpr int kStamps=2048,kDecodeEvery=200,kChunkEvery=16;
 
+// A card's buffers that only a forward writes and reads: one allocation carved in order, so that between forwards the
+// whole of it can be lent (encode_image). A pass with no base sizes it.
+struct Work {
+    uint8_t* base=nullptr;
+    size_t bytes=0;
+    void* take(size_t n){void* p=base?base+bytes:nullptr;bytes+=(n+4095)&~size_t(4095);return p;}
+};
+
 struct Experts {
     float *lat,*hidden=nullptr,*out;
     void *xq=nullptr,*hq=nullptr,*table;
     uint16_t *x16,*h16;
     unsigned long long* ptr;
     int *ids,*start,*ng,*dst,*tok;
-    // `q8_1`: a layer's experts are not IQ3_XXS and take the q8_1 kernels' buffers.
-    void init(Card& c,bool tp,bool q8_1) {
-        lat=(float*)c.alloc(kChunk*L*4);
-        out=(float*)c.alloc(P*L*4);
+    // A call's buffers. `q8_1`: a layer's experts are not IQ3_XXS and take the q8_1 kernels' buffers.
+    void carve(Work& w,bool tp,bool q8_1) {
+        lat=(float*)w.take(kChunk*L*4);
+        out=(float*)w.take(P*L*4);
         if(q8_1) {
-            hidden=(float*)c.alloc((size_t)P*F*4);
-            hq=c.alloc((size_t)P*F/32*36);
-            xq=c.alloc(kChunk*L/32*36);
+            hidden=(float*)w.take((size_t)P*F*4);
+            hq=w.take((size_t)P*F/32*36);
+            xq=w.take(kChunk*L/32*36);
         }
-        x16=(uint16_t*)c.alloc(kChunk*L*2);
-        h16=(uint16_t*)c.alloc((size_t)P*(tp?F/2:F)*2);
+        x16=(uint16_t*)w.take(kChunk*L*2);
+        h16=(uint16_t*)w.take((size_t)P*(tp?F/2:F)*2);
+        ptr=(unsigned long long*)w.take(NE*8);
+        ids=(int*)w.take(P*4);
+        start=(int*)w.take((P+2)*4);
+        ng=(int*)w.take(4);
+        dst=(int*)w.take(P*4);
+        tok=(int*)w.take(P*4);
+    }
+    void init(Card& c) {
         table=c.alloc(kExpertTableBytes);
         expert_table(table,c.stream);
-        ptr=(unsigned long long*)c.alloc(NE*8);
-        ids=(int*)c.alloc(P*4);
-        start=(int*)c.alloc((P+2)*4);
-        ng=(int*)c.alloc(4);
-        dst=(int*)c.alloc(P*4);
-        tok=(int*)c.alloc(P*4);
     }
     // The card's part of every chosen expert: a row a (row, slot) pair, zero where the card holds none of the expert.
     void run(Card& c,int layer,int type,int rows,float cap,bool tp,cudaStream_t st) {
@@ -102,6 +112,7 @@ struct Lane {
     Card* c=nullptr;
     cudaStream_t st=nullptr;
     Experts ex;
+    Work work;   // the forward's buffers: the experts' and the lane's rows, halves and scratch
     float *streams,*xa,*upd,*routed,*ff,*proj,*conv,*ab,*go;
     uint16_t *xab,*xrb,*xfb,*ffb,*hnb,*gnb;   // the products' activations their producers leave as BF16
     float *states,*cst,*held,*kw,*xln,*iq,*qf,*qw,*scores,*att,*rw,*rlog,*logits;
@@ -115,8 +126,8 @@ struct Lane {
     uint8_t* cells;
     uint8_t* idx_cells;
     unsigned exchanges=0;
-    float* rows(int width){return (float*)c->alloc((size_t)kChunk*width*4);}
-    uint16_t* halves(int width){return (uint16_t*)c->alloc((size_t)kChunk*width*2);}
+    float* rows(int width){return (float*)work.take((size_t)kChunk*width*4);}
+    uint16_t* halves(int width){return (uint16_t*)work.take((size_t)kChunk*width*2);}
 };
 // The pending write of the streams: a block's port (its mixer's or its FFN's), with the routed experts' sum beside an FFN's.
 struct Write {
@@ -408,9 +419,10 @@ public:
         std::string err;
         if(!words.init(devices,err)) throw std::runtime_error(err);
         for(int i:{0,1}){lanes[i].c=&m.cards[i];lanes[i].st=m.cards[i].stream;}
-        each([&](Lane& l) {
-            Card& c=*l.c;
-            l.ex.init(c,m.tp_,std::any_of(m.pack_.experts.begin(),m.pack_.experts.end(),[](const auto& e){return e.gu_type!=kIq3xxs;}));
+        const bool q8_1=std::any_of(m.pack_.experts.begin(),m.pack_.experts.end(),[](const auto& e){return e.gu_type!=kIq3xxs;});
+        auto carve=[&](Lane& l) {
+            l.work.bytes=0;
+            l.ex.carve(l.work,m.tp_,q8_1);
             l.streams=l.rows(kStreams*E);l.xa=l.rows(E);l.upd=l.rows(E+L);l.routed=l.rows(E);
             l.ff=l.rows(ffw);l.proj=l.rows(projw);l.conv=l.rows(gs.conv_cols());
             l.ab=l.rows(gs.heads*(1+gs.n));l.go=l.rows(gs.out_cols());
@@ -419,10 +431,17 @@ public:
             l.kw=l.rows(144);l.xln=l.rows(E);l.iq=l.rows(512);l.qf=l.rows(512);l.qw=l.rows(4);l.scores=l.rows((int)std::min(m.ctx_,kScoreKeys));
             l.att=l.rows(nh*g.head_dim);l.rw=l.rows(K);l.rlog=l.rows(NE);
             for(auto& r:l.recv) r=(float*)l.halves(E+L);
-            l.sel=(int*)c.alloc((size_t)kChunk*g.top_k*4);l.tokens=(int*)c.alloc(kChunk*4);l.pos=(int*)c.alloc(kChunk*4);
-            l.top_scr=c.alloc(idx_topk_scratch_bytes(kChunk,g.top_k,m.ctx_));
-            l.att_scr=c.alloc(attn_scratch_bytes(kRows,nh,g.top_k,m.ctx_));
+            l.sel=(int*)l.work.take((size_t)kChunk*g.top_k*4);l.tokens=(int*)l.work.take(kChunk*4);l.pos=(int*)l.work.take(kChunk*4);
+            l.top_scr=l.work.take(idx_topk_scratch_bytes(kChunk,g.top_k,m.ctx_));
+            l.att_scr=l.work.take(attn_scratch_bytes(kRows,nh,g.top_k,m.ctx_));
             l.xb=l.halves(E);
+        };
+        each([&](Lane& l) {
+            Card& c=*l.c;
+            carve(l);
+            l.work.base=(uint8_t*)c.alloc(l.work.bytes);
+            carve(l);
+            l.ex.init(c);
             l.states=(float*)c.alloc(state_bytes);
             l.cst=(float*)c.alloc(conv_bytes);
             l.held=(float*)c.alloc(state_bytes+conv_bytes);
@@ -442,6 +461,7 @@ public:
             l.logits=(float*)c.alloc((size_t)kRows*(c.index?g.n_vocab/2:g.n_vocab)*4);
         });
         logits=a.logits;
+        m.image_lend_=a.work.bytes;
         if(m.draft_) {
             abw=gs.heads*(1+gs.n);
             if(projw<2*m.draft_->geo.n_kv*kDraftHeadDim) throw std::runtime_error("the drafter's keys and values pass the session's rows");
@@ -547,7 +567,10 @@ public:
         read(g.img_break,brk.data());
         read(g.img_end,end.data());
         std::string err;
-        if(!m.encoder.encode(data,bytes,brk.data(),end.data(),out,n,err))return {Status::Error,err};
+        // No forward runs: the first card's forward buffers are the encoder's for the call.
+        check(cudaStreamSynchronize(a.st));
+        if(a.c->routed) check(cudaStreamSynchronize(a.c->routed));
+        if(!m.encoder.encode(data,bytes,brk.data(),end.data(),out,n,err,{a.work.base,a.work.bytes}))return {Status::Error,err};
         return {};
     } catch(const std::exception& e){return {Status::Error,e.what()};}
     Result prefill_embeddings(const float* image,int n,int64_t p,model::ImageGrid) override try {
