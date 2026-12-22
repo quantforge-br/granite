@@ -41,9 +41,9 @@ experts in RAM run it as they run the pack. What loads:
 
 - Routed experts: llama.cpp's fused gate and up tensor and its down tensor, in a type both the decode and the prompt kernels
   run; NVFP4 with its per-expert scales, Q8_0, the IQ formats, Q2_0 and MXFP4.
-- Projections and the head: Q8_0 as stored, or BF16, F32 or Q6_K rounded to Q8_0 as it loads (ggml's reference rounding,
-  the pack's). Token embedding Q8_0 or BF16, or Q6_K rounded to Q8_0. Loop controllers stored as F32 load as BF16, the
-  values they hold.
+- Projections and the head: Q8_0 as stored, or BF16, F32, Q6_K, Q5_K, Q4_K or IQ4_XS rounded to Q8_0 as it loads (ggml's
+  reference rounding, the pack's). Token embedding Q8_0 or BF16, or Q6_K rounded to Q8_0. Loop controllers stored as F32
+  load as BF16, the values they hold.
 - The tokenizer and chat template come from the file's metadata, the sampling defaults from its `general.sampling.*` keys.
 
 Anything else is refused at load, naming the tensor or layer and the type it found. The file carries no vision encoder

@@ -1,6 +1,7 @@
 // src/core/loader.cpp - see loader.hpp.
 #include "granite/core/loader.hpp"
 
+#include "granite/artifact/dequant.hpp"
 #include "granite/core/load_progress.hpp"
 #include "granite/kernels/f16_bits.hpp"
 #include "granite/log.hpp"
@@ -81,6 +82,9 @@ void convert(Conv conv, const uint8_t* src, uint64_t n, uint8_t* out) {
         }
         case Conv::Q6KToQ8_0: quantize_q6_k_q8_0(src, n / 210, out); break;
         case Conv::F32ToQ8_0: quantize_f32_q8_0(src, n / 4, out); break;
+        case Conv::Q4KToQ8_0: quantize_q4_k_q8_0(src, n / 144, out); break;
+        case Conv::Q5KToQ8_0: quantize_q5_k_q8_0(src, n / 176, out); break;
+        case Conv::IQ4XSToQ8_0: quantize_iq4_xs_q8_0(src, n / 136, out); break;
     }
 }
 
@@ -94,6 +98,9 @@ uint64_t conv_unit(Conv c) {   // the bytes of one source element (of a block, f
         case Conv::Bf16ToQ4_0: return 64;
         case Conv::Q6KToQ8_0: return 210;
         case Conv::F32ToQ8_0: return 128;
+        case Conv::Q4KToQ8_0: return 144;
+        case Conv::Q5KToQ8_0: return 176;
+        case Conv::IQ4XSToQ8_0: return 136;
         default: return 1;
     }
 }
@@ -110,6 +117,9 @@ uint64_t conv_out_bytes(Conv conv, uint64_t in) {
         case Conv::Bf16ToQ4_0: return in / 64 * 18;
         case Conv::Q6KToQ8_0: return in / 210 * 272;
         case Conv::F32ToQ8_0: return in / 128 * 34;
+        case Conv::Q4KToQ8_0: return in / 144 * 272;
+        case Conv::Q5KToQ8_0: return in / 176 * 272;
+        case Conv::IQ4XSToQ8_0: return in / 136 * 272;
         default: return in;
     }
 }
@@ -125,6 +135,16 @@ void quantize_q8_0_block(const float* x, uint8_t* o) {
     const uint16_t dh = granite::kernels::f16_from_f32(d);
     std::memcpy(o, &dh, 2);
     for (int i = 0; i < 32; ++i) o[2 + i] = (uint8_t) (int8_t) std::round(x[i] * id);
+}
+
+// n blocks of `bytes` holding 256 values each, dequantized by `values` -> eight block_q8_0 each
+template <class F>
+void requantize_q8_0(const uint8_t* src, uint64_t n, uint64_t bytes, uint8_t* blocks, F values) {
+    float y[256];
+    for (uint64_t b = 0; b < n; ++b) {
+        values(src + b * bytes, y);
+        for (int k = 0; k < 8; ++k) quantize_q8_0_block(y + k * 32, blocks + (b * 8 + (uint64_t) k) * 34);
+    }
 }
 
 }  // namespace
@@ -173,6 +193,18 @@ void quantize_q6_k_q8_0(const uint8_t* q6k, uint64_t n, uint8_t* blocks) {
             }
         for (int k = 0; k < 8; ++k) quantize_q8_0_block(y + k * 32, blocks + (b * 8 + (uint64_t) k) * 34);
     }
+}
+
+void quantize_q4_k_q8_0(const uint8_t* q4k, uint64_t n, uint8_t* blocks) {
+    requantize_q8_0(q4k, n, 144, blocks, granite::dequantize_q4_K);
+}
+
+void quantize_q5_k_q8_0(const uint8_t* q5k, uint64_t n, uint8_t* blocks) {
+    requantize_q8_0(q5k, n, 176, blocks, granite::dequantize_q5_K);
+}
+
+void quantize_iq4_xs_q8_0(const uint8_t* iq4, uint64_t n, uint8_t* blocks) {
+    requantize_q8_0(iq4, n, 136, blocks, granite::dequantize_iq4_xs);
 }
 
 void quantize_bf16_q4_0(const uint16_t* bf16, uint64_t n, uint8_t* blocks) {

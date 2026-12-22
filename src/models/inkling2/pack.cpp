@@ -40,9 +40,16 @@ int uniform(const Json* j) {
 
 constexpr int kTypeF32 = 0;
 constexpr int kTypeQ8_0 = 8;
-constexpr int kTypeQ6_K = 14;
 constexpr int kTypeBF16 = 30;
 constexpr int kTypeNvfp4 = 40;
+/// ggml's types of 256-value blocks that load rounded to Q8_0.
+struct Rounded {
+    int type;
+    uint64_t bytes;   // a block's
+    core::Conv conv;
+};
+constexpr Rounded kRounded[] = {{12, 144, core::Conv::Q4KToQ8_0}, {13, 176, core::Conv::Q5KToQ8_0},
+                                {14, 210, core::Conv::Q6KToQ8_0}, {23, 136, core::Conv::IQ4XSToQ8_0}};
 constexpr uint64_t kTail = 16;   // an NVFP4 expert's {s_gate, s_up, s_down, 0}
 
 std::string type_name(int t) {
@@ -454,7 +461,9 @@ bool Pack::source(const std::string& name, Form form, uint64_t values, int file,
     const bool f32 = t->type == kTypeF32 && t->bytes == values * 4;
     const bool bf16 = t->type == kTypeBF16 && t->bytes == values * 2;
     const bool q8 = t->type == kTypeQ8_0 && values % 32 == 0 && t->bytes == values / 32 * 34;
-    const bool q6k = t->type == kTypeQ6_K && values % 256 == 0 && t->bytes == values / 256 * 210;
+    const Rounded* rounded = nullptr;
+    for (const Rounded& r : kRounded)
+        if (t->type == r.type && values % 256 == 0 && t->bytes == values / 256 * r.bytes) rounded = &r;
     core::Conv conv = core::Conv::Copy;
     bool ok = false;
     const char* want = "";
@@ -462,8 +471,8 @@ bool Pack::source(const std::string& name, Form form, uint64_t values, int file,
         case Form::F32: ok = f32, want = "F32"; break;
         case Form::Bf16: ok = bf16 || f32, want = "BF16 or F32"; conv = f32 ? core::Conv::Bf16High : conv; break;
         case Form::Q8_0:
-            ok = q8 || bf16 || q6k || (f32 && values % 32 == 0), want = "Q8_0, BF16, Q6_K or F32";
-            conv = bf16 ? core::Conv::Bf16ToQ8_0 : q6k ? core::Conv::Q6KToQ8_0 : f32 ? core::Conv::F32ToQ8_0 : conv;
+            ok = q8 || bf16 || rounded || (f32 && values % 32 == 0), want = "Q8_0, BF16, Q6_K, Q5_K, Q4_K, IQ4_XS or F32";
+            conv = bf16 ? core::Conv::Bf16ToQ8_0 : rounded ? rounded->conv : f32 ? core::Conv::F32ToQ8_0 : conv;
             break;
     }
     if (!ok) {

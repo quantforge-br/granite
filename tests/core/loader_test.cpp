@@ -28,9 +28,9 @@ using namespace granite::core;
 namespace {
 
 int fails = 0;
-void check(bool ok, const char* what) {
+void check(bool ok, const std::string& what) {
     if (!ok) {
-        std::printf("FAIL %s\n", what);
+        std::printf("FAIL %s\n", what.c_str());
         ++fails;
     }
 }
@@ -296,19 +296,20 @@ void bf16_blocks(Conv conv) {
     std::filesystem::remove(path);
 }
 
-// Q6_K -> Q8_0 over several of a conversion's pieces (210-byte source blocks, so the pieces are cut at whole blocks), to
-// host and to device memory: ggml's own Q6_K blocks of random weights, each value as ggml dequantizes it, rounded as
-// ggml's quantize_row_q8_0_ref
-void q6k_blocks() {
+// A type of 256-value blocks -> Q8_0 over several of a conversion's pieces (cut at whole source blocks), to host and to
+// device memory: ggml's own blocks of random weights, each value as ggml dequantizes it, rounded as ggml's
+// quantize_row_q8_0_ref
+void k_blocks(ggml_type type, uint64_t block, Conv conv) {
+    const std::string name = std::string(ggml_type_name(type)) + " -> q8_0";
     const uint64_t nb = 64000, n = nb * 256, off = 4098;   // four pieces, the last partial
     std::vector<float> w(n);
     std::mt19937 rng(14);
     std::normal_distribution<float> g(0.f, 0.02f);
     for (uint64_t i = 0; i < n; ++i) w[i] = i < 256 ? 0.f : g(rng);   // an all-zero block too
-    std::vector<uint8_t> q6(nb * 210);
-    ggml_quantize_chunk(GGML_TYPE_Q6_K, w.data(), q6.data(), 0, 1, (int64_t) n);
+    std::vector<uint8_t> q(nb * block);
+    ggml_quantize_chunk(type, w.data(), q.data(), 0, 1, (int64_t) n);
     std::vector<float> y(n);
-    ggml_get_type_traits(GGML_TYPE_Q6_K)->to_float(q6.data(), y.data(), (int64_t) n);
+    ggml_get_type_traits(type)->to_float(q.data(), y.data(), (int64_t) n);
     std::vector<uint8_t> want(n / 32 * 34);
     for (uint64_t b = 0; b < n / 32; ++b) {
         float amax = 0.f;
@@ -318,40 +319,40 @@ void q6k_blocks() {
         std::memcpy(&want[b * 34], &dh, 2);
         for (int i = 0; i < 32; ++i) want[b * 34 + 2 + i] = (uint8_t) (int8_t) roundf(y[b * 32 + i] * id);
     }
-    const std::string path = (std::filesystem::current_path() / "loader_q6k_test.bin").string();
+    const std::string path = (std::filesystem::current_path() / "loader_k_test.bin").string();
     {
         std::vector<uint8_t> pad(off, 0x5a);
         std::FILE* fp = granite::platform::open_file_utf8(path, "wb");
         std::fwrite(pad.data(), 1, pad.size(), fp);
-        std::fwrite(q6.data(), 1, q6.size(), fp);
+        std::fwrite(q.data(), 1, q.size(), fp);
         std::fclose(fp);
     }
-    check(conv_out_bytes(Conv::Q6KToQ8_0, q6.size()) == want.size(), "q6_k -> q8_0 output bytes");
+    check(conv_out_bytes(conv, q.size()) == want.size(), name + " output bytes");
     for (const bool to_dev : {false, true}) {
         if (to_dev && !has_device()) continue;
         std::vector<uint8_t> got(want.size());
         void* dev = nullptr;
         if (to_dev && cudaMalloc(&dev, got.size()) != cudaSuccess) {
-            check(false, "q6_k block device buffer");
+            check(false, name + " device buffer");
             continue;
         }
         LoadPlan plan;
         LoadItem it;
         it.file = plan.file(path);
         it.off = off;
-        it.bytes = q6.size();
+        it.bytes = q.size();
         if (to_dev) it.dev = dev;
         else it.host = got.data();
-        it.conv = Conv::Q6KToQ8_0;
+        it.conv = conv;
         plan.add(it);
         Loader loader;
         std::string err;
-        check(loader.run(plan, err), "q6_k -> q8_0 run");
+        check(loader.run(plan, err), name + " run");
         if (to_dev) {
             cudaMemcpy(got.data(), dev, got.size(), cudaMemcpyDeviceToHost);
             cudaFree(dev);
         }
-        check(got == want, to_dev ? "q6_k -> q8_0 blocks on the device" : "q6_k -> q8_0 blocks in host memory");
+        check(got == want, name + (to_dev ? " blocks on the device" : " blocks in host memory"));
     }
     std::filesystem::remove(path);
 }
@@ -900,7 +901,10 @@ int main() {
     conversions(f);
     bf16_blocks(Conv::Bf16ToQ8_0);
     bf16_blocks(Conv::Bf16ToQ4_0);
-    q6k_blocks();
+    k_blocks(GGML_TYPE_Q6_K, 210, Conv::Q6KToQ8_0);
+    k_blocks(GGML_TYPE_Q4_K, 144, Conv::Q4KToQ8_0);
+    k_blocks(GGML_TYPE_Q5_K, 176, Conv::Q5KToQ8_0);
+    k_blocks(GGML_TYPE_IQ4_XS, 136, Conv::IQ4XSToQ8_0);
     f32_q8_blocks();
     errors(f);
     host_aligned(f);

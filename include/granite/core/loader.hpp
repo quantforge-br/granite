@@ -36,6 +36,9 @@ enum class Conv : uint8_t {
     Bf16ToQ4_0,  ///< bf16 -> ggml's block_q4_0 (18 bytes per 32 elements), rounded as quantize_bf16_q4_0
     Q6KToQ8_0,   ///< ggml's block_q6_K -> block_q8_0 (eight 34-byte blocks per 210-byte one), as quantize_q6_k_q8_0
     F32ToQ8_0,   ///< f32 -> ggml's block_q8_0 (34 bytes per 32 elements), rounded as quantize_bf16_q8_0
+    Q4KToQ8_0,   ///< ggml's block_q4_K (144 bytes) -> eight block_q8_0: its values as ggml dequantizes them, rounded so
+    Q5KToQ8_0,   ///< the same of block_q5_K (176 bytes)
+    IQ4XSToQ8_0, ///< the same of block_iq4_xs (136 bytes)
 };
 
 /// The bytes a converted range of `in` file bytes takes at its destination.
@@ -53,6 +56,10 @@ void quantize_f32_q8_0(const uint8_t* f32, uint64_t n, uint8_t* blocks);
 /// `n` ggml block_q6_K blocks (256 values, 210 bytes each) -> 8 n block_q8_0: each value as ggml's dequantize_row_q6_K
 /// gives it, rounded as quantize_bf16_q8_0 rounds.
 void quantize_q6_k_q8_0(const uint8_t* q6k, uint64_t n, uint8_t* blocks);
+/// `n` blocks (256 values each) of ggml's Q4_K, Q5_K or IQ4_XS -> 8 n block_q8_0, as quantize_q6_k_q8_0 does.
+void quantize_q4_k_q8_0(const uint8_t* q4k, uint64_t n, uint8_t* blocks);
+void quantize_q5_k_q8_0(const uint8_t* q5k, uint64_t n, uint8_t* blocks);
+void quantize_iq4_xs_q8_0(const uint8_t* iq4, uint64_t n, uint8_t* blocks);
 
 struct LoadItem {
     static constexpr uint64_t kOut = ~0ull;   ///< `count`: what the item adds to the bar is its destination bytes
