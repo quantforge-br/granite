@@ -46,6 +46,12 @@ experts in RAM run it as they run the pack. What loads:
   load as BF16, the values they hold.
 - The tokenizer and chat template come from the file's metadata, the sampling defaults from its `general.sampling.*` keys.
 
+A layer whose gate and up rows are IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS or IQ3_S and whose down rows are IQ4_NL or Q2_0
+runs on kernels of its own when every expert is on the cards: its blobs are put into tiles of 16 rows after they load, in
+place and in the same bytes, which both the decode window (int8 tensor cores) and the prompt (fp16 tensor cores) read
+(`iq_experts.hpp`, `inkling2_iq_experts_parity`; `--bench` times them beside the general kernels). Other type pairs, and
+any layer when experts are in RAM, take the general kernels.
+
 Anything else is refused at load, naming the tensor or layer and the type it found. The file carries no vision encoder
 and no DSpark drafter: `--vision` needs `--mmproj FILE`, and drafting is off unless `--drafter FILE` gives one
 ([drafting](#drafting)). Unsloth's `mmproj-BF16.gguf` holds the pack's projector tensors byte for byte, so it encodes a

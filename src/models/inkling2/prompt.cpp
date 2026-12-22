@@ -17,6 +17,7 @@
 #include "granite/kernels/iq_kernels.hpp"
 #include "granite/kernels/router.hpp"
 #include "granite/kernels/row_norm.hpp"
+#include "granite/models/inkling2/iq_experts.hpp"
 #include "granite/models/inkling2/kernels.hpp"
 #include "granite/models/inkling2/prompt_kernels.hpp"
 #include "granite/prefill/moe_mmq.hpp"
@@ -111,14 +112,16 @@ void carve(Carve& c, Bufs& b, const Geometry& g, int64_t F, bool tp) {
     const size_t end_a = c.at;
     // the experts' buffers, from the arena's base: the MLP's input (mix, its controller, nrm) is read before any is written.
     // gu holds the pairs' gate and up rows [P][2F], then their down rows [P][E]; h their SwiGLU [P][F], then the sum [R][E]
+    // xq: the pairs' rows in q8 for MMQ, or the slice's rows in fp16 for the tiled experts
+    const size_t xq_bytes = std::max<size_t>(mmq::q8_bytes((int64_t) P, (int64_t) E), R * E * sizeof(uint16_t));
     Carve x = c;
     x.at = arena;
-    b.xq = x.take<uint8_t>(mmq::q8_bytes((int64_t) P, (int64_t) E));
+    b.xq = x.take<uint8_t>(xq_bytes);
     b.gu = x.take<float>(P * std::max<size_t>(2 * (size_t) F, E));
     b.h = x.take<float>(std::max(P * (size_t) F, R * E));
     b.moe = b.h;
     // the experts' input rows are rounded from nrm while it is read, so they end before it
-    if (c.base && (uint8_t*) b.xq + mmq::q8_bytes((int64_t) P, (int64_t) E) > (uint8_t*) b.nrm)
+    if (c.base && (uint8_t*) b.xq + xq_bytes > (uint8_t*) b.nrm)
         throw std::logic_error("inkling2 prompt: the experts' input rows overlap the MLP's normed rows");
     c.at = std::max(end_a, x.at);
     if (tp) {
@@ -285,6 +288,7 @@ public:
             }
         for (int l = 0; l < g_.n_layers; ++l) {
             const LayerWeights& w = m_.layer(l, card);
+            if (m_.tiles(w)) continue;   // w.tiled is set once the weights have landed, after this
             if (!ready(w.gu_type, 2 * w.n_ff) || !ready(w.d_type, E)) return false;
         }
         if (cudaStreamSynchronize(ln.stream) != cudaSuccess) {
@@ -724,28 +728,9 @@ private:
         post_conv(B.moe, B.pos + off, w.ffn_post_conv, vc.m_ring, B.resid + offE, rows, buf(c, s.out) + offE, strm(c));
     }
 
-    // The routed experts of the slice's normed MLP inputs (nrm) into moe / p2p_loc.
-    void experts(int c, const LayerWeights& w, int l, int off, int rows, int parity, int slice, bool async_p2p) {
-        const int E = g_.n_embd, F = (int) w.n_ff, k = g_.n_used, pairs = rows * k;
-        const size_t offE = (size_t) off * E;
-        Bufs& B = b(c);
-        const cudaStream_t st = strm(c);
-        bk::f32_rows_dot(B.nrm, w.router, B.rlog, rows, g_.n_expert, E, st);
-        bk::RouterArgs ra;
-        ra.n_expert = g_.n_expert;
-        ra.n_embd = E;
-        ra.k = k;
-        ra.weight_scale = g_.expert_scale;
-        ra.gate = bk::RouterGate::Sigmoid;
-        bk::router_select(B.rlog, w.router_bias, rows, ra, B.ids, B.rw, st);
-        if (w.slot_map) {   // a layer with experts in RAM (spill.hpp): its pairs by slot, its RAM experts copied into the staging
-            remap_ids(B.ids, pairs, w.slot_map, st);
-            const uint64_t kept = (uint64_t) (g_.n_expert - w.n_spill) * w.expert_stride;
-            if (!m_.stage_from_card(l, st))   // the elastic spill's card copies when the layer has them all
-                cudaMemcpyAsync(w.experts + kept, w.spill_host, (size_t) w.n_spill * w.expert_stride, cudaMemcpyHostToDevice, st);
-            cudaMemsetAsync(w.experts + (uint64_t) g_.n_expert * w.expert_stride, 0, kSlotGuard, st);   // spill.hpp
-        }
-        mmq::sort(B.ids, rows, k, g_.n_expert, B.sort_scr, B.bounds, B.tok, B.dst, B.exp, st);
+    // The sorted pairs' experts on MMQ: nrm's rows into gu, a row a pair.
+    void mmq_experts(int c, const LayerWeights& w, int rows, Bufs& B, cudaStream_t st) {
+        const int E = g_.n_embd, F = (int) w.n_ff, pairs = rows * g_.n_used;
         mmq::quantize(B.nrm, B.tok, B.xq, w.gu_type, E, E, pairs, st);
         mmq::Product p;
         p.w = w.experts;
@@ -782,6 +767,38 @@ private:
         d.dst = B.gu;
         d.ld_dst = E;
         lane_[c].mmq->run(d, st);
+    }
+
+    // The routed experts of the slice's normed MLP inputs (nrm) into moe / p2p_loc.
+    void experts(int c, const LayerWeights& w, int l, int off, int rows, int parity, int slice, bool async_p2p) {
+        const int E = g_.n_embd, F = (int) w.n_ff, k = g_.n_used, pairs = rows * k;
+        const size_t offE = (size_t) off * E;
+        Bufs& B = b(c);
+        const cudaStream_t st = strm(c);
+        bk::f32_rows_dot(B.nrm, w.router, B.rlog, rows, g_.n_expert, E, st);
+        bk::RouterArgs ra;
+        ra.n_expert = g_.n_expert;
+        ra.n_embd = E;
+        ra.k = k;
+        ra.weight_scale = g_.expert_scale;
+        ra.gate = bk::RouterGate::Sigmoid;
+        bk::router_select(B.rlog, w.router_bias, rows, ra, B.ids, B.rw, st);
+        if (w.slot_map) {   // a layer with experts in RAM (spill.hpp): its pairs by slot, its RAM experts copied into the staging
+            remap_ids(B.ids, pairs, w.slot_map, st);
+            const uint64_t kept = (uint64_t) (g_.n_expert - w.n_spill) * w.expert_stride;
+            if (!m_.stage_from_card(l, st))   // the elastic spill's card copies when the layer has them all
+                cudaMemcpyAsync(w.experts + kept, w.spill_host, (size_t) w.n_spill * w.expert_stride, cudaMemcpyHostToDevice, st);
+            cudaMemsetAsync(w.experts + (uint64_t) g_.n_expert * w.expert_stride, 0, kSlotGuard, st);   // spill.hpp
+        }
+        mmq::sort(B.ids, rows, k, g_.n_expert, B.sort_scr, B.bounds, B.tok, B.dst, B.exp, st);
+        if (w.tiled) {
+            uint16_t* const xh = reinterpret_cast<uint16_t*>(B.xq);
+            rows_to_f16(B.nrm, (int64_t) rows * E, xh, st);
+            tiled_experts_prompt(tiled_layout(w.gu_type, w.d_type, F, g_.gate_softcap, g_.up_softcap), w.experts, w.expert_stride, g_.n_expert,
+                                 B.bounds, B.tok, B.dst, pairs, xh, reinterpret_cast<uint16_t*>(B.h), B.gu, st);
+        } else {
+            mmq_experts(c, w, rows, B, st);
+        }
         if (nc_ > 1) {
             if (async_p2p) {
                 cudaStreamWaitEvent(st, lane_[c].sent[slice], 0);   // own copy_st done reading p2p_loc[slice] from previous step

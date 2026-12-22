@@ -1,6 +1,6 @@
 // include/granite/kernels/iq_tile.cuh - a GGUF weight block's values as the int8 tensor cores' first operand.
 //
-// The weights (in the order of tools/convert/iq_frag.py) hold a tile
+// The weights (in the order of tools/convert/iq_frag.py; iq_tile_pack.hpp gives it to a GGUF's as they load) hold a tile
 // of 16 rows and a block of 256 columns as its 32 lanes read it: lane 4 g + t takes columns 8 t .. 8 t + 7 of each step of
 // 32, of rows g and g + 8. Iq<TY>::load asks the card's memory for all of a lane's words together; step<S> turns them into
 // the four operand words of step S:

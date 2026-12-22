@@ -9,6 +9,7 @@
 #include "granite/core/loader.hpp"
 #include "granite/core/vmm.hpp"
 #include "granite/log.hpp"
+#include "granite/models/inkling2/iq_experts.hpp"
 #include "granite/models/inkling2/kernels.hpp"
 #include "granite/platform/file.hpp"
 #include "granite/kernels/iq_kernels.hpp"
@@ -734,6 +735,7 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
         }
         cudaSetDevice(device_);
     }
+    if (model::Result r = tile_experts(); !r.ok()) return r;
     if (dspark_) {   // DSPARK HOOK: the drafter's head folds, once the reads have landed
         if (model::Result r = dspark_->finish(head_[0], embd_dev_, embd_type_ == kTypeQ8_0, embed_norm_[0], nullptr); !r.ok())
             return r;
@@ -745,6 +747,35 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
         granite::log::info("granite inkling2", "elastic spill: %lld of %lld RAM experts copied back to the card (%.2f GiB); they go back "
                           "to RAM, the least routed first, as a conversation's caches grow",
                           (long long) n_copy_, (long long) spill_.spilled, (double) moved / (double) kGiB);
+    }
+    return {};
+}
+
+bool InklingModel::tiles(const LayerWeights& w) const {
+    const Geometry& g = pack_.geo;
+    return !spill_.any()   // the CPU's kernels and the staging read GGUF's own order
+        && g.gate_softcap > 0.f && g.up_softcap > 0.f   // the tiled kernels take the softcapped SwiGLU only
+        && tiled_supported(w.gu_type, w.d_type, g.n_embd, w.n_ff);
+}
+
+model::Result InklingModel::tile_experts() {
+    const Geometry& g = pack_.geo;
+    for (int c = 0; c < cards(); ++c) {
+        cudaSetDevice(card_device(c));
+        for (LayerWeights& w : layers_[c]) {
+            if (!tiles(w)) continue;
+            const TiledExperts L = tiled_layout(w.gu_type, w.d_type, w.n_ff, g.gate_softcap, g.up_softcap);
+            if (L.bytes != w.blob_bytes) {
+                cudaSetDevice(device_);
+                return {model::Status::Error, "inkling2: an expert blob of " + std::to_string(w.blob_bytes) + " bytes, not the tiles' " +
+                                                  std::to_string(L.bytes)};
+            }
+            inkling2::tile_experts(L, w.experts, w.expert_stride, g.n_expert, nullptr);
+            w.tiled = true;
+        }
+        const bool done = cudaDeviceSynchronize() == cudaSuccess;
+        cudaSetDevice(device_);
+        if (!done) return {model::Status::Error, "inkling2: cannot put the experts into tiles"};
     }
     return {};
 }

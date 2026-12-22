@@ -44,6 +44,9 @@ struct LayerWeights {
     int64_t n_ff = 0;                        ///< the blobs' intermediate width: the experts', or a card's half (cards())
     size_t blob_bytes = 0;                   ///< a blob's bytes at that width (native_expert_layout)
     size_t expert_stride = 0;                ///< blob_bytes rounded up to whole blocks of its type and 16 bytes
+    /// the blobs are in tiles and run on tiled_experts and tiled_experts_prompt (kernels' iq_experts.hpp): a layer of the
+    /// types these take, with every expert on the card
+    bool tiled = false;
     unsigned long long* blob_table = nullptr;   ///< device [n_expert]: each expert's blob address on the card (its copy's), 0: in RAM
     int n_spill = 0;                         ///< experts in RAM (spill.hpp): the layer's last slots
     const int32_t* slot_map = nullptr;       ///< device [n_expert]: each expert's slot in `experts`; null: the expert's own
@@ -67,6 +70,8 @@ public:
     const Geometry& geo() const { return pack_.geo; }
     /// Layer l's weights on card `card`.
     const LayerWeights& layer(int l, int card = 0) const { return layers_[card][(size_t) l]; }
+    /// Whether the layer's experts go into tiles once they have landed (LayerWeights::tiled is set then).
+    bool tiles(const LayerWeights& w) const;
     /// The head, Q8_0 [n_vocab][n_embd], on card `card` from row head_first(card): the first card holds every row (the
     /// drafter's fold reads them all); with tensor parallelism the second holds rows [head_first(1), n_vocab), which a
     /// window's head runs there.
@@ -161,6 +166,8 @@ private:
     /// Each card's half of the down matrices and their tails, from the whole ones the reads staged in RAM (a step of the
     /// plan, once the reads have landed).
     bool place_down_halves(std::string& err);
+    /// Puts the experts of the types tiled_experts runs into tiles, on each card, once they have landed.
+    model::Result tile_experts();
     /// Two cards: whether they run tensor parallelism (sets second_), else the first runs alone (logged).
     void plan_cards(const model::LoadRequest& req);
 

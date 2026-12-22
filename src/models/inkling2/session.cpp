@@ -29,6 +29,7 @@
 #include "granite/kernels/sampler.hpp"
 #include "granite/log.hpp"
 #include "granite/model/batch_driver.hpp"
+#include "granite/models/inkling2/iq_experts.hpp"
 #include "granite/models/inkling2/kernels.hpp"
 #include "granite/program/expert_spill.hpp"
 #include "models/inkling2/caches.hpp"
@@ -1301,12 +1302,18 @@ private:
         }
         const bool on_cpu = cpu_ >> l & 1;   // the RAM experts' pairs on the CPU, beside the card's
         if (on_cpu) sh_->cpu->start(l, rows, nrm, x.ids_, k.stream);
-        bk::NativeExpertLayout L = bk::native_expert_layout(w.gu_type, w.d_type, E, w.n_ff);
-        L.gate_softcap = g_.gate_softcap;
-        L.up_softcap = g_.up_softcap;
         const int pairs = rows * g_.n_used;
-        bk::native_expert_grouped(L, x.ex_ptr_, x.ex_start_, x.ex_ng_, x.ex_dst_, x.ex_tok_, std::min(pairs, g_.n_expert), pairs, x.xq_[0], x.ex_scr_,
-                                  x.ex_rows_, k.stream);
+        if (w.tiled) {
+            const TiledExperts L = tiled_layout(w.gu_type, w.d_type, w.n_ff, g_.gate_softcap, g_.up_softcap);
+            tiled_experts(L, x.ex_ptr_, x.ex_start_, x.ex_ng_, x.ex_dst_, x.ex_tok_, std::min(pairs, g_.n_expert), rows, x.xq_[0], x.ex_scr_,
+                          x.ex_rows_, k.stream);
+        } else {
+            bk::NativeExpertLayout L = bk::native_expert_layout(w.gu_type, w.d_type, E, w.n_ff);
+            L.gate_softcap = g_.gate_softcap;
+            L.up_softcap = g_.up_softcap;
+            bk::native_expert_grouped(L, x.ex_ptr_, x.ex_start_, x.ex_ng_, x.ex_dst_, x.ex_tok_, std::min(pairs, g_.n_expert), pairs, x.xq_[0], x.ex_scr_,
+                                      x.ex_rows_, k.stream);
+        }
         if (on_cpu) sh_->cpu->finish(l, rows, x.ids_, x.ex_rows_, k.ex_tally + (size_t) l * g_.n_expert, k.stream);
         if (m_.cards() > 1)   // the card's experts' sum, here and into the other card's receive buffer, counted as sent
             moe_combine(x.ex_rows_, x.rw_, rows, g_.n_used, x.part_, k.stream, lane_[1 - card].x->recv_[parity], sh_->words.sent(card));
