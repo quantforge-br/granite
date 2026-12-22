@@ -1123,6 +1123,7 @@ static void mul_mat_q_load_J(const size_t smpbo) {
 template <ggml_type type>
 void mul_mat_q_load(int64_t nrows_x) {
     const size_t smpbo = ggml_cuda_info().devices[ggml_cuda_get_device()].smpbo;
+    ggml_cuda_func_load((const void *) mmq_tile_map);
     if (nrows_x % 128 == 0) mul_mat_q_load_J<type, false, 8>(smpbo);
     else mul_mat_q_load_J<type, true, 8>(smpbo);
 }
