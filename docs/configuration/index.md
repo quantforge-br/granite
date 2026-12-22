@@ -88,7 +88,7 @@ Command line `--name`; the Where column says which config block takes it.
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
 | `max-context` | engine | tokens | `8192` | Longest context, up to the pack's context length (`inkling2` and `qwen4exp`: at least 1,024). Shared by `parallel` slots. The KV cache grows with it. |
-| `kv` | engine | `fp16`, `fp8`, `int8`, `basinkv` | model | `inkling2`: `fp16` (default), `fp8`, `int8` ([guide](../models/inkling2.md#memory)). `qwen4exp`: `int8` (default), `basinkv` ([sparse KV offload](../models/qwen4exp.md#sparse-kv-offload)). `mistral5`: `fp8` (default), `int8` ([guide](../models/mistral5.md)). `muse_glimmer` uses its fixed trained 4-bit global / FP16 sliding cache and rejects `--kv`. |
+| `kv` | engine | `fp16`, `fp8`, `int8`, `basinkv`, `basinkv-lossy` | model | `inkling2`: `fp16` (default), `fp8`, `int8` ([guide](../models/inkling2.md#memory)). `qwen4exp`: `int8` (default), `basinkv` ([sparse KV offload](../models/qwen4exp.md#sparse-kv-offload)). `mistral5`: `fp8` (default), `int8`, `basinkv` ([guide](../models/mistral5.md#kv-in-ram)). `muse_glimmer` keeps its trained 4-bit global / FP16 sliding cache; `basinkv` moves to RAM what only prompts read of it, exactly; `basinkv-lossy` moves most of it and is lossy past 393,216 tokens ([guide](../models/muse_glimmer.md#kv-in-ram)). |
 
 ## Experts and memory
 

@@ -103,6 +103,35 @@ A global layer keeps a position's keys and values as 4-bit cells; a sliding laye
 FP16, which a checkpoint carries. A card keeps its own head of every layer and the other card's head of its stage's
 layers.
 
+## KV in RAM
+
+Two opt-in values of `--kv` move cells of the global layers to pinned RAM. The rings of the sliding layers stay on the
+cards.
+
+- `--kv basinkv`: a stage's copy of the other card's head, which only a prompt of 1,536 rows or more reads. The stage
+  takes it from RAM in segments of 65,536 positions and carries each row's sums from one to the next, so every reply is
+  the one the cards alone give, bit for bit. A decode window does nothing new.
+- `--kv basinkv-lossy`: every cell of both heads. A card keeps the first 131,072 positions of its own and 4,096 tiles of
+  64 a layer besides. Prompts are exact, and so are replies up to 393,216 positions. Past that a window reads the
+  resident positions and 131,072 others: the tiles whose keys a bound (each tile's middle and half range) says weigh
+  most for any of its rows and heads, the latest ones always among them. The start reports the flag as lossy.
+
+At `--max-context 1048576` with the drafter, two RTX 3090 at 270 W:
+
+| | on the cards | `basinkv` | `basinkv-lossy` |
+| --- | ---: | ---: | ---: |
+| VRAM, first and second card | 15,199 and 16,373 MiB | 14,291 and 15,305 MiB | 13,117 and 14,133 MiB |
+| pinned RAM, both cards | none | 2,080 MiB | 4,160 MiB |
+| prompt of 131k tokens | 3,185 tok/s | 3,140 tok/s | |
+| prompt of 475k tokens | 1,597 tok/s | 1,584 tok/s | 1,483 tok/s |
+| 700 tokens after 475k | 138 tok/s | 138 tok/s | 135 tok/s |
+
+The model fits the cards at its longest context without either, so they only free VRAM for something else.
+
+Past its exact range the lossy cache chooses for a window's rows together, drafts included, and the size of a window
+follows measured times: the same greedy request can give another text the next time, and a `seed` does not fix one.
+What it costs in accuracy: [precision](../precision/muse_glimmer.md#lossy-kv-cache).
+
 ## Drafting
 
 The pack's drafter is the release's assistant: five layers over a block of 16 rows, the model's last pick and 15 mask

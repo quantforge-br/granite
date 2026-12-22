@@ -38,7 +38,9 @@ Each entry is checked before anything loads, by the engine's own rules:
 | Unknown name | stops the start | stops the start |
 
 `kv` takes the forms the model has (`inkling2`: `fp16`, `fp8`, `int8`; `qwen4exp`: `int8`, `basinkv`; `mistral5`:
-`fp8`, `int8`; `muse_glimmer` has a fixed KV format and accepts no `--kv` flag); another value stops the start.
+`fp8`, `int8`, `basinkv`; `muse_glimmer`: `basinkv`,
+`basinkv-lossy`, or no `kv` for the trained form on the cards); another value stops
+the start.
 Two entries that answer to the same name (an alias, or the same file), or two entries sharing a conversation folder on disk,
 stop the start too. Copies of one pack share a cache folder, so with
 `conversation-cache-disk-mib` each needs its own `conversation-cache-dir`.

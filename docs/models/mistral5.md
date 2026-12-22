@@ -26,7 +26,8 @@ A pack whose routed experts are still MXFP4 is refused.
 Width 3,072, vocabulary 262,144. 40 mixers: 32 DeltaProduct layers (24 heads, three Householder steps, a four-tap
 convolution) with a fixed recurrent state, and 8 sparse attention layers whose 16 query heads share one key and value
 head and read the 2,048 positions a four-head indexer selects. 28 mixers are followed by 512 routed experts (top 10) and a
-shared expert, 4 by a dense MLP. `--kv` stores the sparse layers' keys and values: `fp8` (the default) or `int8`.
+shared expert, 4 by a dense MLP. `--kv` stores the sparse layers' keys and values: `fp8` (the default), `int8`, or
+`basinkv`, the `fp8` rows with most of them [in RAM](#kv-in-ram).
 
 ## Running the pack
 
@@ -39,6 +40,29 @@ bin/granite --serve \
 ```
 
 The path requires two cards and one session; `--spec 0` is the default without a [drafter](#drafting).
+
+## KV in RAM
+
+`--kv basinkv` keeps the sparse layers' `fp8` rows of the first 65,536 positions (at most half the context) on each card
+and the rest in one pinned copy that both cards read, for contexts the cards have no room for. The indexer's keys and the
+recurrent states stay on the cards. A call fetches the rows its indexer selected and the card does not hold, one position
+at a time, into 131,072 slots the eight layers share, and the attention reads them in the order it always does: the text
+is that of `--kv fp8`, bit for bit. The start stops when the history does not fit in RAM beside `--ram-reserve-mib`.
+
+Two RTX 3090 at 270 W, IQ3_XXS experts in tensor parallel, `--spec 8`. At 262,144 positions it leaves 700 MiB more free
+on each card than `fp8`; greedy replies after 19k, 89k and 213k tokens were the same text.
+
+| | `fp8` | `basinkv` |
+| --- | ---: | ---: |
+| prompt of 19k tokens | 3,172 tok/s | 3,158 tok/s |
+| prompt of 89k tokens | 3,030 tok/s | 3,008 tok/s |
+| prompt of 213k tokens | 2,766 tok/s | 2,656 tok/s |
+| 400 tokens after 213k | 146.9 tok/s | 144.6 tok/s |
+| prompt of 483k tokens | no room | 1,803 tok/s |
+| prompt of 920k tokens | no room | 1,268 tok/s |
+
+`--max-context 1048576` starts with 336 MiB free on the tighter card and 3,960 MiB pinned, without `--vision`. Sixteen codes
+spread over 483k and over 920k tokens of documents all came back.
 
 ## Two cards
 

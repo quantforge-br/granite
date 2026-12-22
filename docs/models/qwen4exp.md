@@ -121,7 +121,6 @@ of a suffix page invalidates its slot, including after a speculative rejection.
 The index and recurrent state stay on device. The n-gram table can use freed VRAM, so check the
 load log for its actual split. PCIe transfers can reduce throughput for long prefixes. Session
 creation fails if the history does not fit in RAM beside `--ram-reserve-mib` or cannot be pinned.
-`--kv basinkv` exists for this architecture only.
 
 ## Two cards
 
