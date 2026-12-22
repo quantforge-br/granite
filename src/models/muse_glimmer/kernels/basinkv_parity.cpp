@@ -36,7 +36,7 @@ template <class T> T* make(size_t n) {
 }
 float half(uint16_t h) {
     __half v;
-    std::memcpy(&v, &h, 2);
+    std::memcpy(static_cast<void*>(&v), &h, sizeof v);
     return __half2float(v);
 }
 
