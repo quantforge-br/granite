@@ -69,32 +69,38 @@ embedding, Q8_0 of the pack's BF16 values (KLD 0.00309 against 0.00289, [precisi
 From start to the first token on one RTX 3090 at 270 W it takes 9.4 s, the pack 9.3 s, or 8.7 s with the pack's converted
 tensors still in the page cache.
 
-abenzerps' [GSQ-RCO GGUFs](https://huggingface.co/abenzerps/Inkling-2-Mini-GSQ-RCO-GGUF) requantize the experts below the
-release's 4 bits and load too, but they are optional files, not the default: they lose more and decode slower.
+### GSQ-RCO
 
-- `Inkling-2-Mini-GSQ-RCO-IQ4_XS.gguf` (13,843,362,720 bytes, SHA-256
-  `aabee5f8a2e8efe6272dc1f56322e9ad49f26c35b39e8744601e9eab73cdc487`): gate and up IQ3_XXS, IQ3_S or IQ4_XS, down IQ4_NL or
-  MXFP4; KLD 0.0183, top-1 94.3 %.
-- `Inkling-2-Mini-GSQ-RCO-IQ3_XS.gguf` (10,582,605,984 bytes, SHA-256
+GSQ-RCO files requantize the experts below the release's 4 bits. They are optional, not the default: they decode faster than
+the pack when their layers run in tiles, and lose more against the reference ([precision](../precision/inkling2.md)).
+
+- [ISTA-DASLab](https://huggingface.co/ISTA-DASLab/Inkling-2-Mini-GSQ-RCO-GGUF)'s `Inkling-2-Mini-GSQ-RCO-IQ3_S.gguf`
+  (11,425,259,648 bytes, SHA-256 `8a3515374c3cd9b65a1677b17e805bb1e32df8e98756e5f0d2fe1837d62aa4cb`): gate and up IQ1_S to
+  IQ3_S, down IQ4_NL or Q2_0, dense rows Q4_K to Q8_0; KLD 0.0398, top-1 91.8 %. Every layer runs in tiles.
+  `mmproj-Inkling-2-Mini-BF16.gguf` of the same repository gives it pictures, and the pack its drafter.
+- [abenzerps](https://huggingface.co/abenzerps/Inkling-2-Mini-GSQ-RCO-GGUF)' `Inkling-2-Mini-GSQ-RCO-IQ4_XS.gguf`
+  (13,843,362,720 bytes, SHA-256 `aabee5f8a2e8efe6272dc1f56322e9ad49f26c35b39e8744601e9eab73cdc487`): gate and up IQ3_XXS,
+  IQ3_S or IQ4_XS, down IQ4_NL or MXFP4; KLD 0.0183, top-1 94.3 %.
+- Theirs too, `Inkling-2-Mini-GSQ-RCO-IQ3_XS.gguf` (10,582,605,984 bytes, SHA-256
   `1b5e8fba0e27aba527a23896fb87849793e39a9c664de6ca9816e042dd259dca`): gate and up IQ2_XS, IQ2_S or IQ3_XXS, down Q2_0,
-  IQ4_NL or MXFP4, a Q6_K head and token embedding; KLD 0.0558, top-1 90.1 %.
+  IQ4_NL or MXFP4, a Q6_K head and token embedding; KLD 0.0558, top-1 90.1 %. In both, a layer with IQ4_XS or MXFP4 rows
+  takes the general kernels.
 
-`granite-bench` at `d3a1d552`, CUDA1 alone at 270 W, A-B-C-C-B-A order. The GGUFs draft with Unsloth's
-`dspark-Inkling-2-Mini-Q8_0_Old.gguf`, which loads to the pack's drafter. Each decode row is the tokens over the decode time
-of six runs (seeds 1 to 3, twice each); plain decode is conversation and prose, seed 1, twice:
+`granite-bench` with the pack and ISTA-DASLab's IQ3_S on two RTX 3090s at 270 W (`--gpu 1,0 --kv int8`), the pack's DSpark
+drafter for both. Decode rows are the tokens over the decode time of seeds 1 to 4, the two files alternating:
 
-| | Pack | IQ4_XS | IQ3_XS |
+| | Pack | IQ3_S | |
 | --- | ---: | ---: | ---: |
-| Decode: conversation | 170 tok/s | 151 tok/s | 149 tok/s |
-| Decode: struct | 314 tok/s | 270 tok/s | 273 tok/s |
-| Decode: prose | 136 tok/s | 126 tok/s | 132 tok/s |
-| Plain decode (`--spec 0`) | 8.0 to 8.1 ms a token | 8.6 to 8.7 ms a token | 8.4 to 8.5 ms a token |
+| Decode: conversation | 253 tok/s | 288 tok/s | +14 % |
+| Decode: struct | 508 tok/s | 607 tok/s | +19 % |
+| Decode: prose | 206 tok/s | 244 tok/s | +18 % |
+| A window of 1 / 4 / 8 tokens (struct) | 5.9 / 8.9 / 12.8 ms | 5.2 / 7.2 / 9.5 ms | -12 / -19 / -26 % |
+| Plain decode (`--spec 0`) | 177 tok/s | 204 tok/s | +16 % |
+| Prompt read, 16K | 5,178 tok/s | 6,370 tok/s | +23 % |
+| Prompt read, 64K | 4,688 tok/s | 5,639 tok/s | +20 % |
+| Weights on the cards, drafter aside | 17.1 GiB | 11.9 GiB | |
 
-Drafts are accepted at about the pack's rates (conversation 61, 64 and 60 %, struct 97, 96 and 93 %). The time goes to
-the expert kernels: under nsys a gate and up visit takes 37 to 41 µs in the IQ formats against NVFP4's 33 µs with half to
-two thirds of its bytes, and a down visit 26 µs in MXFP4 and 40 µs in IQ4_NL against 20. At this model's 2,304 and 1,152
-these types take the decode kernels' general forms, which count K at run time, while NVFP4 has its own. Tensor parallel
-(`--gpu 1,0`, one run each), plain conversation takes 7.0 ms a token in IQ4_XS and 6.9 in IQ3_XS, the pack 6.1.
+Drafts accepted: conversation 59 and 54 %, struct 96 and 91 %, prose 44 and 43 %; the texts differ between the files.
 
 ## Architecture
 
