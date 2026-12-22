@@ -32,6 +32,35 @@ The converter's `--drafter DIR` is the assistant checkpoint's directory. Without
 drafts from the prompt only ([drafting](#drafting)). The engine takes no `--drafter`: the drafter comes from the pack.
 The vision tower is not in the pack: `--mmproj` reads Meta's projector file ([images](#images)).
 
+## GSQ-RCO IQ3_S
+
+The engine also runs [ISTA-DASLab's GSQ-RCO IQ3_S](https://huggingface.co/ISTA-DASLab/Muse-Glimmer-1.5-30B-GSQ-RCO-GGUF)
+GGUF, whose 313 searched tensors use twelve GGUF types between IQ1_S and Q4_K, with Q8_0 keys and values, an IQ4_XS
+output head and a BF16 embedding. Its pack is 14.2 GiB with the drafter:
+
+```sh
+python3 tools/convert/convert.py --checkpoint Muse-Glimmer-1.5-30B-INT4 \
+    --gguf Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf \
+    --drafter Muse-Glimmer-1.5-30B-INT4-assistant --out Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.granite
+```
+
+`--checkpoint` gives the settings, the tokenizer and the chat template, which the GGUF has to match. Nothing is
+requantized: each block of 256 weights keeps its codes, signs, grid indices and scales, in the order the int8 tensor
+cores' lanes read them. Any of the thirteen types may stand at any projection, and the products pick theirs a tensor.
+What differs from the INT4 pack:
+
+- **Activations.** These weights were not trained with int8 inputs of one scale a token, so a row is rounded in two
+  levels: 32 values share a scale, a 4-bit multiple of the step of their 256.
+- **Products.** A thread decodes a block as it multiplies: grid indices through a table in shared memory, scales
+  folded into the int8 weights where they fit exactly (Q2_K, Q3_K), int8 `mma.sync` with 32-bit sums. No weight is
+  rounded. A window's launch takes all of a layer's products that read the same row; a prompt's takes tiles of 128
+  tokens.
+- **KV cache.** The global layers keep int8 values, a scale every 32, in cells of 288 bytes where the trained 4-bit
+  ones take 160. `--kv basinkv` works the same way; `--kv basinkv-lossy` reads 4-bit cells alone and is refused.
+
+What it costs in accuracy: [precision](../precision/muse_glimmer.md#gsq-rco-iq3_s). Speed and memory:
+[measured](#iq3_s).
+
 ## Architecture
 
 52 layers of width 6,656: attention with 32 query heads of 128 over 2 key and value heads, then a SwiGLU MLP of 19,968
@@ -259,6 +288,28 @@ every earlier position takes a growing part.
 
 Quality against the checkpoint in exact arithmetic: [precision](../precision/muse_glimmer.md#validation).
 
+### IQ3_S
+
+Same command and session as the INT4 pack beside it, order A B B A, the mean of two runs:
+
+| Test | IQ3_S | INT4 |
+| --- | ---: | ---: |
+| prompt of 7.4k tokens | 2,815 | 4,144 |
+| prompt of 29k tokens | 2,839 | 4,097 |
+| conversation | 224 | 221 |
+| structured output | 765 | 846 |
+| prose | 143 | 150 |
+
+A block of these types takes more work to decode than 4-bit codes, and a prompt has no memory traffic to hide it
+behind: both cards run at their power limit. At `--max-context 1048576` the caches and buffers take 6,572 and
+6,286 MiB beside the 11,314 and 10,511 of weights, and 5.2 GiB of the fuller card stay free.
+
+`--kv basinkv` moves 3,744 MiB of int8 cells to pinned RAM, which leaves 4,620 and 4,622 MiB beside the weights and
+7.2 GiB free. A prompt of 100,000 tokens reads at 2,425 tok/s against 2,455, and the 300 rows scored after it and a
+greedy reply of 300 tokens are the same bits.
+
+A prompt of 950,346 tokens reads in 19 minutes, 842 tok/s, and the reply after it runs at 129 tok/s, both on the cards.
+
 ## Images
 
 Enable the tower with `--vision dynamic --mmproj mmproj-Muse-Glimmer-1.5-30B-INT4.gguf` (config: `"vision": "dynamic"`
@@ -278,4 +329,4 @@ takes 0.2 s, a 2875×1500 one (4,048 rows) 2.9 s. How its rows compare with the 
 
 - Two cards, one session: one card, or more than one session, is refused.
 - No video.
-- The key and value cache has one form, the trained one.
+- The key and value cache has one form a pack: the trained one for INT4, int8 for the GGUF.

@@ -11,7 +11,8 @@ The model was trained with its inference arithmetic, and the engine runs that ar
 - A global layer keeps a position's keys and values as 4-bit cells in groups of 32.
 - A sliding layer keeps a ring of its last 2,048 positions in FP16.
 
-The key and value cache has that one form, so there is no `--kv` flag and no lossy flag.
+The key and value cache has that one form, so there is no `--kv` flag and no lossy flag. The other pack, from a GGUF,
+has its own arithmetic: [GSQ-RCO IQ3_S](#gsq-rco-iq3_s).
 
 ## Two cards
 
@@ -50,9 +51,35 @@ a window and in a chunk:
 - the 4-bit products against the host's integer dots in the kernel's FP32 order, bitwise, and in FP64;
 - the embedding rows and the residual norm against FP64, the int8 values within half a step of the reference;
 - the heads' norm, scale and rotation against FP64, the ring's FP16 rows, and the cells' codes within half a step of
-  the reference;
+  the reference, of 4 bits and of 8;
 - the attention over the ring and over the cells against FP64, across the ring's wrap;
 - a tree window's rows against a window of their path, and the caches a kept path leaves.
+
+## GSQ-RCO IQ3_S
+
+The [pack](../models/muse_glimmer.md#gsq-rco-iq3_s) holds the GGUF's blocks bit for bit, and its products use the exact
+weights. What the engine rounds is the inputs and the caches, and each form was chosen by what it costs against the
+same weights in FP32, scored teacher-forced on 2,053 rows of eight short replies:
+
+| Rounding | Mean KL divergence | Same likeliest token |
+| --- | ---: | ---: |
+| inputs, int8 with a scale every 128 values | 0.00142 | 98.8% |
+| inputs, int8 with a scale every 256 values | 0.00223 | 98.7% |
+| **inputs, int8 in two levels (32 within 256)** | 0.00051 | 99.4% |
+| global keys and values, 4 bits in groups of 32 | 0.00580 | 97.4% |
+| **global keys and values, int8 in groups of 32** | 0.00008 | 99.9% |
+
+The replies are the INT4 release's, so their loss measures the two quantizations' distance and not the GGUF's quality.
+In FP32 the GGUF's weights give them a loss of 0.2799 a token and agree on 91.2% of the tokens; the engine gives 0.2793
+and 91.3%. With the 4-bit cache it gave 0.2836 and 90.8%.
+
+Ten codes at even depths of a prompt of 200,346 tokens of documents and sources were all recalled, and so were
+ten in one of 950,346.
+
+`muse_glimmer_iq_parity` checks, for each of the thirteen types, the products over packed blocks against an FP64
+product over weights that a separate host decoder reads from the same blocks, a row's bits alone and in a longer call,
+the two-level rounding within half a step, and the norms, gates and embedding rows. `test_gguf_muse_glimmer.py` checks
+that an order keeps every bit of a tile and is the one the kernels read.
 
 ## Drafter
 

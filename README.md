@@ -18,7 +18,7 @@ below). Active maintenance and tuning ([AGENTS.md](AGENTS.md)) focus on three mo
   the pack's encoder or a Pixtral `--mmproj`), and runtime residual edits (`--edit`).
 - **Muse Glimmer 1.5 30B** (`muse_glimmer`): dense 52-layer INT4 model running its trained 4-bit weight / int8
   activation / 4-bit global KV arithmetic on two cards in tensor parallel, with DFlash 2 tree drafting, in-engine
-  vision (`--vision dynamic`) and runtime residual edits (`--edit`).
+  vision (`--vision dynamic`) and runtime residual edits (`--edit`). Also runs the GSQ-RCO IQ3_S GGUF, a type a tensor.
 
 The build also retains **Inkling 2 Mini** (`inkling2`, NVFP4-DQ8 pack and `inkling2_loop` GGUFs, DSpark drafter,
 `--vision dynamic`), which is outside the active maintenance scope.
