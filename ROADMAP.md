@@ -13,44 +13,20 @@ extensão Python.
 | Modelo | KV que cresce com o contexto | `--kv` hoje | BasinKV |
 | --- | --- | --- | --- |
 | `qwen4exp` | 10 camadas de sparse attention (QSA, seleção top-k nativa); as 30 Gated DeltaNet têm estado fixo | `int8` (default), `basinkv` | Feito: `src/models/qwen4exp/kernels/basinkv.cu`, [guia](docs/models/qwen4exp.md#sparse-kv-offload) |
-| `mistral5` | camadas de sparse MQA com indexer top-k (`sdsa_attend`, `idx_topk`); as DeltaProduct têm estado fixo | `fp8` (default), `int8` | Pendente |
-| `muse_glimmer` | 13 camadas globais densas, sem rotary, KV 4-bit em grupos de 32; as 39 sliding (janela de 2.048, FP16) ficam no anel | fixo, rejeita `--kv` | Pendente |
+| `mistral5` | camadas de sparse MQA com indexer top-k (`sdsa_attend`, `idx_topk`); as DeltaProduct têm estado fixo | `fp8` (default), `int8`, `basinkv` | Feito: `src/models/mistral5/kernels/basinkv.cu`, [guia](docs/models/mistral5.md#kv-in-ram) |
+| `muse_glimmer` | 13 camadas globais densas, sem rotary, KV 4-bit em grupos de 32; as 39 sliding (janela de 2.048, FP16) ficam no anel | nas placas (default), `basinkv`, `basinkv-lossy` | Feito: `src/models/muse_glimmer/kernels/basinkv.cu`, [guia](docs/models/muse_glimmer.md#kv-in-ram) |
 
-### `mistral5`
+Em todos os modelos é opt-in: sem `--kv` nada muda. O controle das páginas (`basin_clock.cuh`) é comum aos três; os
+kernels que copiam e leem as páginas são de cada um.
 
-- Mesmo desenho do `qwen4exp`: prefixo residente, sufixo em RAM pinned, bancos CLOCK por sessão e card, páginas
-  escolhidas pela seleção do indexer. As linhas `fp8`/`int8`, as escalas, a seleção e a ordem da atenção não mudam,
-  então a saída deve ser bit a bit a mesma de `--kv fp8`/`int8` com o mesmo pack.
-- O índice do indexer, os estados DeltaProduct e os anéis do drafter DFlash 2 ficam no device.
-- Invalidar o slot de qualquer página de sufixo reescrita: rejeição especulativa, checkpoint restaurado, prompt relido.
-- Respeitar a divisão TP2 atual (atenção no primeiro card, MLP e experts nos dois) e as duas formas de
-  `--expert-mode` (`tp`, `peer`).
-
-### `muse_glimmer`
-
-- Sem indexer nativo: as camadas globais leem todas as posições, então escolher páginas exige um scorer de blocos
-  (Quest ou `SphereIndex` do BasinKV) no device. Isso torna a atenção global aproximada.
-- Pré-condição: o guia declara uma única forma de cache (a treinada) e nenhum flag com perda. Um modo com perda precisa
-  da aprovação do operador antes da implementação, e precisa ser opt-in.
-- O histórico em RAM guarda as células 4-bit treinadas como estão, sem requantizar para INT8 ou WHT-INT4. As camadas
-  sliding continuam no anel FP16 do device.
-- As camadas globais não têm posições próprias, então o peso de raio parcial-RoPE (`alpha`) do Quest não se aplica:
-  calibrar o scorer para cabeças só NoPE.
-- Respeitar o layout TP2 por estágio: cada card guarda a própria cabeça de cada camada e a cabeça do outro card nas
-  camadas do seu estágio.
-
-### Aceite (por modelo)
-
-- Paridade: `mistral5` bit a bit contra o `--kv` default. `muse_glimmer` via `granite-bench --quality`
-  teacher-forced contra a referência exata, mais recuperação de agulhas/RULER em 262.144, 524.288 e 1.048.576 tokens.
-- Medidas em 2x RTX 3090, ABBA contra o `--kv` default: VRAM de pico por card, RAM pinned, prefill e decode por
-  profundidade de contexto e aceitação do drafter.
-- Orçamento de RAM: o histórico pinned cabe nos 64 GB do host junto com o que o modelo já põe em RAM (linhas n-gram
-  do `qwen4exp`, experts). Se não couber, a criação da sessão falha com o motivo.
-- Docs no mesmo change: guia do modelo (seção de memória), linha `--kv` de `docs/models/index.md` e
-  `docs/configuration/index.md`, `docs/configuration/models.md` e o help da CLI.
-- Infraestrutura comum (alocação pinned, mapa de páginas, bancos CLOCK) só vai para `src/` se dois modelos usarem a
-  mesma forma. Os kernels quentes ficam em `src/models/<arch>/kernels/` ([plano](docs/plans/model-kernel-specialization.md)).
+- [x] `mistral5`: uma página é uma posição, porque o indexer escolhe posições soltas. Uma só cópia em RAM serve às duas
+  placas, e o texto é o de `--kv fp8`, bit a bit. Abre 1.048.576 posições em TP2, que o `fp8` nas placas não comporta.
+- [x] `muse_glimmer`, `basinkv`: só a cópia da cabeça da outra placa, que os estágios de um prompt longo leem, vai para a
+  RAM. Exato em qualquer contexto, com cerca de 1 GiB a menos por placa em 1.048.576 posições e menos de 2% de custo
+  no prompt.
+- [x] `muse_glimmer`, `basinkv-lossy`: todas as células em RAM. Exato até 393.216 posições; acima, uma janela lê as
+  131.072 residentes e outras 131.072 escolhidas por um limite sobre as chaves de cada bloco de 64. Medidas em
+  [precisão](docs/precision/muse_glimmer.md#lossy-kv-cache).
 
 ## Kernels especializados por modelo e quantização
 
