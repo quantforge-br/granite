@@ -1,12 +1,16 @@
 // include/granite/kernels/iq_tile_pack.hpp - GGUF weight blocks in the order iq_tile.cuh's lanes read them.
 //
 // pack_tile<TY> takes 16 rows by one unit of columns (256 values; 64 for the types whose blocks are 32 or 64 values) and
-// writes the same number of bytes: tools/convert/iq_frag.py's order for the types it has, and for IQ4_NL and Q2_0 units
-// of 64 columns, so that rows of a multiple of 64 values pack too:
+// writes the same number of bytes: tools/convert/iq_frag.py's order for the types it has, and for IQ4_NL, Q2_0 and NVFP4
+// units of 64 columns, so that rows of a multiple of 64 values pack too:
 //     IQ4_NL: [32 lanes][4 words] codes (lane 4 g + t: row g and row g + 8's columns 8 t .. + 7 of the unit's first 32,
 //             then of its last 32, a nibble each), then [8 g][2 words] the fp16 scales of rows g and g + 8, a word per 32
 //     Q2_0:   [32 lanes][2 words] codes (a word per 32 columns: byte i holds columns i and 4 + i of row g, then of row
 //             g + 8, two bits each), then [8 g][1 word] the rows' fp16 scales
+//     NVFP4:  [32 lanes][4 words] codes, IQ4_NL's words: nibble i holds column i's magnitude in three bits, and the fourth
+//             bits hold the signs, those of columns 0 .. 3 atop bytes 0 .. 3 and those of 4 .. 7 four bits below them;
+//             then [8 g][2 words] the four scales of row g, then of row g + 8, a byte per 16 columns, a NaN's as the 0 it
+//             counts as
 // Q5_K and Q6_K (iq_frag.py has neither) are Q4_K's planes of low nibbles, then a plane or two of their high bits and
 // what a row has of its own: iq_tile.cuh Iq<Q5_K>, Iq<Q6_K>.
 // Plain C++ for the host and the device alike.
@@ -29,7 +33,7 @@ struct TileUnit {
 };
 GRANITE_TILE_FN constexpr TileUnit tile_unit(int ty) {
     return ty == 16 ? TileUnit{256, 66} : ty == 17 ? TileUnit{256, 74} : ty == 18 ? TileUnit{256, 98} : ty == 19 ? TileUnit{256, 50} :
-           ty == 21 ? TileUnit{256, 110} : ty == 22 ? TileUnit{256, 82} : ty == 20 ? TileUnit{64, 36} : ty == 42 ? TileUnit{64, 18} :
+           ty == 21 ? TileUnit{256, 110} : ty == 22 ? TileUnit{256, 82} : ty == 20 || ty == 40 ? TileUnit{64, 36} : ty == 42 ? TileUnit{64, 18} :
            ty == 8 ? TileUnit{256, 272} : ty == 12 ? TileUnit{256, 144} : ty == 13 ? TileUnit{256, 176} :
            ty == 14 ? TileUnit{256, 210} : ty == 23 ? TileUnit{256, 136} : TileUnit{};
 }
@@ -141,6 +145,17 @@ GRANITE_TILE_FN void pack_tile(const uint8_t* src, size_t row_bytes, uint32_t* o
                         }
                         lane_word(out, 4, lane, 2 * s + r) = w;
                     }
+            } else if constexpr (TY == 40) {
+                for (int s = 0; s < 2; ++s)
+                    for (int r = 0; r < 2; ++r) {
+                        const uint8_t* q = (r ? b : a) + 4 + 16 * s + 8 * (t >> 1);   // 16 values: 0..7 the low nibbles, 8..15 the high
+                        uint32_t w = 0;
+                        for (int i = 0; i < 8; ++i) {
+                            const uint32_t c = (uint32_t) (q[i] >> (t & 1 ? 4 : 0)) & 15u;
+                            w |= (c & 7u) << (4 * i) | (c >> 3) << (i < 4 ? 8 * i + 7 : 8 * (i - 4) + 3);
+                        }
+                        lane_word(out, 4, lane, 2 * s + r) = w;
+                    }
             } else if constexpr (TY == 42) {
                 for (int s = 0; s < 2; ++s) {
                     uint32_t w = 0;
@@ -198,6 +213,12 @@ GRANITE_TILE_FN void pack_tile(const uint8_t* src, size_t row_bytes, uint32_t* o
         uint32_t* const tail = out + 4 * U.bytes;
         if constexpr (TY == 20) {
             for (int s = 0; s < 2; ++s) tail[-16 + 2 * g + s] = u16(a + 18 * s) | u16(b + 18 * s) << 16;
+        } else if constexpr (TY == 40) {
+            for (int r = 0; r < 2; ++r)
+                for (int k = 0; k < 4; ++k) {
+                    const uint32_t e = (r ? b : a)[k] & 0x7fu;
+                    tail[-16 + 2 * g + r] |= (e == 0x7fu ? 0u : e) << (8 * k);
+                }
         } else {
             tail[-8 + g] = u16(a) | u16(b) << 16;
             if constexpr (TY == 21) {

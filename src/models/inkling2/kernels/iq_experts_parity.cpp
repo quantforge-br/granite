@@ -1,7 +1,8 @@
 // src/models/inkling2/kernels/iq_experts_parity.cpp - the tiled experts (iq_experts.hpp) against a plain CPU reference in
 // double accumulation, for every type pair and both widths: a decode window's rows, a row's bits not depending on the rows
-// beside it nor on where it sits, a captured graph's replay, and a prompt chunk's pairs. The weights are random GGUF
-// blocks, so every code, sign and scale a type can hold is read. Exit 77 without a GPU.
+// beside it nor on where it sits, a captured graph's replay, and a prompt chunk's pairs; and against the general kernels
+// of the same types. The weights are random GGUF blocks, so every code, sign and scale a type can hold is read. Exit 77
+// without a GPU.
 //   iq_experts_parity            the checks
 //   iq_experts_parity --bench [tiled]   microseconds a call for windows and chunks, beside the kernels of any GGUF type
 #include "granite/ggml/ggml.h"
@@ -93,6 +94,7 @@ struct Kind {
 };
 Kind kind(int type) {
     switch (type) {
+        case 8: return {8, 34, 32, 4e-4f};
         case 16: return {16, 66, 256, 8e-4f};
         case 17: return {17, 74, 256, 8e-4f};
         case 18: return {18, 98, 256, 1.0e-3f};
@@ -101,6 +103,7 @@ Kind kind(int type) {
         case 21: return {21, 110, 256, 8e-4f};
         case 22: return {22, 82, 256, 8e-4f};
         case 42: return {42, 18, 64, 4e-2f};
+        case 40: return {40, 36, 64, 4e-3f};   // d: the matrix's scale, its blocks' being near 1
         default: return {type, 0, 0, 0.f};
     }
 }
@@ -112,11 +115,26 @@ void random_rows(const Kind& k, uint8_t* out, size_t bytes) {
         std::memcpy(out + i, &v, 4);
     }
     for (; i < bytes; ++i) out[i] = (uint8_t) u(rng);
+    if (k.type == 40) {   // four E4M3 scales a block, now and then a zero, a subnormal, a NaN or a set top bit
+        for (size_t b = 0; b < bytes; b += (size_t) k.block)
+            for (int j = 0; j < 4; ++j) {
+                const uint32_t q = u(rng) % 64, near_one = 0x30u + u(rng) % 24u;
+                out[b + (size_t) j] = (uint8_t) (q == 0 ? 0u : q == 1 ? 1u + u(rng) % 7u : q == 2 ? 0x7fu : q == 3 ? 0xffu : q == 4 ? 0x80u | near_one : near_one);
+            }
+        return;
+    }
     std::uniform_real_distribution<float> s(0.5f, 1.5f);
     for (size_t b = 0; b < bytes; b += (size_t) k.block) {
         const unsigned short d = __half_raw(__float2half(k.d * s(rng))).x;
         std::memcpy(out + b, &d, 2);
     }
+}
+
+// An NVFP4 blob's last 16 bytes: its three matrices' scales.
+void random_tail(uint8_t* tail) {
+    std::uniform_real_distribution<float> s(0.5f, 1.5f);
+    const float d = kind(40).d, v[4] = {d * s(rng), d * s(rng), d * s(rng), 0.0f};
+    std::memcpy(tail, v, 16);
 }
 
 struct Set {   // experts of one type pair: GGUF's blobs, the tiles on the card, the values
@@ -129,12 +147,17 @@ struct Set {   // experts of one type pair: GGUF's blobs, the tiles on the card,
         for (int e = 0; e < n; ++e) {
             uint8_t* b = raw.data() + (size_t) e * L.bytes;
             random_rows(kind(gt), b, L.down_off);
-            random_rows(kind(dt), b + L.down_off, L.bytes - L.down_off);
+            const size_t end = L.bytes - (gt == 40 ? 16 : 0);
+            random_rows(kind(dt), b + L.down_off, end - L.down_off);
+            float tail[4] = {1.0f, 1.0f, 1.0f, 0.0f};
+            if (gt == 40) random_tail(b + end), std::memcpy(tail, b + end, 16);
             if (!values) continue;
             gu.emplace_back((size_t) 2 * ff * E);
             down.emplace_back((size_t) E * ff);
             ggml_get_type_traits((ggml_type) gt)->to_float(b, gu.back().data(), (int64_t) gu.back().size());
             ggml_get_type_traits((ggml_type) dt)->to_float(b + L.down_off, down.back().data(), (int64_t) down.back().size());
+            for (size_t i = 0; i < gu.back().size(); ++i) gu.back()[i] *= tail[i < gu.back().size() / 2 ? 0 : 1];
+            for (float& v : down.back()) v *= tail[2];
         }
         tiles = dev(raw);
         tile_experts(L, tiles, L.bytes, n, work);
@@ -220,6 +243,20 @@ void test_window(int gt, int dt, int ff) {
         same = same && std::memcmp(part.data(), &all[(size_t) row0 * K * E], part.size() * 4) == 0;
     }
     verdict(name + " a row's bits in any window", same);
+    {   // the general kernels on the same blobs as GGUF holds them: the same integer sums, added in another order
+        bk::NativeExpertLayout N = bk::native_expert_layout(gt, dt, E, ff);
+        N.gate_softcap = kCg;
+        N.up_softcap = kCu;
+        uint8_t* raw = dev(s.raw);
+        Window v(raw, s.L.bytes, NE, K);
+        v.plan(ids, R, K);
+        bk::native_quantize_q8_1(dx, v.xq, E, R, work);
+        bk::native_expert_grouped(N, v.ptr, v.start, v.ng, v.dst, v.tok, NE, R * K, v.xq, v.scr, v.out, work);
+        cudaDeviceSynchronize();
+        const std::vector<float> old = host(v.out, all.size());
+        close(name + " against the general kernels", all, std::vector<double>(old.begin(), old.end()), 2e-2);
+        cudaFree(raw);
+    }
     // a captured graph gives the same bits each replay
     cudaStream_t st;
     must(cudaStreamCreate(&st), "stream");
@@ -303,7 +340,8 @@ void bench(bool only_tiled) {
         for (int e = 0; e < NE; ++e) {
             uint8_t* b = raw.data() + (size_t) e * N.bytes;
             if (kg.block) random_rows(kg, b, N.down_off);
-            if (kd.block) random_rows(kd, b + N.down_off, N.bytes - N.down_off);
+            if (kd.block) random_rows(kd, b + N.down_off, N.bytes - N.down_off - (gt == 40 ? 16 : 0));
+            if (gt == 40) random_tail(b + N.bytes - 16);
         }
         // MMQ steps from expert to expert in whole blocks of each type (NVFP4's 36 bytes), a blob on 16 bytes
         const size_t unit = std::lcm((size_t) 16, std::lcm((size_t) (kg.block ? kg.block : 36), (size_t) (kd.block ? kd.block : 36)));
@@ -400,6 +438,8 @@ void bench(bool only_tiled) {
         std::fflush(stdout);
     };
     if (!only_tiled) line(40, 40, false);
+    line(40, 40, true);
+    if (!only_tiled) line(8, 8, false);
     for (const int gt : {21, 18, 22, 17, 16, 19}) {
         const int dt = gt == 19 ? 42 : 20;
         if (!only_tiled) line(gt, dt, false);
@@ -421,9 +461,11 @@ int main(int argc, char** argv) {
         bench(argc > 2 && std::string(argv[2]) == "tiled");
         return 0;
     }
-    for (const int ff : {576, 1152})
+    for (const int ff : {576, 1152}) {
+        test_window(40, 40, ff);
         for (const int gt : {16, 17, 18, 19, 21, 22})
             for (const int dt : {20, 42}) test_window(gt, dt, ff);
+    }
     std::printf("iq_experts_parity: %d failures\n", failures);
     return failures ? 1 : 0;
 }

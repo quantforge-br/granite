@@ -1,9 +1,10 @@
-// include/granite/models/inkling2/iq_experts.hpp - the routed experts whose weights are GGUF's IQ and low-bit types.
+// include/granite/models/inkling2/iq_experts.hpp - the routed experts whose weights are GGUF's IQ and low-bit types or NVFP4.
 //
-// The card holds an expert as [gate rows | up rows | down rows], the bytes of its GGUF blocks in tiles of 16 rows
-// (granite/kernels/iq_tile_pack.hpp): a lane reads its share of a tile in whole 16-byte words. The same tiles serve a
-// decode window (q8_1 activations, exact integer sums per 32 columns on the int8 tensor cores) and a prompt's chunk (fp16
-// activations, fp32 sums on the fp16 tensor cores). Both take the softcapped SwiGLU inside the gate and up kernel.
+// The card holds an expert as [gate rows | up rows | down rows | the scale tail of an NVFP4 one], the bytes of its GGUF
+// blocks in tiles of 16 rows (granite/kernels/iq_tile_pack.hpp): a lane reads its share of a tile in whole 16-byte words.
+// The same tiles serve a decode window (q8_1 activations, exact integer sums per 32 columns, per 16 for NVFP4, on the int8
+// tensor cores) and a prompt's chunk (fp16 activations, fp32 sums on the fp16 tensor cores). Both take the softcapped
+// SwiGLU inside the gate and up kernel.
 #pragma once
 
 #include <cstddef>
@@ -20,7 +21,7 @@ struct TiledExperts {
 };
 
 /// Whether these kernels run a layer of these types at this width: gate and up IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS or
-/// IQ3_S, down IQ4_NL or Q2_0, n_ff 576 or 1152.
+/// IQ3_S, down IQ4_NL or Q2_0, or all three NVFP4; n_ff 576 or 1152.
 bool tiled_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff) noexcept;
 TiledExperts tiled_layout(int gu_type, int d_type, int64_t n_ff, float gate_softcap, float up_softcap);
 

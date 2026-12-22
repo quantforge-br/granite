@@ -4,7 +4,7 @@
 // of 32 columns of its tile into fp16 operands once and multiplies them by every entry: two fp16 tensor core products a
 // step and eight entries, summed in fp32 over the whole row in column order. The entries' activations come through shared
 // memory, 128 columns at a time, the next ones on their way while these are multiplied. An output depends on its own
-// entry and expert only.
+// entry and expert only. An NVFP4 weight without its matrix's scale is an fp16 number, so its operands round nothing.
 #include "iq_experts.cuh"
 
 #include "granite/log.hpp"
@@ -96,6 +96,34 @@ __device__ __forceinline__ void operands(const uint32_t (&w)[4], half2 l0, half2
     widen(w[3], l1, d1, a[5], a[7]);
 }
 
+// A step of a unit of 64 columns as the two products' operands.
+template <int S, int TY>
+__device__ __forceinline__ void unit_operands(const Unit<TY>& u, int, uint32_t (&a)[8]) {
+    uint32_t w[4];
+    u.template step<S>(w);
+    const uint32_t d = u.template scales<S>();
+    const half2 one = both(1.0f);
+    operands(w, one, one, both(iq::h2f(d & 0xffffu)), both(iq::h2f(d >> 16)), a);
+}
+// Four NVFP4 values, numbered as Unit::val takes them, times their scale: the values' fp16 has nothing in its low byte.
+__device__ __forceinline__ void widen_nvfp4(uint32_t mag, uint32_t neg, half2 d, uint32_t& lo, uint32_t& hi) {
+    const uint32_t v = iq::prmt(0x42403c00u, 0x4a484644u, mag & 0x7777u) | (neg & 0x80808080u);
+    lo = bits(__hmul2(as_half2(iq::prmt(v, 0u, 0x1404u)), d));
+    hi = bits(__hmul2(as_half2(iq::prmt(v, 0u, 0x3424u)), d));
+}
+template <int S>
+__device__ __forceinline__ void unit_operands(const Unit<kNvfp4>& u, int lane, uint32_t (&a)[8]) {
+    const int j = 2 * S + ((lane >> 1) & 1);
+    // Unit::scale of rows g and g + 8 in fp16, exact there too
+    const uint32_t d = bits(__hmul2(as_half2((u.code(j, 0) | u.code(j, 1) << 16) << 7), both(128.0f)));
+    const half2 d0 = as_half2(iq::prmt(d, d, 0x1010u)), d1 = as_half2(iq::prmt(d, d, 0x3232u));
+    const uint32_t w0 = u.template word<S>(0), w1 = u.template word<S>(1);
+    widen_nvfp4(w0, w0, d0, a[0], a[2]);
+    widen_nvfp4(w1, w1, d1, a[1], a[3]);
+    widen_nvfp4(w0 >> 16, w0 << 4, d0, a[4], a[6]);
+    widen_nvfp4(w1 >> 16, w1 << 4, d1, a[5], a[7]);
+}
+
 __device__ __forceinline__ void products(const uint32_t (&a)[8], const uint4* x, int step, int lane, int tiles, float (&f)[kNT][4]) {
 #pragma unroll
     for (int i = 0; i < kNT; ++i) {
@@ -142,6 +170,36 @@ __device__ __forceinline__ void run_gu(const uint8_t* wp, const uint32_t* grid, 
     }
 }
 
+// The rows of the tile at `wp` over `units` units of 64 columns.
+template <int TY>
+__device__ __forceinline__ void run_units(const uint8_t* wp, int units, Feed& feed, int lane, int tiles, float (&f)[kNT][4]) {
+    using U = Unit<TY>;
+    U next[2];
+    next[0].load(wp, lane);
+    next[1].load(wp + U::kBytes, lane);
+    feed.bring(0, 16);
+    for (int u = 0; u < units; u += 2) {   // two units a buffer; an odd count's last buffer holds one
+        const U b[2] = {next[0], next[1]};
+        if (u + 2 < units) next[0].load(wp + (u + 2) * U::kBytes, lane);
+        if (u + 3 < units) next[1].load(wp + (u + 3) * U::kBytes, lane);
+        Feed::ready();
+        if (u + 2 < units) feed.bring(u / 2 + 1, u + 3 < units ? 16 : 8);
+        const uint4* x = feed.stage + ((u >> 1) & 1) * kStage;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            if (u + i >= units) break;
+            const auto one = [&](auto s) {
+                constexpr int S = decltype(s)::value;
+                uint32_t a[8];
+                unit_operands<S>(b[i], lane, a);
+                products(a, x, 2 * i + S, lane, tiles, f);
+            };
+            one(std::integral_constant<int, 0>{});
+            one(std::integral_constant<int, 1>{});
+        }
+    }
+}
+
 constexpr int kGuRows = 16 * kWarps / 2;      // rows of h a block: six warps their gate rows, six their up rows
 constexpr size_t kStageBytes = 2 * kStage * sizeof(uint4);
 template <int TY> constexpr size_t kGuShared = kStageBytes + iq::Grid<TY>::kWords * sizeof(uint32_t);
@@ -164,8 +222,17 @@ __global__ void __launch_bounds__(kThreads) gu_prompt_kernel(const TiledExperts 
     float f[kNT][4];
 #pragma unroll
     for (int i = 0; i < kNT; ++i) f[i][0] = f[i][1] = f[i][2] = f[i][3] = 0.0f;
-    run_gu<TY>(experts + it.expert * stride + (is_up ? L.up_off : 0) + (size_t) tile * kGroups * iq::block_bytes(TY) * 16, grid, feed,
-               lane, tiles, f);
+    const uint8_t* blob = experts + it.expert * stride;
+    const uint8_t* wp = blob + (is_up ? L.up_off : 0) + (size_t) tile * 16 * (kWidth / iq::tile_unit(TY).cols) * iq::tile_unit(TY).bytes;
+    float sg = kDrop, su = kDrop;
+    if constexpr (TY == kNvfp4) {
+        const float* tail = reinterpret_cast<const float*>(blob + L.bytes - kNvfp4Tail);
+        sg = tail[0];
+        su = tail[1];
+        run_units<TY>(wp, kWidth / 64, feed, lane, tiles, f);
+    } else {
+        run_gu<TY>(wp, grid, feed, lane, tiles, f);
+    }
     __syncthreads();
     // the up warps hand their sums to the gate warps, which hold the same rows and entries; h goes out a run of rows at once
     constexpr int kPart = kNT / 2, kRun = kGuRows / 8;
@@ -182,7 +249,7 @@ __global__ void __launch_bounds__(kThreads) gu_prompt_kernel(const TiledExperts 
         if (!is_up)
 #pragma unroll
             for (int i = 0; i < kPart * 4; ++i) {
-                const float v = softcap_glu(f[part * kPart + (i >> 2)][i & 3] * kDrop, mine[i] * kDrop, L.gate_softcap, L.up_softcap);
+                const float v = softcap_glu(f[part * kPart + (i >> 2)][i & 3] * sg, mine[i] * su, L.gate_softcap, L.up_softcap);
                 const int e = (i >> 2) * 8 + 2 * t + (i & 1), r = warp * 16 + gr + 8 * ((i >> 1) & 1);
                 out[e * kGuRows + r] = __half_as_ushort(__float2half_rn(v));
             }
@@ -208,37 +275,16 @@ __global__ void __launch_bounds__(kThreads) down_prompt_kernel(const TiledExpert
     using U = Unit<TD>;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, t = lane & 3, gr = lane >> 2, tiles = (it.n + 7) / 8;
     const int tile = blockIdx.x * kWarps + warp, units = L.n_ff / 64;
-    const uint8_t* wp = experts + it.expert * stride + L.down_off + (size_t) tile * units * U::kBytes;
+    const uint8_t* blob = experts + it.expert * stride;
     Feed feed(h, stage, L.n_ff / 8, it.n, [&](int e) { return it.first + e; });
     float f[kNT][4];
 #pragma unroll
     for (int i = 0; i < kNT; ++i) f[i][0] = f[i][1] = f[i][2] = f[i][3] = 0.0f;
-    const half2 one_l = both(1.0f);
-    U next[2];
-    next[0].load(wp, lane);
-    next[1].load(wp + U::kBytes, lane);
-    feed.bring(0, 16);
-    for (int u = 0; u < units; u += 2) {   // two units of 64 columns a buffer; an odd count's last buffer holds one
-        const U b[2] = {next[0], next[1]};
-        if (u + 2 < units) next[0].load(wp + (u + 2) * U::kBytes, lane);
-        if (u + 3 < units) next[1].load(wp + (u + 3) * U::kBytes, lane);
-        Feed::ready();
-        if (u + 2 < units) feed.bring(u / 2 + 1, u + 3 < units ? 16 : 8);
-        const uint4* x = stage + ((u >> 1) & 1) * kStage;
+    run_units<TD>(blob + L.down_off + (size_t) tile * units * U::kBytes, units, feed, lane, tiles, f);
+    if constexpr (TD == kNvfp4) {
+        const float sd = reinterpret_cast<const float*>(blob + L.bytes - kNvfp4Tail)[2];
 #pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            if (u + i >= units) break;
-            const auto one = [&](auto s) {
-                constexpr int S = decltype(s)::value;
-                uint32_t w[4], a[8];
-                b[i].template step<S>(w);
-                const uint32_t d = b[i].template scales<S>();
-                operands(w, one_l, one_l, both(iq::h2f(d & 0xffffu)), both(iq::h2f(d >> 16)), a);
-                products(a, x, 2 * i + S, lane, tiles, f);
-            };
-            one(std::integral_constant<int, 0>{});
-            one(std::integral_constant<int, 1>{});
-        }
+        for (int i = 0; i < kNT * 4; ++i) f[i >> 2][i & 3] *= sd;
     }
     __syncthreads();
     constexpr int kPart = 4, kRows = 16 * kWarps, kRun = kRows / 4;   // entry tiles whose sums go out together
@@ -296,7 +342,7 @@ void tiled_experts_prompt(const TiledExperts& L, const uint8_t* experts, size_t 
         iqx::gu_prompt_kernel<T><<<dim3((unsigned) (L.n_ff / iqx::kGuRows), items), iqx::kThreads, iqx::kGuShared<T>, s>>>(    \
             L, experts, stride, n_expert, bounds, tok, x4, h);                                                                 \
         break;
-        GRANITE_CASE(16) GRANITE_CASE(17) GRANITE_CASE(18) GRANITE_CASE(19) GRANITE_CASE(21) GRANITE_CASE(22)
+        GRANITE_CASE(16) GRANITE_CASE(17) GRANITE_CASE(18) GRANITE_CASE(19) GRANITE_CASE(21) GRANITE_CASE(22) GRANITE_CASE(40)
 #undef GRANITE_CASE
         default: granite::log::error("granite", "inkling2 tiled_experts_prompt: gate/up type %d", L.gu_type); std::exit(1);
     }
@@ -308,7 +354,7 @@ void tiled_experts_prompt(const TiledExperts& L, const uint8_t* experts, size_t 
         iqx::down_prompt_kernel<T><<<dim3((unsigned) (kWidth / (16 * iqx::kWarps)), items), iqx::kThreads, iqx::kStageBytes, s>>>( \
             L, experts, stride, n_expert, bounds, dst, reinterpret_cast<const uint4*>(h), out);                                 \
         break;
-        GRANITE_CASE(20) GRANITE_CASE(42)
+        GRANITE_CASE(20) GRANITE_CASE(40) GRANITE_CASE(42)
 #undef GRANITE_CASE
         default: granite::log::error("granite", "inkling2 tiled_experts_prompt: down type %d", L.d_type); std::exit(1);
     }

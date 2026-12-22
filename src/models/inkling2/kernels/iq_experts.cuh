@@ -12,7 +12,8 @@
 namespace granite::models::inkling2::iqx {
 
 namespace iq = granite::kernels::iq;
-constexpr int kIq4Nl = 20;
+constexpr int kIq4Nl = 20, kNvfp4 = 40;
+constexpr size_t kNvfp4Tail = 16;   // an NVFP4 blob ends in {s_gate, s_up, s_down, 0}: fp32, on each matrix's sums
 constexpr int kGroups = kWidth / 256;   // blocks of 256 columns of a gate or up row
 
 void check(const char* what);
@@ -91,6 +92,29 @@ template <> struct Unit<iq::Q2_0> {
         a[0] = V::val(w); a[2] = V::val(w >> 2); a[1] = V::val(w >> 4); a[3] = V::val(w >> 6);
     }
     template <int S> __device__ __forceinline__ uint32_t scales() const { return sc; }
+};
+
+// Two scales a step, one per 16 columns: lanes t = 0, 1 hold the first ones' values, t = 2, 3 the second's.
+template <> struct Unit<kNvfp4> {
+    static constexpr int kBytes = 576;
+    uint4 q; uint2 sc;
+    __device__ __forceinline__ void load(const uint8_t* p, int lane) { q = iq::ld4(p + lane * 16); sc = iq::ld2(p + 512 + (lane >> 2) * 8); }
+    template <int S> __device__ __forceinline__ uint32_t word(int r) const { return S ? (r ? q.w : q.z) : (r ? q.y : q.x); }
+    // four values {0, 1, 2, 3, 4, 6, 8, 12} by their numbers in `mag`, negated where a byte of `neg` has its top bit
+    __device__ __forceinline__ static uint32_t val(uint32_t mag, uint32_t neg) {
+        const uint32_t m = mag & 0x7777u, s = iq::prmt(neg, neg, 0xba98u);
+        return (iq::prmt(0x03020100u, 0x0c080604u, m) & ~s) | (iq::prmt(0xfdfeff00u, 0xf4f8fafcu, m) & s);
+    }
+    template <int S> __device__ __forceinline__ void step(uint32_t (&a)[4]) const {
+        const uint32_t w0 = word<S>(0), w1 = word<S>(1);
+        a[0] = val(w0, w0); a[2] = val(w0 >> 16, w0 << 4); a[1] = val(w1, w1); a[3] = val(w1 >> 16, w1 << 4);
+    }
+    __device__ __forceinline__ uint32_t code(int j, int r) const { return ((r ? sc.y : sc.x) >> (8 * j)) & 255u; }
+    // of row g + 8 r's values in the j-th 16 columns: half of the E4M3 number, as the values are twice theirs
+    __device__ __forceinline__ float scale(int j, int r) const {
+        const uint32_t e = code(j, r) << 20;   // with fp32's exponent bias in place of its own; exact, subnormals too
+        return __fmul_rn(*reinterpret_cast<const float*>(&e), 0x1p119f);
+    }
 };
 
 __device__ __forceinline__ float softcap_glu(float g, float u, float cg, float cu) {
