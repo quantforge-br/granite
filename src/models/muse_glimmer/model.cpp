@@ -98,17 +98,77 @@ Fq4 MuseModel::joined(Card& c, const std::string& prefix, std::initializer_list<
     return m;
 }
 
+size_t Input::bytes(bool gguf, int64_t T, int64_t K) {
+    if (gguf) return iq_frag_bytes(T, K) + iq_rec_bytes(T, K) + iq_sums_bytes(T, K);
+    return act_frag_bytes(T, K) + act_sum_bytes(T, K) + (size_t) act_tokens(T) * 4;
+}
+Input Input::at(bool gguf, void* p, int64_t T, int64_t K) {
+    uint8_t* b = static_cast<uint8_t*>(p);
+    Input a;
+    a.gguf = gguf;
+    if (gguf) {
+        a.iq.frag = reinterpret_cast<uint32_t*>(b);
+        a.iq.rec = reinterpret_cast<uint32_t*>(b + iq_frag_bytes(T, K));
+        a.iq.sums = reinterpret_cast<int16_t*>(b + iq_frag_bytes(T, K) + iq_rec_bytes(T, K));
+    } else {
+        a.act.frag = reinterpret_cast<uint32_t*>(b);
+        a.act.sum = reinterpret_cast<float*>(b + act_frag_bytes(T, K));
+        a.act.scale = reinterpret_cast<float*>(b + act_frag_bytes(T, K) + act_sum_bytes(T, K));
+    }
+    return a;
+}
+
+void product(const Weight& w, const Input& a, int64_t T, float* y, int64_t ld, void* stream, float mult, float cap) {
+    if (!w.parts) return fq4_rows(w.fq4, a.act, T, y, ld, stream, mult, cap);
+    iq_rows(w.part, w.parts, a.iq, T, y, ld, stream, mult, cap);
+}
+
+void residual_input(float* h, const float* upd, const float* post_gain, float post_eps, const float* gain, float eps, int64_t T,
+                    int64_t E, const Input& a, void* stream, const float* edit, float edit_s) {
+    if (a.gguf) iq_residual(h, upd, post_gain, post_eps, gain, eps, T, E, a.iq, stream, edit, edit_s);
+    else residual_norm_quant(h, upd, post_gain, post_eps, gain, eps, T, E, a.act, stream, edit, edit_s);
+}
+
+// A share of the projections `parts` over one input: the release's one matrix `whole`, or a GGUF's tensors.
+Weight MuseModel::weight(Card& c, const std::string& prefix, const char* whole,
+                         std::initializer_list<std::pair<const char*, int64_t>> parts, int64_t K, core::LoadPlan& reads, int file) {
+    const std::string card = "." + std::to_string(c.index);
+    Weight w;
+    for (const auto& p : parts) w.rows += p.second;
+    if (!pack_.geo.gguf) {
+        w.fq4 = share(c, prefix + whole + card, w.rows, K, reads, file);
+        return w;
+    }
+    if (K <= 0 || K % kWGroup || K / kWGroup > kIqGroups || parts.size() > std::size(w.part))
+        throw std::runtime_error(prefix + whole + ": a width the engine does not run");
+    for (const auto& p : parts) {
+        const std::string name = prefix + p.first + card;
+        const TensorRef* t = pack_.find(name);
+        Iq& m = w.part[w.parts++];
+        m.type = t ? t->type - kTypeGguf : -1;
+        m.rows = p.second;
+        m.K = K;
+        const size_t bytes = iq_bytes(m.type, m.rows, K);
+        if (!bytes || m.rows % 16) throw std::runtime_error(name + ": no GGUF tensor of a type this engine runs");
+        m.w = static_cast<const uint8_t*>(read(c, name, t->type, bytes, {(uint64_t) K, (uint64_t) m.rows}, reads, file));
+    }
+    return w;
+}
+
 void MuseModel::trunk(Card& c, core::LoadPlan& reads, int file) {
     const Geometry& g = pack_.geo;
     const uint64_t E = (uint64_t) g.n_embd, V = (uint64_t) g.n_vocab;
     const int64_t qd = (int64_t) g.n_head / 2 * kHeadDim, hf = g.n_ff / 2;
-    const std::string card = "." + std::to_string(c.index);
     auto gain = [&](const std::string& name) {
         return static_cast<const float*>(read(c, name, kTypeF32, E * 4, {E}, reads, file));
     };
-    c.embd = static_cast<const uint8_t*>(read(c, "token_embd", kTypeRowCodes, V * E / 2, {E, V}, reads, file));
-    c.embd_scale = static_cast<const uint16_t*>(read(c, "token_embd.scale", kTypeF16, V * (E / kWGroup) * 2, {E / kWGroup, V}, reads, file));
-    c.embd_offset = static_cast<const uint16_t*>(read(c, "token_embd.offset", kTypeF16, V * (E / kWGroup) * 2, {E / kWGroup, V}, reads, file));
+    if (g.gguf) {
+        c.embd.bf16 = static_cast<const uint16_t*>(read(c, "token_embd", kTypeBf16, V * E * 2, {E, V}, reads, file));
+    } else {
+        c.embd.codes = static_cast<const uint8_t*>(read(c, "token_embd", kTypeRowCodes, V * E / 2, {E, V}, reads, file));
+        c.embd.scale = static_cast<const uint16_t*>(read(c, "token_embd.scale", kTypeF16, V * (E / kWGroup) * 2, {E / kWGroup, V}, reads, file));
+        c.embd.offset = static_cast<const uint16_t*>(read(c, "token_embd.offset", kTypeF16, V * (E / kWGroup) * 2, {E / kWGroup, V}, reads, file));
+    }
     c.layers.assign((size_t) g.n_layers, LayerWeights{});
     int n_window = 0, n_global = 0;
     for (int l = 0; l < g.n_layers; ++l) {
@@ -120,34 +180,39 @@ void MuseModel::trunk(Card& c, core::LoadPlan& reads, int file) {
         w.attn_post_norm = gain(b + "attn_post_norm");
         w.ffn_norm = gain(b + "ffn_norm");
         w.ffn_post_norm = gain(b + "ffn_post_norm");
-        w.attn_in = share(c, b + "attn_in" + card, 2 * qd + 2 * kHeadDim, g.n_embd, reads, file);
-        w.attn_out = share(c, b + "attn_out" + card, g.n_embd, qd, reads, file);
-        w.ffn_in = share(c, b + "ffn_in" + card, 2 * hf, g.n_embd, reads, file);
-        w.ffn_out = share(c, b + "ffn_out" + card, g.n_embd, hf, reads, file);
+        w.attn_in = weight(c, b, "attn_in", {{"attn_q", qd}, {"attn_gate", qd}, {"attn_k", kHeadDim}, {"attn_v", kHeadDim}},
+                           g.n_embd, reads, file);
+        w.attn_out = weight(c, b, "attn_out", {{"attn_out", g.n_embd}}, qd, reads, file);
+        w.ffn_in = weight(c, b, "ffn_in", {{"ffn_gate", hf}, {"ffn_up", hf}}, g.n_embd, reads, file);
+        w.ffn_out = weight(c, b, "ffn_out", {{"ffn_down", g.n_embd}}, hf, reads, file);
     }
     c.output_norm = gain("output_norm");
-    c.head = share(c, "output" + card, g.n_vocab / 2, g.n_embd, reads, file);
+    c.head = weight(c, "", "output", {{"output", g.n_vocab / 2}}, g.n_embd, reads, file);
 }
 
 // The other card's shares of the layers card `c` runs whole, copied from that card once the pack's reads placed them.
 void MuseModel::stage(Card& c, const Card& other, core::LoadPlan& reads) {
     check(cudaSetDevice(c.id));
-    auto copy = [&](const uint32_t* from, uint64_t bytes) {
+    auto copy = [&](const void* from, uint64_t bytes) {
         void* p = c.alloc(bytes);
         core::LoadItem it;
-        it.from = reinterpret_cast<const uint8_t*>(from);
+        it.from = static_cast<const uint8_t*>(from);
         it.from_device = other.id;
         it.bytes = bytes;
         it.dev = p;
         it.device = c.id;
         reads.add(it);
         c.bytes += bytes;
-        return static_cast<const uint32_t*>(p);
+        return p;
     };
-    auto share = [&](const Fq4& m) {
-        Fq4 x = m;
-        x.w = copy(m.w, (uint64_t) m.rows * (uint64_t) m.K / 2);
-        x.s = copy(m.s, (uint64_t) m.rows * (uint64_t) (m.K / kWGroup) * 4);
+    auto share = [&](const Weight& w) {
+        Weight x = w;
+        for (int i = 0; i < w.parts; ++i)
+            x.part[i].w = static_cast<const uint8_t*>(copy(w.part[i].w, iq_bytes(w.part[i].type, w.part[i].rows, w.part[i].K)));
+        if (w.parts) return x;
+        const Fq4& m = w.fq4;
+        x.fq4.w = static_cast<const uint32_t*>(copy(m.w, (uint64_t) m.rows * (uint64_t) m.K / 2));
+        x.fq4.s = static_cast<const uint32_t*>(copy(m.s, (uint64_t) m.rows * (uint64_t) (m.K / kWGroup) * 4));
         return x;
     };
     c.whole.assign((size_t) (c.last - c.first), LayerWeights{});
@@ -266,13 +331,13 @@ uint64_t MuseModel::session_bytes(const Card& c) const {
     const uint64_t proj = 2 * qd + 2 * kHeadDim;
     // a chunk's rows: the residual, the update and both receive buffers, the projections, the heads, the activations, the
     // rows the drafter reads of the second card's stage
-    const uint64_t rows = (4 * E + proj + 3 * qd + 3 * hf) * 4 + (E + qd + hf) * 9 / 8 + (uint64_t) early_taps() * E * 4;
+    const uint64_t rows = (4 * E + proj + 3 * qd + 3 * hf) * 4 + (E + qd + hf) * (g.gguf ? 19 : 18) / 16 + (uint64_t) early_taps() * E * 4;
     // the card's head of every layer, and the other card's of its stage's layers
     const uint64_t ring = 2 * (uint64_t) ring_cap(g.window) * kHeadDim * 2;
     return rows * kChunk + (uint64_t) (g.window_layers() + c.windows) * ring +
            (lossy_ ? basin_bytes(basin())
-                   : (uint64_t) (g.global_layers() + (far_copy_ ? 0 : c.globals)) * kKvCell * (uint64_t) ctx_ +
-                         (far_copy_ ? BasinStage::bytes(4) : 0)) +
+                   : (uint64_t) (g.global_layers() + (far_copy_ ? 0 : c.globals)) * (uint64_t) kv_cell(g.kv_bits) * (uint64_t) ctx_ +
+                         (far_copy_ ? BasinStage::bytes(g.kv_bits) : 0)) +
            (uint64_t) kRows * (uint64_t) g.n_vocab * 4 * 2 +
            (uint64_t) kRows * 64 * 64 * 8;   // a window's candidate lists: at most 64 a row of 64 entries
 }
@@ -298,6 +363,9 @@ model::Result MuseModel::plan(const model::LoadRequest& req, core::LoadPlan& rea
     ctx_ = req.max_context > 0 ? req.max_context : 32768;
     far_copy_ = req.kv == "basinkv";
     lossy_ = req.kv == "basinkv-lossy";
+    if (lossy_ && g.kv_bits != 4)
+        return {model::Status::Error, "muse_glimmer: --kv basinkv-lossy takes a cache of 4 bits, and this pack's has " +
+                                      std::to_string(g.kv_bits) + "; --kv basinkv moves cells to host memory exactly"};
     if (ctx_ > g.context_length) return {model::Status::Error, "muse_glimmer: the context exceeds the model's limit"};
     check(cudaGetDevice(&cards[0].id));
     cards[1].id = req.peer_devices[0];
@@ -369,7 +437,7 @@ model::Result MuseModel::plan(const model::LoadRequest& req, core::LoadPlan& rea
         if (!encoder.stage(projector, g.n_embd, g.rms_eps, req.diag_dump, err))
             return {model::Status::Error, "muse_glimmer: --vision: " + (req.mmproj.empty() ? path : req.mmproj) + ": " + err};
         // what the region costs the context: the first card's cells of a position, its global layers' and its stage's
-        const uint64_t cell = (uint64_t) (g.global_layers() + cards[0].globals) * kKvCell;
+        const uint64_t cell = (uint64_t) (g.global_layers() + cards[0].globals) * (uint64_t) kv_cell(g.kv_bits);
         log::info("granite muse_glimmer", "image encoder: %llu MiB staged in page-locked RAM, %llu MiB of the first card kept "
                   "for a picture (the cells of %llu positions)", (unsigned long long) (encoder.weights_bytes() / MiB),
                   (unsigned long long) (encoder.region_bytes() / MiB), (unsigned long long) (encoder.region_bytes() / cell));

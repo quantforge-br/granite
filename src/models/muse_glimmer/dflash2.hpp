@@ -128,14 +128,15 @@ private:
     uint32_t* bf_ = nullptr;      ///< bf16_rows' scratch: a projection's rows rounded once
     float *qkv_ = nullptr;        ///< the block's rows of a layer's queries, keys and values [block][q | k | v]
     float *qr_ = nullptr, *attn_ = nullptr, *att_scr_ = nullptr, *gu_ = nullptr;
-    Act act_e_, act_o_, act_h_, act_head_;   ///< act_e_ in one piece (mlp_bytes_): it crosses to the second card
+    Act act_e_, act_o_, act_h_;   ///< act_e_ in one piece (mlp_bytes_): it crosses to the second card
+    Input act_head_;              ///< the model's head reads it
     // the drafts
     float *logits_ = nullptr, *lp_ = nullptr, *selh_ = nullptr, *conf_ = nullptr;
     // the second card's half of the head: the first's input of it (head_bytes_ in one piece on both), its logits
     // [block - 1][its half] and its chunks' scratch; what the cards wait for of each other
     cudaStream_t peer_ = nullptr;
     size_t head_bytes_ = 0, mlp_bytes_ = 0;
-    Act act_peer_;
+    Input act_peer_;
     // the second card's part of an MLP: its input, the part's gate and up rows, their product's rows and its output
     Act act_e_peer_, act_h1_;
     float *gu1_ = nullptr, *out1_ = nullptr;

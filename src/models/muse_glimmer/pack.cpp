@@ -49,6 +49,15 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     g.output_mult = (float) num("output_multiplier");
     g.softcap = (float) num("final_logit_softcapping");
     const int weight_group = (int) num("quant.weight_group"), kv_group = (int) num("quant.kv_group");
+    if (const Json* f = kv->get("muse_glimmer.quant.weight_format")) {
+        g.gguf = f->is_string() && f->s == "gguf";
+        if (!g.gguf) {
+            err = path + ": weights of a format this engine does not run";
+            return false;
+        }
+        const double bits = num("quant.kv_bits");
+        g.kv_bits = bits == 4 ? 4 : bits == 8 ? 8 : 0;
+    }
     const Json* pattern = k("attention.sliding_window_pattern");
     if (!missing.empty()) {
         err = path + ": meta.gguf_kv lacks " + missing;
@@ -63,7 +72,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     if (g.n_layers < 1 || g.n_layers > 64 || g.head_dim != kHeadDim || g.n_kv != 2 || g.n_head < 2 || g.n_head % 2 ||
         g.n_embd <= 0 || g.n_embd % kWGroup || g.n_embd > 16384 || g.n_ff <= 0 || g.n_ff % (2 * kWGroup) || g.n_ff > 65536 ||
         (g.n_head / 2 * kHeadDim) % kWGroup || g.n_vocab <= 0 || g.n_vocab % 32 || weight_group != kWGroup ||
-        kv_group != kKvGroup || g.window < 1 || g.window > 8192 || g.window_layers() == 0 || g.global_layers() == 0 ||
+        kv_group != kKvGroup || g.kv_bits == 0 || g.window < 1 || g.window > 8192 || g.window_layers() == 0 || g.global_layers() == 0 ||
         g.context_length < 1 || g.context_length > 1048576 || !(g.rms_eps > 0) || !(g.post_eps > 0) || !(g.qk_scale > 0) ||
         !(g.rope_base > 1) || !(g.output_mult > 0) || !(g.softcap > 0)) {
         err = path + ": a Muse Glimmer geometry this engine does not run";

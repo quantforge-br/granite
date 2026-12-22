@@ -66,7 +66,7 @@ constexpr int kStamps = 2048, kDecodeEvery = 200, kChunkEvery = 16;
 // shorter than kStagesFrom rows is sooner read in tensor parallel than through a pipeline it barely fills.
 constexpr int kPiece = 512, kStagesFrom = 3 * kPiece;
 constexpr int kBasinFormat = 565;  // the same with --kv basinkv-lossy: a layer's cells of a card's head, layer by layer
-constexpr int kCellFormat = 560;   // a parked conversation's cells: a card's kKvCell bytes a global layer, by position
+constexpr int kCellFormat = 560;   // a parked conversation's cells: a card's cell a global layer, by position
 
 // A card's side of the conversation: its buffers and its head of the attention's state.
 struct Lane {
@@ -74,13 +74,13 @@ struct Lane {
     cudaStream_t st = nullptr;
     float *h = nullptr, *upd = nullptr, *proj = nullptr, *q = nullptr, *att = nullptr, *og = nullptr, *gu = nullptr;
     float *hh = nullptr, *logits = nullptr, *inv_freq = nullptr, *part = nullptr;
-    Act act_e, act_o, act_d;   // the inputs of the projections that read the residual, the heads and the hidden rows
+    Input act_e, act_o, act_d;   // the inputs of the projections that read the residual, the heads and the hidden rows
     float* recv[2] = {};       // the other card's parts, by the exchange's parity
     int32_t* tokens = nullptr;
     uint16_t* ring = nullptr;  // [window layers][key, value][cap][128]
-    uint8_t* cells = nullptr;  // [positions][global layers][kKvCell]
+    uint8_t* cells = nullptr;  // [positions][global layers][cell]
     // the other card's head of the layers of this card's stage: [its window layers][key, value][cap][128] and
-    // [positions][its global layers][kKvCell]
+    // [positions][its global layers][cell]
     uint16_t* ring2 = nullptr;
     uint8_t* cells2 = nullptr;
     int32_t* tree = nullptr;     // a tree window's rows: [kRows][kTreeSlots], then their depths [kRows]
@@ -89,7 +89,7 @@ struct Lane {
     std::vector<float*> early;   // the rows the drafter reads of the second card's stage, a layer each
     unsigned exchanges = 0;
     // --kv basinkv: `cells2` is not there; the other head's cells of the stage's layers are here, mapped host memory,
-    // [its global layers][far_ctx][kKvCell].
+    // [its global layers][far_ctx][cell].
     uint8_t* far2 = nullptr;
     BasinStage stage;            // with either of the two, what a prompt's segments go through
     // --kv basinkv-lossy: the global layers' cells of the card's head. Neither `cells` nor `cells2` is there: the other
@@ -107,6 +107,7 @@ class Session final : public model::ModelSession {
     const int E, nh, qd, hf, V;
     const int64_t cap, slack;
     size_t ring_bytes, cell_stride;
+    const size_t cell;    // a global layer's bytes of a position on a card
     size_t layer_ring;    // a window layer's bytes of a ring
     int64_t copied = 0;   // each card's cells of the other head hold the positions below this
     float *logits = nullptr, *bias = nullptr, *mask = nullptr, *lp = nullptr;
@@ -153,23 +154,23 @@ class Session final : public model::ModelSession {
         return {k, k + (size_t) cap * kHeadDim, cap};
     }
     CellCache cells(const Lane& l, int state) const {
-        if (!m.lossy_) return {l.cells + (size_t) state * kKvCell, (int64_t) cell_stride};
+        if (!m.lossy_) return {l.cells + (size_t) state * cell, (int64_t) cell_stride, nullptr, 0, g.kv_bits};
         CellCache c = l.basin.resident(state);
         c.host = l.basin.host_layer(state);
         c.resident = l.basin.hot_cells();
         return c;
     }
     // Layer j of the stage's global ones in the pinned copy of the other card's head.
-    uint8_t* far_layer(const Lane& l, int j) const { return l.far2 + (size_t) j * (size_t) far_ctx * kKvCell; }
+    uint8_t* far_layer(const Lane& l, int j) const { return l.far2 + (size_t) j * (size_t) far_ctx * cell; }
     // The other card's head of a layer of the card's stage.
     WindowCache ring2(const Lane& l, int state) const {
         uint16_t* k = l.ring2 + (size_t) (state - l.c->window_first) * 2 * (size_t) cap * kHeadDim;
         return {k, k + (size_t) cap * kHeadDim, cap};
     }
     CellCache cells2(const Lane& l, int state) const {
-        if (l.far2) return {nullptr, kKvCell, far_layer(l, state - l.c->global_first), 0};
+        if (l.far2) return {nullptr, (int64_t) cell, far_layer(l, state - l.c->global_first), 0, g.kv_bits};
         if (m.lossy_) return {nullptr, kKvCell, lanes[1 - l.c->index].basin.host_layer(state), 0};
-        return {l.cells2 + (size_t) (state - l.c->global_first) * kKvCell, (int64_t) l.c->globals * kKvCell};
+        return {l.cells2 + (size_t) (state - l.c->global_first) * cell, (int64_t) (l.c->globals * cell), nullptr, 0, g.kv_bits};
     }
     // y's `count` floats summed with the other card's part of them, on both cards, each part rounded to FP16 before the
     // sum, so half the bytes cross the link.
@@ -205,7 +206,7 @@ class Session final : public model::ModelSession {
     // cells, which take the rows' own first), and their part of the residual's update goes to `out`.
     void attend(Lane& l, const LayerWeights& w, const WindowCache* r, const CellCache* c, int n, int64_t pos, float* out) {
         const int64_t ld = w.attn_in.rows;
-        fq4_rows(w.attn_in, l.act_e, n, l.proj, 0, l.st);
+        product(w.attn_in, l.act_e, n, l.proj, 0, l.st);
         mark(l, kAttnIn);
         const int32_t* tree = tree_rows ? l.tree : nullptr;
         attn_prepare(l.proj, ld, n, nh, pos, g.rms_eps, g.qk_scale, r ? l.inv_freq : nullptr, l.q, r, c, l.st, tree);
@@ -213,16 +214,18 @@ class Session final : public model::ModelSession {
         else if (c->host) paged_attn(l, w.state, *c, n, pos, tree);
         else cell_attn(l.q, *c, nh, pos, n, l.part, l.att, l.st, tree);
         mark(l, kAttend);
-        gate_quant(l.att, l.proj + qd, ld, n, qd, l.og, l.act_o, l.st);
-        fq4_rows(w.attn_out, l.act_o, n, out, 0, l.st);
+        if (g.gguf) iq_gate(l.att, l.proj + qd, ld, n, qd, l.act_o.iq, l.st);
+        else gate_quant(l.att, l.proj + qd, ld, n, qd, l.og, l.act_o.act, l.st);
+        product(w.attn_out, l.act_o, n, out, 0, l.st);
         mark(l, kAttnOut);
     }
     // A share's hidden rows of a layer's MLP over l.act_e, and their part of the update.
     void hidden(Lane& l, const LayerWeights& w, int n, float* out) {
-        fq4_rows(w.ffn_in, l.act_e, n, l.gu, 0, l.st);
-        swiglu_quant(l.gu, w.ffn_in.rows, n, hf, l.hh, l.act_d, l.st);
+        product(w.ffn_in, l.act_e, n, l.gu, 0, l.st);
+        if (g.gguf) iq_swiglu(l.gu, w.ffn_in.rows, n, hf, l.act_d.iq, l.st);
+        else swiglu_quant(l.gu, w.ffn_in.rows, n, hf, l.hh, l.act_d.act, l.st);
         mark(l, kFfnIn);
-        fq4_rows(w.ffn_out, l.act_d, n, out, 0, l.st);
+        product(w.ffn_out, l.act_d, n, out, 0, l.st);
         mark(l, kFfnOut);
     }
     // The norm a layer's MLP ends on: the next layer's read of the residual, or the head's.
@@ -240,7 +243,7 @@ class Session final : public model::ModelSession {
             attend(l, w, nullptr, &c, n, at, l.upd);
         }
         exchange(l, l.upd, (int64_t) n * E);
-        residual_norm_quant(l.h, l.upd, w.attn_post_norm, g.post_eps, w.ffn_norm, g.rms_eps, n, E, l.act_e, l.st,
+        residual_input(l.h, l.upd, w.attn_post_norm, g.post_eps, w.ffn_norm, g.rms_eps, n, E, l.act_e, l.st,
                             w.edit_attn, w.edit_attn_s);
         mark(l, kNorm);
     }
@@ -249,7 +252,7 @@ class Session final : public model::ModelSession {
         const LayerWeights& w = l.c->layers[(size_t) k];
         hidden(l, w, n, l.upd);
         exchange(l, l.upd, (int64_t) n * E);
-        residual_norm_quant(l.h, l.upd, w.ffn_post_norm, g.post_eps, next_norm(l, k), g.rms_eps, n, E, l.act_e, l.st,
+        residual_input(l.h, l.upd, w.ffn_post_norm, g.post_eps, next_norm(l, k), g.rms_eps, n, E, l.act_e, l.st,
                             w.edit_mlp, w.edit_mlp_s);
         mark(l, kNorm);
     }
@@ -287,13 +290,13 @@ class Session final : public model::ModelSession {
             far_ahead = false;
         }
         bk::pair_sum_half_local(l.upd, l.recv[0], (int64_t) n * E, l.st);
-        residual_norm_quant(l.h, l.upd, w.attn_post_norm, g.post_eps, w.ffn_norm, g.rms_eps, n, E, l.act_e, l.st,
+        residual_input(l.h, l.upd, w.attn_post_norm, g.post_eps, w.ffn_norm, g.rms_eps, n, E, l.act_e, l.st,
                             w.edit_attn, w.edit_attn_s);
         mark(l, kNorm);
         hidden(l, w, n, l.upd);
         hidden(l, o, n, l.recv[0]);
         bk::pair_sum_half_local(l.upd, l.recv[0], (int64_t) n * E, l.st);
-        residual_norm_quant(l.h, l.upd, w.ffn_post_norm, g.post_eps, next_norm(l, k), g.rms_eps, n, E, l.act_e, l.st,
+        residual_input(l.h, l.upd, w.ffn_post_norm, g.post_eps, next_norm(l, k), g.rms_eps, n, E, l.act_e, l.st,
                             w.edit_mlp, w.edit_mlp_s);
         mark(l, kNorm);
     }
@@ -307,8 +310,8 @@ class Session final : public model::ModelSession {
         check(cudaSetDevice(c.id));
         mark(l, -1);
         check(cudaMemcpyAsync(l.tokens, ids, (size_t) n * 4, cudaMemcpyHostToDevice, l.st));
-        embed_rows(c.embd, c.embd_scale, c.embd_offset, l.tokens, n, E, g.rms_eps, l.h, l.st);
-        residual_norm_quant(l.h, nullptr, nullptr, 0.f, c.layers[0].attn_norm, g.rms_eps, n, E, l.act_e, l.st);
+        c.embd.rows(l.tokens, n, E, g.rms_eps, l.h, l.st);
+        residual_input(l.h, nullptr, nullptr, 0.f, c.layers[0].attn_norm, g.rms_eps, n, E, l.act_e, l.st);
         mark(l, kEmbed);
         size_t kept = 0;
         for (int k = c.first; k < c.last; ++k) {
@@ -340,7 +343,7 @@ class Session final : public model::ModelSession {
                     tap_rows(slot, k + 1 < c.first ? l.early[kept++] : l.h + (size_t) first * E, pos + first, n - first);
         }
         check(cudaEventRecord(c.ready, l.st));
-        residual_norm_quant(l.h, nullptr, nullptr, 0.f, c.layers[(size_t) c.first].attn_norm, g.rms_eps, n, E, l.act_e, l.st);
+        residual_input(l.h, nullptr, nullptr, 0.f, c.layers[(size_t) c.first].attn_norm, g.rms_eps, n, E, l.act_e, l.st);
         mark(l, kNorm);
         for (int k = c.first; k < c.last; ++k) {
             whole_layer(l, k, n, pos);
@@ -361,11 +364,11 @@ class Session final : public model::ModelSession {
                 if (l.far2) {
                     for (int j = 0; j < l.c->globals; ++j)
                         cells_copy(cells(own, l.c->global_first + j).cells + (size_t) copied * cell_stride, (int64_t) cell_stride,
-                                   far_layer(l, j) + (size_t) copied * kKvCell, kKvCell, kKvCell, p - copied, own.st);
+                                   far_layer(l, j) + (size_t) copied * cell, (int64_t) cell, (int64_t) cell, p - copied, own.st);
                     continue;
                 }
-                const size_t stride = (size_t) l.c->globals * kKvCell;
-                cells_copy(own.cells + (size_t) copied * cell_stride + (size_t) l.c->global_first * kKvCell, (int64_t) cell_stride,
+                const size_t stride = (size_t) l.c->globals * cell;
+                cells_copy(own.cells + (size_t) copied * cell_stride + (size_t) l.c->global_first * cell, (int64_t) cell_stride,
                            l.cells2 + (size_t) copied * stride, (int64_t) stride, (int64_t) stride, p - copied, own.st);
             }
         each([&](Lane& l) { check(cudaStreamSynchronize(l.st)); });
@@ -380,9 +383,9 @@ class Session final : public model::ModelSession {
             check(cudaMemcpyPeerAsync(reinterpret_cast<uint8_t*>(own.ring) + l.c->window_first * layer_ring, own.c->id, l.ring2,
                                       l.c->id, l.c->windows * layer_ring, l.st));
             if (m.lossy_ || l.far2) continue;
-            const size_t stride = (size_t) l.c->globals * kKvCell;
+            const size_t stride = (size_t) l.c->globals * cell;
             cells_copy(l.cells2 + (size_t) from * stride, (int64_t) stride,
-                       own.cells + (size_t) from * cell_stride + (size_t) l.c->global_first * kKvCell, (int64_t) cell_stride,
+                       own.cells + (size_t) from * cell_stride + (size_t) l.c->global_first * cell, (int64_t) cell_stride,
                        (int64_t) stride, to - from, l.st);
         }
         each([&](Lane& l) { check(cudaStreamSynchronize(l.st)); });
@@ -390,8 +393,8 @@ class Session final : public model::ModelSession {
             each([&](Lane& own) {
                 const Lane& l = lanes[1 - own.c->index];
                 for (int j = 0; j < l.c->globals; ++j)
-                    cells_copy(far_layer(l, j) + (size_t) from * kKvCell, kKvCell,
-                               cells(own, l.c->global_first + j).cells + (size_t) from * cell_stride, (int64_t) cell_stride, kKvCell,
+                    cells_copy(far_layer(l, j) + (size_t) from * cell, (int64_t) cell,
+                               cells(own, l.c->global_first + j).cells + (size_t) from * cell_stride, (int64_t) cell_stride, (int64_t) cell,
                                to - from, own.st);
                 check(cudaStreamSynchronize(own.st));
             });
@@ -470,8 +473,8 @@ class Session final : public model::ModelSession {
             check(cudaMemcpyAsync(l.tokens, ids, (size_t) n * 4, cudaMemcpyHostToDevice, l.st));
             if (tree_rows) check(cudaMemcpyAsync(l.tree, tree_h.data(), tree_h.size() * 4, cudaMemcpyHostToDevice, l.st));
             if (image) check(cudaMemcpyAsync(l.h, image, (size_t) n * E * 4, cudaMemcpyHostToDevice, l.st));
-            else embed_rows(c.embd, c.embd_scale, c.embd_offset, l.tokens, n, E, g.rms_eps, l.h, l.st);
-            residual_norm_quant(l.h, nullptr, nullptr, 0.f, c.layers[0].attn_norm, g.rms_eps, n, E, l.act_e, l.st);
+            else c.embd.rows(l.tokens, n, E, g.rms_eps, l.h, l.st);
+            residual_input(l.h, nullptr, nullptr, 0.f, c.layers[0].attn_norm, g.rms_eps, n, E, l.act_e, l.st);
             mark(l, kEmbed);
         });
         for (int k = 0; k < g.n_layers; ++k) {
@@ -488,7 +491,7 @@ class Session final : public model::ModelSession {
             list_len = lists ? bk::sampler_part_entries(*lists, V) : 0;
             const size_t entry = (size_t) list_len * 8;   // a list's bytes
             each([&](Lane& l) {
-                fq4_rows(l.c->head, l.act_e, n, l.logits, l.c->index ? half : V, l.st, g.output_mult, g.softcap);
+                product(l.c->head, l.act_e, n, l.logits, l.c->index ? half : V, l.st, g.output_mult, g.softcap);
                 if (lists) {
                     if (l.c->index) bk::sample_part(l.logits, (size_t) half, n, V - (int) half, (int) half, V, *lists, l.lists, own, 0, l.st);
                     else bk::sample_part(l.logits, (size_t) V, n, (int) half, 0, V, *lists, l.lists, row_lists, 0, l.st);
@@ -662,7 +665,8 @@ class Session final : public model::ModelSession {
                                          std::to_string(d - seen[0].begin()) + " before position " + std::to_string(at));
         };
         same("residual rows", lanes[0].h, lanes[1].h, (size_t) n * E * 4);
-        same("head input scales", lanes[0].act_e.scale, lanes[1].act_e.scale, (size_t) n * 4);
+        if (g.gguf) same("head input scales", lanes[0].act_e.iq.rec, lanes[1].act_e.iq.rec, iq_rec_bytes(n, E));
+        else same("head input scales", lanes[0].act_e.act.scale, lanes[1].act_e.act.scale, (size_t) n * 4);
     }
     // Whether the rings still hold the window of position p.
     bool held(int64_t p) const { return p >= std::max<int64_t>(0, hw - slack); }
@@ -682,10 +686,10 @@ class Session final : public model::ModelSession {
 public:
     explicit Session(MuseModel& model)
         : m(model), g(m.pack_.geo), a(lanes[0]), st(m.cards[0].stream), E(g.n_embd), nh(g.n_head / 2), qd(nh * kHeadDim),
-          hf(g.n_ff / 2), V(g.n_vocab), cap(ring_cap(g.window)), slack(cap - g.window) {
+          hf(g.n_ff / 2), V(g.n_vocab), cap(ring_cap(g.window)), slack(cap - g.window), cell((size_t) kv_cell(g.kv_bits)) {
         layer_ring = 2 * (size_t) cap * kHeadDim * 2;
         ring_bytes = (size_t) g.window_layers() * layer_ring;
-        cell_stride = (size_t) g.global_layers() * kKvCell;
+        cell_stride = (size_t) g.global_layers() * cell;
         const int devices[2] = {m.cards[0].id, m.cards[1].id};
         std::string err;
         if (!words.init(devices, err)) throw std::runtime_error(err);
@@ -700,13 +704,7 @@ public:
         each([&](Lane& l) {
             Card& c = *l.c;
             auto rows = [&](int64_t width) { return static_cast<float*>(c.alloc((size_t) kChunk * (size_t) width * 4)); };
-            auto act = [&](int64_t K) {
-                Act x;
-                x.frag = static_cast<uint32_t*>(c.alloc(act_frag_bytes(kChunk, K)));
-                x.sum = static_cast<float*>(c.alloc(act_sum_bytes(kChunk, K)));
-                x.scale = static_cast<float*>(c.alloc((size_t) kChunk * 4));
-                return x;
-            };
+            auto act = [&](int64_t K) { return Input::at(g.gguf, c.alloc(Input::bytes(g.gguf, kChunk, K)), kChunk, K); };
             l.h = rows(E);
             l.upd = rows(E);
             l.proj = rows(2 * qd + 2 * kHeadDim);
@@ -728,7 +726,7 @@ public:
             } else {
                 l.cells = static_cast<uint8_t*>(c.alloc(cell_stride * (size_t) m.ctx_));
                 if (m.far_copy_) make_far(l);
-                else l.cells2 = static_cast<uint8_t*>(c.alloc((size_t) c.globals * kKvCell * (size_t) m.ctx_));
+                else l.cells2 = static_cast<uint8_t*>(c.alloc((size_t) c.globals * cell * (size_t) m.ctx_));
             }
             for (int j = 0; j < m.early_taps(); ++j) l.early.push_back(rows(E));
             l.inv_freq = static_cast<float*>(c.alloc(sizeof inv));
@@ -777,7 +775,8 @@ public:
     }
     void make_stage(Lane& l) {
         BasinStage& s = l.stage;
-        for (uint8_t*& x : s.buffer) x = static_cast<uint8_t*>(l.c->alloc((size_t) BasinStage::kTiles * kBasinTileBytes));
+        s.bits = g.kv_bits;
+        for (uint8_t*& x : s.buffer) x = static_cast<uint8_t*>(l.c->alloc((size_t) BasinStage::kTiles * (size_t) BasinStage::tile_bytes(g.kv_bits)));
         s.sums = static_cast<float*>(l.c->alloc(basin_sums_floats() * 4));
         cudaStream_t copies = nullptr;
         check(cudaStreamCreateWithFlags(&copies, cudaStreamNonBlocking));
@@ -788,7 +787,7 @@ public:
     // --kv basinkv: the pinned copy of the other card's head for this card's stage.
     void make_far(Lane& l) {
         far_ctx = (m.ctx_ + kBasinTile - 1) / kBasinTile * kBasinTile;
-        const size_t bytes = (size_t) l.c->globals * (size_t) far_ctx * kKvCell;
+        const size_t bytes = (size_t) l.c->globals * (size_t) far_ctx * cell;
         l.far2 = pin(*l.c, bytes);
         make_stage(l);
         log::info("granite muse_glimmer", "BasinKV CUDA%d: the other card's head of %d layers, %zu MiB, in pinned RAM", l.c->id,

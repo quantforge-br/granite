@@ -23,11 +23,43 @@ namespace granite::models::muse_glimmer {
 /// attends.
 constexpr int64_t ring_cap(int window) { return window + kChunk; }
 
+/// A projection's share on a card: the INT4 release's codes, or up to four of a GGUF's tensors over the same input, their
+/// rows one after the other, each of its own type.
+struct Weight {
+    Fq4 fq4;
+    Iq part[4];
+    int parts = 0;   ///< 0: fq4
+    int64_t rows = 0;
+};
+/// A product's input, rounded as its weights read it.
+struct Input {
+    Act act;
+    IqAct iq;
+    bool gguf = false;
+    /// The bytes of T rows of K values, whole in one piece of memory, and that piece laid out.
+    static size_t bytes(bool gguf, int64_t T, int64_t K);
+    static Input at(bool gguf, void* p, int64_t T, int64_t K);
+    void* data() const { return gguf ? static_cast<void*>(iq.frag) : static_cast<void*>(act.frag); }
+};
+void product(const Weight& w, const Input& a, int64_t T, float* y, int64_t ld, void* stream, float mult = 1.0f, float cap = 0.0f);
+void residual_input(float* h, const float* upd, const float* post_gain, float post_eps, const float* gain, float eps, int64_t T,
+                    int64_t E, const Input& a, void* stream, const float* edit = nullptr, float edit_s = 0);
+
+/// The embedding: the release's 4-bit rows, or BF16 ones.
+struct Embedding {
+    const uint8_t* codes = nullptr;
+    const uint16_t *scale = nullptr, *offset = nullptr, *bf16 = nullptr;
+    void rows(const int32_t* tokens, int64_t T, int64_t E, float eps, float* h, void* stream, bool norm = true) const {
+        if (bf16) embed_bf16(bf16, tokens, T, E, eps, h, stream, norm);
+        else embed_rows(codes, scale, offset, tokens, T, E, eps, h, stream, norm);
+    }
+};
+
 /// A layer on a card. The input projection's rows are the card's query heads, their gates, its key head and its value
 /// head; the output projection's columns the same heads. The MLP's first projection is the card's gate rows then its up
 /// rows; its second the columns of the same hidden rows. The norms are the gains the model applies.
 struct LayerWeights {
-    Fq4 attn_in, attn_out, ffn_in, ffn_out;
+    Weight attn_in, attn_out, ffn_in, ffn_out;
     const float *attn_norm = nullptr, *attn_post_norm = nullptr, *ffn_norm = nullptr, *ffn_post_norm = nullptr;
     const float *edit_attn = nullptr, *edit_mlp = nullptr;
     float edit_attn_s = 0, edit_mlp_s = 0;
@@ -81,8 +113,7 @@ public:
         std::vector<void*> allocations;
         float* edit = nullptr;
         uint64_t bytes = 0;
-        const uint8_t* embd = nullptr;          ///< the embedding's codes [n_vocab][n_embd / 2]
-        const uint16_t *embd_scale = nullptr, *embd_offset = nullptr;
+        Embedding embd;
         std::vector<LayerWeights> layers;
         /// The card's stage of a long prompt: the layers [first, last) it runs whole, with the other card's shares of
         /// their projections (`whole`, by layer - first). Of those layers, the window layers' first state and their
@@ -90,7 +121,7 @@ public:
         int first = 0, last = 0;
         std::vector<LayerWeights> whole;
         int window_first = 0, windows = 0, global_first = 0, globals = 0;
-        Fq4 head;                               ///< the card's half of the vocabulary's rows
+        Weight head;                             ///< the card's half of the vocabulary's rows
         const float* output_norm = nullptr;
         void* alloc(size_t n);
         ~Card();
@@ -128,6 +159,8 @@ private:
     Fq4 share(Card& c, const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file);
     Fq4 joined(Card& c, const std::string& prefix, std::initializer_list<std::pair<const char*, int64_t>> parts, int64_t K,
                core::LoadPlan& reads, int file);
+    Weight weight(Card& c, const std::string& prefix, const char* whole, std::initializer_list<std::pair<const char*, int64_t>> parts,
+                  int64_t K, core::LoadPlan& reads, int file);
     void trunk(Card& c, core::LoadPlan& reads, int file);
     void stage(Card& c, const Card& other, core::LoadPlan& reads);
     void drafter(core::LoadPlan& reads, int file);

@@ -78,6 +78,7 @@ public:
         Pack p;
         std::string err;
         const int block = !o.model.empty() && open_pack(o.model, p, err) ? p.geo.draft.block : 0;
+        if (p.geo.gguf) o.community_quant.clear();   // the pack's name has its type, or nothing does
         if (!o.spec_given) o.spec = block;
         if (o.spec >= 2 && block == 0) {
             granite::log::error("granite muse_glimmer", "--spec %d: the pack has no drafter", o.spec);
