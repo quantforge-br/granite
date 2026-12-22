@@ -18,11 +18,12 @@
 
 namespace granite::kernels::iq {
 
-enum : int { Q8_0 = 8, Q2_K = 10, Q3_K = 11, Q4_K = 12, IQ2_XXS = 16, IQ2_XS = 17, IQ3_XXS = 18, IQ1_S = 19, IQ3_S = 21,
+enum : int { Q8_0 = 8, Q2_K = 10, Q3_K = 11, Q4_K = 12, Q5_K = 13, Q6_K = 14, IQ2_XXS = 16, IQ2_XS = 17, IQ3_XXS = 18, IQ1_S = 19, IQ3_S = 21,
              IQ2_S = 22, IQ4_XS = 23, IQ1_M = 29, Q2_0 = 42 };
 
 __host__ __device__ constexpr int block_bytes(int ty) {
-    return ty == Q8_0 ? 272 : ty == Q2_K ? 84 : ty == Q3_K ? 110 : ty == Q4_K ? 144 : ty == IQ2_XXS ? 66 : ty == IQ2_XS ? 74 :
+    return ty == Q8_0 ? 272 : ty == Q2_K ? 84 : ty == Q3_K ? 110 : ty == Q4_K ? 144 : ty == Q5_K ? 176 : ty == Q6_K ? 210 :
+           ty == IQ2_XXS ? 66 : ty == IQ2_XS ? 74 :
            ty == IQ3_XXS ? 98 : ty == IQ1_S ? 50 : ty == IQ3_S ? 110 : ty == IQ2_S ? 82 : ty == IQ4_XS ? 136 : ty == IQ1_M ? 56 :
            ty == Q2_0 ? 72 : 0;
 }
@@ -376,6 +377,59 @@ template <> struct Iq<Q4_K> {
         const int i = j >> 1, b = 8 * (i & 3);
         return (int) (i < 4 ? (s.y >> b) & 63u : ((s.z >> (b + 4)) & 15u) | ((s.y >> (b + 6)) & 3u) << 4);
     }
+};
+
+// Q4_K with a fifth bit: a plane of the lanes' high bits, a byte a row and step
+template <> struct Iq<Q5_K> {
+    static constexpr int kHalves = 1, kFlush = 8; static constexpr bool kMins = true;
+    uint4 q0, q1, q2, q3, h, s0, s1; float d[2], dm[2];
+    __device__ __forceinline__ void load(const uint8_t* p, int lane) {
+        q0 = ld4(p + lane * 16); q1 = ld4(p + 512 + lane * 16); q2 = ld4(p + 1024 + lane * 16); q3 = ld4(p + 1536 + lane * 16);
+        h = ld4(p + 2048 + lane * 16); s0 = ld4(p + 5 * 512 + (lane >> 2) * 16); s1 = ld4(p + 2688 + (lane >> 2) * 16);
+    }
+    __device__ __forceinline__ void open(int) {
+        d[0] = h2f(s0.w & 0xffffu); dm[0] = h2f(s0.w >> 16); d[1] = h2f(s1.w & 0xffffu); dm[1] = h2f(s1.w >> 16);
+    }
+    __device__ __forceinline__ static uint32_t top(uint32_t nib) { return (((nib & 15u) * 0x204081u) & 0x01010101u) << 4; }
+    template <int S> __device__ __forceinline__ void step(const uint32_t*, uint32_t (&a)[4]) const {
+        const uint4& q = S < 2 ? q0 : S < 4 ? q1 : S < 6 ? q2 : q3;
+        const uint32_t w0 = S & 1 ? q.z : q.x, w1 = S & 1 ? q.w : q.y, b = (&h.x)[S >> 1] >> (16 * (S & 1));
+        a[0] = (w0 & 0x0f0f0f0fu) | top(b); a[2] = ((w0 >> 4) & 0x0f0f0f0fu) | top(b >> 4);
+        a[1] = (w1 & 0x0f0f0f0fu) | top(b >> 8); a[3] = ((w1 >> 4) & 0x0f0f0f0fu) | top(b >> 12);
+    }
+    __device__ __forceinline__ int scale(int j, int r) const {
+        const uint4& s = r ? s1 : s0;
+        const int i = j >> 1, b = 8 * (i & 3);
+        return (int) (i < 4 ? (s.x >> b) & 63u : ((s.z >> b) & 15u) | ((s.x >> (b + 6)) & 3u) << 4);
+    }
+    __device__ __forceinline__ int min_scale(int j, int r) const {
+        const uint4& s = r ? s1 : s0;
+        const int i = j >> 1, b = 8 * (i & 3);
+        return (int) (i < 4 ? (s.y >> b) & 63u : ((s.z >> (b + 4)) & 15u) | ((s.y >> (b + 6)) & 3u) << 4);
+    }
+};
+
+// Q4_K's planes, two of the high bits (a word a step: byte i has two bits of columns i and 4 + i of row g, then of row
+// g + 8), a signed byte of scale per 16 columns
+template <> struct Iq<Q6_K> {
+    static constexpr int kHalves = 2, kFlush = 8; static constexpr bool kMins = false;
+    uint4 q0, q1, q2, q3, h0, h1, s0, s1; uint32_t dw; float d[2];
+    __device__ __forceinline__ void load(const uint8_t* p, int lane) {
+        q0 = ld4(p + lane * 16); q1 = ld4(p + 512 + lane * 16); q2 = ld4(p + 1024 + lane * 16); q3 = ld4(p + 1536 + lane * 16);
+        h0 = ld4(p + 2048 + lane * 16); h1 = ld4(p + 5 * 512 + lane * 16);
+        s0 = ld4(p + 6 * 512 + (lane >> 2) * 16); s1 = ld4(p + 3200 + (lane >> 2) * 16); dw = ld1(p + 3328 + (lane >> 2) * 4);
+    }
+    __device__ __forceinline__ void open(int) { d[0] = h2f(dw & 0xffffu); d[1] = h2f(dw >> 16); }
+    // a code less 32: the top bit keeps the byte from borrowing
+    __device__ __forceinline__ static uint32_t val(uint32_t lo, uint32_t hi) {
+        return (((lo & 0x0f0f0f0fu) | (hi & 0x03030303u) << 4 | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+    }
+    template <int S> __device__ __forceinline__ void step(const uint32_t*, uint32_t (&a)[4]) const {
+        const uint4& q = S < 2 ? q0 : S < 4 ? q1 : S < 6 ? q2 : q3;
+        const uint32_t w0 = S & 1 ? q.z : q.x, w1 = S & 1 ? q.w : q.y, h = (&(S < 4 ? h0 : h1).x)[S & 3];
+        a[0] = val(w0, h); a[2] = val(w0 >> 4, h >> 2); a[1] = val(w1, h >> 4); a[3] = val(w1 >> 4, h >> 6);
+    }
+    __device__ __forceinline__ int scale(int j, int r) const { return (int) ((&(r ? s1 : s0).x)[j >> 2] << (24 - 8 * (j & 3))) >> 24; }
 };
 
 template <> struct Iq<Q2_0> {

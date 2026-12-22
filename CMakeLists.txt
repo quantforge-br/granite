@@ -139,7 +139,8 @@ if(GRANITE_MODEL_INKLING2)
 add_library(inkling2_kernels STATIC src/models/inkling2/kernels/ops.cu src/models/inkling2/kernels/attn.cu
   src/models/inkling2/kernels/glue.cu src/models/inkling2/kernels/dspark.cu src/models/inkling2/kernels/attn_prompt.cu
   src/models/inkling2/kernels/prompt_ops.cu
-  src/models/inkling2/kernels/iq_experts.cu src/models/inkling2/kernels/iq_experts_prompt.cu)
+  src/models/inkling2/kernels/iq_experts.cu src/models/inkling2/kernels/iq_experts_prompt.cu
+  src/models/inkling2/kernels/iq_dense.cu)
 target_include_directories(inkling2_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(inkling2_kernels PUBLIC ${_gpu_runtime_target})
 add_library(model_inkling2 STATIC src/models/inkling2/adapter.cpp src/models/inkling2/pretok_inkling2.cpp
@@ -158,6 +159,10 @@ if(BUILD_TESTING)
   target_include_directories(inkling2_iq_experts_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(inkling2_iq_experts_parity PRIVATE inkling2_kernels kernels_legacy_gguf mmq ggml_quants ${_gpu_runtime_target})
   granite_gpu_test(NAME inkling2_iq_experts_parity COMMAND inkling2_iq_experts_parity)
+  add_executable(inkling2_iq_dense_parity src/models/inkling2/kernels/iq_dense_parity.cpp)
+  target_include_directories(inkling2_iq_dense_parity PRIVATE ${_gpu_include_directories})
+  target_link_libraries(inkling2_iq_dense_parity PRIVATE inkling2_kernels kernels_legacy_gguf ggml_quants ${_gpu_runtime_target})
+  granite_gpu_test(NAME inkling2_iq_dense_parity COMMAND inkling2_iq_dense_parity)
   add_executable(inkling2_dspark_parity src/models/inkling2/kernels/dspark_parity.cpp)
   target_include_directories(inkling2_dspark_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(inkling2_dspark_parity PRIVATE inkling2_kernels ${_gpu_runtime_target})

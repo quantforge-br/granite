@@ -24,8 +24,18 @@ constexpr int64_t kDefaultContext = 8192;
 /// The four loop controllers of a core layer: the query, key, value and MLP inputs' messages.
 constexpr int kStreams = 4;
 
+/// Rows of a dense matrix as the file has them, in tiles for the decode windows' products (kernels' iq_dense.hpp).
+struct DenseTiles {
+    int type = 0;
+    int row0 = 0, rows = 0;                  ///< the matrix's rows they are
+    uint8_t* w = nullptr;
+};
+
 struct LayerWeights {
     uint8_t* proj = nullptr;                 ///< Q8_0 [kProj][n_embd]: q, r, gate, sink, k, k taps, v, v taps
+    /// the rows of `proj` the card's decode heads take, a GGUF's own 4 to 6 bits where it has them (the prompt path runs
+    /// `proj`); empty when the file has none in fewer than 8 bits
+    std::vector<DenseTiles> proj_tiles;
     uint8_t* out = nullptr;                  ///< Q8_0 [n_embd][3072]
     /// tensor parallelism: Q8_0 [n_embd][3072 / cards()], the input columns of the card's decode heads (its key/value
     /// groups'), copied from `out` once it has landed (attach)
@@ -76,6 +86,8 @@ public:
     /// drafter's fold reads them all); with tensor parallelism the second holds rows [head_first(1), n_vocab), which a
     /// window's head runs there.
     const uint8_t* head(int card = 0) const { return head_[card]; }
+    /// the card's head rows (head()'s) as the file has them; w null when they are not in fewer than 8 bits
+    const DenseTiles& head_tiles(int card = 0) const { return head_tiles_[card]; }
     int head_first(int card) const { return card == 0 ? 0 : head_lo_; }
     /// The token embedding, [n_vocab] rows of embed_row_bytes() in type embed_type() (BF16 or Q8_0), mapped host memory.
     const void* embedding() const { return embd_dev_; }
@@ -166,6 +178,10 @@ private:
     /// Each card's half of the down matrices and their tails, from the whole ones the reads staged in RAM (a step of the
     /// plan, once the reads have landed).
     bool place_down_halves(std::string& err);
+    /// Queues rows [row0, row0 + rows) of dense tensor `name` (`total` rows of n_embd) onto `to` for the current load
+    /// device, as the file has them when decode windows run the type, else in Q8_0; tile_dense_rows() puts them in tiles.
+    bool dense_tiles(const std::string& name, int total, int row0, int rows, core::LoadPlan& to, int file, DenseTiles& out, std::string& err);
+    model::Result tile_dense_rows();
     /// Puts the experts of the types tiled_experts runs into tiles, on each card, once they have landed.
     model::Result tile_experts();
     /// Two cards: whether they run tensor parallelism (sets second_), else the first runs alone (logged).
@@ -176,6 +192,7 @@ private:
     std::vector<LayerWeights> layers_[2];   ///< each card's (the second: tensor parallelism)
     std::vector<void*> dev_;                 ///< every device allocation, freed with the model
     uint8_t* head_[2] = {};
+    DenseTiles head_tiles_[2];
     int head_lo_ = 0;                        ///< the first head row the second card holds
     uint8_t* embd_host_ = nullptr;           ///< pinned, mapped
     uint8_t* embd_dev_ = nullptr;            ///< its device address

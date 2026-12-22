@@ -7,6 +7,8 @@
 //             then of its last 32, a nibble each), then [8 g][2 words] the fp16 scales of rows g and g + 8, a word per 32
 //     Q2_0:   [32 lanes][2 words] codes (a word per 32 columns: byte i holds columns i and 4 + i of row g, then of row
 //             g + 8, two bits each), then [8 g][1 word] the rows' fp16 scales
+// Q5_K and Q6_K (iq_frag.py has neither) are Q4_K's planes of low nibbles, then a plane or two of their high bits and
+// what a row has of its own: iq_tile.cuh Iq<Q5_K>, Iq<Q6_K>.
 // Plain C++ for the host and the device alike.
 #pragma once
 
@@ -27,7 +29,9 @@ struct TileUnit {
 };
 GRANITE_TILE_FN constexpr TileUnit tile_unit(int ty) {
     return ty == 16 ? TileUnit{256, 66} : ty == 17 ? TileUnit{256, 74} : ty == 18 ? TileUnit{256, 98} : ty == 19 ? TileUnit{256, 50} :
-           ty == 21 ? TileUnit{256, 110} : ty == 22 ? TileUnit{256, 82} : ty == 20 ? TileUnit{64, 36} : ty == 42 ? TileUnit{64, 18} : TileUnit{};
+           ty == 21 ? TileUnit{256, 110} : ty == 22 ? TileUnit{256, 82} : ty == 20 ? TileUnit{64, 36} : ty == 42 ? TileUnit{64, 18} :
+           ty == 8 ? TileUnit{256, 272} : ty == 12 ? TileUnit{256, 144} : ty == 13 ? TileUnit{256, 176} :
+           ty == 14 ? TileUnit{256, 210} : ty == 23 ? TileUnit{256, 136} : TileUnit{};
 }
 
 namespace tile_detail {
@@ -40,6 +44,74 @@ GRANITE_TILE_FN uint32_t& lane_word(uint32_t* o, int n, int lane, int w) {
 }
 /// A step's 4-bit scales of rows g and g + 8 as two bits a lane: lanes t = 0, 1 the first row's, 2, 3 the second's.
 GRANITE_TILE_FN uint32_t share(uint32_t l0, uint32_t l1, int t) { return ((t < 2 ? l0 : l1) >> (2 * (t & 1))) & 3u; }
+
+/// Code `c` of a row's 256 of a type with four low bits a value.
+template <int TY>
+GRANITE_TILE_FN uint32_t low4(const uint8_t* b, int c) {
+    if constexpr (TY == 23) {   // 32 values in 16 bytes, the first 16 the low nibbles
+        return (uint32_t) (b[8 + 16 * (c >> 5) + (c & 15)] >> (c & 16 ? 4 : 0)) & 15u;
+    } else if constexpr (TY == 14) {   // 128 values in 64 bytes, the first 64 the low nibbles
+        return (uint32_t) (b[64 * (c >> 7) + (c & 63)] >> (c & 64 ? 4 : 0)) & 15u;
+    } else {   // Q4_K, Q5_K: 64 values in 32 bytes, the first 32 the low nibbles
+        return (uint32_t) (b[(TY == 12 ? 16 : 48) + 32 * (c >> 6) + (c & 31)] >> (c & 32 ? 4 : 0)) & 15u;
+    }
+}
+/// The planes of 32 columns a step that Q4_K, Q5_K, Q6_K, IQ4_XS and Q8_0 share, and each one's own (iq_tile.cuh).
+template <int TY>
+GRANITE_TILE_FN void pack_plain(const uint8_t* src, size_t row_bytes, uint32_t* out) {
+    for (int g = 0; g < 8; ++g) {
+        for (int r = 0; r < 2; ++r) {
+            const uint8_t* const b = src + (size_t) (g + 8 * r) * row_bytes;
+            for (int t = 0; t < 4; ++t) {
+                const int lane = 4 * g + t;
+                for (int s = 0; s < 8; ++s) {
+                    const int c = 32 * s + 8 * t;
+                    if constexpr (TY == 8) {
+                        for (int h = 0; h < 2; ++h) out[128 * s + 4 * lane + 2 * r + h] = u32(b + 34 * s + 2 + 8 * t + 4 * h);
+                    } else {
+                        uint32_t w = 0;
+                        for (int i = 0; i < 8; ++i)   // IQ4_XS: a nibble a column in order; the others: columns i and 4 + i a byte
+                            w |= low4<TY>(b, c + i) << (TY == 23 ? 4 * i : 8 * (i & 3) + 4 * (i >> 2));
+                        out[128 * (s >> 1) + 4 * lane + 2 * (s & 1) + r] = w;
+                    }
+                    if constexpr (TY == 13) {
+                        uint32_t h = 0;
+                        for (int i = 0; i < 8; ++i) h |= (((uint32_t) b[16 + 8 * t + i] >> s) & 1u) << i;
+                        out[512 + 4 * lane + (s >> 1)] |= h << (16 * (s & 1) + 8 * r);
+                    }
+                    if constexpr (TY == 14) {
+                        uint32_t h = 0;
+                        for (int i = 0; i < 8; ++i)
+                            h |= (((uint32_t) b[128 + 32 * (s >> 2) + 8 * t + i] >> (2 * (s & 3))) & 3u) << (8 * (i & 3) + 2 * (i >> 2));
+                        out[512 + 128 * (s >> 2) + 4 * lane + (s & 3)] |= h << (4 * r);
+                    }
+                }
+            }
+            if constexpr (TY == 8) {
+                for (int s = 0; s < 8; ++s) out[1024 + 32 * r + 4 * g + (s >> 1)] |= u16(b + 34 * s) << (16 * (s & 1));
+            } else if constexpr (TY == 12 || TY == 13) {
+                uint32_t* const o = out + (TY == 12 ? 512 : 640) + 32 * r + 4 * g;
+                for (int k = 0; k < 3; ++k) o[k] = u32(b + 4 + 4 * k);
+                o[3] = u32(b);
+            } else if constexpr (TY == 14) {
+                for (int k = 0; k < 4; ++k) out[768 + 32 * r + 4 * g + k] = u32(b + 192 + 4 * k);
+                out[832 + g] |= u16(b + 208) << (16 * r);
+            } else {   // IQ4_XS: the eight scales less 32, six bits each
+                uint32_t* const o = out + 512 + 4 * g;
+                uint32_t lo = 0, hi = 0;
+                for (int s = 0; s < 8; ++s) {
+                    const uint32_t l = ((((uint32_t) b[4 + (s >> 1)] >> (4 * (s & 1))) & 15u) | ((u16(b + 2) >> (2 * s)) & 3u) << 4) ^ 32u;
+                    if (s < 5) lo |= l << (6 * s);
+                    else if (s == 5) lo |= l << 30, hi |= l >> 2;
+                    else hi |= l << (6 * s - 32);
+                }
+                o[r] = lo;
+                o[2] |= hi << (16 * r);
+                o[3] |= u16(b) << (16 * r);
+            }
+        }
+    }
+}
 }  // namespace tile_detail
 
 /// `src`: row r's unit at src + r * row_bytes; `out`: 16 * tile_unit(TY).bytes bytes, not over `src`.
@@ -49,6 +121,10 @@ GRANITE_TILE_FN void pack_tile(const uint8_t* src, size_t row_bytes, uint32_t* o
     constexpr TileUnit U = tile_unit(TY);
     static_assert(U.cols > 0, "a type with a tile order");
     for (int i = 0; i < 4 * U.bytes; ++i) out[i] = 0;
+    if constexpr (TY == 8 || TY == 12 || TY == 13 || TY == 14 || TY == 23) {
+        pack_plain<TY>(src, row_bytes, out);
+        return;
+    } else
     for (int g = 0; g < 8; ++g) {
         const uint8_t* const a = src + (size_t) g * row_bytes;
         const uint8_t* const b = src + (size_t) (g + 8) * row_bytes;

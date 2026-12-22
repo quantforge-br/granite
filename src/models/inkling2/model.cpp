@@ -9,6 +9,7 @@
 #include "granite/core/loader.hpp"
 #include "granite/core/vmm.hpp"
 #include "granite/log.hpp"
+#include "granite/models/inkling2/iq_dense.hpp"
 #include "granite/models/inkling2/iq_experts.hpp"
 #include "granite/models/inkling2/kernels.hpp"
 #include "granite/platform/file.hpp"
@@ -54,6 +55,8 @@ constexpr ProjPart kProjParts[] = {
     {"attn_k.weight", kRowK, 1024, false},       {"attn_k_conv_proj.weight", kRowK + kOffTaps, 32, true},
     {"attn_v.weight", kRowV, 1024, false},       {"attn_v_conv_proj.weight", kRowV + kOffTaps, 32, true},
 };
+// A type of fewer than 8 bits a decode window runs as it is (iq_dense.hpp).
+bool narrow(const TensorRef* t) { return t && t->type != kTypeQ8_0 && dense_supported(t->type); }
 const char* const kStreamNames[kStreams] = {"q", "k", "v", "ffn"};
 // A blob's stride on the card: whole blocks of its gate/up type, of its down type and 16 bytes, so the prompt's MMQ
 // products can step from expert to expert in whole blocks of either (and a kernel read each expert's blocks in place).
@@ -263,6 +266,15 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
     const int peer_file = peer.file_fd(fd_);
     for (int card = 0; card < cards(); ++card)
         if (model::Result r = plan_layers(card, card == 0 ? reads : peer, card == 0 ? file : peer_file, dense); !r.ok()) return r;
+    if (n_embd == kWidth && narrow(pack_.find("output.weight")))   // the decode windows' own copy of the head
+        for (int card = 0; card < cards(); ++card) {
+            ldev_ = card_device(card);
+            cudaSetDevice(ldev_);
+            const int lo = card == 0 ? 0 : head_lo_, hi = card == 0 && cards() > 1 ? head_lo_ : (int) n_vocab;
+            if (!dense_tiles("output.weight", (int) n_vocab, lo, hi - lo, card == 0 ? reads : peer, card == 0 ? file : peer_file, head_tiles_[card], err))
+                return fail(err);
+            if (card == 0) dense += dense_bytes(head_tiles_[0].type, head_tiles_[0].rows);
+        }
     ldev_ = device_;
     cudaSetDevice(device_);
     // DSPARK HOOK: the drafter's weights (none with --spec 1), before the context is sized from what the weights leave
@@ -450,6 +462,19 @@ model::Result InklingModel::plan_layers(int card, core::LoadPlan& to, int file, 
             it.device = ldev_;
             to.add(it);
         }
+        // the decode windows' own copy, when the file has any of the matrix in fewer bits: the card's heads' rows
+        bool any = false;
+        for (const ProjPart& part : kProjParts) any = any || (n_embd == kWidth && narrow(pack_.find(b + part.suffix)));
+        if (any)
+            for (const ProjPart& part : kProjParts) {
+                if (part.full_only && !full) continue;
+                const int n = part.rows / cards();
+                DenseTiles d;
+                if (!dense_tiles(b + part.suffix, part.rows, card * n, n, to, file, d, err)) return fail(err);
+                d.row0 += part.row0;
+                w.proj_tiles.push_back(d);
+                if (card == 0) dense += dense_bytes(d.type, d.rows);
+            }
         {
             const uint64_t want = n_embd * (3072 / 32 * 34);
             core::LoadItem it;
@@ -735,6 +760,7 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
         }
         cudaSetDevice(device_);
     }
+    if (model::Result r = tile_dense_rows(); !r.ok()) return r;
     if (model::Result r = tile_experts(); !r.ok()) return r;
     if (dspark_) {   // DSPARK HOOK: the drafter's head folds, once the reads have landed
         if (model::Result r = dspark_->finish(head_[0], embd_dev_, embd_type_ == kTypeQ8_0, embed_norm_[0], nullptr); !r.ok())
@@ -747,6 +773,53 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
         granite::log::info("granite inkling2", "elastic spill: %lld of %lld RAM experts copied back to the card (%.2f GiB); they go back "
                           "to RAM, the least routed first, as a conversation's caches grow",
                           (long long) n_copy_, (long long) spill_.spilled, (double) moved / (double) kGiB);
+    }
+    return {};
+}
+
+bool InklingModel::dense_tiles(const std::string& name, int total, int row0, int rows, core::LoadPlan& to, int file, DenseTiles& out,
+                               std::string& err) {
+    const TensorRef* t = pack_.find(name);
+    core::LoadItem it;
+    if (narrow(t) && t->bytes == (uint64_t) total * dense_row_bytes(t->type)) {
+        out.type = t->type;
+        t->source(file, it);
+    } else {
+        out.type = kTypeQ8_0;
+        if (!pack_.source(name, Form::Q8_0, (uint64_t) total * kWidth, file, it, err)) return false;
+    }
+    const uint64_t row = it.bytes / (uint64_t) total;
+    if (it.from) it.from += (uint64_t) row0 * row;
+    else it.off += (uint64_t) row0 * row;
+    it.bytes = (uint64_t) rows * row;
+    void* p = nullptr;
+    const size_t bytes = dense_bytes(out.type, rows);
+    if (cudaMalloc(&p, bytes) != cudaSuccess) {
+        cudaGetLastError();
+        err = "out of device memory loading " + name;
+        return false;
+    }
+    dev_.push_back(p);
+    cudaMemset(p, 0, bytes);
+    out.row0 = row0;
+    out.rows = rows;
+    out.w = static_cast<uint8_t*>(p);
+    it.dev = p;
+    it.device = ldev_;
+    it.count = 0;   // the Q8_0 copy's read counts it
+    to.add(it);
+    return true;
+}
+
+model::Result InklingModel::tile_dense_rows() {
+    for (int c = 0; c < cards(); ++c) {
+        cudaSetDevice(card_device(c));
+        for (const LayerWeights& w : layers_[c])
+            for (const DenseTiles& d : w.proj_tiles) tile_dense(d.type, d.w, d.rows, nullptr);
+        if (head_tiles_[c].w) tile_dense(head_tiles_[c].type, head_tiles_[c].w, head_tiles_[c].rows, nullptr);
+        const bool done = cudaDeviceSynchronize() == cudaSuccess;
+        cudaSetDevice(device_);
+        if (!done) return {model::Status::Error, "inkling2: cannot put the dense rows into tiles"};
     }
     return {};
 }

@@ -52,6 +52,11 @@ place and in the same bytes, which both the decode window (int8 tensor cores) an
 (`iq_experts.hpp`, `inkling2_iq_experts_parity`; `--bench` times them beside the general kernels). Other type pairs, and
 any layer when experts are in RAM, take the general kernels.
 
+A decode window runs the projections and the head in the file's own bits when any of a layer's projections, or the head, is
+Q6_K, Q5_K, Q4_K or IQ4_XS: each card keeps its rows of them in tiles of 16 rows beside the Q8_0 copies, which the prompt
+path and the drafter read (`iq_dense.hpp`, `inkling2_iq_dense_parity`). The output projection stays in Q8_0, where the
+tiles gain nothing.
+
 Anything else is refused at load, naming the tensor or layer and the type it found. The file carries no vision encoder
 and no DSpark drafter: `--vision` needs `--mmproj FILE`, and drafting is off unless `--drafter FILE` gives one
 ([drafting](#drafting)). Unsloth's `mmproj-BF16.gguf` holds the pack's projector tensors byte for byte, so it encodes a

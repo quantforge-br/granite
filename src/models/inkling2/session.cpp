@@ -29,6 +29,7 @@
 #include "granite/kernels/sampler.hpp"
 #include "granite/log.hpp"
 #include "granite/model/batch_driver.hpp"
+#include "granite/models/inkling2/iq_dense.hpp"
 #include "granite/models/inkling2/iq_experts.hpp"
 #include "granite/models/inkling2/kernels.hpp"
 #include "granite/program/expert_spill.hpp"
@@ -1076,7 +1077,28 @@ private:
         const int ng = kKvHeads / m_.cards(), g0 = card * ng;
         // the projections: one product over every row of the fused matrix when the three inputs are one
         AttnPrep ap;
-        if (m_.cards() > 1) {
+        if (!w.proj_tiles.empty()) {   // each part of the card's rows as the file has it, where the whole product writes it
+            const bool one = !full && !msgs;
+            float* yk = one ? x.y_ + kProjQ : x.y_ + (size_t) rows * kProjQ;
+            float* yv = one ? yk + kProjKV : yk + (size_t) rows * kProjKV;
+            ap.yq = x.y_;
+            ap.yk = yk;
+            ap.yv = yv;
+            ap.ldq = one ? kProj : kProjQ;
+            ap.ldk = ap.ldv = one ? kProj : kProjKV;
+            DenseCall dc;
+            for (const DenseTiles& d : w.proj_tiles) {
+                DensePart& p = dc.part[dc.n++];
+                const int in = d.row0 < kRowK ? 0 : d.row0 < kRowV ? 1 : 2;
+                p.type = d.type;
+                p.rows = d.rows;
+                p.w = d.w;
+                p.x = x.xq_[one ? 0 : in];
+                p.y = in == 0 ? x.y_ + d.row0 : in == 1 ? yk + (d.row0 - kRowK) : yv + (d.row0 - kRowV);
+                p.ld = in == 0 ? ap.ldq : ap.ldk;
+            }
+            dense_rows(dc, rows, k.stream);
+        } else if (m_.cards() > 1) {
             const bool one = !full && !msgs;
             const int h0 = g0 * (kHeads / kKvHeads), nh = ng * (kHeads / kKvHeads);
             const int ldq = one ? kProj : kProjQ, ldkv = one ? kProj : kProjKV;
@@ -1544,8 +1566,26 @@ private:
         float* lg = view_ ? blog_ : logits_;          // a batch window's rows go to each session in batch_take
         const void* hx = (const uint8_t*) xq_[0] + (size_t) (rows - head - first) * q8_row;
         if (nc > 1) return split_head(lg, hx, rows, head);
-        bk::native_q8_0_mmvq(m_.head(), hx, lg, E, g_.n_vocab, head, stream_);
+        head_rows(0, 0, g_.n_vocab, hx, lg, head, stream_);
         softcap(lg, head, g_.n_vocab, g_.n_vocab, g_.logit_softcap, stream_);
+    }
+
+    // Rows [r0, r0 + n) of the head's on card `card` (r0 a multiple of 16) by `head` q8_1 rows, into y [head][n].
+    void head_rows(int card, int r0, int n, const void* xq, float* y, int head, cudaStream_t s) {
+        const DenseTiles& t = m_.head_tiles(card);
+        if (!t.w) {
+            bk::native_q8_0_mmvq(m_.head(card) + (size_t) r0 * ((size_t) g_.n_embd / 32 * 34), xq, y, g_.n_embd, n, head, s);
+            return;
+        }
+        DenseCall c;
+        c.n = 1;
+        c.part[0].type = t.type;
+        c.part[0].rows = n;
+        c.part[0].w = t.w + dense_bytes(t.type, r0);
+        c.part[0].x = xq;
+        c.part[0].y = y;
+        c.part[0].ld = n;
+        dense_rows(c, head, s);
     }
 
     // Tensor parallelism: the head's rows [0, s) on the first card and [s, n_vocab) on the second (s = head_first(1)),
@@ -1554,7 +1594,6 @@ private:
     // kernels one card's does, so it keeps its bits.
     void split_head(float* lg, const void* hx, int rows, int head) {
         const int V = g_.n_vocab, E = g_.n_embd;
-        const size_t w_row = (size_t) E / 32 * 34;
         const int s = m_.head_first(1);
         {
             OnCard on(lane_[1].device);
@@ -1570,9 +1609,9 @@ private:
             mix_norm(hn, 1, head, stream1_);
             const int n1 = V - s;
             for (int c = 0, r0 = 0; c < kHeadChunks; ++c) {
-                const int r1 = (int) ((int64_t) n1 * (c + 1) / kHeadChunks), n = r1 - r0;
+                const int r1 = c + 1 == kHeadChunks ? n1 : (int) ((int64_t) n1 * (c + 1) / kHeadChunks) / kDenseTile * kDenseTile, n = r1 - r0;
                 float* y = x1.hlog_ + (size_t) r0 * head;
-                bk::native_q8_0_mmvq(m_.head(1) + (size_t) r0 * w_row, x1.xq_[0], y, E, n, head, stream1_);
+                head_rows(1, r0, n, x1.xq_[0], y, head, stream1_);
                 softcap(y, head, n, n, g_.logit_softcap, stream1_);
                 cudaEventRecord(hc_ev_, stream1_);
                 cudaStreamWaitEvent(hc_st_, hc_ev_, 0);
@@ -1585,7 +1624,7 @@ private:
         }
         // the first card's rows: one row straight into the logits, more through its own [head][s] block
         float* y = head == 1 ? lg : hlog_;
-        bk::native_q8_0_mmvq(m_.head(0), hx, y, E, s, head, stream_);
+        head_rows(0, 0, s, hx, y, head, stream_);
         softcap(y, head, s, head == 1 ? V : s, g_.logit_softcap, stream_);
         if (head > 1)
             cudaMemcpy2DAsync(lg, (size_t) V * 4, y, (size_t) s * 4, (size_t) s * 4, (size_t) head, cudaMemcpyDeviceToDevice, stream_);
