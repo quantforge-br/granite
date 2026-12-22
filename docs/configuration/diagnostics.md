@@ -21,7 +21,7 @@ The one-shot run decodes greedily and prints one `T <id>` line per token.
 | Flag | Binary | What it does |
 |---|---|---|
 | `--draft-log FILE` | CLI, serve | One line per decode window, for draft-policy study. |
-| `--diag-dump DIR` | CLI, serve | `inkling2`: the DSpark drafter writes its logits for its first 24 blocks to `DIR/dspark.bin`, and the log says how many screened picks differ from the exact head's. |
+| `--diag-dump DIR` | CLI, serve | `inkling2`: the DSpark drafter writes its logits for its first 24 blocks to `DIR/dspark.bin`, and the log says how many screened picks differ from the exact head's. The DFlash 2 drafter writes `DIR/dflash2.bin`, which `tools/inkling2_dflash2_ref.py` replays against the checkpoint. |
 | `--diag-serial-prompt` | CLI | Read the prompt one token per step, through the decode path. |
 | `--diag-logits FILE` | CLI | Write each decoded row's logits as f32. |
 | `--diag-batch-check` | CLI | With `--batch N` (2 or more) and a prompt: every session's windows alone against the same windows batched, bitwise ([batched decoding](../design/batching.md)). Only `inkling2` batches windows; `mistral5` and `muse_glimmer` take one session. |

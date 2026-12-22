@@ -42,8 +42,8 @@ experts in RAM run it as they run the pack. What loads:
 - Routed experts: llama.cpp's fused gate and up tensor and its down tensor, in a type both the decode and the prompt kernels
   run; NVFP4 with its per-expert scales, Q8_0, the IQ formats, Q2_0 and MXFP4.
 - Projections and the head: Q8_0 as stored, or BF16, F32, Q6_K, Q5_K, Q4_K or IQ4_XS rounded to Q8_0 as it loads (ggml's
-  reference rounding, the pack's). Token embedding Q8_0 or BF16, or Q6_K rounded to Q8_0. Loop controllers stored as F32
-  load as BF16, the values they hold.
+  reference rounding, the pack's). Token embedding Q8_0 or BF16, or Q6_K rounded to Q8_0. Loop controllers stored as F32 load as BF16, the
+  values they hold.
 - The tokenizer and chat template come from the file's metadata, the sampling defaults from its `general.sampling.*` keys.
 
 A layer whose gate and up rows are IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS or IQ3_S and whose down rows are IQ4_NL or Q2_0
@@ -187,20 +187,9 @@ At 400 W with every expert on the card, prompts of 2K, 16K, 32K and 128K tokens 
 
 ## Drafting
 
-On when the model file has the DSpark drafter or `--drafter FILE` gives one. One block pass drafts up to seven tokens: three dense layers over the anchor and seven
-mask rows, reading keys and values made from the target's visits 5, 23 and 41 and its final state, then a recurrent Markov
-head over the target's head (screened through 2-bit copies of its rows). The draft policy picks each window by expected
-tokens per millisecond (`include/granite/spec/draft_policy.hpp`). `--spec N` caps the window (default 8: the last accepted token
-plus the block); `--spec 1` turns it off. The target checks every draft: output is plain decoding's.
-A window also takes a draft copied from an earlier repeat of at least 3 tokens of the context when the policy expects more
-from it than from the block: upstream, a 2,405-token copy prompt decoded 13 % faster.
-
-`--drafter FILE` takes the drafter from another file: a `.granite` pack that carries one, or Unsloth's DSpark GGUF of the
-model (architecture `dflash`: `dspark/dspark-Inkling-2-Mini-BF16.gguf`, or `dspark-Inkling-2-Mini-Q8_0_Old.gguf` with
-Q8_0 projections). Their names map onto the pack's and the Markov head's 966 padding token rows are cut; both load to the
-pack's drafter bytes (`inkling2_drafter_parity`). With the UD-Q4_K_XL GGUF on one RTX 3090 at 270 W, the BF16 file and the
-pack's drafter both decode conv 167, struct 317 and prose 139 tok/s. llama.cpp's later DSpark layout (Unsloth's
-`dspark-Inkling-2-Mini-Q8_0.gguf`: its own output rows, `markov_w2`, and per-layer context mixes) is refused.
+On when the model file has the DSpark drafter or `--drafter FILE` gives one: the pack's or a GGUF's DSpark, or the DFlash 2
+drafter. The target checks every draft, so output is plain decoding's. `--spec N` caps the window (default 8); `--spec 1`
+turns drafting off. What each drafter does, which files load and how fast each decodes: [drafting](inkling2-drafting.md).
 
 ## Parallel slots
 

@@ -280,7 +280,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
     // DSPARK HOOK: the drafter's weights (none with --spec 1), before the context is sized from what the weights leave
     if (req.spec >= 2) {
         const int drafter_file = pack_.drafter_path.empty() ? file : reads.file(pack_.drafter_path);
-        if (model::Result r = dspark_plan(pack_, reads, drafter_file, device_, dspark_); !r.ok()) return r;
+        if (model::Result r = drafter_plan(pack_, reads, drafter_file, device_, dspark_); !r.ok()) return r;
     }
 
     // [vision] the image encoder staged before the context is sized; it keeps none of the card: a request's pictures borrow
@@ -317,7 +317,7 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
         const uint64_t spare = kCardSpare - vision_modules;   // [vision]
         const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
         const auto bytes_at = [&](int64_t c) {   // DSPARK HOOK: a session's drafter beside its caches
-            return session_bytes(g, c, kv_, cards()) + (dspark_ ? dspark_session_bytes(pack_, c) : 0);
+            return session_bytes(g, c, kv_, cards()) + (dspark_ ? drafter_session_bytes(pack_, c) : 0);
         };
         const uint64_t shared = shared_bytes(g, dspark_ != nullptr);
         if (cards() > 1) {   // tensor parallelism: each card its half of every expert (no spill), checked once they are placed

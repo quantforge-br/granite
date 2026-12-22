@@ -48,6 +48,16 @@ struct DsparkGeometry {
     std::vector<bool> swa;           ///< per drafter layer
 };
 
+/// The DFlash 2 drafter's settings (its file's `dflash2` object), present when --drafter gives one: it then takes the place
+/// of the DSpark one.
+struct Dflash2Geometry {
+    bool present = false;
+    int n_layers = 0, block = 0, n_head = 0, n_head_kv = 0, head_dim = 0, n_ff = 0, window = 0;
+    int conv_taps = 0, conv_group = 0, rank = 0, top_k = 0, mask_id = 0;
+    float rope_base = 1e4f, rms_eps = 1e-6f, softcap = 30.f;
+    std::vector<int> targets;        ///< as DsparkGeometry's
+};
+
 struct TensorRef {
     std::string name;
     int type = 0;
@@ -85,7 +95,8 @@ struct Pack {
     core::ModelFile file;
     Geometry geo;
     DsparkGeometry dspark;
-    std::string drafter_path;              ///< the file the drafter's dspark.* tensors are in (empty: this one; take_drafter)
+    Dflash2Geometry dflash2;               ///< at most one of the two is present
+    std::string drafter_path;              ///< the file the drafter's dspark.* or dflash2.* tensors are in (empty: this one; take_drafter)
     std::map<std::string, TensorRef> tensors;
     std::vector<ExpertLayer> experts;      ///< per layer
     core::FileRange vision;                ///< the vision/mmproj section (empty when the pack carries none)
@@ -116,8 +127,9 @@ std::vector<Visit> loop_visits(int layers, int start, int end, int passes);
 /// engine does not run.
 bool open_pack(const std::string& path, Pack& p, std::string& err);
 
-/// Takes the drafter in `path` in place of `p`'s own (--drafter): its settings and its dspark.* tensors, which then load
-/// from that file (`drafter_path`).  The file is an Inkling 2 pack that carries one, or a GGUF of architecture dflash in
+/// Takes the drafter in `path` in place of `p`'s own (--drafter): its settings and its dspark.* or dflash2.* tensors, which
+/// then load from that file (`drafter_path`).  The file is an Inkling 2 pack that carries a DSpark one, a DFlash 2 file of
+/// tools/convert/inkling2_dflash2.py (arch inkling2.dflash2), or a GGUF of architecture dflash in
 /// the layout of Unsloth's Inkling 2 DSpark files (dspark_fuse, dspark_hidden_out; BF16 or Q8_0 projections), whose keys
 /// and names it maps onto the pack's.  False with `err` when the file holds no drafter for `p`'s model or holds one in
 /// another layout.

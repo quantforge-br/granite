@@ -13,7 +13,7 @@
 
 namespace granite::models::inkling2 {
 
-class DsparkHook;
+class DraftHook;
 
 /// The most rows one prompt chunk runs (the drafter's tap holds as many).
 constexpr int kPromptChunk = 4096;
@@ -22,7 +22,7 @@ constexpr int kPromptChunk = 4096;
 struct PromptTarget {
     const std::vector<VisitCache>* caches[2] = {};
     void* stream[2] = {};
-    DsparkHook* dspark = nullptr;
+    DraftHook* dspark = nullptr;
 };
 
 class PromptRunner {

@@ -21,7 +21,7 @@
 #include "granite/models/inkling2/kernels.hpp"
 #include "granite/models/inkling2/prompt_kernels.hpp"
 #include "granite/prefill/moe_mmq.hpp"
-#include "models/inkling2/dspark.hpp"
+#include "models/inkling2/drafter.hpp"
 #include "models/inkling2/walk.hpp"
 
 #include <cuda_runtime.h>
@@ -470,7 +470,7 @@ private:
             st.s[st.n++] = buf(0, walk_.final_hid);
             attnres_mix(st, m_.output_query(), 1, rows, 1e-6f, b(0).mix, (int64_t) rows * E, strm(0));
             bk::rms_norm_rows(b(0).mix, m_.output_norm(), rows, E, g_.rms_eps, ds_->tap(kDsTargets - 1), strm(0));
-            DsparkHook::PromptScratch ps;
+            DraftHook::PromptScratch ps;
             ps.mix = b(0).mix;
             ps.kb = b(0).yk;
             ps.vb = b(0).yv;
@@ -824,7 +824,7 @@ private:
     InklingModel& m_;
     const Geometry& g_;
     const int nc_;                // the cards (tensor parallelism: 2)
-    DsparkHook* ds_ = nullptr;    // the reading session's drafter
+    DraftHook* ds_ = nullptr;    // the reading session's drafter
     Walk walk_;
     Lane lane_[2];                // each card's buffers, products and stream
     cudaEvent_t done_[2] = {};

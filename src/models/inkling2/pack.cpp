@@ -136,6 +136,51 @@ DsparkGeometry read_dspark(const Json& kv, const std::string& prefix, const Dspa
     return d;
 }
 
+// The settings and the dflash2.* tensors of an inkling2.dflash2 file (tools/convert/inkling2_dflash2.py), the selector's
+// codebooks cut to the tokenizer's rows. False with `err` for a drafter of another model.
+bool read_dflash2(const core::ModelFile& f, const Geometry& g, Dflash2Geometry& d, std::map<std::string, TensorRef>& out,
+                  std::string& err) {
+    const Json* dj = f.meta().get("dflash2");
+    const Json* tj = f.meta().get("tensors");
+    if (!dj || !dj->is_object() || !tj || !tj->is_object()) {
+        err = "no dflash2 settings or tensor table";
+        return false;
+    }
+    auto u = [&](const char* k) { return (int) num_or(dj->get(k), 0); };
+    if (u("n_embd") != g.n_embd || u("target_layers") != (int) g.visits.size() || u("n_vocab") < g.n_vocab) {
+        err = "a drafter of another model (width " + std::to_string(u("n_embd")) + ", " + std::to_string(u("target_layers")) +
+              " target layers, " + std::to_string(u("n_vocab")) + " tokens)";
+        return false;
+    }
+    d.present = true;
+    d.n_layers = u("layers");
+    d.block = u("block");
+    d.n_head = u("n_head");
+    d.n_head_kv = u("n_kv");
+    d.head_dim = u("head_dim");
+    d.n_ff = u("n_ff");
+    d.window = u("window");
+    d.conv_taps = u("conv_taps");
+    d.conv_group = u("conv_group");
+    d.rank = u("rank");
+    d.top_k = u("top_k");
+    d.mask_id = u("mask_id");
+    d.rope_base = (float) num_or(dj->get("rope_theta"), 0);
+    d.rms_eps = (float) num_or(dj->get("eps"), 0);
+    d.softcap = (float) num_or(dj->get("softcap"), 0);
+    d.targets = ints(dj->get("targets"));
+    if (!read_tensors(f, *tj, out, err)) return false;
+    for (const char* name : {"dflash2.selector_pred.weight", "dflash2.selector_succ.weight"}) {
+        const auto it = out.find(name);
+        if (it == out.end()) {
+            err = std::string(name) + " is missing";
+            return false;
+        }
+        if (!cut_rows(it->second, (uint64_t) g.n_vocab, err)) return false;
+    }
+    return true;
+}
+
 // Unsloth's dflash names onto the pack's dspark.* ones; empty for a tensor the drafter does not have.
 std::string dflash_name(const std::string& n) {
     static const std::map<std::string, std::string> kTop = {
@@ -394,10 +439,14 @@ bool take_drafter(Pack& p, const std::string& path, std::string& err) {
         return false;
     };
     DsparkGeometry d;
+    Dflash2Geometry d2;
     std::map<std::string, TensorRef> taken;
     core::ModelFile f;
     if (!f.open(path, err) || !f.load_meta(err)) return false;
-    if (!f.gguf()) {   // a pack's own drafter
+    const Json* const own = f.gguf() ? nullptr : f.meta().get("arch");
+    if (own && own->is_string() && own->s == "inkling2.dflash2") {
+        if (!read_dflash2(f, g, d2, taken, err)) return fail(err);
+    } else if (!f.gguf()) {   // a pack's own drafter
         Pack src;
         if (!open_pack(path, src, err)) return false;
         if (!src.dspark.present) return fail("the pack carries no drafter");
@@ -438,6 +487,7 @@ bool take_drafter(Pack& p, const std::string& path, std::string& err) {
         it = it->first.rfind("dspark.", 0) == 0 ? p.tensors.erase(it) : std::next(it);
     p.tensors.merge(taken);
     p.dspark = d;
+    p.dflash2 = d2;
     p.drafter_path = path;
     return true;
 }

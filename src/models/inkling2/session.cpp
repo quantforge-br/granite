@@ -35,7 +35,7 @@
 #include "granite/program/expert_spill.hpp"
 #include "models/inkling2/caches.hpp"
 #include "models/inkling2/cpu_experts.hpp"
-#include "models/inkling2/dspark.hpp"   // DSPARK HOOK
+#include "models/inkling2/drafter.hpp"   // DSPARK HOOK
 #include "models/inkling2/expert_map.hpp"
 #include "models/inkling2/model.hpp"
 #include "models/inkling2/prompt.hpp"
@@ -1716,7 +1716,7 @@ private:
     cudaEvent_t hc_ev_ = nullptr, hc_join_ = nullptr;
     cudaEvent_t fork_ev_ = nullptr, join_ev_ = nullptr, pre1_ev_ = nullptr, st1_ev_ = nullptr;
     std::shared_ptr<Shared> sh_;             // the scratch, the prompt path and the batch graphs every session shares
-    DsparkHook dspark_;                      // DSPARK HOOK
+    DraftHook dspark_;                       // DSPARK HOOK
     Walk walk_;
     // a window's shape: the layers with experts on the CPU; rows, head rows and the full visits' launch bound
     using Shape = std::pair<uint64_t, uint64_t>;

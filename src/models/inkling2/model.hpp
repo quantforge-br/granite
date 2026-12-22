@@ -6,7 +6,7 @@
 
 #include "granite/kernels/expert_halves.hpp"
 #include "granite/model/adapter.hpp"
-#include "models/inkling2/dspark.hpp"   // DSPARK HOOK
+#include "models/inkling2/drafter.hpp"   // DSPARK HOOK
 #include "models/inkling2/pack.hpp"
 #include "models/inkling2/spill.hpp"
 #include "models/inkling2/vision_encoder.hpp"   // [vision]
@@ -117,7 +117,7 @@ public:
     ImageEncoder& encoder() const { return vis_; }
     /// What the sessions share (session.cpp's Shared): made by the first, gone with the last.
     std::weak_ptr<void>& shared() { return shared_; }
-    const DsparkWeights* dspark() const { return dspark_.get(); }   // DSPARK HOOK: null without a drafter or with --spec 1
+    const DrafterWeights* dspark() const { return dspark_.get(); }   // DSPARK HOOK: null without a drafter or with --spec 1
     /// Whether expert e of layer l is on the card (every one, unless the context asked for made some spill to RAM).
     bool on_card(int l, int e) const {
         return spill_.slot.empty() || spill_.slot[(size_t) l].empty() ||
@@ -212,7 +212,7 @@ private:
     KvMode kv_ = KvMode::Fp16;
     int64_t ctx_ = kDefaultContext;
     mutable ImageEncoder vis_;   // [vision]
-    std::unique_ptr<DsparkWeights> dspark_;   // DSPARK HOOK
+    std::unique_ptr<DrafterWeights> dspark_;   // DSPARK HOOK
     std::weak_ptr<void> shared_;
     // each layer's experts in a reserved range with its own backing (a spilled layer's RAM slots over the staging they share,
     // spill.hpp; without virtual memory management a layer that keeps every expert has a plain allocation), the RAM copies

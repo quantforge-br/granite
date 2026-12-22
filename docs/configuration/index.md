@@ -107,7 +107,7 @@ Output is exactly plain decoding's (greedy) or matches the target distribution (
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
 | `spec` | engine | integer | model and drafter | Verify windows of at most N tokens: the last accepted token plus up to N-1 drafts. `0` or `1` turns it off. Defaults: `inkling2` 8 with DSpark; `qwen4exp` 8 with packed DFlash 2; `muse_glimmer` the packed DFlash 2 block (16); `mistral5` 8 with `--drafter`, else 0. Without a drafter, 2 or more is turned off with a warning (`inkling2`, `qwen4exp`) or stops the start (`mistral5`, `muse_glimmer`). |
-| `drafter` | engine (`inkling2`, `mistral5`) | path | pack's drafter (`inkling2`), none (`mistral5`) | External drafter file, relative to the config file: a `.granite` pack carrying a drafter (or Unsloth's DSpark GGUF for `inkling2`; `mistral5_dflash2.py` output for `mistral5`). `qwen4exp` and `muse_glimmer` read only their packed DFlash 2 drafter and reject `--drafter`. |
+| `drafter` | engine (`inkling2`, `mistral5`) | path | pack's drafter (`inkling2`), none (`mistral5`) | External drafter file, relative to the config file: a `.granite` pack carrying a drafter (or Unsloth's DSpark GGUF or `inkling2_dflash2.py` output for `inkling2`; `mistral5_dflash2.py` output for `mistral5`). `qwen4exp` and `muse_glimmer` read only their packed DFlash 2 drafter and reject `--drafter`. |
 
 ## Residual edits
 

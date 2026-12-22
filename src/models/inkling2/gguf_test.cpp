@@ -1,6 +1,6 @@
 // src/models/inkling2/gguf_test.cpp - llama.cpp's inkling2_loop GGUF read as the pack.
 //
-// No arguments: open_pack and take_drafter on synthetic GGUFs (no model, no GPU): the names, shapes, relative bias table,
+// No arguments: open_pack and take_drafter on synthetic files (no model, no GPU): the names, shapes, relative bias table,
 // expert pieces and drafter keys they map, and the files they refuse.  A pack and the GGUF of the same weights: every dense
 // tensor the pack holds, as the model loads it (Pack::source through the loader), and sampled expert blobs, byte for byte.
 // --drafters PACK FILE...: each file's drafter (take_drafter) against the pack's own, as the model loads it, byte for byte.
@@ -9,6 +9,7 @@
 
 #include "core/gguf_fixture.hpp"
 #include "granite/core/loader.hpp"
+#include "granite/core/model_format.hpp"
 #include "granite/platform/file.hpp"
 #include "granite/platform/system.hpp"
 
@@ -273,6 +274,71 @@ void drafter_cases(const std::string& base) {
     std::remove((base + "_bad.gguf").c_str());
 }
 
+// A file of tools/convert/inkling2_dflash2.py: its settings and a table of three tensors in the section `dflash2`.
+bool write_dflash2(const std::string& path, int width, int vocab, size_t visits) {
+    const std::string sizes = "\"n_embd\":" + std::to_string(width) + ",\"n_vocab\":" + std::to_string(vocab);
+    const std::string meta =
+        "{\"arch\":\"inkling2.dflash2\",\"dflash2\":{" + sizes +
+        ",\"target_layers\":" + std::to_string(visits) + ",\"layers\":5,\"block\":8,\"n_head\":32,\"n_kv\":8,\"head_dim\":128,\"n_ff\":6912,\"window\":2048,"
+        "\"conv_taps\":2,\"conv_group\":16,\"rank\":256,\"top_k\":16,\"mask_id\":3,\"rope_theta\":10000,\"eps\":1e-6,"
+        "\"softcap\":30,\"targets\":[0,1]},\"tensors\":{"
+        "\"dflash2.selector_pred.weight\":{\"section\":\"dflash2\",\"type_id\":30,\"shape\":[256,64],\"offset\":0,\"bytes\":32768},"
+        "\"dflash2.selector_succ.weight\":{\"section\":\"dflash2\",\"type_id\":30,\"shape\":[256,64],\"offset\":32768,\"bytes\":32768},"
+        "\"dflash2.norm.weight\":{\"section\":\"dflash2\",\"type_id\":0,\"shape\":[64],\"offset\":65536,\"bytes\":256}}}";
+    core::FileHeader h{};
+    std::memcpy(h.magic, core::kModelMagic, sizeof h.magic);
+    h.version = core::kModelVersion;
+    h.n_sections = 2;
+    core::SectionEntry e[2] = {};
+    std::strcpy(e[0].name, "meta");
+    e[0].offset = core::kSectionAlign;
+    e[0].bytes = meta.size();
+    std::strcpy(e[1].name, "dflash2");
+    e[1].offset = 2 * core::kSectionAlign;
+    e[1].bytes = 65536 + 256;
+    h.file_bytes = e[1].offset + e[1].bytes;
+    std::vector<char> b(h.file_bytes, 0);
+    std::memcpy(b.data(), &h, sizeof h);
+    std::memcpy(b.data() + sizeof h, e, sizeof e);
+    std::memcpy(b.data() + e[0].offset, meta.data(), meta.size());
+    std::ofstream f(path, std::ios::binary);
+    f.write(b.data(), (std::streamsize) b.size());
+    return f.good();
+}
+
+void dflash2_cases(const std::string& base) {
+    Pack target;
+    std::string err;
+    if (!open(base + ".gguf", synthetic(), target, err)) return expect(false, "the synthetic GGUF opens: " + err);
+    const std::string path = base + "_dflash2.granite";
+    const size_t visits = target.geo.visits.size();
+    target.tensors["dspark.norm.weight"].name = "dspark.norm.weight";   // the file's drafter replaces a pack's own
+    target.dspark.present = true;
+    Pack p = target;
+    if (!write_dflash2(path, kEmbd, kPadded, visits) || !take_drafter(p, path, err)) return expect(false, "a DFlash 2 file is taken: " + err);
+    const Dflash2Geometry& d = p.dflash2;
+    expect(d.present && !p.dspark.present && d.n_layers == 5 && d.block == 8 && d.n_head == 32 && d.n_head_kv == 8 && d.head_dim == 128 &&
+               d.n_ff == 6912 && d.window == 2048 && d.conv_taps == 2 && d.conv_group == 16 && d.rank == 256 && d.top_k == 16 &&
+               d.mask_id == 3 && d.rope_base == 1e4f && d.rms_eps == 1e-6f && d.softcap == 30.f && d.targets == std::vector<int>{0, 1},
+           "the DFlash 2 settings");
+    const TensorRef* succ = p.find("dflash2.selector_succ.weight");
+    expect(succ && succ->shape == std::vector<uint64_t>{256, kVocab} && succ->bytes == 256 * kVocab * 2 &&
+               succ->offset == 2 * core::kSectionAlign + 32768,
+           "the selector's padding rows are cut");
+    expect(p.find("dflash2.norm.weight") && p.find("token_embd.weight") && !p.find("dspark.norm.weight") && p.drafter_path == path,
+           "the target's tensors stay, its own drafter's go");
+    Pack q = target;
+    err.clear();
+    expect(write_dflash2(path, 64, kPadded, visits) && !take_drafter(q, path, err) && err.find("another model") != std::string::npos,
+           "a DFlash 2 file of another width is refused");
+    q = target;
+    err.clear();
+    expect(write_dflash2(path, kEmbd, 2, visits) && !take_drafter(q, path, err) && err.find("another model") != std::string::npos,
+           "a DFlash 2 file over fewer tokens is refused");
+    std::remove(path.c_str());
+    std::remove((base + ".gguf").c_str());
+}
+
 // ---- a pack and a GGUF of the same weights
 
 // Bytes [at, at + n) of expert e's blob in layer l, through the pieces the loads read.
@@ -458,6 +524,7 @@ int main(int argc, char** argv) {
             granite::platform::temp_dir() + "/inkling2_gguf_test_" + std::to_string((long long) granite::platform::process_id());
         synthetic_cases(base);
         drafter_cases(base);
+        dflash2_cases(base);
         std::printf("inkling2 gguf: %s\n", failures ? "FAILED" : "all passed");
         return failures ? 1 : 0;
     }
