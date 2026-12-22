@@ -25,7 +25,7 @@ from test_checkpoint_muse_glimmer import E, F as FF, HD, LAYERS, NH, NKV, QD, TO
 SHARES = (("attn_q", QD, E), ("attn_gate", QD, E), ("attn_k", NKV * HD, E), ("attn_v", NKV * HD, E),
           ("attn_output", E, QD), ("ffn_gate", FF, E), ("ffn_up", FF, E), ("ffn_down", E, FF))
 VOCAB = TOKENS + [f"[PAD{i}]" for i in range(len(TOKENS), V)]
-# what the products read (kernels/iq_decode.cuh): an order that changes here has to change there
+# what the products read (granite/kernels/iq_tile.cuh): an order that changes here has to change there
 ORDER = {"IQ1_S": "74f30e79f6c0ba93", "IQ1_M": "ddf6fb2d7a8fb0c2", "IQ2_XXS": "7700f64548a99152", "IQ2_XS": "63a2758a0754d083",
          "IQ2_S": "423078938cbba889", "Q2_K": "fc417a774128f20f", "IQ3_XXS": "a37c849416933a48", "IQ3_S": "a9dcf5ccf52685c8",
          "Q3_K": "ac5c3073a0b92f62", "IQ4_XS": "4207cfb6330cb7df", "Q4_K": "bbaa2267c319af80", "Q8_0": "edd503b4a163ea8d",

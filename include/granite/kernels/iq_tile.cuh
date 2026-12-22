@@ -1,8 +1,9 @@
-// src/models/muse_glimmer/kernels/iq_decode.cuh - a GGUF weight block's values as the int8 tensor cores' first operand.
+// include/granite/kernels/iq_tile.cuh - a GGUF weight block's values as the int8 tensor cores' first operand.
 //
-// The pack (tools/convert/iq_frag.py) holds a tile of 16 rows and a block of 256 columns as its 32 lanes read it: lane
-// 4 g + t takes columns 8 t .. 8 t + 7 of each step of 32, of rows g and g + 8. Iq<TY>::load asks the card's memory for
-// all of a lane's words together; step<S> turns them into the four operand words of step S:
+// The weights (in the order of tools/convert/iq_frag.py) hold a tile
+// of 16 rows and a block of 256 columns as its 32 lanes read it: lane 4 g + t takes columns 8 t .. 8 t + 7 of each step of
+// 32, of rows g and g + 8. Iq<TY>::load asks the card's memory for all of a lane's words together; step<S> turns them into
+// the four operand words of step S:
 //     a[0] row g, columns 8 t .. + 3; a[1] row g + 8, the same; a[2] row g, columns 8 t + 4 .. + 7; a[3] row g + 8
 // scale(j, r) is the integer of row g + 8 r's values in the j-th 16 columns, d[r] what multiplies the block's sums.
 #pragma once
@@ -15,7 +16,7 @@
 
 #include <cstdint>
 
-namespace granite::models::muse_glimmer::iq {
+namespace granite::kernels::iq {
 
 enum : int { Q8_0 = 8, Q2_K = 10, Q3_K = 11, Q4_K = 12, IQ2_XXS = 16, IQ2_XS = 17, IQ3_XXS = 18, IQ1_S = 19, IQ3_S = 21,
              IQ2_S = 22, IQ4_XS = 23, IQ1_M = 29, Q2_0 = 42 };
@@ -412,4 +413,4 @@ template <> struct Iq<Q8_0> {
     __device__ __forceinline__ int scale(int, int) const { return 1; }
 };
 
-}  // namespace granite::models::muse_glimmer::iq
+}  // namespace granite::kernels::iq

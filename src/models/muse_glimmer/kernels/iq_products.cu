@@ -1,7 +1,7 @@
 // src/models/muse_glimmer/kernels/iq_products.cu - the products over GGUF's blocks and int8 activations
 // (granite/models/muse_glimmer/kernels.hpp iq_rows).
 //
-// The weights stay as GGUF holds them, in the order the lanes read them (iq_decode.cuh); a lane turns a step's codes
+// The weights stay as GGUF holds them, in the order the lanes read them (granite/kernels/iq_tile.cuh); a lane turns a step's codes
 // into int8 operand words in its registers, and one int8 tensor core product a step of 32 columns (two where the type
 // has a scale per 16) gives exact sums in int32. A block's 256 columns are one integer sum,
 //     sum = sum_s scale(row, s) * mult(token, s) * dot_s,
@@ -9,7 +9,7 @@
 // on the tokens beside it.
 #include "granite/models/muse_glimmer/kernels.hpp"
 
-#include "iq_decode.cuh"
+#include "granite/kernels/iq_tile.cuh"
 
 #include <cuda_runtime.h>
 
@@ -18,6 +18,7 @@
 #include <type_traits>
 
 namespace granite::models::muse_glimmer {
+namespace iq = granite::kernels::iq;
 namespace {
 
 void check(const char* what) {
