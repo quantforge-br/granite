@@ -257,7 +257,7 @@ BasinKV MuseModel::basin() const {
 uint64_t MuseModel::basin_bytes(const BasinKV& b) {
     const uint64_t slots = (uint64_t) b.layers * kBasinSlots;
     return b.pool_bytes() + b.index_bytes() + b.score_floats() * 4 + (uint64_t) (b.hot + kBasinSlots) * 4 +
-           (uint64_t) b.layers * b.tiles * 4 + slots * 9 + BasinStage::bytes();
+           (uint64_t) b.layers * b.tiles * 4 + slots * 9 + BasinStage::bytes(4);
 }
 
 uint64_t MuseModel::session_bytes(const Card& c) const {
@@ -272,7 +272,7 @@ uint64_t MuseModel::session_bytes(const Card& c) const {
     return rows * kChunk + (uint64_t) (g.window_layers() + c.windows) * ring +
            (lossy_ ? basin_bytes(basin())
                    : (uint64_t) (g.global_layers() + (far_copy_ ? 0 : c.globals)) * kKvCell * (uint64_t) ctx_ +
-                         (far_copy_ ? BasinStage::bytes() : 0)) +
+                         (far_copy_ ? BasinStage::bytes(4) : 0)) +
            (uint64_t) kRows * (uint64_t) g.n_vocab * 4 * 2 +
            (uint64_t) kRows * 64 * 64 * 8;   // a window's candidate lists: at most 64 a row of 64 entries
 }

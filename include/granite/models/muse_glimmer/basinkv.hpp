@@ -3,9 +3,9 @@
 // --kv basinkv moves only what no decode window reads: a stage's copy of the other card's head, which a long prompt goes
 // through (session.cpp). It is exact at any length and is basin_prompt_attn alone.
 //
-// --kv basinkv-lossy, the rest of this file: every cell of a card's head lies in pinned host memory as the model was
-// trained to read it, and the card holds the leading tiles of each layer and a cache of the others (basin_clock.cuh). A
-// page is a tile of kBasinTile positions, what a block of the attention stages.
+// --kv basinkv-lossy, the rest of this file, takes cells of 4 bits alone: every cell of a card's head lies in pinned host
+// memory as the model was trained to read it, and the card holds the leading tiles of each layer and a cache of the
+// others (basin_clock.cuh). A page is a tile of kBasinTile positions, what a block of the attention stages.
 //
 // A prompt's chunk reads every position: the tiles past the resident ones cross the link in segments and a row's sums
 // go on from one segment to the next, so the bits are those of a cache wholly on the card. A decode window reads the
@@ -80,12 +80,14 @@ struct BasinStage {
     float* sums = nullptr;                ///< basin_sums_floats()
     void* copies = nullptr;               ///< the segments' own stream
     void *landed[2] = {}, *spent[2] = {}; ///< events, a buffer each
-    static size_t bytes();                ///< what a card holds for it
+    int bits = 4;                         ///< of the cells
+    static constexpr int64_t tile_bytes(int bits) { return kBasinTile * (int64_t) kv_cell(bits); }
+    static size_t bytes(int bits);        ///< what a card holds for it
 };
 size_t basin_sums_floats();
-inline size_t BasinStage::bytes() { return 2 * (size_t) (kTiles * kBasinTileBytes) + basin_sums_floats() * 4; }
+inline size_t BasinStage::bytes(int bits) { return 2 * (size_t) (kTiles * tile_bytes(bits)) + basin_sums_floats() * 4; }
 /// cell_attn's bits for any T <= kChunk, the cells of positions 0 .. resident - 1 read from `near` (null: none) and the
-/// rest from `host`, one layer's mapped cells [positions][kKvCell].
+/// rest from `host`, one layer's mapped cells [positions][kv_cell(s.bits)].
 void basin_prompt_attn(const BasinStage& s, const uint8_t* near, int64_t resident, const uint8_t* host, const float* q,
                        int n_head, int64_t pos0, int64_t T, float* scratch, float* out, void* stream, bool ahead = false);
 /// Starts the first segment of a basin_prompt_attn to come (near null, the same host) on its way, for the card to have it

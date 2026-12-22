@@ -26,6 +26,11 @@ constexpr int kKvGroup = 32;     ///< cache values a scale and an offset cover
 /// (the scale's FP16 bits below the offset's), then the value's the same way.
 constexpr int kKvCodes = kHeadDim / 2, kKvWords = kHeadDim / kKvGroup * 4;
 constexpr int kKvCell = 2 * (kKvCodes + kKvWords);
+/// The same of a cell of `bits` a value. 4: the one above, which the INT4 release is trained with. 8: the codes are
+/// signed bytes and a group's word is its FP32 scale, its largest magnitude over 127 (a GGUF, trained with neither).
+template <int BITS> constexpr int kPartOf = kHeadDim * BITS / 8 + kKvWords;   ///< the key's or the value's bytes
+template <int BITS> constexpr int kCellOf = 2 * kPartOf<BITS>;
+constexpr int kv_cell(int bits) { return bits == 8 ? kCellOf<8> : kCellOf<4>; }
 
 /// A card's share of a projection [rows][K]: the codes in the order the tensor cores take a 16-row operand
 /// ([rows / 16][K / 64][32][4] words) and a word per group and row beside them ([rows / 16][K / 256][8][2]), as the pack
@@ -131,14 +136,15 @@ struct WindowCache {
     uint16_t* v = nullptr;
     int64_t cap = 0;
 };
-/// A global layer's cache of a card's key and value head: position p's kKvCell bytes at cells + p * stride.
+/// A global layer's cache of a card's key and value head: position p's kv_cell(bits) bytes at cells + p * stride.
 struct CellCache {
     uint8_t* cells = nullptr;
     int64_t stride = 0;
-    /// BasinKV (basinkv.hpp): attn_prepare also writes position p's cell to host + p * kKvCell, mapped host memory, and
+    /// BasinKV (basinkv.hpp): attn_prepare also writes position p's cell to host + p * kv_cell(bits), mapped host memory, and
     /// to `cells` for the positions below `resident` alone.
     uint8_t* host = nullptr;
     int64_t resident = 0;
+    int bits = 4;   ///< a value's: 4 or 8
 };
 
 /// A tree window's rows (decode, T <= kRows): row t is a node of a tree of drafts whose root is row 0, at position
@@ -152,13 +158,13 @@ constexpr int kTreeSlots = 1 + kRows;
 /// gates (n_head x 128), the key head, the value head. Each query head is RMS-normed and scaled by qk_scale, the key
 /// RMS-normed; with inv_freq (64 values) both rotate at position pos0 + t (pairs d and d + 64, cos and sin rounded to
 /// BF16 as the model computes them). q [T][n_head][128]. The key and the value go to position pos0 + t of `ring` (as
-/// FP16) or of `cells` (as 4-bit codes); exactly one of the two is given. With `tree` a row rotates at its own position.
+/// FP16) or of `cells` (as codes); exactly one of the two is given. With `tree` a row rotates at its own position.
 void attn_prepare(const float* proj, int64_t ld, int64_t T, int n_head, int64_t pos0, float eps, float qk_scale,
                   const float* inv_freq, float* q, const WindowCache* ring, const CellCache* cells, void* stream,
                   const int32_t* tree = nullptr);
 
 /// Causal attention of rows at positions pos0 + t, scores scaled by 128^-1/2: over the window (pos0 + t - window,
-/// pos0 + t] of a ring, or over every position up to pos0 + t of a 4-bit cache. q and out [T][n_head][128], n_head at
+/// pos0 + t] of a ring, or over every position up to pos0 + t of a cache of cells. q and out [T][n_head][128], n_head at
 /// most 16; scratch attn_scratch_floats() floats. Queries, keys, values and probabilities enter the products as FP16
 /// and every sum is fp32. A row of a window (T <= kRows) holds the same bits at any T; a chunk's rows may differ in
 /// their last bits with the chunk's size.

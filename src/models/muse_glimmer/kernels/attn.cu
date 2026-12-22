@@ -22,6 +22,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace granite::models::muse_glimmer {
 namespace {
@@ -60,7 +61,19 @@ __device__ __forceinline__ void kv_group(float v, uint8_t* codes, uint32_t* word
     if (lane == 0) *word = sb | ob << 16;
 }
 
+// The same for a cell of bytes: the warp's group rounded by its largest magnitude over 127, codes[32] and the scale.
+__device__ __forceinline__ void kv_group8(float v, int8_t* codes, float* scale) {
+    const int lane = threadIdx.x & 31;
+    float top = fabsf(v);
+#pragma unroll
+    for (int o = 16; o; o >>= 1) top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, o));
+    const float sc = fmaxf(top / 127.0f, 0x1p-24f);
+    codes[lane] = (int8_t) fminf(fmaxf(rintf(v / sc), -127.0f), 127.0f);
+    if (lane == 0) *scale = sc;
+}
+
 // Block (t, s): s < n_head a query head of row t; s == n_head the row's key and value.
+template <int BITS>
 __global__ void __launch_bounds__(kHeadDim) attn_prepare_kernel(const float* __restrict__ proj, int64_t ld, int n_head,
                                                                  int64_t pos0, float eps, float qk_scale,
                                                                  const float* __restrict__ inv_freq, float* __restrict__ q,
@@ -105,10 +118,15 @@ __global__ void __launch_bounds__(kHeadDim) attn_prepare_kernel(const float* __r
     }
     const int g = d >> 5;
     const auto store = [&](uint8_t* c) {
+        if constexpr (BITS == 8) {
+            for (int part = 0; part < 2; ++part, c += kPartOf<8>)
+                kv_group8(part ? vv : xv, reinterpret_cast<int8_t*>(c) + 32 * g, reinterpret_cast<float*>(c + kHeadDim) + g);
+            return;
+        }
         kv_group(xv, c + 16 * g, reinterpret_cast<uint32_t*>(c + kKvCodes) + g);
         kv_group(vv, c + kKvCodes + kKvWords + 16 * g, reinterpret_cast<uint32_t*>(c + 2 * kKvCodes + kKvWords) + g);
     };
-    if (host) store(host + (size_t) at * kKvCell);
+    if (host) store(host + (size_t) at * kCellOf<BITS>);
     if (!host || at < resident) store(cells + (size_t) at * stride);
 }
 
@@ -159,6 +177,24 @@ __device__ __forceinline__ uint4 cell8(const uint8_t* part, int j) {
     return cell8(reinterpret_cast<const uint32_t*>(part)[j], reinterpret_cast<const uint32_t*>(part + kKvCodes)[j >> 2]);
 }
 
+// The same of a cell of bytes, from 8 codes and their group's scale.
+__device__ __forceinline__ uint4 cell8(uint2 codes, float scale) {
+    uint32_t w[4];
+#pragma unroll
+    for (int e = 0; e < 4; ++e) {
+        const uint32_t c = e < 2 ? codes.x : codes.y;
+        const int at = 16 * (e & 1);
+        w[e] = half2_bits((float) (int8_t) (c >> at) * scale, (float) (int8_t) (c >> (at + 8)) * scale);
+    }
+    return make_uint4(w[0], w[1], w[2], w[3]);
+}
+// 8 values of a cell's part from value 8 j, whatever its bits.
+template <int BITS>
+__device__ __forceinline__ uint4 cell_values(const uint8_t* part, int j) {
+    if constexpr (BITS == 8) return cell8(reinterpret_cast<const uint2*>(part)[j], reinterpret_cast<const float*>(part + kHeadDim)[j >> 2]);
+    else return cell8(part, j);
+}
+
 // Block (rows 8 x, split y), a warp a row: the row's query heads are a product's 16 rows. The block walks the tiles of
 // kTile positions whose index is y past a multiple of `splits`, from the first its rows read: the tile's keys and
 // values go to shared memory as FP16 rows (a cell's decoded once for the block's rows; a thread asks the card's memory
@@ -181,6 +217,9 @@ __device__ __forceinline__ uint4 cell8(const uint8_t* part, int j) {
 // values, a node each, and a row takes each position from pos0 to its own from the node its path has there instead of
 // from the tile. A row's sums are then those of a window whose rows are its path.
 //
+// BITS: 0 a ring of FP16, else what a cell keeps of a value. Cells of bytes have no room beside the tile's rows and are
+// not asked for a tile ahead: each lands in the later half of its own FP16 row and is decoded in place.
+//
 // PAGED (basinkv.hpp): the tiles are those of a list, which hold their positions' own numbers, and a map says where the
 // card has each. SEGMENT: the block walks the tiles below `paged.last` from `paged.first` on, `cells` holds those from
 // `paged.first` on, and the lanes' sums go on from the segment before and out to the next.
@@ -193,14 +232,16 @@ struct Paged {
 };
 enum class Walk { Whole, Paged, Segment };
 constexpr int kSumPart = kHeadDim + 8;   // a lane's largest score apart from its sum, which four lanes hold parts of
-template <bool CELLS, bool TREE, Walk WALK = Walk::Whole>
+template <int BITS, bool TREE, Walk WALK = Walk::Whole>
 __global__ void __launch_bounds__(256, 2) attend_kernel(const float* __restrict__ q, const uint16_t* __restrict__ rk,
                                                       const uint16_t* __restrict__ rv, int cap,
                                                       const uint8_t* __restrict__ cells, int stride, int n_head,
                                                       int pos0, int T, int window, int splits, int slots,
                                                       int rot, float* __restrict__ part, float* __restrict__ out,
                                                       const int32_t* __restrict__ tree, const Paged paged) {
+    constexpr bool CELLS = BITS != 0, PACKED = BITS == 4;
     static_assert(WALK == Walk::Whole || CELLS, "a ring is on the card whole");
+    static_assert(WALK != Walk::Paged || PACKED, "BasinKV's pages hold cells of 4 bits");
     __shared__ __align__(16) uint32_t ks[kTile][kRowLd];
     __shared__ __align__(16) uint32_t vs[kTile][kRowLd];
     // a tree's nodes: a row's key and value as a tile's
@@ -209,7 +250,7 @@ __global__ void __launch_bounds__(256, 2) attend_kernel(const float* __restrict_
     // a tile's cells as they are stored, kRawWords words of 16 bytes a position: keys then values, or one of them (a
     // tree's block has the nodes to hold and asks for the values once the keys are decoded)
     constexpr int kPartWords = (kKvCodes + kKvWords) / 16, kRawWords = TREE ? kPartWords : 2 * kPartWords;
-    __shared__ uint4 raw[CELLS ? kTile * kRawWords : 1];
+    __shared__ uint4 raw[PACKED ? kTile * kRawWords : 1];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, c = lane & 3;
     const int t0 = (int) blockIdx.x * 8, t = t0 + warp, tl = min(t0 + 7, T - 1);
     const bool live = t < T;
@@ -272,7 +313,7 @@ __global__ void __launch_bounds__(256, 2) attend_kernel(const float* __restrict_
     // position p's cell, of the tile that holds it
     const auto cell_of = [&](int p) {
         if constexpr (WALK == Walk::Paged) return cells + ((size_t) paged.map[p / kTile] * kTile + p % kTile) * kKvCell;
-        else if constexpr (WALK == Walk::Segment) return cells + (size_t) (p - paged.first * kTile) * kKvCell;
+        else if constexpr (WALK == Walk::Segment) return cells + (size_t) (p - paged.first * kTile) * kCellOf<BITS>;
         else return cells + (size_t) p * stride;
     };
     const int first = WALK == Walk::Segment ? paged.first : blo / kTile, split = (rot + (int) blockIdx.y) % splits;
@@ -280,7 +321,7 @@ __global__ void __launch_bounds__(256, 2) attend_kernel(const float* __restrict_
     // Asks the card's memory for part `from` (0 keys, 1 values) on of the cells of the tile at `at`, into raw. The
     // block's rows read none of a position outside their range, and it may be one the cache does not hold.
     const auto ask = [&](int at, int from) {
-        if constexpr (CELLS) {
+        if constexpr (PACKED) {
             const uint8_t* near = WALK == Walk::Whole ? nullptr : cell_of(at);
             for (int i = tid; i < kTile * kRawWords; i += 256) {
                 const int p = at + i / kRawWords;
@@ -291,6 +332,37 @@ __global__ void __launch_bounds__(256, 2) attend_kernel(const float* __restrict_
                              :: "r"((uint32_t) __cvta_generic_to_shared(raw + i)), "l"(src) : "memory");
             }
             asm volatile("cp.async.commit_group;" ::: "memory");
+        }
+    };
+    // Cells of bytes: a tile's keys and values as they are stored, each in its row's bytes from kHeadDim on. In place, a
+    // row's values are read before the block writes any.
+    constexpr int kByteWords = kPartOf<8> / 16;
+    static_assert(kHeadDim + kPartOf<8> == kRowLd * 4);
+    const auto ask_bytes = [&](int at) {
+        for (int i = tid; i < kTile * 2 * kByteWords; i += 256) {
+            const int u = i / (2 * kByteWords), w = i % (2 * kByteWords), kv = w / kByteWords, p = at + u;
+            if (p < blo || p >= bhi) continue;
+            const uint4* src = reinterpret_cast<const uint4*>(cell_of(p)) + w;
+            uint32_t* dst = &(kv ? vs : ks)[u][kHeadDim / 4 + 4 * (w % kByteWords)];
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"((uint32_t) __cvta_generic_to_shared(dst)), "l"(src) : "memory");
+        }
+    };
+    const auto widen = [&](int base, int kv) {
+        const int key = tid >> 4, j = tid & 15;
+        uint32_t (*const rows)[kRowLd] = kv ? vs : ks;
+        uint2 codes[4];
+        float scale[4];
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const uint8_t* part = reinterpret_cast<const uint8_t*>(rows[key + 16 * u]) + kHeadDim;
+            codes[u] = reinterpret_cast<const uint2*>(part)[j];
+            scale[u] = reinterpret_cast<const float*>(part + kHeadDim)[j >> 2];
+        }
+        __syncthreads();
+#pragma unroll
+        for (int u = 0; u < 4; ++u) {
+            const int p = base + key + 16 * u;
+            *reinterpret_cast<uint4*>(&rows[key + 16 * u][4 * j]) = p < blo || p >= bhi ? make_uint4(0u, 0u, 0u, 0u) : cell8(codes[u], scale[u]);
         }
     };
     const auto landed = [&] {
@@ -309,10 +381,10 @@ __global__ void __launch_bounds__(256, 2) attend_kernel(const float* __restrict_
             uint4* dst = reinterpret_cast<uint4*>(&rows[at][4 * j]);
             if (p < blo || p >= bhi) {
                 *dst = make_uint4(0u, 0u, 0u, 0u);
-            } else if constexpr (CELLS) {
+            } else if constexpr (PACKED) {
                 const uint32_t* cell = reinterpret_cast<const uint32_t*>(raw + at * kRawWords + in * kPartWords);
                 *dst = cell8(cell[j], cell[kKvCodes / 4 + (j >> 2)]);
-            } else {
+            } else if constexpr (!CELLS) {
                 const int r = base % cap + at;
                 const uint4* src = reinterpret_cast<const uint4*>((kv ? rv : rk) + (size_t) (r < cap ? r : r - cap) * kHeadDim) + j;
                 asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
@@ -328,7 +400,13 @@ __global__ void __launch_bounds__(256, 2) attend_kernel(const float* __restrict_
         // The tile is staged as it is stored. A tree's rows take the 16s from the one that holds pos0 on with their
         // paths' nodes over the window's own positions.
         const int own = TREE && base + kTile > pos0 ? max(pos0 - base, 0) >> 4 : kTile / 16;
-        if constexpr (CELLS) {
+        if constexpr (BITS == 8) {
+            ask_bytes(base);
+            asm volatile("cp.async.commit_group;" ::: "memory");
+            landed();
+            widen(base, 0);
+            widen(base, 1);
+        } else if constexpr (CELLS) {
             landed();   // the tile's cells, asked for while the tile before was multiplied
             stage(base, 0, 0);
             if constexpr (TREE) {
@@ -351,8 +429,8 @@ __global__ void __launch_bounds__(256, 2) attend_kernel(const float* __restrict_
                     uint4 wk, wv;
                     if constexpr (CELLS) {
                         const uint8_t* cell = cell_of(at);
-                        wk = cell8(cell, j);
-                        wv = cell8(cell + kKvCodes + kKvWords, j);
+                        wk = cell_values<BITS>(cell, j);
+                        wv = cell_values<BITS>(cell + kPartOf<BITS>, j);
                     } else {
                         const int r = at % cap;
                         wk = reinterpret_cast<const uint4*>(rk + (size_t) r * kHeadDim)[j];
@@ -448,7 +526,7 @@ __global__ void __launch_bounds__(256, 2) attend_kernel(const float* __restrict_
 #undef GRANITE_SUMS
             }
         }
-        if constexpr (!CELLS) __syncthreads();   // a cell's block meets where its next tile has landed
+        if constexpr (!PACKED) __syncthreads();   // a cell of 4 bits' block meets where its next tile has landed
     }
     if constexpr (WALK == Walk::Segment)
         if (!paged.done) {
@@ -580,7 +658,7 @@ int attn_splits(int64_t T) {
 }
 
 // `walk` of the cells: `paged` as the kernel takes it, with `tiles` the count it walks in all.
-template <bool CELLS, Walk WALK = Walk::Whole>
+template <int BITS, Walk WALK = Walk::Whole>
 void attend(const float* q, const WindowCache* ring, const CellCache* cells, int n_head, int64_t pos0, int64_t T,
             int64_t window, float* scratch, float* out, cudaStream_t s, const char* what, const int32_t* tree,
             const Paged& paged = {}) {
@@ -606,9 +684,9 @@ void attend(const float* q, const WindowCache* ring, const CellCache* cells, int
                                     cells ? cells->cells : nullptr, cells ? (int) cells->stride : 0, n_head, (int) pos0, (int) T,
                                     (int) window, splits, slots, rot, part, out, tree, paged);
     };
-    if constexpr (WALK == Walk::Segment) launch(attend_kernel<CELLS, false, WALK>);
-    else if (tree) launch(attend_kernel<CELLS, true, WALK>);
-    else launch(attend_kernel<CELLS, false, WALK>);
+    if constexpr (WALK == Walk::Segment) launch(attend_kernel<BITS, false, WALK>);
+    else if (tree) launch(attend_kernel<BITS, true, WALK>);
+    else launch(attend_kernel<BITS, false, WALK>);
     check(what);
     if (!part || (WALK == Walk::Segment && !paged.done)) return;
     // the launched splits in their order: the ones past the turn of the splits' count first
@@ -626,14 +704,19 @@ void attn_prepare(const float* proj, int64_t ld, int64_t T, int n_head, int64_t 
                   const int32_t* tree) {
     if (T <= 0) return;
     need(n_head > 0 && ld >= (int64_t) (2 * n_head + 2) * kHeadDim && pos0 >= 0 && (ring != nullptr) != (cells != nullptr) &&
-             (!ring || (ring->cap > 0 && ring->k && ring->v)) && (!cells || (cells->cells && cells->stride >= kKvCell) || (cells->host && cells->resident == 0)) &&
+             (!ring || (ring->cap > 0 && ring->k && ring->v)) && (!cells || (cells->cells && cells->stride >= kv_cell(cells->bits)) || (cells->host && cells->resident == 0)) &&
+             (!cells || cells->bits == 4 || cells->bits == 8) &&
              (!tree || T <= kRows),
          "attn_prepare");
     const dim3 grid((unsigned) T, (unsigned) (n_head + 1));
-    attn_prepare_kernel<<<grid, kHeadDim, 0, (cudaStream_t) stream>>>(
-        proj, ld, n_head, pos0, eps, qk_scale, inv_freq, q, ring ? ring->k : nullptr, ring ? ring->v : nullptr,
-        ring ? ring->cap : 1, cells ? cells->cells : nullptr, cells ? cells->stride : 0, tree, cells ? cells->host : nullptr,
-        cells ? cells->resident : 0);
+    const auto launch = [&](auto kernel) {
+        kernel<<<grid, kHeadDim, 0, (cudaStream_t) stream>>>(
+            proj, ld, n_head, pos0, eps, qk_scale, inv_freq, q, ring ? ring->k : nullptr, ring ? ring->v : nullptr,
+            ring ? ring->cap : 1, cells ? cells->cells : nullptr, cells ? cells->stride : 0, tree, cells ? cells->host : nullptr,
+            cells ? cells->resident : 0);
+    };
+    if (cells && cells->bits == 8) launch(attn_prepare_kernel<8>);
+    else launch(attn_prepare_kernel<4>);
     check("attn_prepare");
 }
 
@@ -643,16 +726,17 @@ void window_attn(const float* q, const WindowCache& c, int n_head, int64_t pos0,
     need(n_head > 0 && n_head <= 16 && pos0 >= 0 && window > 0 && c.cap >= window + T - 1 && c.k && c.v && scratch &&
              (!tree || T <= kRows),
          "window_attn");
-    attend<false>(q, &c, nullptr, n_head, pos0, T, window, scratch, out, (cudaStream_t) stream, "window_attn", tree);
+    attend<0>(q, &c, nullptr, n_head, pos0, T, window, scratch, out, (cudaStream_t) stream, "window_attn", tree);
 }
 
 void cell_attn(const float* q, const CellCache& c, int n_head, int64_t pos0, int64_t T, float* scratch, float* out,
                void* stream, const int32_t* tree) {
     if (T <= 0) return;
-    need(n_head > 0 && n_head <= 16 && pos0 >= 0 && c.cells && c.stride >= kKvCell && c.stride % 16 == 0 &&
+    need(n_head > 0 && n_head <= 16 && pos0 >= 0 && c.cells && c.stride >= kv_cell(c.bits) && c.stride % 16 == 0 && (c.bits == 4 || c.bits == 8) &&
              (uintptr_t) c.cells % 16 == 0 && scratch && (!tree || T <= kRows),
          "cell_attn");
-    attend<true>(q, nullptr, &c, n_head, pos0, T, 0, scratch, out, (cudaStream_t) stream, "cell_attn", tree);
+    if (c.bits == 8) attend<8>(q, nullptr, &c, n_head, pos0, T, 0, scratch, out, (cudaStream_t) stream, "cell_attn", tree);
+    else attend<4>(q, nullptr, &c, n_head, pos0, T, 0, scratch, out, (cudaStream_t) stream, "cell_attn", tree);
 }
 
 void basin_attn(const BasinKV& b, int layer, int listed, const float* q, int n_head, int64_t pos0, int64_t T, float* scratch,
@@ -665,7 +749,7 @@ void basin_attn(const BasinKV& b, int layer, int listed, const float* q, int n_h
     p.map = b.clock.map + (size_t) layer * b.tiles;
     p.last = listed;
     const CellCache c{b.pool, kKvCell};
-    attend<true, Walk::Paged>(q, nullptr, &c, n_head, pos0, T, 0, scratch, out, (cudaStream_t) stream, "basin_attn", tree, p);
+    attend<4, Walk::Paged>(q, nullptr, &c, n_head, pos0, T, 0, scratch, out, (cudaStream_t) stream, "basin_attn", tree, p);
 }
 
 // A call's rows by its splits are at most a chunk's rows and one split more of each block's eight.
@@ -677,8 +761,9 @@ static void ok(cudaError_t e) {
 // The tiles [first, last) of `host` into buffer i once what it holds is spent.
 static void send_segment(const BasinStage& s, int i, const uint8_t* host, int first, int last) {
     const auto copies = (cudaStream_t) s.copies;
+    const auto tile = (size_t) BasinStage::tile_bytes(s.bits);
     ok(cudaStreamWaitEvent(copies, (cudaEvent_t) s.spent[i]));
-    ok(cudaMemcpyAsync(s.buffer[i], host + (size_t) first * kBasinTileBytes, (size_t) (last - first) * kBasinTileBytes,
+    ok(cudaMemcpyAsync(s.buffer[i], host + (size_t) first * tile, (size_t) (last - first) * tile,
                        cudaMemcpyHostToDevice, copies));
     ok(cudaEventRecord((cudaEvent_t) s.landed[i], copies));
 }
@@ -703,8 +788,12 @@ void basin_prompt_attn(const BasinStage& s, const uint8_t* near, int64_t residen
         p.first = first;
         p.last = last;
         p.done = last == tiles;
-        const CellCache c{const_cast<uint8_t*>(cells), kKvCell};
-        attend<true, Walk::Segment>(q, nullptr, &c, n_head, pos0, T, 0, scratch, out, st, "basin_prompt_attn", nullptr, p);
+        const CellCache c{const_cast<uint8_t*>(cells), kv_cell(s.bits)};
+        const auto run = [&](auto bits) {
+            attend<decltype(bits)::value, Walk::Segment>(q, nullptr, &c, n_head, pos0, T, 0, scratch, out, st, "basin_prompt_attn", nullptr, p);
+        };
+        if (s.bits == 8) run(std::integral_constant<int, 8>{});
+        else run(std::integral_constant<int, 4>{});
     };
     const int held = near ? (int) std::min<int64_t>(resident / kTile, tiles) : 0;
     if (held > 0) walk(near, 0, held);

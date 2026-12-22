@@ -586,8 +586,14 @@ void test_residual() {
 struct CellValue {
     float v[kHeadDim];
 };
-CellValue cell_values(const uint8_t* codes) {
+CellValue cell_values(const uint8_t* codes, int bits = 4) {
     CellValue c;
+    if (bits == 8) {
+        float scale[kHeadDim / kKvGroup];
+        std::memcpy(scale, codes + kHeadDim, sizeof scale);
+        for (int d = 0; d < kHeadDim; ++d) c.v[d] = (float) (int8_t) codes[d] * scale[d / kKvGroup];
+        return c;
+    }
     uint32_t words[kKvWords / 4];
     std::memcpy(words, codes + kKvCodes, kKvWords);
     for (int d = 0; d < kHeadDim; ++d) {
@@ -598,8 +604,8 @@ CellValue cell_values(const uint8_t* codes) {
 }
 
 // `calls`: the rows of each call in turn; rows whose index in their call is not a multiple of `every` are not compared.
-void test_attention(int n_head, int window, int64_t cap, int64_t positions, const std::vector<int>& calls, int every) {
-    const int64_t ld = (2 * n_head + 2) * kHeadDim + 16, stride = kKvCell + 32;
+void test_attention(int n_head, int window, int64_t cap, int64_t positions, const std::vector<int>& calls, int every, int bits) {
+    const int64_t ld = (2 * n_head + 2) * kHeadDim + 16, stride = kv_cell(bits) + 32, part_bytes = kv_cell(bits) / 2;
     const float eps = 1e-5f, qk = 3.87f;
     float inv[kHeadDim / 2];
     for (int i = 0; i < kHeadDim / 2; ++i) inv[i] = 1.0f / std::pow(500000.0f, (float) (2 * i) / (float) kHeadDim);
@@ -607,13 +613,15 @@ void test_attention(int n_head, int window, int64_t cap, int64_t positions, cons
     uint16_t *d_k = zeros<uint16_t>((size_t) (cap * kHeadDim)), *d_v = zeros<uint16_t>((size_t) (cap * kHeadDim));
     uint8_t* d_cells = zeros<uint8_t>((size_t) (positions * stride));
     const WindowCache ring{d_k, d_v, cap};
-    const CellCache cells{d_cells, stride};
+    const CellCache cells{d_cells, stride, nullptr, 0, bits};
     // the rows the host keeps of every position: what the ring was given, and the heads
     std::vector<std::vector<float>> all_k, all_v;
     int64_t pos = 0;
     float* d_part = zeros<float>(attn_scratch_floats());
     for (const int T : calls) {
-        const std::vector<float> proj = rnd((size_t) (T * ld), -2, 2, 60 + (unsigned) pos);
+        std::vector<float> proj = rnd((size_t) (T * ld), -2, 2, 60 + (unsigned) pos);
+        if (bits == 8)   // a group of the value that is all zero has the least scale
+            for (int t = 0; t < T; t += 5) std::fill_n(&proj[(size_t) (t * ld + (2 * n_head + 1) * kHeadDim + kKvGroup)], kKvGroup, 0.0f);
         float* d_proj = dev(proj);
         float *d_q = zeros<float>((size_t) (T * n_head * kHeadDim)), *d_qg = zeros<float>((size_t) (T * n_head * kHeadDim));
         attn_prepare(d_proj, ld, T, n_head, pos, eps, qk, d_inv, d_q, &ring, nullptr, nullptr);
@@ -665,8 +673,20 @@ void test_attention(int n_head, int window, int64_t cap, int64_t positions, cons
             // a cell's groups: the recipe's scale and offset of the group's range, each code within half a step
             const uint8_t* c = &cb[(size_t) ((pos + t) * stride)];
             for (int part = 0; part < 2; ++part) {
-                const uint8_t* codes = c + part * (kKvCodes + kKvWords);
-                const CellValue got = cell_values(codes);
+                const uint8_t* codes = c + part * part_bytes;
+                const CellValue got = cell_values(codes, bits);
+                if (bits == 8) {
+                    float scale[kHeadDim / kKvGroup];
+                    std::memcpy(scale, codes + kHeadDim, sizeof scale);
+                    for (int gq = 0; gq < kHeadDim / kKvGroup; ++gq) {
+                        double top = 0;
+                        for (int d = gq * kKvGroup; d < (gq + 1) * kKvGroup; ++d) top = std::max(top, std::fabs(part ? (double) vx[d] : kg[(size_t) d]));
+                        cell_ok = cell_ok && std::fabs(scale[gq] - std::max(top / 127, 0x1p-24)) <= top * 1e-7;
+                        for (int d = gq * kKvGroup; d < (gq + 1) * kKvGroup; ++d)
+                            cell_ok = cell_ok && std::fabs(got.v[d] - (part ? (double) vx[d] : kg[(size_t) d])) <= scale[gq] * 0.501;
+                    }
+                    continue;
+                }
                 uint32_t words[kKvWords / 4];
                 std::memcpy(words, codes + kKvCodes, kKvWords);
                 for (int gq = 0; gq < kHeadDim / kKvGroup; ++gq) {
@@ -709,8 +729,8 @@ void test_attention(int n_head, int window, int64_t cap, int64_t positions, cons
                     for (int64_t j = lo; j <= p; ++j) {
                         CellValue kc, vc;
                         if (mode) {
-                            kc = cell_values(&cb[(size_t) (j * stride)]);
-                            vc = cell_values(&cb[(size_t) (j * stride)] + kKvCodes + kKvWords);
+                            kc = cell_values(&cb[(size_t) (j * stride)], bits);
+                            vc = cell_values(&cb[(size_t) (j * stride)] + part_bytes, bits);
                         } else {
                             std::copy(all_k[(size_t) j].begin(), all_k[(size_t) j].end(), kc.v);
                             std::copy(all_v[(size_t) j].begin(), all_v[(size_t) j].end(), vc.v);
@@ -904,8 +924,8 @@ void test_cells_copy() {
 // ---- 7. a tree window's rows against windows of their paths -----------------------------------------------------------
 // `before` positions are in the caches; `shape` 0: each node follows one of the three before it, 1: every node follows
 // the first, 2: any earlier node.
-void test_tree(int n_head, int window, int64_t cap, int64_t before, int shape, unsigned seed) {
-    const int64_t ld = (2 * n_head + 2) * kHeadDim + 16, stride = kKvCell + 32;
+void test_tree(int n_head, int window, int64_t cap, int64_t before, int shape, unsigned seed, int bits) {
+    const int64_t ld = (2 * n_head + 2) * kHeadDim + 16, stride = kv_cell(bits) + 32;
     const float eps = 1e-5f, qk = 3.87f;
     const size_t head = (size_t) n_head * kHeadDim, ring_n = (size_t) (2 * cap * kHeadDim), cells_n = (size_t) ((before + kRows) * stride);
     float inv[kHeadDim / 2];
@@ -914,7 +934,7 @@ void test_tree(int n_head, int window, int64_t cap, int64_t before, int shape, u
     uint16_t* d_ring = zeros<uint16_t>(ring_n);
     uint8_t* d_cells = zeros<uint8_t>(cells_n);
     const WindowCache ring{d_ring, d_ring + cap * kHeadDim, cap};
-    const CellCache cells{d_cells, stride};
+    const CellCache cells{d_cells, stride, nullptr, 0, bits};
     float* d_part = zeros<float>(attn_scratch_floats());
     float *d_q = zeros<float>(40 * head), *d_qg = zeros<float>(40 * head);
     float *d_o = zeros<float>(kRows * head), *d_og = zeros<float>(kRows * head);
@@ -1191,23 +1211,27 @@ int main(int argc, char** argv) {
         test_bf16_rows();
         test_wide();
         test_residual();
-        test_attention(4, 24, 64, 256, {7, 16, 16, 16, 9, 16, 16, 16, 16, 5, 40, 33}, 1);
-        test_attention(16, 300, 1024, 1300, {700, 500, 16, 3}, 23);
-        {
-            // windows of 16 rows whose tiles pass the turn of the splits' count (tile 64): the launched splits wrap
-            std::vector<int> calls{2000, 2000};
-            calls.insert(calls.end(), 26, 16);
-            test_attention(16, 300, 2304, 4500, calls, 23);
+        for (const int bits : {4, 8}) {
+            test_attention(4, 24, 64, 256, {7, 16, 16, 16, 9, 16, 16, 16, 16, 5, 40, 33}, 1, bits);
+            test_attention(16, 300, 1024, 1300, {700, 500, 16, 3}, 23, bits);
+            {
+                // windows of 16 rows whose tiles pass the turn of the splits' count (tile 64): the launched splits wrap
+                std::vector<int> calls{2000, 2000};
+                calls.insert(calls.end(), 26, 16);
+                test_attention(16, 300, 2304, 4500, calls, 23, bits);
+            }
         }
         test_glue();
         test_row_calls();
         test_cells_copy();
-        test_tree(4, 24, 64, 60, 0, 1);       // the window's rows wrap the ring and straddle two tiles
-        test_tree(4, 24, 64, 126, 2, 2);
-        test_tree(4, 24, 64, 5, 1, 3);        // fewer positions before than a window reads
-        test_tree(16, 300, 1024, 1210, 0, 4);
-        test_tree(16, 2048, 2304, 5000, 2, 5);
-        test_tree(16, 2048, 2304, 4090, 0, 6);
+        for (const int bits : {4, 8}) {
+            test_tree(4, 24, 64, 60, 0, 1, bits);       // the window's rows wrap the ring and straddle two tiles
+            test_tree(4, 24, 64, 126, 2, 2, bits);
+            test_tree(4, 24, 64, 5, 1, 3, bits);        // fewer positions before than a window reads
+            test_tree(16, 300, 1024, 1210, 0, 4, bits);
+            test_tree(16, 2048, 2304, 5000, 2, 5, bits);
+            test_tree(16, 2048, 2304, 4090, 0, 6, bits);
+        }
         if (argc > 1 && std::strcmp(argv[1], "--bench") == 0) bench();
     } catch (const std::exception& e) {
         std::printf("FAIL %s\n", e.what());

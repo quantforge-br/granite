@@ -196,6 +196,47 @@ struct Test {
     }
 };
 
+// basin_prompt_attn over cells of bytes, the host's and the resident ones, against cell_attn over the same on the card.
+void byte_cells(Test& t) {
+    constexpr int64_t n = 200000, width = kCellOf<8>, near = 70016;
+    BasinStage s = t.stage;
+    s.bits = 8;
+    for (uint8_t*& x : s.buffer) x = make<uint8_t>((size_t) (BasinStage::kTiles * BasinStage::tile_bytes(8)));
+    void *ram = nullptr, *mapped = nullptr;
+    check(cudaHostAlloc(&ram, n * width, cudaHostAllocMapped));
+    std::memset(ram, 0, n * width);
+    check(cudaHostGetDevicePointer(&mapped, ram, 0));
+    auto* host = static_cast<uint8_t*>(mapped);
+    uint8_t *whole = make<uint8_t>(n * width), *part = make<uint8_t>(near * width);
+    const CellCache a{whole, width, nullptr, 0, 8}, c{part, width, host, near, 8};
+    const auto rows = [&](int64_t pos0, int T) {
+        const size_t off = t.rng() % (t.values.size() - (size_t) T * kLd);
+        check(cudaMemcpyAsync(t.in, t.values.data() + off, (size_t) T * kLd * 4, cudaMemcpyHostToDevice, t.st));
+        for (const CellCache* to : {&a, &c}) attn_prepare(t.in, kLd, T, kHeads, pos0, 1e-6f, 3.0f, nullptr, t.q, nullptr, to, t.st);
+    };
+    for (int64_t p = 0; p < n; p += kChunk) rows(p, (int) std::min<int64_t>(kChunk, n - p));
+    const auto chunk = [&](int64_t pos0, int T, bool resident, bool early) {
+        const bool ahead = early && basin_prompt_ahead(s, host, pos0);
+        rows(pos0, T);
+        cell_attn(t.q, a, kHeads, pos0, T, t.scratch, t.ref, t.st);
+        basin_prompt_attn(s, resident ? part : nullptr, resident ? near : 0, host, t.q, kHeads, pos0, T, t.scratch, t.got, t.st, ahead);
+        t.expect(t.same(T) && ahead == early, "cells of bytes: a chunk of " + std::to_string(T) + " at " + std::to_string(pos0) +
+                                                  (resident ? "" : ", all from the host") + (early ? ", asked for early" : ""));
+    };
+    for (int T : {2048, 1000, 100, 5}) {
+        chunk(near - 700, T, true, false);
+        chunk(190000 + T, T, true, false);
+        chunk(150003, T, false, true);
+    }
+    chunk(1000, 512, false, false);
+    check(cudaStreamSynchronize(t.st));
+    std::vector<uint8_t> x((size_t) (n * width));
+    check(cudaMemcpy(x.data(), whole, x.size(), cudaMemcpyDeviceToHost));
+    t.expect(std::memcmp(x.data(), ram, x.size()) == 0, "cells of bytes: host memory holds the card's");
+    for (uint8_t* x : {s.buffer[0], s.buffer[1], whole, part}) check(cudaFree(x));
+    check(cudaFreeHost(ram));
+}
+
 }  // namespace
 
 int main() {
@@ -257,6 +298,7 @@ int main() {
         }
         t.expect(ok, "a tree's kept path at " + std::to_string(p0));
     }
+    byte_cells(t);
     std::printf("muse_glimmer_basinkv_parity: %d failures\n", t.failures);
     return t.failures ? 1 : 0;
 }
