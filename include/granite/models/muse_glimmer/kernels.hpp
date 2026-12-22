@@ -55,6 +55,45 @@ inline int64_t act_tokens(int64_t T) { return T <= 8 ? 8 : T <= 16 ? 16 : T <= 3
 inline size_t act_frag_bytes(int64_t T, int64_t K) { return (size_t) act_tokens(T) * (size_t) K; }
 inline size_t act_sum_bytes(int64_t T, int64_t K) { return (size_t) act_tokens(T) * (size_t) (K / kWGroup) * 4; }
 
+/// A weight in GGUF blocks, each tile of 16 rows and 256 columns in the order the products' lanes read it
+/// (tools/convert/iq_frag.py): the block's own bits, no more and no fewer. `type` is GGUF's number.
+struct Iq {
+    const uint8_t* w = nullptr;
+    int type = 0;
+    int64_t rows = 0, K = 0;
+};
+size_t iq_bytes(int type, int64_t rows, int64_t K);
+
+/// A call's activations for iq_rows: int8 with a step a group of 256 columns and a multiple of it, 1 to 15, each 32.
+/// Tokens go in tiles of 8, padded with zeros to iq_act_tokens().
+///   frag [tiles][K / 64][32][4] words: lane 4 j + t holds token j's columns 8 t .. 8 t + 7 of the 64, then of the 32 on
+///   rec  [tiles][K / 256][8][2]: the group's step (fp32) and its eight multiples, 4 bits each
+///   sums [tiles][K / 256][8][16]: the sum of each 16 columns' values by their multiple
+struct IqAct {
+    uint32_t* frag = nullptr;
+    uint32_t* rec = nullptr;
+    int16_t* sums = nullptr;
+};
+constexpr int kIqGroups = 40;    ///< groups of 256 columns the widest input of iq_rows has
+/// The products take 8 tokens, 16 or blocks of 128.
+constexpr int64_t iq_act_tokens(int64_t T) { return T <= 8 ? 8 : T <= 16 ? 16 : (T + 127) / 128 * 128; }
+inline size_t iq_frag_bytes(int64_t T, int64_t K) { return (size_t) iq_act_tokens(T) * (size_t) K; }
+inline size_t iq_rec_bytes(int64_t T, int64_t K) { return (size_t) iq_act_tokens(T) * (size_t) (K / kWGroup) * 8; }
+inline size_t iq_sums_bytes(int64_t T, int64_t K) { return (size_t) iq_act_tokens(T) * (size_t) (K / kWGroup) * 32; }
+
+/// x's rows (`ld` floats apart) rounded into `a`.
+void iq_act(const float* x, int64_t ld, int64_t T, int64_t K, const IqAct& a, void* stream);
+/// residual_norm_quant, gate_quant and swiglu_quant with their values rounded for iq_rows, and embed_rows over an embedding
+/// held as BF16 [vocab][E].
+void iq_residual(float* h, const float* upd, const float* post_gain, float post_eps, const float* gain, float eps, int64_t T,
+                 int64_t E, const IqAct& a, void* stream, const float* edit = nullptr, float edit_s = 0);
+void iq_gate(const float* att, const float* gate, int64_t ld, int64_t T, int64_t n, const IqAct& a, void* stream);
+void iq_swiglu(const float* gu, int64_t ld, int64_t T, int64_t n, const IqAct& a, void* stream);
+void embed_bf16(const uint16_t* rows, const int32_t* tokens, int64_t T, int64_t E, float eps, float* h, void* stream, bool norm = true);
+/// y[t] = w a[t] for up to four weights over one input, their rows one after the other (rows of y `ld` floats apart, 0: all
+/// of w's); cap > 0: cap * tanh(y * mult / cap).
+void iq_rows(const Iq* w, int parts, const IqAct& a, int64_t T, float* y, int64_t ld, void* stream, float mult = 1.0f, float cap = 0.0f);
+
 /// h[t] = rms_norm of token tokens[t]'s embedding row, its weights rounded to BF16 as the model holds them (no gain).
 /// codes [vocab][E / 2] (the even column low), scale and offset [vocab][E / 256] FP16. `norm` false: the row as held.
 void embed_rows(const uint8_t* codes, const uint16_t* scale, const uint16_t* offset, const int32_t* tokens, int64_t T,

@@ -1,5 +1,6 @@
 set(_mg src/models/muse_glimmer)
 add_library(muse_glimmer_kernels STATIC ${_mg}/kernels/attn.cu ${_mg}/kernels/ops.cu ${_mg}/kernels/products.cu
+  ${_mg}/kernels/iq_products.cu ${_mg}/kernels/iq_ops.cu
   ${_mg}/kernels/basinkv.cu ${_mg}/kernels/vision.cu)
 target_include_directories(muse_glimmer_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(muse_glimmer_kernels PUBLIC ${_gpu_runtime_target})
@@ -8,6 +9,10 @@ if(BUILD_TESTING)
   target_include_directories(muse_glimmer_kernels_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(muse_glimmer_kernels_parity PRIVATE muse_glimmer_kernels ${_gpu_runtime_target})
   granite_gpu_test(NAME muse_glimmer_kernels_parity COMMAND muse_glimmer_kernels_parity)
+  add_executable(muse_glimmer_iq_parity ${_mg}/kernels/iq_parity.cpp)
+  target_include_directories(muse_glimmer_iq_parity PRIVATE ${_gpu_include_directories})
+  target_link_libraries(muse_glimmer_iq_parity PRIVATE muse_glimmer_kernels ${_gpu_runtime_target})
+  granite_gpu_test(NAME muse_glimmer_iq_parity COMMAND muse_glimmer_iq_parity)
   # BasinKV against a cache wholly on the card
   add_executable(muse_glimmer_basinkv_parity ${_mg}/kernels/basinkv_parity.cpp)
   target_include_directories(muse_glimmer_basinkv_parity PRIVATE ${_gpu_include_directories})
