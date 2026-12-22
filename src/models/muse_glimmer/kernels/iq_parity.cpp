@@ -8,6 +8,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -69,7 +70,7 @@ struct Packed {
     // two bits a lane: a row's nibble from the lanes 2 r and 2 r + 1
     template <class F> int split(F&& two) const { return two(2 * r()) | two(2 * r() + 1) << 2; }
     int sign7(uint32_t s) const {
-        const int bit = c() < 7 ? (s >> c()) & 1 : __builtin_popcount(s & 127) & 1;
+        const int bit = c() < 7 ? (s >> c()) & 1 : std::popcount(s & 127) & 1;
         return bit ? -1 : 1;
     }
     uint32_t six24(int s) const {
