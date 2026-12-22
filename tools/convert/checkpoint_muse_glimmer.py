@@ -39,12 +39,20 @@ MODEL_TYPE = "muse_glimmer"
 F32, F16, BF16, FRAG_CODES, FRAG_SCALES, ROW_CODES = 0, 1, 30, 1010, 1011, 1012
 TYPE_NAME = {F32: "F32", F16: "F16", BF16: "BF16", FRAG_CODES: "FQ4_FRAG", FRAG_SCALES: "FQ4_FRAG_SCALES",
              ROW_CODES: "FQ4_ROWS"}
+GGUF_FRAG = 1100         # and GGUF's number: blocks in the products' order (gguf_muse_glimmer.py)
 DRAFT = "dflash2."
 MAX_BLOCK, MAX_TOP, MAX_TARGETS = 16, 20, 8     # what the engine's drafter runs
 GROUP = 256
 CARDS = 2
 LM = "model.language_model."
 CHUNK = 64 << 20
+
+
+def type_name(type_id: int) -> str:
+    if type_id >= GGUF_FRAG:
+        import iq_frag
+        return iq_frag.NAME[type_id - GGUF_FRAG] + "_FRAG"
+    return TYPE_NAME[type_id]
 
 
 def frag_codes(packed: np.ndarray) -> np.ndarray:
@@ -85,7 +93,8 @@ class Tensor:
 class Plan:
     """The pack's tensors in the order they are written. A projection's source is read once for both cards' shares."""
 
-    def __init__(self, ck: C.Checkpoint, drafter: C.Checkpoint | None = None):
+    def geometry(self, ck: C.Checkpoint) -> None:
+        """The model's widths from its config.json, and no tensors yet."""
         self.ck = ck
         tc = ck.text
         self.E, self.F, self.V = int(tc["hidden_size"]), int(tc["intermediate_size"]), int(tc["vocab_size"])
@@ -98,6 +107,10 @@ class Plan:
             raise S.ConvertError("config.json: a text model other than the SwiGLU one without attention biases")
         self.tensors: dict[str, Tensor] = {}
         self._src: dict[str, tuple] = {}
+
+    def __init__(self, ck: C.Checkpoint, drafter: C.Checkpoint | None = None):
+        self.geometry(ck)
+        E, F, V, H, HK, D = self.E, self.F, self.V, self.H, self.HK, self.D
         for name, rows, cols in (("embed_tokens", V, E), ("lm_head", V, E)):
             self._need(self._name(name), rows, cols)
         for l in range(self.L):
@@ -356,9 +369,17 @@ def build(a, Job, fingerprint, die) -> None:
     try:
         ck = C.Checkpoint(a.checkpoint)
         dk = C.Checkpoint(a.drafter, single=True) if a.drafter else None
-        plan = Plan(ck, dk)
-        name = a.name or "Muse Glimmer 1.5 30B INT4"
+        gguf = getattr(a, "gguf", None)
+        if gguf:
+            import gguf_muse_glimmer as G
+            plan = G.GgufPlan(ck, pathlib.Path(gguf), dk)
+        else:
+            plan = Plan(ck, dk)
+        name = a.name or (plan.name() if gguf else None) or "Muse Glimmer 1.5 30B INT4"
         kv = model_kv(ck, name)
+        if gguf:
+            kv.update(plan.kv())
+            plan.check_tokens(kv["tokenizer.ggml.tokens"])
         kv.update(plan.drafter_kv)
     except S.ConvertError as e:
         die(str(e))
@@ -376,7 +397,7 @@ def build(a, Job, fingerprint, die) -> None:
             names = list(plan.tensors)
             offs = w.add_parts("gguf", (plan.tensors[n].part() for n in names), TENSOR_ALIGN)
             job._report("gguf", w.entries[-1][2], time.time() - t)
-            tens = {n: {"type": TYPE_NAME[plan.tensors[n].type_id], "type_id": plan.tensors[n].type_id,
+            tens = {n: {"type": type_name(plan.tensors[n].type_id), "type_id": plan.tensors[n].type_id,
                         "shape": plan.tensors[n].shape, "bytes": plan.tensors[n].bytes, "offset": off}
                     for n, off in zip(names, offs)}
             lic = kv.get("general.license", "")
@@ -399,6 +420,15 @@ def build(a, Job, fingerprint, die) -> None:
                     "norms": "FP32; a block norm as 1 + weight",
                     "vision": "not converted"},
             }
+            if gguf:
+                meta["sources"] = [{"path": p.name, "size": p.stat().st_size,
+                                    "fingerprint_sha256_first_last_64mib_and_size": fingerprint(p)}
+                                   for p in [plan.gguf.path] + (dk.shards if dk else [])]
+                meta["checkpoint"].update(
+                    weights="the GGUF's blocks as stored, a type a tensor; a projection is the two cards' shares, each "
+                            "block's words in the order the products' lanes read them",
+                    norms="FP32 as the GGUF holds them", gguf=plan.gguf.path.name)
+                del meta["checkpoint"]["quantization_spec"]
             if dk:
                 meta["drafter"] = {
                     "dir": pathlib.Path(a.drafter).name,
