@@ -51,12 +51,10 @@ static std::string cards(const GpuChoice& c) {
     return s;
 }
 
-static std::string roles(const std::vector<GpuCard>& v, const GpuChoice& c, int tiers, bool prompt_split = false, bool layer_stage = false) {
+static std::string roles(const std::vector<GpuCard>& v, const GpuChoice& c, int tiers) {
     RoleInputs in;
     for (int i : c.cards) in.cards.push_back(v[(size_t) i]);
     in.max_expert_tiers = tiers;
-    in.prompt_split = prompt_split;
-    in.layer_stage = layer_stage;
     std::string s;
     for (GpuRole r : choose_roles(in)) s += (s.empty() ? "" : ",") + std::string(gpu_role_name(r));
     return s;
@@ -95,8 +93,8 @@ int main() {
         CHECK_STR(gpu_plan_json(v, pick("1,0", v)),
                   "{\"devices\":\"1,0\",\"cards\":[{\"visible\":1,\"token\":\"1\",\"smi\":1,\"name\":\"RTX 3060\"},"
                   "{\"visible\":0,\"token\":\"0\",\"smi\":0,\"name\":\"RTX 3090 Ti\"}],\"notes\":[],\"warning\":\"\",\"error\":\"\"}");
-        CHECK_STR(gpu_plan_json({}, GpuChoice{}, "qwen4exp", "", 0, 8, 8192, "Qwen3.8-Flash-Next", "--route-tail-skip"),
-                  "{\"arch\":\"qwen4exp\",\"model\":\"Qwen3.8-Flash-Next\",\"community_kv\":\"\",\"quality_flags\":\"\",\"quality_window\":\"0\","
+        CHECK_STR(gpu_plan_json({}, GpuChoice{}, "qwen4exp", 0, 8, 8192, "Qwen3.8-Flash-Next", "--route-tail-skip"),
+                  "{\"arch\":\"qwen4exp\",\"model\":\"Qwen3.8-Flash-Next\",\"community_kv\":\"\",\"quality_window\":\"0\","
                   "\"lossy\":\"--route-tail-skip\",\"spec\":8,\"max_context\":8192,\"devices\":\"\",\"cards\":[],\"notes\":[],"
                   "\"warning\":\"\",\"error\":\"\"}");
     }
@@ -124,8 +122,6 @@ int main() {
         if (c.notes.size() == 1) CHECK_STR(c.notes[0], "gpu auto: GPU 1 (RTX 5090) skipped, not sm_86");
         CHECK_STR(roles(v, c, 1), "main,expert tier,idle");
         CHECK_STR(roles(v, c, 3), "main,expert tier,expert tier");
-        CHECK_STR(roles(v, c, 1, true), "main,prompt split,idle");
-        CHECK_STR(roles(v, c, 1, true, true), "main,layer stage,idle");
         c = pick("", v);
         CHECK_STR(cards(c), "0");
         CHECK_STR(c.warning, "GPU 2 (RTX 3090 Ti), GPU 3 (RTX 3060) unused; use gpu 0,2,3 or gpu auto");

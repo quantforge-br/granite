@@ -226,17 +226,14 @@ GpuChoice choose_gpus(const GpuSpec& spec, const std::vector<GpuCard>& visible, 
 }
 
 const char* gpu_role_name(GpuRole r) {
-    return r == GpuRole::Main ? "main" : r == GpuRole::ExpertTier ? "expert tier" : r == GpuRole::PromptSplit ? "prompt split"
-         : r == GpuRole::LayerStage ? "layer stage" : "idle";
+    return r == GpuRole::Main ? "main" : r == GpuRole::ExpertTier ? "expert tier" : "idle";
 }
 
 std::vector<GpuRole> choose_roles(const RoleInputs& in) {
     std::vector<GpuRole> r(in.cards.size(), GpuRole::Idle);
     if (r.empty()) return r;
     r[0] = GpuRole::Main;
-    int tiers = 0;
-    const GpuRole helper = !in.prompt_split ? GpuRole::ExpertTier : in.layer_stage ? GpuRole::LayerStage : GpuRole::PromptSplit;
-    for (size_t i = 1; i < r.size() && tiers < in.max_expert_tiers; ++i, ++tiers) r[i] = helper;
+    for (size_t i = 1; i < r.size() && (int64_t) i <= in.max_expert_tiers; ++i) r[i] = GpuRole::ExpertTier;
     return r;
 }
 
@@ -335,7 +332,7 @@ std::string gpu_identity(size_t n) {
 }
 
 std::string gpu_plan_json(const std::vector<GpuCard>& visible, const GpuChoice& c, const std::string& arch,
-                          const std::string& quality_flags, int quality_window, int spec, int64_t max_context,
+                          int quality_window, int spec, int64_t max_context,
                           const std::string& model_name, const std::string& lossy, const std::string& community_kv) {
     std::string devices, cards;
     for (int i : c.cards) {
@@ -346,7 +343,7 @@ std::string gpu_plan_json(const std::vector<GpuCard>& visible, const GpuChoice& 
     }
     std::string notes;
     for (const std::string& s : c.notes) notes += (notes.empty() ? "" : ",") + json_str(s);
-    return "{" + (arch.empty() ? std::string() : "\"arch\":" + json_str(arch) + ",\"model\":" + json_str(model_name) + ",\"community_kv\":" + json_str(community_kv) + ",\"quality_flags\":" + json_str(quality_flags) +
+    return "{" + (arch.empty() ? std::string() : "\"arch\":" + json_str(arch) + ",\"model\":" + json_str(model_name) + ",\"community_kv\":" + json_str(community_kv) +
                                      ",\"quality_window\":\"" + std::to_string(quality_window) + "\",\"lossy\":" + json_str(lossy) + ",\"spec\":" +
                                      std::to_string(spec) + ",\"max_context\":" + std::to_string(max_context) + ",") + "\"devices\":" + json_str(devices) + ",\"cards\":[" + cards + "],\"notes\":[" + notes +
            "],\"warning\":" + json_str(c.warning) + ",\"error\":" + json_str(c.error) + "}";

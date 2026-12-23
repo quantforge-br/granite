@@ -16,7 +16,6 @@ inline constexpr int64_t kDefaultContext = 8192;
 
 /// The flags every model takes.
 struct CommonOptions {
-    virtual ~CommonOptions() = default;
     std::string model;                ///< --model: the .granite file every loader reads from
     std::vector<int64_t> tokens;      // the prompt, PRE-TOKENIZED
     int64_t max_new = 16;
@@ -62,7 +61,6 @@ struct CommonOptions {
     std::string arch;                  ///< the --model file's architecture
     std::string ppl_base, ppl_out;     ///< --ppl-base, --ppl-out
     std::string model_name;            ///< the adapter's community-row name, for --gpu-plan
-    std::string quality_flags;         ///< the flags the quality gate starts this model with, for --gpu-plan
     std::string community_quant;       ///< the adapter's quant label for community rows when the pack name has none
     std::string community_kv;          ///< the adapter's KV format for community rows, for --gpu-plan
     int quality_window = 1;            ///< the widest window the gate scores on this model (0: as the request asks)

@@ -9,7 +9,6 @@
 #include "granite/program/options.hpp"
 
 #include <memory>
-#include <optional>
 #include <vector>
 
 namespace granite::program::generate {
@@ -24,14 +23,10 @@ int run(int argc, char** argv) {
     granite::program::CommonOptions& common = *options;
     // ---- the GPUs: chosen before any CUDA call, which then sees only them, the main card as device 0
     std::vector<granite::program::GpuCard> chosen_cards;
-    const auto layer_stage = [&](double main_gbps, double peer_gbps) {
-        return adapter != nullptr && adapter->second_card_runs_layers(common, main_gbps, peer_gbps);
-    };
-    if (const auto code = cli::select_gpus(common, chosen_cards, (adapter != nullptr ? adapter->max_expert_cards() : granite::model::max_expert_cards()) + 1,
-                                         adapter != nullptr && adapter->second_card_reads_prompts(), layer_stage)) return *code;
+    const int expert_cards = adapter != nullptr ? adapter->max_expert_cards() : granite::model::max_expert_cards();
+    if (const auto code = cli::select_gpus(common, chosen_cards, expert_cards + 1)) return *code;
     // ---- where every loader reads from: the sections of the .granite file
     if (const auto code = cli::prepare_model_process(common)) return *code;
-    if (const std::optional<int> code = adapter->run(common, chosen_cards)) return *code;
     return run_session_model(common, *adapter);
 }
 

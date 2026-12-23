@@ -25,7 +25,6 @@ public:
     std::string validate(const GgufFile& g) const override { return validate_meta(g); }
     model::ModelDesc describe(const GgufFile& g) const override { return describe_meta(g); }
     std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<MuseModel>(edit_); }
-    model::TokenizerSpec tokenizer_spec() const override { return {"tokenizer.ggml.tokens", "muse_glimmer"}; }
     ImageInput image_input() const override { return {true, true, true}; }
 
     // A call is its own message, addressed to the tool, of one block:

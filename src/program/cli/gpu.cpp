@@ -10,8 +10,7 @@
 
 namespace granite::program::cli {
 
-std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_cards, int max_expert_tiers, bool prompt_split,
-                               const std::function<bool(double, double)>& layer_stage) {
+std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_cards, int max_expert_tiers) {
     namespace bp = granite::program;
     bp::GpuSpec spec;
     std::string gerr;
@@ -31,7 +30,7 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
     if (o.gpu_plan) {
         std::string lossy;
         for (const auto& f : o.lossy) lossy += (lossy.empty() ? "" : ",") + f.flag;
-        std::printf("%s\n", bp::gpu_plan_json(visible, choice, o.arch, o.quality_flags, o.quality_window, o.plan_spec, o.max_context,
+        std::printf("%s\n", bp::gpu_plan_json(visible, choice, o.arch, o.quality_window, o.plan_spec, o.max_context,
                                              o.model_name, lossy, o.community_kv).c_str());
         return choice.error.empty() ? 0 : 2;
     }
@@ -48,17 +47,13 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
     bp::RoleInputs ri;
     for (int i : choice.cards) ri.cards.push_back((size_t) i < visible.size() ? visible[(size_t) i] : bp::GpuCard{});
     ri.max_expert_tiers = max_expert_tiers;   // the device-planned tail's peer windows
-    ri.prompt_split = prompt_split;
-    ri.layer_stage = prompt_split && ri.cards.size() > 1 && layer_stage && layer_stage(ri.cards[0].mem_gbps, ri.cards[1].mem_gbps);
     const std::vector<bp::GpuRole> roles = bp::choose_roles(ri);
     std::string line;
     for (size_t d = 0; d < roles.size(); ++d) {
         const bp::GpuCard& c = ri.cards[d];
         line += std::string(d ? ", " : "") + (c.name.empty() ? "GPU" : c.name) +
                 (c.smi >= 0 ? " (nvidia-smi " + std::to_string(c.smi) + ")" : "") + " " + bp::gpu_role_name(roles[d]);
-        if (roles[d] == bp::GpuRole::ExpertTier || roles[d] == bp::GpuRole::PromptSplit || roles[d] == bp::GpuRole::LayerStage) {
-            o.peer_devices.push_back((int) d);
-        }
+        if (roles[d] == bp::GpuRole::ExpertTier) o.peer_devices.push_back((int) d);
     }
     int drv = 0, rt = 0;
     (void) cudaDriverGetVersion(&drv);
@@ -67,10 +62,7 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
                       drv / 1000, (drv % 1000) / 10, rt / 1000, (rt % 1000) / 10);
     granite::log::info("granite", "gpus: %s", line.c_str());
     if (std::count(roles.begin(), roles.end(), bp::GpuRole::Idle) > 0)
-        granite::log::warn("granite", "%s",
-                          (ri.layer_stage ? std::string("one card runs the later layers beside the main card; later cards idle")
-                           : prompt_split  ? std::string("one card reads prompts beside the main card; later cards idle")
-                                       : "expert tiers max " + std::to_string(ri.max_expert_tiers) + "; later cards idle").c_str());
+        granite::log::warn("granite", "expert tiers max %d; later cards idle", ri.max_expert_tiers);
     if (!o.peer_devices.empty()) o.peer_device = o.peer_devices[0];
     chosen_cards = ri.cards;
     // The split hands a window's activations from one card to the next, and a tier card reads its experts d2d: both

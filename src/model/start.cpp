@@ -10,7 +10,7 @@ namespace granite::model {
 
 Result ModelAdapter::start(const LoadRequest& req, Started& out) const {
     std::unique_ptr<LoadedModel> m = make_model();
-    if (!m) return {Status::NotImplemented, std::string(arch()) + ": this model runs its own start"};
+    if (!m) return {Status::NotImplemented, std::string(arch()) + ": this adapter has no model to start"};
     std::string err;
     core::Loader loader;
     // its copy streams on the main card (the current device) before the plan sizes anything there; a tier card's come with

@@ -818,8 +818,7 @@ int main(int argc, char** argv) {
         fs::remove(plan_log, rm_ec);
         if (o.fixtures.empty()) o.fixtures = fixtures_for(fixtures_default(), answer);
     }
-    std::vector<std::string> quality_flags;
-    if (do_quality && !o.model.empty()) {   // what the gate starts this model with, and the window it scores
+    if (do_quality && !o.model.empty()) {   // the window the gate scores on this model
         std::string answer;
         const std::string plan_log = granite::platform::temp_dir() + "/granite-bench-plan-" + std::to_string((long long) granite::platform::process_id()) + ".log";
         const int asked = engine_plan(engine_bin, {"--model", fs::absolute(o.model).string(), "--gpu", probe_gpu, "--ppl-base", o.kld_base}, plan_log, answer);
@@ -829,7 +828,6 @@ int main(int argc, char** argv) {
             granite::log::error("granite-bench", "--quality: the engine cannot plan this model");
             return 1;
         }
-        quality_flags = split(granite::program::plan_field(answer, "quality_flags"), ' ');
         const int window = std::atoi(granite::program::plan_field(answer, "quality_window").c_str());
         if (window > 0) o.quality_t = std::min(o.quality_t, window);
     }
@@ -1120,15 +1118,6 @@ int main(int argc, char** argv) {
             granite::log::error("granite-bench", "%s", quality.err.c_str());
         } else {
             std::vector<std::string> qa = args;
-            for (size_t f = 0; f < quality_flags.size(); ++f) {
-                const std::string& a = quality_flags[f];
-                if (a.empty()) continue;
-                if (f + 1 < quality_flags.size() && quality_flags[f + 1].rfind("--", 0) != 0) {
-                    set_arg(qa, a, quality_flags[++f]);
-                } else if (!has_arg(qa, a) && !(a == "--resident-experts" && has_arg(qa, "--mmap-experts"))) {
-                    qa.push_back(a);
-                }
-            }
             const std::string rows = (fs::path(work) / "rows.tsv").string();
             std::remove(rows.c_str());
             set_arg(qa, "--ppl-base", o.kld_base);

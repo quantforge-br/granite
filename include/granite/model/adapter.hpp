@@ -48,21 +48,6 @@ struct ModelDesc {
     std::vector<int32_t> expert_down_type;
 };
 
-/// A per-token side table read from storage (a per-layer embedding or an Engram table).
-struct SideTableSpec {
-    enum class Kind { Ple, Engram };
-    Kind kind = Kind::Ple;
-    std::string tensor;          ///< tensor name in the pack
-    int64_t row_values = 0;
-    int64_t rows = 0;
-};
-
-/// Tokenizer source: where the vocabulary lives and which chat template family the server uses.
-struct TokenizerSpec {
-    std::string vocab_key;       ///< metadata key holding the token list
-    std::string chat_format;     ///< server-side chat format name
-};
-
 /// Outcome of a model operation.
 /// Refused: the request cannot run (no room for its positions) and the session holds what it held before it; the engine
 /// answers ERR and serves the next request. Error: the session cannot go on.
@@ -324,7 +309,7 @@ public:
     virtual std::string validate(const GgufFile& meta) const = 0;
     /// Geometry from the file's metadata.
     virtual ModelDesc describe(const GgufFile& meta) const = 0;
-    /// The model a start runs, before its plan; null for a model with its own start (run()).
+    /// The model a start runs, before its plan; null for an adapter that only describes a file.
     virtual std::unique_ptr<LoadedModel> make_model() const { return nullptr; }
     /// The start: the model's plan, the bytes it queued announced as the start's total and placed in one pass, its attach;
     /// then the load bar ends.
@@ -332,17 +317,6 @@ public:
     /// The file names under data/profiles the engine ships for the pack `key` ("<arch>-<layers>x<experts>") names; the
     /// start refuses when one is missing. Empty for a pack the engine ships no profile for.
     virtual std::vector<std::string> shipped_profiles(const std::string& /*key*/) const { return {}; }
-    virtual std::vector<SideTableSpec> side_tables(const ModelDesc&) const { return {}; }
-    virtual TokenizerSpec tokenizer_spec() const = 0;
-    /// A model with its own start and serving runs them here to the exit code; nullopt: the shared server runs start()'s sessions.
-    virtual std::optional<int> run(program::CommonOptions& o, std::vector<program::GpuCard>& cards) const {
-        (void) o; (void) cards;
-        return std::nullopt;
-    }
-    /// The verify window a start with these flags runs (0: plain decode), once finish_flags() has run.
-    virtual int planned_spec(const program::CommonOptions& o) const;
-    /// The flags the quality gate starts this model with, space separated.
-    virtual const char* quality_flags() const { return ""; }
     /// The model's name as a community benchmark row records it; empty for a model that has none.
     virtual const char* model_name() const { return ""; }
     /// The KV cache format a community benchmark row runs this model with when it takes no int8; empty: its default.
@@ -354,14 +328,6 @@ public:
     virtual int quality_window() const { return 1; }
     /// The cards that may hold experts beside the main one.
     virtual int max_expert_cards() const = 0;
-    /// A model with no experts to put on a second card reads long prompts there instead (a one-stage prompt split, not an expert tier).
-    virtual bool second_card_reads_prompts() const { return false; }
-    /// Such a model with these flags does not fit its main card and splits its layers across the main card and the second
-    /// (a layer stage), given the two cards' memory bandwidth; asked once the run's cards are visible, before the load.
-    virtual bool second_card_runs_layers(const program::CommonOptions& o, double main_gbps, double peer_gbps) const {
-        (void) o; (void) main_gbps; (void) peer_gbps;
-        return false;
-    }
     /// What the model does with pictures. A start with a picture flag the model has no use for stops (program/cli).
     struct ImageInput {
         bool rows = false;            ///< it reads a picture's embedding rows (--vision-external: granite-vision's)
@@ -382,8 +348,6 @@ public:
     virtual program::grammar::ToolForm tool_form() const = 0;
     /// Where the model's reply holds its thinking, for the grammar guard (the default: a <think> block).
     virtual program::grammar::ReplyForm reply_form() const { return {}; }
-    /// The options object of this model: the common flags and its own.
-    virtual std::unique_ptr<program::CommonOptions> make_options() const;
     /// Takes a flag outside the common set; false when this model has no such flag. `code`: an exit code for a bad value.
     virtual bool parse_flag(const std::string& name, FlagArgs& args, program::CommonOptions& o, int& code) const {
         (void) name; (void) args; (void) o; (void) code;

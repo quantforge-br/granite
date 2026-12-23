@@ -20,7 +20,6 @@ public:
     const char* gguf_arch() const override { return gguf_arch_; }
     std::string validate(const GgufFile& g) const override { return validate_(g); }
     model::ModelDesc describe(const GgufFile& g) const override { return describe_(g); }
-    model::TokenizerSpec tokenizer_spec() const override { return {}; }
     int max_expert_cards() const override { return 0; }
     model::TokenNames token_names() const override { return {}; }
     PreTokenizer pretokenizer() const override { return {}; }

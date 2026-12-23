@@ -99,19 +99,18 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& 
     const bool module_loading_set = std::getenv("CUDA_MODULE_LOADING") != nullptr;
     if (!module_loading_set) granite::platform::set_env("CUDA_MODULE_LOADING", "LAZY");
     if (const auto code = find_model(argc, argv, adapter)) return *code;
-    out = adapter != nullptr ? adapter->make_options() : std::make_unique<CommonOptions>();
+    out = std::make_unique<CommonOptions>();
     CommonOptions& o = *out;
     if (adapter != nullptr) {
         o.arch = adapter->arch();
         o.model_name = adapter->model_name();
         o.community_kv = adapter->community_kv();
         o.community_quant = adapter->community_quant();
-        o.quality_flags = adapter->quality_flags();
         o.quality_window = adapter->quality_window();
     }
     if (const auto code = parse_options(argc, argv, o, adapter)) return *code;
     if (adapter != nullptr) {
-        if (o.gpu_plan) o.plan_spec = adapter->planned_spec(o);
+        if (o.gpu_plan) o.plan_spec = o.spec >= 2 ? o.spec : 0;
         pack_tokens(*adapter, o);
         // nothing would end a reply
         if (o.eos_ids.empty() && o.generates && !o.gpu_plan && (o.serve || (o.max_new > 0 && o.stop_eos))) {

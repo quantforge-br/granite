@@ -19,7 +19,6 @@ public:
     std::string validate(const GgufFile& g) const override { return validate_meta(g); }
     model::ModelDesc describe(const GgufFile& g) const override { return describe_meta(g); }
     std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<QwenModel>(); }
-    model::TokenizerSpec tokenizer_spec() const override { return {"tokenizer.ggml.tokens", "qwen"}; }
     program::grammar::ToolForm tool_form() const override { return program::qwen_tool_form(); }
     // the pack's tokenizer is tiktoken-encoded: Qwen3.5's split, and a piece that is a vocabulary entry is that token
     PreTokenizer pretokenizer() const override { return {"qwen4", program::tokenizer::pretok_qwen35, true}; }
