@@ -51,7 +51,7 @@ jobs:
       - name: Server tests
         run: python -m pytest serve/tests -q -n 8 --dist loadfile
       - name: Tool tests
-        run: python -m pytest tools/test_bench_fixtures.py tools/test_tokenizer.py tools/test_model_file.py -q
+        run: python -m pytest tools/test_bench_fixtures.py tools/test_tokenizer.py tools/test_model_file.py tools/test_quality_rows.py -q
       - name: Converter tests
         run: python -m unittest discover -s tools/convert -p "test_*.py"
       - name: Migration tests
