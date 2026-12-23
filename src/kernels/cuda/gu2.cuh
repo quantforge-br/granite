@@ -298,7 +298,7 @@ __device__ __forceinline__ const uint32_t* stage_grid(uint32_t* s, int tid) {
         __syncthreads();
         return s;
     } else {
-        return stage_iq_grid<TY, true>(s, tid, 256);
+        return stage_iq_grid<TY>(s, tid);
     }
 }
 

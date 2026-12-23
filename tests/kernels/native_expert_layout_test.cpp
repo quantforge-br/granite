@@ -22,7 +22,7 @@ void check(bool ok, const char* what, int gu, int up, int down) {
 size_t want_row(int t, int64_t n) { return t == kBf16 ? (size_t) n * 2 : ggml_row_size((ggml_type) t, n); }
 
 void check_layout(int gu, int up, int down, int64_t n_embd, int64_t n_ff) {
-    const k::NativeExpertLayout L = k::native_expert_layout(gu, down, n_embd, n_ff, 0.0f, up);
+    const k::NativeExpertLayout L = k::native_expert_layout(gu, down, n_embd, n_ff, up);
     const int u = up < 0 ? gu : up;
     const size_t g_row = want_row(gu, n_embd), u_row = want_row(u, n_embd), d_row = want_row(down, n_ff);
     const size_t tail = gu == GGML_TYPE_NVFP4 ? 16 : 0;

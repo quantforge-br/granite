@@ -2,6 +2,7 @@
 // activations so the reference checks the dot itself, independent of SwiGLU rounding.
 #include "granite/ggml/ggml.h"
 #include "granite/kernels/iq_kernels.hpp"
+#include "granite/kernels/native_mmvq.hpp"
 
 #include <cuda_runtime.h>
 
@@ -52,7 +53,9 @@ static bool test(int ff, ggml_type ty, ggml_type down) {
     auto* xq = shared<uint8_t>(T * N / 32 * 36);
     auto* scratch = shared<uint8_t>(K::native_expert_scratch_bytes(T, ff));
     auto* out = shared<float>(T * N);
-    K::quantize_q8_1_rows(x, T, N, xq, nullptr);
+    cudaStream_t stream;
+    check(cudaStreamCreate(&stream));
+    K::native_quantize_q8_1(x, xq, N, T, stream);
     check(cudaDeviceSynchronize());
     auto run = [&](int n, int first) {
         plan[2] = n;
@@ -60,7 +63,7 @@ static bool test(int ff, ggml_type ty, ggml_type down) {
             dst[i] = i;
             tok[i] = (first + i) % T;
         }
-        K::native_expert_grouped(l, ptr, plan + 1, plan, dst, tok, 1, T, xq, scratch, out, nullptr);
+        K::native_expert_grouped(l, ptr, plan + 1, plan, dst, tok, 1, T, xq, scratch, out, stream);
         check(cudaDeviceSynchronize());
     };
     run(T, 0);
@@ -132,6 +135,7 @@ static bool test(int ff, ggml_type ty, ggml_type down) {
     }
     std::printf("down=%d ff=%d max_abs=%g max_rel=%g widths_equal=%d\n", down, ff, max_abs, max_rel, widths);
     for (void* p : std::vector<void*>{blob, ptr, plan, x, xq, scratch, out}) check(cudaFree(p));
+    check(cudaStreamDestroy(stream));
     return ok && widths;
 }
 

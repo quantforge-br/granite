@@ -594,15 +594,6 @@ add_executable(gqa_far_parity tests/kernels/gqa_far_parity.cpp)
 target_link_libraries(gqa_far_parity PRIVATE kernels_infra ${_gpu_runtime_target})
 granite_gpu_test(NAME gqa_far_parity COMMAND gqa_far_parity)
 set_tests_properties(gqa_far_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
-if(GRANITE_MODEL_INKLING2)
-  add_executable(iq_parity tests/kernels/iq_parity.cpp)
-  target_include_directories(iq_parity PRIVATE ${_gpu_include_directories})
-  target_link_libraries(iq_parity PRIVATE kernels_legacy_gguf ${_gpu_runtime_target})
-endif()
-# the i-quant fixtures are generated, not shipped.  tools/iq_fixture.py needs python3 + numpy
-# and the repository's vendored gguf-py (no pip installs); it writes deterministic fixtures into the
-# BUILD directory (the source tree is not touched).  The CTest fixture makes generation-to-test order
-# explicit even under parallel execution; a fixture-generation failure fails iq_parity with it.
 find_package(Python3 COMPONENTS Interpreter QUIET)
 
 # appending a community row to docs/community/benchmarks.json: formatting cases, and a byte comparison with
@@ -634,51 +625,41 @@ if(GRANITE_TOKENIZER_DIR AND Python3_Interpreter_FOUND)
                           $<TARGET_FILE:tokenizer_test> ${GRANITE_TOKENIZER_DIR} ${GRANITE_TOKENIZER_BIG})
   set_tests_properties(tokenizer_parity PROPERTIES TIMEOUT 600 SKIP_RETURN_CODE 77)
 endif()
-# the generator needs an interpreter WITH numpy: probe the configured one, a .venv, and the
-# system python3; -DIQ_FIXTURE_PYTHON=... overrides the search outright.
-set(_iq_python "")
-set(_iq_candidates "")
-if(IQ_FIXTURE_PYTHON)
-  list(APPEND _iq_candidates ${IQ_FIXTURE_PYTHON})
+# the converter and migration tests need an interpreter WITH numpy: probe the configured one, a .venv, and the
+# system python3; -DGRANITE_NUMPY_PYTHON=... overrides the search outright.
+set(_numpy_python "")
+set(_numpy_candidates "")
+if(GRANITE_NUMPY_PYTHON)
+  list(APPEND _numpy_candidates ${GRANITE_NUMPY_PYTHON})
 else()
   if(Python3_Interpreter_FOUND)
-    list(APPEND _iq_candidates ${Python3_EXECUTABLE})
+    list(APPEND _numpy_candidates ${Python3_EXECUTABLE})
   endif()
-  list(APPEND _iq_candidates "${CMAKE_CURRENT_SOURCE_DIR}/.venv/bin/python"
+  list(APPEND _numpy_candidates "${CMAKE_CURRENT_SOURCE_DIR}/.venv/bin/python"
                               /usr/bin/python3
                               python3)
 endif()
-foreach(_cand IN LISTS _iq_candidates)
+foreach(_cand IN LISTS _numpy_candidates)
   if(_cand STREQUAL "")
     continue()
   endif()
-  execute_process(COMMAND ${_cand} -c "import numpy" OUTPUT_QUIET ERROR_QUIET RESULT_VARIABLE _iq_probe)
-  if(_iq_probe EQUAL 0)
-    set(_iq_python "${_cand}")
+  execute_process(COMMAND ${_cand} -c "import numpy" OUTPUT_QUIET ERROR_QUIET RESULT_VARIABLE _numpy_probe)
+  if(_numpy_probe EQUAL 0)
+    set(_numpy_python "${_cand}")
     break()
   endif()
 endforeach()
-if(NOT _iq_python STREQUAL "")
-  granite_cpu_test(NAME iq_parity_fixtures
-           COMMAND ${_iq_python} ${CMAKE_CURRENT_SOURCE_DIR}/tools/iq_fixture.py
-                   --out ${CMAKE_CURRENT_BINARY_DIR}/iq_fixture)
-  # exit 3: numpy or the vendored gguf-py is missing (a trimmed checkout) - a skip, not a failure
-  set_tests_properties(iq_parity_fixtures PROPERTIES FIXTURES_SETUP iq_fixture_data SKIP_RETURN_CODE 3)
-  if(TARGET iq_parity)
-    granite_gpu_test(NAME iq_parity COMMAND iq_parity ${CMAKE_CURRENT_BINARY_DIR}/iq_fixture)
-    set_tests_properties(iq_parity PROPERTIES FIXTURES_REQUIRED iq_fixture_data SKIP_RETURN_CODE 3)
-  endif()
+if(NOT _numpy_python STREQUAL "")
   # the converter's own tests (the checkpoint repack, the pack sections, the requantizers): plain unittest, host only
-  granite_cpu_test(NAME convert_tests COMMAND ${_iq_python} -m unittest discover -s tools/convert -p "test_*.py"
+  granite_cpu_test(NAME convert_tests COMMAND ${_numpy_python} -m unittest discover -s tools/convert -p "test_*.py"
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
   set_tests_properties(convert_tests PROPERTIES TIMEOUT 300)
   # the v1 -> v2 file migration on a tiny file
-  granite_cpu_test(NAME migration_tests COMMAND ${_iq_python} -m unittest discover -s tools/migrations -p "test_*.py"
+  granite_cpu_test(NAME migration_tests COMMAND ${_numpy_python} -m unittest discover -s tools/migrations -p "test_*.py"
            WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 else()
   message(STATUS "granite tests: no python3 with numpy was found (the configured interpreter and .venv "
-                 "were probed) - the iq_parity fixtures and its test and the converter tests are not registered; "
-                 "they need python3 with numpy and gguf-py")
+                 "were probed) - the converter and migration tests are not registered")
 endif()
 if(TARGET kernels_legacy_gguf)
   # the Q8_0 products: one column against a float64 reference, a T-column call and segments bitwise against
@@ -689,8 +670,8 @@ if(TARGET kernels_legacy_gguf)
   granite_gpu_test(NAME mmvq_multi_parity COMMAND mmvq_multi_parity)
 endif()
 if(GRANITE_MODEL_INKLING2)
-  # the IQ kernels against a double reference, and a column or an entry bitwise against itself alone
-  # (GPU, synthetic, no model; --bench times them)
+  # the native experts against a double reference and each entry bitwise against itself alone, the embedding rows of
+  # every type against ggml's, the q8_1 quantizer (GPU, synthetic, no model; --bench times the experts)
   add_executable(iq_multi_parity tests/kernels/iq_multi_parity.cpp)
   target_include_directories(iq_multi_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(iq_multi_parity PRIVATE kernels_legacy_gguf ggml_quants ${_gpu_runtime_target})
@@ -1045,7 +1026,7 @@ if(BUILD_TESTING AND GRANITE_MODEL_INKLING2)
   target_include_directories(native_expert_bench PRIVATE ${_gpu_include_directories})
   target_link_libraries(native_expert_bench PRIVATE kernels_legacy_gguf kernels_cpu artifact ${_gpu_runtime_target})
   # native expert pairs on synthetic ggml-quantized weights at 2560/640: GPU and CPU experts against the float
-  # reference, GPU dequantizers against to_float.
+  # reference, the GPU dequantizer against to_float.
   foreach(_pair q4_K/q5_1 q4_K/q8_0 q5_K/q8_0 q6_K/q8_0 q8_0/q8_0 q4_K/q5_0 q5_0/q8_0 q2_K/q8_0 q3_K/q8_0 q4_K/mxfp4
                 q4_0/q4_0)
     string(REPLACE "/" "_" _name "${_pair}")

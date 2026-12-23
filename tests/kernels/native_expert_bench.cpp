@@ -7,6 +7,7 @@
 #include "granite/artifact/gguf_reader.hpp"
 #include "granite/kernels/cpu/native_expert.hpp"
 #include "granite/kernels/iq_kernels.hpp"
+#include "granite/kernels/native_mmvq.hpp"
 
 #include "granite/ggml/ggml.h"
 
@@ -114,7 +115,7 @@ int main(int argc, char** argv) {
         cudaMemcpy(dn, &G, 4, cudaMemcpyHostToDevice);
         cudaMemcpy(ddst, dst.data(), (size_t) NE * 4, cudaMemcpyHostToDevice);
         cudaMemcpy(dtok, tok.data(), (size_t) NE * 4, cudaMemcpyHostToDevice);
-        K::quantize_q8_1_rows((const float*) dx, NTOK, H, dxq, s);
+        K::native_quantize_q8_1((const float*) dx, dxq, H, NTOK, s);
         auto run = [&] { K::native_expert_grouped(L, dptr, dstart, dn, ddst, dtok, G, NE, dxq, dscr, dout, s); };
         double us = 1e30;
         for (int round = 0; round < 3; ++round) {   // the minimum: the clocks wander between runs

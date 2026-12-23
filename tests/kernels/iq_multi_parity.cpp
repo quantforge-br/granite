@@ -1,11 +1,10 @@
-// tests/kernels/iq_multi_parity.cpp - the IQ kernels, which decode each weight part once for every column / entry, on
-// synthetic blocks: against a double reference, and an output against the same one computed alone.
+// tests/kernels/iq_multi_parity.cpp - the IQ kernels on synthetic blocks: against a double reference, and an output
+// against the same one computed alone.
 //
 //     build/iq_multi_parity            the checks (a ctest; needs the GPU)
 //     build/iq_multi_parity --bench    the checks, then the kernels' times
 //
-// (1) iq_mmvq, every format it takes, ncols 1..8 and 11 (the > 8 split): within float rounding of a double reference
-//     built from the GPU's own dequantizer (validated against gguf-py by iq_parity) and the dequantized q8_1 activations.
+// (1) iq_embed_rows, every quantized type: rows gathered out of order against ggml's dequantized rows.
 // (2) native_expert_grouped, every gate/up format with the down formats: groups of 0..11 entries (more than a pass of
 //     GRP_NC), unused grid rows (cap_groups > groups), scattered destinations. The gate, up and down products are within
 //     the formats' integer rounding of a double reference on ggml's dequantized weights and the GPU's own q8_1 blocks;
@@ -73,10 +72,14 @@ const char* name_of(int t) {
         case 7: return "Q5_1";
         case 8: return "Q8_0";
         case 2: return "Q4_0";
+        case 6: return "Q5_0";
+        case 10: return "Q2_K";
+        case 11: return "Q3_K";
+        case 14: return "Q6_K";
         default: return "?";
     }
 }
-int block_values(int t) { return t == 20 || t == 39 || t == 7 || t == 8 || t == 2 ? 32 : t == 42 || t == 40 ? 64 : 256; }
+int block_values(int t) { return k::native_block(t).values; }
 // A UE4M3 sub-block scale byte.  Profile 0: exponent 1..4 (small blocks).  Profile 1: exponent 6..14, block values in
 // the hundreds as the packs' are (their tails are 1e-5..1e-4).  Profile 2: profile 1 with the odd bytes mixed in: 0x7F
 // (the NaN code, decoded as 0), the sign bit set (ignored), zero and subnormals.
@@ -136,8 +139,13 @@ std::vector<uint8_t> random_rows(int t, int64_t rows, int64_t n, std::mt19937& r
                 std::memcpy(&w[o + 2 * j], &h, 2);
             }
         } else {
-            const uint16_t h = (uint16_t) ((sgn(rng) == 0 ? 0x8000 : 0) | (ex(rng) << 10) | man(rng));   // 2^-13 .. 2^-6
-            std::memcpy(&w[o], &h, 2);
+            const auto scale = [&](size_t at) {   // 2^-13 .. 2^-6
+                const uint16_t h = (uint16_t) ((sgn(rng) == 0 ? 0x8000 : 0) | (ex(rng) << 10) | man(rng));
+                std::memcpy(&w[o + at], &h, 2);
+            };
+            const bool last = t == 10 || t == 11 || t == 14;   // Q2_K (two), Q3_K and Q6_K end in their scales
+            scale(last ? bs - 2 : 0);
+            if (t == 10) scale(bs - 4);
         }
     }
     return w;
@@ -162,58 +170,41 @@ std::vector<double> dequant_q8_1(const std::vector<uint8_t>& q, size_t n) {
     return v;
 }
 
-// ------------------------------------------------------------------------------------------------ (1) iq_mmvq
-void check_mmvq(int t, int n_in, int n_out, cudaStream_t s, std::mt19937& rng) {
-    const auto w = random_rows(t, n_out, n_in, rng);
-    uint8_t* dw = dalloc<uint8_t>(w.size());
-    ck(cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice), "w");
-    // the double reference's weights: the GPU dequantizer (iq_parity checks it against gguf-py)
-    float* dwf = dalloc<float>((size_t) n_out * n_in);
-    k::iq_dequant_f32(t, dw, (int64_t) n_out * n_in, dwf, s);
-    std::vector<float> wf((size_t) n_out * n_in);
-    ck(cudaMemcpy(wf.data(), dwf, wf.size() * 4, cudaMemcpyDeviceToHost), "wf");
-    const int max_cols = 11;
-    const auto x = random_x((size_t) max_cols * n_in, rng);
-    float* dx = dalloc<float>(x.size());
-    ck(cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "x");
-    const size_t xq_bytes = (size_t) max_cols * (n_in / 32) * 36;
-    uint8_t* dxq = dalloc<uint8_t>(xq_bytes);
-    k::quantize_q8_1_rows(dx, max_cols, n_in, dxq, s);
-    std::vector<uint8_t> xq(xq_bytes);
-    ck(cudaMemcpy(xq.data(), dxq, xq_bytes, cudaMemcpyDeviceToHost), "xq");
-    const auto xd = dequant_q8_1(xq, (size_t) max_cols * n_in);
-    float* dy = dalloc<float>((size_t) max_cols * n_out);
-    std::vector<float> y((size_t) max_cols * n_out);
-    const int cols[] = {1, 2, 3, 4, 5, 6, 7, 8, 11};
-    int bad = 0;
-    double worst = 0.0;
-    for (int nc : cols) {
-        k::iq_mmvq(t, dw, dxq, dy, n_in, n_out, nc, s);
-        ck(cudaStreamSynchronize(s), "sync");
-        ck(cudaMemcpy(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost), "y");
-        double num = 0, den = 0;
-        bool finite = true;
-        for (int c = 0; c < nc; ++c)
-            for (int r = 0; r < n_out; ++r) {
-                double acc = 0;
-                for (int i = 0; i < n_in; ++i) acc += (double) wf[(size_t) r * n_in + i] * xd[(size_t) c * n_in + i];
-                const float g = y[(size_t) c * n_out + r];
-                finite = finite && std::isfinite(g);
-                num += std::fabs(g - acc);
-                den += std::fabs(acc);
-            }
-        const double rel = num / (den + 1e-30);
-        worst = std::max(worst, rel);
-        if (!finite || !(rel < 1e-2)) {
-            std::printf("  %-8s %5d x %5d  ncols %2d: ref rel %.2e%s  FAIL\n", name_of(t), n_out, n_in, nc, rel,
-                        finite ? "" : ", non-finite");
-            ++bad;
+// ------------------------------------------------------------------------------------------ (1) iq_embed_rows
+void check_embed(int t, cudaStream_t s, std::mt19937& rng) {
+    const int64_t H = 2560, V = 37, NT = 48;
+    const size_t rb = k::iq_row_bytes(t, H);
+    const auto table = random_rows(t, V, H, rng);
+    std::vector<float> want((size_t) (V * H)), got((size_t) (NT * H));
+    ggml_get_type_traits((ggml_type) t)->to_float(table.data(), want.data(), V * H);
+    std::vector<int32_t> tok((size_t) NT);
+    for (int64_t i = 0; i < NT; ++i) tok[(size_t) i] = (int32_t) (i < V ? V - 1 - i : rng() % V);   // each row, then repeats
+    uint8_t* dt = dalloc<uint8_t>(table.size());
+    int32_t* dtok = dalloc<int32_t>(tok.size());
+    float* dout = dalloc<float>(got.size());
+    ck(cudaMemcpy(dt, table.data(), table.size(), cudaMemcpyHostToDevice), "table");
+    ck(cudaMemcpy(dtok, tok.data(), tok.size() * 4, cudaMemcpyHostToDevice), "tok");
+    k::iq_embed_rows(t, dt, rb, dtok, NT, H, dout, s);
+    ck(cudaStreamSynchronize(s), "sync");
+    ck(cudaMemcpy(got.data(), dout, got.size() * 4, cudaMemcpyDeviceToHost), "out");
+    size_t differ = 0;
+    double worst = 0.0;   // of a value, relative to the largest of its row
+    for (int64_t i = 0; i < NT; ++i) {
+        const float *g = &got[(size_t) (i * H)], *w = &want[(size_t) (tok[(size_t) i] * H)];
+        double peak = 0.0, err = 0.0;
+        for (int64_t j = 0; j < H; ++j) {
+            differ += std::memcmp(&g[j], &w[j], 4) != 0;
+            peak = std::max(peak, (double) std::fabs(w[j]));
+            err = std::isfinite(g[j]) ? std::max(err, std::fabs((double) g[j] - w[j])) : 1e30;
         }
+        worst = std::max(worst, err / (peak + 1e-30));
     }
-    std::printf("%-8s type %2d  %5d x %5d  iq_mmvq ncols 1..8, 11: %s (ref rel <= %.2e)\n", name_of(t), t, n_out, n_in,
-                bad ? "FAIL" : "ok", worst);
-    g_fail += bad;
-    cudaFree(dw); cudaFree(dwf); cudaFree(dx); cudaFree(dxq); cudaFree(dy);
+    // a rounding at most: the GPU fuses the multiply-adds
+    const bool ok = worst < 5e-7;
+    std::printf("%-8s iq_embed_rows, %lld of %lld rows: %zu values differ in any bit, by %.1e of the row's largest at most  %s\n",
+                name_of(t), (long long) NT, (long long) V, differ, worst, ok ? "ok" : "FAIL");
+    g_fail += !ok;
+    cudaFree(dt); cudaFree(dtok); cudaFree(dout);
 }
 
 // ---------------------------------------------------------------------------------- (2) native_expert_grouped
@@ -401,25 +392,6 @@ float time_ms(cudaStream_t s, int it, const auto& fn) {
 
 void bench(cudaStream_t s, std::mt19937& rng) {
     std::printf("\n--bench: microseconds per call, idle GPU assumed\n");
-    const int n_in = 2560, n_out = 8192, it = 200;
-    for (int t : {16, 17, 18, 21, 22, 29, 12, 13, 7, 8}) {
-        const auto w = random_rows(t, n_out, n_in, rng);
-        uint8_t* dw = dalloc<uint8_t>(w.size());
-        ck(cudaMemcpy(dw, w.data(), w.size(), cudaMemcpyHostToDevice), "w");
-        const auto x = random_x((size_t) 8 * n_in, rng);
-        float* dx = dalloc<float>(x.size());
-        ck(cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "x");
-        uint8_t* dxq = dalloc<uint8_t>((size_t) 8 * (n_in / 32) * 36);
-        k::quantize_q8_1_rows(dx, 8, n_in, dxq, s);
-        float* dy = dalloc<float>((size_t) 8 * n_out);
-        std::printf("%-8s iq_mmvq %d x %d:", name_of(t), n_out, n_in);
-        for (int nc = 1; nc <= 8; ++nc) {
-            const float us = 1e3f * time_ms(s, it, [&] { k::iq_mmvq(t, dw, dxq, dy, n_in, n_out, nc, s); });
-            std::printf("  %d: %.1f", nc, us);
-        }
-        std::printf("\n");
-        cudaFree(dw); cudaFree(dx); cudaFree(dxq); cudaFree(dy);
-    }
     // the verify window's shape: 2560 x 640 experts, 16 groups of m entries each
     // (GB/s: the 16 experts' bytes once per call)
     for (auto [gu, dt] : {std::pair<int, int>{16, 42}, {17, 42}, {18, 42}, {21, 42}, {22, 42}, {29, 42}, {40, 40},
@@ -456,7 +428,7 @@ void bench(cudaStream_t s, std::mt19937& rng) {
         }
 }
 
-// both q8_1 activation quantizers (quantize_q8_1_rows and native_quantize_q8_1) against a host transcription
+// the q8_1 activation quantizer (native_quantize_q8_1) against a host transcription
 // of the formula: every finite block bit for bit; a block whose sum (or scale) overflows fp16 is stored
 // finite (the largest half, its sign), with its values in the int8 range.
 void check_q8_1_finite(cudaStream_t s, std::mt19937& rng) {
@@ -469,54 +441,51 @@ void check_q8_1_finite(cudaStream_t s, std::mt19937& rng) {
     float* dx = dalloc<float>(x.size());
     ck(cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice), "x");
     uint8_t* dq = dalloc<uint8_t>((size_t) rows * nb * 36);
-    for (int path = 0; path < 2; ++path) {
-        if (path == 0) k::quantize_q8_1_rows(dx, rows, n, dq, s);
-        else k::native_quantize_q8_1(dx, dq, n, rows, s);
-        ck(cudaStreamSynchronize(s), "quantize");
-        std::vector<uint8_t> got((size_t) rows * nb * 36);
-        ck(cudaMemcpy(got.data(), dq, got.size(), cudaMemcpyDeviceToHost), "q");
-        int same = 0, clamped = 0, bad = 0;
-        for (int b = 0; b < rows * nb; ++b) {
-            const float* v = x.data() + (size_t) b * 32;
-            float lane[32], amax = 0.0f;
-            for (int i = 0; i < 32; ++i) { lane[i] = v[i]; amax = std::max(amax, std::fabs(v[i])); }
-            for (int o = 16; o > 0; o >>= 1) {   // the warp's butterfly: every lane ends with the same sum
-                float nx[32];
-                for (int i = 0; i < 32; ++i) nx[i] = lane[i] + lane[i ^ o];
-                std::memcpy(lane, nx, sizeof lane);
-            }
-            const float d = amax / 127.0f, sum = lane[0];
-            const uint8_t* g = got.data() + (size_t) b * 36;
-            uint16_t gd, gs;
-            std::memcpy(&gd, g, 2);
-            std::memcpy(&gs, g + 2, 2);
-            const uint16_t od = k::f16_from_f32(d), os = k::f16_from_f32(sum);
-            const bool finite_before = (od & 0x7c00) != 0x7c00 && (os & 0x7c00) != 0x7c00;
-            if (finite_before) {
-                uint8_t want[36];
-                std::memcpy(want, &od, 2);
-                std::memcpy(want + 2, &os, 2);
-                for (int i = 0; i < 32; ++i)   // CUDA's roundf: half away from zero, as std::round
-                    want[4 + i] = (uint8_t) (int8_t) (amax == 0.0f ? 0.0f : std::round(v[i] / d));
-                // native_mmvq.cu is built with --use_fast_math (its divisions are approximate): there the sum must be
-                // the same bits, the scale within one fp16 step and each value within one step
-                bool near = path == 1 && gs == os && std::abs((int) gd - (int) od) <= 1;
-                for (int i = 0; near && i < 32; ++i) near = std::abs((int) (int8_t) g[4 + i] - (int) (int8_t) want[4 + i]) <= 1;
-                if (std::memcmp(want, g, 36) == 0 || near) ++same;
-                else { ++bad; std::printf("  q8_1 path %d block %d: changed although it was finite\n", path, b); }
-            } else {
-                const float fd = k::f32_from_f16(gd), fs = k::f32_from_f16(gs);
-                bool ok = std::isfinite(fd) && std::isfinite(fs) && fd > 0.0f &&
-                          ((os & 0x7c00) != 0x7c00 ? gs == os : std::fabs(fs) == 65504.0f && (fs < 0) == (sum < 0));
-                for (int i = 0; i < 32; ++i) ok = ok && (int8_t) g[4 + i] >= -127;
-                if (ok) ++clamped;
-                else { ++bad; std::printf("  q8_1 path %d block %d: d %g sum %g not finite and clamped\n", path, b, fd, fs); }
-            }
+    k::native_quantize_q8_1(dx, dq, n, rows, s);
+    ck(cudaStreamSynchronize(s), "quantize");
+    std::vector<uint8_t> got((size_t) rows * nb * 36);
+    ck(cudaMemcpy(got.data(), dq, got.size(), cudaMemcpyDeviceToHost), "q");
+    int same = 0, clamped = 0, bad = 0;
+    for (int b = 0; b < rows * nb; ++b) {
+        const float* v = x.data() + (size_t) b * 32;
+        float lane[32], amax = 0.0f;
+        for (int i = 0; i < 32; ++i) { lane[i] = v[i]; amax = std::max(amax, std::fabs(v[i])); }
+        for (int o = 16; o > 0; o >>= 1) {   // the warp's butterfly: every lane ends with the same sum
+            float nx[32];
+            for (int i = 0; i < 32; ++i) nx[i] = lane[i] + lane[i ^ o];
+            std::memcpy(lane, nx, sizeof lane);
         }
-        std::printf("q8_1 finite (%s): %d finite blocks as before, %d overflowed blocks clamped finite%s\n",
-                    path == 0 ? "quantize_q8_1_rows" : "native_quantize_q8_1", same, clamped, bad ? "  FAIL" : "");
-        g_fail += bad + (clamped != 3);
+        const float d = amax / 127.0f, sum = lane[0];
+        const uint8_t* g = got.data() + (size_t) b * 36;
+        uint16_t gd, gs;
+        std::memcpy(&gd, g, 2);
+        std::memcpy(&gs, g + 2, 2);
+        const uint16_t od = k::f16_from_f32(d), os = k::f16_from_f32(sum);
+        const bool finite_before = (od & 0x7c00) != 0x7c00 && (os & 0x7c00) != 0x7c00;
+        if (finite_before) {
+            uint8_t want[36];
+            std::memcpy(want, &od, 2);
+            std::memcpy(want + 2, &os, 2);
+            for (int i = 0; i < 32; ++i)   // CUDA's roundf: half away from zero, as std::round
+                want[4 + i] = (uint8_t) (int8_t) (amax == 0.0f ? 0.0f : std::round(v[i] / d));
+            // native_mmvq.cu is built with --use_fast_math (its divisions are approximate): the sum must be
+            // the same bits, the scale within one fp16 step and each value within one step
+            bool near = gs == os && std::abs((int) gd - (int) od) <= 1;
+            for (int i = 0; near && i < 32; ++i) near = std::abs((int) (int8_t) g[4 + i] - (int) (int8_t) want[4 + i]) <= 1;
+            if (std::memcmp(want, g, 36) == 0 || near) ++same;
+            else { ++bad; std::printf("  q8_1 block %d: changed although it was finite\n", b); }
+        } else {
+            const float fd = k::f32_from_f16(gd), fs = k::f32_from_f16(gs);
+            bool ok = std::isfinite(fd) && std::isfinite(fs) && fd > 0.0f &&
+                      ((os & 0x7c00) != 0x7c00 ? gs == os : std::fabs(fs) == 65504.0f && (fs < 0) == (sum < 0));
+            for (int i = 0; i < 32; ++i) ok = ok && (int8_t) g[4 + i] >= -127;
+            if (ok) ++clamped;
+            else { ++bad; std::printf("  q8_1 block %d: d %g sum %g not finite and clamped\n", b, fd, fs); }
+        }
     }
+    std::printf("q8_1 finite (native_quantize_q8_1): %d finite blocks as before, %d overflowed blocks clamped finite%s\n",
+                same, clamped, bad ? "  FAIL" : "");
+    g_fail += bad + (clamped != 3);
     cudaFree(dx);
     cudaFree(dq);
 }
@@ -528,10 +497,8 @@ int main(int argc, char** argv) {
     cudaStream_t s;
     ck(cudaStreamCreate(&s), "stream");
     std::mt19937 rng(18);
-    for (int t : {16, 17, 18, 20, 21, 22, 23, 29, 42, 40, 12, 13, 7, 8}) {
-        check_mmvq(t, 2560, 67, s, rng);   // the model's n_embd; 67 rows: a partial block of 4 rows
-        check_mmvq(t, 1024, 5, s, rng);
-    }
+    for (const k::NativeBlock& b : k::kNativeBlocks)
+        if (b.values > 1) check_embed(b.type, s, rng);   // BF16: native_expert_parity's bf16 check
     for (int gu : {16, 17, 18, 19, 21, 22, 23, 29, 42}) {
         for (int dt : {20, 39, 42}) check_grouped(gu, dt, 2560, 640, s, rng);   // the model's shape
         check_grouped(gu, 23, 1024, 512, s, rng);                           // IQ4_XS down needs n_ff % 256 == 0

@@ -2,14 +2,14 @@
 //
 //     build/native_expert_parity <shard.gguf> [layer ...]     real rows (a split model's shards are found by name)
 //     build/native_expert_parity --synthetic GU/DOWN ...      random weights quantized by ggml (e.g. q4_K/q5_1)
-//     build/native_expert_parity --q5_1-min                   the Q5_1 min term on crafted activations
+//     build/native_expert_parity --q5_1-min                   the Q5_1 min term on weights with large mins
 //     build/native_expert_parity --synthetic nvfp4/nvfp4      NVFP4: the CPU tier and the GPU's generic kernels
 //     build/native_expert_parity --experts FILE [layer ...]   NVFP4 experts of a pack's experts.bin or a .granite
 //
 // (a) float reference: ggml's own dequantizer (`to_float`) and a float SwiGLU expert, (b) the CPU path
 // (ggml-cpu vec_dot with its quantized activations), (c) the GPU path (`native_expert_grouped`, q8_1
 // activations).  (b) and (c) each differ from (a) by their activation rounding only (a few 1e-3 relative).
-// (d) the GPU dequantizers of the prompt path and the embedding against `to_float` (Q8_0: bit for bit).
+// (d) the GPU dequantizer of the token embedding against `to_float` (Q8_0: bit for bit).
 #include "granite/artifact/gguf_reader.hpp"
 #include "granite/kernels/cpu/native_expert.hpp"
 #include "granite/kernels/cpu/expert.hpp"
@@ -18,6 +18,7 @@
 #include "granite/kernels/cpu/nvfp4_avx2.hpp"
 #include "granite/kernels/cpu/expert_layout.hpp"
 #include "granite/kernels/iq_kernels.hpp"
+#include "granite/kernels/native_mmvq.hpp"
 
 #include "granite/ggml/ggml.h"
 
@@ -48,7 +49,77 @@ namespace {
 constexpr int NT = 3, E = 7;
 constexpr int64_t H = 2560, FF = 640;
 
-// The three ways and the dequantizers for one expert blob; returns the number of failed checks.
+// One expert on the GPU with a call's plan: one group, whose entry i reads token i and writes row i.
+struct GpuExpert {
+    granite::kernels::NativeExpertLayout L;
+    cudaStream_t s;
+    uint8_t *blob = nullptr, *xq = nullptr, *scratch = nullptr;
+    float *x = nullptr, *out = nullptr;
+    unsigned long long* ptr = nullptr;
+    int32_t *start = nullptr, *n_groups = nullptr, *idx = nullptr;
+
+    GpuExpert(const cpu::NativeFmt& f, const std::vector<uint8_t>& b, const std::vector<float>& tokens, cudaStream_t stream)
+        : L(granite::kernels::native_expert_layout(f.gu_type, f.d_type, H, FF)), s(stream) {
+        const size_t scratch_bytes = granite::kernels::native_expert_scratch_bytes(NT, FF);
+        cudaMalloc(&blob, b.size());
+        cudaMalloc(&x, tokens.size() * 4);
+        cudaMalloc(&xq, granite::kernels::native_q8_1_bytes(H, NT));
+        cudaMalloc(&scratch, scratch_bytes);
+        cudaMalloc(&out, (size_t) NT * H * 4);
+        cudaMalloc(&ptr, 8);
+        cudaMalloc(&start, 8);
+        cudaMalloc(&n_groups, 4);
+        cudaMalloc(&idx, NT * 4);
+        cudaMemcpy(blob, b.data(), b.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(x, tokens.data(), tokens.size() * 4, cudaMemcpyHostToDevice);
+        const unsigned long long p = (unsigned long long) blob;
+        const int32_t one = 1, i[NT] = {0, 1, 2};
+        cudaMemcpy(ptr, &p, 8, cudaMemcpyHostToDevice);
+        cudaMemcpy(n_groups, &one, 4, cudaMemcpyHostToDevice);
+        cudaMemcpy(idx, i, NT * 4, cudaMemcpyHostToDevice);
+        cudaMemset(scratch, 0, scratch_bytes);
+        entries(NT);
+        granite::kernels::native_quantize_q8_1(x, xq, H, NT, s);
+    }
+    GpuExpert(const GpuExpert&) = delete;
+    GpuExpert& operator=(const GpuExpert&) = delete;
+    ~GpuExpert() {
+        cudaFree(blob); cudaFree(x); cudaFree(xq); cudaFree(scratch); cudaFree(out); cudaFree(ptr);
+        cudaFree(start); cudaFree(n_groups); cudaFree(idx);
+    }
+    void entries(int n) {
+        const int32_t st[2] = {0, n};
+        cudaMemcpy(start, st, 8, cudaMemcpyHostToDevice);
+    }
+    void run(int n) {
+        granite::kernels::native_expert_grouped(L, ptr, start, n_groups, idx, idx, 1, n, xq, scratch, out, s);
+    }
+    template<typename T>
+    std::vector<T> read(const T* p, size_t n) const {
+        cudaStreamSynchronize(s);
+        std::vector<T> v(n);
+        cudaMemcpy(v.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost);
+        return v;
+    }
+    // the scratch of a call of NT entries: gate, up and a third fp32 plane (NT x FF each, 256-byte aligned), then the
+    // hidden activations as q8_1
+    static constexpr size_t kPlane = ((size_t) NT * FF * 4 + 255) & ~(size_t) 255;
+    std::vector<float> gate() const { return read((const float*) scratch, (size_t) NT * FF); }
+    std::vector<float> up() const { return read((const float*) (scratch + kPlane), (size_t) NT * FF); }
+    std::vector<uint8_t> hidden() const { return read(scratch + 3 * kPlane, granite::kernels::native_q8_1_bytes(FF, NT)); }
+};
+
+struct Q81 { ggml_fp16_t d, s; int8_t qs[32]; };   // ggml's block_q8_1: {d, s} halves, 32 codes
+static_assert(sizeof(Q81) == 36, "block_q8_1 layout");
+// the values of token `k`'s row of n in q8_1 rows
+std::vector<double> dequant_q8_1(const std::vector<uint8_t>& rows, int k, int64_t n) {
+    const Q81* b = (const Q81*) rows.data() + (size_t) k * (n / 32);
+    std::vector<double> v((size_t) n);
+    for (int64_t i = 0; i < n; ++i) v[(size_t) i] = (double) ggml_fp16_to_fp32(b[i / 32].d) * b[i / 32].qs[i % 32];
+    return v;
+}
+
+// The three ways and the dequantizer for one expert blob; returns the number of failed checks.
 int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int seed, const std::string& label,
                cudaStream_t s) {
     int failures = 0;
@@ -231,80 +302,35 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
     }
     // (c) the GPU: one group holding the NT entries
     {
-        const auto L = granite::kernels::native_expert_layout(f.gu_type, f.d_type, H, FF);
-        void *dblob, *dx, *dxq, *dscr;
-        float* dout;
-        unsigned long long* dptr;
-        int32_t *dstart, *dn, *ddst, *dtok;
-        cudaMalloc(&dblob, blob.size());
-        cudaMalloc(&dx, x.size() * 4);
-        cudaMalloc(&dxq, (size_t) NT * H / 32 * 36);
-        cudaMalloc(&dscr, granite::kernels::native_expert_scratch_bytes(NT, FF));
-        cudaMalloc((void**) &dout, (size_t) NT * H * 4);
-        cudaMalloc((void**) &dptr, 8);
-        cudaMalloc((void**) &dstart, 8);
-        cudaMalloc((void**) &dn, 4);
-        cudaMalloc((void**) &ddst, NT * 4);
-        cudaMalloc((void**) &dtok, NT * 4);
-        cudaMemcpy(dblob, blob.data(), blob.size(), cudaMemcpyHostToDevice);
-        cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
-        const unsigned long long p = (unsigned long long) dblob;
-        const int32_t st[2] = {0, NT}, one = 1, idx[NT] = {0, 1, 2};
-        cudaMemcpy(dptr, &p, 8, cudaMemcpyHostToDevice);
-        cudaMemcpy(dstart, st, 8, cudaMemcpyHostToDevice);
-        cudaMemcpy(dn, &one, 4, cudaMemcpyHostToDevice);
-        cudaMemcpy(ddst, idx, NT * 4, cudaMemcpyHostToDevice);
-        cudaMemcpy(dtok, idx, NT * 4, cudaMemcpyHostToDevice);
-        granite::kernels::quantize_q8_1_rows((const float*) dx, NT, H, dxq, s);
-        granite::kernels::native_expert_grouped(L, dptr, dstart, dn, ddst, dtok, 1, NT, dxq, dscr, dout, s);
-        cudaStreamSynchronize(s);
-        cudaMemcpy(got_g.data(), dout, got_g.size() * 4, cudaMemcpyDeviceToHost);
-        {   // (d) the GPU dequantizers (prompt path: iq_dequant_f32/_f16; embedding: iq_embed_rows) against to_float
-            float* dq = nullptr;
-            uint16_t* dh = nullptr;
-            int32_t* dtk = nullptr;
-            cudaMalloc((void**) &dq, (size_t) FF * H * 4);
-            cudaMalloc((void**) &dh, (size_t) FF * H * 2);
-            cudaMalloc((void**) &dtk, (size_t) FF * 4);
-            std::vector<float> got_dq((size_t) FF * H);
-            std::vector<uint16_t> got_h((size_t) FF * H);
-            std::vector<int32_t> tk((size_t) FF);
-            for (int64_t r = 0; r < FF; ++r) tk[(size_t) r] = (int32_t) (FF - 1 - r);   // rows in reverse order
-            cudaMemcpy(dtk, tk.data(), tk.size() * 4, cudaMemcpyHostToDevice);
-            double dq_err = 0.0;
-            size_t differ = 0, h_differ = 0;
-            const struct { const uint8_t* src; int type; const std::vector<float>* want; } mats[3] = {
-                {(const uint8_t*) dblob, f.gu_type, &G}, {(const uint8_t*) dblob + f.up_off, f.gu_type, &U},
-                {(const uint8_t*) dblob + f.down_off, f.d_type, &D}};
-            for (const auto& m : mats) {
-                granite::kernels::iq_dequant_f32(m.type, m.src, FF * H, dq, s);
-                granite::kernels::iq_dequant_f16(m.type, m.src, FF * H, dh, s);
-                cudaStreamSynchronize(s);
-                cudaMemcpy(got_dq.data(), dq, got_dq.size() * 4, cudaMemcpyDeviceToHost);
-                cudaMemcpy(got_h.data(), dh, got_h.size() * 2, cudaMemcpyDeviceToHost);
-                dq_err = (std::max)(dq_err, rel(got_dq, *m.want));
-                for (size_t i = 0; i < got_dq.size(); ++i) {
-                    differ += std::memcmp(&got_dq[i], &(*m.want)[i], 4) != 0;
-                    h_differ += got_h[i] != ggml_fp32_to_fp16(got_dq[i]);
-                }
-            }
-            // the gate matrix as an embedding table of FF rows of H values
-            granite::kernels::iq_embed_rows(f.gu_type, dblob, f.gu_row, dtk, FF, H, dq, s);
-            cudaStreamSynchronize(s);
-            cudaMemcpy(got_dq.data(), dq, got_dq.size() * 4, cudaMemcpyDeviceToHost);
-            size_t emb_differ = 0;
+        GpuExpert g(f, blob, x, s);
+        g.run(NT);
+        got_g = g.read(g.out, got_g.size());
+        // (d) each matrix as an embedding table of FF rows of H values, its rows gathered in reverse order
+        std::vector<int32_t> tk((size_t) FF);
+        for (int64_t r = 0; r < FF; ++r) tk[(size_t) r] = (int32_t) (FF - 1 - r);
+        int32_t* dtk = nullptr;
+        float* dq = nullptr;
+        cudaMalloc(&dtk, tk.size() * 4);
+        cudaMalloc(&dq, (size_t) FF * H * 4);
+        cudaMemcpy(dtk, tk.data(), tk.size() * 4, cudaMemcpyHostToDevice);
+        double dq_err = 0.0;
+        size_t differ = 0;
+        const struct { const uint8_t* src; int type; const std::vector<float>* want; } mats[3] = {
+            {g.blob, f.gu_type, &G}, {g.blob + f.up_off, f.gu_type, &U}, {g.blob + f.down_off, f.d_type, &D}};
+        for (const auto& m : mats) {
+            granite::kernels::iq_embed_rows(m.type, m.src, granite::kernels::iq_row_bytes(m.type, H), dtk, FF, H, dq, s);
+            const auto got = g.read(dq, (size_t) FF * H);
+            std::vector<float> want(got.size());
             for (int64_t r = 0; r < FF; ++r)
-                emb_differ += std::memcmp(got_dq.data() + r * H, G.data() + (FF - 1 - r) * H, (size_t) H * 4) != 0;
-            cudaFree(dq); cudaFree(dh); cudaFree(dtk);
-            std::printf("          GPU dequant vs ggml to_float: rel %.2e, %zu of %lld values differ in any bit; fp16 of "
-                        "it: %zu differ; embedding rows: %zu of %lld differ\n", dq_err, differ, (long long) (3 * FF * H),
-                        h_differ, emb_differ, (long long) FF);
-            // exact where there is one product (Q8_0), a rounding at most elsewhere (fused multiply-adds)
-            const bool exact = f.gu_type == 8 && f.d_type == 8;
-            if (!(dq_err < 1e-6) || h_differ || (exact && (differ || emb_differ))) ++failures;
+                std::memcpy(&want[(size_t) (r * H)], m.want->data() + (FF - 1 - r) * H, (size_t) H * 4);
+            dq_err = (std::max)(dq_err, rel(got, want));
+            for (size_t i = 0; i < got.size(); ++i) differ += std::memcmp(&got[i], &want[i], 4) != 0;
         }
-        cudaFree(dblob); cudaFree(dx); cudaFree(dxq); cudaFree(dscr); cudaFree(dout); cudaFree(dptr);
-        cudaFree(dstart); cudaFree(dn); cudaFree(ddst); cudaFree(dtok);
+        cudaFree(dtk); cudaFree(dq);
+        std::printf("          GPU dequant vs ggml to_float: rel %.2e, %zu of %lld values differ in any bit\n", dq_err,
+                    differ, (long long) (3 * FF * H));
+        // exact where there is one product (Q8_0), a rounding at most elsewhere (fused multiply-adds)
+        if (!(dq_err < 1e-6) || (f.gu_type == 8 && f.d_type == 8 && differ)) ++failures;
     }
     const double ec = rel(got_c, ref), eg = rel(got_g, ref), ecg = rel(got_c, got_g);
     const bool ok = ec < 3e-2 && eg < 3e-2 && std::isfinite(ec) && std::isfinite(eg);
@@ -607,8 +633,6 @@ int check_nvfp4_cpu(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, i
 //    float order and the fp32 products are left -> rel < 1e-5 (measured ~1e-7);
 //  - the output against the double expert on the unrounded x (rel < 3e-2, as every format: the q8_1 rounding of x
 //    and h) and against the CPU tier (printed; the two round their activations differently, q8_0 vs q8_1);
-//  - the dequantizers against ggml's to_float: fp32 bit for bit (E2M1 x UE4M3 is exact in fp32), and the scaled fp16
-//    gate/up/down of the prompt fallback equal to fp16(to_float * s) in every value;
 //  - a microbench line: one token, the blob L2-resident.
 int gpu_nvfp4(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, const std::vector<float>& x,
               const std::vector<float>& G, const std::vector<float>& U, const std::vector<float>& D, const float* sc,
@@ -624,61 +648,18 @@ int gpu_nvfp4(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, const s
         std::printf("          gpu layout %zu B differs from the CPU's %zu B  FAIL\n", L.bytes, f.bytes);
         return 1;
     }
-    const size_t scr_bytes = K::native_expert_scratch_bytes(NT, FF);
-    uint8_t *dblob, *dxq, *dscr;
-    float *dx, *dout;
-    unsigned long long* dptr;
-    int32_t *dstart, *dn, *didx;
-    cudaMalloc((void**) &dblob, blob.size());
-    cudaMalloc((void**) &dx, x.size() * 4);
-    cudaMalloc((void**) &dxq, (size_t) NT * H / 32 * 36);
-    cudaMalloc((void**) &dscr, scr_bytes);
-    cudaMalloc((void**) &dout, (size_t) NT * H * 4);
-    cudaMalloc((void**) &dptr, 8);
-    cudaMalloc((void**) &dstart, 8);
-    cudaMalloc((void**) &dn, 4);
-    cudaMalloc((void**) &didx, NT * 4);
-    cudaMemcpy(dblob, blob.data(), blob.size(), cudaMemcpyHostToDevice);
-    cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
-    const unsigned long long p = (unsigned long long) dblob;
-    const int32_t st[2] = {0, NT}, one = 1, idx[NT] = {0, 1, 2};
-    cudaMemcpy(dptr, &p, 8, cudaMemcpyHostToDevice);
-    cudaMemcpy(dstart, st, 8, cudaMemcpyHostToDevice);
-    cudaMemcpy(dn, &one, 4, cudaMemcpyHostToDevice);
-    cudaMemcpy(didx, idx, NT * 4, cudaMemcpyHostToDevice);
-    cudaMemset(dscr, 0, scr_bytes);
-    K::quantize_q8_1_rows(dx, NT, H, dxq, s);
-    K::native_expert_grouped(L, dptr, dstart, dn, didx, didx, 1, NT, dxq, dscr, dout, s);
-    cudaStreamSynchronize(s);
-    std::vector<float> got((size_t) NT * H), gate((size_t) NT * FF), up((size_t) NT * FF);
-    std::vector<uint8_t> xq((size_t) NT * H / 32 * 36), hq((size_t) NT * FF / 32 * 36);
-    // the scratch: gate, up, h (fp32, cap x n_ff each, 256-aligned), then h as q8_1
-    const size_t fa = (((size_t) NT * FF * 4) + 255) & ~(size_t) 255;
-    cudaMemcpy(got.data(), dout, got.size() * 4, cudaMemcpyDeviceToHost);
-    cudaMemcpy(gate.data(), dscr, gate.size() * 4, cudaMemcpyDeviceToHost);
-    cudaMemcpy(up.data(), dscr + fa, up.size() * 4, cudaMemcpyDeviceToHost);
-    cudaMemcpy(hq.data(), dscr + 3 * fa, hq.size(), cudaMemcpyDeviceToHost);
-    cudaMemcpy(xq.data(), dxq, xq.size(), cudaMemcpyDeviceToHost);
+    GpuExpert g(f, blob, x, s);
+    g.run(NT);
+    const auto got = g.read(g.out, (size_t) NT * H), gate = g.gate(), up = g.up();
+    const auto hq = g.hidden(), xq = g.read(g.xq, K::native_q8_1_bytes(H, NT));
     const cudaError_t ce = cudaGetLastError();
-    // q8_1 blocks: {half d, half s} then 32 int8
-    auto deq8_1 = [](const uint8_t* b, int64_t n, std::vector<double>& o) {
-        o.resize((size_t) n);
-        for (int64_t i = 0; i < n; ++i) {
-            const uint8_t* blk = b + (i / 32) * 36;
-            uint16_t dh;
-            std::memcpy(&dh, blk, 2);
-            o[(size_t) i] = (double) ggml_fp16_to_fp32(dh) * (double) (int8_t) blk[4 + i % 32];
-        }
-    };
     std::vector<float> rg((size_t) NT * FF), ru((size_t) NT * FF), ro((size_t) NT * H);
     for (int k = 0; k < NT; ++k) {
-        std::vector<double> xd, hd;
-        deq8_1(xq.data() + (size_t) k * H / 32 * 36, H, xd);
-        deq8_1(hq.data() + (size_t) k * FF / 32 * 36, FF, hd);
+        const auto xd = dequant_q8_1(xq, k, H), hd = dequant_q8_1(hq, k, FF);
         for (int64_t r = 0; r < FF; ++r) {
-            double g = 0, u = 0;
-            for (int64_t i = 0; i < H; ++i) { g += (double) G[r * H + i] * xd[i]; u += (double) U[r * H + i] * xd[i]; }
-            rg[k * FF + r] = (float) (g * sc[0]);
+            double a = 0, u = 0;
+            for (int64_t i = 0; i < H; ++i) { a += (double) G[r * H + i] * xd[i]; u += (double) U[r * H + i] * xd[i]; }
+            rg[k * FF + r] = (float) (a * sc[0]);
             ru[k * FF + r] = (float) (u * sc[1]);
         }
         for (int64_t r = 0; r < H; ++r) {
@@ -692,51 +673,15 @@ int gpu_nvfp4(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, const s
     std::printf("          gpu: gate %.2e up %.2e down %.2e vs double on its own q8_1 x/h; vs double ref %.2e; "
                 "cpu-gpu %.2e  %s\n", eg, eu, eo, e, ecg, ok ? "ok" : "FAIL");
     if (!ok) ++failures;
-    {   // the dequantizers: fp32 unscaled vs to_float bitwise; fp16 scaled (the prompt fallback) vs fp16(to_float * s)
-        float* dq = nullptr;
-        uint16_t* dh = nullptr;
-        cudaMalloc((void**) &dq, (size_t) FF * H * 4);
-        cudaMalloc((void**) &dh, (size_t) 2 * FF * H * 2);
-        std::vector<float> got_dq((size_t) FF * H);
-        std::vector<uint16_t> got_h((size_t) 2 * FF * H);
-        const float* dtail = (const float*) (dblob + f.bytes - f.tail);
-        size_t differ = 0, h_differ = 0;
-        const struct { const uint8_t* src; const std::vector<float>* want; } mats[3] = {
-            {dblob, &G}, {dblob + f.up_off, &U}, {dblob + f.down_off, &D}};
-        for (const auto& m : mats) {
-            K::iq_dequant_f32(GGML_TYPE_NVFP4, m.src, FF * H, dq, s);
-            cudaStreamSynchronize(s);
-            cudaMemcpy(got_dq.data(), dq, got_dq.size() * 4, cudaMemcpyDeviceToHost);
-            for (size_t i = 0; i < got_dq.size(); ++i) differ += std::memcmp(&got_dq[i], &(*m.want)[i], 4) != 0;
-        }
-        K::iq_dequant_gu_f16(GGML_TYPE_NVFP4, dblob, dblob + f.up_off, FF, H, dh, s, dtail);
-        cudaStreamSynchronize(s);
-        cudaMemcpy(got_h.data(), dh, got_h.size() * 2, cudaMemcpyDeviceToHost);
-        for (int64_t r = 0; r < FF; ++r)
-            for (int64_t c = 0; c < H; ++c) {
-                h_differ += got_h[(size_t) (2 * r) * H + c] != ggml_fp32_to_fp16(G[r * H + c] * sc[0]);
-                h_differ += got_h[(size_t) (2 * r + 1) * H + c] != ggml_fp32_to_fp16(U[r * H + c] * sc[1]);
-            }
-        K::iq_dequant_f16(GGML_TYPE_NVFP4, dblob + f.down_off, FF * H, dh, s, dtail + 2);
-        cudaStreamSynchronize(s);
-        cudaMemcpy(got_h.data(), dh, (size_t) FF * H * 2, cudaMemcpyDeviceToHost);
-        for (size_t i = 0; i < (size_t) FF * H; ++i) h_differ += got_h[i] != ggml_fp32_to_fp16(D[i] * sc[2]);
-        cudaFree(dq); cudaFree(dh);
-        std::printf("          gpu dequant: fp32 vs to_float %zu of %lld differ in any bit; scaled fp16 (prompt "
-                    "fallback) vs fp16(to_float * s): %zu differ  %s\n", differ, (long long) (3 * FF * H), h_differ,
-                    differ || h_differ ? "FAIL" : "ok");
-        if (differ || h_differ) ++failures;
-    }
-    {   // microbench: one entry, one group, the blob L2-resident (repeated launches); the generic per-entry kernels
-        const int32_t st1[2] = {0, 1};
-        cudaMemcpy(dstart, st1, 8, cudaMemcpyHostToDevice);
+    {   // microbench: one entry, one group, the blob L2-resident (repeated launches)
+        g.entries(1);
         cudaEvent_t a, b;
         cudaEventCreate(&a);
         cudaEventCreate(&b);
-        for (int i = 0; i < 20; ++i) K::native_expert_grouped(L, dptr, dstart, dn, didx, didx, 1, 1, dxq, dscr, dout, s);
+        for (int i = 0; i < 20; ++i) g.run(1);
         const int it = 200;
         cudaEventRecord(a, s);
-        for (int i = 0; i < it; ++i) K::native_expert_grouped(L, dptr, dstart, dn, didx, didx, 1, 1, dxq, dscr, dout, s);
+        for (int i = 0; i < it; ++i) g.run(1);
         cudaEventRecord(b, s);
         cudaEventSynchronize(b);
         float ms = 0.f;
@@ -747,8 +692,6 @@ int gpu_nvfp4(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, const s
         cudaEventDestroy(a);
         cudaEventDestroy(b);
     }
-    cudaFree(dblob); cudaFree(dx); cudaFree(dxq); cudaFree(dscr); cudaFree(dout); cudaFree(dptr);
-    cudaFree(dstart); cudaFree(dn); cudaFree(didx);
     return failures;
 }
 
@@ -789,77 +732,70 @@ bool read_pack_expert(const std::string& path, int layer, int e, const cpu::Nati
     return (size_t) in.gcount() == f.bytes;
 }
 
-// The Q5_1 min term.  Activations x = d * (q + 0.45) round to q, so each q8_1 block's sum of the ORIGINAL values
-// (`ds.y`, what llama.cpp CUDA multiplies the min by) exceeds d * sum(q) by 0.45 * 32 * d.  The GPU dot must take
-// the quantized sum, as ggml-cpu's vec_dot does: equal to ggml-cpu on the same blocks with s = d * sum(q), and far
-// from the ds.y variant.  Weights with large mins make the difference visible.
+// The Q5_1 min term, in the down product of a Q4_K / Q5_1 expert.  The GPU dot must take the sum of the QUANTIZED
+// hidden activations, d * sum(q), as ggml-cpu's vec_dot does, and not the block's stored sum of the original ones (what
+// llama.cpp CUDA multiplies the min by): equal to a double reference on the call's own q8_1 blocks, and far from the
+// same reference with the stored sums.  Down weights with large mins make the difference visible.
 int check_q5_1_min(cudaStream_t s) {
-    constexpr int n = 640, rows = 64;
+    cpu::NativeFmt f;
+    std::string err;
+    if (!cpu::native_fmt(GGML_TYPE_Q4_K, GGML_TYPE_Q5_1, H, FF, f, err)) {
+        std::printf("q5_1 min: %s\n", err.c_str());
+        return 1;
+    }
+    auto blob = synthetic_blob(f, 5);
     std::mt19937 rng(5);
-    std::uniform_int_distribution<int> qd(-100, 100);
     std::normal_distribution<float> nd(0.f, 1.f);
-    std::vector<float> w((size_t) rows * n), x(n);
+    std::vector<float> w((size_t) (H * FF)), x((size_t) (NT * H)), D(w.size());
     for (auto& v : w) v = 0.3f + 0.05f * nd(rng);        // positive weights: a large min per block
-    const float d = 0.01f;
-    for (auto& v : x) v = d * ((float) qd(rng) + 0.45f);
-    const size_t row_bytes = ggml_row_size(GGML_TYPE_Q5_1, n);
-    std::vector<uint8_t> wq((size_t) rows * row_bytes);
-    ggml_quantize_chunk(GGML_TYPE_Q5_1, w.data(), wq.data(), 0, rows, n);
-    // the GPU: its own q8_1 quantizer, then iq_mmvq on Q5_1
-    void *dw, *dx, *dxq;
-    float* dy;
-    cudaMalloc(&dw, wq.size());
-    cudaMalloc(&dx, n * 4);
-    cudaMalloc(&dxq, (size_t) n / 32 * 36);
-    cudaMalloc((void**) &dy, rows * 4);
-    cudaMemcpy(dw, wq.data(), wq.size(), cudaMemcpyHostToDevice);
-    cudaMemcpy(dx, x.data(), n * 4, cudaMemcpyHostToDevice);
-    granite::kernels::quantize_q8_1_rows((const float*) dx, 1, n, dxq, s);
-    granite::kernels::iq_mmvq(GGML_TYPE_Q5_1, dw, dxq, dy, n, rows, 1, s);
-    cudaStreamSynchronize(s);
-    std::vector<float> gpu(rows);
-    std::vector<uint8_t> xq((size_t) n / 32 * 36);
-    cudaMemcpy(gpu.data(), dy, rows * 4, cudaMemcpyDeviceToHost);
-    cudaMemcpy(xq.data(), dxq, xq.size(), cudaMemcpyDeviceToHost);
-    cudaFree(dw); cudaFree(dx); cudaFree(dxq); cudaFree(dy);
-    // ggml-cpu on the GPU's own blocks: once with s = d * sum(q) (the quantized sum), once with s = ds.y as stored
-    struct Q81 { ggml_fp16_t d, s; int8_t qs[32]; };   // ggml's block_q8_1: {d, s} halves, 32 codes
-    static_assert(sizeof(Q81) == 36, "block_q8_1 layout");
-    auto* blocks = (Q81*) xq.data();
-    std::vector<Q81> qsum(blocks, blocks + n / 32);
+    for (auto& v : x) v = nd(rng);
+    ggml_quantize_chunk(GGML_TYPE_Q5_1, w.data(), blob.data() + f.down_off, 0, H, FF);
+    ggml_get_type_traits(GGML_TYPE_Q5_1)->to_float(blob.data() + f.down_off, D.data(), H * FF);
+    GpuExpert g(f, blob, x, s);
+    g.run(NT);
+    const auto got = g.read(g.out, (size_t) (NT * H));
+    const auto hq = g.hidden();
+    std::vector<float> want(got.size()), stored(got.size());
     double shift = 0.0;
-    for (auto& b : qsum) {
-        int sq = 0;
-        for (int i = 0; i < 32; ++i) sq += b.qs[i];
-        const float dd = ggml_fp16_to_fp32(b.d);
-        shift = (std::max)(shift, (double) std::fabs(ggml_fp16_to_fp32(b.s) - dd * sq));
-        b.s = ggml_fp32_to_fp16(dd * (float) sq);
+    for (int k = 0; k < NT; ++k) {
+        const auto hd = dequant_q8_1(hq, k, FF);
+        const Q81* h = (const Q81*) hq.data() + (size_t) k * (FF / 32);
+        std::vector<double> extra((size_t) (FF / 32));   // the stored sum less d * sum(q), per block
+        for (size_t b = 0; b < extra.size(); ++b) {
+            double sum = 0.0;
+            for (int i = 0; i < 32; ++i) sum += hd[b * 32 + (size_t) i];
+            extra[b] = (double) ggml_fp16_to_fp32(h[b].s) - sum;
+            shift = (std::max)(shift, std::fabs(extra[b]));
+        }
+        for (int64_t r = 0; r < H; ++r) {
+            const uint8_t* row = blob.data() + f.down_off + (size_t) r * f.d_row;
+            double q = 0.0, o = 0.0;
+            for (int64_t i = 0; i < FF; ++i) q += (double) D[(size_t) (r * FF + i)] * hd[(size_t) i];
+            for (size_t b = 0; b < extra.size(); ++b) {
+                ggml_fp16_t dm[2];   // a Q5_1 block starts with its scale and its min
+                std::memcpy(dm, row + b * (f.d_row / extra.size()), 4);
+                o += (double) ggml_fp16_to_fp32(dm[1]) * extra[b];
+            }
+            want[(size_t) (k * H + r)] = (float) q;
+            stored[(size_t) (k * H + r)] = (float) (q + o);
+        }
     }
-    const auto* tc = ggml_get_type_traits_cpu(GGML_TYPE_Q5_1);
-    std::vector<float> want(rows), stored(rows);
-    for (int r = 0; r < rows; ++r) {
-        const uint8_t* row = wq.data() + (size_t) r * row_bytes;
-        tc->vec_dot(n, &want[r], 0, row, 0, qsum.data(), 0, 1);
-        tc->vec_dot(n, &stored[r], 0, row, 0, blocks, 0, 1);
-    }
-    const double e_q = rel(gpu, want), e_s = rel(gpu, stored);
-    // the quantized sum goes through fp16 in ggml-cpu's block (s is a half), so 1e-3 rather than bitwise
-    const bool ok = e_q < 1e-3 && e_s > 10 * e_q && shift > 0.0;
-    std::printf("q5_1 min   row 0: GPU %.6g, ggml-cpu (quantized sum) %.6g, (stored sum) %.6g\n", gpu[0], want[0],
-                stored[0]);
-    std::printf("q5_1 min   GPU vs ggml-cpu with s = d*sum(q): rel %.2e; vs s = sum(x) (llama.cpp CUDA's): rel %.2e "
-                "(largest per-block sum shift %.3g)  %s\n", e_q, e_s, shift, ok ? "ok" : "FAIL");
+    const double e_q = rel(got, want), e_s = rel(got, stored);
+    const bool ok = e_q < 1e-5 && e_s > 100 * e_q && shift > 0.0;
+    std::printf("q5_1 min   row 0: GPU %.6g, quantized sum %.6g, stored sum %.6g\n", got[0], want[0], stored[0]);
+    std::printf("q5_1 min   GPU vs a double reference with d * sum(q): rel %.2e; with the stored sum(x) (llama.cpp "
+                "CUDA's): rel %.2e (largest per-block sum shift %.3g)  %s\n", e_q, e_s, shift, ok ? "ok" : "FAIL");
     return ok ? 0 : 1;
 }
-// the BF16 token embedding - iq_embed_rows and iq_dequant_f32 on a random BF16 table against
+
+// the BF16 token embedding - iq_embed_rows on a random BF16 table against
 // the exact widening (bits << 16), every bit; rows gathered out of order, with repeats
 int check_bf16_embd(cudaStream_t s) {
     constexpr int kBf16 = 30;
     const int64_t H = 2560, V = 61, NT = 97;
     int failures = 0;
-    if (!granite::kernels::embed_type_supported(kBf16) || granite::kernels::iq_supported(kBf16) ||
-        granite::kernels::iq_row_bytes(kBf16, H) != (size_t) H * 2) {
-        std::printf("bf16 embedding: type support / row bytes wrong\n");
+    if (granite::kernels::iq_row_bytes(kBf16, H) != (size_t) H * 2) {
+        std::printf("bf16 embedding: row bytes wrong\n");
         return 1;
     }
     std::mt19937 rng(290);
@@ -874,12 +810,11 @@ int check_bf16_embd(cudaStream_t s) {
     float* dout = nullptr;
     cudaMalloc(&dt, table.size() * 2);
     cudaMalloc((void**) &dtok, tok.size() * 4);
-    const int64_t out_rows = NT > V ? NT : V;   // the gathered rows (NT) and the whole table (V) share the buffer
-    cudaMalloc((void**) &dout, (size_t) (out_rows * H) * 4);
+    cudaMalloc((void**) &dout, (size_t) (NT * H) * 4);
     cudaMemcpy(dt, table.data(), table.size() * 2, cudaMemcpyHostToDevice);
     cudaMemcpy(dtok, tok.data(), tok.size() * 4, cudaMemcpyHostToDevice);
     auto widen = [](uint16_t b) { const uint32_t u = (uint32_t) b << 16; float f; std::memcpy(&f, &u, 4); return f; };
-    std::vector<float> got((size_t) (out_rows * H));
+    std::vector<float> got((size_t) (NT * H));
     granite::kernels::iq_embed_rows(kBf16, dt, (size_t) H * 2, dtok, NT, H, dout, s);
     cudaStreamSynchronize(s);
     cudaMemcpy(got.data(), dout, (size_t) (NT * H) * 4, cudaMemcpyDeviceToHost);
@@ -889,18 +824,9 @@ int check_bf16_embd(cudaStream_t s) {
             const float want = widen(table[(size_t) (tok[(size_t) r] * H + d)]);
             if (std::memcmp(&got[(size_t) (r * H + d)], &want, 4) != 0) { ++rows_differ; break; }
         }
-    granite::kernels::iq_dequant_f32(kBf16, dt, V * H, dout, s);
-    cudaStreamSynchronize(s);
-    cudaMemcpy(got.data(), dout, table.size() * 4, cudaMemcpyDeviceToHost);
-    size_t values_differ = 0;
-    for (size_t i = 0; i < table.size(); ++i) {
-        const float want = widen(table[i]);
-        values_differ += std::memcmp(&got[i], &want, 4) != 0;
-    }
     cudaFree(dt); cudaFree(dtok); cudaFree(dout);
-    std::printf("bf16 embedding: %lld gathered rows, %zu differ; dequant of %lld values, %zu differ in any bit\n",
-                (long long) NT, rows_differ, (long long) (V * H), values_differ);
-    if (rows_differ || values_differ) ++failures;
+    std::printf("bf16 embedding: %lld gathered rows, %zu differ\n", (long long) NT, rows_differ);
+    if (rows_differ) ++failures;
     return failures;
 }
 
@@ -1031,13 +957,12 @@ int check_cpu_pair(int gu, int dn, int seed) {
     return failures;
 }
 
-// the Q6_K token embedding - iq_embed_rows and iq_dequant_f32 on random blocks against ggml's dequantize_row_q6_K
+// the Q6_K token embedding - iq_embed_rows on random blocks against ggml's dequantize_row_q6_K
 int check_q6k_embd(cudaStream_t s) {
     constexpr int kQ6K = 14;
     const int64_t H = 2560, V = 61, NT = 97;
-    if (!granite::kernels::embed_type_supported(kQ6K) ||
-        granite::kernels::iq_row_bytes(kQ6K, H) != (size_t) (H / 256) * 210) {
-        std::printf("q6_K embedding: type support / row bytes wrong\n");
+    if (granite::kernels::iq_row_bytes(kQ6K, H) != (size_t) (H / 256) * 210) {
+        std::printf("q6_K embedding: row bytes wrong\n");
         return 1;
     }
     const size_t rb = granite::kernels::iq_row_bytes(kQ6K, H);
@@ -1058,10 +983,10 @@ int check_q6k_embd(cudaStream_t s) {
     float* dout = nullptr;
     cudaMalloc(&dt, table.size());
     cudaMalloc((void**) &dtok, tok.size() * 4);
-    cudaMalloc((void**) &dout, (size_t) ((NT > V ? NT : V) * H) * 4);
+    cudaMalloc((void**) &dout, (size_t) (NT * H) * 4);
     cudaMemcpy(dt, table.data(), table.size(), cudaMemcpyHostToDevice);
     cudaMemcpy(dtok, tok.data(), tok.size() * 4, cudaMemcpyHostToDevice);
-    std::vector<float> got((size_t) ((NT > V ? NT : V) * H));
+    std::vector<float> got((size_t) (NT * H));
     granite::kernels::iq_embed_rows(kQ6K, dt, rb, dtok, NT, H, dout, s);
     cudaStreamSynchronize(s);
     cudaMemcpy(got.data(), dout, (size_t) (NT * H) * 4, cudaMemcpyDeviceToHost);
@@ -1073,18 +998,10 @@ int check_q6k_embd(cudaStream_t s) {
             gather_differ += std::memcmp(&a, &b, 4) != 0;
             max_diff = (std::max)(max_diff, (double) std::fabs(a - b));
         }
-    granite::kernels::iq_dequant_f32(kQ6K, dt, V * H, dout, s);
-    cudaStreamSynchronize(s);
-    cudaMemcpy(got.data(), dout, ref.size() * 4, cudaMemcpyDeviceToHost);
-    size_t flat_differ = 0;
-    for (size_t i = 0; i < ref.size(); ++i) {
-        flat_differ += std::memcmp(&got[i], &ref[i], 4) != 0;
-        max_diff = (std::max)(max_diff, (double) std::fabs(got[i] - ref[i]));
-    }
     cudaFree(dt); cudaFree(dtok); cudaFree(dout);
-    std::printf("q6_K embedding: %lld gathered rows, %zu values differ; dequant of %lld values, %zu differ; max abs diff %.3g\n",
-                (long long) NT, gather_differ, (long long) (V * H), flat_differ, max_diff);
-    return gather_differ || flat_differ ? 1 : 0;
+    std::printf("q6_K embedding: %lld gathered rows, %zu values differ; max abs diff %.3g\n", (long long) NT,
+                gather_differ, max_diff);
+    return gather_differ ? 1 : 0;
 }
 
 // The Q8_0 token embedding at the model's geometry (2560 x 248,320) in mapped host memory with its first
@@ -1227,7 +1144,7 @@ int check_q8k_one(const char* tag, void (*quant)(const float*, void*, int64_t)) 
 
 int check_nvfp4_scale_256(cudaStream_t s) {
     // 64 NVFP4 blocks = 256 sub-blocks = 4096 values (multiple of 256), exercising every uint8_t scale byte 0..255
-    // and every 4-bit E2M1 nibble 0..15 through iq_dequant_f32 (nvfp4_scale_dev) vs ggml's CPU to_float bit-for-bit.
+    // and every 4-bit E2M1 nibble 0..15 through iq_embed_rows (nvfp4_scale_dev), 16 rows of 256, vs ggml's CPU to_float bit-for-bit.
     constexpr int kBlocks = 64;
     constexpr int64_t kN = (int64_t) kBlocks * 64;
     constexpr size_t kBlockBytes = 36;
@@ -1249,10 +1166,16 @@ int check_nvfp4_scale_256(cudaStream_t s) {
     cudaMalloc(&d_raw, raw.size());
     cudaMalloc(&d_out, (size_t) kN * sizeof(float));
     cudaMemcpy(d_raw, raw.data(), raw.size(), cudaMemcpyHostToDevice);
-    granite::kernels::iq_dequant_f32(GGML_TYPE_NVFP4, d_raw, kN, d_out, s);
+    constexpr int kRows = (int) (kN / 256);
+    int32_t rows[kRows], *d_rows = nullptr;
+    for (int r = 0; r < kRows; ++r) rows[r] = r;
+    cudaMalloc(&d_rows, sizeof rows);
+    cudaMemcpy(d_rows, rows, sizeof rows, cudaMemcpyHostToDevice);
+    granite::kernels::iq_embed_rows(GGML_TYPE_NVFP4, d_raw, 4 * kBlockBytes, d_rows, kRows, 256, d_out, s);
     cudaStreamSynchronize(s);
     cudaMemcpy(got.data(), d_out, (size_t) kN * sizeof(float), cudaMemcpyDeviceToHost);
     cudaFree(d_raw);
+    cudaFree(d_rows);
     cudaFree(d_out);
     int bad = 0;
     for (size_t i = 0; i < (size_t) kN; ++i) {

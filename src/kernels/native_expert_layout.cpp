@@ -8,11 +8,9 @@ size_t iq_row_bytes(int t, int64_t n) noexcept {
     return (size_t) (n / b.values) * (size_t) b.bytes;
 }
 
-NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, float swiglu_limit,
-                                        int up_type) {
+NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, int up_type) {
     constexpr int kNvfp4 = 40;
     NativeExpertLayout L;
-    L.swiglu_limit = swiglu_limit;
     L.gu_type = gu_type;
     L.up_type = up_type < 0 ? gu_type : up_type;
     L.d_type = d_type;
