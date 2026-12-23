@@ -53,8 +53,9 @@ What differs from the INT4 pack:
   levels: 32 values share a scale, a 4-bit multiple of the step of their 256.
 - **Products.** A thread decodes a block as it multiplies: grid indices through a table in shared memory, scales
   folded into the int8 weights where they fit exactly (Q2_K, Q3_K), int8 `mma.sync` with 32-bit sums. No weight is
-  rounded. A window's launch takes all of a layer's products that read the same row; a prompt's takes tiles of 128
-  tokens.
+  rounded. The MLP's first projection holds the IQ3_S and IQ3_XXS indices with their values' signs beside them, and
+  its table the signed values. A window's launch takes all of a layer's products that read the same row; a prompt's
+  takes tiles of 128 tokens.
 - **KV cache.** The global layers keep int8 values, a scale every 32, in cells of 288 bytes where the trained 4-bit
   ones take 160. `--kv basinkv` works the same way.
 

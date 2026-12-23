@@ -104,6 +104,32 @@ class OrderTest(unittest.TestCase):
                 for k in range(3):
                     np.testing.assert_array_equal(whole[tile, k], F.pack(ty, b[16 * tile:16 * tile + 16, k:k + 1])[0, 0], F.NAME[ty])
 
+    def test_a_signed_order_holds_the_blocks_indices_signs_and_scales(self):
+        rng = np.random.default_rng(4)
+        for ty, to in F.SIGNED.items():
+            low = 9 if ty == F.IQ3_S else 8
+            b = rng.integers(0, 256, (32, 2, F.BYTES[ty]), dtype=np.uint8)
+            tiles = F.pack(to, b)
+            self.assertEqual(tiles.shape, (2, 2, 16 * F.PACKED[to]))
+            for row, block, step, j in np.ndindex(32, 2, 8, 8):   # j: a grid index's four columns of the step's 32
+                raw, tile, r, g = b[row, block], tiles[row // 16, block], row % 16 // 8, row % 8
+                if ty == F.IQ3_S:
+                    index = int(raw[2 + 8 * step + j]) | (int(raw[66 + step]) >> j & 1) << 8
+                    signs = int(raw[74 + 4 * step + j // 2]) >> 4 * (j & 1) & 15
+                    scale = int(raw[106 + step // 2]) >> 4 * (step & 1) & 15
+                else:
+                    aux = int(raw[66 + 4 * step:70 + 4 * step].view("<u4")[0])
+                    seven = aux >> 7 * (j // 2) & 127
+                    index, scale = int(raw[2 + 8 * step + j]), aux >> 28
+                    signs = (seven | seven.bit_count() % 2 << 7) >> 4 * (j & 1) & 15
+                lane, words = 4 * g + j // 2, tile.view("<u4")
+                own = [words[128 * (w // 4) + (lane * 4 + w % 4 if w < 12 else lane)] for w in range(low + 4)]
+                bits = sum(int(w) << 32 * i for i, w in enumerate(own))
+                self.assertEqual(bits >> (low + 4) * (4 * step + 2 * r + (j & 1)) & (1 << low + 4) - 1, index | signs << low)
+                shared = words[32 * (low + 4):]
+                self.assertEqual(int(shared[2 * g + r]) >> 4 * step & 15, scale)
+                self.assertEqual(int(shared[16 + g]) >> 16 * r & 0xffff, int(raw[:2].view("<u2")[0]))
+
     def test_a_size_that_is_not_the_types_is_refused(self):
         with self.assertRaises(ValueError):
             F.pack(F.IQ3_S, np.zeros((16, 1, 98), np.uint8))
@@ -121,6 +147,7 @@ class GgufTest(unittest.TestCase):
         Fixture(cls.ckpt)
         rng = np.random.default_rng(17)
         cls.raw, cls.tensors, types = {}, [], list(F.BYTES)
+        types[5:5] = F.SIGNED   # the first layer's ffn_gate and ffn_up: the types with a signed order
 
         def add(name, ty, shape, raw):
             cls.raw[name] = (ty, raw)
@@ -160,6 +187,7 @@ class GgufTest(unittest.TestCase):
         self.assertEqual((self.meta["name"], kv["general.name"]), ("tiny GSQ-IQ3_S",) * 2)
 
     def test_a_cards_share_is_its_rows_or_columns_block_for_block(self):
+        seen = set()
         for l in range(LAYERS):
             for name, rows, cols in SHARES:
                 ty, b = self.raw[f"blk.{l}.{name}.weight"]
@@ -171,8 +199,11 @@ class GgufTest(unittest.TestCase):
                     n = cols // 512 if by_columns else rows // 2
                     want = b[:, c * n:(c + 1) * n] if by_columns else b[c * n:(c + 1) * n]
                     t, raw = self.share(f"blk.{l}.{'attn_out' if name == 'attn_output' else name}.{c}")
-                    self.assertEqual((t["type_id"], t["shape"]), (M.GGUF_FRAG + ty, [want.shape[1] * 256, want.shape[0]]), name)
-                    np.testing.assert_array_equal(raw, F.pack(ty, np.ascontiguousarray(want)).ravel(), name)
+                    order = F.SIGNED.get(ty, ty) if name in ("ffn_gate", "ffn_up") else ty
+                    seen.add(order)
+                    self.assertEqual((t["type_id"], t["shape"]), (M.GGUF_FRAG + order, [want.shape[1] * 256, want.shape[0]]), name)
+                    np.testing.assert_array_equal(raw, F.pack(order, np.ascontiguousarray(want)).ravel(), name)
+        self.assertLessEqual(set(F.SIGNED.values()), seen)
 
     def test_the_embedding_and_the_norms_are_copied_as_stored(self):
         names = {"token_embd": "token_embd", "output_norm": "output_norm"}

@@ -45,8 +45,8 @@ double half(uint32_t h) {
 }
 
 enum { Q8_0 = 8, Q2_K = 10, Q3_K = 11, Q4_K = 12, IQ2_XXS = 16, IQ2_XS = 17, IQ3_XXS = 18, IQ1_S = 19, IQ3_S = 21, IQ2_S = 22,
-       IQ4_XS = 23, IQ1_M = 29, Q2_0 = 42 };
-constexpr int kTypes[] = {Q8_0, Q2_K, Q3_K, Q4_K, IQ2_XXS, IQ2_XS, IQ3_XXS, IQ1_S, IQ3_S, IQ2_S, IQ4_XS, IQ1_M, Q2_0};
+       IQ4_XS = 23, IQ1_M = 29, Q2_0 = 42, IQ3_XXS_SIGNED = 82, IQ3_S_SIGNED = 85 };
+constexpr int kTypes[] = {Q8_0, Q2_K, Q3_K, Q4_K, IQ2_XXS, IQ2_XS, IQ3_XXS, IQ1_S, IQ3_S, IQ2_S, IQ4_XS, IQ1_M, Q2_0, IQ3_XXS_SIGNED, IQ3_S_SIGNED};
 
 // A tile of 16 rows and 256 columns as packed: a lane's words are planes of four (the last plane what is left), then come
 // the words a pair of rows shares.
@@ -73,6 +73,12 @@ struct Packed {
         const int bit = c() < 7 ? (s >> c()) & 1 : std::popcount(s & 127) & 1;
         return bit ? -1 : 1;
     }
+    // field f of the lane's, `bits` wide, one after the other from its first word's lowest bit
+    uint32_t field(int f, int bits) const {
+        const int at = f * bits, i = at / 32;
+        const uint64_t w = lane(i) | (i + 1 < words ? (uint64_t) lane(i + 1) << 32 : 0);
+        return (uint32_t) (w >> (at % 32)) & ((1u << bits) - 1);
+    }
     uint32_t six24(int s) const {
         if (s < 4) return lane(s) & 0xffffff;
         if (s == 4) return lane(0) >> 24 | lane(1) >> 24 << 8 | lane(2) >> 24 << 16;
@@ -84,8 +90,8 @@ int words_of(int ty) {
     switch (ty) {
         case Q8_0: return 32;
         case Q4_K: case IQ4_XS: return 16;
-        case IQ3_S: return 13;
-        case Q3_K: case IQ3_XXS: return 12;
+        case IQ3_S: case IQ3_S_SIGNED: return 13;
+        case Q3_K: case IQ3_XXS: case IQ3_XXS_SIGNED: return 12;
         case IQ2_S: return 9;
         case IQ1_S: case IQ1_M: return 6;
         default: return 8;
@@ -111,6 +117,13 @@ double value(int ty, const uint8_t* tile, int row, int col) {
             const int ls = k.split([&](int t) { return (int) (k.half16(k.lane_word(8 + s / 2, t), s & 1) >> 14); });
             return half(k.half16(k.pair(0, 1, 0), r)) * 0.25 * (2 * ls + 1) * byte_of(iq3xxs_grid[i], c & 3) *
                    k.sign7(k.half16(k.lane(8 + s / 2), s & 1) >> (7 * r));
+        }
+        case IQ3_XXS_SIGNED: case IQ3_S_SIGNED: {
+            const bool nine = ty == IQ3_S_SIGNED;
+            const uint32_t f = k.field(4 * s + 2 * r + (c >> 2), nine ? 13 : 12), i = f & (nine ? 511 : 255);
+            const int neg = (f >> ((nine ? 9 : 8) + (c & 3))) & 1, ls = (k.pair(0, 2, r) >> (4 * s)) & 15;
+            return half(k.half16(k.pair(2, 1, 0), r)) * (nine ? 1.0 : 0.25) * (2 * ls + 1) *
+                   byte_of(nine ? iq3s_grid[i] : iq3xxs_grid[i], c & 3) * (neg ? -1 : 1);
         }
         case IQ2_XXS: {
             const uint32_t w = k.half16(k.lane(s), r);
@@ -182,7 +195,7 @@ std::vector<uint8_t> weights(int ty, int64_t rows, int64_t K, std::mt19937& rng)
             uint8_t* s = w.data() + at + lanes;
             const auto pair = [&](int before, int n, int i) { return s + before * 32 + g * n * 4 + 4 * i; };
             switch (ty) {
-                case IQ3_S: fp16(pair(2, 1, 0)); fp16(pair(2, 1, 0) + 2); break;
+                case IQ3_S: case IQ3_S_SIGNED: case IQ3_XXS_SIGNED: fp16(pair(2, 1, 0)); fp16(pair(2, 1, 0) + 2); break;
                 case IQ3_XXS: case IQ2_XXS: case IQ1_S: fp16(pair(0, 1, 0)); fp16(pair(0, 1, 0) + 2); break;
                 case IQ2_XS: case IQ2_S: fp16(pair(4, 1, 0)); fp16(pair(4, 1, 0) + 2); break;
                 case IQ1_M:
@@ -461,6 +474,8 @@ int main() try {
         for (const int64_t T : {1, 9, 75}) product({ty}, 48, 2048, T, 1.0f, 0.0f, rng);
     product({IQ3_S, IQ2_S, Q8_0, Q8_0}, 128, 6656, 16, 1.0f, 0.0f, rng);
     product({Q2_K, IQ1_M}, 8192, 512, 11, 1.0f, 0.0f, rng);   // many rows: a warp a tile, in both widths of window
+    for (const int64_t T : {4, 11}) product({IQ3_S_SIGNED, IQ3_XXS_SIGNED}, 8192, 512, T, 1.0f, 0.0f, rng);
+    product({IQ3_XXS_SIGNED, Q3_K, IQ3_S_SIGNED}, 144, 768, 300, 1.0f, 0.0f, rng);   // tables and operands of three sizes
     product({IQ3_XXS}, 32, 9984, 24, 1.0f, 0.0f, rng);
     product({IQ4_XS}, 64, 6656, 16, 0.196f, 20.0f, rng);
     product({IQ3_S, Q3_K, Q8_0, Q8_0}, 304, 2048, 600, 1.0f, 0.0f, rng);   // squares of a chunk's blocks, part blocks

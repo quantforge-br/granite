@@ -59,8 +59,8 @@ class GgufPlan(M.Plan):
                 self._share(b + f"attn_k.{c}", b + "attn_k", HK * D, E, (c * D, D), heads=HK)
                 self._share(b + f"attn_v.{c}", b + "attn_v", HK * D, E, (c * D, D))
                 self._share(b + f"attn_out.{c}", b + "attn_output", E, H * D, part=(c * qh, qh))
-                self._share(b + f"ffn_gate.{c}", b + "ffn_gate", Fw, E, (c * hf, hf))
-                self._share(b + f"ffn_up.{c}", b + "ffn_up", Fw, E, (c * hf, hf))
+                self._share(b + f"ffn_gate.{c}", b + "ffn_gate", Fw, E, (c * hf, hf), signed=True)
+                self._share(b + f"ffn_up.{c}", b + "ffn_up", Fw, E, (c * hf, hf), signed=True)
                 self._share(b + f"ffn_down.{c}", b + "ffn_down", E, Fw, part=(c * hf, hf))
             if not np.all(self._f32s(b + "attn_k_norm.weight", D) == 1) or \
                     not np.all(self._f32s(b + "attn_q_norm.weight", D) == C.f32(ck.text["qk_scale_factor"])):
@@ -126,17 +126,19 @@ class GgufPlan(M.Plan):
         at, n = self.gguf.data_start + t.offset, t.expected_bytes()
         self.tensors[to] = M.Tensor(type_id, shape, n, lambda: (str(self.gguf.path), at, n))
 
-    def _share(self, to: str, name: str, rows: int, cols: int, take=None, part=None, heads: int = 0) -> None:
-        """Rows take = (first, count) of a projection, or columns part = (first, count) of all its rows."""
+    def _share(self, to: str, name: str, rows: int, cols: int, take=None, part=None, heads: int = 0, signed: bool = False) -> None:
+        """Rows take = (first, count) of a projection, or columns part = (first, count) of all its rows. `signed`: in the
+        signed order of the type (iq_frag.SIGNED), if it has one: the MLP's first projection, which has the rows to pay for
+        the table's 32 KiB of a block's shared memory."""
         name += ".weight"
         ty = self._need_gguf(name, [cols, rows], F.BYTES)
         n_rows, n_cols = (rows, part[1]) if part else (take[1], cols)
-        size = F.BYTES[ty]
+        size, order = F.BYTES[ty], F.SIGNED.get(ty, ty) if signed else ty
 
         def make():
             b = self._raw(name).reshape(rows, cols // WIDE, size)
             if heads:
                 b = rope_rows(b, heads, rows // heads)
             b = b[:, part[0] // WIDE:(part[0] + part[1]) // WIDE] if part else b[take[0]:take[0] + take[1]]
-            return F.pack(ty, np.ascontiguousarray(b))
-        self.tensors[to] = M.Tensor(M.GGUF_FRAG + ty, [n_cols, n_rows], n_rows * (n_cols // WIDE) * size, make)
+            return F.pack(order, np.ascontiguousarray(b))
+        self.tensors[to] = M.Tensor(M.GGUF_FRAG + order, [n_cols, n_rows], n_rows * (n_cols // WIDE) * F.PACKED[order], make)

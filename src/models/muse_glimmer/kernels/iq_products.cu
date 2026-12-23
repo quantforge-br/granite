@@ -13,6 +13,7 @@
 
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -98,8 +99,15 @@ __device__ __forceinline__ void offsets(const W& b, const int16_t* sp, const flo
     }
 }
 
+// X(TY) for every type a part may have.
+#define GRANITE_IQ_TYPES(X)                                                                                         \
+    X(IQ1_S) X(IQ1_M) X(IQ2_XXS) X(IQ2_XS) X(IQ2_S) X(Q2_K) X(Q2_0) X(IQ3_XXS) X(IQ3_S) X(Q3_K) X(IQ4_XS) X(Q4_K)   \
+    X(Q8_0) X(IQ3_XXS_SIGNED) X(IQ3_S_SIGNED)
+
 constexpr int kWarps = 8;
-constexpr int kGridWords = 4096;   // the largest type's
+constexpr int kGridWords = 4096;                                   // the largest of GGUF's orders
+constexpr int kSignedWords = iq::Grid<iq::IQ3_S_SIGNED>::kWords;   // and of the signed ones
+template <int TY> constexpr bool kSignedOrder = TY == iq::IQ3_XXS_SIGNED || TY == iq::IQ3_S_SIGNED;
 
 struct Call {
     Iq part[4];
@@ -179,10 +187,11 @@ __device__ __forceinline__ void stage_grid(uint32_t* grid, int threads) {
 // All the parts that read one input are one launch, so that a projection of few rows (a card's key and value heads are
 // 16 tiles) shares the card with the rest, and a tile's columns are cut among warps, so that the card's memory has
 // enough of them asking whatever the rows. The cuts order a row's floating point sums, so a product has the same for
-// every window: a row's bits do not depend on the rows beside it.
-template <int NT, int SL>
+// every window: a row's bits do not depend on the rows beside it. SIGNED: a part is in a signed order, whose table takes
+// twice the shared memory, which the calls without one do not pay for.
+template <int NT, int SL, bool SIGNED>
 __global__ void __launch_bounds__(32 * kWarps) iq_rows_kernel(const Call c) {
-    __shared__ __align__(8) uint32_t grid[kGridWords];
+    __shared__ __align__(8) uint32_t grid[SIGNED ? kSignedWords : kGridWords];
     __shared__ float sum[kWarps][32][NT * 4];
     constexpr int kTiles = kWarps / SL;
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, slice = warp % SL, gid = lane >> 2, tg = lane & 3;
@@ -203,12 +212,12 @@ __global__ void __launch_bounds__(32 * kWarps) iq_rows_kernel(const Call c) {
     switch (w.type) {
 #define GRANITE_IQ(TY)                                                                                              \
     case iq::TY:                                                                                                    \
-        stage_grid<iq::TY>(grid, 32 * kWarps);                                                                                   \
-        run<iq::TY, NT>(c, w.w + (size_t) rt * G * iq::block_bytes(iq::TY) * 16, grid, lane, tile0, g0, g1, f);      \
-        break
-        GRANITE_IQ(IQ1_S); GRANITE_IQ(IQ1_M); GRANITE_IQ(IQ2_XXS); GRANITE_IQ(IQ2_XS); GRANITE_IQ(IQ2_S); GRANITE_IQ(Q2_K);
-        GRANITE_IQ(Q2_0); GRANITE_IQ(IQ3_XXS); GRANITE_IQ(IQ3_S); GRANITE_IQ(Q3_K); GRANITE_IQ(IQ4_XS); GRANITE_IQ(Q4_K);
-        GRANITE_IQ(Q8_0);
+        if constexpr (SIGNED || !kSignedOrder<iq::TY>) {                                                            \
+            stage_grid<iq::TY>(grid, 32 * kWarps);                                                                  \
+            run<iq::TY, NT>(c, w.w + (size_t) rt * G * iq::block_bytes(iq::TY) * 16, grid, lane, tile0, g0, g1, f); \
+        }                                                                                                           \
+        break;
+        GRANITE_IQ_TYPES(GRANITE_IQ)
 #undef GRANITE_IQ
     }
 #pragma unroll
@@ -242,8 +251,8 @@ constexpr int kStage = kChunkNT * 4 * 32;   // a group's operands: [token tile][
 
 constexpr int kStageRec = kChunkNT * 4;     // its tokens' steps and multiples, two tokens a uint4
 constexpr int kStageSums = kChunkNT * 16;   // and their sums of 16 columns, which only the types with offsets read
-constexpr int kStageAll = kStage + kStageRec + kStageSums;
-constexpr size_t kChunkShared = 2 * kStageAll * sizeof(uint4) + kGridWords * sizeof(uint32_t);
+template <int TY> constexpr int kStageAll = kStage + kStageRec + (iq::Iq<TY>::kMins ? kStageSums : 0);
+template <int TY> constexpr size_t kChunkShared = 2 * kStageAll<TY> * sizeof(uint4) + iq::Grid<TY>::kWords * sizeof(uint32_t);
 
 // What a block reads of its tokens for a group of 256 columns, brought a group ahead: the group in hand and the one
 // after it.
@@ -255,12 +264,12 @@ struct Stage {
     __device__ __forceinline__ static void bring(const uint4* to, const uint4* from) {
         asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"((uint32_t) __cvta_generic_to_shared(to)), "l"(from) : "memory");
     }
-    template <bool kSums> __device__ __forceinline__ void fetch(int buf) {
-        const uint4* to = at + buf * kStageAll;
+    template <int TY> __device__ __forceinline__ void fetch(int buf) {
+        const uint4* to = at + buf * kStageAll<TY>;
 #pragma unroll
         for (int i = me; i < kStage; i += 32 * kChunkTiles) bring(to + i, frag + (size_t) (i >> 7) * frag_tile + (i & 127));
         if (me < kStageRec) bring(to + kStage + me, rec + (size_t) (me >> 2) * rec_tile + (me & 3));
-        if (kSums && me < kStageSums) bring(to + kStage + kStageRec + me, sums + (size_t) (me >> 4) * sums_tile + (me & 15));
+        if (iq::Iq<TY>::kMins && me < kStageSums) bring(to + kStage + kStageRec + me, sums + (size_t) (me >> 4) * sums_tile + (me & 15));
         asm volatile("cp.async.commit_group;" ::: "memory");
         frag += 128;
         rec += 4;
@@ -278,12 +287,12 @@ __device__ __forceinline__ void run_chunk(const Call& c, const uint8_t* wp, cons
     constexpr bool kAhead = TY != iq::Q8_0;   // its group is 32 words: two of them do not fit a thread's registers
     const int G = c.K / kWGroup, tg = lane & 3;
     W b, next;
-    stage.template fetch<W::kMins>(0);
+    stage.template fetch<TY>(0);
     if (kAhead && live) next.load(wp, lane);
     for (int g = 0; g < G; ++g, wp += kBytes) {
         asm volatile("cp.async.wait_group 0;" ::: "memory");
         __syncthreads();   // this group's operands have landed, and every warp has read those of the group before
-        if (g + 1 < G) stage.template fetch<W::kMins>((g + 1) & 1);
+        if (g + 1 < G) stage.template fetch<TY>((g + 1) & 1);
         if (!live) continue;
         if (kAhead) {
             b = next;
@@ -303,9 +312,9 @@ __device__ __forceinline__ void run_chunk(const Call& c, const uint8_t* wp, cons
         decode(std::integral_constant<int, 2>{}); decode(std::integral_constant<int, 3>{});
         decode(std::integral_constant<int, 4>{}); decode(std::integral_constant<int, 5>{});
         decode(std::integral_constant<int, 6>{}); decode(std::integral_constant<int, 7>{});
-        const uint4* ap = stage.at + (g & 1) * kStageAll + lane;
-        const uint4* rp = stage.at + (g & 1) * kStageAll + kStage + tg;
-        const uint4* sp = stage.at + (g & 1) * kStageAll + kStage + kStageRec + 4 * tg;
+        const uint4* ap = stage.at + (g & 1) * kStageAll<TY> + lane;
+        const uint4* rp = stage.at + (g & 1) * kStageAll<TY> + kStage + tg;
+        const uint4* sp = stage.at + (g & 1) * kStageAll<TY> + kStage + kStageRec + 4 * tg;
 #pragma unroll
         for (int n = 0; n < kChunkNT; ++n) {
             const uint4 r = rp[n * 4];
@@ -338,7 +347,6 @@ __device__ __forceinline__ void run_chunk(const Call& c, const uint8_t* wp, cons
 // chunk's rows are a decode window's to the last bits, not bit for bit.
 __global__ void __launch_bounds__(32 * kChunkTiles) iq_chunk_kernel(const Call c, int64_t steps, int squares_x) {
     extern __shared__ uint4 stage[];   // two groups of operands, then the grid (kChunkShared)
-    uint32_t* grid = reinterpret_cast<uint32_t*>(stage + 2 * kStageAll);
     const int lane = threadIdx.x & 31, gid = lane >> 2, tg = lane & 3, warp = threadIdx.x >> 5;
     int64_t x = (int64_t) (blockIdx.y % squares_x) * kChunkRows + blockIdx.x % kChunkRows;
     const int64_t y = (int64_t) (blockIdx.y / squares_x) * kChunkTokens + blockIdx.x / kChunkRows;
@@ -361,13 +369,13 @@ __global__ void __launch_bounds__(32 * kChunkTiles) iq_chunk_kernel(const Call c
     for (int n = 0; n < kChunkNT; ++n) f[n][0] = f[n][1] = f[n][2] = f[n][3] = 0.0f;
     switch (w.type) {
 #define GRANITE_IQ(TY)                                                                                              \
-    case iq::TY:                                                                                                    \
+    case iq::TY: {                                                                                                  \
+        uint32_t* grid = reinterpret_cast<uint32_t*>(stage + 2 * kStageAll<iq::TY>);                                \
         stage_grid<iq::TY>(grid, 32 * kChunkTiles);                                                                 \
         run_chunk<iq::TY>(c, w.w + (size_t) (live ? rt : 0) * G * iq::block_bytes(iq::TY) * 16, grid, st, lane, tile0, live, f); \
-        break
-        GRANITE_IQ(IQ1_S); GRANITE_IQ(IQ1_M); GRANITE_IQ(IQ2_XXS); GRANITE_IQ(IQ2_XS); GRANITE_IQ(IQ2_S); GRANITE_IQ(Q2_K);
-        GRANITE_IQ(Q2_0); GRANITE_IQ(IQ3_XXS); GRANITE_IQ(IQ3_S); GRANITE_IQ(Q3_K); GRANITE_IQ(IQ4_XS); GRANITE_IQ(Q4_K);
-        GRANITE_IQ(Q8_0);
+        break;                                                                                                      \
+    }
+        GRANITE_IQ_TYPES(GRANITE_IQ)
 #undef GRANITE_IQ
     }
     if (!live) return;
@@ -388,6 +396,16 @@ __global__ void __launch_bounds__(32 * kChunkTiles) iq_chunk_kernel(const Call c
     }
 }
 
+// The shared memory a chunk's block takes for a part of `type`.
+size_t chunk_shared(int type) {
+    switch (type) {
+#define GRANITE_IQ(TY) case iq::TY: return kChunkShared<iq::TY>;
+        GRANITE_IQ_TYPES(GRANITE_IQ)
+#undef GRANITE_IQ
+    }
+    return 0;
+}
+
 }  // namespace
 
 size_t iq_bytes(int type, int64_t rows, int64_t K) { return (size_t) rows * (size_t) (K / kWGroup) * (size_t) iq::block_bytes(type); }
@@ -400,7 +418,7 @@ void iq_rows(const Iq* w, int parts, const IqAct& a, int64_t T, float* y, int64_
     c.K = (int) w->K;
     int64_t rows = 0;
     for (int i = 0; i < parts; ++i) {
-        if (!w[i].w || !iq::block_bytes(w[i].type) || w[i].rows <= 0 || w[i].rows % 16 || w[i].K <= 0 || w[i].K % kWGroup || w[i].K != w->K)
+        if (!w[i].w || !chunk_shared(w[i].type) || w[i].rows <= 0 || w[i].rows % 16 || w[i].K <= 0 || w[i].K % kWGroup || w[i].K != w->K)
             throw std::runtime_error("muse_glimmer iq_rows: invalid arguments (GGUF type " + std::to_string(w[i].type) + ")");
         c.part[i] = w[i];
         c.first[i] = rows;
@@ -419,18 +437,24 @@ void iq_rows(const Iq* w, int parts, const IqAct& a, int64_t T, float* y, int64_
         for (int i = 0; i < parts; ++i) steps += (w[i].rows / 16 + kChunkTiles - 1) / kChunkTiles;
         const int64_t sx = (steps + kChunkRows - 1) / kChunkRows, sy = ((T + kChunkNT * 8 - 1) / (kChunkNT * 8) + kChunkTokens - 1) / kChunkTokens;
         // more than the 48 KiB a kernel may take unasked, a setting of the kernel on each card
-        if (cudaFuncSetAttribute(iq_chunk_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kChunkShared) != cudaSuccess)
+        size_t shared = 0;
+        for (int i = 0; i < parts; ++i) shared = std::max(shared, chunk_shared(w[i].type));
+        if (cudaFuncSetAttribute(iq_chunk_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) shared) != cudaSuccess)
             throw std::runtime_error("muse_glimmer iq_rows: no shared memory for a chunk's operands");
-        iq_chunk_kernel<<<dim3((unsigned) (kChunkRows * kChunkTokens), (unsigned) (sx * sy)), 32 * kChunkTiles, kChunkShared, (cudaStream_t) stream>>>(
+        iq_chunk_kernel<<<dim3((unsigned) (kChunkRows * kChunkTokens), (unsigned) (sx * sy)), 32 * kChunkTiles, shared, (cudaStream_t) stream>>>(
             c, steps, (int) sx);
         check("iq_rows");
         return;
     }
+    bool signs = false;
+    for (int i = 0; i < parts; ++i) signs = signs || w[i].type == iq::IQ3_XXS_SIGNED || w[i].type == iq::IQ3_S_SIGNED;
     const auto go = [&](auto nt, auto sl) {
         constexpr int NT = decltype(nt)::value, SL = decltype(sl)::value, kTiles = kWarps / SL;
         int64_t blocks = 0;
         for (int i = 0; i < parts; ++i) blocks += (w[i].rows / 16 + kTiles - 1) / kTiles;
-        iq_rows_kernel<NT, SL><<<dim3((unsigned) blocks, (unsigned) (iq_act_tokens(T) / (8 * NT))), 32 * kWarps, 0, (cudaStream_t) stream>>>(c);
+        const dim3 grid((unsigned) blocks, (unsigned) (iq_act_tokens(T) / (8 * NT)));
+        if (signs) iq_rows_kernel<NT, SL, true><<<grid, 32 * kWarps, 0, (cudaStream_t) stream>>>(c);
+        else iq_rows_kernel<NT, SL, false><<<grid, 32 * kWarps, 0, (cudaStream_t) stream>>>(c);
     };
     using One = std::integral_constant<int, 1>;
     using Two = std::integral_constant<int, 2>;
