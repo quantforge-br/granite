@@ -438,7 +438,7 @@ execute_process(COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_CURRENT_SOURCE_DIR} -DOUT
                 -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/git_stamp.cmake)
 # the engine driven as a child process and the report logic of granite-bench
 add_library(engine_session STATIC src/program/engine_session.cpp src/program/load_summary.cpp src/program/community_row.cpp src/program/host_rates.cpp
-            src/program/gpu_select.cpp src/program/multi_gpu_plan.cpp)
+            src/program/gpu_select.cpp)
 target_include_directories(engine_session PUBLIC include)
 find_package(Threads REQUIRED)
 target_link_libraries(engine_session PUBLIC platform kernels_cpu Threads::Threads)   # the pool's sizing rule (auto_pool_workers)
@@ -763,10 +763,6 @@ add_executable(ppl_gate_test tests/program/ppl_gate_test.cpp)
 target_link_libraries(ppl_gate_test PRIVATE engine_session warnings)
 granite_cpu_test(NAME ppl_gate_test COMMAND ppl_gate_test)
 set_tests_properties(ppl_gate_test PROPERTIES TIMEOUT 60)
-add_executable(multi_gpu_plan_test tests/program/multi_gpu_plan_test.cpp)
-target_link_libraries(multi_gpu_plan_test PRIVATE engine_session warnings)
-granite_cpu_test(NAME multi_gpu_plan_test COMMAND multi_gpu_plan_test)
-set_tests_properties(multi_gpu_plan_test PROPERTIES TIMEOUT 60)
 
 # the rows a verify window keeps when it ends the reply or not (CPU only)
 add_executable(reply_rows_test tests/program/reply_rows_test.cpp)

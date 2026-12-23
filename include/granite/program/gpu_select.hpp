@@ -66,7 +66,7 @@ struct RoleInputs {
 };
 
 /// The role of each card, in order: the cards after the main one are expert tiers, as many as the engine runs, and idle
-/// otherwise. How a model with experts spreads over its tier cards (expert tier or layer split) is priced at its load (multi_gpu_plan.hpp).
+/// otherwise. What a card of either role holds is the model's own plan.
 std::vector<GpuRole> choose_roles(const RoleInputs& in);
 
 /// One expert tier's room for experts (bytes) and its card's memory bandwidth (0: unknown, counted as equal).
