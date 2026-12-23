@@ -3,7 +3,8 @@
 // A block takes whole tiles of 16 rows, a warp each, for one expert and the (at most eight) rows of the window that chose
 // it. The activations of those rows reach the warps through shared memory. A step of 32 columns is one tensor core
 // product, an exact integer that is taken to fp32 with the weights' and the activation's scales; a warp adds its row's
-// steps in column order, so an output depends on its own row and expert only.
+// steps in column order, so an output depends on its own row and expert only. NVFP4 has a scale per 16 columns, so its
+// step is two products, an exact integer each.
 #include "iq_experts.cuh"
 
 #include "granite/kernels/q8_1_finite.hpp"
@@ -76,18 +77,46 @@ __device__ __forceinline__ void gu_step(const W& w, const uint32_t* grid, int la
     f[2] = __fmaf_rn((float) c[2], s0, f[2]); f[3] = __fmaf_rn((float) c[3], s1, f[3]);
 }
 
+// 256 columns of a gate or up tile, a lane's words.
+template <int TY> struct Block : iq::Iq<TY> {};
+template <> struct Block<kNvfp4> {
+    Unit<kNvfp4> u[4];
+    __device__ __forceinline__ void load(const uint8_t* p, int lane) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) u[i].load(p + i * Unit<kNvfp4>::kBytes, lane);
+    }
+    __device__ __forceinline__ void open(int) {}
+};
+
+// One step of an NVFP4 unit into the lane's sums, gu_step's arguments: a product for each half of the columns.
+template <int S>
+__device__ __forceinline__ void nvfp4_step(const Unit<kNvfp4>& u, int lane, uint32_t b0, uint32_t b1, float s0, float s1, float (&f)[4]) {
+    uint32_t a[4];
+    u.template step<S>(a);
+    const uint32_t first = lane & 2 ? 0u : 0xffffffffu;
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        const uint32_t keep = h ? ~first : first;
+        int c[4] = {0, 0, 0, 0};
+        mma_s8(c, a, b0 & keep, b1 & keep);
+        const float d0 = u.scale(2 * S + h, 0), d1 = u.scale(2 * S + h, 1);
+        f[0] = __fmaf_rn((float) c[0], __fmul_rn(d0, s0), f[0]); f[1] = __fmaf_rn((float) c[1], __fmul_rn(d0, s1), f[1]);
+        f[2] = __fmaf_rn((float) c[2], __fmul_rn(d1, s0), f[2]); f[3] = __fmaf_rn((float) c[3], __fmul_rn(d1, s1), f[3]);
+    }
+}
+
 // Block (x, y): rows 32 x .. + 31 of h for the groups y, y + gridDim.y, ..: tiles 0 and 1 their gate rows, 2 and 3 up. A
 // tile's warps take a part of its columns each, and the parts are added in column order at any number of rows.
 template <int TY, int MT>
-__global__ void __launch_bounds__(32 * kGuWarps) gu_kernel(const Plan p, const Q81* __restrict__ xq, size_t up_off, int h_blocks,
-                                                           float cg, float cu, Q81* __restrict__ hq) {
+__global__ void __launch_bounds__(32 * kGuWarps) gu_kernel(const Plan p, const Q81* __restrict__ xq, size_t up_off, size_t tail_off,
+                                                           int h_blocks, float cg, float cu, Q81* __restrict__ hq) {
     const int ng = *p.n_groups;
     if ((int) blockIdx.y >= ng) return;
     __shared__ Acts<MT, kGroups * 4> act;
-    __shared__ __align__(8) uint32_t grid[iq::Grid<TY>::kWords];
+    __shared__ __align__(8) uint32_t grid[iq::Grid<TY>::kWords ? iq::Grid<TY>::kWords : 1];
     __shared__ float sum[kGuTiles][kGuSplit][32][4];
-    using W = iq::Iq<TY>;
-    constexpr size_t kBytes = (size_t) iq::block_bytes(TY) * 16;
+    using W = Block<TY>;
+    constexpr size_t kBytes = (size_t) (256 / iq::tile_unit(TY).cols) * iq::tile_unit(TY).bytes * 16;
     constexpr int kPart = kGroups / kGuSplit;   // a warp's blocks of columns
     static_assert(kGroups % kGuSplit == 0);
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, t = lane & 3, tk = lane >> 2;
@@ -114,17 +143,29 @@ __global__ void __launch_bounds__(32 * kGuWarps) gu_kernel(const Plan p, const Q
                 if (on) x = act.x[tk][k][t];
                 const float* s0 = act.s[2 * t < MT ? 2 * t : 0] + 2 * k;
                 const float* s1 = act.s[2 * t < MT ? 2 * t + 1 : 1] + 2 * k;
-                gu_step<2 * J>(b, grid, lane, x.x, x.y, s0[0], s1[0], s);
-                gu_step<2 * J + 1>(b, grid, lane, x.z, x.w, s0[1], s1[1], s);
+                if constexpr (TY == kNvfp4) {
+                    nvfp4_step<0>(b.u[J], lane, x.x, x.y, s0[0], s1[0], f);
+                    nvfp4_step<1>(b.u[J], lane, x.z, x.w, s0[1], s1[1], f);
+                } else {
+                    gu_step<2 * J>(b, grid, lane, x.x, x.y, s0[0], s1[0], s);
+                    gu_step<2 * J + 1>(b, grid, lane, x.z, x.w, s0[1], s1[1], s);
+                }
             };
             two(std::integral_constant<int, 0>{}); two(std::integral_constant<int, 1>{});
             two(std::integral_constant<int, 2>{}); two(std::integral_constant<int, 3>{});
+            if constexpr (TY != kNvfp4)
 #pragma unroll
-            for (int j = 0; j < 4; ++j) f[j] = __fmaf_rn(b.d[j >> 1], s[j], f[j]);
+                for (int j = 0; j < 4; ++j) f[j] = __fmaf_rn(b.d[j >> 1], s[j], f[j]);
         }
 #pragma unroll
         for (int j = 0; j < 4; ++j) sum[tile][part][lane][j] = f[j];
         __syncthreads();
+        float sg = 1.0f, su = 1.0f;
+        if constexpr (TY == kNvfp4) {
+            const float* tail = reinterpret_cast<const float*>(p.ptr[g] + tail_off);
+            sg = tail[0];
+            su = tail[1];
+        }
         // an entry's 32 rows are a warp's: row r of the block is tile r / 16, its row g = r % 8 or g + 8
         for (int e = warp; e < n; e += kGuWarps) {
             const int from = 4 * (lane & 7) + (e >> 1), j = 2 * ((lane >> 3) & 1) + (e & 1);
@@ -134,7 +175,9 @@ __global__ void __launch_bounds__(32 * kGuWarps) gu_kernel(const Plan p, const Q
                 for (int i = 1; i < kGuSplit; ++i) a = __fadd_rn(a, v[i][from][j]);
                 return a;
             };
-            const float h = softcap_glu(whole(sum[lane >> 4]), whole(sum[2 + (lane >> 4)]), cg, cu);
+            float gate = whole(sum[lane >> 4]), up = whole(sum[2 + (lane >> 4)]);
+            if constexpr (TY == kNvfp4) gate = __fmul_rn(gate, sg), up = __fmul_rn(up, su);
+            const float h = softcap_glu(gate, up, cg, cu);
             store_q8_1(h, hq + (size_t) (e0 + e) * h_blocks + blockIdx.x);
         }
         __syncthreads();
@@ -144,7 +187,7 @@ __global__ void __launch_bounds__(32 * kGuWarps) gu_kernel(const Plan p, const Q
 // Block (x, y): down rows 128 x .. + 127, a tile a warp, for the groups y, y + gridDim.y, ..
 template <int TD, int MT, int FF>
 __global__ void __launch_bounds__(32 * kDownWarps) down_kernel(const Plan p, const Q81* __restrict__ hq, size_t down_off,
-                                                               float* __restrict__ out) {
+                                                               size_t tail_off, float* __restrict__ out) {
     const int ng = *p.n_groups;
     if ((int) blockIdx.y >= ng) return;
     using U = Unit<TD>;
@@ -178,20 +221,29 @@ __global__ void __launch_bounds__(32 * kDownWarps) down_kernel(const Plan p, con
                 const float* s1 = act.s[2 * t < MT ? 2 * t + 1 : 1] + 2 * k;
                 const auto one = [&](auto s) {
                     constexpr int S = decltype(s)::value;
-                    uint32_t a[4];
-                    u[i].template step<S>(a);
-                    int c[4] = {0, 0, 0, 0};
-                    mma_s8(c, a, S ? x.z : x.x, S ? x.w : x.y);
-                    const uint32_t d = u[i].template scales<S>();
-                    const float d0 = iq::h2f(d & 0xffffu), d1 = iq::h2f(d >> 16);
-                    f[0] = __fmaf_rn(__fmul_rn(d0, s0[S]), (float) c[0], f[0]);
-                    f[1] = __fmaf_rn(__fmul_rn(d0, s1[S]), (float) c[1], f[1]);
-                    f[2] = __fmaf_rn(__fmul_rn(d1, s0[S]), (float) c[2], f[2]);
-                    f[3] = __fmaf_rn(__fmul_rn(d1, s1[S]), (float) c[3], f[3]);
+                    if constexpr (TD == kNvfp4) {
+                        nvfp4_step<S>(u[i], lane, S ? x.z : x.x, S ? x.w : x.y, s0[S], s1[S], f);
+                    } else {
+                        uint32_t a[4];
+                        u[i].template step<S>(a);
+                        int c[4] = {0, 0, 0, 0};
+                        mma_s8(c, a, S ? x.z : x.x, S ? x.w : x.y);
+                        const uint32_t d = u[i].template scales<S>();
+                        const float d0 = iq::h2f(d & 0xffffu), d1 = iq::h2f(d >> 16);
+                        f[0] = __fmaf_rn(__fmul_rn(d0, s0[S]), (float) c[0], f[0]);
+                        f[1] = __fmaf_rn(__fmul_rn(d0, s1[S]), (float) c[1], f[1]);
+                        f[2] = __fmaf_rn(__fmul_rn(d1, s0[S]), (float) c[2], f[2]);
+                        f[3] = __fmaf_rn(__fmul_rn(d1, s1[S]), (float) c[3], f[3]);
+                    }
                 };
                 one(std::integral_constant<int, 0>{});
                 one(std::integral_constant<int, 1>{});
             }
+        }
+        if constexpr (TD == kNvfp4) {
+            const float sd = reinterpret_cast<const float*>(p.ptr[g] + tail_off)[2];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) f[j] = __fmul_rn(f[j], sd);
         }
 #pragma unroll
         for (int j = 0; j < 2; ++j) {
@@ -208,17 +260,19 @@ template <int TY>
 void launch_gu(const TiledExperts& L, const Plan& p, unsigned gy, int rows, const Q81* xq, Q81* hq, cudaStream_t s) {
     const dim3 grid((unsigned) (L.n_ff / 32), gy);
     const int hb = L.n_ff / 32;
-    if (rows <= 4) gu_kernel<TY, 4><<<grid, 32 * kGuWarps, 0, s>>>(p, xq, L.up_off, hb, L.gate_softcap, L.up_softcap, hq);
-    else gu_kernel<TY, 8><<<grid, 32 * kGuWarps, 0, s>>>(p, xq, L.up_off, hb, L.gate_softcap, L.up_softcap, hq);
+    const size_t tail = L.bytes - kNvfp4Tail;   // read for NVFP4 alone
+    if (rows <= 4) gu_kernel<TY, 4><<<grid, 32 * kGuWarps, 0, s>>>(p, xq, L.up_off, tail, hb, L.gate_softcap, L.up_softcap, hq);
+    else gu_kernel<TY, 8><<<grid, 32 * kGuWarps, 0, s>>>(p, xq, L.up_off, tail, hb, L.gate_softcap, L.up_softcap, hq);
 }
 
 template <int TD>
 void launch_down(const TiledExperts& L, const Plan& p, unsigned gy, int rows, const Q81* hq, float* out, cudaStream_t s) {
     const dim3 grid((unsigned) (kWidth / (16 * kDownWarps)), gy);
+    const size_t tail = L.bytes - kNvfp4Tail;
     const auto go = [&](auto ff) {
         constexpr int FF = decltype(ff)::value;
-        if (rows <= 4) down_kernel<TD, 4, FF><<<grid, 32 * kDownWarps, 0, s>>>(p, hq, L.down_off, out);
-        else down_kernel<TD, 8, FF><<<grid, 32 * kDownWarps, 0, s>>>(p, hq, L.down_off, out);
+        if (rows <= 4) down_kernel<TD, 4, FF><<<grid, 32 * kDownWarps, 0, s>>>(p, hq, L.down_off, tail, out);
+        else down_kernel<TD, 8, FF><<<grid, 32 * kDownWarps, 0, s>>>(p, hq, L.down_off, tail, out);
     };
     if (L.n_ff == 576) go(std::integral_constant<int, 576>{});
     else go(std::integral_constant<int, 1152>{});
@@ -228,8 +282,8 @@ static_assert(kWidth % (16 * kDownWarps) == 0);
 }  // namespace
 }  // namespace iqx
 
-#define GRANITE_INKLING2_GU_TYPES(X) X(16) X(17) X(18) X(19) X(21) X(22)
-#define GRANITE_INKLING2_DOWN_TYPES(X) X(20) X(42)
+#define GRANITE_INKLING2_GU_TYPES(X) X(16) X(17) X(18) X(19) X(21) X(22) X(40)
+#define GRANITE_INKLING2_DOWN_TYPES(X) X(20) X(40) X(42)
 
 bool tiled_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff) noexcept {
 #define GRANITE_IS(T) || gu_type == T
@@ -238,7 +292,8 @@ bool tiled_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_ff) noex
 #define GRANITE_IS(T) || d_type == T
     const bool down = false GRANITE_INKLING2_DOWN_TYPES(GRANITE_IS);
 #undef GRANITE_IS
-    return gu && down && n_embd == kWidth && (n_ff == 576 || n_ff == 1152);
+    // one tail holds the scales of an NVFP4 expert's three matrices, so they are all NVFP4 or none is
+    return gu && down && (gu_type == iqx::kNvfp4) == (d_type == iqx::kNvfp4) && n_embd == kWidth && (n_ff == 576 || n_ff == 1152);
 }
 
 TiledExperts tiled_layout(int gu_type, int d_type, int64_t n_ff, float gate_softcap, float up_softcap) {
@@ -253,7 +308,7 @@ TiledExperts tiled_layout(int gu_type, int d_type, int64_t n_ff, float gate_soft
     L.n_ff = (int) n_ff;
     L.up_off = (size_t) n_ff * row(gu_type, kWidth);
     L.down_off = 2 * L.up_off;
-    L.bytes = L.down_off + (size_t) kWidth * row(d_type, n_ff);
+    L.bytes = L.down_off + (size_t) kWidth * row(d_type, n_ff) + (gu_type == iqx::kNvfp4 ? iqx::kNvfp4Tail : 0);
     L.gate_softcap = gate_softcap;
     L.up_softcap = up_softcap;
     return L;

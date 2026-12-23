@@ -39,7 +39,7 @@ BF16 instead of Q8_0 scored 0.00218 for 1.2 GB more reads a token; it was not ta
 
 | Stage | Format | Arithmetic |
 | --- | --- | --- |
-| Routed experts | NVFP4, Q8_0 | decode: q8_1 activations, fp32 sums; experts in RAM on the CPU: Q8_0 activations, fp32 sums, the card's softcapped SwiGLU (the sigmoid on the raw gate); prompt chunks: MMQ (int8 mma, q8_1 activations) for both formats; each matrix's FP32 scale applied after |
+| Routed experts | NVFP4, Q8_0 | decode: q8_1 activations, fp32 sums; experts in RAM on the CPU: Q8_0 activations, fp32 sums, the card's softcapped SwiGLU (the sigmoid on the raw gate); prompt chunks: fp16 activations and fp32 sums for NVFP4, whose weights are exact in fp16 without their matrix's scale, MMQ (int8 mma, q8_1 activations) for Q8_0 and for any layer when experts are in RAM; each matrix's FP32 scale applied after |
 | Q8_0 projections, head | Q8_0 | q8_1 activations (decode); MMQ (prompt); fp32 logits, softcap 30 |
 | A GGUF's Q4_K to Q6_K and IQ4_XS projections and head | as stored (decode); Q8_0 (prompt, output projection) | q8_1 activations, exact int32 sums a block of 256 columns, fp32 between blocks |
 | A GGUF's experts in tiles (IQ1_S to IQ3_S, IQ4_NL, Q2_0) | as stored | decode: q8_1 activations, int32 sums a block; prompt: fp16 tensor cores, fp32 sums |
@@ -68,9 +68,9 @@ chunk or the card's share it falls in; window layers and earlier rows do not spl
 by up to 4e-4 of its largest value, the size of its error against a double-precision sum (3e-4 to 5e-4 relative at 128K
 and 252K keys, either way). The quality gate's 512-token chunks never reach a split row either.
 
-The prompt path's NVFP4 experts run through MMQ (q8_1 activations). Upstream ran them on Blackwell's FP4 block-scaled tensor
-cores, which sm_86 does not have; over 20 chunks it measured one FP4 term per activation (the release's W4A4) at 0.00407 KLD,
-two terms at 0.00264 and MMQ at 0.00252.
+The prompt path's NVFP4 experts take fp16 activations, or MMQ's q8_1 ones when experts are in RAM. Upstream ran them on
+Blackwell's FP4 block-scaled tensor cores, which sm_86 does not have; over 20 chunks it measured one FP4 term per activation
+(the release's W4A4) at 0.00407 KLD, two terms at 0.00264 and MMQ at 0.00252.
 
 ## Attention caches
 
@@ -93,7 +93,8 @@ The base: the official release with its routed experts dequantized to BF16 (llam
 | the same, Unsloth's UD-Q4_K_XL GGUF ([GGUF](../models/inkling2.md#gguf)): the pack's bytes with a Q8_0 token embedding | 0.00309 | 97.68% | 7.0762 (base 7.0655) |
 | the same, abenzerps' GSQ-RCO IQ4_XS GGUF: experts requantized to IQ3_XXS to IQ4_XS gate/up, IQ4_NL and MXFP4 down | 0.01828 | 94.32% | 7.1738 (base 7.0655) |
 | the same, GSQ-RCO IQ3_XS: IQ2_XS to IQ3_XXS gate/up, Q2_0, IQ4_NL and MXFP4 down, Q6_K head | 0.05581 | 90.13% | 7.3359 (base 7.0655) |
-| tensor parallel, `--kv int8`, against `jesdga/basalt-kld-bases`' file of the same base: the pack | 0.00345 | 97.57% | 7.0680 (base 7.0633) |
+| tensor parallel, `--kv int8`, against `jesdga/basalt-kld-bases`' file of the same base: the pack, its NVFP4 experts on the general kernels | 0.00345 | 97.57% | 7.0680 (base 7.0633) |
+| the same, its NVFP4 experts in tiles | 0.00334 | 97.64% | 7.0719 |
 | the same, ISTA-DASLab's GSQ-RCO IQ3_S: IQ1_S to IQ3_S gate/up, IQ4_NL and Q2_0 down, Q4_K to Q6_K dense rows | 0.03978 | 91.80% | 7.2770 (base 7.0633) |
 | upstream, 100 chunks, `--kv fp16` | 0.00305 | 97.76% | 7.0695 (base 7.0633 over the scored rows) |
 | upstream, 20 chunks (the quick gate) | 0.00264 | 97.80% | 7.6642 (base 7.6534) |

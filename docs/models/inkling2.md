@@ -5,7 +5,7 @@ default; it is outside active maintenance ([AGENTS.md](../../AGENTS.md)). What g
 Rounding and quality: [precision](../precision/inkling2.md).
 
 Numbers marked upstream are Basalt's own, measured on Blackwell cards (RTX 5090, RTX 5060 Ti) before the fork, where the
-prompt path ran the NVFP4 experts on FP4 tensor cores; granite runs them through MMQ ([long prompts](#long-prompts)).
+prompt path ran the NVFP4 experts on FP4 tensor cores; granite runs them on the fp16 ones ([long prompts](#long-prompts)).
 
 ## Pack
 
@@ -46,11 +46,11 @@ experts in RAM run it as they run the pack. What loads:
   values they hold.
 - The tokenizer and chat template come from the file's metadata, the sampling defaults from its `general.sampling.*` keys.
 
-A layer whose gate and up rows are IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS or IQ3_S and whose down rows are IQ4_NL or Q2_0
-runs on kernels of its own when every expert is on the cards: its blobs are put into tiles of 16 rows after they load, in
-place and in the same bytes, which both the decode window (int8 tensor cores) and the prompt (fp16 tensor cores) read
-(`iq_experts.hpp`, `inkling2_iq_experts_parity`; `--bench` times them beside the general kernels). Other type pairs, and
-any layer when experts are in RAM, take the general kernels.
+A layer whose experts are NVFP4, the pack's or a GGUF's, or whose gate and up rows are IQ1_S, IQ2_XXS, IQ2_XS, IQ2_S,
+IQ3_XXS or IQ3_S and whose down rows are IQ4_NL or Q2_0, runs on kernels of its own when every expert is on the cards:
+its blobs are put into tiles of 16 rows after they load, in place and in the same bytes, which both the decode window
+(int8 tensor cores) and the prompt (fp16 tensor cores) read (`iq_experts.hpp`, `inkling2_iq_experts_parity`; `--bench`
+times them beside the general kernels). Other type pairs, and any layer when experts are in RAM, take the general kernels.
 
 A decode window runs the projections and the head in the file's own bits when any of a layer's projections, or the head, is
 Q6_K, Q5_K, Q4_K or IQ4_XS: each card keeps its rows of them in tiles of 16 rows beside the Q8_0 copies, which the prompt
@@ -87,9 +87,10 @@ the pack when their layers run in tiles, and lose more against the reference ([p
   takes the general kernels.
 
 `granite-bench` with the pack and ISTA-DASLab's IQ3_S on two RTX 3090s at 270 W (`--gpu 1,0 --kv int8`), the pack's DSpark
-drafter for both. Decode rows are the tokens over the decode time of seeds 1 to 4, the two files alternating:
+drafter for both, while the pack's NVFP4 experts still ran on the general kernels. Decode rows are the tokens over the decode
+time of seeds 1 to 4, the two files alternating:
 
-| | Pack | IQ3_S | |
+| | Pack, general kernels | IQ3_S | |
 | --- | ---: | ---: | ---: |
 | Decode: conversation | 253 tok/s | 288 tok/s | +14 % |
 | Decode: struct | 508 tok/s | 607 tok/s | +19 % |
@@ -101,6 +102,21 @@ drafter for both. Decode rows are the tokens over the decode time of seeds 1 to 
 | Weights on the cards, drafter aside | 17.1 GiB | 11.9 GiB | |
 
 Drafts accepted: conversation 59 and 54 %, struct 96 and 91 %, prose 44 and 43 %; the texts differ between the files.
+
+The pack's NVFP4 experts in tiles against the general kernels, same cards and settings, seed 7, two runs each in the order
+A B B A:
+
+| | General kernels | Tiles | |
+| --- | ---: | ---: | ---: |
+| Decode: conversation | 230 tok/s | 251 tok/s | +9 % |
+| Decode: struct | 506 tok/s | 503 tok/s | -1 % |
+| Decode: prose | 207 tok/s | 212 tok/s | +3 % |
+| Plain decode (`--spec 0`) | 177 tok/s | 181 tok/s | +3 % |
+| Prompt read, 16K | 5,182 tok/s | 6,423 tok/s | +24 % |
+
+The prompt row includes leaving out the blocks of tiles without rows for the Q8_0 experts. Drafts accepted: conversation 54
+and 54 %, struct 96 and 88 %, prose 43 and 42 %; the sums round differently, so the texts differ. At 16K the pack now reads a
+prompt as fast as IQ3_S.
 
 ## Architecture
 
@@ -180,10 +196,10 @@ A pair that is not alike, has no peer access, or asks for `--expert-cache` runs 
 
 ## Long prompts
 
-Prompts of more than 16 tokens read in chunks of up to 4,096 rows: every expert and projection product through MMQ (int8, q8_1
-activations, [precision](../precision/inkling2.md#where-each-stage-rounds)), attention on the fp16 tensor cores. The drafter
-sees every chunk. With experts in RAM a chunk stages each spilled layer's experts on the card, from their card copies when it
-has them all.
+Prompts of more than 16 tokens read in chunks of up to 4,096 rows: the projections and the Q8_0 experts through MMQ (int8,
+q8_1 activations, [precision](../precision/inkling2.md#where-each-stage-rounds)), the NVFP4 experts and the attention on the
+fp16 tensor cores; with experts in RAM every expert goes through MMQ. The drafter sees every chunk. With experts in RAM a
+chunk stages each spilled layer's experts on the card, from their card copies when it has them all.
 
 Upstream, on an RTX 5090 with the FP4 prompt path: at `--max-context 1048576 --kv fp8` needles at 131K and 400K were found;
 decode ran at 264 tok/s on a short chat, 173 at 131K and 108 at 400K (plain decoding), and a 400K prompt read at about 4,110

@@ -747,6 +747,7 @@ private:
         p.opt_rows = (pairs + g_.n_expert - 1) / g_.n_expert;
         p.dst = B.gu;
         p.ld_dst = 2 * F;
+        p.compact = true;   // most experts have fewer rows than the busiest one: no blocks for tiles without any
         lane_[c].mmq->run(p, st);
         // an NVFP4 expert's {s_gate, s_up, s_down, 0} tail is read in its blob
         const bk::NativeExpertLayout L = bk::native_expert_layout(w.gu_type, w.d_type, E, F);
