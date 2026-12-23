@@ -65,9 +65,4 @@ uint64_t MappedFile::release(uint64_t off, uint64_t len) const {
     return end - start;
 }
 
-LockResult lock_view(void* p, uint64_t bytes, const LockProgress& progress) {
-    if (p != nullptr && bytes != 0) madvise(p, (size_t) bytes, MADV_WILLNEED);
-    return lock_resident(p, bytes, progress);
-}
-
 }  // namespace granite::platform

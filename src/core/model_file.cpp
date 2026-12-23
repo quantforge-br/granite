@@ -99,11 +99,6 @@ double Json::num() const {
     return 0.0;
 }
 
-int64_t Json::i64() const {
-    if (type == Type::Float) return (int64_t) f;
-    return neg ? -(int64_t) u : (int64_t) u;
-}
-
 namespace {
 
 struct JsonParser {
@@ -636,51 +631,6 @@ void model_sources(const ModelFile& m, ModelSources& s) {
     s.dflash2 = m.range("dflash2");
     s.vision = m.range("vision/mmproj");
     s.model_path = m.path();
-}
-
-// ================================ the hc8 table ================================
-
-namespace {
-std::map<std::string, Hc8Copy>& hc8_table() {
-    static std::map<std::string, Hc8Copy> t;
-    return t;
-}
-}  // namespace
-
-void hc8_set_table(std::map<std::string, Hc8Copy> table) { hc8_table() = std::move(table); }
-
-const Hc8Copy* hc8_find(const std::string& name, int rows, int cols) {
-    const auto it = hc8_table().find(name);
-    if (it == hc8_table().end() || (int) it->second.rows != rows || (int) it->second.cols != cols) return nullptr;
-    return &it->second;
-}
-
-bool hc8_read(const FileRange& r, std::map<std::string, Hc8Copy>& out, std::string& err) {
-    out.clear();
-    Hc8Header h{};
-    if (!read_range_at(r, 0, &h, sizeof h, err)) return false;
-    if (std::memcmp(h.magic, "GRANITH8", 8) != 0 || h.version != 1) { err = "hc8: bad magic or version in " + r.path; return false; }
-    const uint64_t total = r.size();
-    if (h.n_entries > 4096) { err = "hc8: implausible entry count"; return false; }
-    std::vector<Hc8Entry> entries(h.n_entries);
-    if (h.n_entries && !read_range_at(r, sizeof h, entries.data(), entries.size() * sizeof(Hc8Entry), err)) return false;
-    for (const Hc8Entry& e : entries) {
-        Hc8Copy c;
-        c.name.assign(e.name, strnlen(e.name, sizeof e.name));
-        c.rows = e.rows;
-        c.cols = e.cols;
-        c.srow = e.srow;
-        const uint64_t want = (uint64_t) e.rows * e.cols + (uint64_t) e.rows * e.srow * 2;
-        if (e.bytes != want || e.offset > total || want > total - e.offset || e.cols % 32 != 0 ||
-            e.srow < e.cols / 32) {
-            err = "hc8: entry " + c.name + " is malformed";
-            return false;
-        }
-        c.data.resize((size_t) want);
-        if (!read_range_at(r, e.offset, c.data.data(), want, err)) return false;
-        out[c.name] = std::move(c);
-    }
-    return true;
 }
 
 // ================================ the hc_fp8 table ================================

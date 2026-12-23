@@ -91,13 +91,6 @@ struct WeightRef {
     const void* native_data = nullptr;
     void* native_q8_1 = nullptr;
     int native_type = -1;
-    /// The int8 form of a projection (the pack's dense_i8 section): codes [ne1][ne0], FP32 row
-    /// scales [ne1]; null when the pack has none for this tensor.
-    const void* i8 = nullptr;
-    const void* i8_scales = nullptr;
-    /// An E4M3 matrix (the pack's hc_fp8 rows, WeightTable::add_fp8): `data` holds the codes [ne1][ne0], this the BF16
-    /// row scales [ne1]; null for every other row.
-    const void* fp8_scales = nullptr;
     /// False when the loader SKIPPED this tensor's canonical bytes because another form serves it
     /// (native GGUF projections, the native head).  The metadata above stays valid; `data` is null.
     bool resident = true;
@@ -128,16 +121,6 @@ public:
     /// With `skip`, the size of the compacted arena that holds every tensor EXCEPT the named ones.
     static bool pool_bytes(const PackFiles& pack, uint64_t& out, std::string& err,
                            const std::set<std::string>* skip = nullptr);
-    /// The compacted arena of `pool_bytes` split by block: `per_layer[l]` is the bytes of the `blk.<l>.` tensors that
-    /// are not in `skip`, `shared` those of every other tensor.
-    static bool pool_bytes_by_layer(const PackFiles& pack, int64_t n_layers, std::vector<uint64_t>& per_layer,
-                                    uint64_t& shared, std::string& err, const std::set<std::string>* skip = nullptr);
-
-    /// The `code_bits` field of one row of the dense index, readable WITHOUT loading anything (0 = the
-    /// file stores the tensor unquantized; -1 = no such row).  The loader needs this
-    /// before it builds the skip set.
-    static bool index_code_bits(const PackFiles& pack, const std::string& name, int& code_bits, std::string& err);
-
     /// Load every tensor in the dense index into `arena_base`.
     ///
     /// `arena_bytes` MUST be at least `pool_bytes`; the loader checks rather than trusting the caller,
@@ -153,15 +136,6 @@ public:
     /// Point a row at another device form that stands for the tensor (an 8-bit copy keyed by its own address,
     /// hc_fused.hpp's hc8_adopt); its readers resolve that form.  False when there is no such row.
     bool rebind(const std::string& name, const void* data);
-    /// Add a row the dense pool does not hold: an E4M3 matrix with its codes [ne1][ne0] at `codes` and its BF16 row
-    /// scales [ne1] at `scales` (WeightRef::fp8_scales), both on the table's device; both null: a row this device does
-    /// not hold (resident false).  False when the row exists.
-    bool add_fp8(const std::string& name, int64_t ne0, int64_t ne1, const void* codes, const void* scales);
-    /// Attach a row's int8 form (WeightRef::i8).  False when there is no such row.
-    bool set_i8(const std::string& name, const void* codes, const void* scales);
-    /// Serve a row from a native matrix (WeightRef::native_data) of another form. False when there is no such row or it
-    /// already has one.
-    bool set_native(const std::string& name, const void* data, int type, void* q8_1_scratch);
     const std::map<std::string, WeightRef>& all() const { return table_; }
     const LoadReport& report() const { return report_; }
 

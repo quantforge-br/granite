@@ -13,14 +13,14 @@
 // meta's `gguf_kv` and `tensors` (meta.format "gguf"), and its byte-level BPE tokenizer gives the `tokenizer/*`
 // files a converter writes into a .granite, held in memory (read() serves them; they have no range of the file).
 //
-// The `hc8` section is a table of the 8-bit hyper-connection copies, little-endian:
-//   Hc8Header                 magic "GRANITH8", version, n_entries
-//   n_entries x Hc8Entry      name (NUL-padded), rows, cols, srow, offset (from the start of the section), bytes
+// The `hc8` section is a table of the 8-bit hyper-connection copies, little-endian, which no model of this engine reads:
+//   header                    magic "GRANITH8", version, n_entries
+//   n_entries x entry         name (NUL-padded), rows, cols, srow, offset (from the start of the section), bytes
 //   data                      at each entry's offset (a multiple of 256): rows x cols int8 codes, then
 //                             rows x srow f16 scales (a row's cols / 32 scales first, the rest zero), `bytes` in all
 // The names are the weight table's tensor names (e.g. blk.0.hc_attn_down.weight); the draft layer's matrices are
 // prefixed "mtp." and use the drafter's own tensor names.  tools/convert/hc8.py computes them from the file's bf16
-// matrices, bit for bit as the kernels' quantizer (hc8_adopt) does.
+// matrices and holds the fields' widths.
 #include "granite/core/model_format.hpp"
 
 #include <cstdint>
@@ -76,7 +76,6 @@ struct Json {
     /// A member of an object, or nullptr.
     const Json* get(const std::string& key) const;
     double num() const;
-    int64_t i64() const;
     uint64_t u64() const { return u; }
 };
 
@@ -141,39 +140,6 @@ struct ModelSources {
 
 /// The ranges of a .granite's sections (those that exist).
 void model_sources(const ModelFile& m, ModelSources& s);
-
-// ---- the hc8 table
-struct Hc8Header {
-    char magic[8];             ///< "GRANITH8"
-    uint32_t version;          ///< 1
-    uint32_t n_entries;
-};
-static_assert(sizeof(Hc8Header) == 16);
-
-struct Hc8Entry {
-    char name[128];
-    uint32_t rows, cols, srow, reserved;
-    uint64_t offset;
-    uint64_t bytes;
-};
-static_assert(sizeof(Hc8Entry) == 160);
-
-/// One copy in memory: the int8 codes then the f16 scales, as Hc8Entry describes them.
-struct Hc8Copy {
-    std::string name;
-    uint32_t rows = 0, cols = 0, srow = 0;
-    std::vector<uint8_t> data;
-    const int8_t* q() const { return (const int8_t*) data.data(); }
-    const uint16_t* s() const { return (const uint16_t*) (data.data() + (size_t) rows * cols); }
-};
-
-/// The table the engine loads copies from at startup (process-wide).
-void hc8_set_table(std::map<std::string, Hc8Copy> table);
-/// The loaded copy of `name` when its shape is rows x cols, else nullptr.
-const Hc8Copy* hc8_find(const std::string& name, int rows, int cols);
-
-/// Reads a table from a range (the `hc8` section of a .granite).
-bool hc8_read(const FileRange& r, std::map<std::string, Hc8Copy>& out, std::string& err);
 
 /// One matrix of the `hc_fp8` section (meta.hc_fp8): E4M3 codes [rows][cols] at `codes`, BF16 row scales at `scales`
 /// (file offsets).

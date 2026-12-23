@@ -41,15 +41,6 @@ bool device_summary(int ordinal, std::string& name, std::string& detail);
 // The device's PCI bus id as the runtime spells it ("0000:01:00.0"); false when it cannot say.
 bool device_pci_bus_id(int ordinal, std::string& id);
 
-// Fixed facts of the device for splitting work between cards: its PCIe link's byte rate in one direction (the generation
-// the card and the system reach, the width it runs at, the per-lane rate of that generation) and its SM count times its
-// highest SM clock. Read from the driver, never timed, so a placement prices the same on every start; 0 when unknown.
-struct DeviceRates {
-    double link_bytes = 0;    // bytes per second
-    double sm_hz = 0;         // SMs x clock (cycles per second summed over SMs)
-};
-DeviceRates device_rates(int ordinal);
-
 // The free and total memory of `ordinal`'s card (negative: the current one). On failure `why` names the call, the error
 // and the card: "cudaMemGetInfo: out of memory (code 2), device 0 of 2".
 bool device_memory(int ordinal, uint64_t& free_bytes, uint64_t& total_bytes, std::string& why);
@@ -67,10 +58,6 @@ double device_h2d_gbps(int ordinal);
 // run slowly on something else: `CMakeLists.txt` refuses to COMPILE for another architecture, and
 // this is the matching check at run time (a binary can be carried to a different machine).
 DeviceInfo device_info(int ordinal = 0);
-
-/// "" when this build has device code for the current device, else CUDA's error: a build for other GPUs would
-/// otherwise fail at its first kernel launch, with nothing that names the cause.
-std::string device_code_error();
 
 class CudaError : public std::runtime_error {
 public:

@@ -131,65 +131,6 @@ bool WeightTable::pool_bytes(const PackFiles& pack, uint64_t& out, std::string& 
     return true;
 }
 
-bool WeightTable::pool_bytes_by_layer(const PackFiles& pack, int64_t n_layers, std::vector<uint64_t>& per_layer,
-                                      uint64_t& shared, std::string& err, const std::set<std::string>* skip) {
-    if (n_layers < 0) { err = "negative layer count"; return false; }
-    IndexText f;
-    if (!f.open(pack.index, err)) { err = "cannot open " + pack.index.path + (err.empty() ? "" : " (" + err + ")"); return false; }
-    per_layer.assign((size_t) n_layers, 0);
-    shared = 0;
-    char line[1024];
-    int align = 0;
-    while (f.next(line, sizeof line)) {
-        if (line[0] == '#') {
-            unsigned long long p = 0;
-            int a = 0, tensors = 0;
-            if (std::sscanf(line, "# align %d pool %llu tensors %d", &a, &p, &tensors) == 3) align = a;
-            continue;
-        }
-        char name[256] = {0};
-        unsigned long long dst_bytes = 0, dummy = 0;
-        int i1 = 0, i2 = 0;
-        if (std::sscanf(line, "%255s %d %d %llu %llu %llu %llu", name, &i1, &i2, &dummy, &dummy, &dummy, &dst_bytes) != 7)
-            continue;
-        if (skip != nullptr && skip->count(name)) continue;
-        const uint64_t a = align > 0 ? (uint64_t) align : 256;
-        uint64_t bytes = 0;
-        if (!align_up_u64(dst_bytes, a, bytes)) {
-            err = "dense index byte total overflows in " + pack.index.path;
-            return false;
-        }
-        const long l = std::strncmp(name, "blk.", 4) == 0 ? std::strtol(name + 4, nullptr, 10) : -1;
-        uint64_t& bucket = (l >= 0 && l < n_layers) ? per_layer[(size_t) l] : shared;
-        if (!add_u64(bucket, bytes, bucket)) {
-            err = "dense index byte total overflows in " + pack.index.path;
-            return false;
-        }
-    }
-    return true;
-}
-
-bool WeightTable::index_code_bits(const PackFiles& pack, const std::string& name, int& code_bits,
-                                  std::string& err) {
-    IndexText f;
-    if (!f.open(pack.index, err)) { err = "cannot open " + pack.index.path; return false; }
-    char line[1024];
-    code_bits = -1;
-    while (f.next(line, sizeof line)) {
-        if (line[0] == '#') continue;
-        char row[256] = {0};
-        unsigned long long dummy = 0;
-        long long ne = 0;
-        int i1 = 0, i2 = 0, bits = 0;
-        // the first ten fields of the row `load` parses: name file kind src_off src_bytes dst_off dst_bytes ne0 ne1 code_bits
-        if (std::sscanf(line, "%255s %d %d %llu %llu %llu %llu %lld %lld %d", row, &i1, &i2, &dummy, &dummy, &dummy,
-                        &dummy, &ne, &ne, &bits) != 10)
-            continue;
-        if (name == row) { code_bits = bits; break; }
-    }
-    return true;
-}
-
 bool WeightTable::load(const PackFiles& pack, void* arena_base, uint64_t arena_bytes, std::string& err,
                        const std::set<std::string>* skip, bool report_progress, LoadPlan* into) {
     IndexText idx;
@@ -479,36 +420,6 @@ bool WeightTable::rebind(const std::string& name, const void* data) {
     if (it == table_.end() || data == nullptr) return false;
     it->second.data = data;
     it->second.resident = true;
-    return true;
-}
-
-bool WeightTable::add_fp8(const std::string& name, int64_t ne0, int64_t ne1, const void* codes, const void* scales) {
-    if (table_.count(name) != 0 || (codes == nullptr) != (scales == nullptr)) return false;
-    WeightRef& r = table_[name];
-    r.data = codes;
-    r.resident = codes != nullptr;
-    r.bytes = (uint64_t) ne0 * (uint64_t) ne1;
-    r.ne0 = ne0;
-    r.ne1 = ne1;
-    r.elements = ne0 * ne1;
-    r.fp8_scales = scales;
-    return true;
-}
-
-bool WeightTable::set_i8(const std::string& name, const void* codes, const void* scales) {
-    const auto it = table_.find(name);
-    if (it == table_.end() || codes == nullptr || scales == nullptr) return false;
-    it->second.i8 = codes;
-    it->second.i8_scales = scales;
-    return true;
-}
-
-bool WeightTable::set_native(const std::string& name, const void* data, int type, void* q8_1_scratch) {
-    const auto it = table_.find(name);
-    if (it == table_.end() || data == nullptr || it->second.native_data != nullptr) return false;
-    it->second.native_data = data;
-    it->second.native_type = type;
-    it->second.native_q8_1 = q8_1_scratch;
     return true;
 }
 
