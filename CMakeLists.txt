@@ -437,8 +437,8 @@ add_custom_target(git_stamp
   COMMENT "Refreshing the commit stamp")
 execute_process(COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_CURRENT_SOURCE_DIR} -DOUT=${_git_stamp}
                 -P ${CMAKE_CURRENT_SOURCE_DIR}/cmake/git_stamp.cmake)
-# the engine driven as a child process and the report logic, shared by granite-bench and granite-probe
-add_library(engine_session STATIC src/program/engine_session.cpp src/program/load_summary.cpp src/program/probe_report.cpp src/program/probe_derive.cpp src/program/community_row.cpp src/program/host_rates.cpp
+# the engine driven as a child process and the report logic of granite-bench
+add_library(engine_session STATIC src/program/engine_session.cpp src/program/load_summary.cpp src/program/community_row.cpp src/program/host_rates.cpp
             src/program/gpu_select.cpp src/program/multi_gpu_plan.cpp)
 target_include_directories(engine_session PUBLIC include)
 find_package(Threads REQUIRED)
@@ -512,15 +512,6 @@ target_compile_definitions(granite-bench PRIVATE
   GRANITE_BENCH_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
   GRANITE_BENCH_BUILD_TYPE="${CMAKE_BUILD_TYPE}"
   GRANITE_BENCH_CUDA="${CMAKE_CUDA_COMPILER_VERSION}")
-
-# granite-probe: starts the engine, measures its rates and cold decode speed, prints a report
-add_executable(granite-probe src/program/probe_main.cpp)
-granite_ship_to_bin(granite-probe)
-add_dependencies(granite-probe granite)
-target_link_libraries(granite-probe PRIVATE engine_session platform warnings ${CMAKE_DL_LIBS})
-target_compile_definitions(granite-probe PRIVATE
-  GRANITE_BENCH_ENGINE="$<TARGET_FILE:granite>"
-  GRANITE_BENCH_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/data/bench")
 
 if(BUILD_TESTING)
 # closing the engine's stdin mid-request stops it (runs the real engine on a model pack:
@@ -764,12 +755,6 @@ target_link_libraries(stage_totals_test PRIVATE warnings)
 granite_cpu_test(NAME stage_totals_test COMMAND stage_totals_test)
 set_tests_properties(stage_totals_test PROPERTIES TIMEOUT 60)
 
-# granite-probe's report: rates block and layout (CPU only)
-add_executable(probe_report_test tests/program/probe_report_test.cpp)
-target_link_libraries(probe_report_test PRIVATE engine_session warnings)
-granite_cpu_test(NAME probe_report_test COMMAND probe_report_test)
-set_tests_properties(probe_report_test PROPERTIES TIMEOUT 60)
-
 # the gpu setting: parsing, the card choice and the roles, over fake card tables (CPU only)
 add_executable(gpu_select_test tests/program/gpu_select_test.cpp)
 target_link_libraries(gpu_select_test PRIVATE engine_session warnings)
@@ -783,12 +768,6 @@ add_executable(multi_gpu_plan_test tests/program/multi_gpu_plan_test.cpp)
 target_link_libraries(multi_gpu_plan_test PRIVATE engine_session warnings)
 granite_cpu_test(NAME multi_gpu_plan_test COMMAND multi_gpu_plan_test)
 set_tests_properties(multi_gpu_plan_test PROPERTIES TIMEOUT 60)
-
-# granite-probe's suggested values: the worker pick, the balance share and the suggestion lines (CPU only)
-add_executable(probe_derive_test tests/program/probe_derive_test.cpp)
-target_link_libraries(probe_derive_test PRIVATE engine_session warnings)
-granite_cpu_test(NAME probe_derive_test COMMAND probe_derive_test)
-set_tests_properties(probe_derive_test PROPERTIES TIMEOUT 60)
 
 # the rows a verify window keeps when it ends the reply or not (CPU only)
 add_executable(reply_rows_test tests/program/reply_rows_test.cpp)

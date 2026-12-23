@@ -4,7 +4,7 @@ The build commands are in the [README](../README.md). Requirements: [platforms](
 
 ## What is in the repository
 
-- `src/`, `include/`: the engine (`granite`, `granite-bench`, `granite-probe`, `granite-vision`).
+- `src/`, `include/`: the engine (`granite`, `granite-bench`, `granite-vision`).
 - `serve/`: the Python server with the OpenAI and Anthropic API and the stats page.
 - `tools/`: the converters (`tools/convert/convert.py` builds the Inkling 2 Mini and Muse Glimmer packs from their
   releases; `gsq_pack.py` builds the Qwen4 GSQ-RCO IQ3_S hybrid pack, `gptq_pack.py` makes the W4G32 one from it with an

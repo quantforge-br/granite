@@ -1,6 +1,6 @@
 // include/granite/program/gpu_select.hpp - which GPUs a run uses and what each one does.
 //
-// The `gpu` setting means the same in the server, the engine, granite-bench and granite-probe:
+// The `gpu` setting means the same in the server, the engine and granite-bench:
 //   unset       the first visible card alone (one warning names the others when there are any);
 //   A,B,...     exactly these cards, in this order: the first is the main card;
 //   auto        every visible card of compute capability 8.6, the fastest (memory bandwidth, then VRAM) as the main card.
@@ -105,7 +105,7 @@ std::string gpu_plan_json(const std::vector<GpuCard>& visible, const GpuChoice& 
                           const std::string& model_name = {}, const std::string& lossy = {},
                           const std::string& community_kv = {});
 
-/// For a launcher (granite-bench, granite-probe): resolves `text` ("" = unset), prints its lines under `label`, narrows
+/// For a launcher (granite-bench): resolves `text` ("" = unset), prints its lines under `label`, narrows
 /// the environment the engine inherits, and returns the engine's `gpu` value in `engine_value` and the chosen cards in
 /// `used`. False with `err` set when the setting cannot run.
 bool select_gpus(const std::string& text, const char* label, std::string& engine_value, std::vector<GpuCard>& used,

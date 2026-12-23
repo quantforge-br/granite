@@ -61,9 +61,9 @@ int main() {
         is(s.tick(30.0), "", "and no periodic line follows");
     }
     {   // a failure prints no ready line
-        LoadSummary s("granite-probe", false, 0.0);
+        LoadSummary s("granite-bench", false, 0.0);
         is(s.finish(5.0, false), "", "a failed start prints no ready line");
-        is(s.finish(5.0, true), "granite-probe: engine ready in 5 s\n", "and the label is the caller's");
+        is(s.finish(5.0, true), "granite-bench: engine ready in 5 s\n", "and a good one prints it");
     }
     {   // a terminal
         LoadSummary s("granite-bench", true, 0.0);

@@ -35,7 +35,7 @@ Full comparison and per-model guides: [models](docs/models/index.md).
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DGRANITE_MODELS=all
-cmake --build build -j            # bin/granite, bin/granite-bench, bin/granite-probe, bin/granite-vision
+cmake --build build -j            # bin/granite, bin/granite-bench, bin/granite-vision
 python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 bin/granite serve models/MODEL.granite --gpu 0,1
 ```
