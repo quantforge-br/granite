@@ -292,18 +292,18 @@ Same command and session as the INT4 pack beside it, order A B B A, the mean of 
 
 | Test | IQ3_S | INT4 |
 | --- | ---: | ---: |
-| prompt of 7.4k tokens | 2,801 | 4,126 |
-| prompt of 29k tokens | 2,829 | 4,067 |
-| conversation | 226 | 221 |
-| structured output | 793 | 835 |
-| prose | 142 | 150 |
+| prompt of 7.4k tokens | 2,932 | 4,099 |
+| prompt of 29k tokens | 2,946 | 4,061 |
+| conversation | 218 | 220 |
+| structured output | 796 | 838 |
+| prose | 148 | 152 |
 
 A block of these types takes more work to decode than 4-bit codes, and a prompt has no memory traffic to hide it
 behind: both cards run at their power limit. At `--max-context 1048576` the caches and buffers take 6,573 and
 6,287 MiB beside the 11,661 and 10,851 of weights, and 4.7 GiB of the fuller card stay free.
 
-`--kv basinkv` moves 3,744 MiB of int8 cells to pinned RAM, which leaves 4,620 and 4,622 MiB beside the weights and
-7.2 GiB free. A prompt of 100,000 tokens reads at 2,425 tok/s against 2,455, and the 300 rows scored after it and a
+`--kv basinkv` moves 3,744 MiB of int8 cells to pinned RAM, which leaves 4,621 and 4,623 MiB beside the weights and
+6.6 GiB free. A prompt of 100,000 tokens reads at 2,425 tok/s against 2,455, and the 300 rows scored after it and a
 greedy reply of 300 tokens are the same bits.
 
 A prompt of 950,346 tokens reads in 19 minutes, 842 tok/s, and the reply after it runs at 129 tok/s, both on the cards.
