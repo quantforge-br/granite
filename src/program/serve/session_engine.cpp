@@ -918,7 +918,6 @@ bool SessionRuntime::slot_window_end(int b, SlotWin& w) {
                     (long long) sl.drafts_accepted, (long long) sl.drafts_offered, (long long) sl.windows);
         sl.active = false;
         sl.cached = o.prompt_cache > 0;
-        sl.idle_busy = busy_now();
         sl.guard.reset();
     }
     std::fflush(stdout);

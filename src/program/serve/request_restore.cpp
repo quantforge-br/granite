@@ -96,7 +96,6 @@ Flow Request::restore() {
     own_partial_chunk = 0;
     if (in_slot) {
         solo_book = {std::move(runtime_.live), std::move(runtime_.live_imgs), runtime_.live_ok, runtime_.cvec_cached, std::move(runtime_.checks)};
-        runtime_.solo_out = &solo_book;   // idle while this request works in its slot
         BSlot& sb = runtime_.bs[(size_t) slot_b];
         runtime_.live.clear();
         runtime_.live_imgs.clear();
@@ -117,7 +116,6 @@ Flow Request::restore() {
         sb.checks.clear();
         if (const Flow flow = slot_bind(); flow != Flow::proceed) return flow;
     }
-    runtime_.solo_busy = !in_slot;
     // slot 0 is the solo session: what an idle slot 0 holds is the live conversation, in place
     if (runtime_.slot0_solo() && !in_slot && !runtime_.bs.empty() && runtime_.bs[0].cached && !runtime_.bs[0].active) {
         BSlot& s0 = runtime_.bs[0];
@@ -319,7 +317,6 @@ Flow Request::restore() {
                          std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
         }
     }
-    runtime_.park_keep = -1;
     restore_t0 = Clock::now();
     if (incoming) {
         if (const Flow flow = restore_image(); flow != Flow::proceed) return flow;

@@ -121,7 +121,6 @@ Flow Request::complete() {
             sb.cvec = runtime_.cvec_cached;
             sb.imgs = runtime_.live_imgs;
             sb.cached = runtime_.live_ok && runtime_.o.prompt_cache > 0;
-            sb.idle_busy = runtime_.busy_now();
             if (sb.cached) sb.checks = std::move(runtime_.checks);
         }
     }
@@ -130,7 +129,6 @@ Flow Request::complete() {
             std::printf("ERR %s\n", runtime_.err.c_str());
             return Flow::error;
         }
-        runtime_.solo_out = nullptr;
         runtime_.live = std::move(solo_book.live);
         runtime_.live_imgs = std::move(solo_book.live_imgs);
         runtime_.live_ok = solo_book.live_ok;
@@ -142,8 +140,6 @@ Flow Request::complete() {
             runtime_.live_ok = false;
             runtime_.checks.clear();
         }
-    } else {
-        runtime_.solo_idle_busy = runtime_.busy_now();
     }
     if (cancelled)
         std::snprintf(read_txt, sizeof(read_txt), "%lld of %lld", (long long) read_n, (long long) fresh);

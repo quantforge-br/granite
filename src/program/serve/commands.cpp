@@ -4,23 +4,6 @@
 
 namespace granite::program::serve {
 
-namespace {
-// the busy clock runs while a request or a batch window does
-struct BusyClock {
-    double& total;
-    bool& on;
-    Clock::time_point t0;
-    BusyClock(double& total_, bool& on_, Clock::time_point& from) : total(total_), on(on_), t0(Clock::now()) {
-        from = t0;
-        on = true;
-    }
-    ~BusyClock() {
-        total += std::chrono::duration<double>(Clock::now() - t0).count();
-        on = false;
-    }
-};
-}  // namespace
-
 uint64_t fnv1a(const void* data, size_t n, uint64_t h) {
     const uint8_t* p = (const uint8_t*) data;
     for (size_t i = 0; i < n; ++i) { h ^= p[i]; h *= 1099511628211ull; }
@@ -62,7 +45,6 @@ void Runtime::stats_tick(bool force) {
 Flow Runtime::dispatch() {
     if (batch_on()) {
         if (!try_next_line(line)) {
-            const BusyClock busy(busy_s, busy_on, busy_from);
             const size_t active = (size_t) std::count_if(bs.begin(), bs.end(), [](const BSlot& b) { return b.active; });
             if (!next_batch_window()) return Flow::error;
             // a slot that ended its request has its last figures out with its BDONE
@@ -169,7 +151,6 @@ Flow Runtime::dispatch() {
         BusyScope() { granite::core::progress().busy.store(true); granite::core::progress_at("request"); }
         ~BusyScope() { granite::core::progress().busy.store(false); granite::core::progress_at("idle"); }
     } busy_scope;
-    const BusyClock busy(busy_s, busy_on, busy_from);
     return run_request();
 }
 
