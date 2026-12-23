@@ -76,7 +76,7 @@ struct Plan {
 };
 
 bool test(ggml_type gu, ggml_type down, int ff, cudaStream_t s) {
-    const qk::GsqLayout l = qk::gsq_layout(gu, down, ff);
+    const qk::ExpertBlob l = qk::gsq_layout(gu, down, ff);
     if (!qk::gsq_supported(gu, down, ff) || l.bytes == 0) {
         std::printf("gate/up=%s down=%s ff=%d: no kernels\n", ggml_type_name(gu), ggml_type_name(down), ff);
         return false;

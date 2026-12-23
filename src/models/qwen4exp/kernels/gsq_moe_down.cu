@@ -130,8 +130,8 @@ bool gsq_supported(int gu_type, int d_type, int64_t n_ff) noexcept {
     return gu && down && (n_ff == 256 || n_ff == 512);
 }
 
-GsqLayout gsq_layout(int gu_type, int d_type, int64_t n_ff) noexcept {
-    GsqLayout L;
+ExpertBlob gsq_layout(int gu_type, int d_type, int64_t n_ff) noexcept {
+    ExpertBlob L;
     if (!gsq_supported(gu_type, d_type, n_ff)) return L;
     L.gu_type = gu_type;
     L.d_type = d_type;
@@ -149,7 +149,7 @@ size_t gsq_moe_scratch_bytes(int64_t cap, int64_t n_ff) {
     return 2 * ((f + 255) & ~(size_t) 255) + (((size_t) cap * (size_t) (n_ff / 32) * sizeof(block_q8_1) + 255) & ~(size_t) 255);
 }
 
-void gsq_moe(const GsqLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
+void gsq_moe(const ExpertBlob& L, const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
              const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap, const void* x_q8_1, void* scratch, float* out,
              void* stream) {
     if (cap <= 0) return;

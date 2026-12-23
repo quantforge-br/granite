@@ -81,7 +81,7 @@ struct LayerWeights {
     const uint16_t* sh_gate_inp = nullptr;   ///< BF16 [n_embd]: the shared expert's sigmoid gate
     I8Dev sh_gate, sh_up, sh_down;
     const uint8_t* experts = nullptr;   ///< n_expert blobs of layout.bytes, the card's rows of each
-    kernels::GsqLayout layout{};
+    kernels::ExpertBlob layout{};
     // the residual edit of the layer's block outputs (pack.hpp ResidualEdit), or null
     const float* edit = nullptr;        ///< F32 [n_embd][kEditRank]
     float edit_scale = 0.f;
