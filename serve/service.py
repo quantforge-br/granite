@@ -10,7 +10,7 @@ import subprocess
 import threading
 import time
 from pathlib import Path
-from typing import Callable, Iterator
+from typing import Callable, Iterator, NamedTuple
 
 from serve import canary
 from serve.engine.errors import EngineDied, EngineError, EngineSilent, EngineStartError, EngineStarting, EngineStuck, GpuBusy, ModelBusy, WakeBlocked
@@ -71,6 +71,21 @@ BEST_MAX_READ_TOK_S = 200000  # a prompt read faster than this pairs the wrong t
 RATE_MIN_SPAN_S = 0.25      # below this span there is no rate yet: use the mean with the span floored
 # diagnostics, off unless the server flag sets them
 DEBUG = False            # --debug: one line per request plus the raw model text
+
+
+class RunEnd(NamedTuple):
+    """What a finished request leaves for its status, history and console line."""
+    prompt_tokens: int
+    generated: int
+    finish: str
+    cancelled: bool
+    thinking: bool               # it ended inside its thinking
+    path: str | None
+    last0: dict | None           # engine.last when the request arrived
+    before: dict | None          # engine.last when it got its turn
+    reused: int | None           # the first engine run's reused prefix
+    prompt_ms: float | None      # the first engine run's prompt read time
+    raw_ids: list[int]
 
 
 class Service:
@@ -1352,6 +1367,79 @@ class Service:
                 print(line, flush=True)
         return now
 
+    def _settle(self, st: dict, par: bool, end: RunEnd) -> dict | None:
+        """Settles status, totals, history and the console line; returns the request's timings. Call with status_lock
+        held."""
+        timings = None
+        if st.get("busy"):
+            seen_last, n = getattr(self.engine, "last", None), end.generated
+            last = dict(seen_last or {}) if seen_last is not end.last0 else {}     # the same object: no DONE arrived
+            if (st.get("passes") or 0) > 1 and last.get("decode_ms") is not None:
+                last["decode_ms"], last["generated"] = st["decode_ms"], st["decoded"]
+            if end.reused is not None and last.get("reused") is not None:
+                last["reused"] = end.reused
+                if end.prompt_ms is not None:
+                    last["prompt_ms"] = end.prompt_ms
+            started = st.get("started", time.time())
+            hit_rate = round(last["hits"] / last["lookups"], 3) if last.get("lookups") else None
+            # experts read over PCIe or computed elsewhere are not in the hit rate's lookups
+            routed = (last.get("lookups") or 0) + (last.get("offloaded") or 0)
+            pcie_share = round(last["offloaded"] / routed, 3) \
+                if last.get("offloaded") is not None and routed else None
+            ssd_share = round(last["file_reads"] / routed, 3) if last.get("file_reads") and routed else None
+            seen = prompt_tokens_seen(end.prompt_tokens, last)     # fewer when cancelled mid-read
+            self.requests_done += 1
+            for key, add in (("prompt", seen), ("reused", last.get("reused") or 0), ("written", n),
+                             ("prompt_ms", last.get("prompt_ms") or 0.0),
+                             ("decode_ms", last.get("decode_ms") or 0.0)):
+                self.totals[key] += add
+            if st.get("slot") is not None:
+                self.slot_last[st["slot"]] = {"ctx": seen + n, "offered": last.get("drafts_offered"),
+                                              "accepted": last.get("drafts_accepted"), "at": time.time()}
+            ft = st.get("first_token")
+            ttft = ft - st["started"] if ft and st.get("started") else None
+            windows, window_tokens = st.get("windows") or 0, st.get("window_tokens") or 0
+            dl = window_tokens / windows if windows else None
+            self.history.append({
+                "id": f"r_{self.requests_done:04d}", "path": end.path, "slot": self._slot_of(st),
+                "time": started, "duration_s": round(time.time() - started, 1), "finish": end.finish,
+                "prompt_tokens": seen, "reused": last.get("reused"), "output_tokens": n,
+                "prompt_ms": last.get("prompt_ms"),
+                "decode_tok_s": round(last["generated"] / (last["decode_ms"] / 1000), 1)
+                if n and last.get("generated") and last.get("decode_ms") else None,
+                "hit_rate": hit_rate, "pcie_share": pcie_share, "ssd_share": ssd_share,
+                "drafts_offered": last.get("drafts_offered"),
+                "drafts_accepted": last.get("drafts_accepted"),
+                "ttft_s": round(ttft, 2) if ttft is not None else None,
+                "draft_len": round(dl, 2) if dl is not None else None})
+            self._note_best(self.history[-1])
+            if seen_last is not None and seen_last is not end.before:      # a DONE line arrived for this request
+                timings = request_timings(seen, n, last)
+                self.last_timings = dict(timings, at=int(time.time())) if timings else None
+            self.last_request_at = time.time()
+            now = time.time()
+            tok_s = n / max(1e-6, now - ft) if ft else 0.0
+            print(done_line(self._slot_of(st), seen, n, end.finish, end.cancelled, timings, ttft, tok_s,
+                            dl, hit_rate, pcie_share, ssd_share), flush=True)
+            if end.finish == "length" and end.thinking:
+                print("[server] warning: max tokens reached while thinking, no answer "
+                      "(set reasoning_budget_tokens, or start with --reasoning-budget-tokens)",
+                      flush=True)
+            if DEBUG and end.raw_ids:
+                print(f"[server] raw: {self.tok.decode(end.raw_ids)!r}", flush=True)
+        st["busy"] = False
+        st.pop("tail", None)                             # drop the tail once done
+        st.pop("tool", None)
+        if par:
+            self.live_reqs.pop(id(st), None)
+            if self.live_reqs:                           # the newest request still running
+                self.status.update(list(self.live_reqs.values())[-1][0])
+            else:
+                self.status.update(busy=False)
+                self.status.pop("tail", None)
+                self.status.pop("tool", None)
+        return timings
+
     def run(self, ids, thinking, tools, max_new, sampling, cancel, force=None, session=None,
             live=None) -> Iterator[tuple[str, object]]:
         """Yield ("event", Event) as text arrives, ("ping", None) as heartbeat, then ("done", {...}).
@@ -1722,75 +1810,10 @@ class Service:
                 finally:
                     # settle status and history under the fifo, before the next request sets its own
                     with self.status_lock:
-                        if st.get("busy"):
-                            # same object as before: no DONE arrived
-                            last = dict(getattr(self.engine, "last", {}) or {}) \
-                                if getattr(self.engine, "last", None) is not engine_last0 else {}
-                            if (st.get("passes") or 0) > 1 and last.get("decode_ms") is not None:
-                                last["decode_ms"], last["generated"] = st["decode_ms"], st["decoded"]
-                            if reused0 is not None and last.get("reused") is not None:
-                                last["reused"] = reused0
-                                if prompt_ms0 is not None:
-                                    last["prompt_ms"] = prompt_ms0
-                            started = st.get("started", time.time())
-                            hit_rate = round(last["hits"] / last["lookups"], 3) if last.get("lookups") else None
-                            # experts read over PCIe or computed elsewhere are not in the hit rate's lookups
-                            routed = (last.get("lookups") or 0) + (last.get("offloaded") or 0)
-                            pcie_share = round(last["offloaded"] / routed, 3) \
-                                if last.get("offloaded") is not None and routed else None
-                            ssd_share = round(last["file_reads"] / routed, 3) if last.get("file_reads") and routed else None
-                            seen = prompt_tokens_seen(len(ids), last)   # less than len(ids) when cancelled mid-read
-                            self.requests_done += 1
-                            for key, add in (("prompt", seen), ("reused", last.get("reused") or 0), ("written", n),
-                                             ("prompt_ms", last.get("prompt_ms") or 0.0),
-                                             ("decode_ms", last.get("decode_ms") or 0.0)):
-                                self.totals[key] += add
-                            if st.get("slot") is not None:
-                                self.slot_last[st["slot"]] = {"ctx": seen + n, "offered": last.get("drafts_offered"),
-                                                              "accepted": last.get("drafts_accepted"), "at": time.time()}
-                            ft = st.get("first_token")
-                            ttft = ft - st["started"] if ft and st.get("started") else None
-                            windows, window_tokens = st.get("windows") or 0, st.get("window_tokens") or 0
-                            dl = window_tokens / windows if windows else None
-                            self.history.append({
-                                "id": f"r_{self.requests_done:04d}", "path": path, "slot": self._slot_of(st),
-                                "time": started, "duration_s": round(time.time() - started, 1), "finish": finish,
-                                "prompt_tokens": seen, "reused": last.get("reused"), "output_tokens": n,
-                                "prompt_ms": last.get("prompt_ms"),
-                                "decode_tok_s": round(last["generated"] / (last["decode_ms"] / 1000), 1)
-                                if n and last.get("generated") and last.get("decode_ms") else None,
-                                "hit_rate": hit_rate, "pcie_share": pcie_share, "ssd_share": ssd_share,
-                                "drafts_offered": last.get("drafts_offered"),
-                                "drafts_accepted": last.get("drafts_accepted"),
-                                "ttft_s": round(ttft, 2) if ttft is not None else None,
-                                "draft_len": round(dl, 2) if dl is not None else None})
-                            self._note_best(self.history[-1])
-                            fresh = getattr(self.engine, "last", None)
-                            if fresh is not None and fresh is not before:      # a DONE line arrived for this request
-                                timings = request_timings(seen, n, last)
-                                self.last_timings = dict(timings, at=int(time.time())) if timings else None
-                            self.last_request_at = time.time()
-                            now = time.time()
-                            rate = n / max(1e-6, now - ft) if ft else 0.0
-                            print(done_line(self._slot_of(st), seen, n, finish, cancel.is_set(), timings, ttft, rate,
-                                            dl, hit_rate, pcie_share, ssd_share), flush=True)
-                            if finish == "length" and parser.state == "reasoning":
-                                print("[server] warning: max tokens reached while thinking, no answer "
-                                      "(set reasoning_budget_tokens, or start with --reasoning-budget-tokens)",
-                                      flush=True)
-                            if DEBUG and raw_ids:
-                                print(f"[server] raw: {self.tok.decode(raw_ids)!r}", flush=True)
-                        st["busy"] = False
-                        st.pop("tail", None)                     # drop the tail once done
-                        st.pop("tool", None)
-                        if par:
-                            self.live_reqs.pop(id(st), None)
-                            if self.live_reqs:              # the newest request still running
-                                self.status.update(list(self.live_reqs.values())[-1][0])
-                            else:
-                                self.status.update(busy=False)
-                                self.status.pop("tail", None)
-                                self.status.pop("tool", None)
+                        timings = self._settle(st, par, RunEnd(
+                            prompt_tokens=len(ids), generated=n, finish=finish, cancelled=cancel.is_set(),
+                            thinking=parser.state == "reasoning", path=path, last0=engine_last0, before=before,
+                            reused=reused0, prompt_ms=prompt_ms0, raw_ids=raw_ids))
         finally:
             if emb:
                 Path(emb).unlink(missing_ok=True)
