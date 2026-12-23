@@ -8,7 +8,6 @@
 #include "granite/core/conversation_memory.hpp"
 #include "granite/core/conversation_store.hpp"
 #include "granite/core/device.hpp"
-#include "granite/core/draft_cum.hpp"
 #include "granite/core/logit_bias.hpp"
 #include "granite/core/model_file.hpp"
 #include "granite/core/progress.hpp"
@@ -272,20 +271,14 @@ public:
         // scanned, the first refused one is resampled under the mask, and the segment ends there
         std::unique_ptr<granite::program::grammar::Guard> guard;
         int lp_top = -1;   ///< the request's logprobs=K: a BP line ahead of the BT line for every kept pick (-1: off)
-        // the MTP drafter's side of the slot (the draft K/V is the drafter's store of the same index): the drafts and
-        // their probabilities for the slot's next window, the request's draft-length rule state, its prompt-lookup
-        // history and last proposal
+        // the drafter's side of the slot: the drafts and their probabilities for the slot's next window, the request's
+        // prompt-lookup history and its last proposal
         int32_t dr[granite::spec::DraftPolicy::kMaxT] = {};
         float dprob[granite::spec::DraftPolicy::kMaxT] = {};
         int n_dr = 0;
-        granite::core::DraftCumAdapt cum;
         std::unique_ptr<granite::spec::SuffixDrafter> sfx;
         int32_t sbuf[granite::spec::DraftPolicy::kMaxT] = {};
-        int sk = 0, smatch = 0;
         int pen_n = 0;                 ///< the request's penalty window (penalty_last_n; 0: no penalties)
-        bool from_sfx = false;
-        double acc = 0.6;          ///< drafts accepted per offered, smoothed: who gets the free rows
-        int64_t since_draft = 0;   ///< windows since the slot last drafted
         int64_t windows = 0;   ///< the request's windows in this slot, for BDONE
         int64_t drafts_accepted = 0, drafts_offered = 0;   ///< the request's draft tokens, for BDONE
     };

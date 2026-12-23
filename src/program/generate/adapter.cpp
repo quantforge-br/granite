@@ -5,6 +5,7 @@
 #include "../serve/session_engine.hpp"
 
 #include "granite/artifact/gguf_reader.hpp"
+#include "granite/core/diag.hpp"
 #include "granite/core/model_file.hpp"
 #include "granite/core/shipped_profiles.hpp"
 #include "granite/log.hpp"
