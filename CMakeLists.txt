@@ -190,6 +190,7 @@ add_library(qwen4exp_kernels STATIC
   ${_q4k}/qsa_select.cu ${_q4k}/qsa_dec_attn.cu ${_q4k}/qsa_prompt_attn.cu ${_q4k}/kv_q8.cu
   ${_q4k}/native_router.cu ${_q4k}/resident_plan.cu ${_q4k}/shared_expert.cu ${_q4k}/native_moe.cu ${_q4k}/dense_w8a8.cu
   ${_q4k}/dense_i8row.cu ${_q4k}/gsq_moe_gu.cu ${_q4k}/gsq_moe_down.cu ${_q4k}/gsq_prompt.cu ${_q4k}/gsq_prompt_tiles.cu
+  ${_q4k}/w4_experts.cu ${_q4k}/w4_experts_prompt.cu
   ${_q4k}/ple.cpp ${_q4k}/ple_dev.cu ${_q4k}/native_ple_postops.cu)
 target_include_directories(qwen4exp_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
 target_link_libraries(qwen4exp_kernels PUBLIC kernels_legacy_gguf kernels_infra core ${_gpu_runtime_target})
@@ -197,7 +198,7 @@ target_link_libraries(qwen4exp_kernels PUBLIC kernels_legacy_gguf kernels_infra 
 # amax / 127 is an exact division)
 set_source_files_properties(${_q4k}/native_qsa.cu ${_q4k}/native_rope.cu ${_q4k}/native_qsa_indexer.cu ${_q4k}/qsa_dec_fused.cu
   ${_q4k}/native_router.cu ${_q4k}/native_moe.cu ${_q4k}/native_ple_postops.cu ${_q4k}/dense_i8row.cu
-  ${_q4k}/gsq_prompt.cu ${_q4k}/gsq_prompt_tiles.cu
+  ${_q4k}/gsq_prompt.cu ${_q4k}/gsq_prompt_tiles.cu ${_q4k}/w4_experts.cu ${_q4k}/w4_experts_prompt.cu
   PROPERTIES COMPILE_OPTIONS "--use_fast_math")
 add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwen4exp/pack.cpp src/models/qwen4exp/model.cpp
   src/models/qwen4exp/session.cpp src/models/qwen4exp/ngram.cpp src/models/qwen4exp/dflash2.cpp
@@ -239,6 +240,12 @@ if(BUILD_TESTING)
   target_link_libraries(qwen4exp_gsq_prompt_parity PRIVATE qwen4exp_kernels ggml_quants ${_gpu_runtime_target})
   granite_gpu_test(NAME qwen4exp_gsq_prompt_parity COMMAND qwen4exp_gsq_prompt_parity)
   set_tests_properties(qwen4exp_gsq_prompt_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
+  # the int4 experts' tiles, windows and chunks against CPU references, and bitwise whatever stands beside an entry
+  add_executable(qwen4exp_w4_experts_parity ${_q4k}/w4_experts_parity.cpp)
+  target_include_directories(qwen4exp_w4_experts_parity PRIVATE ${_gpu_include_directories})
+  target_link_libraries(qwen4exp_w4_experts_parity PRIVATE qwen4exp_kernels ggml_quants ${_gpu_runtime_target})
+  granite_gpu_test(NAME qwen4exp_w4_experts_parity COMMAND qwen4exp_w4_experts_parity)
+  set_tests_properties(qwen4exp_w4_experts_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   add_executable(qwen4exp_ple_parity ${_q4k}/ple_parity.cpp src/models/qwen4exp/ngram.cpp)
   target_include_directories(qwen4exp_ple_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
   target_link_libraries(qwen4exp_ple_parity PRIVATE qwen4exp_kernels core ${_gpu_runtime_target})
