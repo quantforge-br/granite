@@ -64,6 +64,7 @@ bool load_drafter(Mistral5Model& m, const std::string& path, core::LoadPlan& rea
     DraftGeometry& d = w->geo;
     d.layers = (int) num("layers");
     d.block = (int) num("block");
+    d.causal = num("causal") != 0;
     d.mask_id = (int) num("mask_id");
     d.n_head = (int) num("n_head");
     d.n_kv = (int) num("n_kv");
@@ -299,7 +300,7 @@ void Drafter::attention(int l, int64_t pos) {
     // the last layer's rows past the drafts feed nothing: a row's convolutions read the rows before it
     const int rows = l + 1 < d_.layers ? B : n_ + 1;
     bk::gqa_window_attn(q_, ring(l, 0), ring(l, 1), d_.n_head, d_.n_kv, kDraftHeadDim, pos, rows, pos + B, window,
-                        cap_[(size_t) l], att_scr_, pos + B - first, attn_, s0_);
+                        cap_[(size_t) l], att_scr_, pos + B - first, attn_, s0_, false, {}, d_.causal);
     bf16_rows(attn_, ab_, (int64_t) B * Q_, s0_);
     mx(L.out, ab_, B, y_, s0_);
     bk::dyn_conv4_add(y_, dyn_ + C_ / 2, C_, L.attn_base + (size_t) kDraftTaps * E_, resid_, B, E_, d_.conv_group, s0_);
