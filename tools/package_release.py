@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Packs a built tree into the release archive: granite-<tag>-<platform>.tar.gz (linux-*) or .zip (windows-*).
+"""Packs a built tree into the release archive: granite-<tag>-linux-x64.tar.gz.
 
 Run from a tree that has been built (the executables are in bin/). The archive holds one top-level directory with the
 executables, the server and the Python files it imports, the expert profiles and bench fixtures, the requirements,
 the licences and the docs. No CUDA libraries and no Python environment are packed.
 
-    python tools/package_release.py --tag v0.3.1 --platform linux-x64 [--root DIR] [--out DIR]
+    python tools/package_release.py --tag v0.3.1 [--root DIR] [--out DIR]
 
 Prints the archive's path.
 """
@@ -15,7 +15,6 @@ import argparse
 import re
 import sys
 import tarfile
-import zipfile
 from pathlib import Path
 
 EXECUTABLES = ("granite", "granite-bench", "granite-probe", "granite-vision")
@@ -28,11 +27,11 @@ SKIP_DIRS = {"__pycache__", "tests", "community", "archive"}
 SKIP_SUFFIXES = (".pyc",)
 
 
-def members(root: Path, windows: bool) -> list[tuple[Path, str, bool]]:
+def members(root: Path) -> list[tuple[Path, str, bool]]:
     """(source, archive path inside the top directory, executable) for every file, in a fixed order."""
     out: list[tuple[Path, str, bool]] = []
     for name in EXECUTABLES:
-        rel = f"bin/{name}{'.exe' if windows else ''}"
+        rel = f"bin/{name}"
         if not (root / rel).is_file():
             sys.exit(f"package_release: {root / rel} is missing; build first")
         out.append((root / rel, rel, True))
@@ -58,7 +57,6 @@ def members(root: Path, windows: bool) -> list[tuple[Path, str, bool]]:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--tag", required=True, help="the release tag, v<major>.<minor>.<patch>")
-    ap.add_argument("--platform", required=True, choices=("linux-x64", "windows-x64"))
     ap.add_argument("--root", type=Path, default=Path(__file__).resolve().parents[1], help="the built tree")
     ap.add_argument("--out", type=Path, default=Path("dist"))
     a = ap.parse_args()
@@ -68,24 +66,18 @@ def main() -> int:
     version = re.search(r"project\(granite VERSION (\S+)", cmake_text)
     if not version or a.tag[1:].split("-")[0] != version.group(1):
         sys.exit(f"package_release: tag {a.tag} does not match the CMakeLists version {version and version.group(1)}")
-    windows = a.platform.startswith("windows")
-    top = f"granite-{a.tag}-{a.platform}"
+    top = f"granite-{a.tag}-linux-x64"
     a.out.mkdir(parents=True, exist_ok=True)
-    path = a.out / (top + (".zip" if windows else ".tar.gz"))
-    files = members(a.root.resolve(), windows)
-    if windows:
-        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as z:
-            for src, rel, _ in files:
-                z.write(src, f"{top}/{rel}")
-    else:
-        with tarfile.open(path, "w:gz") as t:
-            for src, rel, exe in files:
-                info = t.gettarinfo(str(src), f"{top}/{rel}")
-                info.uid = info.gid = 0
-                info.uname = info.gname = "root"
-                info.mode = 0o755 if exe else 0o644
-                with open(src, "rb") as f:
-                    t.addfile(info, f)
+    path = a.out / (top + ".tar.gz")
+    files = members(a.root.resolve())
+    with tarfile.open(path, "w:gz") as t:
+        for src, rel, exe in files:
+            info = t.gettarinfo(str(src), f"{top}/{rel}")
+            info.uid = info.gid = 0
+            info.uname = info.gname = "root"
+            info.mode = 0o755 if exe else 0o644
+            with open(src, "rb") as f:
+                t.addfile(info, f)
     print(path)
     return 0
 

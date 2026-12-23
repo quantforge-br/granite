@@ -1,10 +1,7 @@
 name: toolchain
-description: CUDA 13 toolkit, the MSVC environment on Windows and the ccache cache, as the build jobs of ci and release use them.
+description: CUDA 13 toolkit and the ccache cache, as the build jobs of ci and release use them.
 
 inputs:
-  cuda-version:
-    description: The CUDA toolkit version to install on Windows (Linux installs the 13.0 packages).
-    required: true
   cache-key:
     description: The ccache cache key prefix (the CMakeLists hash is appended).
     required: true
@@ -12,8 +9,7 @@ inputs:
 runs:
   using: composite
   steps:
-    - name: CUDA toolkit (Linux)
-      if: runner.os == 'Linux'
+    - name: CUDA toolkit
       shell: bash
       run: |
         wget -q https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
@@ -23,21 +19,6 @@ runs:
           cuda-nvcc-13-0 cuda-cudart-dev-13-0 cuda-crt-13-0 cuda-cccl-13-0 cuda-nvrtc-dev-13-0 libcublas-dev-13-0
         echo /usr/local/cuda-13.0/bin >> "$GITHUB_PATH"
         echo CUDA_PATH=/usr/local/cuda-13.0 >> "$GITHUB_ENV"
-
-    - name: CUDA toolkit (Windows)
-      if: runner.os == 'Windows'
-      uses: Jimver/cuda-toolkit@b8bf9c6c28f8a92fbb04dcfcaee872e60c57462d # v0.2.36
-      with:
-        cuda: ${{ inputs.cuda-version }}
-        method: network
-        sub-packages: '["nvcc", "cudart", "crt", "nvvm", "cublas_dev", "nvrtc_dev", "visual_studio_integration"]'
-        use-github-cache: true
-
-    - name: MSVC environment
-      if: runner.os == 'Windows'
-      uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
-      with:
-        arch: x64
 
     - uses: hendrikmuhs/ccache-action@d13549f86cd58e3d99fb3f66158fef93990948af # v1.2.28
       with:

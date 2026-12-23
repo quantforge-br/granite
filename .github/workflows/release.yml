@@ -1,7 +1,7 @@
 name: release
 
-# A published release gets one archive per platform, built from the release's tag and attached to it.
-# workflow_dispatch rebuilds the archives of an existing release (`tag` is its tag, e.g. v0.3.1).
+# A published release gets its Linux archive, built from the release's tag and attached to it.
+# workflow_dispatch rebuilds the archive of an existing release (`tag` is its tag, e.g. v0.3.1).
 # Releases made with the workflow's own GITHUB_TOKEN do not start workflows; create them with a user token (`gh release`).
 on:
   release:
@@ -21,20 +21,11 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  CUDA_VERSION: "13.0.2"
   TAG: ${{ github.event.release.tag_name || inputs.tag }}
 
 jobs:
   build:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-24.04
-            platform: linux-x64
-          - os: windows-2022
-            platform: windows-x64
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 360
     defaults:
       run:
@@ -48,8 +39,7 @@ jobs:
       # the same toolchain and cache keys as ci.yml, so a release build starts from main's compiler cache
       - uses: ./.github/actions/toolchain
         with:
-          cuda-version: ${{ env.CUDA_VERSION }}
-          cache-key: ${{ matrix.os }}
+          cache-key: ubuntu-24.04
 
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6.3.0
         with:
@@ -69,11 +59,11 @@ jobs:
         run: cmake --build build -j "$(nproc)"
 
       - name: Package
-        run: python tools/package_release.py --tag "$TAG" --platform "${{ matrix.platform }}" --out dist
+        run: python tools/package_release.py --tag "$TAG" --out dist
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: archive-${{ matrix.platform }}
+          name: archive-linux-x64
           path: dist/*
           if-no-files-found: error
           retention-days: 7
