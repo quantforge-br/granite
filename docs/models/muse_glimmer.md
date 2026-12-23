@@ -294,11 +294,11 @@ Same command and session as the INT4 pack beside it, order A B B A, the mean of 
 
 | Test | IQ3_S | INT4 |
 | --- | ---: | ---: |
-| prompt of 7.4k tokens | 2,815 | 4,144 |
-| prompt of 29k tokens | 2,839 | 4,097 |
-| conversation | 224 | 221 |
-| structured output | 765 | 846 |
-| prose | 143 | 150 |
+| prompt of 7.4k tokens | 2,801 | 4,126 |
+| prompt of 29k tokens | 2,829 | 4,067 |
+| conversation | 226 | 221 |
+| structured output | 793 | 835 |
+| prose | 142 | 150 |
 
 A block of these types takes more work to decode than 4-bit codes, and a prompt has no memory traffic to hide it
 behind: both cards run at their power limit. At `--max-context 1048576` the caches and buffers take 6,572 and
