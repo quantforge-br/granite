@@ -93,11 +93,6 @@ def conversation_facts(line: str) -> dict:
     return facts
 
 
-def engine_line(line: str) -> str:
-    """Drop the `\r` a text-mode stream puts before a line's final `\n`; the line keeps its `\n`."""
-    return line[:-2] + "\n" if line.endswith("\r\n") else line
-
-
 def info_facts(line: str) -> dict:
     """The key=value facts of an `INFO` line, integers as ints."""
     facts = {}
@@ -142,9 +137,9 @@ def log_unparsed(line: str, log) -> None:
 
 
 def frame_pipes(proc, stderr_pipe: bool) -> None:
-    """Frame a child's pipes on `\n` alone, both directions: the text-mode default for a pipe writes `\r\n` on
-    Windows, and ends a line at a `\r` that belongs to the line rather than ending it.  Only Popen's own text
-    wrappers carry that default; a stream the caller made is left as it is."""
+    """Frame a child's pipes on `\n` alone, both directions: the text-mode default for a pipe ends a line at
+    a `\r` that belongs to the line.  Only Popen's own text wrappers carry that default; a stream the caller made is
+    left as it is."""
     if isinstance(proc.stdin, io.TextIOWrapper):
         proc.stdin.reconfigure(newline="\n", write_through=True, line_buffering=True)
     if isinstance(proc.stdout, io.TextIOWrapper):
@@ -157,7 +152,7 @@ def pump_lines(stream, sink) -> None:
     """Pass each line of a child's pipe to `sink` until it closes."""
     try:
         for line in stream:
-            sink(engine_line(line))
+            sink(line)
     except (OSError, ValueError):
         pass
 
@@ -448,7 +443,6 @@ class ProcessEngine:
         done = False
         try:
             for line in proc.stdout:
-                line = engine_line(line)
                 log_unparsed(line, log)
                 out.put(line)
                 if line.startswith("READY"):
@@ -465,7 +459,6 @@ class ProcessEngine:
         slot_q, prompt_q = self.slot_q, self.prompt_q
         line = None
         for line in proc.stdout:
-            line = engine_line(line)
             log_unparsed(line, log)
             if line.startswith(AUTO_FLAGS):             # printed once, before READY; never a reply line
                 continue
@@ -509,20 +502,6 @@ class ProcessEngine:
         for q in slot_q:
             q.put(None)
 
-    _NT_CRASH_CODES = {
-        0x40000015: "STATUS_FATAL_APP_EXIT",
-        0xC0000005: "STATUS_ACCESS_VIOLATION",
-        0xC0000006: "STATUS_IN_PAGE_ERROR",
-        0xC000001D: "STATUS_ILLEGAL_INSTRUCTION",
-        0xC0000094: "STATUS_INTEGER_DIVIDE_BY_ZERO",
-        0xC00000FD: "STATUS_STACK_OVERFLOW",
-        0xC0000135: "STATUS_DLL_NOT_FOUND",
-        0xC000013A: "STATUS_CONTROL_C_EXIT",
-        0xC0000374: "STATUS_HEAP_CORRUPTION",
-        0xC0000409: "STATUS_STACK_BUFFER_OVERRUN",
-        0xE06D7363: "C++ exception",
-    }
-
     @staticmethod
     def _rotate_log(path: str, max_bytes: int = 10 << 20) -> None:
         try:
@@ -531,9 +510,9 @@ class ProcessEngine:
         except OSError:
             pass
 
-    @classmethod
-    def _format_exit_status(cls, rc: int | None) -> str:
-        """Human-readable exit status, decoding POSIX signals and Windows NTSTATUS crash codes."""
+    @staticmethod
+    def _format_exit_status(rc: int | None) -> str:
+        """Human-readable exit status, with a signal by its name."""
         if rc is None:
             return "the engine ended (no exit status)"
         if rc < 0:
@@ -541,10 +520,6 @@ class ProcessEngine:
                 return f"the engine was killed by {signal.Signals(-rc).name}"
             except ValueError:
                 return f"the engine was killed by signal {-rc}"
-        if rc in cls._NT_CRASH_CODES:
-            return f"the engine crashed (0x{rc:08X} {cls._NT_CRASH_CODES[rc]})"
-        if rc >= 0x80000000:
-            return f"the engine crashed (0x{rc:08X})"
         return f"the engine exited (code {rc})"
 
     def _died(self) -> EngineDied:

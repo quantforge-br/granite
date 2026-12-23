@@ -11,7 +11,6 @@ import contextlib
 import errno
 import http.client
 import ipaddress
-import ntpath
 import os
 import queue
 import re
@@ -53,8 +52,6 @@ _V4_NOT_PUBLIC = tuple(ipaddress.ip_network(n) for n in (
 _V6_UNICAST = ipaddress.ip_network("2000::/3")          # everything else is special: mapped, link- and site-local, NAT64...
 _V6_NOT_PUBLIC = tuple(ipaddress.ip_network(n) for n in (
     "2001::/23", "2001:db8::/32", "2002::/16", "2620:4f:8000::/48", "3fff::/20"))   # IETF, docs, 6to4, AS112, docs
-_NT_RESERVED = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
-                *(f"{d}{n}" for d in ("COM", "LPT") for n in (*"0123456789", "\u00b9", "\u00b2", "\u00b3"))}
 
 
 @dataclass(frozen=True)
@@ -187,36 +184,17 @@ def _read_data(source: str, kind: Kind = IMAGE) -> bytes:
 
 
 # ------------------------------------------------------------------------------------------------ files
-def file_url_path(source: str, windows: bool = os.name == "nt", relative: bool = False, decode: bool = True) -> str:
-    """The path of a file: URL. `file://C:/x`, which harnesses build by joining strings, reads as the drive path.
-    Anything else after `file://` is a host, a ValueError, unless `relative` reads it as a relative path."""
+def file_url_path(source: str, relative: bool = False, decode: bool = True) -> str:
+    """The path of a file: URL. Anything but a path after `file://` is a host, a ValueError, unless `relative` reads it
+    as a relative path."""
     rest = source[len("file:"):]
     if rest.startswith("//"):
         rest = rest[2:]
-        drive = re.match(r"[A-Za-z]:[\\/]", rest)
         if rest[:10].lower() == "localhost/":
             rest = rest[9:]
-        elif not rest.startswith("/") and not (windows and drive) and not relative:
+        elif not rest.startswith("/") and not relative:
             raise ValueError("a file: URL may not name another host")
-    path = urllib.parse.unquote(rest) if decode else rest
-    if windows and re.match(r"/[A-Za-z]:[\\/]", path):
-        path = path[1:]
-    return path
-
-
-def windows_path_refused(path: str) -> bool:
-    """Forms a remote request may not name on Windows: anything but a plain `C:\\...` path. UNC and device paths,
-    drive-relative paths, alternate data streams, reserved device names and names Windows would silently rewrite."""
-    if not re.match(r"[A-Za-z]:[\\/]", path) or ntpath.splitdrive(path)[0][1:] != ":":
-        return True
-    for part in re.split(r"[\\/]", path[3:]):
-        if part in ("", ".", ".."):
-            continue
-        if re.search(r'[:*?"<>|\x00-\x1f]', part) or part != part.rstrip(". "):
-            return True
-        if part.split(".")[0].rstrip(" ").upper() in _NT_RESERVED:
-            return True
-    return False
+    return urllib.parse.unquote(rest) if decode else rest
 
 
 def _read_handle(fd: int, limit: int) -> bytes:
@@ -240,8 +218,7 @@ def _read_handle(fd: int, limit: int) -> bytes:
 
 def _open_flags() -> int:
     # a FIFO's open would block without O_NONBLOCK; regular files ignore it
-    return (os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_BINARY", 0)
-            | getattr(os, "O_NOINHERIT", 0))
+    return os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC
 
 
 def _read_local_file(source: str, allowed: ImageSources, kind: Kind = IMAGE) -> bytes:
@@ -273,33 +250,23 @@ def _within(path: str, root: str) -> bool:
 
 def _open_under(root: str, real: str) -> int:
     """Open `real`, a path with no symlinks below `root`, so that a component swapped for a symlink after the check
-    is refused. Fd-relative where the platform has it. Elsewhere the opened file must be the one the path still
-    names, with the path still resolving under `root`."""
-    if os.open in os.supports_dir_fd and hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY"):
-        parts = [p for p in os.path.relpath(real, root).split(os.sep) if p != "."]
-        # O_PATH: a directory that may be traversed but not listed is fine
-        through = getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | os.O_CLOEXEC
-        walk = through | os.O_NOFOLLOW
-        at = os.open(root, through)
-        try:
-            for part in parts[:-1]:
-                below = os.open(part, walk, dir_fd=at)
-                os.close(at)
-                at = below
-            return os.open(parts[-1], _open_flags() | os.O_NOFOLLOW, dir_fd=at)
-        finally:
-            os.close(at)
-    fd = os.open(real, _open_flags())
+    is refused."""
+    parts = [p for p in os.path.relpath(real, root).split(os.sep) if p != "."]
+    # O_PATH: a directory that may be traversed but not listed is fine
+    through = os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC
+    walk = through | os.O_NOFOLLOW
+    at = os.open(root, through)
     try:
-        if os.path.samestat(os.fstat(fd), os.stat(real)) and _within(os.path.realpath(real), root):
-            return fd
-    except OSError:
-        pass
-    os.close(fd)
-    raise PermissionError(13, "the path changed while it was opened")
+        for part in parts[:-1]:
+            below = os.open(part, walk, dir_fd=at)
+            os.close(at)
+            at = below
+        return os.open(parts[-1], _open_flags() | os.O_NOFOLLOW, dir_fd=at)
+    finally:
+        os.close(at)
 
 
-def _read_allowed_file(source: str, allowed: ImageSources, windows: bool = os.name == "nt", kind: Kind = IMAGE) -> bytes:
+def _read_allowed_file(source: str, allowed: ImageSources, kind: Kind = IMAGE) -> bytes:
     """A file a remote request names: it must resolve under an --image-dir. Every refusal reads the same, whether the
     file exists or not, and nothing outside the directories is opened. The check is on the resolved path: the path as
     named may reach the directory through a symlink."""
@@ -308,8 +275,8 @@ def _read_allowed_file(source: str, allowed: ImageSources, windows: bool = os.na
     if not allowed.dirs:
         raise refused
     try:
-        path = file_url_path(source, windows) if source[:6].lower() == "file:/" else source
-        if "\x00" in path or not os.path.isabs(path) or (windows and windows_path_refused(path)):
+        path = file_url_path(source) if source[:6].lower() == "file:/" else source
+        if "\x00" in path or not os.path.isabs(path):
             raise refused
         real = os.path.realpath(path)
         root = next((r for r in allowed.dirs if _within(real, r)), None)

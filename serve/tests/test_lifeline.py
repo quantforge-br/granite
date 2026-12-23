@@ -34,29 +34,20 @@ SERVER = textwrap.dedent("""
 
 
 class Flags(unittest.TestCase):
-    """What the Popen gets on each platform, without starting anything."""
+    """What the Popen gets, without starting anything."""
 
-    def test_windows_gets_a_process_group_and_a_job(self):
-        with mock.patch.object(lifeline, "WINDOWS", True), mock.patch.object(lifeline, "_contain") as contain, \
-                mock.patch.object(subprocess, "Popen") as popen:
-            lifeline.popen(["x"], creationflags=0x8)
-        self.assertEqual(popen.call_args.kwargs["creationflags"], 0x8 | lifeline.NEW_PROCESS_GROUP)
-        self.assertNotIn("preexec_fn", popen.call_args.kwargs)
-        contain.assert_called_once_with(popen.return_value)
-
-    def test_posix_starts_from_the_anchor_thread_with_a_child_setup(self):
+    def test_a_start_comes_from_the_anchor_thread_with_a_child_setup(self):
         seen = {}
 
         def fake(args, **kw):
             seen["thread"], seen["kw"] = threading.current_thread().name, kw
             return mock.Mock()
 
-        with mock.patch.object(lifeline, "WINDOWS", False), mock.patch.object(subprocess, "Popen", fake):
+        with mock.patch.object(subprocess, "Popen", fake):
             lifeline.popen(["x"], cwd="/")
         self.assertEqual(seen["thread"], "engine-anchor")
         self.assertNotEqual(seen["thread"], threading.current_thread().name)
         self.assertEqual(seen["kw"]["cwd"], "/")
-        self.assertNotIn("creationflags", seen["kw"])
         self.assertTrue(callable(seen["kw"]["preexec_fn"]))
 
     def test_the_child_setup_makes_a_group_sets_the_death_signal_and_chains(self):
@@ -76,13 +67,8 @@ class Flags(unittest.TestCase):
             lifeline._child_setup(77)()
         kill.assert_called_once_with(os.getpid(), signal.SIGKILL)
 
-    def test_the_job_object_is_a_no_op_off_windows(self):
-        if os.name == "nt":
-            self.skipTest("Windows")
-        self.assertFalse(lifeline._contain(mock.Mock()))
 
-
-@unittest.skipUnless(lifeline.LINUX and lifeline._prctl is not None, "needs PR_SET_PDEATHSIG")
+@unittest.skipUnless(lifeline._prctl is not None, "needs PR_SET_PDEATHSIG")
 class ServerKilled(unittest.TestCase):
     """A real server process starts a sleeping stand-in the same way the engine is started, then is SIGKILLed."""
 

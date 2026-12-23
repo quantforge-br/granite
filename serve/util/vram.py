@@ -22,7 +22,7 @@ def _command(pid: int) -> str:
         return f"pid {pid}"
 
 
-_NOT_AVAILABLE = 2**64 - 1      # NVML's answer for a process whose memory it cannot read (Windows, containers)
+_NOT_AVAILABLE = 2**64 - 1      # NVML's answer for a process whose memory it cannot read (containers)
 
 
 def processes(index: int) -> list[tuple[int, int | None]]:
@@ -54,7 +54,7 @@ def gpu_count() -> int:
 
 def process_by_gpu(pid: int, gpus: list[int] | None = None) -> dict[int, int] | None:
     """The memory process `pid` holds on each GPU, in MiB ({gpu: MiB}, the GPUs it is on); None when NVML does not list
-    the process anywhere or cannot read its memory (a container, Windows): the caller must not take that for zero."""
+    the process anywhere or cannot read its memory (a container): the caller must not take that for zero."""
     gpus = list(range(gpu_count())) if gpus is None else gpus
     out: dict[int, int] = {}
     for g in gpus:

@@ -50,11 +50,6 @@ class DeathNote(unittest.TestCase):
         self.assertNotIn("RAM", got)
         self.assertIn("no exit status", got)
 
-    def test_windows_ntstatus_crash_code_is_decoded(self):
-        got = note("granite crash: error: EXCEPTION_ACCESS_VIOLATION (0xC0000005) in decode (17)\n", 0xC0000005)
-        self.assertIn("crashed (0xC0000005 STATUS_ACCESS_VIOLATION)", got)
-        self.assertIn("EXCEPTION_ACCESS_VIOLATION", got)
-
     def test_multiline_stall_report_is_preserved(self):
         log = (
             "granite serve: error: stall report (at layer 18, stuck 60 s)\n"
@@ -62,8 +57,8 @@ class DeathNote(unittest.TestCase):
             "  memory: 4096 MiB resident, 0 MiB in swap\n"
             "granite serve: info: trailing unrelated line\n"
         )
-        got = note(log, 0xC0000409)
-        self.assertIn("STATUS_STACK_BUFFER_OVERRUN", got)
+        got = note(log, -int(signal.SIGABRT))
+        self.assertIn("killed by SIGABRT", got)
         self.assertIn("pool: 0 waiting", got)
         self.assertIn("memory: 4096 MiB resident", got)
 

@@ -1,5 +1,5 @@
-"""The engine pipe frames lines on "\n" alone: a "\r" before it is a text-mode extra and is dropped, a "\r" inside
-a line is data.  The fake engine writes and reads raw bytes, so the platform's own text mode plays no part."""
+"""The engine pipe frames lines on "\n" alone: a "\r" inside a line is data.  The fake engine writes and reads raw
+bytes, so no text mode plays a part."""
 from __future__ import annotations
 
 import subprocess
@@ -15,7 +15,7 @@ from serve.engine.process import ProcessEngine  # noqa: E402
 FAKE = r'''
 import sys
 def say(text):
-    sys.stdout.buffer.write(text.encode() + b"\r\n")
+    sys.stdout.buffer.write(text.encode() + b"\n")
     sys.stdout.buffer.flush()
 say("INFO engine=fake")
 say("READY 4096 stop")
@@ -38,7 +38,7 @@ class PipeFraming(unittest.TestCase):
         self.addCleanup(engine.close)
         return engine
 
-    def test_a_CRLF_reply_line_reads_as_one_line(self):
+    def test_a_reply_line_reads_as_one_line(self):
         with tempfile.TemporaryDirectory() as d:
             engine = self.engine(d)
             self.assertEqual((engine.max_context, engine.can_stop), (4096, True))

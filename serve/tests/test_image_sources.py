@@ -24,7 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from serve.config import build_parser, model_settings, parse_settings  # noqa: E402
 from serve.engine import image_source  # noqa: E402
 from serve.engine.image_source import (ImageRefused, ImageSources, file_url_path, image_sources_of,  # noqa: E402
-                                       is_public_address, load_image, parse_url_host, windows_path_refused)
+                                       is_public_address, load_image, parse_url_host)
 from serve.engine.mock import MockEngine  # noqa: E402
 from serve.engine.vision import Vision  # noqa: E402
 from serve.frontend import ChatTemplate  # noqa: E402
@@ -39,7 +39,6 @@ DATA = "data:image/png;base64," + base64.b64encode(PNG).decode()
 MODEL = "granite"
 LOCAL = ImageSources(local=True, why="")
 POLICY = "refused by server policy"
-posix_only = unittest.skipUnless(os.name == "posix", "POSIX paths and special files")
 
 
 class RecordingVision(Vision):
@@ -204,8 +203,6 @@ class RealPeers(ImageServer):
 
     def test_another_address_of_127_8(self):
         self.start(host="0.0.0.0")
-        if sys.platform == "darwin":
-            self.skipTest("only 127.0.0.1 is configured here")
         self.assertReadIt(self.path_reply(source_address=("127.0.0.9", 0)))
 
     def _family(self, bind, connect, v6only):
@@ -568,7 +565,6 @@ class LocalClients(ImageServer):
             f.write_bytes(PNG + sub.encode())
             self.assertReadIt(self.chat(str(f)), PNG + sub.encode())
 
-    @posix_only
     def test_file_url_forms(self):
         self.start()
         for source in (self.image.as_uri(), f"file:{self.image.parent}/a%20b.png",
@@ -588,7 +584,6 @@ class LocalClients(ImageServer):
         self.vision.got.clear()
         self.assertRefused(self.chat("file://sub/x.png", {"Via": "1.1 proxy"}), "--image-dir")
 
-    @posix_only
     def test_a_percent_in_a_file_url(self):
         # decoded as a URL when that names a file, else literal: a client that joined "file://" and a path means it so
         self.start()
@@ -871,8 +866,6 @@ class Rebinding(unittest.TestCase):
         self.assertEqual(web.requests, [("/a.png", f"images.example:{web.port}", "local-server")])
 
     def test_real_sockets_reach_only_the_checked_address(self):
-        if sys.platform == "darwin":
-            self.skipTest("only 127.0.0.1 is configured here")
         with Web("127.0.0.3") as checked:
             fake = resolver(["127.0.0.3"], ["127.0.0.1"])
             with mock.patch.object(image_source.socket, "getaddrinfo", fake), \
@@ -1002,7 +995,6 @@ class Redirects(unittest.TestCase):
                 load_image(f"http://127.0.0.1:{httpd.server_address[1]}/", allowed)
 
 
-@posix_only
 class AllowedDirs(unittest.TestCase):
     def setUp(self):
         base = Path(tempfile.mkdtemp(prefix="image-dirs-test-"))
@@ -1160,24 +1152,6 @@ class AllowedDirs(unittest.TestCase):
                     continue
                 self.assertEqual(data, PNG)                      # inside: a spelling of the allowed file
 
-    def test_the_fallback_open_without_dir_fds(self):
-        # the portable path Windows takes
-        with mock.patch.object(os, "supports_dir_fd", set()):
-            self.assertEqual(load_image(str(self.root / "a.png"), self.allowed), PNG)
-            (self.root / "file.png").write_bytes(PNG)
-            real_realpath = os.path.realpath
-            done = []
-
-            def swapping(p, *a, **kw):
-                out = real_realpath(p, *a, **kw)
-                if str(p).endswith("file.png") and not done:
-                    done.append(1)
-                    (self.root / "file.png").unlink()
-                    (self.root / "file.png").symlink_to(self.outside / "secret")
-                return out
-            with mock.patch.object(os.path, "realpath", swapping):
-                self.refused(str(self.root / "file.png"))
-
     def test_oversize(self):
         f = self.root / "big.png"
         with mock.patch.object(image_source, "IMAGE_MAX_BYTES", len(PNG) - 1):
@@ -1201,7 +1175,6 @@ class AllowedDirs(unittest.TestCase):
         self.assertLessEqual(len(os.listdir("/proc/self/fd")), before + 2)
 
 
-@posix_only
 class LocalBounds(unittest.TestCase):
     """The size cap and the deadline hold for a local client too."""
 
@@ -1557,50 +1530,17 @@ class DriveLikeSources(unittest.TestCase):
             load_image("c://no/such/file.png", LOCAL)
 
 
-class WindowsForms(unittest.TestCase):
-    """Parsed without touching a file, so they run anywhere."""
-
-    def test_refused(self):
-        for path in ("\\\\host\\share\\a.png", "//host/share/a.png", "\\\\.\\PhysicalDrive0", "\\\\?\\C:\\a.png",
-                     "\\??\\C:\\a.png", "\\\\.\\C:\\a.png", "\\/host\\share", "\\Windows\\win.ini", "/etc/passwd", "C:a.png",
-                     "C:", "a.png", "CON", "C:\\img\\CON", "C:\\img\\con.png", "C:\\img\\NUL", "C:\\img\\nul.tar.gz",
-                     "C:\\img\\AUX.jpg", "C:\\img\\PRN", "C:\\img\\COM1", "C:\\img\\com9.png", "C:\\img\\LPT1.png",
-                     "C:\\img\\COM\u00b9", "C:\\img\\CONIN$", "C:\\img\\CONOUT$", "C:\\img\\a.png:stream",
-                     "C:\\img\\a.png::$DATA", "C:\\img\\a.png:stream:$DATA", "C:\\img\\d:x\\a.png", "C:\\img\\a.png.",
-                     "C:\\img\\a.png ", "C:\\img\\a.png...", "C:\\img\\dir \\a.png", "C:\\img\\a*.png", "C:\\img\\a?.png",
-                     "C:\\img\\a\x01.png", "1:\\img\\a.png", "C:\\img\\NUL .png"):
-            self.assertTrue(windows_path_refused(path), path)
-
-    def test_accepted(self):
-        for path in ("C:\\img\\a.png", "c:/img/a.png", "D:\\img\\sub dir\\a b.png", "C:\\img\\console.png",
-                     "C:\\img\\nullable.png", "C:\\img\\COM10.png", "C:\\img\\..\\img\\a.png"):
-            self.assertFalse(windows_path_refused(path), path)
+class FileUrls(unittest.TestCase):
+    """Parsed without touching a file."""
 
     def test_file_urls(self):
-        for url, path in (("file:///C:/img/a.png", "C:/img/a.png"), ("file://C:/img/a.png", "C:/img/a.png"),
-                          ("file://C:\\img\\a.png", "C:\\img\\a.png"), ("file:///C:/a%20b.png", "C:/a b.png"),
-                          ("file://localhost/C:/a.png", "C:/a.png"), ("file:/C:/a.png", "C:/a.png")):
-            self.assertEqual(file_url_path(url, windows=True), path, url)
-        for url in ("file://host/share/a.png", "file://1.2.3.4/a.png"):
-            with self.assertRaisesRegex(ValueError, "another host"):
-                file_url_path(url, windows=True)
-
-    def test_posix_file_urls(self):
         for url, path in (("file:///tmp/a.png", "/tmp/a.png"), ("file:/tmp/a.png", "/tmp/a.png"),
                           ("file://localhost/tmp/a.png", "/tmp/a.png"), ("file:///tmp/a%20b.png", "/tmp/a b.png"),
                           ("file:///tmp/100%.png", "/tmp/100%.png")):
-            self.assertEqual(file_url_path(url, windows=False), path, url)
+            self.assertEqual(file_url_path(url), path, url)
         for url in ("file://host/a.png", "file://C:/a.png"):
             with self.assertRaises(ValueError):
-                file_url_path(url, windows=False)
-
-    def test_a_windows_form_never_reaches_the_read(self):
-        allowed = remote(dirs=(tempfile.gettempdir(),))
-        with mock.patch.object(os.path, "isabs", return_value=True), \
-                mock.patch.object(image_source, "_open_under", side_effect=AssertionError("opened")):
-            for path in ("\\\\host\\share\\a.png", "C:\\img\\a.png:stream", "C:\\img\\CON"):
-                with self.assertRaisesRegex(ImageRefused, POLICY):
-                    image_source._read_allowed_file(path, allowed, windows=True)
+                file_url_path(url)
 
 
 class Leaks(ImageServer):
@@ -1743,7 +1683,6 @@ class Leaks(ImageServer):
                 self.assertNotIn("\u2028", text)
                 self.assertIn("peer='203.0.113.9'", text)
 
-    @posix_only
     def test_a_local_error_is_escaped_too(self):
         out = io.StringIO()
         self.start(peer=(("127.0.0.1", 1),))
@@ -1802,7 +1741,6 @@ class Options(unittest.TestCase):
             with self.subTest(words=words), self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
                 self.parse(*words)
 
-    @posix_only
     def test_config_keys(self):
         with tempfile.TemporaryDirectory() as d:
             cfg = Path(d, "c.json")

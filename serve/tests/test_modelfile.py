@@ -213,15 +213,6 @@ class Vision(Tmp):
         self.assertEqual(v["model"], path)                  # the sidecar reads vision/mmproj in place
         self.assertEqual(list((self.dir / "cache").glob("*/*")), [])
 
-    def test_sidecar_takes_the_engine_bins_suffix(self):
-        path = self.build(vision=True)
-        exe = self.engine_bin.with_name("granite.exe")
-        exe.write_text("")
-        side = self.engine_bin.parent / "granite-vision.exe"
-        side.write_text("")
-        v = modelfile.model_config(modelfile.ModelSpec(path, vision="cpu"), str(exe))["vision"]
-        self.assertEqual(v["vision_bin"], str(side.resolve()))
-
     def test_off_by_default(self):
         path = self.build(vision=True)
         (self.engine_bin.parent / "granite-vision").write_text("")

@@ -16,12 +16,12 @@ from serve.engine.process import ProcessEngine
 
 LINE = "auto flags: peer-exclusive off, resident 51.2 GB, pool-affinity all, pool-workers 15"
 
-# Writes raw bytes with CRLF, as a Windows child does. A file next to the script holds the line to print before READY.
+# A file next to the script holds the line to print before READY.
 FAKE = r'''
 import sys
 from pathlib import Path
 def say(text):
-    sys.stdout.buffer.write(text.encode() + b"\r\n")
+    sys.stdout.buffer.write(text.encode() + b"\n")
     sys.stdout.buffer.flush()
 auto = Path(__file__).with_name("auto.txt")
 say("INFO engine=fake")

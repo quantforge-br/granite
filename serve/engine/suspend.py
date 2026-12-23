@@ -8,7 +8,6 @@ this on Linux only; elsewhere `available()` is false and the server unloads inst
 from __future__ import annotations
 
 import ctypes
-import sys
 import threading
 
 _lock = threading.Lock()
@@ -23,8 +22,6 @@ def _driver():
         if _tried:
             return _cu
         _tried = True
-        if not sys.platform.startswith("linux"):
-            return None
         try:
             cu = ctypes.CDLL("libcuda.so.1")
             for name in ("cuCheckpointProcessLock", "cuCheckpointProcessCheckpoint", "cuCheckpointProcessRestore",

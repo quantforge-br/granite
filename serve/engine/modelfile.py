@@ -111,7 +111,7 @@ def vision_config(path: str, engine_bin: str) -> dict:
     """The vision sidecar's config, which names the model file (the sidecar opens `vision/mmproj` inside it);
     ValueError when the sidecar is missing."""
     engine = Path(engine_bin).resolve()
-    side = engine.parent / (VISION_EXE + engine.suffix)   # with the engine's suffix: granite-vision.exe on Windows
+    side = engine.parent / VISION_EXE
     if not side.is_file():
         raise ValueError(f"{side} not found (build the vision sidecar), or drop --vision")
     return {"vision_bin": str(side), "model": os.path.abspath(path)}

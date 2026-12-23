@@ -1,5 +1,4 @@
 """Real pipe/process protocol regression for a native ERR that leaves its process alive."""
-import os
 from pathlib import Path
 import sys
 import tempfile
@@ -39,11 +38,7 @@ class FatalRecovery(unittest.TestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
         self.root=Path(self.tmp.name);py=self.root/'native.py'
-        if os.name=='nt':   # no shebangs on Windows: a .cmd runs the same fake engine
-            py.write_text(FAKE);self.script=self.root/'native.cmd'
-            self.script.write_text(f'@"{sys.executable}" "{py}" %*\r\n')
-        else:
-            self.script=py;py.write_text('#!'+sys.executable+'\n'+FAKE);py.chmod(0o700)
+        self.script=py;py.write_text('#!'+sys.executable+'\n'+FAKE);py.chmod(0o700)
     def engine(self,mode='fatal'):
         e=ProcessEngine(str(self.script),['--state',str(self.root/'state'),'--mode',mode])
         self.addCleanup(e.close);return e

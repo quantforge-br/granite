@@ -46,7 +46,7 @@ class Server:
         cmd = [sys.executable, "-m", "serve.server", "--engine-bin", engine, "--model", model, "--host", "127.0.0.1",
                "--port", str(self.port), "--grammar", *(extra if "--parallel" in extra else ["--parallel", "4", *extra])]
         self.proc = subprocess.Popen(cmd, cwd=ROOT, stdout=self.log, stderr=subprocess.STDOUT,
-                                     **({"start_new_session": True} if os.name == "posix" else {}))
+                                     start_new_session=True)
         self.base = f"http://127.0.0.1:{self.port}"
 
     def wait_ready(self, timeout=900):
@@ -73,18 +73,11 @@ class Server:
     def stop(self):
         if not self.alive():
             return
-        posix = os.name == "posix"
-        if posix:
-            os.killpg(self.proc.pid, signal.SIGINT)
-        else:
-            self.proc.terminate()
+        os.killpg(self.proc.pid, signal.SIGINT)
         try:
             self.proc.wait(60)
         except subprocess.TimeoutExpired:
-            if posix:
-                os.killpg(self.proc.pid, signal.SIGTERM)
-            else:
-                self.proc.kill()
+            os.killpg(self.proc.pid, signal.SIGTERM)
             self.proc.wait(30)
 
 

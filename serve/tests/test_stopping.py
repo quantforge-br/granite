@@ -1,6 +1,5 @@
 """Once shutdown has begun, a request still in flight does not start the engine again."""
 import json
-import os
 import signal
 import socket
 import subprocess
@@ -57,7 +56,6 @@ class Stopping(unittest.TestCase):
             self.assertEqual(caught.exception.code, 503)
         self.assertEqual(self.engine.starts, 1)
 
-    @unittest.skipIf(os.name == "nt", "signals between processes")
     def test_a_second_term_does_not_cut_the_stop_short(self):
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))

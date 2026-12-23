@@ -38,7 +38,7 @@ _decodes = threading.Semaphore(4)               # reads run outside the request 
 
 
 def _unlink_quietly(path: Path) -> None:
-    """Drop a scratch file; on Windows the encoder can still hold it open, and a request must not fail for that."""
+    """Drop a scratch file; a request must not fail when it cannot be removed."""
     try:
         path.unlink(missing_ok=True)
     except OSError:

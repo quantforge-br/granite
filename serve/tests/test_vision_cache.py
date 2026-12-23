@@ -79,9 +79,8 @@ class VisionCache(unittest.TestCase):
         combined, counts = v.encode(blobs(names))
         return combined.read_bytes() == SVE * len(names) and counts == [7] * len(names)
 
-    def test_a_scratch_file_the_encoder_still_holds_does_not_fail_the_request(self):
-        # Windows refuses the unlink while the encoder has the image open (WinError 32): the file is scratch, so the
-        # request carries on instead of dying as a dropped connection
+    def test_a_scratch_file_that_cannot_be_removed_does_not_fail_the_request(self):
+        # the file is scratch: the request carries on instead of dying as a dropped connection
         real_unlink = Path.unlink
 
         def held(self, missing_ok=False):
