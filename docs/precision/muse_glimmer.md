@@ -11,8 +11,8 @@ The model was trained with its inference arithmetic, and the engine runs that ar
 - A global layer keeps a position's keys and values as 4-bit cells in groups of 32.
 - A sliding layer keeps a ring of its last 2,048 positions in FP16.
 
-The key and value cache has that one form, so there is no lossy flag. The other pack, from a GGUF,
-has its own arithmetic: [GSQ-RCO IQ3_S](#gsq-rco-iq3_s).
+The key and value cache has that one form. The other pack, from a GGUF, has its own arithmetic:
+[GSQ-RCO IQ3_S](#gsq-rco-iq3_s).
 
 ## Two cards
 

@@ -309,7 +309,7 @@ void usage(const std::string& engine) {
         "output\n"
         "  -o md|json         a markdown table (default), or the full detail as JSON on stdout: per-repetition\n"
         "                     values, tokens, drafted, accepted, ms/window, verify ms by window width, GPU names,\n"
-        "                     driver, clocks, model, expert tiers, engine arguments, lossy flags\n"
+        "                     driver, clocks, model, expert tiers, engine arguments\n"
         "  --power-label W    the power limit to print, instead of the one read from the GPU\n"
         "  --logs DIR         keep the engine log, the draft log and the quality rows there\n"
         "  --no-windows       do not ask the engine for the per-window log (no window statistics)\n"
@@ -428,13 +428,13 @@ bool parse_args(int argc, char** argv, Options& o, std::string& err) {
         const char* bad = o.sel_decode || o.sel_prefill ? "-t / -p" : o.reps != 1 ? "-r" : o.quality ? "--quality"
                         : !o.spec.empty() ? "--spec" : !o.engine.empty() ? "--engine"
                         : !o.gpu.empty() ? "--gpu" : !o.power_label.empty() ? "--power-label" : o.seed ? "--seed" : o.no_windows ? "--no-windows"
-                        : o.format != "md" ? "-o" : nullptr;   // engine flags (--set, others) are refused in main, which can ask the engine
+                        : o.format != "md" ? "-o" : nullptr;   // engine flags (--set, others) are refused in main
         if (bad != nullptr) {
             err = std::string("--community runs the fixed preset: ") + bad + " would make the row incomparable";
             return false;
         }
         if (o.model.empty()) { err = "--community needs --model FILE"; return false; }
-        // an engine flag is refused first (in main, which asks the engine whether it is lossy): a run with one needs no submitter
+        // an engine flag is refused first (in main): a run with one needs no submitter
         if (o.passthrough.empty() && o.sets.empty() && !community_submitter_error(o, err).empty()) return false;
     }
     if (!o.community_file.empty() && !o.community) { err = "--community-file needs --community"; return false; }
@@ -772,20 +772,12 @@ int main(int argc, char** argv) {
     // no model name in it either.  A probe is not a measurement, so a row made this way is the same row.
     const std::string probe_gpu = gpu_value.empty() ? std::string("0") : gpu_value;
     if (o.community && (!o.passthrough.empty() || !o.sets.empty())) {
-        // any engine flag is refused; the engine's plan for them says which are lossy, so the refusal can name those
-        std::vector<std::string> extra = o.passthrough;
+        std::vector<std::string> extra = o.passthrough;   // any engine flag is refused
         for (const auto& kv : o.sets) {
             extra.push_back(kv.first);
             extra.push_back(kv.second);
         }
-        std::vector<std::string> plan_args = {"--model", fs::absolute(o.model).string(), "--gpu", probe_gpu};
-        merge_args(plan_args, extra);
-        std::string answer;
-        const std::string plan_log = granite::platform::temp_dir() + "/granite-bench-plan-" + std::to_string((long long) granite::platform::process_id());
-        (void) engine_plan(engine_bin, plan_args, plan_log, answer);
-        std::error_code rm_ec;
-        fs::remove(plan_log, rm_ec);
-        granite::log::error("granite-bench", "%s", granite::program::community_refusal(extra, answer).c_str());
+        granite::log::error("granite-bench", "%s", granite::program::community_refusal(extra).c_str());
         return 2;
     }
     if (o.community) {
@@ -928,7 +920,6 @@ int main(int argc, char** argv) {
     std::map<std::string, std::string> info;
     std::string peer_line;
     std::string engine_args_text;
-    std::string lossy;   // the engine's flags that change the model's output (its INFO lossy=), comma separated
     Quality quality;
 
     // ---- performance session
@@ -978,15 +969,6 @@ int main(int argc, char** argv) {
                 eng.stop();
                 granite::log::error("granite-bench", "%s", why.c_str());
                 return 2;
-            }
-        }
-        if (eng.info.count("lossy")) {
-            lossy = eng.info["lossy"];
-            if (o.community) {
-                eng.stop();
-                granite::log::error("granite-bench", "the engine runs with flags that change the model's output (%s). No row was written.",
-                                   lossy.c_str());
-                return 1;
             }
         }
         if (o.community) {
@@ -1129,7 +1111,6 @@ int main(int argc, char** argv) {
             if (!eng.start(engine_bin, qa, (fs::path(work) / "engine-quality.log").string(), quality.err)) {
                 granite::log::error("granite-bench", "%s", quality.err.c_str());
             } else {
-                if (eng.info.count("lossy")) lossy = eng.info["lossy"];
                 quality.load_s = secs(t0, Clock::now());
                 const auto t1 = Clock::now();
                 const int64_t first = (int64_t) (n_ctx / 2);
@@ -1232,7 +1213,7 @@ int main(int argc, char** argv) {
 
     std::string rep;
     if (o.format == "md" && do_perf) {
-        rep += fmt("granite-bench  build %s  power limit %s%s\n\n", GRANITE_BENCH_GIT, power.c_str(), lossy.empty() ? "" : "  LOSSY");
+        rep += fmt("granite-bench  build %s  power limit %s\n\n", GRANITE_BENCH_GIT, power.c_str());
         std::vector<std::array<std::string, 4>> cells;
         cells.push_back({"test", "t/s", "accept %", "draft len"});
         for (const Row& r : rows) {
@@ -1353,7 +1334,6 @@ int main(int argc, char** argv) {
             rep += fmt("same top-1 %.2f%%   mean |dlogp| of the base top-1 %.5f\n", quality.top1_pct, quality.dlogp);
         }
     }
-    if (o.format == "md" && !lossy.empty()) rep += "\nLOSSY: lossy flags were on, so these numbers don't compare with a run without them\n";
 
     if (o.format == "json") {
         JW j;
@@ -1385,10 +1365,6 @@ int main(int argc, char** argv) {
         j.end_obj();
         j.key("peer_tier"); j.str(peer_line);
         j.key("engine_args"); j.str(engine_args_text);
-        j.key("lossy");   // the flags that change the model's output; empty for a run of the model as it is
-        j.begin_arr();
-        for (const auto& f : split(lossy, ',')) j.str(f);
-        j.end_arr();
         j.key("summary");
         j.begin_arr();
         for (const Row& r : rows) {

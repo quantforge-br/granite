@@ -23,7 +23,6 @@ Active maintenance covers `qwen4exp` (GSQ-RCO IQ3_S and AutoRound W4G32), `mistr
 | Cards | one `sm_86` card (experts in RAM if needed), or two alike cards in TP2 ([GPUs](../configuration/gpus.md#two-cards)) | one `sm_86` card, or two alike cards in TP2 ([guide](qwen4exp.md#two-cards)); Q8_0 n-gram rows can span both cards and RAM | two alike cards in TP2, always ([guide](muse_glimmer.md#two-cards)) | two alike cards in TP2, always; `--expert-mode peer` (default) or `tp` ([guide](mistral5.md#two-cards)) |
 | Residual edits | no | packed (`residual_edit` section) | runtime `--edit` / `--edit-strength` | runtime `--edit` / `--edit-strength`, or a packed `residual_edit` section |
 | Parallel slots | yes, batched (not measured) | yes, one slot's window at a time (not measured) | no | no |
-| Lossy flags | none | none | none | none |
 | Prompt skip | no | no | no | no |
 | Idle sleep, wake | yes | no (the engine refuses `SLEEP`) | no (the engine refuses `SLEEP`) | no (the engine refuses `SLEEP`) |
 | `granite-bench --quality` | yes | yes, against the BF16 release ([precision](../precision/qwen4exp.md#against-the-bf16-release)) | no BF16 base; teacher-forced against exact reference arithmetic ([precision](../precision/muse_glimmer.md#validation)) | pending a BF16 reference ([precision](../precision/mistral5.md)) |

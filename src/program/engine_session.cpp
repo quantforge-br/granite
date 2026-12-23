@@ -255,13 +255,7 @@ std::string default_fixtures(const std::string& root, const std::string& built) 
     return built;
 }
 
-std::string community_refusal(const std::vector<std::string>& extra, const std::string& plan_answer) {
-    const std::vector<std::string> lossy = split(plan_field(plan_answer, "lossy"), ',');
-    if (!lossy.empty()) {
-        std::string list;
-        for (const auto& f : lossy) list += (list.empty() ? "" : ", ") + f;
-        return "--community runs the model as it is: " + list + (lossy.size() == 1 ? " is a lossy flag" : " are lossy flags");
-    }
+std::string community_refusal(const std::vector<std::string>& extra) {
     return "--community runs the fixed preset: " + (extra.empty() ? std::string("an engine flag") : extra[0]) +
            " would make the row incomparable";
 }

@@ -156,10 +156,6 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         if (const std::optional<int> code = check_image_flags(o, *adapter)) return code;
         if (const std::optional<int> code = adapter->finish_flags(o)) return code;
     }
-    if (!o.lossy.empty()) {
-        granite::log::warn("granite", "lossy flags enabled, these flags will affect the accuracy of the served model");
-        for (const auto& f : o.lossy) granite::log::warn("granite", "%s", f.effect.c_str());
-    }
     return std::nullopt;
 }
 

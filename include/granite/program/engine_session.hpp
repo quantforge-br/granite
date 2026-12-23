@@ -66,10 +66,8 @@ std::string fixture_vocab_refusal(int64_t max_id, int64_t n_vocab, const std::st
 std::string default_engine(const std::string& self, const std::string& built);
 /// The fixtures folder without --fixtures: `root`/data/bench (`root` the install's top) when there is one, else `built`.
 std::string default_fixtures(const std::string& root, const std::string& built);
-/// Why --community refuses the engine flags `extra` (FLAG [VALUE] words from the command line): the lossy ones by
-/// name when the engine's --gpu-plan answer for them (`plan_answer`) lists any, else the first word as a change to
-/// the preset.
-std::string community_refusal(const std::vector<std::string>& extra, const std::string& plan_answer);
+/// Why --community refuses the engine flags `extra` (FLAG [VALUE] words from the command line): the first changes the preset.
+std::string community_refusal(const std::vector<std::string>& extra);
 
 std::vector<std::string> split(const std::string& s, char sep);
 bool all_digits(const std::string& s);
