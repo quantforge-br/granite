@@ -186,6 +186,7 @@ class ProcessEngine:
     silence_s = ENGINE_SILENCE_S         # kept across restart()
     silent_note = None                   # why the server ended a silent engine
     last_err = None                      # an ERR that was the last stdout line
+    EXIT_WAIT_S = 5.0                    # how long the end of the output waits for the exit status before it is published
     slot_drafts = {}                     # batch slot -> (accepted, offered, time) of its last BDONE, counts None when absent
     batch = 0                            # --batch: the engine's batch slots (0: one request at a time)
     takes_text = True                    # generate() accepts a PromptText (sent as GENT when the engine can tokenize)
@@ -496,6 +497,11 @@ class ProcessEngine:
             self.ended = True                           # output closed: it is gone
             if line and line.startswith("ERR"):         # why it exited, when no request read it
                 self.last_err = line[4:].strip()
+        if not self.silent_note:                        # the output closes a moment before the exit status is there
+            try:
+                proc.wait(timeout=self.EXIT_WAIT_S)
+            except subprocess.TimeoutExpired:
+                pass
         lines.put(None)
         prompt_q.put(None)
         for q in slot_q:

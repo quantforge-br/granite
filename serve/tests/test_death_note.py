@@ -3,8 +3,12 @@ from __future__ import annotations
 
 import contextlib
 import io
+import queue
 import signal
+import subprocess
+import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -49,6 +53,23 @@ class DeathNote(unittest.TestCase):
         got = note("", None)
         self.assertNotIn("RAM", got)
         self.assertIn("no exit status", got)
+
+    def test_the_end_of_the_output_waits_for_the_exit_status(self):
+        code = ("import os, time\n"
+                "print('ERR verify batch: no answer', flush=True)\n"
+                "os.close(1)\n"
+                "time.sleep(0.3)\n"
+                "os._exit(1)\n")
+        with subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True) as proc:
+            fake = SimpleNamespace(silent_note=None, log_path=None, last_err=None, log=None, proc=proc, ended=False,
+                                   lines=queue.Queue(), prompt_q=queue.Queue(), slot_q=[queue.Queue()],
+                                   EXIT_WAIT_S=30.0, _format_exit_status=ProcessEngine._format_exit_status)
+            pump = threading.Thread(target=ProcessEngine._pump, args=(fake,), daemon=True)
+            pump.start()
+            self.assertIsNone(fake.slot_q[0].get(timeout=30))          # what a waiting request reads
+            got = ProcessEngine.death_note(fake)
+            pump.join(30)
+        self.assertEqual(got, "the engine exited (code 1) after it reported: verify batch: no answer")
 
     def test_multiline_stall_report_is_preserved(self):
         log = (
