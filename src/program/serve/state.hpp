@@ -262,11 +262,6 @@ public:
         // client's next turn renders the history again without this reply's thinking, so it matches the slot's
         // tokens only up to there - the slot's K/V up to it plus this state continue from it
         std::vector<ConvCheckpoint> checks;
-        // a prompt read that gave way to a waiting request (BYIELD): `ids` is the part read so far, and the same
-        // request continues from it (the read goes on with the same chunks; `from0`: it had started at token 0;
-        // `chunk`: the chunk of a read beside decoding slots, whose rest is read beside them in it, else 0)
-        bool partial = false, partial_from0 = false;
-        int64_t partial_chunk = 0;
         // the request's grammar (the batch windows' form of the solo loop's `gguard`): the window's kept picks are
         // scanned, the first refused one is resampled under the mask, and the segment ends there
         std::unique_ptr<granite::program::grammar::Guard> guard;

@@ -7,9 +7,6 @@
 namespace granite::program::serve {
 
 Flow Request::read_prompt() {
-    yielded_at = -1;   // BYIELD: the read stopped here and its slot holds it
-    yielded_slot = -1;
-
     req_sp.greedy = req_temperature <= 0.0f;
     req_sp.temperature = req_temperature;
     req_sp.top_p = req_top_p;
@@ -48,7 +45,7 @@ Flow Request::read_prompt() {
     // the retention policy pins (conv_cache.hpp), so the next new chat reads only what comes after it.  Only
     // for a system prompt of --prompt-cache-root tokens or more: a small one is cheaper to read again than the
     // extra part costs.
-    root_at = runtime_.o.prompt_cache > 0 && (read_from == 0 || resumed_from0)
+    root_at = runtime_.o.prompt_cache > 0 && read_from == 0
                   ? root_boundary(ids, turn_at, runtime_.o.turn_token, runtime_.o.reply_role_token, runtime_.o.prompt_cache_root)
                   : -1;
     // A prompt with pictures also stops right after the last picture's rows before the new turn: another question

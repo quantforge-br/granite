@@ -54,7 +54,6 @@ Flow Request::complete() {
         std::printf("ERR %s\n", msg.c_str());
     }
     runtime_.stats_tick(true);   // the request's last counts, ahead of its end
-    if (!ram_out && yielded_at >= 0) std::printf("YIELDED %d %lld\n", yielded_slot, (long long) yielded_at);
     if (!ram_out) std::printf("DONE %lld %lld %.1f %.1f %s %lld %lld %lld %lld %lld %lld %lld %.1f %lld %lld %lld\n",
                 (long long) produced_n,
                 (long long) n, prompt_ms, decode_ms, finish, (long long) draft_accepted, (long long) draft_offered,
@@ -103,15 +102,13 @@ Flow Request::complete() {
         runtime_.admit_slot = -1;
     }
     if (solo_req) {   // the conversation stays in the slot it ran in
-        if (yielded_at < 0) {   // (a read that gave way was parked in the slot already)
-            BSlot& sb = runtime_.bs[(size_t) slot_b];
-            sb = BSlot{};
-            sb.ids = runtime_.live;
-            sb.cvec = runtime_.cvec_cached;
-            sb.imgs = runtime_.live_imgs;
-            sb.cached = runtime_.live_ok && runtime_.o.prompt_cache > 0;
-            if (sb.cached) sb.checks = std::move(runtime_.checks);
-        }
+        BSlot& sb = runtime_.bs[(size_t) slot_b];
+        sb = BSlot{};
+        sb.ids = runtime_.live;
+        sb.cvec = runtime_.cvec_cached;
+        sb.imgs = runtime_.live_imgs;
+        sb.cached = runtime_.live_ok && runtime_.o.prompt_cache > 0;
+        if (sb.cached) sb.checks = std::move(runtime_.checks);
     }
     if (in_slot) {   // the solo session and its bookkeeping again
         if (!slot_leave()) {

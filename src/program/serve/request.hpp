@@ -63,13 +63,8 @@ protected:
     bool solo_req{};
     using SoloBook = Runtime::SoloBook;
     SoloBook solo_book{};
-    bool own_partial{};
-    bool own_partial_from0{};
-    int64_t own_partial_chunk{};
     int64_t resume{};
     bool from_live{};
-    bool resumed_from0{};
-    int64_t resumed_chunk{};
     int own_slot{};
     granite::core::ConversationCache::Match parked{};
     std::optional<granite::core::SavedConversation> incoming{};
@@ -106,8 +101,6 @@ protected:
     char read_txt[64]{};
     /// DONE's tier fields.
     struct DoneCounts { int64_t hits = 0, lookups = 0, ram_blobs = 0, file_blobs = 0; double file_mb = 0; int64_t offloaded = 0; };
-    int64_t yielded_at{};
-    int yielded_slot{};
     int64_t turn_at{};
     int64_t root_at{};
     int64_t media_at{};

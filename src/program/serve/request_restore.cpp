@@ -73,9 +73,6 @@ Flow Request::restore() {
         runtime_.stats_tick(true);
     }
 
-    own_partial = false;
-    own_partial_from0 = false;   // the slot holds a read that gave way (BYIELD)
-    own_partial_chunk = 0;
     if (in_slot) {
         solo_book = {std::move(runtime_.live), std::move(runtime_.live_imgs), runtime_.live_ok, runtime_.cvec_cached, std::move(runtime_.checks)};
         BSlot& sb = runtime_.bs[(size_t) slot_b];
@@ -89,12 +86,8 @@ Flow Request::restore() {
             runtime_.live_imgs = sb.imgs;
             runtime_.live_ok = runtime_.o.prompt_cache > 0;
             runtime_.checks = std::move(sb.checks);
-            own_partial = sb.partial;
-            own_partial_from0 = sb.partial_from0;
-            own_partial_chunk = sb.partial_chunk;
         }
         sb.cached = false;
-        sb.partial = false;
         sb.checks.clear();
         if (const Flow flow = slot_bind(); flow != Flow::proceed) return flow;
     }
@@ -123,8 +116,6 @@ Flow Request::restore() {
                 from_live = false;
             }
     }
-    resumed_from0 = false;   // a prompt read parked in a slot (BYIELD) that had started at token 0
-    resumed_chunk = 0;    // its chunk, if it was read beside decoding slots: its first part's plan
     parked = runtime_.conversations->best(ids32, runtime_.req_imgs, want_cvec);
 
     in_tokens = parked.tokens;   // where the incoming image continues: the RAM tier's match or the disk's
@@ -212,11 +203,6 @@ Flow Request::restore() {
                 in_live = again.live;
             }
         }
-    }
-    // a read that gave way in this slot, the same request again: on with it as if it had not stopped
-    if (own_partial && from_live && !incoming) {
-        resumed_from0 = own_partial_from0;
-        resumed_chunk = own_partial_chunk;
     }
     // Preserve the outgoing branch before any checkpoint rewind, reset,
     // or incoming restore overwrites the positional state it requires.
