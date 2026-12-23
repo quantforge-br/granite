@@ -264,6 +264,8 @@ rotary positions to the attention and sparse indexer. The n-gram history keeps p
 | Window at `--spec 8`: conversation, structured, prose (ms) | 6.91, 8.51, 6.45 | 6.49, 8.16, 6.15 |
 | Tokens a window at `--spec 8` | 2.95, 7.52, 2.16 | 2.60, 7.17, 2.08 |
 
-A window is 4% to 6% shorter with W4G32 and a prompt reads 13% faster. The packs write different texts, and on these
-three W4G32's drafts were accepted less often, which takes the shorter window back in the conversation. With W4G32 a cold
-prompt of 500,000 tokens reads at 10,700 tok/s with `--max-context 524288`.
+A window is 4% to 6% shorter with W4G32 and a prompt reads 13% faster. The packs write different texts, so three fixtures
+do not compare their acceptance. Over 569 paired prompts sampled at temperature 1, thinking off and on and up to 96k tokens
+of context, W4G32 kept as many drafts: 2.76 tokens a window against 2.75, a mean paired change of +0.7% (95% interval −0.4%
+to +1.9%), and decoded at 414 against 395 tok/s. With W4G32 a cold prompt of 500,000 tokens reads at 10,700 tok/s with
+`--max-context 524288`.
