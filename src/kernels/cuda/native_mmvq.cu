@@ -1650,28 +1650,6 @@ bool g_mmvq_mma = false;
 // the fewest columns that take it (one more where the projection narrows its input)
 int g_mmvq_mma_min_t = 4;
 std::atomic<long> g_mmvq_mma_launches{0};
-// The current device's SM count if it runs native_iq4_xs_mma_kernel (int8 MMA, with
-// device code for it in this build), else 0; per device
-int mmvq_mma_sms() {
-    static int known[64] = {};   // 0 unknown, -1 no, else the SM count
-    int dev = 0;
-    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
-        (void) cudaGetLastError();
-        return 0;
-    }
-    if (known[dev] == 0) {
-        int major = 0, sms = 0;
-        cudaFuncAttributes f1{}, f2{};
-        const bool q = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-                       cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
-                       cudaFuncGetAttributes(&f1, native_iq4_xs_mma_kernel<1>) == cudaSuccess &&
-                       cudaFuncGetAttributes(&f2, native_iq4_xs_mma_kernel<2>) == cudaSuccess;
-        if (!q) (void) cudaGetLastError();
-        known[dev] = q && major >= 8 && f1.ptxVersion >= 80 && f2.ptxVersion >= 80 && sms > 0
-                         ? sms : -1;
-    }
-    return known[dev] > 0 ? known[dev] : 0;
-}
 // 32 rows per block while that still gives every SM a block, else 16
 void launch_iq4_xs_mma(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, int sms,
                        cudaStream_t s) {
@@ -1846,6 +1824,29 @@ __global__ void __launch_bounds__(256) native_q80_mma_seg_kernel(const Q80Block*
                                                                  int ncols) {
     const SegPick p = seg_pick(a);
     q80_mma_body(w + std::size_t(p.row0) * (n_in / 32), p.x, p.y, p.y2, n_in, p.n_out, p.ld, ncols, p.bx);
+}
+
+// The current device's SM count if it runs the tensor-core kernels (int8 MMA, with device code for them in this build),
+// else 0; per device
+int mmvq_mma_sms() {
+    static int known[64] = {};   // 0 unknown, -1 no, else the SM count
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        (void) cudaGetLastError();
+        return 0;
+    }
+    if (known[dev] == 0) {
+        int major = 0, sms = 0;
+        cudaFuncAttributes f1{}, f2{};
+        const bool q = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                       cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev) == cudaSuccess &&
+                       cudaFuncGetAttributes(&f1, native_q80_mma_kernel) == cudaSuccess &&
+                       cudaFuncGetAttributes(&f2, native_q80_mma_seg_kernel) == cudaSuccess;
+        if (!q) (void) cudaGetLastError();
+        known[dev] = q && major >= 8 && f1.ptxVersion >= 80 && f2.ptxVersion >= 80 && sms > 0
+                         ? sms : -1;
+    }
+    return known[dev] > 0 ? known[dev] : 0;
 }
 
 // The slots are 16-byte copies: rows of a multiple of 8 blocks, and weights and activations 16-byte aligned.
