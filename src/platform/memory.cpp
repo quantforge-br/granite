@@ -499,6 +499,7 @@ BelowFloorClock g_below;            // how long the reading has been below the f
 // Judges the reading `avail` against the floor: sets the level, counts a drop below the floor, logs a change.
 void guard_judge(uint64_t avail) {
     std::lock_guard<std::mutex> judge(g_judge_mu);
+    if (g_guard_paused.load()) return;   // paused while this reading was taken
     const uint64_t floor = g_guard_floor.load();
     // the stall reading only matters below the floor
     const MemoryStalls stalls = ram_below_floor(avail, floor) ? memory_stalls() : MemoryStalls{};
@@ -622,6 +623,7 @@ uint64_t ram_guard_drops() { return g_guard_drops.load(); }
 
 void ram_guard_pause(bool paused) {
     if (paused) {
+        std::lock_guard<std::mutex> judge(g_judge_mu);   // waits for the judgement under way
         g_guard_paused = true;
         return;
     }
