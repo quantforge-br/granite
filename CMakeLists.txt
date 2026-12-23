@@ -92,7 +92,7 @@ add_library(inkling2_kernels STATIC src/models/inkling2/kernels/ops.cu src/model
   src/models/inkling2/kernels/iq_dense.cu)
 target_include_directories(inkling2_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(inkling2_kernels PUBLIC ${_gpu_runtime_target})
-add_library(model_inkling2 STATIC src/models/inkling2/adapter.cpp src/models/inkling2/pretok_inkling2.cpp
+add_library(model_inkling2 STATIC src/models/inkling2/adapter.cpp
   src/models/inkling2/pack.cpp src/models/inkling2/model.cpp src/models/inkling2/session.cpp src/models/inkling2/walk.cpp
   src/models/inkling2/prompt.cpp src/models/inkling2/vision.cpp src/models/inkling2/vision_encoder.cpp
   src/models/inkling2/dspark.cpp src/models/inkling2/dflash2.cpp src/models/inkling2/drafter.cpp
@@ -125,12 +125,12 @@ if(BUILD_TESTING)
   target_include_directories(inkling2_prompt_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(inkling2_prompt_parity PRIVATE inkling2_kernels kernels_legacy_gguf mmq ggml_quants ${_gpu_runtime_target})
   granite_gpu_test(NAME inkling2_prompt_parity COMMAND inkling2_prompt_parity)
-  add_executable(inkling2_pretok_test src/models/inkling2/pretok_test.cpp src/models/inkling2/pretok_inkling2.cpp)
+  add_executable(inkling2_pretok_test src/models/inkling2/pretok_test.cpp)
   target_include_directories(inkling2_pretok_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
   target_link_libraries(inkling2_pretok_test PRIVATE tokenizer)
   granite_cpu_test(NAME inkling2_pretok_test COMMAND inkling2_pretok_test)
   # the 337 entries only ignore_merges reaches, against the official tokenizer (skipped without the pack)
-  add_executable(inkling2_tokenizer_test src/models/inkling2/tokenizer_test.cpp src/models/inkling2/pretok_inkling2.cpp)
+  add_executable(inkling2_tokenizer_test src/models/inkling2/tokenizer_test.cpp)
   target_include_directories(inkling2_tokenizer_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
   target_link_libraries(inkling2_tokenizer_test PRIVATE tokenizer core)
   granite_cpu_test(NAME inkling2_tokenizer_test COMMAND inkling2_tokenizer_test
