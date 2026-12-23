@@ -27,7 +27,10 @@ def load(path: str) -> dict[tuple[int, int], tuple[float, int]]:
     rows = {}
     for line in open(path):
         conv, pos, kl, _, same = line.split("\t")
-        rows[int(conv), int(pos)] = (float(kl), int(same))
+        key = int(conv), int(pos)
+        if key in rows:
+            raise ValueError(f"{path}: row {key} twice")
+        rows[key] = (float(kl), int(same))
     return rows
 
 

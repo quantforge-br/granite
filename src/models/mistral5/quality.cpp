@@ -52,7 +52,8 @@ struct Reference {
         auto at = [&](const char* name, const char* type, size_t width, int64_t& n) -> const void* {
             const core::Json* t = j.get(name);
             const core::Json *d = t ? t->get("dtype") : nullptr, *o = t ? t->get("data_offsets") : nullptr;
-            if (!d || d->s != type || !o || o->items.size() != 2 || o->items[1].u64() > file.size() - base || o->items[0].u64() > o->items[1].u64())
+            if (!d || d->s != type || !o || o->items.size() != 2 || o->items[1].u64() > file.size() - base || o->items[0].u64() > o->items[1].u64() ||
+                (o->items[1].u64() - o->items[0].u64()) % width)
                 die(path + ": no " + name + " of type " + type);
             n = (int64_t) ((o->items[1].u64() - o->items[0].u64()) / width);
             return p + base + o->items[0].u64();
@@ -64,8 +65,14 @@ struct Reference {
         ids = (const int32_t*) at("topk_ids", "I32", 4, n_ids);
         lp = (const float*) at("topk_lp", "F32", 4, n_lp);
         left = (const float*) at("leftover", "F32", 4, n_left);
-        if (--n_conv < 1 || n_row != n_tokens + 1 || n_ids != n_lp || n_left != n_tokens || conv[n_conv] != n_tokens || row[n_tokens] != n_ids)
-            die(path + ": the arrays' sizes disagree");
+        if (--n_conv < 1 || n_row != n_tokens + 1 || n_ids != n_lp || n_left != n_tokens || conv[0] || conv[n_conv] != n_tokens ||
+            row[0] || row[n_tokens] != n_ids || !std::is_sorted(conv, conv + n_conv + 1) || !std::is_sorted(row, row + n_tokens + 1))
+            die(path + ": the arrays disagree");
+    }
+    /// Every token below the vocabulary's size.
+    void check(int n_vocab) const {
+        auto inside = [n_vocab](int32_t t) { return t >= 0 && t < n_vocab; };
+        if (!std::all_of(tokens, tokens + n_tokens, inside) || !std::all_of(ids, ids + row[n_tokens], inside)) die("the reference holds tokens outside the vocabulary");
     }
     bool stored(int64_t i) const { return row[i + 1] > row[i]; }
 };
@@ -166,6 +173,8 @@ int main(int argc, char** argv) {
         for (int64_t i = ref.conv[c]; i < ref.conv[c + 1] - 1; ++i) total += ref.stored(i);
     }
 
+    if (!total) die("the reference stores no row of these conversations");
+
     if (cudaSetDevice(gpu[0])) die("no such card");
     model::LoadRequest req;
     req.paths = {argv[1]};
@@ -182,6 +191,7 @@ int main(int argc, char** argv) {
     need(model.plan(req, reads, sessions));
     if (!core::place_start(loader, reads, err)) die(err);
     need(model.attach(req, sessions));
+    ref.check((int) model.desc().n_vocab);
     model::ModelSession& session = *sessions[0];
 
     std::vector<Row> rows(total);

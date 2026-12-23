@@ -1,6 +1,8 @@
+import tempfile
 import unittest
+from pathlib import Path
 
-from quality_rows import table
+from quality_rows import load, table
 
 IDS = ["chat-0", "chat-1", "code-0"]
 BASE = {(0, 1): (0.10, 1), (0, 2): (0.30, 0), (1, 1): (0.20, 1), (2, 1): (0.40, 1)}
@@ -20,6 +22,13 @@ class QualityRows(unittest.TestCase):
     def test_different_rows_are_refused(self):
         with self.assertRaisesRegex(ValueError, "different rows"):
             table(IDS, BASE, {k: v for k, v in BASE.items() if k != (2, 1)})
+
+    def test_a_row_twice_is_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "rows.tsv"
+            path.write_text("0\t1\t0.1\t2.0\t1\n" * 2)
+            with self.assertRaisesRegex(ValueError, "twice"):
+                load(str(path))
 
 
 if __name__ == "__main__":
