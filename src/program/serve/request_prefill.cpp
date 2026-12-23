@@ -10,11 +10,6 @@ Flow Request::read_prompt() {
     yielded_at = -1;   // BYIELD: the read stopped here and its slot holds it
     yielded_slot = -1;
 
-    if (!prompt_begin()) {
-        std::printf("ERR an adaptive refill failed\n");
-        return Flow::error;
-    }
-
     req_sp.greedy = req_temperature <= 0.0f;
     req_sp.temperature = req_temperature;
     req_sp.top_p = req_top_p;
@@ -69,7 +64,6 @@ Flow Request::read_prompt() {
         // at a picture's edge
         if (end > std::max(resume, root_at) && end < last) media_at = end;
     }
-    limit_parts();
     at = read_from;
     // the first window carries the last prompt token: the first generated token is sampled from it, and the draft
     // layer takes its rows like any accepted window.  A text tail short enough rides in that window too, one pass
@@ -78,7 +72,6 @@ Flow Request::read_prompt() {
     const auto text_from = [&](int64_t from) {
         return std::none_of(runtime_.req_imgs.begin(), runtime_.req_imgs.end(), [&](const ImgKey& k) { return k.start >= from; });
     };
-    prompt_parts_begin();
     for (const int64_t to : {root_at, media_at, turn_at, n - 1}) {
         if (to <= at) continue;
         if (to == n - 1 && first_window_at(n, at, tail_rows(), text_from(at)) == at) {
@@ -89,7 +82,6 @@ Flow Request::read_prompt() {
         if (flow == Flow::quit) break;   // stopped while reading: the rest of the request runs, and ends as cancelled
         if (flow != Flow::proceed) return flow;
     }
-    if (const Flow flow = prompt_end(); flow != Flow::proceed) return flow;
     prompt_ms = std::chrono::duration<double, std::milli>(Clock::now() - r0).count();
     std::printf("REUSED %lld\n", (long long) resume);   // the prompt is read; the first window comes next
     std::fflush(stdout);

@@ -1,4 +1,4 @@
-// src/program/serve/request_base.hpp - one request's state and the phases every model shares.
+// src/program/serve/request.hpp - one request's state and the phases every model shares.
 #pragma once
 
 #include "state.hpp"
@@ -138,15 +138,8 @@ protected:
     virtual Flow decode() = 0;
     Flow complete();
     template <class B> Flow decode_loop(B& b);
-    virtual bool parse_begin() { return true; }
-    virtual float default_relax() const { return 0.0f; }
     // ---- the end of a request
-    virtual Flow complete_begin() { return Flow::proceed; }
     virtual DoneCounts done_counts() { return {}; }
-    virtual bool tiers_settle() { return true; }
-    virtual bool admit_draft() { return true; }
-    virtual void slot_state_back(int) {}
-    virtual bool slot_draft_keep(int) { return true; }
     virtual void slot_set_sampling(int) {}
     virtual void slot_init(BSlot&) {}
     virtual bool slot_leave() { return true; }
@@ -161,36 +154,19 @@ protected:
     /// The decode's expert cache line; the server's Experts panel shows the same counts from DONE.
     void report_expert_counts(const DoneCounts& dc) const;
     // ---- reading the prompt, per part.  read_to: Flow::quit when a stop ended the read.
-    virtual bool prompt_begin() { return true; }
     virtual Flow set_sampling() = 0;
-    virtual void limit_parts() {}
-    virtual void prompt_parts_begin() {}
     virtual Flow read_to(int64_t to) = 0;
     /// The prompt's last rows the first window may hold with the last prompt token (ModelSession::prompt_tail_rows),
     /// less the row of a guess of the reply's first token.
     virtual int tail_rows() const { return 1; }
-    virtual Flow prompt_end() { return Flow::proceed; }
     /// A template whose turn token opens the user's turn: the turn's checkpoint sits before the prompt's last token.
     virtual bool turn_checkpoint_at_last_token() const { return false; }
     // ---- restoring a conversation: what it does to the model's sessions.  Per request.
-    virtual bool cvec_wanted() const { return true; }
-    virtual void set_cvec() {}
-    virtual void select_view() {}
-    virtual bool slot_draft_in(int) { return true; }
-    virtual void drop_stale_reuse() {}
     virtual bool release_room() = 0;
     virtual bool checkpoint_mount(const ConvCheckpoint& c) = 0;
-    virtual bool restore_begin() { return true; }
-    virtual void slot_draft_out() {}
     virtual Flow slot_bind() { return Flow::proceed; }
-    virtual void validate_incoming() {}
-    virtual Flow make_room() { return Flow::proceed; }
     virtual Flow restore_image() { return Flow::proceed; }
     virtual void adopt_checkpoints() {}
-    virtual void retain_image() {}
-    virtual bool session_reset() { return true; }
-    virtual void draft_begin() {}
-    virtual void prompt_parts_reset() {}
 };
 
 }  // namespace granite::program::serve

@@ -79,11 +79,7 @@ Flow Request::restore() {
     // is matched by one bulk compare over the slice instead of a per-token scan.
     ids32 = std::vector<int32_t>(ids.begin(), ids.end());
     r0 = Clock::now();
-    want_cvec = cvec_wanted();
-    if (!restore_begin()) {
-        std::printf("ERR %s\n", runtime_.err.c_str());
-        return Flow::error;
-    }
+    want_cvec = true;
     // A request for a slot other than 0 reads its prompt in that slot: the request path works on a view of the
     // solo session that carries the slot's state, with the slot's own conversation bookkeeping swapped in
     // for the request (the solo one is put back after it)
@@ -94,14 +90,12 @@ Flow Request::restore() {
         runtime_.stats.start(slot_b);
         runtime_.stats_tick(true);
     }
-    select_view();
 
     solo_moved = false;   // the solo session gave its cells to this request (hold_slot): it holds nothing after
     own_partial = false;
     own_partial_from0 = false;   // the slot holds a read that gave way (BYIELD)
     own_partial_chunk = 0;
     if (in_slot) {
-        slot_draft_out();
         solo_book = {std::move(runtime_.live), std::move(runtime_.live_imgs), runtime_.live_ok, runtime_.cvec_cached, std::move(runtime_.checks)};
         runtime_.solo_out = &solo_book;   // idle while this request works in its slot
         BSlot& sb = runtime_.bs[(size_t) slot_b];
@@ -115,7 +109,6 @@ Flow Request::restore() {
             runtime_.live_imgs = sb.imgs;
             runtime_.live_ok = runtime_.o.prompt_cache > 0;
             runtime_.checks = std::move(sb.checks);
-            if (!slot_draft_in(slot_b)) runtime_.live_ok = false;
             own_partial = sb.partial;
             own_partial_from0 = sb.partial_from0;
             own_partial_chunk = sb.partial_chunk;
@@ -125,7 +118,6 @@ Flow Request::restore() {
         sb.checks.clear();
         if (const Flow flow = slot_bind(); flow != Flow::proceed) return flow;
     }
-    if (!in_slot) runtime_.solo_draft_back(true);   // when a request in another slot ended before it gave them back
     runtime_.solo_busy = !in_slot;
     // slot 0 is the solo session: what an idle slot 0 holds is the live conversation, in place
     if (runtime_.slot0_solo() && !in_slot && !runtime_.bs.empty() && runtime_.bs[0].cached && !runtime_.bs[0].active) {
@@ -137,7 +129,6 @@ Flow Request::restore() {
         for (ConvCheckpoint& c : s0.checks) runtime_.checks.push_back(std::move(c));
         s0.checks.clear();
         s0.cached = false;
-        if (!slot_draft_in(0)) runtime_.live_ok = false;   // the draft K/V with it
     }
     resume = 0;
     from_live = false;
@@ -282,12 +273,8 @@ Flow Request::restore() {
         resumed_from0 = own_partial_from0;
         resumed_chunk = own_partial_chunk;
     }
-    // Reject the entire image before parking/overwriting the outgoing
-    // state. Invalid entries can safely fall back to its existing prefix.
-    validate_incoming();
     // Preserve the outgoing branch before any checkpoint rewind, reset,
     // or incoming restore overwrites the positional state it requires.
-    if (const Flow flow = make_room(); flow != Flow::proceed) return flow;
     if ((!from_live || incoming || slot_source >= 0) &&
         !runtime_.park_current(incoming ? incoming->bytes() : 0, incoming || slot_source >= 0 ? 0 : resume)) {
         std::printf("ERR %s\n", runtime_.err.c_str());
@@ -345,7 +332,6 @@ Flow Request::restore() {
         runtime_.cvec_cached = incoming->cvec;
         resume = in_tokens;
         from_live = in_live;
-        retain_image();
         incoming.reset();   // its running state and checkpoints are in the session now
         const double restore_ms = std::chrono::duration<double, std::milli>(Clock::now() - restore_t0).count();
         granite::log::info("granite serve", "conversation cache: restored %lld tokens (%s) in %.1f ms; parked=%zu bytes=%zu",
@@ -359,7 +345,6 @@ Flow Request::restore() {
         runtime_.checks.clear();
         runtime_.cvec_cached = want_cvec;
     }
-    set_cvec();
     // this request rewrites every cell from `resume` on, so a checkpoint past it (or not on this prompt's
     // path) no longer has its cells; the ones kept are prefixes of both the old tokens and the new
     runtime_.checks.erase(std::remove_if(runtime_.checks.begin(), runtime_.checks.end(), [&](const ConvCheckpoint& c) {
@@ -367,7 +352,6 @@ Flow Request::restore() {
                  }), runtime_.checks.end());
     runtime_.live_ok = false;   // until this request has finished, the session is in between
     if (resume == 0) {
-        if (!session_reset()) return Flow::error;
         runtime_.checks.clear();
     } else if (!from_live) {
         ConvCheckpoint* c = nullptr;
@@ -378,15 +362,12 @@ Flow Request::restore() {
             return Flow::error;
         }
     }
-    draft_begin();
     read_from = resume;
-    drop_stale_reuse();   // another session may have overwritten the cells since
     runtime_.conversations->limit_reuse(read_from);
     runtime_.pp_total = n;
     runtime_.pp_from = read_from;
     runtime_.pp_reached = read_from;
     runtime_.pp_t0 = r0;
-    prompt_parts_reset();
     // the cells past this request's room hold nothing it reads (the outgoing conversation is parked by now):
     // a longer one before it gives them back to the expert cache
     if (!release_room()) {

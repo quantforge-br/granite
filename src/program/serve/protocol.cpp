@@ -283,7 +283,6 @@ int Runtime::init_protocol() {
     // ends on an error instead of a cancel
     ram_stop.store(false);
 
-    after_input_start();
     {
         // what is left once everything is allocated: a request that has to allocate on a full card fails
         size_t free_b = 0, total_b = 0;

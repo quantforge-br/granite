@@ -19,7 +19,6 @@ void Request::report_expert_counts(const DoneCounts& dc) const {
 
 Flow Request::complete() {
     decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
-    if (const Flow flow = complete_begin(); flow != Flow::proceed) return flow;
     if (!cancelled) {
         // a prompt stopped halfway leaves the session somewhere between two chunks: nothing to continue from
         // (the checkpoints taken while reading it are still good)
@@ -67,28 +66,12 @@ Flow Request::complete() {
                 (long long) dc.ram_blobs, (long long) dc.file_blobs, dc.file_mb, (long long) read_n,
                 (long long) dc.offloaded, (long long) windows);
     std::fflush(stdout);
-    // no swap stays in flight between requests: the last round's copies land once the reply is out
-    if (!tiers_settle()) {
-        std::printf("ERR an adaptive refill failed\n");
-        return Flow::error;
-    }
     if (runtime_.admit_slot >= 0) {   // --batch: BADM <slot> <1 = continues in the batch windows | 0 = done>
         bool cont = ram_out ? false : in_slot ? !cancelled && (int64_t) runtime_.live.size() == p
                             : !cancelled && produced_n == 1 && runtime_.admit_max_new > 1 && std::strcmp(finish, "length") == 0 &&
                               (int64_t) runtime_.live.size() == p;
         const auto tc0 = Clock::now();
-        // the draft layer's cell for the prompt's last token (it pairs with the first generated one), then its K/V
-        if (cont && !in_slot && !admit_draft()) {
-            granite::log::error("granite serve", "batch admission failed: %s", runtime_.err.c_str());
-            cont = false;
-        }
-        if (cont && in_slot) {   // the slot holds the prompt already; only its draft K/V is staged
-            slot_state_back(runtime_.admit_slot);
-            if (!slot_draft_keep(runtime_.admit_slot)) {
-                granite::log::error("granite serve", "batch admission failed: %s", runtime_.err.c_str());
-                cont = false;
-            }
-        } else if (cont && !runtime_.copy_to_slot(runtime_.admit_slot, runtime_.live, runtime_.err)) {
+        if (cont && !in_slot && !runtime_.copy_to_slot(runtime_.admit_slot, runtime_.live, runtime_.err)) {
             granite::log::error("granite serve", "batch admission failed: %s", runtime_.err.c_str());
             runtime_.bs[(size_t) runtime_.admit_slot].cached = false;   // its sessions may be half written
             cont = false;
@@ -110,7 +93,7 @@ Flow Request::complete() {
             sl.cvec = runtime_.cvec_cached;
             sl.imgs = runtime_.live_imgs;
             sl.lp_top = req_logprobs;
-                            sl.guard = std::move(gguard);   // the request's grammar, already past the tokens the request decoded here
+            sl.guard = std::move(gguard);   // the request's grammar, already past the tokens the request decoded here
             // the slot keeps its conversation's longest checkpoint (its next turn) and its shortest (the
             // system prompt, which other requests may share)
             const ConvCheckpoint *best = nullptr, *root = nullptr;
@@ -131,7 +114,6 @@ Flow Request::complete() {
         runtime_.admit_slot = -1;
     }
     if (solo_req) {   // the conversation stays in the slot it ran in
-        slot_state_back(slot_b);
         if (yielded_at < 0) {   // (a read that gave way was parked in the slot already)
             BSlot& sb = runtime_.bs[(size_t) slot_b];
             sb = BSlot{};
@@ -141,10 +123,6 @@ Flow Request::complete() {
             sb.cached = runtime_.live_ok && runtime_.o.prompt_cache > 0;
             sb.idle_busy = runtime_.busy_now();
             if (sb.cached) sb.checks = std::move(runtime_.checks);
-            if (sb.cached && !slot_draft_keep(slot_b)) {
-                runtime_.err.clear();
-                sb.cached = false;
-            }
         }
     }
     if (in_slot) {   // the solo session and its bookkeeping again
@@ -164,7 +142,6 @@ Flow Request::complete() {
             runtime_.live_ok = false;
             runtime_.checks.clear();
         }
-        runtime_.solo_draft_back(!solo_moved);
     } else {
         runtime_.solo_idle_busy = runtime_.busy_now();
     }

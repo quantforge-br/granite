@@ -9,7 +9,6 @@ Flow Request::parse() {
     runtime_.stop_req.store(false);   // a STOP that arrived between requests is stale
     runtime_.ram_stop.store(false);
     runtime_.err.clear();
-    if (!parse_begin()) { std::printf("ERR %s\n", runtime_.err.c_str()); return Flow::error; }   // (batch windows swap the draft K/V)
     geni = runtime_.line.rfind("GENI ", 0) == 0;
     if (!geni && runtime_.line.rfind("GEN ", 0) != 0) {
         std::printf("ERR expected: GEN <max_new> <id,id,...>, GENI <max_new> <file> <id,id,...> or GENT <max_new> <nbytes> + text\n");
@@ -33,7 +32,7 @@ Flow Request::parse() {
     req_bias_present = false;
     req_gprompt = -1;       // gprompt=N: the first N ids are the prompt, the rest tokens the request has already generated
     req_cvec = 1;   // cvec=0|1: a loaded control vector for this request (on when absent)
-    req_relax = default_relax();   // relax=P: this request's --relaxed-drafting (0 = exact)
+    req_relax = 0.0f;   // relax=P: this request's --relaxed-drafting (0 = exact)
     // ppl=K [ppl_t=T]: quality gate (granite/program/ppl_gate.hpp) - chunk K of --ppl-base, the rest of
     // the chunk teacher-forced through verify windows of T tokens, every token committed
     req_ppl = -1;
@@ -107,10 +106,6 @@ Flow Request::parse() {
     else if ((!req_ahead.empty() && req_ahead.size() != 2 && req_ahead.size() != 4) ||
              std::any_of(req_ahead.begin(), req_ahead.end(), [&](int32_t id) { return id < 0 || id >= runtime_.n_vocab; }))
         bad = "ahead: two or four token ids";
-    else if (req_logprobs >= 0 && runtime_.o.batch > 0 && runtime_.pipelined()) bad = "logprobs: pipelined batch groups are not supported";
-    if (bad == nullptr && runtime_.o.batch > 0 && runtime_.pipelined() && req_penalty_last_n > 0 &&
-        (req_penalty_repeat != 1.0f || req_penalty_freq != 0.0f || req_penalty_present != 0.0f))
-        bad = "penalties: pipelined batch groups are not supported";
     if (bad != nullptr) {
         std::printf("ERR sampling %s\n", bad);
         return Flow::next;
@@ -167,20 +162,17 @@ Flow Request::parse() {
 
     if (!req_grammar_text.empty() && runtime_.grammar_vocab) {
         std::string gerr;
-        if (runtime_.o.batch > 0 && runtime_.pipelined()) gerr = "pipelined batch groups are not supported";
-        else {
-            gguard = std::make_unique<granite::program::grammar::Guard>(*runtime_.grammar_vocab);
-            const size_t gp = req_gprompt > 0 && (size_t) req_gprompt < ids.size() ? (size_t) req_gprompt : ids.size();
-            if (!gguard->begin(req_grammar_text, ids.data(), gp, gerr)) gguard.reset();
-            else if (gp < ids.size() && gguard->on()) {
-                const std::vector<int32_t> done(ids.begin() + (std::ptrdiff_t) gp, ids.end());
-                if (gguard->scan(done.data(), (int) done.size(), 0) >= 0) {
-                    gerr = "the tokens already generated do not satisfy the grammar";
-                    gguard.reset();
-                }
+        gguard = std::make_unique<granite::program::grammar::Guard>(*runtime_.grammar_vocab);
+        const size_t gp = req_gprompt > 0 && (size_t) req_gprompt < ids.size() ? (size_t) req_gprompt : ids.size();
+        if (!gguard->begin(req_grammar_text, ids.data(), gp, gerr)) gguard.reset();
+        else if (gp < ids.size() && gguard->on()) {
+            const std::vector<int32_t> done(ids.begin() + (std::ptrdiff_t) gp, ids.end());
+            if (gguard->scan(done.data(), (int) done.size(), 0) >= 0) {
+                gerr = "the tokens already generated do not satisfy the grammar";
+                gguard.reset();
             }
-            else if (!gguard->on()) gguard.reset();
         }
+        else if (!gguard->on()) gguard.reset();
         if (!gerr.empty()) { std::printf("ERR grammar: %s\n", gerr.c_str()); return Flow::next; }
     } else if (!req_grammar_text.empty()) {
         granite::log::warn("granite grammar", "the request has a grammar but this engine runs with --grammar off; ignored");
