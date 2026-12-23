@@ -102,7 +102,6 @@ public:
     virtual Flow run_request() = 0;
     virtual bool capture_admit(uint64_t need, uint64_t floor) = 0;
     virtual bool park_current(size_t held, int64_t kept) = 0;
-    virtual bool copy_from_slot(int b, const ConvCheckpoint* at, std::string& e) = 0;
     /// Waits for the checkpoint save still on its way to the host, if any; a save that failed drops its checkpoint.  Every
     /// reader of a checkpoint's bytes (a restore, a copy, a park) calls it first.
     void ckd_finish();
@@ -116,8 +115,6 @@ public:
     /// From READY on the RAM guard watches MemAvailable against the reserve (--ram-reserve-mib); with 0 it never
     /// starts. The disk tier keeps a GiB above that floor either way.
     void start_guard();
-    virtual bool copy_to_slot(int b, const std::vector<int32_t>& ids, std::string& e) = 0;
-    virtual bool slots_share_cells() const { return true; }   // one slot's positional state can be copied to another
     virtual bool slot0_solo() const = 0;   // slot 0 of the batch windows is the solo session
     virtual void enc_command(const std::string& cmd) = 0;
     virtual size_t spill_to_disk(bool at_exit, size_t limit) = 0;
@@ -257,7 +254,7 @@ public:
         Clock::time_point t0;
         // the slot's own conversation cache: the tokens its sessions hold (the prompt, then every token a window
         // fed).  Kept when the request ends (`cached`), so the next turn of that conversation continues from it
-        // instead of reading its history again (see `slot_source` in the request path).
+        // instead of reading its history again.
         std::vector<int32_t> ids;
         bool cached = false;           ///< idle, and its sessions still hold `ids`
         bool cvec = true;              ///< the control vector setting `ids` were read with
@@ -303,14 +300,6 @@ public:
     int admit_slot{};
     int solo_slot{};
     long long admit_max_new{};
-    // a slot's conversation held in RAM (`hold_slot`) while its KV cells back the request that continues it, when the
-    // two do not fit side by side; copy_from_slot restores from it
-    struct SlotHeld {
-        int b = -1;
-        std::vector<granite::core::ConversationCheckpoint> ck;
-        std::vector<std::vector<granite::core::ConversationKv>> kv;
-    };
-    SlotHeld slot_held{};
     std::vector<ImgKey> imgs_below(const std::vector<ImgKey>& all, int64_t L);
     bool next_line(std::string& out);
     std::vector<int64_t> cur{};

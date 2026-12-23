@@ -14,7 +14,6 @@ public:
 protected:
     Runtime& runtime_;
     using BSlot = Runtime::BSlot;
-    using SlotHeld = Runtime::SlotHeld;
     bool geni{};
     char* endp{};
     long long max_new{};
@@ -64,17 +63,13 @@ protected:
     bool solo_req{};
     using SoloBook = Runtime::SoloBook;
     SoloBook solo_book{};
-    bool solo_moved{};
     bool own_partial{};
     bool own_partial_from0{};
     int64_t own_partial_chunk{};
     int64_t resume{};
     bool from_live{};
-    int slot_source{};
-    int64_t slot_tokens{};
     bool resumed_from0{};
     int64_t resumed_chunk{};
-    const ConvCheckpoint* slot_ck{};
     int own_slot{};
     granite::core::ConversationCache::Match parked{};
     std::optional<granite::core::SavedConversation> incoming{};

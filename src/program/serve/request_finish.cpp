@@ -67,15 +67,9 @@ Flow Request::complete() {
                 (long long) dc.offloaded, (long long) windows);
     std::fflush(stdout);
     if (runtime_.admit_slot >= 0) {   // --batch: BADM <slot> <1 = continues in the batch windows | 0 = done>
-        bool cont = ram_out ? false : in_slot ? !cancelled && (int64_t) runtime_.live.size() == p
+        const bool cont = ram_out ? false : in_slot ? !cancelled && (int64_t) runtime_.live.size() == p
                             : !cancelled && produced_n == 1 && runtime_.admit_max_new > 1 && std::strcmp(finish, "length") == 0 &&
                               (int64_t) runtime_.live.size() == p;
-        const auto tc0 = Clock::now();
-        if (cont && !in_slot && !runtime_.copy_to_slot(runtime_.admit_slot, runtime_.live, runtime_.err)) {
-            granite::log::error("granite serve", "batch admission failed: %s", runtime_.err.c_str());
-            runtime_.bs[(size_t) runtime_.admit_slot].cached = false;   // its sessions may be half written
-            cont = false;
-        }
         if (cont) {
             if (runtime_.slot0_solo() && runtime_.admit_slot == 0) runtime_.live_ok = false;   // the batch windows move the state on
             slot_set_sampling(runtime_.admit_slot);   // the request's own sampling, row by row
@@ -105,8 +99,7 @@ Flow Request::complete() {
                 }
             if (root != nullptr && root != best) sl.checks.push_back(*root);
             if (best != nullptr) sl.checks.push_back(*best);
-            granite::log::info("granite batch", "slot %d takes %lld tokens (copied in %.1f ms)", runtime_.admit_slot,
-                         (long long) runtime_.live.size(), std::chrono::duration<double, std::milli>(Clock::now() - tc0).count());
+            granite::log::info("granite batch", "slot %d takes %lld tokens", runtime_.admit_slot, (long long) runtime_.live.size());
         }
         if (!ram_out)   // (after ERR the server reads no BADM)
             std::printf("BADM %d %d\n", runtime_.admit_slot, cont ? (in_slot ? 2 : 1) : 0);   // 2: no token yet
@@ -134,12 +127,6 @@ Flow Request::complete() {
         runtime_.live_ok = solo_book.live_ok;
         runtime_.cvec_cached = solo_book.cvec;
         runtime_.checks = std::move(solo_book.checks);
-        if (solo_moved) {   // its cells went to this request (hold_slot)
-            runtime_.live.clear();
-            runtime_.live_imgs.clear();
-            runtime_.live_ok = false;
-            runtime_.checks.clear();
-        }
     }
     if (cancelled)
         std::snprintf(read_txt, sizeof(read_txt), "%lld of %lld", (long long) read_n, (long long) fresh);

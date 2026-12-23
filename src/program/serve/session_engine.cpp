@@ -271,14 +271,6 @@ public:
             if (!disk_has(s.live.ids, s.live.imgs, s.checkpoints, s.cvec)) disk.put(std::move(s), kDiskQueueCap);
         return true;
     }
-    bool copy_from_slot(int, const ConvCheckpoint*, std::string& e) override { e = "this model's slots copy no cells"; return false; }
-    // slot 0 is the solo session, the only way a request reaches this with its state elsewhere
-    bool copy_to_slot(int b, const std::vector<int32_t>&, std::string& e) override {
-        if (b == 0) return true;
-        e = "this model's slots copy no cells";
-        return false;
-    }
-    bool slots_share_cells() const override { return false; }
     bool slot0_solo() const override { return o.batch > 0; }
 
     /// The running state at `to`, kept in the chain; the oldest goes first past --prompt-cache.
