@@ -263,12 +263,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     desc_.n_expert = g.n_expert;
     desc_.n_expert_used = g.n_used;
     desc_.n_ff_exp = g.n_ff_exp;
-    desc_.n_expert_shared = 1;
     desc_.context_length = g.context_length;
-    for (const ExpertLayer& e : pack_.experts) {
-        desc_.expert_gate_up_type.push_back(e.gu_type);
-        desc_.expert_down_type.push_back(e.d_type);
-    }
 
     const int file = reads.file(path);
     const int64_t E = g.n_embd, V = g.n_vocab;

@@ -41,11 +41,7 @@ struct ModelDesc {
     int64_t n_expert = 0;        ///< routed experts per layer
     int64_t n_expert_used = 0;   ///< router top-k
     int64_t n_ff_exp = 0;        ///< routed expert hidden width
-    int64_t n_expert_shared = 0;
     int64_t context_length = 0;  ///< the longest context the model supports (0: not stated)
-    /// ggml type id of the gate/up/down blobs of one routed expert, per layer (empty: read from the tensors).
-    std::vector<int32_t> expert_gate_up_type;
-    std::vector<int32_t> expert_down_type;
 };
 
 /// Outcome of a model operation.

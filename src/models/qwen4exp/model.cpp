@@ -168,12 +168,7 @@ model::Result QwenModel::plan(const model::LoadRequest& req, core::LoadPlan& rea
     desc_.n_expert = g.n_expert;
     desc_.n_expert_used = g.n_used;
     desc_.n_ff_exp = g.n_ff;
-    desc_.n_expert_shared = 1;
     desc_.context_length = g.context_length;
-    for (const ExpertLayer& e : pack_.experts) {
-        desc_.expert_gate_up_type.push_back(e.gu_type);
-        desc_.expert_down_type.push_back(e.d_type);
-    }
     // two named cards that cannot pair stop the start: the model never runs on one card in their place
     if (std::string why = plan_cards(req); !why.empty()) return fail(why);
     card_geo_ = g;

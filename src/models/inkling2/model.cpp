@@ -205,10 +205,6 @@ model::Result InklingModel::plan(const model::LoadRequest& req, core::LoadPlan& 
     desc_.n_expert_used = g.n_used;
     desc_.n_ff_exp = g.n_ff_exp;
     desc_.context_length = g.context_length;
-    for (const ExpertLayer& e : pack_.experts) {
-        desc_.expert_gate_up_type.push_back(e.gu_type);
-        desc_.expert_down_type.push_back(e.d_type);
-    }
     fd_ = platform::open_fd_utf8(path);
     if (fd_ < 0) return {model::Status::Error, "inkling2: cannot open " + path};
     const int file = reads.file_fd(fd_);

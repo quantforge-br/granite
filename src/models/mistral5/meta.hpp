@@ -35,7 +35,6 @@ inline model::ModelDesc describe_meta(const GgufFile& g) {
     d.n_expert = (int64_t) key_u(g, "expert_count");
     d.n_expert_used = (int64_t) key_u(g, "expert_used_count");
     d.n_ff_exp = (int64_t) key_u(g, "expert_feed_forward_length");
-    d.n_expert_shared = (int64_t) key_u(g, "expert_shared_count");
     d.context_length = (int64_t) key_u(g, "context_length");
     d.n_vocab = (int64_t) key_u(g, "vocab_size");
     if (const MetaValue* t = g.get("tokenizer.ggml.tokens")) d.n_vocab = (int64_t) t->count;

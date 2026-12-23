@@ -44,7 +44,6 @@ inline model::ModelDesc describe_meta(const GgufFile& g) {
     d.n_expert = (int64_t) key_u(g, "expert_count");
     d.n_expert_used = (int64_t) key_u(g, "expert_used_count");
     d.n_ff_exp = (int64_t) key_u(g, "expert_feed_forward_length");
-    d.n_expert_shared = 1;
     d.context_length = (int64_t) key_u(g, "context_length");
     d.n_vocab = kVocab;
     return d;
