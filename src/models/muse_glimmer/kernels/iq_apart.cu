@@ -68,7 +68,8 @@ void iq_apart_fill(const Iq* w, int parts, const int32_t* columns, void* stream)
     for (int64_t t = 0; t < T; ++t) one[(size_t) (t * K + columns[t])] = 1.0f;
     const Memory x(one.size() * 4), frag(iq_frag_bytes(T, K)), rec(iq_rec_bytes(T, K)), sums(iq_sums_bytes(T, K));
     const Memory y((size_t) (T * rows) * 4);
-    check(cudaMemcpy(x.p, one.data(), one.size() * 4, cudaMemcpyHostToDevice));
+    // on the stream itself: cudaMemcpy may return before its last bytes land, and a non-blocking stream does not wait for them
+    check(cudaMemcpyAsync(x.p, one.data(), one.size() * 4, cudaMemcpyHostToDevice, st));
     const IqAct a{frag.as<uint32_t>(), rec.as<uint32_t>(), sums.as<int16_t>()};
     iq_act(x.as<float>(), K, T, K, a, stream);
     iq_rows(whole, parts, a, T, y.as<float>(), rows, stream);

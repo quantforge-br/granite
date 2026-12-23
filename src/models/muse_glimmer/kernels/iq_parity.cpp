@@ -362,7 +362,11 @@ void product(const std::vector<int>& types, int64_t rows, int64_t K, int64_t T, 
     const Columns columns(K, rng);
     if (apart) {
         for (Iq& p : parts) p.apart = put(std::vector<uint16_t>(iq_apart_bytes(rows) / 2));
-        iq_apart_fill(parts.data(), (int) parts.size(), columns.at.data(), nullptr);
+        // a stream like the engine's: it does not wait for what the default stream still copies
+        static cudaStream_t own = nullptr;
+        if (!own) check(cudaStreamCreateWithFlags(&own, cudaStreamNonBlocking));
+        check(cudaDeviceSynchronize());   // this test's own copies
+        iq_apart_fill(parts.data(), (int) parts.size(), columns.at.data(), own);
     }
     const uint16_t* const map = apart ? columns.map : nullptr;
     const bool taken = apart && T > 16;   // the products read them apart

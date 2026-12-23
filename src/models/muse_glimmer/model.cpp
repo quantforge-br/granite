@@ -522,8 +522,8 @@ void MuseModel::settle_apart() {
                 for (Weight* w : {&l.attn_in, &l.attn_out, &l.ffn_in}) {
                     if (!w->columns) continue;
                     const std::vector<uint16_t> map = iq_apart_map(w->columns->data(), w->part[0].K);
-                    check(cudaMemcpy(const_cast<uint16_t*>(w->map), map.data(), map.size() * 2, cudaMemcpyHostToDevice));
-                    iq_apart_fill(w->part, w->parts, w->columns->data(), c.stream);
+                    check(cudaMemcpyAsync(const_cast<uint16_t*>(w->map), map.data(), map.size() * 2, cudaMemcpyHostToDevice, c.stream));
+                    iq_apart_fill(w->part, w->parts, w->columns->data(), c.stream);   // it waits for the stream
                     w->columns.reset();
                 }
     }
