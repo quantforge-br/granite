@@ -93,7 +93,6 @@ protected:
     // what the session holds once this request is done: the prompt read so far, then every committed token
     std::vector<int32_t> consumed{};
     const char* finish{};
-    std::string kv_stop{};   // the next window could not be backed: the request ends on this error
     int64_t produced_n{};
     int64_t draft_offered{};
     int64_t draft_accepted{};
@@ -157,7 +156,6 @@ protected:
     /// A template whose turn token opens the user's turn: the turn's checkpoint sits before the prompt's last token.
     virtual bool turn_checkpoint_at_last_token() const { return false; }
     // ---- restoring a conversation: what it does to the model's sessions.  Per request.
-    virtual bool release_room() = 0;
     virtual bool checkpoint_mount(const ConvCheckpoint& c) = 0;
     virtual Flow slot_bind() { return Flow::proceed; }
     virtual Flow restore_image() { return Flow::proceed; }

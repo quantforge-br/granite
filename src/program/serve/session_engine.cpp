@@ -383,17 +383,6 @@ class SessionRequest final : public Request {
 public:
     explicit SessionRequest(SessionRuntime& runtime) : Request(runtime), rt_(runtime) {}
 
-    static constexpr bool kSpeculates = true;
-    /// No adaptive step: the model's tiers move by themselves.
-    struct TierStep {
-        explicit TierStep(SessionRequest&) {}
-        void before_window(int, int, bool) {}
-        void after_commit() {}
-        void finish() {}
-        bool ok() const { return true; }
-    };
-    Flow decode_begin() { return Flow::proceed; }
-    void seed_tiers() {}
     void decode_state_begin() {
         draws_ = 0;
         n_draft_ = 0;
@@ -482,14 +471,11 @@ public:
         for (int i = 1; i < T; ++i) window[(size_t) i] = src[(size_t) i - 1];
         own_drafts_ = !from_sfx;
     }
-    int before_window(int, int64_t) { return 0; }
     int32_t* history_stage() {
         history_.resize(window.size() * hist_n);
         return history_.data();
     }
-    void upload_history(int) {}
-    void mark_before_run() {}
-    bool run_window(int T, int e0, int&) {
+    bool run_window(int T, int e0) {
         granite::model::DecodeRequest d;
         d.tokens = window.data();
         d.n_tokens = T;
@@ -523,11 +509,8 @@ public:
         }
         return r.ok();
     }
-    bool take_held(int) { return false; }
     bool takes_guess() const { return rt_.session().takes_guess(); }
-    bool window_failed() const { return false; }
     const char* window_error() const { return error_.c_str(); }
-    void relax_note_forced(int) {}
     int accept_drafts(int T) {
         if (tree_kept_ >= 0) return tree_kept_;
         int a = 0;
@@ -543,10 +526,6 @@ public:
     bool row_logprobs(int row0, int n, const int32_t* picks, int top, float* out) {
         return rt_.session().row_logprobs(row0, n, picks, top, out).ok();
     }
-    bool after_accept(int, int&, int, bool, bool, bool, bool& hold) {
-        hold = false;
-        return true;
-    }
     void note_draft_probs(bool from_sfx) {
         window_tree_ = tree_ && !from_sfx;
         window_drawn_ = drawn_ && !tree_ && !from_sfx;
@@ -556,19 +535,14 @@ public:
             window_up_.assign(tree_up_.begin(), tree_up_.begin() + n_tree_);
         } else window_conf_.assign(conf_.begin(), conf_.begin() + n_draft_);
     }
-    void stamp_before_commit() {}
     // each row's pick is the draw of its own index, whatever the width of the window
-    bool commit(int keep, std::string&, int phase) {
-        if (phase == 2) draws_ += (uint64_t) (keep - forced_);
-        return true;
-    }
+    void commit(int keep) { draws_ += (uint64_t) (keep - forced_); }
     void on_token(int32_t tok) {
         if (rt_.sfx) rt_.sfx->append(tok);
     }
-    void count_round() {}
     // The next window's drafts start before this window's tokens go out, which run in their shadow.
     template <class After>
-    bool draft_next(int T, int a, int, int, bool, bool, bool will_draft, After& after_launch) {
+    bool draft_next(int T, int a, bool will_draft, After& after_launch) {
         n_draft_ = 0;
         n_tree_ = 0;
         if (!will_draft || max_window() < 2) return true;
@@ -591,8 +565,7 @@ public:
             n_tree_ = rt_.session().draft_tree(tree_ids_.data(), tree_up_.data(), tree_conf_.data(), max_window() - 1);
         return true;
     }
-    bool draft_fatal() const { return false; }
-    void window_timing(int T, int a, bool from_sfx, Clock::time_point round0, Clock::time_point tw0, Clock::time_point tw1, Clock::time_point) {
+    void window_timing(int T, int a, bool from_sfx, Clock::time_point round0, Clock::time_point tw0, Clock::time_point tw1) {
         if (draft_log_ == nullptr) return;
         const auto msd = [](Clock::time_point x, Clock::time_point y) { return std::chrono::duration<double, std::milli>(y - x).count(); };
         std::fprintf(draft_log_, "W %d %d %d %.3f %.3f %.3f", T, a, from_sfx ? 1 : window_tree_ ? 2 : 0, msd(round0, tw0), msd(tw0, tw1),
@@ -608,16 +581,11 @@ public:
         else if (tree_kept_ >= 0) rt_.policy->observe_tree(window_conf_.data(), window_up_.data(), kept_.data(), T, a, ms);
         else rt_.policy->observe(false, T, a, 0, ms);   // the session read the tree's rows as a path
     }
-    void mark_after_window() {}
-    void mark_loop_end() {}
     void shed_low() { rt_.shed_if_low(); }
-    void stamp_loop_end() {}
-    void decode_end() {}
 
 private:
     Flow prepare_image() override;
     Flow decode() override { return decode_loop(*this); }
-    bool release_room() override { return true; }
     bool checkpoint_mount(const ConvCheckpoint& c) override {
         const granite::model::Result r = rt_.restore_running_from(c.state_a, (int64_t) c.ids.size());
         if (!r.ok()) runtime_.err = r.message;

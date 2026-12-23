@@ -271,12 +271,6 @@ Flow Request::restore() {
     runtime_.pp_from = read_from;
     runtime_.pp_reached = read_from;
     runtime_.pp_t0 = r0;
-    // the cells past this request's room hold nothing it reads (the outgoing conversation is parked by now):
-    // a longer one before it gives them back to the expert cache
-    if (!release_room()) {
-        std::printf("ERR %s\n", runtime_.err.c_str());
-        return Flow::error;
-    }
     std::printf("RESUME %lld\n", (long long) resume);   // before reading: this many prompt tokens are reused
     granite::core::progress_at("reading the prompt, from token", read_from);
     std::fflush(stdout);

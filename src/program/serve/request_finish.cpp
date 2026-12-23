@@ -38,12 +38,8 @@ Flow Request::complete() {
     //      [offloaded]   (the decode's routed experts the GPU read over PCIe or another GPU computed;
     //                    not in [lookups])
     //      [windows]   (the decode windows of this run; a window's tokens are the server's tokens per window)
-    ram_out = runtime_.ram_stop.load() || !kv_stop.empty();
-    if (!kv_stop.empty()) {
-        granite::log::warn("granite serve", "request stopped after %lld tokens: %s", (long long) produced_n,
-                          kv_stop.c_str());
-        std::printf("ERR %s\n", kv_stop.c_str());
-    } else if (ram_out) {
+    ram_out = runtime_.ram_stop.load();
+    if (ram_out) {
         // the client gets the reason as the request's error; the engine stays up for the next request
         uint64_t avail = 0, floor = 0;
         granite::platform::MemoryStalls stalls;
