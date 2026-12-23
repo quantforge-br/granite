@@ -2,8 +2,7 @@
 //
 // Two kernels, a group a block row. The first takes 32 rows of h: their gate and up tiles, a tile's columns split
 // between four warps, SwiGLU and h's codes. The second takes 128 down rows, a tile a warp. What bounds both is how fast
-// the weights stream, so a lane has several units of its tile on their way at a time and reads each byte once; the first
-// kernel's last groups also call the second's first down rows into L2, so memory works on while the grids change.
+// the weights stream, so a lane has several units of its tile on their way at a time and reads each byte once.
 #include "w4_experts.cuh"
 
 #include "granite/log.hpp"
@@ -27,7 +26,6 @@ constexpr int kParts = 4;           // warps a gate or up tile's columns are spl
 constexpr int kGuWarps = 4 * kParts;
 constexpr int kDownWarps = 8;
 constexpr int kAhead = 4;           // units a lane has on their way
-constexpr int kCalled = 8;          // groups whose down rows the first kernel calls into L2
 
 // Tile x of blob y at `at`: its rows are the same run of bytes in both orders.
 __global__ void __launch_bounds__(256) tile_kernel(uint8_t* __restrict__ experts, size_t stride, size_t at, int steps) {
@@ -65,7 +63,7 @@ struct Plan {
 
 struct Group {
     const uint8_t* blob;
-    int first, n, groups;   // n: its entries, 0 past the window's groups
+    int first, n;   // n: its entries, 0 past the window's groups
 };
 __device__ __forceinline__ int plan_word(const int32_t* p) {
     int v;
@@ -76,7 +74,7 @@ __device__ __forceinline__ int plan_word(const int32_t* p) {
 __device__ __forceinline__ Group group_of(const Plan& p, int y) {
     const uint2 ptr = weights2(reinterpret_cast<const uint8_t*>(p.ptr + y));
     const int e0 = plan_word(p.start + y), e1 = plan_word(p.start + y + 1), groups = plan_word(p.n_groups);
-    return {reinterpret_cast<const uint8_t*>((unsigned long long) ptr.y << 32 | ptr.x), e0, y < groups ? e1 - e0 : 0, groups};
+    return {reinterpret_cast<const uint8_t*>((unsigned long long) ptr.y << 32 | ptr.x), e0, y < groups ? e1 - e0 : 0};
 }
 
 // The activations of a group's entries as the products take them: K steps, zero past the entries.
@@ -140,13 +138,6 @@ __global__ void __launch_bounds__(32 * kGuWarps) gate_up_kernel(const Plan p, co
     run<kUnits>(u, w, act, part * kUnits * 2, lane, f);
 #pragma unroll
     for (int j = 0; j < 4; ++j) sum[tile][part][j][lane] = f[j];
-    // the last groups of the window call the first ones' down rows, which the next kernel starts with
-    const int called = (int) blockIdx.y - max(g.groups - kCalled, 0);
-    if (called >= 0) {
-        const size_t share = kEmbd * L.d_row / gridDim.x;
-        const uint8_t* down = reinterpret_cast<const uint8_t*>(p.ptr[called]) + L.down_off + blockIdx.x * share;
-        for (size_t o = (size_t) threadIdx.x * 32; o < share; o += (size_t) blockDim.x * 32) asm volatile("prefetch.global.L2 [%0];" ::"l"(down + o));
-    }
     __syncthreads();
     if (warp >= g.n) return;
     // entry `warp`, a lane a row of the block: row r is row g = r % 8, or g + 8, of tile r / 16
