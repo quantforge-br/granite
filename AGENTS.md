@@ -36,5 +36,6 @@ Follow [CONTRIBUTING.md](CONTRIBUTING.md) within the scope above. Its rules cove
 - **Flag odd numbers.** Sanity-check every result before reporting it (size against speed, run-to-run spread, earlier numbers) and report anything odd with its suspected cause.
 - **Read before answering.** Check the code, docs and existing results before stating a fact about granite.
 - **No amends, no force-pushes.** Always make new commits.
+- **Don't wait for GitHub CI.** Before a merge, run the steps of both jobs of `.github/workflows/ci.yml` on this machine, from a clean clone of the commit, and merge when they pass. Don't start a GitHub run by hand, and don't watch or poll one: GitHub checks `main` by itself after a push.
 - **Don't push or publish anywhere** (GitHub, HF, any remote) without the user's approval.
 - **Don't write tools nobody asked for.**
