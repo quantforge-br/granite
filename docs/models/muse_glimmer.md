@@ -41,19 +41,26 @@ output head and a BF16 embedding. Its pack is 14.2 GiB with the drafter:
 ```sh
 python3 tools/convert/convert.py --checkpoint Muse-Glimmer-1.5-30B-INT4 \
     --gguf Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf \
+    --imatrix imatrix_unsloth.gguf_file \
     --drafter Muse-Glimmer-1.5-30B-INT4-assistant --out Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.granite
 ```
 
 `--checkpoint` gives the settings, the tokenizer and the chat template, which the GGUF has to match. Nothing is
 requantized: each block of 256 weights keeps its codes, signs, grid indices and scales, in the order the int8 tensor
 cores' lanes read them. Any of the thirteen types may stand at any projection, and the products pick theirs a tensor.
-What differs from the INT4 pack:
+`--imatrix` is an importance matrix of the model,
+[unsloth's](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) for one. It names the columns apart below, and a
+pack made without it reads its prompts as it does its windows. What differs from the INT4 pack:
 
 - **Activations.** These weights were not trained with int8 inputs of one scale a token, so a row is rounded in two
   levels: 32 values share a scale, a 4-bit multiple of the step of their 256.
+- **Columns apart.** The largest values of an input stand in the same few columns whatever the token. In a chunk of a
+  prompt, the attention's two inputs and the MLP's first keep 64 of them, which the pack names, in FP16. The others are
+  int8 with a step every 128 columns, which needs no multiples. The start takes the weights of those columns out of the
+  blocks as FP16, 295 MiB on each card.
 - **Products.** A thread decodes a block as it multiplies: grid indices through a table in shared memory, scales
   folded into the int8 weights where they fit exactly (Q2_K, Q3_K), int8 `mma.sync` with 32-bit sums. No weight is
-  rounded. The MLP's first projection holds the IQ3_S and IQ3_XXS indices with their values' signs beside them, and
+  rounded but those of the columns apart. The MLP's first projection holds the IQ3_S and IQ3_XXS indices with their values' signs beside them, and
   its table the signed values. A window's launch takes all of a layer's products that read the same row; a prompt's
   takes tiles of 128 tokens.
 - **KV cache.** The global layers keep int8 values, a scale every 32, in cells of 288 bytes where the trained 4-bit

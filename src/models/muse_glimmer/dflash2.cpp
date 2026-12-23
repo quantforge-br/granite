@@ -276,7 +276,7 @@ void Drafter::stage(int k, int piece, cudaStream_t s) {
     // the rows after the anchor: the input of the model's head, which head() runs; the selector's projection
     float* xd = x_ + E_;
     bk::rms_norm_rows(xd, w_.output_norm, xn_, D, E_, d_.eps, s);
-    residual_input(xd, nullptr, nullptr, 0.0f, w_.output_norm, d_.eps, D, E_, act_head_, s);
+    residual_input(xd, nullptr, nullptr, 0.0f, w_.output_norm, d_.eps, D, E_, act_head_, s, nullptr);
     bf16_rows(xn_, E_, D, E_, w_.selector, d_.rank, selh_, d_.rank, bf_, s);
 }
 

@@ -35,11 +35,11 @@ from model_file import TENSOR_ALIGN, ModelWriter, Stream
 
 ARCH = "muse_glimmer"
 MODEL_TYPE = "muse_glimmer"
-# pack tensor types: ggml's F32 and F16, and this model's three
-F32, F16, BF16, FRAG_CODES, FRAG_SCALES, ROW_CODES = 0, 1, 30, 1010, 1011, 1012
-TYPE_NAME = {F32: "F32", F16: "F16", BF16: "BF16", FRAG_CODES: "FQ4_FRAG", FRAG_SCALES: "FQ4_FRAG_SCALES",
+# pack tensor types: ggml's F32, F16, I32 and BF16, and this model's three
+F32, F16, I32, BF16, FRAG_CODES, FRAG_SCALES, ROW_CODES = 0, 1, 26, 30, 1010, 1011, 1012
+TYPE_NAME = {F32: "F32", F16: "F16", I32: "I32", BF16: "BF16", FRAG_CODES: "FQ4_FRAG", FRAG_SCALES: "FQ4_FRAG_SCALES",
              ROW_CODES: "FQ4_ROWS"}
-GGUF_FRAG = 1100         # and GGUF's number: blocks in the products' order (gguf_muse_glimmer.py)
+GGUF_FRAG = 1100         # and the order's number: GGUF blocks in the products' order (gguf_muse_glimmer.py)
 DRAFT = "dflash2."
 MAX_BLOCK, MAX_TOP, MAX_TARGETS = 16, 20, 8     # what the engine's drafter runs
 GROUP = 256
@@ -372,7 +372,7 @@ def build(a, Job, fingerprint, die) -> None:
         gguf = getattr(a, "gguf", None)
         if gguf:
             import gguf_muse_glimmer as G
-            plan = G.GgufPlan(ck, pathlib.Path(gguf), dk)
+            plan = G.GgufPlan(ck, pathlib.Path(gguf), dk, pathlib.Path(a.imatrix) if a.imatrix else None)
         else:
             plan = Plan(ck, dk)
         name = a.name or (plan.name() if gguf else None) or "Muse Glimmer 1.5 30B INT4"
@@ -423,7 +423,7 @@ def build(a, Job, fingerprint, die) -> None:
             if gguf:
                 meta["sources"] = [{"path": p.name, "size": p.stat().st_size,
                                     "fingerprint_sha256_first_last_64mib_and_size": fingerprint(p)}
-                                   for p in [plan.gguf.path] + (dk.shards if dk else [])]
+                                   for p in [plan.gguf.path] + ([plan.matrix.path] if plan.matrix else []) + (dk.shards if dk else [])]
                 meta["checkpoint"].update(
                     weights="the GGUF's blocks as stored, a type a tensor; a projection is the two cards' shares, each "
                             "block's words in the order the products' lanes read them",

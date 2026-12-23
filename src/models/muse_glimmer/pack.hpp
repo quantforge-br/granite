@@ -11,10 +11,11 @@
 
 namespace granite::models::muse_glimmer {
 
-/// The pack's tensor types: ggml's F32, F16 and BF16, a card's share of a projection as the tensor cores take it (its
+/// The pack's tensor types: ggml's F32, F16, I32 and BF16, a card's share of a projection as the tensor cores take it (its
 /// codes, and its scales and offsets), and the embedding's codes row by row.
-constexpr int kTypeF32 = 0, kTypeF16 = 1, kTypeBf16 = 30, kTypeFragCodes = 1010, kTypeFragScales = 1011, kTypeRowCodes = 1012;
-/// A GGUF tensor's blocks in the products' order (tools/convert/iq_frag.py): this and GGUF's number of the type.
+constexpr int kTypeF32 = 0, kTypeF16 = 1, kTypeI32 = 26, kTypeBf16 = 30, kTypeFragCodes = 1010, kTypeFragScales = 1011, kTypeRowCodes = 1012;
+/// A GGUF tensor's blocks in the products' order (tools/convert/iq_frag.py): this and the order's number, GGUF's of the
+/// type or one of the pack's own.
 constexpr int kTypeGguf = 1100;
 
 /// The pack's DFlash 2 drafter (its dflash2.* tensors); `layers` 0: the pack has none. Its width, its vocabulary and
@@ -34,6 +35,7 @@ struct Geometry {
     float output_mult = 1.f, softcap = 0.f;
     int image_token = -1;        ///< <|patch|>: the token a picture's rows stand in for (-1: the vocabulary has none)
     bool gguf = false;           ///< the projections are GGUF blocks, a type a tensor; else the INT4 release's
+    bool apart = false;          ///< the pack names the columns of an input that a prompt's products take apart
     int kv_bits = 4;             ///< a cache value's on the global layers: 4 or 8
     std::vector<bool> sliding;   ///< per layer: a sliding window with rotary positions; else every position, none
     DraftGeometry draft;

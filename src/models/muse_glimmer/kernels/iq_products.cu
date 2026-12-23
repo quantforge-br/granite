@@ -6,7 +6,8 @@
 // has a scale per 16) gives exact sums in int32. A block's 256 columns are one integer sum,
 //     sum = sum_s scale(row, s) * mult(token, s) * dot_s,
 // taken to fp32 once: y += (d(row) * sum) * scale(token). Each output adds its blocks in order, so it does not depend
-// on the tokens beside it.
+// on the tokens beside it. A chunk over weights with columns apart has two such sums a block, one a step of 128 columns,
+// and at the end the products of those columns in fp16.
 #include "granite/models/muse_glimmer/kernels.hpp"
 
 #include "granite/kernels/iq_tile.cuh"
@@ -34,6 +35,13 @@ __device__ __forceinline__ void mma_s8(int (&c)[4], const uint32_t (&a)[4], uint
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
 
+// c += a b over 16 columns in fp16, the sums in fp32: the same rows and tokens, a lane the columns 2 t, 2 t + 1 and those
+// eight on
+__device__ __forceinline__ void mma_f16(float (&c)[4], const uint4& a, uint32_t b0, uint32_t b1) {
+    asm("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3]) : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b0), "r"(b1));
+}
+
 // The integers a step's four sums (rows g and g + 8, tokens 2 t and 2 t + 1) are multiplied by before they add up.
 struct Scales {
     int l0, l1, d0, d1;   // the rows' scale of the step, and with two a step what the first 16 columns have over it
@@ -48,9 +56,14 @@ struct Scales {
     }
 };
 
-// A step of a token tile: the tile's operand b, the tokens' multiples m0 and m1 of it, the sums into acc.
-template <int kHalves>
+// A step of a token tile: the tile's operand b, the tokens' multiples m0 and m1 of it (MULT: they have some), the sums
+// into acc.
+template <int kHalves, bool MULT = true>
 __device__ __forceinline__ void add(const uint32_t (&a)[4], const Scales& s, int lane, uint32_t b0, uint32_t b1, int m0, int m1, int (&acc)[4]) {
+    if constexpr (kHalves == 0 && !MULT) {
+        mma_s8(acc, a, b0, b1);
+        return;
+    }
     int c[4] = {0, 0, 0, 0};
     mma_s8(c, a, b0, b1);
     if constexpr (kHalves > 0) { c[0] *= s.l0; c[1] *= s.l0; c[2] *= s.l1; c[3] *= s.l1; }
@@ -61,7 +74,11 @@ __device__ __forceinline__ void add(const uint32_t (&a)[4], const Scales& s, int
         mma_s8(e, a, b0 & keep, b1 & keep);
         c[0] += e[0] * s.d0; c[1] += e[1] * s.d0; c[2] += e[2] * s.d1; c[3] += e[3] * s.d1;
     }
-    acc[0] += c[0] * m0; acc[1] += c[1] * m1; acc[2] += c[2] * m0; acc[3] += c[3] * m1;
+    if constexpr (MULT) {
+        acc[0] += c[0] * m0; acc[1] += c[1] * m1; acc[2] += c[2] * m0; acc[3] += c[3] * m1;
+    } else {
+        acc[0] += c[0]; acc[1] += c[1]; acc[2] += c[2]; acc[3] += c[3];
+    }
 }
 __device__ __forceinline__ int nibble(uint32_t w, int i) { return (int) ((w >> (4 * i)) & 15u); }
 
@@ -79,9 +96,10 @@ __device__ __forceinline__ void step(const W& w, const uint32_t* grid, int lane,
     }
 }
 
-// Less the rows' offsets times the tokens' sums of 16 columns (sp: the lane's first token's).
-template <class W>
-__device__ __forceinline__ void offsets(const W& b, const int16_t* sp, const float (&sc)[2], float (&f)[4]) {
+// Less the rows' offsets times the tokens' sums of 16 columns (sp: the lane's first token's), by the tokens' scales of the
+// group, or of its halves (sc[half][token]).
+template <bool HALVES, int N, class W>
+__device__ __forceinline__ void offsets(const W& b, const int16_t* sp, const float (&sc)[N][2], float (&f)[4]) {
 #pragma unroll
     for (int t = 0; t < 2; ++t) {
         const uint4* q = reinterpret_cast<const uint4*>(sp + t * 16);
@@ -93,9 +111,12 @@ __device__ __forceinline__ void offsets(const W& b, const int16_t* sp, const flo
             const int s = j & 1 ? (int) v >> 16 : (int) (short) v;
             m0 += b.min_scale(j, 0) * s;
             m1 += b.min_scale(j, 1) * s;
+            if (j == 15 || (HALVES && j == 7)) {
+                f[t] = __fmaf_rn(__fmul_rn(-b.dm[0], (float) m0), sc[HALVES ? j >> 3 : 0][t], f[t]);
+                f[2 + t] = __fmaf_rn(__fmul_rn(-b.dm[1], (float) m1), sc[HALVES ? j >> 3 : 0][t], f[2 + t]);
+                m0 = m1 = 0;
+            }
         }
-        f[t] = __fmaf_rn(__fmul_rn(-b.dm[0], (float) m0), sc[t], f[t]);
-        f[2 + t] = __fmaf_rn(__fmul_rn(-b.dm[1], (float) m1), sc[t], f[2 + t]);
     }
 }
 
@@ -116,6 +137,7 @@ struct Call {
     const uint4* frag;
     const uint2* rec;
     const int16_t* sums;
+    const uint4* apart;
     float* y;
     int64_t ld, T;
     float mult, cap;
@@ -170,7 +192,7 @@ __device__ __forceinline__ void run(const Call& c, const uint8_t* wp, const uint
         one(std::integral_constant<int, 6>{}); one(std::integral_constant<int, 7>{});
         if constexpr (W::kMins)
 #pragma unroll
-            for (int n = 0; n < NT; ++n) offsets(b, sp + (size_t) n * G * 8 * 16, sc[n], f[n]);
+            for (int n = 0; n < NT; ++n) offsets<false, 1>(b, sp + (size_t) n * G * 8 * 16, {{sc[n][0], sc[n][1]}}, f[n]);
     }
 }
 
@@ -251,6 +273,8 @@ constexpr int kStage = kChunkNT * 4 * 32;   // a group's operands: [token tile][
 
 constexpr int kStageRec = kChunkNT * 4;     // its tokens' steps and multiples, two tokens a uint4
 constexpr int kStageSums = kChunkNT * 16;   // and their sums of 16 columns, which only the types with offsets read
+constexpr int kStageApart = kChunkNT * (kIqApart / 32) * 32;   // the tokens' columns apart
+constexpr size_t kApartTile = 16 * kIqApart * 2;               // and a row tile's, in bytes
 template <int TY> constexpr int kStageAll = kStage + kStageRec + (iq::Iq<TY>::kMins ? kStageSums : 0);
 template <int TY> constexpr size_t kChunkShared = 2 * kStageAll<TY> * sizeof(uint4) + iq::Grid<TY>::kWords * sizeof(uint32_t);
 
@@ -275,13 +299,20 @@ struct Stage {
         rec += 4;
         sums += 16;
     }
+    // the columns apart of the block's token tiles, to where the first group's operands stood: [token tile][32 columns][lane]
+    __device__ __forceinline__ void fetch_apart(const uint4* from) {
+#pragma unroll
+        for (int i = me; i < kStageApart; i += 32 * kChunkTiles) bring(at + i, from + i);
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    }
 };
-static_assert(kStageSums <= 32 * kChunkTiles && iq_act_tokens(17) == 8 * kChunkNT);
+static_assert(kStageSums <= 32 * kChunkTiles && kStageApart <= kStage && iq_act_tokens(17) == 8 * kChunkNT);
 
-// A warp's row tile over a block's tokens. A group's weights are decoded once into registers for all of them.
-template <int TY>
+// A warp's row tile over a block's tokens. A group's weights are decoded once into registers for all of them. APART: the
+// tokens have a step a half of the group and no multiples, and `aw`, the tile's columns apart, follow the groups.
+template <int TY, bool APART>
 __device__ __forceinline__ void run_chunk(const Call& c, const uint8_t* wp, const uint32_t* grid, Stage& stage, int lane, int64_t tile0,
-                                          bool live, float (&f)[kChunkNT][4]) {
+                                          bool live, float (&f)[kChunkNT][4], const uint8_t* aw) {
     using W = iq::Iq<TY>;
     constexpr size_t kBytes = (size_t) iq::block_bytes(TY) * 16;
     constexpr bool kAhead = TY != iq::Q8_0;   // its group is 32 words: two of them do not fit a thread's registers
@@ -318,23 +349,46 @@ __device__ __forceinline__ void run_chunk(const Call& c, const uint8_t* wp, cons
 #pragma unroll
         for (int n = 0; n < kChunkNT; ++n) {
             const uint4 r = rp[n * 4];
-            const float sc[2] = {__uint_as_float(r.x), __uint_as_float(r.z)};
+            // the lane's two tokens' scales: the group's, or its first half's and its second's
+            const float sc[2][2] = {{__uint_as_float(r.x), __uint_as_float(r.z)}, {__uint_as_float(r.y), __uint_as_float(r.w)}};
+            constexpr int kFlush = APART && W::kFlush > 4 ? 4 : W::kFlush;
             int acc[4] = {0, 0, 0, 0};
 #pragma unroll
             for (int i = 0; i < 8; ++i) {
                 if constexpr (W::kFlush < 8)
                     if (i % W::kFlush == 0) b.open_part(i / W::kFlush);
                 const uint4 o = ap[(n * 4 + (i >> 1)) * 32];
-                add<W::kHalves>(a[i], s[i], lane, i & 1 ? o.z : o.x, i & 1 ? o.w : o.y, nibble(r.y, i), nibble(r.w, i), acc);
-                if ((i + 1) % W::kFlush == 0)
+                add<W::kHalves, !APART>(a[i], s[i], lane, i & 1 ? o.z : o.x, i & 1 ? o.w : o.y, nibble(r.y, i), nibble(r.w, i), acc);
+                if ((i + 1) % kFlush == 0)
 #pragma unroll
                     for (int e = 0; e < 4; ++e) {
-                        f[n][e] = __fmaf_rn(__fmul_rn(b.d[e >> 1], (float) acc[e]), sc[e & 1], f[n][e]);
+                        f[n][e] = __fmaf_rn(__fmul_rn(b.d[e >> 1], (float) acc[e]), sc[APART ? i >> 2 : 0][e & 1], f[n][e]);
                         acc[e] = 0;
                     }
             }
-            if constexpr (W::kMins) offsets(b, reinterpret_cast<const int16_t*>(sp + n * 16), sc, f[n]);
+            if constexpr (W::kMins) offsets<APART>(b, reinterpret_cast<const int16_t*>(sp + n * 16), sc, f[n]);
         }
+    }
+    if constexpr (APART) {
+        constexpr int kSteps = kIqApart / 32;
+        __syncthreads();   // every warp has read the last group's operands
+        stage.fetch_apart(c.apart + (size_t) tile0 * kIqApart);
+        uint4 w[2 * kSteps];
+        if (live) {
+#pragma unroll
+            for (int i = 0; i < 2 * kSteps; ++i) w[i] = iq::ld4(aw + (i * 32 + lane) * 16);
+        }
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        __syncthreads();
+        if (!live) return;
+#pragma unroll
+        for (int n = 0; n < kChunkNT; ++n)
+#pragma unroll
+            for (int i = 0; i < kSteps; ++i) {
+                const uint4 o = stage.at[(n * kSteps + i) * 32 + lane];
+                mma_f16(f[n], w[2 * i], o.x, o.y);
+                mma_f16(f[n], w[2 * i + 1], o.z, o.w);
+            }
     }
 }
 
@@ -344,7 +398,8 @@ __device__ __forceinline__ void run_chunk(const Call& c, const uint8_t* wp, cons
 // half the speed). The grid's x counts the blocks of a square of kChunkRows row steps by kChunkTokens token steps and its
 // y the squares, so that the blocks a card runs together share their weights and their operands. The integers are
 // iq_rows_kernel's; a row's columns are not cut among warps, so its floating point sums add in another order and a
-// chunk's rows are a decode window's to the last bits, not bit for bit.
+// chunk's rows are a decode window's to the last bits, not bit for bit. APART: the weights have columns apart.
+template <bool APART>
 __global__ void __launch_bounds__(32 * kChunkTiles) iq_chunk_kernel(const Call c, int64_t steps, int squares_x) {
     extern __shared__ uint4 stage[];   // two groups of operands, then the grid (kChunkShared)
     const int lane = threadIdx.x & 31, gid = lane >> 2, tg = lane & 3, warp = threadIdx.x >> 5;
@@ -372,7 +427,8 @@ __global__ void __launch_bounds__(32 * kChunkTiles) iq_chunk_kernel(const Call c
     case iq::TY: {                                                                                                  \
         uint32_t* grid = reinterpret_cast<uint32_t*>(stage + 2 * kStageAll<iq::TY>);                                \
         stage_grid<iq::TY>(grid, 32 * kChunkTiles);                                                                 \
-        run_chunk<iq::TY>(c, w.w + (size_t) (live ? rt : 0) * G * iq::block_bytes(iq::TY) * 16, grid, st, lane, tile0, live, f); \
+        run_chunk<iq::TY, APART>(c, w.w + (size_t) (live ? rt : 0) * G * iq::block_bytes(iq::TY) * 16, grid, st, lane, tile0, live, f, \
+                                 reinterpret_cast<const uint8_t*>(w.apart) + (size_t) (live ? rt : 0) * kApartTile); \
         break;                                                                                                      \
     }
         GRANITE_IQ_TYPES(GRANITE_IQ)
@@ -420,6 +476,8 @@ void iq_rows(const Iq* w, int parts, const IqAct& a, int64_t T, float* y, int64_
     for (int i = 0; i < parts; ++i) {
         if (!w[i].w || !chunk_shared(w[i].type) || w[i].rows <= 0 || w[i].rows % 16 || w[i].K <= 0 || w[i].K % kWGroup || w[i].K != w->K)
             throw std::runtime_error("muse_glimmer iq_rows: invalid arguments (GGUF type " + std::to_string(w[i].type) + ")");
+        if (!w[i].apart != !w->apart || (w[i].apart && T > 16 && !a.apart))
+            throw std::runtime_error("muse_glimmer iq_rows: columns apart in some parts only");
         c.part[i] = w[i];
         c.first[i] = rows;
         rows += w[i].rows;
@@ -427,6 +485,7 @@ void iq_rows(const Iq* w, int parts, const IqAct& a, int64_t T, float* y, int64_
     c.frag = reinterpret_cast<const uint4*>(a.frag);
     c.rec = reinterpret_cast<const uint2*>(a.rec);
     c.sums = a.sums;
+    c.apart = reinterpret_cast<const uint4*>(a.apart);
     c.y = y;
     c.ld = ld ? ld : rows;
     c.T = T;
@@ -439,10 +498,13 @@ void iq_rows(const Iq* w, int parts, const IqAct& a, int64_t T, float* y, int64_
         // more than the 48 KiB a kernel may take unasked, a setting of the kernel on each card
         size_t shared = 0;
         for (int i = 0; i < parts; ++i) shared = std::max(shared, chunk_shared(w[i].type));
-        if (cudaFuncSetAttribute(iq_chunk_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) shared) != cudaSuccess)
-            throw std::runtime_error("muse_glimmer iq_rows: no shared memory for a chunk's operands");
-        iq_chunk_kernel<<<dim3((unsigned) (kChunkRows * kChunkTokens), (unsigned) (sx * sy)), 32 * kChunkTiles, shared, (cudaStream_t) stream>>>(
-            c, steps, (int) sx);
+        const auto go = [&](auto kernel) {
+            if (cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) shared) != cudaSuccess)
+                throw std::runtime_error("muse_glimmer iq_rows: no shared memory for a chunk's operands");
+            kernel<<<dim3((unsigned) (kChunkRows * kChunkTokens), (unsigned) (sx * sy)), 32 * kChunkTiles, shared, (cudaStream_t) stream>>>(
+                c, steps, (int) sx);
+        };
+        w->apart ? go(iq_chunk_kernel<true>) : go(iq_chunk_kernel<false>);
         check("iq_rows");
         return;
     }

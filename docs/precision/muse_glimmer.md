@@ -60,7 +60,7 @@ a window and in a chunk:
 ## GSQ-RCO IQ3_S
 
 The [pack](../models/muse_glimmer.md#gsq-rco-iq3_s) holds the GGUF's blocks bit for bit, and its products use the exact
-weights. What the engine rounds is the inputs and the caches, and each form was chosen by what it costs against the
+weights, but for a prompt's columns apart, whose weights are the nearest FP16 values. What the engine rounds is the inputs and the caches, and each form was chosen by what it costs against the
 same weights in FP32, scored teacher-forced on 2,053 rows of eight short replies:
 
 | Rounding | Mean KL divergence | Same likeliest token |
@@ -80,8 +80,9 @@ ten in one of 950,346.
 
 `muse_glimmer_iq_parity` checks, for each of the thirteen types, the products over packed blocks against an FP64
 product over weights that a separate host decoder reads from the same blocks, a row's bits alone and in a longer call,
-the two-level rounding within half a step, and the norms, gates and embedding rows. `test_gguf_muse_glimmer.py` checks
-that an order keeps every bit of a tile and is the one the kernels read.
+the two-level rounding within half a step, and the norms, gates and embedding rows. It repeats them with columns apart,
+against the FP16 values the products read. `test_gguf_muse_glimmer.py` checks that an order keeps every bit of a tile
+and is the one the kernels read, and that a matrix names the columns that stand out.
 
 ## Drafter
 

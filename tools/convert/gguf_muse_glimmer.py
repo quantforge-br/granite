@@ -7,7 +7,9 @@ in type (attn_q, attn_gate, attn_k, attn_v, attn_out, ffn_gate, ffn_up, ffn_down
 the rotary pairs of the query and key rows; the pack takes them back to the release's order, which moves whole rows.
 The embedding is copied as stored (BF16) and the norms are the file's (FP32, the block norms with their 1 already
 added). The settings, the tokenizer and the chat template come from the release, whose geometry and vocabulary the file
-has to match, and so does the DFlash 2 drafter (--drafter). Needs numpy.
+has to match, and so does the DFlash 2 drafter (--drafter). An importance matrix of the model (--imatrix, llama.cpp's
+GGUF of it) names the columns of each input that a prompt's products take apart from the int8 ones: `blk.L.attn_in.apart`
+and `blk.L.ffn_in.apart`, and `blk.L.attn_out.apart.0` and `.1` of each card's half. Needs numpy.
 """
 from __future__ import annotations
 
@@ -23,6 +25,20 @@ import model_sections as S
 from gguf_reader import GGUFFile
 
 WIDE = 256
+APART = 64   # kIqApart, granite/models/muse_glimmer/kernels.hpp
+
+
+def columns_apart(in_sum2: np.ndarray) -> np.ndarray:
+    """The APART columns of an input to take apart, ascending, by their mean squares: each time the largest of the group
+    of 256 whose two largest are the farthest apart, the column that costs the ones beside it the most of their step."""
+    left, taken = in_sum2.astype(np.float64).reshape(-1, WIDE).copy(), []
+    for _ in range(APART):
+        top = np.partition(left, -2, axis=1)[:, -2:]
+        g = int(np.argmax(top[:, 1] - top[:, 0]))
+        c = int(np.argmax(left[g]))
+        taken.append(g * WIDE + c)
+        left[g, c] = 0
+    return np.sort(np.array(taken, "<i4"))
 
 
 def rope_rows(raw: np.ndarray, heads: int, dim: int) -> np.ndarray:
@@ -31,16 +47,21 @@ def rope_rows(raw: np.ndarray, heads: int, dim: int) -> np.ndarray:
     return np.ascontiguousarray(np.swapaxes(x, 1, 2)).reshape(raw.shape)
 
 
+def read_gguf(path: pathlib.Path) -> GGUFFile:
+    try:
+        return GGUFFile(path)
+    except (ValueError, KeyError, struct.error) as e:
+        raise S.ConvertError(f"{path}: {e}") from None
+
+
 class GgufPlan(M.Plan):
     """The pack's tensors, the projections read from the GGUF and the drafter from its checkpoint."""
 
-    def __init__(self, ck: C.Checkpoint, path: pathlib.Path, drafter: C.Checkpoint | None = None):
+    def __init__(self, ck: C.Checkpoint, path: pathlib.Path, drafter: C.Checkpoint | None = None,
+                 imatrix: pathlib.Path | None = None):
         self.geometry(ck)
         self.size = path.stat().st_size
-        try:
-            self.gguf = GGUFFile(path)
-        except (ValueError, KeyError, struct.error) as e:
-            raise S.ConvertError(f"{path}: {e}") from None
+        self.gguf = read_gguf(path)
         self.info = {t.name: t for t in self.gguf.tensors}
         if len(self.info) != len(self.gguf.tensors):
             raise S.ConvertError(f"{path}: two tensors of one name")
@@ -68,6 +89,9 @@ class GgufPlan(M.Plan):
         self._copy("output_norm", "output_norm.weight", M.F32, [E])
         for c in range(M.CARDS):
             self._share(f"output.{c}", "output", V, E, (c * V // 2, V // 2))
+        self.matrix = read_gguf(imatrix) if imatrix else None
+        if self.matrix:
+            self._apart()
         self.drafter_kv = self._drafter(drafter) if drafter is not None else {}
 
     def name(self) -> str | None:
@@ -79,9 +103,32 @@ class GgufPlan(M.Plan):
     def kv(self) -> dict:
         """The settings that differ from the INT4 release's: its recipe is not this file's."""
         A = M.ARCH + "."
+        apart = {A + "quant.columns_apart": APART} if self.matrix else {}
         return {A + "quant.recipe": str(self.gguf.metadata.get("general.name", self.gguf.path.stem)),
                 A + "quant.weight_format": "gguf", A + "quant.weight_group": WIDE, A + "quant.kv_group": 32,
-                A + "quant.kv_bits": 8}
+                A + "quant.kv_bits": 8} | apart
+
+    def _apart(self) -> None:
+        """The columns apart of the inputs whose products take them so: not the MLP's second, which has none that stand out
+        the same in every token."""
+        path, size, qh = self.matrix.path, self.matrix.path.stat().st_size, self.H * self.D // 2
+        info = {t.name: t for t in self.matrix.tensors}
+
+        def add(to: str, src: str, whole: int, at: int, n: int) -> None:
+            t = info.get(src + ".weight.in_sum2")
+            if t is None or t.type_id != M.F32 or t.expected_bytes() != 4 * whole or \
+                    self.matrix.data_start + t.offset + 4 * whole > size:
+                raise S.ConvertError(f"{path}: no mean squares of {src}'s {whole} inputs")
+            sums = np.fromfile(path, "<f4", whole, offset=self.matrix.data_start + t.offset)[at:at + n]
+            if not np.all(np.isfinite(sums)) or np.any(sums < 0) or np.count_nonzero(sums) < APART:
+                raise S.ConvertError(f"{path}: {src}: values that are not mean squares")
+            self.tensors[to] = M.Tensor(M.I32, [APART], 4 * APART, lambda: columns_apart(sums))
+        for l in range(self.L):
+            b = f"blk.{l}."
+            add(b + "attn_in.apart", b + "attn_q", self.E, 0, self.E)
+            add(b + "ffn_in.apart", b + "ffn_gate", self.E, 0, self.E)
+            for c in range(M.CARDS):
+                add(b + f"attn_out.apart.{c}", b + "attn_output", 2 * qh, c * qh, qh)
 
     def _check(self, tc: dict) -> None:
         m, A = self.gguf.metadata, "muse-glimmer."

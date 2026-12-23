@@ -13,6 +13,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <iterator>
+#include <numeric>
 #include <random>
 #include <stdexcept>
 #include <vector>
@@ -217,17 +219,33 @@ std::vector<uint8_t> weights(int ty, int64_t rows, int64_t K, std::mt19937& rng)
     return w;
 }
 
+// The columns a chunk takes apart, and their map on the card.
+struct Columns {
+    std::vector<int32_t> at;
+    uint16_t* map = nullptr;
+    Columns(int64_t K, std::mt19937& rng) {
+        std::vector<int32_t> all((size_t) K);
+        std::iota(all.begin(), all.end(), 0);
+        std::sample(all.begin(), all.end(), std::back_inserter(at), kIqApart, rng);
+        at.front() = 0;   // both ends of the input
+        at.back() = (int32_t) K - 1;
+        map = put(iq_apart_map(at.data(), K));
+    }
+    ~Columns() { cudaFree(map); }
+};
+
 struct DeviceAct {
     IqAct a;
     int64_t T, K;
     DeviceAct(int64_t T_, int64_t K_) : T(T_), K(K_) {
+        check(cudaMalloc(&a.apart, iq_apart_bytes(iq_act_tokens(T))));
         check(cudaMalloc(&a.frag, iq_frag_bytes(T, K)));
         check(cudaMalloc(&a.rec, iq_rec_bytes(T, K)));
         check(cudaMalloc(&a.sums, iq_sums_bytes(T, K)));
     }
-    ~DeviceAct() { cudaFree(a.frag); cudaFree(a.rec); cudaFree(a.sums); }
-    // the values the products read, and whether the sums are theirs
-    std::vector<double> values(bool& sums_ok) const {
+    ~DeviceAct() { cudaFree(a.frag); cudaFree(a.rec); cudaFree(a.sums); cudaFree(a.apart); }
+    // the values the products read, and whether the sums are theirs; `halves`: the int8 row of products with columns apart
+    std::vector<double> values(bool& sums_ok, bool halves = false) const {
         const auto frag = get(reinterpret_cast<const int8_t*>(a.frag), iq_frag_bytes(T, K));
         const auto rec = get(a.rec, iq_rec_bytes(T, K) / 4);
         const auto sums = get(a.sums, iq_sums_bytes(T, K) / 2);
@@ -236,10 +254,10 @@ struct DeviceAct {
         for (int64_t t = 0; t < iq_act_tokens(T); ++t)
             for (int64_t g = 0; g < G; ++g) {
                 const size_t at = (size_t) ((t / 8 * G + g) * 8 + t % 8);
-                float step;
-                std::memcpy(&step, &rec[2 * at], 4);
                 for (int c16 = 0; c16 < 16; ++c16) {
-                    const int m = (rec[2 * at + 1] >> (4 * (c16 / 2))) & 15;
+                    float step;
+                    std::memcpy(&step, &rec[2 * at + (halves ? c16 / 8 : 0)], 4);
+                    const int m = halves ? 1 : (rec[2 * at + 1] >> (4 * (c16 / 2))) & 15;
                     int sum = 0;
                     for (int c = 16 * c16; c < 16 * c16 + 16; ++c) {
                         const int64_t k = g * kWGroup + c;
@@ -253,6 +271,17 @@ struct DeviceAct {
             }
         return v;
     }
+    // the columns apart as the products read them: [token][kIqApart]
+    std::vector<double> taken() const {
+        const auto h = get(a.apart, iq_apart_bytes(iq_act_tokens(T)) / 2);
+        std::vector<double> v((size_t) (iq_act_tokens(T) * kIqApart));
+        for (int64_t t = 0; t < iq_act_tokens(T); ++t)
+            for (int k = 0; k < kIqApart; ++k) {
+                const size_t lane = (size_t) (4 * (t % 8) + (k % 8) / 2), step = (size_t) (t / 8 * (kIqApart / 32) + k / 32);
+                v[(size_t) (t * kIqApart + k)] = half(h[(step * 32 + lane) * 8 + (size_t) (4 * ((k / 16) % 2) + 2 * ((k / 8) % 2) + k % 2)]);
+            }
+        return v;
+    }
 };
 
 // the larger error; one that is no number is the largest
@@ -263,6 +292,35 @@ void report(const char* what, const char* detail, double err, double bound) {
     const bool ok = err <= bound;
     failures += !ok;
     std::printf("%-10s %-34s err %.2e (bound %.0e) %s\n", what, detail, err, bound, ok ? "ok" : "FAILED");
+}
+
+// Rows x [T][K] rounded with columns apart: those are zero, and the others within half a step of their 128's.
+double rounding_apart(const std::vector<double>& got, std::vector<double> x, const Columns& columns, int64_t T, int64_t K, int64_t tokens) {
+    double worst = 0;
+    for (int64_t t = 0; t < tokens; ++t) {
+        for (const int32_t c : columns.at) {
+            worst = larger(worst, got[(size_t) (t * K + c)] == 0 ? 0 : INFINITY);
+            if (t < T) x[(size_t) (t * K + c)] = 0;
+        }
+        for (int64_t s = 0; s < K; s += 128) {
+            double top = 0;
+            if (t < T) for (int c = 0; c < 128; ++c) top = std::max(top, std::fabs(x[(size_t) (t * K + s + c)]));
+            const double step = std::max(top / 127.0, std::ldexp(1.0, -24));
+            for (int64_t i = t * K + s; i < t * K + s + 128; ++i) worst = larger(worst, std::fabs(got[(size_t) i] - (t < T ? x[(size_t) i] : 0.0)) / step);
+        }
+    }
+    return worst;
+}
+// and those columns the FP16 nearest to the row's, in their own last place
+double taken_apart(const std::vector<double>& got, const std::vector<double>& x, const Columns& columns, int64_t T, int64_t K, int64_t tokens) {
+    double worst = 0;
+    for (int64_t t = 0; t < tokens; ++t)
+        for (size_t k = 0; k < columns.at.size(); ++k) {
+            const double want = t < T ? x[(size_t) (t * K + columns.at[k])] : 0.0;
+            const double place = std::ldexp(1.0, std::max(std::ilogb(std::max(std::fabs(want), 1e-30)), -14) - 10);
+            worst = larger(worst, std::fabs(got[(size_t) t * columns.at.size() + k] - want) / place);
+        }
+    return worst;
 }
 
 // Rows x [T][K] rounded in two levels: every value within half a step of its 32's, which its largest 256 and 32 set.
@@ -293,39 +351,61 @@ std::vector<float> rows_of(int64_t n, std::mt19937& rng) {
     return x;
 }
 
-// One product of `types` as parts over one input.
-void product(const std::vector<int>& types, int64_t rows, int64_t K, int64_t T, float mult, float cap, std::mt19937& rng) {
+// One product of `types` as parts over one input, `apart` with columns apart.
+void product(const std::vector<int>& types, int64_t rows, int64_t K, int64_t T, float mult, float cap, std::mt19937& rng, bool apart = false) {
     std::vector<std::vector<uint8_t>> host;
     std::vector<Iq> parts;
     for (const int ty : types) {
         host.push_back(weights(ty, rows, K, rng));
         parts.push_back({put(host.back()), ty, rows, K});
     }
+    const Columns columns(K, rng);
+    if (apart) {
+        for (Iq& p : parts) p.apart = put(std::vector<uint16_t>(iq_apart_bytes(rows) / 2));
+        iq_apart_fill(parts.data(), (int) parts.size(), columns.at.data(), nullptr);
+    }
+    const uint16_t* const map = apart ? columns.map : nullptr;
+    const bool taken = apart && T > 16;   // the products read them apart
     const int64_t all = rows * (int64_t) types.size(), ld = all + 5;
     const std::vector<float> x = rows_of(T * K, rng);
     float* dx = put(x);
     DeviceAct a(T, K);
-    iq_act(dx, K, T, K, a.a, nullptr);
+    iq_act(dx, K, T, K, a.a, nullptr, map);
+    check(cudaDeviceSynchronize());
     bool sums = true;
-    const std::vector<double> q = a.values(sums);
+    const std::vector<double> q = a.values(sums, taken), qa = taken ? a.taken() : std::vector<double>();
     const float guard = 12345.0f;
     float* dy = put(std::vector<float>((size_t) (T * ld), guard));
     iq_rows(parts.data(), (int) parts.size(), a.a, T, dy, ld, nullptr, mult, cap);
     check(cudaDeviceSynchronize());
     const std::vector<float> y = get(dy, (size_t) (T * ld));
-    double worst = 0;
+    double worst = 0, worst_apart = 0;
     bool kept = true;
     std::vector<double> w((size_t) K);
+    std::vector<std::vector<uint16_t>> wa;
+    if (apart) for (const Iq& p : parts) wa.push_back(get(p.apart, iq_apart_bytes(rows) / 2));
     for (int64_t r = 0; r < all; ++r) {
         const size_t p = (size_t) (r / rows);
         const int64_t in = r % rows, tile = in / 16;
         const size_t block = iq_bytes(types[p], 16, kWGroup);
         for (int64_t k = 0; k < K; ++k)
             w[(size_t) k] = value(types[p], host[p].data() + (size_t) (tile * (K / kWGroup) + k / kWGroup) * block, (int) (in & 15), (int) (k % kWGroup));
+        std::vector<double> own;   // the row's columns apart, as they are filled
+        for (int k = 0; apart && k < kIqApart; ++k) {
+            const size_t lane = (size_t) (4 * (in % 8) + (k % 8) / 2), step = (size_t) (tile * (kIqApart / 16) + k / 16);
+            own.push_back(half(wa[p][(step * 32 + lane) * 8 + (size_t) (4 * ((k / 8) % 2) + 2 * (in % 16 / 8) + k % 2)]));
+            const double want = w[(size_t) columns.at[(size_t) k]];
+            worst_apart = larger(worst_apart, std::fabs(own.back() - want) / std::max(std::fabs(want), std::ldexp(1.0, -14)));
+        }
         for (int64_t t = 0; t < T; ++t) {
             double s = 0, mass = 0;
             for (int64_t k = 0; k < K; ++k) {
                 const double v = w[(size_t) k] * q[(size_t) (t * K + k)];
+                s += v;
+                mass += std::fabs(v);
+            }
+            for (int k = 0; taken && k < kIqApart; ++k) {
+                const double v = own[(size_t) k] * qa[(size_t) (t * kIqApart + k)];
                 s += v;
                 mass += std::fabs(v);
             }
@@ -343,7 +423,7 @@ void product(const std::vector<int>& types, int64_t rows, int64_t K, int64_t T, 
         std::copy_n(x.data() + t * K, K, x1.data() + at * K);
         float *dx1 = put(x1), *d1 = put(std::vector<float>((size_t) (n * all), guard));
         DeviceAct one(n, K);
-        iq_act(dx1, K, n, K, one.a, nullptr);
+        iq_act(dx1, K, n, K, one.a, nullptr, map);
         iq_rows(parts.data(), (int) parts.size(), one.a, n, d1, 0, nullptr, mult, cap);
         check(cudaDeviceSynchronize());
         const std::vector<float> y1 = get(d1, (size_t) (n * all));
@@ -352,18 +432,32 @@ void product(const std::vector<int>& types, int64_t rows, int64_t K, int64_t T, 
         cudaFree(d1);
     }
     char d[96];
-    std::snprintf(d, sizeof d, "type %d%s %lldx%lld T=%lld%s", types[0], types.size() > 1 ? "+" : "", (long long) all, (long long) K,
-                  (long long) T, cap > 0 ? " capped" : "");
+    std::snprintf(d, sizeof d, "type %d%s %lldx%lld T=%lld%s%s", types[0], types.size() > 1 ? "+" : "", (long long) all, (long long) K,
+                  (long long) T, cap > 0 ? " capped" : "", apart ? " apart" : "");
     report("product", d, worst, 5e-7);
+    if (apart) report("", "the weights' columns apart", worst_apart, 0x1.01p-11);
     report("", "guards, sums, a row alone", !(kept && sums && alone), 0);
-    for (const Iq& p : parts) cudaFree(const_cast<uint8_t*>(p.w));
+    for (const Iq& p : parts) {
+        cudaFree(const_cast<uint8_t*>(p.w));
+        cudaFree(const_cast<uint16_t*>(p.apart));
+    }
     cudaFree(dx);
     cudaFree(dy);
 }
 
 double squash(double v) { return 1.0 / (1.0 + std::exp(-v)); }
 
-void residual(int64_t T, int64_t K, bool edit, std::mt19937& rng) {
+// What a step between two products leaves in `a`: `out` rounded in two levels, or with columns apart where there are some.
+void rounded(const char* what, const char* detail, const DeviceAct& a, const std::vector<double>& out, const Columns* columns) {
+    bool sums = true;
+    const int64_t tokens = iq_act_tokens(a.T);
+    const std::vector<double> got = a.values(sums, columns != nullptr);
+    report(what, detail, columns ? rounding_apart(got, out, *columns, a.T, a.K, tokens) : rounding(got, out, a.T, a.K, tokens), 0.505);
+    if (columns) report("", "its columns apart, in places", taken_apart(a.taken(), out, *columns, a.T, a.K, tokens), 0.51);
+    report("", "sums of 16", !sums, 0);
+}
+
+void residual(int64_t T, int64_t K, bool edit, std::mt19937& rng, bool apart = false) {
     const std::vector<float> h = rows_of(T * K, rng), u = rows_of(T * K, rng), post = rows_of(K, rng), gain = rows_of(K, rng);
     std::vector<float> e = rows_of(K, rng);
     double norm = 0;
@@ -372,7 +466,8 @@ void residual(int64_t T, int64_t K, bool edit, std::mt19937& rng) {
     float *dh = put(h), *du = put(u), *dp = put(post), *dg = put(gain), *de = put(e);
     const float strength = 0.7f;
     DeviceAct a(T, K);
-    iq_residual(dh, du, dp, 1e-8f, dg, 1e-5f, T, K, a.a, nullptr, edit ? de : nullptr, strength);
+    const Columns columns(K, rng);
+    iq_residual(dh, du, dp, 1e-8f, dg, 1e-5f, T, K, a.a, nullptr, edit ? de : nullptr, strength, apart ? columns.map : nullptr);
     check(cudaDeviceSynchronize());
     std::vector<double> want((size_t) (T * K)), out((size_t) (T * K));
     double worst = 0;
@@ -398,12 +493,10 @@ void residual(int64_t T, int64_t K, bool edit, std::mt19937& rng) {
             out[i] = want[i] / std::sqrt(sh / (double) K + 1e-5) * gain[(size_t) k];
         }
     }
-    bool sums = true;
     char d[96];
-    std::snprintf(d, sizeof d, "K=%lld T=%lld%s", (long long) K, (long long) T, edit ? " edited" : "");
+    std::snprintf(d, sizeof d, "K=%lld T=%lld%s%s", (long long) K, (long long) T, edit ? " edited" : "", apart ? " apart" : "");
     report("residual", d, worst, 2e-6);
-    report("", "its rounding, in steps", rounding(a.values(sums), out, T, K, iq_act_tokens(T)), 0.505);
-    report("", "sums of 16", !sums, 0);
+    rounded("", "its rounding, in steps", a, out, apart && T > 16 ? &columns : nullptr);
     for (float* p : {dh, du, dp, dg, de}) cudaFree(p);
 }
 
@@ -412,14 +505,15 @@ void between(int64_t T, int64_t K, std::mt19937& rng) {
     float* du = put(u);
     DeviceAct a(T, K);
     std::vector<double> out((size_t) (T * K));
-    bool sums = true;
+    const Columns columns(K, rng);
     char d[96];
     std::snprintf(d, sizeof d, "K=%lld T=%lld", (long long) K, (long long) T);
     const int64_t ld = 2 * K + 4;
     const std::vector<float> gu = rows_of(T * ld, rng);
     float* dgu = put(gu);
-    for (const bool gate : {false, true}) {
-        if (gate) iq_gate(du, dgu, ld, T, K, a.a, nullptr);
+    for (const int form : {0, 1, 2}) {   // the hidden rows, the gated heads, and those with columns apart
+        const bool gate = form > 0;
+        if (gate) iq_gate(du, dgu, ld, T, K, a.a, nullptr, form == 2 ? columns.map : nullptr);
         else iq_swiglu(dgu, ld, T, K, a.a, nullptr);
         check(cudaDeviceSynchronize());
         for (int64_t t = 0; t < T; ++t)
@@ -427,9 +521,8 @@ void between(int64_t T, int64_t K, std::mt19937& rng) {
                 const double x = gu[(size_t) (t * ld + k)];
                 out[(size_t) (t * K + k)] = gate ? u[(size_t) (t * K + k)] * squash(x) : x * squash(x) * gu[(size_t) (t * ld + K + k)];
             }
-        report(gate ? "gate" : "swiglu", d, rounding(a.values(sums), out, T, K, iq_act_tokens(T)), 0.505);
+        rounded(form == 0 ? "swiglu" : form == 1 ? "gate" : "gate apart", d, a, out, form == 2 && T > 16 ? &columns : nullptr);
     }
-    report("", "sums of 16", !sums, 0);
     for (float* p : {du, dgu}) cudaFree(p);
 }
 
@@ -480,8 +573,13 @@ int main() try {
     product({IQ4_XS}, 64, 6656, 16, 0.196f, 20.0f, rng);
     product({IQ3_S, Q3_K, Q8_0, Q8_0}, 304, 2048, 600, 1.0f, 0.0f, rng);   // squares of a chunk's blocks, part blocks
     product({Q4_K}, 64, 6656, 40, 0.196f, 20.0f, rng);
-    for (const int64_t K : {2048, 6656})
+    for (const int ty : kTypes) product({ty}, 144, 768, 75, 1.0f, 0.0f, rng, true);   // more tiles than a block has warps
+    product({IQ3_S, IQ2_S, Q8_0, Q8_0}, 304, 2048, 600, 1.0f, 0.0f, rng, true);
+    product({IQ3_S_SIGNED, IQ3_XXS_SIGNED}, 32, 6656, 11, 1.0f, 0.0f, rng, true);   // a window reads them in int8
+    for (const int64_t K : {2048, 6656}) {
         for (const int64_t T : {1, 11, 130}) residual(T, K, T == 11, rng);
+        for (const int64_t T : {11, 130}) residual(T, K, false, rng, true);
+    }
     for (const int64_t K : {2048, 9984})
         for (const int64_t T : {1, 11, 130}) between(T, K, rng);
     embedding(20, 6656, rng);

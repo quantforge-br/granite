@@ -14,6 +14,7 @@
 #include <cuda_runtime.h>
 
 #include <initializer_list>
+#include <memory>
 #include <stdexcept>
 #include <utility>
 
@@ -30,6 +31,10 @@ struct Weight {
     Iq part[4];
     int parts = 0;   ///< 0: fq4
     int64_t rows = 0;
+    /// The columns of its input that a prompt's products take apart (kernels.hpp), or null: their map, and until
+    /// settle_apart() has filled the map and the parts their numbers as the pack holds them.
+    const uint16_t* map = nullptr;
+    std::shared_ptr<std::vector<int32_t>> columns;
 };
 /// A product's input, rounded as its weights read it.
 struct Input {
@@ -42,8 +47,9 @@ struct Input {
     void* data() const { return gguf ? static_cast<void*>(iq.frag) : static_cast<void*>(act.frag); }
 };
 void product(const Weight& w, const Input& a, int64_t T, float* y, int64_t ld, void* stream, float mult = 1.0f, float cap = 0.0f);
+/// `map`: that of the weights which read the input.
 void residual_input(float* h, const float* upd, const float* post_gain, float post_eps, const float* gain, float eps, int64_t T,
-                    int64_t E, const Input& a, void* stream, const float* edit = nullptr, float edit_s = 0);
+                    int64_t E, const Input& a, void* stream, const uint16_t* map, const float* edit = nullptr, float edit_s = 0);
 
 /// The embedding: the release's 4-bit rows, or BF16 ones.
 struct Embedding {
@@ -156,11 +162,12 @@ private:
     Fq4 joined(Card& c, const std::string& prefix, std::initializer_list<std::pair<const char*, int64_t>> parts, int64_t K,
                core::LoadPlan& reads, int file);
     Weight weight(Card& c, const std::string& prefix, const char* whole, std::initializer_list<std::pair<const char*, int64_t>> parts,
-                  int64_t K, core::LoadPlan& reads, int file);
+                  int64_t K, core::LoadPlan& reads, int file, const std::string& columns = {});
     void trunk(Card& c, core::LoadPlan& reads, int file);
     void stage(Card& c, const Card& other, core::LoadPlan& reads);
     void drafter(core::LoadPlan& reads, int file);
     void settle_drafter();
+    void settle_apart();
 };
 
 inline void check(cudaError_t status) {
