@@ -178,7 +178,8 @@ __device__ __forceinline__ void stage_grid(uint32_t* grid, int threads) {
 // Block (x, y): kWarps / SL row tiles of one part for the tokens 8 NT y .., SL warps a tile, each a run of its columns.
 // All the parts that read one input are one launch, so that a projection of few rows (a card's key and value heads are
 // 16 tiles) shares the card with the rest, and a tile's columns are cut among warps, so that the card's memory has
-// enough of them asking whatever the rows.
+// enough of them asking whatever the rows. The cuts order a row's floating point sums, so a product has the same for
+// every window: a row's bits do not depend on the rows beside it.
 template <int NT, int SL>
 __global__ void __launch_bounds__(32 * kWarps) iq_rows_kernel(const Call c) {
     __shared__ __align__(8) uint32_t grid[kGridWords];
@@ -434,11 +435,11 @@ void iq_rows(const Iq* w, int parts, const IqAct& a, int64_t T, float* y, int64_
     using One = std::integral_constant<int, 1>;
     using Two = std::integral_constant<int, 2>;
     using Four = std::integral_constant<int, 4>;
-    using Eight = std::integral_constant<int, 8>;
-    // eight cuts of 26 blocks of columns leave the block's warps waiting for the longest: four do where rows are many
-    const bool many = rows >= 8192 && c.K / kWGroup < 32;
-    if (T <= 8) many ? go(One{}, Four{}) : go(One{}, Eight{});
-    else many ? go(Two{}, Four{}) : go(Two{}, Eight{});
+    // The warps of a tile wait for the longest cut: where rows are many the tiles alone keep the card busy. The choice
+    // must not depend on T, which would change a row's bits with its window.
+    const bool many = rows >= 16384;
+    if (T <= 8) many ? go(One{}, One{}) : go(One{}, Four{});
+    else many ? go(Two{}, One{}) : go(Two{}, Four{});
     check("iq_rows");
 }
 

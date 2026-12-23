@@ -460,7 +460,7 @@ int main() try {
     for (const int ty : kTypes)
         for (const int64_t T : {1, 9, 75}) product({ty}, 48, 2048, T, 1.0f, 0.0f, rng);
     product({IQ3_S, IQ2_S, Q8_0, Q8_0}, 128, 6656, 16, 1.0f, 0.0f, rng);
-    product({Q2_K, IQ1_M}, 4992, 512, 5, 1.0f, 0.0f, rng);   // many rows: four cuts a tile
+    product({Q2_K, IQ1_M}, 8192, 512, 11, 1.0f, 0.0f, rng);   // many rows: a warp a tile, in both widths of window
     product({IQ3_XXS}, 32, 9984, 24, 1.0f, 0.0f, rng);
     product({IQ4_XS}, 64, 6656, 16, 0.196f, 20.0f, rng);
     product({IQ3_S, Q3_K, Q8_0, Q8_0}, 304, 2048, 600, 1.0f, 0.0f, rng);   // squares of a chunk's blocks, part blocks
