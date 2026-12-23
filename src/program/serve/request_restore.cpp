@@ -60,8 +60,7 @@ void Request::respell_prompt() {
         }
     if (best == nullptr || !meet.respelled()) return;
     const int64_t grown = meet.held + n - meet.resume;
-    const int64_t ctx = runtime_.admit_slot >= 0 ? runtime_.slot_context(runtime_.admit_slot) : runtime_.o.max_context;
-    if (!respell_fits(grown, n, runtime_.admit_slot >= 0 ? runtime_.admit_max_new : (long long) max_new, ctx)) return;
+    if (!respell_fits(grown, n, runtime_.admit_slot >= 0 ? runtime_.admit_max_new : (long long) max_new, runtime_.o.max_context)) return;
     const int64_t from = std::mismatch(best->begin(), best->begin() + std::min<int64_t>((int64_t) best->size(), n), ids32.begin()).first - best->begin();
     splice_held(best->data(), meet, ids32.data(), n, ids);
     ids32 = std::vector<int32_t>(ids.begin(), ids.end());

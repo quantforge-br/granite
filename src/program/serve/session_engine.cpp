@@ -135,17 +135,11 @@ public:
         std::printf("INFO logit_bias=%lld context=%lld spec=%d mtp_max=0 lookup=0%s engine=" GRANITE_VERSION "\n",
                     (long long) n_vocab, (long long) o.max_context, o.spec, slots.c_str());
     }
-    bool windows_in_flight() override { return false; }
     bool next_batch_window() override;
     void slot_window_begin(int b, SlotWin& w, int limit);
     bool slot_window_finish(int b, SlotWin& w);
     bool slot_window_accept(int b, SlotWin& w);
     bool slot_window_end(int b, SlotWin& w);
-    bool drain_windows() override { return true; }
-    void script_command(const std::string&) override {
-        std::printf("ERR BSCRIPT: this model's slots take no scripts\n");
-        std::fflush(stdout);
-    }
     // VRAM <mib>: the session leaves that much free from now on; VRAM alone: the start's reserve.  One reply line.
     bool vram_command(const std::string& cmd, std::string& e, bool, std::string* reply) override {
         char* end = nullptr;
@@ -168,7 +162,6 @@ public:
         memory_reply(-1, slots, &reply);
         std::fputs(reply.c_str(), stdout);
     }
-    void between_requests(const std::string&) override {}
     Flow run_request() override;
     void enc_command(const std::string& cmd) override;
     // The conversations the engine holds go to the disk tier when no stored copy reaches them: the RAM tier's at exit,
@@ -214,7 +207,6 @@ public:
         if (at_exit) disk.flush();
         return written;
     }
-    bool park_idle_engine(std::string&) override { return false; }
     LookupCounts lookup_counts() override {
         const granite::model::ModelSession::ExpertCounts c = sessions_[0]->expert_counts();
         return {c.hits, c.lookups, c.offloaded, c.files};
@@ -287,7 +279,6 @@ public:
         return false;
     }
     bool slots_share_cells() const override { return false; }
-    int64_t slot_context(int) const override { return o.max_context; }
     bool slot0_solo() const override { return o.batch > 0; }
 
     /// The running state at `to`, kept in the chain; the oldest goes first past --prompt-cache.

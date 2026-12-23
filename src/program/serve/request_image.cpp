@@ -37,7 +37,7 @@ Flow Request::prepare_prompt() {
         max_new = std::min(max_new, room);
     }
     {
-        const int64_t ctx = runtime_.admit_slot >= 0 ? runtime_.slot_context(runtime_.admit_slot) : runtime_.o.max_context;
+        const int64_t ctx = runtime_.o.max_context;
         const long long want = runtime_.admit_slot >= 0 ? runtime_.admit_max_new : (long long) max_new;   // a slot's request: its own max_new
         if (n + want + 8 > ctx) {
             granite::protocol::emit_text(granite::protocol::context_overflow_line((long long) n, want, (long long) ctx,

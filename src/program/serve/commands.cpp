@@ -60,7 +60,7 @@ void Runtime::stats_tick(bool force) {
 }
 
 Flow Runtime::dispatch() {
-    if (batch_on() || windows_in_flight()) {
+    if (batch_on()) {
         if (!try_next_line(line)) {
             const BusyClock busy(busy_s, busy_on, busy_from);
             const size_t active = (size_t) std::count_if(bs.begin(), bs.end(), [](const BSlot& b) { return b.active; });
@@ -69,23 +69,13 @@ Flow Runtime::dispatch() {
             stats_tick(active != (size_t) std::count_if(bs.begin(), bs.end(), [](const BSlot& b) { return b.active; }));
             return Flow::next;
         }
-        if (line.rfind("BSTOP ", 0) != 0 && !drain_windows()) return Flow::error;
     } else {
         // idle: once no line has come for a second (a client's next turn usually comes sooner), what a crash would
-        // lose goes to disk, then the idle conversations whose time is up leave VRAM, one at a time while no line
-        // waits
-        bool got = false, parking = true;
-        std::string pe;
-        while (!got && (disk.enabled() || parking)) {
-            const int r = next_line_within(line, 1000);
-            if (r < 0) { granite::log::info("granite serve", "input pipe closed"); return Flow::quit; }
-            got = r == 1;
-            while (!got && !(got = try_next_line(line)) && disk.enabled() && spill_to_disk(false, 1) > 0) {}
-            if (got) break;
-            parking = parking && park_idle_engine(pe);
-            if (!pe.empty()) { std::printf("ERR %s\n", pe.c_str()); return Flow::error; }
-            if (!parking) break;
-        }
+        // lose goes to disk
+        const int r = next_line_within(line, 1000);
+        if (r < 0) { granite::log::info("granite serve", "input pipe closed"); return Flow::quit; }
+        bool got = r == 1;
+        while (!got && !(got = try_next_line(line)) && disk.enabled() && spill_to_disk(false, 1) > 0) {}
         if (!got && !next_line(line)) { granite::log::info("granite serve", "input pipe closed"); return Flow::quit; }
     }
     // --batch: BSTOP <slot> ends that slot at its next batch window; BGEN <slot> <max_new> ... reads the
@@ -93,10 +83,6 @@ Flow Runtime::dispatch() {
     if (line.rfind("BSTOP ", 0) == 0) {
         const int b = std::atoi(line.c_str() + 6);
         if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].stop = true;
-        return Flow::next;
-    }
-    if (line.rfind("BSCRIPT ", 0) == 0) {   // BSCRIPT <slot> <seed> <id,id,...>: before the slot's BGEN
-        script_command(line);
         return Flow::next;
     }
     if (line.rfind("BYIELD", 0) == 0) return Flow::next;   // for a prompt read that has ended meanwhile
@@ -177,7 +163,6 @@ Flow Runtime::dispatch() {
         admit_max_new = mn;
         line = std::string(bimg ? "GENI 1" : "GEN 1") + e2;
     }
-    between_requests(line);
     if (line == "QUIT") return Flow::quit;
     // the watchdog watches a request from here until this iteration ends, whichever way it ends
     struct BusyScope {
