@@ -197,12 +197,14 @@ class GptqPackTest(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 G.convert(self.pack, self.ckpt, self.d / "other.granite", None)
 
-    def test_a_head_without_its_scales_is_refused(self):
-        write_safetensors(self.ckpt / "experts.safetensors",
-                          {k: v for k, v in self.tensors().items() if k != "lm_head.scales"})
-        with self.assertRaises(SystemExit):
-            G.convert(self.pack, self.ckpt, self.d / "out.granite", None)
-        self.assertFalse((self.d / "out.granite.partial").exists())
+    def test_part_of_a_head_is_refused(self):
+        whole = self.tensors() | {"lm_head.g_idx": ("I32", [EMBD], (np.arange(EMBD, dtype=np.int32) // 32).tobytes())}
+        for left in ({"lm_head.qweight", "lm_head.qzeros"}, {"lm_head.g_idx"}):
+            write_safetensors(self.ckpt / "experts.safetensors",
+                              {k: v for k, v in whole.items() if not k.startswith("lm_head.") or k in left})
+            with self.assertRaises(SystemExit):
+                G.convert(self.pack, self.ckpt, self.d / "out.granite", None)
+            self.assertFalse((self.d / "out.granite.partial").exists())
 
     def test_asymmetric_or_act_order_is_refused(self):
         for over in ({"sym": False}, {"desc_act": True}, {"group_size": 128}, {"bits": 8}):

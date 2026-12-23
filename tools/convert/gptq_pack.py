@@ -94,7 +94,7 @@ class Gptq:
         return "lm_head" if module == ("lm_head",) else f"layers.{module[0]}.mlp.experts.{module[1]}.{module[2]}_proj"
 
     def has(self, module: tuple) -> bool:
-        return any((module, part) in self.t for part in ("qweight", "scales", "qzeros"))
+        return any(m == module for m, _ in self.t)
 
     def tensor(self, module: tuple, part: str, dtype: str, shape) -> np.ndarray:
         if (module, part) not in self.t:
