@@ -33,9 +33,8 @@ struct CommonOptions {
     /// every card after the main one, the first one peer_device
     std::vector<int> peer_devices;
     std::string kv;               ///< --kv: the KV storage, as each model names it (empty: the model's default)
-    /// The engine's expert profile for the model (--expert-profile, else data/profiles/<key>.prof, cli::profile_key),
-    /// or the --expert-profile-save file a start places from; empty means none.  A profile decides residency by routing
-    /// frequency instead of by first use.
+    /// The engine's expert profile for the model (--expert-profile, else data/profiles/<key>.prof, cli::profile_key);
+    /// empty means none.  A profile decides residency by routing frequency instead of by first use.
     std::string expert_profile;
     /// `--expert-cache auto` sizes the VRAM tier from what is free after the weights, the session and the KV state, minus
     /// this reserve for the graphs, the hit scratch and the head.

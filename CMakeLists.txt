@@ -365,8 +365,8 @@ endif()
 # already links `core` - putting `gdn_layer` in core would make the two mutually dependent.  A third
 # library is the honest shape of the dependency graph: core knows about devices and weights, kernels know
 # about arithmetic, and this one knows the ORDER the arithmetic happens in.
-# ---- tiers: what the models share of VRAM slots and conversation storage (expert cache, conversation store) ----
-add_library(tiers STATIC src/core/expert_cache.cpp src/core/conversation_store.cpp src/core/conversation_memory.cpp)
+# ---- tiers: what the models share of VRAM slots and conversation storage (expert profile, conversation store) ----
+add_library(tiers STATIC src/core/expert_profile.cpp src/core/conversation_store.cpp src/core/conversation_memory.cpp)
 target_include_directories(tiers PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(tiers PUBLIC core kernels_infra kernels_cpu ${_gpu_runtime_target})
 if(BUILD_TESTING)

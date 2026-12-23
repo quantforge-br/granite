@@ -5,7 +5,7 @@
 #include "granite/artifact/gguf_reader.hpp"
 #include "granite/core/card_pair.hpp"
 #include "granite/core/elastic_kv.hpp"
-#include "granite/core/expert_cache.hpp"
+#include "granite/core/expert_profile.hpp"
 #include "granite/core/loader.hpp"
 #include "granite/core/vmm.hpp"
 #include "granite/log.hpp"
