@@ -23,11 +23,42 @@ A row's result does not depend on how many rows share its call or where it sits 
 its own fixed order. A reply cut before the end of its last window is read again from a checkpoint as a prompt, and
 those rows differ from decode rows in their last bits ([limits](../models/mistral5.md#limits)).
 
+## Against the release
+
+The release holds no BF16 experts: they were trained in MXFP4. Its reference is therefore the release itself, as the
+`mistral5-nano-preview` part of [basalt-quality-v2](https://huggingface.co/datasets/jesdga/basalt-quality-v2) stores it:
+the likeliest tokens and their log probabilities after every assistant token of 417 conversations, from the release in
+Mistral's vLLM fork. `mistral5_quality` runs the same tokens through the decode path in windows of 16 rows. KL is
+KL(release || pack) in nats, with the mass outside the stored tokens as one outcome. The intervals (95%) resample whole
+conversations.
+
+| `--kv fp8` | Rows | IQ3_XXS experts: KL | Same top-1 | MXFP4 experts: KL | Same top-1 |
+|---|---:|---:|---:|---:|---:|
+| All | 491,059 | 0.0466 [0.0436, 0.0496] | 92.95% | 0.0066 [0.0063, 0.0070] | 97.19% |
+| Chat | 278,295 | 0.0550 | 91.79% | 0.0075 | 96.80% |
+| Code | 115,312 | 0.0280 | 95.23% | 0.0046 | 97.89% |
+| Reasoning | 10,297 | 0.0086 | 98.08% | 0.0021 | 98.78% |
+| Several languages | 65,485 | 0.0557 | 92.52% | 0.0072 | 97.22% |
+| Tools | 9,140 | 0.0222 | 95.54% | 0.0046 | 97.92% |
+| Long context | 12,530 | 0.0321 | 93.97% | 0.0077 | 97.21% |
+
+The first pack is the supported one. The second has the release's own experts under the same trunk: they take
+6.2 GiB more on each card, which two 24 GiB cards do not have, so that pack only shows where the loss comes from: the
+experts' format, for 86% of it.
+
+```sh
+cmake -B build -DBUILD_TESTING=ON && cmake --build build --target mistral5_quality
+build/mistral5_quality model.granite ref_mistral5_nano_assistant.safetensors rows.tsv --gpu 0,1
+python3 tools/quality_rows.py ref_mistral5_nano_assistant.safetensors rows.tsv
+python3 tools/quality_rows.py ref_mistral5_nano_assistant.safetensors rows.tsv other-rows.tsv   # other minus first
+```
+
+A full run takes about ten minutes; `--conversations 0,5,9` scores some of them.
+
 ## Validation on two RTX 3090 cards at 270 W each
 
-The pack has no BF16 reference in this backend, so `granite-bench --quality` has no base to score it against and no
-perplexity, KLD or top-1 figure exists for it. What is checked is each kernel against a host reference and the text
-across the engine's own paths.
+`granite-bench --quality` has no base for this model, since it reads a BF16 one. Each kernel is checked against a host
+reference, and the text across the engine's own paths.
 
 `mistral5_kernels_parity` compares the kernels with FP64 host references and checks that a row holds the same bits
 alone, in a window and in a chunk:
@@ -68,7 +99,7 @@ The [edit](../models/mistral5.md#residual-refusal-edit) is applied after each bl
 copied to both cards. Its projection adds its sums in a fixed order: `mistral5_kernels_parity` finds it within 1.41e-05
 of an FP64 reference, with the same bits over 200 runs and a row alone bitwise equal to the same row in a call.
 
-Since no BF16 reference exists, a candidate strength is judged by paired runs. Compare the base, strength zero, `0.75`,
+A candidate strength is judged by paired runs. Compare the base, strength zero, `0.75`,
 `1.0` and `1.15` with `--spec 0`, temperature zero and the same prompts, and report paired task deltas and the KL
 divergence on benign prompts separately. Run the full quality and capability evaluation only after selecting a
 candidate. A wrapper runs the fixed fixtures:
