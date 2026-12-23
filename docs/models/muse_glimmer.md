@@ -60,9 +60,9 @@ pack made without it reads its prompts as it does its windows. What differs from
   blocks as FP16, 295 MiB on each card.
 - **Products.** A thread decodes a block as it multiplies: grid indices through a table in shared memory, scales
   folded into the int8 weights where they fit exactly (Q2_K, Q3_K), int8 `mma.sync` with 32-bit sums. No weight is
-  rounded but those of the columns apart. The MLP's first projection holds the IQ3_S and IQ3_XXS indices with their values' signs beside them, and
-  its table the signed values. A window's launch takes all of a layer's products that read the same row; a prompt's
-  takes tiles of 128 tokens.
+  rounded but those of the columns apart. The MLP's first projection holds the IQ3_S and IQ3_XXS indices with their
+  values' signs beside them, and its table the signed values. A window's launch takes all of a layer's products that
+  read the same row; a prompt's takes tiles of 128 tokens.
 - **KV cache.** The global layers keep int8 values, a scale every 32, in cells of 288 bytes where the trained 4-bit
   ones take 160. `--kv basinkv` works the same way.
 
@@ -299,8 +299,8 @@ Same command and session as the INT4 pack beside it, order A B B A, the mean of 
 | prose | 142 | 150 |
 
 A block of these types takes more work to decode than 4-bit codes, and a prompt has no memory traffic to hide it
-behind: both cards run at their power limit. At `--max-context 1048576` the caches and buffers take 6,572 and
-6,286 MiB beside the 11,314 and 10,511 of weights, and 5.2 GiB of the fuller card stay free.
+behind: both cards run at their power limit. At `--max-context 1048576` the caches and buffers take 6,573 and
+6,287 MiB beside the 11,661 and 10,851 of weights, and 4.7 GiB of the fuller card stay free.
 
 `--kv basinkv` moves 3,744 MiB of int8 cells to pinned RAM, which leaves 4,620 and 4,622 MiB beside the weights and
 7.2 GiB free. A prompt of 100,000 tokens reads at 2,425 tok/s against 2,455, and the 300 rows scored after it and a

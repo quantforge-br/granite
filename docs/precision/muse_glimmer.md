@@ -60,8 +60,9 @@ a window and in a chunk:
 ## GSQ-RCO IQ3_S
 
 The [pack](../models/muse_glimmer.md#gsq-rco-iq3_s) holds the GGUF's blocks bit for bit, and its products use the exact
-weights, but for a prompt's columns apart, whose weights are the nearest FP16 values. What the engine rounds is the inputs and the caches, and each form was chosen by what it costs against the
-same weights in FP32, scored teacher-forced on 2,053 rows of eight short replies:
+weights, but for a prompt's columns apart, whose weights are the nearest FP16 values. What the engine rounds is the
+inputs and the caches, and each form was chosen by what it costs against the same weights in FP32, scored
+teacher-forced on 2,053 rows of eight short replies:
 
 | Rounding | Mean KL divergence | Same likeliest token |
 | --- | ---: | ---: |
@@ -70,6 +71,10 @@ same weights in FP32, scored teacher-forced on 2,053 rows of eight short replies
 | **inputs, int8 in two levels (32 within 256)** | 0.00051 | 99.4% |
 | global keys and values, 4 bits in groups of 32 | 0.00580 | 97.4% |
 | **global keys and values, int8 in groups of 32** | 0.00008 | 99.9% |
+
+A prompt's form, 64 columns in FP16 and the others int8 with a scale every 128, was scored in the engine, caches
+included, on 3,195 rows of seven documents against the same weights in exact arithmetic: 0.00046 ± 0.00005 and 99.3%
+with every row read that way, 0.00066 ± 0.00004 and 99.1% with every row in two levels.
 
 The replies are the INT4 release's, so their loss measures the two quantizations' distance and not the GGUF's quality.
 In FP32 the GGUF's weights give them a loss of 0.2799 a token and agree on 91.2% of the tokens; the engine gives 0.2793
