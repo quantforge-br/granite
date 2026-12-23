@@ -25,7 +25,8 @@ two-card decode with drafting off. A positive change in perplexity means a highe
 The pooled perplexity change was +0.346% (95% interval +0.161% to +0.530%, 10,000 paired window
 resamples, seed 0). Top-1 agreement was 91.57%. The upper bound exceeded +0.5% for every individual
 corpus. The strict per-corpus test failed. This measures the combined effect of the hybrid weights and
-the different execution paths. It does not establish BF16 fidelity or cover long-prompt prefill.
+the different execution paths. It does not cover long-prompt prefill. The loss against BF16 is
+[measured apart](#against-the-bf16-release).
 
 Run the converter tests with `python3 -m unittest discover -s tools/convert`. With testing enabled,
 `qwen4exp_gsq_moe_parity` compares every gate/up and down format at both row widths with CPU dequantization and
@@ -52,14 +53,52 @@ means a lower loss for W4G32.
 | Python | 12,288 | 2.039 | 2.036 | −0.137 | −0.987 to +0.773 |
 | All | 49,152 | 2.593 | 2.568 | −0.970 | −1.541 to −0.424 |
 
-The gain is clear in prose and within noise in code. It says nothing about BF16 fidelity: neither pack was compared with
-the release. A 500,000-token prompt with four facts at 3%, 35%, 68% and 96% of its depth gave all four back.
+The gain is clear in prose and within noise in code. A 500,000-token prompt with four facts at 3%, 35%, 68% and 96% of
+its depth gave all four back.
 
 `qwen4exp_w4_experts_parity` compares the kernels at both widths with a CPU reference in double precision, within the
 bound of their own rounding, and checks exact agreement for any number of entries beside a row, any number of groups, a
 replayed CUDA graph and any neighbours in a prompt chunk. Its `--bench` times them. Compute Sanitizer reported no errors
 in memcheck, initcheck, synccheck or racecheck. Greedy output with `--spec 8` matched `--spec 0` token for token on one
 card and on two.
+
+## Against the BF16 release
+
+Both packs against the [BF16 base](quality.md#the-bf16-reference) of each corpus: 24 windows of 1,024 tokens, the first
+512 a prompt, then 511 scored one token a window on two cards with int8 KV and drafting off. 49,056 rows a pack.
+
+| Corpus | Perplexity, BF16 | IQ3_S | W4G32 | Mean KLD, IQ3_S | W4G32 | Same top-1, IQ3_S | W4G32 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| English | 2.4228 | 2.4682 | 2.4252 | 0.0765 | 0.0389 | 92.94% | 94.75% |
+| Brazilian Portuguese | 4.5638 | 4.6010 | 4.5692 | 0.1022 | 0.0604 | 88.36% | 91.19% |
+| Go | 1.7826 | 1.7916 | 1.7819 | 0.0514 | 0.0311 | 95.56% | 96.33% |
+| Python | 2.0292 | 2.0395 | 2.0370 | 0.0887 | 0.0513 | 93.02% | 94.63% |
+| All | 2.5148 | 2.5381 | 2.5184 | 0.0797 | 0.0454 | 92.47% | 94.22% |
+
+Over all rows the median KLD is 0.0055 for IQ3_S and 0.0031 for W4G32, and the 99th percentile 1.12 and 0.67. The paired
+difference, W4G32 minus IQ3_S, is −0.0343 (95% interval −0.0385 to −0.0301, 10,000 resamples of whole windows), and its
+interval is below zero in every corpus. The int4 experts lose 43% less than the IQ3_S ones.
+
+Both numbers hold everything the packs share: the int8 dense projections and head, the Q8_0 n-gram table and embedding,
+the FP8 hyper-connections, and int8 activations and KV. The windows are texts of the system the packs run on, not a public
+benchmark, and the prompts are short.
+
+### Coarser groups in the int4 experts
+
+The same rows with the experts' BF16 weights rounded plainly to int4 (no tuning), a scale every 32 or every 128 columns, and
+with the activations' groups widened from 32 to 128 columns. The last two rows of the table come from a simulation in the
+engine's kernels, not from a shipped path.
+
+| Experts | Mean KLD | Against groups of 32 | 95% interval |
+|---|---:|---:|---:|
+| Plain rounding, groups of 32 | 0.0467 | | |
+| Plain rounding, groups of 128 | 0.0625 | +0.0158 | +0.0137 to +0.0180 |
+| The same, activations in groups of 128 | 0.0623 | +0.0156 | +0.0135 to +0.0178 |
+| W4G32 pack, activations in groups of 128 | 0.0452 | −0.0002 | −0.0010 to +0.0006 |
+
+The last row is against the W4G32 pack itself (0.0454). Weight groups of 128 lose a third more than groups of 32; activation
+groups of 128 cost nothing measurable against BF16. AutoRound's groups of 32 lose 0.0013 less than plain rounding (95%
+interval 0.0000 to 0.0025).
 
 ## Exact sparse selection
 

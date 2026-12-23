@@ -35,7 +35,9 @@ in a window whose rows are its path.
 
 ## Validation
 
-No BF16 base exists for the model. The reference is the checkpoint run in exact arithmetic, scored teacher-forced:
+The original model is public in BF16 (`meta-models/Muse-Glimmer-1.5-30B`), but no reference has been made from it here,
+so the loss against BF16 is not measured. The reference below is the 4-bit checkpoint run in exact arithmetic, scored
+teacher-forced:
 
 | Rows | Same likeliest token | Mean KL divergence |
 |---|---:|---:|
