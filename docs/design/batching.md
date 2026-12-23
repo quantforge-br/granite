@@ -26,8 +26,7 @@ model-specific runtime or mode. A model whose `batch_rows()` is 0 still serves s
 - **`int batch_rows()`** is the rows one batched pass holds in all, 0 for a model that does not batch.
 - **`decode_batch(sessions, reqs, n)`** runs the windows `reqs[i]` of the distinct sessions `sessions[i]` as one pass. Each
   session ends exactly as after its own `decode_window(reqs[i])`: its picks, its last logits, its drafter's context.
-- **`draft_batch(peers, anchors, pos, n, count)`** starts the drafts of several sessions in one pass where the drafter can
-  (the default runs them in turn).
+- **`draft_begin(anchor, pos, n)`** starts one session's drafts; after a batch the engine calls it for each session in turn.
 
 ### The row-tagged window
 
@@ -57,7 +56,7 @@ Shared code never names a model (`tools/check_model_layering.sh`).
 
 | Piece | Where |
 | --- | --- |
-| The session interface: `batch_rows`, `decode_batch`, `draft_batch` | `model/adapter.hpp` |
+| The session interface: `batch_rows`, `decode_batch`, `draft_begin` | `model/adapter.hpp` |
 | Slot admission, rounds, row shares by the drafts' chances, groups, per-slot accept and output | `src/program/serve/session_engine.cpp`, `batch_plan.hpp` |
 | The driver: `decode_batch` for any model (checks, segments, head rows, graph per composition, stream order, one sync, picks) | `model/batch_driver.hpp` (`BatchSession`) |
 | A batch window's segments (rows, per-row positions and tokens) and the graph cache keyed by composition | `model/batch_window.hpp` |
