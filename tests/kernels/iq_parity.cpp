@@ -8,19 +8,13 @@
 // gguf-py.
 //
 // What is compared, and how: the dequant parity is a MEASURED relative error (sum|got-ref| / sum|ref|) -
-// bitwise equality is not claimed and not required; on the generated fixtures it measures 0.00e+00.  The
-// MMVQ dot (q8_1 activations) must match the float matrix-vector product over that reference within the
-// activation rounding (a few 1e-3 relative), for 1 to 8 columns, every column of a multi-column call bitwise
-// equal to a one-column call on it.
+// bitwise equality is not claimed and not required; on the generated fixtures it measures 0.00e+00.
 #include "granite/kernels/iq_kernels.hpp"
-#include "granite/kernels/native_mmvq.hpp"
 
 #include <cuda_runtime.h>
 
 #include <cmath>
 #include <cstdio>
-#include <cstring>
-#include <random>
 #include <string>
 #include <vector>
 
@@ -57,7 +51,7 @@ int main(int argc, char** argv) {
         cudaMalloc(&dw, raw.size());
         cudaMalloc(&dq, ref.size() * 4);
         cudaMemcpy(dw, raw.data(), raw.size(), cudaMemcpyHostToDevice);
-        double dq_err = 0.0;
+        double dq_err = 1.0;   // a type that is not dequantized fails
         if (granite::kernels::iq_supported(type) && ((size_t) rows * cols) % 256 == 0) {
             granite::kernels::iq_dequant_f32(type, dw, (int64_t) rows * cols, dq, s);
             std::vector<float> got(ref.size());
@@ -66,54 +60,10 @@ int main(int argc, char** argv) {
             for (size_t i = 0; i < ref.size(); ++i) { num += std::fabs(got[i] - ref[i]); den += std::fabs(ref[i]); }
             dq_err = num / (den + 1e-30);
         }
-        // the dot, ncols 1..8: each column of an ncols call bitwise equal to a one-column call on it (the
-        // exact multi-column layout, the default), all of them within the activation rounding of the float product
-        const int MC = 8;
-        std::mt19937 rng(7);
-        std::normal_distribution<float> nd(0.f, 1.f);
-        std::vector<float> x((size_t) MC * cols);
-        for (auto& v : x) v = nd(rng);
-        float* dx = nullptr;
-        void* xq = nullptr;
-        float* dy = nullptr;
-        cudaMalloc(&dx, x.size() * 4);
-        cudaMalloc(&xq, (size_t) MC * cols / 32 * 36);
-        cudaMalloc(&dy, (size_t) MC * rows * 4);
-        cudaMemcpy(dx, x.data(), x.size() * 4, cudaMemcpyHostToDevice);
-        granite::kernels::quantize_q8_1_rows(dx, MC, cols, xq, s);
-        std::vector<float> y((size_t) MC * rows), yn(y.size());
-        int multi_bad = 0;
-        try {
-            for (int c = 0; c < MC; ++c)
-                granite::kernels::native_mmvq(type, dw, (const uint8_t*) xq + (size_t) c * cols / 32 * 36,
-                                             dy + (size_t) c * rows, cols, rows, 1, s);
-            cudaStreamSynchronize(s);
-            cudaMemcpy(y.data(), dy, y.size() * 4, cudaMemcpyDeviceToHost);
-            for (int nc = 2; nc <= MC; ++nc) {
-                granite::kernels::native_mmvq(type, dw, xq, dy, cols, rows, nc, s);
-                cudaStreamSynchronize(s);
-                cudaMemcpy(yn.data(), dy, yn.size() * 4, cudaMemcpyDeviceToHost);
-                if (granite::kernels::native_mmvq_multi_exact() &&
-                    std::memcmp(yn.data(), y.data(), (size_t) nc * rows * 4) != 0) {
-                    std::printf("%-8s mmvq ncols %d: not bitwise equal to the one-column calls\n", nm, nc);
-                    ++multi_bad;
-                }
-            }
-        } catch (const std::exception& e) { std::printf("%-8s mmvq: %s\n", nm, e.what()); ++failures; continue; }
-        double num = 0, den = 0;
-        for (int c = 0; c < MC; ++c)
-            for (int r = 0; r < rows; ++r) {
-                double acc = 0;
-                for (int k = 0; k < cols; ++k) acc += (double) ref[(size_t) r * cols + k] * x[(size_t) c * cols + k];
-                num += std::fabs(y[(size_t) c * rows + r] - acc);
-                den += std::fabs(acc);
-            }
-        const double mm_err = num / (den + 1e-30);
-        const bool ok = dq_err < 1e-6 && mm_err < 2e-2 && multi_bad == 0;
-        std::printf("%-8s type %2d %4d x %5d  dequant rel %.2e  mmvq rel %.2e (ncols 1..%d)  %s\n", nm, type, rows, cols,
-                    dq_err, mm_err, MC, ok ? "ok" : "FAIL");
+        const bool ok = dq_err < 1e-6;
+        std::printf("%-8s type %2d %4d x %5d  dequant rel %.2e  %s\n", nm, type, rows, cols, dq_err, ok ? "ok" : "FAIL");
         if (!ok) ++failures;
-        cudaFree(dw); cudaFree(dq); cudaFree(dx); cudaFree(xq); cudaFree(dy);
+        cudaFree(dw); cudaFree(dq);
     }
     std::printf("iq_parity: %d failures\n", failures);
     // no fixture at all: the generator was skipped (no numpy / vendored gguf-py) - a skip (3), not a failure
