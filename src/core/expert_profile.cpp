@@ -36,15 +36,13 @@ bool read_expert_profile(const FileRange& range, int64_t n_layers, int64_t n_exp
         err = "read_expert_profile: the header claims more ranked pairs than slots";
         return false;
     }
+    if ((raw_file.size() - at) / (2 * sizeof(uint16_t)) < n_ranked) {
+        err = "read_expert_profile: the ranked list is truncated";
+        return false;
+    }
     ranked.assign(n_ranked, {0, 0});
     std::vector<uint16_t> raw((size_t) n_ranked * 2);
-    if (n_ranked > 0) {
-        if (raw_file.size() - at < raw.size() * 2) {
-            err = "read_expert_profile: the ranked list is truncated";
-            return false;
-        }
-        std::memcpy(raw.data(), raw_file.data() + at, raw.size() * 2);
-    }
+    if (n_ranked > 0) std::memcpy(raw.data(), raw_file.data() + at, raw.size() * 2);
     for (uint32_t i = 0; i < n_ranked; ++i) {
         const int32_t l = (int32_t) raw[(size_t) i * 2], e = (int32_t) raw[(size_t) i * 2 + 1];
         if (l < 0 || l >= n_layers || e < 0 || e >= n_expert) {
