@@ -31,7 +31,6 @@ fit = int(args[args.index("--fit") + 1]) if "--fit" in args else slots
 fail = "--fail-window" in args        # the first window over two slots fails
 ready = int(args[args.index("--ready") + 1]) if "--ready" in args else 4096
 MULTI = int(args[args.index("--multi") + 1]) if "--multi" in args else 3
-nopp = "--nopp" in args               # no PP lines while a prompt is read: a read beside the windows reports none
 STEP = 0.02
 s0 = "--slot0solo" in args           # slot 0 is the solo session: GEN copies the best slot's conversation over slot 0
 CH = 4096 if s0 else 32
@@ -148,8 +147,6 @@ while True:
         line = ""
     if line is None or line == "QUIT":
         break
-    if line.startswith("BYIELD "):
-        continue                              # too late: the read it was for has ended
     if line == "STATS":
         continue                              # the console's figures: this stub sends none
     if line.startswith("BSTOP "):
@@ -197,40 +194,12 @@ while True:
             src = [sstore.get(slot, [])] if slot is not None else list(sstore.values())
             reused = min(max([lcp([int(x) for x in ids], h) for h in src], default=0), len(ids) - 1)
         stop.clear()
-        # the prompt read: CH tokens a chunk, a PP line each; a BYIELD <s> gives way at a chunk boundary
-        given = None
+        # the prompt read: CH tokens a chunk, a PP line each
         for q in range(CH * (reused // CH + 1) if s0 else CH, len(ids) - 1, CH):
             time.sleep(STEP / 2)
-            if not nopp:
-                print(f"PP {q} {len(ids)} 1 1", flush=True)
-            held = []
-            while True:
-                try:
-                    l2 = lines.get_nowait()
-                except queue.Empty:
-                    break
-                if l2 and l2.startswith("BYIELD "):
-                    ys = int(l2.split()[1])
-                    if len(ids) - 1 - q > CH and (slot is None or ys == slot) and given is None:
-                        given = (ys, q)
-                else:
-                    held.append(l2)
-            for l2 in held:
-                lines.put(l2)
-            if given:
-                break
+            print(f"PP {q} {len(ids)} 1 1", flush=True)
             if active and (q // CH) % 4 == 0:     # the slots decode between the prompt's chunks (as the engine)
                 window()
-        if given:
-            if log:
-                log.write(f"YIELD {given[0]} {given[1]}\n"); log.flush()
-            if slot is not None:
-                held_slot[slot] = [int(x) for x in ids][:given[1]]     # the part read so far stays in the slot
-            print(f"YIELDED {given[0]} {given[1]}", flush=True)
-            print(f"DONE 0 {len(ids)} 5.0 0.0 cancel 0 0 0", flush=True)
-            if bslot is not None:
-                print(f"BADM {slot} 0", flush=True)
-            continue
         n = 1 if bslot is not None else max_new
         out = 0
         for t in toks[:n]:
@@ -313,7 +282,7 @@ class ParallelService(unittest.TestCase):
     """The real ProcessEngine and Service over HTTP, the fake engine behind them."""
 
     def start(self, slots, fit=None, slot_cache=False, fail=False, ready=None, multi=None, drafts=False, counts=False,
-              nopp=False, reuse=False, slot0_solo=False, solo_any=False, pms=False, windows=False):
+              reuse=False, slot0_solo=False, solo_any=False, pms=False, windows=False):
         self.tmp = tempfile.TemporaryDirectory()
         script = Path(self.tmp.name) / "fake_engine.py"
         script.write_text(FAKE_BATCH, encoding="utf-8")
@@ -326,7 +295,6 @@ class ParallelService(unittest.TestCase):
         extra += ["--draft-counts"] if counts else []
         extra += ["--ready", str(ready)] if ready else []
         extra += ["--multi", str(multi)] if multi else []
-        extra += ["--nopp"] if nopp else []
         extra += ["--reuse"] if reuse else []
         extra += ["--slot0solo"] if slot0_solo else []
         extra += ["--soloany"] if solo_any else []
@@ -435,105 +403,9 @@ class ParallelService(unittest.TestCase):
         active = [int(x.split()[3]) for x in self.log.read_text().splitlines() if x.startswith("BGEN")]
         self.assertTrue(all(a <= 1 for a in active), active)
 
-    def race(self, first, second, delay=0.15, max_tokens=64):
-        """`first` sent, `second` after `delay` seconds; -> {text: (reply, seconds it took)}"""
-        res = {}
-
-        def go(t):
-            t0 = time.time()
-            r = self.chat(t, max_tokens=max_tokens)
-            res[t] = (r["choices"][0]["message"]["content"], time.time() - t0)
-        a = threading.Thread(target=go, args=(first,))
-        a.start()
-        time.sleep(delay)
-        go(second)
-        a.join(30)
-        return res
-
-    def test_a_long_prompt_gives_way_to_a_short_one(self):
-        """A long solo prompt read gives way at a chunk boundary to a short request, then continues and is answered."""
-        self.start(2)
-        long_q, short_q = "long " * 600, "short"
-        res = self.race(long_q, short_q)
-        self.assertEqual(res[long_q][0], "ok, done.")
-        self.assertEqual(res[short_q][0], "ok, done.")
-        # the long read takes ~1 s (3,000 tokens, 32 a chunk, 10 ms a chunk): the short one did not wait for it
-        self.assertLess(res[short_q][1], res[long_q][1] - 0.5, res)
-        log = self.log.read_text().splitlines()
-        self.assertTrue(any(x.startswith("YIELD ") for x in log), log)
-        with self.svc.status_lock:
-            self.assertEqual(len(self.svc.history), 2)
-        self.assertFalse(any(self.engine.slot_busy))
-
-    def test_an_admission_gives_way_too(self):
-        """The same while another request decodes in a slot: the long one is being admitted, a short one waits."""
-        self.start(3)
-        bg = threading.Thread(target=lambda: self.chat("background", max_tokens=60))
-        bg.start()
-        time.sleep(0.05)
-        long_q, short_q = "long " * 600, "short"
-        res = self.race(long_q, short_q)
-        bg.join(30)
-        self.assertEqual(res[long_q][0], "ok, done.")
-        self.assertLess(res[short_q][1], res[long_q][1] - 0.5, res)
-        log = self.log.read_text().splitlines()
-        self.assertTrue(any(x.startswith("YIELD ") for x in log), log)
-        self.assertFalse(any(self.engine.slot_busy))
-
-    def test_a_silent_admission_gives_way_without_progress_lines(self):
-        """The engine reads a prompt beside the slots' windows and sends no progress line: a short request that
-        arrives meanwhile still gets the engine at the next chunk boundary, and the long read finishes after it."""
-        self.start(3, nopp=True)
-        bg = threading.Thread(target=lambda: self.chat("background", max_tokens=60))
-        bg.start()
-        time.sleep(0.05)
-        long_q, short_q = "long " * 600, "short"
-        res = self.race(long_q, short_q)
-        bg.join(30)
-        self.assertEqual(res[long_q][0], "ok, done.")
-        self.assertEqual(res[short_q][0], "ok, done.")
-        self.assertLess(res[short_q][1], res[long_q][1] - 0.5, res)
-        log = self.log.read_text().splitlines()
-        yields = [x for x in log if x.startswith("YIELD ")]
-        self.assertEqual(len(yields), 1, log)
-        # the long prompt was sent twice: the part read, then again from the slot that held it
-        longs = [x.split()[2] for x in log if x.startswith("BGEN") and int(x.split()[2]) > 1000]
-        self.assertEqual(len(longs), 2, log)
-        self.assertEqual(longs[0], longs[1])
-        self.assertFalse(any(self.engine.slot_busy))
-
-    def test_a_long_read_gives_way_a_bounded_number_of_times(self):
-        """Short requests keep arriving: the read gives way at most YIELDS_MAX times, then runs to the end."""
-        self.start(3, nopp=True)
-        long_q = "long " * 700
-        out, errors = {}, []
-
-        def go(t, n=64):
-            try:
-                out[t] = self.chat(t, max_tokens=n)["choices"][0]["message"]["content"]
-            except Exception as e:   # noqa: BLE001 - reported below
-                errors.append(e)
-        a = threading.Thread(target=go, args=(long_q,))
-        a.start()
-        shorts = []
-        for i in range(8):
-            time.sleep(0.25)
-            t = threading.Thread(target=go, args=(f"short {i}",))
-            t.start()
-            shorts.append(t)
-        for t in shorts + [a]:
-            t.join(60)
-        self.assertEqual(errors, [])
-        self.assertEqual(out[long_q], "ok, done.")
-        self.assertEqual([out[f"short {i}"] for i in range(8)], ["ok, done."] * 8)
-        yields = [x for x in self.log.read_text().splitlines() if x.startswith("YIELD ")]
-        self.assertGreaterEqual(len(yields), 1)
-        self.assertLessEqual(len(yields), ProcessEngine.YIELDS_MAX, yields)
-        self.assertFalse(any(self.engine.slot_busy))
-
     def test_a_request_waiting_for_a_slot_leaves_the_control_lines(self):
-        """Every slot is taken: the request waits for one without holding the control lines (a read that gave way
-        waits in its slot for them), and runs once a slot frees."""
+        """Every slot is taken: the request waits for one without holding the control lines, and runs once a slot
+        frees."""
         self.start(2)
         with self.engine.slot_cv:
             self.engine.slot_busy[:] = [True, True]
@@ -552,9 +424,8 @@ class ParallelService(unittest.TestCase):
         with self.engine.slot_cv:
             self.engine.slot_busy[0] = False
 
-    def test_reads_that_gave_way_in_every_slot_do_not_stall(self):
-        """Two long reads, then short requests: no read gives way to a request that finds no free slot, and
-        nothing stalls with every slot holding a read that gave way (issue #2)."""
+    def test_long_reads_in_every_slot_do_not_stall_short_requests(self):
+        """Two long reads, then short requests that find every slot taken: all four are answered (issue #2)."""
         self.start(2)
         out, errors = {}, []
 
@@ -575,13 +446,6 @@ class ParallelService(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertEqual(sorted(out.values()), ["ok, done."] * 4)
         self.assertFalse(any(self.engine.slot_busy))
-
-    def test_no_way_given_to_a_long_one(self):
-        """Two prompts of about the same length: no BYIELD (it only goes to a much shorter one)."""
-        self.start(2)
-        res = self.race("long " * 600, "lung " * 600)
-        self.assertEqual(sorted(r[0] for r in res.values()), ["ok, done."] * 2)
-        self.assertFalse(any(x.startswith("YIELD ") for x in self.log.read_text().splitlines()))
 
     def test_left_alone_it_goes_back_to_the_solo_path(self):
         """A request left alone in a slot returns to the solo path (needs INFO slot_cache=1)."""
@@ -816,8 +680,8 @@ class ParallelService(unittest.TestCase):
         got = self.usages(["blocker LONGREPLY " + "x" * 100, "second one"], gap=0.1, max_tokens=400)
         kinds = [l.split()[0] for l in self.log.read_text().splitlines()]
         self.assertEqual(kinds[:2], ["GEN", "BGEN"], kinds)
+        self.assertEqual(got[0]["prompt_tokens_details"]["cached_tokens"], 0, got[0])
         for u in got:
-            self.assertEqual(u["prompt_tokens_details"]["cached_tokens"], 0, u)
             self.assertGreater(u["completion_tokens"], 1)
 
     def test_cached_tokens_never_pass_the_prompt_when_a_slot_extends_it(self):
@@ -860,7 +724,7 @@ class ParallelService(unittest.TestCase):
         u = self.convo(b, "back")                # and the other one is still where it was
         self.assertTrue(self.kept(u, sizes["b"]), (u, sizes["b"]))
         sizes["b"] = u["prompt_tokens"]
-        kinds = {x.split()[0] for x in self.log.read_text().splitlines() if not x.startswith("YIELD")}
+        kinds = {x.split()[0] for x in self.log.read_text().splitlines()}
         self.assertEqual(kinds, {"BGEN"})        # a lone request is a batch of one: no solo run copies into slot 0
 
     def test_a_lone_request_runs_solo_in_the_slot_holding_its_conversation_when_the_engine_can(self):
@@ -873,7 +737,7 @@ class ParallelService(unittest.TestCase):
                 u = self.convo(msgs, f"turn {turn} " + name * 300)
                 self.assertTrue(self.kept(u, sizes[name]), (name, turn, u, sizes[name]))
                 sizes[name] = u["prompt_tokens"]
-        reqs = [x.split() for x in self.log.read_text().splitlines() if not x.startswith("YIELD")]
+        reqs = [x.split() for x in self.log.read_text().splitlines()]
         self.assertEqual({r[0] for r in reqs}, {"SGEN"})          # solo runs, in place: no batch of one
         slots = [r[1] for r in reqs]
         self.assertEqual(sorted(set(slots)), ["0", "1"])

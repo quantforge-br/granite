@@ -35,7 +35,7 @@ takes an unowned one first; with every slot owned, the session's own least recen
 ### Prompts beside decoding slots
 
 A prompt of up to 16,384 tokens is read at once, and the slots wait a few seconds. A longer one is read beside them, on its own thread,
-while the slots keep decoding. A short request that arrives meanwhile goes first at the end of the current chunk.
+while the slots keep decoding. Another request's prompt waits until that read ends.
 
 ## The console log
 

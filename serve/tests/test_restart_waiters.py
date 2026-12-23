@@ -59,7 +59,7 @@ class RestartWaiters(unittest.TestCase):
 
     def clean(self):
         e = self.engine
-        self.assertEqual((e.waiting, e.wait_lens), (0, []))
+        self.assertEqual(e.waiting, 0)
         self.assertFalse(e.ctl.locked())
 
     def kill(self):
