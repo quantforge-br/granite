@@ -136,7 +136,6 @@ struct PrefillRequest {
     std::function<void(int)> live;       ///< optional: an estimate of the same, from a driver thread, inside a chunk
     std::function<bool()> stop;          ///< optional: true ends the read at a chunk's end; nothing can continue from there
     int total_tokens = 0;                ///< what the whole prompt still has to read, this part included: sizes the workspaces
-    bool more = false;                   ///< another part follows: the workspaces stay until end_prompt()
 };
 
 /// The merged tokens of an encoded picture or video group: `nx` across, `ny` down (0: placed as a sequence).
@@ -160,10 +159,6 @@ public:
             if (Result r = sessions[i]->decode_window(reqs[i]); !r.ok()) return r;
         return {};
     }
-    /// Takes the memory the session will hold (expert tiers), so the first request does not wait for it.
-    virtual Result prepare() { return {}; }
-    /// The prompt is read: workspaces a part kept with `more` go back.
-    virtual void end_prompt() {}
     /// A logit bias (device copy, n_vocab floats) for the next draws; null clears it.
     virtual Result set_logit_bias(const float* bias) { (void) bias; return {Status::NotImplemented, "this model takes no logit bias"}; }
     /// Draws the token of row `row` of the last decoded window again under `bias` (n_vocab floats): the grammar's mask.
@@ -187,13 +182,6 @@ public:
     /// Starts `n` drafts (at most max_window() - 1) after `anchor`, the token at position `pos`. The rows of the last window
     /// before `pos` were accepted.
     virtual Result draft_begin(int32_t anchor, int64_t pos, int n) { (void) anchor; (void) pos; (void) n; return {Status::NotImplemented, "this model has no drafter"}; }
-    /// draft_begin for `count` sessions of this model (peers[i] after anchors[i] at pos[i], n[i] drafts), in one pass where
-    /// the model can; each session's draft_end then reads its own.  The default starts each in turn.
-    virtual Result draft_batch(ModelSession* const* peers, const int32_t* anchors, const int64_t* pos, const int* n, int count) {
-        for (int i = 0; i < count; ++i)
-            if (Result r = peers[i]->draft_begin(anchors[i], pos[i], n[i]); !r.ok()) return r;
-        return {};
-    }
     /// Whether the drafts draft_end last read are draws from the drafter's own distribution, which a window keeps by
     /// speculative sampling (DecodeRequest::drawn_drafts), and not its best guesses. The tokens then have the model's
     /// distribution only where no draw is left untested because of its own value or of a draw after it: a caller sizes
@@ -261,11 +249,8 @@ public:
         (void) total; (void) homes; (void) routed;
         return false;
     }
-    /// Facts for the engine's INFO lines once the session is prepared: `key=value` words.
+    /// Facts for the engine's INFO lines once the session is loaded: `key=value` words.
     virtual std::string info_words() const { return {}; }
-    /// An elastic KV's ceiling (core/elastic_kv.hpp): the positions the session can back before the expert cache would go below
-    /// the slots a prompt chunk needs; -1 without an elastic KV.
-    virtual int64_t kv_ceiling() { return -1; }
     /// An encoded picture: `n_rows` embedding rows of the model's width (the encoder's whole block), and its grid of
     /// merged tokens when the model places rows by it (else {0, 0}). Rows with no vision support leave the default.
     virtual Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, ImageGrid& grid) {

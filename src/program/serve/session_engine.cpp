@@ -120,16 +120,10 @@ public:
     }
     int init_after_input() override {
         reserve_checkpoints();
-        for (auto& s : sessions_)
-            if (const granite::model::Result r = s->prepare(); !r.ok()) {
-                granite::log::error("granite serve", "%s", r.message.c_str());
-                return 1;
-            }
         start_guard();
         // whether the in-engine encoder reads video: FFmpeg found, for a model that reads the shared patches
         if (o.vision_in_engine && sessions_[0]->reads_patches()) std::printf("%s\n", granite::vision::video_line().c_str());
         std::printf("INFO %s\n", (identity_words() + sessions_[0]->info_words()).c_str());
-        kv_ceiling_note();
         std::printf("READY %lld stop\n", (long long) o.max_context);
         std::fflush(stdout);
         return 0;
@@ -221,15 +215,6 @@ public:
         return written;
     }
     bool park_idle_engine(std::string&) override { return false; }
-    // a model with an elastic KV: its ceiling as an INFO line whenever it moves (the server reports it in /v1/status)
-    int64_t kv_ceiling_sent_ = -1;
-    void kv_ceiling_note() override {
-        const int64_t n = sessions_[0]->kv_ceiling();
-        if (n < 0 || n == kv_ceiling_sent_) return;
-        kv_ceiling_sent_ = n;
-        std::printf("INFO elastic_kv_ceiling=%lld\n", (long long) n);
-        std::fflush(stdout);
-    }
     LookupCounts lookup_counts() override {
         const granite::model::ModelSession::ExpertCounts c = sessions_[0]->expert_counts();
         return {c.hits, c.lookups, c.offloaded, c.files};
@@ -701,10 +686,6 @@ private:
     void adopt_checkpoints() override { runtime_.checks = std::move(incoming->checkpoints); }
     bool slot_leave() override { rt_.set_active(0); return true; }
     void slot_set_sampling(int slot) override { rt_.set_slot_sampling(slot, req_sp); }
-    Flow prompt_end() override {
-        rt_.session().end_prompt();
-        return Flow::proceed;
-    }
     bool turn_checkpoint_at_last_token() const override { return true; }
     int ahead_rows() const override { return rt_.session().reads_ahead() ? rt_.session().prompt_tail_rows() : 0; }
     bool read_ahead(const std::vector<int32_t>& rows, int64_t at) override {
@@ -1012,7 +993,7 @@ bool SessionRuntime::next_batch_window() {
             }
             if (const granite::model::Result r = ss[0]->decode_batch(ss.data(), rq.data(), (int) group.size()); !r.ok()) return failed(r.message);
         }
-        // every slot's tokens, then the group's drafts as one pass, then each slot's tokens out and drafts read
+        // every slot's tokens, then the group's drafts, then each slot's tokens out and drafts read
         std::vector<granite::model::ModelSession*> ds;
         std::vector<int32_t> anchors;
         std::vector<int64_t> dpos;
@@ -1029,7 +1010,8 @@ bool SessionRuntime::next_batch_window() {
             }
         }
         if (!ds.empty()) {
-            const granite::model::Result r = ds[0]->draft_batch(ds.data(), anchors.data(), dpos.data(), dn.data(), (int) ds.size());
+            granite::model::Result r;
+            for (size_t i = 0; i < ds.size() && r.ok(); ++i) r = ds[i]->draft_begin(anchors[i], dpos[i], dn[i]);
             if (!r.ok() && r.status != granite::model::Status::NotImplemented) return failed(r.message);
             for (const size_t i : group) wins[i].drafting = r.ok() && wins[i].want > 0;
         }
@@ -1106,7 +1088,6 @@ Flow SessionRequest::read_to(int64_t to) {
             pr.pos = at;
             pr.total_tokens = (int) (n - 1 - at);
             pr.rows_after = to - end;
-            pr.more = end < n - 1;
             const int64_t base = at;
             pr.progress = [this, base](int k) { progress_line("PP", base + k); granite::core::progress_beat(); };
             pr.live = [this, base](int k) {
@@ -1122,7 +1103,6 @@ Flow SessionRequest::read_to(int64_t to) {
         }
         if (r.status == granite::model::Status::Refused) {   // no room for this prompt: the engine serves on
             granite::log::warn("granite serve", "%s", r.message.c_str());
-            rt_.session().end_prompt();
             std::printf("ERR %s\n", r.message.c_str());
             return Flow::next;
         }

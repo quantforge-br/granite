@@ -740,7 +740,7 @@ void InklingModel::plan_cards(const model::LoadRequest& req) {
                       device_, peer);
 }
 
-model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::unique_ptr<model::ModelSession>>& sessions) {
+model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::unique_ptr<model::ModelSession>>&) {
     if (cards() > 1) {   // each card's columns of the output projections, from the rows that have landed
         const size_t row = 3072 / 32 * 34, part = row / 2;
         for (int c = 0; c < 2; ++c) {
@@ -766,8 +766,6 @@ model::Result InklingModel::attach(const model::LoadRequest&, std::vector<std::u
         if (model::Result r = dspark_->finish(head_[0], embd_dev_, embd_type_ == kTypeQ8_0, embed_norm_[0], nullptr); !r.ok())
             return r;
     }
-    for (auto& s : sessions)
-        if (model::Result r = s->prepare(); !r.ok()) return r;
     if (elastic_) {   // the caches back only their base yet: the RAM experts come back while the card has room
         const uint64_t moved = promote(held_free(kCardSpare));
         granite::log::info("granite inkling2", "elastic spill: %lld of %lld RAM experts copied back to the card (%.2f GiB); they go back "
