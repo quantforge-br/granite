@@ -4,9 +4,8 @@
 // groups and from a replayed graph; a chunk's whatever entries stand beside them. Scales of both signs, a row without
 // values, one of equal values and one past what an fp16 scale holds. Exit 77 without a GPU.
 //   w4_experts_parity            the checks
-//   w4_experts_parity --bench    microseconds a call, beside the general kernels and those of IQ3_S
+//   w4_experts_parity --bench    microseconds a call, beside the kernels of IQ3_S
 #include "granite/ggml/ggml.h"
-#include "granite/kernels/iq_kernels.hpp"
 #include "granite/kernels/native_mmvq.hpp"
 #include "granite/models/qwen4exp/kernels/gsq_moe.hpp"
 #include "granite/models/qwen4exp/kernels/gsq_prompt.hpp"
@@ -222,7 +221,7 @@ struct Window {
     uint8_t *xq, *scratch;
     float* out = zeros<float>((size_t) kCap * N);
     int entries = 0;
-    explicit Window(int ff) : xq(zeros<uint8_t>((size_t) T * (N / 32) * kQ8)), scratch(zeros<uint8_t>(std::max(bk::native_expert_scratch_bytes(kCap, ff), w4::row_bytes(kCap, ff)))) {}
+    explicit Window(int ff) : xq(zeros<uint8_t>((size_t) T * (N / 32) * kQ8)), scratch(zeros<uint8_t>(std::max(qk::gsq_moe_scratch_bytes(kCap, ff), w4::row_bytes(kCap, ff)))) {}
     Window(const Window&) = delete;
     Window& operator=(const Window&) = delete;
     ~Window() { release({ptr, start, count, dst, tok, xq, scratch, out}); }
@@ -443,13 +442,11 @@ double time_us(const std::function<void(int)>& f, int n) {
 // A layer of 256 experts, eight a row: windows that take other experts each call, and chunks.
 void bench(int ff) {
     constexpr int NE = 256, K = 8, kPlans = 16;
-    enum Way { kTiles, kGeneral, kIq3s, kWays };
-    const char* names[kWays] = {"tiles", "general", "IQ3_S"};
+    enum Way { kInt4, kIq3s, kWays };
+    const char* names[kWays] = {"int4", "IQ3_S"};
     const qk::ExpertBlob L = w4::layout(ff), G = qk::gsq_layout(GGML_TYPE_IQ3_S, GGML_TYPE_IQ3_S, ff);
-    const bk::NativeExpertLayout M = bk::native_expert_layout(GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, N, ff);
-    const std::vector<uint8_t> raw = random_blobs(NE * L.bytes);
-    uint8_t* blobs[kWays] = {dev(raw), dev(raw), nullptr};
-    w4::tile(L, blobs[kTiles], NE, work);
+    uint8_t* blobs[kWays] = {dev(random_blobs(NE * L.bytes)), nullptr};
+    w4::tile(L, blobs[kInt4], NE, work);
     {
         std::vector<uint8_t> b(NE * G.bytes);
         const size_t block = ggml_type_size(GGML_TYPE_IQ3_S);
@@ -490,9 +487,8 @@ void bench(int ff) {
             std::printf("%10.2f", time_us([&](int i) {
                 Window& v = *w[(size_t) (i % kPlans)];
                 const int cap = rows * K;
-                if (way == kTiles) w4::window(L, v.ptr, v.start, v.count, v.dst, v.tok, cap, v.xq, v.scratch, v.out, work);
-                else if (way == kIq3s) qk::gsq_moe(G, v.ptr, v.start, v.count, v.dst, v.tok, cap, v.xq, v.scratch, v.out, work);
-                else bk::native_expert_grouped(M, v.ptr, v.start, v.count, v.dst, v.tok, cap, cap, v.xq, v.scratch, v.out, work);
+                if (way == kInt4) w4::window(L, v.ptr, v.start, v.count, v.dst, v.tok, cap, v.xq, v.scratch, v.out, work);
+                else qk::gsq_moe(G, v.ptr, v.start, v.count, v.dst, v.tok, cap, v.xq, v.scratch, v.out, work);
             }, 256));
             for (Window* v : w) delete v;
         }
@@ -512,9 +508,9 @@ void bench(int ff) {
         gp::sort(di, rows, K, NE, scratch, bounds, tok, dst, exp, work);
         gp::iota(ident, pairs, work);
         w4::Chunk c;
-        c.experts = blobs[kTiles], c.n_expert = NE, c.pairs = pairs, c.bounds = bounds, c.tok = tok, c.dst = dst, c.xq = xt, c.h = h, c.map = map;
+        c.experts = blobs[kInt4], c.n_expert = NE, c.pairs = pairs, c.bounds = bounds, c.tok = tok, c.dst = dst, c.xq = xt, c.h = h, c.map = map;
         c.parts = reinterpret_cast<uint16_t*>(parts);
-        const double tiles = time_us([&](int) {
+        const double int4 = time_us([&](int) {
             w4::quantize(dx, xt, rows, work);
             w4::chunk(L, c, work);
             w4::combine(c.parts, weights, shared, gate, sum, rows, work);
@@ -534,10 +530,10 @@ void bench(int ff) {
             more.shared_gate = gate;
             qk::native_moe_combine_multi(parts, weights, shared, sum, N, K, rows, work, more);
         }, 8);
-        std::printf("chunk of %-13d%10.0f%10s%10.0f\n", rows, tiles, "", iq3);
+        std::printf("chunk of %-13d%10.0f%10.0f\n", rows, int4, iq3);
         release({dx, weights, shared, gate, sum, di, bounds, tok, dst, exp, ident, map, scratch, xt, xq, parts, h});
     }
-    release({blobs[0], blobs[1], blobs[2]});
+    release({blobs[0], blobs[1]});
 }
 
 }  // namespace
