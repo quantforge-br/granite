@@ -1,18 +1,8 @@
 // tests/platform/path_utf8_test.cpp - a path the engine carries as UTF-8 reaches the OS as those same bytes, and the
 // bytes the OS names come back as UTF-8. CPU only, no model: one temp directory and a few files.
 //
-// What is being proven is the seam, not the file system: `fopen` and `_open` read a path in the machine's ANSI code
-// page on Windows, so an accent or a CJK name survives at one call site and is replaced by "?" at another. Every
-// open here goes through `granite::platform`, which converts to UTF-16 on Windows and hands the bytes to the OS on
-// Linux, so the same assertion holds on both.
-//
-// The second case (`--name`) is about the other half: the path a user typed. This program runs itself as a child
-// with the fixture name as one argument, and the child checks that the bytes it was given are the bytes the program
-// was compiled with. Windows decodes argv with the process's ANSI code page, which only becomes UTF-8 when the image
-// carries the application manifest (src/platform/granite.exe.manifest), so this case fails in a build without it.
-// The fixture directory itself is made through `std::filesystem`, whose narrow strings the C++ library also reads
-// with the process code page: without the manifest that directory and the one the seam asks for are two different
-// places, so the cases above fail too, which is the point of the test.
+// The second case (`--name`) is the path a user typed: this program runs itself as a child with the fixture name as one
+// argument, and the child checks that the bytes it was given are the bytes the program was compiled with.
 #include "granite/platform/file.hpp"
 #include "granite/platform/process.hpp"
 
@@ -46,17 +36,9 @@ std::string esc(const std::string& s) {
     return out;
 }
 
-/// The path as one spelled with `/` everywhere: the OS answers with its own separator, and the bytes of the name are
-/// what is under test here, not how the directory part is spelled.
-std::string slashes(const std::string& s) {
-    std::string out = s;
-    for (char& c : out) if (c == '\\') c = '/';
-    return out;
-}
-
-/// The last component, with either separator.
+/// The last component.
 std::string tail(const std::string& s) {
-    const size_t at = s.find_last_of("/\\");
+    const size_t at = s.rfind('/');
     return at == std::string::npos ? s : s.substr(at + 1);
 }
 
@@ -136,7 +118,7 @@ int seam_cases() {
     // bytes going the other way, or a pack path made absolute stops naming the pack
     std::string abs;
     check(granite::platform::absolute_path(file, abs), "absolute_path on a UTF-8 path");
-    check(slashes(abs) == slashes(dir) + "/" + tail(file), "absolute_path leaves the name alone");
+    check(abs == dir + "/" + tail(file), "absolute_path leaves the name alone");
     check(read_file(abs, bytes), "the absolute path opens");
     std::printf("path_utf8 %-56s -> %s\n", "absolute form", esc(abs).c_str());
 
@@ -146,7 +128,7 @@ int seam_cases() {
     check(have_cwd, "absolute_path of the current directory");
     if (have_cwd && granite::platform::set_working_dir(dir) == 0) {
         std::string here;
-        check(granite::platform::absolute_path(".", here) && slashes(here) == slashes(dir),
+        check(granite::platform::absolute_path(".", here) && here == dir,
               "set_working_dir took the UTF-8 path");
         const std::string base = tail(file);
         check(read_file(base, bytes), "a path relative to it opens");
@@ -165,33 +147,26 @@ int seam_cases() {
     return failures;
 }
 
-/// A path longer than the 260 the legacy API refuses, created and opened through the seams. It has to open with the
-/// system's long-path policy off as well as on: the manifest's `longPathAware` counts only where the policy is on.
+/// A path past 260 bytes, created and opened through the seams.
 int long_path_case() {
     const std::string base = fixture_dir() + "/deep";
     std::string dir = base;
     for (int i = 0; i < 8; ++i) dir += "/\xc3\xa9\xe6\x97\xa5\xd0\x96-dir-" + std::string(20, (char) ('a' + i));
-    check(granite::platform::make_dirs(dir), "a directory past 260 chars is created");
+    check(granite::platform::make_dirs(dir), "a directory past 260 bytes is created");
     const std::string file = dir + "/\xc3\xa9-\xe6\x97\xa5.granite";
     const std::vector<uint8_t> bytes = pattern(1024);
     const bool wrote = write_file(file, bytes);
     std::printf("path_utf8 %-56s %zu chars\n", "path length", file.size());
-    check(wrote && read_file(file, bytes), "a path past 260 chars opens");
-    // The tree's own paths are long, so the removal walks it through the prefixed form of its root.
-#if defined(_WIN32)
-    const std::wstring abs = std::filesystem::absolute(granite::platform::to_wide(base)).make_preferred().wstring();
-    const std::filesystem::path root(L"\\\\?\\" + abs);
-#else
+    check(wrote && read_file(file, bytes), "a path past 260 bytes opens");
     const std::filesystem::path root(base);
-#endif
     std::error_code ec;
     std::filesystem::remove_all(root, ec);
-    check(!ec && !std::filesystem::exists(root, ec), "the directory past 260 chars is removed");
+    check(!ec && !std::filesystem::exists(root, ec), "the directory past 260 bytes is removed");
     return failures;
 }
 
 /// The child mode: the fixture name arrived as one argument. It has to be the bytes the program was compiled with
-/// (argv decoded as UTF-8), and it has to open.
+/// and it has to open.
 int argv_case(const std::string& name) {
     std::printf("path_utf8 %-56s -> %s\n", "child argument bytes", esc(name).c_str());
     check(name == kName, "argv carried the UTF-8 bytes of the name");
@@ -217,7 +192,7 @@ int main(int argc, char** argv) {
     seam_cases();
     long_path_case();
     // The argument case runs as a child of this program, so the name reaches it the way a pack path typed by a user
-    // reaches a tool: as one argument, decoded by the OS on the way in.
+    // reaches a tool: as one argument.
     const std::string self = granite::platform::module_path();
     if (self.empty()) {
         check(false, "module_path to re-run this program");

@@ -62,7 +62,7 @@ void gate(const std::string& what, double got, double limit) {
 }
 
 std::string stem(const std::string& path) {
-    const size_t slash = path.find_last_of("/\\");
+    const size_t slash = path.rfind('/');
     std::string s = slash == std::string::npos ? path : path.substr(slash + 1);
     const size_t dot = s.find_last_of('.');
     return dot == std::string::npos ? s : s.substr(0, dot);

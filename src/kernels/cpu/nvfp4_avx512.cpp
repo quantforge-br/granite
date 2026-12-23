@@ -99,14 +99,7 @@ inline void rows_dot(const block_nvfp4* const* w, int nb, const block_q8_0* cons
     for (int ib = 0; ib < nb; ++ib) {
         Blk b[R];
         for (int k = 0; k < R; ++k) {
-            if constexpr (platform::kPreferMemberwiseVectorAssignment) {
-                const Blk decoded = decode(w[k] + ib);
-                b[k].aw = decoded.aw;
-                b[k].m = decoded.m;
-                b[k].ws = decoded.ws;
-            } else {
-                b[k] = decode(w[k] + ib);
-            }
+            b[k] = decode(w[k] + ib);
         }
         for (int t = 0; t < NT; ++t) {
             const __m512i a = _mm512_inserti64x4(_mm512_castsi256_si512(_mm256_loadu_si256((const __m256i*) y[t][2 * ib].qs)),

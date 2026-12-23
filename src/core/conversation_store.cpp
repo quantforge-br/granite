@@ -106,7 +106,7 @@ std::string hex16(uint64_t v) {
 
 using Aligned = ConversationStoreBuffer;
 
-// an open file for positional reads: unbuffered when the platform gives that, else cached
+// an open file for positional reads: unbuffered when the file system takes that, else cached
 struct ReadFd {
     int fd = -1;
     explicit ReadFd(const std::string& path) {

@@ -1,13 +1,10 @@
-// include/granite/platform/process.hpp - starting a child and stopping one, so Win32 stays out of the engine.
+// include/granite/platform/process.hpp - starting a child and stopping one.
 //
 // The engine wants two shapes. `exec_replacing` is what `granite serve` does: the child takes this process's place,
 // and this one is gone when the child ends. `spawn_and_wait` is what a tool that runs a child to completion and
 // keeps its own process wants. A caller that starts the child itself - because it is wiring the child's standard
 // descriptors to pipes it owns - gets `Child` plus the wait/stop calls and the signal helpers, which is the Ctrl+C
 // shape a bench run already uses: one child of record, terminated with the run.
-//
-// There is no process-stats reading here. Windows has none to move: the engine's stall report reads /proc and says
-// nothing there today, so a wrapper would be new behaviour rather than the same behaviour spelled portably.
 #pragma once
 
 #include <cstdint>
@@ -16,22 +13,14 @@
 
 namespace granite::platform {
 
-/// Quotes one argument for a platform that takes one command line rather than a vector: backslashes before a quote
-/// are doubled, a run of backslashes before the closing quote is doubled, and anything with a space or a quote is
-/// wrapped. Linux hands arguments as a vector and needs no quoting, but the function is built there too so a call
-/// site can keep one spelling.
-std::string quote_arg(const std::string& arg);
-
-/// A child process this process started, as far as waiting for it and stopping it goes. The caller fills it in from
-/// whatever it started the child with; `handle` is the process handle where the OS has one and is unused elsewhere.
+/// A child process this process started, as far as waiting for it and stopping it goes.
 struct Child {
-    int64_t id = -1;          ///< the process id, on both platforms
-    void* handle = nullptr;   ///< where the OS names the child by a handle
+    int64_t id = -1;   ///< the process id
 };
 
 /// A child whose standard input and output are pipes this process holds, and whose standard error goes to a file:
 /// the shape of a program driven over a line protocol. `in_fd` writes to the child's input, `out_fd` reads its
-/// output; both are descriptors the CRT can read and write in binary mode, and `close_fd` closes either.
+/// output; `close_fd` closes either.
 struct PipedChild {
     Child child;
     int in_fd = -1;
@@ -59,8 +48,8 @@ bool pipe_wait_readable(int fd, int timeout_ms);
 
 /// Waits for the child to end. `timeout_ms` of 0 only asks whether it already has, -1 waits as long as it takes.
 /// Returns the child's exit code, or -1 when it is still running at the timeout. A child stopped by a signal
-/// reports 128 + the signal number, which is how a shell spells it. Linux has reaped the child when this returns a
-/// code; Windows leaves the handle until `child_close`.
+/// reports 128 + the signal number, which is how a shell spells it. The child has been reaped when this returns a
+/// code.
 int child_wait(Child& c, int timeout_ms);
 
 /// Stops a child that will not end by itself. It is still a child until it is waited on.
@@ -77,18 +66,16 @@ void clear_stop_child();
 /// replaces the caller's own, so install it once, at the start of a run.
 void install_child_stop_signals();
 
-/// Makes a closed pipe surface as a failed write rather than ending the process. There is no SIGPIPE to ignore on
-/// Windows, so this says nothing there.
+/// Makes a closed pipe surface as a failed write rather than ending the process.
 void ignore_broken_pipe();
 
-/// Installs handlers for unhandled C++ exceptions (`std::set_terminate`) and fatal OS faults (access violation,
-/// stack overflow, illegal instruction, integer divide by zero, page fault) so a dying engine writes a single
+/// Installs handlers for unhandled C++ exceptions (`std::set_terminate`) and fatal signals (SIGSEGV, SIGBUS,
+/// SIGILL, SIGFPE) so a dying engine writes a single
 /// `granite crash: error: ...` line with the fault kind, address and `granite::core::progress()` stage before exiting.
 void install_crash_handler();
 
-/// Sets an environment variable of this process, which a child started from it inherits. The two platforms spell the
-/// call differently; neither keeps a value that is already there, so a caller that means "only when unset" asks
-/// `getenv` first.
+/// Sets an environment variable of this process, which a child started from it inherits. A value already there is
+/// replaced, so a caller that means "only when unset" asks `getenv` first.
 void set_env(const std::string& name, const std::string& value);
 
 /// Runs `argv` (argv[0] is the program, found on PATH as execvp finds it) to completion in a child process and
@@ -97,9 +84,7 @@ void set_env(const std::string& name, const std::string& value);
 int spawn_and_wait(const std::vector<std::string>& argv);
 
 /// Gives `argv` this process's place. It does not return when it works. -1 with errno set when the program cannot
-/// be run, which is the caller's message. Linux replaces the process; Windows has no exec, so the child is run,
-/// waited on, and this process ends with the child's exit code - which is what makes a wrapper's exit status mean
-/// what the child's did.
+/// be run, which is the caller's message.
 int exec_replacing(const std::vector<std::string>& argv);
 
 }  // namespace granite::platform

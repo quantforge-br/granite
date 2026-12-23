@@ -19,16 +19,6 @@
 #error "ggml_cpu_dots.c needs AVX2 and F16C"
 #endif
 
-#if defined(_MSC_VER)
-// MSVC gives the scalar F16C pair no working code of its own: the definitions live in
-// f16c_scalar_msvc.c, compiled without __F16C__ so the compiler does not claim the names as its own
-// intrinsics. #pragma function keeps the calls real, and the prototypes keep them from compiling as
-// implicit declarations, which would pass the float as a double.
-#pragma function(_cvtss_sh, _cvtsh_ss)
-unsigned short _cvtss_sh(float a, const int rounding);
-float _cvtsh_ss(unsigned short a);
-#endif
-
 #define GGML_CPU_FP16_TO_FP32(x) _cvtsh_ss(x)
 #define GGML_CPU_FP32_TO_FP16(x) _cvtss_sh(x, 0)
 #define UNUSED GGML_UNUSED
@@ -684,7 +674,6 @@ static void ggml_vec_dot_q4_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, co
 
     uint32_t utmp[4];
 
-
     const __m256i m4 = _mm256_set1_epi8(0xF);
 
     __m256 acc = _mm256_setzero_ps();
@@ -768,7 +757,6 @@ static void ggml_vec_dot_q5_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, co
     static const uint32_t kmask3 = 0x03030303;
 
     uint32_t utmp[4];
-
 
     const __m256i m4 = _mm256_set1_epi8(0xF);
     const __m128i mzero = _mm_setzero_si128();
@@ -897,7 +885,6 @@ static void ggml_vec_dot_iq2_xxs_q8_K(int n, float * GGML_RESTRICT s, size_t bs,
 
     const int nb = n / QK_K;
 
-
     const uint64_t * signs64 = (const uint64_t *)keven_signs_q2xs;
 
     uint32_t aux32[4];
@@ -952,7 +939,6 @@ static void ggml_vec_dot_iq2_xs_q8_K(int n, float * GGML_RESTRICT s, size_t bs, 
     const block_q8_K   * GGML_RESTRICT y = vy;
 
     const int nb = n / QK_K;
-
 
     const __m256i mone = _mm256_set1_epi8(1);
     static const char block_sign_shuffle_mask_1[32] = {
@@ -1085,7 +1071,6 @@ static void ggml_vec_dot_iq2_s_q8_K(int n, float * GGML_RESTRICT s, size_t bs, c
 
     const int nb = n / QK_K;
 
-
    static const uint8_t k_mask1[32] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
                                        0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03
    };
@@ -1171,7 +1156,6 @@ static void ggml_vec_dot_iq3_xxs_q8_K(int n, float * GGML_RESTRICT s, size_t bs,
 
     const int nb = n / QK_K;
 
-
     const uint64_t * signs64 = (const uint64_t *)keven_signs_q2xs;
 
     uint32_t aux32[2];
@@ -1230,7 +1214,6 @@ static void ggml_vec_dot_iq3_s_q8_K(int n, float * GGML_RESTRICT s, size_t bs, c
     const block_q8_K  * GGML_RESTRICT y = vy;
 
     const int nb = n / QK_K;
-
 
    static const uint8_t k_mask1[32] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
                                        0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03, 0x03
@@ -1392,7 +1375,6 @@ static void ggml_vec_dot_iq1_m_q8_K(int n, float * GGML_RESTRICT s, size_t bs, c
 
     iq1m_scale_t scale;
 
-
     const __m256i mask = _mm256_set1_epi16(0x7);
     const __m256i mone = _mm256_set1_epi16(1);
     const __m256i mone8 = _mm256_set1_epi8(1);
@@ -1506,7 +1488,6 @@ static void ggml_vec_dot_iq4_nl_q8_0(int n, float * GGML_RESTRICT s, size_t bs, 
 
     int ib = 0;
     float sumf = 0;
-
 
     const __m128i values128 = _mm_loadu_si128((const __m128i*)kvalues_iq4nl);
     const __m128i m4b  = _mm_set1_epi8(0x0f);
@@ -1701,7 +1682,6 @@ static void ggml_vec_dot_iq4_xs_q8_K(int n, float * GGML_RESTRICT s, size_t bs, 
 
     const int nb = n / QK_K;
 
-
     const __m128i values128 = _mm_loadu_si128((const __m128i*)kvalues_iq4nl);
     const __m128i m4b  = _mm_set1_epi8(0x0f);
 
@@ -1786,7 +1766,6 @@ static void ggml_vec_dot_q2_0_q8_0(int n, float * GGML_RESTRICT s, size_t bs, co
 
     *s = sumf;
 }
-
 
 static void ggml_vec_dot_q6_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy,  size_t by, int nrc) {
     assert(n % QK_K == 0);

@@ -9,8 +9,8 @@
 // the kernels gave when the hash was frozen (the decode may change, the bits may not); (2) a token's rows do not depend on
 // how many tokens share the call; (3) the dot rows and the gate/up rows against a double reference (dequantize, then sum in
 // double), whose error is reported.  The dot rows are hashed: their integer decode and float reduction are the same on
-// every compiler.  The gate/up rows carry the silu, whose expf comes from the C library and does not agree between MSVC
-// and glibc, so they are checked against the reference instead of a frozen bit pattern.  The fixture uses only the raw
+// every compiler.  The gate/up rows carry the silu, whose expf comes from the C library and differs between libraries,
+// so they are checked against the reference instead of a frozen bit pattern.  The fixture uses only the raw
 // generator output, so it is the same on every standard library.
 // `--print` prints the hashes, `--bench` one in-cache thread's rate per format and token count.
 #include "granite/ggml/ggml.h"

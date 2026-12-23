@@ -179,7 +179,7 @@ bool Engine::command(const std::string& line, const std::string& end_prefix, std
 }
 
 void Engine::stop() {
-    if (child_.child.id <= 0 && child_.child.handle == nullptr) return;
+    if (child_.child.id <= 0) return;
     const std::string q = "QUIT\n";
     if (child_.in_fd >= 0) {
         (void) granite::platform::pipe_write_all(child_.in_fd, q.data(), q.size());
@@ -256,7 +256,7 @@ std::string fixture_vocab_refusal(int64_t max_id, int64_t n_vocab, const std::st
 std::string default_engine(const std::string& self, const std::string& built) {
     if (!self.empty()) {
         const std::filesystem::path p(self);
-        const std::string beside = (p.parent_path() / ("granite" + p.extension().string())).string();
+        const std::string beside = (p.parent_path() / "granite").string();
         if (granite::platform::path_executable(beside)) return beside;
     }
     return built;

@@ -3,8 +3,7 @@
 
 Two things run without a CPU check: any object that is not a dedicated AVX-512 kernel file, and the
 static initializers of every object (they run before main). So the check fails on an AVX-512
-instruction (EVEX prefix) in either of those. A function that tests MSVC's `__isa_available` before
-its vector loop is already guarded by the compiler and passes. Usage: check_isa_isolation.py BUILD_DIR [--list]
+instruction (EVEX prefix) in either of those. Usage: check_isa_isolation.py BUILD_DIR [--list]
 """
 import pathlib
 import re
@@ -25,24 +24,20 @@ def disassembler():
         path = shutil.which(name)
         if path:
             return path
-    win = pathlib.Path("C:/Program Files/LLVM/bin/llvm-objdump.exe")
-    return str(win) if win.exists() else sys.exit("no objdump found")
+    return sys.exit("no objdump found")
 
 
 def scan(tool, obj):
     out = subprocess.run([tool, "-d", "-r", str(obj)], capture_output=True, text=True, check=False).stdout
     sym = None
     found = {}
-    guarded = set()
     for line in out.splitlines():
         m = re.match(r"[0-9a-f]+ <(.+)>:", line)
         if m:
             sym = m.group(1)
-        elif sym and "__isa_available" in line:
-            guarded.add(sym)
         elif sym and EVEX.match(line):
             found.setdefault(sym, [0, line.strip()])[0] += 1
-    return {k: v for k, v in found.items() if k not in guarded}
+    return found
 
 
 def main():
@@ -50,7 +45,7 @@ def main():
     listing = "--list" in sys.argv
     tool = disassembler()
     bad = 0
-    for obj in sorted(list(build.rglob("*.o")) + list(build.rglob("*.obj"))):
+    for obj in sorted(build.rglob("*.o")):
         dedicated = any(k in obj.as_posix() for k in AVX512_OBJECTS)
         for sym, (n, first) in scan(tool, obj).items():
             wrong = not dedicated or bool(STATIC_INIT.match(sym))

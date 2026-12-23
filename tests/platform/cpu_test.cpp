@@ -37,7 +37,6 @@ int main() {
         check(!t.worker_cores.empty(), "a hybrid-aware ordering still finds cores");
     }
 
-#if defined(__linux__)
     if (all.is_hybrid) {
         check(all.p_cores > 0 && all.e_cores > 0, "a hybrid processor has cores of both classes");
         check(all.p_cores + all.e_cores == (int) all.worker_cores.size(), "and the two classes add up to its cores");
@@ -69,7 +68,6 @@ int main() {
             std::printf("cpu the kernel lists no hybrid classes here: the hybrid cases are skipped\n");
         }
     }
-#endif
 
     return failures ? 1 : 0;
 }

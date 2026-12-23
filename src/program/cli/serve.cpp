@@ -55,8 +55,7 @@ int serve_subcommand(int argc, char** argv) {
     }
     std::vector<std::string> args = {python, "-m", "serve.server", "--engine-bin", exe};
     args.insert(args.end(), extra.begin(), extra.end());
-    // Does not return when it works. Windows has no exec, so this process waits for the server and ends with the
-    // server's exit code. Reaching the line below means the server never started, and errno says why.
+    // Does not return when it works. Reaching the line below means the server never started, and errno says why.
     granite::platform::exec_replacing(args);
     granite::log::error("granite serve", "cannot run %s: %s", python.c_str(), std::strerror(errno));
     return 1;

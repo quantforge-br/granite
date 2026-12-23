@@ -1,7 +1,6 @@
 // include/granite/platform/cpu.hpp - which processors there are, and putting a thread on one.
 //
-// A processor is named by one int: its OS number on Linux, `group * 64 + index` on Windows, where a machine with more
-// than 64 logical processors has several processor groups.
+// A processor is named by its OS number.
 #pragma once
 
 #include <string>

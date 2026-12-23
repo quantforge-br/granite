@@ -176,7 +176,7 @@ bool PleTable::open(const std::string& path, std::string& err, const PleIoOption
     // Ram: the parse gave the table's file offset; its mapping is not kept
     const uint64_t file_off = m.file->data_start() + t->offset + skip;
     m.file.reset();
-    if (!m.ram.allocate(remaining, /*pin=*/true)) {
+    if (!m.ram.allocate(remaining)) {
         err = "cannot allocate " + std::to_string(remaining >> 20) + " MiB of RAM for the n-gram table";
         close();
         return false;

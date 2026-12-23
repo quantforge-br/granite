@@ -98,12 +98,12 @@ int main(int argc, char** argv) {
         const fs::path top = fs::path(dir) / "engine_session_test_install";
         fs::remove_all(top);
         fs::create_directories(top / "bin");
-        const std::string bench = (top / "bin" / "granite-bench.exe").string(), built = "/build/bin/granite";
+        const std::string bench = (top / "bin" / "granite-bench").string(), built = "/build/bin/granite";
         check(granite::program::default_engine(bench, built) == built, "no engine beside the program: the build's");
-        std::ofstream((top / "bin" / "granite.exe").string()) << "x";
-        fs::permissions(top / "bin" / "granite.exe", fs::perms::owner_all);
+        std::ofstream((top / "bin" / "granite").string()) << "x";
+        fs::permissions(top / "bin" / "granite", fs::perms::owner_all);
         const std::string got = granite::program::default_engine(bench, built);
-        check(got == (top / "bin" / "granite.exe").string(), "the engine beside the program, with its suffix", got);
+        check(got == (top / "bin" / "granite").string(), "the engine beside the program", got);
         check(granite::program::default_engine("", built) == built, "a program that cannot name itself: the build's");
         check(granite::program::default_fixtures(top.string(), "/build/data/bench") == "/build/data/bench",
               "no data/bench in the install: the build's fixtures");

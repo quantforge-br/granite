@@ -859,7 +859,7 @@ void cards_first(const TestFile& f) {
     std::string err;
     const bool ok = place_start(loader, plan, err);
     std::fflush(stderr);
-    const std::string after = path + ".after";   // let go of the file before reading it (Windows)
+    const std::string after = path + ".after";   // let go of the file before reading it
     check(std::freopen(after.c_str(), "w", stderr) != nullptr, "cards first: release the bar");
     check(ok, "cards first: run");
     std::vector<uint8_t> back(kLen);

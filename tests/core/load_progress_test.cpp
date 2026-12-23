@@ -36,7 +36,7 @@ int main() {
 #endif
     LoadProgress::complete();
     std::fflush(stderr);
-    // let go of the file before reading and removing it (Windows cannot remove a file stderr still holds)
+    // let go of the file before reading and removing it
     const std::string after = path + ".after";
     if (std::freopen(after.c_str(), "w", stderr) == nullptr) return 1;
     std::ifstream in(path);
@@ -45,7 +45,7 @@ int main() {
     in.close();
     std::error_code ec;
     std::filesystem::remove(path, ec);
-    std::filesystem::remove(after, ec);   // still held on Windows: an empty file stays
+    std::filesystem::remove(after, ec);
     int totals = 0, warnings = 0, fails = 0;
     long long last_done = -1;
     bool total_first = false;

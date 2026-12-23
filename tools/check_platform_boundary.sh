@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # Engine code outside src/platform and include/granite/platform must not use raw OS calls or platform macros.
-# tests/platform tests the backends themselves and is allowed like src/platform. tools/platform_boundary.allow lists the files that still do, with their hit counts. A count may only go down:
-# a higher count fails, and a lower one fails too until the allowlist is lowered to match.
+# tests/platform tests the platform layer itself and is allowed like src/platform. tools/platform_boundary.allow lists
+# the files that still do, with their hit counts. A count may only go down: a higher count fails, and a lower one fails
+# too until the allowlist is lowered to match.
+# granite is Linux only, so a Windows or MSVC macro fails anywhere but in the third-party stb_image.h.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 allow=tools/platform_boundary.allow
-pattern='_WIN32|_MSC_VER|__linux__|__unix__|windows\.h|sys/mman\.h|unistd\.h|sys/stat\.h|\bmmap\(|\bmunmap\(|madvise|posix_fadvise|sched_setaffinity|pthread_|VirtualAlloc|CreateFileW?\b|__builtin_(ctz|ia32|cpu_supports)|__attribute__\(\(target|\bdlopen\(|\bwaitpid\(|"/proc/|"/sys/'
+pattern='__linux__|__unix__|sys/mman\.h|unistd\.h|sys/stat\.h|\bmmap\(|\bmunmap\(|madvise|posix_fadvise|sched_setaffinity|pthread_|__builtin_(ctz|ia32|cpu_supports)|__attribute__\(\(target|\bdlopen\(|\bwaitpid\(|"/proc/|"/sys/'
 
 declare -A allowed
 while read -r count path; do
@@ -37,6 +39,11 @@ for path in "${!allowed[@]}"; do
     status=1
   fi
 done
+
+if git grep -nE '_WIN32|_WIN64|_MSC_VER' -- src include tools tests ':!*stb_image.h' ':!tools/check_platform_boundary.sh' >&2; then
+  echo "platform boundary: granite is Linux only; remove the Windows branches above." >&2
+  status=1
+fi
 
 (( status == 0 )) && echo "platform boundary: ok"
 exit "${status}"

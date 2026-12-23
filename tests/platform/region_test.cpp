@@ -43,10 +43,5 @@ int main() {
     uint64_t n2 = 7;
     void* r = alloc_region(bytes, backing, note2, "region_test_no_such_dir/arena", 0, b2, n2);
     check(r == nullptr && b2 == nullptr && n2 == 0 && !note2.empty(), "a shared arena without a hash is refused");
-
-    uint64_t limit = 0;
-    std::string why;
-    const bool budgeted = pin_budget(limit, why);
-    check(!budgeted || !why.empty(), "a pin budget names where it comes from");
     return failures ? 1 : 0;
 }

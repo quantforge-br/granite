@@ -93,9 +93,6 @@ std::optional<int> start(int argc, char** argv, std::unique_ptr<CommonOptions>& 
     granite::platform::install_crash_handler();
     // if memory runs out the kernel ends this process first, not the rest of the machine
     granite::platform::prefer_oom_victim();
-    // the CPU expert pool keeps its speed while the window is in the background
-    if (!granite::platform::keep_full_speed())
-        granite::log::warn("granite", "full-speed scheduling refused: decode slows while the window is in the background");
     // Kernels load on first use: loading every kernel of the engine and of cuBLAS at context creation holds a few
     // hundred MiB of device memory for code that never runs.  The expert cache's sizing keeps back room for what loads
     // later (`kLazyKernelsMib`).  CUDA_MODULE_LOADING=EAGER restores the up-front load; batched serving sets it (below).
@@ -139,8 +136,6 @@ std::optional<int> prepare_model_process(const CommonOptions& o) {
     }
     // a load that exhausts the RAM ends here instead of swapping the machine to a halt; stopped at READY
     if (o.serve) granite::platform::start_memory_watchdog(1ull << 30);
-    // the serve protocol's pipes carry bytes, so its newlines are the engine's own
-    if (o.serve) granite::platform::set_stdio_binary();
     return std::nullopt;
 }
 

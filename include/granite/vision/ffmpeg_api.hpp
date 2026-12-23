@@ -1,7 +1,7 @@
 // granite/vision/ffmpeg_api.hpp - FFmpeg's libraries, found and loaded at run time for video input.
 //
 // One release's libavformat, libavcodec, libavutil and libswscale are loaded together (never majors from two
-// releases), newest release first, where the platform looks for application libraries (DynLib::open_app). Every
+// releases), newest release first, where the loader looks for application libraries (DynLib::open_app). Every
 // function is looked up before video counts as on, and the four libraries must report the majors of one row of
 // `ff::kAbiRows`. A machine without them still runs: video is off, with the reason. The libraries stay loaded for
 // the life of the process.

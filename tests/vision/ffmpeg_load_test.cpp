@@ -1,4 +1,4 @@
-// tests/vision/ffmpeg_load_test.cpp - the run-time FFmpeg loader (CPU only, every platform).
+// tests/vision/ffmpeg_load_test.cpp - the run-time FFmpeg loader (CPU only).
 //
 // A release nobody ships loads nothing and the reason names the file looked for. Where the machine has FFmpeg the
 // process's copy must be one row of the table, with its file named; where it has none, the reason is printed and

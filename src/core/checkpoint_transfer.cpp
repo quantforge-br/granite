@@ -2,7 +2,6 @@
 #include "granite/core/checkpoint_transfer.hpp"
 
 #include "granite/core/on_device.hpp"
-#include "granite/core/ram_load.hpp"
 
 #include <cstring>
 
@@ -10,9 +9,6 @@ namespace granite::core {
 namespace {
 
 bool lock_block(void* p, size_t bytes) {
-    uint64_t allowance = 0;
-    std::string why;
-    if (host_pin_budget(allowance, why) && allowance < bytes) return false;
     if (cudaHostRegister(p, bytes, cudaHostRegisterPortable) == cudaSuccess) return true;
     cudaGetLastError();
     return false;

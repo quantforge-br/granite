@@ -25,8 +25,6 @@ void check(bool ok, const std::string& what) {
 }
 
 int child_echo() {
-    // the protocol is newline-framed bytes: no text-mode translation may touch it
-    granite::platform::set_stdio_binary();
     std::fprintf(stderr, "child ready\n");
     std::fflush(stderr);
     std::string line;

@@ -1,10 +1,8 @@
 // include/granite/platform/mapped_file.hpp - a read-only view of a file, and the hints that go with one.
 //
 // The engine reads its model, expert and projector files through a view: the pages arrive as they are touched and
-// nothing writes to them. Linux takes the view with mmap; Windows takes a file mapping and maps all of it, because
-// a view may only start at the allocation granularity, and moves the pointer by the requested offset. Either way the
-// bytes at `data()` are `[offset, offset + size())` of the file and the address is stable until the object is reset
-// or destroyed.
+// nothing writes to them. The bytes at `data()` are `[offset, offset + size())` of the file and the address is stable
+// until the object is reset or destroyed.
 #pragma once
 
 #include "granite/platform/memory.hpp"
@@ -16,9 +14,9 @@
 namespace granite::platform {
 
 struct MapOptions {
-    uint64_t offset = 0;   ///< first byte of the file to expose; on Linux it has to be a multiple of the page size
+    uint64_t offset = 0;   ///< first byte of the file to expose, a multiple of the page size
     uint64_t bytes = 0;    ///< bytes to expose; 0 is everything from `offset` to the end of the file
-    bool shared = false;   ///< Linux: MAP_SHARED instead of MAP_PRIVATE (read-only either way); no effect on Windows
+    bool shared = false;   ///< MAP_SHARED instead of MAP_PRIVATE (read-only either way)
 };
 
 class MappedFile {
@@ -46,12 +44,10 @@ public:
     void reset();
 
     /// Asks the OS to start bringing the whole pages covering [off, off + len) of the view into memory. A hint.
-    /// Windows asks nothing here; see `advise_willneed` in memory.hpp for the ranged prefetch it does have.
     void prefetch(uint64_t off, uint64_t len) const;
 
     /// Takes the whole pages inside [off, off + len) out of this process, which are re-read from the file when
-    /// touched again. Returns the bytes released: 0 when the OS refused, and always 0 on Windows, whose view has
-    /// no per-range release (its clean pages go back on pressure by themselves).
+    /// touched again. Returns the bytes released: 0 when the OS refused.
     uint64_t release(uint64_t off, uint64_t len) const;
 
 private:
@@ -63,7 +59,7 @@ private:
     const uint8_t* data_ = nullptr;
     uint64_t size_ = 0;
     uint64_t file_size_ = 0;
-    void* region_ = nullptr;        ///< what the OS returned for the mapping, which may precede data_ (Windows)
+    void* region_ = nullptr;        ///< what the OS returned for the mapping
     uint64_t region_bytes_ = 0;
 };
 
