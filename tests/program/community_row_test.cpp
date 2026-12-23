@@ -227,7 +227,7 @@ int main(int argc, char** argv) {
         check(community_same_setup(old, plain_row()) == false, "same_setup: another submitter does not match");
         old.submitter = "tester";
         check(community_same_setup(old, plain_row()) && community_same_setup(plain_row(), old), "same_setup: a missing cpu matches");
-        old.os = "WSL2";
+        old.os = "Other";
         check(!community_same_setup(old, plain_row()), "same_setup: another system does not match");
     }
 

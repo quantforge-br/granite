@@ -1330,7 +1330,7 @@ int main(int argc, char** argv) {
         crow.ram_gib = (double) ram_b / (double) (1ull << 30);
         crow.cpu = hw.cpu;
         crow.ram_gbps = hw.ram_gbps;
-        crow.os = granite::platform::host_os_name();
+        crow.os = "Linux";
         crow.quant = info.count("quant") ? info["quant"] : "unknown";
         crow.prefill_16k_tps = pre_tps[0];
         crow.prefill_64k_tps = pre_tps[1];

@@ -4,7 +4,6 @@
 #include "granite/platform/file.hpp"
 #include "granite/platform/process.hpp"
 
-#include <cctype>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -50,14 +49,6 @@ std::optional<std::string> capture_output(const std::vector<std::string>& argv, 
 
 int64_t process_id() { return (int64_t) getpid(); }
 
-std::string host_os_name() {
-    std::ifstream in("/proc/sys/kernel/osrelease");
-    std::string rel;
-    std::getline(in, rel);
-    for (char& c : rel) c = (char) std::tolower((unsigned char) c);
-    return rel.find("microsoft") != std::string::npos || rel.find("wsl") != std::string::npos ? "WSL2" : "Linux";
-}
-
 std::string python_interpreter(const std::string& root) {
     const std::string venv = root + "/.venv/bin/python";
     return path_executable(venv) ? venv : "python3";
@@ -66,9 +57,6 @@ std::string python_interpreter(const std::string& root) {
 void prefer_oom_victim() {
     if (std::FILE* f = std::fopen("/proc/self/oom_score_adj", "w")) { std::fputs("1000", f); std::fclose(f); }
 }
-
-// WSL2 reaches the GPU through the Windows driver, which pages
-bool gpu_memory_pages() { return host_os_name() == "WSL2"; }
 
 bool stderr_is_terminal() { return isatty(STDERR_FILENO) != 0; }
 

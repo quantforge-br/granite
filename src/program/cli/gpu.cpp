@@ -63,8 +63,7 @@ std::optional<int> select_gpus(CommonOptions& o, std::vector<GpuCard>& chosen_ca
     int drv = 0, rt = 0;
     (void) cudaDriverGetVersion(&drv);
     (void) cudaRuntimeGetVersion(&rt);
-    granite::log::info("granite", "system: %s, CUDA driver %d.%d / runtime %d.%d",
-                      granite::platform::host_os_name().c_str(),
+    granite::log::info("granite", "CUDA driver %d.%d / runtime %d.%d",
                       drv / 1000, (drv % 1000) / 10, rt / 1000, (rt % 1000) / 10);
     granite::log::info("granite", "gpus: %s", line.c_str());
     if (std::count(roles.begin(), roles.end(), bp::GpuRole::Idle) > 0)

@@ -44,7 +44,6 @@ int main() {
     check(w.waiting <= w.threads, "threads_in_disk_wait counts waiting within all");
     check(w.threads >= 1, "and lists this process's threads");
 
-    check(gpu_memory_pages() == (host_os_name() == "WSL2"), "gpu_memory_pages: only WSL2's driver pages");
     const DynLib nvml = DynLib::open_nvml();
     if (nvml) {
         check(nvml.sym<void*>("nvmlInit_v2") != nullptr, "the management library, when present, exports nvmlInit_v2");

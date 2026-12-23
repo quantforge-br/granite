@@ -14,20 +14,12 @@ namespace granite::platform {
 /// This process's id.
 int64_t process_id();
 
-/// The kind of system the program runs on, for a benchmark row: "Linux", or "WSL2" for Linux inside the
-/// Windows subsystem.
-std::string host_os_name();
-
 /// The Python the server runs under: the virtual environment in `root` (`install_root()`) when it has one, else the
 /// `python3` on PATH.
 std::string python_interpreter(const std::string& root);
 
 /// Asks that this process be the one ended first if the machine runs out of memory.
 void prefer_oom_victim();
-
-/// Whether the GPU driver pages device memory out to system memory when a card is full, so that an allocation past
-/// the end succeeds and the work using it stalls, instead of failing the allocation.
-bool gpu_memory_pages();
 
 /// Whether standard error is a terminal that takes ANSI line control (a status line rewritten in place); false for a
 /// pipe or a file.

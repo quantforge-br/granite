@@ -186,7 +186,6 @@ def variants():
         ("submitter", edit(submitter="other"), False), ("model", edit(model="DeepSeek-V4.1-Flash"), False), ("quant", edit(quant="IQ4_XS"), False),
         ("gpu power", gpu(0, power_w=401), False), ("gpu vram", gpu(1, vram_gib=17), False), ("gpu name", gpu(1, name="RTX 5070"), False),
         ("gpu order", swap, False), ("one gpu fewer", one, False), ("cpu", edit(cpu="Other CPU"), False), ("ram_gib", edit(ram_gib=65), False),
-        ("os", edit(os="WSL2"), False),
     ]
 
 

@@ -285,15 +285,14 @@ int Runtime::init_protocol() {
 
     after_input_start();
     {
-        // what is left once everything is allocated: a GPU filled to the brim may not fail but page, and a page-in
-        // while the verify graph spins on a host flag stalls the request for good
+        // what is left once everything is allocated: a request that has to allocate on a full card fails
         size_t free_b = 0, total_b = 0;
         cudaMemGetInfo(&free_b, &total_b);
         const int64_t free_mib = (int64_t) (free_b >> 20);
-        if (free_mib >= vram_floor_mib()) {
+        if (free_mib >= kVramFloorMib) {
             granite::log::info("granite serve", "%lld MiB of VRAM free with everything loaded", (long long) free_mib);
         } else {
-            granite::log::warn("granite", "only %lld MiB of VRAM free, requests may stall; close other "
+            granite::log::warn("granite", "only %lld MiB of VRAM free, requests may fail; close other "
                                  "programs that use the GPU", (long long) free_mib);
         }
     }

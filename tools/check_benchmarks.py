@@ -18,7 +18,6 @@ GPU_KEYS = {"name", "vram_gib", "power_w", "pcie", "h2d_gbps"}
 PCIE = re.compile(r"[1-9](\.0)? x(1|2|4|8|16|32)")
 PLACEHOLDER = "YOUR_NAME"
 CONTROL = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
-SYSTEMS = ("Linux", "WSL2")
 MODELS = ("Qwen3.8-Flash-Next", "Qwen3.8-27B", "DeepSeek-V4.1-Flash", "Hy4-flash", "Inkling-2-Mini")   # the engine's model names (model_name of each adapter)
 KV_FORMATS = ("fp16", "int8", "q4_0", "k8v4", "fp8+fp4", "fp8")  # the cache formats the engine reports (DeepSeek --kv fp8 is fp8+fp4)
 
@@ -107,8 +106,8 @@ def check_row(r, err):
         err("ram_gbps must be a number > 0")
     if "cpu" in r and not (is_text(r["cpu"]) and len(r["cpu"]) <= 80 and not CONTROL.search(r["cpu"])):
         err("cpu must be a non-empty string of at most 80 characters, without control characters")
-    if "os" in r and r["os"] not in SYSTEMS:
-        err("os must be one of " + ", ".join(SYSTEMS))
+    if "os" in r and r["os"] != "Linux":
+        err("os must be Linux")
     if "quant" in r and not is_text(r["quant"]):
         err("quant must be a non-empty string")
     if "model" in r and r["model"] not in MODELS:
