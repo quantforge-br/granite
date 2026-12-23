@@ -51,7 +51,7 @@ jobs:
       - name: Server tests
         run: python -m pytest serve/tests -q
       - name: Tool tests
-        run: python -m pytest tools/test_bench_flags.py tools/test_bench_fixtures.py tools/test_serve_launcher.py tools/test_tokenizer.py tools/test_model_file.py -q
+        run: python -m pytest tools/test_bench_fixtures.py tools/test_tokenizer.py tools/test_model_file.py -q
       - name: Converter tests
         run: python -m unittest discover -s tools/convert -p "test_*.py"
       - name: Migration tests
@@ -120,6 +120,11 @@ jobs:
           mkdir -p build/tmp
           export TMPDIR="$PWD/build/tmp"
           ctest --test-dir build -L cpu -LE avx512 -j 4 --output-on-failure --timeout 300
+
+      - name: Tests of the built binaries
+        env:
+          CUDA_VISIBLE_DEVICES: "0"   # the tests only plan and print commands: the card need not exist
+        run: python -m unittest -v tools.test_bench_flags tools.test_serve_launcher
 
       - name: Upload test logs
         if: failure()
