@@ -861,7 +861,10 @@ public:
 
     Result set_logit_bias(const float* src) override try {
         biased = src != nullptr;
-        if (src) check(cudaMemcpy(bias, src, (size_t) V * 4, cudaMemcpyHostToDevice));
+        if (!src) return {};
+        check(cudaSetDevice(a.c->id));
+        check(cudaMemcpyAsync(bias, src, (size_t) V * 4, cudaMemcpyHostToDevice, st));   // on the stream that reads it
+        check(cudaStreamSynchronize(st));
         return {};
     } catch (const std::exception& e) {
         return {Status::Error, e.what()};
@@ -964,6 +967,7 @@ public:
             ok = ok && k.k.visit(0, (size_t) p * cell_stride, [&](auto* in, size_t n, size_t off) {
                 return cudaMemcpy(lanes[i].cells + off, in, n, cudaMemcpyHostToDevice) == cudaSuccess;
             });
+            check(cudaDeviceSynchronize());   // a lane's stream does not wait for a copy that is still landing
         }
         check(cudaSetDevice(a.c->id));
         copied = 0;
