@@ -107,6 +107,7 @@ class GptqPackTest(unittest.TestCase):
         q = {"bits": 4, "group_size": 32, "sym": True, "desc_act": False, "quant_method": "gptq",
              "checkpoint_format": "gptq"}
         q.update(over)
+        q = {k: v for k, v in q.items() if v is not None}
         (self.ckpt / "config.json").write_text(json.dumps({"quantization_config": q}))
 
     def test_values_are_the_checkpoints(self):
@@ -156,12 +157,49 @@ class GptqPackTest(unittest.TestCase):
         for sec in ("experts", "experts.layout", "head_i4", "dense"):
             self.assertEqual(a.read(sec), b.read(sec))
 
-    def test_a_checkpoint_without_a_quantized_head_is_refused(self):
+    def tensors(self) -> dict:
         p = self.ckpt / "experts.safetensors"
         head, base = G.S.read_safetensors_header(p)
-        keep = {k: (v["dtype"], v["shape"], p.read_bytes()[base + v["data_offsets"][0]:base + v["data_offsets"][1]])
-                for k, v in head.items() if not k.startswith("lm_head.")}
-        write_safetensors(p, keep)
+        raw = p.read_bytes()
+        return {k: (v["dtype"], v["shape"], raw[base + v["data_offsets"][0]:base + v["data_offsets"][1]])
+                for k, v in head.items()}
+
+    def test_autoround_experts_keep_the_packs_head(self):
+        """AutoRound's experts alone: no lm_head, no g_idx, the drafter's experts beside the model's."""
+        t = {k: v for k, v in self.tensors().items() if not k.startswith("lm_head.") and not k.endswith(".g_idx")}
+        first = "model.language_model.layers.0.mlp.experts.0."
+        t |= {"mtp.layers.0.mlp.experts.0." + k[len(first):]: t[first.replace("experts.0", "experts.1") + k[len(first):]]
+              for k in list(t) if k.startswith(first)}
+        write_safetensors(self.ckpt / "experts.safetensors", t)
+        own = {"model.language_model.layers.0.mlp.shared_expert_gate": {"bits": 16}}
+        autoround = dict(quant_method="auto-round", packing_format="auto_round:auto_gptq", data_type="int",
+                         desc_act=None, checkpoint_format=None)
+        out = self.d / "out.granite"
+        self.write_config(**autoround, extra_config=own)
+        G.convert(self.pack, self.ckpt, out, "Small-W4G32")
+        m, src = ModelFile(str(out)), ModelFile(str(self.pack))
+        self.assertEqual(m.names(), src.names())
+        self.assertEqual(m.read("head_i8"), src.read("head_i8"))
+        blob, gu = 3 * EMBD * FF // 32 * 18, FF * EMBD // 32 * 18
+        experts = m.read("experts")
+        for (l, e, proj), want in self.want.items():
+            b = experts[(l * EXPERTS + e) * blob:][:blob]
+            at = {"gate": 0, "up": gu, "down": 2 * gu}[proj]
+            np.testing.assert_array_equal(q4_0_decode(b[at:at + gu], *want.shape), want)
+        meta, before = json.loads(m.read("meta")), json.loads(src.read("meta"))
+        self.assertEqual(meta["head_i8"], before["head_i8"])
+        self.assertNotIn("head", meta["checkpoint"])
+        self.assertIn("AutoRound int4", meta["checkpoint"]["experts"]["source"])
+        # another packing, or an expert with settings of its own, is another format
+        for over in (dict(packing_format="auto_round:auto_awq"), dict(data_type="nv_fp4"),
+                     dict(extra_config={first + "up_proj": {"bits": 8}})):
+            self.write_config(**(autoround | over))
+            with self.assertRaises(SystemExit):
+                G.convert(self.pack, self.ckpt, self.d / "other.granite", None)
+
+    def test_a_head_without_its_scales_is_refused(self):
+        write_safetensors(self.ckpt / "experts.safetensors",
+                          {k: v for k, v in self.tensors().items() if k != "lm_head.scales"})
         with self.assertRaises(SystemExit):
             G.convert(self.pack, self.ckpt, self.d / "out.granite", None)
         self.assertFalse((self.d / "out.granite.partial").exists())

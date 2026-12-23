@@ -1,17 +1,19 @@
-"""Replace a pack's routed experts and output head with a GPTQ checkpoint's: the checkpoint's values exactly.
+"""Replace a pack's routed experts, and its output head, with an int4 checkpoint's: the checkpoint's values exactly.
 
     python3 tools/convert/gptq_pack.py --pack IN.granite --checkpoint GPTQ_DIR --out OUT.granite [--name NAME] [--force]
 
-GPTQ_DIR holds config.json (`quantization_config`: bits 4, group_size 32, sym, desc_act false) and safetensors files with
+GPTQ_DIR holds config.json (`quantization_config`: bits 4, group_size 32, sym, no act-order; GPTQ's own or AutoRound's
+with the `auto_round:auto_gptq` packing) and safetensors files with
 `...layers.L.mlp.experts.E.{gate,up,down}_proj.{qweight,scales,qzeros,g_idx}` and `lm_head.{qweight,scales,qzeros,g_idx}`:
-int32 codes eight to a word along the input, fp16 scales of 32 inputs, one zero point that symmetric quantization fixes
-at 8. A group's 32 codes and its scale stand for (q - 8) * scale, and both forms written here keep them as they are, so
-nothing is rounded:
+int32 codes eight to a word along the input, fp16 scales of 32 inputs (of either sign), one zero point that symmetric
+quantization fixes at 8. The drafter's experts (`mtp.*`) are left out. A group's 32 codes and its scale stand for
+(q - 8) * scale, and both forms written here keep them as they are, so nothing is rounded:
   - each expert becomes a blob of its gate rows, up rows and down rows as Q4_0 blocks (18 bytes per 32 values), with no
     scale tail; `experts.layout` names type 2 for all three;
   - the head becomes section `head_i4` in place of `head_i8`: the codes with the rows in blocks of 32,
     [out / 32][in / 32][32 rows][16 bytes] (a Q4_0 block's code bytes: value k in byte k's low nibble, value k + 16 in its
-    high), then the fp16 scales [out / 32][in / 32][32]; `meta.head_i4` maps it.
+    high), then the fp16 scales [out / 32][in / 32][32]; `meta.head_i4` maps it. A checkpoint of experts alone leaves IN's
+    head as it is.
 
 Every other section of IN is copied byte for byte and checked against the SHA-256 in IN's table; `meta` gets the new
 name (when given) and a record of where the experts and the head came from. OUT is written beside itself as OUT.partial
@@ -38,7 +40,7 @@ from model_file import ModelFile, ModelWriter  # noqa: E402
 import model_sections as S  # noqa: E402
 
 Q4_0 = 2
-EXPERT = re.compile(r"^(?:.*\.)?layers\.(\d+)\.mlp\.experts\.(\d+)\.(gate|up|down)_proj\.(qweight|scales|qzeros|g_idx)$")
+EXPERT = re.compile(r"^(?!mtp\.)(?:.*\.)?layers\.(\d+)\.mlp\.experts\.(\d+)\.(gate|up|down)_proj\.(qweight|scales|qzeros|g_idx)$")
 HEAD = re.compile(r"^(?:.*\.)?lm_head\.(qweight|scales|qzeros|g_idx)$")
 LAYOUT_HEAD = "# experts v6: layer gu_type d_type offset blob_bytes (n_expert {n}, total {total}); Q4_0 blobs, no tail\n"
 CHUNK = 16384   # output rows unpacked at a time
@@ -58,10 +60,20 @@ class Gptq:
             die(f"{cfg} not found")
         self.config_sha256 = hashlib.sha256(cfg.read_bytes()).hexdigest()
         q = json.loads(cfg.read_text(encoding="utf-8")).get("quantization_config") or {}
-        want = {"bits": 4, "group_size": 32, "sym": True, "desc_act": False}
+        method = q.get("quant_method", q.get("method"))
+        want = {"bits": 4, "group_size": 32, "sym": True}
+        if method == "auto-round":   # it has no act-order; a module may have settings of its own
+            want |= {"data_type": "int", "packing_format": "auto_round:auto_gptq"}
+            own = [k for k in q.get("extra_config") or {} if ".mlp.experts." in k or k.endswith("lm_head")]
+            if own:
+                die(f"{cfg}: {own[0]} has settings of its own")
+        else:
+            want["desc_act"] = False
         bad = {k: q.get(k) for k, v in want.items() if q.get(k) != v}
-        if bad or q.get("quant_method", q.get("method")) != "gptq":
-            die(f"{cfg}: quantization_config is not GPTQ int4, symmetric, group 32 without act-order ({bad or q})")
+        if bad or method not in ("gptq", "auto-round"):
+            die(f"{cfg}: quantization_config is not int4 GPTQ or AutoRound, symmetric, group 32 without act-order "
+                f"({bad or method})")
+        self.method = {"gptq": "GPTQ", "auto-round": "AutoRound"}[method]
         # GPTQ's v1 checkpoints store the zero point minus one
         self.zero_stored = 7 if q.get("checkpoint_format", "gptq") == "gptq" else 8
         self.t: dict[tuple, tuple] = {}
@@ -82,7 +94,7 @@ class Gptq:
         return "lm_head" if module == ("lm_head",) else f"layers.{module[0]}.mlp.experts.{module[1]}.{module[2]}_proj"
 
     def has(self, module: tuple) -> bool:
-        return all((module, part) in self.t for part in ("qweight", "scales", "qzeros"))
+        return any((module, part) in self.t for part in ("qweight", "scales", "qzeros"))
 
     def tensor(self, module: tuple, part: str, dtype: str, shape) -> np.ndarray:
         if (module, part) not in self.t:
@@ -158,13 +170,12 @@ def convert(pack: Path, ckpt: Path, out: Path, name: str | None) -> None:
     heads = [sec for sec in ("head_i8", "head_i4") if sec in src.sections]
     if len(heads) != 1 or not isinstance(meta.get(heads[0]), dict):
         die(f"{pack}: not one head section (head_i8 or head_i4) with its meta")
-    old_head = meta.pop(heads[0])
+    old_head = meta[heads[0]]
     v_in, v_out = int(old_head.get("in", 0)), int(old_head.get("out", 0))
     if v_in != n_embd or v_out <= 0 or v_out % 32:
         die(f"meta.{heads[0]}: a head of {v_out} x {v_in}, not rows of {n_embd} in blocks of 32")
     g = Gptq(ckpt)
-    if not g.has(("lm_head",)):
-        die("the checkpoint has no quantized lm_head (qweight, scales, qzeros)")
+    new_head = g.has(("lm_head",))
     blob = 3 * n_embd * n_ff // 32 * 18
     old_layout = src.read("experts.layout").decode()
     layout = LAYOUT_HEAD.format(n=n_expert, total=n_layers * n_expert * blob)
@@ -175,29 +186,31 @@ def convert(pack: Path, ckpt: Path, out: Path, name: str | None) -> None:
         meta["name"] = name
     meta.setdefault("checkpoint", {})["experts"] = {
         "format": "q4_0",
-        "source": f"{ckpt.name}: GPTQ int4, symmetric, group 32 (qweight, scales, qzeros); config.json SHA-256 "
-                  f"{g.config_sha256}",
+        "source": f"{'/'.join(ckpt.resolve().parts[-2:])}: {g.method} int4, symmetric, group 32 (qweight, scales, qzeros); config.json "
+                  f"SHA-256 {g.config_sha256}",
         "repack": "each group's 32 codes and fp16 scale moved into a Q4_0 block unchanged, (q - 8) * scale: the "
                   "checkpoint's values exactly",
         "tool": "tools/convert/gptq_pack.py",
         "replaced": {"pack": pack.name, "layout": old_layout.splitlines()[0] if old_layout else "",
                      "format": old_experts.get("format") if isinstance(old_experts, dict) else None},
     }
-    head_codes = v_out * v_in // 2
-    meta["head_i4"] = {
-        "section": "head_i4", "bytes": head_codes + v_out * (v_in // 32) * 2, "in": v_in, "out": v_out, "group": 32,
-        "scales_offset": head_codes, "scale": "fp16",
-        "codes": "int4 [out / 32][in / 32][32 rows][16 bytes], a Q4_0 block's code bytes (value k in byte k's low nibble, "
-                 "value k + 16 in its high); code q stands for (q - 8) * the group's scale",
-        "scales": "fp16 [out / 32][in / 32][32]",
-        "from": "the checkpoint's GPTQ lm_head (qweight, scales, qzeros), unchanged"}
-    meta["checkpoint"]["head"] = {
-        "format": "i4",
-        "source": meta["checkpoint"]["experts"]["source"],
-        "repack": "each group's 32 codes and fp16 scale moved unchanged, (q - 8) * scale: the checkpoint's values exactly",
-        "tool": "tools/convert/gptq_pack.py",
-        "replaced": {"section": heads[0], "from": old_head.get("from")},
-    }
+    if new_head:
+        del meta[heads[0]]
+        head_codes = v_out * v_in // 2
+        meta["head_i4"] = {
+            "section": "head_i4", "bytes": head_codes + v_out * (v_in // 32) * 2, "in": v_in, "out": v_out, "group": 32,
+            "scales_offset": head_codes, "scale": "fp16",
+            "codes": "int4 [out / 32][in / 32][32 rows][16 bytes], a Q4_0 block's code bytes (value k in byte k's low nibble, "
+                     "value k + 16 in its high); code q stands for (q - 8) * the group's scale",
+            "scales": "fp16 [out / 32][in / 32][32]",
+            "from": f"the checkpoint's {g.method} lm_head (qweight, scales, qzeros), unchanged"}
+        meta["checkpoint"]["head"] = {
+            "format": "i4",
+            "source": meta["checkpoint"]["experts"]["source"],
+            "repack": "each group's 32 codes and fp16 scale moved unchanged, (q - 8) * scale: the checkpoint's values exactly",
+            "tool": "tools/convert/gptq_pack.py",
+            "replaced": {"section": heads[0], "from": old_head.get("from")},
+        }
     new_meta = json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
     def experts():
@@ -222,7 +235,7 @@ def convert(pack: Path, ckpt: Path, out: Path, name: str | None) -> None:
             elif sec == "experts":
                 if w.add_chunks(sec, experts()) != n_layers * n_expert * blob:
                     die("experts: wrote the wrong number of bytes")
-            elif sec == heads[0]:
+            elif sec == heads[0] and new_head:
                 sec = "head_i4"
                 data = g.head_i4(v_in, v_out)
                 if len(data) != meta["head_i4"]["bytes"]:
@@ -245,8 +258,8 @@ def convert(pack: Path, ckpt: Path, out: Path, name: str | None) -> None:
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--pack", required=True, help="the .granite pack whose experts and head are replaced (read only)")
-    ap.add_argument("--checkpoint", required=True, metavar="DIR", help="the GPTQ checkpoint")
+    ap.add_argument("--pack", required=True, help="the .granite pack to take the other sections from (read only)")
+    ap.add_argument("--checkpoint", required=True, metavar="DIR", help="the int4 checkpoint")
     ap.add_argument("--out", required=True, help="the .granite pack to write")
     ap.add_argument("--name", help="the new pack's name (default: IN's)")
     ap.add_argument("--force", action="store_true", help="overwrite --out")
