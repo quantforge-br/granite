@@ -75,39 +75,6 @@ void native_expert_grouped_clamped(const NativeExpertLayout& L, float swiglu_lim
 size_t gated_mlp_scratch_bytes(int64_t cap_tok, int64_t n_ff);
 void gated_mlp_clamped(const NativeExpertLayout& L, float swiglu_limit, const void* blob, int n_tok, int64_t cap_tok,
                        const void* x_q8_1, void* scratch, float* out, void* stream);
-/// true: `native_expert_grouped`'s launches before the group stride (GROUPED_V1=1 at startup) - a block row
-/// per possible group, SwiGLU and the q8_1 quantization as two kernels over all cap_entries, and gate/up on the dp4a
-/// kernels even with GU_MMA=1.  Bitwise the same results (native_grouped_parity checks it); kept for A/B
-/// timing.  Set before graph capture; captured graphs keep theirs.
-void native_grouped_set_v1(bool v1);
-/// What those switches say now, for kernels built on this file's device code elsewhere.
-int native_grouped_gu2();
-bool native_grouped_v1();
-int native_expert_phase();
-/// GU_MMA=2: this thread's next grouped calls take the tensor-core gate/up (where it applies) when on
-void native_grouped_set_mma_hint(bool on);
-/// DEC_GU2: 1 the grid formats' gate/up rows on native_gu2_kernel, 2 also the SwiGLU pass inside the down
-/// kernel (bitwise the same; not with v1).  Set before graph capture.
-void native_grouped_set_gu2(int mode);
-
-/// The bench only: the kernel layout (EXP_MODE values; -1 = the environment's) and the phase
-/// (0 all, 1 gate/up + SwiGLU + quantize, 2 down).
-void native_expert_set_mode(int mode, int phase);
-/// `iq_mmvq` and `native_expert_grouped` decode each weight part once and apply it to every column / entry;
-/// true selects the older kernels that decode it again per column (OLD_IQ_MMVQ=1 at startup).  Both give
-/// bitwise the same results.  Set before graph capture; captured graphs keep the kernels they captured.
-void iq_set_old_kernels(bool old);
-bool iq_old_kernels();
-/// MMVQ_MMA=1 (read at startup; the setter overrides it, for tests): `iq_mmvq`'s IQ3_S calls of 2..8 columns
-/// with n_in % 512 == 0 run on int8 tensor cores where the device has them (int8 MMA), never with the old kernels;
-/// bitwise the same results.  Set before graph capture; captured graphs keep the kernels they captured.
-void iq_set_mmvq_mma(bool on);
-bool iq_mmvq_mma();
-/// Whether the current device runs the tensor-core kernel.
-bool iq_mmvq_mma_available();
-/// Tensor-core launches so far in this process (tests: proof that the path ran).
-long iq_mmvq_mma_launches();
-
 /// [up | down] MXFP4 or IQ3_XXS, capped squared ReLU. Scratch holds entries * n_ff floats and q8_1 values.
 void native_gateless(const NativeExpertLayout& layout, const unsigned long long* ptr, const int32_t* start,
                      const int32_t* ng, const int32_t* dst, const int32_t* tok, int groups, int entries,

@@ -689,11 +689,11 @@ if(TARGET kernels_legacy_gguf)
   granite_gpu_test(NAME mmvq_multi_parity COMMAND mmvq_multi_parity)
 endif()
 if(GRANITE_MODEL_INKLING2)
-  # the IQ kernels that decode a weight part once for every column/entry, bitwise vs the per-column ones
-  # (GPU, synthetic, no model; --bench adds old/new timings)
+  # the IQ kernels against a double reference, and a column or an entry bitwise against itself alone
+  # (GPU, synthetic, no model; --bench times them)
   add_executable(iq_multi_parity tests/kernels/iq_multi_parity.cpp)
   target_include_directories(iq_multi_parity PRIVATE ${_gpu_include_directories})
-  target_link_libraries(iq_multi_parity PRIVATE kernels_legacy_gguf ${_gpu_runtime_target})
+  target_link_libraries(iq_multi_parity PRIVATE kernels_legacy_gguf ggml_quants ${_gpu_runtime_target})
   granite_gpu_test(NAME iq_multi_parity COMMAND iq_multi_parity)
 endif()
 

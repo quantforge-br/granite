@@ -54,17 +54,16 @@ static bool test(int ff, ggml_type ty, ggml_type down) {
     auto* out = shared<float>(T * N);
     K::quantize_q8_1_rows(x, T, N, xq, nullptr);
     check(cudaDeviceSynchronize());
-    auto run = [&](int n, int first, bool old) {
+    auto run = [&](int n, int first) {
         plan[2] = n;
         for (int i = 0; i < n; ++i) {
             dst[i] = i;
             tok[i] = (first + i) % T;
         }
-        K::iq_set_old_kernels(old);
         K::native_expert_grouped(l, ptr, plan + 1, plan, dst, tok, 1, T, xq, scratch, out, nullptr);
         check(cudaDeviceSynchronize());
     };
-    run(T, 0, false);
+    run(T, 0);
     std::vector<float> base(out, out + T * N), weights(ff);
     double max_abs = 0, max_rel = 0;
     bool ok = true;
@@ -122,20 +121,18 @@ static bool test(int ff, ggml_type ty, ggml_type down) {
             ok &= err <= truncation + 1e-6 + 1e-5 * std::abs(sum);
         }
     }
-    run(T, 0, true);
-    const bool same = !std::memcmp(out, base.data(), T * N * sizeof(float)) && !std::memcmp(gu.data(), scratch, 2 * plane);
     bool widths = true;
     for (int n = 1; n <= T; ++n) {
-        run(n, T - 1, false);
+        run(n, T - 1);
         for (int i = 0; i < n; ++i)
             for (int p = 0; p < 2; ++p)
                 widths &= !std::memcmp(scratch + p * plane + i * ff * 4, gu.data() + p * plane + (i + T - 1) % T * ff * 4, ff * 4);
         for (int i = 0; i < n; ++i)
             widths &= !std::memcmp(out + i * N, base.data() + (i + T - 1) % T * N, N * sizeof(float));
     }
-    std::printf("down=%d ff=%d max_abs=%g max_rel=%g per_entry_equal=%d widths_equal=%d\n", down, ff, max_abs, max_rel, same, widths);
+    std::printf("down=%d ff=%d max_abs=%g max_rel=%g widths_equal=%d\n", down, ff, max_abs, max_rel, widths);
     for (void* p : std::vector<void*>{blob, ptr, plan, x, xq, scratch, out}) check(cudaFree(p));
-    return ok && same && widths;
+    return ok && widths;
 }
 
 int main() {

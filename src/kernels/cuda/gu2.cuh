@@ -1,4 +1,4 @@
-// src/kernels/cuda/gu2.cuh - DEC_GU2=1: the grouped gate/up rows of the grid formats (IQ1_S, IQ2_XXS, IQ2_XS,
+// src/kernels/cuda/gu2.cuh - the grouped gate/up rows of the grid formats (IQ1_S, IQ2_XXS, IQ2_XS,
 // IQ2_S, IQ3_XXS, IQ3_S), Q2_0 and IQ4_XS with n_embd 2560 or 5120, two rows a warp.  Included by iq_kernels.cu (its
 // Split / Fmt / grid helpers).
 //
@@ -461,18 +461,17 @@ __host__ __device__ inline bool gu2_usable(const NativeExpertLayout& L, int kc =
 // UD-IQ1_S: IQ2_S gate with IQ2_XXS up.
 #define GU_MIX(X) X(22, 16)
 
-// ---------------------------------------------------------------- DEC_GU2=2: a programmatic chain
+// ---------------------------------------------------------------- a programmatic chain
 // The SwiGLU pass and the down kernel launched as programmatic dependents (gate/up -> SwiGLU -> down), each grid
 // letting the next one launch as soon as all its blocks have started: a down block prefetches its weight rows into
 // L2 before it waits for the SwiGLU pass, so the down weights stream while the gate/up rows are still being read.
 // Before its wait a kernel reads only the plan (written before the gate/up kernel) and the weights.
 __device__ __forceinline__ void pdl_trigger() { pdl_launch_dependents(); }   // a no-op on a build below sm_90
 
-__device__ __forceinline__ void prefetch_l2(const uint8_t* p, int bytes, int tid) {
-    for (int o = tid * 128; o < bytes; o += 256 * 128) asm volatile("prefetch.global.L2 [%0];" ::"l"(p + o));
-}
-
-// swiglu_q8_1_entries_kernel's body after the wait
+// The SwiGLU and the q8_1 blocks in one pass, over the call's own entries only: [grp_start[0], grp_start[*n_groups]) is
+// contiguous, and the down kernel reads no other.  n_ff is a multiple of 32, so a warp is one q8_1 block and the bounds
+// are warp-uniform.  The product is rounded on its own (__fmul_rn): it must not contract into the first add of
+// q8_1_store's block sum.
 __global__ void __launch_bounds__(256) swiglu_q8_1_entries_pdl_kernel(const float* __restrict__ gate,
                                                                       const float* __restrict__ up,
                                                                       const int32_t* __restrict__ grp_start,

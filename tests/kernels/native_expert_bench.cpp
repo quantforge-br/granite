@@ -1,11 +1,9 @@
-// tests/kernels/native_expert_bench.cpp - the grouped native experts on real GGUF rows: one kernel layout against
-// another, bit for bit, and each one's time.
+// tests/kernels/native_expert_bench.cpp - the time of the grouped native experts on real GGUF rows.
 //
-//     build/native_expert_bench <shard1.gguf> <layer[,layer...]> <groups> <tokens per group> <ref mode> <mode> [iters]
+//     build/native_expert_bench <shard1.gguf> <layer[,layer...]> <groups> <tokens per group> [iters]
 //
-// Modes are EXP_MODE values.  A group is one expert (distinct blobs, ~2 MB each, so G >= 8 does not fit
-// in L2); its entries read distinct tokens of an 8-token window.  The output must be bitwise equal to the
-// reference mode's: the verify window's text depends on it.
+// A group is one expert (distinct blobs, ~2 MB each, so G >= 8 does not fit in L2); its entries read distinct tokens
+// of an 8-token window.
 #include "granite/artifact/gguf_reader.hpp"
 #include "granite/kernels/cpu/native_expert.hpp"
 #include "granite/kernels/iq_kernels.hpp"
@@ -28,8 +26,8 @@ namespace K = granite::kernels;
 
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
-    if (argc < 7) {
-        std::fprintf(stderr, "usage: native_expert_bench <shard1.gguf> <layer[,layer]> <groups> <tokens> <ref mode> <mode> [iters]\n");
+    if (argc < 5) {
+        std::fprintf(stderr, "usage: native_expert_bench <shard1.gguf> <layer[,layer]> <groups> <tokens> [iters]\n");
         return 2;
     }
     granite::GgufFile gguf(argv[1]);
@@ -39,8 +37,8 @@ int main(int argc, char** argv) {
         std::string t;
         while (std::getline(ss, t, ',')) layers.push_back(std::atoi(t.c_str()));
     }
-    const int G = std::atoi(argv[3]), T = std::atoi(argv[4]), mref = std::atoi(argv[5]), mode = std::atoi(argv[6]);
-    const int iters = argc > 7 ? std::atoi(argv[7]) : 200;
+    const int G = std::atoi(argv[3]), T = std::atoi(argv[4]);
+    const int iters = argc > 5 ? std::atoi(argv[5]) : 200;
     const int NTOK = 8;
     if (T < 1 || T > NTOK || G < 1) { std::fprintf(stderr, "tokens 1..8, groups >= 1\n"); return 2; }
     const int64_t H = 2560, FF_FULL = 640, FF = FF_FULL;   // Flash-Next's expert geometry
@@ -117,54 +115,25 @@ int main(int argc, char** argv) {
         cudaMemcpy(ddst, dst.data(), (size_t) NE * 4, cudaMemcpyHostToDevice);
         cudaMemcpy(dtok, tok.data(), (size_t) NE * 4, cudaMemcpyHostToDevice);
         K::quantize_q8_1_rows((const float*) dx, NTOK, H, dxq, s);
-        auto run = [&](int m, int phase) {
-            K::native_expert_set_mode(m, phase);
-            K::native_expert_grouped(L, dptr, dstart, dn, ddst, dtok, G, NE, dxq, dscr, dout, s);
-        };
-        std::vector<float> ref((size_t) NE * H), got((size_t) NE * H);
-        cudaMemsetAsync(dout, 0xff, got.size() * 4, s);
-        run(mref, 0);
-        cudaMemcpyAsync(ref.data(), dout, ref.size() * 4, cudaMemcpyDeviceToHost, s);
-        cudaMemsetAsync(dout, 0xff, got.size() * 4, s);
-        run(mode, 0);
-        cudaMemcpyAsync(got.data(), dout, got.size() * 4, cudaMemcpyDeviceToHost, s);
-        if (cudaStreamSynchronize(s) != cudaSuccess) { std::printf("layer %d: CUDA error\n", l); return 1; }
-        size_t ndiff = 0;
-        double worst = 0;
-        for (size_t i = 0; i < ref.size(); ++i)
-            if (std::memcmp(&ref[i], &got[i], 4) != 0) {
-                ++ndiff;
-                worst = std::fmax(worst, std::fabs((double) ref[i] - got[i]) / (std::fabs((double) ref[i]) + 1e-6));
-            }
-        auto time = [&](int m, int phase) {
-            for (int i = 0; i < 10; ++i) run(m, phase);
+        auto run = [&] { K::native_expert_grouped(L, dptr, dstart, dn, ddst, dtok, G, NE, dxq, dscr, dout, s); };
+        double us = 1e30;
+        for (int round = 0; round < 3; ++round) {   // the minimum: the clocks wander between runs
+            for (int i = 0; i < 10; ++i) run();
             cudaEventRecord(e0, s);
-            for (int i = 0; i < iters; ++i) run(m, phase);
+            for (int i = 0; i < iters; ++i) run();
             cudaEventRecord(e1, s);
             cudaEventSynchronize(e1);
             float ms = 0;
             cudaEventElapsedTime(&ms, e0, e1);
-            return 1e3 * ms / iters;
-        };
-        const double gu_b = (double) G * 2 * f.up_off, d_b = (double) G * dsz;
-        double us[2][3] = {{1e30, 1e30, 1e30}, {1e30, 1e30, 1e30}};
-        for (int round = 0; round < 3; ++round)   // interleaved, the minimum: the clocks wander between runs
-            for (int k = 0; k < 2; ++k)
-                for (int p = 0; p < 3; ++p) us[k][p] = std::fmin(us[k][p], time(k ? mode : mref, p));
-        std::printf("layer %2d %-7s/%-6s G %d T %d | mode %d: all %7.1f us  gu %7.1f us (%3.0f GB/s)  down %6.1f us (%3.0f GB/s)"
-                    " | mode %d: all %7.1f us  gu %7.1f us (%3.0f GB/s)  down %6.1f us (%3.0f GB/s) | %s\n",
-                    l, ggml_type_name((ggml_type) f.gu_type), ggml_type_name((ggml_type) f.d_type), G, T,
-                    mref, us[0][0], us[0][1], gu_b / us[0][1] / 1e3, us[0][2], d_b / us[0][2] / 1e3,
-                    mode, us[1][0], us[1][1], gu_b / us[1][1] / 1e3, us[1][2], d_b / us[1][2] / 1e3,
-                    ndiff ? "DIFFERS" : "bitwise equal");
-        if (ndiff) {
-            std::printf("          %zu of %zu outputs differ, worst rel %.2e\n", ndiff, ref.size(), worst);
-            ++failures;
+            us = std::fmin(us, 1e3 * ms / iters);
         }
-        K::native_expert_set_mode(-1, 0);
+        if (cudaGetLastError() != cudaSuccess) { std::printf("layer %d: CUDA error\n", l); return 1; }
+        std::printf("layer %2d %-7s/%-6s G %d T %d | %7.1f us (%3.0f GB/s of weights)\n", l,
+                    ggml_type_name((ggml_type) f.gu_type), ggml_type_name((ggml_type) f.d_type), G, T, us,
+                    (double) blobs.size() / us / 1e3);
         cudaFree(dblob); cudaFree(dx); cudaFree(dxq); cudaFree(dscr); cudaFree(dout); cudaFree(dptr);
         cudaFree(dstart); cudaFree(dn); cudaFree(ddst); cudaFree(dtok);
     }
-    std::printf("native_expert_bench: %d differing\n", failures);
+    std::printf("native_expert_bench: %d layers skipped\n", failures);
     return failures ? 1 : 0;
 }

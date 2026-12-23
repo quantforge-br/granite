@@ -8,8 +8,7 @@
 //
 // (a) float reference: ggml's own dequantizer (`to_float`) and a float SwiGLU expert, (b) the CPU path
 // (ggml-cpu vec_dot with its quantized activations), (c) the GPU path (`native_expert_grouped`, q8_1
-// activations).  (b) and (c) each differ from (a) by their activation rounding only (a few 1e-3 relative).  (c) runs
-// twice, with the kernels that decode a weight part once for all entries and with the per-entry ones: bitwise equal.
+// activations).  (b) and (c) each differ from (a) by their activation rounding only (a few 1e-3 relative).
 // (d) the GPU dequantizers of the prompt path and the embedding against `to_float` (Q8_0: bit for bit).
 #include "granite/artifact/gguf_reader.hpp"
 #include "granite/kernels/cpu/native_expert.hpp"
@@ -260,19 +259,6 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
         granite::kernels::native_expert_grouped(L, dptr, dstart, dn, ddst, dtok, 1, NT, dxq, dscr, dout, s);
         cudaStreamSynchronize(s);
         cudaMemcpy(got_g.data(), dout, got_g.size() * 4, cudaMemcpyDeviceToHost);
-        {   // the kernels that decode a weight part once for the NT entries, bitwise vs the per-entry ones (
-            // the formats without a decode-once split take the per-entry kernels either way)
-            std::vector<float> old_g(got_g.size());
-            const bool was = granite::kernels::iq_old_kernels();
-            granite::kernels::iq_set_old_kernels(!was);
-            granite::kernels::native_expert_grouped(L, dptr, dstart, dn, ddst, dtok, 1, NT, dxq, dscr, dout, s);
-            granite::kernels::iq_set_old_kernels(was);
-            cudaStreamSynchronize(s);
-            cudaMemcpy(old_g.data(), dout, old_g.size() * 4, cudaMemcpyDeviceToHost);
-            const bool same = std::memcmp(old_g.data(), got_g.data(), got_g.size() * 4) == 0;
-            std::printf("          gpu decode-once vs per-entry kernels: %s\n", same ? "bitwise equal" : "MISMATCH");
-            if (!same) ++failures;
-        }
         {   // (d) the GPU dequantizers (prompt path: iq_dequant_f32/_f16; embedding: iq_embed_rows) against to_float
             float* dq = nullptr;
             uint16_t* dh = nullptr;
