@@ -6,7 +6,7 @@
 // side, so they land whole in RAM and each card's columns are cut from there (DownHalves).
 #pragma once
 
-#include "granite/kernels/iq_kernels.hpp"
+#include "granite/kernels/native_expert_layout.hpp"
 
 #include <cstdint>
 #include <memory>

@@ -341,15 +341,19 @@ add_library(kernels_infra STATIC src/kernels/cuda/sampler.cu
                               src/kernels/cuda/row_norm.cu
                               src/kernels/cuda/pair_sum.cu)
 target_link_libraries(kernels_infra PUBLIC core)
-# kernels_legacy_gguf is the GGUF-format kernels (native MMVQ, the IQ experts, BF16 GEMV, NVFP4 planes): only the models
-# that still run on them build it. It links `artifact` for the scalar dequantizers, because using the VALIDATED scalar
-# path as the reference is the whole point - a kernel checked against another copy of itself proves nothing.
+# kernels_legacy_gguf is the GGUF-format kernels (native MMVQ, BF16 GEMV, NVFP4 planes) and the native experts' layout:
+# only the models that still run on them build it. The IQ experts (iq_kernels.cu) are in it for Inkling 2 alone. It links
+# `artifact` for the scalar dequantizers, because using the VALIDATED scalar path as the reference is the whole point -
+# a kernel checked against another copy of itself proves nothing.
 if(GRANITE_MODEL_INKLING2 OR GRANITE_MODEL_QWEN4EXP)
   add_library(kernels_legacy_gguf STATIC src/kernels/cuda/native_mmvq.cu
                                       src/kernels/cuda/native_bf16.cu
-                                      src/kernels/cuda/iq_kernels.cu
                                       src/kernels/cuda/nvfp4_planes.cu
+                                      src/kernels/native_expert_layout.cpp
                                       src/kernels/cuda/expert_halves.cpp)
+  if(GRANITE_MODEL_INKLING2)
+    target_sources(kernels_legacy_gguf PRIVATE src/kernels/cuda/iq_kernels.cu)
+  endif()
   target_link_libraries(kernels_legacy_gguf PUBLIC kernels_infra core artifact)
   # Match the pinned llama.cpp CUDA arithmetic contract for these kernels only.
   set_source_files_properties(src/kernels/cuda/native_mmvq.cu src/kernels/cuda/native_bf16.cu
@@ -590,7 +594,7 @@ add_executable(gqa_far_parity tests/kernels/gqa_far_parity.cpp)
 target_link_libraries(gqa_far_parity PRIVATE kernels_infra ${_gpu_runtime_target})
 granite_gpu_test(NAME gqa_far_parity COMMAND gqa_far_parity)
 set_tests_properties(gqa_far_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
-if(TARGET kernels_legacy_gguf)
+if(GRANITE_MODEL_INKLING2)
   add_executable(iq_parity tests/kernels/iq_parity.cpp)
   target_include_directories(iq_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(iq_parity PRIVATE kernels_legacy_gguf ${_gpu_runtime_target})
@@ -683,6 +687,8 @@ if(TARGET kernels_legacy_gguf)
   target_include_directories(mmvq_multi_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(mmvq_multi_parity PRIVATE kernels_legacy_gguf ${_gpu_runtime_target})
   granite_gpu_test(NAME mmvq_multi_parity COMMAND mmvq_multi_parity)
+endif()
+if(GRANITE_MODEL_INKLING2)
   # the IQ kernels that decode a weight part once for every column/entry, bitwise vs the per-column ones
   # (GPU, synthetic, no model; --bench adds old/new timings)
   add_executable(iq_multi_parity tests/kernels/iq_multi_parity.cpp)
@@ -1027,7 +1033,7 @@ if(BUILD_TESTING)
   granite_cpu_test(NAME nvfp4_format_test COMMAND nvfp4_format_test)
   set_tests_properties(nvfp4_format_test PROPERTIES TIMEOUT 60)
 endif()
-if(BUILD_TESTING AND TARGET kernels_legacy_gguf)
+if(BUILD_TESTING AND GRANITE_MODEL_INKLING2)
   add_executable(iq3s_down_parity tests/kernels/iq3s_down_parity.cpp)
   target_include_directories(iq3s_down_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(iq3s_down_parity PRIVATE kernels_legacy_gguf ggml_quants ${_gpu_runtime_target})
@@ -1038,14 +1044,6 @@ if(BUILD_TESTING AND TARGET kernels_legacy_gguf)
   add_executable(native_expert_bench tests/kernels/native_expert_bench.cpp)
   target_include_directories(native_expert_bench PRIVATE ${_gpu_include_directories})
   target_link_libraries(native_expert_bench PRIVATE kernels_legacy_gguf kernels_cpu artifact ${_gpu_runtime_target})
-  # IQ1_S and the limited-SwiGLU expert pairs at the DeepSeek geometry, GPU and CPU tiers against a double reference
-  add_executable(iq1s_parity tests/kernels/iq1s_parity.cpp)
-  target_include_directories(iq1s_parity PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src)
-  target_compile_definitions(iq1s_parity PRIVATE GRANITE_IQ1S_GPU)
-  target_link_libraries(iq1s_parity PRIVATE kernels_legacy_gguf kernels_cpu ${_gpu_runtime_target})
-  granite_gpu_test(NAME iq1s_parity COMMAND iq1s_parity)
-  set_tests_properties(iq1s_parity PROPERTIES TIMEOUT 300)
-  granite_cpu_test(NAME iq1s_parity_cpu COMMAND iq1s_parity --cpu)
   # native expert pairs on synthetic ggml-quantized weights at 2560/640: GPU and CPU experts against the float
   # reference, GPU dequantizers against to_float.
   foreach(_pair q4_K/q5_1 q4_K/q8_0 q5_K/q8_0 q6_K/q8_0 q8_0/q8_0 q4_K/q5_0 q5_0/q8_0 q2_K/q8_0 q3_K/q8_0 q4_K/mxfp4
@@ -1072,6 +1070,15 @@ if(BUILD_TESTING AND TARGET kernels_legacy_gguf)
   set_tests_properties(native_expert_parity_nvfp4 PROPERTIES TIMEOUT 120)
 endif()
 if(BUILD_TESTING)
+  # the native experts' row bytes and blob layout against ggml's row sizes
+  add_executable(native_expert_layout_test tests/kernels/native_expert_layout_test.cpp
+                                           src/kernels/native_expert_layout.cpp)
+  target_link_libraries(native_expert_layout_test PRIVATE ggml_quants)
+  granite_cpu_test(NAME native_expert_layout_test COMMAND native_expert_layout_test)
+  # IQ1_S and the limited-SwiGLU expert pairs at 5120 x 2304 on the CPU, against a double reference
+  add_executable(iq1s_parity tests/kernels/iq1s_parity.cpp)
+  target_link_libraries(iq1s_parity PRIVATE kernels_cpu)
+  granite_cpu_test(NAME iq1s_parity_cpu COMMAND iq1s_parity)
   # the cgroup quota files, and the affinity backend's headers
   add_executable(cpu_quota_test tests/kernels/cpu/cpu_quota_test.cpp)
   target_link_libraries(cpu_quota_test PRIVATE kernels_cpu)

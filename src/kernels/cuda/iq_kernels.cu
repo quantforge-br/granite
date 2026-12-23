@@ -734,8 +734,17 @@ template<> struct Fmt<8> { static constexpr int qk = 32, ipb = QI8_0 / VDR_Q8_0,
 template<> struct Fmt<40> { static constexpr int qk = 64, ipb = 4, step = 1;
     __device__ static float dot(const void* v, const block_q8_1* y, int kbx, int iqs) { return vec_dot_nvfp4_q8_1(v, y, kbx, iqs); } };
 
-// NVFP4 experts end in a 16-byte tail {s_gate, s_up, s_down, 0}: the FP32 scale of each matrix, on its output.
-constexpr size_t kNvfp4Tail = 16;
+// The host layout's table (native_expert_layout.hpp) strides by the blocks this file reads.
+template<int T, typename Block>
+constexpr bool kTableHolds = native_block(T).bytes == (int) sizeof(Block) && native_block(T).values == Fmt<T>::qk;
+static_assert(kTableHolds<2, block_q4_0> && kTableHolds<6, block_q5_0> && kTableHolds<7, block_q5_1> &&
+              kTableHolds<8, block_q8_0> && kTableHolds<10, block_q2_K> && kTableHolds<11, block_q3_K> &&
+              kTableHolds<12, block_q4_K> && kTableHolds<13, block_q5_K> && kTableHolds<14, block_q6_K> &&
+              kTableHolds<16, block_iq2_xxs> && kTableHolds<17, block_iq2_xs> && kTableHolds<18, block_iq3_xxs> &&
+              kTableHolds<19, block_iq1_s> && kTableHolds<20, block_iq4_nl> && kTableHolds<21, block_iq3_s> &&
+              kTableHolds<22, block_iq2_s> && kTableHolds<23, block_iq4_xs> && kTableHolds<29, block_iq1_m> &&
+              kTableHolds<39, block_mxfp4> && kTableHolds<40, block_nvfp4> && kTableHolds<42, block_q2_0>);
+
 __device__ __forceinline__ const float* nvfp4_tail(const void* blob, const NativeExpertLayout& L) {
     return (const float*) ((const uint8_t*) blob + L.bytes - kNvfp4Tail);
 }
@@ -3275,34 +3284,6 @@ long iq_mmvq_mma_launches() { return g_mmvq_mma_launches.load(std::memory_order_
 bool iq_supported(int t) noexcept { return is_iq(t); }
 bool embed_type_supported(int t) noexcept { return is_iq(t) || t == 14 || t == 30; }   // Q6_K: the embedding and the expert gate/up
 
-size_t iq_row_bytes(int t, int64_t n) noexcept {
-    switch (t) {
-        case 16: return (size_t) (n / 256) * sizeof(block_iq2_xxs);
-        case 17: return (size_t) (n / 256) * sizeof(block_iq2_xs);
-        case 18: return (size_t) (n / 256) * sizeof(block_iq3_xxs);
-        case 20: return (size_t) (n / 32) * sizeof(block_iq4_nl);
-        case 39: return (size_t) (n / 32) * sizeof(block_mxfp4);
-        case 21: return (size_t) (n / 256) * sizeof(block_iq3_s);
-        case 22: return (size_t) (n / 256) * sizeof(block_iq2_s);
-        case 29: return (size_t) (n / 256) * sizeof(block_iq1_m);
-        case 19: return (size_t) (n / 256) * sizeof(block_iq1_s);
-        case 23: return (size_t) (n / 256) * sizeof(block_iq4_xs);
-        case 10: return (size_t) (n / 256) * sizeof(block_q2_K);
-        case 11: return (size_t) (n / 256) * sizeof(block_q3_K);
-        case 42: return (size_t) (n / 64) * sizeof(block_q2_0);
-        case 12: return (size_t) (n / 256) * sizeof(block_q4_K);
-        case 13: return (size_t) (n / 256) * sizeof(block_q5_K);
-        case 14: return (size_t) (n / 256) * sizeof(block_q6_K);
-        case 7: return (size_t) (n / 32) * sizeof(block_q5_1);
-        case 6: return (size_t) (n / 32) * sizeof(block_q5_0);
-        case 8: return (size_t) (n / 32) * sizeof(block_q8_0);
-        case 2: return (size_t) (n / 32) * sizeof(block_q4_0);
-        case 40: return (size_t) (n / 64) * sizeof(block_nvfp4);
-        case 30: return (size_t) n * 2;   // BF16: the token embedding only (iq_embed_rows, iq_dequant_f32)
-        default: return 0;
-    }
-}
-
 void quantize_q8_1_rows(const float* x, int64_t n_rows, int64_t n_cols, void* y, void* stream) {
     const long long n = (long long) n_rows * n_cols;
     if (n <= 0) return;
@@ -3390,24 +3371,6 @@ bool native_expert_supported(int gu_type, int d_type, int64_t n_embd, int64_t n_
     }
     return mix && qg > 0 && qd > 0 && is_iq(gu_type) && is_iq(d_type) && n_embd % qg == 0 && n_ff % qd == 0 &&
            n_embd % 256 == 0 && (n_ff * n_embd) % 256 == 0;
-}
-
-NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, float swiglu_limit,
-                                        int up_type) {
-    NativeExpertLayout L;
-    L.swiglu_limit = swiglu_limit;
-    L.gu_type = gu_type;
-    L.up_type = up_type < 0 ? gu_type : up_type;
-    L.d_type = d_type;
-    L.n_embd = n_embd;
-    L.n_ff = n_ff;
-    L.gu_row = iq_row_bytes(gu_type, n_embd);
-    L.up_row = iq_row_bytes(L.up_type, n_embd);
-    L.d_row = iq_row_bytes(d_type, n_ff);
-    L.up_off = (size_t) n_ff * L.gu_row;
-    L.down_off = L.up_off + (size_t) n_ff * L.up_row;
-    L.bytes = L.down_off + (size_t) n_embd * L.d_row + (gu_type == 40 ? kNvfp4Tail : 0);   // NVFP4's scale tail
-    return L;
 }
 
 size_t native_expert_scratch_bytes(int64_t cap, int64_t n_ff) {

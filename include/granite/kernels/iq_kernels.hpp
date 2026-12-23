@@ -7,6 +7,8 @@
 // means in llama.cpp.  Activations are q8_1 (32 values, fp16 scale and fp16 sum), the llama.cpp CUDA contract.
 #pragma once
 
+#include "granite/kernels/native_expert_layout.hpp"
+
 #include <cstddef>
 #include <cstdint>
 
@@ -16,8 +18,6 @@ namespace granite::kernels {
 bool iq_supported(int ggml_type) noexcept;
 /// The token-embedding types iq_embed_rows and iq_dequant_f32 read: the i-quants above and BF16 (30).
 bool embed_type_supported(int ggml_type) noexcept;
-/// Bytes of one row of `n` values of `ggml_type` (n a multiple of the type's block).
-size_t iq_row_bytes(int ggml_type, int64_t n) noexcept;
 
 /// q8_1 blocks for `n_rows` rows of `n_cols` floats (n_cols a multiple of 32): y is n_rows * n_cols/32 blocks.
 void quantize_q8_1_rows(const float* x, int64_t n_rows, int64_t n_cols, void* y, void* stream);
@@ -45,27 +45,6 @@ void iq_embed_rows(int ggml_type, const void* table, size_t row_bytes, const int
 void iq_dequant_gu_f16(int ggml_type, const void* gate, const void* up, int64_t n_ff, int64_t n_embd, uint16_t* dst,
                        void* stream, const float* scale = nullptr, int up_type = -1);
 
-/// The layout of one native expert blob: [gate rows | up rows | down rows], raw GGUF blocks.  Up rows usually have the
-/// gate's type; a layer that mixes two (up_type != gu_type) runs the gate rows on gu_type's code and the up rows on
-/// up_type's.
-struct NativeExpertLayout {
-    int gu_type = -1, d_type = -1;
-    int up_type = -1;                   // the up rows' type (gu_type when they agree)
-    int64_t n_embd = 0, n_ff = 0;
-    size_t gu_row = 0, d_row = 0;       // bytes per gate row and per down row
-    size_t up_row = 0;                  // bytes per up row
-    size_t up_off = 0, down_off = 0;    // byte offsets inside the blob
-    size_t bytes = 0;                   // the whole blob (NVFP4: with its 16-byte FP32 scale tail)
-    float swiglu_limit = 0.0f;          // > 0: native_expert_grouped limits the SwiGLU (gate capped, up clamped to +-limit)
-    /// > 0: the softcapped SwiGLU instead, h = gate_softcap tanh(g / gate_softcap) sigmoid(g) up_softcap tanh(u / up_softcap)
-    /// (the sigmoid sees the raw gate; the caps bound its linear factor and up). Both set together.
-    float gate_softcap = 0.0f, up_softcap = 0.0f;
-};
-/// `swiglu_limit` rides in the layout, so every caller of `native_expert_grouped` (the VRAM cache,
-/// the peer card, the remote tier) applies it without a signature change.
-/// `up_type`: the up rows' type (-1: gu_type).
-NativeExpertLayout native_expert_layout(int gu_type, int d_type, int64_t n_embd, int64_t n_ff, float swiglu_limit = 0.0f,
-                                        int up_type = -1);
 /// Whether `native_expert_grouped` has kernels for this gate/up and down type pair at these dimensions, and the
 /// prompt path's dequantizer takes both (checked for every layer at startup, before anything is allocated).  A layer
 /// whose up type differs (`up_type`, -1: the same) is covered only for the mixes the kernels are built for.

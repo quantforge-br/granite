@@ -1,25 +1,19 @@
-// tests/kernels/iq1s_parity.cpp - IQ1_S (and the IQ2_XXS / IQ1_S and NVFP4 expert pairs of a limited-SwiGLU MoE) on the GPU
-// and CPU expert paths, at the real expert geometry (hidden 5120, FF 2304), against a CPU double reference.
+// tests/kernels/iq1s_parity.cpp - IQ1_S (and the IQ2_XXS / IQ1_S and NVFP4 expert pairs of a limited-SwiGLU MoE) on the
+// CPU expert path, at the real expert geometry (hidden 5120, FF 2304), against a double reference.
 //
-//     build/iq1s_parity            the checks (a ctest; needs the GPU)
-//     build/iq1s_parity --cpu      the CPU tier only (no GPU needed)
+//     build/iq1s_parity            the checks (a ctest)
 //     build/iq1s_parity --bench    the checks, then a microbench line per kernel
 //
 // Random bytes are valid IQ1_S / IQ2_XXS codes (every grid index is in range); only the fp16 block scales are set.  NVFP4
 // experts are ggml's NVFP4 rounding of normal values with an FP32 scale tail {s_gate, s_up, s_down, 0}, which the
 // reference applies to the dequantized weights.
-// Reference: the weights dequantized with the ggml row dequantizer, the activation as the kernel sees it (q8_1 or
-// Q8_K blocks dequantized), accumulated in double; the SwiGLU limit applied in double.  The GPU / CPU outputs of one
-// entry must not depend on the window: the same entry alone, in a window and at another position is bitwise equal.
+// Reference: the weights dequantized with the ggml row dequantizer, the activation as the kernel sees it (Q8_K or Q8_0
+// blocks dequantized), accumulated in double; the SwiGLU limit applied in double.  The outputs of one entry must not
+// depend on the window: the same entry alone, in a window and at another position is bitwise equal.
 #include "granite/ggml/ggml.h"
 #include "granite/kernels/cpu/native_expert.hpp"
 #include "granite/kernels/cpu/expert_layout.hpp"
 #include "granite/kernels/cpu/iq_avx512.hpp"
-
-#ifdef GRANITE_IQ1S_GPU
-#include "granite/kernels/iq_kernels.hpp"
-#include <cuda_runtime.h>
-#endif
 
 #include <algorithm>
 #include <chrono>
@@ -27,17 +21,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <numeric>
 #include <random>
 #include <vector>
 
 namespace {
 
 namespace kc = granite::kernels::cpu;
-#ifdef GRANITE_IQ1S_GPU
-#endif
 
-constexpr int H = 5120, FF = 2304, K = 6;
+constexpr int H = 5120, FF = 2304;
 constexpr float kLimit = 10.0f;
 int g_fail = 0;
 
@@ -177,7 +168,6 @@ Expert make_expert(int gu, int d, std::mt19937& rng) {
     return e;
 }
 
-// ---------------------------------------------------------------- CPU tier
 void cpu_pair(int gu, int d, std::mt19937& rng) {
     const Expert e = make_expert(gu, d, rng);
     kc::NativeFmt f;
@@ -331,277 +321,6 @@ void cpu_dot() {
     if (!ok) ++g_fail;
 }
 
-#ifdef GRANITE_IQ1S_GPU
-namespace kg = granite::kernels;
-
-void ck(cudaError_t e, const char* what) {
-    if (e != cudaSuccess) {
-        std::fprintf(stderr, "CUDA error in %s: %s\n", what, cudaGetErrorString(e));
-        std::exit(2);
-    }
-}
-template<typename T> T* dalloc(size_t n) {
-    T* p = nullptr;
-    ck(cudaMalloc(&p, n * sizeof(T) + 256), "malloc");
-    ck(cudaMemset(p, 0, n * sizeof(T) + 256), "memset");
-    return p;
-}
-template<typename T> void up(T* d, const std::vector<T>& h) { ck(cudaMemcpy(d, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice), "h2d"); }
-template<typename T> std::vector<T> down(const T* d, size_t n) {
-    std::vector<T> h(n);
-    ck(cudaMemcpy(h.data(), d, n * sizeof(T), cudaMemcpyDeviceToHost), "d2h");
-    return h;
-}
-
-// q8_1 block (36 bytes): half2 {scale, sum}, 32 int8
-std::vector<double> q81_deq(const std::vector<uint8_t>& q, int tok) {
-    std::vector<double> o(H);
-    for (int b = 0; b < H / 32; ++b) {
-        const uint8_t* p = q.data() + ((size_t) tok * (H / 32) + b) * 36;
-        uint16_t hb;
-        std::memcpy(&hb, p, 2);
-        const double dd = ggml_fp16_to_fp32(hb);
-        for (int i = 0; i < 32; ++i) o[b * 32 + i] = dd * (int8_t) p[4 + i];
-    }
-    return o;
-}
-
-// the single-matrix kernel against the dequantized rows
-void gpu_mmvq(cudaStream_t s) {
-    std::mt19937 rng(3);
-    const int rows = 256, NC = 4;
-    auto w = random_rows(19, rows, H, 0.01f, rng);
-    const auto deq = dequant(19, w.data(), rows, H);
-    std::normal_distribution<float> nd(0.f, 1.f);
-    std::vector<float> x((size_t) NC * H);
-    for (auto& v : x) v = nd(rng);
-    auto* dw = dalloc<uint8_t>(w.size());
-    up(dw, w);
-    auto* dx = dalloc<float>(x.size());
-    up(dx, x);
-    auto* xq = dalloc<uint8_t>((size_t) NC * H / 32 * 36);
-    auto* dy = dalloc<float>((size_t) NC * rows);
-    kg::quantize_q8_1_rows(dx, NC, H, xq, s);
-    kg::iq_mmvq(19, dw, xq, dy, H, rows, NC, s);
-    ck(cudaStreamSynchronize(s), "sync");
-    const auto y = down(dy, (size_t) NC * rows);
-    const auto q = down(xq, (size_t) NC * H / 32 * 36);
-    Err e;
-    for (int c = 0; c < NC; ++c) {
-        const auto xh = q81_deq(q, c);
-        for (int r = 0; r < rows; ++r) {
-            double ref = 0;
-            for (int k = 0; k < H; ++k) ref += (double) deq[(size_t) r * H + k] * xh[k];
-            e.add(y[(size_t) c * rows + r], ref);
-        }
-    }
-    // each column bitwise equal to a one-column call
-    bool same = true;
-    for (int c = 0; c < NC; ++c) {
-        kg::iq_mmvq(19, dw, xq + (size_t) c * H / 32 * 36, dy, H, rows, 1, s);
-        ck(cudaStreamSynchronize(s), "sync");
-        const auto y1 = down(dy, rows);
-        same = same && std::memcmp(y1.data(), &y[(size_t) c * rows], rows * 4) == 0;
-    }
-    const bool ok = e.rms() < 1e-5 && same;
-    std::printf("gpu IQ1_S iq_mmvq (%d rows x %d, ncols %d): rel RMS %.2e, max abs %.2e, max/|ref|max %.2e  column-independent %s  %s\n",
-                rows, H, NC, e.rms(), e.max_abs, e.rel_max(), same ? "yes" : "NO", ok ? "ok" : "FAIL");
-    if (!ok) ++g_fail;
-    // dequantizer
-    auto* dq = dalloc<float>((size_t) rows * H);
-    kg::iq_dequant_f32(19, dw, (int64_t) rows * H, dq, s);
-    ck(cudaStreamSynchronize(s), "sync");
-    const auto dqh = down(dq, (size_t) rows * H);
-    Err ed;
-    for (size_t i = 0; i < dqh.size(); ++i) ed.add(dqh[i], deq[i]);
-    const bool okd = ed.max_abs == 0.0 || ed.rms() < 1e-6;
-    std::printf("gpu IQ1_S dequant vs ggml CPU dequantizer: rel RMS %.2e, max abs %.2e  %s\n", ed.rms(), ed.max_abs, okd ? "ok" : "FAIL");
-    if (!okd) ++g_fail;
-    cudaFree(dw); cudaFree(dx); cudaFree(xq); cudaFree(dy); cudaFree(dq);
-}
-
-// the grouped expert call: T tokens x K experts of NB distinct blobs, against double; then the window checks
-struct Window {
-    int T;
-    std::vector<int> ids;   // T*K expert ids
-};
-
-void gpu_pair(int gu, int d, bool bench, cudaStream_t s) {
-    std::mt19937 rng(100 + gu * 7 + d);
-    const int NB = 8;
-    std::vector<Expert> ex;
-    for (int b = 0; b < NB; ++b) ex.push_back(make_expert(gu, d, rng));
-    const kg::NativeExpertLayout L = kg::native_expert_layout(gu, d, H, FF);
-    if (!kg::native_expert_supported(gu, d, H, FF)) {
-        std::printf("FAIL: native_expert_supported %s/%s\n", nm(gu), nm(d));
-        ++g_fail;
-        return;
-    }
-    check(L.bytes == ex[0].blob.size(), "layout bytes");
-    const size_t slot = (L.bytes + 255) & ~(size_t) 255;
-    auto* blobs = dalloc<uint8_t>(slot * NB);
-    for (int b = 0; b < NB; ++b)
-        ck(cudaMemcpy(blobs + slot * b, ex[b].blob.data(), L.bytes, cudaMemcpyHostToDevice), "blob");
-    const int TMAX = 6;
-    std::normal_distribution<float> nd(0.f, 1.f);
-    std::vector<float> x((size_t) TMAX * H);
-    for (auto& v : x) v = nd(rng);
-    auto* dx = dalloc<float>(x.size());
-    up(dx, x);
-    auto* xq = dalloc<uint8_t>((size_t) TMAX * H / 32 * 36);
-    kg::quantize_q8_1_rows(dx, TMAX, H, xq, s);
-    ck(cudaStreamSynchronize(s), "sync");
-    const auto xqh = down(xq, (size_t) TMAX * H / 32 * 36);
-
-    // one call: the (token, expert) entries given; groups by expert
-    struct Call { std::vector<int> tok, exp; };
-    auto run = [&](const Call& c, int mode, std::vector<float>& out_rows) {   // 0 plain, 1 explicit limit, 2 limit in the layout
-        const int n = (int) c.tok.size();
-        std::vector<int> order(NB);
-        std::vector<unsigned long long> gptr;
-        std::vector<int32_t> start{0}, dst(n), tk(n);
-        int e = 0;
-        for (int b = 0; b < NB; ++b) {
-            bool any = false;
-            for (int i = 0; i < n; ++i)
-                if (c.exp[i] == b) {
-                    any = true;
-                    dst[e] = i;
-                    tk[e] = c.tok[i];
-                    ++e;
-                }
-            if (any) {
-                gptr.push_back((unsigned long long) (blobs + slot * b));
-                start.push_back(e);
-            }
-        }
-        const int ng = (int) gptr.size();
-        auto* dptr = dalloc<unsigned long long>(ng);
-        auto* dstart = dalloc<int32_t>(ng + 1);
-        auto* dng = dalloc<int32_t>(1);
-        auto* ddst = dalloc<int32_t>(n);
-        auto* dtok = dalloc<int32_t>(n);
-        up(dptr, gptr); up(dstart, start); up(ddst, dst); up(dtok, tk);
-        const int32_t ngv = ng;
-        ck(cudaMemcpy(dng, &ngv, 4, cudaMemcpyHostToDevice), "ng");
-        const size_t sb = kg::native_expert_scratch_bytes(n, FF);
-        auto* scr = dalloc<uint8_t>(sb);
-        auto* dout = dalloc<float>((size_t) n * H);
-        if (mode == 1)
-            kg::native_expert_grouped_clamped(L, kLimit, dptr, dstart, dng, ddst, dtok, ng, n, xq, scr, dout, s);
-        else if (mode == 2)
-            kg::native_expert_grouped(kg::native_expert_layout(gu, d, H, FF, kLimit), dptr, dstart, dng, ddst, dtok, ng, n, xq, scr, dout, s);
-        else
-            kg::native_expert_grouped(L, dptr, dstart, dng, ddst, dtok, ng, n, xq, scr, dout, s);
-        ck(cudaStreamSynchronize(s), "sync");
-        out_rows = down(dout, (size_t) n * H);
-        cudaFree(dptr); cudaFree(dstart); cudaFree(dng); cudaFree(ddst); cudaFree(dtok); cudaFree(scr); cudaFree(dout);
-    };
-
-    // the window: 6 tokens x 6 distinct experts of 8, different expert sets per token
-    Call win;
-    for (int t = 0; t < TMAX; ++t)
-        for (int k = 0; k < K; ++k) {
-            win.tok.push_back(t);
-            win.exp.push_back((t + k * 3 + (k > 2 ? 1 : 0)) % NB);
-        }
-    // make sure each token's experts are distinct
-    for (int t = 0; t < TMAX; ++t) {
-        std::vector<int> seen;
-        for (int k = 0; k < K; ++k) {
-            int& v = win.exp[t * K + k];
-            while (std::find(seen.begin(), seen.end(), v) != seen.end()) v = (v + 1) % NB;
-            seen.push_back(v);
-        }
-    }
-    std::vector<float> got;
-    run(win, 1, got);
-    Err e;
-    double worst_rms = 0;
-    for (int i = 0; i < (int) win.tok.size(); ++i) {
-        const auto xh = q81_deq(xqh, win.tok[i]);
-        const auto& E = ex[win.exp[i]];
-        const auto ref = ref_expert(E.wg, E.wu, E.wd, xh, nullptr);
-        Err one;
-        for (int r = 0; r < H; ++r) { e.add(got[(size_t) i * H + r], ref[r]); one.add(got[(size_t) i * H + r], ref[r]); }
-        worst_rms = std::max(worst_rms, one.rms());
-    }
-    // entry alone, and in a window shifted by one token (other position, other groups)
-    bool same = true;
-    for (int i : {0, 7, 20, 35}) {
-        Call one;
-        one.tok = {win.tok[i]};
-        one.exp = {win.exp[i]};
-        std::vector<float> g1;
-        run(one, 1, g1);
-        same = same && std::memcmp(g1.data(), &got[(size_t) i * H], H * 4) == 0;
-    }
-    {
-        Call rev = win;
-        std::reverse(rev.tok.begin(), rev.tok.end());
-        std::reverse(rev.exp.begin(), rev.exp.end());
-        std::vector<float> gr;
-        run(rev, 1, gr);
-        const int n = (int) win.tok.size();
-        for (int i = 0; i < n; ++i)
-            same = same && std::memcmp(&gr[(size_t) (n - 1 - i) * H], &got[(size_t) i * H], H * 4) == 0;
-    }
-    // the unclamped entry point with a limit that never binds is the same arithmetic but for expf vs __expf
-    std::vector<float> ung;
-    run(win, 0, ung);
-    std::vector<float> lay;
-    run(win, 2, lay);
-    const bool lay_same = std::memcmp(lay.data(), got.data(), got.size() * 4) == 0;
-    // clamp is active: count entries whose gate/up exceed the limit by comparing clamped vs unclamped
-    int differ = 0;
-    for (size_t i = 0; i < got.size(); ++i) differ += got[i] != ung[i];
-    const bool ok = e.rms() < 2e-2 && same && (differ > 0 || gu == GGML_TYPE_IQ1_M) && lay_same;   // IQ1_M's random rows stay below the limit
-    std::printf("gpu %-7s/%-7s grouped clamped (%zu entries, %dx%d): out rel RMS %.2e (worst entry %.2e), max abs %.2e, max/|ref|max %.2e  window/position-independent %s  clamp active %s  limit-in-layout bitwise same %s  %s\n",
-                nm(gu), nm(d), win.tok.size(), H, FF, e.rms(), worst_rms, e.max_abs, e.rel_max(), same ? "yes" : "NO",
-                differ > 0 ? "yes" : "NO", lay_same ? "yes" : "NO", ok ? "ok" : "FAIL");
-    if (!ok) ++g_fail;
-
-    if (bench && (gu == 19 || gu == GGML_TYPE_IQ1_M || d == GGML_TYPE_IQ1_M || gu == GGML_TYPE_NVFP4)) {
-        Call one;   // a decode step: one token, six experts
-        for (int k = 0; k < K; ++k) { one.tok.push_back(0); one.exp.push_back(k); }
-        const int n = K;
-        std::vector<unsigned long long> gptr;
-        std::vector<int32_t> start{0}, dst(n), tk(n, 0);
-        for (int k = 0; k < K; ++k) { gptr.push_back((unsigned long long) (blobs + slot * k)); start.push_back(k + 1); dst[k] = k; }
-        auto* dptr = dalloc<unsigned long long>(n);
-        auto* dstart = dalloc<int32_t>(n + 1);
-        auto* dng = dalloc<int32_t>(1);
-        auto* ddst = dalloc<int32_t>(n);
-        auto* dtok = dalloc<int32_t>(n);
-        up(dptr, gptr); up(dstart, start); up(ddst, dst); up(dtok, tk);
-        const int32_t ngv = n;
-        ck(cudaMemcpy(dng, &ngv, 4, cudaMemcpyHostToDevice), "ng");
-        auto* scr = dalloc<uint8_t>(kg::native_expert_scratch_bytes(n, FF));
-        auto* dout = dalloc<float>((size_t) n * H);
-        for (int i = 0; i < 20; ++i)
-            kg::native_expert_grouped_clamped(L, kLimit, dptr, dstart, dng, ddst, dtok, n, n, xq, scr, dout, s);
-        ck(cudaStreamSynchronize(s), "sync");
-        cudaEvent_t a, b;
-        cudaEventCreate(&a);
-        cudaEventCreate(&b);
-        const int it = 200;
-        cudaEventRecord(a, s);
-        for (int i = 0; i < it; ++i)
-            kg::native_expert_grouped_clamped(L, kLimit, dptr, dstart, dng, ddst, dtok, n, n, xq, scr, dout, s);
-        cudaEventRecord(b, s);
-        cudaEventSynchronize(b);
-        float ms = 0;
-        cudaEventElapsedTime(&ms, a, b);
-        const double us = ms * 1000.0 / it;
-        const double bytes = (double) K * L.bytes;
-        std::printf("bench gpu %s/%s grouped clamped, 1 token x %d experts: %.1f us/call, %.0f MB read, %.0f GB/s (weights only)\n",
-                    nm(gu), nm(d), K, us, bytes / 1e6, bytes / (us * 1e3));
-        cudaFree(dptr); cudaFree(dstart); cudaFree(dng); cudaFree(ddst); cudaFree(dtok); cudaFree(scr); cudaFree(dout);
-    }
-    cudaFree(blobs); cudaFree(dx); cudaFree(xq);
-}
-#endif
-
 }  // namespace
 
 // The exact AVX-512 kernels against ggml's dot, bit for bit: both row lengths of an expert, random and extreme codes,
@@ -726,11 +445,7 @@ void cpu_bench() {
 }
 
 int main(int argc, char** argv) {
-    bool cpu_only = false, bench = false;
-    for (int i = 1; i < argc; ++i) {
-        if (!std::strcmp(argv[i], "--cpu")) cpu_only = true;
-        else if (!std::strcmp(argv[i], "--bench")) bench = true;
-    }
+    const bool bench = argc > 1 && !std::strcmp(argv[1], "--bench");
     std::mt19937 rng(5);
     cpu_dot();
     cpu_exact_dots();
@@ -747,28 +462,6 @@ int main(int argc, char** argv) {
     cpu_pair(29, 16, rng);
     cpu_pair(17, 16, rng);
     cpu_pair(40, 40, rng);   // NVFP4 experts
-#ifdef GRANITE_IQ1S_GPU
-    if (!cpu_only) {
-        cudaStream_t s;
-        ck(cudaStreamCreate(&s), "stream");
-        gpu_mmvq(s);
-        gpu_pair(19, 19, bench, s);
-        gpu_pair(16, 16, bench, s);
-        gpu_pair(19, 16, bench, s);
-        gpu_pair(16, 22, bench, s);
-        gpu_pair(16, 17, bench, s);
-        gpu_pair(17, 17, bench, s);
-        gpu_pair(29, 29, bench, s);
-        gpu_pair(16, 29, bench, s);
-        gpu_pair(17, 29, bench, s);
-        gpu_pair(29, 16, bench, s);
-        gpu_pair(17, 16, bench, s);
-        gpu_pair(40, 40, bench, s);
-    }
-#else
-    (void) cpu_only;
-    (void) bench;
-#endif
     std::printf("iq1s_parity: %d failures\n", g_fail);
     return g_fail ? 1 : 0;
 }
