@@ -8,7 +8,6 @@
 #include "granite/core/on_device.hpp"
 #include "granite/program/community_row.hpp"
 #include "granite/program/conv_cache.hpp"
-#include "granite/program/probe_rates.hpp"
 #include "granite/protocol.hpp"
 #include "granite/spec/draft_policy.hpp"
 #include "granite/vision/ffmpeg_api.hpp"
@@ -152,23 +151,6 @@ public:
     void script_command(const std::string&) override {
         std::printf("ERR BSCRIPT: this model's slots take no scripts\n");
         std::fflush(stdout);
-    }
-    void probe_command(const std::string& line, std::string& e) override {
-        granite::program::ProbeEnv env;
-        if (const granite::model::Result r = session().probe_env(env); !r.ok()) { e = "PROBE: " + r.message; return; }
-        if (line.rfind("PROBE set ", 0) == 0) {   // PROBE set workers=K: a live value for the next requests
-            std::istringstream kvs(line.substr(10));
-            for (std::string kv; kvs >> kv;) {
-                const int v = kv.rfind("workers=", 0) == 0 ? std::atoi(kv.c_str() + 8) : -1;
-                if (v >= 1) env.pool->set_active_workers(v);
-                else e = "PROBE: bad setting " + kv;
-            }
-            if (e.empty()) std::printf("PROBE end workers=%d\n", env.pool->active_workers());
-        } else if (line == "PROBE rates") {
-            granite::program::probe_rates(env, stdout, e);
-        } else {
-            e = "PROBE: expected PROBE rates or PROBE set";
-        }
     }
     // VRAM <mib>: the session leaves that much free from now on; VRAM alone: the start's reserve.  One reply line.
     bool vram_command(const std::string& cmd, std::string& e, bool, std::string* reply) override {

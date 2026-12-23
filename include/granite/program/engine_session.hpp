@@ -33,11 +33,6 @@ public:
     /// One GEN request. `keys` are the sampling keys, each with a leading space.
     bool request(const std::string& keys, long long max_new, const std::vector<int64_t>& ids, Done& d);
 
-    /// Sends one command line and collects the reply lines up to and including the first that starts with
-    /// `end_prefix`. False (with `err`) on an ERR line or when the engine exits first.
-    bool command(const std::string& line, const std::string& end_prefix, std::vector<std::string>& reply,
-                 std::string& err);
-
     /// QUIT and wait: the engine flushes its logs on a normal exit.
     void stop();
 

@@ -103,7 +103,6 @@ public:
     virtual bool next_batch_window() = 0;
     virtual bool drain_windows() = 0;
     virtual void script_command(const std::string& line) = 0;
-    virtual void probe_command(const std::string& line, std::string& e) = 0;
     virtual bool vram_command(const std::string& cmd, std::string& e, bool for_sleep, std::string* reply = nullptr) = 0;
     virtual void sleep_command(bool down, std::string& e) = 0;
     virtual void between_requests(const std::string& line) = 0;

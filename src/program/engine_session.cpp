@@ -164,20 +164,6 @@ bool Engine::request(const std::string& keys, long long max_new, const std::vect
     return false;
 }
 
-bool Engine::command(const std::string& line, const std::string& end_prefix, std::vector<std::string>& reply,
-                     std::string& err) {
-    reply.clear();
-    if (!write_all(line + "\n")) { err = "the engine closed its input"; return false; }
-    std::string l;
-    while (read_line(l)) {
-        if (l.rfind("ERR", 0) == 0) { err = l; return false; }
-        reply.push_back(l);
-        if (l.rfind(end_prefix, 0) == 0) return true;
-    }
-    err = "the engine exited during " + line + " (see " + log_path_ + ")";
-    return false;
-}
-
 void Engine::stop() {
     if (child_.child.id <= 0) return;
     const std::string q = "QUIT\n";
