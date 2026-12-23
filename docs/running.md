@@ -16,7 +16,8 @@ is refused with a 400 that names the length; the start log's `slots` line shows 
 Slots depend on the model: `inkling2` runs the slots' windows as one batch through the weights, `qwen4exp` decodes them one slot
 after another, and `mistral5` and `muse_glimmer` run one session, so their start stops with `--parallel` above 1.
 
-Each slot keeps two checkpoints (end of the system prompt, last turn), so requests that share a long system prompt read it once.
+Each slot keeps two checkpoints (end of the system prompt, last turn), so a request that starts like the conversation its slot holds
+reads only what differs. No slot takes a conversation's state from another: each one reads a shared system prompt itself.
 
 The engine tokenizes every prompt and matches it against what each slot holds. A reply the client sends back unchanged continues the
 slot's own tokens even when the model wrote it in other pieces than the tokenizer cuts the same bytes into (not with images).
