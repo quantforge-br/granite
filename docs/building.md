@@ -33,7 +33,8 @@ architecture the build left out fails at load: no model adapter is registered fo
 Configure with `-DBUILD_TESTING=ON`, build, and run `ctest --test-dir build`.
 
 - Tests are labelled `cpu` or `gpu`: the kernel parity tests need the card, `ctest --test-dir build -L cpu` runs the rest.
-- Server tests: `python -m unittest discover -s serve/tests -t .` after `pip install -r requirements-test.txt`.
+- Server tests, after `pip install -r requirements-test.txt`: `python -m pytest serve/tests -q -n 8 --dist loadfile`, or in
+  one process `python -m unittest discover -s serve/tests -t .`.
 - Tokenizer parity: register `tokenizer_parity` with `-DGRANITE_TOKENIZER_DIR=<a pack's tokenizer/ directory>`.
 
 `granite-bench` reads its prompts from `data/bench` beside its `bin/` folder, from the model's own `data/bench/<arch>`
