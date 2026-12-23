@@ -10,12 +10,11 @@
 
 namespace granite::models::qwen4exp::kernels {
 
-// The int8-row form (kI8RowType as a projection's type): int8 codes [n_out][n_in], then one FP32 scale per row. Each
-// output is the four chains of block dots (blocks kb = c, c + 4, .. for chain c, every block's integer dot times its q8_1
-// scale, accumulated in order) summed as (c0 + c1) + (c2 + c3), then times the row's scale: bitwise the same at every
-// column count, and segments the same as their own calls. n_in a multiple of 256, 1 to 320 columns; past 3 columns
-// the rows and the q8_1 columns 16-byte aligned.
-constexpr int kI8RowType = 1001;
+// The int8-row form: int8 codes [n_out][n_in], then one FP32 scale per row. Each output is the four chains of block
+// dots (blocks kb = c, c + 4, .. for chain c, every block's integer dot times its q8_1 scale, accumulated in order)
+// summed as (c0 + c1) + (c2 + c3), then times the row's scale: bitwise the same at every column count, and segments
+// the same as their own calls. n_in a multiple of 256, 1 to 320 columns; past 3 columns the rows and the q8_1 columns
+// 16-byte aligned.
 void i8row_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream);
 /// granite::kernels::native_swiglu_quantize_q8_1 of gate/up and then i8row_mmvq of it in one launch (each block
 /// quantizes the input into its shared memory): the same bits as the two. 1 to 3 columns, n_in a multiple of 512 up to

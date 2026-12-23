@@ -1,4 +1,4 @@
-// src/models/qwen4exp/kernels/i8row_parity.cpp - the int8-row MMVQ (kI8RowType) and the BF16 MMVF pair against plain
+// src/models/qwen4exp/kernels/i8row_parity.cpp - the int8-row MMVQ and the BF16 MMVF pair against plain
 // CPU references (double accumulation) and against each other bitwise:
 //
 //   - i8row_mmvq against the CPU dot of the int8 rows with the q8_1 columns (the very bytes the GPU read) times

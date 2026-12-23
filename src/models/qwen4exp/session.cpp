@@ -1107,7 +1107,6 @@ private:
         const int N = g.n_embd;
         // the shared expert runs beside the router and the routed experts; its gate is applied in the combine
         qk::NativeSharedWeights nw;
-        nw.gate_type = nw.up_type = nw.down_type = qk::kI8RowType;
         nw.gate_data = w.sh_gate.codes;
         nw.up_data = w.sh_up.codes;
         nw.down_data = w.sh_down.codes;

@@ -126,7 +126,7 @@ float bf16_to_float(uint16_t b) {
     return f;
 }
 
-// An int8-row plane (kI8RowType): codes [n_out][n_in], then the FP32 row scales.
+// An int8-row plane: codes [n_out][n_in], then the FP32 row scales.
 struct I8Plane {
     int n_in, n_out;
     std::vector<int8_t> codes;
@@ -430,8 +430,7 @@ void test_shared_expert(cudaStream_t st) {
     uint16_t* dgin = dev(gin);
     const std::vector<float> x = randn((size_t) T * E);
     float* dx = dev(x);
-    NativeSharedWeights nw{qk::kI8RowType, qk::kI8RowType, qk::kI8RowType, dg, du, dd,
-                           zeros<uint8_t>(bk::native_q8_1_bytes(E, T))};
+    NativeSharedWeights nw{dg, du, dd, zeros<uint8_t>(bk::native_q8_1_bytes(E, T))};
     float *sg = zeros<float>((size_t) T * FF), *su = zeros<float>((size_t) T * FF), *g = zeros<float>(T);
     float* out = zeros<float>((size_t) T * E);
     shared_expert_multi(T, dx, nw, dgin, sg, su, g, out, E, FF, st);
@@ -570,40 +569,6 @@ void test_shared_expert(cudaStream_t st) {
                 time_us([&] { shared_expert_multi(1, dx, nw, dgin, sg, su, g, out, E, FF, st); }),
                 time_us([&] { shared_expert_multi(3, dx, nw, dgin, sg, su, g, out, E, FF, st); }),
                 time_us([&] { shared_expert_multi(8, dx, nw, dgin, sg, su, g, out, E, FF, st); }));
-    // the fallback for other weight types (Q8_0): up beside gate on a second stream, the same bits
-    {
-        auto q80 = [&](int n_in, int n_out) {
-            std::vector<uint8_t> b((size_t) n_out * (n_in / 32) * 34);
-            std::uniform_int_distribution<int> c(-127, 127);
-            for (size_t blk = 0; blk < b.size() / 34; ++blk) {
-                const uint16_t d = 0x1400;   // 2^-10
-                std::memcpy(b.data() + blk * 34, &d, 2);
-                for (int i = 0; i < 32; ++i) b[blk * 34 + 2 + i] = (uint8_t) (int8_t) c(rng);
-            }
-            return dev(b);
-        };
-        NativeSharedWeights q{8, 8, 8, q80(E, FF), q80(E, FF), q80(FF, E), zeros<uint8_t>(bk::native_q8_1_bytes(E, T))};
-        cudaStream_t s2;
-        cudaStreamCreate(&s2);
-        cudaEvent_t join;
-        cudaEventCreateWithFlags(&join, cudaEventDisableTiming);
-        float* o1 = zeros<float>((size_t) T * E);
-        float* o2 = zeros<float>((size_t) T * E);
-        bk::native_quantize_q8_1(dx, q.q8_1, E, T, st);
-        shared_expert_multi_rows(T, q, sg, su, o1, E, FF, st);
-        bk::native_quantize_q8_1(dx, q.q8_1, E, T, st);
-        cudaEvent_t q_ready;
-        cudaEventCreateWithFlags(&q_ready, cudaEventDisableTiming);
-        cudaEventRecord(q_ready, st);
-        cudaStreamWaitEvent(s2, q_ready, 0);
-        shared_expert_multi_rows(T, q, sg, su, o2, E, FF, st, s2, join);
-        cudaStreamSynchronize(st);
-        const std::vector<float> a = host(o1, (size_t) T * E), b = host(o2, (size_t) T * E);
-        same_bits("  Q8_0 weights: up on a second stream", a.data(), b.data(), 4 * a.size());
-        cudaEventDestroy(join); cudaEventDestroy(q_ready); cudaStreamDestroy(s2);
-        cudaFree(o1); cudaFree(o2); cudaFree(const_cast<void*>(q.gate_data)); cudaFree(const_cast<void*>(q.up_data));
-        cudaFree(const_cast<void*>(q.down_data)); cudaFree(q.q8_1);
-    }
     cudaFree(dg); cudaFree(du); cudaFree(dd); cudaFree(dgin); cudaFree(dx); cudaFree(nw.q8_1); cudaFree(sg); cudaFree(su);
     cudaFree(g); cudaFree(out); cudaFree(qx); cudaFree(qh);
 }
