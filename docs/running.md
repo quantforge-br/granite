@@ -97,7 +97,7 @@ The engine's own figures, which the server asks for with `STATS` once the engine
 - `/metrics` `engine`: `commit` (the build's), and `expert_slots`, the experts every card holds now (fewer while asleep).
 - `/metrics` `hardware`: each card's `sm_clock` and `mem_clock` (MHz), `throttle` (what holds the clocks down, empty for nothing),
   `expert_slots`; `cpu_ccd` (the load of each group of cores that share an L3 cache), `ram_parts` (`experts` the engine holds in
-  RAM, `page_cache`, `other`; Linux only) and `disk_hist` (the read rate's last 60 s).
+  RAM, `page_cache`, `other`) and `disk_hist` (the read rate's last 60 s).
 
 The header word reads `Thinking`, `Answering` or `Tool call` (`live.phase`) while exactly one request runs. The conversation cache
 figures come from the engine's `conversation cache:` lines and clear when the engine unloads, sleeps or restarts; a model that prints

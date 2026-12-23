@@ -18,11 +18,9 @@ before anything else.
 
 ## Platform code
 
-OS code lives only in `src/platform/` and `include/granite/platform/`, and CMake `if(WIN32)` blocks. Anywhere else there is no `_WIN32`,
-`_MSC_VER`, `__linux__`, `<windows.h>`, `<sys/mman.h>`, `<unistd.h>` or raw OS call (mmap, madvise, pread, pthread/affinity,
-fork/exec/pipe, dlopen, /proc or /sys reads). `tools/check_platform_boundary.sh` enforces it. Each seam has a Linux and a Windows body,
-the Linux body being the code you would have written anyway, and a test in `tests/platform/` that runs on both. Paths are UTF-8 and go
-through the platform file calls.
+OS code lives only in `src/platform/` and `include/granite/platform/`. Anywhere else there is no `__linux__`, `<sys/mman.h>`,
+`<unistd.h>` or raw OS call (mmap, madvise, pread, pthread/affinity, fork/exec/pipe, dlopen, /proc or /sys reads).
+`tools/check_platform_boundary.sh` enforces it, and refuses `_WIN32` and `_MSC_VER` everywhere. A missing call is added to
+the platform layer with a test in `tests/platform/`. Paths are UTF-8 and go through the platform file calls.
 
-The Windows bodies are kept from Basalt, and CI still compiles a Windows build and runs its CPU tests there. granite is run and
-tested on Linux only.
+granite supports Linux only: Windows, WSL2 and macOS are not supported.
