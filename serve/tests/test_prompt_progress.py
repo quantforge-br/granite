@@ -181,7 +181,6 @@ class EngineLines(unittest.TestCase):
         eng._send = lambda text: None
         eng._ctl_mode, eng._ctl_result = "solo", None
         eng.progress = eng.prefill_tok_s_mean = None
-        eng._last_done = None
         eng._parse_done = lambda line: None
         return eng
 

@@ -1,8 +1,6 @@
 """POST /v1/vram while requests decode: queued (202), applied at the first gap, the newest one wins, new requests wait."""
 import http.client
 import json
-import threading
-import unittest
 
 from serve.tests.test_concurrency import Slots
 

@@ -12,8 +12,7 @@ from pathlib import Path
 from serve import ROOT
 from serve.engine.flags import flag_index
 from serve.engine.image_source import parse_url_host
-from serve.engine.vision import VIDEO_MAX_TOKENS, VISION_MODES, VISION_USAGE, vision_mode
-from serve.util.console import tagged
+from serve.engine.vision import VIDEO_MAX_TOKENS, VISION_USAGE, vision_mode
 
 
 MIN_SLOT_CONTEXT = 256          # the least context a slot is given when --max-context is shared

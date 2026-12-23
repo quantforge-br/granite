@@ -22,7 +22,6 @@ class ControlCancelTest(unittest.TestCase):
         eng._ctl_result = None
         eng.progress = None
         eng.prefill_tok_s_mean = None
-        eng._last_done = None
         eng._parse_done = lambda line: None
         return eng
 

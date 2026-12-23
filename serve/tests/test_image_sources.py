@@ -327,8 +327,8 @@ class BrowserPages(ImageServer):
     def test_origin_forms(self):
         self.start(cors_origins=["*"])
         for origin in ("https://evil.example", "http://localhost:3000", "http://127.0.0.1:9999", "null",
-                       "chrome-extension://abcdef", "app://.", f"https://127.0.0.1:{{port}}", f"http://127.0.0.2:{{port}}",
-                       f"http://LOCALHOST.evil:{{port}}", ""):
+                       "chrome-extension://abcdef", "app://.", "https://127.0.0.1:{port}", "http://127.0.0.2:{port}",
+                       "http://LOCALHOST.evil:{port}", ""):
             with self.subTest(origin=origin):
                 self.assertRefused(self.chat(str(self.image), {"Origin": origin.format(port=self.port)}), "--image-dir")
 

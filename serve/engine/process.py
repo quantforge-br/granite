@@ -41,7 +41,6 @@ import json
 import math
 import os
 import queue
-import re
 import signal
 import subprocess
 import threading
@@ -903,7 +902,6 @@ class ProcessEngine:
                 self._note_resume(line)
             elif line.startswith("DONE"):
                 self._parse_done(line)
-                self._last_done = line
             elif line.startswith("BADM "):
                 f = line.split()
                 # BADM <slot> 1: continues, the admission's token already sent; 2: continues, no token yet (the slot's

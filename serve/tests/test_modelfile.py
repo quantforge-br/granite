@@ -4,7 +4,6 @@ import json
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -321,7 +320,6 @@ class Cli(Tmp):
         self.assertEqual(getattr(e, "code", None), 2)
 
     def test_vision_flags_reach_model_config(self):
-        from serve import server
         path = self.build(vision=True)
         base = ["--model", path, "--engine-bin", str(self.engine_bin), "--gpu", "0"]
         for flags, want in (([], False), (["--vision", "1"], "1"),

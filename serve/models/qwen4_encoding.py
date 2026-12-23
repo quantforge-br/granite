@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import copy
 import json
-import re
 from dataclasses import dataclass
 from typing import Any, ClassVar, Literal, TypeAlias
 
@@ -23,7 +22,6 @@ __all__ = ["EncodeSegment", "Qwen4ChatEncoder"]
 IM_START = "<|im_start|>"
 IM_END = "<|im_end|>"
 TOOL_CALL_O, TOOL_CALL_C = "<tool_call>", "</tool_call>"
-TOOL_RESP_O, TOOL_RESP_C = "<tool_response>", "</tool_response>"  # no longer in use
 THINK_O, THINK_C = "<think>", "</think>"
 # vision / audio delimiters
 VISION_START, VISION_END, IMAGE_PAD, VIDEO_PAD = (

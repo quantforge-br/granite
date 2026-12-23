@@ -6,10 +6,6 @@ import threading
 
 FINISHED_KEPT = 1024                # finished ids remembered, so a late call hears "finished" rather than "unknown"
 
-# What a request is doing.  "queued": waiting for its turn; "prompt": the engine reads the prompt; "thinking" and
-# "answering": writing its reply, in or after the thinking; "finished": ended.
-STATES = ("queued", "prompt", "thinking", "answering", "finished")
-
 
 class LiveRequest:
     """One request's id, session and state, and its answer-now signal, which Service.run reads in its token loop."""
@@ -18,6 +14,8 @@ class LiveRequest:
         self.id = rid
         self.session = session
         self.client_id = client_id
+        # What the request is doing.  "queued": waiting for its turn; "prompt": the engine reads the prompt; "thinking"
+        # and "answering": writing its reply, in or after the thinking; "finished": ended.
         self.state = "queued"
         self.thinking = None                     # whether the reply thinks; None until the prompt is rendered
         self.answer_now = threading.Event()
