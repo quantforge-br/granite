@@ -11,7 +11,7 @@ The model was trained with its inference arithmetic, and the engine runs that ar
 - A global layer keeps a position's keys and values as 4-bit cells in groups of 32.
 - A sliding layer keeps a ring of its last 2,048 positions in FP16.
 
-The key and value cache has that one form, so there is no `--kv` flag and no lossy flag. The other pack, from a GGUF,
+The key and value cache has that one form, so there is no lossy flag. The other pack, from a GGUF,
 has its own arithmetic: [GSQ-RCO IQ3_S](#gsq-rco-iq3_s).
 
 ## Two cards
@@ -95,25 +95,10 @@ the model's chance of it and q the selector's, and draws from what is left of p 
 distribution. A request with a `seed`, a greedy one or one with a wider list keeps the drafter's best guesses and the
 model's own draws, so the same seed gives the same reply whatever the windows were.
 
-## Lossy KV cache
+## KV in RAM
 
-`--kv basinkv` is exact. [`--kv basinkv-lossy`](../models/muse_glimmer.md#kv-in-ram) approximates the global layers'
-attention in replies past 393,216 positions. Against the cache on the cards, the same 700 tokens of a greedy reply
-scored teacher-forced (KL divergence over the 64 likeliest tokens and the rest as one):
-
-| Prompt of documents | Same likeliest token | Mean KL divergence | 95th percentile | Loss a token |
-| --- | ---: | ---: | ---: | ---: |
-| 475k tokens | 96.9% | 0.009 | 0.049 | +0.007 |
-| 851k tokens | 97.6% | 0.007 | 0.042 | +0.008 |
-| 851k tokens, another reply | 96.1% | 0.021 | 0.098 | +0.008 |
-
-Sixteen codes spread over each of the first two prompts all came back, as they do from the cache on the cards. The
-weight of a tile's half range in the bound is 0.25: on the third row's reply 0 gave 0.026, 0.5 gave 0.023 and the full
-bound 0.062, and half as many tiles 0.035.
-
-`muse_glimmer_basinkv_parity` checks both caches: a chunk through segments of host memory against the cache on the
-card, bitwise, for one split and several; a window and a tree while every tile fits, bitwise; past that the chosen tiles
-against the host's choice by the same bound, and the attention over them against a cache of those tiles alone, bitwise.
+[`--kv basinkv`](../models/muse_glimmer.md#kv-in-ram) is exact. `muse_glimmer_basinkv_parity` checks it bitwise for cells
+of 4 bits and of bytes: a chunk through segments of host memory against the cache on the card, for one split and several.
 
 ## Images
 

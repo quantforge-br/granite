@@ -310,21 +310,6 @@ int MuseModel::early_taps() const {
     return n;
 }
 
-BasinKV MuseModel::basin() const {
-    BasinKV b;
-    b.layers = pack_.geo.global_layers();
-    b.tiles = (int) ((ctx_ + kBasinTile - 1) / kBasinTile);
-    b.hot = std::min(b.tiles, kBasinHot);
-    b.slots = b.hot < b.tiles ? kBasinSlots : 0;
-    b.ctx = (int64_t) b.tiles * kBasinTile;
-    return b;
-}
-uint64_t MuseModel::basin_bytes(const BasinKV& b) {
-    const uint64_t slots = (uint64_t) b.layers * kBasinSlots;
-    return b.pool_bytes() + b.index_bytes() + b.score_floats() * 4 + (uint64_t) (b.hot + kBasinSlots) * 4 +
-           (uint64_t) b.layers * b.tiles * 4 + slots * 9 + BasinStage::bytes(4);
-}
-
 uint64_t MuseModel::session_bytes(const Card& c) const {
     const Geometry& g = pack_.geo;
     const uint64_t E = (uint64_t) g.n_embd, qd = (uint64_t) g.n_head / 2 * kHeadDim, hf = (uint64_t) g.n_ff / 2;
@@ -335,9 +320,8 @@ uint64_t MuseModel::session_bytes(const Card& c) const {
     // the card's head of every layer, and the other card's of its stage's layers
     const uint64_t ring = 2 * (uint64_t) ring_cap(g.window) * kHeadDim * 2;
     return rows * kChunk + (uint64_t) (g.window_layers() + c.windows) * ring +
-           (lossy_ ? basin_bytes(basin())
-                   : (uint64_t) (g.global_layers() + (far_copy_ ? 0 : c.globals)) * (uint64_t) kv_cell(g.kv_bits) * (uint64_t) ctx_ +
-                         (far_copy_ ? BasinStage::bytes(g.kv_bits) : 0)) +
+           (uint64_t) (g.global_layers() + (far_copy_ ? 0 : c.globals)) * (uint64_t) kv_cell(g.kv_bits) * (uint64_t) ctx_ +
+           (far_copy_ ? BasinStage::bytes(g.kv_bits) : 0) +
            (uint64_t) kRows * (uint64_t) g.n_vocab * 4 * 2 +
            (uint64_t) kRows * 64 * 64 * 8;   // a window's candidate lists: at most 64 a row of 64 entries
 }
@@ -362,10 +346,6 @@ model::Result MuseModel::plan(const model::LoadRequest& req, core::LoadPlan& rea
     spec_ = req.spec >= 2 ? std::min(req.spec, g.draft.block) : 0;
     ctx_ = req.max_context > 0 ? req.max_context : 32768;
     far_copy_ = req.kv == "basinkv";
-    lossy_ = req.kv == "basinkv-lossy";
-    if (lossy_ && g.kv_bits != 4)
-        return {model::Status::Error, "muse_glimmer: --kv basinkv-lossy takes a cache of 4 bits, and this pack's has " +
-                                      std::to_string(g.kv_bits) + "; --kv basinkv moves cells to host memory exactly"};
     if (ctx_ > g.context_length) return {model::Status::Error, "muse_glimmer: the context exceeds the model's limit"};
     check(cudaGetDevice(&cards[0].id));
     cards[1].id = req.peer_devices[0];

@@ -613,7 +613,7 @@ void test_attention(int n_head, int window, int64_t cap, int64_t positions, cons
     uint16_t *d_k = zeros<uint16_t>((size_t) (cap * kHeadDim)), *d_v = zeros<uint16_t>((size_t) (cap * kHeadDim));
     uint8_t* d_cells = zeros<uint8_t>((size_t) (positions * stride));
     const WindowCache ring{d_k, d_v, cap};
-    const CellCache cells{d_cells, stride, nullptr, 0, bits};
+    const CellCache cells{d_cells, stride, bits};
     // the rows the host keeps of every position: what the ring was given, and the heads
     std::vector<std::vector<float>> all_k, all_v;
     int64_t pos = 0;
@@ -934,7 +934,7 @@ void test_tree(int n_head, int window, int64_t cap, int64_t before, int shape, u
     uint16_t* d_ring = zeros<uint16_t>(ring_n);
     uint8_t* d_cells = zeros<uint8_t>(cells_n);
     const WindowCache ring{d_ring, d_ring + cap * kHeadDim, cap};
-    const CellCache cells{d_cells, stride, nullptr, 0, bits};
+    const CellCache cells{d_cells, stride, bits};
     float* d_part = zeros<float>(attn_scratch_floats());
     float *d_q = zeros<float>(40 * head), *d_qg = zeros<float>(40 * head);
     float *d_o = zeros<float>(kRows * head), *d_og = zeros<float>(kRows * head);

@@ -140,11 +140,8 @@ struct WindowCache {
 struct CellCache {
     uint8_t* cells = nullptr;
     int64_t stride = 0;
-    /// BasinKV (basinkv.hpp): attn_prepare also writes position p's cell to host + p * kv_cell(bits), mapped host memory, and
-    /// to `cells` for the positions below `resident` alone.
-    uint8_t* host = nullptr;
-    int64_t resident = 0;
-    int bits = 4;   ///< a value's: 4 or 8
+    int bits = 4;        ///< a value's: 4 or 8
+    bool host = false;   ///< `cells` is mapped host memory, a layer's alone: basin_prompt_attn reads it (basinkv.hpp)
 };
 
 /// A tree window's rows (decode, T <= kRows): row t is a node of a tree of drafts whose root is row 0, at position

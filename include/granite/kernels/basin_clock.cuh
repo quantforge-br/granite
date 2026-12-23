@@ -1,6 +1,6 @@
 // include/granite/kernels/basin_clock.cuh - the CLOCK cache of BasinKV (https://github.com/zellige-ai/basinkv) on the
 // device: which pages of a key/value history kept in pinned host memory hold a slot of a pool on the card. Each model's
-// kernels give the pages their meaning (a block of tokens, a position, a tile) and copy them; these are the bookkeeping
+// kernels give the pages their meaning (a block of tokens, a position) and copy them; these are the bookkeeping
 // steps a call takes, in order:
 //
 //   clock_drop     a page is written: its slot, if it has one, is free again

@@ -14,19 +14,16 @@ extensão Python.
 | --- | --- | --- | --- |
 | `qwen4exp` | 10 camadas de sparse attention (QSA, seleção top-k nativa); as 30 Gated DeltaNet têm estado fixo | `int8` (default), `basinkv` | Feito: `src/models/qwen4exp/kernels/basinkv.cu`, [guia](docs/models/qwen4exp.md#sparse-kv-offload) |
 | `mistral5` | camadas de sparse MQA com indexer top-k (`sdsa_attend`, `idx_topk`); as DeltaProduct têm estado fixo | `fp8` (default), `int8`, `basinkv` | Feito: `src/models/mistral5/kernels/basinkv.cu`, [guia](docs/models/mistral5.md#kv-in-ram) |
-| `muse_glimmer` | 13 camadas globais densas, sem rotary, KV 4-bit em grupos de 32; as 39 sliding (janela de 2.048, FP16) ficam no anel | nas placas (default), `basinkv`, `basinkv-lossy` | Feito: `src/models/muse_glimmer/kernels/basinkv.cu`, [guia](docs/models/muse_glimmer.md#kv-in-ram) |
+| `muse_glimmer` | 13 camadas globais densas, sem rotary, KV 4-bit em grupos de 32; as 39 sliding (janela de 2.048, FP16) ficam no anel | nas placas (default), `basinkv` | Feito: `src/models/muse_glimmer/kernels/attn.cu`, [guia](docs/models/muse_glimmer.md#kv-in-ram) |
 
-Em todos os modelos é opt-in: sem `--kv` nada muda. O controle das páginas (`basin_clock.cuh`) é comum aos três; os
-kernels que copiam e leem as páginas são de cada um.
+Em todos os modelos é opt-in: sem `--kv` nada muda. O controle das páginas (`basin_clock.cuh`) é comum a
+`qwen4exp` e `mistral5`; os kernels que copiam e leem as páginas são de cada um.
 
 - [x] `mistral5`: uma página é uma posição, porque o indexer escolhe posições soltas. Uma só cópia em RAM serve às duas
   placas, e o texto é o de `--kv fp8`, bit a bit. Abre 1.048.576 posições em TP2, que o `fp8` nas placas não comporta.
 - [x] `muse_glimmer`, `basinkv`: só a cópia da cabeça da outra placa, que os estágios de um prompt longo leem, vai para a
   RAM. Exato em qualquer contexto, com cerca de 1 GiB a menos por placa em 1.048.576 posições e menos de 2% de custo
   no prompt.
-- [x] `muse_glimmer`, `basinkv-lossy`: todas as células em RAM. Exato até 393.216 posições; acima, uma janela lê as
-  131.072 residentes e outras 131.072 escolhidas por um limite sobre as chaves de cada bloco de 64. Medidas em
-  [precisão](docs/precision/muse_glimmer.md#lossy-kv-cache).
 
 ## Kernels especializados por modelo e quantização
 
