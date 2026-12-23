@@ -143,13 +143,13 @@ the text model.
 - **Per position:** the 8 full-attention visits keep every position, 32 KiB with `--kv fp16`, 16 KiB with `--kv fp8`, 16.5 KiB with `--kv int8`, plus the
   drafter's full layer; the window layers' rings do not grow.
 - **Experts in RAM when the context needs the room:** when the asked context does not fit beside every expert, the least
-  routed experts (by the shipped profile `data/profiles/inkling2-24x128.prof`) are planned into page-locked RAM, just enough,
-  and decode computes them on the CPU: after a layer's router its rows go to RAM, the CPU pool (`--pool-workers`) runs the
-  pairs whose expert is in RAM while the card runs the rest, and the card takes their rows before it combines them. The
-  full visits' caches then back their first 32,768 positions and grow as prompts
-  need them, and the experts planned into RAM are copied back to the card while the caches leave room, the least routed
-  giving way first when they grow. A short chat at `--max-context 1048576 --kv fp8` keeps every expert on an RTX 5090
-  (upstream). With a context of at most 32,768, or with `--expert-cache`, the spill is static: what does not fit stays in
+  routed experts (by the shipped profile `data/profiles/inkling2-24x128.prof`; without that file or `--expert-profile` the
+  start stops) are planned into page-locked RAM, just enough, and decode computes them on the CPU: after a layer's router
+  its rows go to RAM, the CPU pool (`--pool-workers`) runs the pairs whose expert is in RAM while the card runs the rest,
+  and the card takes their rows before it combines them. The full visits' caches then back their first 32,768 positions
+  and grow as prompts need them, and the experts planned into RAM are copied back to the card while the caches leave
+  room, the least routed giving way first when they grow. A short chat at `--max-context 1048576 --kv fp8` keeps every
+  expert on an RTX 5090 (upstream). With a context of at most 32,768, or with `--expert-cache`, the spill is static: what does not fit stays in
   RAM. Nothing changes when everything fits.
 - **Sleep and lending:** `--idle-sleep` and `POST /v1/vram` ([running](../running.md#sleep---idle-sleep)) use the same copies.
   At a sleep the card's copies of the RAM experts go back to RAM (the CPU computes them) and the driver moves the rest
