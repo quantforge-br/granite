@@ -149,7 +149,8 @@ bool read_residual_edit(const core::ModelFile& f, const Geometry& g, std::vector
     return true;
 }
 
-bool read_experts(const core::ModelFile& f, const Geometry& g, std::vector<ExpertLayer>& out, std::string& err) {
+// The experts are the GSQ allocation's, a pair of formats a layer, or int4 in every layer: `int4`.
+bool read_experts(const core::ModelFile& f, const Geometry& g, std::vector<ExpertLayer>& out, bool& int4, std::string& err) {
     std::vector<uint8_t> text;
     const core::ModelFile::Section* sec = f.find("experts");
     if (!sec || !f.read("experts.layout", text, err)) {
@@ -159,6 +160,7 @@ bool read_experts(const core::ModelFile& f, const Geometry& g, std::vector<Exper
     std::istringstream in(std::string((const char*) text.data(), text.size()));
     out.assign((size_t) g.n_layers, {});
     std::vector<bool> seen((size_t) g.n_layers, false);
+    int n_int4 = 0;
     for (std::string line; std::getline(in, line);) {
         if (line.empty() || line[0] == '#') continue;
         std::istringstream w(line);
@@ -169,11 +171,13 @@ bool read_experts(const core::ModelFile& f, const Geometry& g, std::vector<Exper
             err = "experts.layout: bad line '" + line + "'";
             return false;
         }
+        const bool q4 = e.gu_type == GGML_TYPE_Q4_0 && e.d_type == GGML_TYPE_Q4_0;
+        n_int4 += q4;
         int ge, gb, de, db;
-        if (!iq_pair(e.gu_type, e.d_type) || !block_geometry(e.gu_type, ge, gb) || !block_geometry(e.d_type, de, db) ||
+        if (!(q4 || iq_pair(e.gu_type, e.d_type)) || !block_geometry(e.gu_type, ge, gb) || !block_geometry(e.d_type, de, db) ||
             g.n_embd % ge || g.n_ff % de) {
-            err = "experts.layout: layer " + std::to_string(l) + "'s projections are not a GSQ-RCO pair (gate and up IQ1_M, IQ2_XXS, "
-                  "IQ2_XS, IQ2_S, IQ3_XXS or IQ3_S; down IQ2_S, IQ3_XXS or IQ3_S)";
+            err = "experts.layout: layer " + std::to_string(l) + "'s projections are neither Q4_0 nor a GSQ-RCO pair (gate and up "
+                  "IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS or IQ3_S; down IQ2_S, IQ3_XXS or IQ3_S)";
             return false;
         }
         const uint64_t matrix = (uint64_t) g.n_embd * g.n_ff;
@@ -193,6 +197,11 @@ bool read_experts(const core::ModelFile& f, const Geometry& g, std::vector<Exper
             err = "experts.layout has no layer " + std::to_string(l);
             return false;
         }
+    if (n_int4 != 0 && n_int4 != g.n_layers) {
+        err = "experts.layout has Q4_0 experts in " + std::to_string(n_int4) + " of " + std::to_string(g.n_layers) + " layers: all or none";
+        return false;
+    }
+    int4 = n_int4 != 0;
     return true;
 }
 
@@ -395,7 +404,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         err = path + ": " + err;
         return false;
     }
-    return read_experts(p.file, p.geo, p.experts, err);
+    return read_experts(p.file, p.geo, p.experts, p.int4, err);
 }
 
 }  // namespace granite::models::qwen4exp

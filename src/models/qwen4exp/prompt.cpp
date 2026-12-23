@@ -23,6 +23,7 @@
 #include "granite/models/qwen4exp/kernels/qsa_dec_fused.hpp"
 #include "granite/models/qwen4exp/kernels/qsa_prompt_attn.hpp"
 #include "granite/models/qwen4exp/kernels/qsa_select.hpp"
+#include "granite/models/qwen4exp/kernels/w4_experts.hpp"
 #include "granite/models/qwen4exp/kernels/window_inputs.hpp"
 #include "granite/models/qwen4exp/kernels/i8_gemm.hpp"
 
@@ -94,6 +95,8 @@ struct Bufs {
     float *sgu = nullptr, *hsh = nullptr, *shared = nullptr;
     int32_t *ids = nullptr, *bounds = nullptr, *tok = nullptr, *dst = nullptr, *exp = nullptr, *ident = nullptr, *map = nullptr;
     void *sort = nullptr, *xq = nullptr, *xt = nullptr;
+    void* rows4 = nullptr;       // int4 experts: h as activation rows, and the parts in fp16
+    uint16_t* parts4 = nullptr;
 };
 
 /// The sizes the buffers follow from.
@@ -104,6 +107,7 @@ struct Shape {
     int64_t batch = 0;      // queries a score batch takes
     int64_t tap_rows = 0;   // the drafter's rows of a chunk (0: no drafter on this card)
     int64_t tap_ld = 0;
+    bool int4 = false;      // the experts' format (Pack::int4)
 };
 
 void lay(Bufs& b, uint8_t* base, const Shape& sh, uint64_t& total) {
@@ -181,14 +185,21 @@ void lay(Bufs& b, uint8_t* base, const Shape& sh, uint64_t& total) {
         b.tok = w.take<int32_t>(pairs);
         b.dst = w.take<int32_t>(pairs);
         b.exp = w.take<int32_t>(pairs);
-        b.map = w.take<int32_t>(gp::map_entries((int64_t) pairs, (int) E));
         b.sort = w.take<uint8_t>(gp::sort_scratch((int) pairs, (int) E));
-        b.xq = w.take<uint8_t>(gp::q8_bytes((int64_t) pairs, (int64_t) std::max(N, F)));
-        b.xt = w.take<uint8_t>(gp::q8_bytes((int64_t) R, (int64_t) N));
-        // The down product starts only after the gate and up result and
-        // its activation have both been consumed by the quantizer.
-        b.parts = b.gu = w.take<float>(pairs * std::max(3 * F, N));
-        b.h = b.gu ? b.gu + pairs * 2 * F : nullptr;
+        if (sh.int4) {
+            b.map = w.take<int32_t>(qk::w4::map_entries((int64_t) pairs, (int) E));
+            b.xt = w.take<uint8_t>(qk::w4::row_bytes((int64_t) R, (int64_t) N));
+            b.rows4 = w.take<uint8_t>(qk::w4::row_bytes((int64_t) pairs, (int64_t) F));
+            b.parts4 = w.take<uint16_t>(pairs * N);
+        } else {
+            b.map = w.take<int32_t>(gp::map_entries((int64_t) pairs, (int) E));
+            b.xq = w.take<uint8_t>(gp::q8_bytes((int64_t) pairs, (int64_t) std::max(N, F)));
+            b.xt = w.take<uint8_t>(gp::q8_bytes((int64_t) R, (int64_t) N));
+            // The down product starts only after the gate and up result and
+            // its activation have both been consumed by the quantizer.
+            b.parts = b.gu = w.take<float>(pairs * std::max(3 * F, N));
+            b.h = b.gu ? b.gu + pairs * 2 * F : nullptr;
+        }
         b.sgu = w.take<float>(R * 2 * F);
         b.hsh = w.take<float>(R * F);
         b.shared = w.take<float>(R * N);
@@ -214,6 +225,7 @@ Shape shape_of(const QwenModel& m, int card, int64_t context) {
     Shape sh;
     sh.g = m.card_geo();
     sh.d = dims_of(sh.g, context);
+    sh.int4 = m.pack().int4;
     sh.chunk = prompt_capacity(m.cards());
     sh.slice = m.cards() == 2 ? sh.chunk / 2 : sh.chunk;
     sh.batch = std::clamp<int64_t>((int64_t) (kScoreBytes / ((uint64_t) sh.d.max_blocks * 4)), 1, sh.slice);
@@ -244,8 +256,9 @@ public:
     bool init(std::string& err) {
         const Geometry& g = g_;
         if (!supported(m_, err)) return false;
-        std::set<int> formats;
-        for (int l = 0; l < g.n_layers; ++l) {
+        const bool int4 = m_.pack().int4;
+        std::set<int> formats;   // of the experts gsq_prompt multiplies
+        for (int l = 0; l < g.n_layers && !int4; ++l) {
             const auto& layout = m_.layer(l).layout;
             formats.insert(layout.gu_type);
             formats.insert(layout.d_type);
@@ -283,7 +296,7 @@ public:
                 err = "cannot create the prompt's streams" + at;
                 return false;
             }
-            if (!gp::warm()) {
+            if (!(int4 ? qk::w4::warm() : gp::warm())) {
                 err = "cannot ready the experts' prompt kernels" + at;
                 return false;
             }
@@ -733,10 +746,47 @@ private:
         const int N = g.n_embd, F = g.n_ff, E = g.n_expert, K = g.n_used, T = r.n, pairs = T * K;
         const float* mixed = b.mixed + (size_t) r.off * N;
         core::OnDevice on(k.device);
-        // the routed experts: the chunk's pairs by expert, gate and up in one product, SwiGLU, down into each pair's row
         qk::bf16_gemm_pair(mixed, N, w.router, E, b.rlog, E, w.sh_gate_inp, 1, b.shg, 1, N, T, s);
         qk::native_router_multi(b.rlog, b.ids, b.w, T, E, K, s, true);
         gp::sort(b.ids, T, K, E, b.sort, b.bounds, b.tok, b.dst, b.exp, s);
+        if (m_.pack().int4) {
+            qk::w4::quantize(mixed, b.xt, T, s);
+            qk::w4::Chunk e;
+            e.experts = w.experts;
+            e.n_expert = E;
+            e.pairs = pairs;
+            e.bounds = b.bounds;
+            e.tok = b.tok;
+            e.dst = b.dst;
+            e.xq = b.xt;
+            e.h = b.rows4;
+            e.map = b.map;
+            e.parts = b.parts4;
+            qk::w4::chunk(w.layout, e, s);
+        } else {
+            routed_iq(b, w, mixed, T, s);
+        }
+        // the shared expert on the int8 tensor cores; its gate is applied in the combine
+        i8::quantize(mixed, i8::In::F32, T, N, N, b.plane, s);
+        const i8::Segment gu[2] = {{w.sh_gate.codes, F, b.sgu, 2 * F, w.sh_gate.scales}, {w.sh_up.codes, F, b.sgu + F, 2 * F, w.sh_up.scales}};
+        i8::gemm_segmented(gu, 2, N, b.plane, T, i8::Epilogue::Store, s);
+        gp::swiglu(b.sgu, b.hsh, T, F, s);
+        i8::quantize(b.hsh, i8::In::F32, T, F, F, b.plane, s);
+        const i8::Segment down{w.sh_down.codes, N, b.shared, N, w.sh_down.scales};
+        i8::gemm_segmented(&down, 1, F, b.plane, T, i8::Epilogue::Store, s);
+        float* bo = b.bo + (size_t) r.off * N;
+        if (m_.pack().int4) {
+            qk::w4::combine(b.parts4, b.w, b.shared, b.shg, bo, T, s);
+            return;
+        }
+        qk::CombineMore more;
+        more.shared_gate = b.shg;
+        qk::native_moe_combine_multi(b.parts, b.w, b.shared, bo, N, K, T, s, more);
+    }
+
+    /// The sorted pairs through the IQ experts: gate and up in one product, SwiGLU, down into each pair's row.
+    void routed_iq(const Bufs& b, const LayerWeights& w, const float* mixed, int T, cudaStream_t s) {
+        const int N = g_.n_embd, F = g_.n_ff, E = g_.n_expert, pairs = T * g_.n_used;
         // a row is rounded once and its blocks copied to each of its pairs: the bytes rounding it a pair gives
         gp::quantize(mixed, b.xt, N, T, s);
         gp::gather(b.xt, T, b.tok, b.xq, pairs, N, s);
@@ -766,17 +816,6 @@ private:
         d.dst = b.parts;
         d.ld_dst = N;
         gp::product(d, s);
-        // the shared expert on the int8 tensor cores; its gate is applied in the combine
-        i8::quantize(mixed, i8::In::F32, T, N, N, b.plane, s);
-        const i8::Segment gu[2] = {{w.sh_gate.codes, F, b.sgu, 2 * F, w.sh_gate.scales}, {w.sh_up.codes, F, b.sgu + F, 2 * F, w.sh_up.scales}};
-        i8::gemm_segmented(gu, 2, N, b.plane, T, i8::Epilogue::Store, s);
-        gp::swiglu(b.sgu, b.hsh, T, F, s);
-        i8::quantize(b.hsh, i8::In::F32, T, F, F, b.plane, s);
-        const i8::Segment down{w.sh_down.codes, N, b.shared, N, w.sh_down.scales};
-        i8::gemm_segmented(&down, 1, F, b.plane, T, i8::Epilogue::Store, s);
-        qk::CombineMore more;
-        more.shared_gate = b.shg;
-        qk::native_moe_combine_multi(b.parts, b.w, b.shared, b.bo + (size_t) r.off * N, N, K, T, s, more);
     }
 
     qk::QsaIndexerBuffers indexer_of(int c, int qi) const {

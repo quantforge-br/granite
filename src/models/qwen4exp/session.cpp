@@ -38,6 +38,7 @@
 #include "granite/log.hpp"
 #include "granite/models/qwen4exp/kernels/dense_i8row.hpp"
 #include "granite/models/qwen4exp/kernels/dense_w8a8.hpp"
+#include "granite/models/qwen4exp/kernels/gsq_moe.hpp"
 #include "granite/models/qwen4exp/kernels/hc_read.hpp"
 #include "granite/models/qwen4exp/kernels/kv_q8.hpp"
 #include "granite/models/qwen4exp/kernels/native_moe.hpp"
@@ -51,6 +52,7 @@
 #include "granite/models/qwen4exp/kernels/qsa_dec_fused.hpp"
 #include "granite/models/qwen4exp/kernels/qsa_select.hpp"
 #include "granite/models/qwen4exp/kernels/shared_expert.hpp"
+#include "granite/models/qwen4exp/kernels/w4_experts.hpp"
 #include "granite/models/qwen4exp/kernels/window_inputs.hpp"
 #include "granite/platform/memory.hpp"
 
@@ -198,7 +200,7 @@ void lay(Bufs& b, Carve& c, const Geometry& g, const Dims& d, bool basin) {
     b.ids = c.take<int32_t>(R * (uint64_t) g.n_used);
     b.plan = c.take<int32_t>((uint64_t) PlanLayout{kPlanEntries}.words());
     b.res = c.take<int32_t>((uint64_t) g.n_expert);
-    b.ex_scr = c.take<uint8_t>(qk::gsq_moe_scratch_bytes(kPlanEntries, g.n_ff));
+    b.ex_scr = c.take<uint8_t>(std::max(qk::gsq_moe_scratch_bytes(kPlanEntries, g.n_ff), qk::w4::row_bytes(kPlanEntries, g.n_ff)));
     b.ple_rows = c.take<float>(R * N);
     b.ple_val = c.take<float>(R * N);
     b.ple_key = c.take<float>(R * HN);
@@ -276,7 +278,8 @@ public:
         }
         for (int l = 0; l < g.n_layers; ++l) {
             const auto& layout = m_.layer(l).layout;
-            if (!qk::gsq_supported(layout.gu_type, layout.d_type, g.n_ff)) {
+            if (!(m_.pack().int4 ? qk::w4::supported(layout.gu_type, layout.d_type, g.n_ff)
+                                 : qk::gsq_supported(layout.gu_type, layout.d_type, g.n_ff))) {
                 err = "unsupported grouped expert layout at layer " + std::to_string(l);
                 return false;
             }
@@ -1122,8 +1125,13 @@ private:
         pa.capx = kPlanEntries;
         qk::native_router_plan(b.rlog, b.ids, b.w, T, g.n_expert, g.n_used, g.norm_topk, pa, s);
         const PlanLayout pl{kPlanEntries};
-        qk::gsq_moe(w.layout, (const unsigned long long*) (b.plan + pl.ptr()), b.plan + pl.start(), b.plan, b.plan + pl.dst(),
-                    b.plan + pl.tok(), kPlanEntries, b.xq, b.ex_scr, b.parts, s);
+        const auto* blobs = (const unsigned long long*) (b.plan + pl.ptr());
+        if (m_.pack().int4)
+            qk::w4::window(w.layout, blobs, b.plan + pl.start(), b.plan, b.plan + pl.dst(), b.plan + pl.tok(), T * g.n_used, b.xq,
+                           b.ex_scr, b.parts, s);
+        else
+            qk::gsq_moe(w.layout, blobs, b.plan + pl.start(), b.plan, b.plan + pl.dst(), b.plan + pl.tok(), kPlanEntries, b.xq,
+                        b.ex_scr, b.parts, s);
         // the sum goes to the other card from the combine itself, unless no read folds it next
         const bool whole = l + 1 == g.ple_layer || (l + 1 == g.n_layers && !head);
         join(k);

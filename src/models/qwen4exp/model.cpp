@@ -11,6 +11,8 @@
 #include "granite/core/on_device.hpp"
 #include "granite/log.hpp"
 #include "granite/models/qwen4exp/kernels/dense_w8a8.hpp"
+#include "granite/models/qwen4exp/kernels/gsq_moe.hpp"
+#include "granite/models/qwen4exp/kernels/w4_experts.hpp"
 #include "granite/platform/file.hpp"
 
 #include <cuda_runtime.h>
@@ -532,6 +534,22 @@ model::Result QwenModel::place_i8(int file, core::LoadPlan& reads, uint64_t (&on
     return {};
 }
 
+kernels::ExpertBlob QwenModel::blob_of(const ExpertLayer& e, int64_t n_ff) const {
+    return pack_.int4 ? qk::w4::layout(n_ff) : qk::gsq_layout(e.gu_type, e.d_type, n_ff);
+}
+
+bool QwenModel::tile_experts(std::string& err) {
+    for (int c = 0; pack_.int4 && c < cards_; ++c) {
+        const core::OnDevice on(card_dev_[c]);
+        for (const LayerWeights& w : layers_[c]) qk::w4::tile(w.layout, const_cast<uint8_t*>(w.experts), pack_.geo.n_expert, nullptr);
+        if (cudaDeviceSynchronize() != cudaSuccess) {
+            err = "cannot put the experts in tiles on CUDA" + std::to_string(card_dev_[c]);
+            return false;
+        }
+    }
+    return true;
+}
+
 model::Result QwenModel::place_experts(int file, core::LoadPlan& reads, uint64_t (&on_card)[2]) {
     const Geometry& g = pack_.geo;
     const core::ModelFile::Section* s = pack_.file.find("experts");
@@ -552,9 +570,10 @@ model::Result QwenModel::place_experts(int file, core::LoadPlan& reads, uint64_t
             const ExpertLayer& e = pack_.experts[(size_t) l];
             layers_[0][(size_t) l].experts = base + (e.offset - s->offset);
             auto& layout = layers_[0][(size_t) l].layout;
-            layout = qk::gsq_layout(e.gu_type, e.d_type, g.n_ff);
+            layout = blob_of(e, g.n_ff);
             if (layout.bytes != e.blob_bytes) return fail("expert blob size disagrees with the native layout");
         }
+        reads.after_reads([this](std::string& err) { return tile_experts(err); });
         return {};
     }
     // card c reads its gate and up rows straight from the file; the down rows hold both cards' columns side by side, so
@@ -586,7 +605,7 @@ model::Result QwenModel::place_experts(int file, core::LoadPlan& reads, uint64_t
             const bk::ExpertHalfRows hr = bk::expert_half_rows(L, c, H.n_ff);
             LayerWeights& w = layers_[c][(size_t) l];
             w.experts = base + at;
-            w.layout = qk::gsq_layout(el.gu_type, el.d_type, card_geo_.n_ff);
+            w.layout = blob_of(el, card_geo_.n_ff);
             if (w.layout.bytes != H.bytes) return fail("layer " + std::to_string(l) + "'s expert halves disagree with the kernels' layout");
             for (int e = 0; e < ne; ++e) {
                 const uint64_t blob = el.offset + (uint64_t) e * el.blob_bytes;
@@ -613,7 +632,7 @@ model::Result QwenModel::place_experts(int file, core::LoadPlan& reads, uint64_t
         std::vector<bk::DownHalves::Dest> dest[2];
         for (int c = 0; c < 2; ++c)
             for (const LayerWeights& w : layers_[c]) dest[c].push_back({card_dev_[c], const_cast<uint8_t*>(w.experts), w.layout.bytes});
-        return down_halves_.place(dest, device_, err);
+        return down_halves_.place(dest, device_, err) && tile_experts(err);
     });
     return {};
 }

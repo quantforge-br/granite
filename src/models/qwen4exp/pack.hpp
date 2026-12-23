@@ -64,7 +64,7 @@ struct GgufTensor {
 };
 
 /// A layer's experts: n_expert blobs of `blob_bytes` from `offset` (absolute), each its gate rows, its up rows and its
-/// down rows, in the layer's gate/up and down IQ types (kernels/gsq_moe.hpp).
+/// down rows, in the layer's gate/up and down ggml types.
 struct ExpertLayer {
     int gu_type = 0, d_type = 0;
     uint64_t offset = 0, blob_bytes = 0;
@@ -112,6 +112,7 @@ struct Pack {
     GgufTensor token_embd;                      ///< Q8_0 [n_vocab][n_embd]
     GgufTensor ple_table;                       ///< IQ4_NL or Q8_0 [rows][ple_dim]
     std::vector<ExpertLayer> experts;           ///< per layer
+    bool int4 = false;                          ///< Q4_0 experts (kernels/w4_experts.hpp), else IQ ones (kernels/gsq_moe.hpp)
     Dflash2Meta dflash2;
     std::vector<ResidualEdit> edits;            ///< by layer, ascending; none without a residual_edit section
 

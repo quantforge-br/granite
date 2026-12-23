@@ -48,7 +48,7 @@ public:
         std::string err;
         const bool opened = !o.model.empty() && open_pack(o.model, p, err);
         const bool present = opened && p.dflash2.present;
-        if (opened && !p.experts.empty()) o.community_quant = "GSQ-RCO-IQ3_S";   // the IQ pairs read_experts accepts
+        if (opened) o.community_quant = p.int4 ? "INT4" : "GSQ-RCO-IQ3_S";
         if (!o.spec_given) o.spec = present ? kDfBlock : 0;
         if (o.spec >= 2 && !present) {
             granite::log::warn("granite qwen4exp", "--spec %d off: the pack has no DFlash 2 drafter", o.spec);

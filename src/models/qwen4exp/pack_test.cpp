@@ -71,6 +71,7 @@ int main(int argc, char** argv) {
         const ExpertLayer& e = p.experts[(size_t) l];
         const auto bytes = [](int t) -> uint64_t {
             switch (t) {
+                case 2: return 144;
                 case 16: return 66;
                 case 17: return 74;
                 case 18: return 98;
@@ -81,6 +82,7 @@ int main(int argc, char** argv) {
             }
         };
         CHECK(bytes(e.gu_type) && bytes(e.d_type));
+        CHECK(p.int4 == (e.gu_type == 2) && p.int4 == (e.d_type == 2));
         CHECK(e.blob_bytes == (uint64_t) N * g.n_ff / 256 * (2 * bytes(e.gu_type) + bytes(e.d_type)));
         CHECK(e.offset + e.blob_bytes * (uint64_t) g.n_expert <= file_bytes);
         if (l > 0) CHECK(e.offset >= p.experts[(size_t) l - 1].offset + p.experts[(size_t) l - 1].blob_bytes * g.n_expert);

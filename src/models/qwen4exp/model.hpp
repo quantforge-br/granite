@@ -12,8 +12,8 @@
 #include "granite/core/card_pair.hpp"
 #include "granite/core/weights.hpp"
 #include "granite/kernels/expert_halves.hpp"
-#include "granite/models/qwen4exp/kernels/gsq_moe.hpp"
 #include "granite/model/adapter.hpp"
+#include "granite/models/qwen4exp/kernels/expert_blob.hpp"
 #include "granite/models/qwen4exp/kernels/ple_dev.hpp"
 #include "models/qwen4exp/dflash2.hpp"
 #include "models/qwen4exp/ngram.hpp"
@@ -146,6 +146,10 @@ private:
     model::Result place_head(int dev, int file, core::LoadPlan& reads, int first, int rows, HeadDev& out, uint64_t& on_card);
     model::Result place_card(int card, int file, core::LoadPlan& reads, const std::set<std::string>& skip, uint64_t& on_card);
     model::Result place_i8(int file, core::LoadPlan& reads, uint64_t (&on_card)[2]);
+    /// Layer `e`'s blobs for a card that holds n_ff rows of them, as the kernels of the pack's format lay them out.
+    kernels::ExpertBlob blob_of(const ExpertLayer& e, int64_t n_ff) const;
+    /// Int4 experts take the order their kernels read, on every card, once they have landed.
+    bool tile_experts(std::string& err);
     model::Result place_experts(int file, core::LoadPlan& reads, uint64_t (&on_card)[2]);
     /// Resolves card `card`'s pointers into the pool and the E4M3 section once they are allocated (their bytes land with
     /// the plan), and lays out its copies of the GDN rows the pool holds whole.
