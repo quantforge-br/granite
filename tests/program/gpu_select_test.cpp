@@ -184,42 +184,6 @@ int main() {
         CHECK(visible_gpus(known).empty() && known);
     }
     CHECK_STR(gpu_identity(3), "0,1,2");
-    // Expert placement over several tiers: equal cards alternate; bandwidth sets the share of the hot experts; a
-    // smaller card closes first and the others take the rest; a single tier takes the ranking in order.
-    {
-        const std::vector<uint64_t> eq(8, 10);
-        auto owners = [](const std::vector<int>& o) {
-            std::string s;
-            for (int x : o) s += x < 0 ? std::string("-") : std::to_string(x);
-            return s;
-        };
-        CHECK_STR(owners(spread_experts(eq, {{40, 448}, {40, 448}})), "01010101");
-        CHECK_STR(owners(spread_experts(eq, {{80, 1792}, {80, 896}})), "01001001");
-        CHECK_STR(owners(spread_experts(eq, {{20, 1792}, {100, 448}})), "01011111");
-        CHECK_STR(owners(spread_experts(eq, {{30, 448}})), "000-----");
-        CHECK_STR(owners(spread_experts(eq, {{0, 448}, {30, 448}})), "111-----");
-        // three and four tiers of mixed sizes and bandwidths: every expert placed while room lasts, none twice
-        const std::vector<uint64_t> mixed = {12, 12, 12, 8, 8, 8, 8, 8, 8, 8, 8, 8};
-        const std::vector<int> o3 = spread_experts(mixed, {{30, 1792}, {20, 896}, {60, 448}});
-        CHECK_STR(owners(o3), "012001222222");
-        const std::vector<int> o4 = spread_experts(mixed, {{16, 448}, {16, 448}, {16, 448}, {200, 1792}});
-        CHECK_STR(owners(o4), "012333333333");
-        CHECK_STR(owners(spread_experts(eq, {{0, 1}, {0, 1}, {0, 1}})), "--------");
-        // the tiers that hold something: none when no expert is outside the main card or no tier has room, and a tier
-        // without room is left out beside tiers that have it
-        auto holding = [](const std::vector<size_t>& v) {
-            std::string s;
-            for (size_t x : v) s += std::to_string(x);
-            return s.empty() ? std::string("-") : s;
-        };
-        CHECK_STR(holding(tiers_holding({}, {{40, 448}})), "-");
-        CHECK_STR(holding(tiers_holding({}, {{40, 448}, {40, 448}, {40, 448}})), "-");
-        CHECK_STR(holding(tiers_holding(eq, {{5, 448}})), "-");
-        CHECK_STR(holding(tiers_holding(eq, {{40, 448}})), "0");
-        CHECK_STR(holding(tiers_holding(eq, {{40, 448}, {0, 448}, {40, 448}})), "02");
-        CHECK_STR(holding(tiers_holding(eq, {{0, 448}, {0, 448}})), "-");
-        CHECK_STR(holding(tiers_holding(eq, {{10, 448}, {40, 448}})), "01");
-    }
     if (g_fail) { std::printf("gpu_select_test: %d failures\n", g_fail); return 1; }
     std::printf("gpu_select_test: ok\n");
     return 0;

@@ -237,44 +237,6 @@ std::vector<GpuRole> choose_roles(const RoleInputs& in) {
     return r;
 }
 
-std::vector<int> spread_experts(const std::vector<uint64_t>& bytes, const std::vector<TierRoom>& tiers) {
-    std::vector<int> owner(bytes.size(), -1);
-    const size_t n = tiers.size();
-    std::vector<uint64_t> used(n, 0);
-    std::vector<int64_t> taken(n, 0);
-    std::vector<bool> open(n, true);
-    for (size_t i = 0; i < bytes.size(); ++i) {
-        // the least loaded open tier takes it; one it no longer fits closes, and the next is asked
-        for (;;) {
-            int best = -1;
-            double best_load = 0;
-            for (size_t t = 0; t < n; ++t) {
-                if (!open[t]) continue;
-                const double load = (double) taken[t] / (tiers[t].gbps > 0 ? tiers[t].gbps : 1.0);
-                if (best < 0 || load < best_load) { best = (int) t; best_load = load; }
-            }
-            if (best < 0) return owner;
-            const size_t b = (size_t) best;
-            if (used[b] + bytes[i] > tiers[b].bytes) { open[b] = false; continue; }
-            owner[i] = best;
-            used[b] += bytes[i];
-            ++taken[b];
-            break;
-        }
-    }
-    return owner;
-}
-
-std::vector<size_t> tiers_holding(const std::vector<uint64_t>& bytes, const std::vector<TierRoom>& tiers) {
-    std::vector<bool> holds(tiers.size(), false);
-    for (int t : spread_experts(bytes, tiers))
-        if (t >= 0) holds[(size_t) t] = true;
-    std::vector<size_t> out;
-    for (size_t t = 0; t < tiers.size(); ++t)
-        if (holds[t]) out.push_back(t);
-    return out;
-}
-
 std::vector<GpuCard> visible_gpus(bool& known) {
     const NvmlCards nv = read_nvml();
     const char* env = std::getenv("CUDA_VISIBLE_DEVICES");
