@@ -87,6 +87,7 @@ jobs:
           -DCMAKE_BUILD_TYPE=Release
           -DWERROR=ON
           -DBUILD_TESTING=ON
+          -DGRANITE_MODELS=all
           -DCMAKE_CUDA_ARCHITECTURES=86
           -DCMAKE_C_COMPILER_LAUNCHER=ccache
           -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
