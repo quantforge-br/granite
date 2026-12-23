@@ -10,7 +10,7 @@ import subprocess
 import threading
 import time
 from pathlib import Path
-from typing import Iterator
+from typing import Callable, Iterator
 
 from serve import canary
 from serve.engine.errors import EngineDied, EngineError, EngineSilent, EngineStartError, EngineStarting, EngineStuck, GpuBusy, ModelBusy, WakeBlocked
@@ -1274,6 +1274,27 @@ class Service:
                     s["phase"] = "tool call complete"
                 s["tail"] = ((s.get("tail") or "") + (ev.text or ""))[-600:]
 
+    @contextlib.contextmanager
+    def _queued(self, entry: dict | None) -> Iterator[Callable[[], None]]:
+        """Counts a request as queued, and lists `entry` in `waiting`, until leave() or the block's end."""
+        inside = True
+
+        def leave() -> None:
+            nonlocal inside
+            with self.status_lock:
+                if inside:
+                    inside = False
+                    self.status["queued"] -= 1
+                    self.waiting.pop(id(entry), None)
+        with self.status_lock:
+            self.status["queued"] += 1
+            if entry is not None:
+                self.waiting[id(entry)] = entry
+        try:
+            yield leave
+        finally:
+            leave()
+
     def _slot_of(self, st) -> int | None:
         """The slot a running request holds, as the slot table shows it (the lowest free one, kept to its end).
         Call with status_lock held."""
@@ -1398,35 +1419,17 @@ class Service:
         par = bool(getattr(self.engine, "batch", 0))
         st = {} if par else self.status
         rate = collections.deque(maxlen=RATE_SAMPLES) if par else self.rate
-        wait_key = object()                             # this request's entry in self.waiting
-        with self.status_lock:
-            self.status["queued"] += 1
-            if not par:
-                self.waiting[id(wait_key)] = {"api": "anthropic" if path == "/v1/messages" else "openai",
-                                              "model": getattr(self.request_ctx, "model", None) or self.model,
-                                              "prompt_tokens": len(ids), "started": time.time()}
+        waits = None if par else {"api": "anthropic" if path == "/v1/messages" else "openai",
+                                  "model": getattr(self.request_ctx, "model", None) or self.model,
+                                  "prompt_tokens": len(ids), "started": time.time()}
         try:
-            try:
-                open_gate = yield from self._vram_gate(cancel)   # a queued VRAM resize goes first
-            except BaseException:                        # the consumer closed us at a ping: no longer queued
-                with self.status_lock:
-                    self.status["queued"] -= 1
-                    self.waiting.pop(id(wait_key), None)
-                raise
-            if not open_gate:                            # cancelled while queued
-                with self.status_lock:
-                    self.status["queued"] -= 1
-                    self.waiting.pop(id(wait_key), None)
-                yield "done", {"finish": "cancel", "completion_tokens": 0, "reused": 0, "timings": None,
-                               "reasoning_tokens": 0}
-                return
-            # batch slots run requests concurrently, so no fifo
-            turn = contextlib.ExitStack()
-            if not getattr(self.engine, "batch", 0):
-                # A request waiting for the single turn sends a keep-alive now and then, so a client with a stream idle
-                # timeout does not abort a healthy queued request; one that left while queued gives its place up.
-                got = False
-                try:
+            turn = contextlib.ExitStack()               # holds the fifo; batch slots run requests concurrently, so none
+            with self._queued(waits) as leave:
+                got = yield from self._vram_gate(cancel)     # a queued VRAM resize goes first
+                if got and not getattr(self.engine, "batch", 0):
+                    # A request waiting for the single turn sends a keep-alive now and then, so a client with a stream idle
+                    # timeout does not abort a healthy queued request; one that left while queued gives its place up.
+                    got = False
                     while not got:
                         got = self.fifo.acquire(timeout=QUEUE_BEAT_S)
                         if got:
@@ -1435,23 +1438,12 @@ class Service:
                             break
                         else:
                             yield "ping", None
-                except BaseException:                    # the consumer closed us at a ping: no longer queued
-                    with self.status_lock:
-                        self.status["queued"] -= 1
-                        self.waiting.pop(id(wait_key), None)
-                    raise
                 if not got:                              # cancelled while queued
-                    with self.status_lock:
-                        self.status["queued"] -= 1
-                        self.waiting.pop(id(wait_key), None)
-                    yield "done", {"finish": "cancel", "completion_tokens": 0, "reused": 0, "timings": None,
-                                   "reasoning_tokens": 0}
+                    leave()                              # first: the consumer may hold the event for long
+                    yield "done", cancelled_in_queue()
                     return
             with turn:
                 try:
-                    with self.status_lock:
-                        self.status["queued"] -= 1
-                        self.waiting.pop(id(wait_key), None)
                     # restart a dead or unloaded engine; parallel requests serialize this start on the fifo
                     with (self.fifo if par else contextlib.nullcontext()):
                         self.ensure_loaded()
@@ -1818,6 +1810,11 @@ class Service:
         if stops is not None and stops.hit is not None:
             done["stop_sequence"] = stops.hit
         yield "done", done
+
+
+def cancelled_in_queue() -> dict:
+    """The `done` of a request cancelled before it got its turn."""
+    return {"finish": "cancel", "completion_tokens": 0, "reused": 0, "timings": None, "reasoning_tokens": 0}
 
 
 def prompt_tokens_seen(prompt_tokens: int, last: dict) -> int:

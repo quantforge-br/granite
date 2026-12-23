@@ -62,9 +62,45 @@ class QueueKeepAlive(unittest.TestCase):
         svc.fifo.acquire()
         gen = run(svc, tok)
         next(gen)
+        self.assertEqual(len(svc.waiting), 1)
         gen.close()
-        self.assertEqual(svc.status["queued"], 0)
+        self.assertEqual((svc.status["queued"], svc.waiting), (0, {}))
         svc.fifo.release()
+
+    def test_a_request_closed_behind_a_queued_resize_is_no_longer_queued(self):
+        svc, tok = service("ok")
+        svc.vram_queued = {"reserve_mib": 1024}
+        gen = run(svc, tok)
+        self.assertEqual(next(gen)[0], "ping")
+        self.assertEqual((svc.status["queued"], len(svc.waiting)), (1, 1))
+        gen.close()
+        self.assertEqual((svc.status["queued"], svc.waiting), (0, {}))
+        self.assertTrue(svc.fifo.acquire(blocking=False), "the turn is free")
+
+    def test_a_cancelled_request_has_left_the_queue_when_its_done_arrives(self):
+        for behind in ("resize", "turn"):
+            with self.subTest(behind=behind):
+                svc, tok = service("ok")
+                cancel = threading.Event()
+                if behind == "resize":
+                    svc.vram_queued = {"reserve_mib": 1024}
+                else:
+                    svc.fifo.acquire()
+                gen = run(svc, tok, cancel)
+                self.assertEqual(next(gen)[0], "ping")
+                cancel.set()
+                kind, done = next(gen)                   # the consumer holds the event: the generator is suspended here
+                self.assertEqual((kind, done["finish"], done["completion_tokens"]), ("done", "cancel", 0))
+                self.assertEqual((svc.status["queued"], svc.waiting), (0, {}))
+                gen.close()
+                self.assertEqual(svc.status["queued"], 0)
+
+    def test_a_request_has_left_the_queue_when_the_engine_loads(self):
+        svc, tok = service("</think>\n\nok")
+        seen = []
+        svc.ensure_loaded = lambda: seen.append((svc.status["queued"], len(svc.waiting)))
+        self.assertEqual([k for k, _ in run(svc, tok)][-1], "done")
+        self.assertEqual(seen, [(0, 0)])
 
 
 class HeldArgumentKeepAlive(unittest.TestCase):
