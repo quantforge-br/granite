@@ -7,6 +7,7 @@ Granite is a local inference engine forked from Basalt. Specialize inference for
 Maintain these models:
 
 - **Qwen4-35B-A3B GSQ-RCO IQ3_S** (`qwen4exp`). Both the base and Uncensored profiles use this quantization. The [hybrid pack](docs/models/qwen4exp.md#gsq-rco-iq3_s) pairs mixed IQ expert weights with a Q8_0 n-gram table.
+- **Qwen4-35B-A3B AutoRound W4G32** (`qwen4exp`). The [pack](docs/models/qwen4exp.md#autoround-w4g32) is the hybrid pack with the checkpoint's int4 experts, codes and scales unchanged, in groups of 32.
 - **NemoChonk Nano 95B A7B** (`mistral5`), the Mistral 5 pack with its routed experts in tensor parallel.
 - **Muse Glimmer 1.5 30B INT4** (`muse_glimmer`). The pack keeps the release's 4-bit weights bit for bit, in groups of 256, and the engine runs the trained arithmetic: int8 activations per token (a card rounds its half of a row the cards split by that half's own largest value) and a 4-bit KV cache on the global layers.
 - **Muse Glimmer 1.5 30B GSQ-RCO IQ3_S** (`muse_glimmer`). The [pack](docs/models/muse_glimmer.md#gsq-rco-iq3_s) keeps ISTA-DASLab's GGUF blocks bit for bit, a type a tensor, with int8 activations in two scale levels and an int8 KV cache on the global layers.

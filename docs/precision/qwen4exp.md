@@ -1,4 +1,4 @@
-# Qwen4-35B-A3B GSQ-RCO
+# Qwen4-35B-A3B
 
 The [hybrid pack](../models/qwen4exp.md#gsq-rco-iq3_s) preserves every gate, up and down quantization block
 of the 40 target layers, 256 experts each. Gate and up use the same format in a layer, one of IQ1_M, IQ2_XXS,
@@ -36,6 +36,30 @@ dequantization over partial and full tiles, and checks exact agreement across th
 between a row's copied activation blocks and the pairs rounded one by one. Run `qwen4exp_pack_test PACK` on the
 converted file. The short-row kernel and the original warp kernel also agreed on all 768 greedy IDs from
 `tools/greedy_identity.py` with 256 tokens per fixture, TP2, int8 KV and DFlash 2 at window 8.
+
+## Int4 experts in groups of 32
+
+The [AutoRound W4G32 pack](../models/qwen4exp.md#autoround-w4g32) holds the checkpoint's codes and scales unchanged and
+shares every other section with the GSQ-RCO pack, so the two compare experts and nothing else. Both scored the same 96
+windows (512 tokens of prompt, then 512 scored) on two cards with drafting off, 49,152 predictions. A negative change
+means a lower loss for W4G32.
+
+| Corpus | Predictions | Perplexity, IQ3_S | W4G32 | Log perplexity ratio × 100 | 95% interval |
+|---|---:|---:|---:|---:|---:|
+| English | 12,288 | 2.467 | 2.424 | −1.765 | −2.591 to −0.932 |
+| Brazilian Portuguese | 12,288 | 5.023 | 4.951 | −1.444 | −2.640 to −0.256 |
+| Go | 12,288 | 1.791 | 1.781 | −0.533 | −2.084 to +0.691 |
+| Python | 12,288 | 2.039 | 2.036 | −0.137 | −0.987 to +0.773 |
+| All | 49,152 | 2.593 | 2.568 | −0.970 | −1.541 to −0.424 |
+
+The gain is clear in prose and within noise in code. It says nothing about BF16 fidelity: neither pack was compared with
+the release. A 500,000-token prompt with four facts at 3%, 35%, 68% and 96% of its depth gave all four back.
+
+`qwen4exp_w4_experts_parity` compares the kernels at both widths with a CPU reference in double precision, within the
+bound of their own rounding, and checks exact agreement for any number of entries beside a row, any number of groups, a
+replayed CUDA graph and any neighbours in a prompt chunk. Its `--bench` times them. Compute Sanitizer reported no errors
+in memcheck, initcheck, synccheck or racecheck. Greedy output with `--spec 8` matched `--spec 0` token for token on one
+card and on two.
 
 ## Exact sparse selection
 

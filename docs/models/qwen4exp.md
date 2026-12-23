@@ -2,34 +2,26 @@
 
 Qwen's Qwen4-35B-A3B (architecture id `qwen4exp`), built with `-DGRANITE_MODELS=qwen4exp` or `all`
 ([building](../building.md#models-in-the-build)). One card or two in tensor parallel, the pack's DFlash 2 drafter on the
-first card, the prompt read in chunks of 2,048 rows. The engine runs the [GSQ-RCO IQ3_S](#gsq-rco-iq3_s) hybrid pack,
-built from the Basalt file below; a pack whose routed experts are in another format stops the start. What granite
-supports: [models](index.md).
+first card, the prompt read in chunks of 2,048 rows. Two packs run: [GSQ-RCO IQ3_S](#gsq-rco-iq3_s) and
+[AutoRound W4G32](#autoround-w4g32), which differ in the routed experts alone. Experts in another format, or int4 in
+some layers and not in others, stop the start. What granite supports: [models](index.md).
 
 ## Pack
 
-One file, `Qwen4-35B-A3B-NVFP4.granite` (34.4 GB), Basalt's `Qwen4-35B-A3B-NVFP4.basalt` from
-[jesdga/Qwen4-35B-A3B-Basalt](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt) with its container renamed:
-`tools/migrations/pack_to_granite.py OLD.basalt NEW.granite` copies every section byte for byte. Its sections:
+Both packs start from Basalt's `Qwen4-35B-A3B-NVFP4.basalt`
+([jesdga/Qwen4-35B-A3B-Basalt](https://huggingface.co/jesdga/Qwen4-35B-A3B-Basalt)), whose own NVFP4 experts the engine
+does not run. Sections:
 
 | Section | GiB | Form |
 | --- | ---: | --- |
-| `experts` | 16.9 | routed experts, NVFP4 or Q4_0 (all three projections one format), 256 a layer |
-| `gguf` | 11.2 | the n-gram table (IQ4_NL, 160 M rows) and the Q8_0 token embedding |
+| `experts` | 12.2 or 16.9 | routed experts, 256 a layer: mixed IQ types, or int4 in groups of 32 |
+| `gguf` | 20.8 | the Q8_0 n-gram table (160 M rows) and the Q8_0 token embedding |
 | `dense_i8` | 1.3 | attention, delta-net, shared-expert and indexer projections, int8 rows with FP32 row scales |
 | `head_i8` | 0.5 | output head, int8 rows |
 | `hc_fp8` | 0.3 | hyper-connection low-rank matrices, E4M3 with BF16 row scales |
 | `dense` | 0.1 | norms, gates, router and small matrices, BF16 and F32 |
 | `dflash2`, `mtp/*` | 0.8 | the DFlash 2 drafter ([drafting](#drafting)) and the MTP drafter (not run) |
 | `vision/*` | 0.9 | vision encoder (Qwen3-VL tower and merger) for the engine or the sidecar |
-
-`tools/convert/gptq_pack.py --pack IN.granite --checkpoint DIR --out OUT.granite` writes the pack again with the routed
-experts and the output head of a GPTQ checkpoint (int4, symmetric, group 32, no act-order): the experts as Q4_0, each
-group's codes and fp16 scale moved into a block unchanged, at NVFP4's size; the head as `head_i4` (0.27 GiB) in place of
-`head_i8`, the same codes and scales with its rows in blocks of 32. Both are the checkpoint's values exactly. Every
-other section is copied byte for byte. Written from the AutoRound checkpoint `Qwen4-35B-A3B-AutoRound-W4G32-SM86-Fast`
-and compared with that checkpoint served by vLLM, the NVFP4 experts read Danish prose about 1.9% worse in perplexity,
-the GPTQ pack within noise in English, Danish and code.
 
 ### GSQ-RCO IQ3_S
 
@@ -64,6 +56,30 @@ The decode kernels are the model's own (`src/models/qwen4exp/kernels/gsq_moe_*.c
 IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS or IQ3_S, down rows in IQ2_S, IQ3_XXS or IQ3_S, at widths 256 and 512.
 Each warp computes four down rows, eight lanes each.
 
+### AutoRound W4G32
+
+The GSQ-RCO pack with its routed experts replaced by those of
+[quant-mind/Qwen4-35B-A3B-AutoRound-W4G32](https://huggingface.co/quant-mind/Qwen4-35B-A3B-AutoRound-W4G32): int4,
+symmetric, an fp16 scale of either sign for every 32 inputs. The repository holds experts only, so the rest of the pack
+is the GSQ-RCO pack's, byte for byte. Its MTP experts are left out.
+
+```sh
+python3 tools/convert/gptq_pack.py --pack gsq.granite --checkpoint Qwen4-35B-A3B-AutoRound-W4G32/experts \
+    --name Qwen4-35B-A3B-AutoRound-W4G32 --out w4g32.granite
+python3 tools/model_file.py verify w4g32.granite
+```
+
+Allow 41.6 GiB of disk. Codes and scales move into Q4_0 blocks unchanged, so nothing is rounded. The converter reads
+GPTQ's own packing and AutoRound's `auto_round:auto_gptq`, without act-order. A checkpoint that also quantizes
+`lm_head` gives the pack a `head_i4` section (0.27 GiB) in place of `head_i8`; one with part of a head is refused.
+
+At load each card arranges its rows in place in tiles of 16 rows by 64 inputs, 576 bytes, scales beside codes. The
+kernels (`src/models/qwen4exp/kernels/w4_experts*.cu`) take int8 products of those tiles on the tensor cores. A decode
+window makes two launches: gate and up with the activation between them, then down. A prompt chunk sorts its (row,
+expert) pairs by expert, runs the same two products over blocks of them and adds each row's parts in one order, so a
+row's bits do not depend on its neighbours. Quality and speed against the GSQ-RCO pack:
+[precision](../precision/qwen4exp.md#int4-experts-in-groups-of-32) and [speed](#speed).
+
 ### Residual edits
 
 `tools/convert/residual_edit.py --pack IN.granite --edit EDIT.safetensors --out OUT.granite` adds a residual edit: a
@@ -88,15 +104,13 @@ shared expert; vocabulary 248,320.
 
 ## Memory
 
-The following sizes refer to the NVFP4 and GPTQ packs. For the mixed IQ pack, see
-[GSQ-RCO IQ3_S](#gsq-rco-iq3_s).
-
-The weights take 19.4 GiB of the card. The n-gram table stays in RAM (10.7 GiB, page-locked), read by the card through
-its mapping, 16 rows a token. `--max-context` defaults to 8,192. With the int4 head an RTX 3090 that drives no
-display holds 262,144 tokens with `--spec 0`, and one that drives a desktop 253,952. With `head_i8`
-(0.2 GiB more) the full context needs 70 MiB more than an RTX 3090 leaves. The drafter takes 0.5 GiB of weights and its
-session's rings and scratch on the first card. The loader sizes the [prompt path](#prompts) for the number of
-cards, context and drafter and reports the reservation separately for each device.
+With AutoRound W4G32 the weights take 20.1 GiB of a single card, drafter included, and the whole n-gram table stays in
+RAM (20.3 GiB, page-locked), read by the card through its mapping, 16 rows a token. On two cards they take 11.0 and
+10.3 GiB. There a 524,288-token context leaves room for 6.0 GiB of the table on each card and 8.3 GiB stay in RAM; the
+GSQ-RCO pack, 2.3 GiB smaller a card, places 8.5 GiB on each and 3.3 GiB in RAM. `--max-context` defaults to 8,192. The
+drafter takes 0.5 GiB of weights and its session's rings and scratch on the first card. The loader sizes the
+[prompt path](#prompts) for the number of cards, context and drafter and reports the reservation separately for each
+device.
 
 ## Sparse KV offload
 
@@ -158,7 +172,7 @@ hyper-connection reads keep the decode arithmetic (the encode bit for bit, the l
 from the exact E4M3 values); the dense int8-row matrices run on the int8 tensor cores against int8 activations a row,
 the BF16 matrices (router, indexer, n-gram value and key) as two BF16 terms of each FP32 activation; the Gated DeltaNet
 takes its 16-row chunks on the tensor cores; the routed experts run on the model's int8 tensor-core products
-(`gsq_prompt`) over the chunk's (row, expert) pairs sorted by expert, each row rounded once to q8_1 blocks that its
+(`gsq_prompt`, `w4_experts_prompt`) over the chunk's (row, expert) pairs sorted by expert, each row rounded once to q8_1 blocks that its
 pairs copy, on a grid of only the tiles that hold pairs; the indexer's block scores run on the BF16 tensor cores
 (queries and keys rounded to BF16, so a near-tie can select differently); the top-k and the indexer append are the
 decode kernels over the chunk's queries; the attention takes eight adjacent rows a block over the union of their
@@ -239,9 +253,17 @@ rotary positions to the attention and sparse indexer. The n-gram history keeps p
 
 ## Speed
 
-RTX 3090s at 270 W, the pack `gptq_pack.py` writes (Q4_0 experts, int4 head), `--kv int8`, 512 greedy tokens after a
-short chat prompt: 169 tok/s decode on one card with `--spec 0` (5.9 ms a token) and 224 on two (4.5 ms). With the
-drafter in fixed windows of eight (the CLI's), 220 tok/s on one card (2.86 tokens a window: 11.9 ms to verify, 1.1 ms to
-draft) and 328 on two (3.35 tokens a window: 9.1 ms and 1.1 ms). A 6k prompt reads at about 6,000 tok/s on one card and
-9,900 on two; a 32k prompt at 9,500 on two (`--max-context 262144`). Through model-loader's proxy, the next turn of a
-32k chat answers in about 75 ms.
+`granite-bench` on two RTX 3090s at 270 W each, `--kv int8`, seed 42, each figure the mean of two processes in ABBA order:
+
+| | GSQ-RCO IQ3_S | AutoRound W4G32 |
+| --- | ---: | ---: |
+| 16k prompt, `--spec 8` (tok/s) | 11,394 | 12,886 |
+| 64k prompt, `--spec 8` (tok/s) | 11,227 | 12,678 |
+| Decode, `--spec 0`: conversation, structured, prose (tok/s) | 242, 417, 229 | 243, 416, 238 |
+| Decode, `--spec 8`: conversation, structured, prose (tok/s) | 425, 883, 335 | 400, 878, 337 |
+| Window at `--spec 8`: conversation, structured, prose (ms) | 6.91, 8.51, 6.45 | 6.49, 8.16, 6.15 |
+| Tokens a window at `--spec 8` | 2.95, 7.52, 2.16 | 2.60, 7.17, 2.08 |
+
+A window is 4% to 6% shorter with W4G32 and a prompt reads 13% faster. The packs write different texts, and on these
+three W4G32's drafts were accepted less often, which takes the shorter window back in the conversation. With W4G32 a cold
+prompt of 500,000 tokens reads at 10,700 tok/s with `--max-context 524288`.

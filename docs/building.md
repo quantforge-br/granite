@@ -7,8 +7,8 @@ The build commands are in the [README](../README.md). Requirements: [platforms](
 - `src/`, `include/`: the engine (`granite`, `granite-bench`, `granite-probe`, `granite-vision`).
 - `serve/`: the Python server with the OpenAI and Anthropic API and the stats page.
 - `tools/`: the converters (`tools/convert/convert.py` builds the Inkling 2 Mini and Muse Glimmer packs from their
-  releases; `gsq_pack.py` builds the Qwen4 GSQ-RCO IQ3_S hybrid pack, `gptq_pack.py` swaps a Qwen4 pack's experts and
-  head for a GPTQ checkpoint's, `residual_edit.py` adds a Qwen4 pack's residual edit, `mistral5_dflash2.py` writes
+  releases; `gsq_pack.py` builds the Qwen4 GSQ-RCO IQ3_S hybrid pack, `gptq_pack.py` makes the W4G32 one from it with an
+  int4 checkpoint's experts, `residual_edit.py` adds a Qwen4 pack's residual edit, `mistral5_dflash2.py` writes
   NemoChonk Nano's drafter file, `inkling2_dflash2.py` Inkling 2 Mini's DFlash 2 one), the [migrations](../tools/migrations/README.md), the `.granite` reader
   (`model_file.py`; `model_file.py verify FILE` checks every section against its SHA-256), the gate-row report and diff
   (`ppl_gate.py --report`, `--diff`) and the tokenizer.

@@ -5,13 +5,13 @@ from the file and picks the chat format, tool syntax and thinking switch. granit
 `muse_glimmer` by default and `inkling2` on request (`-DGRANITE_MODELS=all`; see
 [building](../building.md#models-in-the-build)); several packs can share one address ([router](../configuration/models.md)).
 
-Active maintenance covers `qwen4exp` (GSQ-RCO IQ3_S), `mistral5`, and `muse_glimmer` ([AGENTS.md](../../AGENTS.md)).
+Active maintenance covers `qwen4exp` (GSQ-RCO IQ3_S and AutoRound W4G32), `mistral5`, and `muse_glimmer` ([AGENTS.md](../../AGENTS.md)).
 `inkling2` remains buildable but is outside active maintenance.
 
 | | Inkling 2 Mini | Qwen4-35B-A3B | Muse Glimmer 1.5 30B | NemoChonk Nano 95B A7B |
 | --- | --- | --- | --- | --- |
 | Architecture id | `inkling2` | `qwen4exp` | `muse_glimmer` | `mistral5` |
-| Packs | `Inkling-2-Mini-NVFP4-DQ8` (`.granite` or GGUF, [guide](inkling2.md#pack)), and `GSQ-RCO IQ3_S`, its GGUF as it is ([guide](inkling2.md#gsq-rco)) | `GSQ-RCO IQ3_S` hybrid pack ([guide](qwen4exp.md#pack)) | `Muse-Glimmer-1.5-30B-INT4`, built from the release and its assistant ([guide](muse_glimmer.md#pack)), and `GSQ-RCO IQ3_S`, from its GGUF ([guide](muse_glimmer.md#gsq-rco-iq3_s)) | NemoChonk Nano `.granite` packs with IQ3_XXS routed experts and an MXFP6 trunk ([guide](mistral5.md#pack)) |
+| Packs | `Inkling-2-Mini-NVFP4-DQ8` (`.granite` or GGUF, [guide](inkling2.md#pack)), and `GSQ-RCO IQ3_S`, its GGUF as it is ([guide](inkling2.md#gsq-rco)) | `GSQ-RCO IQ3_S` hybrid pack ([guide](qwen4exp.md#gsq-rco-iq3_s)), and `AutoRound W4G32`, the same with int4 experts ([guide](qwen4exp.md#autoround-w4g32)) | `Muse-Glimmer-1.5-30B-INT4`, built from the release and its assistant ([guide](muse_glimmer.md#pack)), and `GSQ-RCO IQ3_S`, from its GGUF ([guide](muse_glimmer.md#gsq-rco-iq3_s)) | NemoChonk Nano `.granite` packs with IQ3_XXS routed experts and an MXFP6 trunk ([guide](mistral5.md#pack)) |
 | Layers, experts | 24 visited 48 times a token (core of 12 run three times; 4 full attention, 20 sliding-window); 128 per layer, top-8 | 40 (30 Gated DeltaNet, 10 sparse attention); 256 per layer, top-8, and a shared expert | 52 (13 global attention, 39 sliding-window); dense | 40 mixers (32 DeltaProduct, 8 sparse MQA attention), 28 with routed experts; 512 per layer, top-10, and a shared expert |
 | Context | default 8,192; `--max-context` up to 1,048,576 | default 8,192; up to 262,144 on one 24 GB card (`head_i4`, `--spec 0`), tested to 524,288 on two | default 8,192; up to 1,048,576 | default 8,192; up to 1,048,576 |
 | Drafting | DSpark drafter in the pack or `--drafter`, which also takes a DFlash 2 file ([guide](inkling2-drafting.md)); `--spec` default 8 | DFlash 2 drafter in the pack; `--spec` default 8 | DFlash 2 drafter in the pack (path and tree); `--spec` default 16 | External DFlash 2 drafter (`--drafter`); `--spec` default 8 with it, 0 without |
@@ -26,6 +26,6 @@ Active maintenance covers `qwen4exp` (GSQ-RCO IQ3_S), `mistral5`, and `muse_glim
 | Lossy flags | none | none | none | none |
 | Prompt skip | no | no | no | no |
 | Idle sleep, wake | yes | no (the engine refuses `SLEEP`) | no (the engine refuses `SLEEP`) | no (the engine refuses `SLEEP`) |
-| `granite-bench --quality` | yes | no BF16 base; paired teacher-forced validation against llama.cpp ([precision](../precision/qwen4exp.md)) | no BF16 base; teacher-forced against exact reference arithmetic ([precision](../precision/muse_glimmer.md#validation)) | pending a BF16 reference ([precision](../precision/mistral5.md)) |
+| `granite-bench --quality` | yes | no BF16 base; paired teacher-forced validation against llama.cpp and between the packs ([precision](../precision/qwen4exp.md)) | no BF16 base; teacher-forced against exact reference arithmetic ([precision](../precision/muse_glimmer.md#validation)) | pending a BF16 reference ([precision](../precision/mistral5.md)) |
 | Guide | [guide](inkling2.md) | [guide](qwen4exp.md) | [guide](muse_glimmer.md) | [guide](mistral5.md) |
 | Precision | [precision](../precision/inkling2.md) | [precision](../precision/qwen4exp.md) | [precision](../precision/muse_glimmer.md) | [precision](../precision/mistral5.md) |

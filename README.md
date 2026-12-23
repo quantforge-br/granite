@@ -11,7 +11,7 @@ The codebase builds four architectures (`-DGRANITE_MODELS=all`, or a semicolon l
 below). Active maintenance and tuning ([AGENTS.md](AGENTS.md)) focus on three models and quantizations:
 
 - **Qwen4-35B-A3B** (`qwen4exp`): hybrid 40-layer Gated DeltaNet + sparse attention MoE, targeting the GSQ-RCO IQ3_S
-  pack with a Q8_0 n-gram table (also supports NVFP4 and GPTQ packs), DFlash 2 drafting, `--kv int8|basinkv`, and vision
+  pack and the AutoRound W4G32 one (int4 experts), both with a Q8_0 n-gram table, DFlash 2 drafting, `--kv int8|basinkv`, and vision
   in the engine (`--vision dynamic`) or in the sidecar (`--vision cpu`).
 - **NemoChonk Nano 95B A7B** (`mistral5`): Mistral 5 hybrid MoE with IQ3_XXS routed experts and an MXFP6 trunk, two
   cards in tensor parallel, optional external DFlash 2 drafter (`--drafter`), in-engine vision (`--vision dynamic`,
