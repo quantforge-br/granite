@@ -368,9 +368,10 @@ uint64_t MuseModel::session_bytes(const Card& c) const {
     // rows the drafter reads of the second card's stage
     const uint64_t rows = (4 * E + proj + 2 * qd + 2 * hf) * 4 + (E + qd + hf) * (g.gguf ? 19 : 18) / 16 +
                           (g.gguf ? 3 * iq_apart_bytes(1) : 0) + (uint64_t) early_taps() * E * 4;
-    // what the second stream of a prompt's stage writes: a piece's activations, the attention's partial sums
+    // what the second stream of a prompt's stage writes: a piece's activations; and each stream's partial sums of the
+    // attention
     const uint64_t beside = (uint64_t) kPiece * ((qd + hf) * (g.gguf ? 19 : 18) / 16 + (g.gguf ? 2 * iq_apart_bytes(1) : 0)) +
-                            attn_scratch_floats() * 4;
+                            2 * attn_scratch_floats() * 4;
     // the card's head of every layer, and the other card's of its stage's layers
     const uint64_t ring = 2 * (uint64_t) ring_cap(g.window) * kHeadDim * 2;
     return rows * kChunk + beside + (uint64_t) (g.window_layers() + c.windows) * ring +

@@ -130,6 +130,9 @@ __global__ void __launch_bounds__(kHeadDim) attn_prepare_kernel(const float* __r
 constexpr int kTile = 64;                    // positions a block holds in shared memory at a time
 constexpr int kSplits = 64;                  // the blocks a window's rows deal their tiles to
 constexpr int kChunkBlocks = 164;            // the blocks a chunk's launch aims at
+constexpr int kProcessors = 82;              // the blocks that run at a time and share nothing
+constexpr int64_t kFar = 8192;               // positions from which on a chunk's tiles outweigh the merge of its splits
+constexpr int kPartials = 2 * kRows * kSplits;   // the rows times splits that the scratch has room for
 constexpr int kPart = kHeadDim + 4;          // a block's partial of a head: the 128 sums, the largest score, the sum; 16-byte words
 constexpr int kRowLd = kHeadDim / 2 + 4;     // words between a tile's rows of keys or values: a read's lanes take 32 banks
 constexpr float kNeg = -1e30f;
@@ -639,18 +642,26 @@ void need(bool ok, const char* what) {
 }
 
 
-// The splits of a call's tiles: a window's from nothing but the kernel, so a row's bits are the same at any width.
-int attn_splits(int64_t T) {
+// The splits of a call's tiles: a window's from nothing but the kernel, so a row's bits are the same at any width. A
+// chunk's give its launch kChunkBlocks blocks, and over kFar positions or more they are those that leave the fewest
+// processors idle once the last blocks run.
+int attn_splits(int64_t T, int64_t positions) {
     if (T <= kRows) return kSplits;
-    const int64_t tiles = (T + 7) / 8, fit = (int64_t) (attn_scratch_floats() / ((size_t) T * 16 * kPart));
-    return (int) std::clamp<int64_t>((kChunkBlocks + tiles - 1) / tiles, 1, std::max<int64_t>(1, std::min<int64_t>(kSplits, fit)));
+    const int64_t tiles = (T + 7) / 8;
+    const auto fit = [&](int64_t partials) { return std::clamp<int64_t>(partials / T, 1, kSplits); };
+    if (positions < kFar) return (int) std::min((kChunkBlocks + tiles - 1) / tiles, fit(kRows * kSplits));
+    const auto waves = [&](int64_t n) { return (tiles * n + kProcessors - 1) / kProcessors; };
+    int64_t best = 1;
+    for (int64_t n = 2; n <= fit(kPartials); ++n)
+        if (waves(n) * best < waves(best) * n) best = n;
+    return (int) best;
 }
 
 template <int BITS, bool SEGMENT = false>
 void attend(const float* q, const WindowCache* ring, const CellCache* cells, int n_head, int64_t pos0, int64_t T,
             int64_t window, float* scratch, float* out, cudaStream_t s, const char* what, const int32_t* tree,
             const Segment& seg = {}) {
-    const int splits = attn_splits(T);
+    const int splits = attn_splits(T, cells ? pos0 + T : 0);
     need(pos0 + T + kTile < INT32_MAX && window < INT32_MAX && (!ring || ring->cap < INT32_MAX) && (!cells || cells->stride < INT32_MAX),
          what);
     float* part = splits > 1 ? scratch : nullptr;
@@ -684,7 +695,7 @@ void attend(const float* q, const WindowCache* ring, const CellCache* cells, int
 
 }  // namespace
 
-size_t attn_scratch_floats() { return (size_t) kRows * 16 * kSplits * kPart; }
+size_t attn_scratch_floats() { return (size_t) kPartials * 16 * kPart; }
 
 void attn_prepare(const float* proj, int64_t ld, int64_t T, int n_head, int64_t pos0, float eps, float qk_scale,
                   const float* inv_freq, float* q, const WindowCache* ring, const CellCache* cells, void* stream,
@@ -752,7 +763,7 @@ void basin_prompt_attn(const BasinStage& s, const uint8_t* host, const float* q,
                        float* scratch, float* out, void* stream, bool ahead) {
     static_assert(kTile == kBasinTile);
     if (T <= 0) return;
-    const int splits = attn_splits(T), tiles = (int) ((pos0 + T - 1) / kTile) + 1;
+    const int splits = attn_splits(T, pos0 + T), tiles = (int) ((pos0 + T - 1) / kTile) + 1;
     need(n_head > 0 && n_head <= 16 && pos0 >= 0 && host && scratch &&
              (size_t) T * n_head * splits * kSumPart <= basin_sums_floats(),
          "basin_prompt_attn");

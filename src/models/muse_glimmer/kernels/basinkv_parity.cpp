@@ -108,7 +108,7 @@ struct Test {
     }
     int run() {
         // one split and several; within the first segment, over its end and past it, ending inside a tile and a segment
-        for (int T : {2048, 1000, 512, 100, 17, 5}) {
+        for (int T : {2048, 1000, 512, 384, 192, 128, 100, 17, 5}) {
             chunk(1000, T);
             chunk(kSegment - T / 2, T);
             chunk(2 * kSegment + 18931 + T, T);
