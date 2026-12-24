@@ -11,6 +11,7 @@
 
 #include "granite/kernels/mx_mma.cuh"
 #include "granite/kernels/pdl.hpp"
+#include "share.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -79,7 +80,7 @@ __device__ __forceinline__ int partial_slot(int idx) {
 /// values at X + c * n_in), written to Y + column * ld + row.
 template <int CT>
 __global__ void __launch_bounds__(kThreads) mx_mmvq_kernel(const uint8_t* __restrict__ W, const uint16_t* __restrict__ X,
-                                                           float* __restrict__ Y, int n_in, int64_t ld, int ncols) {
+                                                           const RowsOut Y, int n_in, int64_t ld, int ncols) {
     __shared__ float s_part[kReductionTiles<CT> * 8 * kRowsBlock * (kWarps + 1)];
     bk::pdl_launch_dependents();
     bk::pdl_wait();
@@ -142,7 +143,7 @@ __global__ void __launch_bounds__(kThreads) mx_mmvq_kernel(const uint8_t* __rest
             for (int w = 0; w < 8; ++w) wv[w] = __fadd_rn(p[w], p[8 + w]);
             const float r0 = __fadd_rn(__fadd_rn(wv[0], wv[4]), __fadd_rn(wv[2], wv[6]));
             const float r1 = __fadd_rn(__fadd_rn(wv[1], wv[5]), __fadd_rn(wv[3], wv[7]));
-            Y[(int64_t) (col0 + 8 * ct + col) * ld + row0 + row] = __fadd_rn(r0, r1);
+            put_row(Y, (int64_t) (col0 + 8 * ct + col) * ld + row0 + row, __fadd_rn(r0, r1));
         }
     }
 #else
@@ -168,7 +169,7 @@ void bf16_rows(const float* x, uint16_t* y, int64_t n, void* stream) {
 }
 
 // A block converts its rows' weights once for all its column tiles: more of them as the call has more columns.
-void mxfp8_mmvq(const void* w, const uint16_t* x, float* y, int k, int n, int cols, void* stream, int64_t ld) {
+void mxfp8_mmvq(const void* w, const uint16_t* x, RowsOut y, int k, int n, int cols, void* stream, int64_t ld) {
     if (k <= 0 || k % 128 || n <= 0 || n % kRowsBlock || cols <= 0 || (ld != 0 && ld < n))
         throw std::invalid_argument("mxfp8_mmvq geometry");
     const auto launch = [&]<int CT>() {

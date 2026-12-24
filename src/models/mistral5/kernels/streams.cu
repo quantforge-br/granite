@@ -5,7 +5,7 @@
 
 #include "granite/kernels/pdl.hpp"
 #include "i8_group.cuh"
-#include "ll_share.cuh"
+#include "share.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -35,6 +35,7 @@ struct StepArgs {
     const float* edit;
     StreamRead read[2];
     LlShare share;
+    HalfShare halves;
 };
 
 // A block a row, a warp a group of 128 values, a lane four of them.
@@ -48,7 +49,8 @@ __global__ void __launch_bounds__(32 * kGroups) step_rows_kernel(const StepArgs 
 #pragma unroll
     for (int s = 0; s < kStreams; ++s) load4(v[s], x + (size_t) s * W);
     if (a.write) {
-        load4(u[0], a.update + at);
+        if (a.halves.own) load_share(u[0], a.halves, at);
+        else load4(u[0], a.update + at);
         if (a.share.out) add_share(u[0], a.share, at);
         if (a.update2) load4(u[1], a.update2 + at);
         if (a.edit) {   // each update less its part along three directions, the dots summed a warp at a time and the warps in order
@@ -131,12 +133,12 @@ __global__ void __launch_bounds__(32 * kGroups) step_rows_kernel(const StepArgs 
 
 void stream_step(float* streams, const float* update, const float* update2, const float* write, const float* retain,
                  float max_forget, const StreamRead* reads, int n_reads, float eps, int rows, int width, void* stream, const float* edit,
-                 const LlShare& share) {
+                 const LlShare& share, const HalfShare& halves) {
     if (rows <= 0) return;
     if (width <= 0 || width % 128 != 0 || width > 128 * kGroups || n_reads < 0 || n_reads > 2 ||
-        (write && !update))
+        (write && !update == !halves.own))
         throw std::runtime_error("mistral5 stream_step: width, reads or update");
-    StepArgs a{streams, update, update2, write, retain, max_forget, eps, width, n_reads, edit, {}, share};
+    StepArgs a{streams, update, update2, write, retain, max_forget, eps, width, n_reads, edit, {}, share, halves};
     for (int j = 0; j < n_reads; ++j) a.read[j] = reads[j];
     bk::launch_pdl(step_rows_kernel, dim3((unsigned) rows), dim3(width / 4), 0, (cudaStream_t) stream, a);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)

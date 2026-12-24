@@ -7,6 +7,7 @@
 // neither on the other columns nor on how many there are.
 #include "granite/models/mistral5/kernels.hpp"
 #include "i8_group.cuh"
+#include "share.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -129,7 +130,7 @@ __device__ __forceinline__ float part_of(int32_t n, float s, float w) { return _
 struct Product {
     const uint8_t* w;
     I8Rows x;
-    float* y;
+    RowsOut y;
     int64_t ld;
     int blocks, tiles, cols;   // a row's blocks of 128 values, the matrix's tiles of 16 rows, the columns
 };
@@ -212,7 +213,7 @@ __global__ void __launch_bounds__(32 * W) few_kernel(const Product a) {
                 for (int j = 0; j < W; ++j)
                     if (b0 + j < nb) out = __fadd_rn(out, s_part[turn][tid][j]);
         }
-        if (tid < 128 * CT && (tid >> 4) < a.cols) a.y[(tid >> 4) * a.ld + 16 * tile + (tid & 15)] = out;
+        if (tid < 128 * CT && (tid >> 4) < a.cols) put_row(a.y, (tid >> 4) * a.ld + 16 * tile + (tid & 15), out);
     }
 }
 
@@ -305,7 +306,7 @@ __global__ void __launch_bounds__(kManyThreads) many_kernel(const Product a) {
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const int c = col0 + wc + 8 * n + 2 * t + (i & 1);
-                if (c < a.cols) a.y[c * a.ld + 16 * (tile0 + wm + m) + 8 * (i >> 1) + g] = acc[m][n][i];
+                if (c < a.cols) put_row(a.y, c * a.ld + 16 * (tile0 + wm + m) + 8 * (i >> 1) + g, acc[m][n][i]);
             }
     }
 }
@@ -351,7 +352,7 @@ void i8_rows(const float* x, const I8Rows& y, int rows, int width, void* stream)
     check("i8_rows");
 }
 
-void mx6_mmvq(const void* w, const I8Rows& x, float* y, int k, int n, int cols, void* stream, int64_t ld) {
+void mx6_mmvq(const void* w, const I8Rows& x, RowsOut y, int k, int n, int cols, void* stream, int64_t ld) {
     if (k <= 0 || k % 128 || n <= 0 || n % 16 || cols <= 0 || (ld != 0 && ld < n)) throw std::invalid_argument("mx6_mmvq geometry");
     const Product a{static_cast<const uint8_t*>(w), x, y, ld ? ld : (int64_t) n, k / 128, n / 16, cols};
     const auto st = (cudaStream_t) stream;

@@ -134,6 +134,12 @@ std::vector<uint32_t> ll_words(const std::vector<float>& v) {
     return w;
 }
 
+std::vector<uint16_t> halves(const std::vector<float>& v) {
+    std::vector<uint16_t> h(v.size());
+    for (size_t i = 0; i < h.size(); ++i) h[i] = static_cast<__half_raw>(__float2half(v[i])).x;
+    return h;
+}
+
 // ---- 1. the wide residual and the glue -------------------------------------------------------------------------------
 void test_norm_bf16() {
     namespace bk = granite::kernels;
@@ -341,6 +347,13 @@ void test_residual() {
                "stream_step: an exchange inside has the bits of one before");
         expect(host(sent, (size_t) R * W / 2) == ll_words(up), "stream_step: the share it sends");
         expect(host(in, (size_t) R * W / 2) == std::vector<uint32_t>((size_t) R * W / 2), "stream_step: the words it took are empty");
+        float *sh = dev(st), *o2 = zeros<float>((size_t) R * W);
+        uint16_t *h_own = dev(halves(up)), *h_other = dev(halves(other));
+        rs1.out = o2;
+        stream_step(sh, nullptr, d_up2, d_wl, d_rl, mf, &rs1, 1, eps, R, W, nullptr, nullptr, {}, {h_own, h_other});
+        expect(host(sa, st.size()) == host(sh, st.size()) && host(o1, (size_t) R * W) == host(o2, (size_t) R * W),
+               "stream_step: the parts as FP16 have the bits of their sum");
+        for (void* p : {(void*) sh, (void*) o2, (void*) h_own, (void*) h_other}) cudaFree(p);
         for (void* p : {(void*) sa, (void*) sb, (void*) sum, (void*) d_other, (void*) o1, (void*) in, (void*) sent}) cudaFree(p);
     }
 
@@ -386,7 +399,10 @@ void test_residual() {
         latent_norm_window(d_e, d_wr, R, K, L, {sent, in, nullptr}, d_ln, eps, a, nullptr);
         expect(host(sent, (size_t) R * L / 2) == ll_words(host(d_lc, lc.size())), "latent_norm_window: the share it sends");
         granite::kernels::pair_sum_half_local(d_lc, d_other, (int64_t) R * L, nullptr);
-        latent_norm(d_lc, d_ln, eps, R, L, b, nullptr);
+        uint16_t *h_own = zeros<uint16_t>((size_t) R * L), *h_other = dev(halves(other));
+        latent_sum(d_e, d_wr, R, K, L, h_own, nullptr);
+        latent_norm({h_own, h_other}, d_ln, eps, R, L, b, nullptr);
+        cudaFree(h_own), cudaFree(h_other);
         expect(host(a, lc.size()) == host(b, lc.size()), "latent_norm_window: the bits of the kernels one after another");
         const auto both = host(d_lc, lc.size());
         const auto got = host(b, lc.size());
@@ -1227,6 +1243,13 @@ void test_products(int K) {
         scale = std::max(scale, std::fabs(ref[i]));
     }
     expect(worst < 1e-5 * scale, "mxfp8_mmvq against the host");
+    {
+        uint16_t* hy = zeros<uint16_t>(y.size());
+        mxfp8_mmvq(d_w, d_q, hy, K, R, C, st);
+        cudaStreamSynchronize(st);
+        expect(host(hy, y.size()) == halves(y), "mxfp8_mmvq: the rows as FP16");
+        cudaFree(hy);
+    }
     // a column alone, a row range alone and a wider output stride: the bits of the whole call
     bool alone = true, ranged = true, strided = true;
     for (int c : {0, 7, 8, 15, 33, C - 1}) {
@@ -1477,6 +1500,15 @@ void test_mx6_int8(int K) {
         for (int c = 0; c < cols; ++c) same &= std::memcmp(range.data() + (size_t) c * 16, all.data() + (size_t) c * ld + 48, 64) == 0;
     }
     expect(same, "mx6_mmvq: a column's bits depend on neither its place nor its company");
+    bool rounded = true;
+    for (int cols : {5, 12, C}) {
+        uint16_t* hy = zeros<uint16_t>((size_t) C * ld);
+        mx6_mmvq(w, q, hy, K, R, cols, nullptr, ld);
+        const auto h16 = host(hy, (size_t) C * ld), want = halves(all);
+        for (int c = 0; c < cols; ++c) rounded &= std::memcmp(h16.data() + (size_t) c * ld, want.data() + (size_t) c * ld, R * 2) == 0;
+        cudaFree(hy);
+    }
+    expect(rounded, "mx6_mmvq: the rows as FP16");
     expect(kept, "mx6_mmvq: the output stride");
     uint16_t* half = zeros<uint16_t>((size_t) C * K);
     float* back = zeros<float>((size_t) C * K);

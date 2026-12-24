@@ -6,7 +6,7 @@
 #include "granite/kernels/pdl.hpp"
 #include "gdp_row.cuh"
 #include "i8_group.cuh"
-#include "ll_share.cuh"
+#include "share.cuh"
 #include <cuda_pipeline.h>
 
 #include <cuda_bf16.h>
@@ -143,17 +143,18 @@ __device__ __forceinline__ void slot_sum(const float* __restrict__ e, const floa
     }
 }
 __global__ void __launch_bounds__(kThreads) latent_sum_kernel(const float* __restrict__ e, const float* __restrict__ w,
-                                                               int k, int width, float* __restrict__ out) {
+                                                               int k, int width, const RowsOut out) {
     bk::pdl_wait();
     const int i = 4 * threadIdx.x;
     float v[4];
     slot_sum(e, w, blockIdx.x, k, width, i, v);
-    *reinterpret_cast<float4*>(out + (size_t) blockIdx.x * width + i) = make_float4(v[0], v[1], v[2], v[3]);
+#pragma unroll
+    for (int c = 0; c < 4; ++c) put_row(out, (int64_t) blockIdx.x * width + i + c, v[c]);
 }
-// A block a row, a warp a group of 128 values; WINDOW: x are the experts' rows, else their sums.
+// A block a row, a warp a group of 128 values; WINDOW: the sums of the experts' rows x, else `halves`.
 template <bool WINDOW>
 __global__ void __launch_bounds__(kThreads) latent_norm_kernel(const float* __restrict__ x, const float* __restrict__ w, int k, int width,
-                                                                const LlShare share, const float* __restrict__ norm, float eps,
+                                                                const LlShare share, const HalfShare halves, const float* __restrict__ norm, float eps,
                                                                 uint16_t* __restrict__ out) {
     __shared__ float part[kThreads / 32];
     const int r = blockIdx.x, i = 4 * threadIdx.x;
@@ -162,7 +163,7 @@ __global__ void __launch_bounds__(kThreads) latent_norm_kernel(const float* __re
     if constexpr (WINDOW) {
         slot_sum(x, w, r, k, width, i, v);
         add_share(v, share, at);
-    } else load4(v, x + at);
+    } else load_share(v, halves, at);
 #pragma unroll
     for (int c = 0; c < 4; ++c) ss = fmaf(v[c], v[c], ss);
     ss = warp_sum(ss);
@@ -545,23 +546,6 @@ void replicate_streams(const float* x, int rows, int width, float* streams, void
     check("replicate_streams");
 }
 
-__global__ void share_half_kernel(const float4* __restrict__ y, uint2* __restrict__ half, int64_t n4) {
-    for (int64_t i = (int64_t) blockIdx.x * 256 + threadIdx.x; i < n4; i += (int64_t) gridDim.x * 256) half[i] = bk::half_words(y[i]);
-}
-__global__ void share_add_kernel(float4* __restrict__ y, const uint2* __restrict__ other, int64_t n4) {
-    for (int64_t i = (int64_t) blockIdx.x * 256 + threadIdx.x; i < n4; i += (int64_t) gridDim.x * 256) {
-        const float4 a = bk::half_values(bk::half_words(y[i])), b = bk::half_values(__ldcg(other + i));
-        y[i] = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
-    }
-}
-void share_half(const float* y, uint16_t* half, int64_t n, void* stream) {
-    share_half_kernel<<<656, 256, 0, (cudaStream_t) stream>>>(reinterpret_cast<const float4*>(y), reinterpret_cast<uint2*>(half), n / 4);
-    check("share_half");
-}
-void share_add(float* y, const uint16_t* other, int64_t n, void* stream) {
-    share_add_kernel<<<656, 256, 0, (cudaStream_t) stream>>>(reinterpret_cast<float4*>(y), reinterpret_cast<const uint2*>(other), n / 4);
-    check("share_add");
-}
 void relu2(const float* x, float* y, uint16_t* yb, const I8Rows& yi, int64_t n, float cap, void* stream) {
     if (n <= 0) return;
     if (n % 128) throw std::runtime_error("mistral5 relu2: groups of 128 values");
@@ -569,7 +553,7 @@ void relu2(const float* x, float* y, uint16_t* yb, const I8Rows& yi, int64_t n, 
     check("relu2");
 }
 
-void latent_sum(const float* e, const float* w, int rows, int k, int width, float* out, void* stream) {
+void latent_sum(const float* e, const float* w, int rows, int k, int width, RowsOut out, void* stream) {
     if (rows <= 0) return;
     if (k > kMaxSlots) throw std::runtime_error("mistral5 latent_sum: more than 16 slots a row");
     if (width % 128 || width > 4 * kThreads) throw std::runtime_error("mistral5 latent_sum: the rows' width");
@@ -577,11 +561,11 @@ void latent_sum(const float* e, const float* w, int rows, int k, int width, floa
     check("latent_sum");
 }
 
-void latent_norm(const float* x, const float* norm, float eps, int rows, int width, uint16_t* out, void* stream) {
+void latent_norm(const HalfShare& x, const float* norm, float eps, int rows, int width, uint16_t* out, void* stream) {
     if (rows <= 0) return;
     if (width % 128 || width > 4 * kThreads) throw std::runtime_error("mistral5 latent_norm: the rows' width");
-    bk::launch_pdl(latent_norm_kernel<false>, dim3(rows), dim3(width / 4), 0, (cudaStream_t) stream, x, nullptr, 0, width, LlShare{},
-                   norm, eps, out);
+    bk::launch_pdl(latent_norm_kernel<false>, dim3(rows), dim3(width / 4), 0, (cudaStream_t) stream, nullptr, nullptr, 0, width,
+                   LlShare{}, x, norm, eps, out);
     check("latent_norm");
 }
 
@@ -590,8 +574,8 @@ void latent_norm_window(const float* e, const float* w, int rows, int k, int wid
     if (rows <= 0) return;
     if (k > kMaxSlots || rows > kRows || width % 128 || width > 4 * kThreads)
         throw std::runtime_error("mistral5 latent_norm_window: the rows, their slots or their width");
-    bk::launch_pdl(latent_norm_kernel<true>, dim3(rows), dim3(width / 4), 0, (cudaStream_t) stream, e, w, k, width, share, norm, eps,
-                   out);
+    bk::launch_pdl(latent_norm_kernel<true>, dim3(rows), dim3(width / 4), 0, (cudaStream_t) stream, e, w, k, width, share,
+                   HalfShare{}, norm, eps, out);
     check("latent_norm_window");
 }
 

@@ -76,7 +76,7 @@ inline void round_rows(const Mx& w, const float* x, const Act& a, int rows, cuda
     if (w.six) i8_rows(x, a.i, rows, (int) w.K, s);
     else bf16_rows(x, a.b, (int64_t) rows * w.K, s);
 }
-inline void product(const Mx& w, const Act& a, int rows, float* y, cudaStream_t s, int64_t ld = 0) {
+inline void product(const Mx& w, const Act& a, int rows, RowsOut y, cudaStream_t s, int64_t ld = 0) {
     if (w.six) mx6_mmvq(w.w, a.i, y, (int) w.K, (int) w.rows, rows, s, ld);
     else mxfp8_mmvq(w.w, a.b, y, (int) w.K, (int) w.rows, rows, s, ld);
 }
@@ -131,8 +131,13 @@ public:
         int id = -1, index = 0;
         cudaStream_t stream = nullptr;
         cudaEvent_t ready = nullptr;
-        cudaStream_t routed = nullptr, link = nullptr;
-        cudaEvent_t route_input = nullptr, route_read = nullptr, route_output[2] = {}, arrived[2] = {}, taken[2] = {};
+        cudaStream_t routed = nullptr;      ///< the routed experts, beside `stream`
+        cudaStream_t link = nullptr;        ///< a chunk's parts on their way to the other card
+        cudaEvent_t route_input = nullptr;  ///< what either of them starts from is there
+        cudaEvent_t route_read = nullptr;   ///< the routed stream is done with the rows it reads
+        cudaEvent_t route_output[2] = {};   ///< a wave's routed sums are there
+        cudaEvent_t arrived[2] = {};        ///< a wave's part is on the other card
+        cudaEvent_t taken[2] = {};          ///< the other card's part of a wave has been read
         std::vector<void*> allocations;
         std::vector<Mx> six;     ///< its MXFP6 matrices, which attach() puts in the kernels' order
         float* edit = nullptr;
