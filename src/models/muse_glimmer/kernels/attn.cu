@@ -643,8 +643,8 @@ void need(bool ok, const char* what) {
 
 
 // The splits of a call's tiles: a window's from nothing but the kernel, so a row's bits are the same at any width. A
-// chunk's give its launch kChunkBlocks blocks, and over kFar positions or more they are those that leave the fewest
-// processors idle once the last blocks run.
+// chunk's give its launch kChunkBlocks blocks. Over kFar positions or more a block's time is its share of the tiles, and
+// the splits are those whose waves of blocks take the least time in all.
 int attn_splits(int64_t T, int64_t positions) {
     if (T <= kRows) return kSplits;
     const int64_t tiles = (T + 7) / 8;
