@@ -600,7 +600,8 @@ public:
         if (row0 < 0 || n < 1 || row0 + n > head_rows_) return fail("the session keeps the last window's logits only");
         float* d_out = k.b.lp + bk::row_logprobs_scratch_floats(n, g_.n_vocab);
         int32_t* d_pick = k.b.pick + 8;
-        cudaMemcpyAsync(d_pick, picks, (size_t) n * 4, cudaMemcpyHostToDevice, k.s);
+        if (cudaMemcpyAsync(d_pick, picks, (size_t) n * 4, cudaMemcpyHostToDevice, k.s) != cudaSuccess)
+            return fail("the picks' upload failed");
         bk::row_logprobs(k.b.logits + (size_t) row0 * g_.n_vocab, n, g_.n_vocab, d_pick, top, d_out, k.b.lp, k.s);
         if (cudaMemcpyAsync(out, d_out, (size_t) n * bk::kLogprobStride * 4, cudaMemcpyDeviceToHost, k.s) != cudaSuccess ||
             cudaStreamSynchronize(k.s) != cudaSuccess)
