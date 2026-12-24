@@ -1542,19 +1542,19 @@ class Service:
                     # restart a dead or unloaded engine; parallel requests serialize this start on the fifo
                     with (self.fifo if par else contextlib.nullcontext()):
                         self.ensure_loaded()
-                    with self.status_lock:
-                        st.update(busy=True, phase="reading the prompt", prompt_tokens=len(ids),
-                                  generated=0, started=time.time(), first_token=None, tool=None, tail="",
-                                  path=path, prompt_ms=None, decode_ms=None, decoded=None, passes=None, windows=None,
-                                  window_tokens=None,
-                                  max_tokens=max_new, slot=None, reused=None, thread=threading.get_ident(),
-                                  api="anthropic" if path == "/v1/messages" else "openai",
-                                  model=getattr(self.request_ctx, "model", None) or self.model)
-                        if par:
-                            self.live_reqs[id(st)] = (st, rate)
-                            self.status.update(st)
-                        self.last_request_at = time.time()
-                        rate.clear()                    # drop the previous request's samples
+                        with self.status_lock:          # in the same turn: an unload or a sleep then finds it busy
+                            st.update(busy=True, phase="reading the prompt", prompt_tokens=len(ids),
+                                      generated=0, started=time.time(), first_token=None, tool=None, tail="",
+                                      path=path, prompt_ms=None, decode_ms=None, decoded=None, passes=None,
+                                      windows=None, window_tokens=None,
+                                      max_tokens=max_new, slot=None, reused=None, thread=threading.get_ident(),
+                                      api="anthropic" if path == "/v1/messages" else "openai",
+                                      model=getattr(self.request_ctx, "model", None) or self.model)
+                            if par:
+                                self.live_reqs[id(st)] = (st, rate)
+                                self.status.update(st)
+                            self.last_request_at = time.time()
+                            rate.clear()                # drop the previous request's samples
                     before = getattr(self.engine, "last", None)
                     last_print = time.time()
                     if live is not None:
