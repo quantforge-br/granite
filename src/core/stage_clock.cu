@@ -20,11 +20,14 @@ __global__ void stage_stamp_kernel(unsigned long long* at) { stage_stamp_dev(at)
 
 }  // namespace
 
-StageClock::~StageClock() {
+StageClock::~StageClock() { release(); }
+
+void StageClock::release() {
     for (Card& c : cards_) {
         OnDevice on(c.device);
         if (c.dev) cudaFree(c.dev);
     }
+    cards_.clear();
 }
 
 bool StageClock::init(const std::vector<int>& devices, const std::vector<std::string>& names, const std::vector<bool>& waits,
@@ -37,7 +40,7 @@ bool StageClock::init(const std::vector<int>& devices, const std::vector<std::st
         if (cudaMalloc((void**) &c.dev, (size_t) max_stamps * sizeof(unsigned long long)) != cudaSuccess) {
             cudaGetLastError();
             err = "cannot allocate the profile's stamps on CUDA" + std::to_string(d);
-            cards_.clear();
+            release();
             return false;
         }
         c.host.resize((size_t) max_stamps);

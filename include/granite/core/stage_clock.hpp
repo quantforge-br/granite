@@ -42,6 +42,7 @@ private:
         std::vector<uint64_t> host;
         std::unique_ptr<StageTotals> totals;
     };
+    void release();
     std::vector<Card> cards_;
     std::map<int, std::vector<std::vector<int>>> layouts_;   // a shape's stage by stamp, per card
     int recording_ = -1;
