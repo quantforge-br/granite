@@ -701,15 +701,14 @@ class ProcessEngine:
         """Send a VRAM, SLEEP or WAKE command and read its VRAM line."""
         if not self.alive():
             raise EngineDied("the engine is not running")
-        self.proc.stdin.write(command + "\n")
-        self.proc.stdin.flush()
+        self._send(command)
         what = command.split()[0]
         deadline = time.time() + timeout
         while True:
             try:
                 line = self.lines.get(timeout=max(0.1, deadline - time.time()))
-            except queue.Empty:
-                raise EngineDied(f"the engine did not answer the {what} command") from None
+            except queue.Empty:                         # a late answer would be read as the next command's
+                raise self._silent(f"the engine did not answer the {what} command") from None
             if line is None:
                 raise EngineDied("the engine ended")
             line = line.strip()
@@ -724,7 +723,7 @@ class ProcessEngine:
                 self.info["vram"] = out
                 return out
             if time.time() > deadline:
-                raise EngineDied(f"the engine did not answer the {what} command")
+                raise self._silent(f"the engine did not answer the {what} command")
 
     ENC_TIMEOUT_S = 300.0
 
@@ -758,8 +757,8 @@ class ProcessEngine:
             while len(got) < replies:
                 try:
                     line = self.lines.get(timeout=max(0.1, deadline - time.time()))
-                except queue.Empty:
-                    raise EngineDied(f"the engine did not answer the {what} command") from None
+                except queue.Empty:                     # as in _vram_command
+                    raise self._silent(f"the engine did not answer the {what} command") from None
                 if line is None:
                     raise EngineDied("the engine ended")
                 line = line.strip()
@@ -768,7 +767,7 @@ class ProcessEngine:
                 if line.startswith("ENC OK "):
                     got.append(line[4:])
                 elif time.time() > deadline:
-                    raise EngineDied(f"the engine did not answer the {what} command")
+                    raise self._silent(f"the engine did not answer the {what} command")
             return got
         finally:
             if have_ctl:
@@ -983,8 +982,9 @@ class ProcessEngine:
             free()
             return fields
 
-        def wait():
-            drain(time.monotonic() + 600.0)
+        def wait():             # the slot stays taken until its BDONE: the next request would read this one's lines
+            while drain(time.monotonic() + 600.0)[0] == "wait":
+                pass
             free()
         threading.Thread(target=wait, daemon=True).start()
         return None
@@ -1433,7 +1433,8 @@ class ProcessEngine:
 
     def _hold_prompt(self, ids, embeddings):
         """Hand the engine the prompt once: its text to tokenize, or its ids (a picture's request, a continued one).
-        The engine answers at once, whatever it is doing. Returns (handle, tokens)."""
+        The engine answers at once, whatever it is doing: one that says nothing for silence_s is ended. Returns
+        (handle, tokens)."""
         with self.prompt_lock:                  # the answers come in the order the prompts were sent
             try:
                 if isinstance(ids, PromptText):
@@ -1445,6 +1446,7 @@ class ProcessEngine:
                     self._send("PROMPTI" + (" img" if embeddings else "") + " " + ",".join(str(int(t)) for t in ids))
             except (OSError, AttributeError):
                 raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
+            sent, silence = time.monotonic(), float(self.silence_s or 0)
             while True:
                 try:
                     line = self.prompt_q.get(timeout=1.0)
@@ -1452,6 +1454,8 @@ class ProcessEngine:
                 except queue.Empty:
                     if not self.alive():
                         raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})") from None
+                    if silence > 0 and time.monotonic() - sent >= silence:
+                        raise self._silent(f"the engine did not answer a prompt for {silence:g} s") from None
         if line is None:
             raise EngineDied(f"the engine stopped unexpectedly (exit code {self.exit_code()})")
         f = line.split()

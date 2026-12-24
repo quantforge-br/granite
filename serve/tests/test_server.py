@@ -3722,6 +3722,25 @@ class SilentEngine(unittest.TestCase):
         self.later(engine, 0.5, "T 5", "DONE 1 1 1 1 length")
         self.assertEqual(list(engine.generate([1], 10, {}, threading.Event())), [5])
 
+    def test_an_unanswered_command_ends_the_engine(self):
+        # a late answer would be read as the next command's
+        from serve.engine.errors import EngineSilent
+        engine = self.bare(0)
+        engine.info, engine.wlock = {}, threading.Lock()
+        with self.assertRaisesRegex(EngineSilent, "did not answer the SLEEP command"):
+            engine._vram_command("SLEEP", 0.2)
+        engine.proc.kill.assert_called_once()
+        self.assertFalse(engine.alive())
+
+    def test_an_unanswered_prompt_ends_the_engine(self):
+        import queue
+        from serve.engine.errors import EngineSilent
+        engine = self.bare(0.3)
+        engine.wlock, engine.prompt_lock, engine.prompt_q = threading.Lock(), threading.Lock(), queue.Queue()
+        with self.assertRaisesRegex(EngineSilent, "did not answer a prompt for 0.3 s"):
+            engine._hold_prompt([1, 2], None)
+        engine.proc.kill.assert_called_once()
+
 
 FAKE_LOST_STEP = '''import pathlib, sys, time
 mark = pathlib.Path(sys.argv[sys.argv.index("--mark") + 1])
