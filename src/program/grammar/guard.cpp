@@ -62,6 +62,7 @@ bool vocab_from_pack(std::string_view vocab_json, std::string_view types_json, s
     const ToolForm& call = tool_form();
     const std::string form_texts = call.call_open + '\n' + call.fn_open + '\n' + call.fn_mid + '\n' + call.fn_close + '\n' + call.param_open + '\n' +
                                    call.param_mid_text + '\n' + call.param_mid_value + '\n' + call.param_close + '\n' + call.call_close;
+    std::string call_open;   // out.call_open's text
     const ReplyForm& form = out.form;
     const bool messages = !form.body.empty(), blocks = !form.header.empty() && !messages;
     const auto& to_byte = char_to_byte();
@@ -90,7 +91,10 @@ bool vocab_from_pack(std::string_view vocab_json, std::string_view types_json, s
                 if (key == form.think_open) out.think_open = (int32_t) id;
                 else if (key == form.think_close) out.think_close = (int32_t) id;
             }
-            if ((ty == 3 || ty == 4) && !key.empty() && key != form.header && call.call_open.compare(0, key.size(), key) == 0) out.call_open = (int32_t) id;
+            if ((ty == 3 || ty == 4) && key.size() > call_open.size() && call.call_open.compare(0, key.size(), key) == 0) {
+                call_open = key;
+                out.call_open = (int32_t) id;
+            }
             if (ty == 3 && !key.empty() && form_texts.find(key) != std::string::npos) out.tool_tags.emplace_back(key, (int32_t) id);
             if (ty == 3 || ty == 5 || ty == 6) continue;   // control, unused and byte entries never appear as text
             if (ty == 4) {
@@ -106,6 +110,12 @@ bool vocab_from_pack(std::string_view vocab_json, std::string_view types_json, s
         } while (sc.eat(','));
     }
     if (!sc.eat('}')) { err = "vocab.json: unterminated"; return false; }
+    // a token inside a longer tag's text is not a tag of its own
+    const ToolTags found = out.tool_tags;
+    out.tool_tags.erase(std::remove_if(out.tool_tags.begin(), out.tool_tags.end(), [&](const auto& t) {
+        return std::any_of(found.begin(), found.end(), [&](const auto& o) { return o.first.size() > t.first.size() && o.first.find(t.first) != std::string::npos; });
+    }), out.tool_tags.end());
+    if (call_open == form.header) out.call_open = -1;   // it opens every block
     std::vector<int32_t> ends = end_ids;
     if (blocks && (out.block_header < 0 || out.think_close < 0))   // not this vocabulary's form: no thinking known
         out.think_open = out.think_close = out.block_header = out.answer_open = -1;

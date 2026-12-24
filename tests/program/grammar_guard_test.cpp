@@ -216,6 +216,11 @@ int main() {
     {   // a pack whose call tags are control tokens: the token opens and closes a call, the same characters as text do not
         const PackVocab cv = load_call_tokens({});
         CHECK(cv.tool_tags.size() == 2 && cv.vocab->bytes(0).empty());
+        for (const char* order : {R"({"<": 0, "<tool_call>": 1, "tool": 2})", R"({"<tool_call>": 1, "tool": 2, "<": 0})"}) {   // tokens inside a tag
+            PackVocab iv;
+            CHECK(vocab_from_pack(order, "[3, 3, 3]", 3, {}, iv, err));
+            CHECK(iv.tool_tags.size() == 1 && iv.tool_tags[0].second == 1 && iv.call_open == 1);
+        }
         Guard g(cv);
         CHECK(g.begin(kTools, nullptr, 0, err));
         const int32_t mention[] = {4, 5, 6, 4, 7};
