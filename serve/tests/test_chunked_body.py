@@ -73,6 +73,15 @@ class ChunkedBody(unittest.TestCase):
         status, body = self.chat(b"Content-Length: %d" % len(self.REQ) + CRLF, self.REQ)
         self.assertEqual(status, 200, body)
 
+    def test_a_body_shorter_than_its_length_is_a_400(self):
+        status, body = self.chat(b"Content-Length: %d" % (len(self.REQ) + 1) + CRLF, self.REQ)
+        self.assertEqual(status, 400, body)
+        self.assertIn("ended early", body["error"]["message"])
+
+    def test_a_body_of_one_byte_chunks_is_read(self):
+        status, body = self.chat(b"Transfer-Encoding: chunked" + CRLF, chunked(self.REQ, size=1))
+        self.assertEqual(status, 200, body)
+
     def test_every_body_route_reads_chunked(self):
         for path in (b"/v1/messages", b"/v1/messages/count_tokens", b"/v1/responses"):
             body = json.dumps({"model": "granite", "max_tokens": 8, "input": "hi",

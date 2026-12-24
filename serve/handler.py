@@ -146,7 +146,7 @@ def make_handler(target: Service | Router):
         def _read_chunked(self, limit: int, keep: bool = True) -> bytes:
             """Decode a chunked body: at most `limit` bytes (413 beyond it; the size is checked before a chunk is
             read, so a huge announced chunk is never allocated), 400 for a malformed one. keep=False drops it."""
-            parts, total = [], 0
+            body, total = bytearray(), 0
             while True:
                 line = self._readline(1025)
                 if not line.endswith(b"\n"):
@@ -161,7 +161,7 @@ def make_handler(target: Service | Router):
                     for _ in range(64):                       # the trailers, up to the blank line
                         if self._readline(8193).strip() == b"":
                             break
-                    return b"".join(parts)
+                    return bytes(body)
                 total += size
                 if total > limit:
                     self.close_connection = True
@@ -173,7 +173,7 @@ def make_handler(target: Service | Router):
                         raise BadBody(400, "the chunked request body ended early")
                     left -= len(piece)
                     if keep:
-                        parts.append(piece)
+                        body += piece
                 if self._read(2) != b"\r\n":
                     raise BadBody(400, "malformed chunked request body")
 
@@ -191,7 +191,11 @@ def make_handler(target: Service | Router):
             if length > limit:
                 self.close_connection = True
                 raise BadBody(413, f"the request body is larger than {_size_text(limit)}")
-            return self._read(length)
+            data = self._read(length)
+            if len(data) != length:
+                self.close_connection = True
+                raise BadBody(400, "the request body ended early")
+            return data
 
         def _foreign_page(self) -> bool:
             """Without an API key, refuse a /v1 POST from another site's page: its Origin must be allowed (no Origin
