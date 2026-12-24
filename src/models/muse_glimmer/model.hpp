@@ -46,8 +46,10 @@ struct Input {
     static Input at(bool gguf, void* p, int64_t T, int64_t K);
     void* data() const { return gguf ? static_cast<void*>(iq.frag) : static_cast<void*>(act.frag); }
 };
-void product(const Weight& w, const Input& a, int64_t T, float* y, int64_t ld, void* stream, float mult = 1.0f, float cap = 0.0f);
-/// `map`: that of the weights which read the input.
+/// `peer`: fq4_rows'.
+void product(const Weight& w, const Input& a, int64_t T, float* y, int64_t ld, void* stream, float mult = 1.0f, float cap = 0.0f,
+             void* peer = nullptr);
+/// `map`: that of the weights which read the input. `other`: the update's other part, where one card holds both.
 void residual_input(float* h, const float* upd, const float* post_gain, float post_eps, const float* gain, float eps, int64_t T,
                     int64_t E, const Input& a, void* stream, const uint16_t* map, const float* edit = nullptr, float edit_s = 0);
 

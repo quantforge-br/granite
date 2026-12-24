@@ -3,7 +3,8 @@
 // row's bits the same alone, in a window or in a chunk), and one microbench line each for the kernels a window and a
 // prompt chunk spend their time in:
 //   1. gate_quant's rounding against the same fp32 steps on the host (bitwise), its padding; fq4_rows against the host's integer
-//      dots in the kernel's fp32 order (bitwise) and in FP64, its output stride, the head's soft cap
+//      dots in the kernel's fp32 order (bitwise) and in FP64, its output stride, the head's soft cap; window_sum of a
+//      part fq4_rows sent against the host's FP16 sum (bitwise)
 //   2. embed_rows and residual_norm_quant against FP64, the int8 values within half a step of the reference
 //   3. attn_prepare: the heads' norm, scale and rotation against FP64; the ring's FP16 rows; the cells' codes within
 //      half a step of the reference with the scale and offset the recipe gives
@@ -317,6 +318,36 @@ void test_products() {
         expect(bits, "fq4_rows: the host's integer dots in the kernel's fp32 order, bitwise");
         below(scaled_err(got, ref), 2e-6, "fq4_rows: against FP64");
         expect(stride, "fq4_rows: nothing written past a row's outputs");
+
+        // a window's part sent from its product and added to another: this card plays both, its box the one it tells
+        if (T <= kRows) {
+            uint32_t* words = zeros<uint32_t>(4);
+            granite::kernels::Exchange self;
+            self.sent = words;
+            self.box = self.peer_box = words + 1;
+            self.abort = words + 3;
+            void* d_sent = zeros<uint8_t>(window_bytes(T, rows));
+            float* d_same = zeros<float>((size_t) (T * ld));
+            fq4_rows(m, act.a, T, d_same, ld, nullptr, 1.0f, 0.0f, d_sent);
+            expect(host(d_same, (size_t) (T * ld)) == y, "fq4_rows: a call that sends keeps the bits of one that does not");
+            std::vector<float> own = rnd((size_t) (kRows * rows), -40, 40, 60 + (unsigned) T);
+            own[0] = 1e6f;
+            own[(size_t) (T * rows - 1)] = -1e6f;
+            float* d_own = dev(own);
+            for (uint32_t count = 1; count <= 2; ++count) {
+                float* d_sum = count == 1 ? d_own : dev(own);
+                window_sum(d_sum, rows, T, d_sent, self, words, count, nullptr);
+                const auto sum = host(d_sum, own.size());
+                bool sum_ok = host(words, 1)[0] == count;
+                const auto half = [](float v) { return h2f(bk::f16_from_f32(std::min(std::max(v, -65504.0f), 65504.0f))); };
+                for (int64_t t = 0; t < kRows; ++t)
+                    for (int64_t r = 0; r < rows; ++r) {
+                        const float mine = own[(size_t) (t * rows + r)];
+                        sum_ok = sum_ok && sum[(size_t) (t * rows + r)] == (t < T ? half(mine) + half(y[(size_t) (t * ld + r)]) : mine);
+                    }
+                expect(sum_ok, "window_sum: the two parts' FP16 sum, bitwise, the rows past the window's as they were");
+            }
+        }
 
         // a token alone against the same token among others
         if (T > 1) {

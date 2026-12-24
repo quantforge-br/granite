@@ -163,15 +163,26 @@ class Session final : public model::ModelSession {
         if (l.far2) return {far_layer(l, state - l.c->global_first), (int64_t) cell, g.kv_bits, true};
         return {l.cells2 + (size_t) (state - l.c->global_first) * cell, (int64_t) (l.c->globals * cell), g.kv_bits};
     }
-    // y's `count` floats summed with the other card's part of them, on both cards, each part rounded to FP16 before the
-    // sum, so half the bytes cross the link.
-    void exchange(Lane& l, float* y, int64_t count) {
-        const int i = l.c->index, parity = l.exchanges++ & 1;
+    // Where the product that makes a card's part of the next exchange sends it, on the other card: a window's part over the
+    // release's weights. Null for the others, which exchange() sends.
+    float* there(const Lane& l, int n) const {
+        return g.gguf || n > kRows ? nullptr : lanes[1 - l.c->index].recv[l.exchanges & 1];
+    }
+    // y's `n` rows summed with the other card's part of them, on both cards, each part rounded to FP16 before the sum, so
+    // half the bytes cross the link.
+    void exchange(Lane& l, float* y, int n) {
+        const int i = l.c->index;
+        const bool sent = there(l, n) != nullptr;
+        const unsigned parity = l.exchanges++ & 1;
+        if (sent) {
+            window_sum(y, E, n, l.recv[parity], words.of(i), words.sent(i), l.exchanges, l.st);
+            return mark(l, kExchange);
+        }
         bk::PairSum x;
         x.y = y;
         x.recv = l.recv[parity];
         x.peer_recv = lanes[1 - i].recv[parity];
-        x.n = count;
+        x.n = (int64_t) n * E;
         x.x = words.of(i);
         x.sent = words.sent(i);
         x.arrivals = words.arrivals(i);
@@ -179,8 +190,9 @@ class Session final : public model::ModelSession {
         mark(l, kExchange);
     }
     // A share's heads of a layer's attention at `pos`: they read l.act_e and the head's keys and values (a ring or
-    // cells, which take the rows' own first), and their part of the residual's update goes to `out`.
-    void attend(Lane& l, const LayerWeights& w, const WindowCache* r, const CellCache* c, int n, int64_t pos, float* out) {
+    // cells, which take the rows' own first), and their part of the residual's update goes to `out`, and to `peer`.
+    void attend(Lane& l, const LayerWeights& w, const WindowCache* r, const CellCache* c, int n, int64_t pos, float* out,
+                float* peer = nullptr) {
         const int64_t ld = w.attn_in.rows;
         product(w.attn_in, l.act_e, n, l.proj, 0, l.st);
         mark(l, kAttnIn);
@@ -192,7 +204,7 @@ class Session final : public model::ModelSession {
         mark(l, kAttend);
         if (g.gguf) iq_gate(l.att, l.proj + qd, ld, n, qd, l.act_o.iq, l.st, w.attn_out.map);
         else gate_quant(l.att, l.proj + qd, ld, n, qd, l.og, l.act_o.act, l.st);
-        product(w.attn_out, l.act_o, n, out, 0, l.st);
+        product(w.attn_out, l.act_o, n, out, 0, l.st, 1.0f, 0.0f, peer);
         mark(l, kAttnOut);
     }
     // A share's keys and values of a layer alone, into its ring or its cells: all that rows read with no logits need of
@@ -203,13 +215,13 @@ class Session final : public model::ModelSession {
         attn_prepare(l.proj, w.attn_kv.rows, n, 0, pos, g.rms_eps, g.qk_scale, r ? l.inv_freq : nullptr, nullptr, r, c, l.st);
         mark(l, kAttend);
     }
-    // A share's hidden rows of a layer's MLP over l.act_e, and their part of the update.
-    void hidden(Lane& l, const LayerWeights& w, int n, float* out) {
+    // A share's hidden rows of a layer's MLP over l.act_e, and their part of the update, to `out` and to `peer`.
+    void hidden(Lane& l, const LayerWeights& w, int n, float* out, float* peer = nullptr) {
         product(w.ffn_in, l.act_e, n, l.gu, 0, l.st);
         if (g.gguf) iq_swiglu(l.gu, w.ffn_in.rows, n, hf, l.act_d.iq, l.st);
         else swiglu_quant(l.gu, w.ffn_in.rows, n, hf, l.hh, l.act_d.act, l.st);
         mark(l, kFfnIn);
-        product(w.ffn_out, l.act_d, n, out, 0, l.st);
+        product(w.ffn_out, l.act_d, n, out, 0, l.st, 1.0f, 0.0f, peer);
         mark(l, kFfnOut);
     }
     // The norm a layer's MLP ends on: the next layer's read of the residual, or the head's.
@@ -225,12 +237,12 @@ class Session final : public model::ModelSession {
         const LayerWeights& w = l.c->layers[(size_t) k];
         if (w.sliding) {
             const WindowCache r = ring(l, w.state);
-            attend(l, w, &r, nullptr, n, at, l.upd);
+            attend(l, w, &r, nullptr, n, at, l.upd, there(l, n));
         } else {
             const CellCache c = cells(l, w.state);
-            attend(l, w, nullptr, &c, n, at, l.upd);
+            attend(l, w, nullptr, &c, n, at, l.upd, there(l, n));
         }
-        exchange(l, l.upd, (int64_t) n * E);
+        exchange(l, l.upd, n);
         residual_input(l.h, l.upd, w.attn_post_norm, g.post_eps, w.ffn_norm, g.rms_eps, n, E, l.act_e, l.st,
                        w.ffn_in.map, w.edit_attn, w.edit_attn_s);
         mark(l, kNorm);
@@ -238,8 +250,8 @@ class Session final : public model::ModelSession {
     // The MLP of layer k, and the read of the residual that follows it.
     void mlp(Lane& l, int k, int n) {
         const LayerWeights& w = l.c->layers[(size_t) k];
-        hidden(l, w, n, l.upd);
-        exchange(l, l.upd, (int64_t) n * E);
+        hidden(l, w, n, l.upd, there(l, n));
+        exchange(l, l.upd, n);
         residual_input(l.h, l.upd, w.ffn_post_norm, g.post_eps, next_norm(l, k), g.rms_eps, n, E, l.act_e, l.st,
                        next_map(l, k), w.edit_mlp, w.edit_mlp_s);
         mark(l, kNorm);

@@ -133,8 +133,8 @@ Input Input::at(bool gguf, void* p, int64_t T, int64_t K) {
     return a;
 }
 
-void product(const Weight& w, const Input& a, int64_t T, float* y, int64_t ld, void* stream, float mult, float cap) {
-    if (!w.parts) return fq4_rows(w.fq4, a.act, T, y, ld, stream, mult, cap);
+void product(const Weight& w, const Input& a, int64_t T, float* y, int64_t ld, void* stream, float mult, float cap, void* peer) {
+    if (!w.parts) return fq4_rows(w.fq4, a.act, T, y, ld, stream, mult, cap, peer);
     iq_rows(w.part, w.parts, a.iq, T, y, ld, stream, mult, cap);
 }
 

@@ -14,11 +14,13 @@
 // pack's order (a lane's 16 bytes are its operand); the row tiles of one block of tokens run side by side and share the
 // tokens' operands in the cache. Each output sums its groups in order, so it does not depend on the tokens beside it.
 #include "granite/models/muse_glimmer/kernels.hpp"
+#include "granite/kernels/peer_exchange.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <stdexcept>
 #include <string>
 
@@ -49,15 +51,24 @@ __device__ __forceinline__ void mma_u4u4(int (&c)[4], const uint4& a, unsigned b
 }
 __device__ __forceinline__ float h2f(unsigned bits) { return __half2float(__ushort_as_half((unsigned short) bits)); }
 
+// x as FP16 bits: the nearest, the finite range's ends for what lies past them (pair_sum_half's rounding).
+__device__ __forceinline__ unsigned half_bits(float x) {
+    return __half_as_ushort(__float2half(x != x ? x : fminf(fmaxf(x, -65504.0f), 65504.0f)));
+}
+
 // Block (x, y): row tile x for tokens 8 NT y .. 8 NT (y + 1), so the blocks that follow one another share their
 // tokens' operands and walk the weights. Lane 4 g + t holds rows g and g + 8 of the tile for the tokens 2 t and 2 t + 1
 // of each token tile.
+//
+// With `peer` a block also writes its sums, as FP16, to the other card: its 32 threads fill one run of bytes, so the
+// link carries whole packets and a window's part is on its way before the kernel that adds it starts. A thread's words
+// are (row tile, t, g), a uint2 for each token tile: the two tokens of row g, then of row g + 8.
 template <int NT, bool WIDE>
 __global__ void __launch_bounds__(32) fq4_rows_kernel(const uint4* __restrict__ wfrag, const uint2* __restrict__ sfrag,
                                                        const uint4* __restrict__ afrag, const uint4* __restrict__ lfrag,
                                                        const float2* __restrict__ asum, const float* __restrict__ sa,
                                                        float* __restrict__ y, int64_t ld, int K, int64_t T, float mult,
-                                                       float cap) {
+                                                       float cap, uint2* __restrict__ peer) {
     const int lane = threadIdx.x, gid = lane >> 2, tg = lane & 3;
     const int G = K / kWGroup, KS = K / 64;
     const int64_t rt = blockIdx.x, tile0 = (int64_t) blockIdx.y * NT;
@@ -100,9 +111,11 @@ __global__ void __launch_bounds__(32) fq4_rows_kernel(const uint4* __restrict__ 
         }
     }
     const int64_t r0 = rt * 16 + gid;
+    uint2 part[NT];
 #pragma unroll
     for (int t = 0; t < NT; ++t) {
         const int64_t t0 = (tile0 + t) * 8 + 2 * tg;
+        part[t] = make_uint2(0u, 0u);
 #pragma unroll
         for (int e = 0; e < 2; ++e) {
             if (t0 + e >= T) continue;
@@ -114,6 +127,42 @@ __global__ void __launch_bounds__(32) fq4_rows_kernel(const uint4* __restrict__ 
             }
             y[(size_t) (t0 + e) * ld + r0] = v0;
             y[(size_t) (t0 + e) * ld + r0 + 8] = v1;
+            part[t].x |= half_bits(v0) << (16 * e);
+            part[t].y |= half_bits(v1) << (16 * e);
+        }
+    }
+    if constexpr (NT <= 2) {
+        if (!peer || 2 * tg >= T) return;
+        uint2* const to = peer + ((size_t) rt * 32 + 8 * tg + gid) * NT;
+        if constexpr (NT == 2) *reinterpret_cast<uint4*>(to) = make_uint4(part[0].x, part[0].y, part[1].x, part[1].y);
+        else *to = part[0];
+    }
+}
+
+// The sum of the cards' parts of a window, the other card's in the order fq4_rows_kernel<NT> sent it. The card's own is
+// out already, so the first block tells the other card before any block waits.
+template <int NT>
+__global__ void __launch_bounds__(256) window_sum_kernel(float* __restrict__ y, int64_t rows, int T, const uint2* __restrict__ recv,
+                                                         int words, granite::kernels::Exchange x, uint32_t* __restrict__ sent,
+                                                         uint32_t count) {
+    if (threadIdx.x == 0) {
+        if (blockIdx.x == 0) {
+            *sent = count;
+            granite::kernels::st_release_sys(x.peer_box, count);
+        }
+        granite::kernels::exchange_wait(x, count);
+    }
+    __syncthreads();
+    for (int i = (int) (blockIdx.x * 256 + threadIdx.x); i < words; i += (int) gridDim.x * 256) {
+        const int at = i / NT, g = at & 7, tg = (at >> 3) & 3, token = 8 * (i % NT) + 2 * tg;
+        if (token >= T) continue;
+        const uint2 w = __ldcg(recv + i);   // written over the link: read past L1
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+            if (token + e >= T) continue;
+            float* const p = y + (size_t) (token + e) * rows + (size_t) (at >> 5) * 16 + g;
+            p[0] = h2f(half_bits(p[0])) + h2f((w.x >> (16 * e)) & 0xffffu);
+            p[8] = h2f(half_bits(p[8])) + h2f((w.y >> (16 * e)) & 0xffffu);
         }
     }
 }
@@ -332,8 +381,9 @@ void bf16_rows(const float* x, int64_t ld, int64_t T, int64_t K, const uint32_t*
     check("bf16_rows");
 }
 
-void fq4_rows(const Fq4& w, const Act& a, int64_t T, float* y, int64_t ld, void* stream, float mult, float cap) {
+void fq4_rows(const Fq4& w, const Act& a, int64_t T, float* y, int64_t ld, void* stream, float mult, float cap, void* peer) {
     if (T <= 0) return;
+    if (peer && T > kRows) throw std::runtime_error("muse_glimmer fq4_rows: a chunk's part is not sent from its product");
     if (!w.w || !w.s || w.rows <= 0 || w.rows % 16 || w.K <= 0 || w.K % kWGroup)
         throw std::runtime_error("muse_glimmer fq4_rows: a share that is not whole 16-row tiles and 256-column groups");
     const int64_t pad = act_tokens(T);
@@ -346,7 +396,8 @@ void fq4_rows(const Fq4& w, const Act& a, int64_t T, float* y, int64_t ld, void*
     const uint4* lf = reinterpret_cast<const uint4*>(a.low);
     const float2* as = reinterpret_cast<const float2*>(a.sum);
     const int64_t stride = ld > 0 ? ld : w.rows;
-    const auto run = [&](auto kernel) { kernel<<<grid, 32, 0, st>>>(wf, sf, af, lf, as, a.scale, y, stride, (int) w.K, T, mult, cap); };
+    const auto run = [&](auto kernel) { kernel<<<grid, 32, 0, st>>>(wf, sf, af, lf, as, a.scale, y, stride, (int) w.K, T, mult, cap,
+                                                                                static_cast<uint2*>(peer)); };
     if (nt == 8 && !lf && cap <= 0.0f) {
         const int64_t tiles = w.rows / 16, nx = (tiles + kChunkTiles - 1) / kChunkTiles, ny = pad / 64;
         const int sx = (int) ((nx + kChunkRows - 1) / kChunkRows), sy = (int) ((ny + kChunkTokens - 1) / kChunkTokens);
@@ -371,6 +422,19 @@ void fq4_rows(const Fq4& w, const Act& a, int64_t T, float* y, int64_t ld, void*
         }
     }
     check("fq4_rows");
+}
+
+void window_sum(float* y, int64_t rows, int64_t T, const void* recv, const granite::kernels::Exchange& x, uint32_t* sent, uint32_t count,
+                void* stream) {
+    if (T <= 0 || T > kRows || rows <= 0 || rows % 16) throw std::runtime_error("muse_glimmer window_sum: invalid arguments");
+    const int nt = (int) (act_tokens(T) / 8), words = (int) rows * 2 * nt;
+    const unsigned blocks = (unsigned) std::min(32, (words + 255) / 256);
+    const auto run = [&](auto kernel) {
+        kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(y, rows, (int) T, static_cast<const uint2*>(recv), words, x, sent, count);
+    };
+    if (nt == 1) run(window_sum_kernel<1>);
+    else run(window_sum_kernel<2>);
+    check("window_sum");
 }
 
 }  // namespace granite::models::muse_glimmer
