@@ -57,6 +57,29 @@ struct BlockWeights {
     Mx up, down;     ///< a dense MLP block's
     MoeWeights moe;   ///< layer -1: none
 };
+/// Rows of activations for the products of a matrix: int8 for MXFP6, else BF16. Both halves may be the same memory.
+struct Act {
+    uint16_t* b = nullptr;
+    I8Rows i;
+    Act() = default;
+    /// Rows of `width` values in the memory of as many BF16 values.
+    Act(uint16_t* p, int64_t rows, int width) : b(p), i{(uint32_t*) p, (float*) ((uint8_t*) p + rows * width)} {}
+    /// The half that w's products read.
+    Act of(const Mx& w) const {
+        Act a = *this;
+        if (w.six) a.b = nullptr;
+        else a.i = {};
+        return a;
+    }
+};
+inline void round_rows(const Mx& w, const float* x, const Act& a, int rows, cudaStream_t s) {
+    if (w.six) i8_rows(x, a.i, rows, (int) w.K, s);
+    else bf16_rows(x, a.b, (int64_t) rows * w.K, s);
+}
+inline void product(const Mx& w, const Act& a, int rows, float* y, cudaStream_t s, int64_t ld = 0) {
+    if (w.six) mx6_mmvq(w.w, a.i, y, (int) w.K, (int) w.rows, rows, s, ld);
+    else mxfp8_mmvq(w.w, a.b, y, (int) w.K, (int) w.rows, rows, s, ld);
+}
 /// The DFlash 2 drafter's shape (the drafter file's meta, dflash2.hpp).
 struct DraftGeometry {
     int layers = 0, block = 0, mask_id = 0;
@@ -108,9 +131,10 @@ public:
         int id = -1, index = 0;
         cudaStream_t stream = nullptr;
         cudaEvent_t ready = nullptr;
-        cudaStream_t routed = nullptr;
-        cudaEvent_t route_input = nullptr, route_output = nullptr;
+        cudaStream_t routed = nullptr, link = nullptr;
+        cudaEvent_t route_input = nullptr, route_read = nullptr, route_output[2] = {}, arrived[2] = {}, taken[2] = {};
         std::vector<void*> allocations;
+        std::vector<Mx> six;     ///< its MXFP6 matrices, which attach() puts in the kernels' order
         float* edit = nullptr;
         unsigned long long* table = nullptr;
         uint64_t bytes = 0;

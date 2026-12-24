@@ -33,28 +33,52 @@ void embed_streams(const uint16_t* table, const int32_t* tokens, int rows, int w
 void embed_rows(const uint16_t* table, const int32_t* tokens, int rows, int width, float* out, void* stream);
 /// streams[r][s] = x[r] for every stream s.
 void replicate_streams(const float* x, int rows, int width, float* streams, void* stream);
+/// Activations as int8: a row's groups of 128 values each under one scale, the largest magnitude over 127 with 16
+/// significant bits. A group is 32 words of four values in the order the products' threads read them.
+struct I8Rows {
+    uint32_t* q = nullptr;   ///< [rows][width / 4]
+    float* s = nullptr;      ///< [rows][width / 128]
+    /// The rows from `row` on.
+    I8Rows from(int64_t row, int width) const { return {q + row * (width / 4), s + row * (width / 128)}; }
+};
 /// A read of the streams through a norm: rms(sum_s sigmoid(logit[s]) streams[r][s]) * norm into `out`, and into `out_b`
-/// rounded to BF16 (the bits of bf16_rows of out); either may be null.
+/// rounded to BF16 (the bits of bf16_rows of out) and into `out_i` as int8 (those of i8_rows); any may be null.
 struct StreamRead {
     const float* logit = nullptr;
     const float* norm = nullptr;
     float* out = nullptr;
     uint16_t* out_b = nullptr;
+    I8Rows out_i = {};
+};
+/// A window's exchange inside the kernel that reads its rows, on low-latency words (granite/kernels/peer_exchange.hpp): the
+/// rows are the card's share of them, and the kernel adds the other card's. [rows][width / 2] words, all empty before.
+struct LlShare {
+    uint32_t* out = nullptr;     ///< the other card's memory
+    uint32_t* in = nullptr;
+    uint32_t* abort = nullptr;
 };
 /// A sublayer's write, then up to two reads: with `write`, streams[r][s] = streams[r][s] (1 - max_forget
 /// sigmoid(-retain[s])) + 2 sigmoid(write[s]) (update[r] + update2[r]) (update2 may be null); then reads[0..n_reads)
-/// of the streams as written. Rows of up to 4,096 values, a multiple of 32.
+/// of the streams as written. Rows of up to 4,096 values, a multiple of 128. With `share`, `update` is the card's share.
 void stream_step(float* streams, const float* update, const float* update2, const float* write, const float* retain,
                  float max_forget, const StreamRead* reads, int n_reads, float eps, int rows, int width, void* stream,
-                 const float* edit = nullptr);
+                 const float* edit = nullptr, const LlShare& share = {});
 
 // ---- glue -------------------------------------------------------------------------------------------------------------
 
 /// relu(cap tanh(x / cap))^2 over n values (the squared ReLU of the dense MLP and the shared expert) into y, and into
-/// yb rounded to BF16 (the bits of bf16_rows of y); either may be null.
-void relu2(const float* x, float* y, uint16_t* yb, int64_t n, float cap, void* stream);
+/// yb rounded to BF16 (the bits of bf16_rows of y) and yi as int8 (those of i8_rows); any may be null. n: a multiple of 128.
+/// half[i] = FP16(y[i]), and y[i] = FP16(y[i]) + other[i], for i < n, a multiple of 4.
+void share_half(const float* y, uint16_t* half, int64_t n, void* stream);
+void share_add(float* y, const uint16_t* other, int64_t n, void* stream);
+void relu2(const float* x, float* y, uint16_t* yb, const I8Rows& yi, int64_t n, float cap, void* stream);
 /// out[r] = sum_j w[r][j] e[r * k + j] (j in slot order): a card's part of the routed experts' weighted latent sum.
 void latent_sum(const float* e, const float* w, int rows, int k, int width, float* out, void* stream);
+/// out[r] = bf16(rms(x[r]) * norm) of both cards' latent sums x; latent_norm_window makes the card's sum itself (latent_sum's
+/// arguments) and adds the other card's through `share`, to the same bits. Rows of up to 1,024 values, a multiple of 128.
+void latent_norm(const float* x, const float* norm, float eps, int rows, int width, uint16_t* out, void* stream);
+void latent_norm_window(const float* e, const float* w, int rows, int k, int width, const LlShare& share, const float* norm,
+                        float eps, uint16_t* out, void* stream);
 /// y = a + b over n values.
 void add(const float* a, const float* b, float* y, int64_t n, void* stream);
 /// lo[i] = bf16(x[i] - hi[i]) in place over hi[i] = bf16(x[i]): x's BF16 split hi + lo (about 16 significant bits), for
@@ -73,14 +97,32 @@ void bf16_rows(const float* x, uint16_t* y, int64_t n, void* stream);
 /// at y + c * ld (ld 0: n). A column's bits do not depend on the other columns or on how many there are, nor a row's
 /// on the rows beside it.
 void mxfp8_mmvq(const void* w, const uint16_t* x, float* y, int k, int n, int cols, void* stream, int64_t ld = 0);
-/// The same product, bit rules included, against `n` MXFP6 rows of `k` values: a row's block of 128 values is 4 UE8M0
-/// scales, then a 24-byte group of 32 E2M3 codes for each. A group is four little-endian 32-bit words, then four
-/// 16-bit ones; word t and half t together hold, from the low bits, the six-bit codes of the group's values 4 t to
-/// 4 t + 3 and 16 + 4 t to 19 + 4 t. The outputs have the bits of mxfp8_mmvq over the same values.
-constexpr int kMxfp6Type = 1002;     ///< the layout as a pack's tensor type
-void mxfp6_mmvq(const void* w, const uint16_t* x, float* y, int k, int n, int cols, void* stream, int64_t ld = 0);
-/// The same product, bit rules included, against `n` BF16 rows of `k` values (k a multiple of 32, n of 16).
+/// x's rows of `width` values (a multiple of 128) as int8.
+void i8_rows(const float* x, const I8Rows& y, int rows, int width, void* stream);
+void i8_from_bf16(const uint16_t* x, const I8Rows& y, int rows, int width, void* stream);
+/// MXFP6 rows: a row's block of 128 values is 4 UE8M0 scales, then a 24-byte group of 32 E2M3 codes for each. A group is four
+/// little-endian 32-bit words, then four 16-bit ones; word t and half t together hold, from the low bits, the six-bit codes of
+/// the group's values 4 t to 4 t + 3 and 16 + 4 t to 19 + 4 t.
+constexpr int kMxfp6Type = 1002;   ///< the layout as a pack's tensor type
+/// Puts `n` such rows (a multiple of 16) of `k` values in the order mx6_mmvq reads, in place; `scratch` holds as many bytes.
+void mx6_order(void* w, int k, int64_t n, void* scratch, void* stream);
+/// y[c][r] = W[r] . x[c] against `n` MXFP6 rows of `k` values in mx6_order's order (a range of them starts at a multiple of 16), with
+/// exact sums a block of 128 values. A column's bits do not depend on the other columns nor on how many there are.
+void mx6_mmvq(const void* w, const I8Rows& x, float* y, int k, int n, int cols, void* stream, int64_t ld = 0);
+/// Puts `n` BF16 rows (a multiple of 16) of `k` values (of 64) in the order bf16_mmv reads, in place; `scratch` holds as many bytes.
+void bf16_order(uint16_t* w, int k, int64_t n, void* scratch, void* stream);
+/// y[c][r] = W[r] . x[c] against `n` BF16 rows of `k` values, up to 3072, in bf16_order's order (a range of them starts at a multiple
+/// of 16), exact products added in fp32. A column's bits do not depend on the other columns nor on how many there are.
 void bf16_mmv(const uint16_t* w, const uint16_t* x, float* y, int k, int n, int cols, void* stream, int64_t ld = 0);
+/// The products of `cols` columns with several matrices of `k` values a row in one launch, each the bits of its bf16_mmv: `rows`
+/// rows w times x into y.
+struct Bf16Part {
+    const uint16_t *w = nullptr, *x = nullptr;
+    float* y = nullptr;
+    int64_t rows = 0;
+};
+constexpr int kBf16Parts = 3;
+void bf16_mmv_parts(const Bf16Part (&parts)[kBf16Parts], int k, int cols, void* stream);
 
 // ---- the routed experts -------------------------------------------------------------------------------------------------
 
@@ -88,15 +130,10 @@ void bf16_mmv(const uint16_t* w, const uint16_t* x, float* y, int k, int n, int 
 constexpr int expert_block_bytes(int type) { return type == 16 ? 66 : type == 18 ? 98 : type == 21 ? 110 : type == 22 ? 82 : 0; }
 /// Whether expert_rows reads up rows (else down rows) of ggml's type `type`: the formats the GSQ-RCO IQ3_S pack has there.
 constexpr bool expert_format(int type, bool up) { return type == 18 || type == 21 || type == (up ? 16 : 22); }
-/// Bytes of the operand tables expert_rows reads.
-constexpr size_t kExpertTableBytes = 1600 * 8;
-/// The operand tables into `table` (kExpertTableBytes on the card).
-void expert_table(void* table, void* stream);
-/// Puts the blocks of `n` matrices of `blocks` blocks each, `stride` bytes apart from `first` on, from ggml's byte order
-/// into the one expert_rows reads, in place: once, after they are loaded. The memory is the card's or mapped.
-void expert_order(void* first, int64_t stride, int n, int64_t blocks, int type, void* stream);
-/// y[i] = x[i] as FP16 (nearest, the finite range's ends for what lies past them), n values.
-void half_rows(const float* x, uint16_t* y, int64_t n, void* stream);
+/// Puts the blocks of `n` matrices of `rows` rows (a multiple of 16) of `width` values, `stride` bytes apart from `first` on (both
+/// multiples of 16), from ggml's order into the one expert_rows reads, in place: once, after they are loaded. The memory is the
+/// card's or mapped.
+void expert_order(void* first, int64_t stride, int n, int rows, int width, int type, void* stream);
 constexpr int kPlanAhead = 8;   ///< the groups of a call moe_plan records (rec_blobs, rec_n) for a read-ahead
 /// The grouped expert kernel's plan from the router's choices: group g is an expert on the card (its blob at blobs[e], a
 /// device address; 0 when it is not on the card) and its entries are the (row, slot) pairs that chose it, in row order;
@@ -113,16 +150,15 @@ void moe_plan(const int32_t* ids, int rows, int k, int n_expert, const unsigned 
 struct ExpertRun {
     const unsigned long long* ptr = nullptr;
     const int32_t *start = nullptr, *n_groups = nullptr, *tok = nullptr, *dst = nullptr;
-    int groups = 0;
+    int groups = 0, entries = 0;      ///< at most
     int n_embd = 0, n_ff = 0;
     int up_type = 0, down_type = 0;   ///< the layer's formats, by ggml's type (expert_format)
     float cap = 0;                ///< the squared ReLU's clamp
-    const void* table = nullptr;  ///< expert_table's
 };
 /// out[dst[e]] = down relu(cap tanh(up x[tok[e]] / cap))^2 for every entry, on tensor cores with exact weights: x
-/// [rows][n_embd] FP16, `hidden` [entries][n_ff] FP16 of scratch, out [.][n_embd] fp32. An entry's bits do not depend on
-/// the plan's other entries.
-void expert_rows(const ExpertRun& r, const uint16_t* x, uint16_t* hidden, float* out, void* stream);
+/// [rows][n_embd], `hidden` [entries][n_ff] of scratch, out [.][n_embd] fp32. An entry's bits do not depend on the plan's
+/// other entries.
+void expert_rows(const ExpertRun& r, const I8Rows& x, const I8Rows& hidden, float* out, void* stream);
 
 // ---- the gated DeltaProduct ---------------------------------------------------------------------------------------------
 
@@ -200,9 +236,10 @@ void gdp_conv_prep_segs(const float* proj, int64_t ld, const float* w, int rows,
 /// gdp_scan of each segment's records from its kept state into its window's state, its rows' outputs into out at row0.
 void gdp_scan_segs(int64_t ld_ab, const GdpShape& s, float* out, const GdpSeg* segs, int nseg, const GdpOff& off, void* stream);
 /// rms(x[r][h] * silu(gate[r][h])) * w[h] per head of kGdpV values (the gated group norm, eps) into y, and into yb
-/// rounded to BF16 (the bits of bf16_rows of y); either may be null. Gate rows `ld` apart.
+/// rounded to BF16 (the bits of bf16_rows of y) and yi as int8 (those of i8_rows); any may be null. Gate rows `ld` apart,
+/// the heads an even number.
 void gdp_gate_norm(const float* x, const float* gate, int64_t ld, const float* w, float eps, int rows, const GdpShape& s,
-                   float* y, uint16_t* yb, void* stream);
+                   float* y, uint16_t* yb, const I8Rows& yi, void* stream);
 
 // ---- the sparse MQA ---------------------------------------------------------------------------------------------------
 

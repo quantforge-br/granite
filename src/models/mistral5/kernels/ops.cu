@@ -5,6 +5,8 @@
 
 #include "granite/kernels/pdl.hpp"
 #include "gdp_row.cuh"
+#include "i8_group.cuh"
+#include "ll_share.cuh"
 #include <cuda_pipeline.h>
 
 #include <cuda_bf16.h>
@@ -81,13 +83,29 @@ __global__ void __launch_bounds__(kThreads) replicate_kernel(const float* __rest
     }
 }
 
-__global__ void relu2_kernel(const float* __restrict__ x, float* __restrict__ y, uint16_t* __restrict__ yb, int64_t n,
+// A lane's four values of a group of 128, `at` the first's place: as they are, rounded to BF16, as int8.
+__device__ __forceinline__ void put_group(const float (&v)[4], int64_t at, float* y, uint16_t* yb, const I8Rows& yi) {
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        if (y) y[at + k] = v[k];
+        if (yb) yb[at + k] = __bfloat16_as_ushort(__float2bfloat16_rn(v[k]));
+    }
+    if (yi.q) i8_group(v, threadIdx.x & 31, yi.q + at / 128 * 32, yi.s + at / 128);
+}
+
+// A warp a group of 128 values.
+__global__ void relu2_kernel(const float* __restrict__ x, float* __restrict__ y, uint16_t* __restrict__ yb, const I8Rows yi, int64_t n,
                              float cap) {
     bk::pdl_wait();
-    for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
-        const float v = fmaxf(cap * tanhf(x[i] / cap), 0.0f), r = v * v;
-        if (y) y[i] = r;
-        if (yb) yb[i] = __bfloat16_as_ushort(__float2bfloat16_rn(r));
+    for (int64_t i = ((int64_t) blockIdx.x * blockDim.x + threadIdx.x) * 4; i < n; i += (int64_t) gridDim.x * blockDim.x * 4) {
+        float v[4];
+        load4(v, x + i);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {
+            const float r = fmaxf(cap * tanhf(v[k] / cap), 0.0f);
+            v[k] = r * r;
+        }
+        put_group(v, i, y, yb, yi);
     }
 }
 
@@ -106,25 +124,55 @@ __global__ void bf16_lo_kernel(const float* __restrict__ x, uint16_t* __restrict
 
 constexpr int kMaxSlots = 16;   // latent_sum's slots a row at most
 
+// A lane's four values from i on of row r's weighted sum. The slots' loads are unrolled, so they are in flight together;
+// the sum keeps its slot order.
+__device__ __forceinline__ void slot_sum(const float* __restrict__ e, const float* __restrict__ w, int r, int k, int width, int i,
+                                         float (&v)[4]) {
+    float wj[kMaxSlots], ev[kMaxSlots][4];
+#pragma unroll
+    for (int j = 0; j < kMaxSlots; ++j) {
+        wj[j] = 0.f;
+        if (j < k) wj[j] = w[(size_t) r * k + j], load4(ev[j], e + ((size_t) r * k + j) * width + i);
+    }
+#pragma unroll
+    for (int c = 0; c < 4; ++c) {
+        v[c] = 0.f;
+#pragma unroll
+        for (int j = 0; j < kMaxSlots; ++j)
+            if (j < k) v[c] = fmaf(wj[j], ev[j][c], v[c]);
+    }
+}
 __global__ void __launch_bounds__(kThreads) latent_sum_kernel(const float* __restrict__ e, const float* __restrict__ w,
                                                                int k, int width, float* __restrict__ out) {
     bk::pdl_wait();
-    const int r = blockIdx.x;
-    float* o = out + (size_t) r * width;
-    // the slots' loads unrolled (k <= kMaxSlots), so they are in flight together; the sum keeps its slot order
-    float wj[kMaxSlots];
+    const int i = 4 * threadIdx.x;
+    float v[4];
+    slot_sum(e, w, blockIdx.x, k, width, i, v);
+    *reinterpret_cast<float4*>(out + (size_t) blockIdx.x * width + i) = make_float4(v[0], v[1], v[2], v[3]);
+}
+// A block a row, a warp a group of 128 values; WINDOW: x are the experts' rows, else their sums.
+template <bool WINDOW>
+__global__ void __launch_bounds__(kThreads) latent_norm_kernel(const float* __restrict__ x, const float* __restrict__ w, int k, int width,
+                                                                const LlShare share, const float* __restrict__ norm, float eps,
+                                                                uint16_t* __restrict__ out) {
+    __shared__ float part[kThreads / 32];
+    const int r = blockIdx.x, i = 4 * threadIdx.x;
+    const size_t at = (size_t) r * width + i;
+    float v[4], ss = 0.f;
+    if constexpr (WINDOW) {
+        slot_sum(x, w, r, k, width, i, v);
+        add_share(v, share, at);
+    } else load4(v, x + at);
 #pragma unroll
-    for (int j = 0; j < kMaxSlots; ++j) wj[j] = j < k ? w[(size_t) r * k + j] : 0.f;
-    for (int i = threadIdx.x; i < width; i += kThreads) {
-        float ev[kMaxSlots];
+    for (int c = 0; c < 4; ++c) ss = fmaf(v[c], v[c], ss);
+    ss = warp_sum(ss);
+    if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = ss;
+    __syncthreads();
+    float t = 0.f;
+    for (int g = 0; g < width / 128; ++g) t += part[g];
+    const float inv = rsqrtf(t / (float) width + eps);
 #pragma unroll
-        for (int j = 0; j < kMaxSlots; ++j) ev[j] = j < k ? e[((size_t) r * k + j) * width + i] : 0.f;
-        float v = 0.f;
-#pragma unroll
-        for (int j = 0; j < kMaxSlots; ++j)
-            if (j < k) v += wj[j] * ev[j];
-        o[i] = v;
-    }
+    for (int c = 0; c < 4; ++c) out[at + c] = __bfloat16_as_ushort(__float2bfloat16_rn(v[c] * inv * norm[i + c]));
 }
 
 __global__ void __launch_bounds__(kThreads) mtp_concat_kernel(const float* __restrict__ e, const float* __restrict__ h,
@@ -451,34 +499,28 @@ __global__ void __launch_bounds__(kScanThreads) gdp_scan_segs_kernel(int64_t ld_
 }
 
 
+// A block a row, a warp two heads, sixteen lanes each.
 __global__ void gdp_gate_norm_kernel(const float* __restrict__ x, const float* __restrict__ gate, int64_t ld,
                                      const float* __restrict__ w, float eps, int heads, float* __restrict__ y,
-                                     uint16_t* __restrict__ yb) {
-    const int lane = threadIdx.x & 31;
-    const int r = blockIdx.y, h = blockIdx.x * (blockDim.x / 32) + (threadIdx.x >> 5);
-    float wn[2] = {0.f, 0.f};   // the norm's weights, read before the wait
-    if (h < heads)
-#pragma unroll
-        for (int i = 0; i < 2; ++i) wn[i] = w[h * kGdpV + lane + 32 * i];
+                                     uint16_t* __restrict__ yb, const I8Rows yi) {
+    const int i = threadIdx.x * 4;
+    float xs[4], gs[4], ws[4], t[4], ss = 0.f;
+    load4(ws, w + i);   // the norm's weights, read before the wait
     bk::pdl_wait();
-    if (h >= heads) return;
-    const float* xr = x + ((size_t) r * heads + h) * kGdpV;
-    const float* gr = gate + (size_t) r * ld + (size_t) h * kGdpV;
-    float t[2], ss = 0.f;
+    const int64_t at = (int64_t) blockIdx.x * heads * kGdpV + i;
+    load4(xs, x + at);
+    load4(gs, gate + blockIdx.x * ld + i);
 #pragma unroll
-    for (int i = 0; i < 2; ++i) {
-        const float g = gr[lane + 32 * i];
-        t[i] = xr[lane + 32 * i] * (g / (1.0f + expf(-g)));
-        ss += t[i] * t[i];
+    for (int k = 0; k < 4; ++k) {
+        t[k] = xs[k] * (gs[k] / (1.0f + expf(-gs[k])));
+        ss += t[k] * t[k];
     }
-    const float inv = 1.0f / sqrtf(warp_sum(ss) / (float) kGdpV + eps);
-    const size_t at = ((size_t) r * heads + h) * kGdpV + lane;
 #pragma unroll
-    for (int i = 0; i < 2; ++i) {
-        const float v = t[i] * inv * wn[i];
-        if (y) y[at + 32 * i] = v;
-        if (yb) yb[at + 32 * i] = __bfloat16_as_ushort(__float2bfloat16_rn(v));
-    }
+    for (int o = 8; o; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+    const float inv = 1.0f / sqrtf(ss / (float) kGdpV + eps);
+#pragma unroll
+    for (int k = 0; k < 4; ++k) t[k] = t[k] * inv * ws[k];
+    put_group(t, at, y, yb, yi);
 }
 
 unsigned elems_grid(int64_t n) { return (unsigned) std::min<int64_t>((n + 255) / 256, 65535); }
@@ -503,17 +545,54 @@ void replicate_streams(const float* x, int rows, int width, float* streams, void
     check("replicate_streams");
 }
 
-void relu2(const float* x, float* y, uint16_t* yb, int64_t n, float cap, void* stream) {
+__global__ void share_half_kernel(const float4* __restrict__ y, uint2* __restrict__ half, int64_t n4) {
+    for (int64_t i = (int64_t) blockIdx.x * 256 + threadIdx.x; i < n4; i += (int64_t) gridDim.x * 256) half[i] = bk::half_words(y[i]);
+}
+__global__ void share_add_kernel(float4* __restrict__ y, const uint2* __restrict__ other, int64_t n4) {
+    for (int64_t i = (int64_t) blockIdx.x * 256 + threadIdx.x; i < n4; i += (int64_t) gridDim.x * 256) {
+        const float4 a = bk::half_values(bk::half_words(y[i])), b = bk::half_values(__ldcg(other + i));
+        y[i] = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+    }
+}
+void share_half(const float* y, uint16_t* half, int64_t n, void* stream) {
+    share_half_kernel<<<656, 256, 0, (cudaStream_t) stream>>>(reinterpret_cast<const float4*>(y), reinterpret_cast<uint2*>(half), n / 4);
+    check("share_half");
+}
+void share_add(float* y, const uint16_t* other, int64_t n, void* stream) {
+    share_add_kernel<<<656, 256, 0, (cudaStream_t) stream>>>(reinterpret_cast<float4*>(y), reinterpret_cast<const uint2*>(other), n / 4);
+    check("share_add");
+}
+void relu2(const float* x, float* y, uint16_t* yb, const I8Rows& yi, int64_t n, float cap, void* stream) {
     if (n <= 0) return;
-    bk::launch_pdl(relu2_kernel, dim3(elems_grid(n)), dim3(256), 0, (cudaStream_t) stream, x, y, yb, n, cap);
+    if (n % 128) throw std::runtime_error("mistral5 relu2: groups of 128 values");
+    bk::launch_pdl(relu2_kernel, dim3(elems_grid((n + 3) / 4)), dim3(256), 0, (cudaStream_t) stream, x, y, yb, yi, n, cap);
     check("relu2");
 }
 
 void latent_sum(const float* e, const float* w, int rows, int k, int width, float* out, void* stream) {
     if (rows <= 0) return;
     if (k > kMaxSlots) throw std::runtime_error("mistral5 latent_sum: more than 16 slots a row");
-    bk::launch_pdl(latent_sum_kernel, dim3(rows), dim3(kThreads), 0, (cudaStream_t) stream, e, w, k, width, out);
+    if (width % 128 || width > 4 * kThreads) throw std::runtime_error("mistral5 latent_sum: the rows' width");
+    bk::launch_pdl(latent_sum_kernel, dim3(rows), dim3(width / 4), 0, (cudaStream_t) stream, e, w, k, width, out);
     check("latent_sum");
+}
+
+void latent_norm(const float* x, const float* norm, float eps, int rows, int width, uint16_t* out, void* stream) {
+    if (rows <= 0) return;
+    if (width % 128 || width > 4 * kThreads) throw std::runtime_error("mistral5 latent_norm: the rows' width");
+    bk::launch_pdl(latent_norm_kernel<false>, dim3(rows), dim3(width / 4), 0, (cudaStream_t) stream, x, nullptr, 0, width, LlShare{},
+                   norm, eps, out);
+    check("latent_norm");
+}
+
+void latent_norm_window(const float* e, const float* w, int rows, int k, int width, const LlShare& share, const float* norm,
+                        float eps, uint16_t* out, void* stream) {
+    if (rows <= 0) return;
+    if (k > kMaxSlots || rows > kRows || width % 128 || width > 4 * kThreads)
+        throw std::runtime_error("mistral5 latent_norm_window: the rows, their slots or their width");
+    bk::launch_pdl(latent_norm_kernel<true>, dim3(rows), dim3(width / 4), 0, (cudaStream_t) stream, e, w, k, width, share, norm, eps,
+                   out);
+    check("latent_norm_window");
 }
 
 void bf16_lo(const float* x, uint16_t* hi_lo, int64_t n, void* stream) {
@@ -646,10 +725,11 @@ void gdp_scan(const float* conv, const float* ab, int64_t ld_ab, const float* st
 
 
 void gdp_gate_norm(const float* x, const float* gate, int64_t ld, const float* w, float eps, int rows, const GdpShape& s,
-                   float* y, uint16_t* yb, void* stream) {
+                   float* y, uint16_t* yb, const I8Rows& yi, void* stream) {
     if (rows <= 0) return;
-    bk::launch_pdl(gdp_gate_norm_kernel, dim3((unsigned) ((s.heads + 7) / 8), (unsigned) rows), dim3(256), 0,
-        (cudaStream_t) stream, x, gate, ld, w, eps, s.heads, y, yb);
+    if (s.heads % 2 || s.heads > 64) throw std::runtime_error("mistral5 gdp_gate_norm: heads");
+    bk::launch_pdl(gdp_gate_norm_kernel, dim3((unsigned) rows), dim3(16 * s.heads), 0, (cudaStream_t) stream, x, gate, ld, w, eps,
+                   s.heads, y, yb, yi);
     check("gdp_gate_norm");
 }
 

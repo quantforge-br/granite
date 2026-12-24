@@ -1,5 +1,5 @@
 #pragma once
-// granite/kernels/mx_mma.cuh - E4M3 and E2M3 codes as exact BF16 operands and the k16 tensor-core product with fp32
+// granite/kernels/mx_mma.cuh - E4M3 codes as exact BF16 operands and the k16 tensor-core product with fp32
 // accumulation: a code times its block's power-of-two scale has four significant bits and an fp32 exponent, so every
 // finite code is exact.
 
@@ -34,38 +34,6 @@ __device__ __forceinline__ uint32_t e4m3x2_bf16x2(uint32_t w, MxScale sc) {
     const uint32_t small = (sc.base - 0x01000100u + up) & nonzero;
     const uint32_t mask = (sub >> 7) * 0xFFFFu;
     return (((normal & ~mask) | (small & mask)) | sign) & sc.keep;
-}
-
-/// An E2M3 code (a sign, two exponent bits, three mantissa bits: 0 to 15 eighths, then 16 to 30 by twos and 32 to 60 by
-/// fours) as its eighths' bf16 with a zero-based exponent field and bit 0 set; a zero is 0.
-__host__ __device__ constexpr uint16_t e2m3_half(uint32_t c) {
-    const uint32_t a = c & 31u;
-    if (a == 0u) return 0;
-    const uint32_t n = a < 16u ? a : ((a & 7u) | 8u) << ((a >> 3) - 1u);
-    uint32_t e = 0;
-    while ((n >> (e + 1u)) != 0u) ++e;
-    return (uint16_t) ((c & 32u) << 10 | e << 7 | ((n << (7u - e)) & 0x7Fu) | 1u);
-}
-/// e2m3_half of every code: e2m3x2_bf16x2's table, which a block keeps in its shared memory.
-struct E2m3Halves {
-    uint16_t v[64];
-};
-__host__ __device__ constexpr E2m3Halves e2m3_halves() {
-    E2m3Halves t{};
-    for (uint32_t c = 0; c < 64u; ++c) t.v[c] = e2m3_half(c);
-    return t;
-}
-
-/// A group's UE8M0 scale 2^(u - 127) for e2m3x2_bf16x2, as mx_scale.
-__device__ __forceinline__ MxScale mx6_scale(uint32_t u) {
-    const bool ok = u >= 10u && u <= 240u;
-    return {ok ? ((u - 3u) << 7) * 0x00010001u : 0u, ok ? 0xFFFFFFFFu : 0u};
-}
-
-/// Two E2M3 codes (12 bits, the lower code the lower half) times their group's scale as a bf16 pair, exactly.
-__device__ __forceinline__ uint32_t e2m3x2_bf16x2(uint32_t pair, MxScale sc, const uint16_t* halves) {
-    const uint32_t p = halves[pair & 63u] | (uint32_t) halves[pair >> 6] << 16;
-    return (p + sc.base) & ((p & 0x00010001u) * 0xFFFEu) & sc.keep;
 }
 
 /// Two fp32 values that a BF16 holds exactly, as a BF16 pair (x the lower half).

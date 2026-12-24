@@ -59,13 +59,13 @@ public:
     /// The slot that reads the input of mixer `mixer` (from 0), or -1; the last slot reads the head's input.
     int slot_before(int mixer) const;
     int slots() const { return S_; }
-    /// `rows` BF16 rows (n_embd apart) a slot reads, the first the forward's first tapped row. A forward's slots each
-    /// take the same rows; commit() follows the last.
-    void tap(int slot, const uint16_t* x, int rows);
-    /// Rows of scratch commit() may write: n_embd floats, n_embd BF16 values and 2 kv_cols() floats a row.
+    /// `rows` rows (n_embd apart, BF16 and int8) a slot reads, the first the forward's tapped row `at`. A forward's slots
+    /// each take the same rows; commit() follows the last.
+    void tap(int slot, const uint16_t* x, const I8Rows& xi, int rows, int at);
+    /// Rows of scratch commit() may write: n_embd floats twice and as activations, and 2 kv_cols() floats a row.
     struct Scratch {
-        float* wide = nullptr;
-        uint16_t* half = nullptr;
+        float *wide = nullptr, *normed = nullptr;
+        Act in;
         float* kv = nullptr;
     };
     int kv_cols() const { return KV_; }
@@ -97,7 +97,8 @@ public:
     int candidates() const { return top_; }
 
 private:
-    void mx(const Mx& w, const uint16_t* x, int rows, float* y, cudaStream_t s, int64_t ld = 0) const;
+    /// w's product of BF16 rows, through the card's `room` where w takes int8.
+    static void mx(const Mx& w, uint16_t* x, const Act& room, int rows, float* y, cudaStream_t s, int64_t ld = 0);
     void attention(int l, int64_t pos);
     void mlp(int l);
     void head();
@@ -114,15 +115,17 @@ private:
     std::vector<int64_t> cap_;        ///< a layer's ring cells
     std::vector<uint16_t*> rings_;    ///< fp16 [layers][key, value][cap][kv heads][128]
     // the context of a forward's rows
-    uint16_t* taps_ = nullptr;        ///< BF16 [rows][slots][n_embd]
+    Act taps_;                        ///< [rows][slots * n_embd], as fc's products read them
     int32_t* pos_ = nullptr;
     // the block
     int32_t* meta_ = nullptr;         ///< the block's tokens [block], then its rows' positions [block][3]
     float *resid_ = nullptr, *x_ = nullptr, *xc_ = nullptr, *dyn_ = nullptr, *qkv_ = nullptr, *q_ = nullptr, *attn_ = nullptr;
     float *y_ = nullptr, *y_peer_ = nullptr, *gu_ = nullptr, *att_scr_ = nullptr;
     uint16_t *xb_ = nullptr, *ab_ = nullptr, *hb_ = nullptr;
+    Act in_;                          ///< a product's activations: the block's rows in xb_'s memory
     // the second card's part of an MLP and of the head
-    uint16_t *xb1_ = nullptr, *ab1_ = nullptr, *hb1_ = nullptr;
+    uint16_t *ab1_ = nullptr, *hb1_ = nullptr;
+    Act in1_;
     float *gu1_ = nullptr, *y1_ = nullptr, *logits1_ = nullptr, *lp1_ = nullptr;
     cudaEvent_t sent_ = nullptr, back_ = nullptr;
     // the drafts: the rows' likeliest on the first card, the path through them on the second

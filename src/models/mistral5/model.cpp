@@ -68,6 +68,7 @@ bool Mistral5Model::mx(Card& c, const TensorRef* t, const std::string& name, int
     for (const auto& [first, count] : parts) n += count;
     if (n % 16) { err = name + ": a card's rows are not whole blocks"; return false; }
     m = {static_cast<const uint8_t*>(part(c, *t, mx_bytes(t->type, 1, K), parts, reads, file)), n, K, t->type == kTypeMxfp6};
+    if (m.six) c.six.push_back(m);
     return true;
 }
 
@@ -91,6 +92,7 @@ bool Mistral5Model::mx_cols(Card& c, const TensorRef* t, const std::string& path
     void* p = c.alloc((uint64_t) rows * half);
     check(cudaMemcpy(p, mine, (uint64_t) rows * half, cudaMemcpyHostToDevice));
     m = {static_cast<const uint8_t*>(p), rows, K / 2, t->type == kTypeMxfp6};
+    if (m.six) c.six.push_back(m);
     return true;
 }
 
@@ -233,8 +235,12 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         check(cudaStreamCreateWithFlags(&c.stream, cudaStreamNonBlocking));
         check(cudaEventCreateWithFlags(&c.ready, cudaEventDisableTiming));
         check(cudaStreamCreateWithFlags(&c.routed, cudaStreamNonBlocking));
+        check(cudaStreamCreateWithFlags(&c.link, cudaStreamNonBlocking));
         check(cudaEventCreateWithFlags(&c.route_input, cudaEventDisableTiming));
-        check(cudaEventCreateWithFlags(&c.route_output, cudaEventDisableTiming));
+        check(cudaEventCreateWithFlags(&c.route_read, cudaEventDisableTiming));
+        for (auto& e : c.route_output) check(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
+        for (auto& e : c.arrived) check(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
+        for (auto& e : c.taken) check(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
     }
     pack_.experts.resize(pack_.geo.n_moe);   // nothing reads the MTP block's experts
     for (const ExpertLayer& e : pack_.experts)
@@ -328,13 +334,34 @@ model::Result Mistral5Model::attach(const model::LoadRequest&, std::vector<std::
             const ExpertLayer& layer = pack_.experts[r.layer];
             const int part = tp_ ? 2 : 1;
             const int64_t up = (int64_t) layer.up_bytes() / part, unit = (int64_t) layer.blob_bytes / part;
-            expert_order(r.first, unit, r.n, up / expert_block_bytes(layer.up_type), layer.up_type, c.stream);
-            expert_order(r.first + up, unit, r.n, (unit - up) / expert_block_bytes(layer.down_type), layer.down_type, c.stream);
+            const int latent = pack_.geo.n_latent, hidden = pack_.geo.n_ff_exp / part;
+            expert_order(r.first, unit, r.n, hidden, latent, layer.up_type, c.stream);
+            expert_order(r.first + up, unit, r.n, latent, hidden, layer.down_type, c.stream);
         }
     }
     for (Card& c : cards) {
         check(cudaSetDevice(c.id));
+        std::vector<Bf16> rows;
+        for (const BlockWeights& w : c.blocks)
+            for (const Bf16& m : {w.sdsa.idx_kw, w.gdp.ab, w.moe.router, w.moe.lat_down, w.moe.lat_up})
+                if (m.w) rows.push_back(m);
+        if (draft_ && c.index) rows.push_back(draft_->selector);
+        if (draft_ && !c.index)
+            for (const DraftLayer& l : draft_->layers) rows.insert(rows.end(), {l.attn_conv, l.ffn_conv});
+        constexpr int64_t kSlice = 2048;
+        size_t room = 0;   // of a matrix's slice of rows
+        for (const Mx& m : c.six) room = std::max<size_t>(room, mx_bytes(kTypeMxfp6, std::min(kSlice, m.rows), m.K));
+        for (const Bf16& m : rows) room = std::max<size_t>(room, std::min(kSlice, m.rows) * m.K * 2);
+        void* scratch = nullptr;
+        check(cudaMalloc(&scratch, room));
+        for (const Mx& m : c.six)
+            for (int64_t r = 0; r < m.rows; r += kSlice)
+                mx6_order(const_cast<uint8_t*>(m.w) + mx_bytes(kTypeMxfp6, r, m.K), (int) m.K, std::min(kSlice, m.rows - r), scratch, c.stream);
+        for (const Bf16& m : rows)
+            for (int64_t r = 0; r < m.rows; r += kSlice)
+                bf16_order(const_cast<uint16_t*>(m.w) + r * m.K, (int) m.K, std::min(kSlice, m.rows - r), scratch, c.stream);
         check(cudaStreamSynchronize(c.stream));
+        check(cudaFree(scratch));
     }
     check(cudaSetDevice(cards[0].id));
     return {};
@@ -351,9 +378,14 @@ Mistral5Model::Card::~Card() {
     cudaSetDevice(id);
     if (stream) cudaStreamSynchronize(stream);
     if (routed) cudaStreamSynchronize(routed);
+    if (link) cudaStreamSynchronize(link);
     if (route_input) cudaEventDestroy(route_input);
-    if (route_output) cudaEventDestroy(route_output);
+    if (route_read) cudaEventDestroy(route_read);
+    for (auto e : route_output) if (e) cudaEventDestroy(e);
+    for (auto e : arrived) if (e) cudaEventDestroy(e);
+    for (auto e : taken) if (e) cudaEventDestroy(e);
     if (routed) cudaStreamDestroy(routed);
+    if (link) cudaStreamDestroy(link);
     for (auto p:allocations) cudaFree(p);
     if (ready) cudaEventDestroy(ready);
     if (stream) cudaStreamDestroy(stream);

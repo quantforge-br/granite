@@ -165,7 +165,8 @@ Drafter::Drafter(Mistral5Model& m, cudaStream_t s0, cudaStream_t s1)
             check(cudaMemset(rings_.back(), 0, bytes));
         }
     }
-    taps_ = halves(c, (size_t) kChunk * S_ * E_);
+    const size_t taps = (size_t) kChunk * S_ * E_, wide = (size_t) std::max({E_, Q_, F_});
+    taps_ = Act(static_cast<uint16_t*>(c.alloc(w_.fc.six ? taps + taps / 32 : taps * 2)), kChunk, S_ * E_).of(w_.fc);
     pos_ = ints((size_t) kChunk * 3);
     meta_ = ints(4 * B);
     resid_ = floats(c, B * E_);
@@ -180,7 +181,8 @@ Drafter::Drafter(Mistral5Model& m, cudaStream_t s0, cudaStream_t s1)
     y_peer_ = floats(c, B * E_);
     gu_ = floats(c, B * 2 * F_);
     att_scr_ = floats(c, bk::gqa_decode_scratch_floats(cap_max, d_.block, d_.n_head, kDraftHeadDim));
-    xb_ = halves(c, B * E_);
+    xb_ = halves(c, B * wide);
+    in_ = Act(xb_, (int64_t) B, (int) wide);
     ab_ = halves(c, B * (size_t) std::max(Q_, F_));
     hb_ = halves(c, D * E_);
     logits_ = floats(c, D * V_);
@@ -197,7 +199,7 @@ Drafter::Drafter(Mistral5Model& m, cudaStream_t s0, cudaStream_t s1)
     conf_h_ = reinterpret_cast<float*>(ids_h_ + B);
     pos_h_ = ids_h_ + 2 * B;
     const OnCard on(c1.id, c.id);
-    xb1_ = halves(c1, B * E_);
+    in1_ = Act(halves(c1, B * wide), (int64_t) B, (int) wide);
     ab1_ = halves(c1, B * F_);
     hb1_ = halves(c1, D * E_);
     gu1_ = floats(c1, B * 2 * F_);
@@ -230,24 +232,33 @@ int Drafter::slot_before(int mixer) const {
     return -1;
 }
 
-void Drafter::mx(const Mx& w, const uint16_t* x, int rows, float* y, cudaStream_t s, int64_t ld) const {
-    if (w.six) mxfp6_mmvq(w.w, x, y, (int) w.K, (int) w.rows, rows, s, ld);
-    else mxfp8_mmvq(w.w, x, y, (int) w.K, (int) w.rows, rows, s, ld);
+void Drafter::mx(const Mx& w, uint16_t* x, const Act& room, int rows, float* y, cudaStream_t s, int64_t ld) {
+    Act a = room;
+    if (w.six) i8_from_bf16(x, a.i, rows, (int) w.K, s);
+    else a.b = x;
+    product(w, a, rows, y, s, ld);
 }
 
-void Drafter::tap(int slot, const uint16_t* x, int rows) {
-    check(cudaMemcpy2DAsync(taps_ + (size_t) slot * E_, (size_t) S_ * E_ * 2, x, (size_t) E_ * 2, (size_t) E_ * 2, (size_t) rows,
-                            cudaMemcpyDeviceToDevice, s0_));
+void Drafter::tap(int slot, const uint16_t* x, const I8Rows& xi, int rows, int at) {
+    const int64_t to = (int64_t) at * S_ + slot;   // in rows of n_embd values
+    const auto copy = [&](void* dst, const void* src, size_t row) {
+        check(cudaMemcpy2DAsync(dst, S_ * row, src, row, row, (size_t) rows, cudaMemcpyDeviceToDevice, s0_));
+    };
+    if (taps_.b) return copy(taps_.b + to * E_, x, (size_t) E_ * 2);
+    const I8Rows dst = taps_.i.from(to, E_);
+    copy(dst.q, xi.q, (size_t) E_);
+    copy(dst.s, xi.s, (size_t) E_ / 32);
 }
 
 void Drafter::commit(int64_t pos0, int rows, const Scratch& x) {
     for (int t = 0; t < rows; ++t) pos_h_[3 * t] = pos_h_[3 * t + 1] = pos_h_[3 * t + 2] = (int32_t) (pos0 + t);
     check(cudaMemcpyAsync(pos_, pos_h_, (size_t) rows * 12, cudaMemcpyHostToDevice, s0_));
-    mx(w_.fc, taps_, rows, x.wide, s0_);
-    bk::rms_norm_bf16(x.wide, w_.hidden_norm, rows, E_, d_.eps, x.half, s0_);
+    product(w_.fc, taps_, rows, x.wide, s0_);
+    bk::rms_norm_rows(x.wide, w_.hidden_norm, rows, E_, d_.eps, x.normed, s0_);
     for (int l = 0; l < d_.layers; ++l) {
         const DraftLayer& L = w_.layers[(size_t) l];
-        mx(L.kv, x.half, rows, x.kv, s0_);
+        if (l == 0 || L.kv.six != w_.layers[(size_t) l - 1].kv.six) round_rows(L.kv, x.normed, x.in, rows, s0_);
+        product(L.kv, x.in, rows, x.kv, s0_);
         bk::attn_qk_prepare(nullptr, x.kv, x.kv + KV_, nullptr, L.k_norm, d_.eps, rope_of(d_, l), pos_, rows, 0, d_.n_kv, nullptr,
                             ring(l, 0), ring(l, 1), pos0, s0_, kDraftHeadDim, false, cap_[(size_t) l], nullptr, {}, {},
                             2 * (int64_t) KV_);
@@ -288,8 +299,8 @@ void Drafter::attention(int l, int64_t pos) {
     bf16_rows(x_, xb_, (int64_t) B * E_, s0_);
     bf16_mmv(L.attn_conv.w, xb_, dyn_, E_, C_, B, s0_);
     bk::dyn_conv4(x_, dyn_, C_, L.attn_base, xc_, B, E_, d_.conv_group, s0_);
-    bf16_rows(xc_, xb_, (int64_t) B * E_, s0_);
-    mx(L.qkv, xb_, B, qkv_, s0_);
+    round_rows(L.qkv, xc_, in_, B, s0_);
+    product(L.qkv, in_, B, qkv_, s0_);
     bk::attn_qk_prepare(qkv_, qkv_ + Q_, qkv_ + Q_ + KV_, L.q_norm, L.k_norm, d_.eps, rope_of(d_, l), meta_ + B, B, d_.n_head,
                         d_.n_kv, q_, ring(l, 0), ring(l, 1), pos, s0_, kDraftHeadDim, false, cap_[(size_t) l], nullptr, {}, {},
                         (int64_t) Q_ + 2 * KV_);
@@ -301,8 +312,8 @@ void Drafter::attention(int l, int64_t pos) {
     const int rows = l + 1 < d_.layers ? B : n_ + 1;
     bk::gqa_window_attn(q_, ring(l, 0), ring(l, 1), d_.n_head, d_.n_kv, kDraftHeadDim, pos, rows, pos + B, window,
                         cap_[(size_t) l], att_scr_, pos + B - first, attn_, s0_, false, {}, d_.causal);
-    bf16_rows(attn_, ab_, (int64_t) B * Q_, s0_);
-    mx(L.out, ab_, B, y_, s0_);
+    round_rows(L.out, attn_, in_, B, s0_);
+    product(L.out, in_, B, y_, s0_);
     bk::dyn_conv4_add(y_, dyn_ + C_ / 2, C_, L.attn_base + (size_t) kDraftTaps * E_, resid_, B, E_, d_.conv_group, s0_);
     bk::rms_norm_rows(resid_, L.ffn_norm, B, E_, d_.eps, x_, s0_);
 }
@@ -316,21 +327,24 @@ void Drafter::mlp(int l) {
     bf16_rows(x_, xb_, (int64_t) B * E_, s0_);
     bf16_mmv(L.ffn_conv.w, xb_, dyn_, E_, C_, B, s0_);
     bk::dyn_conv4(x_, dyn_, C_, L.ffn_base, xc_, B, E_, d_.conv_group, s0_);
-    bf16_rows(xc_, xb_, (int64_t) B * E_, s0_);
-    check(cudaMemcpyPeerAsync(xb1_, c1.id, xb_, c.id, (size_t) B * E_ * 2, s0_));
+    round_rows(L.gate_up[0], xc_, in_, B, s0_);
+    if (L.gate_up[0].six) {
+        check(cudaMemcpyPeerAsync(in1_.i.q, c1.id, in_.i.q, c.id, (size_t) B * E_, s0_));
+        check(cudaMemcpyPeerAsync(in1_.i.s, c1.id, in_.i.s, c.id, (size_t) B * E_ / 32, s0_));
+    } else check(cudaMemcpyPeerAsync(in1_.b, c1.id, in_.b, c.id, (size_t) B * E_ * 2, s0_));
     check(cudaEventRecord(sent_, s0_));
     {
         const OnCard on(c1.id, c.id);
         check(cudaStreamWaitEvent(s1_, sent_));
-        mx(L.gate_up[1], xb1_, B, gu1_, s1_);
+        product(L.gate_up[1], in1_, B, gu1_, s1_);
         v_swiglu(gu1_, B, F_, ab1_, s1_);
-        mx(L.down[1], ab1_, B, y1_, s1_);
+        mx(L.down[1], ab1_, in1_, B, y1_, s1_);
         check(cudaMemcpyPeerAsync(y_peer_, c.id, y1_, c1.id, (size_t) B * E_ * 4, s1_));
         check(cudaEventRecord(back_, s1_));
     }
-    mx(L.gate_up[0], xb_, B, gu_, s0_);
+    product(L.gate_up[0], in_, B, gu_, s0_);
     v_swiglu(gu_, B, F_, ab_, s0_);
-    mx(L.down[0], ab_, B, y_, s0_);
+    mx(L.down[0], ab_, in_, B, y_, s0_);
     check(cudaStreamWaitEvent(s0_, back_));
     bk::add_inplace(y_, y_peer_, (int64_t) B * E_, s0_);
     bk::dyn_conv4_add(y_, dyn_ + C_ / 2, C_, L.ffn_base + (size_t) kDraftTaps * E_, resid_, B, E_, d_.conv_group, s0_);
@@ -356,7 +370,7 @@ void Drafter::head() {
         const OnCard on(c1.id, c.id);
         check(cudaStreamWaitEvent(s1_, sent_));
         bf16_mmv(w_.selector.w, hb1_, selh_, E_, d_.rank, D, s1_);
-        mx(c1.head, hb1_, D, logits1_, s1_, rest);
+        mx(c1.head, hb1_, in1_, D, logits1_, s1_, rest);
         bk::row_logprobs_chunks_at(logits1_, (size_t) rest, (int) half, D, V_, c_high, nc, top_, lp1_, s1_);
         if (c_high < nc)
             check(cudaMemcpy2DAsync(lp_ + (size_t) c_high * bk::kLogprobPart, (size_t) nc * part,
@@ -368,7 +382,7 @@ void Drafter::head() {
                                     cudaMemcpyDefault, s1_));
         check(cudaEventRecord(back_, s1_));
     }
-    mx(c.head, hb_, D, logits_, s0_, V_);
+    mx(c.head, hb_, in_, D, logits_, s0_, V_);
     bk::row_logprobs_chunks_at(logits_, (size_t) V_, 0, D, V_, 0, c_low, top_, lp_, s0_);
     check(cudaStreamWaitEvent(s0_, back_));
     bk::row_logprobs_chunks_at(logits_, (size_t) V_, 0, D, V_, c_low, c_high, top_, lp_, s0_);
