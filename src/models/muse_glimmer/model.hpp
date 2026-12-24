@@ -66,6 +66,7 @@ struct Embedding {
 /// rows; its second the columns of the same hidden rows. The norms are the gains the model applies.
 struct LayerWeights {
     Weight attn_in, attn_out, ffn_in, ffn_out;
+    Weight attn_kv;   ///< attn_in's key and value rows alone (MuseModel::keys_only)
     const float *attn_norm = nullptr, *attn_post_norm = nullptr, *ffn_norm = nullptr, *ffn_post_norm = nullptr;
     const float *edit_attn = nullptr, *edit_mlp = nullptr;
     float edit_attn_s = 0, edit_mlp_s = 0;
@@ -126,6 +127,8 @@ public:
         /// count, and the global layers' the same.
         int first = 0, last = 0;
         std::vector<LayerWeights> whole;
+        /// The first card's: the other card's share of the MLP the stages divide, the second card's last layer's.
+        LayerWeights seam;
         int window_first = 0, windows = 0, global_first = 0, globals = 0;
         Weight head;                             ///< the card's half of the vocabulary's rows
         const float* output_norm = nullptr;
@@ -147,6 +150,12 @@ public:
     int spec_ = 0;                          ///< the rows a window of its drafts may hold
     ImageEncoder encoder;                   ///< --vision: on the first card, a picture's region kept free for it
 
+    /// Whether rows read with no logits stop at layer l's keys and values: the last layer's, whose residual nothing reads
+    /// then, the drafter included.
+    bool keys_only(int l) const {
+        const Geometry& g = pack_.geo;
+        return l + 1 == g.n_layers && (!spec_ || g.draft.targets.back() < l);
+    }
     /// What a session allocates on card `c`.
     uint64_t session_bytes(const Card& c) const;
     /// The layers of the second card's stage the drafter reads, the stage's last layer aside: their rows of a prompt's

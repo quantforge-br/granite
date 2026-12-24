@@ -690,7 +690,8 @@ void attn_prepare(const float* proj, int64_t ld, int64_t T, int n_head, int64_t 
                   const float* inv_freq, float* q, const WindowCache* ring, const CellCache* cells, void* stream,
                   const int32_t* tree) {
     if (T <= 0) return;
-    need(n_head > 0 && ld >= (int64_t) (2 * n_head + 2) * kHeadDim && pos0 >= 0 && (ring != nullptr) != (cells != nullptr) &&
+    need(n_head >= 0 && (n_head == 0 || q) && ld >= (int64_t) (2 * n_head + 2) * kHeadDim && pos0 >= 0 &&
+             (ring != nullptr) != (cells != nullptr) &&
              (!ring || (ring->cap > 0 && ring->k && ring->v)) && (!cells || (cells->cells && cells->stride >= kv_cell(cells->bits))) &&
              (!cells || cells->bits == 4 || cells->bits == 8) &&
              (!tree || T <= kRows),

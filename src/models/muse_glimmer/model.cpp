@@ -61,6 +61,20 @@ static Fq4 part(const Fq4& m, int64_t first, int64_t rows) {
     return p;
 }
 
+// The key and value rows of a layer's input projection, its last, as a projection over the same input.
+static Weight key_rows(const Weight& w) {
+    constexpr int64_t rows = 2 * kHeadDim;
+    Weight x = w;
+    x.rows = rows;
+    if (!w.parts) {
+        x.fq4 = part(w.fq4, w.fq4.rows - rows, rows);
+        return x;
+    }
+    x.parts = 2;   // a GGUF's keys and values are its last two tensors
+    for (int i = 0; i < 2; ++i) x.part[i] = w.part[w.parts - 2 + i];
+    return x;
+}
+
 // A projection of `rows` by `K` in the card's memory, to be filled.
 static Fq4 blank(MuseModel::Card& c, int64_t rows, int64_t K) {
     if (rows <= 0 || rows % 16 || K <= 0 || K % kWGroup) throw std::runtime_error("a projection that is not whole tiles and groups");
@@ -203,6 +217,8 @@ void MuseModel::trunk(Card& c, core::LoadPlan& reads, int file) {
         w.ffn_post_norm = gain(b + "ffn_post_norm");
         w.attn_in = weight(c, b, "attn_in", {{"attn_q", qd}, {"attn_gate", qd}, {"attn_k", kHeadDim}, {"attn_v", kHeadDim}},
                            g.n_embd, reads, file, b + "attn_in.apart");
+        w.attn_kv = key_rows(w.attn_in);
+        w.attn_kv.columns.reset();   // attn_in's are settled for both
         w.attn_out = weight(c, b, "attn_out", {{"attn_out", g.n_embd}}, qd, reads, file, b + "attn_out.apart." + std::to_string(c.index));
         w.ffn_in = weight(c, b, "ffn_in", {{"ffn_gate", hf}, {"ffn_up", hf}}, g.n_embd, reads, file, b + "ffn_in.apart");
         w.ffn_out = weight(c, b, "ffn_out", {{"ffn_down", g.n_embd}}, hf, reads, file);
@@ -241,10 +257,19 @@ void MuseModel::stage(Card& c, const Card& other, core::LoadPlan& reads) {
     for (int l = c.first; l < c.last; ++l) {
         const LayerWeights& o = other.layers[(size_t) l];
         LayerWeights& w = c.whole[(size_t) (l - c.first)];
+        if (keys_only(l)) {
+            w.attn_kv = share(key_rows(o.attn_in));
+            continue;
+        }
         w.attn_in = share(o.attn_in);
         w.attn_out = share(o.attn_out);
         w.ffn_in = share(o.ffn_in);
         w.ffn_out = share(o.ffn_out);
+    }
+    if (c.first > 0) {
+        const LayerWeights& o = other.layers[(size_t) c.first - 1];
+        c.seam.ffn_in = share(o.ffn_in);
+        c.seam.ffn_out = share(o.ffn_out);
     }
 }
 
@@ -517,15 +542,18 @@ void MuseModel::settle_apart() {
     for (int i : {1, 0}) {
         Card& c = cards[i];
         check(cudaSetDevice(c.id));
+        const auto settle = [&](LayerWeights& l) {
+            for (Weight* w : {&l.attn_in, &l.attn_kv, &l.attn_out, &l.ffn_in}) {
+                if (!w->columns) continue;
+                const std::vector<uint16_t> map = iq_apart_map(w->columns->data(), w->part[0].K);
+                check(cudaMemcpyAsync(const_cast<uint16_t*>(w->map), map.data(), map.size() * 2, cudaMemcpyHostToDevice, c.stream));
+                iq_apart_fill(w->part, w->parts, w->columns->data(), c.stream);   // it waits for the stream
+                w->columns.reset();
+            }
+        };
         for (std::vector<LayerWeights>* layers : {&c.layers, &c.whole})
-            for (LayerWeights& l : *layers)
-                for (Weight* w : {&l.attn_in, &l.attn_out, &l.ffn_in}) {
-                    if (!w->columns) continue;
-                    const std::vector<uint16_t> map = iq_apart_map(w->columns->data(), w->part[0].K);
-                    check(cudaMemcpyAsync(const_cast<uint16_t*>(w->map), map.data(), map.size() * 2, cudaMemcpyHostToDevice, c.stream));
-                    iq_apart_fill(w->part, w->parts, w->columns->data(), c.stream);   // it waits for the stream
-                    w->columns.reset();
-                }
+            for (LayerWeights& l : *layers) settle(l);
+        settle(c.seam);
     }
 }
 

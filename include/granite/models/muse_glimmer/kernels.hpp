@@ -180,6 +180,7 @@ constexpr int kTreeSlots = 1 + kRows;
 /// RMS-normed; with inv_freq (64 values) both rotate at position pos0 + t (pairs d and d + 64, cos and sin rounded to
 /// BF16 as the model computes them). q [T][n_head][128]. The key and the value go to position pos0 + t of `ring` (as
 /// FP16) or of `cells` (as codes); exactly one of the two is given. With `tree` a row rotates at its own position.
+/// n_head 0: the key head and the value head alone, and no q.
 void attn_prepare(const float* proj, int64_t ld, int64_t T, int n_head, int64_t pos0, float eps, float qk_scale,
                   const float* inv_freq, float* q, const WindowCache* ring, const CellCache* cells, void* stream,
                   const int32_t* tree = nullptr);

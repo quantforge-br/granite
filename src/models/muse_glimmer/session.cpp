@@ -14,9 +14,12 @@
 // A long prompt crosses the layers in two stages instead, a card each (stages()): the second card runs the first half of
 // the layers on a piece of rows, both cards' shares of each projection one after the other and pair_sum_half_local for
 // the sum, so the residual holds the bits tensor parallelism gives it and nothing crosses the link inside a layer. The
-// piece's residual goes to the first card, which runs the rest while the second card is on the next piece. A stage
-// writes both heads of its layers' keys and values, the other card's into a copy that card's head is read from, and the
-// cards trade those when the prompt ends.
+// piece's residual goes to the first card, which runs the rest while the second card is on the next piece. The MLP of the
+// layer between them is divided by rows (seam_rows). A stage writes both heads of its layers' keys and values, the other
+// card's into a copy that card's head is read from, and the cards trade those when the prompt ends.
+//
+// Rows read with no logits stop at the last layer's keys and values (MuseModel::keys_only): nothing reads what that layer
+// adds to their residual.
 //
 // With --kv basinkv a stage's cells of the other card's head lie in pinned host memory and cross the link in segments as
 // the stage reads them (basinkv.hpp). Nothing else changes: a decode window reads the card's own head alone.
@@ -61,6 +64,9 @@ constexpr int kStamps = 2048, kDecodeEvery = 200, kChunkEvery = 16;
 // A long prompt's rows cross the stages in pieces, the second card's stage a piece ahead of the first's; a prompt
 // shorter than kStagesFrom rows is sooner read in tensor parallel than through a pipeline it barely fills.
 constexpr int kPiece = 512, kStagesFrom = 3 * kPiece;
+// The rows of a piece whose MLP of its last layer the second card's stage runs; the first card's runs the other rows',
+// which leaves both stages the same work: the second card has that layer's attention besides.
+constexpr int seam_rows(int n) { return n * 5 / 8 & ~7; }
 constexpr int kCellFormat = 560;   // a parked conversation's cells: a card's cell a global layer, by position
 
 // A card's side of the conversation: its buffers and its head of the attention's state.
@@ -189,6 +195,14 @@ class Session final : public model::ModelSession {
         product(w.attn_out, l.act_o, n, out, 0, l.st);
         mark(l, kAttnOut);
     }
+    // A share's keys and values of a layer alone, into its ring or its cells: all that rows read with no logits need of
+    // the last layer.
+    void keys(Lane& l, const LayerWeights& w, const WindowCache* r, const CellCache* c, int n, int64_t pos) {
+        product(w.attn_kv, l.act_e, n, l.proj, 0, l.st);
+        mark(l, kAttnIn);
+        attn_prepare(l.proj, w.attn_kv.rows, n, 0, pos, g.rms_eps, g.qk_scale, r ? l.inv_freq : nullptr, nullptr, r, c, l.st);
+        mark(l, kAttend);
+    }
     // A share's hidden rows of a layer's MLP over l.act_e, and their part of the update.
     void hidden(Lane& l, const LayerWeights& w, int n, float* out) {
         product(w.ffn_in, l.act_e, n, l.gu, 0, l.st);
@@ -246,17 +260,26 @@ class Session final : public model::ModelSession {
     }
 
     // ---- a long prompt: pieces of its rows through two stages of the layers, a card each ---------------------------------
-    // Layer k whole on one card: both cards' shares of each projection one after the other, each over the head's own
-    // keys and values, and the sum of their parts as the two cards hold it in tensor parallel.
-    void whole_layer(Lane& l, int k, int n, int64_t pos) {
+    // Layer k whole on one card, its MLP over the first `rows` of the piece's: both cards' shares of each projection one
+    // after the other, each over the head's own keys and values, and the sum of their parts as the two cards hold it in
+    // tensor parallel.
+    void whole_layer(Lane& l, int k, int n, int64_t pos, int rows) {
         const LayerWeights& w = l.c->layers[(size_t) k];
         const LayerWeights& o = l.c->whole[(size_t) (k - l.c->first)];
         if (w.sliding) {
             const WindowCache r = ring(l, w.state), r2 = ring2(l, w.state);
+            if (m.keys_only(k)) {
+                keys(l, w, &r, nullptr, n, pos);
+                return keys(l, o, &r2, nullptr, n, pos);
+            }
             attend(l, w, &r, nullptr, n, pos, l.upd);
             attend(l, o, &r2, nullptr, n, pos, l.recv[0]);
         } else {
             const CellCache c = cells(l, w.state), c2 = cells2(l, w.state);
+            if (m.keys_only(k)) {
+                keys(l, w, nullptr, &c, n, pos);
+                return keys(l, o, nullptr, &c2, n, pos);
+            }
             // the other head's first segment crosses the link while the card runs its own head
             far_ahead = l.far2 && basin_prompt_ahead(l.stage, c2.cells, pos);
             attend(l, w, nullptr, &c, n, pos, l.upd);
@@ -267,10 +290,16 @@ class Session final : public model::ModelSession {
         residual_input(l.h, l.upd, w.attn_post_norm, g.post_eps, w.ffn_norm, g.rms_eps, n, E, l.act_e, l.st,
                        w.ffn_in.map, w.edit_attn, w.edit_attn_s);
         mark(l, kNorm);
+        whole_mlp(l, k, o, l.h, rows);
+    }
+    // The MLP of layer k over the `n` rows of the residual at h, which l.act_e holds; `o` has the other card's share.
+    void whole_mlp(Lane& l, int k, const LayerWeights& o, float* h, int n) {
+        if (n <= 0) return;
+        const LayerWeights& w = l.c->layers[(size_t) k];
         hidden(l, w, n, l.upd);
         hidden(l, o, n, l.recv[0]);
         bk::pair_sum_half_local(l.upd, l.recv[0], (int64_t) n * E, l.st);
-        residual_input(l.h, l.upd, w.ffn_post_norm, g.post_eps, next_norm(l, k), g.rms_eps, n, E, l.act_e, l.st,
+        residual_input(h, l.upd, w.ffn_post_norm, g.post_eps, next_norm(l, k), g.rms_eps, n, E, l.act_e, l.st,
                        next_map(l, k), w.edit_mlp, w.edit_mlp_s);
         mark(l, kNorm);
     }
@@ -289,7 +318,7 @@ class Session final : public model::ModelSession {
         mark(l, kEmbed);
         size_t kept = 0;
         for (int k = c.first; k < c.last; ++k) {
-            whole_layer(l, k, n, pos);
+            whole_layer(l, k, n, pos, k + 1 < c.last ? n : seam_rows(n));
             if (tapped && k + 1 < c.last && draft->slot_of(k) >= 0)
                 check(cudaMemcpyAsync(l.early[kept++], l.h + (size_t) first * E, tapped, cudaMemcpyDeviceToDevice, l.st));
         }
@@ -312,16 +341,21 @@ class Session final : public model::ModelSession {
         mark(l, kExchange);
         if (draft && first < n) {
             size_t kept = 0;
-            for (int k = 0; k < c.first; ++k)
-                if (const int slot = draft->slot_of(k); slot >= 0)
-                    tap_rows(slot, k + 1 < c.first ? l.early[kept++] : l.h + (size_t) first * E, pos + first, n - first);
+            for (int k = 0; k + 1 < c.first; ++k)
+                if (const int slot = draft->slot_of(k); slot >= 0) tap_rows(slot, l.early[kept++], pos + first, n - first);
         }
         check(cudaEventRecord(c.ready, l.st));
+        // the rows whose MLP of the second card's last layer it left to this one
+        const LayerWeights& s = c.layers[(size_t) c.first - 1];
+        float* const h = l.h + (size_t) seam_rows(n) * E;
+        residual_input(h, nullptr, nullptr, 0.f, s.ffn_norm, g.rms_eps, n - seam_rows(n), E, l.act_e, l.st, s.ffn_in.map);
+        whole_mlp(l, c.first - 1, c.seam, h, n - seam_rows(n));
+        if (draft) tap(c.first - 1, n, pos);
         residual_input(l.h, nullptr, nullptr, 0.f, c.layers[(size_t) c.first].attn_norm, g.rms_eps, n, E, l.act_e, l.st,
                        c.layers[(size_t) c.first].attn_in.map);
         mark(l, kNorm);
         for (int k = c.first; k < c.last; ++k) {
-            whole_layer(l, k, n, pos);
+            whole_layer(l, k, n, pos, n);
             if (draft) tap(k, n, pos);
         }
     }
@@ -431,6 +465,15 @@ class Session final : public model::ModelSession {
             mark(l, kEmbed);
         });
         for (int k = 0; k < g.n_layers; ++k) {
+            if (!head && m.keys_only(k)) {
+                each([&](Lane& l) {
+                    const LayerWeights& w = l.c->layers[(size_t) k];
+                    const WindowCache r = w.sliding ? ring(l, w.state) : WindowCache{};
+                    const CellCache c = w.sliding ? CellCache{} : cells(l, w.state);
+                    keys(l, w, w.sliding ? &r : nullptr, w.sliding ? nullptr : &c, n, at);
+                });
+                continue;
+            }
             each([&](Lane& l) { attention(l, k, n); });
             each([&](Lane& l) { mlp(l, k, n); });
             if (draft) tap(k, n, at);
