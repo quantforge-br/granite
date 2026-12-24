@@ -17,6 +17,7 @@
 
 #include "granite/program/grammar/grammar.hpp"
 #include "granite/program/grammar/reply_form.hpp"
+#include "granite/program/grammar/tool_form.hpp"
 
 namespace granite::program::grammar {
 
@@ -29,6 +30,8 @@ struct PackVocab {
     int32_t message = -1;       ///< a reply of messages: the token that opens a message, else -1
     int32_t body = -1;          ///< a reply of messages: the token between a message's recipient and its text, else -1
     ReplyForm form;             ///< the form the tokens were read by
+    ToolTags tool_tags;         ///< tool_form()'s tags that are control tokens
+    int32_t call_open = -1;     ///< the token that opens a call and nothing else, or -1
 };
 
 /// `vocab_json` is tokenizer/vocab.json ({"token text": id}, byte-level BPE spelling), `types_json` is
@@ -70,7 +73,8 @@ public:
     /// tokens) and are skipped.
     int scan(const int32_t* out, int rows, int first);
     /// After a miss from scan(): draws the row again under the grammar's mask (bias[id] = user_bias[id] where the
-    /// grammar allows id, else -inf; `user_bias` may be empty). A draw that is still refused is drawn once more under a
+    /// grammar allows id, else -inf; `user_bias` may be empty). The mask never opens a call: scan() takes one the model
+    /// opens, and a refused token was something else. A draw that is still refused is drawn once more under a
     /// mask built without the cache, then the token is the highest logit (plus user_bias) the grammar accepts. On
     /// drawn and fallback `token` is fed to the grammar; on dead the guard turns itself off and `token` is untouched.
     Redraw redraw(const std::vector<float>& user_bias, const DrawFn& draw, const LogitsFn& logits, int32_t& token);
@@ -91,6 +95,8 @@ private:
     enum class Phase { answer, between, opened, done, lead, note };
     bool is_end(int32_t token) const;   // a token that ends the reply (not the block end)
     bool feed_lead(int32_t token);      // a reply of messages, before the answer
+    bool is_tag(int32_t token) const;   // one of tool_tags
+    GrammarState call_after_header() const;   // a reply of blocks: calls_, a block's header read
     int lead_of(const std::string& text, bool whole) const;   // the lead allowed now that `text` starts or is, or -1
 
     PackVocab pv_;
@@ -100,12 +106,13 @@ private:
     bool thinking_ = false;
     bool blocks_ = false;        // this request's reply is read as blocks
     bool allow_think_ = true;    // a reply of blocks or messages may think
+    bool shared_header_ = false; // a tool grammar's calls open with the header that every block opens with
     bool may_open_ = false;      // the model may open its thinking here: nothing of the answer is written
     bool messages_ = false;      // this request's reply is read as messages
     enum { lead_think, lead_answer, lead_note, lead_calls };   // leads_: these, then a lead a tool
     std::vector<std::string> leads_;   // the names and recipients a message may have
     std::string lead_;           // Phase::lead: the text since the message opened
-    std::shared_ptr<const Grammar> calls_;   // the grammar of a message to a tool
+    std::shared_ptr<const Grammar> calls_;   // the grammar of a message to a tool, or of a block that is a call
     bool only_calls_ = false;    // a note or a call is written: the messages left are calls
     Phase phase_ = Phase::answer;
     int64_t windows_ = 0, misses_ = 0, fallbacks_ = 0, ns_ = 0;

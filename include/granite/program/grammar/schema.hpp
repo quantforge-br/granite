@@ -29,6 +29,7 @@ struct ToolGrammarOptions {
     size_t max_permute = 6;          ///< required members in any order up to this many (at least 1); more keep the declared order
     bool multiple_calls = true;      ///< more than one call
     std::string answer_schema;       ///< a JSON schema: the root also takes one JSON value of it instead of calls
+    ToolTags tags;                   ///< the form's tags to write as token references
 };
 
 /// `tools_json` is an array of {name, parameters:{properties, required}} (or the OpenAI {type:"function",
@@ -40,20 +41,20 @@ struct RequestGrammar {
     std::shared_ptr<const Grammar> grammar;   ///< null: nothing to enforce
     Triggers triggers;                        ///< empty: enforce from the first answer token
     bool think = true;                        ///< "think": false, the request's thinking is off (where the model opens it)
-    /// A JSON answer with tools, for a reply of messages (reply_form().body): `grammar` is then the JSON alone, `calls`
-    /// the calls, which have messages of their own, and `tools` their names.
+    /// A JSON answer with tools, for a reply of blocks or messages (reply_form().header): `grammar` is then the JSON
+    /// alone, `calls` the calls, which have blocks or messages of their own, and `tools` their names.
     std::shared_ptr<const Grammar> calls;
     std::vector<std::string> tools;
 };
 
 /// Builds the grammar from the request's "grammar" JSON object:
-///   {"kind":"tools","tools":[<OpenAI tool objects>],"tool_choice":<as received>}   lazy, trigger "<tool_call>"
+///   {"kind":"tools","tools":[<OpenAI tool objects>],"tool_choice":<as received>}   lazy, from the form's trigger
 ///   {"kind":"json_schema","schema":{...}}                                          from the first answer token
 ///   {"kind":"json_object"}                                                         any JSON object
 /// Any of them may say "think": false (the request's thinking is off).
 /// A json_schema or json_object request may carry "tools" too: from the first answer token, either tool calls or the
 /// JSON value. tool_choice "none" gives a null grammar; a named choice keeps only that tool. A null grammar with empty `err` is
-/// not an error; an unusable request sets `err`.
-RequestGrammar grammar_from_request(const std::string& grammar_json, std::string& err);
+/// not an error; an unusable request sets `err`. A call whose opening is one of `tags` starts at that token.
+RequestGrammar grammar_from_request(const std::string& grammar_json, std::string& err, const ToolTags& tags = {});
 
 }  // namespace granite::program::grammar

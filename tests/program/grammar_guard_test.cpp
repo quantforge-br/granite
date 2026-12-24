@@ -25,6 +25,24 @@ static const char* kTools =
     R"({"kind":"tools","tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object",)"
     R"("properties":{"flag":{"type":"boolean"}},"required":["flag"]}}}],"tool_choice":"auto"})";
 
+static const char* kJsonTools =
+    R"({"kind":"json_object","tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object",)"
+    R"("properties":{"flag":{"type":"boolean"}},"required":["flag"]}}}]})";
+
+// 0 <tool_call> 1 </tool_call> 2 "\n<function=f>\n" 3 "</function>\n" 4 hello 5 "<tool" 6 "_call>" 7 <|im_end|>
+// 8 "<parameter=flag>\n" 9 true 10 "\n</parameter>\n" 11 "</tool" 12 <t> 13 </t> 14 {: the tags are control tokens
+static PackVocab load_call_tokens(const ReplyForm& form) {
+    set_reply_form(form);
+    PackVocab pv;
+    std::string err;
+    CHECK(vocab_from_pack("{\"<tool_call>\": 0, \"</tool_call>\": 1, \"\xC4\x8A<function=f>\xC4\x8A\": 2, \"</function>\xC4\x8A\": 3, \"hello\": 4, "
+                          "\"<tool\": 5, \"_call>\": 6, \"<|im_end|>\": 7, \"<parameter=flag>\xC4\x8A\": 8, \"true\": 9, "
+                          "\"\xC4\x8A</parameter>\xC4\x8A\": 10, \"</tool\": 11, \"<t>\": 12, \"</t>\": 13, \"{\": 14}",
+                          "[3, 3, 1, 1, 1, 1, 1, 3, 1, 1, 1, 1, 3, 3, 1]", 15, {7}, pv, err));
+    set_reply_form(ReplyForm());
+    return pv;
+}
+
 // a reply of blocks: ids 0 { 1 } 2 "a" 3 : 4 1 5 <|message_model|> 6 <|content_thinking|>
 // 7 <|content_text|> 8 <|end_message|> 9 <|content_model_end_sampling|> 10 hello 11 <think>
 static const char* kBlockVocab =
@@ -194,6 +212,113 @@ int main() {
         int32_t tok = -1;
         CHECK(g.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn);
         CHECK(d.masks[0][10] == 0.0f && std::isinf(d.masks[0][12]));
+    }
+    {   // a pack whose call tags are control tokens: the token opens and closes a call, the same characters as text do not
+        const PackVocab cv = load_call_tokens({});
+        CHECK(cv.tool_tags.size() == 2 && cv.vocab->bytes(0).empty());
+        Guard g(cv);
+        CHECK(g.begin(kTools, nullptr, 0, err));
+        const int32_t mention[] = {4, 5, 6, 4, 7};
+        CHECK(g.scan(mention, 5, 0) == -1);
+        const int32_t as_text[] = {0, 2, 8, 9, 10, 3, 11};
+        CHECK(g.scan(as_text, 7, 0) == 6);                // the close is a token too
+        Draws d{{1}, {}, {}};
+        int32_t tok = -1;
+        CHECK(g.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn && tok == 1);
+        CHECK(std::count(d.masks[0].begin(), d.masks[0].end(), 0.0f) == 1);
+        const int32_t next[] = {0, 2, 8, 9, 10, 3, 1, 7};
+        CHECK(g.scan(next, 8, 0) == -1);
+        Guard h(cv);
+        CHECK(h.begin(kTools, nullptr, 0, err));
+        const int32_t no_flag[] = {0, 2, 3};
+        CHECK(h.scan(no_flag, 3, 0) == 2);
+        Guard k(cv);
+        CHECK(k.begin(kTools, nullptr, 0, err));
+        const int32_t tag_inside[] = {0, 2, 8, 0};        // a tag is not a value's text
+        CHECK(k.scan(tag_inside, 4, 0) == 3);
+        // a JSON answer with tools takes a call from the first token
+        Guard j(cv);
+        CHECK(j.begin(kJsonTools, nullptr, 0, err));
+        const int32_t call[] = {0, 2, 8, 9, 10, 3, 1};
+        CHECK(j.scan(call, 7, 0) == -1);
+        Guard n(cv);
+        CHECK(n.begin(kJsonTools, nullptr, 0, err));
+        const int32_t text[] = {4};
+        CHECK(n.scan(text, 1, 0) == 0);
+        Draws d2{{14}, {}, {}};                           // it wrote text: the value, not a call it did not open
+        CHECK(n.redraw({}, d2.draw(), d2.read(), tok) == Redraw::drawn && tok == 14);
+        CHECK(cv.call_open == 0 && std::isinf(d2.masks[0][0]));
+        CHECK(j.scan(text, 1, 0) == 0);
+        Draws d3{{7}, {}, {}};                            // text after a call: the reply ends
+        CHECK(j.redraw({}, d3.draw(), d3.read(), tok) == Redraw::drawn && tok == 7 && std::isinf(d3.masks[0][0]));
+    }
+    {   // a model that opens its thinking itself: what it writes there does not start a call
+        ReplyForm f;
+        f.think_open = "<t>";
+        f.think_close = "</t>";
+        f.opens = true;
+        const PackVocab cv = load_call_tokens(f);
+        Guard g(cv);
+        CHECK(g.begin(kTools, nullptr, 0, err));
+        const int32_t out[] = {12, 4, 0, 4, 13, 4, 0, 4};
+        CHECK(g.scan(out, 8, 0) == 7);
+        Guard j(cv);
+        CHECK(j.begin(kJsonTools, nullptr, 0, err));
+        const int32_t late[] = {12, 4, 13, 0, 12};        // not in a call
+        CHECK(j.scan(late, 5, 0) == 4);
+    }
+    {   // a reply of blocks whose calls open with the header every block has: the name after it tells a call
+        ToolForm f;
+        f.call_open = "<|m|>";
+        f.fn_mid = "<|j|>{\"name\":{name},\"args\":";
+        f.fn_close = "}";
+        f.call_close = "<|e|>";
+        f.json_args = true;
+        f.trigger_pattern = "<\\|m\\|>[^<]";
+        const ToolForm saved = tool_form();
+        set_tool_form(f);
+        ReplyForm r;
+        r.header = "<|m|>";
+        r.think_open = "<|think|>";
+        r.think_close = "<|e|>";
+        r.answer_open = "<|text|>";
+        set_reply_form(r);
+        // 0 <|m|> 1 <|think|> 2 <|text|> 3 <|e|> 4 <|end|> 5 <|j|> 6 f 7 g 8 {"name":"f","args": 9 {"flag":true} 10 } 11 hello 12 {
+        PackVocab bv;
+        CHECK(vocab_from_pack("{\"<|m|>\": 0, \"<|think|>\": 1, \"<|text|>\": 2, \"<|e|>\": 3, \"<|end|>\": 4, \"<|j|>\": 5, \"f\": 6, \"g\": 7, "
+                              "\"{\\\"name\\\":\\\"f\\\",\\\"args\\\":\": 8, \"{\\\"flag\\\":true}\": 9, \"}\": 10, \"hello\": 11, \"{\": 12}",
+                              "[3, 3, 3, 3, 3, 3, 1, 1, 1, 1, 1, 1, 1]", 13, {4}, bv, err));
+        CHECK(bv.tool_tags.size() == 3);
+        Guard g(bv);
+        CHECK(g.begin(kTools, nullptr, 0, err));
+        const int32_t out[] = {0, 1, 11, 3, 0, 2, 11, 6, 3, 0, 6, 5, 8, 9, 10, 3, 0, 6, 5, 8, 9, 10, 3, 4};
+        CHECK(g.scan(out, 24, 0) == -1);
+        Guard h(bv);
+        CHECK(h.begin(kTools, nullptr, 0, err));
+        const int32_t wrong[] = {0, 1, 11, 3, 0, 7};
+        CHECK(h.scan(wrong, 6, 0) == 5);
+        Draws d{{6}, {}, {}};
+        int32_t tok = -1;
+        CHECK(h.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn && tok == 6);
+        CHECK(d.masks[0][1] == 0.0f && d.masks[0][2] == 0.0f && std::isinf(d.masks[0][11]) && std::isinf(d.masks[0][4]));
+        const int32_t open_call[] = {5, 8, 9, 10, 4};     // the reply does not end before the call's own end
+        CHECK(h.scan(open_call, 5, 0) == 4);
+        Draws d2{{3}, {}, {}};
+        CHECK(h.redraw({}, d2.draw(), d2.read(), tok) == Redraw::drawn && tok == 3);
+        // a JSON answer with tools: a block holds the value or a call
+        Guard v(bv), c(bv), w(bv);
+        CHECK(v.begin(kJsonTools, nullptr, 0, err) && c.begin(kJsonTools, nullptr, 0, err) && w.begin(kJsonTools, nullptr, 0, err));
+        const int32_t value[] = {0, 1, 11, 3, 0, 12, 10, 3, 4};
+        CHECK(v.scan(value, 9, 0) == -1);
+        const int32_t call[] = {0, 1, 11, 3, 0, 6, 5, 8, 9, 10, 3, 4};
+        CHECK(c.scan(call, 12, 0) == -1);
+        const int32_t tagged[] = {0, 11};
+        CHECK(w.scan(tagged, 2, 0) == 1);
+        Draws d3{{6}, {}, {}};
+        CHECK(w.redraw({}, d3.draw(), d3.read(), tok) == Redraw::drawn && tok == 6);
+        CHECK(d3.masks[0][12] == 0.0f && d3.masks[0][2] == 0.0f && std::isinf(d3.masks[0][7]));
+        set_reply_form(ReplyForm());
+        set_tool_form(saved);
     }
     {   // a reply of blocks: thinking blocks pass, the grammar holds the answer block, the ends wait for the value
         const PackVocab bv = load_blocks();

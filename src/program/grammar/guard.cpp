@@ -56,8 +56,12 @@ bool vocab_from_pack(std::string_view vocab_json, std::string_view types_json, s
         }
     }
     std::vector<std::string> bytes(n_vocab);
-    out.think_open = out.think_close = out.block_header = out.answer_open = out.message = out.body = -1;
+    out.think_open = out.think_close = out.block_header = out.answer_open = out.message = out.body = out.call_open = -1;
     out.form = reply_form();
+    out.tool_tags.clear();
+    const ToolForm& call = tool_form();
+    const std::string form_texts = call.call_open + '\n' + call.fn_open + '\n' + call.fn_mid + '\n' + call.fn_close + '\n' + call.param_open + '\n' +
+                                   call.param_mid_text + '\n' + call.param_mid_value + '\n' + call.param_close + '\n' + call.call_close;
     const ReplyForm& form = out.form;
     const bool messages = !form.body.empty(), blocks = !form.header.empty() && !messages;
     const auto& to_byte = char_to_byte();
@@ -86,6 +90,8 @@ bool vocab_from_pack(std::string_view vocab_json, std::string_view types_json, s
                 if (key == form.think_open) out.think_open = (int32_t) id;
                 else if (key == form.think_close) out.think_close = (int32_t) id;
             }
+            if ((ty == 3 || ty == 4) && !key.empty() && key != form.header && call.call_open.compare(0, key.size(), key) == 0) out.call_open = (int32_t) id;
+            if (ty == 3 && !key.empty() && form_texts.find(key) != std::string::npos) out.tool_tags.emplace_back(key, (int32_t) id);
             if (ty == 3 || ty == 5 || ty == 6) continue;   // control, unused and byte entries never appear as text
             if (ty == 4) {
                 b = key;   // an added token keeps its literal text
@@ -114,13 +120,15 @@ bool vocab_from_pack(std::string_view vocab_json, std::string_view types_json, s
 bool Guard::begin(const std::string& grammar_json, const int64_t* prompt, size_t n_prompt, std::string& err) {
     on_ = false;
     windows_ = misses_ = fallbacks_ = ns_ = 0;
-    RequestGrammar rg = grammar_from_request(grammar_json, err);
+    RequestGrammar rg = grammar_from_request(grammar_json, err, pv_.tool_tags);
     if (!err.empty()) return false;
     if (!rg.grammar) return true;
     st_ = GrammarState(rg.grammar, rg.triggers);
     // A reply of blocks under a grammar from the first answer token: thinking blocks, then the answer block. A lazy
     // grammar (tool calls) finds its own start.
     blocks_ = pv_.block_header >= 0 && !rg.triggers.lazy();
+    shared_header_ = pv_.block_header >= 0 && std::find(rg.triggers.tokens.begin(), rg.triggers.tokens.end(), pv_.block_header) != rg.triggers.tokens.end();
+    calls_ = rg.calls;
     allow_think_ = rg.think;
     phase_ = blocks_ ? Phase::between : Phase::answer;
     // not again right after a thinking the server closed
@@ -130,7 +138,6 @@ bool Guard::begin(const std::string& grammar_json, const int64_t* prompt, size_t
         const ReplyForm& f = pv_.form;
         leads_ = {f.name + f.think_open, f.name + f.answer_open, f.name + f.note_open};
         for (const std::string& tool : rg.tools) leads_.push_back(f.name + f.call_to + tool);
-        calls_ = rg.calls;
         only_calls_ = false;
         thinking_ = false;
         lead_.clear();
@@ -163,12 +170,22 @@ bool Guard::is_end(int32_t token) const {
     return token != pv_.think_close && std::find(ends.begin(), ends.end(), token) != ends.end();
 }
 
+bool Guard::is_tag(int32_t token) const {
+    return std::any_of(pv_.tool_tags.begin(), pv_.tool_tags.end(), [&](const auto& t) { return t.second == token; });
+}
+
 int Guard::lead_of(const std::string& text, bool whole) const {
     for (int i = 0; i < (int) leads_.size(); ++i) {
         if (i == lead_think ? !allow_think_ : i == lead_answer ? only_calls_ : !calls_) continue;
         if (whole ? leads_[(size_t) i] == text : leads_[(size_t) i].compare(0, text.size(), text) == 0) return i;
     }
     return -1;
+}
+
+GrammarState Guard::call_after_header() const {
+    GrammarState call(calls_);
+    call.accept(pv_.vocab->bytes(pv_.block_header), pv_.block_header);
+    return call;
 }
 
 bool Guard::feed_lead(int32_t token) {
@@ -224,11 +241,27 @@ bool Guard::feed(int32_t token) {
         phase_ = Phase::between;
         return true;
     }
-    if (pv_.form.opens && st_.active() && token >= 0 && (token == pv_.think_open || token == pv_.think_close)) {
+    if (pv_.form.opens && token >= 0 && (token == pv_.think_open || token == pv_.think_close)) {
+        if (!st_.active()) {   // free text, before any call
+            thinking_ = token == pv_.think_open;
+            return true;
+        }
         if (token == pv_.think_close || !may_open_) return false;
         thinking_ = true;
         may_open_ = false;
         return true;
+    }
+    if (shared_header_) {   // the grammar starts at the header and goes back to waiting when the block is not a call
+        if (token == pv_.block_header && st_.accepting()) {
+            st_.reset();
+            phase_ = Phase::opened;
+            return st_.accept({}, token);
+        }
+        if (phase_ == Phase::opened && token >= 0 && (token == pv_.think_open || token == pv_.answer_open)) {
+            st_.reset();
+            phase_ = Phase::answer;
+            return true;
+        }
     }
     if (blocks_) {
         if (phase_ == Phase::between) {
@@ -240,8 +273,16 @@ bool Guard::feed(int32_t token) {
         if (phase_ == Phase::opened) {
             if (token == pv_.think_open && allow_think_) { thinking_ = true; return true; }
             if (token == pv_.answer_open) { phase_ = Phase::answer; return true; }
-            // else the answer's first text, right after the header
+            // else the answer's first text, right after the header, or a call's name
+            if (calls_ && token >= 0 && (size_t) token < pv_.vocab->size() && !st_.allows(pv_.vocab->bytes(token), token)) {
+                GrammarState call = call_after_header();
+                if (call.allows(pv_.vocab->bytes(token), token)) st_ = std::move(call);
+            }
         }
+    }
+    if (is_tag(token) && st_.accept({}, token)) {
+        may_open_ = false;
+        return true;
     }
     const auto& ends = pv_.vocab->end_ids();
     if (std::find(ends.begin(), ends.end(), token) != ends.end()) {
@@ -253,7 +294,7 @@ bool Guard::feed(int32_t token) {
     const std::string& b = pv_.vocab->bytes(token);
     if (b.empty()) return !st_.active();   // a control token is not text
     if (!st_.accept(b, token)) return false;
-    if (blocks_) phase_ = Phase::answer;
+    if (blocks_ || shared_header_) phase_ = Phase::answer;
     may_open_ = false;
     return true;
 }
@@ -283,11 +324,19 @@ void Guard::mask_bias(const std::vector<float>& user_bias, bool use_cache, std::
         } else if (phase_ == Phase::opened) {   // the grammar's first text, or a block's tag
             allow(pv_.answer_open);
             if (allow_think_) allow(pv_.think_open);
+            if (calls_) {
+                std::vector<uint8_t> call;
+                call_after_header().fill_mask(*pv_.vocab, call, use_cache);
+                for (size_t t = 0; t < mask_.size(); ++t) mask_[t] |= call[t];
+            }
         } else if (phase_ == Phase::done) {
             std::fill(mask_.begin(), mask_.end(), (uint8_t) 0);
             for (int32_t e : pv_.vocab->end_ids())
                 if (is_end(e)) allow(e);
         }
+    } else if (shared_header_ && phase_ == Phase::opened) {
+        if (pv_.answer_open >= 0) mask_[(size_t) pv_.answer_open] = 1;
+        if (pv_.think_open >= 0 && allow_think_) mask_[(size_t) pv_.think_open] = 1;
     } else if (messages_ && phase_ == Phase::answer) {
         if (only_calls_ && st_.allows_end()) mask_[(size_t) pv_.think_close] = 1;
     } else if (messages_) {   // outside the answer and the calls: the tokens feed_lead() takes
@@ -302,6 +351,7 @@ void Guard::mask_bias(const std::vector<float>& user_bias, bool use_cache, std::
         if (pv_.think_open >= 0) mask_[(size_t) pv_.think_open] = may_open_;
         if (pv_.think_close >= 0) mask_[(size_t) pv_.think_close] = 0;
     }
+    if (pv_.call_open >= 0 && st_.active()) mask_[(size_t) pv_.call_open] = 0;
     const size_t n = mask_.size();
     bias.resize(n);
     const bool u = user_bias.size() == n;

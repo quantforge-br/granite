@@ -1,7 +1,10 @@
 // granite/program/grammar/tool_form.hpp - how a model writes a tool call, for the tool-call grammar.
 #pragma once
 
+#include <cstdint>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace granite::program::grammar {
 
@@ -22,6 +25,10 @@ struct ToolForm {
     /// ARGUMENTS fn_close, "{name}" in fn_mid standing for the name as a JSON string.
     bool json_args = false;
 };
+
+/// The tags in a form's texts that are control tokens of the pack, with their ids. Such a token has no text: the grammar
+/// names the token, and the same characters written as ordinary text are text.
+using ToolTags = std::vector<std::pair<std::string, int32_t>>;
 
 /// The running model's form; a tool grammar is refused until a model set it.
 void set_tool_form(const ToolForm& form);

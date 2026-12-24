@@ -18,6 +18,26 @@ using Type = JsonValue::Type;
 
 std::string literal(const std::string& s) { return gbnf_format_literal(s); }
 
+// a text of the tool form: a literal, its tags as token references
+std::string form_text(const std::string& s, const ToolTags& tags) {
+    std::string out;
+    size_t from = 0;
+    while (true) {
+        size_t at = std::string::npos;
+        const std::pair<std::string, int32_t>* tag = nullptr;
+        for (const auto& t : tags) {
+            if (const size_t p = s.find(t.first, from); p < at) { at = p; tag = &t; }
+        }
+        if (!tag) break;
+        if (at > from) out += literal(s.substr(from, at - from)) + " ";
+        out += "<[" + std::to_string(tag->second) + "]> ";
+        from = at + tag->first.size();
+    }
+    if (out.empty() || from < s.size()) return out + literal(s.substr(from));
+    out.pop_back();
+    return out;
+}
+
 std::string join(const std::vector<std::string>& v, const std::string& sep) {
     std::string o;
     for (size_t i = 0; i < v.size(); ++i) o += (i ? sep : "") + v[i];
@@ -323,7 +343,7 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
             const std::string quoted = json_string(nm->s).dump();
             for (size_t p = mid.find("{name}"); p != std::string::npos; p = mid.find("{name}", p + quoted.size()))
                 mid.replace(p, 6, quoted);
-            fns.push_back(c.add_rule(fn_id, literal(form.fn_open + nm->s + mid) + " " + args + " " + literal(form.fn_close)));
+            fns.push_back(c.add_rule(fn_id, form_text(form.fn_open + nm->s + mid, opt.tags) + " " + args + " " + form_text(form.fn_close, opt.tags)));
             continue;
         }
         std::vector<std::string> req_items, opt_items;
@@ -383,15 +403,17 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
                     return "";
                 }
                 (required.count(m.first) ? req_items : opt_items)
-                    .push_back(literal(form.param_open + m.first + (raw ? form.param_mid_text : form.param_mid_value)) + " " + value + " " + literal(form.param_close));
+                    .push_back(form_text(form.param_open + m.first + (raw ? form.param_mid_text : form.param_mid_value), opt.tags) + " " + value + " " +
+                               form_text(form.param_close, opt.tags));
             }
         }
         const std::string body = c.any_order(fn_id, req_items, opt_items, "", opt.max_permute) + " ";
-        fns.push_back(c.add_rule(fn_id, literal(form.fn_open + nm->s + form.fn_mid) + " " + body + literal(form.fn_close)));
+        fns.push_back(c.add_rule(fn_id, form_text(form.fn_open + nm->s + form.fn_mid, opt.tags) + " " + body + form_text(form.fn_close, opt.tags)));
     }
     const std::string one = "(" + join(fns, " | ") + ")";
     const bool shared_block = form.calls_share_block && opt.multiple_calls;
-    c.add_rule("call", literal(form.call_open) + " " + (shared_block ? one + " (" + literal("\n") + " " + one + ")*" : one) + " " + literal(form.call_close));
+    c.add_rule("call", form_text(form.call_open, opt.tags) + " " + (shared_block ? one + " (" + literal("\n") + " " + one + ")*" : one) + " " +
+                           form_text(form.call_close, opt.tags));
     std::string root = opt.multiple_calls && !form.calls_share_block ? "call ([ \\t\\n]* call)*" : "call";
     if (!opt.answer_schema.empty()) {
         JsonValue answer;
@@ -415,7 +437,7 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
     return c.format_grammar();
 }
 
-RequestGrammar grammar_from_request(const std::string& grammar_json, std::string& err) {
+RequestGrammar grammar_from_request(const std::string& grammar_json, std::string& err, const ToolTags& tags) {
     RequestGrammar out;
     JsonValue req;
     if (!read_json(grammar_json, req, err)) return out;
@@ -442,10 +464,11 @@ RequestGrammar grammar_from_request(const std::string& grammar_json, std::string
                 return out;
             }
             ToolGrammarOptions opt;
-            const bool messages = !reply_form().body.empty();
-            if (!messages) opt.answer_schema = schema;
+            opt.tags = tags;
+            const bool apart = !reply_form().header.empty();   // a call has a block or a message of its own
+            if (!apart) opt.answer_schema = schema;
             gbnf = tool_call_gbnf(tools->dump(), opt, err);
-            if (messages && !gbnf.empty()) {
+            if (apart && !gbnf.empty()) {
                 out.calls = Grammar::parse(gbnf, err);
                 gbnf = json_schema_to_gbnf(schema, err);
             }
@@ -481,8 +504,13 @@ RequestGrammar grammar_from_request(const std::string& grammar_json, std::string
                 if (nm && nm->is(Type::String) && nm->s == only) list.items.push_back(t);
             }
         }
-        gbnf = tool_call_gbnf(list.dump(), ToolGrammarOptions{}, err);
-        if (!tool_form().trigger_pattern.empty()) {
+        ToolGrammarOptions opt;
+        opt.tags = tags;
+        gbnf = tool_call_gbnf(list.dump(), opt, err);
+        const auto opens = std::find_if(tags.begin(), tags.end(), [](const auto& t) { return tool_form().call_open.compare(0, t.first.size(), t.first) == 0; });
+        if (opens != tags.end()) {
+            out.triggers.tokens = {opens->second};
+        } else if (!tool_form().trigger_pattern.empty()) {
             out.triggers.patterns = {tool_form().trigger_pattern};
             out.triggers.reach = tool_form().trigger_reach;
         }

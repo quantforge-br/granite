@@ -747,14 +747,15 @@ bool GrammarState::feed(const std::string_view& bytes, std::vector<uint32_t>& st
 }
 
 // Advances `stacks` over one token: a stack waiting for a token reference takes the token by id, the others read its
-// bytes. False if no stack survives.
+// bytes (a token without any is not text). False if no stack survives.
 bool GrammarState::advance(std::vector<uint32_t>& stacks, Utf8& u, std::string_view bytes, int32_t token_id) const {
     Arena& a = *arena_;
     bool any_token = false;
     for (uint32_t s : stacks) {
         if (s != 0 && a.is_token(a.nodes[s].elem)) any_token = true;
     }
-    if (!any_token) return feed(bytes, stacks, u);
+    const bool is_text = !bytes.empty() || token_id < 0;
+    if (!any_token) return is_text && feed(bytes, stacks, u);
     std::vector<uint32_t> text, out;
     for (uint32_t s : stacks) {
         if (s == 0 || !a.is_token(a.nodes[s].elem)) {
@@ -768,7 +769,7 @@ bool GrammarState::advance(std::vector<uint32_t>& stacks, Utf8& u, std::string_v
         }
     }
     Utf8 nu = u;
-    if (!text.empty() && feed(bytes, text, nu)) {
+    if (!text.empty() && is_text && feed(bytes, text, nu)) {
         out.insert(out.end(), text.begin(), text.end());
         u = nu;
     }
@@ -943,7 +944,11 @@ void GrammarState::fill_mask(const Vocab& vocab, std::vector<uint8_t>& out, bool
     }
     out.assign(vocab.size(), 0);
     if (!stacks_.empty()) walk(vocab, 0, stacks_, utf8_, out);
-    if (utf8_.n_remain == 0) {
+    const bool end_ok = accepting();
+    for (int32_t e : vocab.end_ids()) {
+        if (e >= 0 && (size_t) e < out.size()) out[(size_t) e] = end_ok ? 1 : 0;
+    }
+    if (utf8_.n_remain == 0) {   // after the end tokens: a reference may name one
         for (uint32_t s : stacks_) {
             if (s == 0 || !a.is_token(a.nodes[s].elem)) continue;
             const Element& t = a.el(a.nodes[s].elem);
@@ -955,10 +960,6 @@ void GrammarState::fill_mask(const Vocab& vocab, std::vector<uint8_t>& out, bool
                 }
             }
         }
-    }
-    bool end_ok = accepting();
-    for (int32_t e : vocab.end_ids()) {
-        if (e >= 0 && (size_t) e < out.size()) out[(size_t) e] = end_ok ? 1 : 0;
     }
     if (!use_cache) return;
     if (a.masks.size() < Arena::kMaskCache) {

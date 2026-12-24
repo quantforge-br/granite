@@ -73,7 +73,10 @@ them, and decode speed stays within a few percent.
   - A request's explicit budget of 0 or less opts out in every mode.
 - **JSON formats:** the model thinks first and the grammar holds the answer after it, on every model. `max_tokens` has to leave room for
   both; `enable_thinking: false` gives the value at once. Say in the prompt what the fields are: the server does not, and a model that
-  planned a sentence fits it into the schema badly. With `tools` offered on Muse Glimmer, a call and the value are separate messages.
+  planned a sentence fits it into the schema badly. With `tools` offered the answer is a call or the value.
+- **Tool calls:** the grammar starts where the model opens a call and holds it to the tool's name and parameter schema. Parameters may come in
+  any order, optional ones anywhere; one the tool does not declare is refused. `strict: true` asks for the same on a server started with
+  `--no-grammar`. A call written inside the thinking is not held.
 
 ## Answer now
 
