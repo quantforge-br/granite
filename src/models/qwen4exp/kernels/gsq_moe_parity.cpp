@@ -66,14 +66,10 @@ void fill(uint8_t* rows, size_t bytes, ggml_type ty, std::mt19937& gen) {
     }
 }
 
-struct Plan {
-    int32_t* words;
-    unsigned long long* ptr;
-    int32_t* count() const { return words; }
-    int32_t* start() const { return words + 1; }
-    int32_t* dst() const { return words + 2 + kCap; }
-    int32_t* tok() const { return words + 2 + 2 * kCap; }
-};
+// group g of a plan: expert blob `b` on entries [first, first + n)
+void set_group(const qk::ExpertPlan& p, int g, const uint8_t* b, int first, int n) {
+    p.groups[g] = {(unsigned long long) b, first, n};
+}
 
 bool test(ggml_type gu, ggml_type down, int ff, cudaStream_t s) {
     const qk::ExpertBlob l = qk::gsq_layout(gu, down, ff);
@@ -87,7 +83,7 @@ bool test(ggml_type gu, ggml_type down, int ff, cudaStream_t s) {
         fill(blobs + e * l.bytes, l.down_off, gu, gen);
         fill(blobs + e * l.bytes + l.down_off, l.bytes - l.down_off, down, gen);
     }
-    Plan p{shared<int32_t>(2 + 3 * kCap), shared<unsigned long long>(kCap)};
+    const qk::ExpertPlan p = qk::expert_plan(shared<int32_t>((size_t) qk::expert_plan_words(kCap)), kCap);
     auto* x = shared<float>(T * N);
     std::normal_distribution<float> normal;
     for (int i = 0; i < T * N; ++i) x[i] = normal(gen);
@@ -98,7 +94,7 @@ bool test(ggml_type gu, ggml_type down, int ff, cudaStream_t s) {
     check(cudaStreamSynchronize(s));
     const size_t plane = ((size_t) kCap * ff * sizeof(float) + 255) & ~size_t(255);
     const auto run = [&] {
-        qk::gsq_moe(l, p.ptr, p.start(), p.count(), p.dst(), p.tok(), kCap, xq, scratch, out, s);
+        qk::gsq_moe(l, p, kCap, xq, scratch, out, s);
         check(cudaStreamSynchronize(s));
     };
 
@@ -106,15 +102,13 @@ bool test(ggml_type gu, ggml_type down, int ff, cudaStream_t s) {
     const int sizes[kExperts] = {T, 2, 1};
     int n_ent = 0;
     for (int g = 0; g < kExperts; ++g) {
-        p.ptr[g] = (unsigned long long) (blobs + g * l.bytes);
-        p.start()[g] = n_ent;
+        set_group(p, g, blobs + g * l.bytes, n_ent, sizes[g]);
         for (int i = 0; i < sizes[g]; ++i, ++n_ent) {
-            p.tok()[n_ent] = (i + 3 * g) % T;
-            p.dst()[n_ent] = n_ent ^ 1;
+            p.tok[n_ent] = (i + 3 * g) % T;
+            p.dst[n_ent] = n_ent ^ 1;
         }
     }
-    p.start()[kExperts] = n_ent;
-    *p.count() = kExperts;
+    p.counts[0] = kExperts, p.counts[1] = n_ent;
     const int rows = n_ent + (n_ent & 1);
     std::fill(out, out + (size_t) kCap * N, 0.0f);
     run();
@@ -132,8 +126,8 @@ bool test(ggml_type gu, ggml_type down, int ff, cudaStream_t s) {
             const uint8_t* rows_at = blob + (part ? l.up_off : 0);
             for (int r = 0; r < ff; ++r) {
                 ggml_get_type_traits(gu)->to_float(rows_at + r * l.gu_row, w.data(), N);
-                for (int e = p.start()[g]; e < p.start()[g + 1]; ++e) {
-                    const uint8_t* a = xq + (size_t) p.tok()[e] * (N / 32) * kQ8;
+                for (int e = p.groups[g].first; e < p.groups[g].first + p.groups[g].n; ++e) {
+                    const uint8_t* a = xq + (size_t) p.tok[e] * (N / 32) * kQ8;
                     double sum = 0, slack = 0;
                     for (int j = 0; j < N; j += 32) {
                         const uint8_t* q = a + j / 32 * kQ8;
@@ -154,7 +148,7 @@ bool test(ggml_type gu, ggml_type down, int ff, cudaStream_t s) {
         // scale's rounding to fp16 moves its largest code (half an fp16 subnormal step for the smallest blocks)
         const float* gate = reinterpret_cast<const float*>(gu_base.data());
         const float* up = reinterpret_cast<const float*>(gu_base.data() + plane);
-        for (int e = p.start()[g]; e < p.start()[g + 1]; ++e)
+        for (int e = p.groups[g].first; e < p.groups[g].first + p.groups[g].n; ++e)
             for (int j = 0; j < ff; ++j) {
                 const uint8_t* q = hq + ((size_t) e * ff + j) / 32 * kQ8;
                 const double gv = gate[(size_t) e * ff + j], h = gv / (1.0 + std::exp(-gv)) * up[(size_t) e * ff + j];
@@ -164,7 +158,7 @@ bool test(ggml_type gu, ggml_type down, int ff, cudaStream_t s) {
             }
         for (int r = 0; r < N; ++r) {
             ggml_get_type_traits(down)->to_float(blob + l.down_off + r * l.d_row, w.data(), ff);
-            for (int e = p.start()[g]; e < p.start()[g + 1]; ++e) {
+            for (int e = p.groups[g].first; e < p.groups[g].first + p.groups[g].n; ++e) {
                 double sum = 0, slack = 0;
                 for (int j = 0; j < ff; j += 32) {
                     const uint8_t* q = hq + ((size_t) e * ff + j) / 32 * kQ8;
@@ -174,7 +168,7 @@ bool test(ggml_type gu, ggml_type down, int ff, cudaStream_t s) {
                     slack += truncation(down) * std::abs(ggml_fp16_to_fp32(dw) * d);
                     for (int k = 0; k < 32; ++k) sum += (double) w[j + k] * d * (int8_t) q[4 + k];
                 }
-                const double err = std::abs(sum - base[(size_t) p.dst()[e] * N + r]);
+                const double err = std::abs(sum - base[(size_t) p.dst[e] * N + r]);
                 d_err = std::max(d_err, err);
                 d_peak = std::max(d_peak, std::abs(sum));
                 ok &= err <= slack + 1e-6 + 1e-5 * std::abs(sum);
@@ -185,12 +179,11 @@ bool test(ggml_type gu, ggml_type down, int ff, cudaStream_t s) {
     // every entry count of one group: the values of the same (expert, token) pairs, bit for bit
     bool widths = true;
     for (int n = 1; n <= T; ++n) {
-        *p.count() = 1;
-        p.start()[0] = 0;
-        p.start()[1] = n;
+        p.counts[0] = 1, p.counts[1] = n;
+        set_group(p, 0, blobs, 0, n);
         for (int i = 0; i < n; ++i) {
-            p.tok()[i] = (i + T - 1) % T;
-            p.dst()[i] = i;
+            p.tok[i] = (i + T - 1) % T;
+            p.dst[i] = i;
         }
         run();
         for (int i = 0; i < n; ++i) {
@@ -208,15 +201,13 @@ bool test(ggml_type gu, ggml_type down, int ff, cudaStream_t s) {
         std::vector<float> ref((size_t) kExperts * T * N);
         for (int pass = 0; pass < 2; ++pass) {
             const int ng = pass == 0 ? kExperts * T : kCap;
-            *p.count() = ng;
+            p.counts[0] = p.counts[1] = ng;
             for (int g = 0; g < ng; ++g) {
                 const int e = pass == 0 ? g / T : g % kExperts, t = pass == 0 ? g % T : g % T;
-                p.ptr[g] = (unsigned long long) (blobs + e * l.bytes);
-                p.start()[g] = g;
-                p.tok()[g] = t;
-                p.dst()[g] = g;
+                set_group(p, g, blobs + e * l.bytes, g, 1);
+                p.tok[g] = t;
+                p.dst[g] = g;
             }
-            p.start()[ng] = ng;
             run();
             if (pass == 0) {
                 std::memcpy(ref.data(), out, ref.size() * sizeof(float));
@@ -234,7 +225,7 @@ bool test(ggml_type gu, ggml_type down, int ff, cudaStream_t s) {
     std::printf("gate/up=%-7s down=%-7s ff=%d gate/up max_abs=%.3g (peak %.3g) h max=%.3f steps down max_abs=%.3g "
                 "(peak %.3g) reference=%d widths_equal=%d groups_equal=%d\n",
                 ggml_type_name(gu), ggml_type_name(down), ff, gu_err, gu_peak, h_err, d_err, d_peak, ok, widths, many);
-    for (void* q : std::vector<void*>{blobs, p.words, p.ptr, x, xq, scratch, out}) check(cudaFree(q));
+    for (void* q : std::vector<void*>{blobs, p.counts, x, xq, scratch, out}) check(cudaFree(q));
     return ok && widths && many;
 }
 

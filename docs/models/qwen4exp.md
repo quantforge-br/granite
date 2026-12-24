@@ -56,6 +56,10 @@ The decode kernels are the model's own (`src/models/qwen4exp/kernels/gsq_moe_*.c
 IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS or IQ3_S, down rows in IQ2_S, IQ3_XXS or IQ3_S, at widths 256 and 512.
 Each warp computes four down rows, eight lanes each.
 
+The router's launch also plans the window for either pack's kernels
+([expert_plan.hpp](../../include/granite/models/qwen4exp/kernels/expert_plan.hpp)): one 16-byte record for each expert,
+its blob with its first entry and their number, so a block learns in one load which weights to ask for.
+
 ### AutoRound W4G32
 
 The GSQ-RCO pack with its routed experts replaced by those of

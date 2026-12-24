@@ -225,32 +225,31 @@ Rows rows_of(const std::vector<uint8_t>& q8, int rows) {
 
 constexpr int kCap = 8 * T;
 struct Window {
-    unsigned long long* ptr = zeros<unsigned long long>(kCap);
-    int32_t *start = zeros<int32_t>(kCap + 1), *count = zeros<int32_t>(4), *dst = zeros<int32_t>(kCap), *tok = zeros<int32_t>(kCap);
+    const qk::ExpertPlan p = qk::expert_plan(zeros<int32_t>((size_t) qk::expert_plan_words(kCap)), kCap);
     uint8_t *xq, *scratch;
     float* out = zeros<float>((size_t) kCap * N);
     int entries = 0;
     explicit Window(int ff) : xq(zeros<uint8_t>((size_t) T * (N / 32) * kQ8)), scratch(zeros<uint8_t>(std::max(qk::gsq_moe_scratch_bytes(kCap, ff), w4::row_bytes(kCap, ff)))) {}
     Window(const Window&) = delete;
     Window& operator=(const Window&) = delete;
-    ~Window() { release({ptr, start, count, dst, tok, xq, scratch, out}); }
+    ~Window() { release({p.counts, xq, scratch, out}); }
 
     // group g: expert `experts[g]` on the rows `rows[g]`; entry i writes row i of out
     void plan(const uint8_t* blobs, size_t stride, const std::vector<int>& experts, const std::vector<std::vector<int>>& rows) {
-        std::vector<unsigned long long> p;
-        std::vector<int32_t> s{0}, t, d;
+        std::vector<int32_t> t, d;
+        std::vector<qk::ExpertGroup> to;
         for (size_t g = 0; g < experts.size(); ++g) {
-            p.push_back((unsigned long long) (blobs + (size_t) experts[g] * stride));
+            to.push_back({(unsigned long long) (blobs + (size_t) experts[g] * stride), (int32_t) t.size(), (int32_t) rows[g].size()});
             t.insert(t.end(), rows[g].begin(), rows[g].end());
-            s.push_back((int32_t) t.size());
         }
         entries = (int) t.size();
         d.resize(t.size());
         std::iota(d.begin(), d.end(), 0);
-        put(ptr, p), put(start, s), put(tok, t), put(dst, d), put(count, std::vector<int32_t>{(int32_t) experts.size()});
+        to.resize(kCap);   // the groups past the plan's: no entries
+        put(p.groups, to), put(p.tok, t), put(p.dst, d), put(p.counts, std::vector<int32_t>{(int32_t) experts.size(), entries});
     }
     std::vector<float> run(const qk::ExpertBlob& L, int cap) {
-        w4::window(L, ptr, start, count, dst, tok, cap, xq, scratch, out, work);
+        w4::window(L, p, cap, xq, scratch, out, work);
         return host(out, (size_t) entries * N);
     }
 };
@@ -286,7 +285,7 @@ void test_window(const Experts& s) {
         std::vector<int> rows(n);
         for (int i = 0; i < n; ++i) rows[i] = (3 * i + n) % T;
         w.plan(s.tiles, s.L.bytes, {n % s.n}, {rows});
-        const std::vector<float> got = w.run(s.L, n % 2 ? 1 : kCap);   // the groups past the plan's still hold older plans
+        const std::vector<float> got = w.run(s.L, n % 2 ? 1 : kCap);
         for (int i = 0; i < n; ++i) counts = counts && same(got, i, n % s.n, rows[i]);
     }
     verdict(name + ", any number of entries", counts);
@@ -303,7 +302,7 @@ void test_window(const Experts& s) {
     cudaGraph_t graph = nullptr;
     cudaGraphExec_t exec = nullptr;
     must(cudaStreamBeginCapture(work, cudaStreamCaptureModeRelaxed), "capture");
-    w4::window(s.L, w.ptr, w.start, w.count, w.dst, w.tok, kCap, w.xq, w.scratch, w.out, work);
+    w4::window(s.L, w.p, kCap, w.xq, w.scratch, w.out, work);
     must(cudaStreamEndCapture(work, &graph), "capture");
     must(cudaGraphInstantiate(&exec, graph, 0), "graph");
     bool replay = true;
@@ -499,8 +498,8 @@ void bench(int ff) {
             std::printf("%10.2f", time_us([&](int i) {
                 Window& v = *w[(size_t) (i % kPlans)];
                 const int cap = rows * K;
-                if (way == kInt4) w4::window(L, v.ptr, v.start, v.count, v.dst, v.tok, cap, v.xq, v.scratch, v.out, work);
-                else qk::gsq_moe(G, v.ptr, v.start, v.count, v.dst, v.tok, cap, v.xq, v.scratch, v.out, work);
+                if (way == kInt4) w4::window(L, v.p, cap, v.xq, v.scratch, v.out, work);
+                else qk::gsq_moe(G, v.p, cap, v.xq, v.scratch, v.out, work);
             }, 256));
             for (Window* v : w) delete v;
         }

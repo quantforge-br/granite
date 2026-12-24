@@ -10,20 +10,16 @@ constexpr int kGuRows = 8;   // gate or up rows a block, a warp each
 template<int TG, int FF>
 inline constexpr int kGuCalls = FF == 256 && (TG == kIq3S || TG == kIq3Xxs) ? kRowCalls : 0;
 
-// Group g is computed by block row g % gridDim.y: rows y, y + gridDim.y, ... below *n_groups. A group's entries are
+// Group g is computed by block row g % gridDim.y: rows y, y + gridDim.y, ... below the plan's count. A group's entries are
 // taken kPass at a time, each weight part decoded once a pass. Row r of a group's gate (or up) output is entry e's
 // value at dst[e * FF + r].
 template<int TG, int FF>
-__global__ void __launch_bounds__(256) gu_kernel(const unsigned long long* __restrict__ grp_ptr,
-                                                 const int32_t* __restrict__ grp_start,
-                                                 const int32_t* __restrict__ n_groups,
-                                                 const int32_t* __restrict__ ent_tok,
-                                                 const block_q8_1* __restrict__ xq, float* __restrict__ gate,
-                                                 float* __restrict__ up) {
+__global__ void __launch_bounds__(256) gu_kernel(const ExpertPlan p, const block_q8_1* __restrict__ xq,
+                                                 float* __restrict__ gate, float* __restrict__ up) {
     constexpr bool STAGE = kStageIqGrid<TG>;
     constexpr int KC = kGuCalls<TG, FF>;
     constexpr size_t kRowBytes = (kEmbd / 256) * kBlockBytes<TG>;
-    const int ng = *n_groups, gr = group_rows<FF>(ng);
+    const int ng = p.counts[0], gr = group_rows<FF>(ng);
     if ((int) blockIdx.y >= min(ng, gr)) return;
     __shared__ alignas(16) uint32_t s_grid_buf[IqGridWords<TG, STAGE>::value];
     const uint32_t* s_grid = stage_iq_grid<TG, STAGE>(s_grid_buf, threadIdx.x, 256);
@@ -36,24 +32,25 @@ __global__ void __launch_bounds__(256) gu_kernel(const unsigned long long* __res
     constexpr int nb = kEmbd / 256, xb = kEmbd / 32;
     float* dst = is_up ? up : gate;
     for (int g = blockIdx.y; g < ng; g += gr) {
-        const uint8_t* wr = (const uint8_t*) grp_ptr[g] + w_off;
-        const int e0 = grp_start[g], e1 = grp_start[g + 1];
+        const ExpertGroup group = load_group(p, g);
+        const uint8_t* wr = (const uint8_t*) group.blob + w_off;
+        const int e0 = group.first, e1 = e0 + group.n;
         for (int e = e0; e < e1; e += kPass) {
             const int n = min(kPass, e1 - e);
             if (n == 1) {
-                const int off1[1] = {ent_tok[e] * xb};
+                const int off1[1] = {p.tok[e] * xb};
                 float s1[1];
                 row_dot_multi<TG, 1, true, STAGE, KC>(wr, xq, off1, 1, nb, lane, s1, s_grid);
                 if (lane == 0) dst[(size_t) e * FF + r] = s1[0];
             } else if (n == 2) {
-                const int off2[2] = {ent_tok[e] * xb, ent_tok[e + 1] * xb};
+                const int off2[2] = {p.tok[e] * xb, p.tok[e + 1] * xb};
                 float s2[2];
                 row_dot_multi<TG, 2, true, STAGE, KC>(wr, xq, off2, 2, nb, lane, s2, s_grid);
                 if (lane < 2) dst[(size_t) (e + lane) * FF + r] = s2[lane];
             } else {
                 int off[kPass];
 #pragma unroll
-                for (int c = 0; c < kPass; ++c) off[c] = ent_tok[e + min(c, n - 1)] * xb;
+                for (int c = 0; c < kPass; ++c) off[c] = p.tok[e + min(c, n - 1)] * xb;
                 float s[kPass];
                 row_dot_multi<TG, kPass, false, STAGE, KC>(wr, xq, off, n, nb, lane, s, s_grid);
 #pragma unroll
@@ -65,21 +62,18 @@ __global__ void __launch_bounds__(256) gu_kernel(const unsigned long long* __res
 }
 
 template<int TG, int FF>
-void launch(unsigned grid_groups, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
-            const int32_t* n_groups, const int32_t* ent_tok, const block_q8_1* xq, float* gate, float* up) {
-    gu_kernel<TG, FF><<<dim3(2 * FF / kGuRows, grid_groups), 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, xq, gate,
-                                                                          up);
+void launch(unsigned grid_groups, cudaStream_t s, const ExpertPlan& p, const block_q8_1* xq, float* gate, float* up) {
+    gu_kernel<TG, FF><<<dim3(2 * FF / kGuRows, grid_groups), 256, 0, s>>>(p, xq, gate, up);
 }
 
 }  // namespace
 
-bool launch_gu(int gu_type, int n_ff, unsigned grid_groups, cudaStream_t s, const unsigned long long* grp_ptr,
-               const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_tok, const block_q8_1* xq,
+bool launch_gu(int gu_type, int n_ff, unsigned grid_groups, cudaStream_t s, const ExpertPlan& p, const block_q8_1* xq,
                float* gate, float* up) {
     switch (gu_type * 1000 + n_ff) {
 #define GSQ_GU(T) \
-        case T * 1000 + 256: launch<T, 256>(grid_groups, s, grp_ptr, grp_start, n_groups, ent_tok, xq, gate, up); return true; \
-        case T * 1000 + 512: launch<T, 512>(grid_groups, s, grp_ptr, grp_start, n_groups, ent_tok, xq, gate, up); return true;
+        case T * 1000 + 256: launch<T, 256>(grid_groups, s, p, xq, gate, up); return true; \
+        case T * 1000 + 512: launch<T, 512>(grid_groups, s, p, xq, gate, up); return true;
         GSQ_GU(kIq2Xxs) GSQ_GU(kIq2Xs) GSQ_GU(kIq3Xxs) GSQ_GU(kIq3S) GSQ_GU(kIq2S) GSQ_GU(kIq1M)
 #undef GSQ_GU
         default: return false;

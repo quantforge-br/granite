@@ -56,27 +56,6 @@ struct Q81 {   // ggml's block_q8_1
 };
 static_assert(sizeof(Q81) == 36);
 
-struct Plan {
-    const unsigned long long* ptr;
-    const int32_t *start, *n_groups, *dst, *tok;
-};
-
-struct Group {
-    const uint8_t* blob;
-    int first, n;   // n: its entries, 0 past the window's groups
-};
-__device__ __forceinline__ int plan_word(const int32_t* p) {
-    int v;
-    asm volatile("ld.global.cg.s32 %0, [%1];" : "=r"(v) : "l"(p));
-    return v;
-}
-// The words are asked for together: past the window's groups they are what an earlier plan left, and go unused.
-__device__ __forceinline__ Group group_of(const Plan& p, int y) {
-    const uint2 ptr = weights2(reinterpret_cast<const uint8_t*>(p.ptr + y));
-    const int e0 = plan_word(p.start + y), e1 = plan_word(p.start + y + 1), groups = plan_word(p.n_groups);
-    return {reinterpret_cast<const uint8_t*>((unsigned long long) ptr.y << 32 | ptr.x), e0, y < groups ? e1 - e0 : 0};
-}
-
 // The activations of a group's entries as the products take them: K steps, zero past the entries.
 template <int K>
 struct Acts {
@@ -108,15 +87,15 @@ __device__ __forceinline__ void run(Unit (&u)[kAhead], const uint8_t* w, const A
 }
 
 // Block (x, y): rows 32 x .. + 31 of group y's h. Tiles 0 and 1 are their gate rows, 2 and 3 their up rows.
-__global__ void __launch_bounds__(32 * kGuWarps) gate_up_kernel(const Plan p, const Q81* __restrict__ xq, const ExpertBlob L,
+__global__ void __launch_bounds__(32 * kGuWarps) gate_up_kernel(const ExpertPlan p, const Q81* __restrict__ xq, const ExpertBlob L,
                                                                 Rec* __restrict__ h) {
-    const Group g = group_of(p, blockIdx.y);
+    const ExpertGroup g = load_group(p, blockIdx.y);
     if (g.n == 0) return;
     constexpr int kSteps = kEmbd / 32, kUnits = kEmbd / kUnitCols / kParts;
     __shared__ __align__(16) Acts<kSteps> act;
     __shared__ float sum[4][kParts][4][32];
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, tile = warp / kParts, part = warp % kParts;
-    const uint8_t* w = g.blob + (tile & 2 ? L.up_off : 0) + (size_t) (blockIdx.x * 2 + (tile & 1)) * kGuTile + part * kUnits * kUnitBytes;
+    const uint8_t* w = reinterpret_cast<const uint8_t*>(g.blob) + (tile & 2 ? L.up_off : 0) + (size_t) (blockIdx.x * 2 + (tile & 1)) * kGuTile + part * kUnits * kUnitBytes;
     Unit u[kAhead];
 #pragma unroll
     for (int i = 0; i < kAhead; ++i) u[i].load(w + i * kUnitBytes, lane);
@@ -160,14 +139,14 @@ __global__ void __launch_bounds__(32 * kGuWarps) gate_up_kernel(const Plan p, co
 
 // Block (x, y): rows 128 x .. + 127 of group y's down matrix.
 template <int FF>
-__global__ void __launch_bounds__(32 * kDownWarps) down_kernel(const Plan p, const Rec* __restrict__ h, size_t down_off,
+__global__ void __launch_bounds__(32 * kDownWarps) down_kernel(const ExpertPlan p, const Rec* __restrict__ h, size_t down_off,
                                                                float* __restrict__ out) {
-    const Group g = group_of(p, blockIdx.y);
+    const ExpertGroup g = load_group(p, blockIdx.y);
     if (g.n == 0) return;
     constexpr int kSteps = FF / 32, kUnits = FF / kUnitCols, kRecs = FF / 256;
     __shared__ __align__(16) Acts<kSteps> act;
     const int lane = threadIdx.x & 31, t = lane & 3, tile = blockIdx.x * kDownWarps + (threadIdx.x >> 5);
-    const uint8_t* w = g.blob + down_off + (size_t) tile * kUnits * kUnitBytes;
+    const uint8_t* w = reinterpret_cast<const uint8_t*>(g.blob) + down_off + (size_t) tile * kUnits * kUnitBytes;
     Unit u[kAhead];
 #pragma unroll
     for (int i = 0; i < kAhead; ++i) u[i].load(w + i * kUnitBytes, lane);
@@ -222,12 +201,9 @@ void tile(const ExpertBlob& L, uint8_t* experts, int n, void* stream) {
     tile_rows(experts, L.bytes, L.down_off, kEmbd, (int) L.n_ff, n, (cudaStream_t) stream);
 }
 
-void window(const ExpertBlob& L, const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
-            const int32_t* ent_dst, const int32_t* ent_tok, int cap, const void* x_q8_1, void* scratch, float* out,
-            void* stream) {
+void window(const ExpertBlob& L, const ExpertPlan& p, int cap, const void* x_q8_1, void* scratch, float* out, void* stream) {
     if (cap <= 0) return;
     const cudaStream_t s = (cudaStream_t) stream;
-    const Plan p{grp_ptr, grp_start, n_groups, ent_dst, ent_tok};
     Rec* h = static_cast<Rec*>(scratch);
     gate_up_kernel<<<dim3((unsigned) L.n_ff / 32, (unsigned) cap), 32 * kGuWarps, 0, s>>>(p, static_cast<const Q81*>(x_q8_1), L, h);
     check("a window's gate and up");

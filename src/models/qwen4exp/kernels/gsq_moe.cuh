@@ -12,6 +12,7 @@
 #include "granite/kernels/dp4a.hpp"
 #include "granite/kernels/packed_byte.hpp"
 #include "granite/kernels/q8_1_finite.hpp"
+#include "granite/models/qwen4exp/kernels/expert_plan.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -427,8 +428,7 @@ template<int FF> __device__ __forceinline__ int group_rows(int ng) {
 
 // The gate and up rows of every group against its entries' activations (gsq_moe_gu.cu); false for a type or width
 // with no kernel.
-bool launch_gu(int gu_type, int n_ff, unsigned grid_groups, cudaStream_t s, const unsigned long long* grp_ptr,
-               const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_tok, const block_q8_1* xq,
+bool launch_gu(int gu_type, int n_ff, unsigned grid_groups, cudaStream_t s, const ExpertPlan& p, const block_q8_1* xq,
                float* gate, float* up);
 
 }  // namespace granite::models::qwen4exp::kernels::gsq

@@ -7,6 +7,7 @@
 #pragma once
 
 #include "granite/models/qwen4exp/kernels/expert_blob.hpp"
+#include "granite/models/qwen4exp/kernels/expert_plan.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -22,12 +23,9 @@ ExpertBlob gsq_layout(int gu_type, int d_type, int64_t n_ff) noexcept;
 /// rounded up to 256 bytes), then h = silu(gate) * up as q8_1 blocks.
 size_t gsq_moe_scratch_bytes(int64_t cap, int64_t n_ff);
 
-/// The routed experts of a window: group g's blob is at device address grp_ptr[g]; its entries
-/// [grp_start[g], grp_start[g + 1]) read token ent_tok[e]'s q8_1 activation (64 blocks a token in x_q8_1) and write row
-/// ent_dst[e] of `out` (2048 floats): down(silu(gate x) * (up x)). The counts are read on the device; `cap` is the most
+/// The routed experts of a window: an entry of the plan reads its token's q8_1 activation (64 blocks a token in x_q8_1) and
+/// writes its row of `out` (2048 floats): down(silu(gate x) * (up x)). The plan is read on the device; `cap` is the most
 /// groups and entries a call can have. A group's values do not depend on the other groups or on its place in the plan.
-void gsq_moe(const ExpertBlob& L, const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
-             const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap, const void* x_q8_1, void* scratch, float* out,
-             void* stream);
+void gsq_moe(const ExpertBlob& L, const ExpertPlan& p, int64_t cap, const void* x_q8_1, void* scratch, float* out, void* stream);
 
 }  // namespace granite::models::qwen4exp::kernels

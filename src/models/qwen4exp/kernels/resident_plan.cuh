@@ -41,6 +41,8 @@ __device__ __forceinline__ void resident_plan_block(int tid, const int32_t* __re
             pl[0] = 0; pl[1] = 0; pl[2] = 0;
             if (plan_err != nullptr) { *plan_err = 1; __threadfence_system(); }
         }
+        if (skip == nullptr)
+            for (long long g = tid; g < min((long long) n, capx); g += kResidentPlanMax) expert_plan(pl, capx).groups[g] = {0, 0, 0};
         return;
     }
     // each entry's place among its expert's entries, its expert's count and first entry: one warp walks the entries in
@@ -69,13 +71,7 @@ __device__ __forceinline__ void resident_plan_block(int tid, const int32_t* __re
     const int e = tid;
     const int cnt = e < n_expert ? s_cnt[e] : 0;
 
-    int32_t* counts = pl;
-    int32_t* start = pl + 4;
-    int32_t* dst = start + capx + 1;
-    int32_t* tok = dst + capx;
-    const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
-    unsigned long long* ptr = (unsigned long long*) (pl + ptr_off);
-    int32_t* start2 = pl + ptr_off + 4 * capx;
+    const ExpertPlan to = expert_plan(pl, capx);
 
     // an expert's first group and first entry: the groups and entries of the experts whose first entry comes earlier,
     // an exclusive scan over the entries (an expert counted at its first entry), two entries a thread
@@ -131,22 +127,20 @@ __device__ __forceinline__ void resident_plan_block(int tid, const int32_t* __re
             (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
         const int ng = (cnt + kGroupMaxEntries - 1) / kGroupMaxEntries;
         for (int q = 0; q < ng; ++q) {
-            ptr[grp_idx + q] = p;
-            start[grp_idx + q] = ent_start + q * kGroupMaxEntries;
+            const int first = q * kGroupMaxEntries;
+            to.groups[grp_idx + q] = {p, ent_start + first, min(cnt - first, kGroupMaxEntries)};
         }
     }
     for (int j = tid; j < n; j += kResidentPlanMax) {
         const int at = s_ent[s_ids[j]] + s_rank[j];
-        dst[at] = j;
-        tok[at] = j / k;
+        to.dst[at] = j;
+        to.tok[at] = j / k;
+        if (j >= s_groups) to.groups[j] = {0, 0, 0};
     }
     if (tid == 0) {
-        const int groups = s_groups;
-        start[groups] = n;
-        start2[0] = n;
-        counts[0] = groups;
-        counts[1] = n;
-        counts[2] = 0;
+        to.counts[0] = s_groups;
+        to.counts[1] = n;
+        to.counts[2] = 0;
         if (skip != nullptr) {
             __threadfence();
             *skip = ring;

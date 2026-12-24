@@ -95,16 +95,6 @@ enum : int {
     kStWords = kStCell + kMaxRows,
 };
 
-/// A resident plan of `capx` entries (resident_plan.hpp): counts | start | dst | tok | pad | ptr | ptr2 | start2.
-struct PlanLayout {
-    long long capx;
-    long long start() const { return 4; }
-    long long dst() const { return 4 + capx + 1; }
-    long long tok() const { return dst() + capx; }
-    long long ptr() const { return (tok() + capx + 1) & ~1ll; }
-    long long words() const { return ptr() + 4 * capx + capx + 1; }
-};
-
 /// A session's device memory: the conversation's state, then a window's scratch.
 struct Bufs {
     KvHistory kv;
@@ -198,7 +188,7 @@ void lay(Bufs& b, Carve& c, const Geometry& g, const Dims& d, bool basin) {
     b.shared = c.take<float>(R * N);
     b.parts = c.take<float>((uint64_t) kPlanEntries * N);
     b.ids = c.take<int32_t>(R * (uint64_t) g.n_used);
-    b.plan = c.take<int32_t>((uint64_t) PlanLayout{kPlanEntries}.words());
+    b.plan = c.take<int32_t>((uint64_t) qk::expert_plan_words(kPlanEntries));
     b.res = c.take<int32_t>((uint64_t) g.n_expert);
     b.ex_scr = c.take<uint8_t>(std::max(qk::gsq_moe_scratch_bytes(kPlanEntries, g.n_ff), qk::w4::row_bytes(kPlanEntries, g.n_ff)));
     b.ple_rows = c.take<float>(R * N);
@@ -1130,14 +1120,9 @@ private:
         pa.plan = b.plan;
         pa.capx = kPlanEntries;
         qk::native_router_plan(b.rlog, b.ids, b.w, T, g.n_expert, g.n_used, g.norm_topk, pa, s);
-        const PlanLayout pl{kPlanEntries};
-        const auto* blobs = (const unsigned long long*) (b.plan + pl.ptr());
-        if (m_.pack().int4)
-            qk::w4::window(w.layout, blobs, b.plan + pl.start(), b.plan, b.plan + pl.dst(), b.plan + pl.tok(), T * g.n_used, b.xq,
-                           b.ex_scr, b.parts, s);
-        else
-            qk::gsq_moe(w.layout, blobs, b.plan + pl.start(), b.plan, b.plan + pl.dst(), b.plan + pl.tok(), kPlanEntries, b.xq,
-                        b.ex_scr, b.parts, s);
+        const qk::ExpertPlan plan = qk::expert_plan(b.plan, kPlanEntries);
+        if (m_.pack().int4) qk::w4::window(w.layout, plan, T * g.n_used, b.xq, b.ex_scr, b.parts, s);
+        else qk::gsq_moe(w.layout, plan, kPlanEntries, b.xq, b.ex_scr, b.parts, s);
         join(k);
         if (l + 1 == g.ple_layer || (l + 1 == g.n_layers && !head)) {   // no read folds the sum next
             qk::CombineMore more;
