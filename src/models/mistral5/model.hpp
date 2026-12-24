@@ -61,6 +61,7 @@ struct BlockWeights {
 struct DraftGeometry {
     int layers = 0, block = 0, mask_id = 0;
     int n_head = 0, n_kv = 0, n_ff = 0;
+    bool causal = false;            ///< a block's row reads no row after it
     int conv_group = 0;             ///< channels that share a dynamic kernel
     int rank = 0, top_k = 0;        ///< the selector's width, the candidates it walks a row
     float eps = 0, theta = 0;

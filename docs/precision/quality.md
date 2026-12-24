@@ -30,8 +30,8 @@ A gate score is against the original model in BF16:
 | Qwen4-35B-A3B | the official release (`Qwen/Qwen4-35B-A3B`, revision `849378c8`): a BF16 GGUF from `convert_hf_to_gguf --outtype bf16 --no-nextn` (llama.cpp 18e1bd7e5), through `llama-perplexity`, a base a corpus: 24 windows of 1,024 tokens each of English, Brazilian Portuguese, Go and Python, `-c 1024 -b 1024 -ub 1024` ([results](qwen4exp.md#against-the-bf16-release)) | 2.4228, 4.5638, 1.7826, 2.0292 |
 
 The other maintained models have no BF16 base here. Muse Glimmer 1.5 30B is checked against its checkpoint in exact
-arithmetic ([precision](muse_glimmer.md#validation)), and NemoChonk Nano 95B A7B by kernel parity, greedy identity and
-paired smoke runs ([precision](mistral5.md)).
+arithmetic ([precision](muse_glimmer.md#validation)), and NemoChonk Nano 95B A7B against stored log probabilities of
+its release, with a tool of its own ([precision](mistral5.md#against-the-release)).
 
 A base file stores no log probability more than 16 nats under the largest logit, so the base PPL granite reads from it is
 a little under llama.cpp's own when a target token falls below that. Take the base PPL from llama.cpp's log. The KLD is
