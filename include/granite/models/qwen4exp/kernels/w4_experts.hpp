@@ -8,6 +8,7 @@
 #pragma once
 
 #include "granite/models/qwen4exp/kernels/expert_blob.hpp"
+#include "granite/models/qwen4exp/kernels/expert_plan.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -30,16 +31,13 @@ void tile(const ExpertBlob& L, uint8_t* experts, int n, void* stream);
 /// Bytes of `rows` rows of `cols` activations (whole groups of 256): the codes and fp16 scales of 32 values each.
 size_t row_bytes(int64_t rows, int64_t cols);
 
-/// The routed experts of a window of `rows` rows: group g's blob is at grp_ptr[g]; its entries
-/// [grp_start[g], grp_start[g + 1]), different rows of the window, read row ent_tok[e] of x_q8_1 (64 q8_1 blocks a row)
-/// and write row ent_dst[e] of `out` (2048 floats): down(silu(gate x) * (up x)). The counts are read on the device; `cap`
-/// is the most groups the call can have. scratch: row_bytes(the most entries, n_ff).
-void window(const ExpertBlob& L, const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
-            const int32_t* ent_dst, const int32_t* ent_tok, int cap, const void* x_q8_1, void* scratch, float* out,
-            void* stream);
+/// The routed experts of a window: an entry of the plan, a group's being different rows of the window, reads its row of
+/// x_q8_1 (64 q8_1 blocks a row) and writes its row of `out` (2048 floats): down(silu(gate x) * (up x)). The plan is read on
+/// the device; `cap` is the entries it is for, whose groups it fills. scratch: row_bytes(the most entries, n_ff).
+void window(const ExpertBlob& L, const ExpertPlan& p, int cap, const void* x_q8_1, void* scratch, float* out, void* stream);
 
-/// Rounds `rows` rows of 2048 floats into activation rows (row_bytes).
-void quantize(const float* x, void* xq, int64_t rows, void* stream);
+/// Rounds `rows` rows of 2048 FP16 values into activation rows (row_bytes).
+void quantize(const uint16_t* x, void* xq, int64_t rows, void* stream);
 /// Entries of `chunk`'s item map for `pairs` pairs over `n_expert` experts.
 size_t map_entries(int64_t pairs, int n_expert);
 /// A prompt chunk's experts: `pairs` entries sorted by expert, expert e's at [bounds[e], bounds[e + 1]), entry i reading
@@ -56,8 +54,8 @@ struct Chunk {
 };
 void chunk(const ExpertBlob& L, const Chunk& c, void* stream);
 /// out[r] = the sum over r's eight parts times their weights, then sigmoid(gate[r]) * shared[r]: native_moe_combine_multi's
-/// arithmetic on fp16 parts. Rows of 2048.
-void combine(const uint16_t* parts, const float* weights, const float* shared, const float* gate, float* out, int rows,
+/// arithmetic on fp16 parts, the sum in fp16 (half_bits.cuh). Rows of 2048.
+void combine(const uint16_t* parts, const float* weights, const float* shared, const float* gate, uint16_t* out, int rows,
              void* stream);
 
 }  // namespace granite::models::qwen4exp::kernels::w4

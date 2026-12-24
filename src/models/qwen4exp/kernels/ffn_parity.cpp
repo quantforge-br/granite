@@ -4,8 +4,8 @@
 // and the W8A8 and W4A8 output heads (sampled rows of every token, every row of two tokens and their argmax). Every
 // kernel that takes several rows is checked for a row's bits not depending on the rows beside it, and timed. Exit 77
 // without a GPU.
-#include "granite/kernels/peer_exchange.hpp"
 #include "granite/kernels/bf16_gemv.hpp"
+#include "granite/kernels/f16_bits.hpp"
 #include "granite/kernels/logprobs.hpp"
 #include "granite/kernels/native_mmvq.hpp"
 #include "granite/models/qwen4exp/kernels/dense_i8row.hpp"
@@ -195,8 +195,8 @@ void router_ref(const float* logits, std::vector<int>& ids, std::vector<double>&
 }
 
 struct PlanRef {
-    std::vector<int> start, dst, tok;
-    std::vector<uint64_t> ptr;
+    std::vector<ExpertGroup> groups;
+    std::vector<int> dst, tok;
 };
 PlanRef plan_ref(const std::vector<int32_t>& ids, int n, int k, const std::vector<int32_t>& res,
                  const std::vector<unsigned long long>* slot_off, uint64_t base, long long blob) {
@@ -212,10 +212,8 @@ PlanRef plan_ref(const std::vector<int32_t>& ids, int n, int k, const std::vecto
         const auto& es = ent[x];
         const int slot = res[x];
         const uint64_t p = base + (slot_off ? (*slot_off)[slot] : (uint64_t) slot * (uint64_t) blob);
-        for (size_t q = 0; q < es.size(); q += kGroupMaxEntries) {
-            r.start.push_back(at + (int) q);
-            r.ptr.push_back(p);
-        }
+        for (int q = 0; q < (int) es.size(); q += kGroupMaxEntries)
+            r.groups.push_back({p, at + q, std::min((int) es.size() - q, kGroupMaxEntries)});
         for (int e : es) {
             r.dst.push_back(e);
             r.tok.push_back(e / k);
@@ -224,22 +222,21 @@ PlanRef plan_ref(const std::vector<int32_t>& ids, int n, int k, const std::vecto
     }
     return r;
 }
-long long plan_words(long long capx) { return (((4 + (capx + 1) + 2 * capx) + 1) & ~1ll) + 5 * capx + 8; }
-bool plan_matches(const std::vector<int32_t>& pl, long long capx, const PlanRef& r, int n) {
-    const int groups = (int) r.start.size();
-    const int32_t* start = pl.data() + 4;
-    const int32_t* dst = start + capx + 1;
-    const int32_t* tok = dst + capx;
-    const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
-    const int32_t* start2 = pl.data() + ptr_off + 4 * capx;
-    bool ok = pl[0] == groups && pl[1] == n && pl[2] == 0 && start[groups] == n && start2[0] == n;
-    for (int g = 0; g < groups && ok; ++g) {
-        uint64_t p;
-        std::memcpy(&p, pl.data() + ptr_off + 2 * g, 8);
-        ok = start[g] == r.start[g] && p == r.ptr[g];
+// the plan is `r`, and its groups past r's, up to its entries, are empty
+bool plan_matches(std::vector<int32_t> words, long long capx, const PlanRef& r, int n) {
+    const ExpertPlan p = expert_plan(words.data(), capx);
+    const int groups = (int) r.groups.size();
+    bool ok = p.counts[0] == groups && p.counts[1] == n && p.counts[2] == 0;
+    for (int g = 0; g < n && ok; ++g) {
+        const ExpertGroup want = g < groups ? r.groups[g] : ExpertGroup{0, 0, 0};
+        ok = !std::memcmp(words.data() + 4 + 4 * g, &want, sizeof want);
     }
-    for (int e = 0; e < n && ok; ++e) ok = dst[e] == r.dst[e] && tok[e] == r.tok[e];
+    for (int e = 0; e < n && ok; ++e) ok = p.dst[e] == r.dst[e] && p.tok[e] == r.tok[e];
     return ok;
+}
+// counts and `n` groups all zero
+bool plan_empty(const std::vector<int32_t>& words, int n) {
+    return !words[0] && !words[1] && !words[2] && std::all_of(words.begin() + 4, words.begin() + 4 + 4 * n, [](int32_t w) { return w == 0; });
 }
 
 void test_router(cudaStream_t st) {
@@ -316,14 +313,14 @@ void test_router(cudaStream_t st) {
     unsigned long long* doff = dev(slot_off);
     const uint64_t base = 0x7f0000000000ull;
     const long long blob = 1ll << 22, capx = kRoutePlanMax;
-    int32_t* dplan = zeros<int32_t>((size_t) plan_words(capx));
+    int32_t* dplan = zeros<int32_t>((size_t) expert_plan_words(capx));
     uint32_t* derr = zeros<uint32_t>(1);
     int32_t* pi = zeros<int32_t>((size_t) N * K);
     float* pw = zeros<float>((size_t) N * K);
     for (const bool use_off : {false, true}) {
         ResidentPlanArgs a{dres, NX, reinterpret_cast<const uint8_t*>(base), use_off ? doff : nullptr, blob, dplan, capx, derr};
         for (int n : {1, 2, 3, 4, 5, 6, 7, 8, 9, 64, N}) {
-            cudaMemsetAsync(dplan, 0x55, 4 * (size_t) plan_words(capx), st);
+            cudaMemsetAsync(dplan, 0x55, 4 * (size_t) expert_plan_words(capx), st);
             cudaMemsetAsync(pi, 0xff, 4 * (size_t) N * K, st);
             native_router_plan(dl, pi, pw, n, NX, K, true, a, st);
             cudaStreamSynchronize(st);
@@ -332,7 +329,7 @@ void test_router(cudaStream_t st) {
             const bool same = gi == std::vector<int32_t>(ids.begin(), ids.begin() + (size_t) n * K) &&
                               gw == std::vector<float>(w.begin(), w.begin() + (size_t) n * K);
             const PlanRef r = plan_ref(gi, n * K, K, res, use_off ? &slot_off : nullptr, base, blob);
-            const bool plan_ok = plan_matches(host(dplan, (size_t) plan_words(capx)), capx, r, n * K);
+            const bool plan_ok = plan_matches(host(dplan, (size_t) expert_plan_words(capx)), capx, r, n * K);
             char what[96];
             std::snprintf(what, sizeof what, "router_plan (%d rows%s): ids/weights, plan", n, use_off ? ", slot offsets" : "");
             std::printf("%-44s %s, %s\n", what, same ? "bitwise" : "FAIL", plan_ok ? "plan ok" : "plan FAIL");
@@ -348,7 +345,7 @@ void test_router(cudaStream_t st) {
         for (int i = 0; i < 8 * K; ++i) expected[i] = i % K;
         const PlanRef r = plan_ref(expected, 8 * K, K, res, nullptr, base, blob);
         expect("router_plan: all picks shared", host(pi, 8 * K) == expected &&
-               plan_matches(host(dplan, (size_t) plan_words(capx)), capx, r, 8 * K));
+               plan_matches(host(dplan, (size_t) expert_plan_words(capx)), capx, r, 8 * K));
         cudaFree(equal);
     }
     {   // an expert not in VRAM: the empty plan, the host told
@@ -358,12 +355,11 @@ void test_router(cudaStream_t st) {
         ResidentPlanArgs a{dbad, NX, reinterpret_cast<const uint8_t*>(base), nullptr, blob, dplan, capx, derr};
         bool ok = true;
         for (int n : {1, 3, 8, 64}) {
-            cudaMemsetAsync(dplan, 0x55, 4 * (size_t) plan_words(capx), st);
+            cudaMemsetAsync(dplan, 0x55, 4 * (size_t) expert_plan_words(capx), st);
             cudaMemsetAsync(derr, 0, 4, st);
             native_router_plan(dl, pi, pw, n, NX, K, true, a, st);
             cudaStreamSynchronize(st);
-            const std::vector<int32_t> pl = host(dplan, 3);
-            ok = ok && pl[0] == 0 && pl[1] == 0 && pl[2] == 0 && host(derr, 1)[0] == 1u;
+            ok = ok && plan_empty(host(dplan, (size_t) expert_plan_words(capx)), n * K) && host(derr, 1)[0] == 1u;
         }
         expect("router_plan: an expert off the card", ok);
         cudaFree(dbad);
@@ -384,30 +380,29 @@ void test_router(cudaStream_t st) {
         std::vector<int32_t> eids(n);
         for (auto& v : eids) v = pick(rng);
         int32_t* de = dev(eids);
-        int32_t* dp = zeros<int32_t>((size_t) plan_words(cap));
+        int32_t* dp = zeros<int32_t>((size_t) expert_plan_words(cap));
         uint32_t* dskip = zeros<uint32_t>(1);
-        cudaMemsetAsync(dp, 0x55, 4 * (size_t) plan_words(cap), st);
+        cudaMemsetAsync(dp, 0x55, 4 * (size_t) expert_plan_words(cap), st);
         cudaMemsetAsync(dskip, 0x7, 4, st);
         resident_plan(de, n, K, dres, NX, reinterpret_cast<const uint8_t*>(base), doff, blob, dp, cap, dskip, 42u, st);
         cudaStreamSynchronize(st);
         const PlanRef r = plan_ref(eids, n, K, res, &slot_off, base, blob);
-        const bool ok = plan_matches(host(dp, (size_t) plan_words(cap)), cap, r, n) && host(dskip, 1)[0] == 42u;
+        const bool ok = plan_matches(host(dp, (size_t) expert_plan_words(cap)), cap, r, n) && host(dskip, 1)[0] == 42u;
         char what[96];
-        std::snprintf(what, sizeof what, "resident_plan (%d entries, %zu groups)", n, r.start.size());
+        std::snprintf(what, sizeof what, "resident_plan (%d entries, %zu groups)", n, r.groups.size());
         expect(what, ok);
         // an expert not resident: with `skip`, skip cleared and the plan left alone; without, the empty plan
         std::vector<int32_t> res_bad = res;
         res_bad[eids[n / 2]] = -1;
         int32_t* dbad = dev(res_bad);
-        cudaMemsetAsync(dp, 0x55, 4 * (size_t) plan_words(cap), st);
+        cudaMemsetAsync(dp, 0x55, 4 * (size_t) expert_plan_words(cap), st);
         resident_plan(de, n, K, dbad, NX, reinterpret_cast<const uint8_t*>(base), doff, blob, dp, cap, dskip, 42u, st);
         cudaStreamSynchronize(st);
         bool bad_ok = host(dskip, 1)[0] == 0u && host(dp, 1)[0] == 0x55555555;
         cudaMemsetAsync(derr, 0, 4, st);
         resident_plan(de, n, K, dbad, NX, reinterpret_cast<const uint8_t*>(base), doff, blob, dp, cap, nullptr, 0u, st, derr);
         cudaStreamSynchronize(st);
-        const std::vector<int32_t> pl = host(dp, 3);
-        bad_ok = bad_ok && pl[0] == 0 && pl[1] == 0 && pl[2] == 0 && host(derr, 1)[0] == 1u;
+        bad_ok = bad_ok && plan_empty(host(dp, (size_t) expert_plan_words(cap)), n) && host(derr, 1)[0] == 1u;
         std::snprintf(what, sizeof what, "  an expert off the card (%d entries)", n);
         expect(what, bad_ok);
         cudaFree(de); cudaFree(dp); cudaFree(dskip); cudaFree(dbad);
@@ -509,58 +504,31 @@ void test_shared_expert(cudaStream_t st) {
         cudaStreamSynchronize(st);
         const std::vector<float> a = host(out, (size_t) T * E), b = host(out_rows, (size_t) T * E);
         same_bits("  shared_expert_multi_rows vs ungated", a.data(), b.data(), 4 * a.size());
-        {   // the combine with the gate folded in and the sum sent as LL words: the bits of the gated row's combine
+        {   // the combine with the gate folded in: the bits of the gated row's combine, and the same sums as FP16
             const std::vector<float> parts = randn((size_t) T * K * E);
             std::vector<float> w((size_t) T * K);
             std::uniform_real_distribution<float> u(0.01f, 0.3f);
             for (auto& v : w) v = u(rng);
             float *dp = dev(parts), *dw = dev(w), *gated = dev(h_out), *ref = zeros<float>((size_t) T * E);
             float* got = zeros<float>((size_t) T * E);
-            uint2 *ll0 = zeros<uint2>((size_t) T * E), *ll1 = zeros<uint2>((size_t) T * E);
-            uint32_t* seq = dev(std::vector<uint32_t>{4u});
+            uint16_t* half = zeros<uint16_t>((size_t) T * E);
             native_moe_combine_multi(dp, dw, gated, ref, E, K, T, st);
             CombineMore more;
             more.shared_gate = g2;
             native_moe_combine_multi(dp, dw, out_rows, got, E, K, T, st, more);
+            more.half = true;
+            native_moe_combine_multi(dp, dw, out_rows, half, E, K, T, st, more);
             cudaStreamSynchronize(st);
             const std::vector<float> r = host(ref, (size_t) T * E), q = host(got, (size_t) T * E);
             same_bits("  combine, gate folded vs the gated row", q.data(), r.data(), 4 * q.size());
-            more.peer_ll[0] = ll0;
-            more.peer_ll[1] = ll1;
-            more.seq = seq;
-            for (int i = 0; i < 3; ++i) native_moe_combine_multi(dp, dw, out_rows, got, E, K, T, st, more);
-            cudaStreamSynchronize(st);
-            const std::vector<float> q2 = host(got, (size_t) T * E);
-            same_bits("  combine, sent: the sum", q2.data(), r.data(), 4 * q2.size());
-            // exchange 5: its words in the odd buffer, the even one untouched, the count left to the reader
-            const std::vector<uint2> odd = host(ll1, (size_t) T * E), even = host(ll0, (size_t) T * E);
-            std::vector<float> sums(odd.size());
-            bool flags = host(seq, 1)[0] == 4u;
-            for (size_t i = 0; i < odd.size(); ++i) {
-                uint32_t u;
-                constexpr int tile = granite::kernels::kLlTile;
-                const size_t j = (i / tile) * (2 * tile) + i % tile;
-                std::memcpy(&u, reinterpret_cast<const char*>(odd.data()) + 4 * j, 4);
-                u ^= granite::kernels::kLlEscape;
-                std::memcpy(&sums[i], &u, 4);
-                flags = flags && even[i].x == 0u && even[i].y == 0u;
-            }
-            same_bits("  combine, sent: the LL words' values", sums.data(), r.data(), 4 * sums.size());
-            std::printf("%-44s %s\n", "  combine, sent: odd buffer, count kept", flags ? "ok" : "FAIL");
-            failures += !flags;
-            more.peer_ll[0] = more.peer_ll[1] = nullptr;
-            more.seq = nullptr;
+            std::vector<uint16_t> want(r.size());
+            for (size_t i = 0; i < r.size(); ++i) want[i] = bk::f16_from_f32(r[i]);
+            same_bits("  combine, FP16 sums", host(half, want.size()).data(), want.data(), 2 * want.size());
+            more.half = false;
             const double plain = time_us([&] { native_moe_combine_multi(dp, dw, gated, ref, E, K, 1, st); });
-            const double gate_only = time_us([&] { native_moe_combine_multi(dp, dw, out_rows, got, E, K, 1, st, more); });
-            more.peer_ll[0] = ll0;
-            more.peer_ll[1] = ll1;
-            more.seq = seq;
-            std::printf("  combine 1 row: %.2f us, gate folded %.2f us, and sent (same card) %.2f us\n", plain, gate_only,
+            std::printf("  combine 1 row: %.2f us, gate folded %.2f us\n", plain,
                         time_us([&] { native_moe_combine_multi(dp, dw, out_rows, got, E, K, 1, st, more); }));
-            const double sent = time_us([&] { native_moe_combine_multi(dp, dw, out_rows, got, E, K, T, st, more); });
-            std::printf("  combine sent (same card) %d rows: %.2f us, %.1f GB/s\n", T, sent,
-                        (double) T * E * (K + 3) * sizeof(float) / sent / 1e3);
-            cudaFree(dp); cudaFree(dw); cudaFree(gated); cudaFree(ref); cudaFree(got); cudaFree(ll0); cudaFree(ll1); cudaFree(seq);
+            cudaFree(dp); cudaFree(dw); cudaFree(gated); cudaFree(ref); cudaFree(got); cudaFree(half);
         }
         cudaEventDestroy(ready);
         cudaFree(drw); cudaFree(logits); cudaFree(g2); cudaFree(gbig); cudaFree(out_rows); cudaFree(n1.q8_1);

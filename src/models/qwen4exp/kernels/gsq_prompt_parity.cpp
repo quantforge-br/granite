@@ -115,7 +115,15 @@ bool test_quantize(int cols, cudaStream_t s) {
     gp::quantize(x, xq, cols, kRows, s);
     gp::gather(xq, kRows, ids, by_copy, kPairs, cols, s);
     gp::quantize(xp, by_pair, cols, kPairs, s);
+    // FP16 rows give the blocks of the same values in FP32
+    auto* h = shared<uint16_t>((size_t) kRows * cols);
+    auto* xh = shared<float>((size_t) kRows * cols);
+    for (int i = 0; i < kRows * cols; ++i) xh[i] = ggml_fp16_to_fp32(h[i] = ggml_fp32_to_fp16(x[i]));
+    auto *of_half = shared<uint8_t>(bytes), *of_float = shared<uint8_t>(bytes);
+    gp::quantize(h, of_half, cols, kRows, s);
+    gp::quantize(xh, of_float, cols, kRows, s);
     check(cudaStreamSynchronize(s));
+    const bool half = std::memcmp(of_half, of_float, (size_t) kRows * pad512(cols) / 128 * kQ8Bytes) == 0;
 
     bool ok = true;
     const Q8 q{xq, kRows};
@@ -140,10 +148,12 @@ bool test_quantize(int cols, cudaStream_t s) {
     }
     const size_t used = (size_t) kPairs * pad512(cols) / 128 * kQ8Bytes;
     const bool same = std::memcmp(by_copy, by_pair, used) == 0;
-    std::printf("quantize %d values: %s (the furthest value %.3f of a code), a row's blocks copied to its pairs %s\n", cols,
-                ok ? "ok" : "FAILED", worst, same ? "are the pairs' own" : "DIFFER from the pairs' own");
-    for (void* p : {(void*) x, (void*) xq, (void*) by_copy, (void*) by_pair, (void*) ids, (void*) xp}) cudaFree(p);
-    return ok && same;
+    std::printf("quantize %d values: %s (the furthest value %.3f of a code), a row's blocks copied to its pairs %s, FP16 rows' %s\n", cols,
+                ok ? "ok" : "FAILED", worst, same ? "are the pairs' own" : "DIFFER from the pairs' own", half ? "ok" : "DIFFER");
+    for (void* p : {(void*) x, (void*) xq, (void*) by_copy, (void*) by_pair, (void*) ids, (void*) xp, (void*) h, (void*) xh,
+                    (void*) of_half, (void*) of_float})
+        cudaFree(p);
+    return ok && same && half;
 }
 
 bool test_product(ggml_type ty, int w_rows, int w_cols, cudaStream_t s) {

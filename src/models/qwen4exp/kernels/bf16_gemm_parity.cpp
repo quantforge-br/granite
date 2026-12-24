@@ -4,6 +4,7 @@
 // 16 bits). The decode's FP32 MMVF (bf16_gemv.hpp) is printed beside it. Then timed at 2048 rows. Exit 77 without a GPU.
 #include "granite/kernels/bf16_bits.hpp"
 #include "granite/kernels/bf16_gemv.hpp"
+#include "granite/kernels/f16_bits.hpp"
 #include "granite/models/qwen4exp/kernels/bf16_gemm.hpp"
 #include "granite/models/qwen4exp/shape.hpp"
 
@@ -119,10 +120,14 @@ void timing(const Matrix& m, cudaStream_t st) {
     cudaFree(dy);
 }
 
-/// A pair against its two single calls, bit for bit, then timed.
+/// A pair on FP16 rows against its two single calls on the same values, bit for bit, then timed.
 void pair(const Matrix& a, const Matrix& b, cudaStream_t st) {
     constexpr int T = 2048, reps = 50;
-    float* dx = dev(randn((size_t) T * N, 1.f));
+    std::vector<float> x = randn((size_t) T * N, 1.f);
+    std::vector<uint16_t> h(x.size());
+    for (size_t i = 0; i < x.size(); ++i) x[i] = bk::f32_from_f16(h[i] = bk::f16_from_f32(x[i]));
+    float* dx = dev(x);
+    uint16_t* dh = dev(h);
     uint16_t* wa = dev(std::vector<uint16_t>((size_t) a.n * N, bk::bf16_from_f32(0.01f)));
     std::vector<uint16_t> hb((size_t) b.n * N);
     const std::vector<float> fb = randn(hb.size(), 0.02f);
@@ -131,7 +136,7 @@ void pair(const Matrix& a, const Matrix& b, cudaStream_t st) {
     float *ya = nullptr, *yb = nullptr, *ra = nullptr, *rb = nullptr;
     for (float** p : {&ya, &ra}) cudaMalloc(p, (size_t) T * a.n * sizeof(float));
     for (float** p : {&yb, &rb}) cudaMalloc(p, (size_t) T * b.n * sizeof(float));
-    qk::bf16_gemm_pair(dx, N, wa, a.n, ya, a.n, wb, b.n, yb, b.n, N, T, st);
+    qk::bf16_gemm_pair(dh, N, wa, a.n, ya, a.n, wb, b.n, yb, b.n, N, T, st);
     qk::bf16_gemm(dx, N, wa, a.n, N, ra, a.n, T, st);
     qk::bf16_gemm(dx, N, wb, b.n, N, rb, b.n, T, st);
     cudaStreamSynchronize(st);
@@ -142,13 +147,13 @@ void pair(const Matrix& a, const Matrix& b, cudaStream_t st) {
     cudaEventCreate(&e0);
     cudaEventCreate(&e1);
     cudaEventRecord(e0, st);
-    for (int r = 0; r < reps; ++r) qk::bf16_gemm_pair(dx, N, wa, a.n, ya, a.n, wb, b.n, yb, b.n, N, T, st);
+    for (int r = 0; r < reps; ++r) qk::bf16_gemm_pair(dh, N, wa, a.n, ya, a.n, wb, b.n, yb, b.n, N, T, st);
     cudaEventRecord(e1, st);
     cudaEventSynchronize(e1);
     float ms = 0.f;
     cudaEventElapsedTime(&ms, e0, e1);
     std::printf("  pair: %8.1f us\n", 1e3 * ms / reps);
-    for (void* p : {(void*) dx, (void*) wa, (void*) wb, (void*) ya, (void*) yb, (void*) ra, (void*) rb}) cudaFree(p);
+    for (void* p : {(void*) dx, (void*) dh, (void*) wa, (void*) wb, (void*) ya, (void*) yb, (void*) ra, (void*) rb}) cudaFree(p);
 }
 
 }  // namespace

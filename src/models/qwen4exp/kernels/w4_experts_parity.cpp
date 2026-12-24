@@ -101,6 +101,15 @@ std::vector<float> random_rows(int rows) {
     return x;
 }
 constexpr int kHugeRow = 3;
+/// x to FP16, the finite range's ends for what lies past them; x keeps the values.
+std::vector<uint16_t> to_half(std::vector<float>& x) {
+    std::vector<uint16_t> h(x.size());
+    for (size_t i = 0; i < x.size(); ++i) {
+        h[i] = ggml_fp32_to_fp16(std::clamp(x[i], -65504.0f, 65504.0f));
+        x[i] = ggml_fp16_to_fp32(h[i]);
+    }
+    return h;
+}
 
 // Activation rows on the host: 256 codes and 8 scales at a time.
 struct Rows {
@@ -216,32 +225,31 @@ Rows rows_of(const std::vector<uint8_t>& q8, int rows) {
 
 constexpr int kCap = 8 * T;
 struct Window {
-    unsigned long long* ptr = zeros<unsigned long long>(kCap);
-    int32_t *start = zeros<int32_t>(kCap + 1), *count = zeros<int32_t>(4), *dst = zeros<int32_t>(kCap), *tok = zeros<int32_t>(kCap);
+    const qk::ExpertPlan p = qk::expert_plan(zeros<int32_t>((size_t) qk::expert_plan_words(kCap)), kCap);
     uint8_t *xq, *scratch;
     float* out = zeros<float>((size_t) kCap * N);
     int entries = 0;
     explicit Window(int ff) : xq(zeros<uint8_t>((size_t) T * (N / 32) * kQ8)), scratch(zeros<uint8_t>(std::max(qk::gsq_moe_scratch_bytes(kCap, ff), w4::row_bytes(kCap, ff)))) {}
     Window(const Window&) = delete;
     Window& operator=(const Window&) = delete;
-    ~Window() { release({ptr, start, count, dst, tok, xq, scratch, out}); }
+    ~Window() { release({p.counts, xq, scratch, out}); }
 
     // group g: expert `experts[g]` on the rows `rows[g]`; entry i writes row i of out
     void plan(const uint8_t* blobs, size_t stride, const std::vector<int>& experts, const std::vector<std::vector<int>>& rows) {
-        std::vector<unsigned long long> p;
-        std::vector<int32_t> s{0}, t, d;
+        std::vector<int32_t> t, d;
+        std::vector<qk::ExpertGroup> to;
         for (size_t g = 0; g < experts.size(); ++g) {
-            p.push_back((unsigned long long) (blobs + (size_t) experts[g] * stride));
+            to.push_back({(unsigned long long) (blobs + (size_t) experts[g] * stride), (int32_t) t.size(), (int32_t) rows[g].size()});
             t.insert(t.end(), rows[g].begin(), rows[g].end());
-            s.push_back((int32_t) t.size());
         }
         entries = (int) t.size();
         d.resize(t.size());
         std::iota(d.begin(), d.end(), 0);
-        put(ptr, p), put(start, s), put(tok, t), put(dst, d), put(count, std::vector<int32_t>{(int32_t) experts.size()});
+        to.resize(kCap);   // the groups past the plan's: no entries
+        put(p.groups, to), put(p.tok, t), put(p.dst, d), put(p.counts, std::vector<int32_t>{(int32_t) experts.size(), entries});
     }
     std::vector<float> run(const qk::ExpertBlob& L, int cap) {
-        w4::window(L, ptr, start, count, dst, tok, cap, xq, scratch, out, work);
+        w4::window(L, p, cap, xq, scratch, out, work);
         return host(out, (size_t) entries * N);
     }
 };
@@ -277,7 +285,7 @@ void test_window(const Experts& s) {
         std::vector<int> rows(n);
         for (int i = 0; i < n; ++i) rows[i] = (3 * i + n) % T;
         w.plan(s.tiles, s.L.bytes, {n % s.n}, {rows});
-        const std::vector<float> got = w.run(s.L, n % 2 ? 1 : kCap);   // the groups past the plan's still hold older plans
+        const std::vector<float> got = w.run(s.L, n % 2 ? 1 : kCap);
         for (int i = 0; i < n; ++i) counts = counts && same(got, i, n % s.n, rows[i]);
     }
     verdict(name + ", any number of entries", counts);
@@ -294,7 +302,7 @@ void test_window(const Experts& s) {
     cudaGraph_t graph = nullptr;
     cudaGraphExec_t exec = nullptr;
     must(cudaStreamBeginCapture(work, cudaStreamCaptureModeRelaxed), "capture");
-    w4::window(s.L, w.ptr, w.start, w.count, w.dst, w.tok, kCap, w.xq, w.scratch, w.out, work);
+    w4::window(s.L, w.p, kCap, w.xq, w.scratch, w.out, work);
     must(cudaStreamEndCapture(work, &graph), "capture");
     must(cudaGraphInstantiate(&exec, graph, 0), "graph");
     bool replay = true;
@@ -345,10 +353,11 @@ struct Prompt {
 void test_chunk(const Experts& s) {
     const std::string name = "chunk " + std::to_string(s.ff);
     constexpr int R = 150;
-    const std::vector<float> x = random_rows(R);
+    std::vector<float> x = random_rows(R);
+    uint16_t* half = dev(to_half(x));
     float* dx = dev(x);
     uint8_t *xq = zeros<uint8_t>(w4::row_bytes(R, N)), *q8 = zeros<uint8_t>((size_t) R * (N / 32) * kQ8);
-    w4::quantize(dx, xq, R, work);
+    w4::quantize(half, xq, R, work);
     bk::native_quantize_q8_1(dx, q8, N, R, work);
     const Rows xr{host(xq, w4::row_bytes(R, N)), N};
     verdict("activation rows, a window's codes and scales", xr.b == rows_of(host(q8, (size_t) R * (N / 32) * kQ8), R).b);
@@ -393,7 +402,7 @@ void test_chunk(const Experts& s) {
         for (size_t i = 0; i < less[e].size(); ++i)
             same = same && !std::memcmp(&other[(size_t) q.dst[q.bounds[e] + i] * N], &parts[(size_t) p.dst[p.bounds[e] + rows[e].size() - 1 - i] * N], N * 2);
     verdict(name + ", any entries beside", same);
-    release({dx, xq, q8});
+    release({half, dx, xq, q8});
 }
 
 void test_combine() {
@@ -405,9 +414,10 @@ void test_combine() {
     for (std::vector<float>* v : {&weights, &shared, &gate})
         for (float& f : *v) f = normal(rng);
     uint16_t* dp = dev(parts);
-    float *dw = dev(weights), *ds = dev(shared), *dg = dev(gate), *out = zeros<float>((size_t) R * N);
+    float *dw = dev(weights), *ds = dev(shared), *dg = dev(gate);
+    uint16_t* out = zeros<uint16_t>((size_t) R * N);
     w4::combine(dp, dw, ds, dg, out, R, work);
-    const std::vector<float> got = host(out, (size_t) R * N);
+    const std::vector<uint16_t> got = host(out, (size_t) R * N);
     double worst = 0;
     for (int r = 0; r < R; ++r)
         for (int j = 0; j < N; ++j) {
@@ -417,7 +427,8 @@ void test_combine() {
                 const double v = (double) ggml_fp16_to_fp32(parts[((size_t) r * K + k) * N + j]) * weights[r * K + k];
                 sum += v, size += std::abs(v);
             }
-            worst = std::max(worst, std::abs(got[(size_t) r * N + j] - sum) / (1e-6 * size));
+            const double y = ggml_fp16_to_fp32(got[(size_t) r * N + j]);   // half an FP16 step at most: 2^-11 of it, or 2^-25
+            worst = std::max(worst, std::abs(y - sum) / (1e-6 * size + std::max(0x1p-11 * std::abs(sum), 0x1p-25)));
         }
     char t[48];
     std::snprintf(t, sizeof t, "%.2f of the bound  ", worst);
@@ -487,8 +498,8 @@ void bench(int ff) {
             std::printf("%10.2f", time_us([&](int i) {
                 Window& v = *w[(size_t) (i % kPlans)];
                 const int cap = rows * K;
-                if (way == kInt4) w4::window(L, v.ptr, v.start, v.count, v.dst, v.tok, cap, v.xq, v.scratch, v.out, work);
-                else qk::gsq_moe(G, v.ptr, v.start, v.count, v.dst, v.tok, cap, v.xq, v.scratch, v.out, work);
+                if (way == kInt4) w4::window(L, v.p, cap, v.xq, v.scratch, v.out, work);
+                else qk::gsq_moe(G, v.p, cap, v.xq, v.scratch, v.out, work);
             }, 256));
             for (Window* v : w) delete v;
         }
@@ -499,8 +510,9 @@ void bench(int ff) {
         const int pairs = rows * K;
         std::vector<int32_t> ids;
         for (int r = 0; r < rows; ++r) eight(ids);
-        const std::vector<float> x = random_rows(rows);
-        float *dx = dev(x), *weights = zeros<float>(pairs), *shared = zeros<float>((size_t) rows * N), *gate = zeros<float>(rows), *sum = zeros<float>((size_t) rows * N);
+        std::vector<float> x = random_rows(rows);
+        uint16_t *dx = dev(to_half(x)), *sum = zeros<uint16_t>((size_t) rows * N);
+        float *weights = zeros<float>(pairs), *shared = zeros<float>((size_t) rows * N), *gate = zeros<float>(rows);
         int32_t *di = dev(ids), *bounds = zeros<int32_t>(NE + 1), *tok = zeros<int32_t>(pairs), *dst = zeros<int32_t>(pairs), *exp = zeros<int32_t>(pairs),
                 *ident = zeros<int32_t>(pairs), *map = zeros<int32_t>(std::max(gp::map_entries(pairs, NE), w4::map_entries(pairs, NE)));
         uint8_t *scratch = zeros<uint8_t>(gp::sort_scratch(pairs, NE)), *xt = zeros<uint8_t>(gp::q8_bytes(rows, N)), *xq = zeros<uint8_t>(gp::q8_bytes(pairs, N));
@@ -528,6 +540,7 @@ void bench(int ff) {
             gp::product(p, work);
             qk::CombineMore more;
             more.shared_gate = gate;
+            more.half = true;
             qk::native_moe_combine_multi(parts, weights, shared, sum, N, K, rows, work, more);
         }, 8);
         std::printf("chunk of %-13d%10.0f%10.0f\n", rows, int4, iq3);

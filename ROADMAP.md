@@ -108,7 +108,10 @@ para `mistral5` e sem os headers `gdn_*` e `i8_gemm.hpp` em `qwen4exp`.
 - [x] Projeções densas da janela (`dense_i8row.cu`, ao lado de `dense_w8a8.cu`): `i8row_tile_kernel` já é compilado
   para as duas larguras (`K=2048` e `K=256`). As três projeções no caminho crítico rodam entre 56% e 74% do limite
   de memória e somam 12% do tempo de GPU do decode; no limite das três o passo ganharia cerca de 4%, abaixo do
-  ruído de medição. `pair_send` é 0,8% do tempo de GPU: fundi-lo nos epílogos não foi implementado.
+  ruído de medição.
+- [x] O envio da parte de cada placa (`pair_send`, um kernel a cada leitura) agora é o começo da própria leitura das
+  hyper-connections (`hc_read.cu`), em FP16 e antes dos pesos dela. Com as duas placas, a leitura e a troca caem de
+  25,7 para 15,7 µs em oito linhas e de 21,1 para 12,4 µs em uma.
 - [x] Os experts roteados do prompt rodam em `src/models/qwen4exp/kernels/gsq_prompt*.cu`, sem a biblioteca `mmq`
   (que fica para o `inkling2`): os seis formatos do pack, um só tile de 128 x 128, cada linha arredondada uma vez e
   copiada para seus pares, pesos, ativações e codebook copiados para a shared memory um passo à frente (`cp.async`),

@@ -139,7 +139,7 @@ __global__ void route_plan(const float* __restrict__ logits, int32_t* __restrict
                         p.cache_base, p.slot_off, p.blob, p.plan, p.capx, nullptr, 0, p.plan_err);
 }
 // One token: route_plan's output for n_tok == 1 from one warp. The picks are distinct experts, so every expert has one
-// entry and one group: entry j is group j (pointer of its slot, start j), dst j, token 0; the same plan as
+// entry and one group: entry j is group j (its slot's blob, first j), dst j, token 0; the same plan as
 // resident_plan_block's, with no block barrier and no shared memory
 __launch_bounds__(32, 1)
 __global__ void route_plan1(const float* __restrict__ logits, int32_t* __restrict__ ids, float* __restrict__ weights,
@@ -158,33 +158,24 @@ __global__ void route_plan1(const float* __restrict__ logits, int32_t* __restric
         const int32_t r = __shfl_sync(0xffffffffu, res[i], expert & 31);
         if (lane < KT && (expert >> 5) == i) slot = r;
     }
+    const ExpertPlan to = expert_plan(p.plan, p.capx);
     if (__ballot_sync(0xffffffffu, lane < KT && slot < 0) != 0u) {   // an expert not in VRAM: the empty plan, and the host is told
         if (lane == 0) {
             p.plan[0] = 0; p.plan[1] = 0; p.plan[2] = 0;
             if (p.plan_err != nullptr) { *p.plan_err = 1; __threadfence_system(); }
         }
+        if (lane < KT) to.groups[lane] = {0, 0, 0};
         return;
     }
-    const long long capx = p.capx;
-    int32_t* counts = p.plan;
-    int32_t* start = p.plan + 4;
-    int32_t* dst = start + capx + 1;
-    int32_t* tok = dst + capx;
-    const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
-    unsigned long long* ptr = (unsigned long long*) (p.plan + ptr_off);
-    int32_t* start2 = p.plan + ptr_off + 4 * capx;
     if (lane < KT) {
-        ptr[lane] = (unsigned long long) (p.cache_base + (p.slot_off ? (size_t) p.slot_off[slot] : (size_t) slot * (size_t) p.blob));
-        start[lane] = lane;
-        dst[lane] = lane;
-        tok[lane] = 0;
+        to.groups[lane] = {(unsigned long long) (p.cache_base + (p.slot_off ? (size_t) p.slot_off[slot] : (size_t) slot * (size_t) p.blob)), lane, 1};
+        to.dst[lane] = lane;
+        to.tok[lane] = 0;
     }
     if (lane == 0) {
-        start[KT] = KT;
-        start2[0] = KT;
-        counts[0] = KT;
-        counts[1] = KT;
-        counts[2] = 0;
+        to.counts[0] = KT;
+        to.counts[1] = KT;
+        to.counts[2] = 0;
     }
 }
 // Each row picks an expert at most once. A mask of its rows gives both
@@ -195,7 +186,7 @@ static_assert(KT * kWindow == 64 && kWindow <= kGroupMaxEntries);
 
 __device__ __forceinline__ void window_plan(int lane, int row, int expert, int n, ResidentPlanArgs p) {
     __shared__ unsigned rows[kExperts];
-    __shared__ int picked[KT * kWindow], base[kExperts];
+    __shared__ int picked[KT * kWindow], base[kExperts], groups;
     const int tid = row * 32 + lane;
     for (int i = tid; i < kExperts; i += blockDim.y * 32) rows[i] = 0;
     const bool active = lane < KT;
@@ -205,18 +196,16 @@ __device__ __forceinline__ void window_plan(int lane, int row, int expert, int n
         picked[row * KT + lane] = expert;
         atomicOr(&rows[expert], 1u << row);
     }
+    const ExpertPlan to = expert_plan(p.plan, p.capx);
+    const int entry = row * KT + lane;
     if (__syncthreads_or(active && slot < 0)) {
         if (tid == 0) {
             p.plan[0] = 0; p.plan[1] = 0; p.plan[2] = 0;
             if (p.plan_err) { *p.plan_err = 1; __threadfence_system(); }
         }
+        if (active) to.groups[entry] = {0, 0, 0};
         return;
     }
-    int32_t* start = p.plan + 4;
-    int32_t* dst = start + p.capx + 1;
-    int32_t* tok = dst + p.capx;
-    const long long ptr_off = (6 + 3 * p.capx) & ~1ll;
-    auto* ptr = reinterpret_cast<unsigned long long*>(p.plan + ptr_off);
     if (row == 0) {
         // Pack the counts of groups and entries in separate bytes.
         int x[2], add[2];
@@ -236,21 +225,19 @@ __device__ __forceinline__ void window_plan(int lane, int row, int expert, int n
         if (add[0]) base[x[0]] = sum - add[0] - add[1];
         if (add[1]) base[x[1]] = sum - add[1];
         if (lane == 31) {
-            start[sum >> 8] = n;
-            p.plan[ptr_off + 4 * p.capx] = n;
-            p.plan[0] = sum >> 8; p.plan[1] = n; p.plan[2] = 0;
+            groups = sum >> 8;
+            to.counts[0] = groups; to.counts[1] = n; to.counts[2] = 0;
         }
     }
     __syncthreads();
     if (active) {
         const int rank = __popc(rows[expert] & ((1u << row) - 1));
         const int pos = base[expert], at = (pos & 255) + rank;
-        if (rank == 0) {
-            start[pos >> 8] = at;
-            ptr[pos >> 8] = (unsigned long long) (p.cache_base + (p.slot_off ? p.slot_off[slot] : slot * p.blob));
-        }
-        dst[at] = row * KT + lane;
-        tok[at] = row;
+        if (rank == 0)
+            to.groups[pos >> 8] = {(unsigned long long) (p.cache_base + (p.slot_off ? p.slot_off[slot] : slot * p.blob)), at, __popc(rows[expert])};
+        to.dst[at] = entry;
+        to.tok[at] = row;
+        if (entry >= groups) to.groups[entry] = {0, 0, 0};
     }
 }
 

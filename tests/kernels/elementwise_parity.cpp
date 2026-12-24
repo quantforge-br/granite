@@ -205,6 +205,13 @@ int main(int argc, char** argv) {
         for (int i = 0; i < n; ++i)
             if (h[(size_t) i] != granite::kernels::f16_from_f32(got[(size_t) i])) ++hbad;
         std::printf("  %-44s %d of %d differ\n", "f32_to_f16_bulk uses the shared conversion", hbad, n);
+        granite::kernels::f16_to_f32_bulk(d_h, d_x, n, nullptr);
+        std::vector<float> back((size_t) n);
+        check(cudaMemcpy(back.data(), d_x, (size_t) n * 4, cudaMemcpyDeviceToHost), "c7");
+        int wbad = 0;
+        for (int64_t i = 0; i < n; ++i) wbad += back[(size_t) i] != granite::kernels::f32_from_f16(h[(size_t) i]);
+        std::printf("  %-44s %d of %d differ\n", "f16_to_f32_bulk", wbad, n);
+        hbad += wbad;
         if (hbad) ++bad;
         cudaFree(d_x); cudaFree(d_h);
     }

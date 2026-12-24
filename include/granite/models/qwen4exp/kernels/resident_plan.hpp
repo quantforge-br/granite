@@ -2,6 +2,8 @@
 // every expert a window routes to is resident in VRAM.
 #pragma once
 
+#include "granite/models/qwen4exp/kernels/expert_plan.hpp"
+
 #include <cstdint>
 
 namespace granite::models::qwen4exp::kernels {
@@ -15,15 +17,13 @@ inline constexpr int kResidentPlanExperts = 1024;
 /// Entries of one expert group: a plan splits an expert that more entries route to into several groups of one blob.
 inline constexpr int kGroupMaxEntries = 8;
 
-/// One group's plan of n_entries = rows x k routed entries (ids, row-major [row][k]), built on the device when every
-/// entry's expert is resident (res_layer[expert] >= 0, its slot): the layout
-///   counts[4] | start[capx + 1] | dst[capx] | tok[capx] | pad to an even word | ptr (u64)[capx] | ptr2 | start2
-/// (`capx` entries; ptr at word ((4 + (capx + 1) + 2 capx) + 1) & ~1, start2 at that + 4 capx), counts {groups,
-/// n_entries, 0}.  Groups follow the order of their experts' first entries, an expert's entries keep their order and
-/// an expert of more than kGroupMaxEntries entries takes several groups; group g's blob is
-/// cache_base + (slot_off ? slot_off[slot] : slot * blob), entry e reads token tok[e] = dst[e] / k and writes row dst[e].
+/// The plan (expert_plan.hpp, of `capx` entries) of n_entries = rows x k routed entries (ids, row-major [row][k]), built on
+/// the device when every entry's expert is resident (res_layer[expert] >= 0, its slot). Groups follow the order of their
+/// experts' first entries, an expert's entries keep their order and an expert of more than kGroupMaxEntries entries takes
+/// several groups; a group's blob is cache_base + (slot_off ? slot_off[slot] : slot * blob), entry e has dst[e] its place
+/// in ids and tok[e] = dst[e] / k.
 /// *skip = ring when the plan is built, else 0. Without `skip`, an entry whose expert is not resident leaves the plan
-/// empty (counts zero) and sets *plan_err (mapped host memory, optional) to 1.  Explicit stream, no allocation.
+/// empty (counts and groups zero) and sets *plan_err (mapped host memory, optional) to 1.  Explicit stream, no allocation.
 void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
                    const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
                    long long capx, uint32_t* skip, uint32_t ring, void* stream, uint32_t* plan_err = nullptr);

@@ -6,6 +6,7 @@
 // asynchronous copies, the next ones on their way while these are multiplied. SwiGLU, h's codes and the sums' fp16 leave
 // through shared memory in runs of 16 bytes.
 #include "w4_experts.cuh"
+#include "granite/kernels/half_bits.cuh"
 
 #include <type_traits>
 
@@ -295,9 +296,9 @@ __global__ void __launch_bounds__(kThreads, 1) down_chunk_kernel(const ExpertBlo
 }
 
 // Block (x, y): 1024 values of row y, four a lane; eight lanes share a scale.
-__global__ void __launch_bounds__(256) quantize_kernel(const float* __restrict__ x, Rec* __restrict__ out) {
+__global__ void __launch_bounds__(256) quantize_kernel(const uint16_t* __restrict__ x, Rec* __restrict__ out) {
     const int i = blockIdx.x * 256 + threadIdx.x;
-    const float4 v = reinterpret_cast<const float4*>(x)[(size_t) blockIdx.y * (kEmbd / 4) + i];
+    const float4 v = granite::kernels::half_values(reinterpret_cast<const uint2*>(x)[(size_t) blockIdx.y * (kEmbd / 4) + i]);
     float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
 #pragma unroll
     for (int o = 1; o < 8; o <<= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
@@ -310,7 +311,7 @@ __global__ void __launch_bounds__(256) quantize_kernel(const float* __restrict__
 
 // Block (x, y): 512 columns of row y, eight a thread; every part on its way before the sum.
 __global__ void __launch_bounds__(64) combine_kernel(const uint16_t* __restrict__ parts, const float* __restrict__ weights,
-                                                     const float* __restrict__ shared, const float* __restrict__ gate, float* __restrict__ out) {
+                                                     const float* __restrict__ shared, const float* __restrict__ gate, uint16_t* __restrict__ out) {
     constexpr int kPicks = 8;
     const size_t row = blockIdx.y;
     const int col = (blockIdx.x * 64 + threadIdx.x) * 8;
@@ -338,9 +339,8 @@ __global__ void __launch_bounds__(64) combine_kernel(const uint16_t* __restrict_
     };
     const float2 a = sum(std::integral_constant<int, 0>{}), b = sum(std::integral_constant<int, 1>{});
     const float2 c = sum(std::integral_constant<int, 2>{}), d = sum(std::integral_constant<int, 3>{});
-    float4* to = reinterpret_cast<float4*>(out + row * kEmbd + col);
-    to[0] = make_float4(a.x, a.y, b.x, b.y);
-    to[1] = make_float4(c.x, c.y, d.x, d.y);
+    const uint2 lo = granite::kernels::half_words(make_float4(a.x, a.y, b.x, b.y)), hi = granite::kernels::half_words(make_float4(c.x, c.y, d.x, d.y));
+    *reinterpret_cast<uint4*>(out + row * kEmbd + col) = make_uint4(lo.x, lo.y, hi.x, hi.y);
 }
 
 }  // namespace
@@ -357,7 +357,7 @@ bool warm() {
 
 size_t row_bytes(int64_t rows, int64_t cols) { return (size_t) rows * (size_t) (cols / 256) * sizeof(Rec); }
 
-void quantize(const float* x, void* xq, int64_t rows, void* stream) {
+void quantize(const uint16_t* x, void* xq, int64_t rows, void* stream) {
     if (rows <= 0) return;
     quantize_kernel<<<dim3(kEmbd / 1024, (unsigned) rows), 256, 0, (cudaStream_t) stream>>>(x, static_cast<Rec*>(xq));
     check("a chunk's activations");
@@ -379,7 +379,7 @@ void chunk(const ExpertBlob& L, const Chunk& c, void* stream) {
     check("a chunk's down");
 }
 
-void combine(const uint16_t* parts, const float* weights, const float* shared, const float* gate, float* out, int rows,
+void combine(const uint16_t* parts, const float* weights, const float* shared, const float* gate, uint16_t* out, int rows,
              void* stream) {
     if (rows <= 0) return;
     combine_kernel<<<dim3(kEmbd / 512, (unsigned) rows), 64, 0, (cudaStream_t) stream>>>(parts, weights, shared, gate, out);

@@ -1,10 +1,11 @@
 // src/models/qwen4exp/kernels/i8_gemm_test.cu - the int8 products (i8_gemm.hpp) against a CPU reference, bit for bit:
 // the CPU sums each output exactly in int32 and applies the kernels' float expression, (float) sum * s_token * s_row
-// (then + prev for Add, rounded to BF16 for StoreBF16). Random weights and activations at real widths, every epilogue,
+// (then + prev for Add, rounded to BF16 or FP16 for StoreBF16 and StoreF16). Random weights and activations at real widths, every epilogue,
 // several segments in one call, a row map, split-K scratch on and off; a token's outputs must not depend on how many
 // tokens share the call. quantize / quantize_into against the CPU's rounding (codes and scales exact).
 // --bench: a microbench line per shape instead (us, TOPS, GB/s). Exit 77 without a GPU.
 #include "granite/models/qwen4exp/kernels/i8_gemm.hpp"
+#include "granite/kernels/f16_bits.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -62,6 +63,9 @@ uint16_t bf16_rn(float v) {
     if ((u & 0x7fffffffu) > 0x7f800000u) return (uint16_t) ((u >> 16) | 0x40u);
     return (uint16_t) ((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
 }
+// the nearest FP16, ties to even, the finite range's ends for what lies past them (half_bits.cuh)
+uint16_t half_rn(float v) { return granite::kernels::f16_from_f32(std::clamp(v, -65504.0f, 65504.0f)); }
+bool narrow(i8::Epilogue e) { return e == i8::Epilogue::StoreBF16 || e == i8::Epilogue::StoreF16; }
 // the kernels' value of a sum (volatile: each product rounded to float on its own, never fused or kept wider)
 float value(int32_t s, float sa, float sw) {
     volatile float a = (float) s;
@@ -262,10 +266,10 @@ float prev_value(int t, int r) { return (float) ((t * 131 + r * 7) % 97) * 0.031
 
 // fills the destination: the previous values for Add, guards elsewhere (and past the rows for every epilogue)
 void prepare(Out& o, int T, i8::Epilogue epi) {
-    const bool bf = epi == i8::Epilogue::StoreBF16;
-    const size_t n = (size_t) T * o.ld, bytes = n * (bf ? 2 : 4);
+    const bool half = narrow(epi);
+    const size_t n = (size_t) T * o.ld, bytes = n * (half ? 2 : 4);
     if (o.d_dst == nullptr) ck(cudaMalloc(&o.d_dst, (size_t) kMaxT * o.ld * 4), "malloc dst");
-    if (bf) {
+    if (half) {
         std::vector<uint16_t> h(n, kGuard16);
         ck(cudaMemcpy(o.d_dst, h.data(), bytes, cudaMemcpyHostToDevice), "upload dst");
         return;
@@ -279,11 +283,11 @@ void prepare(Out& o, int T, i8::Epilogue epi) {
 
 // the outputs against the CPU, bit for bit; returns the FP32 outputs (Store and Add) for the cross-T check
 std::vector<uint32_t> verify(const Out& o, const Acts& a, int T, i8::Epilogue epi, const char* what) {
-    const bool bf = epi == i8::Epilogue::StoreBF16;
+    const bool half = narrow(epi);
     const size_t n = (size_t) T * o.ld;
     std::vector<uint32_t> got32;
     std::vector<uint16_t> got16;
-    if (bf) {
+    if (half) {
         got16.resize(n);
         ck(cudaMemcpy(got16.data(), o.d_dst, n * 2, cudaMemcpyDeviceToHost), what);
     } else {
@@ -296,12 +300,12 @@ std::vector<uint32_t> verify(const Out& o, const Acts& a, int T, i8::Epilogue ep
             const size_t i = (size_t) t * o.ld + r;
             uint32_t want, got;
             if (r >= o.rows) {
-                want = bf ? kGuard16 : kGuard32;
+                want = half ? kGuard16 : kGuard32;
             } else {
                 const int wr = wrow(o, (int) r);
                 const float v = value(o.w->sums[(size_t) t * o.w->N + wr], a.scales[t], o.w->scales[wr]);
-                if (bf) {
-                    want = bf16_rn(v);
+                if (half) {
+                    want = epi == i8::Epilogue::StoreBF16 ? bf16_rn(v) : half_rn(v);
                 } else if (epi == i8::Epilogue::Add) {
                     volatile float s = prev_value(t, (int) r) + v;
                     want = bits(s);
@@ -309,7 +313,7 @@ std::vector<uint32_t> verify(const Out& o, const Acts& a, int T, i8::Epilogue ep
                     want = bits(v);
                 }
             }
-            got = bf ? got16[i] : got32[i];
+            got = half ? got16[i] : got32[i];
             if (got != want) {
                 if (bad[t]++ == 0) first[t] = (int) r;
             }
@@ -327,7 +331,9 @@ std::vector<uint32_t> verify(const Out& o, const Acts& a, int T, i8::Epilogue ep
     return got32;
 }
 
-const char* epi_name(i8::Epilogue e) { return e == i8::Epilogue::Store ? "store" : e == i8::Epilogue::Add ? "add" : "bf16"; }
+const char* epi_name(i8::Epilogue e) {
+    return e == i8::Epilogue::Store ? "store" : e == i8::Epilogue::Add ? "add" : e == i8::Epilogue::StoreBF16 ? "bf16" : "f16";
+}
 
 // the largest first: the others are checked against its rows. 1300 takes the stream-K form at the narrower widths.
 constexpr int kTs[] = {2048, 1300, 511, 64, 9, 8, 3, 1};
@@ -337,7 +343,7 @@ int t_index(int T) {
     std::printf("FAIL: no plane of %d tokens\n", T);
     std::exit(1);
 }
-constexpr i8::Epilogue kEpis[] = {i8::Epilogue::Store, i8::Epilogue::Add, i8::Epilogue::StoreBF16};
+constexpr i8::Epilogue kEpis[] = {i8::Epilogue::Store, i8::Epilogue::Add, i8::Epilogue::StoreBF16, i8::Epilogue::StoreF16};
 
 struct Planes {
     std::vector<void*> by_t;   // the plane of kTs[i]'s first tokens

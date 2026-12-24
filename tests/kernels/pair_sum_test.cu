@@ -1,11 +1,10 @@
 // tests/kernels/pair_sum_test.cu - pair_sum on the first two cards: every sum bit for bit against the host's a + b on
 // both cards, over runs of exchanges of mixed widths enqueued without a host sync (the receive buffers alternate by
-// parity), the same with pair_send's LL words and a receiving kernel (ll_receive) in place of every other pair_sum, the
-// same from a CUDA graph replayed many times with an odd count of LL exchanges in it (the counts, and so the LL
-// buffers' parity, live on the cards), and one-sided exchanges of both kinds that must fall through and set the abort
-// word; pair_sum_half against the host's sum of the shares rounded to FP16, and pair_sum_half_local of the two shares on
-// one card against the same sum. Then µs per exchange, launched and from a
-// graph, per width. Exit 77 without two cards that pair_cards accepts.
+// parity); pair_sum_half against the host's sum of the shares rounded to FP16, the same with a kernel that trades the
+// shares as LL words in place of most of them, and the same from a CUDA graph replayed many times; pair_sum_half_local of
+// two shares on one card against the same sum; every FP16 value through an LL word; and one-sided exchanges of both kinds
+// that must fall through and set the abort word. Then µs per exchange, launched and from a graph, per width. Exit 77
+// without two cards that pair_cards accepts.
 #include "granite/core/card_pair.hpp"
 #include "granite/kernels/pair_sum.hpp"
 #include "granite/kernels/peer_exchange.cuh"
@@ -28,7 +27,7 @@ namespace {
 constexpr int kWidth = 2048;
 constexpr int64_t kMaxN = 64 * kWidth;
 constexpr int kRun = 256;      // exchanges in one run
-constexpr int kGraph = 70;     // exchanges in one graph (a decode step's)
+constexpr int kGraph = 72;     // exchanges in one graph (a decode step's)
 constexpr int kReplays = 200;
 
 int fails = 0;
@@ -44,7 +43,7 @@ struct Card {
     cudaStream_t s = nullptr;
     float* y = nullptr;
     float* recv[2] = {};
-    uint2* ll[2] = {};
+    uint32_t* ll[2] = {};
     float* src = nullptr;   // the shares of a run, kMaxN apart
     float* out = nullptr;   // the sums of a run, kMaxN apart
 };
@@ -63,70 +62,61 @@ bk::PairSum args(const Card (&c)[2], const granite::core::PairWords& w, int card
     a.x = w.of(card);
     a.sent = w.sent(card);
     a.arrivals = w.arrivals(card);
-    for (int p = 0; p < 2; ++p) a.peer_ll[p] = c[1 - card].ll[p];
     return a;
 }
 
-// A share's receive after pair_send: every thread polls the LL words of its pairs and adds them; the last block to
-// arrive counts the exchange.
-struct Receive {
-    uint32_t* sent = nullptr;
-    uint32_t* arrivals = nullptr;
-    uint32_t* abort = nullptr;
+// The exchange as a kernel that needs the sum makes it: every thread sends the words of its values, then takes the other
+// card's words of the same values, adds the two and clears them.
+struct Trade {
     float* y = nullptr;
-    uint2* ll[2] = {};
-    int64_t n = 0;
+    uint32_t *mine = nullptr, *peer = nullptr;   // the card's buffer, the other card's
+    uint32_t* abort = nullptr;
+    int64_t n = 0;                               // a multiple of 8
 };
-__global__ void receive_kernel(Receive r) {
-    const uint32_t flag = *(volatile const uint32_t*) r.sent + 1;
-    uint2* const in = r.ll[flag & 1];
-    for (int64_t i = 2 * ((int64_t) blockIdx.x * blockDim.x + threadIdx.x); i < r.n; i += 2 * (int64_t) gridDim.x * blockDim.x) {
-        float v[2];
-        const auto slot = bk::ll_slot(in, i, r.n);
-        bk::ll_receive<1>(slot, v, r.abort);
-        *reinterpret_cast<uint2*>(slot.data) = make_uint2(0, 0);
-        *reinterpret_cast<uint2*>(slot.data + slot.extra) = make_uint2(0, 0);
-        r.y[i] += v[0];
-        r.y[i + 1] += v[1];
+__global__ void trade_kernel(Trade t) {
+    const int64_t first = 8 * ((int64_t) blockIdx.x * blockDim.x + threadIdx.x), step = 8 * (int64_t) gridDim.x * blockDim.x;
+    for (int64_t i = first; i < t.n; i += step) {
+        const float* v = t.y + i;
+        bk::ll_send(t.peer + i / 2, make_uint4(bk::ll_word(v[0], v[1]), bk::ll_word(v[2], v[3]), bk::ll_word(v[4], v[5]), bk::ll_word(v[6], v[7])));
     }
     __syncthreads();
-    if (threadIdx.x == 0 && atomicAdd(r.arrivals, 1u) == gridDim.x - 1) {
-        *r.arrivals = 0;
-        *r.sent = flag;
+    for (int64_t i = first; i < t.n; i += step) {
+        float v[8];
+        bk::ll_take(t.mine + i / 2, v, t.abort);
+        *reinterpret_cast<uint4*>(t.mine + i / 2) = make_uint4(0u, 0u, 0u, 0u);
+        for (int j = 0; j < 8; ++j) t.y[i + j] = bk::half_value(bk::half_bits(t.y[i + j])) + v[j];
     }
 }
 
-void receive(const Card (&c)[2], const granite::core::PairWords& w, int card, int64_t n) {
-    Receive r;
-    r.sent = w.sent(card);
-    r.arrivals = w.arrivals(card);
-    r.abort = w.of(card).abort;
-    r.y = c[card].y;
-    for (int p = 0; p < 2; ++p) r.ll[p] = c[card].ll[p];
-    r.n = n;
-    receive_kernel<<<8, 256, 0, c[card].s>>>(r);
+void trade(const Card (&c)[2], const granite::core::PairWords& w, int card, int64_t n, int buffer) {
+    Trade t;
+    t.y = c[card].y;
+    t.mine = c[card].ll[buffer];
+    t.peer = c[1 - card].ll[buffer];
+    t.abort = w.of(card).abort;
+    t.n = n;
+    trade_kernel<<<8, 256, 0, c[card].s>>>(t);
 }
 
 // Exchanges [0, count) of a run: each card's share from src, the sum to out. Both cards' launches interleaved by the host.
-// With `split`, three exchanges in four use pair_send and the receive; with `half`, every one is pair_sum_half.
-void enqueue(Card (&c)[2], const granite::core::PairWords& w, int count, int64_t (*n_of)(int), bool split = false,
-             bool half = false) {
-    for (int k = 0; k < count; ++k)
+// With `half`, every one is pair_sum_half; with `words` too, three in four whose width allows it are trades.
+void enqueue(Card (&c)[2], const granite::core::PairWords& w, int count, int64_t (*n_of)(int), bool half = false,
+             bool words = false) {
+    int trades = 0;
+    for (int k = 0; k < count; ++k) {
+        const bool as_words = words && k % 4 != 0 && n_of(k) % 8 == 0;
         for (int d = 0; d < 2; ++d) {
             cudaSetDevice(c[d].dev);
             const int64_t n = n_of(k);
             cudaMemcpyAsync(c[d].y, c[d].src + (int64_t) k * kMaxN, n * 4, cudaMemcpyDeviceToDevice, c[d].s);
             const bk::PairSum a = args(c, w, d, n, k & 1);
-            if (half) {
-                bk::pair_sum_half(a, c[d].s);
-            } else if (split && (k % 4 != 0)) {
-                bk::pair_send(a, c[d].s);
-                receive(c, w, d, n);
-            } else {
-                bk::pair_sum(a, c[d].s);
-            }
+            if (as_words) trade(c, w, d, n, trades & 1);
+            else if (half) bk::pair_sum_half(a, c[d].s);
+            else bk::pair_sum(a, c[d].s);
             cudaMemcpyAsync(c[d].out + (int64_t) k * kMaxN, c[d].y, n * 4, cudaMemcpyDeviceToDevice, c[d].s);
         }
+        trades += as_words;
+    }
 }
 
 // The nearest FP16 to f (ties to even), the finite range's ends for what lies past them.
@@ -165,35 +155,43 @@ bool check(Card (&c)[2], const std::vector<float> (&share)[2], int count, int64_
     return true;
 }
 
-// Exercise the companion word without doing any floating-point arithmetic on the NaN bit pattern.
-__global__ void receive_bits(uint2* ll, uint32_t* out, uint32_t* abort) {
-    const int i = threadIdx.x * 8;
+// Every FP16 bit pattern through a word, beside another one: the values come back, a NaN as a NaN, an infinity as the finite
+// range's end, and no word is empty.
+__global__ void words_out_kernel(uint32_t* peer) {
+    const int i = 4 * (blockIdx.x * blockDim.x + threadIdx.x);
+    uint32_t w[4];
+    for (int j = 0; j < 4; ++j) {
+        const uint32_t h = i + j, g = h >= 0xfc00u ? h : h * 40503u & 0xffffu;
+        w[j] = bk::ll_word(bk::half_value(h), bk::half_value(g));
+    }
+    bk::ll_send(peer + i, make_uint4(w[0], w[1], w[2], w[3]));
+}
+__global__ void words_in_kernel(uint32_t* mine, uint32_t* wrong, uint32_t* abort) {
+    const int i = 4 * (blockIdx.x * blockDim.x + threadIdx.x);
     float v[8];
-    bk::ll_receive<4>(bk::ll_slot(ll, i, 256), v, abort);
-    for (int j = 0; j < 8; ++j) out[i + j] = __float_as_uint(v[j]);
+    bk::ll_take(mine + i, v, abort);
+    *reinterpret_cast<uint4*>(mine + i) = make_uint4(0u, 0u, 0u, 0u);
+    for (int j = 0; j < 8; ++j) {
+        const uint32_t h = i + j / 2, g = h >= 0xfc00u ? h : h * 40503u & 0xffffu;
+        const float in = bk::half_value(j % 2 ? g : h), want = isinf(in) ? copysignf(65504.0f, in) : in;
+        if (want != want ? v[j] == v[j] : __float_as_uint(v[j]) != __float_as_uint(want)) atomicAdd(wrong, 1u);
+    }
 }
 
-void test_bits(Card (&c)[2], const granite::core::PairWords& w) {
-    uint32_t data[256], got[256];
-    std::mt19937 rng(37);
-    for (auto& x : data) x = rng();
-    data[0] = 0u;
-    data[1] = 0x80000000u;
-    data[2] = 0x7f800000u;
-    data[3] = 0xff800000u;
-    for (int i : {4, 21, 126, 127, 128, 255}) data[i] = bk::kLlEscape;
+void test_words(Card (&c)[2], const granite::core::PairWords& w) {
+    uint32_t wrong = 0;
     cudaSetDevice(0);
-    ok(cudaMemcpyAsync(c[0].y, data, sizeof data, cudaMemcpyHostToDevice, c[0].s), "bits upload");
-    bk::pair_send(args(c, w, 0, 256, 1), c[0].s);
+    words_out_kernel<<<64, 256, 0, c[0].s>>>(c[1].ll[0]);
     cudaSetDevice(1);
-    receive_bits<<<1, 32, 0, c[1].s>>>(c[1].ll[1], reinterpret_cast<uint32_t*>(c[1].y), w.of(1).abort);
-    ok(cudaMemcpyAsync(got, c[1].y, sizeof got, cudaMemcpyDeviceToHost, c[1].s), "bits download");
-    ok(cudaStreamSynchronize(c[1].s), "bits receive");
-    if (w.aborted() || std::memcmp(data, got, sizeof got)) {
-        std::printf("FAIL LL bit patterns\n");
+    auto* const count = reinterpret_cast<uint32_t*>(c[1].y);
+    ok(cudaMemsetAsync(count, 0, 4, c[1].s), "clear the count");
+    words_in_kernel<<<64, 256, 0, c[1].s>>>(c[1].ll[0], count, w.of(1).abort);
+    ok(cudaMemcpyAsync(&wrong, count, 4, cudaMemcpyDeviceToHost, c[1].s), "the count");
+    ok(cudaStreamSynchronize(c[1].s), "words");
+    if (w.aborted() || wrong != 0) {
+        std::printf("FAIL LL words: %u values differ%s\n", wrong, w.aborted() ? ", a word never came" : "");
         ++fails;
-    } else std::printf("ok   LL bit patterns, including escape, signed zero and infinities\n");
-    ok(cudaMemset(c[1].ll[1], 0, 2 * sizeof got), "clear bits");
+    } else std::printf("ok   LL words: every FP16 value comes back\n");
 }
 
 }  // namespace
@@ -231,14 +229,14 @@ int main(int argc, char** argv) {
         ok(cudaStreamCreateWithFlags(&c[d].s, cudaStreamNonBlocking), "stream");
         ok(cudaMalloc(&c[d].y, kMaxN * 4), "alloc");
         for (float*& r : c[d].recv) ok(cudaMalloc(&r, kMaxN * 4), "alloc");
-        for (uint2*& r : c[d].ll) ok(cudaMalloc(&r, kMaxN * 8), "alloc") && ok(cudaMemset(r, 0, kMaxN * 8), "clear");
+        for (uint32_t*& r : c[d].ll) ok(cudaMalloc(&r, kMaxN * 2), "alloc") && ok(cudaMemset(r, 0, kMaxN * 2), "clear");
         ok(cudaMalloc(&c[d].src, (size_t) kRun * kMaxN * 4), "alloc");
         ok(cudaMalloc(&c[d].out, (size_t) kRun * kMaxN * 4), "alloc");
         ok(cudaMemcpy(c[d].src, share[d].data(), share[d].size() * 4, cudaMemcpyHostToDevice), "upload");
     }
     if (fails) return 1;
 
-    test_bits(c, words);
+    test_words(c, words);
 
     // runs of mixed widths, no host sync inside a run
     for (int run = 0; run < 4 && !fails; ++run) {
@@ -246,16 +244,16 @@ int main(int argc, char** argv) {
         check(c, share, kRun, width_of, "launched run");
     }
     if (!fails) std::printf("ok   %d launched exchanges of mixed widths: both cards hold the host's a + b bit for bit\n", 4 * kRun);
-    for (int run = 0; run < 4 && !fails; ++run) {
-        enqueue(c, words, kRun, width_of, true);
-        check(c, share, kRun, width_of, "launched run with pair_send");
-    }
-    if (!fails) std::printf("ok   %d exchanges, three in four pair_send's LL words and their receive: the same sums\n", 4 * kRun);
     for (int run = 0; run < 2 && !fails; ++run) {
-        enqueue(c, words, kRun, width_of, false, true);
+        enqueue(c, words, kRun, width_of, true);
         check(c, share, kRun, width_of, "launched run of FP16 shares", true);
     }
     if (!fails) std::printf("ok   %d exchanges of FP16 shares: both cards hold the host's sum of the rounded shares bit for bit\n", 2 * kRun);
+    for (int run = 0; run < 4 && !fails; ++run) {
+        enqueue(c, words, kRun, width_of, true, true);
+        check(c, share, kRun, width_of, "launched run with LL words", true);
+    }
+    if (!fails) std::printf("ok   %d exchanges of FP16 shares, most of them as LL words: the same sums\n", 4 * kRun);
     // the same sum of two shares on one card
     if (!fails) {
         const int64_t n = kMaxN;
@@ -277,8 +275,8 @@ int main(int argc, char** argv) {
         } else std::printf("ok   pair_sum_half_local: the sum of the rounded shares on one card, bit for bit\n");
     }
 
-    // a graph of a decode step's exchanges at one width, replayed: the counts and the parity carry across replays, the
-    // LL buffers' too (23 LL exchanges a replay)
+    // a graph of a decode step's exchanges at one width, replayed: the counts and the parity carry across replays, and
+    // the LL buffers alternate across them too (24 trades a replay)
     const auto one_row = [](int) -> int64_t { return kWidth; };
     cudaGraphExec_t exec[2] = {};
     for (int d = 0; d < 2 && !fails; ++d) {
@@ -287,12 +285,8 @@ int main(int argc, char** argv) {
         ok(cudaStreamBeginCapture(c[d].s, cudaStreamCaptureModeThreadLocal), "capture");
         for (int k = 0; k < kGraph; ++k) {
             cudaMemcpyAsync(c[d].y, c[d].src + (int64_t) k * kMaxN, kWidth * 4, cudaMemcpyDeviceToDevice, c[d].s);
-            if (k % 3 == 1) {
-                bk::pair_send(args(c, words, d, kWidth, k & 1), c[d].s);
-                receive(c, words, d, kWidth);
-            } else {
-                bk::pair_sum(args(c, words, d, kWidth, k & 1), c[d].s);
-            }
+            if (k % 3 == 1) trade(c, words, d, kWidth, k / 3 & 1);
+            else bk::pair_sum_half(args(c, words, d, kWidth, k & 1), c[d].s);
             cudaMemcpyAsync(c[d].out + (int64_t) k * kMaxN, c[d].y, kWidth * 4, cudaMemcpyDeviceToDevice, c[d].s);
         }
         ok(cudaStreamEndCapture(c[d].s, &g), "end capture");
@@ -304,7 +298,7 @@ int main(int argc, char** argv) {
             cudaSetDevice(d);
             ok(cudaGraphLaunch(exec[d], c[d].s), "replay");
         }
-        if (r % 50 == 49) check(c, share, kGraph, one_row, "graph replay");
+        if (r % 50 == 49) check(c, share, kGraph, one_row, "graph replay", true);
     }
     if (!fails) std::printf("ok   %d graph replays of %d exchanges: the same sums every replay\n", kReplays, kGraph);
 
@@ -369,16 +363,16 @@ int main(int argc, char** argv) {
         ++fails;
     }
 
-    // one card alone: its wait passes its bound, sets the abort word and falls through; the LL receive, then pair_sum's
+    // one card alone: its wait passes its bound, sets the abort word and falls through; a trade's, then pair_sum's
     if (!fails) {
         cudaSetDevice(0);
-        receive(c, words, 0, kWidth);
-        ok(cudaStreamSynchronize(c[0].s), "one-sided LL");
+        trade(c, words, 0, kWidth, 0);
+        ok(cudaStreamSynchronize(c[0].s), "one-sided trade");
         if (!words.aborted()) {
-            std::printf("FAIL a one-sided LL receive did not set the abort word\n");
+            std::printf("FAIL a one-sided trade did not set the abort word\n");
             ++fails;
         } else {
-            std::printf("ok   a one-sided LL receive falls through and sets the abort word\n");
+            std::printf("ok   a one-sided trade falls through and sets the abort word\n");
         }
         *(volatile uint32_t*) words.of(0).abort = 0;   // mapped host memory
     }
@@ -398,7 +392,7 @@ int main(int argc, char** argv) {
         if (exec[d]) cudaGraphExecDestroy(exec[d]);
         cudaFree(c[d].y);
         for (float* r : c[d].recv) cudaFree(r);
-        for (uint2* r : c[d].ll) cudaFree(r);
+        for (uint32_t* r : c[d].ll) cudaFree(r);
         cudaFree(c[d].src);
         cudaFree(c[d].out);
         cudaStreamDestroy(c[d].s);

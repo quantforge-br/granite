@@ -1,9 +1,10 @@
 // src/models/qwen4exp/kernels/bf16_gemm.cu - the prompt path's BF16 products (bf16_gemm.hpp): 64 x 64 output tiles, four
-// warps of 32 x 32, K in steps of 32 through two shared-memory stages. x's FP32 tile is split into its BF16 hi and lo
+// warps of 32 x 32, K in steps of 32 through two shared-memory stages. x's tile is split into its BF16 hi and lo
 // terms as it is staged; every k step runs both terms against the same weight fragment.
 #include "granite/models/qwen4exp/kernels/bf16_gemm.hpp"
 
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <cstdint>
@@ -40,6 +41,13 @@ __device__ __forceinline__ void split2(float x0, float x1, uint32_t& hi, uint32_
     lo = (uint32_t) __bfloat16_as_ushort(l0) | ((uint32_t) __bfloat16_as_ushort(l1) << 16);
 }
 
+__device__ __forceinline__ float4 load4(const float* p) { return *reinterpret_cast<const float4*>(p); }
+__device__ __forceinline__ float4 load4(const uint16_t* p) {   // FP16
+    const uint2 v = *reinterpret_cast<const uint2*>(p);
+    const float2 a = __half22float2(reinterpret_cast<const __half2&>(v.x)), b = __half22float2(reinterpret_cast<const __half2&>(v.y));
+    return make_float4(a.x, a.y, b.x, b.y);
+}
+
 struct Product {
     const uint16_t* w;
     float* y;
@@ -47,7 +55,8 @@ struct Product {
     int n, tiles;
 };
 
-__global__ void __launch_bounds__(kThreads) bf16_gemm_kernel(const float* __restrict__ x, int64_t ldx, Product p0,
+template <class X>
+__global__ void __launch_bounds__(kThreads) bf16_gemm_kernel(const X* __restrict__ x, int64_t ldx, Product p0,
                                                              Product p1, int K, int T) {
     const bool second = (int) blockIdx.x >= p0.tiles;
     const uint16_t* __restrict__ w = second ? p1.w : p0.w;
@@ -66,8 +75,7 @@ __global__ void __launch_bounds__(kThreads) bf16_gemm_kernel(const float* __rest
 #pragma unroll
         for (int r = 0; r < 4; ++r) {
             const int f = tid + kThreads * r, row = f >> 3, c4 = f & 7, t = t0 + row;
-            xr[r] = t < T ? *reinterpret_cast<const float4*>(x + (size_t) t * ldx + (size_t) kt * kBK + 4 * c4)
-                          : make_float4(0.f, 0.f, 0.f, 0.f);
+            xr[r] = t < T ? load4(x + (size_t) t * ldx + (size_t) kt * kBK + 4 * c4) : make_float4(0.f, 0.f, 0.f, 0.f);
         }
     };
     const auto store_x = [&](int buf) {
@@ -162,12 +170,13 @@ bool bad(const uint16_t* w, const float* y, int64_t n, int64_t ldy) {
     return w == nullptr || y == nullptr || n < 1 || ldy < n || (reinterpret_cast<uintptr_t>(w) & 15) != 0;
 }
 
-void launch(const float* x, int64_t ldx, const Product& p0, const Product& p1, int64_t K, int64_t T, void* stream) {
+template <class X>
+void launch(const X* x, int64_t ldx, const Product& p0, const Product& p1, int64_t K, int64_t T, void* stream) {
     if (x == nullptr || T < 1 || K < kBK || K % kBK != 0 || ldx < K || ldx % 4 != 0 || (reinterpret_cast<uintptr_t>(x) & 15) != 0 ||
         T > 65535 * kBM)
         throw std::invalid_argument("qwen4exp bf16_gemm: bad arguments");
     const dim3 grid((unsigned) (p0.tiles + p1.tiles), (unsigned) ((T + kBM - 1) / kBM));
-    bf16_gemm_kernel<<<grid, kThreads, 0, static_cast<cudaStream_t>(stream)>>>(x, ldx, p0, p1, (int) K, (int) T);
+    bf16_gemm_kernel<X><<<grid, kThreads, 0, static_cast<cudaStream_t>(stream)>>>(x, ldx, p0, p1, (int) K, (int) T);
     if (cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         throw std::runtime_error(std::string("qwen4exp bf16_gemm: ") + cudaGetErrorString(e));
 }
@@ -180,7 +189,7 @@ void bf16_gemm(const float* x, int64_t ldx, const uint16_t* w, int64_t n, int64_
     launch(x, ldx, {w, y, ldy, (int) n, (int) ((n + kBN - 1) / kBN)}, {}, K, T, stream);
 }
 
-void bf16_gemm_pair(const float* x, int64_t ldx, const uint16_t* w0, int64_t n0, float* y0, int64_t ldy0, const uint16_t* w1,
+void bf16_gemm_pair(const uint16_t* x, int64_t ldx, const uint16_t* w0, int64_t n0, float* y0, int64_t ldy0, const uint16_t* w1,
                     int64_t n1, float* y1, int64_t ldy1, int64_t K, int64_t T, void* stream) {
     if (bad(w0, y0, n0, ldy0) || bad(w1, y1, n1, ldy1)) throw std::invalid_argument("qwen4exp bf16_gemm_pair: bad arguments");
     launch(x, ldx, {w0, y0, ldy0, (int) n0, (int) ((n0 + kBN - 1) / kBN)},

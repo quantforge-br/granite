@@ -56,6 +56,10 @@ The decode kernels are the model's own (`src/models/qwen4exp/kernels/gsq_moe_*.c
 IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS or IQ3_S, down rows in IQ2_S, IQ3_XXS or IQ3_S, at widths 256 and 512.
 Each warp computes four down rows, eight lanes each.
 
+The router's launch also plans the window for either pack's kernels
+([expert_plan.hpp](../../include/granite/models/qwen4exp/kernels/expert_plan.hpp)): one 16-byte record for each expert,
+its blob with its first entry and their number, so a block learns in one load which weights to ask for.
+
 ### AutoRound W4G32
 
 The GSQ-RCO pack with its routed experts replaced by those of
@@ -142,18 +146,20 @@ creation fails if the history does not fit in RAM beside `--ram-reserve-mib` or 
 of every Gated DeltaNet layer, one key/value head of every sparse-attention layer with the query heads that read it (and
 that head's cache), half the rows of every expert and of the shared expert, and half the vocabulary of the head; the
 indexer, the hyper-connections, the router and the embeddings run whole on both, so both cards select the same cells.
-After every layer's mixer and after every FFN each card sends its part of the block's output to the other, and the next
-hyper-connection read adds the two parts, so both cards hold the same bits of the residual streams. Each card scores its
-half of the vocabulary; the second card's logits are copied to the first, which draws. The weights take 10.2 GiB of each
-card and a 262,144-token context fits, drafter included (it holds a copy of the second card's head rows). Two named
-cards without peer access both ways, or with unlike SM counts or shared memory, stop the start with the reason: the
-model never runs on one of them alone. At the start each direction of the link is timed with copies (64 MiB for its
-speed, 8 KiB for its latency): the log's `link` line and the engine's `p2p_gbps` and `p2p_us` facts in `/metrics`,
-first card to second, then back. `--diag-tp-check` compares after every call what both cards hold whole (the last
-window's residual streams and head input, the indexer's state, the n-gram history) bit for bit, and checks that each
-card's half of the Gated DeltaNet states is finite. `--profile` logs each card's time in each stage of the decode
-windows ([diagnostics](../configuration/diagnostics.md)): a hyper-connection read's time holds its wait for the other
-card's parts.
+After every layer's mixer and after every FFN each card rounds its part of the block's output to FP16 and sends it to
+the other, and the next hyper-connection read adds the two rounded parts, so both cards hold the same bits of the
+residual streams; one card rounds the whole output the same way. In a decode window that read is also the kernel that
+sends: its first blocks round and store the part, and the experts' sum is formed there too, so nothing else runs between
+a block's last product and the exchange. Each card scores its half of the vocabulary; the second card's logits are
+copied to the first, which draws. The weights take 10.2 GiB of each card and a 262,144-token context fits, drafter
+included (it holds a copy of the second card's head rows). Two named cards without peer access both ways, or with unlike
+SM counts or shared memory, stop the start with the reason: the model never runs on one of them alone. At the start each
+direction of the link is timed with copies (64 MiB for its speed, 8 KiB for its latency): the log's `link` line and the
+engine's `p2p_gbps` and `p2p_us` facts in `/metrics`, first card to second, then back. `--diag-tp-check` compares after
+every call what both cards hold whole (the last window's residual streams and head input, the indexer's state, the
+n-gram history) bit for bit, and checks that each card's half of the Gated DeltaNet states is finite. `--profile` logs
+each card's time in each stage of the decode windows ([diagnostics](../configuration/diagnostics.md)): a
+hyper-connection read's time holds its wait for the other card's parts.
 
 ## Prompts
 
@@ -180,7 +186,8 @@ selected 4-cell blocks, each block's keys and values expanded once for the eight
 not select it, so a row's softmax runs over its neighbours' stages and its bits depend on their selections. With two
 cards each card reads the hyper-connections of half the rows, from the n-gram embedding's layer on (the reads before it
 and the embedding take every row on both): a half's inputs cross to the other card before its mixer or FFN, and each
-card sends the other the parts of the other's rows and adds the other's parts of its own, in FP32. With two cards, chunks of 1,024 rows
+card sends the other the parts of the other's rows and adds the other's parts of its own. Inputs and parts are FP16, as
+in a decode window: a read's output is rounded to FP16 before the block takes it. With two cards, chunks of 1,024 rows
 or more run each half as two slices in row order, every slice read before any is mixed, so the copies run on a copy
 stream under the other slice's work. A row's hyper-connection arithmetic is the same wherever it runs: those bits are
 one card's reading every row in one call. The state a chunk leaves differs from the windows' only by those products'
@@ -249,7 +256,8 @@ rotary positions to the attention and sparse indexer. The n-gram history keeps p
 
 - The MTP drafter, prompt skip and parking a conversation out of VRAM (`--conversation-cache-mib`) are not
   built. A sampled window keeps a draft only when its own draw is the draft's token.
-- On two cards a layer half's inputs and parts cross in FP32; a chunk under 1,024 rows waits for them.
+- On two cards a chunk under 1,024 rows waits for the other card's inputs and parts; a longer one copies them beside the
+  work.
 
 ## Speed
 
@@ -257,15 +265,27 @@ rotary positions to the attention and sparse indexer. The n-gram history keeps p
 
 | | GSQ-RCO IQ3_S | AutoRound W4G32 |
 | --- | ---: | ---: |
-| 16k prompt, `--spec 8` (tok/s) | 11,394 | 12,886 |
-| 64k prompt, `--spec 8` (tok/s) | 11,227 | 12,678 |
-| Decode, `--spec 0`: conversation, structured, prose (tok/s) | 242, 417, 229 | 243, 416, 238 |
-| Decode, `--spec 8`: conversation, structured, prose (tok/s) | 425, 883, 335 | 400, 878, 337 |
-| Window at `--spec 8`: conversation, structured, prose (ms) | 6.91, 8.51, 6.45 | 6.49, 8.16, 6.15 |
-| Tokens a window at `--spec 8` | 2.95, 7.52, 2.16 | 2.60, 7.17, 2.08 |
+| 16k prompt, `--spec 8` (tok/s) | 13,121 | 14,994 |
+| 64k prompt, `--spec 8` (tok/s) | 12,812 | 14,582 |
+| Decode, `--spec 0`: conversation, structured, prose (tok/s) | 268, 429, 257 | 285, 466, 272 |
+| Decode, `--spec 8`: conversation, structured, prose (tok/s) | 436, 890, 359 | 464, 966, 401 |
+| Window at `--spec 8`: conversation, structured, prose (ms) | 6.36, 8.08, 5.91 | 5.78, 7.36, 5.51 |
+| Tokens a window at `--spec 8` | 2.77, 7.19, 2.12 | 2.68, 7.11, 2.21 |
 
-A window is 4% to 6% shorter with W4G32 and a prompt reads 13% faster. The packs write different texts, so three fixtures
+A window is 7% to 9% shorter with W4G32 and a prompt reads 14% faster. The packs write different texts, so three fixtures
 do not compare their acceptance. Over 569 paired prompts sampled at temperature 1, thinking off and on and up to 96k tokens
 of context, W4G32 kept as many drafts: 2.76 tokens a window against 2.75, a mean paired change of +0.7% (95% interval −0.4%
-to +1.9%), and decoded at 414 against 395 tok/s. With W4G32 a cold prompt of 500,000 tokens reads at 10,700 tok/s with
+to +1.9%), with the stock drafter in both and before the changes below.
+
+Prompts of the same kind, 574 for each pack and up to 96k tokens, before and after the hyper-connections took larger tiles
+and FP16 shares and the window's plan became records:
+
+| | GSQ-RCO IQ3_S Uncensored | AutoRound W4G32 |
+| --- | ---: | ---: |
+| Window (ms) | 7.12 → 6.59 | 6.76 → 6.08 |
+| Decode (tok/s) | 414 → 441 | 431 → 477 |
+| Prompt (tok/s) | 10,720 → 11,978 | 12,260 → 13,905 |
+| Tokens a window, mean paired change (95% interval) | +0.0% (−1.4% to +1.4%) | +1.6% (−0.04% to +3.3%) |
+
+A cold prompt of 500,000 tokens reads at 12,000 tok/s with W4G32 and 10,700 tok/s with IQ3_S, with
 `--max-context 524288`.
