@@ -147,7 +147,7 @@ Flow Request::decode_loop(B& b) {
                 granite::core::progress_beat();
                 ++produced_n;
                 b.on_token(outv[(size_t) i]);
-                eos = ppl == nullptr &&
+                eos = ppl == nullptr && !(grammar_dead && i == a) &&   // the token the grammar refused ends no reply
                       std::find(eos_ids.begin(), eos_ids.end(), (int64_t) outv[(size_t) i]) != eos_ids.end();
             }
             std::fflush(stdout);

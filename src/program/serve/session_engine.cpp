@@ -842,9 +842,9 @@ bool SessionRuntime::slot_window_accept(int b, SlotWin& w) {
         if (sl.sfx) sl.sfx->append(y);
         line += " " + std::to_string(y);
         const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) y) != o.eos_ids.end();
-        fin = eos ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new || sl.p + 2 > o.max_context ? "length" : nullptr;
+        const bool refused = grammar_dead && i == a;   // the token the grammar refused ends no reply, not even as an end token
+        fin = refused ? "error" : eos ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new || sl.p + 2 > o.max_context ? "length" : nullptr;
     }
-    if (grammar_dead) fin = "error";
     stats_window(b, T - 1, a, (int) (sl.produced - sent0));
     sl.n_dr = 0;
     w.a = a;
