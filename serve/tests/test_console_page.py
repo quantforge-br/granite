@@ -11,6 +11,7 @@ from pathlib import Path
 from serve.engine.mock import MockEngine
 from serve.frontend import ChatTemplate
 from serve.service import Service
+from serve.util.loglevel import ERR, INFO, WARN
 from serve.util.telemetry import GPU_KEYS, Telemetry
 from serve.util.text import ByteTokenizer
 
@@ -39,6 +40,12 @@ class PageContract(unittest.TestCase):
         live = self.reads("live")
         self.assertTrue({"state", "phase", "slots"} <= live)
         self.assertEqual(live - set(self.m["live"]), set())
+
+    def test_the_log_levels(self):
+        css = (ROOT / "serve" / "web" / "app.css").read_text(encoding="utf-8")
+        self.assertEqual(set(re.findall(r'\.lvl === "(\w+)"', APP_JS)), {INFO, WARN, ERR})
+        self.assertEqual(set(re.findall(r'\.ticker\[data-lvl="(\w+)"\]', css)), {WARN, ERR})
+        self.assertEqual(set(re.findall(r"#log \.(\w+) span", css)), {WARN, ERR})
 
     def test_the_conversation_and_totals_fields(self):
         self.assertEqual(self.reads("conv") - set(self.m["conversation"]), set())
