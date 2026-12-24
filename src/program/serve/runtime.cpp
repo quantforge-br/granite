@@ -43,17 +43,20 @@ void Runtime::shed_if_low() {
                       (long long) (after >> 20), ((long long) after - (long long) before) / (1ll << 20));
 }
 
+const void* Runtime::ckd_pending() const { return ckd.pending() ? ckd.pending() : ckd_peer.pending(); }
+
 void Runtime::ckd_finish() {
-    const void* dst = ckd.pending();
+    const void* dst = ckd_pending();
     if (dst == nullptr) return;
-    std::string ce;
-    bool ok = ckd.finish(ce);
+    std::string ce, pe;
+    const bool first = ckd.finish(ce);
+    bool second = true;
     if (ckd_peer.pending()) {
         const granite::core::OnDevice on(ckd_peer_dev);
-        ok = ckd_peer.finish(ce) && ok;
+        second = ckd_peer.finish(pe);
     }
-    if (ok) return;
-    granite::log::error("granite serve", "%s", ce.c_str());
+    if (first && second) return;
+    granite::log::error("granite serve", "%s", (first ? pe : ce).c_str());
     checks.erase(std::remove_if(checks.begin(), checks.end(),
                                 [&](const ConvCheckpoint& k) { return k.state_a.data() == dst; }), checks.end());
 }
@@ -76,7 +79,7 @@ void Runtime::keep_check(ConvCheckpoint&& c) {
         stamps.reserve(checks.size());
         for (const ConvCheckpoint& k : checks) stamps.push_back(k.used);
         const size_t victim = granite::program::conv_cache::eviction_victim(stamps.data(), stamps.size(), o.prompt_cache);
-        if (checks[victim].state_a.data() == ckd.pending()) {
+        if (checks[victim].state_a.data() == ckd_pending()) {
             ckd_finish();   // a failed save drops its own checkpoint: look again
             continue;
         }

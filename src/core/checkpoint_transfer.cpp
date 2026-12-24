@@ -23,6 +23,19 @@ bool fail(std::string& error, const char* what, cudaError_t status) {
     return false;
 }
 
+// The copies queued before the one that failed still read or write the caller's host bytes: they end before it hears of
+// the failure, and may free them.
+bool fail_after(cudaStream_t stream, std::string& error, const char* what, cudaError_t status) {
+    (void) cudaStreamSynchronize(stream);
+    return fail(error, what, status);
+}
+
+bool no_buffer(cudaStream_t stream, std::string& error) {
+    (void) cudaStreamSynchronize(stream);
+    error = "checkpoint transfer: a running-state region has no buffer";
+    return false;
+}
+
 }  // namespace
 
 const HostPin kCheckpointPin = {lock_block, unlock_block};
@@ -41,9 +54,9 @@ bool checkpoint_copy_out(const std::vector<SaveSegment>& segments, cudaStream_t 
         size_t at = 0;
         for (const DeviceRegion& r : s.regions) {
             if (r.bytes == 0) continue;
-            if (!r.dev || !s.host) { error = "checkpoint transfer: a running-state region has no buffer"; return false; }
+            if (!r.dev || !s.host) return no_buffer(stream, error);
             if (const cudaError_t e = cudaMemcpyAsync(s.host + at, r.dev, r.bytes, cudaMemcpyDeviceToHost, stream); e != cudaSuccess)
-                return fail(error, "copy out", e);
+                return fail_after(stream, error, "copy out", e);
             at += r.bytes;
         }
     }
@@ -56,9 +69,9 @@ bool checkpoint_copy_in(const std::vector<RestoreSegment>& segments, cudaStream_
         size_t at = 0;
         for (const DeviceRegion& r : s.regions) {
             if (r.bytes == 0) continue;
-            if (!r.dev || !s.host) { error = "checkpoint transfer: a running-state region has no buffer"; return false; }
+            if (!r.dev || !s.host) return no_buffer(stream, error);
             if (const cudaError_t e = cudaMemcpyAsync(r.dev, s.host + at, r.bytes, cudaMemcpyHostToDevice, stream); e != cudaSuccess)
-                return fail(error, "copy in", e);
+                return fail_after(stream, error, "copy in", e);
             at += r.bytes;
         }
     }
@@ -161,13 +174,13 @@ bool CheckpointDeferral::save(const std::vector<SaveSegment>& segments, cudaStre
         }
         if (e = cudaMemcpyAsync(to, spare_ + from, n, cudaMemcpyDeviceToHost, stream_); e != cudaSuccess) {
             tail_.clear();
-            return fail(error, "copy out", e);
+            return fail_after(stream_, error, "copy out", e);
         }
         from += n;
     }
     if (e = cudaEventRecord(landed_, stream_); e != cudaSuccess) {
         tail_.clear();
-        return fail(error, "copy out", e);
+        return fail_after(stream_, error, "copy out", e);
     }
     dst_ = key;
     return true;

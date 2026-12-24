@@ -297,7 +297,11 @@ public:
             const granite::core::OnDevice on(rs.peer_device);
             ckd_peer_dev = rs.peer_device;
             const std::vector<granite::core::SaveSegment> ps{{c.state_a.data() + rs.head.size() + rs.regions_bytes(), rs.peer_regions}};
-            if (!ckd_peer.save(ps, (cudaStream_t) rs.peer_stream, c.state_a.data(), err)) return false;
+            if (!ckd_peer.save(ps, (cudaStream_t) rs.peer_stream, c.state_a.data(), err)) {
+                std::string ignored;   // the first card's part is still on its way into bytes that go with `c`
+                (void) ckd.finish(ignored);
+                return false;
+            }
         }
         keep_check(std::move(c));
         return true;
