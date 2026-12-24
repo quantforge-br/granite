@@ -439,17 +439,21 @@ __device__ __forceinline__ void mma_bf16(float (&c)[4], const uint32_t (&a)[4], 
                  : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
                  : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
+// Four codes as BF16, which holds each exactly: its high half of an FP32. An E4M3 code's fields a place down from the top
+// (the sign's copies cleared) are an FP32 of 2^-120 of its value, the subnormal codes' too.
+__device__ __forceinline__ uint2 codes_bf16(uint32_t w, KvFmt f) {
+    uint32_t x[4];
+#pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        const int32_t top = (int32_t) (w << (24 - 8 * b));
+        x[b] = __float_as_uint(f == KvFmt::Fp8 ? __uint_as_float((uint32_t) (top >> 4) & 0x87f00000u) * 0x1p120f : (float) (top >> 24));
+    }
+    return make_uint2(__byte_perm(x[0], x[1], 0x7632), __byte_perm(x[2], x[3], 0x7632));
+}
 // Four elements of a cache row from element i (a multiple of 4) as BF16, exact: codes widen, BF16 rows copy.
 __device__ __forceinline__ uint2 kv_bf16x4(const uint8_t* row, int part, int i, KvFmt f) {
     if (f == KvFmt::Bf16) return *reinterpret_cast<const uint2*>(row + 2 * ((size_t) part * kSdsaHeadDim + i));
-    const uint32_t c4 = *reinterpret_cast<const uint32_t*>(row + part * kSdsaHeadDim + i);
-    float x[4];
-#pragma unroll
-    for (int b = 0; b < 4; ++b) {
-        const uint8_t c = (uint8_t) (c4 >> (8 * b));
-        x[b] = f == KvFmt::Fp8 ? from_e4m3(c) : (float) (int8_t) c;
-    }
-    return make_uint2(pack_bf16(x[0], x[1]), pack_bf16(x[2], x[3]));
+    return codes_bf16(*reinterpret_cast<const uint32_t*>(row + part * kSdsaHeadDim + i), f);
 }
 
 struct AttnSmem {
@@ -609,13 +613,7 @@ __device__ __forceinline__ uint2 kv_raw4(const uint8_t* row, int part, int i, Kv
 }
 __device__ __forceinline__ uint2 raw_bf16x4(uint2 w, KvFmt f) {
     if (f == KvFmt::Bf16) return w;
-    float x[4];
-#pragma unroll
-    for (int b = 0; b < 4; ++b) {
-        const uint8_t c = (uint8_t) (w.x >> (8 * b));
-        x[b] = f == KvFmt::Fp8 ? from_e4m3(c) : (float) (int8_t) c;
-    }
-    return make_uint2(pack_bf16(x[0], x[1]), pack_bf16(x[2], x[3]));
+    return codes_bf16(w.x, f);
 }
 
 // A prompt chunk's attention: a block per row over all its keys (tiles of kAttnKeys, the math of attend_kernel's tiles in
