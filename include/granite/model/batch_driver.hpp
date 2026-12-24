@@ -80,36 +80,38 @@ public:
         for (int i = 0; i < n; ++i)
             key.insert(key.end(), {(uint64_t) (uintptr_t) ss[(size_t) i], (uint64_t) w.segs[(size_t) i].rows, (uint64_t) head[(size_t) i]});
         BatchShared& sh = batch_shared();
+        // what the window queued before it failed still uses the sessions' buffers: it ends before the caller hears of it
+        const auto failed = [&](const std::string& why) -> Result {
+            cudaStreamSynchronize(st);
+            cudaGetLastError();
+            return {Status::Error, who + ": " + why};
+        };
         if (!batch_captured()) {
-            if (!batch_forward(v, err)) {
-                cudaStreamSynchronize(st);
-                return {Status::Error, who + ": " + err};
-            }
+            if (!batch_forward(v, err)) return failed(err);
         } else if (core::CapturedGraph* g = sh.graphs.find(key)) {
-            if (!g->launch(st, err)) return {Status::Error, who + ": " + err};
+            if (!g->launch(st, err)) return failed(err);
         } else {
             // a composition's first window runs as launched, then is captured for the next ones: the graph is built while
             // the card runs the window
-            if (!batch_forward(v, err)) return {Status::Error, who + ": " + err};
+            if (!batch_forward(v, err)) return failed(err);
             core::CapturedGraph fresh;
-            if (!fresh.begin(st, err)) return {Status::Error, who + ": " + err};
+            if (!fresh.begin(st, err)) return failed(err);
             if (!batch_forward(v, err)) {
                 cudaGraph_t dropped = nullptr;
                 cudaStreamEndCapture(st, &dropped);
                 if (dropped) cudaGraphDestroy(dropped);
-                cudaGetLastError();
-                return {Status::Error, who + ": " + err};
+                return failed(err);
             }
-            if (!fresh.end(st, err)) return {Status::Error, who + ": " + err};
+            if (!fresh.end(st, err)) return failed(err);
             sh.graphs.insert(std::move(key), std::move(fresh));
         }
-        if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) return {Status::Error, who + ": CUDA: " + cudaGetErrorString(e)};
+        if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess) return failed(std::string("CUDA: ") + cudaGetErrorString(e));
         // each session its rows back, then its draws, all queued; one sync, then the picks
         std::vector<const int32_t*> picks((size_t) n, nullptr);
         for (int i = 0; i < n; ++i) {
             ss[(size_t) i]->batch_take(v, i);
             if (head[(size_t) i] > 0 && (picks[(size_t) i] = ss[(size_t) i]->batch_draw(v, i, err)) == nullptr)
-                return {Status::Error, who + ": " + err};
+                return failed(err);
         }
         if (cudaStreamSynchronize(st) != cudaSuccess) return {Status::Error, who + ": the batch window failed"};
         for (int i = 0; i < n; ++i) {
