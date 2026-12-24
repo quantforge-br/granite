@@ -562,10 +562,11 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
         if isinstance(content, str):
             messages.append({"role": role, "content": content})
             continue
-        if not isinstance(content or [], list) or not all(isinstance(b, dict) for b in content or []):
+        content = [] if content is None else content
+        if not isinstance(content, list) or not all(isinstance(b, dict) for b in content):
             raise ValueError("a message's content must be a string or a list of blocks")
         parts, reasoning, calls = [], [], []
-        for block in content or []:
+        for block in content:
             kind = block.get("type")
             if kind in ("text", "input_text", None) or kind in IMAGE_PARTS or kind in VIDEO_PARTS or kind == "document":
                 parts.append(block)

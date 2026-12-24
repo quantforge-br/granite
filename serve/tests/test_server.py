@@ -959,7 +959,7 @@ class ClientShapes(unittest.TestCase):
     def test_malformed_messages_are_a_400(self):
         from serve.frontend import anthropic_to_messages
         for message in ({"content": "hi"}, {"role": 3, "content": "hi"}, {"role": "user", "content": 5},
-                        {"role": "user", "content": ["hi"]}, {"role": "user", "content": {"type": "text", "text": "hi"}}):
+                        {"role": "user", "content": {}}, {"role": "user", "content": ["hi"]}, {"role": "user", "content": {"type": "text", "text": "hi"}}):
             with self.subTest(message=message), self.assertRaises(ValueError):
                 anthropic_to_messages({"messages": [message]})
 
