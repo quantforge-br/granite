@@ -55,14 +55,15 @@ struct Value {
     std::vector<double> arr;
 };
 
-Value read_value(Cursor& c, uint32_t t) {
+Value read_value(Cursor& c, uint32_t t, int depth = 0) {
     Value v;
+    if (depth > 2) { c.ok = false; return v; }   // arrays of arrays: none of a projector's keys goes deeper
     if (t == 8) { c.str(); return v; }
     if (t == 9) {
         const uint32_t et = c.get<uint32_t>();
         const uint64_t n = c.get<uint64_t>();
         for (uint64_t i = 0; c.ok && i < n; ++i) {
-            const Value e = read_value(c, et);
+            const Value e = read_value(c, et, depth + 1);
             if (e.num && n <= 4096) v.arr.push_back(e.d);
         }
         return v;
@@ -102,8 +103,9 @@ bool Mmproj::open(const core::FileRange& range, std::string& err, const char* pr
     const std::string& path = range.path;
     const uint64_t offset = range.offset, file_bytes = range.size();
     uint64_t whole = 0;
+    err.clear();
     if (!platform::file_size(path, whole)) { err = "cannot open " + path; return false; }
-    if (file_bytes < 32 || offset + file_bytes > whole) { err = "cannot read " + path; return false; }
+    if (file_bytes < 32 || file_bytes > whole || offset > whole - file_bytes) { err = "cannot read " + path; return false; }
     size_ = (size_t) file_bytes;
     // read whole with block-aligned unbuffered reads, so the file cache neither copies nor keeps it; a file system that
     // refuses them, and a platform with no unbuffered descriptor, is mapped instead
@@ -143,7 +145,7 @@ bool Mmproj::open(const core::FileRange& range, std::string& err, const char* pr
     const uint64_t n_tensors = c.get<uint64_t>(), n_kv = c.get<uint64_t>();
     std::map<std::string, Value> kv;
     std::string arch, proj_type;
-    uint32_t align = 32;
+    size_t align = 32;
     for (uint64_t i = 0; c.ok && i < n_kv; ++i) {
         const std::string key = c.str();
         const uint32_t t = c.get<uint32_t>();
@@ -188,7 +190,10 @@ bool Mmproj::open(const core::FileRange& range, std::string& err, const char* pr
         if (it == kv.end() || it->second.arr.size() != 3) { err = std::string("missing metadata ") + k; return false; }
         for (int i = 0; i < 3; ++i) (k[18] == 'm' ? hp_.mean : hp_.std)[i] = (float) it->second.arr[i];
     }
-    if (kv.count("general.alignment")) align = (uint32_t) kv["general.alignment"].d;
+    if (const auto it = kv.find("general.alignment"); it != kv.end()) {
+        if (!it->second.num || !(it->second.d >= 1 && it->second.d <= (double) size_)) { err = "bad general.alignment"; return false; }
+        align = (size_t) it->second.d;
+    }
     struct Info { std::string name; uint32_t type; std::vector<int64_t> ne; uint64_t off; };
     std::vector<Info> infos;
     for (uint64_t i = 0; c.ok && i < n_tensors; ++i) {
@@ -196,7 +201,15 @@ bool Mmproj::open(const core::FileRange& range, std::string& err, const char* pr
         t.name = c.str();
         const uint32_t nd = c.get<uint32_t>();
         if (nd > 4) { err = "bad tensor rank"; return false; }
-        for (uint32_t d = 0; d < nd; ++d) t.ne.push_back((int64_t) c.get<uint64_t>());
+        uint64_t elems = 1;
+        for (uint32_t d = 0; d < nd; ++d) {
+            const uint64_t n = c.get<uint64_t>();
+            if (!c.ok) break;
+            // no type takes less than half a byte a value: past this the product and the sizes below could wrap
+            if (n == 0 || n > 2 * (uint64_t) size_ / elems) { err = "tensor " + t.name + " has a bad shape"; return false; }
+            elems *= n;
+            t.ne.push_back((int64_t) n);
+        }
         t.type = c.get<uint32_t>();
         t.off = c.get<uint64_t>();
         infos.push_back(std::move(t));
@@ -204,6 +217,7 @@ bool Mmproj::open(const core::FileRange& range, std::string& err, const char* pr
     if (!c.ok) { err = "truncated GGUF tensor directory"; return false; }
     const size_t hdr = (size_t) (c.p - base);
     const size_t data0 = (hdr + align - 1) / align * align;
+    if (data0 > size_) { err = "truncated GGUF: no tensor data"; return false; }
     for (auto& t : infos) {
         TensorRef r;
         r.name = t.name;
@@ -211,7 +225,7 @@ bool Mmproj::open(const core::FileRange& range, std::string& err, const char* pr
         r.ne = t.ne;
         r.bytes = tensor_bytes(t.type, r.elems(), r.ne.empty() ? 0 : r.ne[0]);
         if (r.bytes == 0) { err = "tensor " + t.name + " has an unsupported type " + std::to_string(t.type); return false; }
-        if (data0 + t.off + r.bytes > size_) { err = "tensor " + t.name + " runs past the end of the file"; return false; }
+        if (t.off > size_ - data0 || r.bytes > size_ - data0 - t.off) { err = "tensor " + t.name + " runs past the end of the file"; return false; }
         r.data = base + data0 + t.off;
         tensors_[t.name] = std::move(r);
     }
