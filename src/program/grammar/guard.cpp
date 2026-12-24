@@ -76,12 +76,13 @@ bool vocab_from_pack(std::string_view vocab_json, std::string_view types_json, s
                 else if (key == form.think_close) out.think_close = (int32_t) id;
                 else if (key == form.answer_open) out.answer_open = (int32_t) id;
             }
+            if (!blocks && (ty == 3 || ty == 4)) {   // packs differ in what they call these two
+                if (key == form.think_open) out.think_open = (int32_t) id;
+                else if (key == form.think_close) out.think_close = (int32_t) id;
+            }
             if (ty == 3 || ty == 5 || ty == 6) continue;   // control, unused and byte entries never appear as text
             if (ty == 4) {
                 b = key;   // an added token keeps its literal text
-                if (blocks) continue;
-                if (key == form.think_open) out.think_open = (int32_t) id;
-                else if (key == form.think_close) out.think_close = (int32_t) id;
                 continue;
             }
             for (size_t i = 0; i < key.size();) {

@@ -135,6 +135,16 @@ int main() {
         const int32_t first[] = {12};
         CHECK(h.scan(first, 1, 0) == 0);
     }
+    {   // a pack whose thinking tokens are control tokens
+        PackVocab cv;
+        CHECK(vocab_from_pack(kVocab, "[1, 1, 1, 1, 1, 1, 3, 3, 3, 1, 1, 4, 1]", 14, {8}, cv, err));
+        CHECK(cv.think_open == 6 && cv.think_close == 7 && cv.vocab->bytes(6).empty());
+        Guard g(cv);
+        const int64_t prompt[] = {9, 6, 10};
+        CHECK(g.begin(jo, prompt, 3, err));
+        const int32_t out[] = {12, 0, 12, 7, 0, 1, 8};
+        CHECK(g.scan(out, 7, 0) == -1);
+    }
     {   // tools: free text passes, the opener starts the grammar, then the layout is enforced
         Guard g(pv);
         CHECK(g.begin(kTools, nullptr, 0, err) && g.on());
