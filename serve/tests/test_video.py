@@ -143,6 +143,28 @@ class Prompt(unittest.TestCase):
             self.assertEqual(vision.jobs[0][2], {"max_tokens": 2048})
 
 
+class Limits(unittest.TestCase):
+    """A request's videos count against its limit and the waiting budget as each is read: what is over is not read."""
+
+    def refused(self, limit, error):
+        import serve.service as service_module
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(service_module, limit, 10):
+            vision, read = FakeVision(d), []
+            vision.read_video = lambda source, allowed=None: read.append(source) or b"x" * 8
+            svc = service(vision)[1]
+            with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(error):
+                svc.prepare(user(*[dict(VIDEO, source=f"{i}.mp4") for i in range(4)]), None, {})
+            self.assertEqual(read, ["0.mp4", "1.mp4"])
+            self.assertEqual(svc.images_waiting, 0)
+
+    def test_one_requests_videos(self):
+        self.refused("VIDEO_REQUEST_BYTES", ValueError)
+
+    def test_everything_waiting(self):
+        from serve.engine.errors import ModelBusy
+        self.refused("IMAGE_WAITING_BYTES", ModelBusy)
+
+
 class Refusals(unittest.TestCase):
     def refused(self, svc, messages, words):
         with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, words):

@@ -1178,25 +1178,36 @@ class Service:
                 self.ensure_loaded()
         if videos:
             self._video_state_check()
-        try:                                            # before the fifo: a slow source must not hold the turn
-            read = iter(self.vision.read(images, image_access)) if images else iter(())
-            datas = [next(read) if item["type"] == "image" else self.vision.read_video(item["source"], image_access)
-                     for item in media]
-        except ImageRefused as e:
-            print(f"[server] error: {e.log_line}", flush=True)
-            raise
-        except ValueError as e:
-            print(f"[server] error: {e}", flush=True)
-            raise
-        video_bytes = sum(len(d) for item, d in zip(media, datas) if item["type"] == "video")
-        if video_bytes > VIDEO_REQUEST_BYTES:
-            _refuse_images(f"the request's videos are larger than {VIDEO_REQUEST_BYTES >> 20} MiB")
-        held = sum(len(d) for d in {id(d): d for d in datas}.values())
-        with self.images_lock:
-            if self.images_waiting + held > IMAGE_WAITING_BYTES:
-                raise ModelBusy("too many images are waiting to be encoded; try again shortly")
-            self.images_waiting += held
+        held = 0
+
+        def hold(data: bytes) -> bytes:                 # counted as each arrives, so what is over the limits is not read
+            nonlocal held
+            with self.images_lock:
+                if self.images_waiting + len(data) > IMAGE_WAITING_BYTES:
+                    raise ModelBusy("too many images are waiting to be encoded; try again shortly")
+                self.images_waiting += len(data)
+                held += len(data)
+            return data
         try:
+            try:                                        # before the fifo: a slow source must not hold the turn
+                read = self.vision.read(images, image_access) if images else []
+                for data in {id(d): d for d in read}.values():
+                    hold(data)
+                read, datas, video_bytes = iter(read), [], 0
+                for item in media:
+                    if item["type"] == "image":
+                        datas.append(next(read))
+                        continue
+                    datas.append(hold(self.vision.read_video(item["source"], image_access)))
+                    video_bytes += len(datas[-1])
+                    if video_bytes > VIDEO_REQUEST_BYTES:
+                        _refuse_images(f"the request's videos are larger than {VIDEO_REQUEST_BYTES >> 20} MiB")
+            except ImageRefused as e:
+                print(f"[server] error: {e.log_line}", flush=True)
+                raise
+            except ValueError as e:
+                print(f"[server] error: {e}", flush=True)
+                raise
             # encode under the fifo: the encoder and a running engine must not use the GPU together
             with self.fifo:
                 if getattr(self.vision, "in_engine", False):   # the encoder lives in the engine: it must be running
