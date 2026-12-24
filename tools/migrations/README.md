@@ -29,12 +29,12 @@ numpy and free disk space for a second copy of the pack.
 python3 tools/migrations/mistral5_mxfp6.py Nano.granite Nano-MXFP6.granite
 ```
 
-`mistral5_iq3.py` writes a migrated Nano pack again with the routed experts of its 28 MoE layers taken from Magnitude's
-IQ3_XXS GGUF of the model, the one file it accepts (checked by its SHA-256). Every router of the GGUF must match the
+`mistral5_iq3.py` writes a migrated Nano pack again with the routed experts of its 28 MoE layers taken from
+ISTA-DASLab's GSQ-RCO IQ3_S GGUF of the model, the one file it accepts (checked by its SHA-256). Every router of the GGUF must match the
 pack's byte for byte, which proves the layer and expert order; the MTP layer's experts stay MXFP4, and every other
 section is copied and checked against the SHA-256 in the old file's table. It needs Python 3.11+ (no packages) and free
 disk space for a second copy of the pack.
 
 ```sh
-python3 tools/migrations/mistral5_iq3.py Nano.granite Nano-IQ3_XXS.gguf Nano-IQ3_XXS.granite
+python3 tools/migrations/mistral5_iq3.py Nano.granite Nano-IQ3_S.gguf Nano-IQ3_S.granite
 ```

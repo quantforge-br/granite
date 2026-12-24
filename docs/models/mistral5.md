@@ -2,8 +2,8 @@
 
 Granite's `mistral5` path runs the NemoChonk Nano 95B A7B hybrid Mistral 5 pack in tensor parallel over two sm_86 cards,
 built with `-DGRANITE_MODELS=mistral5` or `all` ([building](../building.md#models-in-the-build)). The supported local pack
-keeps routed experts in IQ3_XXS and the trunk in MXFP6. What granite supports: [models](index.md). Rounding and
-validation: [precision](../precision/mistral5.md).
+keeps the routed experts of ISTA-DASLab's GSQ-RCO IQ3_S build and the trunk in MXFP6. What granite supports:
+[models](index.md). Rounding and validation: [precision](../precision/mistral5.md).
 
 ## Pack
 
@@ -11,13 +11,15 @@ One `.granite` file. Two migrations write the supported form from a migrated Nan
 blocks and head):
 
 ```sh
-python3 tools/migrations/mistral5_iq3.py Nano.granite IQ3_XXS.gguf Nano-IQ3_XXS.granite
-python3 tools/migrations/mistral5_mxfp6.py Nano-IQ3_XXS.granite model.granite
+python3 tools/migrations/mistral5_iq3.py Nano.granite IQ3_S.gguf Nano-IQ3_S.granite
+python3 tools/migrations/mistral5_mxfp6.py Nano-IQ3_S.granite model.granite
 python3 tools/model_file.py verify model.granite
 ```
 
 `mistral5_iq3.py` checks the GGUF against the SHA-256 it pins and every MoE layer's router rows against the pack, then
-copies the 28 routed layers' IQ3_XXS experts unchanged. The MTP layer's experts stay MXFP4; nothing reads them.
+copies the 28 routed layers' experts unchanged. That build picks a format a layer and role: IQ3_S, IQ3_XXS or IQ2_XXS for
+the up projections, IQ3_S, IQ3_XXS or IQ2_S for the down ones. The start puts each block's bytes in the order the kernels
+read. The MTP layer's experts stay MXFP4; nothing reads them.
 `mistral5_mxfp6.py` rounds the blocks' MXFP8 matrices and the head once to MXFP6 ([migration](../../tools/migrations/README.md)).
 A pack whose routed experts are still MXFP4 is refused.
 
@@ -35,7 +37,7 @@ Use one session, two peer cards and an explicit KV format.
 
 ```sh
 bin/granite --serve \
-  --model /models/NemoChonk-Nano-95B-A7B-IQ3_XXS-MXFP6-Granite/model.granite \
+  --model /models/NemoChonk-Nano-95B-A7B-GSQ-IQ3_S-MXFP6-Granite/model.granite \
   --gpu 1,0 --expert-mode tp --kv fp8 --spec 0 --max-context 262144
 ```
 
@@ -219,11 +221,11 @@ and its cold read 3,100 against 3,108 tok/s; the replies are the same tokens.
 
 ## Residual refusal edit
 
-The optional `--edit` flag loads an OpenUncensored safetensors residual edit. It does not rewrite the `.granite` file or the IQ3_XXS expert bytes. The edit is applied after each block's dense residual writer and is copied to both cards. `--edit-strength` accepts one value or three comma-separated values for the rank-3 basis; without it the file's own gains apply.
+The optional `--edit` flag loads an OpenUncensored safetensors residual edit. It does not rewrite the `.granite` file or the experts' bytes. The edit is applied after each block's dense residual writer and is copied to both cards. `--edit-strength` accepts one value or three comma-separated values for the rank-3 basis; without it the file's own gains apply.
 
 ```sh
 bin/granite --serve \
-  --model /models/NemoChonk-Nano-95B-A7B-IQ3_XXS-MXFP6-Granite/model.granite \
+  --model /models/NemoChonk-Nano-95B-A7B-GSQ-IQ3_S-MXFP6-Granite/model.granite \
   --edit /models/OpenUncensored/abliteration_edit.safetensors \
   --edit-strength 1.0 --gpu 1,0 --expert-mode tp --kv fp8 --spec 0 --max-context 262144
 ```

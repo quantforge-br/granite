@@ -1,23 +1,26 @@
 # NemoChonk Nano 95B A7B
 
-The [supported pack](../models/mistral5.md#pack) keeps the routed experts of its 28 MoE layers in IQ3_XXS. The
-migration copies them unchanged from the one GGUF it accepts, checked by its SHA-256, after every router of that file
-matched the pack's byte for byte. The blocks' matrices and the head are MXFP6: E2M3 codes under a power-of-two scale
+The [supported pack](../models/mistral5.md#pack) keeps the routed experts of its 28 MoE layers in the formats of
+ISTA-DASLab's GSQ-RCO IQ3_S build: a layer's up projections in IQ3_S, IQ3_XXS or IQ2_XXS and its down ones in IQ3_S,
+IQ3_XXS or IQ2_S. The migration copies them unchanged from the one GGUF it accepts, checked by its SHA-256, after every router of
+that file matched the pack's byte for byte. The blocks' matrices and the head are MXFP6: E2M3 codes under a power-of-two scale
 per 32 values, rounded once from the migrated pack's MXFP8, which costs about 1.2% of the weights' RMS on the Nano
 Preview. The MTP layer's experts stay MXFP4 and nothing reads them. The token embedding is BF16.
 
-Activations are FP32 rows, as are the three residual streams and the DeltaProduct state. A trunk product reads its input
-rounded to BF16, to the nearest even, and an MXFP6 product's outputs hold the bits of the MXFP8 product over the same
-values. The routed experts run on the tensor cores with exact weights over FP16 rows, where a value past FP16's finite
-range takes the range's end. The attention's softmax is FP32.
+Activations are FP32 rows, as are the three residual streams and the DeltaProduct state. MXFP6 products and the routed
+experts read their input as int8, 128 values under one scale: the largest magnitude over 127, kept to 16 significant
+bits. Their weights are exact int8 operands: a block of 128 MXFP6 values under the largest of its four scales, an IQ block's
+signed magnitudes. A block's product is then an exact int32 sum, and an output adds its row's blocks in FP32 in a fixed
+order. The router, the latent projections, the DeltaProduct's decay and step inputs and the indexer's keys are BF16 on
+both sides, in blocks of 64 values added the same way; an MXFP8 matrix also reads BF16. The attention's softmax is FP32.
 
 `--kv` sets the form of the sparse layers' keys and values. `fp8`, the default, is the release's: E4M3 codes under a
 power-of-two scale per 128 values. `int8` uses a scale of the largest magnitude over 127 per 128 values. The indexer's
 keys are 128 E4M3 codes under a power-of-two scale, and a query is rounded per row and head to E4M3 before it scores
 them. Among equal scores the lower position is selected.
 
-On two cards each card computes its part of a row and the two parts are added, each rounded to FP16, on both cards
-before the next read, so both hold the same bits of the streams.
+On two cards each card computes its part of a row, and the kernel that reads the row adds the two parts, each rounded to
+FP16, on both cards, so both hold the same bits of the streams.
 
 A row's result does not depend on how many rows share its call or where it sits among them, and each row reduces in
 its own fixed order. A reply cut before the end of its last window is read again from a checkpoint as a prompt, and
@@ -32,19 +35,19 @@ Mistral's vLLM fork. `mistral5_quality` runs the same tokens through the decode 
 KL(release || pack) in nats, with the mass outside the stored tokens as one outcome. The intervals (95%) resample whole
 conversations.
 
-| `--kv fp8` | Rows | IQ3_XXS experts: KL | Same top-1 | MXFP4 experts: KL | Same top-1 |
-|---|---:|---:|---:|---:|---:|
-| All | 491,059 | 0.0466 [0.0436, 0.0496] | 92.95% | 0.0066 [0.0063, 0.0070] | 97.19% |
-| Chat | 278,295 | 0.0550 | 91.79% | 0.0075 | 96.80% |
-| Code | 115,312 | 0.0280 | 95.23% | 0.0046 | 97.89% |
-| Reasoning | 10,297 | 0.0086 | 98.08% | 0.0021 | 98.78% |
-| Several languages | 65,485 | 0.0557 | 92.52% | 0.0072 | 97.22% |
-| Tools | 9,140 | 0.0222 | 95.54% | 0.0046 | 97.92% |
-| Long context | 12,530 | 0.0321 | 93.97% | 0.0077 | 97.21% |
+| `--kv fp8` | Rows | KL | Same top-1 |
+|---|---:|---:|---:|
+| All | 491,059 | 0.0377 [0.0353, 0.0401] | 93.59% |
+| Chat | 278,295 | 0.0449 | 92.49% |
+| Code | 115,312 | 0.0216 | 95.78% |
+| Reasoning | 10,297 | 0.0078 | 97.87% |
+| Several languages | 65,485 | 0.0447 | 93.24% |
+| Tools | 9,140 | 0.0197 | 95.59% |
+| Long context | 12,530 | 0.0256 | 94.65% |
 
-The first pack is the supported one. The second has the release's own experts under the same trunk: they take
-6.2 GiB more on each card, which two 24 GiB cards do not have, so that pack only shows where the loss comes from: the
-experts' format, for 86% of it.
+Most of the loss is the experts' format: with BF16 activations the release's own MXFP4 experts under the same trunk give
+0.0066, and IQ3_XXS ones 0.0466. The MXFP4 ones take 6.2 GiB more on each card, which two 24 GiB cards do not have. The
+int8 activations add 0.0007 [0.0006, 0.0008] to the BF16 ones over the same rows and pack.
 
 ```sh
 cmake -B build -DBUILD_TESTING=ON && cmake --build build --target mistral5_quality
@@ -64,11 +67,13 @@ reference, and the text across the engine's own paths.
 alone, in a window and in a chunk:
 
 - the residual streams: their write, their reads and the reads' BF16 rounding;
-- the DeltaProduct convolution, preparation and scan, one call against row by row, bitwise;
+- the DeltaProduct convolution, preparation and scan, one call against row by row, and a window's one kernel against the
+  three, bitwise;
+- the two forms of an exchange, words inside the kernel and FP16 parts, against a sum made before it, bitwise;
 - the cache rows in FP8 and int8 and the attention over them, the indexer's scores and its top-k;
-- the MXFP8, MXFP6 and BF16 products: a column alone against the same column among others, a row range against the
-  whole matrix, and MXFP6 rows against MXFP8 rows of the same values, all bitwise;
-- the routed experts against the host's dequantized IQ3_XXS rows, and an entry alone against the same entry in its
+- the MXFP8, MXFP6 and BF16 products: a column alone against the same column among others and a row range against the
+  whole matrix, bitwise, and MXFP6 rows against the host's exact sums;
+- the routed experts in every format against the rows ggml dequantizes, and an entry alone against the same entry in its
   group, bitwise.
 
 Greedy text across the paths, over 12 turns:
@@ -106,7 +111,7 @@ candidate. A wrapper runs the fixed fixtures:
 
 ```sh
 tools/nemochonk_edit_smoke.sh \
-  /models/NemoChonk-Nano-95B-A7B-IQ3_XXS-MXFP6-Granite/model.granite \
+  /models/NemoChonk-Nano-95B-A7B-GSQ-IQ3_S-MXFP6-Granite/model.granite \
   /models/OpenUncensored/abliteration_edit.safetensors \
   /tmp/nemochonk-edit-smoke 1,0
 ```

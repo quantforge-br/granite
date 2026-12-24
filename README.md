@@ -13,8 +13,8 @@ below). Active maintenance and tuning ([AGENTS.md](AGENTS.md)) focus on three mo
 - **Qwen4-35B-A3B** (`qwen4exp`): hybrid 40-layer Gated DeltaNet + sparse attention MoE, targeting the GSQ-RCO IQ3_S
   pack and the AutoRound W4G32 one (int4 experts), both with a Q8_0 n-gram table, DFlash 2 drafting, `--kv int8|basinkv`, and vision
   in the engine (`--vision dynamic`) or in the sidecar (`--vision cpu`).
-- **NemoChonk Nano 95B A7B** (`mistral5`): Mistral 5 hybrid MoE with IQ3_XXS routed experts and an MXFP6 trunk, two
-  cards in tensor parallel, optional external DFlash 2 drafter (`--drafter`), in-engine vision (`--vision dynamic`,
+- **NemoChonk Nano 95B A7B** (`mistral5`): Mistral 5 hybrid MoE with GSQ-RCO IQ3_S routed experts and an MXFP6 trunk,
+  two cards in tensor parallel, optional external DFlash 2 drafter (`--drafter`), in-engine vision (`--vision dynamic`,
   the pack's encoder or a Pixtral `--mmproj`), and runtime residual edits (`--edit`).
 - **Muse Glimmer 1.5 30B** (`muse_glimmer`): dense 52-layer INT4 model running its trained 4-bit weight / int8
   activation / 4-bit global KV arithmetic on two cards in tensor parallel, with DFlash 2 tree drafting, in-engine
