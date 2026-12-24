@@ -12,12 +12,12 @@
 // more positions than a window reads, so the rows of the last windows can be dropped and read again.
 //
 // A long prompt crosses the layers in two stages instead, a card each (stages()): the second card runs the first half
-// of the layers on a piece of rows, both cards' shares of each projection one after the other and their parts summed as
-// the link would have left them, so the residual holds the bits tensor parallelism gives it and nothing crosses the
-// link inside a layer. The piece's residual goes to the first card, which runs the rest while the second card is on the
-// next piece. The MLP of the layer between them is divided by rows (seam_rows). A stage writes both heads of its
-// layers' keys and values, the other card's into a copy that card's head is read from, and the cards trade those when
-// the prompt ends.
+// of the layers on a piece of rows, both cards' shares of each projection side by side on two streams and their parts
+// summed as the link would have left them, so the residual holds the bits tensor parallelism gives it and nothing
+// crosses the link inside a layer. The piece's residual goes to the first card, which runs the rest while the second
+// card is on the next piece. The MLP of the layer between them is divided by rows (seam_rows). A stage writes both heads
+// of its layers' keys and values, the other card's into a copy that card's head is read from, and the cards trade those
+// when the prompt ends.
 //
 // Rows read with no logits stop at the last layer's keys and values (MuseModel::keys_only): nothing reads what that layer
 // adds to their residual.
@@ -64,8 +64,9 @@ const std::vector<bool> kStageWaits{false, false, false, false, false, false, fa
 constexpr int kStamps = 2048, kDecodeEvery = 200, kChunkEvery = 16;
 // A long prompt's rows cross the stages in pieces, the second card's stage a piece ahead of the first's; a prompt
 // shorter than stages_from() rows is sooner read in tensor parallel than through a pipeline it barely fills. Small pieces
-// fill the pipeline sooner, large ones launch less for a row, and each of these sizes gives the MLP's products blocks
-// for nearly every processor in every wave. A GGUF pack's products have other blocks and gain nothing from small pieces.
+// fill the pipeline sooner, large ones launch less for a row. A processor runs one block of a product at a time: of 192
+// and 384 rows ffn_out's blocks fill nearly every processor to the last wave, of the sizes between they leave a third
+// idle in it or more. A GGUF pack's products have other blocks and gain nothing from small pieces.
 constexpr int stages_from(bool gguf) { return gguf ? 1024 : 256; }
 constexpr int piece_rows(bool gguf, int total) { return gguf || total >= 3072 ? kPiece : total >= 640 ? 192 : 128; }
 // The rows of a piece whose MLP of its last layer the second card's stage runs; the first card's runs the other rows',
