@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cerrno>
+#include <charconv>
 #include <climits>
 #include <cmath>
 #include <cstdint>
@@ -28,6 +29,13 @@ struct JsonValue {
         return nullptr;
     }
     bool contains(const std::string& key) const { return get(key) != nullptr; }
+    /// The array item a $ref's path segment names; null when it is no index or past the end.
+    const JsonValue* item(const std::string& segment) const {
+        size_t at = 0;
+        const auto [end, ec] = std::from_chars(segment.data(), segment.data() + segment.size(), at);
+        if (type != Type::Array || ec != std::errc{} || end != segment.data() + segment.size() || at >= items.size()) return nullptr;
+        return &items[at];
+    }
     /// Replaces the member, or appends it.
     void set(const std::string& key, JsonValue v) {
         for (auto& m : members) {
@@ -77,6 +85,7 @@ struct JsonValue {
             }
         }
         double d = std::strtod(s.c_str(), nullptr);
+        if (!std::isfinite(d)) return s;   // past a double's range: as it was written
         if (d == 0) return std::signbit(d) ? "-0.0" : "0.0";
         char buf[64];
         int prec = 0;

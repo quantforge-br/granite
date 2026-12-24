@@ -58,6 +58,8 @@ static void test_parse() {
     CHECK(!Grammar::parse("root ::= [a-", err));
     CHECK(!Grammar::parse("root ::= *", err));
     CHECK(!Grammar::parse("root ::= \"a\"{3", err));
+    CHECK(!Grammar::parse("root ::= \"a\"{5,2}", err) && err.find("minimum") != std::string::npos);
+    CHECK(!Grammar::parse("root ::= \"a\"{1,0}", err));
     CHECK(Grammar::parse("# comment\nroot ::= \"a\" # tail\n", err));
 }
 

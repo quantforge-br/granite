@@ -1,4 +1,5 @@
 // src/program/grammar/json_schema.cpp - JSON schema -> SchemaNode tree. See schema_internal.hpp.
+#include <algorithm>
 #include <climits>
 #include <cmath>
 #include <stdexcept>
@@ -40,8 +41,13 @@ class Builder {
     static int get_count(const JsonValue& schema, const std::string& key, const std::string& path, int def) {
         const JsonValue* value = schema.get(key);
         if (!value) return def;
-        if (!value->is_integer() || (int) value->as_int() < 0) fail(path, key + " must be a non-negative integer");
-        return (int) value->as_int();
+        if (!value->is_integer() || value->as_int() < 0) fail(path, key + " must be a non-negative integer");
+        return (int) std::min<int64_t>(value->as_int(), INT_MAX);
+    }
+
+    // `min_key` <= `max_key` (-1: none), or nothing is valid
+    static void check_counts(int min, int max, const std::string& min_key, const std::string& max_key, const std::string& path) {
+        if (max >= 0 && min > max) fail(path, min_key + " is above " + max_key + ", no value is valid");
     }
 
     // a fractional bound is rounded inwards, towards the integers it still admits
@@ -49,8 +55,10 @@ class Builder {
         const JsonValue& value = *schema.get(key);
         if (value.is_integer()) return value.as_int();
         if (value.type != Type::Number) fail(path, key + " must be a number");
-        double d = value.as_double();
-        return (int64_t) (round_up ? std::ceil(d) : std::floor(d));
+        const double d = round_up ? std::ceil(value.as_double()) : std::floor(value.as_double());
+        if (d >= 0x1p63) return INT64_MAX;
+        if (d < -0x1p63) return INT64_MIN;
+        return (int64_t) d;
     }
 
     static SchemaNode::Format get_format(const JsonValue& schema, const std::string& path) {
@@ -75,16 +83,8 @@ class Builder {
             if (target->type == Type::Object && target->contains(sel)) {
                 target = target->get(sel);
             } else if (target->type == Type::Array) {
-                size_t idx;
-                try {
-                    idx = (size_t) std::stoull(sel);
-                } catch (const std::logic_error&) {
-                    idx = target->items.size();
-                }
-                if (idx >= target->items.size()) {
-                    fail(path, "cannot resolve $ref " + ref + ", " + sel + " is out of range");
-                }
-                target = &target->items[idx];
+                target = target->item(sel);
+                if (!target) fail(path, "cannot resolve $ref " + ref + ", " + sel + " is out of range");
             } else {
                 fail(path, "cannot resolve $ref " + ref + ", " + sel + " not found");
             }
@@ -218,6 +218,7 @@ class Builder {
         }
         node->min_items = get_count(schema, "minItems", path, 0);
         node->max_items = get_count(schema, "maxItems", path, -1);
+        check_counts(node->min_items, node->max_items, "minItems", "maxItems", path);
         return node;
     }
 
@@ -231,22 +232,28 @@ class Builder {
         node->format = get_format(schema, path);
         node->min_length = get_count(schema, "minLength", path, 0);
         node->max_length = get_count(schema, "maxLength", path, -1);
+        check_counts(node->min_length, node->max_length, "minLength", "maxLength", path);
         return node;
     }
 
     SchemaPtr build_integer(const JsonValue& schema, const std::string& path) {
         auto node = std::make_unique<SchemaNode>();
         node->kind = SchemaNode::Integer;
+        // the ends of the range stay out of the arithmetic: past an end there is no bound to move
         if (schema.contains("minimum")) {
             node->minimum = get_bound(schema, "minimum", path, /* round_up */ true);
         } else if (schema.contains("exclusiveMinimum")) {
-            node->minimum = get_bound(schema, "exclusiveMinimum", path, /* round_up */ false) + 1;
+            const int64_t v = get_bound(schema, "exclusiveMinimum", path, /* round_up */ false);
+            node->minimum = v == INT64_MIN || v == INT64_MAX ? v : v + 1;
         }
         if (schema.contains("maximum")) {
             node->maximum = get_bound(schema, "maximum", path, /* round_up */ false);
         } else if (schema.contains("exclusiveMaximum")) {
-            node->maximum = get_bound(schema, "exclusiveMaximum", path, /* round_up */ true) - 1;
+            const int64_t v = get_bound(schema, "exclusiveMaximum", path, /* round_up */ true);
+            node->maximum = v == INT64_MIN || v == INT64_MAX ? v : v - 1;
         }
+        node->maximum = std::max(node->maximum, -INT64_MAX);   // the converter negates it
+        if (node->minimum > node->maximum) fail(path, "the minimum is above the maximum, no value is valid");
         return node;
     }
 

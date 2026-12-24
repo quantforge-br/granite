@@ -96,6 +96,7 @@ void build_min_max_int(int64_t min_value, int64_t max_value, std::stringstream& 
         out << "]";
     };
     auto more_digits = [&](int min_digits, int max_digits) {
+        max_digits = (std::max)(max_digits, min_digits);   // a bound longer than the digits left still takes its own
         out << "[0-9]";
         if (min_digits == max_digits && min_digits == 1) return;
         out << "{";
@@ -187,6 +188,39 @@ void build_min_max_int(int64_t min_value, int64_t max_value, std::stringstream& 
 
     auto less_decimals = (std::max)(decimals_left - 1, 1);
 
+    // the digits of a number at or above `low`, itself digits: `low` keeps its zeros, so that a number that starts with
+    // the same digits is as long.  `first`: these are the number's first digits, which are no zero
+    std::function<void(std::string_view, int, bool)> at_least = [&](std::string_view low, int left, bool first) {
+        const int len = (int) low.length(), rest = (std::max)(left - 1, 1);
+        if (low.find_first_not_of('0') == std::string_view::npos) {
+            more_digits(len, left);
+            return;
+        }
+        const char c = low[0], start = first ? '1' : '0';
+        if (c > start) {
+            digit_range(start, (char) (c - 1));
+            out << " ";
+            more_digits(len, rest);
+            out << " | ";
+        }
+        if (len == 1) {
+            digit_range(c, '9');
+            out << " ";
+            more_digits(0, rest);
+            return;
+        }
+        digit_range(c, c);
+        out << " (";
+        at_least(low.substr(1), rest, false);
+        out << ")";
+        if (c < '9') {
+            out << " | ";
+            digit_range((char) (c + 1), '9');
+            out << " ";
+            more_digits(len - 1, rest);
+        }
+    };
+
     if (has_min) {
         if (min_value < 0) {
             out << "\"-\" (";
@@ -194,46 +228,10 @@ void build_min_max_int(int64_t min_value, int64_t max_value, std::stringstream& 
             out << ") | [0] | [1-9] ";
             more_digits(0, decimals_left - 1);
         } else if (min_value == 0) {
-            if (top_level) {
-                out << "[0] | [1-9] ";
-                more_digits(0, less_decimals);
-            } else {
-                more_digits(1, decimals_left);
-            }
-        } else if (min_value <= 9) {
-            char c = (char) ('0' + min_value);
-            auto range_start = top_level ? '1' : '0';
-            if (c > range_start) {
-                digit_range(range_start, (char) (c - 1));
-                out << " ";
-                more_digits(1, less_decimals);
-                out << " | ";
-            }
-            digit_range(c, '9');
-            out << " ";
+            out << "[0] | [1-9] ";
             more_digits(0, less_decimals);
         } else {
-            auto min_s = std::to_string(min_value);
-            auto len = min_s.length();
-            auto c = min_s[0];
-
-            if (c > '1') {
-                digit_range(top_level ? '1' : '0', (char) (c - 1));
-                out << " ";
-                more_digits((int) len, less_decimals);
-                out << " | ";
-            }
-            digit_range(c, c);
-            out << " (";
-            build_min_max_int(std::stoll(min_s.substr(1)), (std::numeric_limits<int64_t>::max)(), out, less_decimals,
-                              /* top_level= */ false);
-            out << ")";
-            if (c < '9') {
-                out << " | ";
-                digit_range((char) (c + 1), '9');
-                out << " ";
-                more_digits((int) len - 1, less_decimals);
-            }
+            at_least(std::to_string(min_value), decimals_left, top_level);
         }
         return;
     }
@@ -667,6 +665,8 @@ struct SchemaConverter::Impl {
                     } catch (const std::logic_error&) {
                         throw unsupported_pattern("invalid number in curly brackets");
                     }
+                    if (min_times < 0 || max_times < 0) throw unsupported_pattern("a negative number in curly brackets");
+                    if (min_times > max_times) throw invalid_pattern("a repetition's minimum is above its maximum");
                     if (seq.empty()) throw invalid_pattern("nothing to repeat");
                     auto& last = seq.back();
                     auto& sub = last.first;

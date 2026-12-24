@@ -444,6 +444,55 @@ static void test_boolean_schemas() {
           err.find("false") != std::string::npos);
 }
 
+// Limits no value meets are refused (an inverted repetition once grew rules without end), and bounds at the ends of the
+// range stay in it.
+static void test_limits() {
+    std::string err;
+    for (const char* bad : {R"({"type":"array","items":{"type":"integer"},"minItems":5,"maxItems":2})",
+                            R"({"type":"string","minLength":5,"maxLength":2})",
+                            R"({"type":"string","pattern":"^a{5,2}$"})",
+                            R"({"type":"integer","minimum":5,"maximum":2})",
+                            R"({"type":"integer","minimum":100,"maximum":5})",
+                            R"({"type":"array","items":{"type":"integer"},"minItems":-4294967295})",
+                            R"({"type":"array","items":{"type":"integer"},"minItems":4294967297})"}) {
+        const std::string gbnf = json_schema_to_gbnf(bad, err);
+        CHECK(gbnf.empty() || !Grammar::parse(gbnf, err));
+    }
+    auto negative = build(R"({"type":"string","pattern":"^a{-1,2}$"})");   // not a repetition: any string
+    CHECK(negative && ok(negative, "\"xyz\""));
+    auto wide = build(R"({"type":"array","items":{"type":"integer"},"maxItems":4294967297})");
+    CHECK(wide && ok(wide, "[]") && ok(wide, "[1,2,3]"));
+    auto low = build(R"({"type":"integer","maximum":-9223372036854775808})");
+    CHECK(low && !pre(low, "0"));
+    auto high = build(R"({"type":"integer","minimum":2000000000000000000})");
+    CHECK(high && ok(high, "2000000000000000000") && ok(high, "9000000000000000000") && !ok(high, "1999999999999999999"));
+    // one-sided bounds with zeros and ones inside: every number around them, on both sides of zero
+    for (const int64_t bound : {10, 11, 100, 101, 105, 110, 211, 990, 1000, 1005, 2011}) {
+        auto from = build("{\"type\":\"integer\",\"minimum\":" + std::to_string(bound) + "}");
+        auto to = build("{\"type\":\"integer\",\"maximum\":-" + std::to_string(bound) + "}");
+        CHECK(from && to);
+        int wrong = 0;
+        for (int64_t v = 1; from && to && v <= 12000; ++v) {
+            wrong += ok(from, std::to_string(v)) != (v >= bound);
+            wrong += ok(to, "-" + std::to_string(v)) != (v >= bound);
+        }
+        CHECK(wrong == 0);
+    }
+    for (const char* open : {R"({"type":"integer","exclusiveMinimum":-1e30,"exclusiveMaximum":1e30})",
+                             R"({"type":"integer","exclusiveMaximum":9223372036854775807})"}) {
+        auto g = build(open);
+        CHECK(g && ok(g, "-7") && ok(g, "7"));
+    }
+    auto large = build(R"({"const":1e999})");
+    CHECK(large && ok(large, "1e999"));
+
+    // a $ref's index past any array: the parameter has no schema of its own, and the engine goes on
+    const std::string tools = R"([{"name":"w","parameters":{"type":"object","properties":{"a":{"$ref":"#/list/99999999999999999999999"}},"list":[{"type":"integer"}]}}])";
+    CHECK(!tool_call_gbnf(tools, ToolGrammarOptions{}, err).empty() || !err.empty());
+    CHECK(json_schema_to_gbnf(R"({"$ref":"#/list/99999999999999999999999","list":[{}]})", err).empty() &&
+          err.find("out of range") != std::string::npos);
+}
+
 // A form with JSON arguments, each call its own block opened by a header that a text block shares.
 static void test_json_args() {
     ToolForm f;
@@ -545,6 +594,7 @@ int main() {
     test_control_escapes();
     test_multibyte_text_end();
     test_boolean_schemas();
+    test_limits();
     if (g_fail) { std::printf("grammar_schema_test: %d failures\n", g_fail); return 1; }
     std::printf("grammar_schema_test: ok\n");
     return 0;

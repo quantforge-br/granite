@@ -250,6 +250,7 @@ private:
         auto repeat = [&](uint64_t min_t, uint64_t max_t) {
             bool no_max = max_t == UINT64_MAX;
             if (last_start == rule.size()) throw fail("expecting an item before a repetition", pos);
+            if (min_t > max_t) throw fail("a repetition's minimum is above its maximum", pos);
             Rule prev(rule.begin() + (std::ptrdiff_t) last_start, rule.end());
             uint64_t total = 1;
             if (!no_max && max_t > 0) total = max_t;

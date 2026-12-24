@@ -57,14 +57,7 @@ const JsonValue* deref(const JsonValue* root, const JsonValue* s) {
         while (cur && pos <= r->s.size()) {
             size_t e = r->s.find('/', pos);
             std::string part = r->s.substr(pos, e == std::string::npos ? std::string::npos : e - pos);
-            if (cur->is(Type::Object)) {
-                cur = cur->get(part);
-            } else if (cur->is(Type::Array) && !part.empty() && part.find_first_not_of("0123456789") == std::string::npos &&
-                       std::stoul(part) < cur->items.size()) {
-                cur = &cur->items[std::stoul(part)];
-            } else {
-                cur = nullptr;
-            }
+            cur = cur->is(Type::Object) ? cur->get(part) : cur->item(part);
             if (e == std::string::npos) break;
             pos = e + 1;
         }
