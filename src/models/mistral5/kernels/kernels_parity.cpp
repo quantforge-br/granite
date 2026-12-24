@@ -459,6 +459,48 @@ void test_gdp() {
         expect(same, "gdp_conv_prep of a chunk: the inputs' copy");
         for (void* q : {(void*) d_pj, (void*) f_ab, (void*) p_ab, (void*) f_conv, (void*) p_conv, (void*) f_in}) cudaFree(q);
     }
+    {   // a window's one launch, a layer and two at once: the bits of the kernels one after another
+        const size_t cells = S0.size(), past = st0.size(), of = (size_t) H * kGdpV;
+        auto pj = rnd(2 * kRows * (size_t) ld, -1, 1, 61), ab2 = rnd(2 * kRows * (size_t) ABW, -2, 2, 62), S2 = rnd(2 * cells, -0.2f, 0.2f, 63);
+        auto h2 = rnd(2 * past, -1, 1, 64), w2 = rnd(w.size(), -0.5f, 0.5f, 65);
+        float *d_pj = dev(pj), *d_ab2 = dev(ab2), *d_S2 = dev(S2), *d_h2 = dev(h2), *d_w2 = dev(w2);
+        float *d_So = zeros<float>(2 * cells), *d_ho = zeros<float>(2 * past), *d_go = zeros<float>(kRows * of);
+        GdpWindow x;
+        x.in = d_pj, x.ab = d_ab2, x.ld = ld, x.ld_ab = ABW, x.in_stride = kRows * ld, x.ab_stride = kRows * ABW;
+        x.state = d_S2, x.hist = d_h2, x.state_out = d_So, x.hist_out = d_ho, x.heads = H;
+        x.layer[0] = {d_w, d_al, d_dt}, x.layer[1] = {d_w2, d_dt, d_al};
+        for (int rows : {1, 2, 3, 9, kRows}) {
+            std::vector<float> state[2], hist[2], go;
+            for (int l = 0; l < 2; ++l) {
+                const GdpLayer& y = x.layer[l];
+                float *cv = zeros<float>((size_t) rows * C), *o = zeros<float>(rows * of);
+                float *rab = dev(std::vector<float>(ab2.begin() + l * kRows * ABW, ab2.begin() + (l + 1) * kRows * ABW));
+                float *st = dev(std::vector<float>(S2.begin() + l * cells, S2.begin() + (l + 1) * cells));
+                float *hs = dev(std::vector<float>(h2.begin() + l * past, h2.begin() + (l + 1) * past));
+                const float* in = d_pj + l * kRows * (size_t) ld;
+                gdp_conv_prep(in, ld, y.conv, hs, rows, s, cv, nullptr, rab, ABW, y.a_log, y.dt_bias, nullptr);
+                gdp_conv_commit(in, ld, 0, hs, 1, rows, s, nullptr);
+                gdp_scan(cv, rab, ABW, st, st, rows, s, o, nullptr);
+                state[l] = host(st, cells), hist[l] = host(hs, past);
+                if (!l) go = host(o, rows * of);
+                for (void* q : {(void*) cv, (void*) o, (void*) rab, (void*) st, (void*) hs}) cudaFree(q);
+            }
+            x.rows = rows;
+            for (int layers : {1, 2}) {
+                cudaMemset(d_So, 0, 2 * cells * 4), cudaMemset(d_ho, 0, 2 * past * 4);
+                x.out = layers == 1 ? d_go : nullptr;
+                gdp_window(x, layers, s, nullptr);
+                const auto So = host(d_So, 2 * cells), ho = host(d_ho, 2 * past);
+                bool same = layers > 1 || host(d_go, rows * of) == go;
+                for (int l = 0; l < layers; ++l)
+                    same = same && std::equal(state[l].begin(), state[l].end(), So.begin() + l * cells) &&
+                           std::equal(hist[l].begin(), hist[l].end(), ho.begin() + l * past);
+                expect(same, "gdp_window: the bits of the kernels one after another");
+            }
+        }
+        expect(host(d_S2, 2 * cells) == S2 && host(d_h2, 2 * past) == h2, "gdp_window: leaves what it starts from as it is");
+        for (void* q : {(void*) d_pj, (void*) d_ab2, (void*) d_S2, (void*) d_h2, (void*) d_w2, (void*) d_So, (void*) d_ho, (void*) d_go}) cudaFree(q);
+    }
     {   // a batch window's segments in one launch each (gdp_conv_prep_segs, gdp_scan_segs): each segment the bits of its own
         // window's calls on its own buffers
         const int row0[2] = {0, 16}, rows[2] = {16, R - 16};

@@ -162,6 +162,24 @@ void gdp_conv_prep(const float* proj, int64_t ld, const float* w, const float* s
 /// ab as gdp_prep leaves them.
 void gdp_scan(const float* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out, int rows,
               const GdpShape& s, float* out, void* stream);
+/// The DeltaProduct of a window's rows (kRows at most) in one launch, the bits of gdp_conv_prep, gdp_scan and gdp_conv_commit
+/// one after another, from states and histories into others apart from them. `in` is the projection (its first conv_cols()
+/// columns), `ab` the decay and step inputs as projected. Several layers at once (`layers`, without outputs): each its own
+/// rows, `in_stride` and `ab_stride` floats apart, its states and histories one after another as gdp_conv_commit's.
+struct GdpLayer {
+    const float *conv = nullptr, *a_log = nullptr, *dt_bias = nullptr;
+};
+constexpr int kGdpLayers = 32;
+struct GdpWindow {
+    const float *in = nullptr, *ab = nullptr;
+    int64_t ld = 0, ld_ab = 0, in_stride = 0, ab_stride = 0;
+    const float *state = nullptr, *hist = nullptr;
+    float *state_out = nullptr, *hist_out = nullptr;
+    float* out = nullptr;   ///< [rows][heads][kGdpV]
+    int rows = 0, heads = 0;
+    GdpLayer layer[kGdpLayers];
+};
+void gdp_window(const GdpWindow& a, int layers, const GdpShape& s, void* stream);
 /// A batch window's segment: its rows (row0 .. row0 + rows of the window) and its session's DeltaProduct buffers (layer 0's;
 /// GdpOff adds a layer's offset, the same for every session).
 struct GdpSeg {
