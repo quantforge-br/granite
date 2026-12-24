@@ -191,7 +191,7 @@ bool CpuEncoder::encode(const std::vector<float>& patches, Size canvas, std::vec
     const int n = gx * gy;
     const bool pair = !hy4_ && (int64_t) patches.size() == (int64_t) n * 1536;   // a video group: the two taps apart
     if (hy4_ && gx % 2 != 0) return false;
-    if (n % 4 != 0 || (!pair && (int) patches.size() != n * 768)) return false;
+    if (gx < 2 || gy < 2 || n % 4 != 0 || (!pair && (int) patches.size() != n * 768)) return false;
     std::vector<float> x((size_t) n * E), h((size_t) n * E), qkv((size_t) n * 3 * E), att((size_t) n * E),
         tmp((size_t) n * E), ffn((size_t) n * F), attk((size_t) H * n * D), attv((size_t) H * D * n);
     const int T = threads_;

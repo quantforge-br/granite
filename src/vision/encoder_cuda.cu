@@ -165,8 +165,8 @@ struct CudaEncoder::Impl {
     }
 
     bool create(std::string& e) {
-        if (stream) return true;
-        if (cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess || cublasCreate(&blas) != CUBLAS_STATUS_SUCCESS ||
+        if (stream && blas) return true;
+        if ((!stream && cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) != cudaSuccess) || cublasCreate(&blas) != CUBLAS_STATUS_SUCCESS ||
             cublasSetStream(blas, stream) != CUBLAS_STATUS_SUCCESS) {
             e = "cannot create the encoder's stream and product handle";
             return false;
@@ -460,7 +460,7 @@ struct CudaEncoder::Impl {
         const int gx = canvas.w / 16, gy = canvas.h / 16, n = gx * gy, m = n / 4;
         const bool pair = !hy4 && (int64_t) patches.size() == (int64_t) n * 1536;   // a video group: the two taps apart
         const int ow = gx / 2, out_rows = hy4 ? m + m / std::max(ow, 1) : m;
-        if (n % 4 != 0 || n > nmax || (!pair && (int) patches.size() != n * 768) || (hy4 && (gx % 2 || out_rows > nmax / 4 + (int) kNewlineRows))) {
+        if (gx < 2 || gy < 2 || n % 4 != 0 || n > nmax || (!pair && (int) patches.size() != n * 768) || (hy4 && (gx % 2 || out_rows > nmax / 4 + (int) kNewlineRows))) {
             fail("image outside the sized range");
             return false;
         }
