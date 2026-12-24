@@ -11,7 +11,13 @@ namespace {
 using core::Json;
 double num_or(const Json* j, double d) { return j && j->is_number() ? j->num() : d; }
 
-constexpr int kTypeMxfp4 = 39;
+constexpr uint64_t kExpertValues = 768 * 4096;   // of an expert's up rows, and of its down rows
+
+// Bytes of one role's rows of an expert in `type` (0: a format no expert has there).
+uint64_t role_bytes(int type, bool up) {
+    if (type == kTypeMxfp4) return kExpertValues / 32 * 17;
+    return expert_format(type, up) ? kExpertValues / 256 * expert_block_bytes(type) : 0;
+}
 
 bool image_tokens_ok(const Geometry& g) {
     for (int id : {g.img_token, g.img_break, g.img_end})
@@ -20,6 +26,47 @@ bool image_tokens_ok(const Geometry& g) {
 }
 
 }  // namespace
+
+uint64_t ExpertLayer::up_bytes() const { return role_bytes(up_type, true); }
+
+bool read_experts_layout(const std::string& text, int n_moe, int n_layers, int n_expert, uint64_t bytes,
+                         std::vector<ExpertLayer>& experts, std::string& err) {
+    experts.assign((size_t) n_layers, ExpertLayer{});
+    std::istringstream in(text);
+    std::string line;
+    while (std::getline(in, line)) {
+        if (line.empty() || line[0] == '#') continue;
+        std::istringstream ls(line);
+        long long l, up, down;
+        unsigned long long off, by;
+        std::string more;
+        const bool read = (bool) (ls >> l >> up >> down >> off >> by) && !(ls >> more);
+        const uint64_t want_up = read ? role_bytes((int) up, true) : 0, want_down = read ? role_bytes((int) down, false) : 0;
+        if (!read || l < 0 || l >= n_layers || experts[(size_t) l].blob_bytes || !want_up || !want_down ||
+            (up == kTypeMxfp4) != (down == kTypeMxfp4) || (l >= n_moe && up != kTypeMxfp4) || by != want_up + want_down) {
+            err = "experts.layout: bad line '" + line + "'";
+            return false;
+        }
+        experts[(size_t) l] = {(int) up, (int) down, off, by};
+    }
+    uint64_t at = 0;
+    for (size_t l = 0; l < experts.size(); ++l) {
+        if (!experts[l].blob_bytes) {
+            err = "experts.layout lists no experts for layer " + std::to_string(l);
+            return false;
+        }
+        if (experts[l].offset != at) {
+            err = "experts.layout: gap or overlap";
+            return false;
+        }
+        at += experts[l].blob_bytes * (uint64_t) n_expert;
+    }
+    if (bytes != at) {
+        err = "experts.layout: wrong section size";
+        return false;
+    }
+    return true;
+}
 
 bool parse_pattern(const std::string& pattern, std::vector<Block>& blocks, int& n_moe, std::string& err) {
     blocks.clear();
@@ -158,36 +205,8 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     p.experts_range = p.file.range("experts");
     std::vector<uint8_t> text;
     if (!p.file.read("experts.layout", text, err)) return false;
-    std::istringstream in(std::string(text.begin(), text.end()));
-    std::string line;
-    const int n_layers = g.n_moe + (g.mtp_layers > 0 ? 1 : 0);
-    p.experts.assign((size_t) n_layers, ExpertLayer{});
-    std::vector<bool> seen((size_t) n_layers, false);
-    while (std::getline(in, line)) {
-        if (line.empty() || line[0] == '#') continue;
-        std::istringstream ls(line);
-        long long l, gu, dt;
-        unsigned long long off, by;
-        if (!(ls >> l >> gu >> dt >> off >> by) || l < 0 || l >= n_layers || seen[(size_t) l] || (gu != kTypeMxfp4 && (gu != 18 || l == g.n_moe)) ||
-            dt != gu || by != (uint64_t) 2 * 768 * 4096 * (gu == 18 ? 98 : 136) / 256) {
-            err = "experts.layout: bad line '" + line + "'";
-            return false;
-        }
-        p.experts[(size_t) l] = {(int) gu, (int) dt, off, by};
-        seen[(size_t) l] = true;
-    }
-    for (int l = 0; l < n_layers; ++l)
-        if (!seen[(size_t) l]) {
-            err = "experts.layout lists no experts for layer " + std::to_string(l);
-            return false;
-        }
-    uint64_t expected = 0;
-    for (const auto& layer : p.experts) {
-        if (layer.offset != expected) { err = "experts.layout: gap or overlap"; return false; }
-        expected += layer.blob_bytes * g.n_expert;
-    }
-    if (p.experts_range.bytes != expected) { err = "experts.layout: wrong section size"; return false; }
-    return true;
+    return read_experts_layout(std::string(text.begin(), text.end()), g.n_moe, g.n_moe + (g.mtp_layers > 0 ? 1 : 0), g.n_expert,
+                               p.experts_range.bytes, p.experts, err);
 }
 
 bool image_tokens(Pack& p, std::string& err) {

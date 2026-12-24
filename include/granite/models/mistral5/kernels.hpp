@@ -84,10 +84,17 @@ void bf16_mmv(const uint16_t* w, const uint16_t* x, float* y, int k, int n, int 
 
 // ---- the routed experts -------------------------------------------------------------------------------------------------
 
-/// Bytes of the IQ3_XXS operand table expert_rows reads.
-constexpr size_t kExpertTableBytes = 256 * 8;
-/// The operand table into `table` (kExpertTableBytes on the card).
+/// The bytes of a 256-value block of an expert's rows, by ggml's type: IQ2_XXS, IQ3_XXS, IQ3_S or IQ2_S (0: another).
+constexpr int expert_block_bytes(int type) { return type == 16 ? 66 : type == 18 ? 98 : type == 21 ? 110 : type == 22 ? 82 : 0; }
+/// Whether expert_rows reads up rows (else down rows) of ggml's type `type`: the formats the GSQ-RCO IQ3_S pack has there.
+constexpr bool expert_format(int type, bool up) { return type == 18 || type == 21 || type == (up ? 16 : 22); }
+/// Bytes of the operand tables expert_rows reads.
+constexpr size_t kExpertTableBytes = 1600 * 8;
+/// The operand tables into `table` (kExpertTableBytes on the card).
 void expert_table(void* table, void* stream);
+/// Puts the blocks of `n` matrices of `blocks` blocks each, `stride` bytes apart from `first` on, from ggml's byte order
+/// into the one expert_rows reads, in place: once, after they are loaded. The memory is the card's or mapped.
+void expert_order(void* first, int64_t stride, int n, int64_t blocks, int type, void* stream);
 /// y[i] = x[i] as FP16 (nearest, the finite range's ends for what lies past them), n values.
 void half_rows(const float* x, uint16_t* y, int64_t n, void* stream);
 constexpr int kPlanAhead = 8;   ///< the groups of a call moe_plan records (rec_blobs, rec_n) for a read-ahead
@@ -100,14 +107,15 @@ constexpr int kPlanAhead = 8;   ///< the groups of a call moe_plan records (rec_
 void moe_plan(const int32_t* ids, int rows, int k, int n_expert, const unsigned long long* blobs, unsigned long long* ptr,
               int32_t* start, int32_t* n_groups, int32_t* dst, int32_t* tok, void* stream, uint32_t* tally = nullptr,
               unsigned long long* rec_blobs = nullptr, int32_t* rec_n = nullptr);
-/// A moe_plan of (row, slot) pairs over IQ3_XXS experts: group g is the blob at ptr[g] (the card's
-/// n_ff up rows of n_embd values, then n_embd down rows of n_ff values) with entries start[g] .. start[g + 1); entry e
+/// A moe_plan of (row, slot) pairs over a layer's experts: group g is the blob at ptr[g] (the card's n_ff up rows of n_embd
+/// values, then n_embd down rows of n_ff values, their blocks in expert_order's order) with entries start[g] .. start[g + 1); entry e
 /// reads row tok[e] and writes output row dst[e]. `groups` bounds the plan's group count (n_groups, on the card).
 struct ExpertRun {
     const unsigned long long* ptr = nullptr;
     const int32_t *start = nullptr, *n_groups = nullptr, *tok = nullptr, *dst = nullptr;
     int groups = 0;
     int n_embd = 0, n_ff = 0;
+    int up_type = 0, down_type = 0;   ///< the layer's formats, by ggml's type (expert_format)
     float cap = 0;                ///< the squared ReLU's clamp
     const void* table = nullptr;  ///< expert_table's
 };

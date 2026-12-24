@@ -11,7 +11,6 @@ constexpr int kTypeF32 = 0;
 constexpr int kTypeBF16 = 30;
 constexpr int kTypeMxfp8 = 46;
 constexpr int kTypeMxfp6 = kMxfp6Type;
-constexpr int kTypeIq3xxs = 18;   // ggml's type of the IQ3_XXS rows
 
 bool mx_type(int type) { return type == kTypeMxfp8 || type == kTypeMxfp6; }
 uint64_t mx_bytes(int type, int64_t rows, int64_t K) {
@@ -239,8 +238,8 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     }
     pack_.experts.resize(pack_.geo.n_moe);   // nothing reads the MTP block's experts
     for (const ExpertLayer& e : pack_.experts)
-        if (e.gu_type != kTypeIq3xxs || e.d_type != kTypeIq3xxs)
-            return model::Result{model::Status::Error, "mistral5: the routed experts are not IQ3_XXS; write the pack "
+        if (e.up_type == kTypeMxfp4)
+            return model::Result{model::Status::Error, "mistral5: the routed experts are MXFP4; write the pack "
                                                        "with tools/migrations/mistral5_iq3.py"};
     kv_ = req.kv == "int8" ? KvFmt::Int8 : KvFmt::Fp8;
     basin_ = req.kv == "basinkv";
@@ -321,9 +320,25 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     return {};
 } catch (const std::exception& e) { return {model::Status::Error,e.what()}; }
 
-model::Result Mistral5Model::attach(const model::LoadRequest&, std::vector<std::unique_ptr<model::ModelSession>>&) {
+// The experts are in memory: their blocks go into the kernels' order.
+model::Result Mistral5Model::attach(const model::LoadRequest&, std::vector<std::unique_ptr<model::ModelSession>>&) try {
+    for (Card& c : cards) {
+        check(cudaSetDevice(c.id));
+        for (const ExpertRange& r : c.experts) {
+            const ExpertLayer& layer = pack_.experts[r.layer];
+            const int part = tp_ ? 2 : 1;
+            const int64_t up = (int64_t) layer.up_bytes() / part, unit = (int64_t) layer.blob_bytes / part;
+            expert_order(r.first, unit, r.n, up / expert_block_bytes(layer.up_type), layer.up_type, c.stream);
+            expert_order(r.first + up, unit, r.n, (unit - up) / expert_block_bytes(layer.down_type), layer.down_type, c.stream);
+        }
+    }
+    for (Card& c : cards) {
+        check(cudaSetDevice(c.id));
+        check(cudaStreamSynchronize(c.stream));
+    }
+    check(cudaSetDevice(cards[0].id));
     return {};
-}
+} catch (const std::exception& e) { return {model::Status::Error, e.what()}; }
 
 void* Mistral5Model::Card::alloc(size_t n) {
     void* p;
@@ -399,6 +414,7 @@ void Mistral5Model::place(core::LoadPlan& reads, int file, int reserve) {
                 size_t bytes=n*unit;
                 auto* dest=(uint8_t*)(gpu?c.alloc(bytes):pin(bytes));
                 if(gpu){c.bytes+=bytes; budget[i]-=bytes;} else host+=bytes;
+                c.experts.push_back({(int)l,n,dest});
                 for(int j=0;j<n;++j)table[i][l*512+base+start+j]=(unsigned long long)(dest+j*unit);
                 const auto off=layer.offset+(base+start)*layer.blob_bytes;
                 if(!tp_) {
@@ -407,6 +423,7 @@ void Mistral5Model::place(core::LoadPlan& reads, int file, int reserve) {
                     if(gpu){item.dev=dest;item.device=c.id;}else item.host=dest;
                     reads.add(item);
                 } else {
+                    const size_t up=layer.up_bytes()/2;   // a card's up rows
                     buf.resize(32*unit); part.resize(16*unit);
                     for(int b=0;b<n;b+=16) {
                         const int batch=std::min(16,n-b);
@@ -415,10 +432,10 @@ void Mistral5Model::place(core::LoadPlan& reads, int file, int reserve) {
                         for(int j=0;j<batch;++j) {
                             auto* src=buf.data()+2*unit*j;
                             auto* dst=part.data()+unit*j;
-                            std::memcpy(dst,src+i*unit/2,unit/2);
-                            const auto pitch=unit/768;
+                            std::memcpy(dst,src+i*up,up);
+                            const auto pitch=(unit-up)/768;   // of its part of a down row
                             for(int row=0;row<768;++row)
-                                std::memcpy(dst+unit/2+row*pitch/2,src+unit+row*pitch+i*pitch/2,pitch/2);
+                                std::memcpy(dst+up+row*pitch,src+2*up+(2*row+i)*pitch,pitch);
                         }
                         check(cudaMemcpy(dest+b*unit,part.data(),batch*unit,cudaMemcpyHostToDevice));
                     }

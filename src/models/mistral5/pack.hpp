@@ -68,9 +68,15 @@ struct TensorRef {
     uint64_t bytes = 0;
 };
 
+constexpr int kTypeMxfp4 = 39;
+
+/// A MoE layer's experts: `blob_bytes` each, one after another from `offset` in the experts section, an expert's up rows
+/// and then its down rows, in one format a role (by ggml's type).
 struct ExpertLayer {
-    int gu_type = 0, d_type = 0;
-    uint64_t offset = 0, blob_bytes = 0;   ///< offset inside the experts section
+    int up_type = 0, down_type = 0;
+    uint64_t offset = 0, blob_bytes = 0;
+
+    uint64_t up_bytes() const;     ///< of a blob, its up rows
 };
 
 struct Pack {
@@ -92,6 +98,12 @@ bool parse_pattern(const std::string& pattern, std::vector<Block>& blocks, int& 
 /// The tensors a meta section's table lists (type_id, shape, bytes, offset), their offsets from `section`'s start.
 bool read_tensors(const core::ModelFile& file, const core::Json& table, const std::string& section,
                   std::map<std::string, TensorRef>& tensors, std::string& err);
+
+/// The experts of `n_layers` layers from the text of `experts.layout`, a line a layer: formats expert_rows reads, or MXFP4 in
+/// both roles; the MTP block's layer (from `n_moe` on) is MXFP4. False with `err` when a line is malformed, a layer is
+/// missing or the blobs of `n_expert` experts a layer do not fill the section's `bytes`.
+bool read_experts_layout(const std::string& text, int n_moe, int n_layers, int n_expert, uint64_t bytes,
+                         std::vector<ExpertLayer>& experts, std::string& err);
 
 /// Opens the pack and fills `p`. False with `err` when it is not a Mistral 5 pack, is malformed or has a layout this engine
 /// does not run.

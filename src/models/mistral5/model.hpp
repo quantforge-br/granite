@@ -96,6 +96,11 @@ public:
     const model::ModelDesc& desc() const override { return desc_; }
     int64_t context() const override { return ctx_; }
 
+    /// `n` experts of a layer (a card's parts of them under TP), one after another.
+    struct ExpertRange {
+        int layer, n;
+        uint8_t* first;
+    };
     /// A card of the pair and its share of the model. Both cards read the residual streams, route and index whole; each
     /// holds half the DeltaProduct heads, half the attention's query heads (with the one key and value head), half the
     /// rows of every up projection and of the head, and half the columns of every projection back to the streams.
@@ -109,6 +114,7 @@ public:
         float* edit = nullptr;
         unsigned long long* table = nullptr;
         uint64_t bytes = 0;
+        std::vector<ExpertRange> experts;
         std::vector<BlockWeights> blocks;
         const uint16_t* embd = nullptr;
         Mx head;                 ///< the card's half of the vocabulary's rows

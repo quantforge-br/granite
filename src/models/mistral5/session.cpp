@@ -81,7 +81,7 @@ struct Experts {
         expert_table(table,c.stream);
     }
     // The card's part of every chosen expert: a row a (row, slot) pair, zero where the card holds none of the expert.
-    void run(Card& c,int layer,int rows,float cap,bool tp,cudaStream_t st) {
+    void run(Card& c,const ExpertLayer& formats,int layer,int rows,float cap,bool tp,cudaStream_t st) {
         const int pairs=rows*K;
         if(!tp) check(cudaMemsetAsync(out,0,pairs*L*4,st));
         moe_plan(ids,rows,K,NE,c.table+layer*NE,ptr,start,ng,dst,tok,st);
@@ -89,6 +89,7 @@ struct Experts {
         ExpertRun r;
         r.ptr=ptr;r.start=start;r.n_groups=ng;r.tok=tok;r.dst=dst;
         r.groups=std::min(pairs,NE);r.n_embd=L;r.n_ff=tp?F/2:F;r.cap=cap;r.table=table;
+        r.up_type=formats.up_type;r.down_type=formats.down_type;
         expert_rows(r,x16,h16,out,st);
     }
 };
@@ -264,7 +265,7 @@ class Session final:public model::ModelSession {
         bk::router_select(l.rlog,w.bias,n,ra,l.ex.ids,l.rw,stream);
         bf(stream,w.lat_down,l.xrb,n,l.ex.lat);
         mark(l,kRouter);
-        l.ex.run(*l.c,w.layer,n,g.clamp,m.tp_,stream);
+        l.ex.run(*l.c,m.pack_.experts[w.layer],w.layer,n,g.clamp,m.tp_,stream);
         latent_sum(l.ex.out,l.rw,n,K,L,latent(l,n),stream);
         mark(l,kExperts);
     }

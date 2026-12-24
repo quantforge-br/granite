@@ -10,13 +10,11 @@
 //      the same column among others and a row range against the whole matrix (bitwise), the output stride, MXFP6 rows
 //      against MXFP8 rows of the same values (bitwise)
 //   6. the routed experts: their plan (moe_plan) of a window and of a chunk against the host; expert_rows against the
-//      host's dequantized IQ3_XXS rows, an entry alone against the same entry in its group (bitwise)
+//      rows ggml dequantizes, in every format, an entry alone against the same entry in its group (bitwise)
 #include "granite/models/mistral5/kernels.hpp"
 #include "granite/kernels/row_norm.hpp"
 
-#define GGML_COMMON_DECL_CPP
-#define GGML_COMMON_IMPL_CPP
-#include "granite/ggml/ggml_common.h"
+#include "granite/ggml/ggml.h"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -1346,26 +1344,28 @@ float from_half(uint16_t h) {
 uint16_t to_half(float f) {
     return static_cast<__half_raw>(__float2half(std::min(std::max(f, -65504.f), 65504.f))).x;
 }
-// A row of `blocks` IQ3_XXS blocks, dequantized as the format defines it.
-void iq3xxs_row(const uint8_t* row, int blocks, double* w) {
-    for (int b = 0; b < blocks; ++b) {
-        const uint8_t* blk = row + 98 * b;
-        uint16_t dh;
-        std::memcpy(&dh, blk, 2);
-        const double d = from_half(dh);
-        for (int sb = 0; sb < 8; ++sb) {
-            uint32_t aux;
-            std::memcpy(&aux, blk + 66 + 4 * sb, 4);
-            const double db = d * (0.5 + (aux >> 28)) * 0.5;
-            for (int g = 0; g < 8; ++g) {
-                const uint32_t v = (aux >> (7 * (g >> 1))) & 127u;
-                const uint32_t signs = (v | ((uint32_t) (std::popcount(v) & 1) << 7)) >> (4 * (g & 1));
-                const uint32_t m = iq3xxs_grid[blk[2 + 8 * sb + g]];
-                for (int j = 0; j < 4; ++j)
-                    w[256 * b + 32 * sb + 4 * g + j] = db * ((m >> (8 * j)) & 255u) * ((signs >> j) & 1u ? -1.0 : 1.0);
-            }
-        }
+// An expert's rows in ggml's types `up` and `down`: a card's n_ff up rows, then its 768 down rows of n_ff values.
+struct ExpertShape {
+    int up, down, n_ff;
+    size_t up_row() const { return (size_t) 3 * expert_block_bytes(up); }
+    size_t down_row() const { return (size_t) n_ff / 256 * expert_block_bytes(down); }
+    size_t down_at() const { return n_ff * up_row(); }
+    size_t bytes() const { return down_at() + 768 * down_row(); }
+};
+// Random blocks under small positive FP16 scales.
+std::vector<uint8_t> random_expert(const ExpertShape& e, std::mt19937& gen) {
+    std::vector<uint8_t> blob(e.bytes());
+    for (auto& b : blob) b = (uint8_t) gen();
+    for (size_t at = 0; at < blob.size(); at += expert_block_bytes(at < e.down_at() ? e.up : e.down)) {
+        const uint16_t d = to_half(0.002f + 0.004f * (float) (gen() & 255) / 255.f);
+        std::memcpy(blob.data() + at, &d, 2);
     }
+    return blob;
+}
+// `n` blobs one after another on the card, in the kernels' order.
+void order_experts(const ExpertShape& e, uint8_t* first, int n) {
+    expert_order(first, (int64_t) e.bytes(), n, (int64_t) e.n_ff * 3, e.up, nullptr);
+    expert_order(first + e.down_at(), (int64_t) e.bytes(), n, (int64_t) 768 * e.n_ff / 256, e.down, nullptr);
 }
 
 // moe_plan at a prompt chunk's pairs, staged in the block's memory and past that: the experts on the card in order, each
@@ -1411,20 +1411,20 @@ void test_experts() {
     const float cap = 6.f;
     void* table = zeros<uint8_t>(kExpertTableBytes);
     expert_table(table, nullptr);
-    for (const int NF : {2048, 4096}) {
-        const size_t down_off = (size_t) NF * 294, down_row = (size_t) NF / 256 * 98, bytes = down_off + (size_t) NE * down_row;
+    for (const ExpertShape shape : {ExpertShape{18, 18, 2048}, {21, 21, 2048}, {16, 22, 2048}, {18, 18, 4096}, {21, 21, 4096},
+                                    {16, 22, 4096}}) {
+        const int NF = shape.n_ff;
         const std::vector<int> sizes{1, 2, 9, 33, 40};
-        std::vector<std::vector<uint8_t>> blob(sizes.size(), std::vector<uint8_t>(bytes));
+        std::vector<std::vector<uint8_t>> blob, ordered;
         std::vector<unsigned long long> ptr;
         std::vector<int32_t> start{0}, tok, dst;
         std::mt19937 gen(91 + NF);
         for (size_t x = 0; x < sizes.size(); ++x) {
-            for (auto& b : blob[x]) b = (uint8_t) gen();
-            for (size_t r = 0; r < bytes / 98; ++r) {   // a block's scale: a small positive FP16
-                const uint16_t d = to_half(0.002f + 0.004f * (float) (gen() & 255) / 255.f);
-                std::memcpy(blob[x].data() + r * 98, &d, 2);
-            }
-            ptr.push_back((unsigned long long) dev(blob[x]));
+            blob.push_back(random_expert(shape, gen));
+            uint8_t* card = dev(blob[x]);
+            order_experts(shape, card, 1);
+            ordered.push_back(host(card, shape.bytes()));
+            ptr.push_back((unsigned long long) card);
             for (int i = 0; i < sizes[x]; ++i) tok.push_back((int32_t) ((i * 7 + 3 * x) % T));
             start.push_back((int32_t) tok.size());
         }
@@ -1438,6 +1438,7 @@ void test_experts() {
         ExpertRun run;
         run.ptr = dev(ptr), run.start = dev(start), run.n_groups = dev(ng), run.tok = dev(tok), run.dst = dev(dst);
         run.groups = (int) sizes.size(), run.n_embd = NE, run.n_ff = NF, run.cap = cap, run.table = table;
+        run.up_type = shape.up, run.down_type = shape.down;
         half_rows(d_lat, d_x, (int64_t) T * NE, nullptr);
         expert_rows(run, d_x, d_hid, d_out, nullptr);
         cudaDeviceSynchronize();
@@ -1450,32 +1451,32 @@ void test_experts() {
         double worst = 0, scale = 0;
         std::vector<double> w((size_t) std::max(NE, NF)), hid((size_t) NF);
         for (size_t gi = 0; gi < sizes.size(); ++gi) {
-            std::vector<double> up((size_t) NF * NE), down((size_t) NE * NF);
-            for (int r = 0; r < NF; ++r) iq3xxs_row(blob[gi].data() + (size_t) r * 294, 3, up.data() + (size_t) r * NE);
-            for (int r = 0; r < NE; ++r) iq3xxs_row(blob[gi].data() + down_off + (size_t) r * down_row, NF / 256, down.data() + (size_t) r * NF);
+            std::vector<float> up((size_t) NF * NE), down((size_t) NE * NF);
+            ggml_get_type_traits((ggml_type) shape.up)->to_float(blob[gi].data(), up.data(), (int64_t) up.size());
+            ggml_get_type_traits((ggml_type) shape.down)->to_float(blob[gi].data() + shape.down_at(), down.data(), (int64_t) down.size());
             for (int e = start[gi]; e < start[gi + 1]; ++e) {
                 for (int r = 0; r < NF; ++r) {
                     double u = 0;
-                    for (int i = 0; i < NE; ++i) u += up[(size_t) r * NE + i] * from_half(x[(size_t) tok[e] * NE + i]);
+                    for (int i = 0; i < NE; ++i) u += (double) up[(size_t) r * NE + i] * from_half(x[(size_t) tok[e] * NE + i]);
                     const float c = std::max(cap * std::tanh((float) u / cap), 0.f);
                     hid[r] = from_half(to_half(c * c));
                 }
                 for (int r = 0; r < NE; ++r) {
                     double o = 0;
-                    for (int i = 0; i < NF; ++i) o += down[(size_t) r * NF + i] * hid[i];
+                    for (int i = 0; i < NF; ++i) o += (double) down[(size_t) r * NF + i] * hid[i];
                     worst = std::max(worst, std::fabs(o - out[(size_t) dst[e] * NE + r]));
                     scale = std::max(scale, std::fabs(o));
                 }
             }
         }
-        std::printf("expert_rows K=%d: max abs %.8g, relative to peak %.8g\n", NF, worst, worst / scale);
+        std::printf("expert_rows types %d %d K=%d: max abs %.8g, relative to peak %.8g\n", shape.up, shape.down, NF, worst, worst / scale);
         expect(worst < 2e-3 * scale, "expert_rows against the host");
         // blobs off the 16-byte and the 4-byte boundaries: the bits of the aligned ones
         bool placed = true;
         for (const size_t shift : {(size_t) 4, (size_t) 2}) {
             std::vector<unsigned long long> moved;
             std::vector<uint8_t*> held;
-            for (const auto& b : blob) {
+            for (const auto& b : ordered) {
                 std::vector<uint8_t> room(shift);
                 room.insert(room.end(), b.begin(), b.end());
                 room.resize(b.size() + 16);
@@ -1519,16 +1520,17 @@ void test_experts() {
     if (!benchmarks) { cudaFree(table); return; }
     // a card's half of 512 experts: a window's row (10 experts) and a prompt chunk's rows (10 experts each, a few
     // experts taking most rows)
-    {
-        const int NF = 2048, NX = 512, K = 10;
-        const size_t bytes = (size_t) NF * 294 + (size_t) NE * 784;
-        std::vector<uint8_t> blob(bytes);
+    for (const auto& [up, down] : {std::pair{18, 18}, {21, 21}, {21, 18}, {16, 22}}) {
+        const ExpertShape shape{up, down, 2048};
+        const int NF = shape.n_ff, NX = 512, K = 10;
+        const size_t bytes = shape.bytes();
         std::mt19937 gen(93);
-        for (auto& b : blob) b = (uint8_t) gen();
+        const auto blob = random_expert(shape, gen);
         uint8_t* d_blobs = nullptr;
         cudaMalloc(&d_blobs, bytes * NX);
         for (int x = 0; x < NX; ++x) cudaMemcpy(d_blobs + (size_t) x * bytes, blob.data(), bytes, cudaMemcpyHostToDevice);
-        for (const int rows : {1, 1024}) {
+        order_experts(shape, d_blobs, NX);
+        for (const int rows : {1, 8, 1024}) {
             std::vector<std::vector<int32_t>> by((size_t) NX);
             std::uniform_real_distribution<float> u(0.f, 1.f);
             for (int r = 0; r < rows; ++r) {
@@ -1554,14 +1556,15 @@ void test_experts() {
             ExpertRun run;
             run.ptr = dev(ptr), run.start = dev(start), run.n_groups = dev(ng), run.tok = dev(tok), run.dst = dev(dst);
             run.groups = std::min(rows * K, NX), run.n_embd = NE, run.n_ff = NF, run.cap = cap, run.table = table;
+        run.up_type = shape.up, run.down_type = shape.down;
             uint16_t *d_x = zeros<uint16_t>((size_t) rows * NE), *d_hid = zeros<uint16_t>((size_t) rows * K * NF);
             float* d_lat = dev(rnd((size_t) rows * NE, -2, 2, 94));
             float* d_out = zeros<float>((size_t) rows * K * NE);
             half_rows(d_lat, d_x, (int64_t) rows * NE, nullptr);
             const double us = time_us([&] { expert_rows(run, d_x, d_hid, d_out, nullptr); }, 10);
-            std::printf("bench expert_rows %4d rows x %d experts (%zu groups, %zu entries at most): %8.1f us, %6.1f GiB/s of weights, "
+            std::printf("bench expert_rows types %d %d %4d rows x %d experts (%zu groups, %zu entries at most): %8.1f us, %6.1f GiB/s of weights, "
                         "%5.2f TFLOP/s\n",
-                        rows, K, ptr.size(), most, us, (double) ptr.size() * bytes / us * 1e6 / (1 << 30),
+                        up, down, rows, K, ptr.size(), most, us, (double) ptr.size() * bytes / us * 1e6 / (1 << 30),
                         4.0 * rows * K * NF * NE / us * 1e-6);
             for (const void* q : {(const void*) run.ptr, (const void*) run.start, (const void*) run.n_groups, (const void*) run.tok,
                                   (const void*) run.dst, (const void*) d_x, (const void*) d_hid, (const void*) d_lat,
