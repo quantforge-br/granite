@@ -219,7 +219,8 @@ void quantize_bf16_q4_0(const uint16_t* bf16, uint64_t n, uint8_t* blocks) {
             }
         }
         const float d = m / -8.0f;
-        const float id = d != 0.0f ? 1.0f / d : 0.0f;
+        const float inv = 1.0f / d;
+        const float id = std::isfinite(inv) ? inv : 0.0f;   // a block of zeros, or too small to divide by: all zero
         uint8_t* o = blocks + b * 18;
         const uint16_t dh = granite::kernels::f16_from_f32(d);
         std::memcpy(o, &dh, 2);
@@ -391,6 +392,8 @@ struct Loader::Impl {
         if (cudaSetDevice(d) != cudaSuccess || cudaStreamCreateWithFlags(&s.stream, cudaStreamNonBlocking) != cudaSuccess ||
             cudaEventCreateWithFlags(&s.ev[0], cudaEventDisableTiming) != cudaSuccess ||
             cudaEventCreateWithFlags(&s.ev[1], cudaEventDisableTiming) != cudaSuccess) {
+            if (s.ev[0] != nullptr) cudaEventDestroy(s.ev[0]);
+            if (s.stream != nullptr) cudaStreamDestroy(s.stream);
             (void) cudaGetLastError();
             return nullptr;
         }
