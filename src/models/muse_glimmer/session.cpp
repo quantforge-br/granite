@@ -1076,7 +1076,7 @@ public:
     }
     Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t p) override try {
         if (p < 0 || p > m.ctx_) return {Status::Error, "incompatible cache"};
-        if (kv.size() != 2) return {Status::Error, "incompatible cache"};
+        if (kv.size() != 2 || kv[0].format == kv[1].format) return {Status::Error, "incompatible cache"};
         bool ok = true;
         for (const core::ConversationKv& k : kv) {
             const int i = k.format - kCellFormat;
@@ -1090,7 +1090,7 @@ public:
         }
         check(cudaSetDevice(a.c->id));
         copied = 0;
-        if (!ok || kv[0].format == kv[1].format) return {Status::Error, "cache restore failed"};
+        if (!ok) return {Status::Error, "cache restore failed"};
         return {};
     } catch (const std::exception& e) {
         return {Status::Error, e.what()};
