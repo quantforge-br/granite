@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
@@ -169,6 +170,20 @@ class ConvertTest(unittest.TestCase):
         got = decode(data(fc), "e4m3").reshape(want.shape)
         self.assertLess(np.abs(got - want).max(), 0.07 * np.abs(want).max())
         self.assertLess(error, 0.03)
+
+    def test_a_block_readout_past_the_target_is_refused(self):
+        for slots, count in (([0, 3], 3), ([-1, 2], 3), ([], 3), (None, 3), ([0, 2], None)):
+            cfg = json.loads(json.dumps(CONFIG))
+            cfg["num_target_layers"], cfg["dflash_config"]["target_layer_ids"] = count, slots
+            with self.subTest(slots=slots, count=count), self.assertRaises(ValueError):
+                D.readouts(cfg)
+
+    def test_a_failed_conversion_leaves_no_file(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(ModelFile, "verify", return_value=False):
+            checkpoint(Path(tmp), np.random.default_rng(11))
+            with self.assertRaisesRegex(ValueError, "bad hash"):
+                D.convert(Path(tmp), Path(tmp) / "drafter.granite")
+            self.assertEqual(list(Path(tmp).glob("drafter*")), [])
 
     def test_causal_drafter_of_the_readouts(self):
         cfg = json.loads(json.dumps(CONFIG))

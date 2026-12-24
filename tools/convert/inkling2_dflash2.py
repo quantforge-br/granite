@@ -137,17 +137,21 @@ def convert(src, out):
         while chunk := f.read(4 * CHUNK):
             sha.update(chunk)
     tmp = out.with_suffix(".partial")
-    w = ModelWriter(str(tmp))
-    for t, off in zip(tensors.values(), w.add_parts(SECTION, parts)):
-        t["offset"] = off
-    meta = {"format": "granite", "version": 2, "arch": ARCH, "dflash2": g, "tensors": tensors,
-            "checkpoint": {"model_safetensors_sha256": sha.hexdigest(), "config_sha256": hashlib.sha256(cfg_raw).hexdigest()}}
-    w.add_bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode())
-    w.close()
-    check = ModelFile(str(tmp))
-    if not all(check.verify(key) for key in check.names()):
-        raise ValueError("bad hash after writing")
-    tmp.rename(out)
+    try:
+        w = ModelWriter(str(tmp))
+        for t, off in zip(tensors.values(), w.add_parts(SECTION, parts)):
+            t["offset"] = off
+        meta = {"format": "granite", "version": 2, "arch": ARCH, "dflash2": g, "tensors": tensors,
+                "checkpoint": {"model_safetensors_sha256": sha.hexdigest(), "config_sha256": hashlib.sha256(cfg_raw).hexdigest()}}
+        w.add_bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode())
+        w.close()
+        check = ModelFile(str(tmp))
+        if not all(check.verify(key) for key in check.names()):
+            raise ValueError("bad hash after writing")
+        tmp.rename(out)
+    except BaseException:                       # no partial file is left behind
+        tmp.unlink(missing_ok=True)
+        raise
     return len(tensors)
 
 

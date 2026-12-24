@@ -89,6 +89,8 @@ def readouts(cfg):
     d = cfg.get("dflash_config", {})
     slots, count = d.get("target_layer_ids"), cfg.get("num_target_layers")
     if d.get("tap_mode") == "block_readout":
+        if not isinstance(count, int) or not slots or not all(isinstance(s, int) and 0 <= s < count for s in slots):
+            raise ValueError(f"slots {slots} do not name the target's {count} mixers")
         return slots, count
     # `readout` counts every sublayer: a slot is the input of the mixer it names, or of the head, so the readout after
     # the mixer before it
@@ -205,18 +207,22 @@ def convert(src, out, codes="e2m3"):
         while chunk := f.read(64 << 20):
             sha.update(chunk)
     tmp = out.with_suffix(".partial")
-    w = ModelWriter(str(tmp))
-    for t, off in zip(tensors.values(), w.add_parts("dflash2", parts)):
-        t["offset"] = off
-    meta = {"format": "granite", "version": 2, "arch": ARCH, "dflash2": g, "tensors": tensors,
-            "checkpoint": {"model_safetensors_sha256": sha.hexdigest(), "config_sha256": hashlib.sha256(cfg_raw).hexdigest(),
-                           "projections": f"BF16 rounded once to {mx}"}}
-    w.add_bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode())
-    w.close()
-    check = ModelFile(str(tmp))
-    if not all(check.verify(key) for key in check.names()):
-        raise ValueError("bad hash after writing")
-    tmp.rename(out)
+    try:
+        w = ModelWriter(str(tmp))
+        for t, off in zip(tensors.values(), w.add_parts("dflash2", parts)):
+            t["offset"] = off
+        meta = {"format": "granite", "version": 2, "arch": ARCH, "dflash2": g, "tensors": tensors,
+                "checkpoint": {"model_safetensors_sha256": sha.hexdigest(), "config_sha256": hashlib.sha256(cfg_raw).hexdigest(),
+                               "projections": f"BF16 rounded once to {mx}"}}
+        w.add_bytes("meta", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode())
+        w.close()
+        check = ModelFile(str(tmp))
+        if not all(check.verify(key) for key in check.names()):
+            raise ValueError("bad hash after writing")
+        tmp.rename(out)
+    except BaseException:                       # no partial file is left behind
+        tmp.unlink(missing_ok=True)
+        raise
     return len(tensors), (total[0] / total[1]) ** 0.5 if total[1] else 0.0
 
 

@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
@@ -94,6 +95,13 @@ class ConvertTest(unittest.TestCase):
         for to, name in wide.items():
             np.testing.assert_array_equal(np.frombuffer(data("dflash2." + to), np.uint32), src[name].ravel().astype(np.uint32) << 16)
         self.assertEqual(t["dflash2.blk.0.ffn_conv.base"]["shape"], [E, 2, 2])
+
+    def test_a_failed_conversion_leaves_no_file(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(ModelFile, "verify", return_value=False):
+            checkpoint(Path(tmp))
+            with self.assertRaisesRegex(ValueError, "bad hash"):
+                D.convert(Path(tmp), Path(tmp) / "drafter.granite")
+            self.assertEqual(list(Path(tmp).glob("drafter*")), [])
 
     def refused(self, change=None, extra=None):
         cfg = copy.deepcopy(CONFIG)
