@@ -54,7 +54,6 @@ protected:
     bool grammar_dead{};   // the grammar allowed no token: the reply ends as an error
     int64_t grammar_resamples{};
     granite::program::PplGate* ppl{};
-    bool bad{};
     std::vector<int32_t> ids32{};
     Clock::time_point r0{};
     bool want_cvec{};

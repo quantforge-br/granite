@@ -159,6 +159,11 @@ Flow Request::parse() {
         return Flow::next;
     }
     n = (int64_t) ids.size();
+    // before the grammar and the quality gate look the ids up
+    if (std::any_of(ids.begin(), ids.end(), [&](int64_t t) { return t < 0 || t >= runtime_.n_vocab; })) {
+        std::printf("ERR a token id is outside the vocabulary\n");
+        return Flow::next;
+    }
 
     if (!req_grammar_text.empty() && runtime_.grammar_vocab) {
         std::string gerr;

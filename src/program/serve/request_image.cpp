@@ -39,7 +39,7 @@ Flow Request::prepare_prompt() {
     {
         const int64_t ctx = runtime_.o.max_context;
         const long long want = runtime_.admit_slot >= 0 ? runtime_.admit_max_new : (long long) max_new;   // a slot's request: its own max_new
-        if (n + want + 8 > ctx) {
+        if (want > ctx - 8 - (int64_t) n) {   // `want` is the client's: it is not added to
             granite::protocol::emit_text(granite::protocol::context_overflow_line((long long) n, want, (long long) ctx,
                                                                                 runtime_.admit_slot));
             runtime_.admit_slot = -1;
@@ -47,9 +47,6 @@ Flow Request::prepare_prompt() {
         }
     }
     if (from_text) { std::printf("PT %lld %lld\n", (long long) n, (long long) max_new); std::fflush(stdout); }
-    bad = false;
-    for (int64_t t : ids) bad = bad || t < 0 || t >= runtime_.n_vocab;
-    if (bad) { std::printf("ERR a token id is outside the vocabulary\n"); return Flow::next; }
 
     return Flow::proceed;
 }
