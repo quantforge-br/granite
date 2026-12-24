@@ -1,5 +1,6 @@
-"""Import just the 28 routed IQ3_XXS layers from Magnitude into a migrated Nano pack."""
+"""Import just the 28 routed layers of ISTA-DASLab's GSQ-RCO IQ3_S GGUF into a Nano pack, their blocks unchanged."""
 import argparse
+import array
 import hashlib
 import json
 from pathlib import Path
@@ -9,9 +10,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from gguf_reader import GGUFFile
 from model_file import ModelFile, ModelWriter
 
-IQ_SHA = "66e38e810a858b559d65dbacbfdbf3ac903f961b0a08358b1ea50725de96b31f"
+IQ_SHA = "39f1a2f2c07d827973a198e65a7ede995d5e137cf6562e0012c11c0c21276409"
 N = 512
-HALF = 4096 * 768 // 256 * 98
+BLOCKS = 4096 * 768 // 256          # of an expert's up rows, and of its down rows
+BLOCK_BYTES = {16: 66, 18: 98, 21: 110, 22: 82}         # IQ2_XXS, IQ3_XXS, IQ3_S, IQ2_S
+UP_TYPES, DOWN_TYPES = (16, 18, 21), (18, 21, 22)       # what the engine's kernels read
 MX = 4096 * 768 // 32 * 17 * 2
 
 
@@ -23,12 +26,18 @@ def read_at(f, off, size):
     return data
 
 
+def same_router(bf16, f32):
+    """The FP32 rows hold exactly the BF16 rows' values."""
+    a, b = array.array("H", bf16), array.array("H", f32)
+    return len(b) == 2 * len(a) and not any(b[::2]) and b[1::2] == a
+
+
 def convert(src, gguf, out):
     if out.exists():
         raise FileExistsError(out)
     with gguf.open("rb") as f:
         if hashlib.file_digest(f, "sha256").hexdigest() != IQ_SHA:
-            raise ValueError("unexpected Magnitude IQ3_XXS SHA256")
+            raise ValueError("unexpected GSQ-RCO IQ3_S SHA256")
     pack, iq = ModelFile(str(src)), GGUFFile(gguf)
     for key in pack.names():
         if not pack.verify(key):
@@ -44,41 +53,43 @@ def convert(src, gguf, out):
     ts = {t.name: t for t in iq.tensors}
     orig = [list(map(int, l.split())) for l in pack.read("experts.layout").decode().splitlines()
             if l and not l.startswith("#")]
-    if sorted(orig) != [[i, 39, 39, i * MX * N, MX] for i in range(29)]:
-        raise ValueError("unexpected MXFP4 layout")
-    ranges = []
+    mtp = [l for l in orig if l[0] == 28]
+    if len(orig) != 29 or len(mtp) != 1 or mtp[0][1:3] != [39, 39] or mtp[0][4] != MX:
+        raise ValueError("unexpected experts layout")
+    ranges, layout, at = [], ["# layer gu_type d_type offset blob_bytes"], 0
     with src.open("rb") as a, gguf.open("rb") as b:
-        for i, layer in zip(moe, layers):
+        for n, (i, layer) in enumerate(zip(moe, layers)):
             prefix = f"blk.{layer}."
             router = ts[prefix + "ffn_gate_inp.weight"]
             ref = meta["tensors"][f"blk.{i - 1}.moe_router"]
             size = N * 3072 * 2
-            if (router.type_id != 30 or router.shape != [3072, N] or ref["bytes"] != size or
-                    read_at(b, iq.data_start + router.offset, size) !=
-                    read_at(a, pack.section("gguf")[0] + ref["offset"], size)):
+            if (router.type_id != 0 or router.shape != [3072, N] or ref["bytes"] != size or
+                    not same_router(read_at(a, pack.section("gguf")[0] + ref["offset"], size),
+                                    read_at(b, iq.data_start + router.offset, 2 * size))):
                 raise ValueError(f"router mismatch at sublayer {i}, GGUF block {layer}")
             pair = []
-            for role, shape in [("up", [768, 4096, N]), ("down", [4096, 768, N])]:
+            for role, shape, types in [("up", [768, 4096, N], UP_TYPES), ("down", [4096, 768, N], DOWN_TYPES)]:
                 t = ts[prefix + f"ffn_{role}_exps.weight"]
-                if t.type_id != 18 or t.shape != shape or t.expected_bytes() != N * HALF:
+                if t.type_id not in types or t.shape != shape or t.expected_bytes() != N * BLOCKS * BLOCK_BYTES[t.type_id]:
                     raise ValueError(f"unexpected {t}")
-                pair.append(iq.data_start + t.offset)
+                pair.append((iq.data_start + t.offset, BLOCKS * BLOCK_BYTES[t.type_id], t.type_id))
             ranges.append(pair)
+            blob = pair[0][1] + pair[1][1]
+            layout.append(f"{n} {pair[0][2]} {pair[1][2]} {at} {blob}")
+            at += N * blob
+    layout.append(f"28 39 39 {at} {MX}")
 
     def chunks():
         with src.open("rb") as a, gguf.open("rb") as b:
-            for up, down in ranges:
+            for pair in ranges:
                 for e in range(N):
-                    yield read_at(b, up + e * HALF, HALF)
-                    yield read_at(b, down + e * HALF, HALF)
-            mtp = pack.section("experts")[0] + 28 * MX * N
+                    for off, size, _ in pair:
+                        yield read_at(b, off + e * size, size)
+            first = pack.section("experts")[0] + mtp[0][3]
             for e in range(N):
-                yield read_at(a, mtp + e * MX, MX)
+                yield read_at(a, first + e * MX, MX)
 
-    layout = ["# layer gu_type d_type offset blob_bytes"]
-    layout += [f"{i} 18 18 {i*N*2*HALF} {2*HALF}" for i in range(28)]
-    layout.append(f"28 39 39 {28*N*2*HALF} {MX}")
-    meta["routed_experts"] = {"main": "IQ3_XXS", "mtp": "MXFP4", "gguf_sha256": IQ_SHA}
+    meta["routed_experts"] = {"main": "GSQ-RCO IQ3_S", "mtp": "MXFP4", "gguf_sha256": IQ_SHA}
     tmp = out.with_suffix(".partial")
     w = ModelWriter(str(tmp))
     for key in pack.names():
