@@ -172,7 +172,7 @@ class ConvertTest(unittest.TestCase):
         self.assertLess(error, 0.03)
 
     def test_a_block_readout_past_the_target_is_refused(self):
-        for slots, count in (([0, 3], 3), ([-1, 2], 3), ([], 3), (None, 3), ([0, 2], None)):
+        for slots, count in (([0, 3], 3), ([-1, 2], 3), ([], 3), (None, 3), (1, 3), ([0, 2], None)):
             cfg = json.loads(json.dumps(CONFIG))
             cfg["num_target_layers"], cfg["dflash_config"]["target_layer_ids"] = count, slots
             with self.subTest(slots=slots, count=count), self.assertRaises(ValueError):

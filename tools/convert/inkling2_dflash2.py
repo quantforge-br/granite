@@ -137,8 +137,8 @@ def convert(src, out):
         while chunk := f.read(4 * CHUNK):
             sha.update(chunk)
     tmp = out.with_suffix(".partial")
+    w = ModelWriter(str(tmp))
     try:
-        w = ModelWriter(str(tmp))
         for t, off in zip(tensors.values(), w.add_parts(SECTION, parts)):
             t["offset"] = off
         meta = {"format": "granite", "version": 2, "arch": ARCH, "dflash2": g, "tensors": tensors,
@@ -150,6 +150,7 @@ def convert(src, out):
             raise ValueError("bad hash after writing")
         tmp.rename(out)
     except BaseException:                       # no partial file is left behind
+        w.f.close()
         tmp.unlink(missing_ok=True)
         raise
     return len(tensors)

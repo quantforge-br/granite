@@ -89,7 +89,7 @@ def readouts(cfg):
     d = cfg.get("dflash_config", {})
     slots, count = d.get("target_layer_ids"), cfg.get("num_target_layers")
     if d.get("tap_mode") == "block_readout":
-        if not isinstance(count, int) or not slots or not all(isinstance(s, int) and 0 <= s < count for s in slots):
+        if not isinstance(count, int) or not isinstance(slots, list) or not slots or not all(isinstance(s, int) and 0 <= s < count for s in slots):
             raise ValueError(f"slots {slots} do not name the target's {count} mixers")
         return slots, count
     # `readout` counts every sublayer: a slot is the input of the mixer it names, or of the head, so the readout after
@@ -207,8 +207,8 @@ def convert(src, out, codes="e2m3"):
         while chunk := f.read(64 << 20):
             sha.update(chunk)
     tmp = out.with_suffix(".partial")
+    w = ModelWriter(str(tmp))
     try:
-        w = ModelWriter(str(tmp))
         for t, off in zip(tensors.values(), w.add_parts("dflash2", parts)):
             t["offset"] = off
         meta = {"format": "granite", "version": 2, "arch": ARCH, "dflash2": g, "tensors": tensors,
@@ -221,6 +221,7 @@ def convert(src, out, codes="e2m3"):
             raise ValueError("bad hash after writing")
         tmp.rename(out)
     except BaseException:                       # no partial file is left behind
+        w.f.close()
         tmp.unlink(missing_ok=True)
         raise
     return len(tensors), (total[0] / total[1]) ** 0.5 if total[1] else 0.0
