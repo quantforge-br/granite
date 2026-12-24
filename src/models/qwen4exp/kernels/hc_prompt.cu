@@ -2,9 +2,9 @@
 // encode stage a block per item, then the down product, lo's E4M3 rounding and the up product with the gates and the
 // streams' mean in its epilogue.
 //
-// The products are GEMMs on m16n8k16 f16 tensor cores over E4M3 bytes staged in shared memory: ldmatrix hands a thread
-// four bytes of a row, the even bytes become the f16 pair of logical k {2q, 2q + 1} and the odd bytes the pair of
-// {2q + 8, 2q + 9}, the same way for both operands, so every product pairs the right two codes.
+// The products are GEMMs on m16n8k16 f16 tensor cores. A thread holds four E4M3 bytes of a row: the even ones become the f16
+// pair of logical k {2q, 2q + 1} and the odd ones the pair of {2q + 8, 2q + 9}, the same way for both operands, so every
+// product pairs the right two codes.
 #include "granite/models/qwen4exp/kernels/hc_prompt.hpp"
 
 #include "hc_read.cuh"
@@ -82,43 +82,47 @@ __global__ void __launch_bounds__(kThreads, 1) hc_prompt_encode_kernel(const HcR
 // ---- down: lo[t][r] = silu(sd[r] / 4 * sum_p scale[t][p] * (codes[t] . down[r]) over segment p) ------------------------
 
 constexpr int kDnBT = 64;                 // rows a block
-constexpr int kDnBR = 32;                 // rank rows a block
+constexpr int kDnBR = 64;                 // rank rows a block
+constexpr int kDnMI = 2;                  // a warp's tile: 16 kDnMI rows by 8 kDnNJ rank rows
+constexpr int kDnNJ = 4;
 constexpr int kDnKC = 128;                // bytes of K a stage
-constexpr int kDnStages = 3;
+constexpr int kDnStages = 2;              // one under the products, one on its way
 constexpr int kDnStride = kDnKC + 16;     // shared row stride: ldmatrix's eight rows in distinct banks
 constexpr int kDnChunks = kD / kDnKC;     // stages over K
 constexpr int kDnPerSeg = kSeg / kDnKC;   // stages a segment
+constexpr int kDnWarpsR = kDnBR / (8 * kDnNJ);
+constexpr int kDnThreads = 32 * (kDnBT / (16 * kDnMI)) * kDnWarpsR;
 static_assert(kD % kDnKC == 0 && kSeg % kDnKC == 0 && kDnKC % 32 == 0, "the down product's K tiling");
-static_assert(kLr % kDnBR == 0, "the down product's rank tiling");
+static_assert(kLr % kDnBR == 0 && kDnBT % (16 * kDnMI) == 0 && kDnBR % (8 * kDnNJ) == 0 && kDnNJ % 2 == 0, "the down product's tiles");
 
-__global__ void __launch_bounds__(128) hc_prompt_down_kernel(const uint8_t* __restrict__ codes,
-                                                             const float* __restrict__ seg_scale,
-                                                             const uint8_t* __restrict__ w,
-                                                             const uint16_t* __restrict__ w_scales,
-                                                             float* __restrict__ lo, int T) {
+__global__ void __launch_bounds__(kDnThreads) hc_prompt_down_kernel(const uint8_t* __restrict__ codes,
+                                                                    const float* __restrict__ seg_scale,
+                                                                    const uint8_t* __restrict__ w,
+                                                                    const uint16_t* __restrict__ w_scales,
+                                                                    float* __restrict__ lo, int T) {
     __shared__ __align__(16) uint8_t sA[kDnStages][kDnBT * kDnStride];
     __shared__ __align__(16) uint8_t sB[kDnStages][kDnBR * kDnStride];
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, q = lane & 3;
     const int t0 = blockIdx.y * kDnBT, r0 = blockIdx.x * kDnBR;
-    const int wm = warp >> 1, wn = warp & 1;   // the warp's rows t0 + 32 wm .., rank rows r0 + 16 wn ..
+    const int tw = t0 + 16 * kDnMI * (warp / kDnWarpsR), rw = 8 * kDnNJ * (warp % kDnWarpsR);   // the warp's first row, rank row
     const auto load = [&](int stage, int kc) {
         constexpr int per_row = kDnKC / 16;
-        for (int i = tid; i < kDnBT * per_row; i += 128) {
+        for (int i = tid; i < kDnBT * per_row; i += kDnThreads) {
             const int row = i / per_row, c = i % per_row, t = t0 + row;
             uint8_t* dst = &sA[stage][row * kDnStride + 16 * c];
             if (t < T) cp_async16(dst, codes + (size_t) t * kD + (size_t) kc * kDnKC + 16 * c);
             else *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
         }
-        for (int i = tid; i < kDnBR * per_row; i += 128) {
+        for (int i = tid; i < kDnBR * per_row; i += kDnThreads) {
             const int row = i / per_row, c = i % per_row;
             cp_async16(&sB[stage][row * kDnStride + 16 * c], w + (size_t) (r0 + row) * kD + (size_t) kc * kDnKC + 16 * c);
         }
     };
-    float acc[2][2][4], tot[2][2][4];
+    float acc[kDnMI][kDnNJ][4], tot[kDnMI][kDnNJ][4];
 #pragma unroll
-    for (int i = 0; i < 2; ++i)
+    for (int i = 0; i < kDnMI; ++i)
 #pragma unroll
-        for (int j = 0; j < 2; ++j)
+        for (int j = 0; j < kDnNJ; ++j)
 #pragma unroll
             for (int e = 0; e < 4; ++e) acc[i][j][e] = tot[i][j][e] = 0.f;
 #pragma unroll
@@ -131,62 +135,66 @@ __global__ void __launch_bounds__(128) hc_prompt_down_kernel(const uint8_t* __re
         __syncthreads();
         if (kc + kDnStages - 1 < kDnChunks) load((kc + kDnStages - 1) % kDnStages, kc + kDnStages - 1);
         cp_async_commit();
-        const uint8_t* A = sA[kc % kDnStages];
-        const uint8_t* B = sB[kc % kDnStages];
+        const uint8_t* A = sA[kc % kDnStages] + (tw - t0) * kDnStride;
+        const uint8_t* B = sB[kc % kDnStages] + rw * kDnStride;
 #pragma unroll
         for (int kk = 0; kk < kDnKC; kk += 32) {
-            uint32_t a[2][4], b[4];
+            // a tile's rank rows are converted once for all its rows
+            uint32_t even[kDnNJ][2], odd[kDnNJ][2];
 #pragma unroll
-            for (int mi = 0; mi < 2; ++mi)
-                ldmatrix_x4(a[mi], A + (32 * wm + 16 * mi + (lane & 15)) * kDnStride + kk + 16 * (lane >> 4));
-            ldmatrix_x4(b, B + (16 * wn + (lane & 7) + 8 * (lane >> 4)) * kDnStride + kk + 16 * ((lane >> 3) & 1));
+            for (int h = 0; h < kDnNJ / 2; ++h) {
+                uint32_t b[4];
+                ldmatrix_x4(b, B + (16 * h + (lane & 7) + 8 * (lane >> 4)) * kDnStride + kk + 16 * ((lane >> 3) & 1));
 #pragma unroll
-            for (int st = 0; st < 2; ++st)
+                for (int i = 0; i < 4; ++i) {
+                    even[2 * h + (i >> 1)][i & 1] = e4m3_even(b[i]);
+                    odd[2 * h + (i >> 1)][i & 1] = e4m3_odd(b[i]);
+                }
+            }
 #pragma unroll
-                for (int mi = 0; mi < 2; ++mi)
+            for (int mi = 0; mi < kDnMI; ++mi) {
+                uint32_t a[4];
+                ldmatrix_x4(a, A + (16 * mi + (lane & 15)) * kDnStride + kk + 16 * (lane >> 4));
 #pragma unroll
-                    for (int nj = 0; nj < 2; ++nj) {
-                        const uint32_t x0 = a[mi][2 * st], x8 = a[mi][2 * st + 1], y = b[2 * nj + st];
-                        mma16816(acc[mi][nj], e4m3_even(x0), e4m3_even(x8), e4m3_odd(x0), e4m3_odd(x8), e4m3_even(y),
-                                 e4m3_odd(y));
-                    }
+                for (int st = 0; st < 2; ++st) {
+                    const uint32_t x0 = a[2 * st], x8 = a[2 * st + 1];
+#pragma unroll
+                    for (int nj = 0; nj < kDnNJ; ++nj)
+                        mma16816(acc[mi][nj], e4m3_even(x0), e4m3_even(x8), e4m3_odd(x0), e4m3_odd(x8), even[nj][st], odd[nj][st]);
+                }
+            }
         }
         if ((kc + 1) % kDnPerSeg == 0) {   // a segment is complete: its partials times their row's scale
             const int p = kc / kDnPerSeg;
 #pragma unroll
-            for (int mi = 0; mi < 2; ++mi) {
-                const int ta = t0 + 32 * wm + 16 * mi + g, tb = ta + 8;
+            for (int mi = 0; mi < kDnMI; ++mi) {
+                const int ta = tw + 16 * mi + g, tb = ta + 8;
                 const float sa = ta < T ? seg_scale[(size_t) ta * kSegs + p] * kProdScale : 0.f;
                 const float sb = tb < T ? seg_scale[(size_t) tb * kSegs + p] * kProdScale : 0.f;
 #pragma unroll
-                for (int nj = 0; nj < 2; ++nj) {
-                    tot[mi][nj][0] = fmaf(acc[mi][nj][0], sa, tot[mi][nj][0]);
-                    tot[mi][nj][1] = fmaf(acc[mi][nj][1], sa, tot[mi][nj][1]);
-                    tot[mi][nj][2] = fmaf(acc[mi][nj][2], sb, tot[mi][nj][2]);
-                    tot[mi][nj][3] = fmaf(acc[mi][nj][3], sb, tot[mi][nj][3]);
+                for (int nj = 0; nj < kDnNJ; ++nj)
 #pragma unroll
-                    for (int e = 0; e < 4; ++e) acc[mi][nj][e] = 0.f;
-                }
+                    for (int e = 0; e < 4; ++e) {
+                        tot[mi][nj][e] = fmaf(acc[mi][nj][e], e < 2 ? sa : sb, tot[mi][nj][e]);
+                        acc[mi][nj][e] = 0.f;
+                    }
             }
         }
     }
 #pragma unroll
-    for (int mi = 0; mi < 2; ++mi)
+    for (int nj = 0; nj < kDnNJ; ++nj) {
+        const int r = r0 + rw + 8 * nj + 2 * q;
+        const float s0 = granite::kernels::f32_from_bf16(w_scales[r]), s1 = granite::kernels::f32_from_bf16(w_scales[r + 1]);
 #pragma unroll
-        for (int nj = 0; nj < 2; ++nj) {
-            const int r = r0 + 16 * wn + 8 * nj + 2 * q;
-            const float s0 = granite::kernels::f32_from_bf16(w_scales[r]);
-            const float s1 = granite::kernels::f32_from_bf16(w_scales[r + 1]);
+        for (int mi = 0; mi < kDnMI; ++mi)
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
-                const int t = t0 + 32 * wm + 16 * mi + g + 8 * h;
-                if (t < T) {
-                    const float2 v = make_float2(hc_silu(tot[mi][nj][2 * h] * s0 * .25f),
-                                                 hc_silu(tot[mi][nj][2 * h + 1] * s1 * .25f));
-                    *reinterpret_cast<float2*>(lo + (size_t) t * kLr + r) = v;
-                }
+                const int t = tw + 16 * mi + g + 8 * h;
+                if (t < T)
+                    *reinterpret_cast<float2*>(lo + (size_t) t * kLr + r) = make_float2(hc_silu(tot[mi][nj][2 * h] * s0 * .25f),
+                                                                                       hc_silu(tot[mi][nj][2 * h + 1] * s1 * .25f));
             }
-        }
+    }
 }
 
 // ---- lo to E4M3 (one scale a row) and the injections (the 16 segment partials in order) --------------------------------
@@ -224,106 +232,128 @@ __global__ void __launch_bounds__(256) hc_prompt_lo_kernel(const float* __restri
 
 // ---- up: mixed[t][d] = mean_s xn[t][s][d] * sigmoid(su[s][d] * ls[t] * (lo_codes[t] . up[s][d])) ---------------------
 
+// The weights go from the L2 straight into registers; only lo's codes, as f16, sit in shared memory, which every warp reads.
 constexpr int kUpBT = 64;                 // rows a block
-constexpr int kUpBD = 16;                 // features a block, of every stream (warp w takes stream w)
-constexpr int kUpSmem = (kUpBT + kS * kUpBD) * kLr;
-static_assert(kS == 4 && kH % kUpBD == 0 && kLr == 256, "the up product's tiling");
-static_assert(sizeof(float) * kUpBT * kS * (kUpBD + 1) <= kUpSmem, "the gated values fit in the codes' bytes");
+constexpr int kUpBD = 64;                 // features a block, 16 a warp, a stream after the other
+constexpr int kUpThreads = 2 * kUpBD;
+constexpr int kUpMI = kUpBT / 16;         // a warp's tile: 16 kUpMI rows by 8 kUpNJ features
+constexpr int kUpNJ = 2;
+constexpr int kUpSteps = kLr / 64;        // 64 bytes of K a step
+static_assert(kS == 4 && kH % kUpBD == 0 && kUpThreads % 32 == 0 && kUpBD / 16 == kUpThreads / 32, "the up product's tiling");
 
-/// Byte offset of 16-byte chunk c of row `row` in a tile of 256-byte rows: the chunk index XOR the row's low three bits,
-/// so ldmatrix's eight rows of one chunk fall in distinct banks.
-__device__ __forceinline__ int up_at(int row, int c) { return row * kLr + 16 * (c ^ (row & 7)); }
+/// Byte offset of 16-byte piece p of a row's 512 bytes: the piece XOR the row's low three bits, so ldmatrix's eight rows of
+/// one piece fall in distinct banks.
+__device__ __forceinline__ int up_at(int row, int p) { return row * 2 * kLr + 16 * (p ^ (row & 7)); }
+__device__ __forceinline__ uint4 ld_shared_weights(const void* p) {   // read by every row block: they may stay in L1
+    uint4 v;
+    asm volatile("ld.global.nc.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(p));
+    return v;
+}
+/// Four neighbouring threads hold a 16-byte piece each: every one gets its own word of the four, in piece order, which puts
+/// the K values of one product together as ldmatrix would (the FP32 sums depend on which 16 share a product).
+__device__ __forceinline__ void transpose4(uint4& v, int lane) {
+    const bool o1 = lane & 1, o2 = lane & 2;
+    const uint32_t r0 = __shfl_sync(0xffffffffu, o1 ? v.x : v.y, lane ^ 1), r1 = __shfl_sync(0xffffffffu, o1 ? v.z : v.w, lane ^ 1);
+    const uint32_t t0 = o1 ? r0 : v.x, t1 = o1 ? v.y : r0, t2 = o1 ? r1 : v.z, t3 = o1 ? v.w : r1;
+    const uint32_t s0 = __shfl_sync(0xffffffffu, o2 ? t0 : t2, lane ^ 2), s1 = __shfl_sync(0xffffffffu, o2 ? t1 : t3, lane ^ 2);
+    v = make_uint4(o2 ? s0 : t0, o2 ? s1 : t1, o2 ? t2 : s0, o2 ? t3 : s1);
+}
 
-__global__ void __launch_bounds__(128, 3) hc_prompt_up_kernel(const uint8_t* __restrict__ lo_codes, const float* __restrict__ ls,
-                                                           const uint8_t* __restrict__ up, const uint16_t* __restrict__ up_scales,
-                                                           const uint16_t* __restrict__ xn, float* __restrict__ mixed, int T) {
-    // the codes, then (once every warp's products are done) the gated values in the same bytes
-    __shared__ __align__(16) uint8_t smem[kUpSmem];
-    uint8_t* sA = smem;
-    uint8_t* sB = smem + kUpBT * kLr;
-    auto sG = reinterpret_cast<float (*)[kS][kUpBD + 1]>(smem);
-    const int tid = threadIdx.x, lane = tid & 31, s = tid >> 5, g = lane >> 2, q = lane & 3;
-    const int t0 = blockIdx.y * kUpBT, d0 = blockIdx.x * kUpBD;
-    // K in two halves, each its own group: the second half's bytes arrive under the first half's products
-    constexpr int half_chunks = kLr / 32;
-#pragma unroll
-    for (int k = 0; k < 2; ++k) {
-        for (int i = tid; i < kUpBT * half_chunks; i += 128) {
-            const int row = i / half_chunks, c = k * half_chunks + i % half_chunks, t = t0 + row;
-            uint8_t* dst = sA + up_at(row, c);
-            if (t < T) cp_async16(dst, lo_codes + (size_t) t * kLr + 16 * c);
-            else *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
-        }
-        for (int i = tid; i < kS * kUpBD * half_chunks; i += 128) {
-            const int row = i / half_chunks, c = k * half_chunks + i % half_chunks, ss = row / kUpBD, f = row % kUpBD;
-            cp_async16(sB + up_at(row, c), up + ((size_t) ss * kH + d0 + f) * kLr + 16 * c);
-        }
-        cp_async_commit();
+__global__ void __launch_bounds__(kUpThreads, 3) hc_prompt_up_kernel(const uint8_t* __restrict__ lo_codes, const float* __restrict__ ls,
+                                                                     const uint8_t* __restrict__ up, const uint16_t* __restrict__ up_scales,
+                                                                     const uint16_t* __restrict__ xn, float* __restrict__ mixed, int T) {
+    __shared__ __align__(16) uint8_t sA[kUpBT * 2 * kLr];   // lo as f16: a 16-byte chunk's even pairs, then its odd pairs
+    const int tid = threadIdx.x, lane = tid & 31, g = lane >> 2, q = lane & 3;
+    const int t0 = blockIdx.y * kUpBT, d0 = blockIdx.x * kUpBD + 16 * (tid >> 5);
+    for (int i = tid; i < kUpBT * kLr / 16; i += kUpThreads) {
+        const int row = i / (kLr / 16), c = i % (kLr / 16), t = t0 + row;
+        const uint4 v = t < T ? *reinterpret_cast<const uint4*>(lo_codes + (size_t) t * kLr + 16 * c) : make_uint4(0u, 0u, 0u, 0u);
+        *reinterpret_cast<uint4*>(sA + up_at(row, 2 * c)) = make_uint4(e4m3_even(v.x), e4m3_even(v.y), e4m3_even(v.z), e4m3_even(v.w));
+        *reinterpret_cast<uint4*>(sA + up_at(row, 2 * c + 1)) = make_uint4(e4m3_odd(v.x), e4m3_odd(v.y), e4m3_odd(v.z), e4m3_odd(v.w));
     }
-    float acc[4][2][4];
+    const auto row_of = [&](int mi, int h) { return t0 + 16 * mi + g + 8 * h; };   // e 0, 1 of a product's four sums: h 0; 2, 3: h 1
+    float sum[kUpMI][kUpNJ][4], l[kUpMI][2];
 #pragma unroll
-    for (int i = 0; i < 4; ++i)
+    for (int mi = 0; mi < kUpMI; ++mi)
 #pragma unroll
-        for (int j = 0; j < 2; ++j)
+        for (int h = 0; h < 2; ++h) {
+            l[mi][h] = row_of(mi, h) < T ? ls[row_of(mi, h)] : 0.f;
 #pragma unroll
-            for (int e = 0; e < 4; ++e) acc[i][j][e] = 0.f;
-    const int brow = s * kUpBD + (lane & 7) + 8 * (lane >> 4);
-#pragma unroll
-    for (int k = 0; k < 2; ++k) {
-        if (k == 0) cp_async_wait<1>();
-        else cp_async_wait<0>();
-        __syncthreads();
-#pragma unroll
-        for (int kk = k * kLr / 2; kk < (k + 1) * kLr / 2; kk += 32) {
-            uint32_t b[4];
-            ldmatrix_x4(b, sB + up_at(brow, kk / 16 + ((lane >> 3) & 1)));
-#pragma unroll
-            for (int mi = 0; mi < 4; ++mi) {
-                uint32_t a[4];
-                ldmatrix_x4(a, sA + up_at(16 * mi + (lane & 15), kk / 16 + (lane >> 4)));
-#pragma unroll
-                for (int st = 0; st < 2; ++st)
-#pragma unroll
-                    for (int nj = 0; nj < 2; ++nj) {
-                        const uint32_t x0 = a[2 * st], x8 = a[2 * st + 1], y = b[2 * nj + st];
-                        mma16816(acc[mi][nj], e4m3_even(x0), e4m3_even(x8), e4m3_odd(x0), e4m3_odd(x8), e4m3_even(y),
-                                 e4m3_odd(y));
-                    }
-            }
+            for (int nj = 0; nj < kUpNJ; ++nj) sum[mi][nj][2 * h] = sum[mi][nj][2 * h + 1] = 0.f;
         }
-    }
-    __syncthreads();   // every warp is done with the codes
-    // c0, c1: row 16 mi + g, features 8 nj + 2q, + 1; c2, c3: row + 8
+    __syncthreads();
+#pragma unroll 1
+    for (int s = 0; s < kS; ++s) {
+        uint4 w[kUpNJ][kUpSteps];
+        uint32_t su[kUpNJ], xb[kUpMI][kUpNJ][2];
 #pragma unroll
-    for (int nj = 0; nj < 2; ++nj) {
-        const int f = 8 * nj + 2 * q;
-        const size_t n = (size_t) s * kH + d0 + f;
-        const float su0 = granite::kernels::f32_from_bf16(up_scales[n]);
-        const float su1 = granite::kernels::f32_from_bf16(up_scales[n + 1]);
+        for (int nj = 0; nj < kUpNJ; ++nj) {
+            const size_t n = (size_t) s * kH + d0 + 8 * nj;
+            su[nj] = *reinterpret_cast<const uint32_t*>(up_scales + n + 2 * q);
 #pragma unroll
-        for (int mi = 0; mi < 4; ++mi)
+            for (int m = 0; m < kUpSteps; ++m) w[nj][m] = ld_shared_weights(up + (n + g) * kLr + 64 * m + 16 * q);
+        }
 #pragma unroll
-            for (int h = 0; h < 2; ++h) {
-                const int tl = 16 * mi + g + 8 * h, t = t0 + tl;
-                if (t < T) {
-                    const float l = ls[t];
-                    const uint32_t xb = *reinterpret_cast<const uint32_t*>(xn + (size_t) t * kD + n);
-                    const float x0 = granite::kernels::f32_from_bf16((uint16_t) (xb & 0xFFFFu));
-                    const float x1 = granite::kernels::f32_from_bf16((uint16_t) (xb >> 16));
-                    sG[tl][s][f] = hc_sigmoid(acc[mi][nj][2 * h] * l * su0) * x0;
-                    sG[tl][s][f + 1] = hc_sigmoid(acc[mi][nj][2 * h + 1] * l * su1) * x1;
+        for (int nj = 0; nj < kUpNJ; ++nj)
+#pragma unroll
+            for (int m = 0; m < kUpSteps; ++m) transpose4(w[nj][m], lane);
+        float acc[kUpMI][kUpNJ][4];
+#pragma unroll
+        for (int mi = 0; mi < kUpMI; ++mi)
+#pragma unroll
+            for (int nj = 0; nj < kUpNJ; ++nj)
+#pragma unroll
+                for (int e = 0; e < 4; ++e) acc[mi][nj][e] = 0.f;
+#pragma unroll
+        for (int m = 0; m < kUpSteps; ++m)
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                uint32_t even[kUpNJ], odd[kUpNJ];
+#pragma unroll
+                for (int nj = 0; nj < kUpNJ; ++nj) {
+                    even[nj] = e4m3_even(word(w[nj][m], j));
+                    odd[nj] = e4m3_odd(word(w[nj][m], j));
+                }
+#pragma unroll
+                for (int mi = 0; mi < kUpMI; ++mi) {
+                    uint32_t a[4];
+                    ldmatrix_x4(a, sA + up_at(16 * mi + (lane & 15), 8 * m + 2 * j + (lane >> 4)));
+#pragma unroll
+                    for (int nj = 0; nj < kUpNJ; ++nj) mma16816(acc[mi][nj], a[0], a[1], a[2], a[3], even[nj], odd[nj]);
                 }
             }
-    }
-    __syncthreads();
-    for (int i = tid; i < kUpBT * kUpBD; i += 128) {
-        const int tl = i / kUpBD, f = i % kUpBD, t = t0 + tl;
-        if (t >= T) continue;
-        float a = 0.f;
+        // xn after the products: its loads would wait behind the weights'
 #pragma unroll
-        for (int ss = 0; ss < kS; ++ss) a += sG[tl][ss][f];
-        mixed[(size_t) t * kH + d0 + f] = a * .25f;
+        for (int nj = 0; nj < kUpNJ; ++nj)
+#pragma unroll
+            for (int mi = 0; mi < kUpMI; ++mi)
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const int t = row_of(mi, h);
+                    xb[mi][nj][h] = t < T ? *reinterpret_cast<const uint32_t*>(xn + (size_t) t * kD + (size_t) s * kH + d0 + 8 * nj + 2 * q) : 0u;
+                }
+#pragma unroll
+        for (int nj = 0; nj < kUpNJ; ++nj)
+#pragma unroll
+            for (int mi = 0; mi < kUpMI; ++mi)
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const auto half_of = [e](uint32_t v) { return granite::kernels::f32_from_bf16((uint16_t) (e & 1 ? v >> 16 : v)); };
+                    const float gate = hc_sigmoid(acc[mi][nj][e] * l[mi][e >> 1] * half_of(su[nj]));
+                    sum[mi][nj][e] = __fadd_rn(sum[mi][nj][e], __fmul_rn(gate, half_of(xb[mi][nj][e >> 1])));
+                }
     }
+#pragma unroll
+    for (int mi = 0; mi < kUpMI; ++mi)
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const int t = row_of(mi, h);
+            if (t >= T) continue;
+#pragma unroll
+            for (int nj = 0; nj < kUpNJ; ++nj)
+                *reinterpret_cast<float2*>(mixed + (size_t) t * kH + d0 + 8 * nj + 2 * q) =
+                    make_float2(sum[mi][nj][2 * h] * .25f, sum[mi][nj][2 * h + 1] * .25f);
+        }
 }
 
 bool aligned(const void* p, size_t n) { return (reinterpret_cast<uintptr_t>(p) % n) == 0; }
@@ -361,12 +391,12 @@ void hc_prompt_read(const HcPromptArgs& a, void* stream) {
     e.w_inject = a.w_inject;
     e.eps = a.eps;
     hc_prompt_encode_kernel<<<2 * a.T, kThreads, 0, s>>>(e, ps.sc);
-    hc_prompt_down_kernel<<<dim3(kLr / kDnBR, (a.T + kDnBT - 1) / kDnBT), 128, 0, s>>>(ps.sc.codes, ps.sc.seg_scale, a.down_codes,
-                                                                                       a.down_scales, ps.sc.lo, a.T);
+    hc_prompt_down_kernel<<<dim3(kLr / kDnBR, (a.T + kDnBT - 1) / kDnBT), kDnThreads, 0, s>>>(
+        ps.sc.codes, ps.sc.seg_scale, a.down_codes, a.down_scales, ps.sc.lo, a.T);
     hc_prompt_lo_kernel<<<(a.T + 3) / 4, 256, 0, s>>>(ps.sc.lo, ps.sc.inj, ps.lo_codes, ps.ls, a.w_inject ? a.inject_out : nullptr,
                                                       a.T);
-    hc_prompt_up_kernel<<<dim3(kH / kUpBD, (a.T + kUpBT - 1) / kUpBT), 128, 0, s>>>(ps.lo_codes, ps.ls, a.up_codes, a.up_scales,
-                                                                                   ps.sc.xn, a.mixed, a.T);
+    hc_prompt_up_kernel<<<dim3(kH / kUpBD, (a.T + kUpBT - 1) / kUpBT), kUpThreads, 0, s>>>(ps.lo_codes, ps.ls, a.up_codes,
+                                                                                          a.up_scales, ps.sc.xn, a.mixed, a.T);
     if (cudaError_t err = cudaGetLastError(); err != cudaSuccess)
         throw std::runtime_error(std::string("qwen4exp hc_prompt_read: ") + cudaGetErrorString(err));
 }
