@@ -72,12 +72,13 @@ class Base(unittest.TestCase):
 
 
 class ContinuingEngine(MockEngine):
-    """Writes one reply over several passes: each pass goes on where its prompt ends. Records the prompts, the
-    caps and the sampling."""
+    """Writes one reply over several passes: each pass goes on where its prompt ends, or after the reply's own `close`
+    once the server has closed the thinking. Records the prompts, the caps and the sampling."""
 
-    def __init__(self, tok, reply):
+    def __init__(self, tok, reply, close="[/THINK]"):
         super().__init__(tok, "x", max_context=8192)
-        self.reply = tok.encode(reply + EOS, parse_special=True)
+        self.reply = tok.encode(reply, parse_special=True)
+        self.close = tok.encode(close, parse_special=True)
         self.prompts, self.caps, self.samplings, self.first = [], [], [], None
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None, session=None):
@@ -87,8 +88,11 @@ class ContinuingEngine(MockEngine):
         if self.first is None:
             self.first = len(ids)
         held = list(ids[self.first:])
-        close = self.tok.encode("[/THINK]", parse_special=True)[0]
-        rest = self.reply[len(held):] if self.reply[:len(held)] == held else self.reply[self.reply.index(close) + 1:]
+        at = len(held)
+        if self.reply[:at] != held:
+            size = len(self.close)
+            at = next(i for i in range(len(self.reply)) if self.reply[i:i + size] == self.close) + size
+        rest = self.reply[at:]
         for t in rest[:max_new]:
             if cancel.is_set():
                 return
@@ -102,7 +106,7 @@ class ThinkingBudget(Base):
 
     def serve_reply(self, reply):
         tok = Tok()
-        self.engine = ContinuingEngine(tok, reply)
+        self.engine = ContinuingEngine(tok, reply + EOS)
         dialect = Mistral5()
         svc = Service(self.engine, tok, dialect.template(""), model_name="m5", dialect=dialect)
         self.httpd = serve(svc, port=0)

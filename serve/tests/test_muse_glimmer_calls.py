@@ -7,8 +7,10 @@ import unittest
 import urllib.error
 import urllib.request
 
+from serve.engine.process import REPLY_AT_KEY
 from serve.handler import serve
 from serve.models.muse_glimmer import CALLS_END, EOM, EOT, INVOKE_END, MESSAGE, OPENER, PARAM, PARAM_END, START, MuseGlimmer
+from serve.tests.test_mistral5_calls import ContinuingEngine
 from serve.tests.test_muse_glimmer_dialect import COMMENTARY, NEXT, SELF, USER, call, service
 
 TOOLS = [{"type": "function", "function": {"name": "get_weather", "description": "weather", "parameters": {
@@ -37,7 +39,7 @@ class Base(unittest.TestCase):
         self.addCleanup(self.httpd.shutdown)
 
     def post(self, body, stream=False, path="/v1/chat/completions"):
-        req = urllib.request.Request(self.base + path, data=json.dumps({"model": "muse", "max_tokens": 400, **body}).encode(),
+        req = urllib.request.Request(self.base + path, data=json.dumps({"model": "muse", "max_tokens": 4000, **body}).encode(),
                                      headers={"Content-Type": "application/json", "anthropic-version": "2023-06-01"})
         with urllib.request.urlopen(req, timeout=20) as r:
             raw = r.read().decode()
@@ -181,6 +183,44 @@ class ToolChoice(Base):
             self.serve(ANSWER)
             self.post({"messages": self.MSG, "tools": TOOLS, "tool_choice": choice})
             self.assertEqual('{"name": "get_weather"' in self.prompts()[0], offered, choice)
+
+
+class ThinkingBudget(Base):
+    """The model opens its thinking itself: the budget still caps the engine's passes, so no pass writes past it and the
+    next one extends what the engine holds."""
+    LONG = "Let me think step by step about the weather. " * 4
+
+    def serve_reply(self, reply):
+        self.serve()
+        self.svc.engine = self.engine = ContinuingEngine(self.tok, reply + EOT, close=NEXT)
+
+    def test_the_budget_caps_the_pass_that_opens_the_thinking(self):
+        self.serve_reply(SELF + self.LONG + NEXT + USER + "It is 4.")
+        got = self.whole({"messages": self.MSG, "reasoning_budget_tokens": 40})
+        # of the opening only its last token counts as a thought: a second pass writes what the first left of the budget
+        self.assertEqual(got, (self.LONG[:39], "It is 4.", [], "stop"))
+        written = self.tok.encode(SELF + self.LONG[:39], parse_special=True)
+        self.assertEqual(self.engine.caps[:2], [40, len(written) - 40])
+        first, second, third = self.engine.prompts
+        self.assertEqual(second, first + written[:40])
+        self.assertEqual(third, first + written + self.tok.encode(NEXT, parse_special=True))
+        self.assertEqual([s.get(REPLY_AT_KEY) for s in self.engine.samplings], [None, len(first), None])
+
+    def test_a_reply_without_thinking_goes_on_after_the_capped_pass(self):
+        answer = "It is 4, as two and two make four in every base above four. " * 2
+        self.serve_reply(USER + answer)
+        got = self.whole({"messages": self.MSG, "reasoning_budget_tokens": 40})
+        self.assertEqual(got, ("", answer, [], "stop"))
+        self.assertEqual(self.engine.caps[0], 40)
+        self.assertEqual(len(self.engine.prompts), 2)               # the capped pass, then the rest in one
+
+    def test_json_over_the_budget_goes_on_under_its_grammar(self):
+        answer = json.dumps({"items": [{"city": "Paris", "days": n} for n in range(20)]})
+        self.serve_reply(answer)
+        form = {"type": "json_schema", "json_schema": {"name": "x", "schema": {"type": "object"}}}
+        got = self.whole({"messages": self.MSG, "reasoning_budget_tokens": 40, "response_format": form})
+        self.assertEqual(got[1], answer)
+        self.assertEqual([s.get(REPLY_AT_KEY) for s in self.engine.samplings], [None, len(self.engine.prompts[0])])
 
 
 class Thinking(Base):

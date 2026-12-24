@@ -217,6 +217,10 @@ The template names four reasoning efforts, `low`, `medium`, `high` and `xhigh`, 
 reasoning off. `none` and `minimal` are served as `low`, `max` as `xhigh`. The release's sampling is temperature 1,
 top-p 0.95 and top-k 64.
 
+A thinking budget caps the engine's pass, so the reply goes on from the rows the session holds. After any other cut (a
+stop string, a client that leaves) the next request can read the reply again as a prompt. Rows read that way differ from
+decode rows in their last bits, so the text after such a cut can vary at temperature 0.
+
 ## Residual refusal edit
 
 Granite can apply the residual edit published with

@@ -9,7 +9,7 @@ class Dialect:
     name = ""
     stop_texts: tuple[str, ...] = ()        # texts that end the model's turn
     reasoning_close = ""                    # closes thinking the model left open, or that reached its budget or repeats one token
-    reply_opening = ""                      # the control token a thinking reply starts with, where the model writes it itself
+    reply_opening = ""                      # what a thinking reply starts with, where the model writes it itself
     # how a next prompt goes on after a reply: the token that ends it and the one that opens a user turn, then (or
     # neither) the token of a call and the one that opens its result
     next_turn: tuple[str, ...] = ()
