@@ -80,8 +80,8 @@ struct Scan {
         ws();
         const size_t b = i;
         v = 0;
-        while (i < s.size() && s[i] >= '0' && s[i] <= '9') v = v * 10 + (s[i++] - '0');
-        return i > b;
+        while (i < s.size() && s[i] >= '0' && s[i] <= '9' && i - b < 18) v = v * 10 + (s[i++] - '0');   // 18 digits fit
+        return i > b && (i == s.size() || s[i] < '0' || s[i] > '9');
     }
 };
 

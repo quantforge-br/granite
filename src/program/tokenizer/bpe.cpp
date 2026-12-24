@@ -15,6 +15,7 @@ namespace granite::program {
 
 namespace {
 
+constexpr int64_t kMaxVocab = 1 << 24;       // past any model's vocabulary: an id there is a broken file
 constexpr size_t kMemoMaxEntries = 200000;   // pieces remembered
 constexpr size_t kMemoMaxPiece = 64;         // longer pieces are merged each time
 constexpr size_t kKeepBytes = 4096;          // a span between literals this long keeps its tokens for the next text
@@ -105,6 +106,7 @@ bool Tokenizer::load(std::string_view vocab_json, std::string_view merges_txt, s
             do {
                 int64_t id = 0;
                 if (!sc.str(key) || !sc.eat(':') || !sc.integer(id)) { err = "vocab.json: bad entry"; return false; }
+                if (id < 0 || id >= kMaxVocab) { err = "vocab.json: token id " + std::to_string(id) + " is out of range"; return false; }
                 entries.emplace_back(key, id);
                 max_id = std::max(max_id, id);
             } while (sc.eat(','));
