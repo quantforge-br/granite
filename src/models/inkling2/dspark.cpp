@@ -240,6 +240,8 @@ model::Result DsparkWeights::finish(const void* head_q8, const void* emb, bool e
         for (int k = 0; k < kDsTargets; ++k) al[j * kDsTargets + k] = (float) (std::exp((double) raw[j * kDsTargets + k] - m) / z);
     }
     cudaMemcpyAsync(alpha, al, sizeof(al), cudaMemcpyHostToDevice, s);
+    void* tmp = nullptr;
+    model::Result r;
     try {
         dspark_split_rnn(rnn_w, w_sp, w_h, w_f, s);
         dspark_fold(head, n_vocab, out_w, out_b, fold, fold_b, s);
@@ -249,8 +251,8 @@ model::Result DsparkWeights::finish(const void* head_q8, const void* emb, bool e
         // the block's products rounded from their Q8_0 to NVFP4 planes in place (the planes are shorter), through a copy of
         // each: the drafts' precision only, every draft is verified exactly; about half the bytes a block reads
         const uint64_t ff = (uint64_t) geo.n_ff;
-        void* tmp = nullptr;
-        if (cudaMalloc(&tmp, q8_bytes(ff, kE)) != cudaSuccess) throw std::runtime_error("out of device memory rounding its products");
+        const uint64_t most = std::max({ff, (uint64_t) kQ, (uint64_t) kKV});   // each is most x kE or kE x most
+        if (cudaMalloc(&tmp, q8_bytes(most, kE)) != cudaSuccess) throw std::runtime_error("out of device memory rounding its products");
         for (DsparkLayer& L : layer) {
             const struct { void* w; uint64_t rows, K; } m[kFp4Mats] = {
                 {L.wq, kQ, kE}, {L.wk, kKV, kE}, {L.wv, kKV, kE}, {L.wo, kE, kQ}, {L.gate, ff, kE}, {L.up, ff, kE}, {L.down, kE, ff}};
@@ -259,13 +261,13 @@ model::Result DsparkWeights::finish(const void* head_q8, const void* emb, bool e
                 bk::nvfp4p::from_q8(tmp, (int64_t) m[i].rows, (int64_t) m[i].K, m[i].w, L.fp4_scale + i, s);
             }
         }
-        const cudaError_t e = cudaStreamSynchronize(s);
-        cudaFree(tmp);
-        if (e != cudaSuccess) throw std::runtime_error("rounding its products failed");
     } catch (const std::exception& e) {
-        return {model::Status::Error, std::string("inkling2: the drafter: ") + e.what()};
+        r = {model::Status::Error, std::string("inkling2: the drafter: ") + e.what()};
     }
-    if (cudaStreamSynchronize(s) != cudaSuccess) return {model::Status::Error, "inkling2: the drafter's folds failed"};
+    const cudaError_t e = cudaStreamSynchronize(s);
+    cudaFree(tmp);
+    if (!r.ok()) return r;
+    if (e != cudaSuccess) return {model::Status::Error, "inkling2: the drafter's folds or its products' rounding failed"};
     // the projection as loaded is no longer read: its split columns are
     allocs_.erase(std::find(allocs_.begin(), allocs_.end(), (void*) rnn_w));
     cudaFree(rnn_w);

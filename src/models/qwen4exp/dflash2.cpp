@@ -260,8 +260,8 @@ model::Result Dflash2Weights::finish(const DraftHead& h, const void* emb, void* 
     // the block's products rounded from their Q8_0 to NVFP4 planes in place (the planes are shorter), through a copy of
     // each: the drafts' precision only, every draft is verified exactly
     void* tmp = nullptr;
-    const uint64_t most = std::max({q8_bytes((uint64_t) m.ff, (uint64_t) m.N), q8_bytes((uint64_t) m.AQ, (uint64_t) m.N),
-                                    q8_bytes((uint64_t) m.N, (uint64_t) m.AQ)});
+    const uint64_t rows = (uint64_t) std::max<int64_t>({m.ff, m.AQ, m.KV, 4 * m.G, m.rank});   // each is rows x N or N x rows
+    const uint64_t most = std::max(q8_bytes(rows, (uint64_t) m.N), q8_bytes((uint64_t) m.N, rows));
     if (cudaMalloc(&tmp, most) != cudaSuccess) {
         cudaGetLastError();
         return {model::Status::Error, "qwen4exp: the drafter: out of device memory rounding its products"};
