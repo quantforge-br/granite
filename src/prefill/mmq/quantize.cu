@@ -3,7 +3,10 @@
 // llama.cpp commit 3cf03257f219afbe7334045ff7c6a06ac68c627d (https://github.com/ggml-org/llama.cpp),
 // ggml/src/ggml-cuda/quantize.cu.  Copyright (c) 2023-2026 The ggml authors.  MIT licence: see THIRD_PARTY_LICENSES.
 #include "quantize.cuh"
+#include "granite/kernels/q8_1_finite.hpp"
 #include <cstdint>
+
+using granite::kernels::q8_1_finite;
 
 // One thread quantizes 4 consecutive floats; the 8 threads of a 32-value block share one scale (and, for DS4, the
 // sum of its rounded values times the scale); for D2S6 the 16 threads of 64 values share one scale, and each 16 values
@@ -78,14 +81,14 @@ static __global__ void quantize_mmq_q8_1(
 
     if (ds_layout == MMQ_Q8_1_DS_LAYOUT_D2S6) {
         if (iqs % 16 == 0 && iqs < 96) {
-            y[ib].d2s6[2 + iqs/16] = sum;
+            y[ib].d2s6[2 + iqs/16] = q8_1_finite(sum);
             if (iqs % 64 == 0) {
-                y[ib].d2s6[iqs/64] = d;
+                y[ib].d2s6[iqs/64] = q8_1_finite(d);
             }
         }
     } else if (iqs % 32 == 0) {
         if (ds_layout == MMQ_Q8_1_DS_LAYOUT_DS4) {
-            y[ib].ds4[iqs/32] = make_half2(d, sum);
+            y[ib].ds4[iqs/32] = make_half2(q8_1_finite(d), q8_1_finite(sum));
         } else {
             y[ib].d4[iqs/32]  = d;
         }
