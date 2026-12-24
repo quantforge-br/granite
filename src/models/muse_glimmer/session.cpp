@@ -64,7 +64,7 @@ const std::vector<bool> kStageWaits{false, false, false, false, false, false, fa
 constexpr int kStamps = 2048, kDecodeEvery = 200, kChunkEvery = 16;
 // A long prompt's rows cross the stages in pieces, the second card's stage a piece ahead of the first's; a prompt
 // shorter than kStagesFrom rows is sooner read in tensor parallel than through a pipeline it barely fills.
-constexpr int kPiece = 512, kStagesFrom = 3 * kPiece;
+constexpr int kStagesFrom = 3 * kPiece;
 // The rows of a piece whose MLP of its last layer the second card's stage runs; the first card's runs the other rows',
 // which leaves both stages the same work: the second card has that layer's attention besides.
 constexpr int seam_rows(int n) { return n * 5 / 8 & ~7; }
@@ -96,11 +96,20 @@ struct Lane {
     BasinStage stage;            // what a prompt's segments of them go through
 };
 
+// A second stream of a card in a prompt's stage: the other card's share of a projection runs on it beside the card's
+// own, so the last blocks of one share's launch leave no processor idle. Its lane is the card's but for the stream and
+// the rows the two would both write, which are the card's own buffers past a piece's.
+struct Twin {
+    Lane lane;
+    cudaEvent_t fork = nullptr, join = nullptr;   // the input of both shares is there; the other share's part is
+};
+
 class Session final : public model::ModelSession {
     MuseModel& m;
     const Geometry& g;
     Lane lanes[2];
     Lane& a;   // the first card's: the logits and the draws
+    Twin twins[2];
     cudaStream_t st;
     core::PairWords words;
     const int E, nh, qd, hf, V;
@@ -271,32 +280,51 @@ class Session final : public model::ModelSession {
     }
 
     // ---- a long prompt: pieces of its rows through two stages of the layers, a card each ---------------------------------
-    // Layer k whole on one card, its MLP over the first `rows` of the piece's: both cards' shares of each projection one
-    // after the other, each over the head's own keys and values, and the sum of their parts as the two cards hold it in
-    // tensor parallel.
+    // The lane of the other card's share, from here to rejoin(). --profile runs the shares one after the other, on one
+    // stream, whose stamps say what each stage took.
+    Lane& beside(Lane& l) {
+        if (clock) return l;
+        Twin& t = twins[l.c->index];
+        check(cudaEventRecord(t.fork, l.st));
+        check(cudaStreamWaitEvent(t.lane.st, t.fork));
+        return t.lane;
+    }
+    void rejoin(Lane& l) {
+        if (clock) return;
+        Twin& t = twins[l.c->index];
+        check(cudaEventRecord(t.join, t.lane.st));
+        check(cudaStreamWaitEvent(l.st, t.join));
+    }
+    // Layer k whole on one card, its MLP over the first `rows` of the piece's: both cards' shares of each projection side
+    // by side, each over the head's own keys and values, and the sum of their parts as the two cards hold it in tensor
+    // parallel.
     void whole_layer(Lane& l, int k, int n, int64_t pos, int rows) {
         const LayerWeights& w = l.c->layers[(size_t) k];
         const LayerWeights& o = l.c->whole[(size_t) (k - l.c->first)];
+        Lane& b = beside(l);
         if (w.sliding) {
             const WindowCache r = ring(l, w.state), r2 = ring2(l, w.state);
             if (m.keys_only(k)) {
                 keys(l, w, &r, nullptr, n, pos);
-                return keys(l, o, &r2, nullptr, n, pos);
+                keys(b, o, &r2, nullptr, n, pos);
+                return rejoin(l);
             }
             attend(l, w, &r, nullptr, n, pos, l.upd);
-            attend(l, o, &r2, nullptr, n, pos, l.recv[0]);
+            attend(b, o, &r2, nullptr, n, pos, l.recv[0]);
         } else {
             const CellCache c = cells(l, w.state), c2 = cells2(l, w.state);
             if (m.keys_only(k)) {
                 keys(l, w, nullptr, &c, n, pos);
-                return keys(l, o, nullptr, &c2, n, pos);
+                keys(b, o, nullptr, &c2, n, pos);
+                return rejoin(l);
             }
             // the other head's first segment crosses the link while the card runs its own head
             far_ahead = l.far2 && basin_prompt_ahead(l.stage, c2.cells, pos);
             attend(l, w, nullptr, &c, n, pos, l.upd);
-            attend(l, o, nullptr, &c2, n, pos, l.recv[0]);
+            attend(b, o, nullptr, &c2, n, pos, l.recv[0]);
             far_ahead = false;
         }
+        rejoin(l);
         residual_input(l.h, l.upd, w.attn_post_norm, g.post_eps, w.ffn_norm, g.rms_eps, n, E, l.act_e, l.st,
                        w.ffn_in.map, w.edit_attn, w.edit_attn_s, l.recv[0]);
         mark(l, kNorm);
@@ -306,8 +334,10 @@ class Session final : public model::ModelSession {
     void whole_mlp(Lane& l, int k, const LayerWeights& o, float* h, int n) {
         if (n <= 0) return;
         const LayerWeights& w = l.c->layers[(size_t) k];
+        Lane& b = beside(l);
         hidden(l, w, n, l.upd);
-        hidden(l, o, n, l.recv[0]);
+        hidden(b, o, n, l.recv[0]);
+        rejoin(l);
         residual_input(h, l.upd, w.ffn_post_norm, g.post_eps, next_norm(l, k), g.rms_eps, n, E, l.act_e, l.st,
                        next_map(l, k), w.edit_mlp, w.edit_mlp_s, l.recv[0]);
         mark(l, kNorm);
@@ -732,6 +762,18 @@ public:
             l.lists = static_cast<int32_t*>(
                 c.alloc((size_t) kRows * (size_t) (c.index ? bk::sampler_part_lists(V - V / 2) : row_lists) * bk::kSamplerNarrowMax * 8));
             l.logits = static_cast<float*>(c.alloc((size_t) kRows * (size_t) (c.index ? V / 2 : V) * 4));
+            Twin& t = twins[c.index];
+            t.lane = l;
+            t.lane.proj += (size_t) kPiece * (2 * qd + 2 * kHeadDim);
+            t.lane.q += (size_t) kPiece * qd;
+            t.lane.att += (size_t) kPiece * qd;
+            t.lane.gu += (size_t) kPiece * 2 * hf;
+            auto piece = [&](int64_t K) { return Input::at(g.gguf, c.alloc(Input::bytes(g.gguf, kPiece, K)), kPiece, K); };
+            t.lane.act_o = piece(qd);
+            t.lane.act_d = piece(hf);
+            t.lane.part = static_cast<float*>(c.alloc(attn_scratch_floats() * 4));
+            check(cudaStreamCreateWithFlags(&t.lane.st, cudaStreamNonBlocking));
+            for (cudaEvent_t* e : {&t.fork, &t.join}) check(cudaEventCreateWithFlags(e, cudaEventDisableTiming));
         });
         logits = a.logits;
         auto floats = [&](size_t count) { return static_cast<float*>(a.c->alloc(count * 4)); };
@@ -751,9 +793,14 @@ public:
         for (Lane& l : lanes) {
             if (cudaSetDevice(l.c->id) != cudaSuccess) continue;
             cudaStreamSynchronize(l.st);
+            Twin& t = twins[l.c->index];
+            if (t.lane.st) cudaStreamSynchronize(t.lane.st);
             for (void* e : {l.stage.landed[0], l.stage.landed[1], l.stage.spent[0], l.stage.spent[1]})
                 if (e) cudaEventDestroy(static_cast<cudaEvent_t>(e));
             if (l.stage.copies) cudaStreamDestroy(static_cast<cudaStream_t>(l.stage.copies));
+            for (cudaEvent_t e : {t.fork, t.join})
+                if (e) cudaEventDestroy(e);
+            if (t.lane.st && t.lane.st != l.st) cudaStreamDestroy(t.lane.st);
         }
         for (void* p : history_ram) cudaFreeHost(p);
     }
