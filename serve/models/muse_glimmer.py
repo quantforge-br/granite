@@ -289,6 +289,7 @@ class MuseGlimmer(Dialect):
     stop_texts = (EOT, END)
     reasoning_close = EOM + OPENER      # ends the reasoning and opens the message that follows it
     reply_opening = " to=self" + MESSAGE
+    thinks_in_reply = True
     call_newlines = 0
     minimal_effort = True               # minimal is the template's low, not thinking off
     image_pad = PATCH

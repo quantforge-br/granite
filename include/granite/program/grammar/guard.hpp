@@ -26,6 +26,9 @@ struct PackVocab {
     int32_t think_close = -1;   ///< the token that closes it (a reply of blocks: that ends any block), or -1
     int32_t block_header = -1;  ///< a reply of blocks: the token that opens a block, else -1
     int32_t answer_open = -1;   ///< a reply of blocks: the tag of the answer block, or -1
+    int32_t message = -1;       ///< a reply of messages: the token that opens a message, else -1
+    int32_t body = -1;          ///< a reply of messages: the token between a message's recipient and its text, else -1
+    ReplyForm form;             ///< the form the tokens were read by
 };
 
 /// `vocab_json` is tokenizer/vocab.json ({"token text": id}, byte-level BPE spelling), `types_json` is
@@ -57,7 +60,8 @@ public:
     /// open thinking block there defers the grammar until the block is closed. False with `err` on an unusable grammar.
     /// A request whose grammar is null (tool_choice "none") leaves the guard off. With a reply of blocks and a grammar
     /// from the first answer token, the reply's thinking blocks pass (unless the request says "think": false) and the
-    /// grammar holds the answer block.
+    /// grammar holds the answer block. The same goes for a model that opens its thinking itself and for a reply of
+    /// messages.
     bool begin(const std::string& grammar_json, const int64_t* prompt, size_t n_prompt, std::string& err);
     bool on() const { return on_; }
 
@@ -82,9 +86,12 @@ private:
     void mask_bias(const std::vector<float>& user_bias, bool use_cache, std::vector<float>& bias);
     std::string describe() const;
 
-    // a reply of blocks, outside a thinking block: where it is before (and after) the answer
-    enum class Phase { answer, between, opened, done };   // in the answer; a block may open; after a header; answered
+    // a reply of blocks or messages, outside its thinking: where it is before (and after) the answer
+    // in the answer; a block may open; after a header; answered; in a message's name and recipient; in a note
+    enum class Phase { answer, between, opened, done, lead, note };
     bool is_end(int32_t token) const;   // a token that ends the reply (not the block end)
+    bool feed_lead(int32_t token);      // a reply of messages, before the answer
+    int lead_of(const std::string& text, bool whole) const;   // the lead allowed now that `text` starts or is, or -1
 
     PackVocab pv_;
     GrammarState st_;
@@ -92,7 +99,14 @@ private:
     bool on_ = false;
     bool thinking_ = false;
     bool blocks_ = false;        // this request's reply is read as blocks
-    bool allow_think_ = true;    // a reply of blocks may think
+    bool allow_think_ = true;    // a reply of blocks or messages may think
+    bool may_open_ = false;      // the model may open its thinking here: nothing of the answer is written
+    bool messages_ = false;      // this request's reply is read as messages
+    enum { lead_think, lead_answer, lead_note, lead_calls };   // leads_: these, then a lead a tool
+    std::vector<std::string> leads_;   // the names and recipients a message may have
+    std::string lead_;           // Phase::lead: the text since the message opened
+    std::shared_ptr<const Grammar> calls_;   // the grammar of a message to a tool
+    bool only_calls_ = false;    // a note or a call is written: the messages left are calls
     Phase phase_ = Phase::answer;
     int64_t windows_ = 0, misses_ = 0, fallbacks_ = 0, ns_ = 0;
 };

@@ -1,6 +1,7 @@
 // src/program/grammar/schema.cpp - see schema.hpp. The JSON-schema conversion is a port of llama.cpp's
 // json-schema-to-grammar (schema_convert.cpp, json_schema.cpp); this file adds the tool-call and request grammars.
 #include "granite/program/grammar/schema.hpp"
+#include "granite/program/grammar/reply_form.hpp"
 
 #include <algorithm>
 #include <map>
@@ -459,8 +460,18 @@ RequestGrammar grammar_from_request(const std::string& grammar_json, std::string
                 return out;
             }
             ToolGrammarOptions opt;
-            opt.answer_schema = schema;
+            const bool messages = !reply_form().body.empty();
+            if (!messages) opt.answer_schema = schema;
             gbnf = tool_call_gbnf(tools->dump(), opt, err);
+            if (messages && !gbnf.empty()) {
+                out.calls = Grammar::parse(gbnf, err);
+                gbnf = json_schema_to_gbnf(schema, err);
+            }
+            for (const JsonValue& t : tools->items) {
+                const JsonValue* f = t.is(Type::Object) && t.get("function") ? t.get("function") : &t;
+                const JsonValue* nm = f->is(Type::Object) ? f->get("name") : nullptr;
+                if (nm && nm->is(Type::String)) out.tools.push_back(nm->s);
+            }
         } else {
             gbnf = json_schema_to_gbnf(schema, err);
         }

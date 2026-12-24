@@ -42,7 +42,7 @@ public:
         program::grammar::ReplyForm f;
         f.think_open = "[THINK]";
         f.think_close = "[/THINK]";
-
+        f.opens = true;
         return f;
     }
     PreTokenizer pretokenizer() const override {

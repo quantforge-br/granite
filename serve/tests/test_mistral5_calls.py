@@ -5,6 +5,7 @@ import json
 import unittest
 import urllib.request
 
+from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY
 from serve.engine.mock import MockEngine
 from serve.engine.process import AHEAD_KEY, OPENING_KEY, REPLY_AT_KEY, ProcessEngine
 from serve.handler import serve
@@ -226,8 +227,14 @@ class Opening(Base):
 
     def test_a_reply_that_cannot_think_names_none(self):
         self.assertIsNone(self.opening(chat_template_kwargs={"enable_thinking": False}))
-        self.assertIsNone(self.opening(response_format={"type": "json_schema", "json_schema": {
-            "name": "a", "strict": True, "schema": {"type": "object", "properties": {}}}}))
+
+    def test_json_thinks_first_unless_the_request_says_no(self):
+        """The grammar takes the thinking the model opens itself, and hears of a request that has it off."""
+        form = {"type": "json_schema", "json_schema": {"name": "a", "strict": True, "schema": {"type": "object"}}}
+        self.assertEqual(self.opening(response_format=form), self.tok.encode("[THINK]", parse_special=True)[0])
+        self.assertNotIn("think", self.engine.requests[-1][1][GRAMMAR_KEY])
+        self.assertIsNone(self.opening(response_format=form, chat_template_kwargs={"enable_thinking": False}))
+        self.assertIs(self.engine.requests[-1][1][GRAMMAR_KEY]["think"], False)
 
     def test_gen_line(self):
         self.assertEqual(ProcessEngine.opening_key({OPENING_KEY: 34}), " opening=34")

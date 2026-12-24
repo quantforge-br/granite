@@ -46,6 +46,44 @@ static PackVocab load_blocks() {
     return pv;
 }
 
+// the default vocabulary under a form whose model opens its thinking itself
+static PackVocab load_opens() {
+    ReplyForm f;
+    f.opens = true;
+    set_reply_form(f);
+    PackVocab pv;
+    std::string err;
+    CHECK(vocab_from_pack(kVocab, kTypes, 14, {8}, pv, err));
+    set_reply_form(ReplyForm());
+    return pv;
+}
+
+// a reply of messages: ids 0 { 1 } 2 "a" 3 : 4 1 5 <|start|> 6 <|message|> 7 <|eom|> 8 <|eot|> 9 " to" 10 "=self"
+// 11 "=user" 12 "=f" 13 assistant 14 hello 15 "=note" 16 the opening of a call of f, 17 its end
+static const char* kMessageVocab =
+    "{\"{\": 0, \"}\": 1, \"\\\"a\\\"\": 2, \":\": 3, \"1\": 4, \"<|start|>\": 5, \"<|message|>\": 6, \"<|eom|>\": 7, "
+    "\"<|eot|>\": 8, \"\xC4\xA0to\": 9, \"=self\": 10, \"=user\": 11, \"=f\": 12, \"assistant\": 13, \"hello\": 14, \"=note\": 15, "
+    "\"<tool_call>\xC4\x8A<function=f>\xC4\x8A\": 16, \"</function>\xC4\x8A</tool_call>\": 17}";
+static const char* kMessageTypes = "[1, 1, 1, 1, 1, 3, 3, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1]";
+
+static PackVocab load_messages() {
+    ReplyForm f;
+    f.header = "<|start|>";
+    f.name = "assistant";
+    f.think_open = " to=self";
+    f.think_close = "<|eom|>";
+    f.answer_open = " to=user";
+    f.note_open = " to=note";
+    f.call_to = " to=";
+    f.body = "<|message|>";
+    set_reply_form(f);
+    PackVocab pv;
+    std::string err;
+    CHECK(vocab_from_pack(kMessageVocab, kMessageTypes, 18, {8}, pv, err));
+    set_reply_form(ReplyForm());
+    return pv;
+}
+
 static PackVocab load() {
     PackVocab pv;
     std::string err;
@@ -221,6 +259,132 @@ int main() {
         CHECK(g.scan(think, 2, 0) == 1);
         const int32_t answer[] = {7, 0, 1, 8, 9};
         CHECK(g.scan(answer, 5, 0) == -1);
+    }
+    {   // a model that opens its thinking: one block may come first, and its tokens are no text of the answer
+        const PackVocab ov = load_opens();
+        Guard g(ov);
+        CHECK(g.begin(jo, nullptr, 0, err));
+        const int32_t think[] = {6, 12, 12, 7, 0};
+        CHECK(g.scan(think, 5, 0) == -1);
+        const int32_t inside[] = {6};
+        CHECK(g.scan(inside, 1, 0) == 0);
+        Draws d{{2}, {}, {}};
+        int32_t tok = -1;
+        CHECK(g.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn && tok == 2);
+        CHECK(std::isinf(d.masks[0][6]) && std::isinf(d.masks[0][7]));
+        const int32_t rest[] = {3, 4, 1, 8};
+        CHECK(g.scan(rest, 4, 0) == -1);
+        // the answer at once, and what the first mask has
+        Guard h(ov);
+        CHECK(h.begin(jo, nullptr, 0, err));
+        const int32_t text[] = {12};
+        CHECK(h.scan(text, 1, 0) == 0);
+        Draws d2{{0}, {}, {}};
+        CHECK(h.redraw({}, d2.draw(), d2.read(), tok) == Redraw::drawn && tok == 0);
+        CHECK(d2.masks[0][6] == 0.0f && std::isinf(d2.masks[0][7]) && std::isinf(d2.masks[0][12]));
+        // thinking off, and a thinking the server closed at the prompt's end: the answer only
+        const int32_t open[] = {6};
+        Guard off(ov);
+        CHECK(off.begin(R"({"kind":"json_object","think":false})", nullptr, 0, err));
+        CHECK(off.scan(open, 1, 0) == 0);
+        Guard closed(ov);
+        const int64_t prompt[] = {12, 6, 12, 7};
+        CHECK(closed.begin(jo, prompt, 4, err));
+        CHECK(closed.scan(open, 1, 0) == 0);
+        // tools: thinking passes as before, a think token inside a call does not
+        Guard t(ov);
+        CHECK(t.begin(kTools, nullptr, 0, err));
+        const int32_t free_text[] = {6, 12, 7, 12, 11};
+        CHECK(t.scan(free_text, 5, 0) == -1);
+        CHECK(t.scan(open, 1, 0) == 0);
+        // without `opens` a think token at the answer's start is refused
+        Guard plain(pv);
+        CHECK(plain.begin(jo, nullptr, 0, err));
+        CHECK(plain.scan(open, 1, 0) == 0);
+    }
+    {   // a reply of messages: the thinking to self passes, the grammar holds the message to the user
+        const PackVocab mv = load_messages();
+        CHECK(mv.message == 5 && mv.body == 6 && mv.think_close == 7 && mv.block_header == -1 && mv.think_open == -1);
+        const int64_t prompt[] = {5, 14, 6, 14, 8, 5, 13};   // a user's message, then the reply's opening
+        const auto start = [&](const std::string& what) {
+            Guard g(mv);
+            CHECK(g.begin(what, prompt, 7, err) && g.on());
+            return g;
+        };
+        const int32_t reply[] = {9, 10, 6, 14, 14, 7, 5, 13, 9, 11, 6, 0, 2, 3, 4, 1, 8};
+        Guard g = start(jo);
+        CHECK(g.scan(reply, 17, 0) == -1);
+        Guard no_end = start(jo);          // the next message opened without the end of the thinking
+        const int32_t skipped[] = {9, 10, 6, 14, 5, 13, 9, 11, 6, 0, 1, 8};
+        CHECK(no_end.scan(skipped, 12, 0) == -1);
+        Guard early = start(jo);           // the object is open: neither the turn's nor the message's end
+        const int32_t cut[] = {9, 11, 6, 0, 8};
+        CHECK(early.scan(cut, 5, 0) == 4);
+        const int32_t eom[] = {7};
+        CHECK(early.scan(eom, 1, 0) == 0);
+        // the value without a recipient is refused, and the mask holds the recipients' first text
+        Guard bare = start(jo);
+        const int32_t value[] = {0};
+        CHECK(bare.scan(value, 1, 0) == 0);
+        Draws d{{9}, {}, {}};
+        int32_t tok = -1;
+        CHECK(bare.redraw({}, d.draw(), d.read(), tok) == Redraw::drawn && tok == 9);
+        CHECK(std::isinf(d.masks[0][0]) && std::isinf(d.masks[0][10]) && std::isinf(d.masks[0][6]) && std::isinf(d.masks[0][8]));
+        const int32_t tool[] = {12};
+        CHECK(bare.scan(tool, 1, 0) == 0);     // no tool in this request
+        Draws d2{{11}, {}, {}};
+        CHECK(bare.redraw({}, d2.draw(), d2.read(), tok) == Redraw::drawn && tok == 11);
+        CHECK(d2.masks[0][10] == 0.0f && std::isinf(d2.masks[0][12]) && std::isinf(d2.masks[0][6]));
+        const int32_t more[] = {14};
+        CHECK(bare.scan(more, 1, 0) == 0);     // the recipient is complete: only its message
+        Draws d3{{6}, {}, {}};
+        CHECK(bare.redraw({}, d3.draw(), d3.read(), tok) == Redraw::drawn && tok == 6);
+        CHECK(std::isinf(d3.masks[0][14]));
+        // between two messages only an opener
+        Guard mid = start(jo);
+        const int32_t after[] = {9, 10, 6, 7, 9};
+        CHECK(mid.scan(after, 5, 0) == 4);
+        Draws d4{{5}, {}, {}};
+        CHECK(mid.redraw({}, d4.draw(), d4.read(), tok) == Redraw::drawn && tok == 5);
+        CHECK(std::isinf(d4.masks[0][9]));
+        // thinking off: the answer's recipient only
+        Guard off = start(R"({"kind":"json_object","think":false})");
+        CHECK(off.scan(reply, 2, 0) == 1);
+        // a JSON answer with tools: the user gets the value alone, a tool its calls, and after a note or a call only calls
+        ReplyForm form = mv.form;
+        set_reply_form(form);
+        const std::string tools = R"({"kind":"json_object","tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{}}}}]})";
+        Guard value_only = start(tools), noted = start(tools), called = start(tools);
+        set_reply_form(ReplyForm());
+        const int32_t to_user[] = {9, 11, 6, 16};
+        CHECK(value_only.scan(to_user, 4, 0) == 3);
+        const int32_t object[] = {0, 1, 7};
+        CHECK(value_only.scan(object, 3, 0) == 2);        // no message after the answer
+        const int32_t note[] = {9, 15, 6, 14, 14, 8};
+        CHECK(noted.scan(note, 6, 0) == 5);               // the turn does not end in a note
+        Draws d5{{7}, {}, {}};
+        CHECK(noted.redraw({}, d5.draw(), d5.read(), tok) == Redraw::drawn && tok == 7);
+        CHECK(std::isinf(d5.masks[0][8]) && d5.masks[0][14] == 0.0f);
+        const int32_t to_user_after[] = {5, 13, 9, 11};
+        CHECK(noted.scan(to_user_after, 4, 0) == 3);
+        Draws d6{{12}, {}, {}};
+        CHECK(noted.redraw({}, d6.draw(), d6.read(), tok) == Redraw::drawn && tok == 12);
+        const int32_t calls[] = {6, 16, 17, 7, 5, 13, 9, 12, 6, 16, 17, 8};
+        CHECK(noted.scan(calls, 12, 0) == -1);
+        const int32_t not_a_call[] = {9, 12, 6, 0};
+        CHECK(called.scan(not_a_call, 4, 0) == 3);
+        const int32_t note_without_tools[] = {9, 15};
+        Guard alone = start(jo);
+        CHECK(alone.scan(note_without_tools, 2, 0) == 1);
+        // a pass that goes on inside the answer, its first tokens in the prompt
+        Guard inside(mv);
+        const int64_t open[] = {5, 13, 9, 11, 6};
+        CHECK(inside.begin(jo, open, 5, err));
+        const int32_t rest[] = {0, 1, 8};
+        CHECK(inside.scan(rest, 3, 0) == -1);
+        // tool calls stay lazy: free text of any recipient passes
+        Guard lazy = start(kTools);
+        CHECK(lazy.scan(reply, 11, 0) == -1);
     }
     {   // tool_choice none: no grammar, the guard stays off
         Guard g(pv);

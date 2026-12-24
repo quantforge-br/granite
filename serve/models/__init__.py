@@ -24,7 +24,7 @@ class Dialect:
     vision_layers_key = ""                  # a meta key that says the pack carries that encoder's own weights (no vision/mmproj)
     effort_turn = ""                        # a trailing turn that states the reasoning effort ("{}" for its text)
     marked_controls: tuple[str, ...] = ()   # control tokens the reply parser reads by id, as the Detokenizer's marks
-    thinks_in_blocks = False                # its thinking is a block of its reply: the grammar is told when it is off
+    thinks_in_reply = False                 # it opens its thinking itself: the grammar is told when it is off
     minimal_effort = False                  # the template has a `minimal` level (else minimal is thinking off)
     # what the model's template does with a conversation, as llama.cpp's /props `chat_template_caps` names it
     caps = {"supports_tool_calls": False, "supports_parallel_tool_calls": False, "supports_reasoning_effort": False,

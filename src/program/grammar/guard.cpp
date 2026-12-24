@@ -56,9 +56,10 @@ bool vocab_from_pack(std::string_view vocab_json, std::string_view types_json, s
         }
     }
     std::vector<std::string> bytes(n_vocab);
-    out.think_open = out.think_close = out.block_header = out.answer_open = -1;
-    const ReplyForm& form = reply_form();
-    const bool blocks = !form.header.empty();
+    out.think_open = out.think_close = out.block_header = out.answer_open = out.message = out.body = -1;
+    out.form = reply_form();
+    const ReplyForm& form = out.form;
+    const bool messages = !form.body.empty(), blocks = !form.header.empty() && !messages;
     const auto& to_byte = char_to_byte();
     Scan sc{vocab_json};
     if (!sc.eat('{')) { err = "vocab.json: not an object"; return false; }
@@ -76,7 +77,12 @@ bool vocab_from_pack(std::string_view vocab_json, std::string_view types_json, s
                 else if (key == form.think_close) out.think_close = (int32_t) id;
                 else if (key == form.answer_open) out.answer_open = (int32_t) id;
             }
-            if (!blocks && (ty == 3 || ty == 4)) {   // packs differ in what they call these two
+            if (messages && (ty == 3 || ty == 4)) {
+                if (key == form.header) out.message = (int32_t) id;
+                else if (key == form.think_close) out.think_close = (int32_t) id;
+                else if (key == form.body) out.body = (int32_t) id;
+            }
+            if (!blocks && !messages && (ty == 3 || ty == 4)) {   // packs differ in what they call these two
                 if (key == form.think_open) out.think_open = (int32_t) id;
                 else if (key == form.think_close) out.think_close = (int32_t) id;
             }
@@ -97,6 +103,8 @@ bool vocab_from_pack(std::string_view vocab_json, std::string_view types_json, s
     std::vector<int32_t> ends = end_ids;
     if (blocks && (out.block_header < 0 || out.think_close < 0))   // not this vocabulary's form: no thinking known
         out.think_open = out.think_close = out.block_header = out.answer_open = -1;
+    if (messages && (out.message < 0 || out.think_close < 0 || out.body < 0))
+        out.think_close = out.message = out.body = -1;
     if (out.block_header >= 0 && std::find(ends.begin(), ends.end(), out.think_close) == ends.end())
         ends.push_back(out.think_close);   // the answer block's end: allowed where the grammar can end
     out.vocab = std::make_shared<const Vocab>(std::move(bytes), std::move(ends));
@@ -115,6 +123,27 @@ bool Guard::begin(const std::string& grammar_json, const int64_t* prompt, size_t
     blocks_ = pv_.block_header >= 0 && !rg.triggers.lazy();
     allow_think_ = rg.think;
     phase_ = blocks_ ? Phase::between : Phase::answer;
+    // not again right after a thinking the server closed
+    may_open_ = pv_.form.opens && allow_think_ && !rg.triggers.lazy() && !(n_prompt > 0 && prompt[n_prompt - 1] == pv_.think_close);
+    messages_ = pv_.body >= 0 && !rg.triggers.lazy();
+    if (messages_) {
+        const ReplyForm& f = pv_.form;
+        leads_ = {f.name + f.think_open, f.name + f.answer_open, f.name + f.note_open};
+        for (const std::string& tool : rg.tools) leads_.push_back(f.name + f.call_to + tool);
+        calls_ = rg.calls;
+        only_calls_ = false;
+        thinking_ = false;
+        lead_.clear();
+        // after a message's opening the prompt holds its name; inside a message's text the answer goes on
+        for (size_t i = n_prompt; i-- > 0 && prompt[i] != pv_.body;) {
+            if (prompt[i] != pv_.message) continue;
+            phase_ = Phase::lead;
+            for (size_t j = i + 1; j < n_prompt; ++j) lead_ += pv_.vocab->bytes((int32_t) prompt[j]);
+            break;
+        }
+        on_ = true;
+        return true;
+    }
     // generation starts inside a thinking block when the prompt's last think tag opens one (a reply of blocks: after
     // the prompt's last block marker)
     thinking_ = false;
@@ -134,11 +163,52 @@ bool Guard::is_end(int32_t token) const {
     return token != pv_.think_close && std::find(ends.begin(), ends.end(), token) != ends.end();
 }
 
+int Guard::lead_of(const std::string& text, bool whole) const {
+    for (int i = 0; i < (int) leads_.size(); ++i) {
+        if (i == lead_think ? !allow_think_ : i == lead_answer ? only_calls_ : !calls_) continue;
+        if (whole ? leads_[(size_t) i] == text : leads_[(size_t) i].compare(0, text.size(), text) == 0) return i;
+    }
+    return -1;
+}
+
+bool Guard::feed_lead(int32_t token) {
+    if (phase_ != Phase::lead) {   // in a note, or after a message's end
+        if (token == pv_.message) {
+            phase_ = Phase::lead;
+            lead_.clear();
+            return true;
+        }
+        if (phase_ == Phase::between) return false;
+        if (token == pv_.think_close) phase_ = Phase::between;
+        return !is_end(token);
+    }
+    if (token == pv_.body) {
+        const int to = lead_of(lead_, true);
+        if (to < 0) return false;
+        thinking_ = to == lead_think;
+        only_calls_ = only_calls_ || to >= lead_note;
+        phase_ = to == lead_note ? Phase::note : Phase::answer;
+        if (to >= lead_calls) st_ = GrammarState(calls_);
+        return true;
+    }
+    if (token < 0 || (size_t) token >= pv_.vocab->size() || pv_.vocab->bytes(token).empty()) return false;
+    const std::string text = lead_ + pv_.vocab->bytes(token);
+    if (lead_of(text, false) < 0) return false;
+    lead_ = text;
+    return true;
+}
+
 bool Guard::feed(int32_t token) {
     if (thinking_) {
         if (token == pv_.think_close) {
             thinking_ = false;
-            if (blocks_) phase_ = Phase::between;
+            if (blocks_ || messages_) phase_ = Phase::between;
+            return true;
+        }
+        if (messages_ && token == pv_.message) {   // the next message opened without the end of this one
+            thinking_ = false;
+            phase_ = Phase::lead;
+            lead_.clear();
             return true;
         }
         if (!blocks_) return true;
@@ -148,6 +218,17 @@ bool Guard::feed(int32_t token) {
             return true;
         }
         return !is_end(token);   // the reply does not end before its answer
+    }
+    if (messages_ && phase_ != Phase::answer) return feed_lead(token);
+    if (messages_ && only_calls_ && token == pv_.think_close && st_.allows_end()) {   // another call may follow
+        phase_ = Phase::between;
+        return true;
+    }
+    if (pv_.form.opens && st_.active() && token >= 0 && (token == pv_.think_open || token == pv_.think_close)) {
+        if (token == pv_.think_close || !may_open_) return false;
+        thinking_ = true;
+        may_open_ = false;
+        return true;
     }
     if (blocks_) {
         if (phase_ == Phase::between) {
@@ -173,6 +254,7 @@ bool Guard::feed(int32_t token) {
     if (b.empty()) return !st_.active();   // a control token is not text
     if (!st_.accept(b, token)) return false;
     if (blocks_) phase_ = Phase::answer;
+    may_open_ = false;
     return true;
 }
 
@@ -206,6 +288,19 @@ void Guard::mask_bias(const std::vector<float>& user_bias, bool use_cache, std::
             for (int32_t e : pv_.vocab->end_ids())
                 if (is_end(e)) allow(e);
         }
+    } else if (messages_ && phase_ == Phase::answer) {
+        if (only_calls_ && st_.allows_end()) mask_[(size_t) pv_.think_close] = 1;
+    } else if (messages_) {   // outside the answer and the calls: the tokens feed_lead() takes
+        for (size_t t = 0; t < mask_.size(); ++t) {
+            const std::string& b = pv_.vocab->bytes((int32_t) t);
+            mask_[t] = phase_ == Phase::note ? !is_end((int32_t) t)
+                                             : phase_ == Phase::lead && !b.empty() && lead_of(lead_ + b, false) >= 0;
+        }
+        if (phase_ != Phase::lead) mask_[(size_t) pv_.message] = 1;
+        else if (lead_of(lead_, true) >= 0) mask_[(size_t) pv_.body] = 1;
+    } else if (pv_.form.opens && st_.active()) {
+        if (pv_.think_open >= 0) mask_[(size_t) pv_.think_open] = may_open_;
+        if (pv_.think_close >= 0) mask_[(size_t) pv_.think_close] = 0;
     }
     const size_t n = mask_.size();
     bias.resize(n);

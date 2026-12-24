@@ -7,6 +7,7 @@ import unittest
 import urllib.error
 import urllib.request
 
+from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY
 from serve.engine.process import REPLY_AT_KEY
 from serve.handler import serve
 from serve.models.muse_glimmer import CALLS_END, EOM, EOT, INVOKE_END, MESSAGE, OPENER, PARAM, PARAM_END, START, MuseGlimmer
@@ -221,6 +222,17 @@ class ThinkingBudget(Base):
         got = self.whole({"messages": self.MSG, "reasoning_budget_tokens": 40, "response_format": form})
         self.assertEqual(got[1], answer)
         self.assertEqual([s.get(REPLY_AT_KEY) for s in self.engine.samplings], [None, len(self.engine.prompts[0])])
+
+
+class JsonAnswer(Base):
+    def test_the_thinking_comes_first(self):
+        form = {"type": "json_schema", "json_schema": {"name": "a", "strict": True, "schema": {"type": "object"}}}
+        for got in self.both({"messages": self.MSG, "response_format": form}, SELF + "Easy." + NEXT + USER + '{"n": 4}'):
+            self.assertEqual(got, ("Easy.", '{"n": 4}', [], "stop"))
+            self.assertNotIn("think", self.engine.requests[-1][1][GRAMMAR_KEY])
+        self.serve(USER + '{"n": 4}')
+        self.assertEqual(self.whole({"messages": self.MSG, "response_format": form, **NO_THINKING})[1], '{"n": 4}')
+        self.assertIs(self.engine.requests[-1][1][GRAMMAR_KEY]["think"], False)
 
 
 class Thinking(Base):

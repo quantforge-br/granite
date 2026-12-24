@@ -1448,8 +1448,8 @@ class Service:
         (serve/api/logprobs.py)."""
         if live is not None:
             live.thinking = bool(thinking)
-        if not thinking and self.dialect.thinks_in_blocks and isinstance((sampling or {}).get(GRAMMAR_KEY), dict):
-            # the grammar guard lets a reply of blocks think only when the request does
+        if not thinking and self.dialect.thinks_in_reply and isinstance((sampling or {}).get(GRAMMAR_KEY), dict):
+            # the grammar guard lets a model that opens its thinking do so only when the request thinks
             sampling = {**sampling, GRAMMAR_KEY: dict(sampling[GRAMMAR_KEY], think=False)}
         budget = self.reasoning_budget(sampling) if thinking else None
         budget_req = sampling
@@ -1457,10 +1457,8 @@ class Service:
         if self.sampling_defaults:     # the request's own fields win
             req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
             sampling = {**self.sampling_defaults, **req_values}
-        # the pass that starts a thinking reply tells the engine the token it opens with; a JSON format's grammar holds
-        # the reply from its first token, so there the model writes no opening
-        fmt = isinstance((sampling or {}).get(GRAMMAR_KEY), dict) and sampling[GRAMMAR_KEY].get("kind") != "tools"
-        guess_opening = bool(thinking) and self.opening is not None and not fmt
+        # the pass that starts a thinking reply tells the engine the token it opens with
+        guess_opening = bool(thinking) and self.opening is not None
         parser = self.dialect.parser(thinking, tools, stream_tools=True)
         detok, n, finish = Detokenizer(self.tok, self.marks), 0, "length"
         lp_channels = LogprobChannels(thinking) if (sampling or {}).get(LOGPROBS_KEY) is not None else None

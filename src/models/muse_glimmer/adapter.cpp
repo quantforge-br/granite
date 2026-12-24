@@ -46,6 +46,20 @@ public:
         f.trigger_reach = 256;
         return f;
     }
+    // A reply is a list of messages, <|start|>assistant to=RECIPIENT<|message|>TEXT<|eom|>: the thinking to `self`, the
+    // answer to `user`, text ahead of a call to `commentary`, a call to its tool. The prompt ends with the first <|start|>assistant.
+    program::grammar::ReplyForm reply_form() const override {
+        program::grammar::ReplyForm f;
+        f.header = "<|start|>";
+        f.name = "assistant";
+        f.think_open = " to=self";
+        f.think_close = "<|eom|>";
+        f.answer_open = " to=user";
+        f.note_open = " to=commentary";
+        f.call_to = " to=";
+        f.body = "<|message|>";
+        return f;
+    }
     PreTokenizer pretokenizer() const override {
         PreTokenizer p;
         p.name = "muse_glimmer";
