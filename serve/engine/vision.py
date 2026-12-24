@@ -125,6 +125,8 @@ class Vision:
             self.video = line[6:].strip()
             line = self._readline(VISION_READY_S, "the vision encoder did not start")
         if not line.startswith("READY"):
+            self._kill()
+            self.stopped = True
             raise RuntimeError("the vision encoder did not start: " + line.strip())
         self.ready_s = time.time() - t0
         self.stopped = False
@@ -171,12 +173,23 @@ class Vision:
 
     def restart(self):
         """Start the encoder again, keeping the cache."""
-        try:
-            if self.proc is not None:
-                self.proc.kill()
-        except OSError:
-            pass
+        self._kill()
         self._start()
+
+    def _kill(self):
+        """End the encoder at once and close its pipes."""
+        if self.proc is None:
+            return
+        try:
+            self.proc.kill()
+            self.proc.wait(timeout=10)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        for pipe in (self.proc.stdin, self.proc.stdout):
+            try:
+                pipe.close()
+            except (OSError, ValueError, AttributeError):
+                pass
 
     def read(self, sources: list, allowed: ImageSources | None = None) -> list[bytes]:
         """The request's images, read under its policy and normalized, each source once. Called outside the request
