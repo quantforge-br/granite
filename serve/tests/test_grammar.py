@@ -11,10 +11,10 @@ import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from serve.api.grammar import engine_key  # noqa: E402
+from serve.api.grammar import REQUEST_KEY, engine_key  # noqa: E402
 from serve.config import GRAMMAR_DEFAULT, build_parser, grammar_words  # noqa: E402
 from serve.engine.mock import MockEngine  # noqa: E402
-from serve.engine.process import ProcessEngine  # noqa: E402
+from serve.engine.process import REPLY_AT_KEY, ProcessEngine  # noqa: E402
 from serve.frontend import ChatTemplate  # noqa: E402
 from serve.handler import serve  # noqa: E402
 from serve.service import Service  # noqa: E402
@@ -249,6 +249,12 @@ class Wire(unittest.TestCase):
         self.assertEqual(len(keys.split()), 1)
         self.assertEqual(json.loads(keys.split("grammar=")[1]),
                          {"kind": "json_schema", "schema": {"description": "a b\n"}})
+
+    def test_a_pass_inside_a_reply_says_where_the_reply_starts(self):
+        spec = {REQUEST_KEY: {"kind": "json_object"}}
+        self.assertEqual(ProcessEngine.reply_at_key({**spec, REPLY_AT_KEY: 34}), " gprompt=34")
+        self.assertEqual(ProcessEngine.reply_at_key(spec), "")
+        self.assertEqual(ProcessEngine.reply_at_key({REPLY_AT_KEY: 34}), "")        # no grammar to go on
 
     def test_no_spec_no_key(self):
         self.assertEqual(engine_key(None), "")

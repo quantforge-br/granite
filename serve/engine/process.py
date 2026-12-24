@@ -160,6 +160,7 @@ REQUEST_LINES = False    # --request-lines: echo each request's DONE figures on 
 PENALTY_LAST_N_DEFAULT = 64  # the penalty window of a request that sets a penalty but no penalty_last_n
 OPENING_KEY = "_opening"     # in a pass's sampling: the id of the token the reply most likely starts with
 AHEAD_KEY = "_ahead"         # in a reply's last pass: the ids of the tokens a next prompt most likely goes on with
+REPLY_AT_KEY = "_reply_at"   # in a pass that goes on where the last one stopped: how many of its ids come before the reply
 
 
 def _number(v) -> bool:
@@ -834,6 +835,13 @@ class ProcessEngine:
         return " ahead=" + ",".join(str(int(i)) for i in ids) if len(ids) in (2, 4) else ""
 
     @staticmethod
+    def reply_at_key(sampling: dict) -> str:
+        """The GEN line's ` gprompt=N` for a run that goes on inside a reply: the grammar starts after the first N ids and
+        reads the rest as what it already allowed."""
+        at = sampling.get(REPLY_AT_KEY)
+        return f" gprompt={int(at)}" if at and sampling.get(GRAMMAR_KEY) else ""
+
+    @staticmethod
     def projection_key(sampling: dict) -> str:
         """`cvec=0|1` key for the speed-projection control vector (ignored by engines without one)."""
         on = sampling.get("experimental_speed_projection")
@@ -1119,6 +1127,7 @@ class ProcessEngine:
     def _generate_batched(self, ids, held, n, max_new, sampling, cancel, embeddings, session, stop_soon):
         keys = self.sampling_keys(sampling or {})
         opening = self.opening_key(sampling or {})
+        reply_at = self.reply_at_key(sampling or {})
         out: list[int] = []
         pending: list[int] = []
         left = int(max_new)
@@ -1137,7 +1146,8 @@ class ProcessEngine:
                 epoch = list(self.slot_epoch)
 
         def gen_keys() -> str:      # a run that continues after tokens were generated tells the grammar where the prompt ends
-            return keys + (f" gprompt={n}" if out and " grammar=" in keys else "") + ("" if out else opening)
+            at = reply_at or (f" gprompt={n}" if out and " grammar=" in keys else "")
+            return keys + at + ("" if out else opening)
 
         def size() -> int:
             return n + len(extra)
@@ -1540,7 +1550,8 @@ class ProcessEngine:
         self.progress = None
         self._reset_read()
         self.prefill_tok_s_mean = None
-        keys = self.sampling_keys(sampling or {}) + self.opening_key(sampling or {}) + self.ahead_key(sampling or {})
+        keys = self.sampling_keys(sampling or {}) + self.reply_at_key(sampling or {}) + self.opening_key(sampling or {}) \
+            + self.ahead_key(sampling or {})
         head = f"GENI {int(max_new)}{keys} {embeddings}" if embeddings else f"GEN {int(max_new)}{keys}"
         try:
             if text is not None:

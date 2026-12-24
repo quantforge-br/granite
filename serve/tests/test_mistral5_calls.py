@@ -6,7 +6,7 @@ import unittest
 import urllib.request
 
 from serve.engine.mock import MockEngine
-from serve.engine.process import AHEAD_KEY, OPENING_KEY, ProcessEngine
+from serve.engine.process import AHEAD_KEY, OPENING_KEY, REPLY_AT_KEY, ProcessEngine
 from serve.handler import serve
 from serve.models.mistral5 import EOS, Mistral5, Mistral5Template
 from serve.service import Service
@@ -72,16 +72,18 @@ class Base(unittest.TestCase):
 
 
 class ContinuingEngine(MockEngine):
-    """Writes one reply over several passes: each pass goes on where its prompt ends. Records the prompts and caps."""
+    """Writes one reply over several passes: each pass goes on where its prompt ends. Records the prompts, the
+    caps and the sampling."""
 
     def __init__(self, tok, reply):
         super().__init__(tok, "x", max_context=8192)
         self.reply = tok.encode(reply + EOS, parse_special=True)
-        self.prompts, self.caps, self.first = [], [], None
+        self.prompts, self.caps, self.samplings, self.first = [], [], [], None
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None, session=None):
         self.prompts.append(list(ids))
         self.caps.append(max_new)
+        self.samplings.append(dict(sampling or {}))
         if self.first is None:
             self.first = len(ids)
         held = list(ids[self.first:])
@@ -127,6 +129,15 @@ class ThinkingBudget(Base):
         self.assertEqual(m["content"], answer)
         self.assertEqual(self.engine.caps[0], 20)
         self.assertEqual(len(self.engine.prompts), 2)       # the capped pass, then the rest in one
+
+    def test_json_over_the_budget_goes_on_under_its_grammar(self):
+        """The pass after the capped one says where the reply starts, so its grammar does not start over inside it."""
+        answer = json.dumps({"items": [{"city": "Paris", "days": n} for n in range(20)]})
+        self.serve_reply(answer)
+        form = {"type": "json_schema", "json_schema": {"name": "x", "schema": {"type": "object"}}}
+        m = self.post({"messages": self.MSG, "reasoning_budget_tokens": 20, "response_format": form})["choices"][0]["message"]
+        self.assertEqual(m["content"], answer)
+        self.assertEqual([s.get(REPLY_AT_KEY) for s in self.engine.samplings], [None, len(self.engine.prompts[0])])
 
 
 class Replies(Base):

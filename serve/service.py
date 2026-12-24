@@ -16,7 +16,7 @@ from serve import canary
 from serve.engine.errors import EngineDied, EngineError, EngineSilent, EngineStartError, EngineStarting, EngineStuck, GpuBusy, ModelBusy, WakeBlocked
 from serve.engine.console import engine_facts, hardware_view
 from serve.engine.mock import Engine
-from serve.engine.process import AHEAD_KEY, OPENING_KEY
+from serve.engine.process import AHEAD_KEY, OPENING_KEY, REPLY_AT_KEY
 from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY
 from serve.frontend import (LITERAL_TAGS, ChatTemplate, Event, effort_kwargs, images_of, mark_think_literals, media_of,
                             unmark_think_literals)
@@ -1557,6 +1557,7 @@ class Service:
                     closed_early = False                # the thinking was already closed once
                     pt_settled = False                  # the engine's PT line was applied to the total cap
                     run_id, run_n = None, 0             # the token the thinking is repeating, and how often in a row
+                    reply_at = None                     # the pass goes on inside a reply that starts here in its prompt
                     for ev in opening:
                         yield "event", ev
                     while True:
@@ -1582,6 +1583,8 @@ class Service:
                         # the reply ends in this pass, unless the server stops it or the thinking fills its budget
                         if self.ahead and not (capped and parser.state == "reasoning"):
                             sp = {**(sp or {}), AHEAD_KEY: self.ahead}
+                        if reply_at is not None:        # its grammar goes on too, from what the reply holds so far
+                            sp = {**(sp or {}), REPLY_AT_KEY: reply_at}
                         gen = self.engine.generate(prompt, cap, sp, cancel, embeddings=emb,
                                                    session=session, **more) if emb \
                             else self.engine.generate(prompt, cap, sp, cancel, session=session, **more)
@@ -1749,6 +1752,7 @@ class Service:
                             break
                         # budget reached or turn ended in thinking: close it and continue; the next prompt extends this
                         # one, so the engine keeps its prefix
+                        reply_at = (reply_at or len(prompt)) if resumed and not (wrap or ended_thinking) else None
                         if ended_thinking:
                             closed_early = True
                             extra = self.tok.encode(self.dialect.reasoning_close + (force or ""), parse_special=True)
