@@ -22,7 +22,7 @@ The model always runs on [two cards](../models/muse_glimmer.md#two-cards). What 
   part rounded to FP16 as it crosses the link.
 - A card holds half of such a projection's input row and rounds its half to int8 by that half's own largest magnitude,
   a step no coarser than the whole row's.
-- A prompt of 1,536 rows or more crosses the layers in two stages with nothing on the link inside a layer. The two
+- A prompt of 256 rows or more crosses the layers in two stages with nothing on the link inside a layer. The two
   shares' parts are rounded to FP16 and added as the link would have added them, so a staged prompt leaves the bits
   tensor parallelism leaves over the same pieces.
 
@@ -30,8 +30,10 @@ Both cards end every layer with the same bits of the residual, which `--diag-tp-
 each card's list of its half of the vocabulary are the picks a whole row gives, bit for bit, and so are the entries of
 the drafter's block that the second card sends back.
 
-A row holds the same bits in a window's call and in a longer one. A tree window's row holds the bits of the same row
-in a window whose rows are its path.
+A window's row holds the same bits at any width of the window, and a tree window's row those of the same row in a window
+whose rows are its path. A prompt's rows depend on where the prompt was cut into pieces or turns: the attention adds its
+positions in another order, which moves a sum's last bit, and the int8 rounding widens that
+([its size](#validation)).
 
 ## Validation
 
@@ -46,6 +48,10 @@ teacher-forced:
 
 Two runs of the reference with different arithmetic differ from each other by as much.
 
+Two engines that cut the same prompts into other pieces agree on 94% of the likeliest tokens. Over 184,200 rows of real
+text, 300 to 38,000 positions deep, their mean log probability differs by 0.0001 ± 0.0007: a cut moves a row and costs
+nothing.
+
 `muse_glimmer_kernels_parity` checks the kernels against host references and that a row holds the same bits alone, in
 a window and in a chunk:
 
@@ -54,7 +60,8 @@ a window and in a chunk:
 - the embedding rows and the residual norm against FP64, the int8 values within half a step of the reference;
 - the heads' norm, scale and rotation against FP64, the ring's FP16 rows, and the cells' codes within half a step of
   the reference, of 4 bits and of 8;
-- the attention over the ring and over the cells against FP64, across the ring's wrap;
+- the attention over the ring and over the cells against FP64, across the ring's wrap, and for a prompt's pieces over a
+  long cache;
 - a tree window's rows against a window of their path, and the caches a kept path leaves.
 
 ## GSQ-RCO IQ3_S
