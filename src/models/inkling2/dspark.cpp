@@ -825,7 +825,13 @@ bool DsparkHook::stage_graph(int k, int n, void* stream) {
             (void) cudaGetLastError();
             return false;
         }
-        stage(k, n, stream);
+        try {
+            stage(k, n, stream);
+        } catch (...) {   // the stream must not stay in capture
+            cudaStreamEndCapture(st, &graph);
+            if (graph) cudaGraphDestroy(graph);
+            throw;
+        }
         const cudaError_t ce = cudaStreamEndCapture(st, &graph);
         const cudaError_t ci = ce == cudaSuccess ? cudaGraphInstantiateWithFlags(&g, graph, 0) : ce;
         if (graph) cudaGraphDestroy(graph);

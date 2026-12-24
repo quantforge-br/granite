@@ -507,7 +507,13 @@ bool Dflash2Hook::stage_graph(int k, cudaStream_t s) {
             (void) cudaGetLastError();
             return false;
         }
-        stage(k, s);
+        try {
+            stage(k, s);
+        } catch (...) {   // the stream must not stay in capture
+            cudaStreamEndCapture(s, &graph);
+            if (graph) cudaGraphDestroy(graph);
+            throw;
+        }
         const cudaError_t ce = cudaStreamEndCapture(s, &graph);
         const cudaError_t ci = ce == cudaSuccess ? cudaGraphInstantiateWithFlags(&g, graph, 0) : ce;
         if (graph) cudaGraphDestroy(graph);
