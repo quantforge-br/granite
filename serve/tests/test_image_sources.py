@@ -1429,6 +1429,18 @@ class WaitingImages(ImageServer):
         self.assertReadIt(self.post("/v1/chat/completions", openai_body(DATA)))
         self.assertEqual(self.svc.images_waiting, 0)
 
+    def test_images_past_the_waiting_budget_are_not_read(self):
+        import serve.service as service
+        self.start()
+        other = self.tmp / "other.png"
+        other.write_bytes(PNG + b" ")
+        body = openai_body(DATA)
+        body["messages"] = [{"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": str(f)}} for f in (self.image, other, self.tmp / "missing.png")]}]
+        with mock.patch.object(service, "IMAGE_WAITING_BYTES", len(PNG)):
+            self.assertEqual(self.post("/v1/chat/completions", body)[0], 409)     # not the missing file's 400
+        self.assertEqual(self.svc.images_waiting, 0)
+
     def test_requests_waiting_for_the_turn_count_together(self):
         import serve.service as service
         self.start()

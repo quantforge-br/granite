@@ -1190,10 +1190,8 @@ class Service:
             return data
         try:
             try:                                        # before the fifo: a slow source must not hold the turn
-                read = self.vision.read(images, image_access) if images else []
-                for data in {id(d): d for d in read}.values():
-                    hold(data)
-                read, datas, video_bytes = iter(read), [], 0
+                read = iter(self.vision.read(images, image_access, hold) if images else ())
+                datas, video_bytes = [], 0
                 for item in media:
                     if item["type"] == "image":
                         datas.append(next(read))

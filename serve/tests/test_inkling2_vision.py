@@ -27,7 +27,7 @@ class Encoder:
         self.file = d / "rows.sve"
         self.file.write_bytes(b"rows")
 
-    def read(self, sources, allowed=None):
+    def read(self, sources, allowed=None, hold=None):
         return sources
 
     def encode(self, sources):

@@ -33,7 +33,7 @@ class FakeVision:
     def video_state(self):
         return self.state
 
-    def read(self, sources, allowed=None):
+    def read(self, sources, allowed=None, hold=None):
         return [s.encode() for s in sources]
 
     def read_video(self, source, allowed=None):

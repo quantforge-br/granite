@@ -191,9 +191,10 @@ class Vision:
             except (OSError, ValueError, AttributeError):
                 pass
 
-    def read(self, sources: list, allowed: ImageSources | None = None) -> list[bytes]:
-        """The request's images, read under its policy and normalized, each source once. Called outside the request
-        turn, so a slow source holds up only its own request."""
+    def read(self, sources: list, allowed: ImageSources | None = None, hold=None) -> list[bytes]:
+        """The request's images, read under its policy and normalized, each source once and passed to `hold` as it
+        arrives (it raises to read no more). Called outside the request turn, so a slow source holds up only its own
+        request."""
         seen: dict[str, bytes] = {}
         out, total = [], 0
         for source in sources:
@@ -202,6 +203,8 @@ class Vision:
                 total += len(data)
                 if total > IMAGE_REQUEST_BYTES:
                     raise ValueError(f"the request's images are larger than {IMAGE_REQUEST_BYTES >> 20} MiB")
+                if hold is not None:
+                    hold(data)
                 seen[source] = data
             out.append(seen[source])
         return out

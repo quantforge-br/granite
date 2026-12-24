@@ -219,7 +219,7 @@ class ImageMarkers(unittest.TestCase):
             self.rows = self.dir / "img.sve"
             self.rows.write_bytes(b"rows")
 
-        def read(self, sources, allowed=None):
+        def read(self, sources, allowed=None, hold=None):
             return sources
 
         def encode(self, sources):
@@ -256,7 +256,7 @@ class ImageMarkers(unittest.TestCase):
         tok = ByteTokenizer()
 
         class Refuses:
-            def read(self, sources, allowed=None):
+            def read(self, sources, allowed=None, hold=None):
                 return sources
 
             def encode(self, sources):
