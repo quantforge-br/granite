@@ -120,7 +120,8 @@ class Session final : public model::ModelSession {
     size_t ring_bytes, cell_stride;
     const size_t cell;    // a global layer's bytes of a position on a card
     size_t layer_ring;    // a window layer's bytes of a ring
-    int64_t copied = 0;   // each card's cells of the other head hold the positions below this
+    int64_t copied = 0;   // each card's copy of the other head holds the positions below this: its cells all of them,
+    int64_t copied_from = 0;   // its rings those from here on
     float *logits = nullptr, *bias = nullptr, *mask = nullptr, *lp = nullptr;
     int* picks = nullptr;
     int* history = nullptr;
@@ -401,16 +402,32 @@ class Session final : public model::ModelSession {
             if (draft) tap(k, n, pos);
         }
     }
-    // Each card's copy of the other card's head, for its stage's layers, up to position p: the rings as they are and the
-    // cells of the positions the copy lacks, from the card that owns the head.
+    // Positions [from, to) of a stage's window layers from one card's rings into the other's, by the card that `s` is of:
+    // the last `cap` of them, which is all a ring holds.
+    void ring_rows(const uint16_t* src, uint16_t* dst, int layers, int64_t from, int64_t to, cudaStream_t s) const {
+        const int64_t row = kHeadDim * 2;
+        for (int64_t p = std::max(from, to - cap), n; p < to; p += n) {
+            const int64_t slot = p % cap;
+            n = std::min(to - p, cap - slot);
+            cells_copy(reinterpret_cast<const uint8_t*>(src) + slot * row, cap * row, reinterpret_cast<uint8_t*>(dst) + slot * row,
+                       cap * row, n * row, 2 * layers, s);
+        }
+    }
+    uint16_t* stage_rings(const Lane& own, const Lane& l) const {   // of a card's rings, the layers of the other card's stage
+        return own.ring + (size_t) l.c->window_first * 2 * (size_t) cap * kHeadDim;
+    }
+    // Each card's copy of the other card's head, for its stage's layers, up to position p: the positions the copy lacks,
+    // of the rings those a row from p on still reads, from the card that owns the head.
     void copies(int64_t p) {
+        const int64_t reads = std::max<int64_t>(0, p - g.window);
+        const bool kept = copied_from <= reads && reads <= copied;
+        if (!kept) copied_from = reads;
         if (p > 0)
             for (int i : {1, 0}) {
                 Lane& l = lanes[i];
                 Lane& own = lanes[1 - i];
                 check(cudaSetDevice(own.c->id));
-                check(cudaMemcpyPeerAsync(l.ring2, l.c->id, reinterpret_cast<uint8_t*>(own.ring) + l.c->window_first * layer_ring,
-                                          own.c->id, l.c->windows * layer_ring, own.st));
+                ring_rows(stage_rings(own, l), l.ring2, l.c->windows, kept ? copied : reads, p, own.st);
                 if (l.far2) {
                     for (int j = 0; j < l.c->globals; ++j)
                         cells_copy(cells(own, l.c->global_first + j).cells + (size_t) copied * cell_stride, (int64_t) cell_stride,
@@ -424,14 +441,13 @@ class Session final : public model::ModelSession {
         each([&](Lane& l) { check(cudaStreamSynchronize(l.st)); });
         copied = p;
     }
-    // The other card's head of each stage's layers to the card that owns it: the rings, and the cells of [from, to).
+    // The other card's head of each stage's layers to the card that owns it: the positions [from, to).
     void hand_over(int64_t from, int64_t to) {
         for (int i : {1, 0}) {
             Lane& l = lanes[i];
             Lane& own = lanes[1 - i];
             check(cudaSetDevice(l.c->id));
-            check(cudaMemcpyPeerAsync(reinterpret_cast<uint8_t*>(own.ring) + l.c->window_first * layer_ring, own.c->id, l.ring2,
-                                      l.c->id, l.c->windows * layer_ring, l.st));
+            ring_rows(l.ring2, stage_rings(own, l), l.c->windows, from, to, l.st);
             if (l.far2) continue;
             const size_t stride = (size_t) l.c->globals * cell;
             cells_copy(l.cells2 + (size_t) from * stride, (int64_t) stride,
@@ -487,6 +503,7 @@ class Session final : public model::ModelSession {
         hand_over(p0, p0 + done);
         at = copied = p0 + done;
         hw = std::max(hw, p0 + queued);
+        copied_from = std::max(copied_from, p0 + queued - cap);
     }
 
     // `n` rows at the session's position; with `head`, the logits of every row of the window (n <= kRows). With `lists`,
