@@ -261,8 +261,11 @@ std::string community_refusal(const std::vector<std::string>& extra) {
 }
 
 void Engine::reap() {
-    // wait for it, up to the time a normal exit needs, then let go whether or not it ended
-    (void) granite::platform::child_wait(child_.child, 10000);
+    // wait for it, up to the time a normal exit needs; one still there holds the cards' memory and is killed
+    if (granite::platform::child_wait(child_.child, 10000) < 0) {
+        granite::platform::child_kill(child_.child);
+        (void) granite::platform::child_wait(child_.child, 10000);
+    }
     finish_reap();
 }
 

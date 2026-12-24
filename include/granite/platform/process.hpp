@@ -54,6 +54,8 @@ int child_wait(Child& c, int timeout_ms);
 
 /// Stops a child that will not end by itself. It is still a child until it is waited on.
 void child_terminate(Child& c);
+/// The same for a child that did not answer child_terminate: it gets no say.
+void child_kill(Child& c);
 
 /// Lets go of what the Child holds. Safe to call twice.
 void child_close(Child& c);

@@ -45,18 +45,23 @@ bool spawn_piped(const std::vector<std::string>& argv, const std::string& stderr
                  std::string& err) {
     out = PipedChild{};
     if (argv.empty()) { err = "no program to start"; return false; }
-    int in[2], outp[2];
-    if (pipe(in) != 0 || pipe(outp) != 0) { err = "pipe failed"; return false; }
+    int in[2] = {-1, -1}, outp[2] = {-1, -1};
+    const auto close_pipes = [&] {
+        for (const int fd : {in[0], in[1], outp[0], outp[1]})
+            if (fd >= 0) close(fd);
+    };
+    if (pipe(in) != 0 || pipe(outp) != 0) { close_pipes(); err = "pipe failed"; return false; }
     std::vector<std::string> store = argv;
     std::vector<char*> av = c_argv(store);
     const pid_t pid = fork();
-    if (pid < 0) { err = "fork failed"; return false; }
+    if (pid < 0) { close_pipes(); err = "fork failed"; return false; }
     if (pid == 0) {
         dup2(in[0], 0);
         dup2(outp[1], 1);
         const int lf = open(stderr_path.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
         if (lf >= 0) dup2(lf, 2);
-        close(in[0]); close(in[1]); close(outp[0]); close(outp[1]);
+        if (lf > 2) close(lf);
+        close_pipes();
         execv(store[0].c_str(), av.data());
         _exit(127);
     }
@@ -120,6 +125,10 @@ int child_wait(Child& c, int timeout_ms) {
 
 void child_terminate(Child& c) {
     if (c.id > 0) (void) kill((pid_t) c.id, SIGTERM);
+}
+
+void child_kill(Child& c) {
+    if (c.id > 0) (void) kill((pid_t) c.id, SIGKILL);
 }
 
 void child_close(Child& c) {
