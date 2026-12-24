@@ -4,7 +4,8 @@
 //   1. two tensors with distinct names: the file opens and find() sees both;
 //   2. the same name twice: refused at open, and the error names the tensor and the file - GGUF has no
 //      index to say which of the two a name means, and find() is first-match, so the alternative is a
-//      lookup that silently picks by position.
+//      lookup that silently picks by position;
+//   3. a count, a length or an alignment past the file: refused, before anything of that size is allocated.
 //
 // The fixture is a minimal GGUF v3 written here (header, no metadata, two F32[8] tensors, 32-byte
 // alignment), so the test needs neither gguf-py nor a shard.  The file is closed before it is removed.
@@ -86,6 +87,51 @@ int main() {
         check(err.find("blk.0.attn_q.weight") != std::string::npos, "  the error names the tensor");
         check(err.find(path.filename().string()) != std::string::npos, "  the error names the file");
         if (!err.empty()) std::printf("  (%s)\n", err.c_str());
+    }
+    {
+        // the header's fields: n_tensors at 8, n_kv at 16, the first name's length at 24
+        const auto refused = [](size_t at, uint64_t value) {
+            const auto path = write_gguf({"blk.0.attn_q.weight"});
+            std::fstream f(path, std::ios::binary | std::ios::in | std::ios::out);
+            f.seekp((std::streamoff) at);
+            f.write(reinterpret_cast<const char*>(&value), sizeof value);
+            f.close();
+            std::string err;
+            try {
+                granite::GgufFile g(path.string());
+            } catch (const std::runtime_error& e) {
+                err = e.what();
+            } catch (const std::exception& e) {
+                std::printf("  (not the reader's own error: %s)\n", e.what());
+            }
+            std::filesystem::remove(path);
+            return err.find("GGUF") != std::string::npos;
+        };
+        check(refused(8, uint64_t{1} << 40), "more tensors than the file can describe: refused");
+        check(refused(8, ~uint64_t{0}), "  and at the largest count");
+        check(refused(24, ~uint64_t{0}), "a name whose length wraps the position: refused");
+        check(refused(24, ~uint64_t{0} - 31), "  and one that wraps it back into the file");
+    }
+    for (const uint32_t align : {uint32_t{1} << 31, ~uint32_t{0}}) {
+        std::vector<uint8_t> b;
+        put<uint32_t>(b, 0x46554747u);
+        put<uint32_t>(b, 3);
+        put<uint64_t>(b, 0);
+        put<uint64_t>(b, 1);
+        put_str(b, "general.alignment");
+        put<uint32_t>(b, 4);             // u32
+        put<uint32_t>(b, align);
+        b.resize(256, 0);
+        const auto path = std::filesystem::temp_directory_path() / "gguf_reader_test.gguf";
+        std::ofstream(path, std::ios::binary).write(reinterpret_cast<const char*>(b.data()), (std::streamsize) b.size());
+        std::string err;
+        try {
+            granite::GgufFile g(path.string());
+        } catch (const std::exception& e) {
+            err = e.what();
+        }
+        std::filesystem::remove(path);
+        check(err.find("alignment") != std::string::npos, "an alignment larger than the file: refused");
     }
     std::printf(g_fail ? "gguf_reader_test: %d FAILED\n" : "gguf_reader_test: all passed\n", g_fail);
     return g_fail ? 1 : 0;

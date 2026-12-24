@@ -249,7 +249,7 @@ class Cursor {
 public:
     Cursor(const uint8_t* base, size_t size) : base_(base), size_(size) {}
     void need(size_t n) const {
-        if (pos_ + n > size_) throw std::runtime_error("GGUF: unexpected end of file in header");
+        if (n > size_ - pos_) throw std::runtime_error("GGUF: unexpected end of file in header");
     }
     template <class T> T read() {
         need(sizeof(T));
@@ -266,6 +266,7 @@ public:
         return s;
     }
     size_t pos() const { return pos_; }
+    size_t left() const { return size_ - pos_; }
 
 private:
     const uint8_t* base_;
@@ -466,6 +467,8 @@ private:
             MetaType t = (MetaType)c.read<uint32_t>();
             meta_.emplace(std::move(key), read_value(c, t, 0, keep_));
         }
+        constexpr uint64_t kTensorBytes = 32;   // the least a tensor's entry takes: an empty name and one dimension
+        if (n_tensors > c.left() / kTensorBytes) throw std::runtime_error("GGUF: more tensors than the file can describe");
         tensors_.reserve((size_t)n_tensors);
         // GGUF has no index to arbitrate between two tensors of one name: find() is first-match, so a
         // duplicate would silently win by position.  Refuse the file at open instead, naming both.
@@ -486,6 +489,7 @@ private:
         uint64_t align = 32;
         if (const MetaValue* a = get("general.alignment"))
             if (a->u) align = a->u;
+        if (align > size_) throw std::runtime_error("GGUF: general.alignment is larger than the file");
         alignment_ = align;
         data_start_ = (c.pos() + align - 1) / align * align;
         if (data_start_ > size_) throw std::runtime_error("GGUF: data section starts past EOF");
