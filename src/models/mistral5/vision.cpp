@@ -267,10 +267,11 @@ struct ImageEncoder::Impl {
         r.h = (uint16_t*) take((uint64_t) n * W * 2);
         r.q = (uint16_t*) take((uint64_t) n * W * 2);
         r.k = (uint16_t*) take((uint64_t) n * W * 2);
-        r.v = (uint16_t*) take((uint64_t) n * W * 2);
+        r.v = (uint16_t*) take(std::max((uint64_t) n * W, (uint64_t) (n / 4) * E) * 2);   // the adapter's inner rows too
         r.big_bytes = std::max<uint64_t>((uint64_t) n * 3 * W * 4, (uint64_t) heads * std::min(n, kQueryBlock) * n * 6);
         r.big_bytes = std::max<uint64_t>(r.big_bytes, (uint64_t) n * 3 * patch * patch * 4 * 2);
         r.big_bytes = std::max<uint64_t>(r.big_bytes, (uint64_t) n * (E + 1024) * 4);
+        r.big_bytes = std::max<uint64_t>(r.big_bytes, (uint64_t) F * 10);   // the MLP takes a row at least
         r.big = take(r.big_bytes);
         r.globals = take(g_bytes);
         r.layer[0] = take(ls.bytes);
@@ -508,9 +509,10 @@ bool ImageEncoder::run(const std::vector<float>& planar, const ImagePlan& p, std
     // Y[rows][out] (+)= X[rows][in] . Wt[out][in]^T; X, Wt of type `in_t`, Y of type `out_t`
     auto linear = [&](const void* X, const void* Wt, void* Y, int rows_, int in, int outn, cudaDataType in_t,
                       cudaDataType out_t, bool accumulate) {
-        return ok && blas_ok(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, outn, rows_, in, &one, Wt, in_t, in, X, in_t, in,
-                                          accumulate ? &one : &zero, Y, out_t, outn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
-                             "an encoder product", err);
+        ok = ok && blas_ok(cublasGemmEx(blas, CUBLAS_OP_T, CUBLAS_OP_N, outn, rows_, in, &one, Wt, in_t, in, X, in_t, in,
+                                        accumulate ? &one : &zero, Y, out_t, outn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
+                           "an encoder product", err);
+        return ok;
     };
     const uint8_t* host_layers = m.host + m.g_bytes;
     auto fetch = [&](int l) {   // layer l into buffer l % 2 on the copy stream, once the layer before it there is done
