@@ -54,11 +54,12 @@ bool read_gguf_tensor(const core::ModelFile& f, const Json& tensors, const char*
     if (const Json* sh = j->get("shape"))
         for (const Json& d : sh->items) t.shape.push_back(d.u64());
     t.bytes = j->get("bytes") ? j->get("bytes")->u64() : 0;
-    t.offset = sec->offset + j->get("offset")->u64();
-    if (t.offset + t.bytes > sec->offset + sec->bytes) {
+    const uint64_t at = j->get("offset")->u64();
+    if (at > sec->bytes || t.bytes > sec->bytes - at) {
         err = std::string(name) + " runs past the gguf section";
         return false;
     }
+    t.offset = sec->offset + at;
     return true;
 }
 

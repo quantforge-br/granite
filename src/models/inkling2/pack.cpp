@@ -95,7 +95,12 @@ bool read_tensors(const core::ModelFile& file, const Json& tj, std::map<std::str
             err = file.path() + ": tensor " + name + " names a missing section " + section;
             return false;
         }
-        r.offset = sec->offset + t.get("offset")->u64();
+        const Json* at = t.get("offset");
+        if (!at || at->u64() > sec->bytes || r.bytes > sec->bytes - at->u64()) {
+            err = file.path() + ": tensor " + name + " has no place in the " + section + " section";
+            return false;
+        }
+        r.offset = sec->offset + at->u64();
         out.emplace(name, std::move(r));
     }
     return true;
@@ -378,7 +383,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     }
     // the layout the kernels are built for (granite/models/inkling2/kernels.hpp)
     if (g.n_embd != 2304 || g.n_head != 24 || g.n_head_kv != 8 || g.head_dim != 128 || g.rel != 16 || g.extent != 1024 ||
-        g.window != g.extent || g.conv != 4 || g.n_expert > 512 || g.n_expert % 32 || g.n_used > 16 ||
+        g.window != g.extent || g.conv != 4 || g.n_expert < 32 || g.n_expert > 512 || g.n_expert % 32 || g.n_used > 16 ||
         g.loop_start <= 0 || g.loop_start >= g.loop_end || g.loop_end > g.n_layers || g.loop_start % g.block ||
         g.loop_end % g.block || g.loop_passes < 1 || g.gate_rank != 64) {
         err = path + ": an Inkling 2 layout this engine does not run (width 2304, 24 query and 8 key/value heads of 128, "
@@ -417,7 +422,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         long long l, gu, dt;
         unsigned long long off, by;
         if (!(ls >> l >> gu >> dt >> off >> by) || l < 0 || l >= g.n_layers || seen[(size_t) l] ||
-            off > experts->bytes || by * (uint64_t) g.n_expert > experts->bytes - off) {
+            off > experts->bytes || by > (experts->bytes - off) / (uint64_t) g.n_expert) {
             err = "experts.layout: bad line '" + line + "'";
             return false;
         }

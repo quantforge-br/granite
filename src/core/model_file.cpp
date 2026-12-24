@@ -371,7 +371,7 @@ MetaValue meta_value(const Json& j) {
         case Json::Type::Bool: v.type = MetaType::BOOL; v.u = j.b ? 1 : 0; break;
         case Json::Type::Int:
             v.type = j.neg ? MetaType::I64 : MetaType::U64;
-            v.u = j.neg ? (uint64_t) (-(int64_t) j.u) : j.u;
+            v.u = j.neg ? 0 - j.u : j.u;
             if (j.neg) v.f = -(double) j.u;
             break;
         case Json::Type::Float: v.type = MetaType::F64; v.f = j.f; break;
@@ -604,12 +604,13 @@ bool ModelFile::register_gguf_view(std::string& err) const {
                 return false;
             }
         }
+        const Json* nb = t.get("bytes");
+        const uint64_t bytes = nb != nullptr ? nb->u64() : tensor_payload_bytes(ti);
+        if (off->u64() > sec->bytes || bytes > sec->bytes - off->u64()) {
+            err = path_ + ": tensor " + name + " runs past the end of its section";
+            return false;
+        }
         ti.offset = sec->offset + off->u64();
-        if (const Json* nb = t.get("bytes"))
-            if (off->u64() > sec->bytes || nb->u64() > sec->bytes - off->u64()) {
-                err = path_ + ": tensor " + name + " runs past the end of its section";
-                return false;
-            }
         view->tensors.push_back(std::move(ti));
     }
     gguf_register_virtual(path_, std::move(view));
@@ -653,10 +654,12 @@ bool hc_fp8_read(const ModelFile& mf, std::string& err) {
         err = "meta.hc_fp8 does not describe the hc_fp8 section";
         return false;
     }
+    const auto inside = [&](uint64_t offset, uint64_t bytes) { return offset <= r.bytes && bytes <= r.bytes - offset; };
     for (const auto& [name, e] : tensors->members) {
         const Json *rows = e.get("rows"), *cols = e.get("cols"), *codes = e.get("codes"), *scales = e.get("scales");
         if (rows == nullptr || cols == nullptr || codes == nullptr || scales == nullptr ||
-            codes->u64() + rows->u64() * cols->u64() > r.bytes || scales->u64() + rows->u64() * 2 > r.bytes) {
+            rows->u64() > UINT32_MAX || cols->u64() > UINT32_MAX ||
+            !inside(codes->u64(), rows->u64() * cols->u64()) || !inside(scales->u64(), rows->u64() * 2)) {
             err = "meta.hc_fp8: " + name + " lies outside the section";
             t.clear();
             return false;
