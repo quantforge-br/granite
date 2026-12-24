@@ -26,8 +26,9 @@ void sort(const int32_t* ids, int rows, int k, int n_expert, void* scratch, int3
 
 /// Bytes of the activation blocks of `rows` rows of `cols` values, with the slack a product reads past them.
 size_t q8_bytes(int64_t rows, int64_t cols);
-/// Rounds `rows` rows of `cols` floats (contiguous) into activation blocks: one scale per 32 values.
+/// Rounds `rows` rows of `cols` values (contiguous, FP32 or FP16) into activation blocks: one scale per 32 values.
 void quantize(const float* x, void* xq, int64_t cols, int64_t rows, void* stream);
+void quantize(const uint16_t* x, void* xq, int64_t cols, int64_t rows, void* stream);
 /// Row r of `dst` takes the blocks of row ids[r] of `src` (`src_rows` rows of `cols` values).
 void gather(const void* src, int64_t src_rows, const int32_t* ids, void* dst, int64_t rows, int64_t cols, void* stream);
 

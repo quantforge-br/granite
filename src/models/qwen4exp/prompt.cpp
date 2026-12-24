@@ -76,9 +76,10 @@ Stage stage_of(const Geometry& g) {
 /// A card's buffers: what lives across the chunk, then one region each layer phase reuses.
 struct Bufs {
     int32_t* stage = nullptr;
-    float *R = nullptr, *mixed = nullptr, *bo = nullptr, *inj = nullptr, *inj2 = nullptr;
+    float *R = nullptr, *inj = nullptr, *inj2 = nullptr;
+    uint16_t *mixed = nullptr, *bo = nullptr;   // FP16: what the cards exchange
     void *hc = nullptr, *plane = nullptr;
-    float* tap = nullptr;   // the drafter's rows of the chunk (the first card's, with a drafter)
+    uint16_t* tap = nullptr;   // the drafter's rows of the chunk (the first card's, with a drafter), FP16 as mixed's
     // the n-gram embedding (the embedding rows before the first layer)
     float *emb = nullptr, *ple_rows = nullptr, *ple_val = nullptr, *ple_key = nullptr, *ple_qn = nullptr, *ple_gate = nullptr;
     // Gated DeltaNet
@@ -123,14 +124,14 @@ void lay(Bufs& b, uint8_t* base, const Shape& sh, uint64_t& total) {
     Carve c(base);
     b.stage = c.take<int32_t>((uint64_t) stage_of(g).words);
     b.R = c.take<float>(P * HN);
-    b.mixed = c.take<float>(P * N);
-    b.bo = c.take<float>(P * N);
+    b.mixed = c.take<uint16_t>(P * N);
+    b.bo = c.take<uint16_t>(P * N);
     b.inj = c.take<float>(P * (uint64_t) g.hc);
     b.inj2 = c.take<float>(P * (uint64_t) g.hc);
 
     // Input and output projections on a slice consume the quantized plane in stream order.
     b.plane = c.take<uint8_t>(i8::plane_bytes(R, (int64_t) std::max({N, V, HD, F})));
-    b.tap = c.take<float>((uint64_t) sh.tap_rows * (uint64_t) sh.tap_ld);
+    b.tap = c.take<uint16_t>((uint64_t) sh.tap_rows * (uint64_t) sh.tap_ld);
     b.ident = c.take<int32_t>(pairs);   // written once, at the start
     const uint64_t at = (c.bytes() - 255 + 255) & ~uint64_t(255);
     uint64_t work = 0;
@@ -339,11 +340,10 @@ public:
             const bool last = l + 1 == g.n_layers, whole = l < pl;
             // the last layer's output and its feed-forward are read by nothing: the state is what the chunk leaves
             for (int h = 0; h < (last ? 1 : 2); ++h) {
-                // the pending write: every row's sum where the read (or the n-gram embedding) takes every row
-                const bool fold = h == 1 || pending, fold_whole = h == 0 ? l <= pl : whole;
+                const bool fold = h == 1 || pending;   // a write waits for the read, or for the n-gram embedding
                 const auto pre = [&](int s) {
                     const Rows& r = slice[s];
-                    if (fold) receive(s, r, fold_whole, h == 0 && l == pl);
+                    if (fold) receive(s);
                     bool apply = fold;
                     if (h == 0 && l == pl) {
                         for (int c = 0; c < n_; ++c) ple(c, r, apply);
@@ -473,7 +473,8 @@ private:
         // a row's two predecessors: the chunk's, or the tokens before the slice
         const int32_t* prev = r.off == 0 ? b.stage + S.prev : b.stage + S.tok + r.off - 2;
         core::OnDevice on(card_[c].device);
-        if (pending) gr_write(R, b.bo + (size_t) r.off * N, b.inj2 + (size_t) r.off * g_.hc, T, R, s);
+        const size_t at = (size_t) r.off * N;
+        if (pending) gr_write(R, b.bo + at, n_ > 1 ? b.mixed + at : nullptr, b.inj2 + (size_t) r.off * g_.hc, T, R, s);
         ple_dev_gather(m_.ple_dev(), b.stage + S.tok + r.off, prev, T, b.ple_rows, s);
         qk::bf16_gemm(b.ple_rows, N, w.value_bf16, N, N, b.ple_val, N, T, s);
         qk::bf16_gemm(b.ple_rows, N, w.key_bf16, HN, N, b.ple_key, HN, T, s);
@@ -481,7 +482,7 @@ private:
     }
 
     /// Layer l's hyper-connection read of rows r before its mixer (half 0) or its feed-forward (half 1), folding the
-    /// pending write (with two cards, this card's part plus the other's from the receive buffer).
+    /// pending write (with two cards, this card's part plus the other's, which arrived in mixed's rows).
     void read_hc(int c, int l, int half, const Rows& r, bool apply) {
         if (r.n == 0) return;
         const Bufs& b = card_[c].b;
@@ -526,10 +527,10 @@ private:
         const int slot = df->slot_of_layer(l), first = draft_first(), from = std::max(first, r.off);
         if (slot < 0 || from >= r.off + r.n) return;
         const Card& k = card_[0];
-        const size_t row = (size_t) g_.n_embd * 4;
+        const size_t row = (size_t) g_.n_embd * 2;
         core::OnDevice on(k.device);
         if (cudaMemcpy2DAsync(k.b.tap + (size_t) (from - first) * k.shape.tap_ld + (size_t) slot * g_.n_embd,
-                              (size_t) k.shape.tap_ld * 4, k.b.mixed + (size_t) from * g_.n_embd, row, row,
+                              (size_t) k.shape.tap_ld * 2, k.b.mixed + (size_t) from * g_.n_embd, row, row,
                               (size_t) (r.off + r.n - from), cudaMemcpyDeviceToDevice, strm(0)) != cudaSuccess)
             throw std::runtime_error("the drafter's tap failed");
     }
@@ -545,9 +546,7 @@ private:
         core::OnDevice on(k.device);
         for (int i = 0; i < rows; i += kDfTapRows) {
             const int n = std::min(kDfTapRows, rows - i);
-            if (cudaMemcpyAsync(df->tap(), k.b.tap + (size_t) i * k.shape.tap_ld, (size_t) n * k.shape.tap_ld * 4, cudaMemcpyDeviceToDevice,
-                                s) != cudaSuccess)
-                throw std::runtime_error("the drafter's rows did not reach its tap");
+            bk::f16_to_f32_bulk(k.b.tap + (size_t) i * k.shape.tap_ld, df->tap(), (int64_t) n * k.shape.tap_ld, s);
             df->commit(k.b.stage + S.pos3 + 3 * (first + i), n, s);
             df->join(s);
             df->note(pos_ + first + i, n);
@@ -562,7 +561,7 @@ private:
         for (int c = 0; c < n_; ++c) {
             Card& k = card_[c];
             const Rows o = own(c, r);
-            const size_t at = (size_t) o.off * g_.n_embd, bytes = (size_t) o.n * g_.n_embd * 4;
+            const size_t at = (size_t) o.off * g_.n_embd, bytes = (size_t) o.n * g_.n_embd * 2;
             core::OnDevice on(k.device);
             if (cudaEventRecord(k.ready, strm(c)) != cudaSuccess || cudaStreamWaitEvent(k.copy, k.ready, 0) != cudaSuccess ||
                 (bytes > 0 && cudaMemcpyPeerAsync(card_[1 - c].b.mixed + at, card_[1 - c].device, k.b.mixed + at, k.device,
@@ -595,7 +594,7 @@ private:
             Card& k = card_[c];
             Card& peer = card_[1 - c];
             const Rows o = whole ? r : own(1 - c, r);
-            const size_t at = (size_t) o.off * g_.n_embd, bytes = (size_t) o.n * g_.n_embd * 4;
+            const size_t at = (size_t) o.off * g_.n_embd, bytes = (size_t) o.n * g_.n_embd * 2;
             core::OnDevice on(k.device);
             if (cudaStreamWaitEvent(k.copy, k.ready, 0) != cudaSuccess ||
                 cudaStreamWaitEvent(k.copy, peer.ready, 0) != cudaSuccess ||
@@ -605,17 +604,14 @@ private:
         }
     }
 
-    /// The read folds the peer's part. The n-gram embedding needs the sum here.
-    void receive(int s, const Rows& r, bool whole, bool add) {
+    /// Each card waits for the other card's parts of slice s, which the read (or the n-gram embedding) adds to its own.
+    void receive(int s) {
         if (n_ < 2) return;
         for (int c = 0; c < n_; ++c) {
-            Card& k = card_[c];
-            const Rows o = whole ? r : own(c, r);
-            const size_t at = (size_t) o.off * g_.n_embd;
+            const Card& k = card_[c];
             core::OnDevice on(k.device);
             if (cudaStreamWaitEvent(strm(c), card_[1 - c].sent[s], 0) != cudaSuccess || cudaStreamWaitEvent(strm(c), k.sent[s], 0) != cudaSuccess)
                 throw std::runtime_error("the prompt's exchange failed");
-            if (add && o.n > 0) bk::add_inplace(k.b.bo + at, k.b.mixed + at, (int64_t) o.n * g_.n_embd, strm(c));
         }
     }
 
@@ -625,9 +621,9 @@ private:
         const Geometry& g = g_;
         const cudaStream_t s = strm(c);
         const int N = g.n_embd, C = g.conv_channels(), V = g.value_dim(), HV = g.ssm_v_heads, T = r.n;
-        const float* mixed = b.mixed + (size_t) r.off * N;
+        const uint16_t* mixed = b.mixed + (size_t) r.off * N;
         core::OnDevice on(card_[c].device);
-        i8::quantize(mixed, i8::In::F32, T, N, N, b.plane, s);
+        i8::quantize(mixed, i8::In::F16, T, N, N, b.plane, s);
         const i8::Segment proj[2] = {{w.qkv.codes, C, b.qkv, C, w.qkv.scales}, {w.z.codes, V, b.z, V, w.z.scales}};
         i8::gemm_segmented(proj, 2, N, b.plane, T, i8::Epilogue::StoreBF16, s);
         qk::bf16_gemm_pair(mixed, N, w.alpha, HV, b.ab, 2 * HV, w.beta, HV, b.ab + HV, 2 * HV, N, T, s);
@@ -649,7 +645,7 @@ private:
         qk::gdn_recurrence_bf16(a, T, s);
         if (last) return;
         const i8::Segment out{w.ssm_out.codes, N, b.bo + (size_t) r.off * N, N, w.ssm_out.scales};
-        i8::gemm_segmented(&out, 1, V, b.plane, T, i8::Epilogue::Store, s);
+        i8::gemm_segmented(&out, 1, V, b.plane, T, i8::Epilogue::StoreF16, s);
     }
 
     void attention(int c, int l, const Rows& r, bool last) {
@@ -663,9 +659,9 @@ private:
         const int qi = of_[(size_t) l], N = g.n_embd, ID = g.idx_dim, IQ = g.idx_heads * ID;
         const int HD = g.n_head * g.head_dim, Q = 2 * HD, KVW = g.n_head_kv * g.head_dim, T = r.n;
         const int32_t* steps = b.stage + S.steps + (size_t) r.off * qk::kStepCount;
-        const float* mixed = b.mixed + (size_t) r.off * N;
+        const uint16_t* mixed = b.mixed + (size_t) r.off * N;
         core::OnDevice on(card_[c].device);
-        i8::quantize(mixed, i8::In::F32, T, N, N, b.plane, s);
+        i8::quantize(mixed, i8::In::F16, T, N, N, b.plane, s);
         const i8::Segment proj[3] = {{w.q.codes, Q, b.qfull, Q, w.q.scales},
                                      {w.k.codes, KVW, b.kcur, KVW, w.k.scales},
                                      {w.v.codes, KVW, b.vcur, KVW, w.v.scales}};
@@ -734,7 +730,7 @@ private:
         }
         i8::quantize(b.attn32, i8::In::F32, T, HD, HD, b.plane, s);
         const i8::Segment out{w.o.codes, N, b.bo + (size_t) r.off * N, N, w.o.scales};
-        i8::gemm_segmented(&out, 1, HD, b.plane, T, i8::Epilogue::Store, s);
+        i8::gemm_segmented(&out, 1, HD, b.plane, T, i8::Epilogue::StoreF16, s);
     }
 
     void ffn(int c, int l, const Rows& r) {
@@ -744,7 +740,7 @@ private:
         const Geometry& g = g_;
         const cudaStream_t s = strm(c);
         const int N = g.n_embd, F = g.n_ff, E = g.n_expert, K = g.n_used, T = r.n, pairs = T * K;
-        const float* mixed = b.mixed + (size_t) r.off * N;
+        const uint16_t* mixed = b.mixed + (size_t) r.off * N;
         core::OnDevice on(k.device);
         qk::bf16_gemm_pair(mixed, N, w.router, E, b.rlog, E, w.sh_gate_inp, 1, b.shg, 1, N, T, s);
         qk::native_router_multi(b.rlog, b.ids, b.w, T, E, K, s, true);
@@ -767,25 +763,26 @@ private:
             routed_iq(b, w, mixed, T, s);
         }
         // the shared expert on the int8 tensor cores; its gate is applied in the combine
-        i8::quantize(mixed, i8::In::F32, T, N, N, b.plane, s);
+        i8::quantize(mixed, i8::In::F16, T, N, N, b.plane, s);
         const i8::Segment gu[2] = {{w.sh_gate.codes, F, b.sgu, 2 * F, w.sh_gate.scales}, {w.sh_up.codes, F, b.sgu + F, 2 * F, w.sh_up.scales}};
         i8::gemm_segmented(gu, 2, N, b.plane, T, i8::Epilogue::Store, s);
         gp::swiglu(b.sgu, b.hsh, T, F, s);
         i8::quantize(b.hsh, i8::In::F32, T, F, F, b.plane, s);
         const i8::Segment down{w.sh_down.codes, N, b.shared, N, w.sh_down.scales};
         i8::gemm_segmented(&down, 1, F, b.plane, T, i8::Epilogue::Store, s);
-        float* bo = b.bo + (size_t) r.off * N;
+        uint16_t* bo = b.bo + (size_t) r.off * N;
         if (m_.pack().int4) {
             qk::w4::combine(b.parts4, b.w, b.shared, b.shg, bo, T, s);
             return;
         }
         qk::CombineMore more;
         more.shared_gate = b.shg;
+        more.half = true;
         qk::native_moe_combine_multi(b.parts, b.w, b.shared, bo, N, K, T, s, more);
     }
 
     /// The sorted pairs through the IQ experts: gate and up in one product, SwiGLU, down into each pair's row.
-    void routed_iq(const Bufs& b, const LayerWeights& w, const float* mixed, int T, cudaStream_t s) {
+    void routed_iq(const Bufs& b, const LayerWeights& w, const uint16_t* mixed, int T, cudaStream_t s) {
         const int N = g_.n_embd, F = g_.n_ff, E = g_.n_expert, pairs = T * g_.n_used;
         // a row is rounded once and its blocks copied to each of its pairs: the bytes rounding it a pair gives
         gp::quantize(mixed, b.xt, N, T, s);

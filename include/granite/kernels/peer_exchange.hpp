@@ -6,19 +6,15 @@
 // memory, read by the host after each call) and falls through, as does every wait that has waited a moment once the word
 // is set: the call ends with garbage rows and the host fails it. The device side is peer_exchange.cuh.
 //
-// The low-latency (LL) path sends each value as one nonzero word to one of two zeroed slots. In a tile the
-// primary slots come first and the companion slots follow, including in the shorter last tile. The reader polls
-// until one of each pair is nonzero, clears both slots after all reads, then counts the exchange. Each card
-// alternates two buffers by the parity of the next count. A sender can reuse a buffer only after receiving
-// the intervening transfer, which the other stream issues after clearing that buffer.
+// The low-latency (LL) path counts nothing: its words are their own signal. A word holds two FP16 values as the complement
+// of their bits, and zero is an empty word. The receiver polls until the words it needs are there and clears them once
+// every reader has them. The cards alternate two buffers, both zeroed at the start: a card sends into a buffer again only
+// after it has the transfer between, which the other card sends after clearing that buffer.
 #pragma once
 
 #include <cstdint>
 
 namespace granite::kernels {
-
-constexpr uint32_t kLlEscape = 0x7f800002u;
-constexpr int kLlTile = 128;
 
 struct Exchange {
     const uint32_t* sent = nullptr;   ///< the card's count of shares sent

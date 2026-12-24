@@ -38,8 +38,8 @@ void window(const ExpertBlob& L, const unsigned long long* grp_ptr, const int32_
             const int32_t* ent_dst, const int32_t* ent_tok, int cap, const void* x_q8_1, void* scratch, float* out,
             void* stream);
 
-/// Rounds `rows` rows of 2048 floats into activation rows (row_bytes).
-void quantize(const float* x, void* xq, int64_t rows, void* stream);
+/// Rounds `rows` rows of 2048 FP16 values into activation rows (row_bytes).
+void quantize(const uint16_t* x, void* xq, int64_t rows, void* stream);
 /// Entries of `chunk`'s item map for `pairs` pairs over `n_expert` experts.
 size_t map_entries(int64_t pairs, int n_expert);
 /// A prompt chunk's experts: `pairs` entries sorted by expert, expert e's at [bounds[e], bounds[e + 1]), entry i reading
@@ -56,8 +56,8 @@ struct Chunk {
 };
 void chunk(const ExpertBlob& L, const Chunk& c, void* stream);
 /// out[r] = the sum over r's eight parts times their weights, then sigmoid(gate[r]) * shared[r]: native_moe_combine_multi's
-/// arithmetic on fp16 parts. Rows of 2048.
-void combine(const uint16_t* parts, const float* weights, const float* shared, const float* gate, float* out, int rows,
+/// arithmetic on fp16 parts, the sum in fp16 (half_bits.cuh). Rows of 2048.
+void combine(const uint16_t* parts, const float* weights, const float* shared, const float* gate, uint16_t* out, int rows,
              void* stream);
 
 }  // namespace granite::models::qwen4exp::kernels::w4

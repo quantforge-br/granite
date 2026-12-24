@@ -1,5 +1,5 @@
 // include/granite/kernels/pair_sum.hpp - the sum of two cards' shares of the same rows (tensor parallelism), in one
-// launch on each card, or its send alone with the add left to the kernel that reads the sum.
+// launch on each card.
 //
 // pair_sum: each block copies its part of the card's share into the other card's receive buffer; the last block to
 // arrive counts the share sent and tells the other card (peer_exchange.hpp); every block then waits for the other card's
@@ -11,9 +11,6 @@
 // Each card adds its own rounded share to the other's, the same two values on both.
 //
 // pair_sum_half_local: pair_sum_half's sum of two shares that one card holds, the same bits.
-//
-// pair_send: the card's share out to the other card as LL words (peer_exchange.hpp) and nothing else. The receiver
-// clears the consumed slots and counts the exchange. Both buffers must start at zero.
 #pragma once
 
 #include "granite/kernels/peer_exchange.hpp"
@@ -32,7 +29,6 @@ struct PairSum {
     Exchange x;                      ///< the card's words
     uint32_t* sent = nullptr;        ///< x.sent, written by the last block
     uint32_t* arrivals = nullptr;    ///< the count of this send's blocks that have arrived, 0 between sends (pair_sum)
-    uint2* peer_ll[2] = {};          ///< pair_send: the other card's LL receive buffers [n], by the next count's parity
 };
 
 /// The sum on the card that owns `stream`; the other card runs the same exchange with its own words and buffers.
@@ -41,9 +37,7 @@ void pair_sum(const PairSum& a, void* stream);
 /// share in fp32 and the sum out, recv and peer_recv [n] FP16 values.
 void pair_sum_half(const PairSum& a, void* stream);
 /// y[i] = FP16(y[i]) + FP16(other[i]) for i < n (a multiple of 4), rounded as pair_sum_half rounds a share: what
-/// pair_sum_half leaves on both cards, of two shares on one.
+/// pair_sum_half leaves on both cards, of two shares on one. Without `other`, y's own rounding.
 void pair_sum_half_local(float* y, const float* other, int64_t n, void* stream);
-/// The card's share out to the other card as LL words; `y` keeps the share (reads y, n, sent and peer_ll).
-void pair_send(const PairSum& a, void* stream);
 
 }  // namespace granite::kernels

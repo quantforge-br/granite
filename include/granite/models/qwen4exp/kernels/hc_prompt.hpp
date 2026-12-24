@@ -1,7 +1,7 @@
 // include/granite/models/qwen4exp/kernels/hc_prompt.hpp - the hyper-connection read of a prompt chunk (any number of
 // rows) on the pack's E4M3 matrices: the arithmetic of hc_read.hpp, as four launches.
 //
-// The encode is hc_read's own stage, a block a row's two streams: R' (when apply), xn, the injection partials, the E4M3
+// The encode has hc_read's arithmetic, a block a row's two streams: R' (when apply), xn, the injection partials, the E4M3
 // codes of xn and their segment scales come out bit for bit as a decode window's. The down and up products then run as
 // tiled GEMMs on the f16 tensor cores (E4M3 to f16 is exact), the down product's partials summed per 512-value segment
 // and folded with the segment scales in segment order; only the FP32 order inside a segment differs from hc_read, so lo
@@ -17,8 +17,8 @@ struct HcPromptArgs {
     int T = 0;                            ///< rows, >= 1
     float* R = nullptr;                   ///< [T][4][2048]; R' written back in place when apply
     bool apply = false;                   ///< fold the previous half's write
-    const float* bo = nullptr;            ///< [T][2048] (when apply): the write, or this card's part of it
-    const float* bo_peer = nullptr;       ///< [T][2048], or null: the other card's part, added to bo's in FP32
+    const uint16_t* bo = nullptr;         ///< FP16 [T][2048] (when apply): this card's share of the write
+    const uint16_t* bo_peer = nullptr;    ///< FP16 [T][2048], or null: the other card's, added to bo's in FP32
     const float* edit = nullptr;          ///< the write's edit (hc_read.hpp), or null
     float edit_scale = 0.f;
     const float* inj_prev = nullptr;      ///< [T][4], raw (the gate is taken here)
@@ -30,7 +30,7 @@ struct HcPromptArgs {
     const uint16_t* w_inject = nullptr;   ///< BF16 [4][4 * 2048], or null
     float eps = 1e-6f;
     float* inject_out = nullptr;          ///< [T][4] (when w_inject)
-    float* mixed = nullptr;               ///< [T][2048]
+    uint16_t* mixed = nullptr;            ///< FP16 [T][2048]
     void* scratch = nullptr;              ///< hc_prompt_scratch_bytes(T) bytes, 256-byte aligned
 };
 

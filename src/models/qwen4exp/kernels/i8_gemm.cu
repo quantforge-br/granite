@@ -7,6 +7,7 @@
 // Here on the int8 mma (m16n8k32 s8, int32 accumulators: exact over any K the models have).
 #include "granite/models/qwen4exp/kernels/i8_gemm.hpp"
 #include "granite/models/qwen4exp/kernels/i8_rows.cuh"
+#include "granite/kernels/half_bits.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -21,6 +22,7 @@
 
 namespace granite::models::qwen4exp::kernels::i8 {
 namespace {
+using granite::kernels::half_bits;
 
 constexpr int BK = 128;   // K per stage (one 128-byte swizzle row)
 
@@ -35,7 +37,7 @@ void ck(const char* what) {
 struct Seg {
     const int8_t* w;      // codes [rows][K]
     const float* scale;   // [rows]
-    void* dst;            // FP32, or BF16 (StoreBF16)
+    void* dst;            // FP32, BF16 (StoreBF16) or FP16 (StoreF16)
     int64_t ld;
     int rows, tile0;
     const int32_t* ids;   // the few-token form's row map, or null
@@ -64,6 +66,10 @@ __device__ __forceinline__ float i8_value(int acc, float sa, float sw) { return 
 __device__ __forceinline__ void i8_store2(void* dst, int64_t ld, int tk, int r, float2 v, int epi) {
     if (epi == (int) Epilogue::StoreBF16) {
         *reinterpret_cast<__nv_bfloat162*>(static_cast<__nv_bfloat16*>(dst) + (int64_t) tk * ld + r) = __floats2bfloat162_rn(v.x, v.y);
+        return;
+    }
+    if (epi == (int) Epilogue::StoreF16) {
+        *reinterpret_cast<uint32_t*>(static_cast<uint16_t*>(dst) + (int64_t) tk * ld + r) = half_bits(v.x) | half_bits(v.y) << 16;
         return;
     }
     float2* o = reinterpret_cast<float2*>(static_cast<float*>(dst) + (int64_t) tk * ld + r);
@@ -365,6 +371,8 @@ __global__ void __launch_bounds__(GV_WARPS * 32) gemv_kernel(const __grid_consta
         const float v = i8_value(s, p.a_scale[lane], sg.scale[wrow]);
         if (p.epi == (int) Epilogue::StoreBF16) {
             static_cast<__nv_bfloat16*>(sg.dst)[(int64_t) lane * sg.ld + row] = __float2bfloat16_rn(v);
+        } else if (p.epi == (int) Epilogue::StoreF16) {
+            static_cast<uint16_t*>(sg.dst)[(int64_t) lane * sg.ld + row] = (uint16_t) half_bits(v);
         } else {
             float* o = static_cast<float*>(sg.dst) + (int64_t) lane * sg.ld + row;
             *o = p.epi == (int) Epilogue::Add ? __fadd_rn(*o, v) : v;
@@ -499,8 +507,8 @@ void launch(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64
     ck("gemm");
     if (sk.ctas > 0) {
         const int64_t t0 = (int64_t) sk.tok0 * C::BT, nt = tokens - t0, n = nt * (seg[0].rows / 2);
-        void* dst = epi == Epilogue::StoreBF16 ? (void*) (static_cast<__nv_bfloat16*>(seg[0].dst) + t0 * seg[0].ld_dst)
-                                               : (void*) (static_cast<float*>(seg[0].dst) + t0 * seg[0].ld_dst);
+        const bool narrow = epi == Epilogue::StoreBF16 || epi == Epilogue::StoreF16;
+        void* dst = static_cast<uint8_t*>(seg[0].dst) + t0 * seg[0].ld_dst * (narrow ? 2 : 4);
         finish_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, stream>>>(sk.sums, seg[0].rows, 1, (int) nt, (int) seg[0].rows,
                                                                        p.a_scale + t0, p.seg[0].scale, dst, seg[0].ld_dst, (int) epi);
         ck("finish");

@@ -4,8 +4,8 @@
 // and the W8A8 and W4A8 output heads (sampled rows of every token, every row of two tokens and their argmax). Every
 // kernel that takes several rows is checked for a row's bits not depending on the rows beside it, and timed. Exit 77
 // without a GPU.
-#include "granite/kernels/peer_exchange.hpp"
 #include "granite/kernels/bf16_gemv.hpp"
+#include "granite/kernels/f16_bits.hpp"
 #include "granite/kernels/logprobs.hpp"
 #include "granite/kernels/native_mmvq.hpp"
 #include "granite/models/qwen4exp/kernels/dense_i8row.hpp"
@@ -509,58 +509,31 @@ void test_shared_expert(cudaStream_t st) {
         cudaStreamSynchronize(st);
         const std::vector<float> a = host(out, (size_t) T * E), b = host(out_rows, (size_t) T * E);
         same_bits("  shared_expert_multi_rows vs ungated", a.data(), b.data(), 4 * a.size());
-        {   // the combine with the gate folded in and the sum sent as LL words: the bits of the gated row's combine
+        {   // the combine with the gate folded in: the bits of the gated row's combine, and the same sums as FP16
             const std::vector<float> parts = randn((size_t) T * K * E);
             std::vector<float> w((size_t) T * K);
             std::uniform_real_distribution<float> u(0.01f, 0.3f);
             for (auto& v : w) v = u(rng);
             float *dp = dev(parts), *dw = dev(w), *gated = dev(h_out), *ref = zeros<float>((size_t) T * E);
             float* got = zeros<float>((size_t) T * E);
-            uint2 *ll0 = zeros<uint2>((size_t) T * E), *ll1 = zeros<uint2>((size_t) T * E);
-            uint32_t* seq = dev(std::vector<uint32_t>{4u});
+            uint16_t* half = zeros<uint16_t>((size_t) T * E);
             native_moe_combine_multi(dp, dw, gated, ref, E, K, T, st);
             CombineMore more;
             more.shared_gate = g2;
             native_moe_combine_multi(dp, dw, out_rows, got, E, K, T, st, more);
+            more.half = true;
+            native_moe_combine_multi(dp, dw, out_rows, half, E, K, T, st, more);
             cudaStreamSynchronize(st);
             const std::vector<float> r = host(ref, (size_t) T * E), q = host(got, (size_t) T * E);
             same_bits("  combine, gate folded vs the gated row", q.data(), r.data(), 4 * q.size());
-            more.peer_ll[0] = ll0;
-            more.peer_ll[1] = ll1;
-            more.seq = seq;
-            for (int i = 0; i < 3; ++i) native_moe_combine_multi(dp, dw, out_rows, got, E, K, T, st, more);
-            cudaStreamSynchronize(st);
-            const std::vector<float> q2 = host(got, (size_t) T * E);
-            same_bits("  combine, sent: the sum", q2.data(), r.data(), 4 * q2.size());
-            // exchange 5: its words in the odd buffer, the even one untouched, the count left to the reader
-            const std::vector<uint2> odd = host(ll1, (size_t) T * E), even = host(ll0, (size_t) T * E);
-            std::vector<float> sums(odd.size());
-            bool flags = host(seq, 1)[0] == 4u;
-            for (size_t i = 0; i < odd.size(); ++i) {
-                uint32_t u;
-                constexpr int tile = granite::kernels::kLlTile;
-                const size_t j = (i / tile) * (2 * tile) + i % tile;
-                std::memcpy(&u, reinterpret_cast<const char*>(odd.data()) + 4 * j, 4);
-                u ^= granite::kernels::kLlEscape;
-                std::memcpy(&sums[i], &u, 4);
-                flags = flags && even[i].x == 0u && even[i].y == 0u;
-            }
-            same_bits("  combine, sent: the LL words' values", sums.data(), r.data(), 4 * sums.size());
-            std::printf("%-44s %s\n", "  combine, sent: odd buffer, count kept", flags ? "ok" : "FAIL");
-            failures += !flags;
-            more.peer_ll[0] = more.peer_ll[1] = nullptr;
-            more.seq = nullptr;
+            std::vector<uint16_t> want(r.size());
+            for (size_t i = 0; i < r.size(); ++i) want[i] = bk::f16_from_f32(r[i]);
+            same_bits("  combine, FP16 sums", host(half, want.size()).data(), want.data(), 2 * want.size());
+            more.half = false;
             const double plain = time_us([&] { native_moe_combine_multi(dp, dw, gated, ref, E, K, 1, st); });
-            const double gate_only = time_us([&] { native_moe_combine_multi(dp, dw, out_rows, got, E, K, 1, st, more); });
-            more.peer_ll[0] = ll0;
-            more.peer_ll[1] = ll1;
-            more.seq = seq;
-            std::printf("  combine 1 row: %.2f us, gate folded %.2f us, and sent (same card) %.2f us\n", plain, gate_only,
+            std::printf("  combine 1 row: %.2f us, gate folded %.2f us\n", plain,
                         time_us([&] { native_moe_combine_multi(dp, dw, out_rows, got, E, K, 1, st, more); }));
-            const double sent = time_us([&] { native_moe_combine_multi(dp, dw, out_rows, got, E, K, T, st, more); });
-            std::printf("  combine sent (same card) %d rows: %.2f us, %.1f GB/s\n", T, sent,
-                        (double) T * E * (K + 3) * sizeof(float) / sent / 1e3);
-            cudaFree(dp); cudaFree(dw); cudaFree(gated); cudaFree(ref); cudaFree(got); cudaFree(ll0); cudaFree(ll1); cudaFree(seq);
+            cudaFree(dp); cudaFree(dw); cudaFree(gated); cudaFree(ref); cudaFree(got); cudaFree(half);
         }
         cudaEventDestroy(ready);
         cudaFree(drw); cudaFree(logits); cudaFree(g2); cudaFree(gbig); cudaFree(out_rows); cudaFree(n1.q8_1);

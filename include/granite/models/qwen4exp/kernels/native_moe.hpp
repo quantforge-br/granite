@@ -3,8 +3,6 @@
 
 #include <cstdint>
 
-#include <vector_types.h>
-
 namespace granite::models::qwen4exp::kernels {
 
 // Pinned CUDA weighted-reduction contract, k in [1, 15]: parts are k contiguous F32 rows of n_embd and weights k F32
@@ -13,17 +11,15 @@ namespace granite::models::qwen4exp::kernels {
 // shared/output [n,N]) in one launch, each row's arithmetic its own. Explicit stream, disjoint output, no allocation
 // or synchronization.
 //
-// CombineMore folds the two steps around the sum into its launch, each the same bits as its own kernel:
+// CombineMore folds the two steps around the sum into its launch:
 //   - shared_gate: the shared row times sigmoid(g) of its token first (shared_expert_multi's gate: the pinned
 //     sigmoid, the product rounded to F32 with denormals kept), then added;
-//   - peer_ll and seq: the sum also written to the other card to the zeroed LL buffer for *seq + 1
-//     (granite::kernels::pair_send's words); the kernel on the other card that reads them counts the exchange.
+//   - half: the output holds FP16 values, the sum rounded as a share of the residual's write is (half_bits.cuh).
 struct CombineMore {
     const float* shared_gate = nullptr;   ///< [n_tok] raw gate dots, or null (the shared row added as it is)
-    uint2* peer_ll[2] = {};               ///< [n_tok][n_embd] the other card's LL buffers by parity, or null
-    const uint32_t* seq = nullptr;        ///< with peer_ll: the card's count of exchanges
+    bool half = false;
 };
-void native_moe_combine_multi(const float* parts, const float* weights, const float* shared, float* output,
+void native_moe_combine_multi(const float* parts, const float* weights, const float* shared, void* output,
                               int64_t n_embd, int64_t k, int n_tok, void* stream, const CombineMore& more = {});
 
 }  // namespace granite::models::qwen4exp::kernels

@@ -142,18 +142,20 @@ creation fails if the history does not fit in RAM beside `--ram-reserve-mib` or 
 of every Gated DeltaNet layer, one key/value head of every sparse-attention layer with the query heads that read it (and
 that head's cache), half the rows of every expert and of the shared expert, and half the vocabulary of the head; the
 indexer, the hyper-connections, the router and the embeddings run whole on both, so both cards select the same cells.
-After every layer's mixer and after every FFN each card sends its part of the block's output to the other, and the next
-hyper-connection read adds the two parts, so both cards hold the same bits of the residual streams. Each card scores its
-half of the vocabulary; the second card's logits are copied to the first, which draws. The weights take 10.2 GiB of each
-card and a 262,144-token context fits, drafter included (it holds a copy of the second card's head rows). Two named
-cards without peer access both ways, or with unlike SM counts or shared memory, stop the start with the reason: the
-model never runs on one of them alone. At the start each direction of the link is timed with copies (64 MiB for its
-speed, 8 KiB for its latency): the log's `link` line and the engine's `p2p_gbps` and `p2p_us` facts in `/metrics`,
-first card to second, then back. `--diag-tp-check` compares after every call what both cards hold whole (the last
-window's residual streams and head input, the indexer's state, the n-gram history) bit for bit, and checks that each
-card's half of the Gated DeltaNet states is finite. `--profile` logs each card's time in each stage of the decode
-windows ([diagnostics](../configuration/diagnostics.md)): a hyper-connection read's time holds its wait for the other
-card's parts.
+After every layer's mixer and after every FFN each card rounds its part of the block's output to FP16 and sends it to
+the other, and the next hyper-connection read adds the two rounded parts, so both cards hold the same bits of the
+residual streams; one card rounds the whole output the same way. In a decode window that read is also the kernel that
+sends: its first blocks round and store the part, and the experts' sum is formed there too, so nothing else runs between
+a block's last product and the exchange. Each card scores its half of the vocabulary; the second card's logits are
+copied to the first, which draws. The weights take 10.2 GiB of each card and a 262,144-token context fits, drafter
+included (it holds a copy of the second card's head rows). Two named cards without peer access both ways, or with unlike
+SM counts or shared memory, stop the start with the reason: the model never runs on one of them alone. At the start each
+direction of the link is timed with copies (64 MiB for its speed, 8 KiB for its latency): the log's `link` line and the
+engine's `p2p_gbps` and `p2p_us` facts in `/metrics`, first card to second, then back. `--diag-tp-check` compares after
+every call what both cards hold whole (the last window's residual streams and head input, the indexer's state, the
+n-gram history) bit for bit, and checks that each card's half of the Gated DeltaNet states is finite. `--profile` logs
+each card's time in each stage of the decode windows ([diagnostics](../configuration/diagnostics.md)): a
+hyper-connection read's time holds its wait for the other card's parts.
 
 ## Prompts
 
@@ -180,7 +182,8 @@ selected 4-cell blocks, each block's keys and values expanded once for the eight
 not select it, so a row's softmax runs over its neighbours' stages and its bits depend on their selections. With two
 cards each card reads the hyper-connections of half the rows, from the n-gram embedding's layer on (the reads before it
 and the embedding take every row on both): a half's inputs cross to the other card before its mixer or FFN, and each
-card sends the other the parts of the other's rows and adds the other's parts of its own, in FP32. With two cards, chunks of 1,024 rows
+card sends the other the parts of the other's rows and adds the other's parts of its own. Inputs and parts are FP16, as
+in a decode window: a read's output is rounded to FP16 before the block takes it. With two cards, chunks of 1,024 rows
 or more run each half as two slices in row order, every slice read before any is mixed, so the copies run on a copy
 stream under the other slice's work. A row's hyper-connection arithmetic is the same wherever it runs: those bits are
 one card's reading every row in one call. The state a chunk leaves differs from the windows' only by those products'

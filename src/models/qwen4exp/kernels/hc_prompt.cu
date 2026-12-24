@@ -1,6 +1,6 @@
-// src/models/qwen4exp/kernels/hc_prompt.cu - the hyper-connection read of a prompt chunk (hc_prompt.hpp): hc_read's
-// encode stage a block per item, then the down product, lo's E4M3 rounding and the up product with the gates and the
-// streams' mean in its epilogue.
+// src/models/qwen4exp/kernels/hc_prompt.cu - the hyper-connection read of a prompt chunk (hc_prompt.hpp): the encode, a
+// block two streams of a row, then the down product, lo's E4M3 rounding and the up product with the gates and the streams'
+// mean in its epilogue.
 //
 // The products are GEMMs on m16n8k16 f16 tensor cores. A thread holds four E4M3 bytes of a row: the even ones become the f16
 // pair of logical k {2q, 2q + 1} and the odd ones the pair of {2q + 8, 2q + 9}, the same way for both operands, so every
@@ -8,6 +8,7 @@
 #include "granite/models/qwen4exp/kernels/hc_prompt.hpp"
 
 #include "hc_read.cuh"
+#include "granite/kernels/half_bits.cuh"
 
 #include <algorithm>
 #include <cstdint>
@@ -21,10 +22,19 @@ using namespace hc;
 
 // ---- the scratch: encode outputs, then lo ----------------------------------------------------------------------------
 
+// The encode's outputs and lo.
+struct Scratch {
+    float* seg_scale;
+    float* inj;
+    float* lo;
+    uint8_t* codes;
+    uint16_t* xn;
+};
+
 constexpr size_t round256(size_t n) { return (n + 255) & ~(size_t) 255; }
 
 struct PromptScratch {
-    Scratch sc;           // the encode stage's view (its counters, segment scales, injection partials, codes, xn)
+    Scratch sc;           // the encode stage's view (segment scales, injection partials, codes, xn)
     float* ls = nullptr;  // [T] lo's E4M3 scale times kProdScale
     uint8_t* lo_codes = nullptr;   // [T][256]
 };
@@ -33,8 +43,6 @@ PromptScratch prompt_scratch(void* p, int T) {
     char* b = static_cast<char*>(p);
     PromptScratch s;
     size_t o = 0;
-    s.sc.ctr = reinterpret_cast<Ctr*>(b + o);
-    o += 256;
     s.sc.seg_scale = reinterpret_cast<float*>(b + o);
     o += round256(sizeof(float) * (size_t) T * kSegs);
     s.sc.inj = reinterpret_cast<float*>(b + o);
@@ -52,7 +60,7 @@ PromptScratch prompt_scratch(void* p, int T) {
 }
 
 size_t prompt_scratch_bytes(int T) {
-    return 256 + round256(sizeof(float) * (size_t) T * kSegs) + round256(sizeof(float) * (size_t) T * kSegs * 4) +
+    return round256(sizeof(float) * (size_t) T * kSegs) + round256(sizeof(float) * (size_t) T * kSegs * 4) +
            round256(sizeof(float) * (size_t) T * kLr) + round256(sizeof(float) * (size_t) T) + round256((size_t) T * kLr) +
            round256((size_t) T * kD) + round256(sizeof(uint16_t) * (size_t) T * kD);
 }
@@ -75,8 +83,81 @@ __device__ __forceinline__ void ldmatrix_x4(uint32_t (&r)[4], const void* smem) 
 
 // ---- encode -------------------------------------------------------------------------------------------------------------
 
-__global__ void __launch_bounds__(kThreads, 1) hc_prompt_encode_kernel(const HcReadArgs a, const Scratch sc) {
-    encode_stage(a, sc, (int) blockIdx.x, false);
+__device__ __forceinline__ void load8_half(const uint16_t* p, float (&v)[8]) {
+    const uint4 w = *reinterpret_cast<const uint4*>(p);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        v[2 * i] = granite::kernels::half_value(word(w, i) & 0xffffu);
+        v[2 * i + 1] = granite::kernels::half_value(word(w, i) >> 16);
+    }
+}
+
+// Item e: row e / 2, streams 2 (e % 2) and 2 (e % 2) + 1, one per half block, 8 features a thread.
+__global__ void __launch_bounds__(kThreads, 1) hc_prompt_encode_kernel(const HcPromptArgs a, const Scratch sc) {
+    const int item = blockIdx.x;
+    __shared__ float s_sums[2][8], s_max[16], s_dots[4][16];
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, half = tid >> 8, hw = warp & 7, i = tid & 255;
+    const int t = item >> 1, s = 2 * (item & 1) + half, row = t * kS + s, d = i * 8;
+    float v[8];
+    load8(a.R + (size_t) row * kH + d, v);
+    // what does not depend on the write, in flight before any wait on it
+    float wn[8];
+    load8(a.w_norm + (size_t) s * kH + d, wn);
+    uint4 wi[4];
+    if (a.w_inject != nullptr)
+#pragma unroll
+        for (int j = 0; j < 4; ++j) wi[j] = *reinterpret_cast<const uint4*>(a.w_inject + (size_t) (j * kS + s) * kH + d);
+    const float inj_prev = a.apply ? a.inj_prev[row] : 0.f;
+    if (a.apply) {
+        float b[8], p[8];
+        load8_half(a.bo + (size_t) t * kH + d, b);
+        if (a.bo_peer != nullptr) {
+            load8_half(a.bo_peer + (size_t) t * kH + d, p);
+#pragma unroll
+            for (int k = 0; k < 8; ++k) b[k] += p[k];
+        }
+        if (a.edit != nullptr) edit_write(b, a.edit, a.edit_scale, d, half, hw, lane, true);
+        const float gate = hc_gate(inj_prev);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) v[k] = fmaf(b[k], gate, v[k]);
+        store8(a.R + (size_t) row * kH + d, v);
+    }
+    // the stream's RMS: thread sums, warps (shfl down), the half's 8 warps
+    float sum = 0.f;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) sum += v[k] * v[k];
+    sum = sum_down(sum);
+    if (lane == 0) s_sums[half][hw] = sum;
+    __syncthreads();
+    const float partial = lane < 8 ? s_sums[half][lane] : 0.f;
+    const float rms = sum_down<8>(partial);
+    const float inverse = rsqrtf(__shfl_sync(0xffffffffu, rms, 0) * (1.f / kH) + a.eps);
+    float x[8];
+    uint32_t xb[4];
+    const float maximum = norm_values(v, wn, inverse, x, xb);
+    *reinterpret_cast<uint4*>(sc.xn + (size_t) t * kD + (size_t) s * kH + d) = make_uint4(xb[0], xb[1], xb[2], xb[3]);
+    if (a.w_inject != nullptr) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float acc = sum_down(inject_dot(wi[j], x));
+            if (lane == 0) s_dots[j][warp] = acc;
+        }
+    }
+    if (lane == 0) s_max[warp] = maximum;
+    __syncthreads();
+    // a segment is two warps
+    const int seg = s * 4 + (hw >> 1);
+    const float scale = fmaxf(maximum, s_max[warp ^ 1]) / 448.f;
+    if ((hw & 1) == 0) {
+        if (lane == 0) sc.seg_scale[t * kSegs + seg] = scale;
+        if (a.w_inject != nullptr && lane < 4)
+            sc.inj[(t * kSegs + seg) * 4 + lane] = s_dots[lane][warp] + s_dots[lane][warp + 1];
+    }
+    const float inv = scale > 0.f ? 1.f / scale : 0.f;
+    uint32_t c[2] = {0u, 0u};
+#pragma unroll
+    for (int k = 0; k < 8; ++k) c[k >> 2] |= e4m3_code(x[k] * inv) << (8 * (k & 3));
+    *reinterpret_cast<uint2*>(sc.codes + (size_t) t * kD + (size_t) s * kH + d) = make_uint2(c[0], c[1]);
 }
 
 // ---- down: lo[t][r] = silu(sd[r] / 4 * sum_p scale[t][p] * (codes[t] . down[r]) over segment p) ------------------------
@@ -230,7 +311,7 @@ __global__ void __launch_bounds__(256) hc_prompt_lo_kernel(const float* __restri
     }
 }
 
-// ---- up: mixed[t][d] = mean_s xn[t][s][d] * sigmoid(su[s][d] * ls[t] * (lo_codes[t] . up[s][d])) ---------------------
+// ---- up: mixed[t][d] = f16(mean_s xn[t][s][d] * sigmoid(su[s][d] * ls[t] * (lo_codes[t] . up[s][d]))) ----------------
 
 // The weights go from the L2 straight into registers; only lo's codes, as f16, sit in shared memory, which every warp reads.
 constexpr int kUpBT = 64;                 // rows a block
@@ -261,7 +342,7 @@ __device__ __forceinline__ void transpose4(uint4& v, int lane) {
 
 __global__ void __launch_bounds__(kUpThreads, 3) hc_prompt_up_kernel(const uint8_t* __restrict__ lo_codes, const float* __restrict__ ls,
                                                                      const uint8_t* __restrict__ up, const uint16_t* __restrict__ up_scales,
-                                                                     const uint16_t* __restrict__ xn, float* __restrict__ mixed, int T) {
+                                                                     const uint16_t* __restrict__ xn, uint16_t* __restrict__ mixed, int T) {
     __shared__ __align__(16) uint8_t sA[kUpBT * 2 * kLr];   // lo as f16: a 16-byte chunk's even pairs, then its odd pairs
     const int tid = threadIdx.x, lane = tid & 31, g = lane >> 2, q = lane & 3;
     const int t0 = blockIdx.y * kUpBT, d0 = blockIdx.x * kUpBD + 16 * (tid >> 5);
@@ -351,8 +432,8 @@ __global__ void __launch_bounds__(kUpThreads, 3) hc_prompt_up_kernel(const uint8
             if (t >= T) continue;
 #pragma unroll
             for (int nj = 0; nj < kUpNJ; ++nj)
-                *reinterpret_cast<float2*>(mixed + (size_t) t * kH + d0 + 8 * nj + 2 * q) =
-                    make_float2(sum[mi][nj][2 * h] * .25f, sum[mi][nj][2 * h + 1] * .25f);
+                *reinterpret_cast<uint32_t*>(mixed + (size_t) t * kH + d0 + 8 * nj + 2 * q) =
+                    granite::kernels::half_bits(sum[mi][nj][2 * h] * .25f) | granite::kernels::half_bits(sum[mi][nj][2 * h + 1] * .25f) << 16;
         }
 }
 
@@ -368,7 +449,7 @@ size_t hc_prompt_scratch_bytes(int max_rows) { return prompt_scratch_bytes(std::
 
 void hc_prompt_read(const HcPromptArgs& a, void* stream) {
     need(a.T >= 1, "rows");
-    need(a.R && aligned(a.R, 16) && a.mixed && a.w_norm && a.scratch && aligned(a.scratch, 256), "buffers");
+    need(a.R && aligned(a.R, 16) && a.mixed && aligned(a.mixed, 4) && a.w_norm && a.scratch && aligned(a.scratch, 256), "buffers");
     need(a.down_codes && aligned(a.down_codes, 16) && a.down_scales && a.up_codes && aligned(a.up_codes, 16) && a.up_scales,
          "the matrices");
     need(!a.w_inject || (aligned(a.w_inject, 16) && a.inject_out), "the injection");
@@ -377,20 +458,7 @@ void hc_prompt_read(const HcPromptArgs& a, void* stream) {
     need(!a.edit || (a.apply && aligned(a.edit, 16)), "the write's edit");
     const cudaStream_t s = static_cast<cudaStream_t>(stream);
     const PromptScratch ps = prompt_scratch(a.scratch, a.T);
-    HcReadArgs e;
-    e.T = a.T;
-    e.R = a.R;
-    e.R_out = a.R;
-    e.apply = a.apply;
-    e.bo_prev = a.bo;
-    e.bo_peer = a.bo_peer;
-    e.edit = a.edit;
-    e.edit_scale = a.edit_scale;
-    e.inj_prev = a.inj_prev;
-    e.w_norm = a.w_norm;
-    e.w_inject = a.w_inject;
-    e.eps = a.eps;
-    hc_prompt_encode_kernel<<<2 * a.T, kThreads, 0, s>>>(e, ps.sc);
+    hc_prompt_encode_kernel<<<2 * a.T, kThreads, 0, s>>>(a, ps.sc);
     hc_prompt_down_kernel<<<dim3(kLr / kDnBR, (a.T + kDnBT - 1) / kDnBT), kDnThreads, 0, s>>>(
         ps.sc.codes, ps.sc.seg_scale, a.down_codes, a.down_scales, ps.sc.lo, a.T);
     hc_prompt_lo_kernel<<<(a.T + 3) / 4, 256, 0, s>>>(ps.sc.lo, ps.sc.inj, ps.lo_codes, ps.ls, a.w_inject ? a.inject_out : nullptr,

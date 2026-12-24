@@ -9,11 +9,11 @@
 //
 // Tensor parallelism (model.hpp cards()): each card runs every layer on the same rows with its own state, for its share
 // of the GDN heads, the attention heads and the FFN rows (the indexer runs whole on both, so both select the same cells).
-// A GDN or attention layer's output projection and an FFN's sum are each card's part of the rows: each card sends its
-// part to the other as LL words (pair_send, or the FFN's combine as it writes the sum) and the next hyper-connection
-// read polls them and adds the two (pair_sum where the n-gram embedding folds the write instead), so both hold the same
-// bits of the residual streams. Each card scores its share of the vocabulary into the first card's logits; the draws
-// are the first card's.
+// A GDN or attention layer's output projection and an FFN's sum are each card's part of the rows, rounded to FP16 before
+// the two are added. The next hyper-connection read of each card sends its part to the other as LL words, takes the
+// other's and adds the two (pair_sum_half where the n-gram embedding folds the write instead), so both hold the same bits
+// of the residual streams. Each card scores its share of the vocabulary into the first card's logits; the draws are the
+// first card's.
 #include "models/qwen4exp/model.hpp"
 
 #include "models/qwen4exp/basin_layout.hpp"
@@ -115,11 +115,11 @@ struct Bufs {
     float* ple_hist = nullptr;
     // window inputs, at one address (a replayed window reads them there)
     int32_t* stage = nullptr;             // [kStWords]
-    // the residual streams and the halves between them; the other card's parts of bo: pair_sum's by exchange parity,
-    // the LL words' by their flag's
+    // the residual streams and the halves between them; the other card's parts of bo, FP16: pair_sum_half's, and the LL
+    // words of the reads of even and of odd place in the window
     float *emb = nullptr, *R = nullptr, *mixed = nullptr, *bo = nullptr, *inj = nullptr, *inj2 = nullptr;
-    float* recv[2] = {};
-    uint2* ll[2] = {};
+    float* recv = nullptr;
+    uint32_t* ll[2] = {};
     float* head_mixed = nullptr;
     void *xq = nullptr, *sh_xq = nullptr;
     void* hc_scr = nullptr;
@@ -163,8 +163,8 @@ void lay(Bufs& b, Carve& c, const Geometry& g, const Dims& d, bool basin) {
     b.R = c.take<float>(R * HN);
     b.mixed = c.take<float>(R * N);
     b.bo = c.take<float>(R * N);
-    for (float*& r : b.recv) r = c.take<float>(R * N);
-    for (uint2*& r : b.ll) r = c.take<uint2>(R * N);
+    b.recv = c.take<float>(R * N / 2);
+    for (uint32_t*& r : b.ll) r = c.take<uint32_t>(R * N / 2);
     b.inj = c.take<float>(R * (uint64_t) g.hc);
     b.inj2 = c.take<float>(R * (uint64_t) g.hc);
     b.head_mixed = c.take<float>(R * N);
@@ -923,26 +923,38 @@ private:
 
     // ---- the forward of a window ------------------------------------------------------------------------------------
 
-    /// `from`: the layer whose write the read folds (with apply), for its residual edit.
-    void read(int c, const HcWeights& w, int T, bool apply, const LayerWeights* from, const float* inj_prev, float* inj_out,
+    /// The write a read folds, each card holding its part of it: a mixer's output (bo), or the routed experts' parts and the
+    /// shared expert's rows, which the read sums.
+    enum class Fold { None, Mixer, Experts };
+    /// `from`: the layer whose write the read folds, for its residual edit.
+    void read(int c, const HcWeights& w, int T, Fold fold, const LayerWeights* from, const float* inj_prev, float* inj_out,
               float* mixed, void* xq) {
         const Lane& k = lane_[c];
         HcReadArgs a;
         a.T = T;
+        a.index = reads_[c]++;
         a.R = k.b.R;
         a.R_out = k.b.R;
-        a.apply = apply;
-        a.bo_prev = k.b.bo;
-        if (apply && from) {
+        a.apply = fold != Fold::None;
+        if (a.apply && from) {
             a.edit = from->edit;
             a.edit_scale = from->edit_scale;
         }
-        if (apply && peer_ll_[c]) {   // the other card's share of the write: the read adds it
-            for (int p = 0; p < 2; ++p) a.peer_ll[p] = k.b.ll[p];
-            a.seq = words_.sent(c);
+        if (fold == Fold::Mixer) a.bo_prev = k.b.bo;
+        if (fold == Fold::Experts) {
+            a.c_parts = k.b.parts;
+            a.c_w = k.b.w;
+            a.c_k = g_.n_used;
+            a.c_shared = k.b.shared;
+            a.c_shared_gate = k.b.sh_g;
+        }
+        if (a.apply && n_ > 1) {
+            for (int p = 0; p < 2; ++p) {
+                a.peer_ll[p] = k.b.ll[p];
+                a.send_ll[p] = lane_[1 - c].b.ll[p];
+            }
             a.abort = words_.of(c).abort;
         }
-        peer_ll_[c] = false;
         a.inj_prev = inj_prev;
         a.w_norm = w.norm;
         a.down_codes = w.down.codes;
@@ -958,26 +970,23 @@ private:
         hc_read(a, k.s);
     }
 
-    /// The card's part of bo's T rows to the other card as LL words: the next read adds the two. With `whole` (no read
-    /// folds the write next: the n-gram embedding does, or the window ends without the head) bo holds the sum on both
-    /// cards, through exchange `parity`'s receive buffers.
-    void exchange(int c, int T, int parity, bool whole = false) {
-        if (n_ < 2) return;
+    /// bo's T rows, the card's part of a write that no read folds, to the sum on both cards. One receive buffer is enough:
+    /// between two of these the cards trade the parts of a read, which each sends only once it is done with the buffer.
+    void sum_parts(int c, int T) {
+        const int64_t n = (int64_t) T * g_.n_embd;
+        if (n_ < 2) {
+            bk::pair_sum_half_local(lane_[c].b.bo, nullptr, n, lane_[c].s);
+            return;
+        }
         bk::PairSum a;
         a.y = lane_[c].b.bo;
-        a.recv = lane_[c].b.recv[parity];
-        a.peer_recv = lane_[1 - c].b.recv[parity];
-        a.n = (int64_t) T * g_.n_embd;
+        a.recv = lane_[c].b.recv;
+        a.peer_recv = lane_[1 - c].b.recv;
+        a.n = n;
         a.x = words_.of(c);
         a.sent = words_.sent(c);
         a.arrivals = words_.arrivals(c);
-        if (whole) {
-            bk::pair_sum(a, lane_[c].s);
-        } else {
-            for (int p = 0; p < 2; ++p) a.peer_ll[p] = lane_[1 - c].b.ll[p];
-            bk::pair_send(a, lane_[c].s);
-            peer_ll_[c] = true;
-        }
+        bk::pair_sum_half(a, lane_[c].s);
     }
 
     // the n-gram embedding of layer ple_layer: it folds the pending write of the layer before
@@ -1003,7 +1012,7 @@ private:
         native_ple_window(a, m_.ple(c), s);
     }
 
-    void gdn(int c, int l, int T, int parity) {
+    void gdn(int c, int l, int T) {
         const Lane& k = lane_[c];
         const Bufs& b = k.b;
         cudaStream_t s = k.s;
@@ -1038,10 +1047,9 @@ private:
         qk::dec_gdn_rec_split(a, T, s);
         qk::dec_gdn_rec_norm(a, T, s);
         qk::i8row_mmvq(w.ssm_out.codes, b.xq, b.bo, V, N, T, s);
-        exchange(c, T, parity);
     }
 
-    void attention(int c, int l, int T, int parity, int64_t bound, bool paged) {
+    void attention(int c, int l, int T, int64_t bound, bool paged) {
         const Lane& k = lane_[c];
         const Bufs& b = k.b;
         cudaStream_t s = k.s;
@@ -1095,10 +1103,9 @@ private:
         }
         qk::qsa_dec_attn(b.qcur, pools, b.sel, steps, d_.cap, shapes_, b.attn_scr, b.attn, T, s, b.qfull, b.attn32, b.xq);
         qk::i8row_mmvq(w.o.codes, b.xq, b.bo, g.n_head * g.head_dim, N, T, s);
-        exchange(c, T, parity);
     }
 
-    void ffn(int c, int l, int T, int parity, bool head) {
+    void ffn(int c, int l, int T, bool head) {
         const Lane& k = lane_[c];
         const Bufs& b = k.b;
         cudaStream_t s = k.s;
@@ -1131,18 +1138,13 @@ private:
         else
             qk::gsq_moe(w.layout, blobs, b.plan + pl.start(), b.plan, b.plan + pl.dst(), b.plan + pl.tok(), kPlanEntries, b.xq,
                         b.ex_scr, b.parts, s);
-        // the sum goes to the other card from the combine itself, unless no read folds it next
-        const bool whole = l + 1 == g.ple_layer || (l + 1 == g.n_layers && !head);
         join(k);
-        qk::CombineMore more;
-        more.shared_gate = b.sh_g;
-        if (n_ > 1 && !whole) {
-            for (int p = 0; p < 2; ++p) more.peer_ll[p] = lane_[1 - c].b.ll[p];
-            more.seq = words_.sent(c);
+        if (l + 1 == g.ple_layer || (l + 1 == g.n_layers && !head)) {   // no read folds the sum next
+            qk::CombineMore more;
+            more.shared_gate = b.sh_g;
+            qk::native_moe_combine_multi(b.parts, b.w, b.shared, b.bo, N, g.n_used, T, s, more);
+            sum_parts(c, T);
         }
-        qk::native_moe_combine_multi(b.parts, b.w, b.shared, b.bo, N, g.n_used, T, s, more);
-        if (more.seq) peer_ll_[c] = true;
-        else exchange(c, T, parity, true);
     }
 
     // A graph covering only short prefixes needs no separate passes to narrow the selection. Replays above the
@@ -1154,8 +1156,8 @@ private:
     }
 
     /// body() replayed from its shape's graph, captured on the shape's second window (its first runs direct). What a
-    /// replay reads that changes from window to window is data at fixed addresses, and a window queues an even number of
-    /// exchanges, so the receive buffers' parities repeat.
+    /// replay reads that changes from window to window is data at fixed addresses, and the reads take their buffers by their
+    /// place in the window.
     void forward(int T, bool head, int64_t end) {
         const int key = graph_key(T, head, end);
         auto it = graphs_.find(key);
@@ -1220,13 +1222,14 @@ private:
         for (int c = 0; c < n_; ++c) {
             const Lane& k = lane_[c];
             core::OnDevice on(k.device);
+            reads_[c] = 0;
             mark(c, -1);
             embed_rows(m_.embedding(c), k.b.stage + kStTok, T, N, k.b.emb, k.s);
             broadcast_streams(k.b.emb, k.b.R, N, g.hc, T, k.s);
             mark(c, kProfEmbed);
         }
-        // each half's write waits in (bo, its inject) until the next read folds it in
-        bool pending = false;
+        // each half's write waits, with its inject, until the next read folds it in
+        Fold pending = Fold::None;
         for (int l = 0; l < g.n_layers; ++l) {
             if (l == g.ple_layer) {
                 for (int c = 0; c < n_; ++c) {
@@ -1234,28 +1237,27 @@ private:
                     ple(c, T);
                     mark(c, kProfNgram);
                 }
-                pending = false;
+                pending = Fold::None;
             }
             for (int half = 0; half < 2; ++half) {
-                const int parity = (int) (xc_++ & 1);
                 for (int c = 0; c < n_; ++c) {
                     const Bufs& b = lane_[c].b;
                     const LayerWeights& w = m_.layer(l, c);
                     core::OnDevice on(lane_[c].device);
                     if (half == 0) read(c, w.hc[0], T, pending, l > 0 ? &m_.layer(l - 1, c) : nullptr, b.inj2, b.inj, b.mixed, b.xq);
-                    else read(c, w.hc[1], T, true, &w, b.inj, b.inj2, b.mixed, b.xq);
+                    else read(c, w.hc[1], T, Fold::Mixer, &w, b.inj, b.inj2, b.mixed, b.xq);
                     mark(c, half == 0 ? kProfReadMixer : kProfReadFfn);
                 }
                 if (half == 0 && df_) tap(l, T);
                 for (int c = 0; c < n_; ++c) {
                     core::OnDevice on(lane_[c].device);
-                    if (half == 1) ffn(c, l, T, parity, head);
-                    else if (g.is_qsa(l)) attention(c, l, T, parity, bound, paged);
-                    else gdn(c, l, T, parity);
+                    if (half == 1) ffn(c, l, T, head);
+                    else if (g.is_qsa(l)) attention(c, l, T, bound, paged);
+                    else gdn(c, l, T);
                     mark(c, half == 1 ? kProfFfn : g.is_qsa(l) ? kProfAttention : kProfGdn);
                 }
             }
-            pending = true;
+            pending = Fold::Experts;
         }
         if (cudaError_t e = cudaGetLastError(); e != cudaSuccess) throw std::runtime_error(std::string("a launch failed: ") + cudaGetErrorString(e));
         if (!head) {
@@ -1269,7 +1271,7 @@ private:
             core::OnDevice on(k.device);
             HcWeights hh = m_.head_hc(c);
             hh.inject = nullptr;
-            read(c, hh, T, true, &m_.layer(g.n_layers - 1, c), k.b.inj2, nullptr, k.b.head_mixed, nullptr);
+            read(c, hh, T, Fold::Experts, &m_.layer(g.n_layers - 1, c), k.b.inj2, nullptr, k.b.head_mixed, nullptr);
             mark(c, kProfReadHead);
         }
         for (int c = n_ - 1; c >= 0; --c) {
@@ -1380,10 +1382,9 @@ private:
     Lane lane_[2];
     std::unique_ptr<Dflash2Hook> df_;      // the drafter's tap, context and block (a start with one)
     core::PairWords words_;
-    uint64_t xc_ = 0;                      // exchanges queued: their parity picks the receive buffers
     std::map<int, core::CapturedGraph> graphs_;   // the forward by window shape (rows, head, selection bound)
     std::set<int> direct_;                 // shapes whose first window ran outside a capture
-    bool peer_ll_[2] = {};                 // per card: a share sent as LL words that the next read adds
+    int reads_[2] = {};                    // per card: the window's hyper-connection reads queued so far
     int32_t* host_ = nullptr;              // pinned: the staging slots, then the picks
     int32_t* pick_h_ = nullptr;
     uint64_t slot_ = 0;

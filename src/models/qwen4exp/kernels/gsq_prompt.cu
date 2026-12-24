@@ -7,6 +7,7 @@
 #include "granite/models/qwen4exp/kernels/gsq_prompt.hpp"
 
 #include "gsq_prompt.cuh"
+#include "granite/kernels/half_bits.cuh"
 
 #include <stdexcept>
 #include <string>
@@ -108,16 +109,20 @@ __global__ void __launch_bounds__(32) sort_scatter_kernel(const int32_t* __restr
 }
 
 // Block (row, y): 512 values of the row, four a thread; 8 threads share a scale.
-__global__ void quantize_kernel(const float* __restrict__ x, Q8Block* __restrict__ y, const int64_t cols,
+template <class X>
+__global__ void quantize_kernel(const X* __restrict__ x, Q8Block* __restrict__ y, const int64_t cols,
                                 const int64_t padded, const int rows) {
     const int64_t i0 = ((int64_t) blockDim.x * blockIdx.y + threadIdx.x) * 4;
     if (i0 >= padded) return;
     const int64_t base_idx = (int64_t) blockIdx.x * cols;
-    const float4* x4 = (const float4*) x;
     const int64_t k_block = i0 / kBlockValues;   // the row's block
     const int64_t iqs = i0 % kBlockValues;       // the value in it
 
-    const float4 xi = i0 < cols ? x4[(base_idx + i0) / 4] : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    float4 xi = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (i0 < cols) {
+        if constexpr (sizeof(X) == 4) xi = *(const float4*) (x + base_idx + i0);
+        else xi = granite::kernels::half_values(*(const uint2*) (x + base_idx + i0));
+    }
     float amax = fabsf(xi.x);
     amax = fmaxf(amax, fabsf(xi.y));
     amax = fmaxf(amax, fabsf(xi.z));
@@ -214,7 +219,7 @@ bool warm() {
     ok = cudaFuncGetAttributes(&f, sort_count_kernel) == cudaSuccess && ok;
     ok = cudaFuncGetAttributes(&f, sort_scan_kernel) == cudaSuccess && ok;
     ok = cudaFuncGetAttributes(&f, sort_scatter_kernel) == cudaSuccess && ok;
-    ok = cudaFuncGetAttributes(&f, quantize_kernel) == cudaSuccess && ok;
+    ok = cudaFuncGetAttributes(&f, quantize_kernel<float>) == cudaSuccess && cudaFuncGetAttributes(&f, quantize_kernel<uint16_t>) == cudaSuccess && ok;
     ok = cudaFuncGetAttributes(&f, gather_kernel) == cudaSuccess && ok;
     ok = cudaFuncGetAttributes(&f, tile_map_kernel) == cudaSuccess && ok;
     ok = cudaFuncGetAttributes(&f, swiglu_kernel) == cudaSuccess && ok;
@@ -244,14 +249,17 @@ size_t q8_bytes(int64_t rows, int64_t cols) {
     return (size_t) rows * (size_t) pad512(cols) * sizeof(Q8Block) / kBlockValues + 128 * sizeof(Q8Block);
 }
 
-void quantize(const float* x, void* xq, int64_t cols, int64_t rows, void* stream) {
+template <class X>
+static void quantize_rows(const X* x, void* xq, int64_t cols, int64_t rows, void* stream) {
     if (rows <= 0) return;
     if (cols % 4 != 0) throw std::runtime_error("gsq_prompt quantize: a row is not whole groups of four values");
     const int64_t padded = pad512(cols);
     const dim3 grid((unsigned) rows, (unsigned) ((padded + 4 * kQuantThreads - 1) / (4 * kQuantThreads)), 1);
-    quantize_kernel<<<grid, kQuantThreads, 0, (cudaStream_t) stream>>>(x, (Q8Block*) xq, cols, padded, (int) rows);
+    quantize_kernel<X><<<grid, kQuantThreads, 0, (cudaStream_t) stream>>>(x, (Q8Block*) xq, cols, padded, (int) rows);
     check("quantize");
 }
+void quantize(const float* x, void* xq, int64_t cols, int64_t rows, void* stream) { quantize_rows(x, xq, cols, rows, stream); }
+void quantize(const uint16_t* x, void* xq, int64_t cols, int64_t rows, void* stream) { quantize_rows(x, xq, cols, rows, stream); }
 
 void gather(const void* src, int64_t src_rows, const int32_t* ids, void* dst, int64_t rows, int64_t cols, void* stream) {
     if (rows <= 0) return;
