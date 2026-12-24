@@ -99,7 +99,7 @@ Fq4 MuseModel::joined(Card& c, const std::string& prefix, std::initializer_list<
 }
 
 size_t Input::bytes(bool gguf, int64_t T, int64_t K) {
-    if (gguf) return iq_frag_bytes(T, K) + iq_rec_bytes(T, K) + iq_sums_bytes(T, K);
+    if (gguf) return iq_frag_bytes(T, K) + iq_rec_bytes(T, K) + iq_sums_bytes(T, K) + iq_apart_bytes(iq_act_tokens(T));
     return act_frag_bytes(T, K) + act_sum_bytes(T, K) + (size_t) act_tokens(T) * 4;
 }
 Input Input::at(bool gguf, void* p, int64_t T, int64_t K) {
@@ -110,6 +110,7 @@ Input Input::at(bool gguf, void* p, int64_t T, int64_t K) {
         a.iq.frag = reinterpret_cast<uint32_t*>(b);
         a.iq.rec = reinterpret_cast<uint32_t*>(b + iq_frag_bytes(T, K));
         a.iq.sums = reinterpret_cast<int16_t*>(b + iq_frag_bytes(T, K) + iq_rec_bytes(T, K));
+        a.iq.apart = reinterpret_cast<uint16_t*>(b + iq_frag_bytes(T, K) + iq_rec_bytes(T, K) + iq_sums_bytes(T, K));
     } else {
         a.act.frag = reinterpret_cast<uint32_t*>(b);
         a.act.sum = reinterpret_cast<float*>(b + act_frag_bytes(T, K));
@@ -124,14 +125,28 @@ void product(const Weight& w, const Input& a, int64_t T, float* y, int64_t ld, v
 }
 
 void residual_input(float* h, const float* upd, const float* post_gain, float post_eps, const float* gain, float eps, int64_t T,
-                    int64_t E, const Input& a, void* stream, const float* edit, float edit_s) {
-    if (a.gguf) iq_residual(h, upd, post_gain, post_eps, gain, eps, T, E, a.iq, stream, edit, edit_s);
+                    int64_t E, const Input& a, void* stream, const uint16_t* map, const float* edit, float edit_s) {
+    if (a.gguf) iq_residual(h, upd, post_gain, post_eps, gain, eps, T, E, a.iq, stream, edit, edit_s, map);
     else residual_norm_quant(h, upd, post_gain, post_eps, gain, eps, T, E, a.act, stream, edit, edit_s);
 }
 
-// A share of the projections `parts` over one input: the release's one matrix `whole`, or a GGUF's tensors.
+// The memory on the card of what a projection's products read of its columns apart, for settle_apart() to fill.
+static void blank_apart(MuseModel::Card& c, Weight& w) {
+    const size_t map = (size_t) w.part[0].K / 8 * 2;
+    w.map = static_cast<const uint16_t*>(c.alloc(map));
+    c.bytes += map;
+    for (int i = 0; i < w.parts; ++i) {
+        const size_t bytes = iq_apart_bytes(w.part[i].rows);
+        w.part[i].apart = static_cast<const uint16_t*>(c.alloc(bytes));
+        c.bytes += bytes;
+    }
+}
+
+// A share of the projections `parts` over one input: the release's one matrix `whole`, or a GGUF's tensors, the numbers
+// of whose columns apart the tensor `columns` has.
 Weight MuseModel::weight(Card& c, const std::string& prefix, const char* whole,
-                         std::initializer_list<std::pair<const char*, int64_t>> parts, int64_t K, core::LoadPlan& reads, int file) {
+                         std::initializer_list<std::pair<const char*, int64_t>> parts, int64_t K, core::LoadPlan& reads, int file,
+                         const std::string& columns) {
     const std::string card = "." + std::to_string(c.index);
     Weight w;
     for (const auto& p : parts) w.rows += p.second;
@@ -151,6 +166,12 @@ Weight MuseModel::weight(Card& c, const std::string& prefix, const char* whole,
         const size_t bytes = iq_bytes(m.type, m.rows, K);
         if (!bytes || m.rows % 16) throw std::runtime_error(name + ": no GGUF tensor of a type this engine runs");
         m.w = static_cast<const uint8_t*>(read(c, name, t->type, bytes, {(uint64_t) K, (uint64_t) m.rows}, reads, file));
+    }
+    if (pack_.geo.apart && !columns.empty()) {
+        w.columns = std::make_shared<std::vector<int32_t>>((size_t) kIqApart);
+        range(c, columns, kTypeI32, kIqApart * 4, {(uint64_t) kIqApart}, 0, kIqApart * 4, nullptr,
+              reinterpret_cast<uint8_t*>(w.columns->data()), reads, file);
+        blank_apart(c, w);
     }
     return w;
 }
@@ -181,9 +202,9 @@ void MuseModel::trunk(Card& c, core::LoadPlan& reads, int file) {
         w.ffn_norm = gain(b + "ffn_norm");
         w.ffn_post_norm = gain(b + "ffn_post_norm");
         w.attn_in = weight(c, b, "attn_in", {{"attn_q", qd}, {"attn_gate", qd}, {"attn_k", kHeadDim}, {"attn_v", kHeadDim}},
-                           g.n_embd, reads, file);
-        w.attn_out = weight(c, b, "attn_out", {{"attn_out", g.n_embd}}, qd, reads, file);
-        w.ffn_in = weight(c, b, "ffn_in", {{"ffn_gate", hf}, {"ffn_up", hf}}, g.n_embd, reads, file);
+                           g.n_embd, reads, file, b + "attn_in.apart");
+        w.attn_out = weight(c, b, "attn_out", {{"attn_out", g.n_embd}}, qd, reads, file, b + "attn_out.apart." + std::to_string(c.index));
+        w.ffn_in = weight(c, b, "ffn_in", {{"ffn_gate", hf}, {"ffn_up", hf}}, g.n_embd, reads, file, b + "ffn_in.apart");
         w.ffn_out = weight(c, b, "ffn_out", {{"ffn_down", g.n_embd}}, hf, reads, file);
     }
     c.output_norm = gain("output_norm");
@@ -209,6 +230,7 @@ void MuseModel::stage(Card& c, const Card& other, core::LoadPlan& reads) {
         Weight x = w;
         for (int i = 0; i < w.parts; ++i)
             x.part[i].w = static_cast<const uint8_t*>(copy(w.part[i].w, iq_bytes(w.part[i].type, w.part[i].rows, w.part[i].K)));
+        if (w.columns) blank_apart(c, x);
         if (w.parts) return x;
         const Fq4& m = w.fq4;
         x.fq4.w = static_cast<const uint32_t*>(copy(m.w, (uint64_t) m.rows * (uint64_t) m.K / 2));
@@ -316,7 +338,8 @@ uint64_t MuseModel::session_bytes(const Card& c) const {
     const uint64_t proj = 2 * qd + 2 * kHeadDim;
     // a chunk's rows: the residual, the update and both receive buffers, the projections, the heads, the activations, the
     // rows the drafter reads of the second card's stage
-    const uint64_t rows = (4 * E + proj + 3 * qd + 3 * hf) * 4 + (E + qd + hf) * (g.gguf ? 19 : 18) / 16 + (uint64_t) early_taps() * E * 4;
+    const uint64_t rows = (4 * E + proj + 3 * qd + 3 * hf) * 4 + (E + qd + hf) * (g.gguf ? 19 : 18) / 16 +
+                          (g.gguf ? 3 * iq_apart_bytes(1) : 0) + (uint64_t) early_taps() * E * 4;
     // the card's head of every layer, and the other card's of its stage's layers
     const uint64_t ring = 2 * (uint64_t) ring_cap(g.window) * kHeadDim * 2;
     return rows * kChunk + (uint64_t) (g.window_layers() + c.windows) * ring +
@@ -489,8 +512,26 @@ void MuseModel::settle_drafter() {
     w.packed = true;
 }
 
+// Each projection's columns apart, on the card that runs it, out of its own blocks there.
+void MuseModel::settle_apart() {
+    for (int i : {1, 0}) {
+        Card& c = cards[i];
+        check(cudaSetDevice(c.id));
+        for (std::vector<LayerWeights>* layers : {&c.layers, &c.whole})
+            for (LayerWeights& l : *layers)
+                for (Weight* w : {&l.attn_in, &l.attn_out, &l.ffn_in}) {
+                    if (!w->columns) continue;
+                    const std::vector<uint16_t> map = iq_apart_map(w->columns->data(), w->part[0].K);
+                    check(cudaMemcpyAsync(const_cast<uint16_t*>(w->map), map.data(), map.size() * 2, cudaMemcpyHostToDevice, c.stream));
+                    iq_apart_fill(w->part, w->parts, w->columns->data(), c.stream);   // it waits for the stream
+                    w->columns.reset();
+                }
+    }
+}
+
 model::Result MuseModel::attach(const model::LoadRequest&, std::vector<std::unique_ptr<model::ModelSession>>& sessions) try {
     if (draft_ && !draft_->packed) settle_drafter();
+    settle_apart();
     sessions.push_back(make_session(*this));
     return {};
 } catch (const std::exception& e) {

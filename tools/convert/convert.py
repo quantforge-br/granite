@@ -14,6 +14,8 @@ From Meta's Muse Glimmer 1.5 INT4 release (tools/convert/checkpoint_muse_glimmer
   --drafter DIR      the release's DFlash 2 assistant (config.json and model.safetensors), carried in the same pack
   --gguf FILE        take the weights from this GGUF of the same model, a type a tensor, block for block
                      (tools/convert/gguf_muse_glimmer.py); --checkpoint gives the settings and the tokenizer
+  --imatrix FILE     with --gguf: an importance matrix of the model (GGUF), which names the columns of the products'
+                     inputs that a prompt takes apart
 
 Options
   --name NAME        the model's name, reported by the server
@@ -100,6 +102,7 @@ def main():
     ap.add_argument("--checkpoint", metavar="DIR", help="a safetensors checkpoint (inkling2_loop or muse_glimmer): a whole pack")
     ap.add_argument("--drafter", metavar="DIR", help="a DFlash 2 drafter's checkpoint to carry in the pack (muse_glimmer)")
     ap.add_argument("--gguf", metavar="FILE", help="a GGUF of the same model to take the weights from (muse_glimmer)")
+    ap.add_argument("--imatrix", metavar="FILE", help="with --gguf: the model's importance matrix (muse_glimmer)")
     ap.add_argument("--workers", type=int, default=16, help="converter processes (inkling2_loop)")
     ap.add_argument("--force", action="store_true", help="overwrite --out")
     a = ap.parse_args()
@@ -114,6 +117,8 @@ def main():
         ap.error("--drafter takes a drafter's directory, with a muse_glimmer checkpoint")
     if a.gguf and (model_type != "muse_glimmer" or not Path(a.gguf).is_file()):
         ap.error("--gguf takes a GGUF file, with a muse_glimmer checkpoint")
+    if a.imatrix and not (a.gguf and Path(a.imatrix).is_file()):
+        ap.error("--imatrix takes an importance matrix's file, with --gguf")
     if model_type == "muse_glimmer":
         import checkpoint_muse_glimmer as M
         M.build(a, Job, fingerprint, die)

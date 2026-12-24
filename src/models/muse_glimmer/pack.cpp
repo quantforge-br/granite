@@ -57,6 +57,13 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         }
         const double bits = num("quant.kv_bits");
         g.kv_bits = bits == 4 ? 4 : bits == 8 ? 8 : 0;
+        if (const Json* n = kv->get("muse_glimmer.quant.columns_apart")) {
+            g.apart = n->is_number() && n->num() == kIqApart;
+            if (!g.apart) {
+                err = path + ": columns apart in a number this engine does not run";
+                return false;
+            }
+        }
     }
     const Json* pattern = k("attention.sliding_window_pattern");
     if (!missing.empty()) {

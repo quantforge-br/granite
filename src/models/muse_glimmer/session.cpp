@@ -184,7 +184,7 @@ class Session final : public model::ModelSession {
         else if (c->host) basin_prompt_attn(l.stage, c->cells, l.q, nh, pos, n, l.part, l.att, l.st, far_ahead);
         else cell_attn(l.q, *c, nh, pos, n, l.part, l.att, l.st, tree);
         mark(l, kAttend);
-        if (g.gguf) iq_gate(l.att, l.proj + qd, ld, n, qd, l.act_o.iq, l.st);
+        if (g.gguf) iq_gate(l.att, l.proj + qd, ld, n, qd, l.act_o.iq, l.st, w.attn_out.map);
         else gate_quant(l.att, l.proj + qd, ld, n, qd, l.og, l.act_o.act, l.st);
         product(w.attn_out, l.act_o, n, out, 0, l.st);
         mark(l, kAttnOut);
@@ -202,6 +202,10 @@ class Session final : public model::ModelSession {
     const float* next_norm(const Lane& l, int k) const {
         return k + 1 < g.n_layers ? l.c->layers[(size_t) k + 1].attn_norm : l.c->output_norm;
     }
+    // The columns that read takes apart: the head's none.
+    const uint16_t* next_map(const Lane& l, int k) const {
+        return k + 1 < g.n_layers ? l.c->layers[(size_t) k + 1].attn_in.map : nullptr;
+    }
     // The attention of layer k: the card's heads read l.act_e, and the residual takes the cards' sum.
     void attention(Lane& l, int k, int n) {
         const LayerWeights& w = l.c->layers[(size_t) k];
@@ -214,7 +218,7 @@ class Session final : public model::ModelSession {
         }
         exchange(l, l.upd, (int64_t) n * E);
         residual_input(l.h, l.upd, w.attn_post_norm, g.post_eps, w.ffn_norm, g.rms_eps, n, E, l.act_e, l.st,
-                            w.edit_attn, w.edit_attn_s);
+                       w.ffn_in.map, w.edit_attn, w.edit_attn_s);
         mark(l, kNorm);
     }
     // The MLP of layer k, and the read of the residual that follows it.
@@ -223,7 +227,7 @@ class Session final : public model::ModelSession {
         hidden(l, w, n, l.upd);
         exchange(l, l.upd, (int64_t) n * E);
         residual_input(l.h, l.upd, w.ffn_post_norm, g.post_eps, next_norm(l, k), g.rms_eps, n, E, l.act_e, l.st,
-                            w.edit_mlp, w.edit_mlp_s);
+                       next_map(l, k), w.edit_mlp, w.edit_mlp_s);
         mark(l, kNorm);
     }
     // The drafter's read of `rows` rows of the residual after one of its layers, the first at position p; after its last
@@ -261,13 +265,13 @@ class Session final : public model::ModelSession {
         }
         bk::pair_sum_half_local(l.upd, l.recv[0], (int64_t) n * E, l.st);
         residual_input(l.h, l.upd, w.attn_post_norm, g.post_eps, w.ffn_norm, g.rms_eps, n, E, l.act_e, l.st,
-                            w.edit_attn, w.edit_attn_s);
+                       w.ffn_in.map, w.edit_attn, w.edit_attn_s);
         mark(l, kNorm);
         hidden(l, w, n, l.upd);
         hidden(l, o, n, l.recv[0]);
         bk::pair_sum_half_local(l.upd, l.recv[0], (int64_t) n * E, l.st);
         residual_input(l.h, l.upd, w.ffn_post_norm, g.post_eps, next_norm(l, k), g.rms_eps, n, E, l.act_e, l.st,
-                            w.edit_mlp, w.edit_mlp_s);
+                       next_map(l, k), w.edit_mlp, w.edit_mlp_s);
         mark(l, kNorm);
     }
     // The second card's stage of a piece: its layers, then the residual's rows to the first card once that card has read
@@ -281,7 +285,7 @@ class Session final : public model::ModelSession {
         mark(l, -1);
         check(cudaMemcpyAsync(l.tokens, ids, (size_t) n * 4, cudaMemcpyHostToDevice, l.st));
         c.embd.rows(l.tokens, n, E, g.rms_eps, l.h, l.st);
-        residual_input(l.h, nullptr, nullptr, 0.f, c.layers[0].attn_norm, g.rms_eps, n, E, l.act_e, l.st);
+        residual_input(l.h, nullptr, nullptr, 0.f, c.layers[0].attn_norm, g.rms_eps, n, E, l.act_e, l.st, c.layers[0].attn_in.map);
         mark(l, kEmbed);
         size_t kept = 0;
         for (int k = c.first; k < c.last; ++k) {
@@ -313,7 +317,8 @@ class Session final : public model::ModelSession {
                     tap_rows(slot, k + 1 < c.first ? l.early[kept++] : l.h + (size_t) first * E, pos + first, n - first);
         }
         check(cudaEventRecord(c.ready, l.st));
-        residual_input(l.h, nullptr, nullptr, 0.f, c.layers[(size_t) c.first].attn_norm, g.rms_eps, n, E, l.act_e, l.st);
+        residual_input(l.h, nullptr, nullptr, 0.f, c.layers[(size_t) c.first].attn_norm, g.rms_eps, n, E, l.act_e, l.st,
+                       c.layers[(size_t) c.first].attn_in.map);
         mark(l, kNorm);
         for (int k = c.first; k < c.last; ++k) {
             whole_layer(l, k, n, pos);
@@ -422,7 +427,7 @@ class Session final : public model::ModelSession {
             if (tree_rows) check(cudaMemcpyAsync(l.tree, tree_h.data(), tree_h.size() * 4, cudaMemcpyHostToDevice, l.st));
             if (image) check(cudaMemcpyAsync(l.h, image, (size_t) n * E * 4, cudaMemcpyHostToDevice, l.st));
             else c.embd.rows(l.tokens, n, E, g.rms_eps, l.h, l.st);
-            residual_input(l.h, nullptr, nullptr, 0.f, c.layers[0].attn_norm, g.rms_eps, n, E, l.act_e, l.st);
+            residual_input(l.h, nullptr, nullptr, 0.f, c.layers[0].attn_norm, g.rms_eps, n, E, l.act_e, l.st, c.layers[0].attn_in.map);
             mark(l, kEmbed);
         });
         for (int k = 0; k < g.n_layers; ++k) {
@@ -856,7 +861,10 @@ public:
 
     Result set_logit_bias(const float* src) override try {
         biased = src != nullptr;
-        if (src) check(cudaMemcpy(bias, src, (size_t) V * 4, cudaMemcpyHostToDevice));
+        if (!src) return {};
+        check(cudaSetDevice(a.c->id));
+        check(cudaMemcpyAsync(bias, src, (size_t) V * 4, cudaMemcpyHostToDevice, st));   // on the stream that reads it
+        check(cudaStreamSynchronize(st));
         return {};
     } catch (const std::exception& e) {
         return {Status::Error, e.what()};
@@ -959,6 +967,7 @@ public:
             ok = ok && k.k.visit(0, (size_t) p * cell_stride, [&](auto* in, size_t n, size_t off) {
                 return cudaMemcpy(lanes[i].cells + off, in, n, cudaMemcpyHostToDevice) == cudaSuccess;
             });
+            check(cudaDeviceSynchronize());   // a lane's stream does not wait for a copy that is still landing
         }
         check(cudaSetDevice(a.c->id));
         copied = 0;
