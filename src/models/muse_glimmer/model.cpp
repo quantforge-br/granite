@@ -140,8 +140,9 @@ void product(const Weight& w, const Input& a, int64_t T, float* y, int64_t ld, v
 }
 
 void residual_input(float* h, const float* upd, const float* post_gain, float post_eps, const float* gain, float eps, int64_t T,
-                    int64_t E, const Input& a, void* stream, const uint16_t* map, const float* edit, float edit_s, const float* other) {
-    if (!a.gguf) return residual_norm_quant(h, upd, post_gain, post_eps, gain, eps, T, E, a.act, stream, edit, edit_s, other);
+                    int64_t E, const Input& a, void* stream, const uint16_t* map, const float* edit, float edit_s, const float* other,
+                    const PeerPart& link) {
+    if (!a.gguf) return residual_norm_quant(h, upd, post_gain, post_eps, gain, eps, T, E, a.act, stream, edit, edit_s, other, link);
     if (other) granite::kernels::pair_sum_half_local(const_cast<float*>(upd), other, T * E, stream);
     iq_residual(h, upd, post_gain, post_eps, gain, eps, T, E, a.iq, stream, edit, edit_s, map);
 }

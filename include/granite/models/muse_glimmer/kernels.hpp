@@ -130,13 +130,23 @@ void iq_rows(const Iq* w, int parts, const IqAct& a, int64_t T, float* y, int64_
 void embed_rows(const uint8_t* codes, const uint16_t* scale, const uint16_t* offset, const int32_t* tokens, int64_t T,
                 int64_t E, float eps, float* h, void* stream, bool norm = true);
 
+/// The other card's part of a window's update, on its way over the link: fq4_rows on that card sends it to `recv`. The
+/// kernel that adds it tells the other card that this card's part is out, `count` being this exchange's among the card's,
+/// one more than the last, and `sent` the card's own count (peer_exchange.hpp), and waits. Both cards launch one.
+struct PeerPart {
+    const void* recv = nullptr;
+    granite::kernels::Exchange x;
+    uint32_t* sent = nullptr;
+    uint32_t count = 0;
+};
+
 /// The step between two sublayers, a block a token: h[t] += rms_norm(upd[t], post_eps) * post_gain (upd null: h stays),
 /// then the next product's input rms_norm(h[t], eps) * gain rounded to int8 into `act`.
 /// `other` (of rows of the model's width): the update is upd + other, each rounded to FP16, the bits pair_sum_half_local
-/// leaves of two parts on one card.
+/// leaves of two parts on one card. `link`: the same of a part from the other card, for a window (T <= kRows).
 void residual_norm_quant(float* h, const float* upd, const float* post_gain, float post_eps, const float* gain, float eps,
                          int64_t T, int64_t E, const Act& act, void* stream, const float* edit = nullptr, float edit_s = 0,
-                         const float* other = nullptr);
+                         const float* other = nullptr, const PeerPart& link = {});
 
 /// x's rows (`ld` floats apart) rounded to 16 bits, each by its own largest magnitude over 32767, into a 16-bit `act`:
 /// the input of a product whose weights were trained over floating point rows.
@@ -147,15 +157,10 @@ void swiglu_wide(const float* gu, int64_t ld, int64_t T, int64_t n, const Act& a
 /// y[t][r] = scale[t] * sum over groups of s[r][g] * (codes[r][g] . a[t][g] + offset[r][g] * sum[t][g]), exact integer
 /// dots (of int8 values, or of a 16-bit call's); y's rows `ld` floats apart (0: w.rows). cap > 0:
 /// y = cap * tanh(y * mult / cap) (the head's soft cap). `peer`: a window's (T <= kRows) values also go to the other
-/// card's memory there, rounded to FP16, for its window_sum: window_bytes(T, w.rows).
+/// card's memory there, rounded to FP16, for its PeerPart: window_bytes(T, w.rows).
 void fq4_rows(const Fq4& w, const Act& a, int64_t T, float* y, int64_t ld, void* stream, float mult = 1.0f, float cap = 0.0f,
               void* peer = nullptr);
 inline size_t window_bytes(int64_t T, int64_t rows) { return (size_t) act_tokens(T) * (size_t) rows * 2; }
-/// The cards' sum of a window's parts y [T][rows], this card's rounded to FP16 as the other card has it: the bits
-/// pair_sum_half leaves. fq4_rows sent both parts, the other card's to `recv`. `count` is this exchange's among the
-/// card's, one more than the last, and `sent` the card's own count (peer_exchange.hpp). Both cards call it.
-void window_sum(float* y, int64_t rows, int64_t T, const void* recv, const granite::kernels::Exchange& x, uint32_t* sent, uint32_t count,
-                void* stream);
 
 /// y[t][n] = x[t] . w[n] for a block's rows (T <= 16; x rows `ld` floats apart, y rows `ld_y`) against BF16 rows
 /// w [N][K], on the tensor cores with x rounded to BF16: the drafter's small projections. A row's sums are the same

@@ -170,15 +170,12 @@ class Session final : public model::ModelSession {
         return g.gguf || n > kRows ? nullptr : lanes[1 - l.c->index].recv[l.exchanges & 1];
     }
     // y's `n` rows summed with the other card's part of them, on both cards, each part rounded to FP16 before the sum, so
-    // half the bytes cross the link.
-    void exchange(Lane& l, float* y, int n) {
+    // half the bytes cross the link. A part that there() sent is returned instead, for the norm that adds it.
+    PeerPart exchange(Lane& l, float* y, int n) {
         const int i = l.c->index;
         const bool sent = there(l, n) != nullptr;
         const unsigned parity = l.exchanges++ & 1;
-        if (sent) {
-            window_sum(y, E, n, l.recv[parity], words.of(i), words.sent(i), l.exchanges, l.st);
-            return mark(l, kExchange);
-        }
+        if (sent) return {l.recv[parity], words.of(i), words.sent(i), l.exchanges};
         bk::PairSum x;
         x.y = y;
         x.recv = l.recv[parity];
@@ -189,6 +186,7 @@ class Session final : public model::ModelSession {
         x.arrivals = words.arrivals(i);
         bk::pair_sum_half(x, l.st);
         mark(l, kExchange);
+        return {};
     }
     // A share's heads of a layer's attention at `pos`: they read l.act_e and the head's keys and values (a ring or
     // cells, which take the rows' own first), and their part of the residual's update goes to `out`, and to `peer`.
@@ -243,18 +241,18 @@ class Session final : public model::ModelSession {
             const CellCache c = cells(l, w.state);
             attend(l, w, nullptr, &c, n, at, l.upd, there(l, n));
         }
-        exchange(l, l.upd, n);
+        const PeerPart part = exchange(l, l.upd, n);
         residual_input(l.h, l.upd, w.attn_post_norm, g.post_eps, w.ffn_norm, g.rms_eps, n, E, l.act_e, l.st,
-                       w.ffn_in.map, w.edit_attn, w.edit_attn_s);
+                       w.ffn_in.map, w.edit_attn, w.edit_attn_s, nullptr, part);
         mark(l, kNorm);
     }
     // The MLP of layer k, and the read of the residual that follows it.
     void mlp(Lane& l, int k, int n) {
         const LayerWeights& w = l.c->layers[(size_t) k];
         hidden(l, w, n, l.upd, there(l, n));
-        exchange(l, l.upd, n);
+        const PeerPart part = exchange(l, l.upd, n);
         residual_input(l.h, l.upd, w.ffn_post_norm, g.post_eps, next_norm(l, k), g.rms_eps, n, E, l.act_e, l.st,
-                       next_map(l, k), w.edit_mlp, w.edit_mlp_s);
+                       next_map(l, k), w.edit_mlp, w.edit_mlp_s, nullptr, part);
         mark(l, kNorm);
     }
     // The drafter's read of `rows` rows of the residual after one of its layers, the first at position p; after its last

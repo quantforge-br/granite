@@ -4,6 +4,7 @@
 #include "granite/models/muse_glimmer/kernels.hpp"
 
 #include "granite/kernels/bf16_bits.hpp"
+#include "granite/kernels/peer_exchange.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -214,14 +215,17 @@ __global__ void __launch_bounds__(kThreads) residual_norm_quant_kernel(float* __
 
 // The same step for a row of the model's width (kOwn x kThreads values): a thread reads its own elements of every array
 // at the start, all at once, and the sums above go on over registers in the same order. The values to round wait in
-// shared memory. With `other` the update is the two cards' parts of it, each rounded to FP16.
+// shared memory. With `other` the update is the two cards' parts of it, each rounded to FP16. LINK: the other card's part
+// comes over the link (PeerPart), and the block's reads of its own card run while it waits for it. This card's part left
+// with its product, so the first block tells the other card before any block waits.
+template <bool LINK>
 __global__ void __launch_bounds__(kThreads) residual_norm_quant_own_kernel(float* __restrict__ h, const float* __restrict__ upd,
                                                                             const float* __restrict__ other,
                                                                             const float* __restrict__ post_gain, float post_eps,
                                                                             const float* __restrict__ gain, float eps, int64_t T,
                                                                             uint32_t* __restrict__ frag, float* __restrict__ sum,
                                                                             float* __restrict__ scales, const float* __restrict__ edit,
-                                                                            float edit_s) {
+                                                                            float edit_s, PeerPart link) {
     constexpr int E = kOwn * kThreads;
     __shared__ int gsum[kMaxGroups];
     __shared__ __align__(16) float xs[E];
@@ -231,6 +235,12 @@ __global__ void __launch_bounds__(kThreads) residual_norm_quant_own_kernel(float
         return;
     }
     const int tid = (int) threadIdx.x;
+    if constexpr (LINK) {
+        if (t == 0 && tid == 0) {
+            *link.sent = link.count;
+            bk::st_release_sys(link.x.peer_box, link.count);
+        }
+    }
     float* hr = h + (size_t) t * E;
     float a[kOwn], g[kOwn];
 #pragma unroll
@@ -243,7 +253,24 @@ __global__ void __launch_bounds__(kThreads) residual_norm_quant_own_kernel(float
         float u[kOwn], pg[kOwn];
 #pragma unroll
         for (int k = 0; k < kOwn; ++k) u[k] = ur[tid + k * kThreads];
-        if (other) {
+#pragma unroll
+        for (int k = 0; k < kOwn; ++k) pg[k] = post_gain[tid + k * kThreads];
+        if constexpr (LINK) {
+            if (tid == 0) bk::exchange_wait(link.x, link.count);
+            __syncthreads();
+            // the token's words in the order fq4_rows sent them: (row tile, tokens' pair, row), a uint2 for each token tile
+            const uint32_t* const words = static_cast<const uint32_t*>(link.recv);
+            const int tiles = (int) (gridDim.x >> 3), first = 16 * (((int) t & 7) >> 1) * tiles + 2 * (int) (t >> 3);
+            uint32_t w[kOwn];
+#pragma unroll
+            for (int k = 0; k < kOwn; ++k) {
+                const int row = tid + k * kThreads;
+                w[k] = __ldcg(words + first + (64 * (row >> 4) + 2 * (row & 7)) * tiles + ((row >> 3) & 1));   // past L1
+            }
+#pragma unroll
+            for (int k = 0; k < kOwn; ++k)
+                u[k] = half_part(u[k]) + __half2float(__ushort_as_half((unsigned short) (w[k] >> (16 * ((int) t & 1)))));
+        } else if (other) {
             const float* o = other + (size_t) t * E;
             float v[kOwn];
 #pragma unroll
@@ -251,8 +278,6 @@ __global__ void __launch_bounds__(kThreads) residual_norm_quant_own_kernel(float
 #pragma unroll
             for (int k = 0; k < kOwn; ++k) u[k] = half_part(u[k]) + half_part(v[k]);
         }
-#pragma unroll
-        for (int k = 0; k < kOwn; ++k) pg[k] = post_gain[tid + k * kThreads];
         float dot = 0.0f;
 #pragma unroll
         for (int k = 0; k < kOwn; ++k) if (edit) dot += u[k] * edit[tid + k * kThreads];
@@ -405,13 +430,18 @@ void embed_rows(const uint8_t* codes, const uint16_t* scale, const uint16_t* off
 }
 
 void residual_norm_quant(float* h, const float* upd, const float* post_gain, float post_eps, const float* gain, float eps,
-                         int64_t T, int64_t E, const Act& act, void* stream, const float* edit, float edit_s, const float* other) {
+                         int64_t T, int64_t E, const Act& act, void* stream, const float* edit, float edit_s, const float* other,
+                         const PeerPart& link) {
     if (T <= 0) return;
     need(E > 0 && E % kWGroup == 0 && E / kWGroup <= kMaxGroups && (!upd || post_gain), "residual_norm_quant");
-    need(!other || (upd && E == kOwn * kThreads), "residual_norm_quant's other part");
-    if (E == kOwn * kThreads)
-        residual_norm_quant_own_kernel<<<(unsigned) act_tokens(T), kThreads, 0, (cudaStream_t) stream>>>(
-            h, upd, other, post_gain, post_eps, gain, eps, T, act.frag, act.sum, act.scale, edit, edit_s);
+    need((!other && !link.recv) || (upd && E == kOwn * kThreads), "residual_norm_quant's other part");
+    need(!link.recv || (T <= kRows && !other), "residual_norm_quant's part from the other card");
+    const auto own = [&](auto kernel) {
+        kernel<<<(unsigned) act_tokens(T), kThreads, 0, (cudaStream_t) stream>>>(h, upd, other, post_gain, post_eps, gain, eps, T, act.frag,
+                                                                               act.sum, act.scale, edit, edit_s, link);
+    };
+    if (link.recv) own(residual_norm_quant_own_kernel<true>);
+    else if (E == kOwn * kThreads) own(residual_norm_quant_own_kernel<false>);
     else
         residual_norm_quant_kernel<<<(unsigned) act_tokens(T), kThreads, 0, (cudaStream_t) stream>>>(
             h, upd, post_gain, post_eps, gain, eps, T, (int) E, act.frag, act.sum, act.scale, edit, edit_s);

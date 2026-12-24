@@ -3,8 +3,8 @@
 // row's bits the same alone, in a window or in a chunk), and one microbench line each for the kernels a window and a
 // prompt chunk spend their time in:
 //   1. gate_quant's rounding against the same fp32 steps on the host (bitwise), its padding; fq4_rows against the host's integer
-//      dots in the kernel's fp32 order (bitwise) and in FP64, its output stride, the head's soft cap; window_sum of a
-//      part fq4_rows sent against the host's FP16 sum (bitwise)
+//      dots in the kernel's fp32 order (bitwise) and in FP64, its output stride, the head's soft cap; the part of a
+//      window it sends to the other card (bitwise)
 //   2. embed_rows and residual_norm_quant against FP64, the int8 values within half a step of the reference
 //   3. attn_prepare: the heads' norm, scale and rotation against FP64; the ring's FP16 rows; the cells' codes within
 //      half a step of the reference with the scale and offset the recipe gives
@@ -216,6 +216,14 @@ void quant(const float* d_x, int64_t T, int64_t K, const Act& a) {
     cudaFree(d_gate);
 }
 
+// A value of a window's part as it crosses the link, and its place among the FP16 values fq4_rows sends: row tile, pair of
+// tokens in a token tile, row of the tile's half, token tile, half, token of the pair.
+uint16_t half_of(float v) { return bk::f16_from_f32(std::min(std::max(v, -65504.0f), 65504.0f)); }
+size_t sent_at(int64_t t, int64_t r, int64_t T) {
+    const int64_t tiles = act_tokens(T) / 8;
+    return (size_t) (4 * ((32 * (r / 16) + 8 * (t % 8 / 2) + r % 8) * tiles + t / 8) + 2 * (r / 8 % 2) + t % 2);
+}
+
 // ---- 1. the int8 rounding and the products ---------------------------------------------------------------------------
 void test_products() {
     const int64_t rows = 48, K = 512, ld = rows + 5;
@@ -318,34 +326,17 @@ void test_products() {
         below(scaled_err(got, ref), 2e-6, "fq4_rows: against FP64");
         expect(stride, "fq4_rows: nothing written past a row's outputs");
 
-        // a window's part sent from its product and added to another: this card plays both, its box the one it tells
+        // a window's part sent from its product, as the norm on the other card reads it
         if (T <= kRows) {
-            uint32_t* words = zeros<uint32_t>(4);
-            granite::kernels::Exchange self;
-            self.sent = words;
-            self.box = self.peer_box = words + 1;
-            self.abort = words + 3;
-            void* d_sent = zeros<uint8_t>(window_bytes(T, rows));
+            uint16_t* d_sent = zeros<uint16_t>(window_bytes(T, rows) / 2);
             float* d_same = zeros<float>((size_t) (T * ld));
             fq4_rows(m, act.a, T, d_same, ld, nullptr, 1.0f, 0.0f, d_sent);
             expect(host(d_same, (size_t) (T * ld)) == y, "fq4_rows: a call that sends keeps the bits of one that does not");
-            std::vector<float> own = rnd((size_t) (kRows * rows), -40, 40, 60 + (unsigned) T);
-            own[0] = 1e6f;
-            own[(size_t) (T * rows - 1)] = -1e6f;
-            float* d_own = dev(own);
-            for (uint32_t count = 1; count <= 2; ++count) {
-                float* d_sum = count == 1 ? d_own : dev(own);
-                window_sum(d_sum, rows, T, d_sent, self, words, count, nullptr);
-                const auto sum = host(d_sum, own.size());
-                bool sum_ok = host(words, 1)[0] == count;
-                const auto half = [](float v) { return h2f(bk::f16_from_f32(std::min(std::max(v, -65504.0f), 65504.0f))); };
-                for (int64_t t = 0; t < kRows; ++t)
-                    for (int64_t r = 0; r < rows; ++r) {
-                        const float mine = own[(size_t) (t * rows + r)];
-                        sum_ok = sum_ok && sum[(size_t) (t * rows + r)] == (t < T ? half(mine) + half(y[(size_t) (t * ld + r)]) : mine);
-                    }
-                expect(sum_ok, "window_sum: the two parts' FP16 sum, bitwise, the rows past the window's as they were");
-            }
+            const auto sent = host(d_sent, window_bytes(T, rows) / 2);
+            bool sent_ok = true;
+            for (int64_t t = 0; t < T; ++t)
+                for (int64_t r = 0; r < rows; ++r) sent_ok = sent_ok && sent[sent_at(t, r, T)] == half_of(y[(size_t) (t * ld + r)]);
+            expect(sent_ok, "fq4_rows: the part it sends, each value as FP16, bitwise");
         }
 
         // a token alone against the same token among others
@@ -920,6 +911,26 @@ void test_row_calls() {
             bool same = true;
             for (int64_t t = 0; t < T; ++t) same = same && row_bits(d_h0, a0, t, E) == row_bits(d_h1, a1, t, E);
             expect(same, "residual_norm_quant: an update in two parts leaves the bits of their FP16 sum");
+            // the same of a part that came over the link: this card plays both, its box the one it tells
+            uint32_t* words = zeros<uint32_t>(4);
+            PeerPart link;
+            link.sent = words;
+            link.x.sent = words;
+            link.x.box = link.x.peer_box = words + 1;
+            link.x.abort = words + 3;
+            for (const int64_t rows : {(int64_t) 1, (int64_t) 7, (int64_t) 8, (int64_t) 11, (int64_t) kRows}) {
+                std::vector<uint16_t> part(window_bytes(rows, E) / 2);
+                for (int64_t t = 0; t < rows; ++t)
+                    for (int64_t r = 0; r < E; ++r) part[sent_at(t, r, rows)] = half_of(other[(size_t) (t * E + r)]);
+                link.recv = dev(part);
+                ++link.count;
+                float *d_mine = dev(upd), *d_h2 = dev(h);
+                DevAct a2(rows, E);
+                residual_norm_quant(d_h2, d_mine, d_pg, post_eps, d_gn, eps, rows, E, a2.a, nullptr, nullptr, 0.0f, nullptr, link);
+                same = host(words, 2) == std::vector<uint32_t>{link.count, link.count};
+                for (int64_t t = 0; t < rows; ++t) same = same && row_bits(d_h0, a0, t, E) == row_bits(d_h2, a2, t, E);
+                expect(same, "residual_norm_quant: the other card's part, off the link, leaves the bits of their FP16 sum");
+            }
         }
     }
     for (const int64_t n : {(int64_t) 2048, (int64_t) 9984, (int64_t) 12032}) {
