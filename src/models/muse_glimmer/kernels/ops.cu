@@ -8,6 +8,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -386,6 +387,8 @@ __global__ void __launch_bounds__(ITEMS == 1 ? kWide : kThreads) swiglu_quant_ke
 
 // A block's threads for a call of T rows: a window's rows are few blocks, each row's time its block's own.
 unsigned row_threads(int64_t T) { return T <= kRows ? kWide : kThreads; }
+// The same for a row of n values rounded item by item: of a window's threads only the last warp's may have no item.
+unsigned item_threads(int64_t T, int64_t n) { return T <= kRows ? std::min(kWide, (int) (n / kItem + 31) & ~31) : kThreads; }
 
 void need(bool ok, const char* what) {
     if (!ok) throw std::runtime_error(std::string("muse_glimmer ") + what + ": invalid arguments");
@@ -444,8 +447,8 @@ void by_items(int64_t n, unsigned threads, const F& run) {
 void gate_quant(const float* att, const float* gate, int64_t ld, int64_t T, int64_t n, const Act& act, void* stream) {
     if (T <= 0) return;
     need(n > 0 && ld >= n && n % kWGroup == 0 && n <= 3 * kItem * kThreads, "gate_quant");
-    by_items(n, row_threads(T), [&](auto items) {
-        gate_quant_kernel<decltype(items)::value><<<(unsigned) act_tokens(T), row_threads(T), 0, (cudaStream_t) stream>>>(
+    by_items(n, item_threads(T, n), [&](auto items) {
+        gate_quant_kernel<decltype(items)::value><<<(unsigned) act_tokens(T), item_threads(T, n), 0, (cudaStream_t) stream>>>(
             att, gate, ld, T, (int) n, act.frag, act.sum, act.scale);
     });
     check("gate_quant");
@@ -454,8 +457,8 @@ void gate_quant(const float* att, const float* gate, int64_t ld, int64_t T, int6
 void swiglu_quant(const float* gu, int64_t ld, int64_t T, int64_t n, const Act& act, void* stream) {
     if (T <= 0) return;
     need(n > 0 && ld >= 2 * n && n % kWGroup == 0 && n <= 3 * kItem * kThreads, "swiglu_quant");
-    by_items(n, row_threads(T), [&](auto items) {
-        swiglu_quant_kernel<decltype(items)::value><<<(unsigned) act_tokens(T), row_threads(T), 0, (cudaStream_t) stream>>>(
+    by_items(n, item_threads(T, n), [&](auto items) {
+        swiglu_quant_kernel<decltype(items)::value><<<(unsigned) act_tokens(T), item_threads(T, n), 0, (cudaStream_t) stream>>>(
             gu, ld, T, (int) n, act.frag, act.sum, act.scale);
     });
     check("swiglu_quant");
