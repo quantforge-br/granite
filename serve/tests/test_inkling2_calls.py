@@ -40,6 +40,17 @@ def run(text, width=None, tools=TOOLS, stream_tools=True):
     return events + p.finish()
 
 
+class OpenTags(unittest.TestCase):
+    def test_an_opener_that_never_closes_is_shown_before_the_end(self):
+        for width in (1, 7, 64):
+            p, shown = Inkling2Parser(tools=TOOLS, stream_tools=True), 0
+            text = "<invoke name=" + "a" * 2000
+            for i in range(0, len(text), width):
+                shown += sum(len(e.text or "") for e in p.feed(text[i:i + width]))
+            with self.subTest(width=width):
+                self.assertGreater(shown, 1000)
+
+
 class Native(unittest.TestCase):
     def agree(self, reply, want, tools=TOOLS):
         for width in WIDTHS:

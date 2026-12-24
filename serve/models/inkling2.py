@@ -379,7 +379,8 @@ class _XmlCalls(frontend.CodeTracker):
         return out + [Event("tool_call", call=call)]
 
     def push(self, text: str, final: bool = False) -> list:
-        if self.pend and not final and ">" not in text:     # nothing that can end a tag came
+        if self.pend and not final and ">" not in text and (">" in self.buf or len(self.buf) < 400):
+            # nothing that can end a tag came; an opener whose own tag stays open that long is text (_open_tag)
             self.buf += text
             return []
         self.buf += text
