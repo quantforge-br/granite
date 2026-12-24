@@ -28,7 +28,10 @@ void Runtime::stats_tick(bool force) {
     std::string cards;
     for (const CardFacts& c : card_facts()) {
         char bus[32] = {}, gbps[32] = "-";
-        if (cudaDeviceGetPCIBusId(bus, sizeof bus, c.device) != cudaSuccess) continue;
+        if (cudaDeviceGetPCIBusId(bus, sizeof bus, c.device) != cudaSuccess) {
+            cudaGetLastError();   // left set, the next unrelated check would report it
+            continue;
+        }
         if (c.h2d_gbps > 0) std::snprintf(gbps, sizeof gbps, "%.1f", c.h2d_gbps);
         cards += (cards.empty() ? "" : ";") + std::string(bus) + "/" + std::to_string(c.expert_slots) + "/" + gbps + "/" +
                  std::to_string(c.expert_bytes >> 20) + "/" + (c.kv_bytes >= 0 ? std::to_string(c.kv_bytes >> 20) : "-");

@@ -938,6 +938,8 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
         } else if (s.kind == kKvRate) {
             if (s.index >= (uint32_t) h.n_kv) return fail("a K/V layer out of range", SIZE_MAX);
             Rate& r = rates[s.index];
+            for (int b = 0; b < 5; ++b)
+                if (s.meta[b] < 0) return fail("bad K/V rates", SIZE_MAX);
             for (int b = 0; b < 4; ++b) r.cell[b] = (uint64_t) s.meta[b];
             r.row = (uint64_t) s.meta[4];
             rated[s.index] = 1;

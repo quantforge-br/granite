@@ -37,21 +37,22 @@ RamPin pin_ram(void* base, uint64_t register_bytes, uint64_t lock_bytes, const s
         p.lock_off = from;
         p.lock_note = lr.note;
     };
-    const cudaError_t e = cudaHostRegister(base, (size_t) register_bytes, flags);
+    cudaError_t e = cudaHostRegister(base, (size_t) register_bytes, flags);
     if (e == cudaSuccess) {
         if (device == nullptr) {
             p.registered_bytes = register_bytes;
             return p;
         }
         void* alias = nullptr;
-        if (cudaHostGetDevicePointer(&alias, base, 0) == cudaSuccess && alias != nullptr) {
+        e = cudaHostGetDevicePointer(&alias, base, 0);
+        if (e == cudaSuccess && alias != nullptr) {
             *device = (const uint8_t*) alias;
             p.registered_bytes = register_bytes;
             return p;
         }
         (void) cudaHostUnregister(base);
     }
-    p.refused = cudaGetErrorString(e);
+    p.refused = e == cudaSuccess ? "no device address for the pinned memory" : cudaGetErrorString(e);
     // read here: an error left set would be reported by the next unrelated call that checks
     (void) cudaGetLastError();
     if (bounds.size() < 2) {
