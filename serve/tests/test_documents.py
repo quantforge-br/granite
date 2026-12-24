@@ -232,6 +232,25 @@ class Scans(unittest.TestCase):
         self.assertEqual(items[1]["image_url"], "data:image/jpeg;base64," + b64(picture))
         self.assertTrue(items[2]["text"].startswith("[page 2]\nLogo page\n\n[page 3]\nwords words"), items[2]["text"])
 
+    def test_an_image_past_the_pixel_limit_is_refused_before_it_is_decoded(self):
+        with mock.patch.object(documents, "IMAGE_MAX_PIXELS", 160 * 120 - 1):
+            with self.assertRaisesRegex(ValueError, "page 2: its image is larger than"):
+                documents.expand_documents([anthropic_doc(make_pdf(["Cover text", jpeg()]))])
+
+    def test_the_images_of_a_document_are_bounded(self):
+        with mock.patch.object(documents, "MAX_IMAGE_BYTES", len(b64(jpeg())) * 3 // 2):
+            documents.expand_documents([anthropic_doc(make_pdf([jpeg()]))])
+            with self.assertRaisesRegex(ValueError, "page images are larger than"):
+                documents.expand_documents([anthropic_doc(make_pdf([jpeg(), jpeg()]))])
+
+    def test_the_cache_is_bounded_by_what_it_holds(self):
+        pdfs = [make_pdf([f"Page of file {i}", jpeg()]) for i in range(3)]
+        with mock.patch.object(documents, "_CACHE_BYTES", len(b64(jpeg())) * 5 // 2):
+            for pdf in pdfs:
+                documents.expand_documents([anthropic_doc(pdf)])
+            self.assertEqual(len(documents._cache), 2)
+            self.assertLessEqual(sum(size for _, size in documents._cache.values()), documents._CACHE_BYTES)
+
     def test_a_tiny_image_is_not_a_scan(self):
         messages, _, _ = anthropic_to_messages({"messages": [{"role": "user", "content": [
             anthropic_doc(make_pdf([jpeg(16, 16)]))]}]})
@@ -332,6 +351,10 @@ class OfficeFiles(unittest.TestCase):
             with self.assertRaises(ValueError) as e:
                 self.read(office({"word/document.xml": f"<w:document {W}>" + " " * 200 + "</w:document>"}))
             self.assertIn("larger than", str(e.exception))
+        with mock.patch.object(documents, "MAX_PARTS_BYTES", 300):        # each part is small, the file is not
+            with self.assertRaises(ValueError) as e:
+                self.read(XLSX)
+            self.assertIn("parts are larger than", str(e.exception))
 
 
 class Refusals(unittest.TestCase):

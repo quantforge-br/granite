@@ -19,7 +19,7 @@ import zipfile
 from collections import OrderedDict
 from xml.etree import ElementTree
 
-from serve.engine.image_source import ImageRefused, ImageSources, load_image
+from serve.engine.image_source import IMAGE_MAX_PIXELS, ImageRefused, ImageSources, load_image
 
 DOCUMENT_PARTS = ("document", "file", "input_file")
 MAX_DOCUMENT_BYTES = 64 << 20       # one document's bytes after base64
@@ -27,16 +27,19 @@ MAX_PAGES = 600                     # pages read from one PDF
 MIN_SCAN_PIXELS = 64 * 64           # a smaller image on a page without text is decoration, not the page
 SPARSE_TEXT = 200                   # a page with less text is read with its main image too (a stamped scan, a slide)
 MIN_PICTURE_PIXELS = 512 * 512      # the main image of a page that has some text must be this large
+MAX_IMAGE_BYTES = 512 << 20         # the page images of one PDF, as sent on
 _CACHE_ENTRIES = 32
+_CACHE_BYTES = 256 << 20            # what the cached PDFs' items hold together
 
-_cache: OrderedDict[str, tuple] = OrderedDict()
+_cache: OrderedDict[str, tuple] = OrderedDict()     # key -> (what _read_pdf returned, its items' size)
 _cache_lock = threading.Lock()
 _request = threading.local()                # the image-source policy of the request this thread serves
-_parses = threading.Semaphore(2)            # PDFs are parsed outside the request turn: this bounds the CPU and memory
+_parses = threading.Semaphore(2)            # files are parsed outside the request turn: this bounds the CPU and memory
 _OFFICE_TYPES = {"application/vnd.openxmlformats-officedocument.wordprocessingml.document": "Word (.docx)",
                  "application/vnd.openxmlformats-officedocument.presentationml.presentation": "PowerPoint (.pptx)",
                  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "Excel (.xlsx)"}
 MAX_PART_BYTES = 64 << 20           # one XML part of an Office file, unpacked
+MAX_PARTS_BYTES = 256 << 20         # all the parts read from one Office file, unpacked
 _TEXT_TYPES = ("application/json", "application/xml", "application/x-yaml", "application/yaml", "application/csv",
                "application/javascript", "application/x-sh")
 
@@ -205,18 +208,20 @@ def _read(data: bytes, media: str, name: str, context: str | None, want=None) ->
                 _cache.move_to_end(key)
         if hit is None:
             with _parses:
-                hit = _read_pdf(data, name, want)
+                found = _read_pdf(data, name, want)
+            hit = found, sum(len(i.get("text") or i.get("image_url") or "") for i in found[2])
             with _cache_lock:
                 _cache[key] = hit
-                while len(_cache) > _CACHE_ENTRIES:
+                while len(_cache) > _CACHE_ENTRIES or sum(size for _, size in _cache.values()) > _CACHE_BYTES:
                     _cache.popitem(last=False)
-        pages, read, items = hit
+        pages, read, items = hit[0]
         return _framed(name, pages, read, context, items)
     if want is not None:
         raise ValueError(f"document {name!r}: pages are named in PDF documents only")
     office = _office_kind(data) if media in _OFFICE_TYPES or media in ("", "application/octet-stream") else None
     if office:
-        body, count = _read_office(data, name, office)
+        with _parses:
+            body, count = _read_office(data, name, office)
         return (_text_item(_wrap(name, None, context, body, count)),)
     if media in _OFFICE_TYPES:
         raise ValueError(f"document {name!r} is not a {_OFFICE_TYPES[media]} file")
@@ -253,7 +258,7 @@ def _read_pdf(data: bytes, name: str, want) -> tuple[int, str | None, tuple]:
     if len(chosen) > MAX_PAGES:
         raise ValueError(f"document {name!r}: {len(chosen)} pages; at most {MAX_PAGES} are read per document "
                          "(name the ones to read with \"pages\")")
-    items, text, scans, chars = [], [], 0, 0
+    items, text, scans, chars, image_bytes = [], [], 0, 0, 0
     for k in chosen:
         try:
             page = reader.pages[k]
@@ -261,11 +266,18 @@ def _read_pdf(data: bytes, name: str, want) -> tuple[int, str | None, tuple]:
         except Exception as e:  # noqa: BLE001
             raise ValueError(f"document {name!r}: page {k + 1} could not be read: {e}") from None
         chars += len(body)
-        image = None if len(body) >= SPARSE_TEXT else _scan_of(page, MIN_PICTURE_PIXELS if body else MIN_SCAN_PIXELS)
+        try:
+            image = None if len(body) >= SPARSE_TEXT else _scan_of(page, MIN_PICTURE_PIXELS if body else MIN_SCAN_PIXELS)
+        except ValueError as e:
+            raise ValueError(f"document {name!r}: page {k + 1}: {e}") from None
         if image is None:
             text.append(f"[page {k + 1}]\n{body}\n" if body else f"[page {k + 1}: no text]\n")
             continue
         scans += 1
+        image_bytes += len(image)
+        if image_bytes > MAX_IMAGE_BYTES:
+            raise ValueError(f"document {name!r}: its page images are larger than {MAX_IMAGE_BYTES >> 20} MiB "
+                             "(name the pages to read with \"pages\")")
         text.append(f"[page {k + 1}, with its image]\n{body}\n" if body else f"[page {k + 1}: scanned, as an image]\n")
         items.append(_text_item("\n".join(text)))
         items.append({"type": "image_url", "image_url": image})
@@ -307,12 +319,24 @@ def _page_list(want, n: int, name: str) -> tuple[list[int], str | None]:
     return pages, ",".join(runs)
 
 
+def _stated_pixels(img) -> int:
+    """The size an embedded image states, read without decoding it; 0 when it states none (an inline image)."""
+    try:
+        stated = img.indirect_reference.get_object()
+        return int(stated["/Width"]) * int(stated["/Height"])
+    except Exception:  # noqa: BLE001  a damaged or an inline image
+        return 0
+
+
 def _scan_of(page, min_pixels: int) -> str | None:
-    """The largest embedded image of a page as a data: URL, or None when it has fewer than `min_pixels`."""
+    """The largest embedded image of a page as a data: URL, or None when it has fewer than `min_pixels`. ValueError
+    for one past the encoder's IMAGE_MAX_PIXELS, before it is decoded."""
     try:
         images = list(page.images)
     except Exception:  # noqa: BLE001  an image filter pypdf cannot decode
         return None
+    if any(_stated_pixels(img) > IMAGE_MAX_PIXELS for img in images):
+        raise ValueError(f"its image is larger than {IMAGE_MAX_PIXELS >> 20} megapixels")
     best, size = None, 0
     for img in images:
         try:
@@ -364,7 +388,8 @@ def _read_office(data: bytes, name: str, kind: str) -> tuple[str, str]:
     """(text, the frame's count attribute) of a Word, PowerPoint or Excel file."""
     try:
         with zipfile.ZipFile(io.BytesIO(data)) as z:
-            part = lambda path: _xml(z, path)   # noqa: E731
+            left = [MAX_PARTS_BYTES]
+            part = lambda path: _xml(z, path, left)   # noqa: E731
             if kind == "docx":
                 return _docx(part("word/document.xml")), ""
             if kind == "pptx":
@@ -385,14 +410,18 @@ def _read_office(data: bytes, name: str, kind: str) -> tuple[str, str]:
         raise ValueError(f"document {name!r} could not be read as a {kind} file: {e}") from None
 
 
-def _xml(z: zipfile.ZipFile, path: str):
+def _xml(z: zipfile.ZipFile, path: str, left: list[int]):
+    """The parsed part `path`; `left`: the bytes the file's parts may still unpack to."""
     info = z.getinfo(path)
     if info.file_size > MAX_PART_BYTES:
         raise ValueError(f"an Office part is larger than {MAX_PART_BYTES >> 20} MiB unpacked")
     with z.open(info) as f:
-        raw = f.read(MAX_PART_BYTES + 1)
+        raw = f.read(min(MAX_PART_BYTES, left[0]) + 1)
     if len(raw) > MAX_PART_BYTES:
         raise ValueError(f"an Office part is larger than {MAX_PART_BYTES >> 20} MiB unpacked")
+    if len(raw) > left[0]:
+        raise ValueError(f"an Office file's parts are larger than {MAX_PARTS_BYTES >> 20} MiB unpacked")
+    left[0] -= len(raw)
     return ElementTree.fromstring(raw)
 
 

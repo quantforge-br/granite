@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from serve.engine import lifeline
-from serve.engine.image_source import VIDEO, ImageSources, load_image
+from serve.engine.image_source import IMAGE_MAX_PIXELS, VIDEO, ImageSources, load_image
 from serve.engine.process import frame_pipes
 
 # Reads of the encoder's pipe have a timeout: a read that never returns would hold the request turn for good.
@@ -24,7 +24,6 @@ from serve.engine.process import frame_pipes
 VISION_READY_S = 300.0
 VISION_ENCODE_S = 300.0
 VISION_CACHE_BYTES = 1 << 30                    # room for about 64 images
-IMAGE_MAX_PIXELS = 64 << 20                     # matches the decoder's kMaxImagePixels
 IMAGE_REQUEST_BYTES = 1 << 30                   # one request's images, as the encoder will get them
 IMAGE_WAITING_BYTES = 2 << 30                   # all requests' read images waiting for their turn to encode
 VIDEO_REQUEST_BYTES = 1 << 30                   # one request's videos, as read
