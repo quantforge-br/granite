@@ -19,7 +19,7 @@ real = os.path.join(root, "docs", "community", "benchmarks.json")
 
 
 def row(odd):
-    r = {"submitter": "tester", "date": "2026-10-24", "commit": "abc1234", "preset": "community-1", "model": "Qwen3.8-Flash-Next",
+    r = {"submitter": "tester", "date": "2026-10-24", "commit": "abc1234", "preset": "community-1", "model": "Qwen4-35B-A3B",
          "gpus": [{"name": "RTX 5090", "vram_gib": 32, "power_w": 400, "pcie": "5.0 x16", "h2d_gbps": 55.3},
                   {"name": "RTX 5060 Ti", "vram_gib": 16, "power_w": 180, "pcie": "5.0 x8", "h2d_gbps": 27.9}],
          "ram_gib": 64, "cpu": "Test CPU 9, 16 cores", "ram_gbps": 78.2, "os": "Linux", "quant": "NVFP4", "kv": "int8", "prefill_16k_tps": 1234.5, "prefill_64k_tps": 2345.6, "decode_tps": 345.7,
@@ -114,9 +114,9 @@ for key, bad in (("model", "Qwen"), ("kv", "int4"), ("model", None), ("kv", None
     ok = r.returncode == 1 and key in r.stdout
     print(f"community_row_fix bad {key}={bad}: " + ("ok" if ok else "FAILED"))
     failed |= not ok
-# every model the engine names is accepted, with the cache formats it reports (Hy4-flash and Inkling 2 Mini report fp16 or fp8)
-for model, kv in (("Qwen3.8-Flash-Next", "int8"), ("Qwen3.8-27B", "int8"), ("DeepSeek-V4.1-Flash", "fp8+fp4"),
-                  ("Hy4-flash", "fp16"), ("Hy4-flash", "fp8"), ("Inkling-2-Mini", "fp16"), ("Inkling-2-Mini", "fp8")):
+# every model the engine names is accepted, with the cache formats it reports
+for model, kv in (("Qwen4-35B-A3B", "int8"), ("NemoChonk Nano 95B A7B Preview", "fp8"), ("Muse Glimmer 1.5 30B", "int8"),
+                  ("Inkling-2-Mini", "fp16"), ("Inkling-2-Mini", "fp8")):
     data = one_row()
     data["runs"][0]["model"], data["runs"][0]["kv"] = model, kv
     p = os.path.join(tempfile.gettempdir(), "cb_good_row.json")
@@ -183,7 +183,7 @@ def variants():
         ("numbers and notes", edit(decode_tps=1.5, prefill_16k_tps=2.5, date="2026-11-01", commit="def5678", notes="n"), True),
         ("link figures", gpu(0, pcie="4.0 x8", h2d_gbps=1.5), True), ("ram_gbps", edit(ram_gbps=1.5), True),
         ("cpu missing", drop("cpu", "ram_gbps"), True),
-        ("submitter", edit(submitter="other"), False), ("model", edit(model="DeepSeek-V4.1-Flash"), False), ("quant", edit(quant="IQ4_XS"), False),
+        ("submitter", edit(submitter="other"), False), ("model", edit(model="Muse Glimmer 1.5 30B"), False), ("quant", edit(quant="IQ4_XS"), False),
         ("gpu power", gpu(0, power_w=401), False), ("gpu vram", gpu(1, vram_gib=17), False), ("gpu name", gpu(1, name="RTX 5070"), False),
         ("gpu order", swap, False), ("one gpu fewer", one, False), ("cpu", edit(cpu="Other CPU"), False), ("ram_gib", edit(ram_gib=65), False),
     ]
