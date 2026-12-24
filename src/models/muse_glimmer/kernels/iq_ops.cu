@@ -8,6 +8,7 @@
 
 #include "granite/kernels/bf16_bits.hpp"
 
+#include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
 #include <stdexcept>
@@ -88,11 +89,48 @@ __device__ __forceinline__ void quant_group(const float (&v)[8], int64_t t, int 
     if (lane == 0) reinterpret_cast<uint2*>(a.rec)[at] = make_uint2(__float_as_uint(s256), mult);
 }
 
-// Token y in a block of m warps.
+// The same for weights that have columns apart: the lane's of those (map) as FP16 to their places and zero in the int8
+// row, which has a step for each 128 columns.
+__device__ __forceinline__ void quant_apart(float (&v)[8], int64_t t, int g, int m, const IqAct& a, const uint16_t* map) {
+    const int lane = threadIdx.x & 31, s = lane >> 2, q = lane & 3, tok = (int) (t & 7);
+    const size_t token_tile = (size_t) (t >> 3), tile = token_tile * (size_t) m + (size_t) g, at = tile * 8 + tok;
+    const uint32_t e = map[g * 32 + lane];
+    int k = (int) (e >> 8);
+    float x = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        if ((e >> i) & 1u) {
+            const int c = k & 15;
+            const size_t to = ((token_tile * (kIqApart / 32) + (size_t) (k >> 5)) * 32 + 4 * tok + ((c & 7) >> 1)) * 8 +
+                              4 * ((k >> 4) & 1) + 2 * (c >> 3) + (c & 1);
+            a.apart[to] = __half_as_ushort(__float2half_rn(fminf(fmaxf(v[i], -65504.0f), 65504.0f)));
+            v[i] = 0.0f;
+            ++k;
+        }
+        x = fmaxf(x, fabsf(v[i]));
+    }
+    const float step = fmaxf(over_lanes(x, 8, larger) / 127.0f, 0x1p-24f), r = 1.0f / step;
+    uint32_t w[2] = {0, 0};
+    int sum = 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int c = (int) fminf(fmaxf(rintf(v[i] * r), -127.0f), 127.0f);
+        sum += c;
+        w[i >> 2] |= (uint32_t) (c & 255) << (8 * (i & 3));
+    }
+    reinterpret_cast<uint2*>(a.frag)[((tile * 4 + (s >> 1)) * 32 + 4 * tok + q) * 2 + (s & 1)] = make_uint2(w[0], w[1]);
+    sum += __shfl_xor_sync(0xffffffffu, sum, 1);
+    if ((lane & 1) == 0) a.sums[at * 16 + (lane >> 1)] = (int16_t) sum;
+    if ((lane & 15) == 0) reinterpret_cast<float*>(a.rec)[2 * at + (lane >> 4)] = step;
+}
+
+// Token y in a block of m warps. APART: the products that read the row have columns apart.
+template <bool APART>
 __global__ void __launch_bounds__(32 * kRowGroups) residual_kernel(float* __restrict__ h, const float* __restrict__ upd,
                                                                    const float* __restrict__ post_gain, float post_eps,
                                                                    const float* __restrict__ gain, float eps, int64_t T, int m, IqAct a,
-                                                                   const float* __restrict__ edit, float edit_s) {
+                                                                   const float* __restrict__ edit, float edit_s,
+                                                                   const uint16_t* __restrict__ map) {
     __shared__ float part[kRowGroups];
     const int64_t t = blockIdx.x;
     const int i0 = 8 * threadIdx.x, E = m * kWGroup;
@@ -129,14 +167,18 @@ __global__ void __launch_bounds__(32 * kRowGroups) residual_kernel(float* __rest
 #pragma unroll
         for (int i = 0; i < 8; ++i) v[i] = v[i] * r * g[i];
     }
-    quant_group(v, t, (int) (threadIdx.x >> 5), m, a);
+    if constexpr (APART) {
+        quant_apart(v, t, (int) (threadIdx.x >> 5), m, a, map);
+    } else {
+        quant_group(v, t, (int) (threadIdx.x >> 5), m, a);
+    }
 }
 
 // Token y's groups kSpan x .. of a value a column: x, x * sigmoid(y) or silu(x) * y.
 enum class Of { kPlain, kGate, kSwiglu };
-template <Of OF>
+template <Of OF, bool APART>
 __global__ void __launch_bounds__(32 * kSpan) columns_kernel(const float* __restrict__ x, int64_t ldx, const float* __restrict__ y,
-                                                             int64_t ldy, int64_t T, int m, IqAct a) {
+                                                             int64_t ldy, int64_t T, int m, IqAct a, const uint16_t* __restrict__ map) {
     const int64_t t = blockIdx.y;
     const int g = (int) blockIdx.x * kSpan + (int) (threadIdx.x >> 5), i0 = g * kWGroup + 8 * (int) (threadIdx.x & 31);
     if (g >= m) return;
@@ -151,7 +193,11 @@ __global__ void __launch_bounds__(32 * kSpan) columns_kernel(const float* __rest
                 v[i] = OF == Of::kGate ? v[i] * (1.0f / (1.0f + expf(-w[i]))) : v[i] * (1.0f / (1.0f + expf(-v[i]))) * w[i];
         }
     }
-    quant_group(v, t, g, m, a);
+    if constexpr (APART) {
+        quant_apart(v, t, g, m, a, map);
+    } else {
+        quant_group(v, t, g, m, a);
+    }
 }
 
 constexpr int kThreads = 256;
@@ -172,14 +218,23 @@ __global__ void __launch_bounds__(kThreads) embed_bf16_kernel(const uint16_t* __
     for (int i = threadIdx.x; i < E; i += kThreads) o[i] *= k;
 }
 
+// Whether a call of T tokens is a chunk whose products read columns apart: iq_rows' choice for the same weights.
+bool apart(int64_t T, const uint16_t* map) { return T > 16 && map; }
+
 template <Of OF>
-void columns(const char* what, const float* x, int64_t ldx, const float* y, int64_t ldy, int64_t T, int64_t n, const IqAct& a, void* stream) {
+void columns(const char* what, const float* x, int64_t ldx, const float* y, int64_t ldy, int64_t T, int64_t n, const IqAct& a,
+             void* stream, const uint16_t* map = nullptr) {
     if (T <= 0) return;
     // the rows are read four values at a time
     need(n > 0 && n % kWGroup == 0 && n / kWGroup <= kIqGroups && ldx >= n && ldx % 4 == 0 && ldy % 4 == 0, what);
     const int m = (int) (n / kWGroup);
-    columns_kernel<OF><<<dim3((unsigned) ((m + kSpan - 1) / kSpan), (unsigned) iq_act_tokens(T)), 32 * kSpan, 0, (cudaStream_t) stream>>>(
-        x, ldx, y, ldy, T, m, a);
+    const dim3 grid((unsigned) ((m + kSpan - 1) / kSpan), (unsigned) iq_act_tokens(T));
+    if constexpr (OF != Of::kSwiglu)
+        if (apart(T, map)) {
+            columns_kernel<OF, true><<<grid, 32 * kSpan, 0, (cudaStream_t) stream>>>(x, ldx, y, ldy, T, m, a, map);
+            return check(what);
+        }
+    columns_kernel<OF, false><<<grid, 32 * kSpan, 0, (cudaStream_t) stream>>>(x, ldx, y, ldy, T, m, a, nullptr);
     check(what);
 }
 
@@ -191,22 +246,25 @@ void embed_bf16(const uint16_t* rows, const int32_t* tokens, int64_t T, int64_t 
     check("embed_bf16");
 }
 
-void iq_act(const float* x, int64_t ld, int64_t T, int64_t K, const IqAct& a, void* stream) {
-    columns<Of::kPlain>("iq_act", x, ld, x, ld, T, K, a, stream);
+void iq_act(const float* x, int64_t ld, int64_t T, int64_t K, const IqAct& a, void* stream, const uint16_t* map) {
+    columns<Of::kPlain>("iq_act", x, ld, x, ld, T, K, a, stream, map);
 }
 
 void iq_residual(float* h, const float* upd, const float* post_gain, float post_eps, const float* gain, float eps, int64_t T,
-                 int64_t E, const IqAct& a, void* stream, const float* edit, float edit_s) {
+                 int64_t E, const IqAct& a, void* stream, const float* edit, float edit_s, const uint16_t* map) {
     if (T <= 0) return;
     need((!upd || post_gain) && E > 0 && E % kWGroup == 0 && E / kWGroup <= kRowGroups, "iq_residual");
     const int m = (int) (E / kWGroup);
-    residual_kernel<<<(unsigned) iq_act_tokens(T), 32 * m, 0, (cudaStream_t) stream>>>(h, upd, post_gain, post_eps, gain, eps, T, m, a, edit,
-                                                                                       edit_s);
+    const auto run = [&](auto kernel) {
+        kernel<<<(unsigned) iq_act_tokens(T), 32 * m, 0, (cudaStream_t) stream>>>(h, upd, post_gain, post_eps, gain, eps, T, m, a, edit,
+                                                                                  edit_s, map);
+    };
+    apart(T, map) ? run(residual_kernel<true>) : run(residual_kernel<false>);
     check("iq_residual");
 }
 
-void iq_gate(const float* att, const float* gate, int64_t ld, int64_t T, int64_t n, const IqAct& a, void* stream) {
-    columns<Of::kGate>("iq_gate", att, n, gate, ld, T, n, a, stream);
+void iq_gate(const float* att, const float* gate, int64_t ld, int64_t T, int64_t n, const IqAct& a, void* stream, const uint16_t* map) {
+    columns<Of::kGate>("iq_gate", att, n, gate, ld, T, n, a, stream, map);
 }
 
 void iq_swiglu(const float* gu, int64_t ld, int64_t T, int64_t n, const IqAct& a, void* stream) {

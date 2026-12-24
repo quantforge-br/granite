@@ -18,6 +18,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))
 import checkpoint_muse_glimmer as M  # noqa: E402
+import gguf_muse_glimmer as G  # noqa: E402
 import iq_frag as F  # noqa: E402
 from model_file import ModelFile  # noqa: E402
 from test_checkpoint_muse_glimmer import E, F as FF, HD, LAYERS, NH, NKV, QD, TOKENS, TYPES, V, Fixture  # noqa: E402
@@ -81,9 +82,9 @@ def metadata() -> dict:
             "tokenizer.ggml.tokens": VOCAB}
 
 
-def convert(ckpt: Path, gguf: Path, out: Path):
+def convert(ckpt: Path, gguf: Path, out: Path, *more: str):
     return subprocess.run([sys.executable, str(HERE / "convert.py"), "--checkpoint", str(ckpt), "--gguf", str(gguf), "--out",
-                           str(out), "--workers", "2"], capture_output=True, text=True)
+                           str(out), "--workers", "2", *more], capture_output=True, text=True)
 
 
 class OrderTest(unittest.TestCase):
@@ -104,11 +105,51 @@ class OrderTest(unittest.TestCase):
                 for k in range(3):
                     np.testing.assert_array_equal(whole[tile, k], F.pack(ty, b[16 * tile:16 * tile + 16, k:k + 1])[0, 0], F.NAME[ty])
 
+    def test_a_signed_order_holds_the_blocks_indices_signs_and_scales(self):
+        rng = np.random.default_rng(4)
+        for ty, to in F.SIGNED.items():
+            low = 9 if ty == F.IQ3_S else 8
+            b = rng.integers(0, 256, (32, 2, F.BYTES[ty]), dtype=np.uint8)
+            tiles = F.pack(to, b)
+            self.assertEqual(tiles.shape, (2, 2, 16 * F.PACKED[to]))
+            for row, block, step, j in np.ndindex(32, 2, 8, 8):   # j: a grid index's four columns of the step's 32
+                raw, tile, r, g = b[row, block], tiles[row // 16, block], row % 16 // 8, row % 8
+                if ty == F.IQ3_S:
+                    index = int(raw[2 + 8 * step + j]) | (int(raw[66 + step]) >> j & 1) << 8
+                    signs = int(raw[74 + 4 * step + j // 2]) >> 4 * (j & 1) & 15
+                    scale = int(raw[106 + step // 2]) >> 4 * (step & 1) & 15
+                else:
+                    aux = int(raw[66 + 4 * step:70 + 4 * step].view("<u4")[0])
+                    seven = aux >> 7 * (j // 2) & 127
+                    index, scale = int(raw[2 + 8 * step + j]), aux >> 28
+                    signs = (seven | seven.bit_count() % 2 << 7) >> 4 * (j & 1) & 15
+                lane, words = 4 * g + j // 2, tile.view("<u4")
+                own = [words[128 * (w // 4) + (lane * 4 + w % 4 if w < 12 else lane)] for w in range(low + 4)]
+                bits = sum(int(w) << 32 * i for i, w in enumerate(own))
+                self.assertEqual(bits >> (low + 4) * (4 * step + 2 * r + (j & 1)) & (1 << low + 4) - 1, index | signs << low)
+                shared = words[32 * (low + 4):]
+                self.assertEqual(int(shared[2 * g + r]) >> 4 * step & 15, scale)
+                self.assertEqual(int(shared[16 + g]) >> 16 * r & 0xffff, int(raw[:2].view("<u2")[0]))
+
     def test_a_size_that_is_not_the_types_is_refused(self):
         with self.assertRaises(ValueError):
             F.pack(F.IQ3_S, np.zeros((16, 1, 98), np.uint8))
         with self.assertRaises(ValueError):
             F.pack(F.IQ3_S, np.zeros((8, 1, 110), np.uint8))
+
+
+class ColumnsTest(unittest.TestCase):
+    def test_the_columns_that_stand_out_are_taken_apart(self):
+        x = np.random.default_rng(5).uniform(0, 1, 1024).astype("<f4")
+        out = np.random.default_rng(6).choice(1024, G.APART, replace=False)
+        x[out] = np.linspace(100, 5000, G.APART)   # each far above the rest of its group, and from the next of them
+        np.testing.assert_array_equal(G.columns_apart(x), np.sort(out))
+
+    def test_a_group_whose_largest_are_alike_gives_none(self):
+        x = np.random.default_rng(7).uniform(0, 1, 512).astype("<f4")
+        x[:256] = 1e6   # taking one of them apart leaves the step as it was
+        x[256:256 + G.APART] = np.linspace(100, 5000, G.APART)
+        np.testing.assert_array_equal(G.columns_apart(x), np.arange(256, 256 + G.APART))
 
 
 class GgufTest(unittest.TestCase):
@@ -121,6 +162,7 @@ class GgufTest(unittest.TestCase):
         Fixture(cls.ckpt)
         rng = np.random.default_rng(17)
         cls.raw, cls.tensors, types = {}, [], list(F.BYTES)
+        types[5:5] = F.SIGNED   # the first layer's ffn_gate and ffn_up: the types with a signed order
 
         def add(name, ty, shape, raw):
             cls.raw[name] = (ty, raw)
@@ -138,11 +180,24 @@ class GgufTest(unittest.TestCase):
         add("output.weight", F.IQ4_XS, [E, V], rng.integers(0, 256, (V, E // 256, F.BYTES[F.IQ4_XS]), dtype=np.uint8))
         cls.file = root / "tiny-IQ3_S.gguf"
         write_gguf(cls.file, metadata(), cls.tensors)
-        r = convert(cls.ckpt, cls.file, root / "tiny.granite")
+        cls.sums = {f"blk.{l}.{name}": rng.uniform(0, 1, n).astype("<f4") for l in range(LAYERS)
+                    for name, n in (("attn_q", E), ("attn_output", QD), ("ffn_gate", E))}
+        cls.imatrix = root / "imatrix.gguf"
+        write_gguf(cls.imatrix, {"general.type": "imatrix"}, cls.matrix(cls.sums))
+        cls.meta, cls.data = cls.read(root / "tiny.granite")
+        cls.meta_apart, cls.data_apart = cls.read(root / "apart.granite", "--imatrix", str(cls.imatrix))
+
+    @staticmethod
+    def matrix(sums):
+        return [(f"{k}.weight.in_sum2", M.F32, [v.size, 1], v.tobytes()) for k, v in sums.items()]
+
+    @classmethod
+    def read(cls, out, *more):
+        r = convert(cls.ckpt, cls.file, out, *more)
         if r.returncode:
             raise AssertionError(r.stdout + r.stderr)
-        mf = ModelFile(str(root / "tiny.granite"))
-        cls.meta, cls.data = json.loads(mf.read("meta")), mf.read("gguf")
+        mf = ModelFile(str(out))
+        return json.loads(mf.read("meta")), mf.read("gguf")
 
     @classmethod
     def tearDownClass(cls):
@@ -160,6 +215,7 @@ class GgufTest(unittest.TestCase):
         self.assertEqual((self.meta["name"], kv["general.name"]), ("tiny GSQ-IQ3_S",) * 2)
 
     def test_a_cards_share_is_its_rows_or_columns_block_for_block(self):
+        seen = set()
         for l in range(LAYERS):
             for name, rows, cols in SHARES:
                 ty, b = self.raw[f"blk.{l}.{name}.weight"]
@@ -171,8 +227,32 @@ class GgufTest(unittest.TestCase):
                     n = cols // 512 if by_columns else rows // 2
                     want = b[:, c * n:(c + 1) * n] if by_columns else b[c * n:(c + 1) * n]
                     t, raw = self.share(f"blk.{l}.{'attn_out' if name == 'attn_output' else name}.{c}")
-                    self.assertEqual((t["type_id"], t["shape"]), (M.GGUF_FRAG + ty, [want.shape[1] * 256, want.shape[0]]), name)
-                    np.testing.assert_array_equal(raw, F.pack(ty, np.ascontiguousarray(want)).ravel(), name)
+                    order = F.SIGNED.get(ty, ty) if name in ("ffn_gate", "ffn_up") else ty
+                    seen.add(order)
+                    self.assertEqual((t["type_id"], t["shape"]), (M.GGUF_FRAG + order, [want.shape[1] * 256, want.shape[0]]), name)
+                    np.testing.assert_array_equal(raw, F.pack(order, np.ascontiguousarray(want)).ravel(), name)
+        self.assertLessEqual(set(F.SIGNED.values()), seen)
+
+    def test_an_importance_matrix_adds_the_columns_apart_and_nothing_else(self):
+        tensors, key = self.meta_apart["tensors"], "muse_glimmer.quant.columns_apart"
+        self.assertNotIn(key, self.meta["gguf_kv"])
+        self.assertEqual({k: v for k, v in self.meta_apart["gguf_kv"].items() if k != key}, self.meta["gguf_kv"])
+        self.assertEqual(self.meta_apart["gguf_kv"][key], G.APART)
+        self.assertEqual([s["path"] for s in self.meta_apart["sources"]], [self.file.name, self.imatrix.name])
+        part = lambda data, t: data[t["offset"]:t["offset"] + t["bytes"]]
+        for name, t in self.meta["tensors"].items():
+            self.assertEqual(part(self.data, t), part(self.data_apart, tensors[name]), name)
+        want = {}
+        for l in range(LAYERS):
+            b = f"blk.{l}."
+            want |= {b + "attn_in.apart": self.sums[b + "attn_q"], b + "ffn_in.apart": self.sums[b + "ffn_gate"],
+                     b + "attn_out.apart.0": self.sums[b + "attn_output"][:QD // 2],
+                     b + "attn_out.apart.1": self.sums[b + "attn_output"][QD // 2:]}
+        self.assertEqual(set(tensors) - set(self.meta["tensors"]), set(want))
+        for name, sums in want.items():
+            t = tensors[name]
+            self.assertEqual((t["type_id"], t["type"], t["shape"]), (M.I32, "I32", [G.APART]))
+            np.testing.assert_array_equal(np.frombuffer(part(self.data_apart, t), "<i4"), G.columns_apart(sums), name)
 
     def test_the_embedding_and_the_norms_are_copied_as_stored(self):
         names = {"token_embd": "token_embd", "output_norm": "output_norm"}
@@ -184,13 +264,17 @@ class GgufTest(unittest.TestCase):
             ty, want = self.raw[src + ".weight"]
             self.assertEqual((t["type_id"], raw.tobytes()), (ty, want.tobytes()), to)
 
-    def refused(self, kv, tensors, says, cut=0):
+    def refused(self, kv, tensors, says, cut=0, sums=None):
         with tempfile.TemporaryDirectory() as tmp:
             file, out = Path(tmp) / "x.gguf", Path(tmp) / "x.granite"
             write_gguf(file, kv, tensors)
             if cut:
                 file.write_bytes(file.read_bytes()[:-cut])
-            r = convert(self.ckpt, file, out)
+            more = []
+            if sums is not None:
+                write_gguf(Path(tmp) / "i.gguf", {"general.type": "imatrix"}, self.matrix(sums))
+                more = ["--imatrix", str(Path(tmp) / "i.gguf")]
+            r = convert(self.ckpt, file, out, *more)
             self.assertNotEqual(r.returncode, 0, says)
             self.assertIn(says, r.stdout + r.stderr)
             self.assertNotIn("Traceback", r.stderr)
@@ -205,6 +289,13 @@ class GgufTest(unittest.TestCase):
         self.refused(kv, t + t[-1:], "two tensors of one name")
         self.refused(kv, t, "not whole", cut=64)
         self.refused(kv, [(n, M.F32, s, r) if n == "output.weight" else (n, ty, s, r) for n, ty, s, r in t], "no layout for")
+
+    def test_a_matrix_of_another_model_is_refused(self):
+        kv, t, name = metadata(), self.tensors, "blk.1.ffn_gate"
+        self.refused(kv, t, "no mean squares of blk.1.ffn_gate", sums={k: v for k, v in self.sums.items() if k != name})
+        self.refused(kv, t, "no mean squares of blk.1.ffn_gate", sums=self.sums | {name: self.sums[name][:-1]})
+        self.refused(kv, t, "not mean squares", sums=self.sums | {name: np.full(E, np.nan, "<f4")})
+        self.refused(kv, t, "not mean squares", sums=self.sums | {name: np.zeros(E, "<f4")})
 
 
 if __name__ == "__main__":

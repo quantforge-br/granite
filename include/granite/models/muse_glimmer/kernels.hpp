@@ -9,11 +9,12 @@
 //
 // Activations are fp32 rows ([rows][width], row-major) and every pointer device memory unless a comment says otherwise.
 // A row's result never depends on how many rows share its call or where it sits among them, but for the attention of
-// a chunk (window_attn). `stream` may be null.
+// a chunk (window_attn) and a chunk's products over a GGUF's blocks (iq_rows). `stream` may be null.
 #pragma once
 
 #include <cstddef>
 #include <cstdint>
+#include <vector>
 
 namespace granite::models::muse_glimmer {
 
@@ -61,23 +62,42 @@ inline size_t act_frag_bytes(int64_t T, int64_t K) { return (size_t) act_tokens(
 inline size_t act_sum_bytes(int64_t T, int64_t K) { return (size_t) act_tokens(T) * (size_t) (K / kWGroup) * 4; }
 
 /// A weight in GGUF blocks, each tile of 16 rows and 256 columns in the order the products' lanes read it
-/// (tools/convert/iq_frag.py): the block's own bits, no more and no fewer. `type` is GGUF's number.
+/// (tools/convert/iq_frag.py). `type` is the order's number, GGUF's of the type or one of the pack's own
+/// (granite/kernels/iq_tile.cuh).
 struct Iq {
     const uint8_t* w = nullptr;
     int type = 0;
     int64_t rows = 0, K = 0;
+    const uint16_t* apart = nullptr;   ///< its columns apart (below), or null: [tiles][kIqApart / 16][32 lanes][8] FP16
 };
 size_t iq_bytes(int type, int64_t rows, int64_t K);
+
+/// Columns apart. The largest values of an input stand in the same few columns whatever the token, and they set the step
+/// of those beside them. A chunk's products (T > 16) over weights with `apart` read kIqApart of the input's columns as
+/// FP16 values against FP16 weights, and the int8 ones, zero in those columns, have a step a 128 columns and no
+/// multiples. A window's products read every column in int8, with the same weights.
+/// The rounding takes the columns as a map [K / 8]: the low byte's bit i is column 8 j + i, the high byte how many of
+/// them stand before column 8 j.
+constexpr int kIqApart = 64;
+inline size_t iq_apart_bytes(int64_t rows) { return (size_t) rows * kIqApart * 2; }
+/// columns [kIqApart], ascending -> the map; it throws where they are not.
+std::vector<uint16_t> iq_apart_map(const int32_t* columns, int64_t K);
+/// Fills w[i].apart of up to four weights over one input from their blocks, on the current card; it waits for the stream.
+void iq_apart_fill(const Iq* w, int parts, const int32_t* columns, void* stream);
 
 /// A call's activations for iq_rows: int8 with a step a group of 256 columns and a multiple of it, 1 to 15, each 32.
 /// Tokens go in tiles of 8, padded with zeros to iq_act_tokens().
 ///   frag [tiles][K / 64][32][4] words: lane 4 j + t holds token j's columns 8 t .. 8 t + 7 of the 64, then of the 32 on
 ///   rec  [tiles][K / 256][8][2]: the group's step (fp32) and its eight multiples, 4 bits each
 ///   sums [tiles][K / 256][8][16]: the sum of each 16 columns' values by their multiple
+/// With columns apart rec holds the steps of the group's two halves, and
+///   apart [tiles][kIqApart / 32][32][8]: FP16, lane 4 j + t token j's columns 2 t, 2 t + 1, 2 t + 8 and 2 t + 9 of the
+///         first 16 of 32, then of the next
 struct IqAct {
     uint32_t* frag = nullptr;
     uint32_t* rec = nullptr;
     int16_t* sums = nullptr;
+    uint16_t* apart = nullptr;
 };
 constexpr int kIqGroups = 40;    ///< groups of 256 columns the widest input of iq_rows has
 /// The products take 8 tokens, 16 or blocks of 128.
@@ -86,17 +106,21 @@ inline size_t iq_frag_bytes(int64_t T, int64_t K) { return (size_t) iq_act_token
 inline size_t iq_rec_bytes(int64_t T, int64_t K) { return (size_t) iq_act_tokens(T) * (size_t) (K / kWGroup) * 8; }
 inline size_t iq_sums_bytes(int64_t T, int64_t K) { return (size_t) iq_act_tokens(T) * (size_t) (K / kWGroup) * 32; }
 
-/// x's rows (`ld` floats apart) rounded into `a`.
-void iq_act(const float* x, int64_t ld, int64_t T, int64_t K, const IqAct& a, void* stream);
+/// x's rows (`ld` floats apart) rounded into `a`. `map`: the products' weights have columns apart, here and below; a
+/// window's rows do not read it.
+void iq_act(const float* x, int64_t ld, int64_t T, int64_t K, const IqAct& a, void* stream, const uint16_t* map = nullptr);
 /// residual_norm_quant, gate_quant and swiglu_quant with their values rounded for iq_rows, and embed_rows over an embedding
 /// held as BF16 [vocab][E].
 void iq_residual(float* h, const float* upd, const float* post_gain, float post_eps, const float* gain, float eps, int64_t T,
-                 int64_t E, const IqAct& a, void* stream, const float* edit = nullptr, float edit_s = 0);
-void iq_gate(const float* att, const float* gate, int64_t ld, int64_t T, int64_t n, const IqAct& a, void* stream);
+                 int64_t E, const IqAct& a, void* stream, const float* edit = nullptr, float edit_s = 0,
+                 const uint16_t* map = nullptr);
+void iq_gate(const float* att, const float* gate, int64_t ld, int64_t T, int64_t n, const IqAct& a, void* stream,
+             const uint16_t* map = nullptr);
 void iq_swiglu(const float* gu, int64_t ld, int64_t T, int64_t n, const IqAct& a, void* stream);
 void embed_bf16(const uint16_t* rows, const int32_t* tokens, int64_t T, int64_t E, float eps, float* h, void* stream, bool norm = true);
 /// y[t] = w a[t] for up to four weights over one input, their rows one after the other (rows of y `ld` floats apart, 0: all
-/// of w's); cap > 0: cap * tanh(y * mult / cap).
+/// of w's); cap > 0: cap * tanh(y * mult / cap). All the weights have columns apart or none has, and `a` was rounded with
+/// their map.
 void iq_rows(const Iq* w, int parts, const IqAct& a, int64_t T, float* y, int64_t ld, void* stream, float mult = 1.0f, float cap = 0.0f);
 
 /// h[t] = rms_norm of token tokens[t]'s embedding row, its weights rounded to BF16 as the model holds them (no gain).

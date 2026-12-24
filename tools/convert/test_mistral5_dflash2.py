@@ -55,9 +55,11 @@ def decode(raw, codes):
     return out
 
 
-def checkpoint(folder, rng):
+def checkpoint(folder, rng, cfg=CONFIG):
     """A tiny drafter's config.json and model.safetensors; returns its tensors as BF16 words."""
-    shapes = {"fc.weight": (E, 2 * E), "hidden_norm.weight": (E,), "norm.weight": (E,),
+    taps = cfg["dflash_config"]["conv_kernel_size"]
+    conv, slots = CONV // 4 * taps, len(cfg["dflash_config"]["target_layer_ids"])
+    shapes = {"fc.weight": (E, slots * E), "hidden_norm.weight": (E,), "norm.weight": (E,),
               "candidate_selector.hidden_projection.weight": (RANK, E),
               "candidate_selector.predecessor_codebook": (VOCAB, RANK), "candidate_selector.successor_codebook": (VOCAB, RANK)}
     for l in range(2):
@@ -68,8 +70,8 @@ def checkpoint(folder, rng):
             p + "self_attn.q_proj.weight": (HEADS * HD, E), p + "self_attn.k_proj.weight": (KV * HD, E),
             p + "self_attn.v_proj.weight": (KV * HD, E), p + "self_attn.o_proj.weight": (E, HEADS * HD),
             p + "mlp.gate_proj.weight": (F, E), p + "mlp.up_proj.weight": (F, E), p + "mlp.down_proj.weight": (E, F),
-            p + "attention_conv.kernel_projection.weight": (CONV, E), p + "attention_conv.base_kernel": (2, 4, E),
-            p + "mlp_conv.kernel_projection.weight": (CONV, E), p + "mlp_conv.base_kernel": (2, 4, E)})
+            p + "attention_conv.kernel_projection.weight": (conv, E), p + "attention_conv.base_kernel": (2, taps, E),
+            p + "mlp_conv.kernel_projection.weight": (conv, E), p + "mlp_conv.base_kernel": (2, taps, E)})
     tensors = {k: bf16(rng.normal(0, 0.05, s)) for k, s in shapes.items()}
     head, at = {}, 0
     for k, v in tensors.items():
@@ -77,7 +79,7 @@ def checkpoint(folder, rng):
         at += v.nbytes
     text = json.dumps(head).encode()
     (folder / "model.safetensors").write_bytes(struct.pack("<Q", len(text)) + text + b"".join(v.tobytes() for v in tensors.values()))
-    (folder / "config.json").write_text(json.dumps(CONFIG))
+    (folder / "config.json").write_text(json.dumps(cfg))
     return tensors
 
 
@@ -112,11 +114,11 @@ class RoundTest(unittest.TestCase):
 
 
 class ConvertTest(unittest.TestCase):
-    def convert(self, codes):
+    def convert(self, codes, cfg=CONFIG):
         rng = np.random.default_rng(11)
         with tempfile.TemporaryDirectory() as tmp:
             folder = Path(tmp)
-            src = checkpoint(folder, rng)
+            src = checkpoint(folder, rng, cfg)
             out = folder / "drafter.granite"
             count, error = D.convert(folder, out, codes)
             with self.assertRaises(FileExistsError):
@@ -168,11 +170,34 @@ class ConvertTest(unittest.TestCase):
         self.assertLess(np.abs(got - want).max(), 0.07 * np.abs(want).max())
         self.assertLess(error, 0.03)
 
-    def test_refuses_another_drafter(self):
+    def test_causal_drafter_of_the_readouts(self):
         cfg = json.loads(json.dumps(CONFIG))
-        cfg["dflash_config"]["tap_mode"] = "hidden_states"
-        with self.assertRaises(ValueError):
-            D.geometry(cfg)
+        cfg.update(is_causal=True, num_target_layers=72)
+        cfg["dflash_config"].update(tap_mode="readout", target_layer_ids=[5, 21, 39, 57, 72], conv_kernel_size=2)
+        src, meta, data, _, _ = self.convert("e2m3", cfg)
+        g, t = meta["dflash2"], meta["tensors"]
+        self.assertEqual((g["targets"], g["target_layers"], g["causal"], g["conv_taps"]), ([2, 11, 21, 31, 39], 40, 1, 4))
+        self.assertEqual(t["fc"]["shape"], [5 * E, E])
+        # each side's two taps, then two of zero
+        base = np.frombuffer(data(t["blk.0.attn_base"]), np.float32).reshape(2, 4, E)
+        np.testing.assert_array_equal(base[:, :2], D.widen(src["layers.0.attention_conv.base_kernel"]))
+        self.assertFalse(base[:, 2:].any())
+        conv = np.frombuffer(data(t["blk.1.ffn_conv"]), np.uint16).reshape(2, 4, -1)
+        np.testing.assert_array_equal(conv[:, :2], src["layers.1.mlp_conv.kernel_projection.weight"].reshape(2, 2, -1))
+        self.assertFalse(conv[:, 2:].any())
+
+    def test_refuses_another_drafter(self):
+        for change in ({"tap_mode": "hidden_states"}, {"tap_mode": "readout"}, {"conv_kernel_size": 5}):
+            cfg = json.loads(json.dumps(CONFIG))
+            cfg["dflash_config"].update(change)
+            with self.assertRaises(ValueError):
+                D.geometry(cfg)
+        cfg = json.loads(json.dumps(CONFIG))
+        cfg["num_target_layers"] = 72
+        for slots in ([6, 72], [5, 21], [], None):   # an expert layer's input, no head, no slots
+            cfg["dflash_config"].update(tap_mode="readout", target_layer_ids=slots)
+            with self.assertRaises(ValueError):
+                D.geometry(cfg)
 
 
 if __name__ == "__main__":

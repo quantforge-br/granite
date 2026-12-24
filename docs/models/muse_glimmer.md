@@ -41,20 +41,28 @@ output head and a BF16 embedding. Its pack is 14.2 GiB with the drafter:
 ```sh
 python3 tools/convert/convert.py --checkpoint Muse-Glimmer-1.5-30B-INT4 \
     --gguf Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.gguf \
+    --imatrix imatrix_unsloth.gguf_file \
     --drafter Muse-Glimmer-1.5-30B-INT4-assistant --out Muse-Glimmer-1.5-30B-GSQ-RCO-IQ3_S.granite
 ```
 
 `--checkpoint` gives the settings, the tokenizer and the chat template, which the GGUF has to match. Nothing is
 requantized: each block of 256 weights keeps its codes, signs, grid indices and scales, in the order the int8 tensor
 cores' lanes read them. Any of the thirteen types may stand at any projection, and the products pick theirs a tensor.
-What differs from the INT4 pack:
+`--imatrix` is an importance matrix of the model,
+[unsloth's](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) for one. It names the columns apart below, and a
+pack made without it reads its prompts as it does its windows. What differs from the INT4 pack:
 
 - **Activations.** These weights were not trained with int8 inputs of one scale a token, so a row is rounded in two
   levels: 32 values share a scale, a 4-bit multiple of the step of their 256.
+- **Columns apart.** The largest values of an input stand in the same few columns whatever the token. In a chunk of a
+  prompt, the attention's two inputs and the MLP's first keep 64 of them, which the pack names, in FP16. The others are
+  int8 with a step every 128 columns, which needs no multiples. The start takes the weights of those columns out of the
+  blocks as FP16, 295 MiB on each card.
 - **Products.** A thread decodes a block as it multiplies: grid indices through a table in shared memory, scales
   folded into the int8 weights where they fit exactly (Q2_K, Q3_K), int8 `mma.sync` with 32-bit sums. No weight is
-  rounded. A window's launch takes all of a layer's products that read the same row; a prompt's takes tiles of 128
-  tokens.
+  rounded but those of the columns apart. The MLP's first projection holds the IQ3_S and IQ3_XXS indices with their
+  values' signs beside them, and its table the signed values. A window's launch takes all of a layer's products that
+  read the same row; a prompt's takes tiles of 128 tokens.
 - **KV cache.** The global layers keep int8 values, a scale every 32, in cells of 288 bytes where the trained 4-bit
   ones take 160. `--kv basinkv` works the same way.
 
@@ -284,18 +292,18 @@ Same command and session as the INT4 pack beside it, order A B B A, the mean of 
 
 | Test | IQ3_S | INT4 |
 | --- | ---: | ---: |
-| prompt of 7.4k tokens | 2,801 | 4,126 |
-| prompt of 29k tokens | 2,829 | 4,067 |
-| conversation | 226 | 221 |
-| structured output | 793 | 835 |
-| prose | 142 | 150 |
+| prompt of 7.4k tokens | 2,932 | 4,099 |
+| prompt of 29k tokens | 2,946 | 4,061 |
+| conversation | 218 | 220 |
+| structured output | 796 | 838 |
+| prose | 148 | 152 |
 
 A block of these types takes more work to decode than 4-bit codes, and a prompt has no memory traffic to hide it
-behind: both cards run at their power limit. At `--max-context 1048576` the caches and buffers take 6,572 and
-6,286 MiB beside the 11,314 and 10,511 of weights, and 5.2 GiB of the fuller card stay free.
+behind: both cards run at their power limit. At `--max-context 1048576` the caches and buffers take 6,573 and
+6,287 MiB beside the 11,661 and 10,851 of weights, and 4.7 GiB of the fuller card stay free.
 
-`--kv basinkv` moves 3,744 MiB of int8 cells to pinned RAM, which leaves 4,620 and 4,622 MiB beside the weights and
-7.2 GiB free. A prompt of 100,000 tokens reads at 2,425 tok/s against 2,455, and the 300 rows scored after it and a
+`--kv basinkv` moves 3,744 MiB of int8 cells to pinned RAM, which leaves 4,621 and 4,623 MiB beside the weights and
+6.6 GiB free. A prompt of 100,000 tokens reads at 2,425 tok/s against 2,455, and the 300 rows scored after it and a
 greedy reply of 300 tokens are the same bits.
 
 A prompt of 950,346 tokens reads in 19 minutes, 842 tok/s, and the reply after it runs at 129 tok/s, both on the cards.

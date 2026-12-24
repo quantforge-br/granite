@@ -8,6 +8,10 @@ grid indices and scales are the block's own; a tile takes the bytes of its 16 bl
 
 pack(type, blocks) -> [tiles][blocks][16 * block bytes]; the kernels' parity test holds a product over the packed
 bytes to one over the dequantized weights. Needs numpy.
+
+SIGNED has a second order of two types, under numbers of the pack's own: a field a grid index, with the signs of its four
+values above the index, so that one look-up gives the signed values. IQ3_XXS's takes 102 bytes for GGUF's 98: the eighth
+sign of a group of 8, which GGUF leaves to the parity of the others, is written, and the scales have a word of their own.
 """
 from __future__ import annotations
 
@@ -20,6 +24,9 @@ NAME = {IQ1_S: "IQ1_S", IQ1_M: "IQ1_M", IQ2_XXS: "IQ2_XXS", IQ2_XS: "IQ2_XS", IQ
 # bytes of 256 weights as GGUF holds them (Q8_0: eight blocks of 32, Q2_0: four of 64)
 BYTES = {IQ1_S: 50, IQ1_M: 56, IQ2_XXS: 66, IQ2_XS: 74, IQ2_S: 82, Q2_K: 84, IQ3_XXS: 98, IQ3_S: 110, Q3_K: 110,
          IQ4_XS: 136, Q4_K: 144, Q8_0: 272, Q2_0: 72}
+SIGNED = {IQ3_XXS: IQ3_XXS + 64, IQ3_S: IQ3_S + 64}
+NAME |= {to: NAME[ty] + "_SIGNED" for ty, to in SIGNED.items()}
+PACKED = BYTES | {SIGNED[IQ3_XXS]: 102, SIGNED[IQ3_S]: 110}      # and as an order of pack() holds them
 
 
 def _u16(a):
@@ -83,13 +90,51 @@ def _d(b, at):
     return _u16(b[..., at:at + 2])[..., 0]
 
 
+def _fields(f0, f1, bits: int):
+    """Two rows' fields [..][8 steps][4 t][2 halves] as a lane's words [..][bits][4 t]: a step's four, the first row's low
+    and high columns, then the second's, one step after the other from the first word's lowest bit"""
+    w = np.zeros(f0.shape[:-3] + (bits, 4), np.uint32)
+    for i in range(32):
+        v, (k, at) = (f1 if i & 2 else f0)[..., i >> 2, :, i & 1], divmod(bits * i, 32)
+        w[..., k, :] |= v << np.uint32(at)
+        if at + bits > 32:
+            w[..., k + 1, :] |= v >> np.uint32(32 - at)
+    return w
+
+
+def _pack_signed(t: _Tile, ty: int, b: np.ndarray) -> None:
+    R, B, _ = b.shape
+    q = b[..., 2:66].reshape(R, B, 8, 4, 2).astype(np.uint32)
+    if ty == IQ3_S:
+        low = 9
+        q |= np.stack([(b[..., 66:74, None] >> np.arange(h, 8, 2, dtype=np.uint8)) & 1 for h in range(2)], -1).astype(np.uint32) << 8
+        sg = b[..., 74:106].reshape(R, B, 8, 4)
+        ls = np.stack([b[..., 106:110] & 15, b[..., 106:110] >> 4], -1).reshape(R, B, 8)
+    else:
+        low = 8
+        aux = _u32(b[..., 66:98]).reshape(R, B, 8)
+        sg = (aux[..., None] >> np.arange(0, 28, 7, dtype=np.uint32)) & 127
+        sg = sg | (np.bitwise_count(sg).astype(np.uint32) & 1) << 7
+        ls = aux >> 28
+    f0, f1 = t.pair(q | np.stack([sg & 15, sg >> 4], -1).astype(np.uint32) << low)
+    t.lanes(_fields(f0, f1, low + 4))
+    l0, l1 = t.pair(ls)
+    t.rows(np.stack([_nibbles(l0)[..., 0], _nibbles(l1)[..., 0]], -1))
+    d0, d1 = t.pair(_d(b, 0))
+    t.rows(_halves(d0, d1)[..., None])
+
+
 def pack(ty: int, b: np.ndarray) -> np.ndarray:
-    """[rows][blocks][bytes of 256 weights] u8 -> [rows / 16][blocks][16 * bytes] u8"""
+    """[rows][blocks][bytes of 256 weights] u8 -> [rows / 16][blocks][16 * PACKED[ty]] u8; of a SIGNED order the blocks are
+    those of the type it orders"""
     R, B, size = b.shape
-    if R % 16 or size != BYTES[ty]:
+    own = next((of for of, to in SIGNED.items() if to == ty), None)
+    if R % 16 or size != BYTES[own or ty]:
         raise ValueError(f"{NAME[ty]}: {R} rows of blocks of {size} bytes")
     t = _Tile(R, B)
-    if ty == IQ3_S:
+    if own:
+        _pack_signed(t, own, b)
+    elif ty == IQ3_S:
         q = b[..., 2:66].reshape(R, B, 8, 4, 2)
         qh = b[..., 66:74]
         hi = np.stack([(qh >> (2 * i)) & 3 for i in range(4)], -1)              # two high bits a group of 8
@@ -232,7 +277,7 @@ def pack(ty: int, b: np.ndarray) -> np.ndarray:
         t.rows(_halves(s0[..., 0::2], s0[..., 1::2])), t.rows(_halves(s1[..., 0::2], s1[..., 1::2]))
     else:
         raise ValueError(f"no order for GGUF type {ty}")
-    return t.bytes(size)
+    return t.bytes(PACKED[ty])
 
 
 def _twos(t: _Tile, v):

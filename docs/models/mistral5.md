@@ -80,8 +80,9 @@ the columns of every projection back to the streams.
 
 ## Drafting
 
-The pack carries no drafter. The release's DFlash 2 drafter is a file of its own, converted once and given with
-`--drafter`:
+The pack carries no drafter. A DFlash 2 drafter is a file of its own, converted once and given with `--drafter`. The
+converter reads the release's drafter and [tlwu's](https://huggingface.co/tlwu/NemoChonk-Nano-95B-A7B-DFlash2), which
+keeps more drafts everywhere but in short function calls ([the comparison](#two-drafters)):
 
 ```sh
 python3 tools/convert/mistral5_dflash2.py NemoChonk-Nano-95B-A7B-DFlash2 drafter.granite
@@ -97,11 +98,14 @@ pack's token embedding and output head.
 
 - `--drafter FILE` alone verifies windows of at most 8 rows; `--spec N` sets the cap, up to the drafter's block of 16.
   `--spec 0` turns the drafter off, and `--spec` above 1 without the file is refused.
-- The drafter is five layers over a block of 16 rows: the model's last pick and 15 mask rows. They read keys and values
-  made from the model's residual after mixers 0, 10, 19, 29 and 39, kept per layer in a ring: the last 4,096 positions
-  for four layers and the last 16,384 for the fifth, whose heads are not rotated.
-- Each layer wraps its attention and its MLP in a four-tap convolution over the block's rows, whose kernel is the
-  layer's base kernel plus one the rows project themselves.
+- Both drafters are five layers over a block of 16 rows: the model's last pick and 15 mask rows. They read keys and
+  values made from the model's residual after five mixers, kept per layer in a ring.
+  - The release's reads mixers 0, 10, 19, 29 and 39, over the last 4,096 positions for four layers and the last 16,384
+    for the fifth, whose heads are not rotated. A row reads the whole block.
+  - tlwu's reads mixers 2, 11, 21, 31 and 39, over the last 2,048 positions. It is causal: a row reads no row after it.
+    Its `config.json` counts every sublayer (`tap_mode: readout`), and the converter turns those slots into mixers.
+- Each layer wraps its attention and its MLP in a convolution over the block's rows, whose kernel is the layer's base
+  kernel plus one the rows project themselves. The engine's has four taps; the converter fills a two-tap one with zeros.
 - The block's rows after the pick go through the model's head. A selector then walks one token a row through each
   row's 20 likeliest tokens. The release walks 32; here the width does not move the drafts kept (1,005 of 1,902 with
   20, 1,003 of 1,917 with 12 and 1,009 of 1,973 with 6, over 12 greedy turns).
@@ -130,8 +134,8 @@ instead of run through the model.
 
 ### Measured
 
-Two RTX 3090 at 270 W, IQ3_XXS experts, MXFP6 trunk and drafter, fp8 cache, `--spec 8` against `--spec 0`, runs in ABBA
-order, greedy or seeded so both sides write the same tokens.
+Two RTX 3090 at 270 W, IQ3_XXS experts, MXFP6 trunk, the release's drafter in MXFP6, fp8 cache, `--spec 8` against
+`--spec 0`, runs in ABBA order, greedy or seeded so both sides write the same tokens.
 
 | | `--spec 0` | `--spec 8` | drafts kept |
 | --- | ---: | ---: | ---: |
@@ -151,6 +155,22 @@ Where few drafts are kept, as after the 32k prompt, the pass costs more than its
 
 `--spec 12` and `--spec 16` only gain on the structured fixture (853 and 1,036 tok/s) and lose 2% on the chat prompts.
 An MXFP8 drafter is no faster (566 against 573 tok/s over the three fixtures).
+
+### Two drafters
+
+Same pack and cards, `basinkv` cache, 524,288 positions, `--spec 8`. Sampled at temperature 1 and min_p 0.005 without a
+seed, but for the greedy row. The intervals are 95%, resampling whole prompts.
+
+| Prompts | Release's | tlwu's | tokens a second |
+| --- | ---: | ---: | ---: |
+| 300 public prompts, five kinds | 1.91 tokens a window | 2.02 | +9.8% [+8.1, +11.4] |
+| of them, 38 function calls | 2.64 | 2.36 | −5.1% [−10.7, +0.2] |
+| 120 of them, greedy | 2.11 | 2.28 | +12.1% [+10.2, +14.0] |
+| 72 agent turns after 3k to 16k tokens | 1.57 | 2.00 | +33.5% [+29.2, +38.4] |
+| 28 agent turns after 32k or 96k tokens | 1.63 | 1.96 | +26.7% [+17.8, +36.7] |
+
+tlwu's pass is also shorter, since its rings are: a window takes 3.5 to 5% less time and the cards hold 110 and 286 MiB
+less at the peak. The two write the same greedy text (120 of 120 replies).
 
 ### Limits
 

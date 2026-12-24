@@ -80,11 +80,39 @@ class Checkpoint:
         return np.memmap(self.path, np.uint16, "r", self.base + t["data_offsets"][0], tuple(shape))
 
 
+SUBLAYERS = "M-M-M*EMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEMEM*EMEMEM*EMEM-M-"   # the Nano's: M and * mixers
+TAPS = 4                                       # of the engine's convolutions; a shorter one's further taps are zero
+
+
+def readouts(cfg):
+    """The target's mixers whose readouts the drafter reads, and how many mixers the target has."""
+    d = cfg.get("dflash_config", {})
+    slots, count = d.get("target_layer_ids"), cfg.get("num_target_layers")
+    if d.get("tap_mode") == "block_readout":
+        return slots, count
+    # `readout` counts every sublayer: a slot is the input of the mixer it names, or of the head, so the readout after
+    # the mixer before it
+    if d.get("tap_mode") != "readout" or count != len(SUBLAYERS):
+        raise ValueError("not a drafter that taps the Nano's readouts")
+    if not slots or slots[-1] != count or not all(0 < s < count and SUBLAYERS[s] in "M*" for s in slots[:-1]):
+        raise ValueError(f"slots {slots} do not name mixers and the head")
+    mixers = [sum(c in "M*" for c in SUBLAYERS[:s]) for s in [*slots, count]]
+    return [m - 1 for m in mixers[:-1]], mixers[-1]
+
+
+def pad_taps(x, taps):
+    """A convolution's [2 sides * taps * n][...] rows with zero taps up to TAPS."""
+    x = np.asarray(x)
+    v = x.reshape(2, taps, -1)
+    return np.concatenate([v, np.zeros((2, TAPS - taps, v.shape[2]), x.dtype)], 1).reshape(x.shape[0] // taps * TAPS, *x.shape[1:])
+
+
 def geometry(cfg):
     d = cfg.get("dflash_config", {})
-    if cfg.get("architectures") != ["DFlash2DraftModel"] or d.get("tap_mode") != "block_readout":
-        raise ValueError("not a DFlash2DraftModel checkpoint that taps block readouts")
-    if cfg.get("hidden_act") != "silu" or cfg.get("is_causal") or cfg.get("attention_bias"):
+    if cfg.get("architectures") != ["DFlash2DraftModel"]:
+        raise ValueError("not a DFlash2DraftModel checkpoint")
+    targets, target_layers = readouts(cfg)
+    if cfg.get("hidden_act") != "silu" or cfg.get("attention_bias") or not 1 <= d["conv_kernel_size"] <= TAPS:
         raise ValueError("a drafter this converter does not write")
     kinds = cfg["layer_types"]
     if len(kinds) != cfg["num_hidden_layers"] or set(kinds) - {"sliding_attention", "full_attention"}:
@@ -96,17 +124,17 @@ def geometry(cfg):
         "n_vocab": cfg["vocab_size"], "eps": cfg["rms_norm_eps"], "rope_theta": cfg["rope_theta"],
         "windows": [cfg["sliding_window"] if k == "sliding_attention" else GLOBAL_WINDOW for k in kinds],
         "rope": [0 if l in bare else 1 for l in range(len(kinds))],
-        "block": d["block_size"], "mask_id": d["mask_token_id"], "conv_taps": d["conv_kernel_size"],
+        "block": d["block_size"], "mask_id": d["mask_token_id"], "conv_taps": TAPS, "causal": int(bool(cfg.get("is_causal"))),
         "conv_group": d["conv_group_size"], "rank": d["selector_rank"], "top_k": d["selector_top_k"],
-        "targets": d["target_layer_ids"], "target_layers": cfg["num_target_layers"],
+        "targets": targets, "target_layers": target_layers,
     }
 
 
-def plan(g, ck):
+def plan(g, taps, ck):
     """(name, type, shape in GGUF order, the checkpoint's tensors stacked by rows) for every tensor of the file."""
     E, F, R, V = g["n_embd"], g["n_ff"], g["rank"], g["n_vocab"]
     Q, KV = g["n_head"] * g["head_dim"], g["n_kv"] * g["head_dim"]
-    C = 2 * g["conv_taps"] * (E // g["conv_group"])
+    C = 2 * taps * (E // g["conv_group"])
     out = [("fc", "MX", [len(g["targets"]) * E, E], [ck.get("fc.weight", (E, len(g["targets"]) * E))]),
            ("hidden_norm", "F32", [E], [ck.get("hidden_norm.weight", (E,))]),
            ("norm", "F32", [E], [ck.get("norm.weight", (E,))]),
@@ -128,8 +156,9 @@ def plan(g, ck):
             (b + "ffn_down", "MX", [F, E], [ck.get(m + "down_proj.weight", (E, F))]),
         ]
         for half, name in (("attention_conv.", "attn"), ("mlp_conv.", "ffn")):
-            out += [(b + name + "_conv", "BF16", [E, C], [ck.get(p + half + "kernel_projection.weight", (C, E))]),
-                    (b + name + "_base", "F32", [E, g["conv_taps"], 2], [ck.get(p + half + "base_kernel", (2, g["conv_taps"], E))])]
+            conv, base = ck.get(p + half + "kernel_projection.weight", (C, E)), ck.get(p + half + "base_kernel", (2, taps, E))
+            out += [(b + name + "_conv", "BF16", [E, C // taps * TAPS], [pad_taps(conv, taps)]),
+                    (b + name + "_base", "F32", [E, TAPS, 2], [pad_taps(np.asarray(base).reshape(2 * taps, E), taps)])]
     return out
 
 
@@ -138,7 +167,8 @@ def convert(src, out, codes="e2m3"):
     if out.exists():
         raise FileExistsError(out)
     cfg_raw = (src / "config.json").read_bytes()
-    g = geometry(json.loads(cfg_raw))
+    cfg = json.loads(cfg_raw)
+    g, taps = geometry(cfg), cfg["dflash_config"]["conv_kernel_size"]
     weights = src / "model.safetensors"
     ck = Checkpoint(weights)
     mx = "MXFP6" if codes == "e2m3" else "MXFP8"
@@ -154,7 +184,7 @@ def convert(src, out, codes="e2m3"):
                 yield raw
 
     parts, tensors = [], {}
-    for name, kind, shape, srcs in plan(g, ck):
+    for name, kind, shape, srcs in plan(g, taps, ck):
         rows = sum(len(s) for s in srcs)
         if kind == "MX":
             K = shape[0]

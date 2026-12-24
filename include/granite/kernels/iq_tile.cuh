@@ -19,13 +19,16 @@
 namespace granite::kernels::iq {
 
 enum : int { Q8_0 = 8, Q2_K = 10, Q3_K = 11, Q4_K = 12, Q5_K = 13, Q6_K = 14, IQ2_XXS = 16, IQ2_XS = 17, IQ3_XXS = 18, IQ1_S = 19, IQ3_S = 21,
-             IQ2_S = 22, IQ4_XS = 23, IQ1_M = 29, Q2_0 = 42 };
+             IQ2_S = 22, IQ4_XS = 23, IQ1_M = 29, Q2_0 = 42,
+             // a pack's own order of two of them (GGUF's number and 64): a grid index and the signs of its four values are
+             // one field, which looks the signed values up
+             IQ3_XXS_SIGNED = 82, IQ3_S_SIGNED = 85 };
 
 __host__ __device__ constexpr int block_bytes(int ty) {
     return ty == Q8_0 ? 272 : ty == Q2_K ? 84 : ty == Q3_K ? 110 : ty == Q4_K ? 144 : ty == Q5_K ? 176 : ty == Q6_K ? 210 :
            ty == IQ2_XXS ? 66 : ty == IQ2_XS ? 74 :
            ty == IQ3_XXS ? 98 : ty == IQ1_S ? 50 : ty == IQ3_S ? 110 : ty == IQ2_S ? 82 : ty == IQ4_XS ? 136 : ty == IQ1_M ? 56 :
-           ty == Q2_0 ? 72 : 0;
+           ty == Q2_0 ? 72 : ty == IQ3_XXS_SIGNED ? 102 : ty == IQ3_S_SIGNED ? 110 : 0;
 }
 
 // a weight word, read past L1: a card's share is read once a call
@@ -69,6 +72,8 @@ template <int TY> struct Grid { static constexpr int kWords = 0; };
 template <> struct Grid<IQ3_XXS> { static constexpr int kWords = 256; __device__ static uint32_t at(int i) { return iq3xxs_grid[i]; } };
 // every value is odd: the word holds them less one, so that a negative value is its complement (odd)
 template <> struct Grid<IQ3_S> { static constexpr int kWords = 512; __device__ static uint32_t at(int i) { return iq3s_grid[i] & 0xfefefefeu; } };
+template <> struct Grid<IQ3_XXS_SIGNED> { static constexpr int kWords = 4096; __device__ static uint32_t at(int i) { return negate(iq3xxs_grid[i & 255], (uint32_t) i >> 8); } };
+template <> struct Grid<IQ3_S_SIGNED> { static constexpr int kWords = 8192; __device__ static uint32_t at(int i) { return negate(iq3s_grid[i & 511], (uint32_t) i >> 9); } };
 template <> struct Grid<IQ2_XXS> { static constexpr int kWords = 512; __device__ static uint32_t at(int i) { return reinterpret_cast<const uint32_t*>(iq2xxs_grid)[i]; } };
 template <> struct Grid<IQ2_XS> { static constexpr int kWords = 1024; __device__ static uint32_t at(int i) { return reinterpret_cast<const uint32_t*>(iq2xs_grid)[i]; } };
 template <> struct Grid<IQ2_S> { static constexpr int kWords = 2048; __device__ static uint32_t at(int i) { return reinterpret_cast<const uint32_t*>(iq2s_grid)[i]; } };
@@ -145,6 +150,43 @@ template <> struct Iq<IQ3_XXS> {
         a[3] = negate(g[w >> 24], s1 >> 4);
     }
     __device__ __forceinline__ int scale(int j, int r) const { return 2 * (int) ls.at(j >> 1, r) + 1; }
+};
+
+// The signed orders: a lane's 32 fields of BITS bits one after the other, a step's four those of a[0], a[2], a[1], a[3];
+// then the rows' scales, four bits a step, and their d.
+template <int BITS> struct SignedFields {
+    static constexpr int kHalves = 1, kFlush = 8, kWords = BITS; static constexpr bool kMins = false;
+    static_assert(BITS == 12 || BITS == 13);
+    uint4 w0, w1, w2; uint32_t w3; uint2 sc; uint32_t dw; float d[2];
+    __device__ __forceinline__ void load(const uint8_t* p, int lane) {
+        w0 = ld4(p + lane * 16); w1 = ld4(p + 512 + lane * 16); w2 = ld4(p + 1024 + lane * 16);
+        if constexpr (kWords > 12) w3 = ld1(p + 1536 + lane * 4);
+        const uint8_t* const own = p + kWords * 128;
+        sc = ld2(own + (lane >> 2) * 8); dw = ld1(own + 64 + (lane >> 2) * 4);
+    }
+    template <int I> __device__ __forceinline__ uint32_t word() const {
+        return I < 4 ? (&w0.x)[I & 3] : I < 8 ? (&w1.x)[I & 3] : I < 12 ? (&w2.x)[I & 3] : w3;
+    }
+    // field F's word of the grid: the field is taken out of the lane's words as the byte offset of it
+    template <int F> __device__ __forceinline__ uint32_t at(const uint32_t* g) const {
+        constexpr int kBit = BITS * F, I = kBit / 32, B = kBit % 32;
+        constexpr uint32_t kMask = ((1u << BITS) - 1) << 2;
+        uint32_t o;
+        if constexpr (B + BITS > 32) o = __funnelshift_r(word<I>(), word<I + 1>(), B - 2);
+        else if constexpr (B >= 2) o = word<I>() >> (B - 2);
+        else o = word<I>() << (2 - B);
+        return *reinterpret_cast<const uint32_t*>(reinterpret_cast<const uint8_t*>(g) + (o & kMask));
+    }
+    template <int S> __device__ __forceinline__ void step(const uint32_t* g, uint32_t (&a)[4]) const {
+        a[0] = at<4 * S>(g); a[2] = at<4 * S + 1>(g); a[1] = at<4 * S + 2>(g); a[3] = at<4 * S + 3>(g);
+    }
+    __device__ __forceinline__ int scale(int j, int r) const { return 2 * (int) (((r ? sc.y : sc.x) >> (4 * (j >> 1))) & 15u) + 1; }
+};
+template <> struct Iq<IQ3_S_SIGNED> : SignedFields<13> {
+    __device__ __forceinline__ void open(int) { d[0] = h2f(dw & 0xffffu); d[1] = h2f(dw >> 16); }
+};
+template <> struct Iq<IQ3_XXS_SIGNED> : SignedFields<12> {
+    __device__ __forceinline__ void open(int) { d[0] = 0.25f * h2f(dw & 0xffffu); d[1] = 0.25f * h2f(dw >> 16); }
 };
 
 // 8 values a grid entry, two words
