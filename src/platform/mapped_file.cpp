@@ -3,6 +3,7 @@
 
 #include "granite/platform/file.hpp"
 
+#include <algorithm>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -48,6 +49,7 @@ void MappedFile::reset() {
 
 void MappedFile::prefetch(uint64_t off, uint64_t len) const {
     if (data_ == nullptr || off >= size_) return;
+    len = std::min(len, size_ - off);
     const uint64_t start = off & ~(uint64_t) 4095;
     madvise((uint8_t*) data_ + start, (size_t) (off + len - start), MADV_WILLNEED);
 }
@@ -58,6 +60,7 @@ void MappedFile::prefetch(uint64_t off, uint64_t len) const {
 // (POSIX_FADV_DONTNEED) would make every release a re-read from the disk.
 uint64_t MappedFile::release(uint64_t off, uint64_t len) const {
     if (data_ == nullptr || off >= size_) return 0;
+    len = std::min(len, size_ - off);
     const uint64_t start = (off + 4095) & ~(uint64_t) 4095;
     const uint64_t end = (off + len) & ~(uint64_t) 4095;
     if (end <= start) return 0;

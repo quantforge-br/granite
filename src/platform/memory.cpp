@@ -491,8 +491,8 @@ bool drop_mapped_view(const void* base, uint64_t view_bytes, uint64_t off, uint6
     const long ps = sysconf(_SC_PAGE_SIZE);
     if (ps <= 0) return false;
     const uint64_t page = (uint64_t) ps;
+    if (off > view_bytes || bytes > view_bytes - off) return false;
     const uint64_t end = off + bytes;
-    if (end > view_bytes) return false;
     const uint64_t start = off - off % page;
     const uint64_t remainder = end % page;
     const uint64_t extra = remainder == 0 ? 0 : page - remainder;
