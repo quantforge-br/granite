@@ -98,7 +98,7 @@ Drafter::Drafter(MuseModel& m, cudaStream_t peer)
     attn_ = floats(B * Q_);
     att_scr_ = floats(bk::gqa_decode_scratch_floats(cap_, d_.block, d_.n_head, kHeadDim));
     gu_ = floats(B * 2 * F0_);
-    out_peer_ = floats(B * E_);
+    out_peer_ = c.alloc(window_bytes(d_.block, E_));
     // a layer's input of its products in one piece: the MLP's crosses to the second card whole
     const size_t mlp_frag = act_frag_bytes(d_.block, E_), mlp_sum = act_sum_bytes(d_.block, E_);
     mlp_bytes_ = 2 * mlp_frag + mlp_sum + (size_t) act_tokens(d_.block) * 4;
@@ -258,7 +258,7 @@ void Drafter::stage(int k, int piece, cudaStream_t s) {
         c.embd.rows(meta_, 1, E_, d_.eps, x_, s, false);
     } else {   // x += dconv(the two parts' output, the MLP half's second kernels)
         const DraftLayer& L = w_.layers[(size_t) k - 1];
-        bk::add_inplace(out_, out_peer_, (int64_t) B * E_, s);
+        add_part(out_, E_, B, out_peer_, s);
         bk::dyn_conv2_add(out_, dyn_ + 2 * G_, G4, L.ffn_base + 2 * E_, x_, B, E_, group, s);
     }
     if (k < d_.layers) {   // u = dconv(norm(x), the first kernels); q, k, v of u; the block's keys and values to the ring
@@ -290,7 +290,8 @@ struct OnCard {
 }  // namespace
 
 // The second card's part of layer l's MLP, outside the graphs (a graph is one card's): it reads the first card's input
-// of the MLP, rounds its own hidden rows by their own largest, and its output rows cross back for the first card's sum.
+// of the MLP, rounds its own hidden rows by their own largest, and its output rows cross back from their product, as FP16,
+// for the first card's sum.
 void Drafter::mlp_peer(int l, cudaStream_t s) {
     const MuseModel::Card &c = m_.cards[0], &c1 = m_.cards[1];
     const DraftLayer& L = w_.layers[(size_t) l];
@@ -301,8 +302,7 @@ void Drafter::mlp_peer(int l, cudaStream_t s) {
     check(cudaStreamWaitEvent(peer_, sent_));
     fq4_rows(L.ffn_in[1], act_e_peer_, B, gu1_, 0, peer_);
     swiglu_wide(gu1_, 2 * (int64_t) F1_, B, F1_, act_h1_, peer_);
-    fq4_rows(L.ffn_out[1], act_h1_, B, out1_, 0, peer_);
-    check(cudaMemcpyPeerAsync(out_peer_, c.id, out1_, c1.id, (size_t) B * E_ * 4, peer_));
+    fq4_rows(L.ffn_out[1], act_h1_, B, out1_, 0, peer_, 1.0f, 0.0f, out_peer_);
     check(cudaEventRecord(ranked_, peer_));
 }
 

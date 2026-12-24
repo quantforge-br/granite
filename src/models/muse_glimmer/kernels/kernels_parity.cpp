@@ -337,6 +337,17 @@ void test_products() {
             for (int64_t t = 0; t < T; ++t)
                 for (int64_t r = 0; r < rows; ++r) sent_ok = sent_ok && sent[sent_at(t, r, T)] == half_of(y[(size_t) (t * ld + r)]);
             expect(sent_ok, "fq4_rows: the part it sends, each value as FP16, bitwise");
+            const std::vector<float> own = rnd((size_t) (kRows * rows), -40, 40, 60 + (unsigned) T);
+            float* d_own = dev(own);
+            add_part(d_own, rows, T, d_sent, nullptr);
+            const auto sum = host(d_own, own.size());
+            bool sum_ok = true;
+            for (int64_t t = 0; t < kRows; ++t)
+                for (int64_t r = 0; r < rows; ++r) {
+                    const float mine = own[(size_t) (t * rows + r)];
+                    sum_ok = sum_ok && sum[(size_t) (t * rows + r)] == (t < T ? mine + h2f(sent[sent_at(t, r, T)]) : mine);
+                }
+            expect(sum_ok, "add_part: the part it reads added, bitwise, the rows past the window's as they were");
         }
 
         // a token alone against the same token among others

@@ -124,7 +124,7 @@ private:
     // the block
     int32_t* meta_ = nullptr;     ///< the anchor, the block's first position, its rows' positions [block][3]
     float *x_ = nullptr, *xn_ = nullptr, *u_ = nullptr, *out_ = nullptr, *dyn_ = nullptr, *mask_x_ = nullptr;
-    float* out_peer_ = nullptr;   ///< the second card's part of an MLP's output rows
+    void* out_peer_ = nullptr;    ///< the second card's part of an MLP's output rows, as fq4_rows sends it
     uint32_t* bf_ = nullptr;      ///< bf16_rows' scratch: a projection's rows rounded once
     float *qkv_ = nullptr;        ///< the block's rows of a layer's queries, keys and values [block][q | k | v]
     float *qr_ = nullptr, *attn_ = nullptr, *att_scr_ = nullptr, *gu_ = nullptr;

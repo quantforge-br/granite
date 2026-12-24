@@ -157,10 +157,12 @@ void swiglu_wide(const float* gu, int64_t ld, int64_t T, int64_t n, const Act& a
 /// y[t][r] = scale[t] * sum over groups of s[r][g] * (codes[r][g] . a[t][g] + offset[r][g] * sum[t][g]), exact integer
 /// dots (of int8 values, or of a 16-bit call's); y's rows `ld` floats apart (0: w.rows). cap > 0:
 /// y = cap * tanh(y * mult / cap) (the head's soft cap). `peer`: a window's (T <= kRows) values also go to the other
-/// card's memory there, rounded to FP16, for its PeerPart: window_bytes(T, w.rows).
+/// card's memory there, rounded to FP16, for its PeerPart or add_part: window_bytes(T, w.rows).
 void fq4_rows(const Fq4& w, const Act& a, int64_t T, float* y, int64_t ld, void* stream, float mult = 1.0f, float cap = 0.0f,
               void* peer = nullptr);
 inline size_t window_bytes(int64_t T, int64_t rows) { return (size_t) act_tokens(T) * (size_t) rows * 2; }
+/// y [T][rows] += a window's part (T <= kRows) that fq4_rows on the other card sent here; the caller waited for it.
+void add_part(float* y, int64_t rows, int64_t T, const void* part, void* stream);
 
 /// y[t][n] = x[t] . w[n] for a block's rows (T <= 16; x rows `ld` floats apart, y rows `ld_y`) against BF16 rows
 /// w [N][K], on the tensor cores with x rounded to BF16: the drafter's small projections. A row's sums are the same

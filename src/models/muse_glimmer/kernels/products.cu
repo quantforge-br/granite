@@ -19,6 +19,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <stdexcept>
 #include <string>
 
@@ -134,6 +135,24 @@ __global__ void __launch_bounds__(32) fq4_rows_kernel(const uint4* __restrict__ 
         uint2* const to = peer + ((size_t) rt * 32 + 8 * tg + gid) * NT;
         if constexpr (NT == 2) *reinterpret_cast<uint4*>(to) = make_uint4(part[0].x, part[0].y, part[1].x, part[1].y);
         else *to = part[0];
+    }
+}
+
+// y plus the part that fq4_rows_kernel<NT> on the other card sent, in its order.
+template <int NT>
+__global__ void __launch_bounds__(256) add_part_kernel(float* __restrict__ y, int64_t rows, int T, const uint2* __restrict__ part,
+                                                       int words) {
+    for (int i = (int) (blockIdx.x * 256 + threadIdx.x); i < words; i += (int) gridDim.x * 256) {
+        const int at = i / NT, g = at & 7, tg = (at >> 3) & 3, token = 8 * (i % NT) + 2 * tg;
+        if (token >= T) continue;
+        const uint2 w = __ldcg(part + i);   // written over the link: read past L1
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+            if (token + e >= T) continue;
+            float* const p = y + (size_t) (token + e) * rows + (size_t) (at >> 5) * 16 + g;
+            p[0] += h2f((w.x >> (16 * e)) & 0xffffu);
+            p[8] += h2f((w.y >> (16 * e)) & 0xffffu);
+        }
     }
 }
 
@@ -392,6 +411,18 @@ void fq4_rows(const Fq4& w, const Act& a, int64_t T, float* y, int64_t ld, void*
         }
     }
     check("fq4_rows");
+}
+
+void add_part(float* y, int64_t rows, int64_t T, const void* part, void* stream) {
+    if (T <= 0 || T > kRows || rows <= 0 || rows % 16) throw std::runtime_error("muse_glimmer add_part: invalid arguments");
+    const int nt = (int) (act_tokens(T) / 8), words = (int) rows * 2 * nt;
+    const unsigned blocks = (unsigned) std::min(32, (words + 255) / 256);
+    const auto run = [&](auto kernel) {
+        kernel<<<blocks, 256, 0, (cudaStream_t) stream>>>(y, rows, (int) T, static_cast<const uint2*>(part), words);
+    };
+    if (nt == 1) run(add_part_kernel<1>);
+    else run(add_part_kernel<2>);
+    check("add_part");
 }
 
 }  // namespace granite::models::muse_glimmer
