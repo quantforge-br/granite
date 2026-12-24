@@ -6,6 +6,7 @@ import urllib.request
 from pathlib import Path
 from unittest import mock
 
+from serve.api.structured import check_format
 from serve.frontend import ChatTemplate
 from serve.engine.mock import MockEngine
 from serve.handler import serve
@@ -35,6 +36,18 @@ STORY_SCHEMA = object_schema({
     "suggestions": {"type": "array", "items": object_schema({"what": TEXT, "why": TEXT,
         "boxes": {"type": "array", "items": {"type": "integer"}}, "description": TEXT})}})
 FORMAT = {"type": "json_schema", "json_schema": {"name": "h3_story", "strict": True, "schema": STORY_SCHEMA}}
+
+
+class DeepSchemas(unittest.TestCase):
+    def test_a_schema_deeper_than_the_stack(self):
+        deep = {"$ref": "#/a"}
+        for _ in range(5000):
+            deep = {"items": deep}
+        form = {"type": "json_schema", "json_schema": {"name": "a", "schema": {"type": "object", "x": deep}}}
+        self.assertTrue(check_format(form))
+        form["json_schema"]["schema"]["y"] = [{"$dynamicRef": "http://a/b"}]
+        with self.assertRaisesRegex(ValueError, "only local schema references"):
+            check_format(form)
 
 
 class Stated(unittest.TestCase):

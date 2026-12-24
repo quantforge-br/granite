@@ -25,16 +25,15 @@ def check_format(response_format) -> bool:
     if spec["schema"].get("type") != "object":
         raise ValueError("response_format schema must have type object at its root")
 
-    def check_refs(node):
+    nodes = [spec["schema"]]                    # a list, not recursion: a schema may be nested deeper than the stack
+    while nodes:
+        node = nodes.pop()
         if isinstance(node, dict):
-            for key, value in node.items():
-                if key in ("$ref", "$dynamicRef") and isinstance(value, str) and not value.startswith("#"):
-                    raise ValueError("response_format supports only local schema references (#...)")
-                check_refs(value)
+            if any(isinstance(node.get(k), str) and not node[k].startswith("#") for k in ("$ref", "$dynamicRef")):
+                raise ValueError("response_format supports only local schema references (#...)")
+            nodes.extend(node.values())
         elif isinstance(node, list):
-            for value in node:
-                check_refs(value)
-    check_refs(spec["schema"])
+            nodes.extend(node)
     return True
 
 

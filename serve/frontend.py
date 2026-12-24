@@ -556,10 +556,14 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
         system = _parts_of(system)
         messages.append({"role": "system", "content": pin_billing_stamp(system) if isinstance(system, str) else system})
     for m in _object_list(req.get("messages"), "messages"):
-        content = m.get("content")
+        content, role = m.get("content"), m.get("role")
+        if not isinstance(role, str):
+            raise ValueError("each message needs a role")
         if isinstance(content, str):
-            messages.append({"role": m["role"], "content": content})
+            messages.append({"role": role, "content": content})
             continue
+        if not isinstance(content or [], list) or not all(isinstance(b, dict) for b in content or []):
+            raise ValueError("a message's content must be a string or a list of blocks")
         parts, reasoning, calls = [], [], []
         for block in content or []:
             kind = block.get("type")
@@ -572,9 +576,9 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
             elif kind == "tool_result":
                 messages.append({"role": "tool", "content": _parts_of(block.get("content"))})
         if parts or calls or reasoning:
-            out = {"role": m["role"], "content": _parts_of(parts)}
+            out = {"role": role, "content": _parts_of(parts)}
             if reasoning:
-                out["reasoning_content"] = "".join(reasoning)
+                out["reasoning_content"] = "".join(str(r or "") for r in reasoning)
             if calls:
                 out["tool_calls"] = calls
             messages.append(out)
