@@ -11,12 +11,13 @@
 // which a checkpoint carries (running_state); a global layer's are 4-bit cells by position (save_cells). The rings hold
 // more positions than a window reads, so the rows of the last windows can be dropped and read again.
 //
-// A long prompt crosses the layers in two stages instead, a card each (stages()): the second card runs the first half of
-// the layers on a piece of rows, both cards' shares of each projection one after the other and pair_sum_half_local for
-// the sum, so the residual holds the bits tensor parallelism gives it and nothing crosses the link inside a layer. The
-// piece's residual goes to the first card, which runs the rest while the second card is on the next piece. The MLP of the
-// layer between them is divided by rows (seam_rows). A stage writes both heads of its layers' keys and values, the other
-// card's into a copy that card's head is read from, and the cards trade those when the prompt ends.
+// A long prompt crosses the layers in two stages instead, a card each (stages()): the second card runs the first half
+// of the layers on a piece of rows, both cards' shares of each projection one after the other and their parts summed as
+// the link would have left them, so the residual holds the bits tensor parallelism gives it and nothing crosses the
+// link inside a layer. The piece's residual goes to the first card, which runs the rest while the second card is on the
+// next piece. The MLP of the layer between them is divided by rows (seam_rows). A stage writes both heads of its
+// layers' keys and values, the other card's into a copy that card's head is read from, and the cards trade those when
+// the prompt ends.
 //
 // Rows read with no logits stop at the last layer's keys and values (MuseModel::keys_only): nothing reads what that layer
 // adds to their residual.
@@ -73,8 +74,8 @@ constexpr int kCellFormat = 560;   // a parked conversation's cells: a card's ce
 struct Lane {
     Card* c = nullptr;
     cudaStream_t st = nullptr;
-    float *h = nullptr, *upd = nullptr, *proj = nullptr, *q = nullptr, *att = nullptr, *og = nullptr, *gu = nullptr;
-    float *hh = nullptr, *logits = nullptr, *inv_freq = nullptr, *part = nullptr;
+    float *h = nullptr, *upd = nullptr, *proj = nullptr, *q = nullptr, *att = nullptr, *gu = nullptr;
+    float *logits = nullptr, *inv_freq = nullptr, *part = nullptr;
     Input act_e, act_o, act_d;   // the inputs of the projections that read the residual, the heads and the hidden rows
     float* recv[2] = {};       // the other card's parts, by the exchange's parity
     int32_t* tokens = nullptr;
@@ -203,7 +204,7 @@ class Session final : public model::ModelSession {
         else cell_attn(l.q, *c, nh, pos, n, l.part, l.att, l.st, tree);
         mark(l, kAttend);
         if (g.gguf) iq_gate(l.att, l.proj + qd, ld, n, qd, l.act_o.iq, l.st, w.attn_out.map);
-        else gate_quant(l.att, l.proj + qd, ld, n, qd, l.og, l.act_o.act, l.st);
+        else gate_quant(l.att, l.proj + qd, ld, n, qd, l.act_o.act, l.st);
         product(w.attn_out, l.act_o, n, out, 0, l.st, 1.0f, 0.0f, peer);
         mark(l, kAttnOut);
     }
@@ -219,7 +220,7 @@ class Session final : public model::ModelSession {
     void hidden(Lane& l, const LayerWeights& w, int n, float* out, float* peer = nullptr) {
         product(w.ffn_in, l.act_e, n, l.gu, 0, l.st);
         if (g.gguf) iq_swiglu(l.gu, w.ffn_in.rows, n, hf, l.act_d.iq, l.st);
-        else swiglu_quant(l.gu, w.ffn_in.rows, n, hf, l.hh, l.act_d.act, l.st);
+        else swiglu_quant(l.gu, w.ffn_in.rows, n, hf, l.act_d.act, l.st);
         mark(l, kFfnIn);
         product(w.ffn_out, l.act_d, n, out, 0, l.st, 1.0f, 0.0f, peer);
         mark(l, kFfnOut);
@@ -298,9 +299,8 @@ class Session final : public model::ModelSession {
             attend(l, o, nullptr, &c2, n, pos, l.recv[0]);
             far_ahead = false;
         }
-        bk::pair_sum_half_local(l.upd, l.recv[0], (int64_t) n * E, l.st);
         residual_input(l.h, l.upd, w.attn_post_norm, g.post_eps, w.ffn_norm, g.rms_eps, n, E, l.act_e, l.st,
-                       w.ffn_in.map, w.edit_attn, w.edit_attn_s);
+                       w.ffn_in.map, w.edit_attn, w.edit_attn_s, l.recv[0]);
         mark(l, kNorm);
         whole_mlp(l, k, o, l.h, rows);
     }
@@ -310,9 +310,8 @@ class Session final : public model::ModelSession {
         const LayerWeights& w = l.c->layers[(size_t) k];
         hidden(l, w, n, l.upd);
         hidden(l, o, n, l.recv[0]);
-        bk::pair_sum_half_local(l.upd, l.recv[0], (int64_t) n * E, l.st);
         residual_input(h, l.upd, w.ffn_post_norm, g.post_eps, next_norm(l, k), g.rms_eps, n, E, l.act_e, l.st,
-                       next_map(l, k), w.edit_mlp, w.edit_mlp_s);
+                       next_map(l, k), w.edit_mlp, w.edit_mlp_s, l.recv[0]);
         mark(l, kNorm);
     }
     // The second card's stage of a piece: its layers, then the residual's rows to the first card once that card has read
@@ -717,9 +716,7 @@ public:
             l.q = rows(qd);
             l.att = rows(qd);
             l.part = static_cast<float*>(c.alloc(attn_scratch_floats() * 4));
-            l.og = rows(qd);
             l.gu = rows(2 * hf);
-            l.hh = rows(hf);
             l.act_e = act(E);
             l.act_o = act(qd);
             l.act_d = act(hf);

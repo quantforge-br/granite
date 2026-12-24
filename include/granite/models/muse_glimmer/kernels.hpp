@@ -132,8 +132,11 @@ void embed_rows(const uint8_t* codes, const uint16_t* scale, const uint16_t* off
 
 /// The step between two sublayers, a block a token: h[t] += rms_norm(upd[t], post_eps) * post_gain (upd null: h stays),
 /// then the next product's input rms_norm(h[t], eps) * gain rounded to int8 into `act`.
+/// `other` (of rows of the model's width): the update is upd + other, each rounded to FP16, the bits pair_sum_half_local
+/// leaves of two parts on one card.
 void residual_norm_quant(float* h, const float* upd, const float* post_gain, float post_eps, const float* gain, float eps,
-                         int64_t T, int64_t E, const Act& act, void* stream, const float* edit = nullptr, float edit_s = 0);
+                         int64_t T, int64_t E, const Act& act, void* stream, const float* edit = nullptr, float edit_s = 0,
+                         const float* other = nullptr);
 
 /// x's rows (`ld` floats apart) rounded to 16 bits, each by its own largest magnitude over 32767, into a 16-bit `act`:
 /// the input of a product whose weights were trained over floating point rows.
@@ -224,13 +227,10 @@ void tree_keep(uint16_t* ring, int planes, int64_t cap, uint8_t* cells, int64_t 
 void cells_copy(const uint8_t* src, int64_t src_stride, uint8_t* dst, int64_t dst_stride, int64_t width, int64_t n,
                 void* stream);
 
-/// A card's heads of the attention's output, a block a token: og[t][i] = att[t][i] * sigmoid(gate[t][i]) for i < n
-/// (gate's rows `ld` apart), and og's rows rounded to int8 into `act`, each by its own largest magnitude: the card's part
-/// of the token's row.
-void gate_quant(const float* att, const float* gate, int64_t ld, int64_t T, int64_t n, float* og, const Act& act,
-                void* stream);
-/// A card's hidden rows of the MLP: hh[t][i] = silu(gu[t][i]) * gu[t][n + i] for i < n (gu's rows `ld` apart), and hh's
-/// rows rounded as gate_quant's.
-void swiglu_quant(const float* gu, int64_t ld, int64_t T, int64_t n, float* hh, const Act& act, void* stream);
+/// A card's heads of the attention's output, a block a token: att[t][i] * sigmoid(gate[t][i]) for i < n (gate's rows `ld`
+/// apart) rounded to int8 into `act`, each row by its own largest magnitude: the card's part of the token's row.
+void gate_quant(const float* att, const float* gate, int64_t ld, int64_t T, int64_t n, const Act& act, void* stream);
+/// A card's hidden rows of the MLP: silu(gu[t][i]) * gu[t][n + i] for i < n (gu's rows `ld` apart), rounded as gate_quant's.
+void swiglu_quant(const float* gu, int64_t ld, int64_t T, int64_t n, const Act& act, void* stream);
 
 }  // namespace granite::models::muse_glimmer

@@ -19,6 +19,7 @@
 
 #include "granite/kernels/bf16_bits.hpp"
 #include "granite/kernels/f16_bits.hpp"
+#include "granite/kernels/pair_sum.hpp"
 
 #include <cuda_runtime.h>
 
@@ -210,11 +211,9 @@ struct DevAct {
 // x's rows [T][K] rounded to int8 as a product's input: gate_quant under a gate that passes every value whole.
 void quant(const float* d_x, int64_t T, int64_t K, const Act& a) {
     float* d_gate = dev(std::vector<float>((size_t) (T * K), std::numeric_limits<float>::infinity()));
-    float* d_og = zeros<float>((size_t) (T * K));
-    gate_quant(d_x, d_gate, K, T, K, d_og, a, nullptr);
+    gate_quant(d_x, d_gate, K, T, K, a, nullptr);
     cudaDeviceSynchronize();
     cudaFree(d_gate);
-    cudaFree(d_og);
 }
 
 // ---- 1. the int8 rounding and the products ---------------------------------------------------------------------------
@@ -810,11 +809,9 @@ void test_attention(int n_head, int window, int64_t cap, int64_t positions, cons
 void test_glue() {
     const int64_t T = 9, n = 768, ld = 2 * n + 24;
     const std::vector<float> att = rnd((size_t) (T * n), -2, 2, 81), gate = rnd((size_t) (T * ld), -4, 4, 82);
-    float *d_og = zeros<float>((size_t) (T * n)), *d_hh = zeros<float>((size_t) (T * n));
     DevAct ao(T, n), ah(T, n);
-    gate_quant(dev(att), dev(gate), ld, T, n, d_og, ao.a, nullptr);
-    swiglu_quant(dev(gate), ld, T, n, d_hh, ah.a, nullptr);
-    const auto og = host(d_og, (size_t) (T * n)), hh = host(d_hh, (size_t) (T * n));
+    gate_quant(dev(att), dev(gate), ld, T, n, ao.a, nullptr);
+    swiglu_quant(dev(gate), ld, T, n, ah.a, nullptr);
     std::vector<double> ref_og, ref_hh;
     for (int64_t t = 0; t < T; ++t)
         for (int64_t i = 0; i < n; ++i) {
@@ -822,25 +819,22 @@ void test_glue() {
             ref_og.push_back(att[(size_t) (t * n + i)] / (1.0 + std::exp(-g)));
             ref_hh.push_back(g / (1.0 + std::exp(-g)) * gate[(size_t) (t * ld + n + i)]);
         }
-    below(rel_err(og, ref_og, 1e-4), 1e-5, "gate_quant: the gated heads");
-    below(rel_err(hh, ref_hh, 1e-4), 1e-5, "swiglu_quant: the gated hidden rows");
-    // the int8 rows: the kernel's own values by their own largest magnitude
-    const auto rounded = [&](const DevAct& act, const std::vector<float>& v) {
+    // the int8 rows: the values within half a step, the step their own largest magnitude's
+    const auto rounded = [&](const DevAct& act, const std::vector<double>& v) {
         const auto scales = host(act.a.scale, (size_t) act_tokens(T));
         const auto sums = host(act.a.sum, act_sum_bytes(T, n) / 4);
         bool ok = true;
         for (int64_t t = 0; t < T; ++t) {
             const std::vector<int> q = act.values(t);
-            float mx = 0;
+            double mx = 0;
             for (int64_t i = 0; i < n; ++i) mx = std::max(mx, std::fabs(v[(size_t) (t * n + i)]));
-            const float sc = act_scale(mx);
-            ok = ok && scales[(size_t) t] == sc;
+            const double sc = scales[(size_t) t];
+            ok = ok && std::fabs(sc - act_scale((float) mx)) <= sc * 0x1p-10;   // an FP16 step where the maxima straddle one
             for (int64_t g = 0; g < n / kWGroup; ++g) {
                 int s = 0;
                 for (int64_t i = g * kWGroup; i < (g + 1) * kWGroup; ++i) {
-                    const int want = (int) std::min(std::max(std::rint(v[(size_t) (t * n + i)] / sc), -127.0f), 127.0f);
-                    ok = ok && q[(size_t) i] == want;
-                    s += want;
+                    ok = ok && std::fabs(q[(size_t) i] - v[(size_t) (t * n + i)] / sc) <= 0.5 + 1e-3 && std::abs(q[(size_t) i]) <= 127;
+                    s += q[(size_t) i];
                 }
                 ok = ok && act.sum(sums, t, g) == (float) s;
             }
@@ -851,8 +845,8 @@ void test_glue() {
         }
         return ok;
     };
-    expect(rounded(ao, og), "gate_quant: the row rounded to int8 by its own largest magnitude, zeros past the call's tokens");
-    expect(rounded(ah, hh), "swiglu_quant: the row rounded to int8 by its own largest magnitude, zeros past the call's tokens");
+    expect(rounded(ao, ref_og), "gate_quant: the row rounded to int8 by its own largest magnitude, zeros past the call's tokens");
+    expect(rounded(ah, ref_hh), "swiglu_quant: the row rounded to int8 by its own largest magnitude, zeros past the call's tokens");
 }
 
 // ---- 5a. a row in a window's call and in a longer one -----------------------------------------------------------------
@@ -915,17 +909,29 @@ void test_row_calls() {
             expect(same, with_update ? "residual_norm_quant: a row's bits in a window's call and in a longer one, with an update"
                                      : "residual_norm_quant: a row's bits in a window's call and in a longer one");
         }
+        if (E == 6656) {   // the update in two parts against their sum taken first
+            std::vector<float> other = rnd((size_t) (T * E), -4e-3f, 4e-3f, 97);
+            other[5] = 1e6f;
+            float *d_sum = dev(upd), *d_other = dev(other), *d_h0 = dev(h), *d_h1 = dev(h);
+            DevAct a0(T, E), a1(T, E);
+            residual_norm_quant(d_h1, d_sum, d_pg, post_eps, d_gn, eps, T, E, a1.a, nullptr, nullptr, 0.0f, d_other);
+            bk::pair_sum_half_local(d_sum, d_other, T * E, nullptr);
+            residual_norm_quant(d_h0, d_sum, d_pg, post_eps, d_gn, eps, T, E, a0.a, nullptr);
+            bool same = true;
+            for (int64_t t = 0; t < T; ++t) same = same && row_bits(d_h0, a0, t, E) == row_bits(d_h1, a1, t, E);
+            expect(same, "residual_norm_quant: an update in two parts leaves the bits of their FP16 sum");
+        }
     }
     for (const int64_t n : {(int64_t) 2048, (int64_t) 9984, (int64_t) 12032}) {
         const int64_t ld = 2 * n + 64;
         const std::vector<float> att = rnd((size_t) (T * n), -2, 2, 95), gate = rnd((size_t) (T * ld), -4, 4, 96);
         const float *d_att = dev(att), *d_gate = dev(gate);
-        expect(calls_alike(T, n, [&](int64_t first, int64_t rows, float* out, DevAct& act) {
-                   gate_quant(d_att + (size_t) (first * n), d_gate + (size_t) (first * ld), ld, rows, n, out, act.a, nullptr);
+        expect(calls_alike(T, n, [&](int64_t first, int64_t rows, float*, DevAct& act) {
+                   gate_quant(d_att + (size_t) (first * n), d_gate + (size_t) (first * ld), ld, rows, n, act.a, nullptr);
                }),
                "gate_quant: a row's bits in a window's call and in a longer one");
-        expect(calls_alike(T, n, [&](int64_t first, int64_t rows, float* out, DevAct& act) {
-                   swiglu_quant(d_gate + (size_t) (first * ld), ld, rows, n, out, act.a, nullptr);
+        expect(calls_alike(T, n, [&](int64_t first, int64_t rows, float*, DevAct& act) {
+                   swiglu_quant(d_gate + (size_t) (first * ld), ld, rows, n, act.a, nullptr);
                }),
                "swiglu_quant: a row's bits in a window's call and in a longer one");
     }
@@ -1081,12 +1087,11 @@ void bench() {
     for (const int64_t T : {(int64_t) 1, (int64_t) kRows, (int64_t) kChunk}) {
         const int64_t qd = 2048, hf = 9984;
         float *d_att = dev(rnd((size_t) (T * qd), -1, 1, 96)), *d_gu = dev(rnd((size_t) (T * 2 * hf), -1, 1, 97));
-        float *d_og = zeros<float>((size_t) (T * qd)), *d_hh = zeros<float>((size_t) (T * hf));
         DevAct ao(T, qd), ah(T, hf);
         std::printf("bench gate_quant   n=%-5lld T=%-4lld %10.1f us\n", (long long) qd, (long long) T,
-                    time_us([&] { gate_quant(d_att, d_gu, 2 * hf, T, qd, d_og, ao.a, nullptr); }, T > kRows ? 5 : 50));
+                    time_us([&] { gate_quant(d_att, d_gu, 2 * hf, T, qd, ao.a, nullptr); }, T > kRows ? 5 : 50));
         std::printf("bench swiglu_quant n=%-5lld T=%-4lld %10.1f us\n", (long long) hf, (long long) T,
-                    time_us([&] { swiglu_quant(d_gu, 2 * hf, T, hf, d_hh, ah.a, nullptr); }, T > kRows ? 5 : 50));
+                    time_us([&] { swiglu_quant(d_gu, 2 * hf, T, hf, ah.a, nullptr); }, T > kRows ? 5 : 50));
         {
             const int64_t E = 6656;
             float *d_h = dev(rnd((size_t) (T * E), -1, 1, 98)), *d_u = dev(rnd((size_t) (T * E), -1, 1, 99));
@@ -1098,7 +1103,7 @@ void bench() {
             for (void* q : {(void*) d_h, (void*) d_u, (void*) d_gain, (void*) ae.a.frag, (void*) ae.a.sum, (void*) ae.a.scale})
                 cudaFree(q);
         }
-        for (void* q : {(void*) d_att, (void*) d_gu, (void*) d_og, (void*) d_hh, (void*) ao.a.frag, (void*) ao.a.sum,
+        for (void* q : {(void*) d_att, (void*) d_gu, (void*) ao.a.frag, (void*) ao.a.sum,
                         (void*) ao.a.scale, (void*) ah.a.frag, (void*) ah.a.sum, (void*) ah.a.scale})
             cudaFree(q);
     }

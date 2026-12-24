@@ -4,6 +4,7 @@
 #include "models/muse_glimmer/dflash2.hpp"
 
 #include "granite/core/card_pair.hpp"
+#include "granite/kernels/pair_sum.hpp"
 #include "granite/log.hpp"
 
 #include <algorithm>
@@ -139,9 +140,10 @@ void product(const Weight& w, const Input& a, int64_t T, float* y, int64_t ld, v
 }
 
 void residual_input(float* h, const float* upd, const float* post_gain, float post_eps, const float* gain, float eps, int64_t T,
-                    int64_t E, const Input& a, void* stream, const uint16_t* map, const float* edit, float edit_s) {
-    if (a.gguf) iq_residual(h, upd, post_gain, post_eps, gain, eps, T, E, a.iq, stream, edit, edit_s, map);
-    else residual_norm_quant(h, upd, post_gain, post_eps, gain, eps, T, E, a.act, stream, edit, edit_s);
+                    int64_t E, const Input& a, void* stream, const uint16_t* map, const float* edit, float edit_s, const float* other) {
+    if (!a.gguf) return residual_norm_quant(h, upd, post_gain, post_eps, gain, eps, T, E, a.act, stream, edit, edit_s, other);
+    if (other) granite::kernels::pair_sum_half_local(const_cast<float*>(upd), other, T * E, stream);
+    iq_residual(h, upd, post_gain, post_eps, gain, eps, T, E, a.iq, stream, edit, edit_s, map);
 }
 
 // The memory on the card of what a projection's products read of its columns apart, for settle_apart() to fill.
@@ -363,7 +365,7 @@ uint64_t MuseModel::session_bytes(const Card& c) const {
     const uint64_t proj = 2 * qd + 2 * kHeadDim;
     // a chunk's rows: the residual, the update and both receive buffers, the projections, the heads, the activations, the
     // rows the drafter reads of the second card's stage
-    const uint64_t rows = (4 * E + proj + 3 * qd + 3 * hf) * 4 + (E + qd + hf) * (g.gguf ? 19 : 18) / 16 +
+    const uint64_t rows = (4 * E + proj + 2 * qd + 2 * hf) * 4 + (E + qd + hf) * (g.gguf ? 19 : 18) / 16 +
                           (g.gguf ? 3 * iq_apart_bytes(1) : 0) + (uint64_t) early_taps() * E * 4;
     // the card's head of every layer, and the other card's of its stage's layers
     const uint64_t ring = 2 * (uint64_t) ring_cap(g.window) * kHeadDim * 2;

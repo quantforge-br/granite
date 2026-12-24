@@ -51,7 +51,8 @@ void product(const Weight& w, const Input& a, int64_t T, float* y, int64_t ld, v
              void* peer = nullptr);
 /// `map`: that of the weights which read the input. `other`: the update's other part, where one card holds both.
 void residual_input(float* h, const float* upd, const float* post_gain, float post_eps, const float* gain, float eps, int64_t T,
-                    int64_t E, const Input& a, void* stream, const uint16_t* map, const float* edit = nullptr, float edit_s = 0);
+                    int64_t E, const Input& a, void* stream, const uint16_t* map, const float* edit = nullptr, float edit_s = 0,
+                    const float* other = nullptr);
 
 /// The embedding: the release's 4-bit rows, or BF16 ones.
 struct Embedding {
