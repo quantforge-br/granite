@@ -23,7 +23,7 @@ namespace granite::models::muse_glimmer {
 /// The positions a window layer's ring holds: a window and a prompt chunk's rows, which are stored before any of them
 /// attends.
 constexpr int64_t ring_cap(int window) { return window + kChunk; }
-constexpr int kPiece = 512;   ///< the rows of a long prompt that a stage of the layers takes at a time
+constexpr int kPiece = 384;   ///< the most rows of a long prompt that a stage of the layers takes at a time
 
 /// A projection's share on a card: the INT4 release's codes, or up to four of a GGUF's tensors over the same input, their
 /// rows one after the other, each of its own type.

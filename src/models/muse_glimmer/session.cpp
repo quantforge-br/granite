@@ -63,8 +63,11 @@ const std::vector<std::string> kStageNames{"embed", "attn-in", "attend", "attn-o
 const std::vector<bool> kStageWaits{false, false, false, false, false, false, false, true, false, false};
 constexpr int kStamps = 2048, kDecodeEvery = 200, kChunkEvery = 16;
 // A long prompt's rows cross the stages in pieces, the second card's stage a piece ahead of the first's; a prompt
-// shorter than kStagesFrom rows is sooner read in tensor parallel than through a pipeline it barely fills.
-constexpr int kStagesFrom = 3 * kPiece;
+// shorter than stages_from() rows is sooner read in tensor parallel than through a pipeline it barely fills. Small pieces
+// fill the pipeline sooner, large ones launch less for a row, and each of these sizes gives the MLP's products blocks
+// for nearly every processor in every wave. A GGUF pack's products have other blocks and gain nothing from small pieces.
+constexpr int stages_from(bool gguf) { return gguf ? 1024 : 256; }
+constexpr int piece_rows(bool gguf, int total) { return gguf || total >= 3072 ? kPiece : total >= 640 ? 192 : 128; }
 // The rows of a piece whose MLP of its last layer the second card's stage runs; the first card's runs the other rows',
 // which leaves both stages the same work: the second card has that layer's attention besides.
 constexpr int seam_rows(int n) { return n * 5 / 8 & ~7; }
@@ -454,7 +457,7 @@ class Session final : public model::ModelSession {
         const int64_t p0 = at;
         copies(p0);
         clock = clocks[1].on() ? &clocks[1] : nullptr;
-        const auto rows = [&](int i) { return std::min(kPiece, total - i); };
+        const auto rows = [&, piece = piece_rows(g.gguf, total)](int i) { return std::min(piece, total - i); };
         int queued = 0, done = 0;
         const auto ahead = [&] {
             const int n = rows(queued);
@@ -873,7 +876,7 @@ public:
     Result prefill_chunk(const model::PrefillRequest& r) override try {
         if (Result z = begin(r.tokens, r.n_tokens, r.pos); !z.ok()) return z;
         tap_from = r.pos + r.n_tokens - g.draft.window;   // the positions a block after the prompt can reach
-        if (r.n_tokens >= kStagesFrom) {
+        if (r.n_tokens >= stages_from(g.gguf)) {
             stages(r);
             return {};
         }
