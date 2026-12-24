@@ -194,9 +194,10 @@ class ConvertTest(unittest.TestCase):
                 D.geometry(cfg)
         cfg = json.loads(json.dumps(CONFIG))
         cfg["num_target_layers"] = 72
-        cfg["dflash_config"].update(tap_mode="readout", target_layer_ids=[6, 72])   # an expert layer's input
-        with self.assertRaises(ValueError):
-            D.geometry(cfg)
+        for slots in ([6, 72], [5, 21], [], None):   # an expert layer's input, no head, no slots
+            cfg["dflash_config"].update(tap_mode="readout", target_layer_ids=slots)
+            with self.assertRaises(ValueError):
+                D.geometry(cfg)
 
 
 if __name__ == "__main__":

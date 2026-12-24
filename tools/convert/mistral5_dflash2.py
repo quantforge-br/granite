@@ -94,7 +94,7 @@ def readouts(cfg):
     # the mixer before it
     if d.get("tap_mode") != "readout" or count != len(SUBLAYERS):
         raise ValueError("not a drafter that taps the Nano's readouts")
-    if slots[-1] != count or not all(0 < s < count and SUBLAYERS[s] in "M*" for s in slots[:-1]):
+    if not slots or slots[-1] != count or not all(0 < s < count and SUBLAYERS[s] in "M*" for s in slots[:-1]):
         raise ValueError(f"slots {slots} do not name mixers and the head")
     mixers = [sum(c in "M*" for c in SUBLAYERS[:s]) for s in [*slots, count]]
     return [m - 1 for m in mixers[:-1]], mixers[-1]
