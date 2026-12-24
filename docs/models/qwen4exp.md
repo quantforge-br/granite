@@ -256,7 +256,8 @@ rotary positions to the attention and sparse indexer. The n-gram history keeps p
 
 - The MTP drafter, prompt skip and parking a conversation out of VRAM (`--conversation-cache-mib`) are not
   built. A sampled window keeps a draft only when its own draw is the draft's token.
-- On two cards a layer half's inputs and parts cross in FP32; a chunk under 1,024 rows waits for them.
+- On two cards a chunk under 1,024 rows waits for the other card's inputs and parts; a longer one copies them beside the
+  work.
 
 ## Speed
 
@@ -264,15 +265,27 @@ rotary positions to the attention and sparse indexer. The n-gram history keeps p
 
 | | GSQ-RCO IQ3_S | AutoRound W4G32 |
 | --- | ---: | ---: |
-| 16k prompt, `--spec 8` (tok/s) | 11,394 | 12,886 |
-| 64k prompt, `--spec 8` (tok/s) | 11,227 | 12,678 |
-| Decode, `--spec 0`: conversation, structured, prose (tok/s) | 242, 417, 229 | 243, 416, 238 |
-| Decode, `--spec 8`: conversation, structured, prose (tok/s) | 425, 883, 335 | 400, 878, 337 |
-| Window at `--spec 8`: conversation, structured, prose (ms) | 6.91, 8.51, 6.45 | 6.49, 8.16, 6.15 |
-| Tokens a window at `--spec 8` | 2.95, 7.52, 2.16 | 2.60, 7.17, 2.08 |
+| 16k prompt, `--spec 8` (tok/s) | 13,121 | 14,994 |
+| 64k prompt, `--spec 8` (tok/s) | 12,812 | 14,582 |
+| Decode, `--spec 0`: conversation, structured, prose (tok/s) | 268, 429, 257 | 285, 466, 272 |
+| Decode, `--spec 8`: conversation, structured, prose (tok/s) | 436, 890, 359 | 464, 966, 401 |
+| Window at `--spec 8`: conversation, structured, prose (ms) | 6.36, 8.08, 5.91 | 5.78, 7.36, 5.51 |
+| Tokens a window at `--spec 8` | 2.77, 7.19, 2.12 | 2.68, 7.11, 2.21 |
 
-A window is 4% to 6% shorter with W4G32 and a prompt reads 13% faster. The packs write different texts, so three fixtures
+A window is 7% to 9% shorter with W4G32 and a prompt reads 14% faster. The packs write different texts, so three fixtures
 do not compare their acceptance. Over 569 paired prompts sampled at temperature 1, thinking off and on and up to 96k tokens
 of context, W4G32 kept as many drafts: 2.76 tokens a window against 2.75, a mean paired change of +0.7% (95% interval −0.4%
-to +1.9%), and decoded at 414 against 395 tok/s. With W4G32 a cold prompt of 500,000 tokens reads at 10,700 tok/s with
+to +1.9%), with the stock drafter in both and before the changes below.
+
+Prompts of the same kind, 574 for each pack and up to 96k tokens, before and after the hyper-connections took larger tiles
+and FP16 shares and the window's plan became records:
+
+| | GSQ-RCO IQ3_S Uncensored | AutoRound W4G32 |
+| --- | ---: | ---: |
+| Window (ms) | 7.12 → 6.59 | 6.76 → 6.08 |
+| Decode (tok/s) | 414 → 441 | 431 → 477 |
+| Prompt (tok/s) | 10,720 → 11,978 | 12,260 → 13,905 |
+| Tokens a window, mean paired change (95% interval) | +0.0% (−1.4% to +1.4%) | +1.6% (−0.04% to +3.3%) |
+
+A cold prompt of 500,000 tokens reads at 12,000 tok/s with W4G32 and 10,700 tok/s with IQ3_S, with
 `--max-context 524288`.
