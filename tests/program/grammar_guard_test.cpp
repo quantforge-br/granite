@@ -251,6 +251,13 @@ int main() {
         CHECK(j.scan(text, 1, 0) == 0);
         Draws d3{{7}, {}, {}};                            // text after a call: the reply ends
         CHECK(j.redraw({}, d3.draw(), d3.read(), tok) == Redraw::drawn && tok == 7 && std::isinf(d3.masks[0][0]));
+        // a forced call: the prompt ends with its opening; a call of an earlier turn is closed
+        const int64_t forced[] = {4, 7, 0, 2}, earlier[] = {0, 2, 3, 1, 7, 4}, unknown[] = {4, 7, 0, 4};
+        Guard o(cv), e(cv), u(cv);
+        CHECK(o.begin(kTools, forced, 4, err) && e.begin(kTools, earlier, 6, err) && u.begin(kTools, unknown, 4, err));
+        CHECK(o.scan(text, 1, 0) == 0 && e.scan(text, 1, 0) == -1 && u.scan(text, 1, 0) == -1);
+        const int32_t rest[] = {8, 9, 10, 3, 1, 7};
+        CHECK(o.scan(rest, 6, 0) == -1);
     }
     {   // a model that opens its thinking itself: what it writes there does not start a call
         ReplyForm f;
@@ -305,6 +312,13 @@ int main() {
         CHECK(h.scan(open_call, 5, 0) == 4);
         Draws d2{{3}, {}, {}};
         CHECK(h.redraw({}, d2.draw(), d2.read(), tok) == Redraw::drawn && tok == 3);
+        const int64_t forced[] = {11, 3, 0};
+        Guard o(bv);
+        CHECK(o.begin(kTools, forced, 3, err));           // any tool: the header alone
+        const int32_t text_tag[] = {2};
+        CHECK(o.scan(text_tag, 1, 0) == 0);
+        const int32_t rest[] = {6, 5, 8, 9, 10, 3, 4};
+        CHECK(o.scan(rest, 7, 0) == -1);
         // a JSON answer with tools: a block holds the value or a call
         Guard v(bv), c(bv), w(bv);
         CHECK(v.begin(kJsonTools, nullptr, 0, err) && c.begin(kJsonTools, nullptr, 0, err) && w.begin(kJsonTools, nullptr, 0, err));

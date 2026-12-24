@@ -161,6 +161,22 @@ bool Guard::begin(const std::string& grammar_json, const int64_t* prompt, size_t
         if (blocks_ && t == pv_.block_header) { phase_ = Phase::opened; break; }
         if (blocks_ && t == pv_.answer_open) { phase_ = Phase::answer; break; }
     }
+    if (rg.triggers.lazy() && !thinking_) {   // a forced call: the prompt holds its opening
+        const auto& starts = rg.triggers.tokens;
+        const auto& ends = pv_.vocab->end_ids();
+        const auto opens = [&](int32_t t) { return t == pv_.message || std::find(starts.begin(), starts.end(), t) != starts.end(); };
+        size_t at = n_prompt;
+        while (at > 0 && !opens((int32_t) prompt[at - 1]) && std::find(ends.begin(), ends.end(), (int32_t) prompt[at - 1]) == ends.end()) --at;
+        if (at > 0 && opens((int32_t) prompt[at - 1])) {
+            const GrammarState waiting = st_;
+            for (size_t i = at - 1; i < n_prompt; ++i) {
+                if (feed((int32_t) prompt[i])) continue;
+                st_ = waiting;   // not an opening the grammar knows
+                break;
+            }
+            phase_ = Phase::answer;
+        }
+    }
     on_ = true;
     return true;
 }

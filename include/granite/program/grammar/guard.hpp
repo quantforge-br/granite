@@ -60,7 +60,8 @@ public:
     Guard(PackVocab vocab) : pv_(std::move(vocab)) {}
 
     /// Starts a request. `grammar_json` is the request's "grammar" object. `prompt` ends where generation starts: an
-    /// open thinking block there defers the grammar until the block is closed. False with `err` on an unusable grammar.
+    /// open thinking block there defers the grammar until the block is closed, and the opening of a call there (a forced
+    /// call's) starts a tool grammar. False with `err` on an unusable grammar.
     /// A request whose grammar is null (tool_choice "none") leaves the guard off. With a reply of blocks and a grammar
     /// from the first answer token, the reply's thinking blocks pass (unless the request says "think": false) and the
     /// grammar holds the answer block. The same goes for a model that opens its thinking itself and for a reply of
