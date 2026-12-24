@@ -9,6 +9,7 @@ from unittest import mock
 from serve.frontend import ChatTemplate
 from serve.engine.mock import MockEngine
 from serve.handler import serve
+from serve.models import STATED_SCHEMA, dialect_for
 from serve.service import Service
 from serve.util.text import ByteTokenizer
 
@@ -34,6 +35,42 @@ STORY_SCHEMA = object_schema({
     "suggestions": {"type": "array", "items": object_schema({"what": TEXT, "why": TEXT,
         "boxes": {"type": "array", "items": {"type": "integer"}}, "description": TEXT})}})
 FORMAT = {"type": "json_schema", "json_schema": {"name": "h3_story", "strict": True, "schema": STORY_SCHEMA}}
+
+
+class Stated(unittest.TestCase):
+    """Every dialect's prompt states the schema of a json_schema format once, ahead of the client's system prompt."""
+    SCHEMA = object_schema({"größe": {"type": "integer"}})
+    FORM = {"type": "json_schema", "json_schema": {"name": "a", "schema": SCHEMA}}
+    SAID = STATED_SCHEMA + json.dumps(SCHEMA, ensure_ascii=False)
+    TOOLS = [{"name": "time", "description": "clock", "parameters": {"type": "object", "properties": {}}}]
+    SOURCES = {"inkling2": "tests/fixtures/inkling2_chat_template.jinja", "muse_glimmer": "tests/fixtures/muse_glimmer_chat_template.jinja",
+               "mistral5": None, "qwen4exp": None, None: "chat_template.jinja"}
+
+    def prompt(self, arch, form, tools=None, system="Be brief."):
+        dialect, source = dialect_for(arch), self.SOURCES[arch]
+        messages = [{"role": "system", "content": system}] * bool(system) + [{"role": "user", "content": "x"}]
+        text = (Path(__file__).resolve().parents[1] / source).read_text(encoding="utf-8") if source else ""
+        return dialect.template(text).render(dialect.with_format(messages, form, tools), tools=tools)
+
+    def test_the_system_prompt_opens_with_it(self):
+        for arch in self.SOURCES:
+            for system in ("Be brief.", [{"type": "text", "text": "Be brief."}]):
+                with self.subTest(arch=arch, system=system):
+                    self.assertEqual(self.prompt(arch, self.FORM, system=system).count(self.SAID + "\n\nBe brief."), 1)
+            with self.subTest(arch=arch, system=None):
+                self.assertEqual(self.prompt(arch, self.FORM, system=None).count(self.SAID), 1)
+
+    def test_with_tools_all_but_qwen4(self):
+        for arch in self.SOURCES:
+            with self.subTest(arch=arch):
+                self.assertEqual(self.SAID in self.prompt(arch, self.FORM, self.TOOLS), arch != "qwen4exp")
+
+    def test_other_formats_change_nothing(self):
+        for arch in self.SOURCES:
+            for form in (None, {"type": "text"}, {"type": "json_object"}):
+                with self.subTest(arch=arch, form=form):
+                    self.assertEqual(self.prompt(arch, form), self.prompt(arch, None))
+                    self.assertNotIn(STATED_SCHEMA, self.prompt(arch, form))
 
 
 class Structured(unittest.TestCase):

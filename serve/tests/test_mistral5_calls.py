@@ -9,7 +9,8 @@ from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY
 from serve.engine.mock import MockEngine
 from serve.engine.process import AHEAD_KEY, OPENING_KEY, REPLY_AT_KEY, ProcessEngine
 from serve.handler import serve
-from serve.models.mistral5 import EOS, STATED_SCHEMA, Mistral5, Mistral5Template
+from serve.models import STATED_SCHEMA
+from serve.models.mistral5 import EOS, Mistral5, Mistral5Template
 from serve.service import Service
 from serve.util.text import ByteTokenizer
 

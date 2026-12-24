@@ -72,11 +72,25 @@ them, and decode speed stays within a few percent.
   Examples: `"answer-room": "auto"`, `"answer-room": 2048` (think longer at large caps), `"answer-room": 0` (no reserve).
   - A request's explicit budget of 0 or less opts out in every mode.
 - **JSON formats:** the model thinks first and the grammar holds the answer after it, on every model. `max_tokens` has to leave room for
-  both; `enable_thinking: false` gives the value at once. Say in the prompt what the fields are: the server does so only for
-  [NemoChonk](../models/mistral5.md#json-formats), and a model that planned a sentence fits it into the schema badly. With `tools` offered the answer is a call or the value.
+  both; `enable_thinking: false` gives the value at once. With `tools` offered the answer is a call or the value.
 - **Tool calls:** the grammar starts where the model opens a call, or at the opening the server writes for a forced one (`tool_choice`), and
   holds the call to the tool's name and parameter schema. Parameters may come in any order, optional ones anywhere; one the tool does not
   declare is refused. `strict: true` asks for the same on a server started with `--no-grammar`. A call written inside the thinking is not held.
+- **The schema in the prompt:** under `json_schema` the system prompt opens with "Your output should be an instance of a JSON object following
+  this schema: " and the schema, as [Mistral's API does](https://docs.mistral.ai/inference/conversations/structured-output/custom), ahead of
+  the client's own system prompt. The grammar alone does not tell the model of the schema while it thinks, and an answer planned as a
+  sentence fits the fields badly. It adds the schema's length to the prompt, and a conversation that turns the format on or off
+  reads its prompt again from the start. Two cases are left to the client's prompt: `json_object`, which has no schema, and
+  Qwen4 with `tools` offered, where the sentence made it call a tool in 6 of 16 questions that needed none (1 without it).
+
+  Right answers of 48, with fields that carry units, formats and enums the user's message does not name:
+
+  | Model | Grammar alone | Schema stated | Reply tokens |
+  | --- | ---: | ---: | ---: |
+  | Muse Glimmer | 37 | 47 | 13,918 -> 5,893 |
+  | Qwen4 | 34 | 48 | 11,188 -> 2,664 |
+  | Inkling | 40 | 46 | 9,726 -> 7,861 |
+  | NemoChonk | 35 | 46 | 10,490 -> 4,006 |
 
 ## Answer now
 

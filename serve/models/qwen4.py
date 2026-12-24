@@ -108,6 +108,7 @@ class Qwen4(Qwen):
     call_newlines = 0                   # the encoder writes a call right after the thinking's close or the answer
     minimal_effort = True               # minimal is the encoder's low, not thinking off
     marked_controls = MARKED
+    states_schema_with_tools = False    # told the schema, it calls tools a question does not need
 
     def template(self, source):
         return Qwen4Template()

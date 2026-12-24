@@ -4,6 +4,10 @@ The server picks one from the model file's architecture; a file of an unknown ar
 """
 from __future__ import annotations
 
+import json
+
+STATED_SCHEMA = "Your output should be an instance of a JSON object following this schema: "     # Mistral's API's own words
+
 
 class Dialect:
     name = ""
@@ -26,6 +30,7 @@ class Dialect:
     marked_controls: tuple[str, ...] = ()   # control tokens the reply parser reads by id, as the Detokenizer's marks
     thinks_in_reply = False                 # it opens its thinking itself: the grammar is told when it is off
     minimal_effort = False                  # the template has a `minimal` level (else minimal is thinking off)
+    states_schema_with_tools = True         # a json_schema format is stated in the prompt also when tools are offered
     # what the model's template does with a conversation, as llama.cpp's /props `chat_template_caps` names it
     caps = {"supports_tool_calls": False, "supports_parallel_tool_calls": False, "supports_reasoning_effort": False,
             "supports_system_role": False, "supports_preserve_reasoning": False}
@@ -45,9 +50,20 @@ class Dialect:
             raise ValueError(f"unknown reasoning effort {level!r}: use none, low, medium, high or max")
         return "xhigh" if level in ("high", "max") else level
 
-    def with_format(self, messages: list, response_format) -> list:
-        """The messages of a request with this (checked) response_format, for a model whose prompt states the format."""
-        return messages
+    def with_format(self, messages: list, response_format, tools) -> list:
+        """The messages of a request with this (checked) response_format: under json_schema the system prompt opens with
+        the schema, which the grammar enforces but the model would not know of while it thinks."""
+        if not response_format or response_format["type"] != "json_schema" or tools and not self.states_schema_with_tools:
+            return messages
+        stated = STATED_SCHEMA + json.dumps(response_format["json_schema"]["schema"], ensure_ascii=False)
+        first = messages[0] if messages and messages[0].get("role") == "system" else None
+        system = first.get("content") if first else None
+        if isinstance(system, str) and system:
+            stated += "\n\n" + system
+        elif system:                    # content parts, in one with the first: a template may set each apart
+            head = system[0].get("text")
+            stated = [{"type": "text", "text": f"{stated}\n\n{head}" if head else stated}, *system[1 if head else 0:]]
+        return [{"role": "system", "content": stated}, *messages[1 if first else 0:]]
 
     def template(self, source: str):
         """The prompt renderer: an object with `render(messages, tools=, add_generation_prompt=, **kwargs)` and
