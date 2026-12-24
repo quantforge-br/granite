@@ -434,7 +434,7 @@ public:
             for (int i = 0; i < n; ++i) hist_.push_back(r.tokens[t0 + i]);
             head_rows_ = head;
             if (!want) continue;
-            if (!pick(r, t0, head, err)) return {model::Status::Error, "inkling2: " + err};
+            if (!pick(r, t0 + n - head, head, err)) return {model::Status::Error, "inkling2: " + err};
             if (r.row_tokens)
                 for (int i = 0; i < n; ++i) r.row_tokens[t0 + i] = picks_[(size_t) i];
             if (last && r.next_token) *r.next_token = picks_[(size_t) head - 1];
@@ -483,7 +483,7 @@ protected:
         if (r.logits) cudaMemcpyAsync(r.logits, logits_ + (size_t) (h - 1) * V, (size_t) V * 4, cudaMemcpyDeviceToHost, v.stream);
     }
     const int32_t* batch_draw(const model::BatchView& v, int i, std::string& err) override {
-        return draw(v.reqs[i], 0, v.head[i], err, v.stream);
+        return draw(v.reqs[i], v.w.segs[(size_t) i].rows - v.head[i], v.head[i], err, v.stream);
     }
     model::Result batch_landed(const model::BatchView&, int) override { return cards_agree({}); }
 
@@ -1658,9 +1658,9 @@ private:
         return true;
     }
 
-    // The draws of the `rows` rows of logits_, synced, into picks_.
-    bool pick(const model::DecodeRequest& r, int t0, int rows, std::string& err) {
-        const int32_t* p = draw(r, t0, rows, err, stream_);
+    // The draws of the `rows` rows of logits_, the request's rows from `first` on, synced, into picks_.
+    bool pick(const model::DecodeRequest& r, int first, int rows, std::string& err) {
+        const int32_t* p = draw(r, first, rows, err, stream_);
         if (p == nullptr) return false;
         if (cudaStreamSynchronize(stream_) != cudaSuccess) {
             err = "the pick failed";
@@ -1670,13 +1670,14 @@ private:
         return true;
     }
 
-    // The draws of the `rows` rows of logits_, queued on `st`; the host array they land in, read once `st` has run.
-    const int32_t* draw(const model::DecodeRequest& r, int t0, int rows, std::string& err, cudaStream_t st) {
+    // The draws of the `rows` rows of logits_, the request's rows from `first` on, queued on `st`; the host array they land
+    // in, read once `st` has run.
+    const int32_t* draw(const model::DecodeRequest& r, int first, int rows, std::string& err, cudaStream_t st) {
         bk::SamplerParams sp;
         if (r.sampling) sp = *r.sampling;
         else sp.greedy = true;
         if (!r.sampling) sp.temperature = 0.f;
-        sp.counter += (uint64_t) t0;
+        sp.counter += (uint64_t) first;
         sp.logit_bias = bias_on_ ? d_bias_ : nullptr;
         history_len_ = r.history != nullptr ? r.history_len : 0;
         if (history_len_ > 0) {   // the penalties' history of each row of the window
@@ -1691,7 +1692,7 @@ private:
                 }
                 d_hist_len_ = n;
             }
-            cudaMemcpyAsync(d_hist_, r.history + (size_t) t0 * history_len_, (size_t) rows * history_len_ * 4, cudaMemcpyHostToDevice, st);
+            cudaMemcpyAsync(d_hist_, r.history + (size_t) first * history_len_, (size_t) rows * history_len_ * 4, cudaMemcpyHostToDevice, st);
         }
         sampling_ = sp;
         bk::sample_tokens(logits_, rows, g_.n_vocab, history_len_ > 0 ? d_hist_ : nullptr, history_len_, sp, pick_, st);
