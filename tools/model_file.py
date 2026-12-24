@@ -153,6 +153,8 @@ class ModelFile:
         self.path = path
         with open(path, "rb") as f:
             head = f.read(HEADER_BYTES)
+        if len(head) < HEADER.size:
+            raise ValueError(f"{path}: not a .granite model file")
         magic, version, n, file_bytes, _ = HEADER.unpack_from(head, 0)
         if magic == BASALT_MAGIC:
             raise ValueError(f"{path}: a Basalt pack; convert it with {MIGRATION}")
@@ -163,9 +165,13 @@ class ModelFile:
         self.version = version
         if os.path.getsize(path) < file_bytes:
             raise ValueError(f"{path}: truncated ({os.path.getsize(path)} of {file_bytes} bytes)")
+        if n > MAX_SECTIONS or len(head) < HEADER_BYTES:
+            raise ValueError(f"{path}: a damaged header ({n} sections)")
         self.sections: dict[str, tuple[int, int, bytes]] = {}
         for i in range(n):
             name, off, size, digest, _ = ENTRY.unpack_from(head, HEADER.size + i * ENTRY.size)
+            if off + size > file_bytes:
+                raise ValueError(f"{path}: section {i} runs past the end of the file")
             self.sections[name.rstrip(b"\0").decode()] = (off, size, digest)
 
     def names(self) -> list[str]:

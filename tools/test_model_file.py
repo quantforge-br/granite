@@ -10,7 +10,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from model_file import ModelFile, ModelWriter, main  # noqa: E402
+from model_file import ENTRY, HEADER, MAX_SECTIONS, ModelFile, ModelWriter, main  # noqa: E402
 
 
 class Verify(unittest.TestCase):
@@ -45,6 +45,18 @@ class Verify(unittest.TestCase):
         self.assertEqual(rc, 1, text)
         self.assertIn("BAD dense", text)
         self.assertIn("ok  meta", text)
+
+    def test_a_damaged_header_is_refused(self):
+        whole = self.path.read_bytes()
+        at = HEADER.size + ENTRY.size                                  # the second entry: a 64-byte name, then its offset
+        for what, data in (("short", whole[:40]), ("no table", whole[:HEADER.size]),
+                           ("sections", whole[:12] + (MAX_SECTIONS + 1).to_bytes(4, "little") + whole[16:]),
+                           ("offset", whole[:at + 64] + b"\xff" * 8 + whole[at + 72:])):
+            with self.subTest(what=what):
+                self.path.write_bytes(data)
+                with self.assertRaises(ValueError):
+                    ModelFile(str(self.path))
+                self.assertEqual(self.run_main("verify", str(self.path))[0], 2)
 
     def test_a_file_that_is_not_granite_is_refused(self):
         other = Path(self.td.name) / "other.bin"
