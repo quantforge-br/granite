@@ -1044,6 +1044,7 @@ public:
     Result running_restored(int64_t p, const uint8_t*) override {
         at = p;
         copied = std::min(copied, p);
+        copied_from = p;   // the copies of the rings are not the checkpoint's
         hw = p + slack;
         heads = 0;
         if (draft) draft->forget(p);
