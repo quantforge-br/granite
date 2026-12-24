@@ -147,12 +147,14 @@ static void test_tools() {
     CHECK(!pre(g, "<tool_call>\n<function=get_wether>"));
     CHECK(pre(g, "<tool_call>\n<function=get_w"));
     CHECK(!pre(g, head + "<parameter=zip>"));
-    // required parameters in any order, each once; optional ones after them, any order, repeatable
+    // parameters in any order: a required one once, the optional ones anywhere and repeatable
     CHECK(call_ok(g, head + metric + city + "</function>\n</tool_call>"));
     CHECK(call_ok(g, head + metric + city + "<parameter=days>\n2\n</parameter>\n<parameter=unit>\nc\n</parameter>\n<parameter=days>\n3\n</parameter>\n</function>\n</tool_call>"));
     CHECK(!call_ok(g, head + city + "</function>\n</tool_call>"));                    // metric is required
     CHECK(!pre(g, head + city + "<parameter=city>"));                                // a required one is written once
-    CHECK(!pre(g, head + "<parameter=days>"));                                       // optional ones follow the required
+    const std::string days = "<parameter=days>\n2\n</parameter>\n";
+    CHECK(call_ok(g, head + days + metric + days + city + "</function>\n</tool_call>"));
+    CHECK(!call_ok(g, head + days + metric + "</function>\n</tool_call>"));
     CHECK(!pre(g, head + city + metric + city));
     // no parameters, wrapper form, untyped parameter takes free text
     CHECK(call_ok(g, "<tool_call>\n<function=ping>\n</function>\n</tool_call>"));
@@ -180,7 +182,8 @@ static void test_tools() {
     ToolGrammarOptions big;
     big.max_permute = 1;
     auto gb = Grammar::parse(tool_call_gbnf(kTools, big, err), err);
-    CHECK(gb && ok(gb, head + city + metric + "</function>\n</tool_call>") && !pre(gb, head + metric));
+    CHECK(gb && ok(gb, head + city + metric + "</function>\n</tool_call>") && !pre(gb, head + metric) &&
+          call_ok(gb, head + days + city + days + metric + days + "</function>\n</tool_call>"));
     CHECK(tool_call_gbnf("[]", ToolGrammarOptions{}, err).empty());
     CHECK(tool_call_gbnf("[{\"parameters\":{}}]", ToolGrammarOptions{}, err).empty());
 }
@@ -466,6 +469,21 @@ static void test_json_args() {
         CHECK(call_ok(g, "<|m|>ping<|j|>{\"name\":\"ping\",\"args\":{}}<|e|>"));
         CHECK(call_ok(g, head + "{\"city\":\"Oslo\"}}<|e|><|m|>ping<|j|>{\"name\":\"ping\",\"args\":{\"x\":[1]}}<|e|>"));
     }
+    // the members of a call's objects in any order, nested ones too; a rule's name may look like one of the converter's own
+    auto o = Grammar::parse(tool_call_gbnf(R"([{"name":"q","parameters":{"type":"object","properties":{"left":{"type":"integer"},"members-left3":{"type":"integer"},"o":{"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"integer"}},"required":["b"]}},"required":["left","o"]}}])",
+                                           ToolGrammarOptions{}, err), err);
+    CHECK(o);
+    if (o) {
+        const std::string head = "<|m|>q<|j|>{\"name\":\"q\",\"args\":", tail = "}<|e|>";
+        CHECK(call_ok(o, head + R"({"o":{"a":1,"b":2},"left":1})" + tail) && call_ok(o, head + R"({"left":1,"members-left3":4,"o":{"b":2}})" + tail));
+        CHECK(!pre(o, head + R"({"left":1})") && !pre(o, head + R"({"o":{"a":1})") && !pre(o, head + R"({"left":1,"left")"));
+        CHECK(!pre(o, head + R"({"left":1,,)") && !pre(o, head + R"({"left":1,})") && !pre(o, head + "{,"));
+    }
+    // two tools whose schemas define the same name differently
+    auto d = Grammar::parse(tool_call_gbnf(R"([{"name":"a","parameters":{"type":"object","properties":{"v":{"$ref":"#/$defs/T"}},"required":["v"],"$defs":{"T":{"type":"integer"}}}},{"name":"b","parameters":{"type":"object","properties":{"v":{"$ref":"#/$defs/T"}},"required":["v"],"$defs":{"T":{"type":"boolean"}}}}])",
+                                           ToolGrammarOptions{}, err), err);
+    CHECK(d && call_ok(d, R"(<|m|>a<|j|>{"name":"a","args":{"v":1}}<|e|>)") && call_ok(d, R"(<|m|>b<|j|>{"name":"b","args":{"v":true}}<|e|>)") &&
+          !pre(d, R"(<|m|>b<|j|>{"name":"b","args":{"v":1)"));
     auto r = grammar_from_request(R"({"kind":"tools","tool_choice":"auto","tools":[{"type":"function","function":{"name":"ping","parameters":{"type":"object","properties":{"n":{"type":"integer"}},"required":["n"]}}}]})", err);
     CHECK(r.grammar && r.triggers.patterns.size() == 1 && r.triggers.words.empty());
     if (r.grammar) {

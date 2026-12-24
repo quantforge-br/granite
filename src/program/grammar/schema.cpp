@@ -285,6 +285,7 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
         return "";
     }
     SchemaConverter c;
+    c.members_in_any_order(opt.max_permute);
     std::string text_rule;
     std::vector<std::string> fns;
     for (size_t ti = 0; ti < tools.items.size(); ++ti) {
@@ -385,27 +386,7 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
                     .push_back(literal(form.param_open + m.first + (raw ? form.param_mid_text : form.param_mid_value)) + " " + value + " " + literal(form.param_close));
             }
         }
-        // As llama.cpp's Qwen3-Coder parser (common/chat-peg-parser.cpp permute, parsers/qwen3-coder.cpp): the required
-        // parameters in any order, each once (one rule per set still to write; past max_permute they keep the declared
-        // order), then the optional ones in any order, repeatable.
-        std::string body;
-        const size_t n = req_items.size();
-        if (n == 1 || n > opt.max_permute) {
-            for (const std::string& it : req_items) body += it + " ";
-        } else if (n > 1) {
-            auto rule_of = [&](size_t remaining) { return fn_id + "-req" + std::to_string(remaining); };
-            for (size_t remaining = 1; remaining < ((size_t) 1 << n); ++remaining) {
-                std::vector<std::string> alts;
-                for (size_t i = 0; i < n; ++i) {
-                    const size_t bit = (size_t) 1 << i;
-                    if (!(remaining & bit)) continue;
-                    alts.push_back(req_items[i] + (remaining & ~bit ? " " + rule_of(remaining & ~bit) : ""));
-                }
-                c.add_rule(rule_of(remaining), join(alts, " | "));
-            }
-            body = rule_of(((size_t) 1 << n) - 1) + " ";
-        }
-        if (!opt_items.empty()) body += "(" + c.add_rule(fn_id + "-opt", join(opt_items, " | ")) + ")* ";
+        const std::string body = c.any_order(fn_id, req_items, opt_items, "", opt.max_permute) + " ";
         fns.push_back(c.add_rule(fn_id, literal(form.fn_open + nm->s + form.fn_mid) + " " + body + literal(form.fn_close)));
     }
     const std::string one = "(" + join(fns, " | ") + ")";
@@ -416,6 +397,7 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
         JsonValue answer;
         if (!read_json(opt.answer_schema, answer, err)) return "";
         try {
+            c.members_in_any_order(0);
             SchemaDocument d = build_schema_document(answer);
             root = "(" + root + ") | " + c.add_schema("answer", *d.root);
         } catch (const std::exception& e) {

@@ -9,8 +9,8 @@
 // tool_call_gbnf writes the tool-call text the server parses:
 //   <tool_call>\n<function=NAME>\n<parameter=P>\nVALUE\n</parameter>\n</function>\n</tool_call>
 // where VALUE follows the declared type: raw text for strings (anything but a closing </parameter>), JSON otherwise.
-// The required parameters come in any order, each once (up to max_permute of them), then the optional ones in any order,
-// repeatable: the construction of llama.cpp's Qwen3-Coder parser.
+// The parameters come in any order: each required one once (up to max_permute of them), the optional ones anywhere and
+// repeatable. The members of a JSON object in a call are as free; a JSON answer keeps the declared order.
 #pragma once
 
 #include "granite/program/grammar/tool_form.hpp"
@@ -26,7 +26,7 @@ namespace granite::program::grammar {
 std::string json_schema_to_gbnf(const std::string& schema_json, std::string& err);
 
 struct ToolGrammarOptions {
-    size_t max_permute = 6;          ///< required parameters are permuted up to this many; more keep the declared order
+    size_t max_permute = 6;          ///< required members in any order up to this many (at least 1); more keep the declared order
     bool multiple_calls = true;      ///< more than one call
     std::string answer_schema;       ///< a JSON schema: the root also takes one JSON value of it instead of calls
 };

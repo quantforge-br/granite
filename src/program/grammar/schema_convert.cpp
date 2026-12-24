@@ -780,6 +780,37 @@ struct SchemaConverter::Impl {
         return ref_name;
     }
 
+    size_t max_permute = 0;   // an object's members in any order; 0: as declared
+
+    std::string any_order(const std::string& name, const std::vector<std::string>& required, const std::vector<std::string>& optional,
+                          const std::string& sep, size_t permute) {
+        const std::string gap = sep.empty() ? " " : " " + sep + " ";
+        const std::string opt = optional.empty() ? "" : add_rule(name + "-opt", join(optional, " | "));
+        const std::string rest = opt.empty() ? "" : " (" + gap + opt + ")*";
+        const size_t n = required.size();
+        if (n == 0) return opt.empty() ? "" : "(" + opt + rest + ")?";
+        std::string base = sanitize(name + "-left");   // the rules name each other before they exist: no other rule may have the name
+        const auto taken = [&] { return std::any_of(rules.begin(), rules.end(), [&](const auto& r) { return r.first.compare(0, base.size(), base) == 0; }); };
+        while (taken()) base += "-";
+        const auto member = [&](size_t i, size_t next) { return required[i] + (next ? gap + base + std::to_string(next) : rest); };
+        const auto add = [&](size_t id, std::vector<std::string> alts) {
+            if (!opt.empty()) alts.push_back(opt + gap + base + std::to_string(id));
+            add_rule(base + std::to_string(id), join(alts, " | "));
+        };
+        if (n > permute) {   // `id`: how many are still to write
+            for (size_t id = 1; id <= n; ++id) add(id, {member(n - id, id - 1)});
+            return base + std::to_string(n);
+        }
+        const size_t all = ((size_t) 1 << n) - 1;   // `id`: the set still to write
+        for (size_t id = 1; id <= all; ++id) {
+            std::vector<std::string> alts;
+            for (size_t i = 0; i < n; ++i)
+                if (id >> i & 1) alts.push_back(member(i, id & ~((size_t) 1 << i)));
+            add(id, std::move(alts));
+        }
+        return base + std::to_string(all);
+    }
+
     std::string build_object_rule(const std::vector<std::pair<std::string, const SchemaNode*>>& properties,
                                   const std::unordered_set<std::string>& required, const std::string& name,
                                   const SchemaNode* additional_properties) {
@@ -814,6 +845,13 @@ struct SchemaConverter::Impl {
         }
 
         if (required_props.empty() && optional_props.empty()) return "\"{\" space \"}\"";
+
+        if (max_permute > 0) {
+            for (auto* props : {&required_props, &optional_props})
+                for (std::string& p : *props) p = prop_kv_rule_names[p];
+            return "\"{\" space " + any_order(name + (name.empty() ? "" : "-") + "members", required_props, optional_props, "\",\" space", max_permute) +
+                   " space \"}\"";
+        }
 
         std::string rule = "\"{\" space ";
         for (size_t i = 0; i < required_props.size(); i++) {
@@ -993,6 +1031,13 @@ std::string SchemaConverter::add_rule(const std::string& name, const std::string
 
 std::string SchemaConverter::add_schema(const std::string& name, const SchemaNode& schema) {
     return impl_->visit(schema, name == "root" ? "" : name);
+}
+
+void SchemaConverter::members_in_any_order(size_t max_permute) { impl_->max_permute = max_permute; }
+
+std::string SchemaConverter::any_order(const std::string& name, const std::vector<std::string>& required, const std::vector<std::string>& optional,
+                                       const std::string& sep, size_t max_permute) {
+    return impl_->any_order(name, required, optional, sep, max_permute);
 }
 
 void SchemaConverter::check_errors() {

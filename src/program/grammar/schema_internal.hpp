@@ -72,6 +72,13 @@ public:
     std::string add_rule(const std::string& name, const std::string& rule);
     /// Adds the rules for a schema under `name` ("" for the root) and returns the rule name.
     std::string add_schema(const std::string& name, const SchemaNode& schema);
+    /// From now on add_schema takes an object's members in any order (any_order below); 0: in the declared order again.
+    void members_in_any_order(size_t max_permute);
+    /// A sequence of members in any order: each of `required` once, those of `optional` anywhere and repeatable, `sep`
+    /// between two. More than `max_permute` required ones keep the declared order among themselves (a rule for each set
+    /// still to write). The members and `sep` are GBNF; "" when there are no members.
+    std::string any_order(const std::string& name, const std::vector<std::string>& required, const std::vector<std::string>& optional,
+                          const std::string& sep, size_t max_permute);
     /// Throws std::invalid_argument when the schema produced errors.
     void check_errors();
     std::string format_grammar() const;
