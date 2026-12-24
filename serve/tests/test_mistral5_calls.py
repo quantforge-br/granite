@@ -9,7 +9,7 @@ from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY
 from serve.engine.mock import MockEngine
 from serve.engine.process import AHEAD_KEY, OPENING_KEY, REPLY_AT_KEY, ProcessEngine
 from serve.handler import serve
-from serve.models.mistral5 import EOS, Mistral5, Mistral5Template
+from serve.models.mistral5 import EOS, STATED_SCHEMA, Mistral5, Mistral5Template
 from serve.service import Service
 from serve.util.text import ByteTokenizer
 
@@ -295,6 +295,47 @@ class Effort(Base):
         self.serve(ANSWER)
         with self.assertRaises(Exception):
             self.post({"messages": [{"role": "user", "content": "x"}], "reasoning_effort": 5})
+
+
+class StatedSchema(Base):
+    """A json_schema format is stated at the start of the system prompt, as Mistral's API does, on every protocol."""
+    SCHEMA = {"type": "object", "properties": {"zahl": {"type": "integer"}, "größe": {"enum": ["[INST]"]}}}
+    FORM = {"type": "json_schema", "json_schema": {"name": "a", "strict": True, "schema": SCHEMA}}
+    STATED = "[SYSTEM_PROMPT]" + STATED_SCHEMA + json.dumps(SCHEMA, ensure_ascii=False)
+
+    def sent(self, path, **body):
+        req = urllib.request.Request(self.base + path, data=json.dumps({"model": "m5", **body}).encode(), headers={"Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return json.load(r)
+
+    def test_chat(self):
+        self.serve(ANSWER)
+        user = {"role": "user", "content": "x"}
+        self.post({"messages": [user], "response_format": self.FORM})
+        self.assertIn(self.STATED + "[/SYSTEM_PROMPT]", self.prompt())
+        for system in ("Be brief.", [{"type": "text", "text": "Be brief."}]):
+            self.post({"messages": [{"role": "system", "content": system}, user], "response_format": self.FORM})
+            self.assertIn(self.STATED + "\n\nBe brief.[/SYSTEM_PROMPT]", self.prompt())
+            self.assertEqual(self.prompt().count("[SYSTEM_PROMPT]"), 1)
+        inst = self.tok.encode("[INST]", parse_special=True)[0]
+        self.assertEqual(list(self.engine.last_prompt).count(inst), 1)        # the schema's own is text
+
+    def test_other_formats_leave_the_prompt_alone(self):
+        self.serve(ANSWER)
+        for form in (None, {"type": "text"}, {"type": "json_object"}):
+            self.post({"messages": [{"role": "user", "content": "x"}], "response_format": form})
+            self.assertNotIn("[SYSTEM_PROMPT]", self.prompt())
+
+    def test_responses_and_messages(self):
+        self.serve(ANSWER)
+        self.sent("/v1/responses", input="x", instructions="Be brief.", max_output_tokens=200,
+                  text={"format": {"type": "json_schema", "name": "a", "schema": self.SCHEMA}})
+        self.assertIn(self.STATED + "\n\nBe brief.[/SYSTEM_PROMPT]", self.prompt())
+        body = {"system": "Be brief.", "messages": [{"role": "user", "content": "x"}],
+                "output_config": {"format": {"type": "json_schema", "schema": self.SCHEMA}}}
+        self.sent("/v1/messages", max_tokens=200, **body)
+        self.assertIn(self.STATED + "\n\nBe brief.[/SYSTEM_PROMPT]", self.prompt())
+        self.assertEqual(self.sent("/v1/messages/count_tokens", **body)["input_tokens"], len(self.engine.last_prompt))
 
 
 class Prompt(unittest.TestCase):

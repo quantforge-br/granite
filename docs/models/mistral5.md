@@ -195,6 +195,23 @@ switch to turn reasoning off, so `enable_thinking: false` renders as `low`. Nume
 | `medium`, `high` | `high` |
 | `xhigh`, `max` | `max` |
 
+### JSON formats
+
+Under a `json_schema` format the server opens the system prompt with "Your output should be an instance of a JSON object
+following this schema: " and the schema, as [Mistral's API does](https://docs.mistral.ai/inference/conversations/structured-output/custom),
+ahead of the client's own system prompt. The grammar alone holds the reply to the schema but does not tell the model of it
+while it thinks. A `json_object` format states nothing: describe the object in the prompt.
+
+48 replies each, right answers when the prompt does not name the fields:
+
+| Requests | Grammar alone | Schema stated |
+| --- | ---: | ---: |
+| Arithmetic, two plain fields | 43 | 48 |
+| Fields with units, formats and enums | 35 | 46 |
+
+The second set took 4,006 reply tokens instead of 10,490. The schema adds its own length to the prompt (75 tokens there), and
+a conversation that turns the format on or off reads its prompt again from the start.
+
 ## Images
 
 Enable in-engine vision with `--vision dynamic` (config: `"vision": "dynamic"`). `src/models/mistral5/vision.cpp`

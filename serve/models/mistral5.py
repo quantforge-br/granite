@@ -31,6 +31,8 @@ THINK, THINK_END = "[THINK]", "[/THINK]"
 CALL, ARGS = "[TOOL_CALLS]", "[ARGS]"
 IMAGE = "[IMG]"
 EFFORTS = ("low", "high", "max")      # the settings' reasoning_effort values; `high` is the release's default
+# what Mistral's API opens the system prompt with under a json_schema format
+STATED_SCHEMA = "Your output should be an instance of a JSON object following this schema: "
 TURN_JOIN = "\n\n"                    # between the texts of consecutive messages of one role
 HOLD = (THINK, THINK_END, CALL, ARGS, EOS)
 _CALL_HOLD = (CALL, EOS)
@@ -319,6 +321,19 @@ class Mistral5(Dialect):
         if isinstance(level, int):
             raise ValueError(f"unknown reasoning effort {level!r}: use none, low, medium, high or max")
         return {"minimal": "low", "low": "low", "medium": "high", "high": "high", "xhigh": "max", "max": "max"}.get(level, level)
+
+    def with_format(self, messages, response_format):
+        """Under a json_schema format the system prompt opens with the schema."""
+        if not response_format or response_format["type"] != "json_schema":
+            return messages
+        stated = STATED_SCHEMA + json.dumps(response_format["json_schema"]["schema"], ensure_ascii=False)
+        first = messages[0] if messages and messages[0].get("role") == "system" else None
+        system = first.get("content") if first else None
+        if isinstance(system, str) and system:
+            stated += TURN_JOIN + system
+        elif system:
+            stated = [{"type": "text", "text": stated + TURN_JOIN}, *system]
+        return [{"role": "system", "content": stated}, *messages[1 if first else 0:]]
 
     def template(self, source):
         return Mistral5Template()

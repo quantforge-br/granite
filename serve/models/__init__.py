@@ -45,6 +45,10 @@ class Dialect:
             raise ValueError(f"unknown reasoning effort {level!r}: use none, low, medium, high or max")
         return "xhigh" if level in ("high", "max") else level
 
+    def with_format(self, messages: list, response_format) -> list:
+        """The messages of a request with this (checked) response_format, for a model whose prompt states the format."""
+        return messages
+
     def template(self, source: str):
         """The prompt renderer: an object with `render(messages, tools=, add_generation_prompt=, **kwargs)` and
         `source`. `source` is the model's exported template text, which a dialect may ignore."""
