@@ -426,7 +426,7 @@ private:
         img.rgb.resize((size_t) w * h * 3);
         uint8_t* dst[4] = {img.rgb.data(), nullptr, nullptr, nullptr};
         const int dst_stride[4] = {w * 3, 0, 0, 0};
-        F.sws_scale(sws, data, linesize, 0, h, dst, dst_stride);
+        if (F.sws_scale(sws, data, linesize, 0, h, dst, dst_stride) < 0) return "FFmpeg cannot convert a frame to RGB";
         const Image c = video_frame_to_canvas(img, V.canvas);
         std::memcpy(&V.frames[j.slot * c.rgb.size()], c.rgb.data(), c.rgb.size());
         return "";
@@ -515,11 +515,14 @@ bool read_video_once(const std::string& path, const VideoOptions& o, Video& out,
     const int64_t n = (int64_t) out.indices.size();
     // what is held is each sampled frame at its canvas (a frame is resized as it is decoded); a source frame is
     // only decoded one at a time, and FFmpeg allocates it before anything is checked: its own size is capped
-    if ((int64_t) pw * ph > o.max_frame_pixels) {
-        err = "the video's frames are " + std::to_string(pw) + "x" + std::to_string(ph) + "; the limit is " +
+    auto too_large = [&](int w, int h) {
+        if ((int64_t) w * h <= o.max_frame_pixels) return false;
+        err = "the video's frames are " + std::to_string(w) + "x" + std::to_string(h) + "; the limit is " +
               std::to_string((long long) (o.max_frame_pixels >> 20)) + " megapixels a frame";
-        return false;
-    }
+        return true;
+    };
+    if (pw < 0 || ph < 0) { err = "the video states no valid frame size"; return false; }
+    if (too_large(pw, ph)) return false;
     // Sampled frames go to converters on worker threads (to RGB with the frame's own colour matrix, then resized
     // to the canvas); a frame NVDEC decoded is copied to the host first, the others never leave the device.
     Converters conv(*F, a, out, (int) n);
@@ -533,6 +536,7 @@ bool read_video_once(const std::string& path, const VideoOptions& o, Video& out,
         F->av_frame_apply_cropping(rd.frm, 0);
         const int w = ff::field<int>(rd.frm, ff::kFrameWidth), h = ff::field<int>(rd.frm, ff::kFrameHeight);
         if (w <= 0 || h <= 0 || ff::field<int>(rd.frm, ff::kFrameFormat) < 0) { err = "FFmpeg returned an empty frame"; break; }
+        if (too_large(w, h)) break;   // a container may state no size, and a stream may change it
         if (k == 0) {
             out.src_w = w;
             out.src_h = h;
