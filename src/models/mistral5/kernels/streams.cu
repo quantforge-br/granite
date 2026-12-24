@@ -38,28 +38,55 @@ struct StepArgs {
     HalfShare halves;
 };
 
-// A block a row, a warp a group of 128 values, a lane four of them.
+// The warps' parts in shared memory, added in their order.
+__device__ __forceinline__ float ordered_sum(const float* part, int groups) {
+    float t = 0.f;
+    for (int g = 0; g < groups; ++g) t += part[g];
+    return t;
+}
+
+// A block a row, a warp a group of 128 values, a lane four of them. What the row needs is asked for at once, before any of
+// it is used: a row is a chain of short steps, and each load it waited for in turn would lengthen it by a memory latency. What
+// all its threads need alike is computed once: they share an SM, whose instructions are what a row alone waits for.
 __global__ void __launch_bounds__(32 * kGroups) step_rows_kernel(const StepArgs a) {
-    __shared__ float2 part[kGroups];
+    __shared__ float part[2][kGroups], inv[2];
+    enum { kTo, kLeft, kRead };   // what a stream's write, its retained part and its share of each read are multiplied by
+    __shared__ __align__(16) float by[kRead + 2][kStreams];
     bk::pdl_wait();
     const int r = blockIdx.x, W = a.width, lane = threadIdx.x & 31, warp = threadIdx.x >> 5, groups = W / 128, i = 4 * threadIdx.x;
     float* x = a.streams + (size_t) r * kStreams * W + i;
     const size_t at = (size_t) r * W + i;
-    float v[kStreams][4], u[2][4] = {};
+    float v[kStreams][4], u[2][4] = {}, e[3][4], strength[3], norm[2][4];
 #pragma unroll
     for (int s = 0; s < kStreams; ++s) load4(v[s], x + (size_t) s * W);
     if (a.write) {
         if (a.halves.own) load_share(u[0], a.halves, at);
         else load4(u[0], a.update + at);
-        if (a.share.out) add_share(u[0], a.share, at);
         if (a.update2) load4(u[1], a.update2 + at);
-        if (a.edit) {   // each update less its part along three directions, the dots summed a warp at a time and the warps in order
-            __shared__ float dots[2][3][kGroups];
-            float e[3][4];
+        if (a.edit)
 #pragma unroll
-            for (int j = 0; j < 3; ++j)
+            for (int j = 0; j < 3; ++j) {
+                strength[j] = a.edit[(size_t) 3 * W + j];
 #pragma unroll
                 for (int k = 0; k < 4; ++k) e[j][k] = a.edit[(size_t) j * W + i + k];
+            }
+    }
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        if (j >= a.reads) break;
+        load4(norm[j], a.read[j].norm + i);
+    }
+    if (threadIdx.x < (kRead + 2) * kStreams) {   // the block's few factors, a thread each
+        const int which = threadIdx.x / kStreams, s = threadIdx.x % kStreams;
+        const float* const from = which == kTo ? a.write : which == kLeft ? a.retain : which - kRead < a.reads ? a.read[which - kRead].logit : nullptr;
+        const float g = from ? sigmoidf(which == kLeft ? -from[s] : from[s]) : 0.f;
+        by[which][s] = which == kTo ? 2.0f * g : which == kLeft ? 1.0f - a.max_forget * g : g;
+    }
+    __syncthreads();
+    if (a.write) {
+        if (a.share.out) add_share(u[0], a.share, at);
+        if (a.edit) {   // each update less its part along three directions, the dots summed a warp at a time and the warps in order
+            __shared__ float dots[2][3][kGroups], along[2][3];
 #pragma unroll
             for (int w = 0; w < 2; ++w)
 #pragma unroll
@@ -71,14 +98,14 @@ __global__ void __launch_bounds__(32 * kGroups) step_rows_kernel(const StepArgs 
                     if (lane == 0) dots[w][j][warp] = t;
                 }
             __syncthreads();
+            if (threadIdx.x < 6) along[threadIdx.x / 3][threadIdx.x % 3] = ordered_sum(dots[threadIdx.x / 3][threadIdx.x % 3], groups);
+            __syncthreads();
 #pragma unroll
             for (int w = 0; w < 2; ++w) {
                 float less[4] = {};
 #pragma unroll
                 for (int j = 0; j < 3; ++j) {
-                    float t = 0.f;
-                    for (int g = 0; g < groups; ++g) t += dots[w][j][g];
-                    t *= a.edit[(size_t) 3 * W + j];
+                    const float t = along[w][j] * strength[j];
 #pragma unroll
                     for (int k = 0; k < 4; ++k) less[k] += e[j][k] * t;
                 }
@@ -88,40 +115,41 @@ __global__ void __launch_bounds__(32 * kGroups) step_rows_kernel(const StepArgs 
         }
 #pragma unroll
         for (int s = 0; s < kStreams; ++s) {
-            const float wr = 2.0f * sigmoidf(a.write[s]), keep = 1.0f - a.max_forget * sigmoidf(-a.retain[s]);
+            const float to = by[kTo][s], left = by[kLeft][s];
 #pragma unroll
-            for (int k = 0; k < 4; ++k) v[s][k] = v[s][k] * keep + (u[0][k] + u[1][k]) * wr;
+            for (int k = 0; k < 4; ++k) v[s][k] = v[s][k] * left + (u[0][k] + u[1][k]) * to;
             *reinterpret_cast<float4*>(x + (size_t) s * W) = make_float4(v[s][0], v[s][1], v[s][2], v[s][3]);
         }
     }
     bk::pdl_launch_dependents();
     if (a.reads == 0) return;
-    float o[2][4] = {}, ss[2] = {0.f, 0.f};
+    float o[2][4] = {};
 #pragma unroll
     for (int j = 0; j < 2; ++j) {
         if (j >= a.reads) break;
+        float ss = 0.f;
 #pragma unroll
         for (int s = 0; s < kStreams; ++s) {
-            const float f = sigmoidf(a.read[j].logit[s]);
+            const float g = by[kRead + j][s];
 #pragma unroll
-            for (int k = 0; k < 4; ++k) o[j][k] += f * v[s][k];
+            for (int k = 0; k < 4; ++k) o[j][k] += g * v[s][k];
         }
 #pragma unroll
-        for (int k = 0; k < 4; ++k) ss[j] += o[j][k] * o[j][k];
-        ss[j] = warp_sum(ss[j]);
+        for (int k = 0; k < 4; ++k) ss += o[j][k] * o[j][k];
+        ss = warp_sum(ss);
+        if (lane == 0) part[j][warp] = ss;
     }
-    if (lane == 0) part[warp] = make_float2(ss[0], ss[1]);
     __syncthreads();
-    float2 tot = make_float2(0.f, 0.f);
-    for (int g = 0; g < groups; ++g) tot.x += part[g].x, tot.y += part[g].y;
+    if (threadIdx.x < a.reads) inv[threadIdx.x] = 1.0f / sqrtf(ordered_sum(part[threadIdx.x], groups) / (float) W + a.eps);
+    __syncthreads();
 #pragma unroll
     for (int j = 0; j < 2; ++j) {
         if (j >= a.reads) break;
         const StreamRead& rd = a.read[j];
-        const float inv = 1.0f / sqrtf((j ? tot.y : tot.x) / (float) W + a.eps);
+        const float scale = inv[j];
 #pragma unroll
         for (int k = 0; k < 4; ++k) {
-            o[j][k] = o[j][k] * inv * rd.norm[i + k];
+            o[j][k] = o[j][k] * scale * norm[j][k];
             if (rd.out) rd.out[at + k] = o[j][k];
             if (rd.out_b) rd.out_b[at + k] = __bfloat16_as_ushort(__float2bfloat16_rn(o[j][k]));
         }
