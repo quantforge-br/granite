@@ -564,7 +564,7 @@ __global__ void candidate_path_kernel(const float* __restrict__ lp_rows, int str
             const int32_t id = __float_as_int(row[2 + 2 * pick]);
             ids[p] = id;
             conf[p] = 1.0f / z;
-            prev_s = id;
+            prev_s = max(id, 0);   // a row with no candidate at all has -1
         }
         __syncthreads();
     }
@@ -978,7 +978,7 @@ void dyn_conv4_add(const float* x, const float* dyn, int64_t ld_dyn, const float
 void candidate_path(const float* lp_rows, int stride, int top, const float* h, const uint16_t* pred, const uint16_t* succ,
                     int rank, const int32_t* anchor, int n, int32_t* ids, float* conf, const CandidateDraw& draw, void* stream) {
     if (n <= 0) return;
-    if (top > 64 || rank % 32 || rank > 1024) {
+    if (top < 1 || top > 64 || rank < 32 || rank % 32 || rank > 1024) {
         granite::log::error("granite", "candidate_path: %d candidates of rank %d", top, rank);
         std::exit(1);
     }
@@ -988,7 +988,7 @@ void candidate_path(const float* lp_rows, int stride, int top, const float* h, c
 
 void candidate_tree(const float* lp_rows, int stride, int top, const float* h, const uint16_t* pred, const uint16_t* succ,
                     int rank, const int32_t* anchor, int max_depth, int n_nodes, float scale, DraftTree* out, void* stream) {
-    if (top < 1 || top > 64 || rank % 32 || rank > 1024 || max_depth < 0 || n_nodes < 1 || n_nodes > kDraftTreeNodes || !(scale > 0.0f)) {
+    if (top < 1 || top > 64 || rank < 32 || rank % 32 || rank > 1024 || max_depth < 0 || n_nodes < 1 || n_nodes > kDraftTreeNodes || !(scale > 0.0f)) {
         granite::log::error("granite", "candidate_tree: %d nodes over %d candidates of rank %d", n_nodes, top, rank);
         std::exit(1);
     }

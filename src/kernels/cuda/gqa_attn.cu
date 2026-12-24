@@ -1059,7 +1059,8 @@ void gqa_decode_attn_segs(const float* q, int n_head, int n_kv, const GqaSeg* se
     d.n = n_seg;
     for (int k = 0; k < n_seg; ++k) {
         const GqaSeg& g = segs[k];
-        if (g.T < 1 || g.pos0 + g.T > max_cells || d.row0[k] + g.T > kGqaMaxWindow) {
+        // one kernel reads every segment: their caches are all int8 or all fp16
+        if (g.T < 1 || g.pos0 + g.T > max_cells || d.row0[k] + g.T > kGqaMaxWindow || (g.q8.k == nullptr) != (segs[0].q8.k == nullptr)) {
             granite::log::error("granite", "gqa_decode_attn_segs: invalid segment");
             std::exit(1);
         }
@@ -1080,7 +1081,7 @@ void gqa_window_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
                      int64_t pos0, int T, int64_t hi, int64_t window, int64_t cap, float* scratch, int64_t scratch_cells,
                      float* out, void* stream, bool block, KvInt8 q8, bool causal) {
     if (T < 1 || T > kGqaMaxWindow || n_kv < 1 || n_head % n_kv || n_head / n_kv > GMAX || window <= 0 ||
-        (head_dim != 128 && head_dim != 256) || hi < pos0 + T) {
+        (head_dim != 128 && head_dim != 256) || pos0 < 0 || hi < pos0 + T || cap < CHUNK) {   // a chunk wraps once
         granite::log::error("granite", "gqa_window_attn: invalid arguments");
         std::exit(1);
     }
