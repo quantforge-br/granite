@@ -139,8 +139,8 @@ class ThinkingBudget(Base):
         answer = json.dumps({"items": [{"city": "Paris", "days": n} for n in range(20)]})
         self.serve_reply(answer)
         form = {"type": "json_schema", "json_schema": {"name": "x", "schema": {"type": "object"}}}
-        m = self.post({"messages": self.MSG, "reasoning_budget_tokens": 20, "response_format": form})["choices"][0]["message"]
-        self.assertEqual(m["content"], answer)
+        body = {"messages": self.MSG, "max_tokens": 4000, "reasoning_budget_tokens": 20, "response_format": form}
+        self.assertEqual(self.post(body)["choices"][0]["message"]["content"], answer)
         self.assertEqual([s.get(REPLY_AT_KEY) for s in self.engine.samplings], [None, len(self.engine.prompts[0])])
 
 
