@@ -1,6 +1,6 @@
 // src/models/mistral5/dflash2.cpp - NemoChonk Nano's DFlash 2 drafter (see dflash2.hpp). The projections run on the
 // model's own products over BF16 rows; attn_qk_prepare rotates the heads and writes the rings, gqa_window_attn reads
-// them; dyn_conv4, row_logprobs and candidate_path are the shared kernels.
+// them; row_logprobs and candidate_path are the shared kernels.
 #include "models/mistral5/dflash2.hpp"
 
 #include "granite/kernels/dense_ops.hpp"
@@ -84,7 +84,7 @@ bool load_drafter(Mistral5Model& m, const std::string& path, core::LoadPlan& rea
               (int) num("conv_taps") == kDraftTaps && (int) num("target_layers") == mixers && d.block == kRows &&
               d.layers >= 1 && d.layers <= 16 && (int) d.windows.size() == d.layers && (int) d.rope.size() == d.layers &&
               d.n_kv >= 1 && d.n_head >= d.n_kv && d.n_head % d.n_kv == 0 && d.n_head / d.n_kv <= 8 && d.n_head <= 64 &&
-              d.n_ff > 0 && d.n_ff % 512 == 0 && d.n_ff <= 65536 && d.conv_group >= 1 && E % d.conv_group == 0 &&
+              d.n_ff > 0 && d.n_ff % 512 == 0 && d.n_ff <= 65536 && d.conv_group >= 4 && d.conv_group % 4 == 0 && E % d.conv_group == 0 &&
               (2 * kDraftTaps * (E / d.conv_group)) % 16 == 0 && d.rank >= 32 && d.rank % 32 == 0 && d.rank <= 1024 &&
               d.top_k >= 1 && d.mask_id >= 0 && d.mask_id < V && d.eps > 0 && d.theta > 0 && !d.targets.empty() &&
               d.targets.size() <= 8 && d.targets.front() >= 0 && d.targets.back() == mixers - 1;
@@ -172,7 +172,6 @@ Drafter::Drafter(Mistral5Model& m, cudaStream_t s0, cudaStream_t s1)
     meta_ = ints(4 * B);
     resid_ = floats(c, B * E_);
     x_ = floats(c, B * E_);
-    xc_ = floats(c, B * E_);
     dyn_ = floats(c, B * C_);
     qkv_ = floats(c, B * (Q_ + 2 * KV_));
     q_ = floats(c, B * Q_);
@@ -184,8 +183,7 @@ Drafter::Drafter(Mistral5Model& m, cudaStream_t s0, cudaStream_t s1)
     att_scr_ = floats(c, bk::gqa_decode_scratch_floats(cap_max, d_.block, d_.n_head, kDraftHeadDim));
     xb_ = halves(c, B * wide);
     in_ = Act(xb_, (int64_t) B, (int) wide);
-    ab_ = halves(c, B * (size_t) std::max(Q_, F_));
-    hb_ = halves(c, D * E_);
+    hb_ = halves(c, B * E_);
     logits_ = floats(c, D * V_);
     lp_ = floats(c, bk::row_logprobs_scratch_floats((int) D, V_) + D * bk::kLogprobStride);
     picks_ = ints(B);
@@ -201,7 +199,6 @@ Drafter::Drafter(Mistral5Model& m, cudaStream_t s0, cudaStream_t s1)
     pos_h_ = ids_h_ + 2 * B;
     const OnCard on(c1.id, c.id);
     in1_ = Act(halves(c1, B * wide), (int64_t) B, (int) wide);
-    ab1_ = halves(c1, B * F_);
     hb1_ = halves(c1, D * E_);
     gu1_ = floats(c1, B * 2 * F_);
     y1_ = floats(c1, B * E_);
@@ -293,15 +290,14 @@ void Drafter::forget(int64_t pos) {
     pending_ = 0;
 }
 
-// Layer l's attention half over the block: x_ holds the rows normed for it; it leaves them normed for the MLP half.
+// Layer l's attention half over the block: x_ and xb_ hold the rows normed for it; it leaves them normed for the MLP half.
 void Drafter::attention(int l, int64_t pos) {
     const DraftLayer& L = w_.layers[(size_t) l];
     const int B = rows_;
-    bf16_rows(x_, xb_, (int64_t) B * E_, s0_);
     bf16_mmv(L.attn_conv.w, xb_, dyn_, E_, C_, B, s0_);
-    bk::dyn_conv4(x_, dyn_, C_, L.attn_base, xc_, B, E_, d_.conv_group, s0_);
-    round_rows(L.qkv, xc_, in_, B, s0_);
-    product(L.qkv, in_, B, qkv_, s0_);
+    const Act in = room(in_, E_).of(L.qkv);
+    draft_conv_in({L.attn_base, dyn_, C_, d_.conv_group}, x_, in.b, in.i, B, E_, s0_);
+    product(L.qkv, in, B, qkv_, s0_);
     bk::attn_qk_prepare(qkv_, qkv_ + Q_, qkv_ + Q_ + KV_, L.q_norm, L.k_norm, d_.eps, rope_of(d_, l), meta_ + B, B, d_.n_head,
                         d_.n_kv, q_, ring(l, 0), ring(l, 1), pos, s0_, kDraftHeadDim, false, cap_[(size_t) l], nullptr, {}, {},
                         (int64_t) Q_ + 2 * KV_);
@@ -313,43 +309,41 @@ void Drafter::attention(int l, int64_t pos) {
     const int rows = l + 1 < d_.layers ? B : n_ + 1;
     bk::gqa_window_attn(q_, ring(l, 0), ring(l, 1), d_.n_head, d_.n_kv, kDraftHeadDim, pos, rows, pos + B, window,
                         cap_[(size_t) l], att_scr_, pos + B - first, attn_, s0_, false, {}, d_.causal);
-    round_rows(L.out, attn_, in_, B, s0_);
-    product(L.out, in_, B, y_, s0_);
-    bk::dyn_conv4_add(y_, dyn_ + C_ / 2, C_, L.attn_base + (size_t) kDraftTaps * E_, resid_, B, E_, d_.conv_group, s0_);
-    bk::rms_norm_rows(resid_, L.ffn_norm, B, E_, d_.eps, x_, s0_);
+    const Act heads = room(in_, Q_);
+    round_rows(L.out, attn_, heads, B, s0_);
+    product(L.out, heads, B, y_, s0_);
+    draft_conv_out({L.attn_base + (size_t) kDraftTaps * E_, dyn_ + C_ / 2, C_, d_.conv_group}, y_, nullptr, resid_, L.ffn_norm, d_.eps, x_, xb_, B, E_, s0_);
 }
 
 // Layer l's MLP half: each card its hidden rows of down(silu(gate u) * up u), the second card's output rows added to
-// the first's. It leaves x_ normed for the next layer, or for the head.
+// the first's. It leaves x_ and xb_ normed for the next layer, or for the head.
 void Drafter::mlp(int l) {
     const DraftLayer& L = w_.layers[(size_t) l];
     const Mistral5Model::Card &c = m_.cards[0], &c1 = m_.cards[1];
     const int B = rows_;
-    bf16_rows(x_, xb_, (int64_t) B * E_, s0_);
     bf16_mmv(L.ffn_conv.w, xb_, dyn_, E_, C_, B, s0_);
-    bk::dyn_conv4(x_, dyn_, C_, L.ffn_base, xc_, B, E_, d_.conv_group, s0_);
-    round_rows(L.gate_up[0], xc_, in_, B, s0_);
-    if (L.gate_up[0].six) {
-        check(cudaMemcpyPeerAsync(in1_.i.q, c1.id, in_.i.q, c.id, (size_t) B * E_, s0_));
-        check(cudaMemcpyPeerAsync(in1_.i.s, c1.id, in_.i.s, c.id, (size_t) B * E_ / 32, s0_));
-    } else check(cudaMemcpyPeerAsync(in1_.b, c1.id, in_.b, c.id, (size_t) B * E_ * 2, s0_));
+    const Act in = room(in_, E_).of(L.gate_up[0]), in1 = room(in1_, E_).of(L.gate_up[0]), hidden = room(in_, F_).of(L.down[0]),
+              hidden1 = room(in1_, F_).of(L.down[0]);
+    draft_conv_in({L.ffn_base, dyn_, C_, d_.conv_group}, x_, in.b, in.i, B, E_, s0_);
+    if (in.b) check(cudaMemcpyPeerAsync(in1.b, c1.id, in.b, c.id, (size_t) B * E_ * 2, s0_));
+    else check(cudaMemcpyPeerAsync(in1.i.q, c1.id, in.i.q, c.id, (size_t) B * (E_ + E_ / 32), s0_));   // the scales follow the rows
     check(cudaEventRecord(sent_, s0_));
     {
         const OnCard on(c1.id, c.id);
         check(cudaStreamWaitEvent(s1_, sent_));
-        product(L.gate_up[1], in1_, B, gu1_, s1_);
-        v_swiglu(gu1_, B, F_, ab1_, s1_);
-        mx(L.down[1], ab1_, in1_, B, y1_, s1_);
+        product(L.gate_up[1], in1, B, gu1_, s1_);
+        draft_swiglu(gu1_, hidden1.b, hidden1.i, B, F_, s1_);
+        product(L.down[1], hidden1, B, y1_, s1_);
         check(cudaMemcpyPeerAsync(y_peer_, c.id, y1_, c1.id, (size_t) B * E_ * 4, s1_));
         check(cudaEventRecord(back_, s1_));
     }
-    product(L.gate_up[0], in_, B, gu_, s0_);
-    v_swiglu(gu_, B, F_, ab_, s0_);
-    mx(L.down[0], ab_, in_, B, y_, s0_);
+    product(L.gate_up[0], in, B, gu_, s0_);
+    draft_swiglu(gu_, hidden.b, hidden.i, B, F_, s0_);
+    product(L.down[0], hidden, B, y_, s0_);
     check(cudaStreamWaitEvent(s0_, back_));
-    bk::add_inplace(y_, y_peer_, (int64_t) B * E_, s0_);
-    bk::dyn_conv4_add(y_, dyn_ + C_ / 2, C_, L.ffn_base + (size_t) kDraftTaps * E_, resid_, B, E_, d_.conv_group, s0_);
-    bk::rms_norm_rows(resid_, l + 1 < d_.layers ? w_.layers[(size_t) l + 1].attn_norm : w_.norm, B, E_, d_.eps, x_, s0_);
+    const bool last = l + 1 == d_.layers;
+    draft_conv_out({L.ffn_base + (size_t) kDraftTaps * E_, dyn_ + C_ / 2, C_, d_.conv_group}, y_, y_peer_, resid_,
+                   last ? w_.norm : w_.layers[(size_t) l + 1].attn_norm, d_.eps, x_, last ? hb_ : xb_, B, E_, s0_);
 }
 
 // The drafts' rows through the model's head over every token, each row's likeliest, then one path through them. Each
@@ -364,8 +358,8 @@ void Drafter::head() {
     const int nc = bk::row_logprobs_chunks(V_);
     const int c_low = (int) (half / bk::kLogprobChunk), c_high = (int) ((half + bk::kLogprobChunk - 1) / bk::kLogprobChunk);
     const size_t part = (size_t) bk::kLogprobPart * 4;
-    bf16_rows(x_ + E_, hb_, (int64_t) D * E_, s0_);
-    check(cudaMemcpyPeerAsync(hb1_, c1.id, hb_, c.id, (size_t) D * E_ * 2, s0_));
+    uint16_t* const rows0 = hb_ + E_;   // the drafts'
+    check(cudaMemcpyPeerAsync(hb1_, c1.id, rows0, c.id, (size_t) D * E_ * 2, s0_));
     check(cudaEventRecord(sent_, s0_));
     {
         const OnCard on(c1.id, c.id);
@@ -383,7 +377,7 @@ void Drafter::head() {
                                     cudaMemcpyDefault, s1_));
         check(cudaEventRecord(back_, s1_));
     }
-    mx(c.head, hb_, in_, D, logits_, s0_, V_);
+    mx(c.head, rows0, in_, D, logits_, s0_, V_);
     bk::row_logprobs_chunks_at(logits_, (size_t) V_, 0, D, V_, 0, c_low, top_, lp_, s0_);
     check(cudaStreamWaitEvent(s0_, back_));
     bk::row_logprobs_chunks_at(logits_, (size_t) V_, 0, D, V_, c_low, c_high, top_, lp_, s0_);
@@ -433,7 +427,7 @@ Result Drafter::begin(int32_t anchor, int64_t pos, int n) try {
         check(cudaMemcpyAsync(anchor1_, meta_h_, 4, cudaMemcpyHostToDevice, s1_));
     }
     embed_rows(m_.cards[0].embd, meta_, B, E_, resid_, s0_);
-    bk::rms_norm_rows(resid_, w_.layers[0].attn_norm, B, E_, d_.eps, x_, s0_);
+    draft_conv_out({}, nullptr, nullptr, resid_, w_.layers[0].attn_norm, d_.eps, x_, xb_, B, E_, s0_);
     for (int l = 0; l < d_.layers; ++l) {
         attention(l, pos);
         mlp(l);

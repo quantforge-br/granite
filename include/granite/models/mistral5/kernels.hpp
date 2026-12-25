@@ -331,6 +331,22 @@ void sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const int32_t
 void sdsa_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,
                       float scale, const SdsaCache& c, float* out, void* stream);
 
+// ---- the drafter's steps between its products ----------------------------------------------------------------------------
+/// The dynamic convolution of a block's rows, x[-1] = 0: conv(x)[t][c] = sum over o in 0 .. 3 of
+/// (base[o][c] + dyn[t][o * width / group + c / group]) * x[t - o][c]. `ld` is a row of dyn's, group a multiple of 4.
+struct DraftConv {
+    const float *base = nullptr, *dyn = nullptr;
+    int64_t ld = 0;
+    int group = 0;
+};
+/// conv(x) as a product takes it: BF16 into `half`, int8 into `ints`, either may be null. x [rows][width].
+void draft_conv_in(const DraftConv& c, const float* x, uint16_t* half, const I8Rows& ints, int rows, int width, void* stream);
+/// resid += conv(y + y2) (y2 may be null; without y the residual stays), then x = rms(resid) * norm and its BF16 rounding xb.
+void draft_conv_out(const DraftConv& c, const float* y, const float* y2, float* resid, const float* norm, float eps, float* x, uint16_t* xb,
+                    int rows, int width, void* stream);
+/// silu(gu[r][0..width)) * gu[r][width..2 width) as a product takes it, as draft_conv_in's.
+void draft_swiglu(const float* gu, uint16_t* half, const I8Rows& ints, int rows, int width, void* stream);
+
 // ---- [vision] the image encoder's glue (its products run on cuBLAS). Rows are patches in raster order of the patch grid.
 
 /// The planar picture [3][gy * patch][gx * patch] as patch rows [gy * gx][3 * patch * patch] (channel, row, column).

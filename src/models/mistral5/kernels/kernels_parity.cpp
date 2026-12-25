@@ -6,6 +6,7 @@
 //      gdp_gate_norm
 //   3. the sparse MQA: kv_store (FP8, int8) and sdsa_attend over the stored rows; idx_prepare, idx_scores, idx_topk
 //   4. the vision glue: v_qkv_rope, v_softmax_bf16, v_unfold2, v_swiglu
+//      the drafter's steps: draft_conv_in, draft_conv_out, draft_swiglu
 //   5. the MXFP8 and BF16 products against the host, and MXFP6 rows against int8 activations against the host's exact sums:
 //      a column alone against the same column among others and a row range against the whole matrix (bitwise), the output
 //      stride
@@ -1147,6 +1148,71 @@ void test_vision() {
         cudaFree(x);
 }
 
+// ---- the drafter's steps between its products ------------------------------------------------------------------------
+void test_draft() {
+    const int T = 8, W = 3072, G = 16, C = 2 * 4 * (W / G);
+    const double eps = 1e-6;
+    const auto x = rnd((size_t) T * W, -2, 2, 70), x2 = rnd((size_t) T * W, -1, 1, 71), dyn = rnd((size_t) T * C, -0.5f, 0.5f, 72),
+               base = rnd((size_t) 4 * W, -1, 1, 73), norm = rnd(W, 0.5f, 1.5f, 74), res = rnd((size_t) T * W, -3, 3, 75);
+    float *d_x = dev(x), *d_x2 = dev(x2), *d_dyn = dev(dyn), *d_base = dev(base), *d_norm = dev(norm), *d_res = dev(res);
+    float *d_y = zeros<float>(x.size());
+    uint16_t *d_h = zeros<uint16_t>(x.size()), *d_href = zeros<uint16_t>(x.size());
+    const I8Rows q = i8_room(T, W);
+    const DraftConv c{d_base, d_dyn, C, G};
+    const auto conv = [&](bool both) {
+        std::vector<double> o(x.size());
+        for (int t = 0; t < T; ++t)
+            for (int i = 0; i < W; ++i)
+                for (int k = 0; k < 4 && k <= t; ++k)
+                    o[(size_t) t * W + i] += ((double) base[(size_t) k * W + i] + dyn[(size_t) t * C + k * (W / G) + i / G]) *
+                                             ((double) x[(size_t) (t - k) * W + i] + (both ? x2[(size_t) (t - k) * W + i] : 0.f));
+        return o;
+    };
+    const auto halves = [&](const std::vector<double>& ref) {   // the largest error of BF16 values
+        const auto h = host(d_h, ref.size());
+        double e = 0;
+        for (size_t i = 0; i < ref.size(); ++i) e = std::max(e, std::fabs(bf16(h[i]) - ref[i]) / (std::fabs(ref[i]) + 1e-2));
+        return e;
+    };
+    const auto ints = [&](const std::vector<double>& ref, int rows, int width) {   // the largest error of int8 values, in steps of their group
+        const auto w = host(q.q, (size_t) rows * width / 4);
+        const auto sc = host(q.s, (size_t) rows * width / 128);
+        double e = 0;
+        for (int g = 0; g < rows * width / 128; ++g)
+            for (int l = 0; l < 32; ++l) {
+                const uint32_t v = w[(size_t) g * 32 + (l & 16) + 4 * (l & 3) + 2 * ((l >> 3) & 1) + ((l >> 2) & 1)];
+                for (int k = 0; k < 4; ++k) e = std::max(e, std::fabs((int8_t) (v >> (8 * k)) - ref[(size_t) g * 128 + 4 * l + k] / sc[g]));
+            }
+        return e;
+    };
+    const auto in = conv(false);
+    draft_conv_in(c, d_x, d_h, q, T, W, nullptr);
+    expect(halves(in) < 5e-3 && ints(in, T, W) < 0.501, "draft_conv_in");
+
+    auto sum = conv(true), out = sum;
+    for (int t = 0; t < T; ++t) {
+        double ss = 0;
+        for (int i = 0; i < W; ++i) sum[(size_t) t * W + i] += res[(size_t) t * W + i], ss += sum[(size_t) t * W + i] * sum[(size_t) t * W + i];
+        for (int i = 0; i < W; ++i) out[(size_t) t * W + i] = sum[(size_t) t * W + i] / std::sqrt(ss / W + eps) * norm[i];
+    }
+    draft_conv_out(c, d_x, d_x2, d_res, d_norm, (float) eps, d_y, d_h, T, W, nullptr);
+    expect(rel_err(host(d_res, sum.size()), sum, 1e-1) < 1e-5, "draft_conv_out: the residual");
+    expect(rel_err(host(d_y, out.size()), out, 1e-1) < 1e-5, "draft_conv_out: the normed rows");
+    bf16_rows(d_y, d_href, (int64_t) out.size(), nullptr);
+    expect(host(d_h, out.size()) == host(d_href, out.size()), "draft_conv_out: the BF16 rounding is bf16_rows' bits");
+    draft_conv_out({}, nullptr, nullptr, d_res, d_norm, (float) eps, d_y, d_h, T, W, nullptr);
+    expect(rel_err(host(d_y, out.size()), out, 1e-1) < 1e-5, "draft_conv_out: the norm alone");
+
+    const int F = W / 2;
+    std::vector<double> act((size_t) T * F);
+    for (int t = 0; t < T; ++t)
+        for (int i = 0; i < F; ++i) act[(size_t) t * F + i] = x[(size_t) t * W + i] * sig(x[(size_t) t * W + i]) * x[(size_t) t * W + F + i];
+    draft_swiglu(d_x, d_h, q, T, F, nullptr);
+    expect(halves(act) < 5e-3 && ints(act, T, F) < 0.501, "draft_swiglu");
+    for (void* p : {(void*) d_x, (void*) d_x2, (void*) d_dyn, (void*) d_base, (void*) d_norm, (void*) d_res, (void*) d_y, (void*) d_h, (void*) d_href, (void*) q.q, (void*) q.s})
+        cudaFree(p);
+}
+
 // ---- 5. the MXFP8, MXFP6 and BF16 products --------------------------------------------------------------------------
 
 // An MXFP8 matrix [rows][k] of normal values as a converter leaves them: a block of 128 values is 4 UE8M0 scales (each a
@@ -1812,6 +1878,7 @@ int main(int argc, char** argv) {
         test_sdsa(KvFmt::Int8);
         test_topk_split();
         test_vision();
+        test_draft();
         test_products(768);
         test_products(2048);
         test_products(3072);

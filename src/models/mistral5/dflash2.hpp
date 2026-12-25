@@ -103,6 +103,8 @@ private:
     void mlp(int l);
     void head();
     int64_t floor_of(int l) const;
+    /// The block's rows of `width` values in the memory of `a`.
+    Act room(const Act& a, int width) const { return Act((uint16_t*) a.i.q, rows_, width); }
     uint16_t* ring(int l, int kv) const { return rings_[2 * (size_t) l + (size_t) kv]; }
 
     Mistral5Model& m_;
@@ -120,12 +122,12 @@ private:
     int32_t* pos_ = nullptr;
     // the block
     int32_t* meta_ = nullptr;         ///< the block's tokens [block], then its rows' positions [block][3]
-    float *resid_ = nullptr, *x_ = nullptr, *xc_ = nullptr, *dyn_ = nullptr, *qkv_ = nullptr, *q_ = nullptr, *attn_ = nullptr;
+    float *resid_ = nullptr, *x_ = nullptr, *dyn_ = nullptr, *qkv_ = nullptr, *q_ = nullptr, *attn_ = nullptr;
     float *y_ = nullptr, *y_peer_ = nullptr, *gu_ = nullptr, *att_scr_ = nullptr;
-    uint16_t *xb_ = nullptr, *ab_ = nullptr, *hb_ = nullptr;
+    uint16_t *xb_ = nullptr, *hb_ = nullptr;
     Act in_;                          ///< a product's activations: the block's rows in xb_'s memory
     // the second card's part of an MLP and of the head
-    uint16_t *ab1_ = nullptr, *hb1_ = nullptr;
+    uint16_t* hb1_ = nullptr;
     Act in1_;
     float *gu1_ = nullptr, *y1_ = nullptr, *logits1_ = nullptr, *lp1_ = nullptr;
     cudaEvent_t sent_ = nullptr, back_ = nullptr;

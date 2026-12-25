@@ -490,7 +490,7 @@ __global__ void __launch_bounds__(HDW) attn_qk_prepare_kernel(const In* q_full, 
     }
 }
 
-template <bool Add, int Taps>
+template <bool Add>
 __global__ void dyn_conv_kernel(const float* x, const float* dyn, int64_t ld_dyn, const float* __restrict__ base, float* out,
                                 int64_t T, int64_t H, int group) {
     pdl_launch_dependents();
@@ -501,9 +501,7 @@ __global__ void dyn_conv_kernel(const float* x, const float* dyn, int64_t ld_dyn
     const int64_t groups = H / group;
     const float* dr = dyn + t * ld_dyn;
     float acc = (base[c] + dr[c / group]) * x[i];
-#pragma unroll
-    for (int o = 1; o < Taps; ++o)
-        if (t >= o) acc += (base[o * H + c] + dr[o * groups + c / group]) * x[i - o * H];
+    if (t >= 1) acc += (base[H + c] + dr[groups + c / group]) * x[i - H];
     if constexpr (Add) out[i] = __fadd_rn(out[i], acc);   // no contraction into the products: bitwise the store, then the add
     else out[i] = acc;
 }
@@ -950,29 +948,15 @@ void attn_qk_prepare_bf16(const uint16_t* q_full, const uint16_t* k, const uint1
 void dyn_conv2(const float* x, const float* dyn, int64_t ld_dyn, const float* base, float* out, int64_t T, int64_t H,
                int group, void* stream) {
     if (T <= 0) return;
-    launch_pdl(dyn_conv_kernel<false, 2>, blocks_for(T * H), dim3(256), 0, (cudaStream_t) stream, x, dyn, ld_dyn, base, out, T, H, group);
+    launch_pdl(dyn_conv_kernel<false>, blocks_for(T * H), dim3(256), 0, (cudaStream_t) stream, x, dyn, ld_dyn, base, out, T, H, group);
     check("dyn_conv2");
 }
 
 void dyn_conv2_add(const float* x, const float* dyn, int64_t ld_dyn, const float* base, float* out, int64_t T, int64_t H,
                    int group, void* stream) {
     if (T <= 0) return;
-    launch_pdl(dyn_conv_kernel<true, 2>, blocks_for(T * H), dim3(256), 0, (cudaStream_t) stream, x, dyn, ld_dyn, base, out, T, H, group);
+    launch_pdl(dyn_conv_kernel<true>, blocks_for(T * H), dim3(256), 0, (cudaStream_t) stream, x, dyn, ld_dyn, base, out, T, H, group);
     check("dyn_conv2_add");
-}
-
-void dyn_conv4(const float* x, const float* dyn, int64_t ld_dyn, const float* base, float* out, int64_t T, int64_t H,
-               int group, void* stream) {
-    if (T <= 0) return;
-    launch_pdl(dyn_conv_kernel<false, 4>, blocks_for(T * H), dim3(256), 0, (cudaStream_t) stream, x, dyn, ld_dyn, base, out, T, H, group);
-    check("dyn_conv4");
-}
-
-void dyn_conv4_add(const float* x, const float* dyn, int64_t ld_dyn, const float* base, float* out, int64_t T, int64_t H,
-                   int group, void* stream) {
-    if (T <= 0) return;
-    launch_pdl(dyn_conv_kernel<true, 4>, blocks_for(T * H), dim3(256), 0, (cudaStream_t) stream, x, dyn, ld_dyn, base, out, T, H, group);
-    check("dyn_conv4_add");
 }
 
 void candidate_path(const float* lp_rows, int stride, int top, const float* h, const uint16_t* pred, const uint16_t* succ,

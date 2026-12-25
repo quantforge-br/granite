@@ -2,8 +2,7 @@
 // drafters' windowed attention (gqa_window_attn) against CPU references in double precision, at the Qwen3.8-27B widths
 // (5120 hidden, 17408 FFN) and its DFlash 2 drafter's (32 x 128 query heads, 8 KV heads, a 2048-cell window, groups of
 // 16 channels, 16 candidates of rank 256), and Inkling 2's DSpark window (24 x 128 query heads, 8 KV heads, a block's
-// shared 1,024-position window).  Prints max abs / rel error per kernel and a microbench line for dyn_conv4.  Exit 77
-// without a GPU.
+// shared 1,024-position window).  Prints max abs / rel error per kernel.  Exit 77 without a GPU.
 #include "granite/kernels/dense_ops.hpp"
 #include "granite/kernels/f16_bits.hpp"
 #include "granite/kernels/gqa_attn.hpp"
@@ -11,7 +10,6 @@
 
 #include <cuda_runtime.h>
 
-#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -192,47 +190,6 @@ int main() {
         }
         std::printf("dyn_conv2_add           values differing from dyn_conv2 then the add: %d of %zu\n", add_differ, ra.size());
         if (add_differ) ++fails;
-    }
-    {   // dyn_conv4: the same convolution over four taps, a block of 16 rows
-        const int G = 16, groups = H / G, LD = 8 * groups, B = 16;
-        auto x = randn((size_t) B * H), dyn = randn((size_t) B * LD, 0.3f), base = randn(8 * (size_t) H, 0.5f);
-        float *dx = up(x), *dd = up(dyn), *db = up(base), *dy = nullptr;
-        cudaMalloc(&dy, (size_t) B * H * 4);
-        granite::kernels::dyn_conv4(dx, dd + 4 * groups, LD, db + 4 * H, dy, B, H, G, S);   // the second side
-        auto y = down(dy, (size_t) B * H);
-        std::vector<double> want(y.size());
-        for (int t = 0; t < B; ++t)
-            for (int c = 0; c < H; ++c) {
-                const float* dr = &dyn[(size_t) t * LD + 4 * groups];
-                double a = 0;
-                for (int o = 0; o < 4 && o <= t; ++o)
-                    a += ((double) base[(size_t) (4 + o) * H + c] + dr[o * groups + c / G]) * x[(size_t) (t - o) * H + c];
-                want[(size_t) t * H + c] = a;
-            }
-        report("dyn_conv4", y, want, 1e-5);
-        // a row's values do not depend on the rows after it
-        granite::kernels::dyn_conv4(dx, dd + 4 * groups, LD, db + 4 * H, dy, 5, H, G, S);
-        auto y5 = down(dy, (size_t) 5 * H);
-        const int rows_differ = std::memcmp(y5.data(), y.data(), y5.size() * 4) != 0;
-        std::printf("dyn_conv4               a shorter block's rows differ: %d\n", rows_differ);
-        if (rows_differ) ++fails;
-        auto r0 = randn((size_t) B * H);
-        float* dr = up(r0);
-        granite::kernels::dyn_conv4_add(dx, dd + 4 * groups, LD, db + 4 * H, dr, B, H, G, S);
-        auto ra = down(dr, (size_t) B * H);
-        int add_differ = 0;
-        for (size_t i = 0; i < ra.size(); ++i) {
-            const float w = r0[i] + y[i];
-            if (std::memcmp(&ra[i], &w, 4) != 0) ++add_differ;
-        }
-        std::printf("dyn_conv4_add           values differing from dyn_conv4 then the add: %d of %zu\n", add_differ, ra.size());
-        if (add_differ) ++fails;
-        cudaStreamSynchronize((cudaStream_t) S);
-        const auto t0 = std::chrono::steady_clock::now();
-        for (int i = 0; i < 1000; ++i) granite::kernels::dyn_conv4(dx, dd + 4 * groups, LD, db + 4 * H, dy, B, H, G, S);
-        cudaStreamSynchronize((cudaStream_t) S);
-        std::printf("bench: dyn_conv4 %d rows x %d channels: %.1f us\n", B, H,
-                    std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 1000);
     }
     {   // candidate_path against the same walk on the CPU
         const int V = 4096, R = 256, K = 16, P = 7;
