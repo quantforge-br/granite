@@ -157,6 +157,9 @@ public:
     /// Whether the conversation can go on at `p`: the session's own position, or one inside the rows a guess or a read
     /// ahead left droppable.
     virtual bool goes_back_to(int64_t p) const { (void) p; return false; }
+    /// The part of the last decode_window's time, in ms, that a window like it will not take again: the draft policy, which
+    /// learns what windows cost, leaves it out.
+    virtual double once_ms() const { return 0.0; }
     /// Whether the engine may fill a window with prompt-lookup drafts (CommonOptions::suffix_draft) in place of the
     /// drafter's: any window's rows are verified the same way, so only speed changes.
     virtual bool copy_drafts() const { return false; }

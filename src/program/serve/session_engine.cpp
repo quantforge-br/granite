@@ -579,7 +579,7 @@ public:
     }
     void observe_policy(bool from_sfx, int T, int a, int sfx_match, Clock::time_point round0) {
         if (ppl != nullptr) return;   // a quality gate's windows are forced, not drafted
-        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - round0).count();
+        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - round0).count() - rt_.session().once_ms();
         if (from_sfx) rt_.policy->observe(true, T, a, sfx_match, ms);
         else if (!window_tree_) rt_.policy->observe_window(window_conf_.data(), T, a, ms, window_drawn_);
         else if (tree_kept_ >= 0) rt_.policy->observe_tree(window_conf_.data(), window_up_.data(), kept_.data(), T, a, ms);
