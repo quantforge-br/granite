@@ -688,22 +688,40 @@ public:
             }
             l.turn(0);
             l.xa=l.rows(E);l.routed=l.rows(E);l.upd=(float*)l.work.take(kRows*E*4);
-            l.ff=l.rows(ffw);l.proj=l.rows(projw);l.blocks=l.work.take(gdp_prompt_bytes(kChunk,gs));
-            l.ab=l.rows(abw);l.go=l.rows(gs.out_cols());
+            l.proj=l.rows(projw);l.xln=l.rows(E);
             l.xab=l.halves(E);l.xrb=l.halves(E);l.hnb=l.halves(E);
             l.xai=i8(l.work,kChunk,E);l.hni=i8(l.work,kChunk,E);
-            l.xf={l.halves(E),kChunk,E};l.ffa={l.halves(ffw),kChunk,ffw};l.gna={l.halves(gs.out_cols()),kChunk,gs.out_cols()};
-            l.kw=l.rows(144);l.xln=l.rows(E);l.iq=l.rows(512);l.qf=l.rows(512);l.qw=l.rows(4);l.scores=(float*)l.work.take((size_t)score_floats()*4);
-            l.att=l.rows(nh*g.head_dim);l.rw=(float*)l.work.take(P*4);l.rlog=(float*)l.work.take((size_t)kMost*NE*4);
+            l.xf={l.halves(E),kChunk,E};
+            l.rw=(float*)l.work.take(P*4);l.rlog=(float*)l.work.take((size_t)kMost*NE*4);
             for(int w:{0,1}) l.sent[w]=l.halves(E+L),l.recv[w]=l.halves(E+L);
             l.lb=l.halves(L);
-            l.sel=(int*)l.work.take((size_t)kChunk*g.top_k*4);
-            l.top_scr=l.work.take(idx_topk_scratch_bytes(kChunk,g.top_k,m.ctx_));
-            l.att_scr=l.work.take(attn_scratch_bytes(kRows,nh,g.top_k,m.ctx_));
-            if(l.basin.host) {
-                l.placed=(int*)l.work.take((size_t)kChunk*g.top_k*4);
-                l.counts=(BasinCount*)l.work.take(kChunk*sizeof(BasinCount));
-            }
+            // What only a DeltaProduct, only a sparse attention or only an MLP reads and writes, each within itself and on the
+            // lane's stream: one place for the three.
+            const size_t from=l.work.bytes;
+            size_t end=from;
+            const auto only=[&](auto&& take) {
+                l.work.bytes=from;
+                take();
+                end=std::max(end,l.work.bytes);
+            };
+            only([&] {
+                l.blocks=l.work.take(gdp_prompt_bytes(kChunk,gs));
+                l.ab=l.rows(abw);l.go=l.rows(gs.out_cols());
+                l.gna={l.halves(gs.out_cols()),kChunk,gs.out_cols()};
+            });
+            only([&]{l.ff=l.rows(ffw);l.ffa={l.halves(ffw),kChunk,ffw};});
+            only([&] {
+                l.kw=l.rows(144);l.iq=l.rows(512);l.qf=l.rows(512);l.qw=l.rows(4);l.scores=(float*)l.work.take((size_t)score_floats()*4);
+                l.att=l.rows(nh*g.head_dim);
+                l.sel=(int*)l.work.take((size_t)kChunk*g.top_k*4);
+                l.top_scr=l.work.take(idx_topk_scratch_bytes(kChunk,g.top_k,m.ctx_));
+                l.att_scr=l.work.take(attn_scratch_bytes(kRows,nh,g.top_k,m.ctx_));
+                if(l.basin.host) {
+                    l.placed=(int*)l.work.take((size_t)kChunk*g.top_k*4);
+                    l.counts=(BasinCount*)l.work.take(kChunk*sizeof(BasinCount));
+                }
+            });
+            l.work.bytes=end;
             l.xb=l.halves(E);
             l.xba={l.xb,kChunk,E};
         };
