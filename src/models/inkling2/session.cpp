@@ -1018,11 +1018,14 @@ private:
         return cudaMemcpy(t.data(), ex_tally_, t.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess;
     }
 
-    // Layer `l` (visit `v`) on card `card` over `rows` rows, up to its experts' sum: `hid` its input, `blocks` the
-    // finished blocks before it, `msgs` (or null) the previous pass's messages [kStreams][rows][E]; `full_keys` bounds a
-    // full-attention visit's keys. Tensor parallelism: the sum also into the other card's receive buffer `parity`.
-    void run_layer(int card, const Visit& v, const float* hid, const float* const* blocks, int n_blocks, const float* msgs,
-                   int rows, int64_t full_keys, int parity) {
+    // A visit is three calls: run_attention, run_experts, finish_layer. Tensor parallelism makes each of them on both cards
+    // before the next. The first and the last end in a kernel that waits on its card until the other card's has started, and
+    // the first launch of a kernel can wait until its card is idle: one launched between the two would never see it idle.
+    //
+    // Visit `v` on card `card` over `rows` rows, up to its MLP's input: `hid` its input, `blocks` the finished blocks before
+    // it, `msgs` (or null) the previous pass's messages [kStreams][rows][E]; `full_keys` bounds a full-attention visit's keys.
+    void run_attention(int card, const Visit& v, const float* hid, const float* const* blocks, int n_blocks, const float* msgs,
+                       int rows, int64_t full_keys) {
         const int l = v.layer;
         Lane& k = lane_[card];
         const Scratch& x = *k.x;
@@ -1155,7 +1158,7 @@ private:
         // kGuessExperts / rows best) into L2 on the other side stream, while the attention and the glue before the experts
         // run (it starts once the projections are done)
         const int vi = (int) (&v - g_.visits.data());
-        const bool guess = ahead && rows <= kGuessRows;
+        const bool guess = guesses(rows);
         if (guess && vi > 0) {
             const bk::NativeExpertLayout Lx = bk::native_expert_layout(w.gu_type, w.d_type, E, g_.n_ff_exp);
             cudaEventRecord(k.pf_ev, k.stream);
@@ -1253,10 +1256,32 @@ private:
         pa.norm = w.ffn_norm;
         pa.eps = g_.rms_eps;
         pa.q8 = x.xq_[0];
-        float* nrm = guess ? x.nrm1_ + (size_t) vi * kGuessRows * E : x.nrm_;   // a visit's own rows: the next visit's guess reads them later
-        pa.norm_out = nrm;
+        pa.norm_out = mlp_in(card, vi, rows);
         if (msgs) pa.mix_out = x.mix_;
         post_attn(pa, rows, k.stream);
+    }
+
+    // A window of up to kGuessRows rows on a lone card guesses each visit's experts ahead of its router.
+    bool guesses(int rows) const { return kExpertsAhead && m_.cards() == 1 && rows <= kGuessRows; }
+
+    // Where visit `vi`'s normed MLP input goes on card `card`: with guesses its own rows, which the next visit's reads later.
+    float* mlp_in(int card, int vi, int rows) const {
+        const Scratch& x = *lane_[card].x;
+        return guesses(rows) ? x.nrm1_ + (size_t) vi * kGuessRows * g_.n_embd : x.nrm_;
+    }
+
+    // Visit `v`'s experts on card `card`, from the MLP's input to their sum (tensor parallelism: also into the other card's
+    // receive buffer `parity`); `msgs` as in run_attention.
+    void run_experts(int card, const Visit& v, const float* msgs, int rows, int parity) {
+        const int l = v.layer;
+        Lane& k = lane_[card];
+        const Scratch& x = *k.x;
+        const LayerWeights& w = m_.layer(l, card);
+        const int E = g_.n_embd;
+        const size_t RE = (size_t) rows * E;
+        const int vi = (int) (&v - g_.visits.data());
+        const bool guess = guesses(rows);
+        float* nrm = mlp_in(card, vi, rows);
         if (msgs) {
             CtrlArgs ca;
             ca.dest[0] = x.mix_;
@@ -1530,13 +1555,18 @@ private:
                 if (int t = dspark_.slot_of_visit(nx.visit); t >= 0 && nx.hid == s.out) tap = dspark_.tap(t);
             }
             tapped_in = tap != nullptr;
-            // each card up to its experts' sum, then each its end (the host queues both cards' halves before either waits)
             const int parity = (int) (si & 1);
+            const auto msgs = [&](int c) {
+                return s.msgs ? lane_[c].x->msg_ + (size_t) (v.layer - g_.loop_start) * kStreams * RE : nullptr;
+            };
             for (int c = 0; c < nc; ++c) {
                 OnCard on(lane_[c].device);
                 for (int i = 0; i < s.n_blocks; ++i) blocks[i] = buf(c, s.blocks[i]);
-                const float* msgs = s.msgs ? lane_[c].x->msg_ + (size_t) (v.layer - g_.loop_start) * kStreams * RE : nullptr;
-                run_layer(c, v, buf(c, s.hid), blocks, s.n_blocks, msgs, rows, full_keys, parity);
+                run_attention(c, v, buf(c, s.hid), blocks, s.n_blocks, msgs(c), rows, full_keys);
+            }
+            for (int c = 0; c < nc; ++c) {
+                OnCard on(lane_[c].device);
+                run_experts(c, v, msgs(c), rows, parity);
             }
             for (int c = 0; c < nc; ++c) {
                 OnCard on(lane_[c].device);
