@@ -14,6 +14,20 @@ __device__ __forceinline__ void load4(float (&v)[4], const float* p) {
     v[0] = f.x, v[1] = f.y, v[2] = f.z, v[3] = f.w;
 }
 
+/// The squared ReLU relu(cap tanh(v / cap))^2 with tanh(x) as 1 - 2 / (exp(2 x) + 1), one path for all values: within 3e-7 of the
+/// cap before the square, far under a step of the int8 it is rounded to.
+struct SquaredRelu {
+    float cap, rate;   // rate: 2 log2(e) / cap
+    __host__ __device__ explicit SquaredRelu(float c) : cap(c), rate(2.8853900817779268f / c) {}
+    __device__ __forceinline__ float operator()(float v) const {
+        float e, y;
+        asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(e) : "f"(v * rate));
+        asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(e + 1.0f));
+        const float r = fmaxf(__fmaf_rn(-2.0f * cap, y, cap), 0.0f);
+        return __fmul_rn(r, r);
+    }
+};
+
 /// The warp's 128 values, a lane l the values 4 l to 4 l + 3: each over a 127th of the largest magnitude, rounded, into
 /// the group's words q and its scale s. The scale keeps 16 significant bits, rounded up, so that its product with a sum of the
 /// products' int32 range is exact in fp32 arithmetic's intermediate.

@@ -184,12 +184,9 @@ struct Plan {
     int groups, entries;
 };
 /// The warp's 128 rows of an entry (lane l has 4 l to 4 l + 3) through the squared ReLU, into group `group` of y.
-__device__ __forceinline__ void hidden_group(float (&v)[4], float cap, int lane, const I8Rows& y, size_t group) {
+__device__ __forceinline__ void hidden_group(float (&v)[4], const SquaredRelu& relu2, int lane, const I8Rows& y, size_t group) {
 #pragma unroll
-    for (int i = 0; i < 4; ++i) {
-        const float r = fmaxf(cap * tanhf(v[i] / cap), 0.0f);
-        v[i] = __fmul_rn(r, r);
-    }
+    for (int i = 0; i < 4; ++i) v[i] = relu2(v[i]);
     i8_group(v, lane, y.q + 32 * group, y.s + group);
 }
 void check(const char* what) {

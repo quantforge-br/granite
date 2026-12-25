@@ -80,7 +80,7 @@ struct Smem {
 /// The items: 16 W rows of a group's matrix (NB pieces a row) against the group's entries. x, y, ent and out as in experts.cu.
 /// One thread goes through the plan, steps ahead: held by all of them, the place would take registers the pieces need.
 template <int F, int NB, bool UP>
-__global__ void __launch_bounds__(32 * Shape<F, UP>::W) expert_chunk_kernel(const Plan plan, const I8Rows x, size_t w_off, int rows, float cap,
+__global__ void __launch_bounds__(32 * Shape<F, UP>::W) expert_chunk_kernel(const Plan plan, const I8Rows x, size_t w_off, int rows, const SquaredRelu relu2,
                                                                             const I8Rows y, float* __restrict__ out) {
     constexpr int W = Shape<F, UP>::W, NT = Shape<F, UP>::NT, T = 32 * W, R = 16 * W, NE = 8 * NT, bytes = kPieceRows * Format<F>::bytes;
     static_assert((!UP || R % 128 == 0) && NB >= 3);
@@ -192,10 +192,7 @@ __global__ void __launch_bounds__(32 * Shape<F, UP>::W) expert_chunk_kernel(cons
                 for (int i = 0; i < 4; ++i) acc[i] = __fmaf_rn((float) sum[i], half ? xs[i & 1].y : xs[i & 1].x, acc[i]);
             }
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const float v = __fmul_rn(acc[i], cell.d[i >> 1]);
-                total[n][i] = first ? v : __fadd_rn(total[n][i], v);
-            }
+            for (int i = 0; i < 4; ++i) total[n][i] = __fmaf_rn(acc[i], cell.d[i >> 1], first ? 0.f : total[n][i]);
         }
         if (ahead && next.w) take(S.steps[(step + 2) & 3]);
         if (now.piece + 1 < NB) continue;
@@ -210,7 +207,7 @@ __global__ void __launch_bounds__(32 * Shape<F, UP>::W) expert_chunk_kernel(cons
                 if (c < ne) {
                     float v[4];
                     load4(v, &S.part[n & 1][warp & 7][128 * half + 4 * lane]);
-                    hidden_group(v, cap, lane, y, (size_t) (now.e + c) * (rows / 128) + now.tile * (R / 128) + half);
+                    hidden_group(v, relu2, lane, y, (size_t) (now.e + c) * (rows / 128) + now.tile * (R / 128) + half);
                 }
             } else {
 #pragma unroll
@@ -237,7 +234,7 @@ void launch(const ExpertRun& r, const int32_t* ent, const I8Rows& x, size_t off,
         throw std::runtime_error("mistral5 expert_rows: shared memory");
     const int items = r.groups * (rows / (16 * S::W));
     kernel<<<std::min(items, std::max(82, items / S::share)), 32 * S::W, bytes, st>>>(Plan{r.ptr, r.start, r.n_groups, ent, r.groups, r.entries}, x, off,
-                                                                                      rows, r.cap, y, out);
+                                                                                      rows, SquaredRelu(r.cap), y, out);
 }
 template <int F>
 void launch_up(const ExpertRun& r, const I8Rows& x, const I8Rows& hidden, cudaStream_t st) {

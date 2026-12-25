@@ -95,16 +95,13 @@ __device__ __forceinline__ void put_group(const float (&v)[4], int64_t at, float
 
 // A warp a group of 128 values.
 __global__ void relu2_kernel(const float* __restrict__ x, float* __restrict__ y, uint16_t* __restrict__ yb, const I8Rows yi, int64_t n,
-                             float cap) {
+                             const SquaredRelu relu2) {
     bk::pdl_wait();
     for (int64_t i = ((int64_t) blockIdx.x * blockDim.x + threadIdx.x) * 4; i < n; i += (int64_t) gridDim.x * blockDim.x * 4) {
         float v[4];
         load4(v, x + i);
 #pragma unroll
-        for (int k = 0; k < 4; ++k) {
-            const float r = fmaxf(cap * tanhf(v[k] / cap), 0.0f);
-            v[k] = r * r;
-        }
+        for (int k = 0; k < 4; ++k) v[k] = relu2(v[k]);
         put_group(v, i, y, yb, yi);
     }
 }
@@ -487,7 +484,7 @@ void replicate_streams(const float* x, int rows, int width, float* streams, void
 void relu2(const float* x, float* y, uint16_t* yb, const I8Rows& yi, int64_t n, float cap, void* stream) {
     if (n <= 0) return;
     if (n % 128) throw std::runtime_error("mistral5 relu2: groups of 128 values");
-    bk::launch_pdl(relu2_kernel, dim3(elems_grid((n + 3) / 4)), dim3(256), 0, (cudaStream_t) stream, x, y, yb, yi, n, cap);
+    bk::launch_pdl(relu2_kernel, dim3(elems_grid((n + 3) / 4)), dim3(256), 0, (cudaStream_t) stream, x, y, yb, yi, n, SquaredRelu(cap));
     check("relu2");
 }
 

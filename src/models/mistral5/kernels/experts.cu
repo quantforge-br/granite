@@ -105,7 +105,7 @@ __device__ __forceinline__ void team_sync(int team) { asm volatile("barrier.sync
 // UP: an entry's activations are row ent[e] of x and its values go through the squared ReLU into y as int8, one group of 128
 // a team; else they are row e of x and its values go to row ent[e] of out, fp32 [.][rows].
 template <int F, int NB, bool UP>
-__global__ void __launch_bounds__(32 * kWarps) expert_rows_kernel(const Plan plan, const I8Rows x, size_t w_off, int rows, float cap,
+__global__ void __launch_bounds__(32 * kWarps) expert_rows_kernel(const Plan plan, const I8Rows x, size_t w_off, int rows, const SquaredRelu relu2,
                                                                   const I8Rows y, float* __restrict__ out) {
     constexpr int TW = UP ? 8 : 1, T = 32 * kWarps, bytes = kPieceRows * Format<F>::bytes;
     static_assert(T > kFewEntries);
@@ -201,10 +201,7 @@ __global__ void __launch_bounds__(32 * kWarps) expert_rows_kernel(const Plan pla
             for (int i = 0; i < 4; ++i) acc[i] = __fmaf_rn((float) sum[i], half ? next.s[i & 1].y : next.s[i & 1].x, acc[i]);
         }
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-            const float v = __fmul_rn(acc[i], wr[i >> 1].d);
-            total[i] = now.p ? __fadd_rn(total[i], v) : v;
-        }
+        for (int i = 0; i < 4; ++i) total[i] = __fmaf_rn(acc[i], wr[i >> 1].d, now.p ? total[i] : 0.f);
         at = after(now);
         load(next, at);
         if (now.p + 1 < NB) continue;
@@ -217,7 +214,7 @@ __global__ void __launch_bounds__(32 * kWarps) expert_rows_kernel(const Plan pla
             if (own < ne) {
                 float v[4];
                 load4(v, &part[own][4 * lane]);
-                hidden_group(v, cap, lane, y, (size_t) (now.e + own) * tiles + tile);
+                hidden_group(v, relu2, lane, y, (size_t) (now.e + own) * tiles + tile);
             }
             buf ^= 1;
         } else {
@@ -238,7 +235,7 @@ void launch(const ExpertRun& r, const int32_t* ent, const I8Rows& x, size_t off,
     if (cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) != cudaSuccess)
         throw std::runtime_error("mistral5 expert_rows: shared memory");
     kernel<<<std::min(r.groups * (rows / 16), kWindowBlocks), 32 * kWarps, bytes, st>>>(Plan{r.ptr, r.start, r.n_groups, ent, r.groups, r.entries}, x,
-                                                                                        off, rows, r.cap, y, out);
+                                                                                        off, rows, SquaredRelu(r.cap), y, out);
 }
 template <int F>
 void launch_up(const ExpertRun& r, const I8Rows& x, const I8Rows& hidden, cudaStream_t st) {

@@ -366,12 +366,12 @@ void test_residual() {
     relu2(d_x, d_y, d_rq, d_ri, (int64_t) x.size(), 16.f, nullptr);
     i8_rows(d_y, d_rir, 1, 4096, nullptr);
     expect(same_i8(d_ri, d_rir, 1, 4096), "relu2: the int8 is i8_rows' bits");
-    std::vector<double> r2(x.size());
-    for (size_t i = 0; i < x.size(); ++i) {
-        const double v = std::max(16.0 * std::tanh(x[i] / 16.0), 0.0);
-        r2[i] = v * v;
-    }
-    expect(rel_err(host(d_y, r2.size()), r2, 1e-3) < 1e-5, "relu2");
+    const auto squares = host(d_y, x.size());
+    double off = 0;   // of the value before the square, which the kernel has to a part of the cap
+    for (size_t i = 0; i < x.size(); ++i)
+        off = std::max(off, std::fabs(std::sqrt((double) squares[i]) - std::max(16.0 * std::tanh(x[i] / 16.0), 0.0)) / 16.0);
+    std::printf("relu2: %.2e of the cap\n", off);
+    expect(off < 1e-6, "relu2");
     bf16_rows(d_y, d_rqr, (int64_t) x.size(), nullptr);
     expect(host(d_rq, x.size()) == host(d_rqr, x.size()), "relu2: the BF16 rounding is bf16_rows' bits");
     relu2(d_x, nullptr, d_rqr, {}, (int64_t) x.size(), 16.f, nullptr);
