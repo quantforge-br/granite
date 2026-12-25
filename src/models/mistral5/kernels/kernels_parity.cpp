@@ -1621,85 +1621,86 @@ void test_experts() {
     const int NE = 768, T = 40;   // the latent, rows
     const float cap = 6.f;
     for (const ExpertShape shape : {ExpertShape{18, 18, 2048}, {21, 21, 2048}, {16, 22, 2048}, {18, 18, 4096}, {21, 21, 4096},
-                                    {16, 22, 4096}}) {
-        const int NF = shape.n_ff;
-        const std::vector<int> sizes{1, 2, 9, 33, 40};
-        std::vector<std::vector<uint8_t>> blob;
-        std::vector<unsigned long long> ptr;
-        std::vector<int32_t> start{0}, tok, dst;
-        std::mt19937 gen(91 + NF);
-        for (size_t x = 0; x < sizes.size(); ++x) {
-            blob.push_back(random_expert(shape, gen));
-            uint8_t* card = dev(blob[x]);
-            order_experts(shape, card, 1);
-            ptr.push_back((unsigned long long) card);
-            for (int i = 0; i < sizes[x]; ++i) tok.push_back((int32_t) ((i * 7 + 3 * x) % T));
-            start.push_back((int32_t) tok.size());
-        }
-        const int entries = (int) tok.size();
-        for (int e = 0; e < entries; ++e) dst.push_back((e * 37) % entries);
-        const auto lat = rnd((size_t) T * NE, -2, 2, 92);
-        float* d_lat = dev(lat);
-        const I8Rows d_x = i8_room(T, NE), d_hid = i8_room(entries, NF);
-        float *d_out = zeros<float>((size_t) entries * NE), *d_one = zeros<float>(NE);
-        const std::vector<int32_t> ng{(int32_t) sizes.size()}, one_n{1}, zero{0};
-        ExpertRun run;
-        run.ptr = dev(ptr), run.start = dev(start), run.n_groups = dev(ng), run.tok = dev(tok), run.dst = dev(dst);
-        run.groups = (int) sizes.size(), run.entries = entries, run.n_embd = NE, run.n_ff = NF, run.cap = cap;
-        run.up_type = shape.up, run.down_type = shape.down;
-        i8_rows(d_lat, d_x, T, NE, nullptr);
-        expert_rows(run, d_x, d_hid, d_out, nullptr);
-        cudaDeviceSynchronize();
-        const auto out = host(d_out, (size_t) entries * NE);
-        const auto x = i8_values(lat);
-        // the host: its own dequantized rows against the activations as the card rounds them
-        double worst = 0, scale = 0;
-        std::vector<float> hid((size_t) NF);
-        for (size_t gi = 0; gi < sizes.size(); ++gi) {
-            std::vector<float> up((size_t) NF * NE), down((size_t) NE * NF);
-            ggml_get_type_traits((ggml_type) shape.up)->to_float(blob[gi].data(), up.data(), (int64_t) up.size());
-            ggml_get_type_traits((ggml_type) shape.down)->to_float(blob[gi].data() + shape.down_at(), down.data(), (int64_t) down.size());
-            for (int e = start[gi]; e < start[gi + 1]; ++e) {
-                for (int r = 0; r < NF; ++r) {
-                    double u = 0;
-                    for (int i = 0; i < NE; ++i) u += (double) up[(size_t) r * NE + i] * x[(size_t) tok[e] * NE + i];
-                    const float c = std::max(cap * std::tanh((float) u / cap), 0.f);
-                    hid[r] = c * c;
-                }
-                const auto h = i8_values(hid);
-                for (int r = 0; r < NE; ++r) {
-                    double o = 0;
-                    for (int i = 0; i < NF; ++i) o += (double) down[(size_t) r * NF + i] * h[i];
-                    worst = std::max(worst, std::fabs(o - out[(size_t) dst[e] * NE + r]));
-                    scale = std::max(scale, std::fabs(o));
+                                    {16, 22, 4096}})
+        for (const std::vector<int>& sizes : {std::vector<int>{1, 2, 9, 33, 40}, {1, 80, 9, 171, 65}}) {   // a window's entries, a chunk's
+            const int NF = shape.n_ff;
+            std::vector<std::vector<uint8_t>> blob;
+            std::vector<unsigned long long> ptr;
+            std::vector<int32_t> start{0}, tok, dst;
+            std::mt19937 gen(91 + NF);
+            for (size_t x = 0; x < sizes.size(); ++x) {
+                blob.push_back(random_expert(shape, gen));
+                uint8_t* card = dev(blob[x]);
+                order_experts(shape, card, 1);
+                ptr.push_back((unsigned long long) card);
+                for (int i = 0; i < sizes[x]; ++i) tok.push_back((int32_t) ((i * 7 + 3 * x) % T));
+                start.push_back((int32_t) tok.size());
+            }
+            const int entries = (int) tok.size();
+            for (int e = 0; e < entries; ++e) dst.push_back((e * 37) % entries);
+            const auto lat = rnd((size_t) T * NE, -2, 2, 92);
+            float* d_lat = dev(lat);
+            const I8Rows d_x = i8_room(T, NE), d_hid = i8_room(entries, NF);
+            float *d_out = zeros<float>((size_t) entries * NE), *d_one = zeros<float>(NE);
+            const std::vector<int32_t> ng{(int32_t) sizes.size()}, one_n{1}, zero{0};
+            ExpertRun run;
+            run.ptr = dev(ptr), run.start = dev(start), run.n_groups = dev(ng), run.tok = dev(tok), run.dst = dev(dst);
+            run.groups = (int) sizes.size(), run.entries = entries, run.n_embd = NE, run.n_ff = NF, run.cap = cap;
+            run.up_type = shape.up, run.down_type = shape.down;
+            i8_rows(d_lat, d_x, T, NE, nullptr);
+            expert_rows(run, d_x, d_hid, d_out, nullptr);
+            cudaDeviceSynchronize();
+            const auto out = host(d_out, (size_t) entries * NE);
+            const auto x = i8_values(lat);
+            // the host: its own dequantized rows against the activations as the card rounds them
+            double worst = 0, scale = 0;
+            std::vector<float> hid((size_t) NF);
+            for (size_t gi = 0; gi < sizes.size(); ++gi) {
+                std::vector<float> up((size_t) NF * NE), down((size_t) NE * NF);
+                ggml_get_type_traits((ggml_type) shape.up)->to_float(blob[gi].data(), up.data(), (int64_t) up.size());
+                ggml_get_type_traits((ggml_type) shape.down)->to_float(blob[gi].data() + shape.down_at(), down.data(), (int64_t) down.size());
+                for (int e = start[gi]; e < start[gi + 1]; ++e) {
+                    for (int r = 0; r < NF; ++r) {
+                        double u = 0;
+                        for (int i = 0; i < NE; ++i) u += (double) up[(size_t) r * NE + i] * x[(size_t) tok[e] * NE + i];
+                        const float c = std::max(cap * std::tanh((float) u / cap), 0.f);
+                        hid[r] = c * c;
+                    }
+                    const auto h = i8_values(hid);
+                    for (int r = 0; r < NE; ++r) {
+                        double o = 0;
+                        for (int i = 0; i < NF; ++i) o += (double) down[(size_t) r * NF + i] * h[i];
+                        worst = std::max(worst, std::fabs(o - out[(size_t) dst[e] * NE + r]));
+                        scale = std::max(scale, std::fabs(o));
+                    }
                 }
             }
-        }
-        std::printf("expert_rows types %d %d K=%d: max abs %.8g, relative to peak %.8g\n", shape.up, shape.down, NF, worst, worst / scale);
-        expect(worst < 2e-3 * scale, "expert_rows against the host");
-        // an entry alone: the bits it has in its group, at any place of a pass
-        bool alone = true;
-        for (const int e : {0, 2, 3, 11, 12, 20, 43, 44, 45, 76, 77, 84}) {
-            size_t gi = 0;
-            while (start[gi + 1] <= e) ++gi;
-            const std::vector<unsigned long long> p1{ptr[gi]};
-            const std::vector<int32_t> s1{0, 1}, t1{tok[e]};
-            ExpertRun r1 = run;
-            r1.ptr = dev(p1), r1.start = dev(s1), r1.n_groups = dev(one_n), r1.tok = dev(t1), r1.dst = dev(zero), r1.groups = r1.entries = 1;
-            expert_rows(r1, d_x, d_hid, d_one, nullptr);
-            cudaDeviceSynchronize();
-            alone = alone && std::memcmp(host(d_one, NE).data(), out.data() + (size_t) dst[e] * NE, NE * 4) == 0;
-            for (const void* q : {(const void*) r1.ptr, (const void*) r1.start, (const void*) r1.n_groups, (const void*) r1.tok,
-                                  (const void*) r1.dst})
+            std::printf("expert_rows types %d %d K=%d, %d entries: max abs %.8g, relative to peak %.8g\n", shape.up, shape.down, NF, entries, worst, worst / scale);
+            expect(worst < 2e-3 * scale, "expert_rows against the host");
+            // an entry alone: the bits it has in its group, at any place of a pass
+            bool alone = true;
+            for (const int e : {0, 2, 3, 11, 12, 20, 43, 44, 45, 76, 77, 84, 153, 154, 169, 170, 260, 261, 324, 325}) {
+                if (e >= entries) break;
+                size_t gi = 0;
+                while (start[gi + 1] <= e) ++gi;
+                const std::vector<unsigned long long> p1{ptr[gi]};
+                const std::vector<int32_t> s1{0, 1}, t1{tok[e]};
+                ExpertRun r1 = run;
+                r1.ptr = dev(p1), r1.start = dev(s1), r1.n_groups = dev(one_n), r1.tok = dev(t1), r1.dst = dev(zero), r1.groups = r1.entries = 1;
+                expert_rows(r1, d_x, d_hid, d_one, nullptr);
+                cudaDeviceSynchronize();
+                alone = alone && std::memcmp(host(d_one, NE).data(), out.data() + (size_t) dst[e] * NE, NE * 4) == 0;
+                for (const void* q : {(const void*) r1.ptr, (const void*) r1.start, (const void*) r1.n_groups, (const void*) r1.tok,
+                                      (const void*) r1.dst})
+                    cudaFree(const_cast<void*>(q));
+            }
+            expect(alone, "expert_rows: an entry alone has its bits in its group");
+            for (const void* q : {(const void*) run.ptr, (const void*) run.start, (const void*) run.n_groups, (const void*) run.tok,
+                                  (const void*) run.dst, (const void*) d_lat, (const void*) d_x.q, (const void*) d_x.s,
+                                  (const void*) d_hid.q, (const void*) d_hid.s, (const void*) d_out, (const void*) d_one})
                 cudaFree(const_cast<void*>(q));
+            for (const auto q : ptr) cudaFree((void*) q);
         }
-        expect(alone, "expert_rows: an entry alone has its bits in its group");
-        for (const void* q : {(const void*) run.ptr, (const void*) run.start, (const void*) run.n_groups, (const void*) run.tok,
-                              (const void*) run.dst, (const void*) d_lat, (const void*) d_x.q, (const void*) d_x.s,
-                              (const void*) d_hid.q, (const void*) d_hid.s, (const void*) d_out, (const void*) d_one})
-            cudaFree(const_cast<void*>(q));
-        for (const auto q : ptr) cudaFree((void*) q);
-    }
     if (!benchmarks) return;
     // a card's half of 512 experts: a window's row (10 experts) and a prompt chunk's rows (10 experts each, a few
     // experts taking most rows)

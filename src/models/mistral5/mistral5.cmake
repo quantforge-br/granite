@@ -1,5 +1,5 @@
 set(_m5 src/models/mistral5)
-add_library(mistral5_kernels STATIC ${_m5}/kernels/experts.cu ${_m5}/kernels/expert_plan.cu ${_m5}/kernels/mxfp_mmvq.cu
+add_library(mistral5_kernels STATIC ${_m5}/kernels/experts.cu ${_m5}/kernels/experts_chunk.cu ${_m5}/kernels/expert_plan.cu ${_m5}/kernels/mxfp_mmvq.cu
   ${_m5}/kernels/mx6_rows.cu ${_m5}/kernels/bf16_mmv.cu ${_m5}/kernels/ops.cu ${_m5}/kernels/gdp_window.cu
   ${_m5}/kernels/sdsa.cu ${_m5}/kernels/basinkv.cu ${_m5}/kernels/streams.cu ${_m5}/kernels/vision.cu)
 target_include_directories(mistral5_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
