@@ -119,6 +119,7 @@ struct Lane {
     uint32_t* words[2][2];
     unsigned shares[2]={};
     uint16_t* lb;     // the routed sums, normed
+    int32_t* lists;   // a window's candidates by span of the vocabulary (sample_part): the first card's hold every list of a row
     int *sel,*tokens,*pos;
     std::vector<SdsaCache> caches;
     BasinKV basin;        // --kv basinkv: the cache rows are its own, and `caches` name them
@@ -164,6 +165,9 @@ class Session final:public model::ModelSession {
     size_t history_cap=0;
     int hist_len=0,heads=0;
     int skipped=0;   // the last window's rows before those with logits
+    int row_lists=0,list_len=0;   // the lists a row has over both halves of the vocabulary; the entries of the last window's
+    int apart=0;                  // the last window's rows whose second half of the logits is on the second card alone
+    cudaEvent_t picked=nullptr;   // a window's picks are in host memory
     int64_t at=0;
     int now=0;                   // which of Lane::states and hist is the state at `at`
     int64_t held_at=-1;          // the position the other one is the state of; -1: no droppable row is pending
@@ -360,7 +364,9 @@ class Session final:public model::ModelSession {
         mark(l,kMlpDown);
     }
     // Up to two waves of rows, each a chunk: a card runs a block of one while the exchange of the other's crosses the link.
-    void forward(const int* ids,int total,int head,const float* image=nullptr) {
+    // With `lists`, how a window's rows are drawn, the head leaves each half's candidates (sample_part) in place of whole rows.
+    // A window with picks ends in decode_window: nothing waits for the cards here.
+    void forward(const int* ids,int total,int head,const float* image=nullptr,const bk::SamplerParams* lists=nullptr) {
         clock=clocks[total>kRows].on()?&clocks[total>kRows]:nullptr;
         waves=total>kChunk?2:1;
         const int cut=waves>1?(total/2+15)/16*16:total;
@@ -468,32 +474,70 @@ class Session final:public model::ModelSession {
             });
             pending={k,true,true};
         }
-        // the second card's half of the vocabulary lands in the first card's logits before the first card's stream ends
+        // the second card's half of the vocabulary lands in the first card's logits before the first card's stream ends, or its
+        // lists in the first card's
         const int64_t V=g.n_vocab,half=V/2;
+        const int own=bk::sampler_part_lists(int(V-half));   // the second card's lists, after the first's
+        list_len=lists?bk::sampler_part_entries(*lists,(int)V):0;
+        const size_t entry=(size_t)list_len*8;   // a list's bytes
         run([&](Lane& l){step(l,{l.c->readout,l.c->output_norm,nullptr,l.hnb,l.hni});},[&](Lane& l,int r0) {
             if(head) {
                 Act last;
                 last.b=l.hnb+(size_t)(n-head)*E;last.i=l.hni.from(n-head,E);
                 product(l.c->head,last,head,l.logits,l.st,l.c->index?half:V);
+                if(lists) {
+                    if(l.c->index) bk::sample_part(l.logits,half,head,int(V-half),(int)half,(int)V,*lists,l.lists,own,0,l.st);
+                    else bk::sample_part(l.logits,V,head,(int)half,0,(int)V,*lists,l.lists,row_lists,0,l.st);
+                }
                 if(l.c->index) {
-                    check(cudaMemcpy2DAsync(logits+half,V*4,l.logits,half*4,half*4,head,cudaMemcpyDefault,l.st));
+                    if(lists) check(cudaMemcpy2DAsync(a.lists+(size_t)(row_lists-own)*list_len*2,row_lists*entry,l.lists,own*entry,own*entry,head,
+                                                      cudaMemcpyDefault,l.st));
+                    else check(cudaMemcpy2DAsync(logits+half,V*4,l.logits,half*4,half*4,head,cudaMemcpyDefault,l.st));
                     check(cudaEventRecord(l.c->ready,l.st));
                 } else check(cudaStreamWaitEvent(l.st,lanes[1].c->ready));
             }
             mark(l,kHead);
-            if(const int f=std::max(first-r0,0);f<n&&!l.c->index) {   // the rows' keys and values into the drafter's rings, behind the head
-                draft->tap(draft->slots()-1,l.hnb+(size_t)f*E,l.hni.from(f,E),n-f,r0+f-first);
-                if(r0+n==total) draft->commit(at+first,total-first,{l.xa,l.xln,l.xba,l.proj});
-            }
+            if(const int f=std::max(first-r0,0);f<n&&!l.c->index&&!(window&&head)) feed(f,n-f,r0+f-first,r0+n==total?total-first:0,at+first);
         });
         heads=head;
+        apart=lists?head:0;
         at+=n;
         now^=window;
+        if(first<n) draft->note(at-n+first,n-first);
+        if(!(window&&head)) finished(n,total-from[waves-1]);
+    }
+    // The head's input of `n` rows from the forward's row `row` on as the drafter's last slot; with the forward's last of them,
+    // `total` rows' keys and values go into its rings, the first at `pos`.
+    void feed(int row,int n,int slot_row,int total,int64_t pos) {
+        draft->tap(draft->slots()-1,a.hnb+(size_t)row*E,a.hni.from(row,E),n,slot_row);
+        if(total) draft->commit(pos,total,{a.xa,a.xln,a.xba,a.proj});
+    }
+    // Waits for the cards after a forward of n rows, the last wave's `tail`.
+    void finished(int n,int tail) {
         each([&](Lane& l){check(cudaStreamSynchronize(l.st));});
         if(words.aborted()) throw std::runtime_error("an exchange between the cards timed out");
-        if(first<n) draft->note(at-n+first,n-first);
         if(clock) clock->collect(n,n,"granite mistral5",n>kRows?kChunkEvery:kDecodeEvery);
-        if(m.tp_check_) cards_agree(total-from[waves-1]);
+        if(m.tp_check_) cards_agree(tail);
+    }
+    // Whether a window's picks can come from the cards' lists (sampler.hpp, sample_part): a greedy request or a narrow list, with
+    // no bias and no penalty, whose caller reads no row of logits with the picks. `sp` is then what the lists are made by.
+    bool lists_ok(const model::DecodeRequest& r,bk::SamplerParams& sp) const {
+        if(biased||r.logits||(r.history&&r.history_len>0)) return false;
+        sp=r.sampling?*r.sampling:bk::SamplerParams{};
+        if(!r.sampling){sp.greedy=true;sp.temperature=0;}
+        sp.logit_bias=nullptr;
+        return bk::sampler_parts_ok(sp,g.n_vocab);
+    }
+    // The last window's logits whole, for a read of them by row.
+    void join_logits() {
+        if(!apart) return;
+        Lane& l=lanes[1];
+        const size_t V=g.n_vocab,half=V/2;
+        check(cudaSetDevice(l.c->id));
+        check(cudaMemcpy2DAsync(logits+half,V*4,l.logits,half*4,half*4,apart,cudaMemcpyDefault,l.st));
+        check(cudaStreamSynchronize(l.st));
+        check(cudaSetDevice(a.c->id));
+        apart=0;
     }
     // --diag-tp-check, both cards synced: what both run whole holds the same bits on each (the last forward's rows of
     // the streams and of the head's input, the cache rows it stored), and each card's DeltaProduct states are finite.
@@ -629,6 +673,9 @@ public:
                 l.caches.push_back(cache);
             }
             l.logits=(float*)c.alloc((size_t)kRows*(c.index?g.n_vocab/2:g.n_vocab)*4);
+            const int own=bk::sampler_part_lists(int(g.n_vocab-g.n_vocab/2));
+            row_lists=bk::sampler_part_lists(int(g.n_vocab/2))+own;
+            l.lists=(int32_t*)c.alloc((size_t)kRows*(c.index?own:row_lists)*bk::kSamplerNarrowMax*8);
         });
         logits=a.logits;
         m.image_lend_=a.work.bytes;
@@ -640,10 +687,12 @@ public:
         bias=floats(g.n_vocab);mask=floats(g.n_vocab);
         lp=floats(bk::row_logprobs_scratch_floats(kRows,g.n_vocab)+kRows*bk::kLogprobStride);
         picks=(int*)a.c->alloc(kRows*4);
+        check(cudaEventCreateWithFlags(&picked,cudaEventDisableTiming));
         if(core::diagnostics().profile)
             for(auto& c:clocks) if(!c.init({devices[0],devices[1]},kStageNames,kStageWaits,kStamps,err)) throw std::runtime_error(err);
     }
     ~Session() override {
+        if(picked) cudaEventDestroy(picked);
         for(auto& c:clocks) if(c.on()) c.report("granite mistral5");
         if(history_ram) {
             for(auto& l:lanes) if(!cudaSetDevice(l.c->id)) cudaStreamSynchronize(l.st);
@@ -783,7 +832,9 @@ public:
             // a window of drafts is dropped from the first draft the picks do not keep
             if(last&&(r.guess||r.ahead||(draft&&r.row_tokens&&n>1))) held_at=at;
             const int skip=std::clamp(r.forced-i,0,n-1);
-            forward(r.tokens+i,n,r.row_tokens?n-skip:last&&(r.next_token||r.logits)?1:0);
+            bk::SamplerParams by;
+            const int picks_of=r.row_tokens?n-skip:last&&(r.next_token||r.logits)?1:0;
+            forward(r.tokens+i,n,picks_of,nullptr,picks_of&&lists_ok(r,by)?&by:nullptr);
             if(!heads)continue;
             skipped=n-heads;
             sampling=r.sampling?*r.sampling:bk::SamplerParams{};
@@ -811,11 +862,16 @@ public:
                 if(bytes>history_cap){history=(int*)a.c->alloc(bytes);history_cap=bytes;}
                 check(cudaMemcpyAsync(history,r.history+(size_t)(i+skipped)*hist_len,bytes,cudaMemcpyHostToDevice,st));
             }
-            bk::sample_tokens(logits,heads,g.n_vocab,hist_len?history:nullptr,hist_len,sampling,picks,st);
+            if(apart) bk::sample_parts(a.lists,row_lists,heads,g.n_vocab,sampling,picks,st);
+            else bk::sample_tokens(logits,heads,g.n_vocab,hist_len?history:nullptr,hist_len,sampling,picks,st);
             if(r.row_tokens)check(cudaMemcpyAsync(r.row_tokens+i+skipped,picks,heads*4,cudaMemcpyDeviceToHost,st));
             if(last&&r.next_token)check(cudaMemcpyAsync(r.next_token,picks+heads-1,4,cudaMemcpyDeviceToHost,st));
             if(last&&r.logits)check(cudaMemcpyAsync(r.logits,logits+(heads-1)*g.n_vocab,g.n_vocab*4,cudaMemcpyDeviceToHost,st));
-            check(cudaStreamSynchronize(st));
+            check(cudaEventRecord(picked,st));
+            if(draft) feed(0,n,0,n,at-n);   // while the host reads the picks
+            check(cudaEventSynchronize(picked));
+            if(words.aborted()) throw std::runtime_error("an exchange between the cards timed out");
+            if(clock||m.tp_check_) finished(n,n);
         }
         return {};
     }catch(const std::exception& e){return {Status::Error,e.what()};}
@@ -827,6 +883,7 @@ public:
     Result resample_row(int row,const float* src,int32_t& token) override try {
         row-=skipped;
         if(row<0||row>=heads)return {Status::Error,"no logits for row"};
+        join_logits();
         auto sp=sampling;
         sp.counter+=row;
         sp.n_drawn=0;   // the row is drawn again, whatever its draft was
@@ -839,12 +896,14 @@ public:
     Result copy_logits(int row,float* out) override try {
         row-=skipped;
         if(row<0||row>=heads)return {Status::Error,"no logits for row"};
+        join_logits();
         check(cudaMemcpy(out,logits+row*g.n_vocab,g.n_vocab*4,cudaMemcpyDeviceToHost));
         return {};
     }catch(const std::exception& e){return {Status::Error,e.what()};}
     Result row_logprobs(int row,int n,const int* ids,int top,float* out) override try {
         row-=skipped;
         if(row<0||n<1||row+n>heads||top<0||top>bk::kLogprobMaxTop)return {Status::Error,"invalid logprob range"};
+        join_logits();
         check(cudaMemcpyAsync(picks,ids,n*4,cudaMemcpyHostToDevice,st));
         auto* dest=lp+bk::row_logprobs_scratch_floats(n,g.n_vocab);
         bk::row_logprobs(logits+row*g.n_vocab,n,g.n_vocab,picks,top,dest,lp,st);
