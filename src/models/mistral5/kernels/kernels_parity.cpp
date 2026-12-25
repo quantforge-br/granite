@@ -523,24 +523,6 @@ void test_gdp() {
         expect(host(f_ab, ab.size()) == host(p_ab, ab.size()), "gdp_conv_prep: decays and betas are bitwise");
         for (void* p : {(void*) f_conv, (void*) f_ab, (void*) f_in, (void*) p_conv, (void*) p_ab}) cudaFree(p);
     }
-    {   // a chunk's rows (a block a vector of 8 rows): the bits of gdp_conv then gdp_prep
-        const int RC = 600;
-        auto pj = rnd((size_t) RC * ld, -1, 1, 51);
-        auto ab2 = rnd((size_t) RC * ABW, -2, 2, 52);
-        float *d_pj = dev(pj), *f_ab = dev(ab2), *p_ab = dev(ab2);
-        float *f_conv = zeros<float>((size_t) RC * C), *p_conv = zeros<float>((size_t) RC * C), *f_in = zeros<float>((size_t) RC * C);
-        gdp_conv_prep(d_pj, ld, d_w, d_st0, RC, s, f_conv, f_in, f_ab, ABW, d_al, d_dt, nullptr);
-        gdp_conv(d_pj, ld, d_w, d_st0, RC, s, p_conv, nullptr, nullptr);
-        gdp_prep(p_conv, p_ab, ABW, d_al, d_dt, RC, s, nullptr);
-        expect(host(f_conv, (size_t) RC * C) == host(p_conv, (size_t) RC * C), "gdp_conv_prep of a chunk: conv and norms are bitwise");
-        expect(host(f_ab, ab2.size()) == host(p_ab, ab2.size()), "gdp_conv_prep of a chunk: decays and betas are bitwise");
-        const auto inc = host(f_in, (size_t) RC * C);
-        bool same = true;
-        for (int r = 0; r < RC; ++r)
-            for (int c = 0; c < C; ++c) same = same && inc[(size_t) r * C + c] == pj[(size_t) r * ld + c];
-        expect(same, "gdp_conv_prep of a chunk: the inputs' copy");
-        for (void* q : {(void*) d_pj, (void*) f_ab, (void*) p_ab, (void*) f_conv, (void*) p_conv, (void*) f_in}) cudaFree(q);
-    }
     {   // a window's one launch, a layer and two at once: the bits of the kernels one after another
         const size_t cells = S0.size(), past = st0.size(), of = (size_t) H * kGdpV;
         auto pj = rnd(2 * kRows * (size_t) ld, -1, 1, 61), ab2 = rnd(2 * kRows * (size_t) ABW, -2, 2, 62), S2 = rnd(2 * cells, -0.2f, 0.2f, 63);
@@ -628,6 +610,46 @@ void test_gdp() {
     const auto out = host(d_out, oref.size());
     expect(rel_err(out, oref, 1e-2) < 1e-3, "gdp_scan output");
     expect(rel_err(host(d_S, S.size()), S, 1e-2) < 1e-3, "gdp_scan state");
+    {   // a prompt chunk's kernels: the scan's values up to BF16's rounding, whole blocks before a call's end or a call's start alike
+        const int RC = 600, cells = H * kGdpV * kGdpK, past = 3 * C, width = H * kGdpV;
+        auto pj = rnd((size_t) RC * ld, -1, 1, 51), ab2 = rnd((size_t) RC * ABW, -2, 2, 52);
+        for (int h = 0; h < H; ++h) ab2[(size_t) 300 * ABW + h] = 1e4f;   // a row that forgets the state
+        float *d_pj = dev(pj), *d_ab2 = dev(ab2), *d_S2 = zeros<float>(cells), *d_S3 = zeros<float>(cells), *d_h = zeros<float>(past);
+        float *d_o2 = zeros<float>((size_t) RC * width), *r_ab = zeros<float>(ab2.size()), *r_conv = zeros<float>((size_t) RC * C), *r_o = zeros<float>((size_t) RC * width);
+        void* scratch = zeros<uint8_t>(gdp_prompt_bytes(RC, s));
+        const auto run = [&](int r0, int rows, const float* state, const float* hist) {
+            GdpPrompt x;
+            x.in = d_pj + (size_t) r0 * ld, x.ab = d_ab2 + (size_t) r0 * ABW, x.ld = ld, x.ld_ab = ABW;
+            x.conv = d_w, x.a_log = d_al, x.dt_bias = d_dt, x.hist = hist, x.state = state, x.state_out = d_S2, x.out = d_o2 + (size_t) r0 * width;
+            gdp_prompt(x, rows, s, scratch, nullptr);
+        };
+        const auto apart = [](const std::vector<float>& x, const std::vector<float>& y) {   // rms, relative
+            double d = 0, n = 0;
+            for (size_t i = 0; i < x.size(); ++i) d += ((double) x[i] - y[i]) * ((double) x[i] - y[i]), n += (double) y[i] * y[i];
+            return std::sqrt(d / n);
+        };
+        double worst = 0;
+        for (int rows : {1, 15, 16, 17, 100, RC}) {
+            float* d_S0 = dev(S0);
+            cudaMemcpy(r_ab, d_ab2, ab2.size() * 4, cudaMemcpyDeviceToDevice);
+            gdp_conv_prep(d_pj, ld, d_w, d_st0, rows, s, r_conv, nullptr, r_ab, ABW, d_al, d_dt, nullptr);
+            gdp_scan(r_conv, r_ab, ABW, d_S0, d_S3, rows, s, r_o, nullptr);
+            run(0, rows, d_S0, d_st0);
+            const double eo = apart(host(d_o2, (size_t) rows * width), host(r_o, (size_t) rows * width)), es = apart(host(d_S2, cells), host(d_S3, cells));
+            worst = std::max({worst, eo, es});
+            expect(eo < 4e-3 && es < 6e-3, "gdp_prompt: the scan's values");
+            cudaFree(d_S0);
+        }
+        std::printf("gdp_prompt: at most %.2e from gdp_scan (rms, relative)\n", worst);
+        const auto whole = host(d_o2, (size_t) RC * width), state = host(d_S2, cells);
+        float* d_S0 = dev(S0);
+        cudaMemcpy(d_h, d_st0, past * 4, cudaMemcpyDeviceToDevice);
+        run(0, 320, d_S0, d_h);
+        gdp_conv_commit(d_pj, ld, 0, d_h, 1, 320, s, nullptr);
+        run(320, RC - 320, d_S2, d_h);
+        expect(host(d_o2, (size_t) RC * width) == whole && host(d_S2, cells) == state, "gdp_prompt: two calls that split at a block have the bits of one");
+        for (void* q : {(void*) d_pj, (void*) d_ab2, (void*) d_S2, (void*) d_S3, (void*) d_h, (void*) d_o2, (void*) r_ab, (void*) r_conv, (void*) r_o, scratch, (void*) d_S0}) cudaFree(q);
+    }
     // row by row from the same state: the same bits
     float* d_S1 = dev(S0);
     float* d_o1 = zeros<float>(oref.size());

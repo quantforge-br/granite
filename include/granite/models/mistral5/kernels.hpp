@@ -207,6 +207,19 @@ void gdp_conv_prep(const float* proj, int64_t ld, const float* w, const float* s
 /// ab as gdp_prep leaves them.
 void gdp_scan(const float* conv, const float* ab, int64_t ld_ab, const float* state, float* state_out, int rows,
               const GdpShape& s, float* out, void* stream);
+/// The DeltaProduct of a prompt chunk's rows: gdp_conv_prep and gdp_scan, the recurrence in blocks of 16 rows on the tensor
+/// cores. The state stays in fp32; the products take BF16 vectors and the state rounded to BF16, so the values are gdp_scan's
+/// up to that rounding. `in` and `ab` as projected; the history is left as it is. `scratch`: gdp_prompt_bytes.
+struct GdpPrompt {
+    const float *in = nullptr, *ab = nullptr;
+    int64_t ld = 0, ld_ab = 0;
+    const float *conv = nullptr, *a_log = nullptr, *dt_bias = nullptr;
+    const float *hist = nullptr, *state = nullptr;
+    float* state_out = nullptr;   ///< it may be `state`
+    float* out = nullptr;         ///< [rows][heads][kGdpV]
+};
+void gdp_prompt(const GdpPrompt& a, int rows, const GdpShape& s, void* scratch, void* stream);
+size_t gdp_prompt_bytes(int rows, const GdpShape& s);
 /// The DeltaProduct of a window's rows (kRows at most) in one launch, the bits of gdp_conv_prep, gdp_scan and gdp_conv_commit
 /// one after another, from states and histories into others apart from them. `in` is the projection (its first conv_cols()
 /// columns), `ab` the decay and step inputs as projected. Several layers at once (`layers`, without outputs): each its own

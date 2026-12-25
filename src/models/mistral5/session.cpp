@@ -104,7 +104,8 @@ struct Lane {
     cudaStream_t st=nullptr;
     Experts ex;
     Work work;   // the forward's buffers: the experts' and the lane's rows, halves and scratch
-    float *streams,*xa,*upd,*routed,*ff,*proj,*conv,*ab,*go;
+    float *streams,*xa,*upd,*routed,*ff,*proj,*ab,*go;
+    void* blocks;   // gdp_prompt's
     uint16_t *xab,*xrb,*hnb;   // activations their producers leave as BF16
     I8Rows xai,hni;            // the same rows as int8
     Act xf,ffa,gna,xba;        // a product's activations, in the form its matrix takes
@@ -263,9 +264,11 @@ class Session final:public model::ModelSession {
             gdp_window(x,1,gs,l.st);
         } else {
             float *state=l.states[now]+w.state*state_floats, *history=l.hist[now]+w.state*hist_floats;
-            gdp_conv_prep(in,ld,d.conv,history,n,gs,l.conv,nullptr,l.ab,abw,d.a_log,d.dt_bias,l.st);
+            GdpPrompt x;
+            x.in=in;x.ab=l.ab;x.ld=ld;x.ld_ab=abw;x.conv=d.conv;x.a_log=d.a_log;x.dt_bias=d.dt_bias;
+            x.hist=history;x.state=x.state_out=state;x.out=l.go;
+            gdp_prompt(x,n,gs,l.blocks,l.st);
             gdp_conv_commit(in,ld,0,history,1,n,gs,l.st);
-            gdp_scan(l.conv,l.ab,abw,state,state,n,gs,l.go,l.st);
         }
         const Act go=l.gna.of(d.out);
         gdp_gate_norm(l.go,in+cc,ld,d.norm,g.rms_eps,n,gs,nullptr,go.b,go.i,l.st);
@@ -559,7 +562,7 @@ public:
             }
             l.turn(0);
             l.xa=l.rows(E);l.routed=l.rows(E);l.upd=(float*)l.work.take(kRows*E*4);
-            l.ff=l.rows(ffw);l.proj=l.rows(projw);l.conv=l.rows(gs.conv_cols());
+            l.ff=l.rows(ffw);l.proj=l.rows(projw);l.blocks=l.work.take(gdp_prompt_bytes(kChunk,gs));
             l.ab=l.rows(abw);l.go=l.rows(gs.out_cols());
             l.xab=l.halves(E);l.xrb=l.halves(E);l.hnb=l.halves(E);
             l.xai=i8(l.work,kChunk,E);l.hni=i8(l.work,kChunk,E);
