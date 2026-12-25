@@ -39,6 +39,9 @@ __host__ __device__ constexpr int e2m3_int(uint32_t c) {
 __device__ __forceinline__ void cp16(void* d, const void* s) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" ::"r"((uint32_t) __cvta_generic_to_shared(d)), "l"(s));
 }
+__device__ __forceinline__ void cp4(void* d, const void* s) {
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"((uint32_t) __cvta_generic_to_shared(d)), "l"(s));
+}
 __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::); }
 __device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group 0;\n" ::); }
 /// d = a b + c: 16 rows of 32 int8 against 8 columns of them.
@@ -48,12 +51,23 @@ __device__ __forceinline__ void mma_s8(int32_t (&d)[4], const uint32_t (&a)[4], 
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1), "r"(c[0]), "r"(c[1]), "r"(c[2]), "r"(c[3]));
 }
 
+// How the readers take a code: as (E[i] & M[p]) | B[p], where E, M and B are tables of eight bytes, which a permute reads four
+// at a time. p is the step of the format and the sign, i the mantissa, whose bits E puts where any step has them.
+constexpr uint64_t kE = 0x1F160D041B120900ull, kM = 0x1C0E07071C0E0707ull, kB = 0xC0E0F0F820100800ull;
+/// i | p << 4 of value v.
+__host__ __device__ constexpr uint32_t reader_code(int v) {
+    for (int p = 0; p < 8; ++p)
+        for (int i = 0; i < 8; ++i)
+            if (((((int) (kE >> (8 * i)) & (int) (kM >> (8 * p))) | (int) (kB >> (8 * p))) & 255) == (v & 255)) return (uint32_t) (i | p << 4);
+    return 0;
+}
+
 // ---- the readers' layout ------------------------------------------------------------------------------------------------
 // A tile is 16 rows, its blocks one after another. In a block, lane l = 4 g + t of a warp reads 12 words, as three
-// 16-byte pieces at 512 j + 16 l: words 3 k to 3 k + 2 hold group k's operands of the product, four of four codes, a byte's
-// bits each: values 4 t.. of rows g and g + 8, then values 16 + 4 t.. of them. The first word has the low four bits of the codes
-// of operands 0 and 1, the second those of 2 and 3, the third every operand o's bits 4 (at o) and 5 (at 4 + o). At 1536 comes a
-// float a row, the block's power of two, whose low bit k says that group k's codes count twice.
+// 16-byte pieces at 512 j + 16 l: words 3 k to 3 k + 2 hold group k's operands of the product, four of four codes, a code's i
+// and p a nibble each: values 4 t.. of rows g and g + 8, then values 16 + 4 t.. of them. The first word has the i of operands 0
+// and 1, the second those of 2 and 3, the third the p of 0 and 1, and the three words' fourth bits the p of 2 and 3. At 1536
+// comes a float a row, the block's power of two, whose low bit k says that group k's codes count twice.
 
 /// The code nearest to code c's value over 2^d.
 __device__ __forceinline__ uint32_t halved(uint32_t c, int d) {
@@ -76,18 +90,21 @@ __global__ void __launch_bounds__(512) order_kernel(const uint8_t* __restrict__ 
         };
         uint32_t w[12];
         for (int k = 0; k < 4; ++k) {
-            uint32_t p[4];
+            uint32_t e[4] = {}, p[4] = {};   // an operand's four i and four p, a nibble each
             for (int o = 0; o < 4; ++o) {
                 const int r = g + 8 * (o & 1);
                 const uint8_t* q = block(r) + 4 + 24 * k;
                 const uint64_t codes = reinterpret_cast<const uint32_t*>(q)[t] | (uint64_t) reinterpret_cast<const uint16_t*>(q + 16)[t] << 32;
                 const int d = max(top(r) - block(r)[k] - 1, 0);
-                p[o] = 0;   // a code a byte
-                for (int i = 0; i < 4; ++i) p[o] |= halved((uint32_t) (codes >> (24 * (o >> 1) + 6 * i)) & 63u, d) << (8 * i);
+                for (int i = 0; i < 4; ++i) {
+                    const uint32_t c = reader_code(e2m3_int(halved((uint32_t) (codes >> (24 * (o >> 1) + 6 * i)) & 63u, d)));
+                    e[o] |= (c & 7u) << (4 * i), p[o] |= (c >> 4) << (4 * i);
+                }
             }
-            constexpr uint32_t low = 0x0F0F0F0Fu, bit = 0x01010101u;
-            w[3 * k] = (p[0] & low) | (p[1] & low) << 4, w[3 * k + 1] = (p[2] & low) | (p[3] & low) << 4, w[3 * k + 2] = 0;
-            for (int o = 0; o < 4; ++o) w[3 * k + 2] |= ((p[o] >> 4) & bit) << o | ((p[o] >> 5) & bit) << (4 + o);
+            const uint32_t last = p[2] | p[3] << 16;
+            w[3 * k] = e[0] | e[1] << 16 | (last & 0x11111111u) << 3;
+            w[3 * k + 1] = e[2] | e[3] << 16 | (last & 0x22222222u) << 2;
+            w[3 * k + 2] = p[0] | p[1] << 16 | (last & 0x44444444u) << 1;
         }
         uint8_t* to = O + (size_t) b * kTile;
         for (int j = 0; j < 3; ++j)
@@ -103,23 +120,21 @@ __global__ void __launch_bounds__(512) order_kernel(const uint8_t* __restrict__ 
 
 // ---- the products -------------------------------------------------------------------------------------------------------
 
-/// Every byte's bit 7 over the whole byte (__byte_perm drops the selector's bit that asks for it).
-__device__ __forceinline__ uint32_t mask_of(uint32_t v) {
-    uint32_t m;
-    asm("prmt.b32 %0, %1, 0, 0xBA98;" : "=r"(m) : "r"(v));
-    return m;
+/// Four entries of a table of eight bytes: a nibble of `at` below 8 each.
+__device__ __forceinline__ uint32_t look(uint64_t table, uint32_t at) {
+    uint32_t v;
+    asm("prmt.b32 %0, %1, %2, %3;" : "=r"(v) : "r"((uint32_t) table), "r"((uint32_t) (table >> 32)), "r"(at));
+    return v;
 }
 /// Group k's operands from its three words, as int8; ra, rb: the scales of rows g and g + 8, whose bit k doubles a row's.
 __device__ __forceinline__ void operands(const uint32_t* w, int k, uint32_t ra, uint32_t rb, uint32_t (&a)[4]) {
+    const uint32_t low = 0x77777777u, m[3] = {w[0] & low, w[1] & low, w[2] & low};
+    const uint32_t last = ((w[0] >> 3) & 0x11111111u) | ((w[1] >> 2) & 0x22222222u) | ((w[2] >> 1) & 0x44444444u);
+    const uint32_t i[4] = {m[0], m[0] >> 16, m[1], m[1] >> 16}, p[4] = {m[2], m[2] >> 16, last, last >> 16};
 #pragma unroll
     for (int o = 0; o < 4; ++o) {
-        const uint32_t v = w[o >> 1];
-        const uint32_t q = (o & 1 ? v >> 4 : v) & 0x0F0F0F0Fu, high = mask_of(o & 1 ? v : v << 4);
-        const uint32_t wide = mask_of(w[2] << (7 - o)), minus = mask_of(w[2] << (3 - o));
-        // a magnitude of 0 to 15 is q itself, those above are 16 + 2 q up to q = 7 and 4 q after it: 2 q + max(16, 2 q)
-        const uint32_t twice = q + q, above = twice + (0x10101010u | (twice & high));
-        const uint32_t n = ((q & ~wide) | (above & wide)) << (((o & 1 ? rb : ra) >> k) & 1u);
-        a[o] = (n ^ minus) + (minus & 0x01010101u);   // no code is a negative zero, so that no byte carries
+        const uint32_t two = ((o & 1 ? rb : ra) >> k) & 1u;
+        a[o] = (((look(kE, i[o]) & look(kM, p[o])) | look(kB, p[o])) << two) & ~(two * 0x01010101u);
     }
 }
 __device__ __forceinline__ float scale_of(uint32_t r) { return __uint_as_float(r & ~15u); }
@@ -208,77 +223,96 @@ __global__ void __launch_bounds__(32 * W) few_kernel(const Product a) {
     }
 }
 
-/// Many columns: a block computes kRows rows by kCols columns, a warp 64 by 32 of them, 128 values a step. A step's weights
-/// are made int8 once for all the columns; the next step's codes and activations are on their way while one computes.
-constexpr int kRows128 = 128, kCols = 192, kManyThreads = 384;
+/// Many columns: a block computes kRows128 rows by 32 NT columns, a warp 64 by 8 NT of them, 128 values a step. A step's weights
+/// are made int8 once for all the columns; the next step's codes, activations and scales are on their way while one computes,
+/// each thread's from places that move a block of values a step.
+constexpr int kRows128 = 128, kManyThreads = 256;
+template <int NT>
 struct ManySmem {
     // what a warp reads at once lies together, a bank each: a tile's operands of a group, half a group of eight columns
     alignas(16) uint4 w[kRows128 / 16][4][32];
-    alignas(16) uint4 x[2][kCols / 8][2][8][4];
-    uint32_t r[kRows128];
+    alignas(16) uint4 x[2][4 * NT][2][8][4];
+    alignas(16) uint32_t r[2][kRows128];
+    alignas(16) float2 s[2][16 * NT];
 };
-__global__ void __launch_bounds__(kManyThreads) many_kernel(const Product a) {
-    constexpr int MT = 4, NT = 4, WN = kCols / (8 * NT), TR = kRows128 / 16;
+template <int NT>
+__global__ void __launch_bounds__(kManyThreads) many_kernel(const Product a, bool columns_first) {
+    constexpr int kCols = 32 * NT, TR = kRows128 / 16, MT = TR / 2;
+    constexpr int kTurns = kCols * 8 / kManyThreads, kApart = kManyThreads / 8;   // a thread's pieces of the activations, the columns between them
+    static_assert(kCols <= kManyThreads && kApart % 8 == 0);
     extern __shared__ __align__(16) char smem[];
-    ManySmem& S = *reinterpret_cast<ManySmem*>(smem);
+    auto& S = *reinterpret_cast<ManySmem<NT>*>(smem);
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3, nb = a.blocks;
-    const int tile0 = blockIdx.x * TR, col0 = blockIdx.y * kCols, wm = warp / WN * MT, wc = warp % WN * 8 * NT;
-    const bool active = col0 + wc < a.cols, reads = tid < TR * 32 && tile0 + warp < a.tiles;
+    const int tile0 = (columns_first ? blockIdx.y : blockIdx.x) * TR, col0 = (columns_first ? blockIdx.x : blockIdx.y) * kCols;
+    const int wm = warp / 4 * MT, wc = warp % 4 * 8 * NT;
+    const bool active = col0 + wc < a.cols;
+    const bool codes = tile0 + warp < a.tiles, rows = tid < 4 * TR && tile0 + (tid >> 2) < a.tiles, scales = tid < kCols && col0 + tid < a.cols;
+    const int turns = min(kTurns, (a.cols - col0 - (tid >> 3) + kApart - 1) / kApart);
+    const uint8_t* const tiles = a.w + (size_t) tile0 * nb * kTile;
+    const uint8_t* wp = tiles + (size_t) warp * nb * kTile + 16 * lane;
+    const uint8_t* rp = tiles + (size_t) (tid >> 2) * nb * kTile + 1536 + 16 * (tid & 3);
+    const uint32_t* xp = a.x.q + (size_t) (col0 + (tid >> 3)) * nb * 32 + 4 * (tid & 7);
+    const float* sp = a.x.s + (size_t) (col0 + tid) * nb;
+    const size_t apart = (size_t) kApart * nb * 32;
+    // its places in shared memory, a buffer's apart
+    constexpr int kX = sizeof S.x[0] / 16, kGroup = sizeof S.x[0][0] / 16;
+    uint4* const to = &S.x[0][tid >> 6][(tid >> 2) & 1][(tid >> 3) & 7][tid & 3];
+    const uint4* const from = &S.x[0][wc / 8][0][g][t];
     uint4 raw[3];
-    uint2 rr;
-    const auto fetch = [&](int b) {
-        if (reads) {
-            const uint8_t* p = a.w + ((size_t) (tile0 + warp) * nb + b) * kTile;
+    const auto fetch = [&](int buf) {
+        if (codes)
 #pragma unroll
-            for (int j = 0; j < 3; ++j) raw[j] = __ldg(reinterpret_cast<const uint4*>(p + 512 * j) + lane);
-            rr.x = __ldg(reinterpret_cast<const uint32_t*>(p + 1536) + g), rr.y = __ldg(reinterpret_cast<const uint32_t*>(p + 1536) + g + 8);
-        }
-        for (int i = tid; i < kCols * 8; i += kManyThreads) {
-            const int c = i >> 3;
-            if (col0 + c < a.cols) cp16(&S.x[b & 1][c >> 3][(i >> 2) & 1][c & 7][i & 3], a.x.q + ((size_t) (col0 + c) * nb + b) * 32 + 4 * (i & 7));
-        }
+            for (int j = 0; j < 3; ++j) raw[j] = __ldg(reinterpret_cast<const uint4*>(wp + 512 * j));
+        if (rows) cp16(&S.r[buf][4 * tid], rp);
+        if (scales) cp4(reinterpret_cast<float*>(S.s[buf]) + tid, sp);
+#pragma unroll
+        for (int j = 0; j < kTurns; ++j)
+            if (j < turns) cp16(to + buf * kX + j * (kApart / 8 * kGroup), xp + j * apart);
         cp_commit();
+        wp += kTile, rp += kTile, xp += 32, sp += 1;
     };
     int32_t zero[4] = {kBias, kBias, kBias, kBias};
     float acc[MT][NT][4] = {};
     fetch(0);
 #pragma unroll 1
     for (int b = 0; b < nb; ++b) {
-        float2 s[NT];
-#pragma unroll
-        for (int n = 0; n < NT; ++n) {
-            const int c = col0 + wc + 8 * n + 2 * t;
-            s[n].x = c < a.cols ? __ldg(a.x.s + (size_t) c * nb + b) : 0.f, s[n].y = c + 1 < a.cols ? __ldg(a.x.s + (size_t) (c + 1) * nb + b) : 0.f;
-        }
+        const int buf = b & 1;
         cp_wait();
         __syncthreads();   // the step before is done with the weights
-        if (reads) {
+        if (codes) {
             const uint32_t w[12] = {raw[0].x, raw[0].y, raw[0].z, raw[0].w, raw[1].x, raw[1].y, raw[1].z, raw[1].w, raw[2].x, raw[2].y, raw[2].z, raw[2].w};
+            const uint32_t ra = S.r[buf][warp * 16 + g], rb = S.r[buf][warp * 16 + 8 + g];
 #pragma unroll
             for (int k = 0; k < 4; ++k) {
                 uint32_t op[4];
-                operands(w + 3 * k, k, rr.x, rr.y, op);
+                operands(w + 3 * k, k, ra, rb, op);
                 S.w[warp][k][lane] = make_uint4(op[0], op[1], op[2], op[3]);
             }
-            if (t == 0) S.r[warp * 16 + g] = rr.x, S.r[warp * 16 + 8 + g] = rr.y;
         }
         __syncthreads();
-        if (b + 1 < nb) fetch(b + 1);
+        if (b + 1 < nb) fetch(buf ^ 1);
         if (!active) continue;
-        uint4 x[NT][2];
+        const uint4* const at = from + buf * kX;
+        float2 s[NT];
 #pragma unroll
-        for (int n = 0; n < NT; ++n) x[n][0] = S.x[b & 1][wc / 8 + n][0][g][t], x[n][1] = S.x[b & 1][wc / 8 + n][1][g][t];
+        for (int n = 0; n < NT; ++n) s[n] = S.s[buf][wc / 2 + 4 * n + t];
 #pragma unroll
         for (int m = 0; m < MT; ++m) {
             int32_t c[NT][4];
 #pragma unroll
-            for (int k = 0; k < 4; ++k) {
-                const uint4 v = S.w[wm + m][k][lane];
-                const uint32_t op[4] = {v.x, v.y, v.z, v.w};
+            for (int h = 0; h < 2; ++h) {   // half of the groups' values, read again for each tile: held, they would leave no registers
+                uint4 x[NT];
 #pragma unroll
-                for (int n = 0; n < NT; ++n) mma_s8(c[n], op, k & 1 ? x[n][k >> 1].z : x[n][k >> 1].x, k & 1 ? x[n][k >> 1].w : x[n][k >> 1].y, k ? c[n] : zero);
+                for (int n = 0; n < NT; ++n) x[n] = at[n * kGroup + h * (kGroup / 2)];
+#pragma unroll
+                for (int k = 2 * h; k < 2 * h + 2; ++k) {
+                    const uint4 v = S.w[wm + m][k][lane];
+                    const uint32_t op[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+                    for (int n = 0; n < NT; ++n) mma_s8(c[n], op, k & 1 ? x[n].z : x[n].x, k & 1 ? x[n].w : x[n].y, k ? c[n] : zero);
+                }
             }
-            const float wa = scale_of(S.r[16 * (wm + m) + g]), wb = scale_of(S.r[16 * (wm + m) + 8 + g]);
+            const float wa = scale_of(S.r[buf][16 * (wm + m) + g]), wb = scale_of(S.r[buf][16 * (wm + m) + 8 + g]);
 #pragma unroll
             for (int n = 0; n < NT; ++n)
 #pragma unroll
@@ -297,6 +331,17 @@ __global__ void __launch_bounds__(kManyThreads) many_kernel(const Product a) {
                 if (c < a.cols) put_row(a.y, c * a.ld + 16 * (tile0 + wm + m) + 8 * (i >> 1) + g, acc[m][n][i]);
             }
     }
+}
+// Many columns' launch. Its blocks are 192 columns wide, or 160 where the card runs those in fewer turns for their size; and a
+// matrix that the L2 does not hold is read by all the columns' blocks at once, a few of its tiles at a time.
+template <int NT>
+void launch_many(const Product& a, cudaStream_t st) {
+    constexpr auto kernel = many_kernel<NT>;
+    constexpr int bytes = sizeof(ManySmem<NT>);
+    const unsigned rows = (unsigned) (a.tiles + 7) / 8, cols = (unsigned) (a.cols + 32 * NT - 1) / (32 * NT);
+    const bool columns_first = (size_t) a.tiles * a.blocks * kTile > ((size_t) 6 << 20);
+    cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
+    kernel<<<columns_first ? dim3(cols, rows) : dim3(rows, cols), kManyThreads, bytes, st>>>(a, columns_first);
 }
 
 /// A row's groups of 128 values, a warp each: x rounded to int8 under the group's largest magnitude.
@@ -353,8 +398,9 @@ void mx6_mmvq(const void* w, const I8Rows& x, RowsOut y, int k, int n, int cols,
     if (cols <= 8) few.template operator()<1>();
     else if (cols <= 16) few.template operator()<2>();
     else {
-        cudaFuncSetAttribute(many_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(ManySmem));
-        many_kernel<<<dim3((a.tiles + 7) / 8, (cols + kCols - 1) / kCols), kManyThreads, sizeof(ManySmem), st>>>(a);
+        const auto turns = [&](int width) { return ((a.tiles + 7) / 8 * ((cols + width - 1) / width) + 81) / 82 * width; };
+        if (turns(160) < turns(192)) launch_many<5>(a, st);
+        else launch_many<6>(a, st);
     }
     check("mx6_mmvq");
 }
