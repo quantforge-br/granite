@@ -43,6 +43,17 @@ bin/granite --serve \
 
 The path requires two cards and one session; `--spec 0` is the default without a [drafter](#drafting).
 
+Two RTX 3090 at 270 W each, `basinkv` cache, `granite-bench`:
+
+| | tokens a second |
+| --- | ---: |
+| prompt of 500 tokens | 5,410 |
+| prompt of 4.1k tokens | 7,611 |
+| prompt of 16.4k tokens | 7,491 |
+| prompt of 65.6k tokens | 6,884 |
+| conversation, `--spec 0` | 195.8 (5.11 ms a token) |
+| conversation, `--spec 8` | 239.4 (8.23 ms a window) |
+
 ## KV in RAM
 
 `--kv basinkv` keeps the sparse layers' `fp8` rows of the first 65,536 positions (at most half the context) on each card
@@ -51,20 +62,21 @@ recurrent states stay on the cards. A call fetches the rows its indexer selected
 at a time, into 131,072 slots the eight layers share, and the attention reads them in the order it always does: the text
 is that of `--kv fp8`, bit for bit. The start stops when the history does not fit in RAM beside `--ram-reserve-mib`.
 
-Two RTX 3090 at 270 W, IQ3_XXS experts in tensor parallel, `--spec 8`. At 262,144 positions it leaves 700 MiB more free
-on each card than `fp8`; greedy replies after 19k, 89k and 213k tokens were the same text.
+Two RTX 3090 at 270 W, tensor parallel, `--spec 8`. `fp8` with the drafter starts at 245,760 positions and not at 262,144;
+`basinkv` starts at 262,144 with 926 MiB free on the tighter card, at 524,288 with 652 MiB and at 786,432 with 378 MiB. The
+greedy replies after 19k, 89k and 213k tokens were the same text.
 
-| | `fp8` | `basinkv` |
+| | `fp8`, 245,760 | `basinkv`, 262,144 |
 | --- | ---: | ---: |
-| prompt of 19k tokens | 3,172 tok/s | 3,158 tok/s |
-| prompt of 89k tokens | 3,030 tok/s | 3,008 tok/s |
-| prompt of 213k tokens | 2,766 tok/s | 2,656 tok/s |
-| 400 tokens after 213k | 146.9 tok/s | 144.6 tok/s |
-| prompt of 483k tokens | no room | 1,803 tok/s |
-| prompt of 920k tokens | no room | 1,268 tok/s |
+| prompt of 19k tokens | 7,416 tok/s | 7,389 tok/s |
+| prompt of 89k tokens | 6,637 tok/s | 6,628 tok/s |
+| prompt of 213k tokens | 5,527 tok/s | 5,237 tok/s |
+| the reply after 213k | 226.9 tok/s | 220.9 tok/s |
+| prompt of 483k tokens | no room | 2,902 tok/s |
 
-`--max-context 1048576` starts with 336 MiB free on the tighter card and 3,960 MiB pinned, without `--vision`. Sixteen codes
-spread over 483k and over 920k tokens of documents all came back.
+`--max-context 1048576` starts without a drafter and without `--vision`, with 488 MiB free on the tighter card and 3,960 MiB
+pinned.
+With IQ3_XXS experts, sixteen codes spread over 483k and over 920k tokens of documents all came back.
 
 ## Two cards
 
@@ -89,7 +101,7 @@ keeps more drafts everywhere but in short function calls ([the comparison](#two-
 ```sh
 python3 tools/convert/mistral5_dflash2.py NemoChonk-Nano-95B-A7B-DFlash2 drafter.granite
 bin/granite --serve --model model.granite --drafter drafter.granite \
-  --gpu 1,0 --expert-mode tp --kv fp8 --max-context 262144
+  --gpu 1,0 --expert-mode tp --kv basinkv --max-context 262144
 ```
 
 `mistral5_dflash2.py` reads the checkpoint's `config.json` and `model.safetensors` and writes a `dflash2` section of
@@ -127,8 +139,7 @@ pack's token embedding and output head.
 The drafter's layers run on the first card. A layer's MLP is two halves of its hidden rows, a card each: the second card reads
 the MLP's input from the first and sends back its part of the output. The head is the model's, half of the vocabulary on
 each card; the first card ranks and merges the rows' candidates. The selector's tables and its walk are the second
-card's. That split leaves both cards room for 262,144 positions with an fp8 cache: 22.9 and 23.2 GiB at the peak against
-22.4 and 22.5 GiB without the drafter.
+card's. That split loads the cards alike: 23,223 and 23,251 MiB at the peak with 262,144 `basinkv` positions.
 
 A window of drafts may be dropped from its first wrong draft. The session holds the recurrent state before such a
 window and keeps each DeltaProduct layer's prepared rows, so the rows it keeps are scanned again from the held state
@@ -136,31 +147,30 @@ instead of run through the model.
 
 ### Measured
 
-Two RTX 3090 at 270 W, IQ3_XXS experts, MXFP6 trunk, the release's drafter in MXFP6, fp8 cache, `--spec 8` against
-`--spec 0`, runs in ABBA order, greedy or seeded so both sides write the same tokens.
+Two RTX 3090 at 270 W, tlwu's drafter in MXFP6, `basinkv` cache, greedy; both sides write the same text.
 
 | | `--spec 0` | `--spec 8` | drafts kept |
 | --- | ---: | ---: | ---: |
-| `granite-bench` conversation | 159 tok/s | 305 tok/s | 70% |
-| `granite-bench` structured output | 155 tok/s | 665 tok/s | 100% |
-| `granite-bench` prose | 157 tok/s | 535 tok/s | 94% |
-| eight chat prompts, 600 tokens each, 262,144 context | 158.4 tok/s | 210.2 tok/s | 59% |
-| after 8k tokens of code | 153.6 tok/s | 170.4 tok/s | 54% |
-| after 32k tokens of code | 148.4 tok/s | 142.7 tok/s | 39% |
-| after 97k tokens of code | 144.8 tok/s | 147.8 tok/s | 47% |
-| after 228k tokens of code | 136.0 tok/s | 144.2 tok/s | 41% |
+| 120 public prompts, 524,288 positions | 190.4 tok/s | 268.5 tok/s | 54% |
+| 40 of them with the [residual edit](#residual-refusal-edit), 262,144 positions | 183.8 tok/s | 263.6 tok/s | 54% |
 
-On the chat prompts the first draft is kept 62.6% of the time and a window yields 2.2 tokens; the release states 68.2%
-and 2.57 tokens on its greedy prompts for the unquantized model. The drafter's pass takes 2.2 ms while its rings are short and 3.0 ms once they are
-full, beside a decode step of 6.3 to 7.4 ms: the attention over the rings 1.5 ms, the MLPs 1.0 ms and the head 0.6 ms.
-Where few drafts are kept, as after the 32k prompt, the pass costs more than its drafts save.
+How the gain falls with the context, measured with IQ3_XXS experts, an `fp8` cache and the release's drafter:
 
-`--spec 12` and `--spec 16` only gain on the structured fixture (853 and 1,036 tok/s) and lose 2% on the chat prompts.
-An MXFP8 drafter is no faster (566 against 573 tok/s over the three fixtures).
+| After | `--spec 0` | `--spec 8` | drafts kept |
+| --- | ---: | ---: | ---: |
+| 8k tokens of code | 153.6 tok/s | 170.4 tok/s | 54% |
+| 32k tokens of code | 148.4 tok/s | 142.7 tok/s | 39% |
+| 97k tokens of code | 144.8 tok/s | 147.8 tok/s | 47% |
+| 228k tokens of code | 136.0 tok/s | 144.2 tok/s | 41% |
+
+The release's drafter takes 2.2 ms a pass while its rings are short and 3.0 ms once they are full: the attention over the
+rings 1.5 ms, the MLPs 1.0 ms and the head 0.6 ms. Where few drafts are kept, as after the 32k prompt, the pass costs more
+than its drafts save. `--spec 12` and `--spec 16` only gained on structured output and lost 2% on chat prompts, and an MXFP8
+drafter is no faster.
 
 ### Two drafters
 
-Same pack and cards, `basinkv` cache, 524,288 positions, `--spec 8`. Sampled at temperature 1 and min_p 0.005 without a
+The same cards, IQ3_XXS experts, `basinkv` cache, 524,288 positions, `--spec 8`. Sampled at temperature 1 and min_p 0.005 without a
 seed, but for the greedy row. The intervals are 95%, resampling whole prompts.
 
 | Prompts | Release's | tlwu's | tokens a second |
@@ -211,13 +221,11 @@ quantized tensor or a shape the encoder does not run stops the start. The sideca
 `[IMG]` tokens expanded by the server into the engine's rows. Without `--vision`, image requests are refused.
 
 The encoder's weights wait in page-locked RAM (3.2 GiB). An encode works in the first card's forward buffers, which
-nothing reads between forwards: 1,199 MiB of them at 262,144 positions in `tp`, against the 874 MiB the largest picture
-(1540×1540, 3,080 rows) takes. Vision therefore leaves the experts' placement as it is, and `--expert-mode tp` with the
-drafter starts at 262,144 with the same 454 MiB free on the tighter card. A start with smaller buffers (a short context)
-takes the rest of an encode's memory beside them. A 432-row picture encodes in 0.34 s and the largest in 3.2 s. Two RTX
-3090 at 270 W, `tp`, `--spec 8`, greedy, ABBA against a start without `--vision`: decode 179.7 against 178.9, 174.8
-against 174.2 and 185.3 against 186.0 tok/s on three chat prompts, 157.9 against 158.5 tok/s after a 40,512-token prompt
-and its cold read 3,100 against 3,108 tok/s; the replies are the same tokens.
+nothing reads between forwards: 1,246 MiB of them at 262,144 positions in `tp`, against the 874 MiB the largest picture
+(1540×1540, 3,080 rows) takes. Vision therefore leaves the experts' placement as it is: a start at 262,144 with `fp8` and no
+drafter has 606 MiB free on the tighter card, 612 MiB without `--vision`. A start with smaller buffers (a short context)
+takes the rest of an encode's memory beside them. A 432-row picture encodes in 0.33 s and the largest in 3.3 s. A start with
+`--vision` reads text at the speed of one without it and writes the same tokens.
 
 ## Residual refusal edit
 
@@ -232,7 +240,7 @@ bin/granite --serve \
 
 The edit loader accepts the rank-3, width-3072 file format for mixers 8 to 35. It verifies finite values and orthonormal bases before allocating the edit. Strength zero leaves all edit pointers disabled, which is the force-zero control. Strength values are limited to `[0, 2]`. A pack that carries its own `residual_edit` section in this format applies it, and `--edit` is then refused.
 
-The projection's sums run in a fixed order, so a row holds the same bits in every run and in a window of any width: greedy replies repeat, and the drafter keeps the text of `--spec 0` with the edit on (12 of 12 turns, 156.8 against 213.4 tok/s).
+The projection's sums run in a fixed order, so a row holds the same bits in every run and in a window of any width: greedy replies repeat, and the drafter keeps the text of `--spec 0` with the edit on (40 of 40 replies).
 
 The external edit is intentional. It keeps the source pack reusable and makes rollback a profile or command-line change. Record the edit hash with the pack hash in the experiment provenance.
 
