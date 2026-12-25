@@ -347,6 +347,22 @@ void draft_conv_out(const DraftConv& c, const float* y, const float* y2, float* 
                     int rows, int width, void* stream);
 /// silu(gu[r][0..width)) * gu[r][width..2 width) as a product takes it, as draft_conv_in's.
 void draft_swiglu(const float* gu, uint16_t* half, const I8Rows& ints, int rows, int width, void* stream);
+/// The attention of a block's rows over the rings of keys and values, position p in cell p % cells. Row r, at position pos + r,
+/// reads the last `window` positions, from `floor` on, up to its own if causal, else up to the block's last. Both numbers are read
+/// on the card. The rows leave as a product takes them.
+constexpr int kDraftCells = 18432;                   ///< a ring's cells at most
+struct DraftAttn {
+    const float* q = nullptr;                        ///< [rows][heads][128]
+    const uint16_t *k = nullptr, *v = nullptr;       ///< FP16 [cells][kv_heads][128]
+    const int32_t *pos = nullptr, *floor = nullptr;
+    int rows = 0, heads = 0, kv_heads = 0;
+    int cells = 0, window = 0;                       ///< cells: a multiple of 64, the window and the block at least
+    bool causal = false;
+    uint16_t* half = nullptr;                        ///< BF16 [rows][heads * 128], or int8; either may be null
+    I8Rows ints = {};
+};
+size_t draft_attn_scratch_bytes(int rows, int heads, int kv_heads, int cells);
+void draft_attn(const DraftAttn& a, void* scratch, void* stream);
 
 // ---- [vision] the image encoder's glue (its products run on cuBLAS). Rows are patches in raster order of the patch grid.
 

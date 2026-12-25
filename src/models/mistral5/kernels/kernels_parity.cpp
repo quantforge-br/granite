@@ -6,13 +6,14 @@
 //      gdp_gate_norm
 //   3. the sparse MQA: kv_store (FP8, int8) and sdsa_attend over the stored rows; idx_prepare, idx_scores, idx_topk
 //   4. the vision glue: v_qkv_rope, v_softmax_bf16, v_unfold2, v_swiglu
-//      the drafter's steps: draft_conv_in, draft_conv_out, draft_swiglu
+//      the drafter's steps: draft_conv_in, draft_conv_out, draft_swiglu, draft_attn
 //   5. the MXFP8 and BF16 products against the host, and MXFP6 rows against int8 activations against the host's exact sums:
 //      a column alone against the same column among others and a row range against the whole matrix (bitwise), the output
 //      stride
 //   6. the routed experts: their plan (moe_plan) of a window and of a chunk against the host; expert_rows against the
 //      rows ggml dequantizes, in every format, an entry alone against the same entry in its group (bitwise)
 #include "granite/models/mistral5/kernels.hpp"
+#include "granite/kernels/f16_bits.hpp"
 #include "granite/kernels/pair_sum.hpp"
 #include "granite/kernels/row_norm.hpp"
 
@@ -1251,6 +1252,76 @@ void test_vision() {
 }
 
 // ---- the drafter's steps between its products ------------------------------------------------------------------------
+void test_draft_attn() {
+    const int H = 16, KV = 2, D = 128;
+    struct Case {
+        int rows, cells, window, pos, floor;
+        bool causal;
+    };
+    // a context that does not fill the window, one that does, rings that have come round, a floor inside the window, a long ring
+    for (const Case c : {Case{8, 2176, 2048, 5, 0, true}, {8, 2176, 2048, 2100, 0, true}, {8, 2176, 2048, 70001, 0, true}, {8, 2176, 2048, 6000, 5990, true},
+                         {1, 2176, 2048, 1, 0, true}, {16, 2176, 2048, 9000, 0, false}, {5, 128, 100, 777, 700, false}, {16, 16512, 16384, 40000, 0, true}}) {
+        const auto q = rnd((size_t) c.rows * H * D, -1.5f, 1.5f, 90), kf = rnd((size_t) c.cells * KV * D, -1.5f, 1.5f, 91),
+                   vf = rnd((size_t) c.cells * KV * D, -3, 3, 92);
+        const auto halves = [](const std::vector<float>& x) {
+            std::vector<uint16_t> h(x.size());
+            std::transform(x.begin(), x.end(), h.begin(), granite::kernels::f16_from_f32);
+            return h;
+        };
+        const auto k = halves(kf), v = halves(vf);
+        std::vector<double> ref((size_t) c.rows * H * D);
+        const int last = c.pos + c.rows - 1;
+        for (int row = 0; row < c.rows; ++row) {
+            const int from = std::max({0, c.floor, c.pos + row - c.window + 1}), to = c.causal ? c.pos + row : last;
+            for (int h = 0; h < H; ++h) {
+                std::vector<double> s(to - from + 1);
+                double most = -1e30, sum = 0;
+                double* const o = &ref[((size_t) row * H + h) * D];
+                const auto at = [&](int p) { return ((size_t) (p % c.cells) * KV + h / (H / KV)) * D; };
+                for (int p = from; p <= to; ++p) {
+                    double t = 0;
+                    for (int d = 0; d < D; ++d) t += (double) q[((size_t) row * H + h) * D + d] * granite::kernels::f32_from_f16(k[at(p) + d]);
+                    most = std::max(most, s[p - from] = t / std::sqrt((double) D));
+                }
+                for (int p = from; p <= to; ++p) {
+                    const double w = std::exp(s[p - from] - most);
+                    sum += w;
+                    for (int d = 0; d < D; ++d) o[d] += w * granite::kernels::f32_from_f16(v[at(p) + d]);
+                }
+                for (int d = 0; d < D; ++d) o[d] /= sum;
+            }
+        }
+        DraftAttn a;
+        a.q = dev(q);
+        a.k = dev(k);
+        a.v = dev(v);
+        a.pos = dev(std::vector<int32_t>{c.pos});
+        a.floor = dev(std::vector<int32_t>{c.floor});
+        a.rows = c.rows, a.heads = H, a.kv_heads = KV, a.cells = c.cells, a.window = c.window, a.causal = c.causal;
+        a.half = zeros<uint16_t>(ref.size());
+        a.ints = i8_room(c.rows, H * D);
+        void* const scratch = zeros<uint8_t>(draft_attn_scratch_bytes(c.rows, H, KV, c.cells));
+        draft_attn(a, scratch, nullptr);
+        const auto got = host(a.half, ref.size());
+        const auto w = host(a.ints.q, ref.size() / 4);
+        const auto sc = host(a.ints.s, ref.size() / 128);
+        double worst = 0, peak = 0, steps = 0;
+        for (size_t i = 0; i < ref.size(); ++i) {
+            const int l = i % 128 / 4;
+            const uint32_t word = w[i / 128 * 32 + (l & 16) + 4 * (l & 3) + 2 * ((l >> 3) & 1) + ((l >> 2) & 1)];
+            worst = std::max(worst, std::fabs(bf16(got[i]) - ref[i])), peak = std::max(peak, std::fabs(ref[i]));
+            steps = std::max(steps, std::fabs((int8_t) (word >> (8 * (i % 4))) - ref[i] / sc[i / 128]));
+        }
+        std::printf("draft_attn %2d rows, %5d cells, position %5d: BF16 %.2g of the peak, int8 %.2f steps\n", c.rows, c.cells, c.pos, worst / peak, steps);
+        expect(worst < 5e-3 * peak && steps < 0.6, "draft_attn against the host");
+        if (c.rows == 8 && c.pos > 10000)
+            std::printf("bench draft_attn 8 rows x 16 heads over 2,048 positions: %.1f us\n", time_us([&] { draft_attn(a, scratch, nullptr); }, 200));
+        for (const void* x : {(const void*) a.q, (const void*) a.k, (const void*) a.v, (const void*) a.pos, (const void*) a.floor, (const void*) a.half,
+                              (const void*) a.ints.q, (const void*) a.ints.s, (const void*) scratch})
+            cudaFree(const_cast<void*>(x));
+    }
+}
+
 void test_draft() {
     const int T = 8, W = 3072, G = 16, C = 2 * 4 * (W / G);
     const double eps = 1e-6;
@@ -1982,6 +2053,7 @@ int main(int argc, char** argv) {
         test_topk_split();
         test_vision();
         test_draft();
+        test_draft_attn();
         test_products(768);
         test_products(2048);
         test_products(3072);

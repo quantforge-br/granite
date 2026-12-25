@@ -1,11 +1,10 @@
 // src/models/mistral5/dflash2.cpp - NemoChonk Nano's DFlash 2 drafter (see dflash2.hpp). The projections run on the
-// model's own products over BF16 rows; attn_qk_prepare rotates the heads and writes the rings, gqa_window_attn reads
+// model's own products over BF16 rows; attn_qk_prepare rotates the heads and writes the rings, draft_attn reads
 // them; row_logprobs and candidate_path are the shared kernels.
 #include "models/mistral5/dflash2.hpp"
 
 #include "granite/kernels/dense_ops.hpp"
 #include "granite/kernels/elementwise.hpp"
-#include "granite/kernels/gqa_attn.hpp"
 #include "granite/kernels/logprobs.hpp"
 #include "granite/kernels/row_norm.hpp"
 
@@ -89,7 +88,7 @@ bool load_drafter(Mistral5Model& m, const std::string& path, core::LoadPlan& rea
               d.top_k >= 1 && d.mask_id >= 0 && d.mask_id < V && d.eps > 0 && d.theta > 0 && !d.targets.empty() &&
               d.targets.size() <= 8 && d.targets.front() >= 0 && d.targets.back() == mixers - 1;
     for (size_t k = 1; ok && k < d.targets.size(); ++k) ok = d.targets[k] > d.targets[k - 1];
-    for (int l = 0; ok && l < d.layers; ++l) ok = d.windows[(size_t) l] >= 1 && d.windows[(size_t) l] <= (1 << 20);
+    for (int l = 0; ok && l < d.layers; ++l) ok = d.windows[(size_t) l] >= 1 && d.windows[(size_t) l] + d.block <= kDraftCells;
     if (!ok) {
         err = path + ": a drafter this engine does not run";
         return false;
@@ -169,18 +168,16 @@ Drafter::Drafter(Mistral5Model& m, cudaStream_t s0, cudaStream_t s1)
     const size_t taps = (size_t) kChunk * S_ * E_, wide = (size_t) std::max({E_, Q_, F_});
     taps_ = Act(static_cast<uint16_t*>(c.alloc(w_.fc.six ? taps + taps / 32 : taps * 2)), kChunk, S_ * E_).of(w_.fc);
     pos_ = ints((size_t) kChunk * 3);
-    meta_ = ints(4 * B);
+    meta_ = ints(4 * B + (size_t) d_.layers);
     resid_ = floats(c, B * E_);
     x_ = floats(c, B * E_);
     dyn_ = floats(c, B * C_);
     qkv_ = floats(c, B * (Q_ + 2 * KV_));
     q_ = floats(c, B * Q_);
-    attn_ = floats(c, B * Q_);
-    check(cudaMemset(attn_, 0, B * Q_ * 4));   // the last layer leaves the rows past the drafts as they are
     y_ = floats(c, B * E_);
     y_peer_ = floats(c, B * E_);
     gu_ = floats(c, B * 2 * F_);
-    att_scr_ = floats(c, bk::gqa_decode_scratch_floats(cap_max, d_.block, d_.n_head, kDraftHeadDim));
+    att_scr_ = c.alloc(draft_attn_scratch_bytes(d_.block, d_.n_head, d_.n_kv, (int) cap_max));
     xb_ = halves(c, B * wide);
     in_ = Act(xb_, (int64_t) B, (int) wide);
     hb_ = halves(c, B * E_);
@@ -192,9 +189,10 @@ Drafter::Drafter(Mistral5Model& m, cudaStream_t s0, cudaStream_t s1)
     q_p_ = floats(c, D * (size_t) top_);
     check(cudaMemset(picks_, 0, B * 4));
     check(cudaEventCreateWithFlags(&sent_, cudaEventDisableTiming));
-    // pinned: the block's tokens and positions, the drafts and their chances, a forward's positions
-    check(cudaMallocHost(reinterpret_cast<void**>(&meta_h_), (6 * B + 3 * (size_t) kChunk) * 4));
-    ids_h_ = meta_h_ + 4 * B;
+    // pinned: the block's tokens, positions and floors, the drafts and their chances, a forward's positions
+    const size_t meta = 4 * B + (size_t) d_.layers;
+    check(cudaMallocHost(reinterpret_cast<void**>(&meta_h_), (meta + 2 * B + 3 * (size_t) kChunk) * 4));
+    ids_h_ = meta_h_ + meta;
     conf_h_ = reinterpret_cast<float*>(ids_h_ + B);
     pos_h_ = ids_h_ + 2 * B;
     const OnCard on(c1.id, c.id);
@@ -291,7 +289,7 @@ void Drafter::forget(int64_t pos) {
 }
 
 // Layer l's attention half over the block: x_ and xb_ hold the rows normed for it; it leaves them normed for the MLP half.
-void Drafter::attention(int l, int64_t pos) {
+void Drafter::attention(int l) {
     const DraftLayer& L = w_.layers[(size_t) l];
     const int B = rows_;
     bf16_mmv(L.attn_conv.w, xb_, dyn_, E_, C_, B, s0_);
@@ -299,18 +297,24 @@ void Drafter::attention(int l, int64_t pos) {
     draft_conv_in({L.attn_base, dyn_, C_, d_.conv_group}, x_, in.b, in.i, B, E_, s0_);
     product(L.qkv, in, B, qkv_, s0_);
     bk::attn_qk_prepare(qkv_, qkv_ + Q_, qkv_ + Q_ + KV_, L.q_norm, L.k_norm, d_.eps, rope_of(d_, l), meta_ + B, B, d_.n_head,
-                        d_.n_kv, q_, ring(l, 0), ring(l, 1), pos, s0_, kDraftHeadDim, false, cap_[(size_t) l], nullptr, {}, {},
+                        d_.n_kv, q_, ring(l, 0), ring(l, 1), 0, s0_, kDraftHeadDim, false, cap_[(size_t) l], meta_ + B, {}, {},
                         (int64_t) Q_ + 2 * KV_);
-    // a row reads its window back, stopped at the first position the ring holds
-    const int64_t floor = floor_of(l);
-    const int64_t window = floor == 0 ? d_.windows[(size_t) l] : std::min<int64_t>(d_.windows[(size_t) l], pos - floor + 1);
-    const int64_t first = std::max<int64_t>(0, pos - window + 1);
-    // the last layer's rows past the drafts feed nothing: a row's convolutions read the rows before it
-    const int rows = l + 1 < d_.layers ? B : n_ + 1;
-    bk::gqa_window_attn(q_, ring(l, 0), ring(l, 1), d_.n_head, d_.n_kv, kDraftHeadDim, pos, rows, pos + B, window,
-                        cap_[(size_t) l], att_scr_, pos + B - first, attn_, s0_, false, {}, d_.causal);
-    const Act heads = room(in_, Q_);
-    round_rows(L.out, attn_, heads, B, s0_);
+    const Act heads = room(in_, Q_).of(L.out);
+    DraftAttn a;   // a row reads its window back, stopped at the first position the ring holds
+    a.q = q_;
+    a.k = ring(l, 0);
+    a.v = ring(l, 1);
+    a.pos = meta_ + B;
+    a.floor = meta_ + 4 * B + l;
+    a.rows = B;
+    a.heads = d_.n_head;
+    a.kv_heads = d_.n_kv;
+    a.cells = (int) cap_[(size_t) l];
+    a.window = d_.windows[(size_t) l];
+    a.causal = d_.causal;
+    a.half = heads.b;
+    a.ints = heads.i;
+    draft_attn(a, att_scr_, s0_);
     product(L.out, heads, B, y_, s0_);
     draft_conv_out({L.attn_base + (size_t) kDraftTaps * E_, dyn_ + C_ / 2, C_, d_.conv_group}, y_, nullptr, resid_, L.ffn_norm, d_.eps, x_, xb_, B, E_, s0_);
 }
@@ -415,13 +419,15 @@ Result Drafter::begin(int32_t anchor, int64_t pos, int n) try {
     // the block reads the context before it: the rings must hold the position before the anchor's
     if (n < 1 || pos < 1 || pos > hi_ || pos - 1 < lo_ || pos + B > INT32_MAX || anchor < 0 || anchor >= V_) return {};
     peak_ = std::max(peak_, pos + B);   // the block's own keys and values take the cells from its anchor on
-    for (int l = 0; l < d_.layers; ++l)
+    for (int l = 0; l < d_.layers; ++l) {
         if (floor_of(l) >= pos) return {};
+        meta_h_[4 * B + l] = (int32_t) floor_of(l);
+    }
     for (int t = 0; t < B; ++t) {
         meta_h_[t] = t ? d_.mask_id : anchor;
         meta_h_[B + 3 * t] = meta_h_[B + 3 * t + 1] = meta_h_[B + 3 * t + 2] = (int32_t) (pos + t);
     }
-    check(cudaMemcpyAsync(meta_, meta_h_, (size_t) (4 * B) * 4, cudaMemcpyHostToDevice, s0_));
+    check(cudaMemcpyAsync(meta_, meta_h_, (size_t) (4 * B + d_.layers) * 4, cudaMemcpyHostToDevice, s0_));
     {
         const OnCard on(m_.cards[1].id, m_.cards[0].id);
         check(cudaMemcpyAsync(anchor1_, meta_h_, 4, cudaMemcpyHostToDevice, s1_));
@@ -429,7 +435,7 @@ Result Drafter::begin(int32_t anchor, int64_t pos, int n) try {
     embed_rows(m_.cards[0].embd, meta_, B, E_, resid_, s0_);
     draft_conv_out({}, nullptr, nullptr, resid_, w_.layers[0].attn_norm, d_.eps, x_, xb_, B, E_, s0_);
     for (int l = 0; l < d_.layers; ++l) {
-        attention(l, pos);
+        attention(l);
         mlp(l);
     }
     head();

@@ -99,7 +99,7 @@ public:
 private:
     /// w's product of BF16 rows, through the card's `room` where w takes int8.
     static void mx(const Mx& w, uint16_t* x, const Act& room, int rows, float* y, cudaStream_t s, int64_t ld = 0);
-    void attention(int l, int64_t pos);
+    void attention(int l);
     void mlp(int l);
     void head();
     int64_t floor_of(int l) const;
@@ -121,9 +121,10 @@ private:
     Act taps_;                        ///< [rows][slots * n_embd], as fc's products read them
     int32_t* pos_ = nullptr;
     // the block
-    int32_t* meta_ = nullptr;         ///< the block's tokens [block], then its rows' positions [block][3]
-    float *resid_ = nullptr, *x_ = nullptr, *dyn_ = nullptr, *qkv_ = nullptr, *q_ = nullptr, *attn_ = nullptr;
-    float *y_ = nullptr, *y_peer_ = nullptr, *gu_ = nullptr, *att_scr_ = nullptr;
+    int32_t* meta_ = nullptr;         ///< the block's tokens [block], its rows' positions [block][3], the first one each layer's ring holds
+    float *resid_ = nullptr, *x_ = nullptr, *dyn_ = nullptr, *qkv_ = nullptr, *q_ = nullptr;
+    float *y_ = nullptr, *y_peer_ = nullptr, *gu_ = nullptr;
+    void* att_scr_ = nullptr;
     uint16_t *xb_ = nullptr, *hb_ = nullptr;
     Act in_;                          ///< a product's activations: the block's rows in xb_'s memory
     // the second card's part of an MLP and of the head
