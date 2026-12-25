@@ -23,6 +23,7 @@
 #include "granite/core/checkpoint_regions.hpp"
 #include "granite/core/conversation_cache.hpp"
 #include "granite/core/diag.hpp"
+#include "granite/core/graph.hpp"
 #include "granite/core/stage_clock.hpp"
 #include "granite/kernels/logprobs.hpp"
 #include "granite/kernels/pair_sum.hpp"
@@ -30,11 +31,15 @@
 #include "granite/kernels/row_norm.hpp"
 #include "granite/kernels/sampler.hpp"
 #include "granite/log.hpp"
+#include "granite/model/batch_window.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <numeric>
+#include <set>
 
 namespace granite::models::mistral5 {
 namespace bk = granite::kernels;
@@ -185,9 +190,52 @@ class Session final:public model::ModelSession {
     bool beside=false;                // its routed experts and its small products run beside the forward, on Card::routed
     int abw=0;                        // a card's decays and betas a row
     int waves=1;                      // the forward's
+    bool even=false;                  // a window's exchanges of each kind are even in number, so that it starts from the same words
+    // The kernels of a window by its shape (rows, rows with logits, `now`, keys), a graph a card: some 6 MiB of each card's
+    // memory, which the driver keeps for the next ones. `direct`: the shapes seen.
+    using Shape=std::vector<uint64_t>;
+    model::GraphLru<std::array<core::CapturedGraph,2>> graphs{0};
+    std::set<Shape> direct;
+    bool room=true;                   // for more graphs
+    double once=0;                    // ms of the last decode_window that went into graphs
     // Each card in turn, its device current; the first card's is current after.
     template<class Fn> void each(Fn&& f) {
         for(int i:{1,0}){check(cudaSetDevice(lanes[i].c->id));f(lanes[i]);}
+    }
+    // Launches `body`, a window's work, by replaying its shape's graphs: a kernel starts sooner after the one it waits for than
+    // on a stream. A shape's first window runs direct and its second is captured.
+    template<class Fn> void replay(const Shape& shape,Fn&& body) {
+        std::array<core::CapturedGraph,2>* of=graphs.find(shape);
+        if(!of&&room&&!direct.insert(shape).second) {
+            const auto from=std::chrono::steady_clock::now();
+            of=capture(shape,body);
+            once+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-from).count();
+        }
+        if(!of) return body();
+        std::string err;
+        each([&](Lane& l){if(!(*of)[l.c->index].launch(l.st,err)) throw std::runtime_error("a window's graph: "+err);});
+    }
+    // Both cards' graphs of `body` at once; none, and none after them, when the driver has no memory for them.
+    template<class Fn> std::array<core::CapturedGraph,2>* capture(const Shape& shape,Fn&& body) {
+        std::array<core::CapturedGraph,2> made;
+        std::string err;
+        const auto on=[&](bool ok){if(!ok) throw std::runtime_error("a window's graph: "+err);};
+        each([&](Lane& l){on(made[l.c->index].begin(l.st,err));});
+        try {
+            body();
+        } catch(...) {
+            each([&](Lane& l) {
+                cudaGraph_t dropped=nullptr;
+                cudaStreamEndCapture(l.st,&dropped);
+                if(dropped) cudaGraphDestroy(dropped);
+            });
+            throw;
+        }
+        each([&](Lane& l){on(made[l.c->index].close(l.st,err));});
+        each([&](Lane& l){room=room&&made[l.c->index].build(err);});
+        if(room) return &graphs.insert(shape,std::move(made));
+        log::warn("granite mistral5","%s: windows of new shapes run without graphs",err.c_str());
+        return nullptr;
     }
     void mark(Lane& l,int stage){if(clock)clock->stamp(l.c->index,stage,l.st);}
     // w's product of x's rows, rounded in the lane's scratch.
@@ -259,7 +307,7 @@ class Session final:public model::ModelSession {
             bf16_mmv(own.w,own.x,own.y,E,own.rows,n,l.st);
             const Bf16Part parts[kBf16Parts]={router,down};
             bf16_mmv_parts(parts,E,n,routed);
-            check(cudaEventRecord(l.c->route_read,routed));
+            if(!window) check(cudaEventRecord(l.c->route_read,routed));
         }
         mark(l,kRouter);
     }
@@ -314,6 +362,13 @@ class Session final:public model::ModelSession {
             basin_gather(l.basin,layer,l.sel+(size_t)r*g.top_k,m,at,l.st);
             sdsa_attend_rows(l.proj+(size_t)r*ld,ld,l.pos+r,at,m,nh,g.top_k,1.f/16,c,l.att+(size_t)r*nh*g.head_dim,l.st);
         }
+    }
+    // The keys a window's kernels are launched for, `end` of them there: twice as many at each step, so that few shapes of window
+    // come up, and more than the resident ones only when some of them are not. A row reads its own.
+    int window_keys(int64_t end) const {
+        const BasinKV& b=a.basin;
+        const int64_t most=b.host&&!b.paged(end)?b.hot:m.ctx_;
+        return (int)std::min<int64_t>(most,std::bit_ceil((uint64_t)std::max<int64_t>(end,g.top_k)));
     }
     int64_t score_floats() const { return kChunk*((std::min<int64_t>(m.ctx_,kScoreKeys)+15)/16*16); }
     void sdsa(Lane& l,const SdsaWeights& w,int layer,int n,int keys) {
@@ -442,65 +497,74 @@ class Session final:public model::ModelSession {
             if(port&&!window) check(cudaEventRecord(l.c->taken[l.wave],l.st));
             mark(l,kStep);
         };
-        for(int k=0;k<(int)g.blocks.size();++k) {
-            const Block& b=g.blocks[k];
-            if(b.kind==Kind::Mlp) {
+        const auto readout=[&](Lane& l){step(l,{l.c->readout,l.c->output_norm,nullptr,l.hnb,l.hni});};
+        const int keys=window?window_keys(at+n):0;
+        const auto blocks=[&] {
+            for(int k=0;k<(int)g.blocks.size();++k) {
+                const Block& b=g.blocks[k];
+                if(b.kind==Kind::Mlp) {
+                    run([&](Lane& l) {
+                        const auto& w=l.c->blocks[k];
+                        const Act in=l.xf.of(w.up);
+                        step(l,{w.ffn.read,w.ffn_norm,nullptr,in.b,in.i});
+                    },[&](Lane& l,int) {
+                        const auto& w=l.c->blocks[k];
+                        mlp(l,w.up,w.down,n);
+                        if(!window) exchange(l,n);
+                    });
+                    pending={k,true,false};
+                    continue;
+                }
+                const int mixer_at=mixer++;
                 run([&](Lane& l) {
                     const auto& w=l.c->blocks[k];
-                    const Act in=l.xf.of(w.up);
+                    // the sparse attention's indexer also normalizes the read itself
+                    const StreamRead mixer{w.attn.read,w.attn_norm,b.kind==Kind::Gdp?nullptr:l.xa,l.xab,l.xai};
+                    if(b.moe>=0&&beside&&!window) check(cudaStreamWaitEvent(l.st,l.c->route_read));   // the other wave's rows
+                    if(b.moe>=0) step(l,{w.moe.read,w.moe.norm,nullptr,l.xrb},mixer);
+                    else step(l,mixer);
+                },[&](Lane& l,int r0) {
+                    const auto& w=l.c->blocks[k];
+                    first_products(l,w,n,r0);
+                    if(b.moe>=0&&r0+n==total) route(l,w.moe,from,beside?l.c->routed:l.st);
+                    if(const int f=std::max(first-r0,0);f<n&&!l.c->index)
+                        if(const int slot=draft->slot_before(mixer_at);slot>=0) draft->tap(slot,l.xab+(size_t)f*E,l.xai.from(f,E),n-f,r0+f-first);
+                    if(b.kind==Kind::Gdp) gdp(l,w,n);
+                    else sdsa(l,w.sdsa,w.state,n,window?keys:at+r0+n);
+                    if(!window) exchange(l,n);
+                });
+                pending={k,false,false};
+                if(b.moe<0) continue;
+                if(window) each([&](Lane& l){finish_window(l,l.c->blocks[k].moe,n,beside?l.c->routed:l.st);});
+                run([&](Lane& l) {
+                    const auto& w=l.c->blocks[k];
+                    const Act in=l.xf.of(w.moe.sh_up);
                     step(l,{w.ffn.read,w.ffn_norm,nullptr,in.b,in.i});
                 },[&](Lane& l,int) {
                     const auto& w=l.c->blocks[k];
-                    mlp(l,w.up,w.down,n);
-                    if(!window) exchange(l,n);
+                    mlp(l,w.moe.sh_up,w.moe.sh_down,n);
+                    if(!window) exchange(l,n,true);
+                    else if(beside) check(cudaStreamWaitEvent(l.st,l.c->route_output[0]));
                 });
-                pending={k,true,false};
-                continue;
+                pending={k,true,true};
             }
-            const int mixer_at=mixer++;
-            run([&](Lane& l) {
-                const auto& w=l.c->blocks[k];
-                // the sparse attention's indexer also normalizes the read itself
-                const StreamRead mixer{w.attn.read,w.attn_norm,b.kind==Kind::Gdp?nullptr:l.xa,l.xab,l.xai};
-                if(b.moe>=0&&beside&&!window) check(cudaStreamWaitEvent(l.st,l.c->route_read));   // the other wave's rows
-                if(b.moe>=0) step(l,{w.moe.read,w.moe.norm,nullptr,l.xrb},mixer);
-                else step(l,mixer);
-            },[&](Lane& l,int r0) {
-                const auto& w=l.c->blocks[k];
-                first_products(l,w,n,r0);
-                if(b.moe>=0&&r0+n==total) route(l,w.moe,from,beside?l.c->routed:l.st);
-                if(const int f=std::max(first-r0,0);f<n&&!l.c->index)
-                    if(const int slot=draft->slot_before(mixer_at);slot>=0) draft->tap(slot,l.xab+(size_t)f*E,l.xai.from(f,E),n-f,r0+f-first);
-                if(b.kind==Kind::Gdp) gdp(l,w,n);
-                else sdsa(l,w.sdsa,w.state,n,at+r0+n);
-                if(!window) exchange(l,n);
+            if(window) run(readout,[&](Lane& l,int) {
+                if(!head) return;
+                Act last;
+                last.b=l.hnb+(size_t)(n-head)*E;last.i=l.hni.from(n-head,E);
+                product(l.c->head,last,head,l.logits,l.st,l.c->index?g.n_vocab/2:g.n_vocab);
             });
-            pending={k,false,false};
-            if(b.moe<0) continue;
-            if(window) each([&](Lane& l){finish_window(l,l.c->blocks[k].moe,n,beside?l.c->routed:l.st);});
-            run([&](Lane& l) {
-                const auto& w=l.c->blocks[k];
-                const Act in=l.xf.of(w.moe.sh_up);
-                step(l,{w.ffn.read,w.ffn_norm,nullptr,in.b,in.i});
-            },[&](Lane& l,int) {
-                const auto& w=l.c->blocks[k];
-                mlp(l,w.moe.sh_up,w.moe.sh_down,n);
-                if(!window) exchange(l,n,true);
-                else if(beside) check(cudaStreamWaitEvent(l.st,l.c->route_output[0]));
-            });
-            pending={k,true,true};
-        }
+        };
+        if(window&&head&&beside&&even) replay({(uint64_t)n,(uint64_t)head,(uint64_t)now,(uint64_t)keys},blocks);
+        else blocks();
         // the second card's half of the vocabulary lands in the first card's logits before the first card's stream ends, or its
         // lists in the first card's
         const int64_t V=g.n_vocab,half=V/2;
         const int own=bk::sampler_part_lists(int(V-half));   // the second card's lists, after the first's
         list_len=lists?bk::sampler_part_entries(*lists,(int)V):0;
         const size_t entry=(size_t)list_len*8;   // a list's bytes
-        run([&](Lane& l){step(l,{l.c->readout,l.c->output_norm,nullptr,l.hnb,l.hni});},[&](Lane& l,int r0) {
+        run([&](Lane& l){if(!window) readout(l);},[&](Lane& l,int r0) {
             if(head) {
-                Act last;
-                last.b=l.hnb+(size_t)(n-head)*E;last.i=l.hni.from(n-head,E);
-                product(l.c->head,last,head,l.logits,l.st,l.c->index?half:V);
                 if(lists) {
                     if(l.c->index) bk::sample_part(l.logits,half,head,int(V-half),(int)half,(int)V,*lists,l.lists,own,0,l.st);
                     else bk::sample_part(l.logits,V,head,(int)half,0,(int)V,*lists,l.lists,row_lists,0,l.st);
@@ -593,6 +657,8 @@ public:
         gs=g.gdp;
         gs.heads/=2;
         nh=g.n_head/2;
+        const auto moes=std::count_if(g.blocks.begin(),g.blocks.end(),[](const Block& b){return b.moe>=0;});
+        even=moes%2==0&&((int64_t)g.blocks.size()+moes)%2==0;
         abw=gs.heads*(1+gs.n);
         state_floats=(size_t)gs.heads*kGdpV*kGdpK;
         hist_floats=(size_t)(gs.conv-1)*gs.conv_cols();
@@ -704,6 +770,7 @@ public:
         lp=floats(bk::row_logprobs_scratch_floats(kRows,g.n_vocab)+kRows*bk::kLogprobStride);
         picks=(int*)a.c->alloc(kRows*4);
         check(cudaEventCreateWithFlags(&picked,cudaEventDisableTiming));
+        graphs=decltype(graphs)(2*(size_t)max_window()+2);   // every size of window by its two states, and a prompt's last rows
         if(core::diagnostics().profile)
             for(auto& c:clocks) if(!c.init({devices[0],devices[1]},kStageNames,kStageWaits,kStamps,err)) throw std::runtime_error(err);
     }
@@ -764,6 +831,7 @@ public:
         heads=0;
     }
     bool reads_ahead() const override{return true;}
+    double once_ms() const override{return once;}
     bool goes_back_to(int64_t p) const override{return p==at||(held_at>=0&&p>=held_at&&p<at);}
     Result begin(const int* ids,int n,int64_t p) {
         if(!ids || p<0 || n<=0 || p>m.ctx_-n)return {Status::Refused,"invalid token range or context exhausted"};
@@ -842,6 +910,7 @@ public:
         if(r.ahead&&r.n_tokens>kRows)return {Status::Refused,"more rows read ahead than a window holds"};
         if(auto z=begin(r.tokens,r.n_tokens,r.pos);!z.ok())return z;
         tap_from=0;
+        once=0;
         for(int i=0;i<r.n_tokens;i+=kRows) {
             int n=std::min(kRows,r.n_tokens-i);
             const bool last=i+n==r.n_tokens;
