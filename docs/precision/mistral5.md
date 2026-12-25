@@ -14,6 +14,12 @@ signed magnitudes. A block's product is then an exact int32 sum, and an output a
 order. The router, the latent projections, the DeltaProduct's decay and step inputs and the indexer's keys are BF16 on
 both sides, in blocks of 64 values added the same way; an MXFP8 matrix also reads BF16. The attention's softmax is FP32.
 
+A prompt's rows take two shorter ways. The DeltaProduct runs them in blocks of 16: its vectors and a copy of the state
+are BF16 in the products, and the FP32 state is updated once a block. The sparse attention reads its queries and keys as
+BF16 and rounds each probability to BF16 before it weighs the values. Over 61,365 rows whose context came through these
+kernels, the KL against the release moved by +0.0001 [−0.0002, +0.0004] from the FP32 forms; over the long-context ones by
++0.0016 [+0.0003, +0.0029].
+
 `--kv` sets the form of the sparse layers' keys and values. `fp8`, the default, is the release's: E4M3 codes under a
 power-of-two scale per 128 values. `int8` uses a scale of the largest magnitude over 127 per 128 values. The indexer's
 keys are 128 E4M3 codes under a power-of-two scale, and a query is rounded per row and head to E4M3 before it scores
@@ -67,14 +73,16 @@ reference, and the text across the engine's own paths.
 alone, in a window and in a chunk:
 
 - the residual streams: their write, their reads and the reads' BF16 rounding;
-- the DeltaProduct convolution, preparation and scan, one call against row by row, and a window's one kernel against the
-  three, bitwise;
+- the DeltaProduct convolution, preparation and scan, one call against row by row, a window's one kernel against the
+  three, bitwise, and a prompt's blocks of 16 rows against the reference over 16k rows of slow decay;
 - the two forms of an exchange, words inside the kernel and FP16 parts, against a sum made before it, bitwise;
 - the cache rows in FP8 and int8 and the attention over them, the indexer's scores and its top-k;
 - the MXFP8, MXFP6 and BF16 products: a column alone against the same column among others and a row range against the
   whole matrix, bitwise, and MXFP6 rows against the host's exact sums;
 - the routed experts in every format against the rows ggml dequantizes, and an entry alone against the same entry in its
-  group, bitwise.
+  group, bitwise;
+- the drafter's attention against the reference where its rings wrap, and the picks of its screen of the head against
+  the exact products, bitwise.
 
 Greedy text across the paths, over 12 turns:
 

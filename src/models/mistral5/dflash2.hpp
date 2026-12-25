@@ -15,16 +15,18 @@
 //             channel group (z before the block's first row is 0). The attention: q, k and v, q and k normed per head and
 //             rotated; the block's keys and values go to the ring; row t attends positions [p + t - window + 1, p + block):
 //             the context and the whole block. The MLP: down(silu(gate) * up).
-//   drafts    the rows after the anchor: h = rms(x) * norm; the model's head over every token, each row's likeliest
-//             with their log probabilities; s = selector h; candidate_path walks one token a row from the anchor, each
-//             candidate scored by its log probability plus pred[prev] . s[row] * succ[cand]. The path takes each row's
-//             best candidate, or for a sampled request a draw from the softmax of the row's scores at the request's
+//   drafts    the rows after the anchor: h = rms(x) * norm; each row's likeliest tokens by the model's head, estimated
+//             from the signs of its weights and scored by the exact products of the best estimates (draft_screen; a head
+//             that is not MXFP6 runs whole); s = selector h; candidate_path walks one token a row from the anchor, each
+//             candidate scored by its logit plus pred[prev] . s[row] * succ[cand]. The path takes each row's best
+//             candidate, or for a sampled request a draw from the softmax of the row's scores at the request's
 //             temperature: the window then keeps each draft by that proposal (speculative sampling, sampler.hpp).
 //
 // The head is the model's, half of the vocabulary on each card, and a layer's MLP is half of its hidden rows on each:
-// the second card reads the first's input, runs its part and sends back what the first needs. The selector's tables
-// are the second card's, which walks the path over the rows the first ranked. The rest is the first card's alone. Numerics: the projections are MXFP6 or MXFP8 over BF16 rows like the model's own; norms, convolutions
-// and attention are fp32 over FP16 rings. A draft only changes the speed: the model verifies every row.
+// the second card reads the first's input, runs its part and sends back what the first needs. The selector's tables and
+// the walk are the second card's. The rest is the first card's alone. Numerics: the projections are MXFP6 or MXFP8 like
+// the model's own; norms, convolutions and attention are fp32 over FP16 rings. A draft only changes the speed: the model
+// verifies every row.
 #pragma once
 
 #include "models/mistral5/model.hpp"

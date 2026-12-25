@@ -47,12 +47,17 @@ Two RTX 3090 at 270 W each, `basinkv` cache, `granite-bench`:
 
 | | tokens a second |
 | --- | ---: |
-| prompt of 500 tokens | 5,410 |
-| prompt of 4.1k tokens | 7,611 |
-| prompt of 16.4k tokens | 7,491 |
-| prompt of 65.6k tokens | 6,884 |
-| conversation, `--spec 0` | 195.8 (5.11 ms a token) |
-| conversation, `--spec 8` | 239.4 (8.23 ms a window) |
+| prompt of 500 tokens | 7,361 |
+| prompt of 2.1k tokens | 11,107 |
+| prompt of 4.1k tokens | 11,240 |
+| prompt of 16.4k tokens | 11,510 |
+| prompt of 65.6k tokens | 11,034 |
+| conversation, `--spec 0` | 234.9 (4.26 ms a token) |
+| conversation, `--spec 8` | 330.4 (6.30 ms a window) |
+
+A window's kernels replay from captured graphs, one a card for each shape of window: a shape's first window runs from the
+stream, its second is captured. The graphs take up to 32 MiB a card without the drafter and 120 MiB at `--spec 8`; where the
+card has no room for another, windows of new shapes run without one.
 
 ## KV in RAM
 
@@ -63,18 +68,18 @@ at a time, into 131,072 slots the eight layers share, and the attention reads th
 is that of `--kv fp8`, bit for bit. The start stops when the history does not fit in RAM beside `--ram-reserve-mib`.
 
 Two RTX 3090 at 270 W, tensor parallel, `--spec 8`. `fp8` with the drafter starts at 245,760 positions and not at 262,144;
-`basinkv` starts at 262,144 with 926 MiB free on the tighter card, at 524,288 with 652 MiB and at 786,432 with 378 MiB. The
+`basinkv` starts at 262,144 with 918 MiB free on the tighter card, at 524,288 with 640 MiB and at 786,432 with 362 MiB. The
 greedy replies after 19k, 89k and 213k tokens were the same text.
 
 | | `fp8`, 245,760 | `basinkv`, 262,144 |
 | --- | ---: | ---: |
-| prompt of 19k tokens | 7,416 tok/s | 7,389 tok/s |
-| prompt of 89k tokens | 6,637 tok/s | 6,628 tok/s |
-| prompt of 213k tokens | 5,527 tok/s | 5,237 tok/s |
-| the reply after 213k | 226.9 tok/s | 220.9 tok/s |
-| prompt of 483k tokens | no room | 2,902 tok/s |
+| prompt of 19k tokens | 11,451 tok/s | 11,429 tok/s |
+| prompt of 89k tokens | 10,847 tok/s | 10,797 tok/s |
+| prompt of 213k tokens | 9,728 tok/s | 9,311 tok/s |
+| the reply after 213k | 284.1 tok/s | 277.9 tok/s |
+| prompt of 483k tokens, at 524,288 | no room | 6,353 tok/s |
 
-`--max-context 1048576` starts without a drafter and without `--vision`, with 488 MiB free on the tighter card and 3,960 MiB
+`--max-context 1048576` starts without a drafter and without `--vision`, with 508 MiB free on the tighter card and 3,960 MiB
 pinned.
 With IQ3_XXS experts, sixteen codes spread over 483k and over 920k tokens of documents all came back.
 
@@ -113,16 +118,18 @@ pack's token embedding and output head.
 - `--drafter FILE` alone verifies windows of at most 8 rows; `--spec N` sets the cap, up to the drafter's block of 16.
   `--spec 0` turns the drafter off, and `--spec` above 1 without the file is refused.
 - Both drafters are five layers over a block of 16 rows: the model's last pick and 15 mask rows. They read keys and
-  values made from the model's residual after five mixers, kept per layer in a ring.
+  values made from the model's residual after five mixers, kept per layer in a ring. A causal drafter runs only the
+  block's first `--spec` rows, since none reads those behind it.
   - The release's reads mixers 0, 10, 19, 29 and 39, over the last 4,096 positions for four layers and the last 16,384
     for the fifth, whose heads are not rotated. A row reads the whole block.
   - tlwu's reads mixers 2, 11, 21, 31 and 39, over the last 2,048 positions. It is causal: a row reads no row after it.
     Its `config.json` counts every sublayer (`tap_mode: readout`), and the converter turns those slots into mixers.
 - Each layer wraps its attention and its MLP in a convolution over the block's rows, whose kernel is the layer's base
   kernel plus one the rows project themselves. The engine's has four taps; the converter fills a two-tap one with zeros.
-- The block's rows after the pick go through the model's head. A selector then walks one token a row through each
-  row's 20 likeliest tokens. The release walks 32; here the width does not move the drafts kept (1,005 of 1,902 with
-  20, 1,003 of 1,917 with 12 and 1,009 of 1,973 with 6, over 12 greedy turns).
+- The block's rows after the pick go through the model's head, and a selector walks one token a row through each row's
+  32 likeliest tokens. An MXFP6 head is screened for them: a copy of its signs, one bit a weight, estimates every
+  token's logit, and the 192 best estimates on each card get the head's exact product. Over 8,036 rows of a real run the
+  likeliest token was always among them, and the 32 found held 99.2% of the probability of the true 32.
 - The model verifies the drafts in its next window, so a draft changes the speed and never the text: a greedy reply is
   the reply `--spec 0` gives.
 - The engine sizes each window from the drafts' stated chances and the measured cost of a window. Windows are paths,
@@ -138,8 +145,7 @@ pack's token embedding and output head.
 
 The drafter's layers run on the first card. A layer's MLP is two halves of its hidden rows, a card each: the second card reads
 the MLP's input from the first and sends back its part of the output. The head is the model's, half of the vocabulary on
-each card; the first card ranks and merges the rows' candidates. The selector's tables and its walk are the second
-card's. That split loads the cards alike: 23,223 and 23,251 MiB at the peak with 262,144 `basinkv` positions.
+each card, and each card screens its half. The selector's tables and its walk are the second card's.
 
 A window of drafts may be dropped from its first wrong draft. The session holds the recurrent state before such a
 window and keeps each DeltaProduct layer's prepared rows, so the rows it keeps are scanned again from the held state
@@ -151,22 +157,21 @@ Two RTX 3090 at 270 W, tlwu's drafter in MXFP6, `basinkv` cache, greedy; both si
 
 | | `--spec 0` | `--spec 8` | drafts kept |
 | --- | ---: | ---: | ---: |
-| 120 public prompts, 524,288 positions | 190.4 tok/s | 268.5 tok/s | 54% |
-| 40 of them with the [residual edit](#residual-refusal-edit), 262,144 positions | 183.8 tok/s | 263.6 tok/s | 54% |
+| ten public prompts, 131,072 positions | 236.6 tok/s | 366.6 tok/s | 53% |
+| the same with the [residual edit](#residual-refusal-edit) | 227.4 tok/s | 357.4 tok/s | 52% |
 
-How the gain falls with the context, measured with IQ3_XXS experts, an `fp8` cache and the release's drafter:
+How the gain falls with the context, 400 tokens after a long document:
 
-| After | `--spec 0` | `--spec 8` | drafts kept |
-| --- | ---: | ---: | ---: |
-| 8k tokens of code | 153.6 tok/s | 170.4 tok/s | 54% |
-| 32k tokens of code | 148.4 tok/s | 142.7 tok/s | 39% |
-| 97k tokens of code | 144.8 tok/s | 147.8 tok/s | 47% |
-| 228k tokens of code | 136.0 tok/s | 144.2 tok/s | 41% |
+| After | prompt | `--spec 0` | `--spec 8` | drafts kept |
+| --- | ---: | ---: | ---: | ---: |
+| 8k tokens | 11,799 tok/s | 226.3 tok/s | 300.9 tok/s | 51% |
+| 32k tokens | 11,400 tok/s | 222.7 tok/s | 284.3 tok/s | 42% |
+| 97k tokens | 10,711 tok/s | 212.5 tok/s | 286.9 tok/s | 45% |
+| 228k tokens | 9,065 tok/s | 200.8 tok/s | 300.2 tok/s | 46% |
 
-The release's drafter takes 2.2 ms a pass while its rings are short and 3.0 ms once they are full: the attention over the
-rings 1.5 ms, the MLPs 1.0 ms and the head 0.6 ms. Where few drafts are kept, as after the 32k prompt, the pass costs more
-than its drafts save. `--spec 12` and `--spec 16` only gained on structured output and lost 2% on chat prompts, and an MXFP8
-drafter is no faster.
+A block of eight rows takes 1.1 ms: 0.8 ms in the five layers, a layer's attention over the rings 13 µs of it, and 0.15 ms in
+the screen of the head and the walk. `--spec 12` and `--spec 16` only gained on structured output, and an MXFP8 drafter is no
+faster.
 
 ### Two drafters
 
@@ -221,9 +226,9 @@ quantized tensor or a shape the encoder does not run stops the start. The sideca
 `[IMG]` tokens expanded by the server into the engine's rows. Without `--vision`, image requests are refused.
 
 The encoder's weights wait in page-locked RAM (3.2 GiB). An encode works in the first card's forward buffers, which
-nothing reads between forwards: 1,246 MiB of them at 262,144 positions in `tp`, against the 874 MiB the largest picture
+nothing reads between forwards: 1,215 MiB of them at 262,144 positions in `tp`, against the 874 MiB the largest picture
 (1540×1540, 3,080 rows) takes. Vision therefore leaves the experts' placement as it is: a start at 262,144 with `fp8` and no
-drafter has 606 MiB free on the tighter card, 612 MiB without `--vision`. A start with smaller buffers (a short context)
+drafter has 636 MiB free on the tighter card, 642 MiB without `--vision`. A start with smaller buffers (a short context)
 takes the rest of an encode's memory beside them. A 432-row picture encodes in 0.33 s and the largest in 3.3 s. A start with
 `--vision` reads text at the speed of one without it and writes the same tokens.
 
