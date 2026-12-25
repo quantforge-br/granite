@@ -457,7 +457,8 @@ __global__ void __launch_bounds__(T, 512 / T) top_long_kernel(const float* __res
     };
     int count = 0;
     if (sieve.parts) {   // the parts' lists, one after another, if they hold the answer
-        if (tid < sieve.parts) S.hist[tid] = sieve.count[(size_t) r * sieve.parts + tid];
+#pragma unroll 1
+        for (int p = tid; p < sieve.parts; p += T) S.hist[p] = sieve.count[(size_t) r * sieve.parts + p];
         __syncthreads();
         bool all = true;
 #pragma unroll 1
