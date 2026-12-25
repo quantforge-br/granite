@@ -694,7 +694,7 @@ double kv_host(const uint8_t* row, int part, int i, KvFmt f) {
 
 void test_sdsa(KvFmt fmt) {
     const char* tag = fmt == KvFmt::Fp8 ? "fp8" : "int8";
-    const int P = 300, heads = 16, D = kSdsaHeadDim, topk = 64, R = 6;
+    const int P = 600, heads = 16, D = kSdsaHeadDim, topk = 256, R = 6;
     const int64_t ld = 2 * D + 32;
     auto kv = rnd((size_t) P * ld, -3, 3, 41);
     std::vector<int32_t> pos(P);
@@ -718,7 +718,7 @@ void test_sdsa(KvFmt fmt) {
     expect(qerr < (fmt == KvFmt::Fp8 ? 0.26 : 0.013), "kv_store rounding");
 
     // rows at the last positions, a selection of every other key for the rows past top_k
-    std::vector<int32_t> qpos = {3, 63, 64, 150, 298, 299};
+    std::vector<int32_t> qpos = {3, 127, 128, 200, 598, 599};
     auto q = rnd((size_t) R * heads * D, -1, 1, 42);
     std::vector<int32_t> sel((size_t) R * topk, 0);
     for (int r = 0; r < R; ++r)
@@ -772,12 +772,18 @@ void test_sdsa(KvFmt fmt) {
         float* d_o2 = zeros<float>((size_t) R * heads * D);
         sdsa_attend_rows(d_q, (int64_t) heads * D, d_qp, d_sel, R, heads, topk, scale, c, d_o2, nullptr);
         const auto o2 = host(d_o2, (size_t) R * heads * D);
+        sdsa_attend_rows(d_q, (int64_t) heads * D, d_qp, d_sel, R, heads / 2, topk, scale, c, d_o2, nullptr);   // a card's half of the heads
+        const auto o2h = host(d_o2, (size_t) R * heads / 2 * D);
         cudaFree(d_o2);
+        bool half_same = true;
+        for (int r = 0; r < R; ++r)
+            half_same = half_same && std::memcmp(o2h.data() + (size_t) r * heads / 2 * D, o2.data() + (size_t) r * heads * D, (size_t) heads / 2 * D * 4) == 0;
+        expect(half_same, "sdsa_attend_rows: half of the heads have their bits among all");
         const double rerr = rel_err(o2, oref, 1.0);
         std::vector<double> ow(o.begin(), o.end());
         const double werr = rel_err(o2, ow, 1.0);
         std::printf("sdsa_attend_rows %s: max rel err %.2e, against the chunked kernel %.2e\n", tag, rerr, werr);
-        expect(rerr <= aerr * 1.05 + 1e-6 && werr < 1e-5, "sdsa_attend_rows");
+        expect(rerr <= aerr * 1.05 + 1e-6 && werr <= aerr, "sdsa_attend_rows");   // a probability's last BF16 bit may turn
     }
 
     // the indexer: keys and queries prepared, scores against FP64 over the stored codes, the top-k of those scores

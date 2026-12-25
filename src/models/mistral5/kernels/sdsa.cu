@@ -2,6 +2,7 @@
 // indexer's scores and top-k, and the attention over the chosen keys. A row's work is split by its own key count only, so
 // its bits do not depend on the rows beside it.
 #include "granite/models/mistral5/kernels.hpp"
+#include "bf16_mma.cuh"
 
 #include "granite/kernels/mx_mma.cuh"
 #include "granite/kernels/pdl.hpp"
@@ -417,28 +418,6 @@ struct Part {
     float m, l;
 };
 
-__device__ __forceinline__ uint32_t pack_bf16(float lo, float hi) {
-    const __nv_bfloat162 v = __floats2bfloat162_rn(lo, hi);
-    return *reinterpret_cast<const uint32_t*>(&v);
-}
-__device__ __forceinline__ uint32_t smem_u32(const void* p) { return (uint32_t) __cvta_generic_to_shared(p); }
-__device__ __forceinline__ void ldsm_x2(uint32_t& r0, uint32_t& r1, const void* p) {
-    asm volatile("ldmatrix.sync.aligned.m8n8.x2.shared.b16 {%0,%1}, [%2];\n" : "=r"(r0), "=r"(r1) : "r"(smem_u32(p)));
-}
-__device__ __forceinline__ void ldsm_x2_t(uint32_t& r0, uint32_t& r1, const void* p) {
-    asm volatile("ldmatrix.sync.aligned.m8n8.x2.trans.shared.b16 {%0,%1}, [%2];\n" : "=r"(r0), "=r"(r1) : "r"(smem_u32(p)));
-}
-__device__ __forceinline__ void ldsm_x4(uint32_t (&r)[4], const void* p) {
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
-                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
-                 : "r"(smem_u32(p)));
-}
-// m16n8k16 bf16 x bf16 -> f32
-__device__ __forceinline__ void mma_bf16(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
-    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
-                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
-}
 // Four codes as BF16, which holds each exactly: its high half of an FP32. An E4M3 code's fields a place down from the top
 // (the sign's copies cleared) are an FP32 of 2^-120 of its value, the subnormal codes' too.
 __device__ __forceinline__ uint2 codes_bf16(uint32_t w, KvFmt f) {
@@ -605,167 +584,6 @@ __global__ void __launch_bounds__(kAttnThreads) attend_kernel(const float* __res
     if (threadIdx.x < heads) parts[pi + threadIdx.x] = {sm.m[threadIdx.x], sm.l[threadIdx.x]};
 }
 
-// A cache row's four elements from element i as they lie (codes, or BF16 pairs), and as BF16 (exact): the prompt
-// kernel's loads ahead of their conversion.
-__device__ __forceinline__ uint2 kv_raw4(const uint8_t* row, int part, int i, KvFmt f) {
-    if (f == KvFmt::Bf16) return *reinterpret_cast<const uint2*>(row + 2 * ((size_t) part * kSdsaHeadDim + i));
-    return make_uint2(*reinterpret_cast<const uint32_t*>(row + part * kSdsaHeadDim + i), 0u);
-}
-__device__ __forceinline__ uint2 raw_bf16x4(uint2 w, KvFmt f) {
-    if (f == KvFmt::Bf16) return w;
-    return codes_bf16(w.x, f);
-}
-
-// A prompt chunk's attention: a block per row over all its keys (tiles of kAttnKeys, the math of attend_kernel's tiles in
-// one online softmax), the next tile's cache rows loaded into registers while the tile before computes, the output
-// normalised in place (no chunk scratch, no merge).
-constexpr int kRowItems = kAttnKeys * 2 * (kSdsaHeadDim / 4) / kAttnThreads;   // staged 4-element pieces a thread a tile
-__global__ void __launch_bounds__(kAttnThreads) attend_rows_kernel(const float* __restrict__ q, int64_t ld_q,
-                                                                   const int32_t* __restrict__ pos,
-                                                                   const int32_t* __restrict__ sel, int heads, int top_k,
-                                                                   float scale, const uint8_t* __restrict__ cache, int64_t cs,
-                                                                   int fmt, float* __restrict__ out, int r0) {
-    const int r = r0 + blockIdx.x;
-    const int64_t n = (int64_t) pos[r] + 1;
-    const int64_t nk = n > top_k ? top_k : n;
-    const KvFmt f = (KvFmt) fmt;
-    const size_t rb = (size_t) cs;
-    const int32_t* rsel = n > top_k ? sel + (size_t) r * top_k : nullptr;
-    __shared__ __align__(16) AttnSmem sm;
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
-    const int grp = warp >> 2, wq = warp & 3;
-    // this thread's staged pieces: keys kk0 + 2 j, part `part`, elements e..e+3; and one scale (threads below 128)
-    const int kk0 = threadIdx.x / (2 * (kSdsaHeadDim / 4)), part = (threadIdx.x / (kSdsaHeadDim / 4)) & 1,
-              e = 4 * (threadIdx.x % (kSdsaHeadDim / 4));
-    const int skk = threadIdx.x >> 2, sj = threadIdx.x & 3;
-    uint32_t qa[8][4];
-    {
-        const float* qr = q + (size_t) r * ld_q;
-        auto at = [&](int h, int d) { return h < heads ? qr[(size_t) h * kSdsaHeadDim + d] : 0.f; };
-#pragma unroll
-        for (int ks = 0; ks < 8; ++ks) {
-            const int d = grp * 128 + ks * 16 + 2 * t;
-            qa[ks][0] = pack_bf16(at(g, d), at(g, d + 1));
-            qa[ks][1] = pack_bf16(at(g + 8, d), at(g + 8, d + 1));
-            qa[ks][2] = pack_bf16(at(g, d + 8), at(g, d + 9));
-            qa[ks][3] = pack_bf16(at(g + 8, d + 8), at(g + 8, d + 9));
-        }
-    }
-    if (threadIdx.x < kSdsaMaxHeads) {
-        sm.m[threadIdx.x] = -INFINITY;
-        sm.l[threadIdx.x] = 0.f;
-    }
-    uint2 raw[kRowItems];
-    float sraw = 0.f;
-    auto fetch = [&](int64_t t0) {
-        const int nt = (int) min((int64_t) kAttnKeys, nk - t0);
-#pragma unroll
-        for (int j = 0; j < kRowItems; ++j) {
-            const int kk = kk0 + 2 * j;
-            raw[j] = make_uint2(0u, 0u);
-            if (kk < nt) {
-                const int64_t key = rsel ? (int64_t) rsel[t0 + kk] : t0 + kk;
-                raw[j] = kv_raw4(cache + (size_t) key * rb, part, e, f);
-            }
-        }
-        if (threadIdx.x < kAttnKeys * 4) {
-            sraw = 0.f;
-            if (skk < nt) {
-                const int64_t key = rsel ? (int64_t) rsel[t0 + skk] : t0 + skk;
-                sraw = f == KvFmt::Bf16 ? 1.f : reinterpret_cast<const float*>(cache + (size_t) key * rb + 2 * kSdsaHeadDim)[sj];
-            }
-        }
-    };
-    float o[4][4] = {};
-    if (nk > 0) fetch(0);
-    for (int64_t t0 = 0; t0 < nk; t0 += kAttnKeys) {
-        const int nt = (int) min((int64_t) kAttnKeys, nk - t0);
-        __syncthreads();   // the tile before is done with the staging
-#pragma unroll
-        for (int j = 0; j < kRowItems; ++j) {
-            const int kk = kk0 + 2 * j;
-            *reinterpret_cast<uint2*>(part ? &sm.v[kk][e] : &sm.k[kk][e]) = raw_bf16x4(raw[j], f);
-        }
-        if (threadIdx.x < kAttnKeys * 4) (sj < 2 ? sm.ks[sj] : sm.vs[sj - 2])[skk] = sraw;
-        __syncthreads();
-        if (t0 + kAttnKeys < nk) fetch(t0 + kAttnKeys);   // in flight while this tile computes
-        {
-            float acc[4] = {};
-#pragma unroll
-            for (int ks = 0; ks < 8; ++ks) {
-                uint32_t b0, b1;
-                ldsm_x2(b0, b1, &sm.k[wq * 8 + (lane & 7)][grp * 128 + ks * 16 + ((lane >> 3) & 1) * 8]);
-                mma_bf16(acc, qa[ks], b0, b1);
-            }
-            const int kk = wq * 8 + 2 * t;
-            sm.s[grp][g][kk] = acc[0] * sm.ks[grp][kk];
-            sm.s[grp][g][kk + 1] = acc[1] * sm.ks[grp][kk + 1];
-            sm.s[grp][g + 8][kk] = acc[2] * sm.ks[grp][kk];
-            sm.s[grp][g + 8][kk + 1] = acc[3] * sm.ks[grp][kk + 1];
-        }
-        __syncthreads();
-        {
-            const int h = threadIdx.x >> 4, kp = (threadIdx.x & 15) * 2;
-            float sv[2], mx = -INFINITY;
-#pragma unroll
-            for (int e2 = 0; e2 < 2; ++e2) {
-                sv[e2] = h < heads && kp + e2 < nt ? (sm.s[0][h][kp + e2] + sm.s[1][h][kp + e2]) * scale : -INFINITY;
-                mx = fmaxf(mx, sv[e2]);
-            }
-#pragma unroll
-            for (int o2 = 8; o2; o2 >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o2));
-            const float mo = sm.m[h], mn = fmaxf(mo, mx);
-            float ps = 0.f;
-#pragma unroll
-            for (int e2 = 0; e2 < 2; ++e2) {
-                const float pv = sv[e2] == -INFINITY ? 0.f : expf(sv[e2] - mn);
-                ps += pv;
-                sm.p[0][h][kp + e2] = __float2bfloat16_rn(pv * sm.vs[0][kp + e2]);
-                sm.p[1][h][kp + e2] = __float2bfloat16_rn(pv * sm.vs[1][kp + e2]);
-            }
-#pragma unroll
-            for (int o2 = 8; o2; o2 >>= 1) ps += __shfl_xor_sync(0xffffffffu, ps, o2);
-            __syncwarp();
-            if ((threadIdx.x & 15) == 0) {
-                const float a = mo == -INFINITY ? 0.f : expf(mo - mn);
-                sm.alpha[h] = a;
-                sm.l[h] = sm.l[h] * a + ps;
-                sm.m[h] = mn;
-            }
-        }
-        __syncthreads();
-        {
-            const float a0 = sm.alpha[g], a1 = sm.alpha[g + 8];
-#pragma unroll
-            for (int j = 0; j < 4; ++j) {
-                o[j][0] *= a0, o[j][1] *= a0, o[j][2] *= a1, o[j][3] *= a1;
-            }
-#pragma unroll
-            for (int ks = 0; ks < kAttnKeys / 16; ++ks) {
-                uint32_t pa[4];
-                ldsm_x4(pa, &sm.p[grp][lane & 15][ks * 16 + (lane >> 4) * 8]);
-#pragma unroll
-                for (int j = 0; j < 4; ++j) {
-                    uint32_t b0, b1;
-                    ldsm_x2_t(b0, b1, &sm.v[ks * 16 + (lane & 15)][grp * 128 + wq * 32 + j * 8]);
-                    mma_bf16(o[j], pa, b0, b1);
-                }
-            }
-        }
-    }
-    __syncthreads();
-    const float l0 = sm.l[g], l1 = g + 8 < kSdsaMaxHeads ? sm.l[g + 8] : 1.f;
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const int d = grp * 128 + wq * 32 + j * 8 + 2 * t;
-        if (g < heads)
-            *reinterpret_cast<float2*>(out + ((size_t) r * heads + g) * kSdsaHeadDim + d) = make_float2(o[j][0] / l0, o[j][1] / l0);
-        if (g + 8 < heads)
-            *reinterpret_cast<float2*>(out + ((size_t) r * heads + g + 8) * kSdsaHeadDim + d) =
-                make_float2(o[j][2] / l1, o[j][3] / l1);
-    }
-}
-
 // Grid (head, row), a thread a dim: the head's chunks merged in order.
 __global__ void __launch_bounds__(kSdsaHeadDim) merge_kernel(const int32_t* __restrict__ pos, int top_k, int chunks,
                                                              const Part* __restrict__ parts, const float* __restrict__ outs,
@@ -880,15 +698,6 @@ size_t attn_scratch_bytes(int rows, int heads, int top_k, int64_t max_keys) {
     const size_t slice = (size_t) std::min(rows, kAttnSlice);
     const size_t chunks = (size_t) attn_chunks(top_k, max_keys);
     return slice * chunks * kSdsaMaxHeads * (sizeof(Part) + kSdsaHeadDim * sizeof(float)) + 256;
-}
-
-void sdsa_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,
-                      float scale, const SdsaCache& c, float* out, void* stream) {
-    if (rows <= 0) return;
-    if (heads > kSdsaMaxHeads) throw std::runtime_error("mistral5 sdsa_attend_rows: too many heads");
-    attend_rows_kernel<<<(unsigned) rows, kAttnThreads, 0, (cudaStream_t) stream>>>(q, ld_q, pos, sel, heads, top_k, scale, c.kv,
-                                                                                    kv_stride(c), (int) c.fmt, out, 0);
-    check("sdsa_attend_rows");
 }
 
 void sdsa_attend(const float* q, int64_t ld_q, const int32_t* pos, const int32_t* sel, int rows, int heads, int top_k,
