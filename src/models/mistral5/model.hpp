@@ -108,6 +108,7 @@ struct DraftWeights {
     Bf16 selector;                  ///< the second card's, like its tables
     const uint16_t *pred = nullptr, *succ = nullptr;   ///< the selector's tables, BF16 [n_vocab][rank]
     std::vector<DraftLayer> layers;
+    void* signs[2] = {};            ///< draft_signs of each card's half of the head; null for one that draft_screen does not take
 };
 class Mistral5Model final : public model::LoadedModel {
 public:

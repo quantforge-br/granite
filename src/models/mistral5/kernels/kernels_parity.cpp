@@ -6,7 +6,7 @@
 //      gdp_gate_norm
 //   3. the sparse MQA: kv_store (FP8, int8) and sdsa_attend over the stored rows; idx_prepare, idx_scores, idx_topk
 //   4. the vision glue: v_qkv_rope, v_softmax_bf16, v_unfold2, v_swiglu
-//      the drafter's steps: draft_conv_in, draft_conv_out, draft_swiglu, draft_attn
+//      the drafter's steps: draft_conv_in, draft_conv_out, draft_swiglu, draft_attn, draft_screen, draft_pick
 //   5. the MXFP8 and BF16 products against the host, and MXFP6 rows against int8 activations against the host's exact sums:
 //      a column alone against the same column among others and a row range against the whole matrix (bitwise), the output
 //      stride
@@ -1716,6 +1716,104 @@ Mx6Host mx6_host(const std::vector<uint8_t>& w6, const std::vector<float>& x, in
     return h;
 }
 
+// The screen of a drafter's rows over two cards' halves of a head: what the signs' estimates let through, by the host's own
+// estimates, with the logits of the whole product.
+void test_draft_screen() {
+    constexpr int K = 3072, B = K / 128, kBase = 4096, half[2] = {1600 * 41 + 336, 1600 * 5}, R = half[0] + half[1], C = 11, kBest = 8;
+    // row r of the head is row r % kBase of a smaller one, its blocks turned by r / kBase
+    const auto from = [&](int r, int b) { return (size_t) (r % kBase) * B + (b + r / kBase) % B; };
+    const auto base = mx6_matrix(kBase, K, 81);
+    std::vector<uint8_t> w6((size_t) R * B * 100);
+    for (int r = 0; r < R; ++r)
+        for (int b = 0; b < B; ++b) std::copy_n(base.begin() + from(r, b) * 100, 100, w6.begin() + ((size_t) r * B + b) * 100);
+    auto x = rnd((size_t) C * K, -1, 1, 82);
+    for (size_t i = 0; i < x.size(); i += 611) x[i] *= 12.f;
+    Mx6Host h = mx6_host(base, x, kBase, K);
+    std::vector<int> size(kBase * B);   // a block's sum of magnitudes
+    for (size_t i = 0; i < h.w.size(); ++i) size[i / 128] += std::abs(h.w[i]);
+    std::vector<double> mean(R);
+    for (int r = 0; r < R; ++r)
+        for (int b = 0; b < B; ++b) mean[r] += size[from(r, b)] * h.ws[from(r, b)] / K;
+    const auto planted = [&](int c, int j) { return (c * 22501 + j * 4099) % R; };
+    for (int c = 0; c < C; ++c)   // rows that a column points at, the first the most
+        for (int j = 0; j < 40; ++j)
+            for (int i = 0; i < K; ++i) {
+                const size_t at = from(planted(c, j), i / 128);
+                x[(size_t) c * K + i] += (float) (h.w[at * 128 + i % 128] * h.ws[at] / mean[planted(c, j)] * (0.02 + 0.2 / (1 + j)));
+            }
+    h = mx6_host(base, x, kBase, K);
+    float* const d_x = dev(x);
+    const I8Rows q = i8_room(C, K);
+    i8_rows(d_x, q, C, K, nullptr);
+    DraftPick* picks[2] = {zeros<DraftPick>((size_t) C * kDraftPicks), zeros<DraftPick>((size_t) C * 40)};
+    std::vector<float> full((size_t) C * R);
+    uint8_t* w[2];
+    void *signs[2], *room[2];
+    DraftPick* const passed = zeros<DraftPick>((size_t) C * kDraftPassed);
+    for (int i : {0, 1}) {
+        const size_t at = (size_t) (i ? half[0] : 0), bytes = (size_t) half[i] * B * 100;
+        w[i] = dev(std::vector<uint8_t>(w6.begin() + at * B * 100, w6.begin() + at * B * 100 + bytes));
+        void* const scratch = zeros<uint8_t>(bytes);
+        mx6_order(w[i], K, half[i], scratch, nullptr);
+        float* const y = zeros<float>((size_t) C * half[i]);
+        mx6_mmvq(w[i], q, y, K, half[i], C, nullptr);
+        const auto part = host(y, (size_t) C * half[i]);
+        for (int c = 0; c < C; ++c) std::copy_n(part.begin() + (size_t) c * half[i], half[i], full.begin() + (size_t) c * R + at);
+        signs[i] = zeros<uint8_t>(draft_signs_bytes(half[i]));
+        room[i] = zeros<uint8_t>(draft_screen_scratch_bytes(half[i]));
+        expect(draft_screen_takes(half[i], K), "draft_screen takes the head");
+        draft_signs(w[i], half[i], signs[i], nullptr);
+        draft_screen({signs[i], w[i], half[i], (int) at}, q, C, passed, room[i], nullptr);
+        draft_pick(passed, i ? picks[0] : nullptr, C, kDraftPicks, picks[i], i ? 40 : kDraftPicks, nullptr);
+        cudaFree(y), cudaFree(scratch);
+    }
+    const auto got = host(picks[1], (size_t) C * 40);
+    int missed = 0, first = 0;
+    bool bits = true, order = true;
+    for (int c = 0; c < C; ++c) {
+        std::vector<int> v(K);   // the column under one scale
+        double most = 0;
+        for (int b = 0; b < B; ++b) most = std::max(most, h.xs[(size_t) c * B + b]);
+        for (int k = 0; k < K; ++k) v[k] = (int) std::nearbyint(h.x[(size_t) c * K + k] * (h.xs[(size_t) c * B + k / 128] / most));
+        std::vector<std::pair<float, int>> want;
+        for (int i : {0, 1}) {
+            const int grid = (half[i] + 1599) / 1600;
+            std::vector<std::pair<double, int>> all;
+            for (int b = 0; b < grid; ++b) {
+                std::vector<std::pair<double, int>> est;
+                for (int r = b; r < half[i]; r += grid) {
+                    const int id = r + (i ? half[0] : 0);
+                    int n = 0;
+                    for (int u = 0; u < B; ++u) {
+                        const int *wb = &h.w[from(id, u) * 128], *vb = &v[u * 128];
+                        for (int k = 0; k < 128; ++k) n += wb[k] < 0 ? -vb[k] : vb[k];
+                    }
+                    est.push_back({n * mean[id], id});
+                }
+                std::partial_sort(est.begin(), est.begin() + kBest, est.end(), std::greater<>());
+                all.insert(all.end(), est.begin(), est.begin() + kBest);
+            }
+            std::sort(all.begin(), all.end(), std::greater<>());
+            for (int k = 0; k < std::min<int>(kDraftPassed, (int) all.size()); ++k) want.push_back({full[(size_t) c * R + all[k].second], all[k].second});
+        }
+        std::partial_sort(want.begin(), want.begin() + kDraftPicks, want.end(), std::greater<>());
+        const DraftPick* const g = &got[(size_t) c * 40];
+        for (int k = 0; k < kDraftPicks; ++k) {
+            bits &= g[k].id >= 0 && g[k].id < R && g[k].logit == full[(size_t) c * R + g[k].id];
+            order &= k == 0 || g[k].logit <= g[k - 1].logit * 1.001f;
+            missed += std::none_of(g, g + kDraftPicks, [&](const DraftPick& p) { return p.id == want[k].second; });
+        }
+        first += g[0].id == planted(c, 0);
+    }
+    std::printf("draft_screen: %d of %d columns' planted row first, %d of %d picks not the host's\n", first, C, missed, C * kDraftPicks);
+    expect(bits, "draft_screen: the logits are the product's bits");
+    expect(order && first == C, "draft_screen: the likeliest first");
+    expect(missed <= C * kDraftPicks / 100, "draft_screen: the picks the estimates give");   // the threshold leaves a few less than kDraftPassed
+    for (int i : {0, 1})
+        for (void* v : {(void*) w[i], signs[i], room[i], (void*) picks[i]}) cudaFree(v);
+    for (void* v : {(void*) passed, (void*) d_x, (void*) q.q, (void*) q.s}) cudaFree(v);
+}
+
 void test_mx6_int8(int K) {
     constexpr int R = 304, C = 200, ld = R + 5;
     auto w6 = mx6_matrix(R, K, 71);
@@ -1815,6 +1913,26 @@ void bench_mx6() {
         }
         cudaFree(d_w);
         cudaFree(scratch);
+    }
+    {   // a card's half of the model's head, for a drafter's rows
+        constexpr int R = 131072, K = 3072, C = 7;
+        auto w = mx6_matrix(4096, K, 25);
+        const size_t some = w.size();
+        w.resize((size_t) R * (K / 128) * 100);
+        for (size_t i = some; i < w.size(); i += some) std::copy_n(w.begin(), some, w.begin() + i);
+        uint8_t *d_w = dev(w), *scratch = zeros<uint8_t>(w.size());
+        mx6_order(d_w, K, R, scratch, nullptr);
+        cudaFree(scratch);
+        void *signs = zeros<uint8_t>(draft_signs_bytes(R)), *room = zeros<uint8_t>(draft_screen_scratch_bytes(R));
+        draft_signs(d_w, R, signs, nullptr);
+        float *d_x = dev(rnd((size_t) C * K, -3, 3, 26)), *d_y = zeros<float>((size_t) C * R);
+        DraftPick *passed = zeros<DraftPick>((size_t) C * kDraftPassed), *out = zeros<DraftPick>((size_t) C * kDraftPicks);
+        const I8Rows q = i8_room(C, K);
+        i8_rows(d_x, q, C, K, nullptr);
+        std::printf("bench a head's 131,072 rows x %d columns: the product %.1f us, draft_screen and draft_pick %.1f us\n", C,
+                    time_us([&] { mx6_mmvq(d_w, q, d_y, K, R, C, nullptr); }, 20),
+                    time_us([&] { draft_screen({signs, d_w, R, 0}, q, C, passed, room, nullptr); draft_pick(passed, nullptr, C, kDraftPicks, out, kDraftPicks, nullptr); }, 20));
+        for (void* p : {(void*) d_w, signs, room, (void*) passed, (void*) d_x, (void*) d_y, (void*) out, (void*) q.q, (void*) q.s}) cudaFree(p);
     }
 }
 
@@ -2058,6 +2176,7 @@ int main(int argc, char** argv) {
         test_products(2048);
         test_products(3072);
         for (int k : {768, 1024, 2048, 3072}) test_mx6_int8(k);
+        test_draft_screen();
         if (benchmarks) bench_mx6();
         test_plan();
         test_experts();

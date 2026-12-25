@@ -102,6 +102,8 @@ private:
     void attention(int l);
     void mlp(int l);
     void head();
+    void screen();
+    void rank();
     int64_t floor_of(int l) const;
     /// The block's rows of `width` values in the memory of `a`.
     Act room(const Act& a, int width) const { return Act((uint16_t*) a.i.q, rows_, width); }
@@ -111,7 +113,8 @@ private:
     const DraftGeometry& d_;
     const DraftWeights& w_;
     const int E_, Q_, KV_, F_, C_, V_, S_;   ///< F_: a card's hidden rows of the MLP; C_: a kernel projection's rows
-    int n_ = 0, top_ = 0;
+    int n_ = 0, top_ = 0, stride_ = 0;   ///< the drafts; a draft's candidates, and the floats of its row of them
+    bool screens_ = false;            ///< whether the head is screened for them
     int rows_ = 0;                    ///< the block's rows a layer runs: those after the drafts feed none of a causal drafter's
     int64_t reach_ = 0;
     cudaStream_t s0_ = nullptr, s1_ = nullptr;
@@ -133,7 +136,9 @@ private:
     float *gu1_ = nullptr, *y1_ = nullptr, *logits1_ = nullptr, *lp1_ = nullptr;
     cudaEvent_t sent_ = nullptr, back_ = nullptr;
     // the drafts: the rows' likeliest on the first card, the path through them on the second
-    float *logits_ = nullptr, *lp_ = nullptr;
+    DraftPick *passed_ = nullptr, *passed1_ = nullptr, *others1_ = nullptr;   ///< draft_screen's, a card each; the first's best
+    void *screen_scr_ = nullptr, *screen_scr1_ = nullptr;
+    float *logits_ = nullptr, *lp_ = nullptr;   ///< the whole product's
     int32_t* picks_ = nullptr;
     float *rows1_ = nullptr, *selh_ = nullptr, *conf_ = nullptr;
     int32_t *anchor1_ = nullptr, *ids_ = nullptr;

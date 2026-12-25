@@ -364,6 +364,30 @@ struct DraftAttn {
 size_t draft_attn_scratch_bytes(int rows, int heads, int kv_heads, int cells);
 void draft_attn(const DraftAttn& a, void* scratch, void* stream);
 
+/// The likeliest tokens of a block's rows without the head's whole product: a screen by the signs of its weights, then the exact
+/// products (mx6_mmvq's bits) of what passes. A token that belongs in a row's `top` is missed now and then, about one in fifty of
+/// the 32 likeliest and none of the first in 8,000 rows: for drafts, not for the model's own picks.
+struct DraftPick {
+    int32_t id;      ///< -1: none
+    float logit;
+};
+constexpr int kDraftPicks = 32;    ///< a row's tokens at most
+constexpr int kDraftPassed = 192;   ///< a row's tokens that take their exact product, a card
+struct DraftScreen {
+    const void *signs = nullptr, *head = nullptr;   ///< draft_signs' table of the head's MXFP6 rows, and the rows in mx6_order's order
+    int rows = 0, first = 0;                        ///< the card's tokens, from `first` on
+};
+/// Whether a head of `rows` tokens a card and `width` values can be screened.
+bool draft_screen_takes(int64_t rows, int64_t width);
+size_t draft_signs_bytes(int rows);
+void draft_signs(const void* head, int rows, void* signs, void* stream);
+size_t draft_screen_scratch_bytes(int rows);   ///< of eight columns, which a launch takes at most
+/// The card's tokens that pass, with their logits, in no order: out [cols][kDraftPassed].
+void draft_screen(const DraftScreen& d, const I8Rows& x, int cols, DraftPick* out, void* scratch, void* stream);
+/// out[c * ld ..]: the best `top` tokens of column c among draft_screen's and `other`'s ([cols][kDraftPicks], another card's; may
+/// be null), likeliest first.
+void draft_pick(const DraftPick* passed, const DraftPick* other, int cols, int top, DraftPick* out, int64_t ld, void* stream);
+
 // ---- [vision] the image encoder's glue (its products run on cuBLAS). Rows are patches in raster order of the patch grid.
 
 /// The planar picture [3][gy * patch][gx * patch] as patch rows [gy * gx][3 * patch * patch] (channel, row, column).

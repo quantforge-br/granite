@@ -360,6 +360,7 @@ model::Result Mistral5Model::attach(const model::LoadRequest&, std::vector<std::
         for (const Bf16& m : rows)
             for (int64_t r = 0; r < m.rows; r += kSlice)
                 bf16_order(const_cast<uint16_t*>(m.w) + r * m.K, (int) m.K, std::min(kSlice, m.rows - r), scratch, c.stream);
+        if (draft_ && draft_->signs[c.index]) draft_signs(c.head.w, (int) c.head.rows, draft_->signs[c.index], c.stream);
         check(cudaStreamSynchronize(c.stream));
         check(cudaFree(scratch));
     }

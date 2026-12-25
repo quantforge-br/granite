@@ -137,6 +137,10 @@ bool load_drafter(Mistral5Model& m, const std::string& path, core::LoadPlan& rea
                 return false;
         }
     }
+    for (Mistral5Model::Card* c : {&c1, &c0}) {
+        check(cudaSetDevice(c->id));
+        if (c->head.six && draft_screen_takes(c->head.rows, c->head.K)) w->signs[c->index] = c->alloc(draft_signs_bytes((int) c->head.rows));
+    }
     m.draft_ = std::move(w);
     return true;
 }
@@ -149,7 +153,9 @@ Drafter::Drafter(Mistral5Model& m, cudaStream_t s0, cudaStream_t s1)
     const size_t B = (size_t) d_.block;
     n_ = std::clamp(m_.spec_ - 1, 1, d_.block - 1);
     rows_ = d_.causal ? n_ + 1 : d_.block;
-    top_ = std::min(d_.top_k, bk::kLogprobMaxTop);
+    screens_ = w_.signs[0] && w_.signs[1];
+    top_ = std::min(d_.top_k, screens_ ? kDraftPicks : bk::kLogprobMaxTop);
+    stride_ = 2 + 2 * top_;
     const size_t D = (size_t) n_;
     auto floats = [&](Mistral5Model::Card& card, size_t n) { return static_cast<float*>(card.alloc(n * 4)); };
     auto halves = [&](Mistral5Model::Card& card, size_t n) { return static_cast<uint16_t*>(card.alloc(n * 2)); };
@@ -181,13 +187,18 @@ Drafter::Drafter(Mistral5Model& m, cudaStream_t s0, cudaStream_t s1)
     xb_ = halves(c, B * wide);
     in_ = Act(xb_, (int64_t) B, (int) wide);
     hb_ = halves(c, B * E_);
-    logits_ = floats(c, D * V_);
-    lp_ = floats(c, bk::row_logprobs_scratch_floats((int) D, V_) + D * bk::kLogprobStride);
-    picks_ = ints(B);
+    if (screens_) {
+        passed_ = static_cast<DraftPick*>(c.alloc(D * kDraftPassed * sizeof(DraftPick)));
+        screen_scr_ = c.alloc(draft_screen_scratch_bytes((int) c.head.rows));
+    } else {
+        logits_ = floats(c, D * V_);
+        lp_ = floats(c, bk::row_logprobs_scratch_floats((int) D, V_) + D * bk::kLogprobStride);
+        picks_ = ints(B);
+        check(cudaMemset(picks_, 0, B * 4));
+    }
     ids0_ = ints(D);
     q_ids_ = ints(D * (size_t) top_);
     q_p_ = floats(c, D * (size_t) top_);
-    check(cudaMemset(picks_, 0, B * 4));
     check(cudaEventCreateWithFlags(&sent_, cudaEventDisableTiming));
     // pinned: the block's tokens, positions and floors, the drafts and their chances, a forward's positions
     const size_t meta = 4 * B + (size_t) d_.layers;
@@ -200,9 +211,15 @@ Drafter::Drafter(Mistral5Model& m, cudaStream_t s0, cudaStream_t s1)
     hb1_ = halves(c1, D * E_);
     gu1_ = floats(c1, B * 2 * F_);
     y1_ = floats(c1, B * E_);
-    logits1_ = floats(c1, D * (size_t) (V_ - V_ / 2));
-    lp1_ = floats(c1, bk::row_logprobs_scratch_floats((int) D, V_));
-    rows1_ = floats(c1, D * bk::kLogprobStride);
+    if (screens_) {
+        passed1_ = static_cast<DraftPick*>(c1.alloc(D * kDraftPassed * sizeof(DraftPick)));
+        others1_ = static_cast<DraftPick*>(c1.alloc(D * kDraftPicks * sizeof(DraftPick)));
+        screen_scr1_ = c1.alloc(draft_screen_scratch_bytes((int) c1.head.rows));
+    } else {
+        logits1_ = floats(c1, D * (size_t) (V_ - V_ / 2));
+        lp1_ = floats(c1, bk::row_logprobs_scratch_floats((int) D, V_));
+    }
+    rows1_ = floats(c1, D * (size_t) stride_);
     selh_ = floats(c1, D * (size_t) d_.rank);
     conf_ = floats(c1, B);
     q_ids1_ = static_cast<int32_t*>(c1.alloc(D * (size_t) top_ * 4));
@@ -350,12 +367,34 @@ void Drafter::mlp(int l) {
                    last ? w_.norm : w_.layers[(size_t) l + 1].attn_norm, d_.eps, x_, last ? hb_ : xb_, B, E_, s0_);
 }
 
-// The drafts' rows through the model's head over every token, each row's likeliest, then one path through them. Each
-// card runs its half of the vocabulary: the second reads the first's input of the head and ranks the chunks of its half
-// (row_logprobs' chunks are the whole row's), then sends their scratch and its tokens of the chunk the halves meet in,
-// which the first card ranks with its own before it merges. The second card, which holds the selector, walks the path
-// over the merged rows.
-void Drafter::head() {
+// Each draft's likeliest tokens, on the second card, by a screen of the head (draft_screen): each card takes its half of the
+// vocabulary, the first leaves its best at the second, which picks among them and its own.
+void Drafter::screen() {
+    const Mistral5Model::Card &c = m_.cards[0], &c1 = m_.cards[1];
+    const int D = n_;
+    const uint16_t* const rows0 = hb_ + E_;   // the drafts'
+    check(cudaMemcpyPeerAsync(hb1_, c1.id, rows0, c.id, (size_t) D * E_ * 2, s0_));
+    check(cudaEventRecord(sent_, s0_));
+    {
+        const OnCard on(c1.id, c.id);
+        check(cudaStreamWaitEvent(s1_, sent_));
+        bf16_mmv(w_.selector.w, hb1_, selh_, E_, d_.rank, D, s1_);
+        i8_from_bf16(hb1_, in1_.i, D, E_, s1_);
+        draft_screen({w_.signs[1], c1.head.w, (int) c1.head.rows, V_ / 2}, in1_.i, D, passed1_, screen_scr1_, s1_);
+    }
+    i8_from_bf16(rows0, in_.i, D, E_, s0_);
+    draft_screen({w_.signs[0], c.head.w, (int) c.head.rows, 0}, in_.i, D, passed_, screen_scr_, s0_);
+    draft_pick(passed_, nullptr, D, kDraftPicks, others1_, kDraftPicks, s0_);
+    check(cudaEventRecord(sent_, s0_));
+    const OnCard on(c1.id, c.id);
+    check(cudaStreamWaitEvent(s1_, sent_));
+    draft_pick(passed1_, others1_, D, top_, reinterpret_cast<DraftPick*>(rows1_ + 2), stride_ / 2, s1_);
+}
+
+// The same from the head's whole product, for one that no screen takes: each card runs its half of the vocabulary: the second
+// reads the first's input of the head and ranks the chunks of its half (row_logprobs' chunks are the whole row's), then sends
+// their scratch and its tokens of the chunk the halves meet in, which the first card ranks with its own before it merges.
+void Drafter::rank() {
     const Mistral5Model::Card &c = m_.cards[0], &c1 = m_.cards[1];
     const int D = n_;
     const int64_t half = V_ / 2, rest = V_ - half;
@@ -391,6 +430,14 @@ void Drafter::head() {
     check(cudaEventRecord(sent_, s0_));
     const OnCard on(c1.id, c.id);
     check(cudaStreamWaitEvent(s1_, sent_));
+}
+
+// The drafts' likeliest tokens, then one path through them, which the second card walks: it holds the selector.
+void Drafter::head() {
+    const Mistral5Model::Card &c = m_.cards[0], &c1 = m_.cards[1];
+    const int D = n_;
+    screens_ ? screen() : rank();
+    const OnCard on(c1.id, c.id);
     // a draw follows the request; each block draws at its own indices of the draft stream
     bk::CandidateDraw draw;
     drawn_ = draw_temp_ > 0.0f;
@@ -402,7 +449,7 @@ void Drafter::head() {
         draw.q_ids = q_ids1_;
         draw.q_p = q_p1_;
     }
-    bk::candidate_path(rows1_, bk::kLogprobStride, top_, selh_, w_.pred, w_.succ, d_.rank, anchor1_, D, ids_, conf_, draw, s1_);
+    bk::candidate_path(rows1_, stride_, top_, selh_, w_.pred, w_.succ, d_.rank, anchor1_, D, ids_, conf_, draw, s1_);
     if (drawn_) {
         const size_t q = (size_t) D * (size_t) top_ * 4;
         check(cudaMemcpyPeerAsync(ids0_, c.id, ids_, c1.id, (size_t) D * 4, s1_));
