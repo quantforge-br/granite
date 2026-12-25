@@ -651,6 +651,49 @@ void test_gdp() {
         expect(host(d_o2, (size_t) RC * width) == whole && host(d_S2, cells) == state, "gdp_prompt: two calls that split at a block have the bits of one");
         for (void* q : {(void*) d_pj, (void*) d_ab2, (void*) d_S2, (void*) d_S3, (void*) d_h, (void*) d_o2, (void*) r_ab, (void*) r_conv, (void*) r_o, scratch, (void*) d_S0}) cudaFree(q);
     }
+    {   // eight chunks that hardly forget and hardly learn, but for four rows alike near the start that the last ones ask for
+        const int RC = 2048, chunks = 8, cells = H * kGdpV * kGdpK, past = 3 * C, width = H * kGdpV;
+        auto base = rnd((size_t) RC * ld, -1, 1, 53), mark = rnd((size_t) ld, -1, 1, 54);
+        std::vector<float> slow((size_t) RC * ABW), flat(H, 0.f);
+        for (size_t i = 0; i < slow.size(); ++i) slow[i] = (int) (i % ABW) < H ? -8.1f : -7.f;   // a decay of 0.9997, steps of 0.001
+        float *d_pj = dev(base), *d_ab2 = dev(slow), *r_ab = zeros<float>(slow.size()), *r_conv = zeros<float>((size_t) RC * C), *d_flat = dev(flat);
+        float *d_a = zeros<float>(cells), *d_b = zeros<float>(cells), *d_h = zeros<float>(past);
+        float *d_oa = zeros<float>((size_t) RC * width), *d_ob = zeros<float>((size_t) RC * width);
+        void* scratch = zeros<uint8_t>(gdp_prompt_bytes(RC, s));
+        for (int c = 0; c < chunks; ++c) {
+            auto pj = rnd((size_t) RC * ld, -1, 1, 60 + c);
+            auto step = slow;
+            const auto put = [&](int row, bool learn) {
+                std::copy(mark.begin(), mark.end(), pj.begin() + (size_t) row * ld);
+                if (learn) std::fill(step.begin() + (size_t) row * ABW + H, step.begin() + (size_t) (row + 1) * ABW, 6.f);
+            };
+            for (int i = 0; i < 4; ++i) {
+                if (c == 0) put(100 + i, i == 3);
+                if (c == chunks - 1) put(RC - 4 + i, false);
+            }
+            cudaMemcpy(d_pj, pj.data(), pj.size() * 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(d_ab2, step.data(), step.size() * 4, cudaMemcpyHostToDevice);
+            cudaMemcpy(r_ab, step.data(), step.size() * 4, cudaMemcpyHostToDevice);
+            gdp_conv_prep(d_pj, ld, d_w, d_h, RC, s, r_conv, nullptr, r_ab, ABW, d_flat, d_flat, nullptr);
+            gdp_scan(r_conv, r_ab, ABW, d_a, d_a, RC, s, d_oa, nullptr);
+            GdpPrompt x;
+            x.in = d_pj, x.ab = d_ab2, x.ld = ld, x.ld_ab = ABW, x.conv = d_w, x.a_log = d_flat, x.dt_bias = d_flat;
+            x.hist = d_h, x.state = d_b, x.state_out = d_b, x.out = d_ob;
+            gdp_prompt(x, RC, s, scratch, nullptr);
+            gdp_conv_commit(d_pj, ld, 0, d_h, 1, RC, s, nullptr);
+        }
+        const auto apart = [](const float* x, const float* y, size_t n) {
+            double d = 0, m = 0;
+            for (size_t i = 0; i < n; ++i) d += ((double) x[i] - y[i]) * ((double) x[i] - y[i]), m += (double) y[i] * y[i];
+            return std::sqrt(d / m);
+        };
+        const auto sa = host(d_a, cells), sb = host(d_b, cells), oa = host(d_oa, (size_t) RC * width), ob = host(d_ob, (size_t) RC * width);
+        const size_t last = (size_t) (RC - 1) * width;
+        const double es = apart(sb.data(), sa.data(), cells), eo = apart(ob.data(), oa.data(), ob.size()), eq = apart(ob.data() + last, oa.data() + last, width);
+        std::printf("gdp_prompt over %d rows of slow decay: the state %.2e, the last chunk %.2e, the row that asks %.2e from gdp_scan\n", RC * chunks, es, eo, eq);
+        expect(es < 1e-2 && eo < 1e-2 && eq < 1e-2, "gdp_prompt over a long prompt");
+        for (void* q : {(void*) d_pj, (void*) d_ab2, (void*) r_ab, (void*) r_conv, (void*) d_flat, (void*) d_a, (void*) d_b, (void*) d_h, (void*) d_oa, (void*) d_ob, scratch}) cudaFree(q);
+    }
     // row by row from the same state: the same bits
     float* d_S1 = dev(S0);
     float* d_o1 = zeros<float>(oref.size());
@@ -1030,6 +1073,52 @@ void test_sdsa(KvFmt fmt) {
 
 // The top-k of long rows over several blocks: the keys the reference takes, in position order, and the same keys as one block
 // a row (`wide` rows fill any card, so those take the whole-row kernel).
+// Rows whose FP8 codes but one a half are subnormal: the attention's outputs there are of those codes, which a tensor core's
+// BF16 operands hold as normal numbers or as subnormal ones.
+void test_small_codes() {
+    const int P = 40, heads = 8, D = kSdsaHeadDim, half = D / 2;
+    std::mt19937 gen(43);
+    std::vector<float> kv((size_t) P * 2 * D), q = rnd((size_t) P * heads * D, -64, 64, 44);
+    for (size_t i = 0; i < kv.size(); ++i) kv[i] = i % half == 0 ? 448.f : (float) ((int) (gen() % 15) - 7) / 512.f;
+    for (size_t i = 0; i < q.size(); i += half) q[i] = 0.f;
+    std::vector<int32_t> pos(P);
+    std::iota(pos.begin(), pos.end(), 0);
+    SdsaCache c;
+    c.fmt = KvFmt::Fp8;
+    c.kv = zeros<uint8_t>((size_t) P * kv_row_bytes(c.fmt));
+    float *d_kv = dev(kv), *d_q = dev(q), *d_o = zeros<float>(q.size());
+    int32_t *d_pos = dev(pos), *d_sel = zeros<int32_t>((size_t) P * 64);
+    kv_store(d_kv, d_kv + D, 2 * D, d_pos, P, c, nullptr);
+    const auto rows = host(c.kv, (size_t) P * kv_row_bytes(c.fmt));
+    std::vector<double> ref(q.size());
+    for (int r = 0; r < P; ++r)
+        for (int h = 0; h < heads; ++h) {
+            const size_t at = ((size_t) r * heads + h) * D;
+            double sum = 0;
+            for (int k = 0; k <= r; ++k) {
+                const uint8_t* row = rows.data() + (size_t) k * kv_row_bytes(c.fmt);
+                double d = 0;
+                for (int i = 0; i < D; ++i) d += bf16_round(q[at + i]) * kv_host(row, 0, i, c.fmt);
+                const double p = std::exp(d);
+                sum += p;
+                for (int i = 0; i < D; ++i) ref[at + i] += p * kv_host(row, 1, i, c.fmt);
+            }
+            for (int i = 0; i < D; ++i) ref[at + i] = i % half ? ref[at + i] / sum : 0;
+        }
+    void* scr = zeros<uint8_t>(attn_scratch_bytes(P, heads, 64, P));
+    for (const bool chunk : {false, true}) {
+        if (chunk) sdsa_attend_rows(d_q, (int64_t) heads * D, d_pos, d_sel, P, heads, 64, 1.f, c, d_o, nullptr);
+        else sdsa_attend(d_q, (int64_t) heads * D, d_pos, d_sel, P, heads, 64, 1.f, c, P, scr, d_o, nullptr);
+        auto o = host(d_o, q.size());
+        for (size_t i = 0; i < o.size(); i += half) o[i] = 0;
+        double off = 0;
+        for (size_t i = 0; i < o.size(); ++i) off = std::max(off, std::fabs(o[i] - ref[i]) * 512 / 7);
+        std::printf("%s of subnormal FP8 codes: %.2e of their largest\n", chunk ? "sdsa_attend_rows" : "sdsa_attend", off);
+        expect(off < 2e-2, "the attention of subnormal FP8 codes");
+    }
+    for (void* p : {(void*) c.kv, (void*) d_kv, (void*) d_q, (void*) d_o, (void*) d_pos, (void*) d_sel, scr}) cudaFree(p);
+}
+
 void test_topk_split() {
     const int top_k = 2048, wide = 512;
     const int64_t LK = 262144;
@@ -1876,6 +1965,7 @@ int main(int argc, char** argv) {
         test_gdp();
         test_sdsa(KvFmt::Fp8);
         test_sdsa(KvFmt::Int8);
+        test_small_codes();
         test_topk_split();
         test_vision();
         test_draft();

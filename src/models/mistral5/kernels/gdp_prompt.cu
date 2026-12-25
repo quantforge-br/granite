@@ -115,7 +115,7 @@ __global__ void __launch_bounds__(32 * kBlockWarps) gdp_blocks_kernel(const Inpu
             float4 x[kTaps - 1 + 8];
 #pragma unroll
             for (int k = 0; k < kTaps - 1 + 8; ++k) {   // past the last row, that one again
-                const int row = r0 + first + min(k - (kTaps - 1), live - 1);
+                const int row = r0 + min(first + k - (kTaps - 1), n - 1);
                 x[k] = *reinterpret_cast<const float4*>(row >= 0 ? in.proj + row * in.ld + all : in.hist + (size_t) (kTaps - 1 + row) * H * kChannels + all);
             }
             float w[4][4], y[8][4];
