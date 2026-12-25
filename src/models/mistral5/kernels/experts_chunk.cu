@@ -18,6 +18,9 @@ __device__ __forceinline__ void copy16(void* shared, const void* global) {
 __device__ __forceinline__ void copy8(void* shared, const void* global) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 8;\n" ::"r"((uint32_t) __cvta_generic_to_shared(shared)), "l"(global) : "memory");
 }
+__device__ __forceinline__ void copy4(void* shared, const void* global) {
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;\n" ::"r"((uint32_t) __cvta_generic_to_shared(shared)), "l"(global) : "memory");
+}
 __device__ __forceinline__ void copies_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
 __device__ __forceinline__ void copies_wait() { asm volatile("cp.async.wait_group 0;\n" ::: "memory"); }
 
@@ -26,7 +29,7 @@ __device__ __forceinline__ void copies_wait() { asm volatile("cp.async.wait_grou
 // the products overlap.
 template <int F, bool UP>
 struct Shape {
-    static constexpr int W = UP ? 16 : 12, NT = UP || F == kIq2s ? 8 : 10, share = UP ? 8 : 2;
+    static constexpr int W = UP ? 16 : F == kIq2s ? 8 : 12, NT = UP ? 8 : F == kIq2s ? 16 : 10, share = UP ? 8 : 2;
     static constexpr bool split = !UP;
 };
 
@@ -53,84 +56,112 @@ struct Cell {
     }
 };
 
+/// A block's step: a piece of 16 W rows of a group's matrix against up to 8 NT of the group's entries.
+struct Step {
+    const uint8_t* w;   // warp 0's piece; null after the last step
+    int e, ne;          // the entries
+    int piece, tile;    // of the rows, which 16 W of the matrix
+    int turn;           // the block's tiles of entries before
+    int item, end;      // the block's item, the group's entries' end
+};
+/// Where 16 bytes of an entry lie: an odd entry's halves of 128 bytes turned, so that a warp's loads fall on each bank equally.
+__device__ __forceinline__ constexpr int x_at(int entry, int i) { return i ^ (entry & 1) << 2; }
 template <int F, bool UP>
 struct Smem {
     using S = Shape<F, UP>;
-    // rows 64 bytes past a multiple of 128, so that a warp's loads of x fall on each bank equally
-    alignas(16) uint4 x[2][8 * S::NT][16 + 4];   // a piece's activations, and the next one's on their way
+    Step steps[4];                // the present one and those after it
+    int ids[2][8 * S::NT];        // the plan's ent of a tile of entries, and the next one's on their way
+    alignas(16) uint4 x[2][8 * S::NT][16];   // a piece's activations (at x_at), and the next one's on their way
     alignas(16) float2 xs[2][8 * S::NT];
     alignas(16) float part[2][UP ? 8 : 1][UP ? 16 * S::W + 4 : 4];   // UP: eight entries' rows, on their way to the warps of their groups of 128
     uint32_t table[Format<F>::table];
 };
 
 /// The items: 16 W rows of a group's matrix (NB pieces a row) against the group's entries. x, y, ent and out as in experts.cu.
+/// One thread goes through the plan, steps ahead: held by all of them, the place would take registers the pieces need.
 template <int F, int NB, bool UP>
 __global__ void __launch_bounds__(32 * Shape<F, UP>::W) expert_chunk_kernel(const Plan plan, const I8Rows x, size_t w_off, int rows, float cap,
                                                                             const I8Rows y, float* __restrict__ out) {
     constexpr int W = Shape<F, UP>::W, NT = Shape<F, UP>::NT, T = 32 * W, R = 16 * W, NE = 8 * NT, bytes = kPieceRows * Format<F>::bytes;
-    static_assert(!UP || R % 128 == 0);
+    static_assert((!UP || R % 128 == 0) && NB >= 3);
     extern __shared__ __align__(16) char smem[];
     auto& S = *reinterpret_cast<Smem<F, UP>*>(smem);
     const int tid = threadIdx.x, lane = tid & 31, g = lane >> 2, t = lane & 3, warp = tid >> 5;
-    const int tiles = rows / R, items = *plan.n_groups * tiles;
-    struct At {   // a step: piece p of an item against its entries from e
-        int item, tile, e, e1, p;
-        const uint8_t* w;
+    const auto open = [&](Step& a, int item) {
+        const int tiles = rows / R, group = item / tiles;
+        a.item = item, a.piece = 0, a.w = nullptr;
+        if (group >= *plan.n_groups) return;
+        a.tile = item % tiles, a.e = plan.start[group], a.end = plan.start[group + 1], a.ne = min(NE, a.end - a.e);
+        a.w = reinterpret_cast<const uint8_t*>(plan.ptr[group]) + w_off + (size_t) (a.tile * W) * NB * bytes;
     };
-    const auto open = [&](At& a, int item) {
-        a.item = item;
-        if (item >= items) return;
-        const int group = item / tiles;
-        a.tile = item % tiles, a.e = plan.start[group], a.e1 = plan.start[group + 1], a.p = 0;
-        a.w = reinterpret_cast<const uint8_t*>(plan.ptr[group]) + w_off + (size_t) (a.tile * W + warp) * NB * bytes;
-    };
-    const auto after = [&](At a) {
-        if (++a.p == NB) {
-            a.p = 0, a.e += NE;
-            if (a.e >= a.e1) open(a, a.item + gridDim.x);
+    const auto after = [&](Step a) {
+        if (!a.w) return a;
+        if (++a.piece < NB) a.w += bytes;
+        else {
+            a.w -= (NB - 1) * bytes, a.piece = 0, a.e += NE, a.ne = min(NE, a.end - a.e), ++a.turn;
+            if (a.ne <= 0) open(a, a.item + gridDim.x);
         }
         return a;
     };
     Raw<F> raw;
-    const auto weights = [&](const At& a) {
-        if (a.item < items) raw.load(a.w + a.p * bytes, lane);
+    const auto weights = [&](const Step& a) {
+        if (const uint8_t* const w = a.w) raw.load(w + (size_t) warp * NB * bytes, lane);
     };
-    const auto activations = [&](const At& a, int buf) {
-        const int ne = min(NE, a.e1 - a.e);
+    const auto names = [&](const Step& a) {   // of the step's entries, if they are new
+        if (a.w && !a.piece && tid < a.ne) copy4(&S.ids[a.turn & 1][tid], plan.ent + a.e + tid);
+    };
+    const auto activations = [&](const Step& a, int buf) {
+        if (!a.w) return;
+        const int ne = a.ne, p = a.piece;
+        const int* const ids = S.ids[a.turn & 1];
+        const auto row = [&](int c) { return (size_t) (UP ? ids[c] : a.e + c); };
 #pragma unroll 1
-        for (int i = tid; i < ne * 16; i += T) {
-            const int c = i >> 4, j = i & 15;
-            copy16(&S.x[buf][c][j], x.q + (size_t) (UP ? plan.ent[a.e + c] : a.e + c) * (64 * NB) + 64 * a.p + 4 * j);
-        }
-        if (tid < ne) copy8(&S.xs[buf][tid], x.s + (size_t) (UP ? plan.ent[a.e + tid] : a.e + tid) * (2 * NB) + 2 * a.p);
-        copies_commit();
+        for (int i = tid; i < ne * 16; i += T) copy16(&S.x[buf][i >> 4][x_at(i >> 4, i & 15)], x.q + row(i >> 4) * (64 * NB) + 64 * p + 4 * (i & 15));
+        if (tid < ne) copy8(&S.xs[buf][tid], x.s + row(tid) * (2 * NB) + 2 * p);
     };
-    At at;
-    open(at, blockIdx.x);
-    if (at.item >= items) return;
+    if (tid == 0) {
+        Step a;
+        a.turn = 0;
+        open(a, blockIdx.x);
+        S.steps[0] = a, a = after(a), S.steps[1] = a, S.steps[2] = after(a);
+    }
     table_part<F>(S.table, tid, T);
-    weights(at);
-    activations(at, 0);
+    __syncthreads();
+    if (!S.steps[0].w) return;
+    weights(S.steps[0]);
+    names(S.steps[0]);
+    if constexpr (UP) {
+        copies_commit();
+        copies_wait();
+        __syncthreads();
+    }
+    activations(S.steps[0], 0);
+    copies_commit();
     const bool ahead = Shape<F, UP>::split && (warp & 4);
     Cell<F> cell;
-    const auto take = [&](const At& a) {   // the piece at hand into the registers, the next one's on its way
+    const auto take = [&](const Step& next) {   // the piece at hand into the registers, the next one's on its way
         cell.set(raw, t, S.table);
-        weights(after(a));
+        weights(next);
     };
     if constexpr (Shape<F, UP>::split) {
         __syncthreads();
-        if (ahead) take(at);
+        if (ahead) take(S.steps[1]);
     }
     float total[NT][4] = {};
 #pragma unroll 1
-    for (int buf = 0; at.item < items; buf ^= 1) {
-        const At now = at;
-        const int ne = min(NE, now.e1 - now.e);
+    for (int step = 0;; ++step) {
+        const int buf = step & 1;
         copies_wait();
         __syncthreads();
-        if (!ahead) take(now);
-        at = after(now);
-        if (at.item < items) activations(at, buf ^ 1);
+        const Step &now = S.steps[step & 3], &next = S.steps[(step + 1) & 3], &third = S.steps[(step + 2) & 3];
+        if (!now.w) break;
+        if (tid == T - 1) S.steps[(step + 3) & 3] = after(third);
+        if (!ahead) take(next);
+        names(third);
+        activations(next, buf ^ 1);
+        copies_commit();
+        const int ne = now.ne;
+        const bool first = now.piece == 0;
 #pragma unroll
         for (int n = 0; n < NT; ++n) {
             if (ne <= 8 * n) break;
@@ -141,7 +172,7 @@ __global__ void __launch_bounds__(32 * Shape<F, UP>::W) expert_chunk_kernel(cons
                 int32_t sum[4] = {};
 #pragma unroll
                 for (int sb = 4 * half; sb < 4 * half + 4; sb += 2) {
-                    const uint4 v = S.x[buf][8 * n + g][2 * sb + t];
+                    const uint4 v = S.x[buf][8 * n + g][x_at(g, 2 * sb + t)];
 #pragma unroll
                     for (int k = 0; k < 2; ++k) {
                         const uint32_t a[4] = {cell.w[0][sb + k][0], cell.w[1][sb + k][0], cell.w[0][sb + k][1], cell.w[1][sb + k][1]};
@@ -163,11 +194,11 @@ __global__ void __launch_bounds__(32 * Shape<F, UP>::W) expert_chunk_kernel(cons
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 const float v = __fmul_rn(acc[i], cell.d[i >> 1]);
-                total[n][i] = now.p ? __fadd_rn(total[n][i], v) : v;
+                total[n][i] = first ? v : __fadd_rn(total[n][i], v);
             }
         }
-        if (ahead && at.item < items) take(at);
-        if (now.p + 1 < NB) continue;
+        if (ahead && next.w) take(S.steps[(step + 2) & 3]);
+        if (now.piece + 1 < NB) continue;
 #pragma unroll
         for (int n = 0; n < NT; ++n) {   // the rows are whole
             if (ne <= 8 * n) break;
@@ -186,7 +217,7 @@ __global__ void __launch_bounds__(32 * Shape<F, UP>::W) expert_chunk_kernel(cons
                 for (int j = 0; j < 2; ++j) {
                     const int c = 8 * n + 2 * t + j;
                     if (c < ne) {
-                        float* const to = out + (size_t) plan.ent[now.e + c] * rows + now.tile * R + 16 * warp + g;
+                        float* const to = out + (size_t) S.ids[now.turn & 1][c] * rows + now.tile * R + 16 * warp + g;
                         to[0] = total[n][j], to[8] = total[n][2 + j];
                     }
                 }
