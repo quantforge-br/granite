@@ -9,6 +9,7 @@
 // widens by moving bits: the queries and the probabilities carry 2^60 and the sums the other 2^60.
 #include "granite/models/mistral5/kernels.hpp"
 #include "bf16_mma.cuh"
+#include "kv_code.cuh"
 
 #include <stdexcept>
 #include <string>
@@ -23,18 +24,6 @@ constexpr int kHalf = kSdsaHeadDim / 2;   // of the width: what shares a scale
 
 template <KvFmt F>
 constexpr float kUp = F == KvFmt::Fp8 ? 0x1p60f : 1.0f;   // what the other operand carries, and the sums after
-
-/// Two codes as BF16: bytes I of a and J of b.
-template <KvFmt F, int I, int J>
-__device__ __forceinline__ uint32_t widen(uint32_t a, uint32_t b) {
-    if constexpr (F == KvFmt::Fp8) {   // a byte under its sign's copies, moved to its place, the copies cleared
-        uint32_t h;
-        asm("prmt.b32 %0, %1, %2, %3;" : "=r"(h) : "r"(a), "r"(b), "n"((I | (8 + I) << 4 | (4 + J) << 8 | (12 + J) << 12)));
-        return (h << 4) & 0x87F087F0u;
-    } else {
-        return pack_bf16((float) (int8_t) (a >> 8 * I), (float) (int8_t) (b >> 8 * J));
-    }
-}
 
 struct Smem {
     int32_t key[kMostKeys];

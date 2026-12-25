@@ -862,10 +862,15 @@ void test_sdsa(KvFmt fmt) {
         idx_prepare(d_iq, d_kw, kIdxDim + ih, d_kn, d_kb, 1e-6f, d_pos, P, ih, 0.125f, c, d_qf, d_qw, nullptr);
         const auto irow = host(c.idx, (size_t) P * kIdxRowBytes);
         const auto qf = host(d_qf, (size_t) P * ih * kIdxDim), qw = host(d_qw, (size_t) P * ih);
-        const int64_t lds = P;
+        const int64_t lds = (P + 3) / 4 * 4;
+        const auto scored = [&](const float* d, int first, int rows) {   // the rows of positions first.., scratch past a row's last key as 0
+            auto v = host(d, (size_t) rows * lds);
+            for (int r = 0; r < rows; ++r) std::fill(v.begin() + (size_t) r * lds + first + r + 1, v.begin() + (size_t) (r + 1) * lds, 0.f);
+            return v;
+        };
         float* d_sc = zeros<float>((size_t) P * lds);
         idx_scores(d_qf, d_qw, d_pos, P, ih, itop, c, P, d_sc, lds, nullptr);
-        const auto sc = host(d_sc, (size_t) P * lds);
+        const auto sc = scored(d_sc, 0, P);
         std::vector<double> sref, sgot;
         for (int r = itop; r < P; r += 17)
             for (int k = 0; k <= r; ++k) {
@@ -926,7 +931,7 @@ void test_sdsa(KvFmt fmt) {
             const auto o3 = host(d_o3, (size_t) R * heads * D), o4 = host(d_o4, (size_t) R * heads * D), op = host(d_o, (size_t) R * heads * D);
             float* d_o5 = zeros<float>((size_t) R * heads * D);
             sdsa_attend_rows(d_q, (int64_t) heads * D, d_qp, d_sel, R, heads, topk, scale, c, d_o5, nullptr);
-            const auto o5 = host(d_o5, (size_t) R * heads * D), sc2 = host(d_sc2, (size_t) P * lds);
+            const auto o5 = host(d_o5, (size_t) R * heads * D), sc2 = scored(d_sc2, 0, P);
             // a launch's rows from a table of caches (as a batch's conversations): each row the same bits
             const uint8_t* tab_h[64];
             for (int r = 0; r < R; ++r) tab_h[r] = c2.kv;
@@ -957,14 +962,14 @@ void test_sdsa(KvFmt fmt) {
             idx_prepare(d_iq, d_kw, kIdxDim + ih, d_kn, d_kb, 1e-6f, d_pos, P, ih, 0.125f, c3, d_qf, d_qw, nullptr);
             float* d_sc3 = zeros<float>((size_t) P * lds);
             idx_scores(d_qf, d_qw, d_pos, P, ih, itop, c3, P, d_sc3, lds, nullptr);
-            const auto sc3 = host(d_sc3, (size_t) P * lds);
+            const auto sc3 = scored(d_sc3, 0, P);
             expect(sc3 == sc, "contiguous indexer cache");
             for (int n : {1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 17}) {
                 const int r = P - n;
                 cudaMemset(d_sc3, 0, (size_t) n * lds * sizeof(float));
                 idx_scores(d_qf + (size_t) r * ih * kIdxDim, d_qw + (size_t) r * ih, d_pos + r, n,
                            ih, itop, c3, P, d_sc3, lds, nullptr);
-                const auto tail = host(d_sc3, (size_t) n * lds);
+                const auto tail = scored(d_sc3, r, n);
                 expect(std::equal(tail.begin(), tail.end(), sc.begin() + (size_t) r * lds), "index window against prompt");
             }
             cudaFree(d_sc3);
@@ -1045,15 +1050,16 @@ void test_sdsa(KvFmt fmt) {
                     for (int j = 0; j < 2048; ++j) ls[(size_t) r * 2048 + j] = (int32_t) (j * (LK / 2048));
                 int32_t *d_lp = dev(lp), *d_ls = dev(ls);
                 float *l_qf = dev(rnd((size_t) LR * jh * kIdxDim, -1, 1, 51)), *l_qw = dev(rnd((size_t) LR * jh, 0, 1, 52));
-                float* l_sc = dev(rnd((size_t) LR * LK, -1, 1, 53));
+                const int64_t ld = (LK + 3) / 4 * 4;
+                float* l_sc = dev(rnd((size_t) LR * ld, -1, 1, 53));
                 int32_t* l_sel = zeros<int32_t>((size_t) LR * 2048);
                 float *l_q = dev(rnd((size_t) LR * heads * D, -1, 1, 54)), *l_o = zeros<float>((size_t) LR * heads * D);
                 void* l_scr = zeros<uint8_t>(attn_scratch_bytes(LR, heads, 2048, LK));
                 void* l_top = zeros<uint8_t>(idx_topk_scratch_bytes(LR, 2048, LK));
                 std::printf("bench decode %2d rows x %6lld keys: idx_scores %.0f us, idx_topk %.0f us, sdsa_attend %.0f us\n", LR,
                             (long long) LK,
-                            time_us([&] { idx_scores(l_qf, l_qw, d_lp, LR, jh, 2048, lc, LK, l_sc, LK, nullptr); }, 10),
-                            time_us([&] { idx_topk(l_sc, LK, d_lp, LR, 2048, LK, l_sel, l_top, nullptr); }, 10),
+                            time_us([&] { idx_scores(l_qf, l_qw, d_lp, LR, jh, 2048, lc, LK, l_sc, ld, nullptr); }, 10),
+                            time_us([&] { idx_topk(l_sc, ld, d_lp, LR, 2048, LK, l_sel, l_top, nullptr); }, 10),
                             time_us([&] { sdsa_attend(l_q, (int64_t) heads * D, d_lp, d_ls, LR, heads, 2048, scale, lc, LK, l_scr, l_o, nullptr); }, 10));
                 for (void* p : {(void*) d_lp, (void*) d_ls, (void*) l_qf, (void*) l_qw, (void*) l_sc, (void*) l_sel, (void*) l_q, (void*) l_o, l_scr, l_top})
                     cudaFree(p);
@@ -1120,7 +1126,7 @@ void test_small_codes() {
 }
 
 void test_topk_split() {
-    const int top_k = 2048, wide = 512;
+    const int top_k = 2048, few = 8, wide = 512;
     const int64_t LK = 262144;
     struct Case {
         const char* name;
@@ -1129,7 +1135,9 @@ void test_topk_split() {
     };
     for (const Case cs : {Case{"random", 200000, 0}, Case{"ties", 150001, 1}, Case{"ties above the rest", 66000, 2},
                           Case{"two chunks", 40000, 0}, Case{"one chunk", 15000, 0}, Case{"cut between buckets", 237471, 3},
-                          Case{"one bucket", 262144, 4}, Case{"tail", 2049, 0}}) {
+                          Case{"one bucket", 262144, 4}, Case{"tail", 2049, 0}, Case{"4096", 4096, 1}, Case{"4097", 4097, 0}, Case{"the list full", 5120, 0},
+                          Case{"5121", 5121, 1}, Case{"8192 ties", 8192, 2}, Case{"8193", 8193, 4}, Case{"16384", 16384, 0}, Case{"16385 of one score", 16385, 4},
+                          Case{"16381 rising", 16381, 5}, Case{"rising", 131070, 5}, Case{"the last keys", 100003, 6}}) {
         auto v = rnd((size_t) LK, -1, 1, 70 + cs.kind);
         if (cs.kind == 1)
             for (auto& x : v) x = std::floor(x * 8.f) / 8.f;
@@ -1138,26 +1146,31 @@ void test_topk_split() {
         if (cs.kind == 3)
             for (size_t i = 0; i < v.size(); ++i) v[i] = i < top_k ? 1.f : -1.f;
         if (cs.kind == 4) std::fill(v.begin(), v.end(), 1.f);
+        if (cs.kind == 5)
+            for (size_t i = 0; i < v.size(); ++i) v[i] = (float) i;   // every key passes the floor of those before it
+        if (cs.kind == 6)
+            for (int64_t i = cs.n - 5000; i < cs.n; ++i) v[(size_t) i] += 2.f;   // one block's list overflows
         float* d_s = dev(v);
-        const std::vector<int32_t> p1(1, (int32_t) (cs.n - 1)), pw(wide, (int32_t) (cs.n - 1));
-        int32_t *d_p1 = dev(p1), *d_pw = dev(pw);
-        int32_t *d_a = zeros<int32_t>(top_k), *d_b = zeros<int32_t>((size_t) wide * top_k);
-        void* scr = zeros<uint8_t>(idx_topk_scratch_bytes(1, top_k, LK));
+        const std::vector<int32_t> pw(wide, (int32_t) (cs.n - 1));
+        int32_t *d_pw = dev(pw), *d_a = zeros<int32_t>((size_t) few * top_k), *d_b = zeros<int32_t>((size_t) wide * top_k);
+        void* scr = zeros<uint8_t>(idx_topk_scratch_bytes(few, top_k, LK));
         void* scr_w = zeros<uint8_t>(idx_topk_scratch_bytes(wide, top_k, LK));
-        idx_topk(d_s, 0, d_p1, 1, top_k, LK, d_a, scr, nullptr);
-        idx_topk(d_s, 0, d_pw, wide, top_k, LK, d_b, scr_w, nullptr);
-        cudaDeviceSynchronize();
-        const auto a = host(d_a, (size_t) top_k), b = host(d_b, (size_t) wide * top_k);
         std::vector<int> k((size_t) cs.n);
         std::iota(k.begin(), k.end(), 0);
         std::stable_sort(k.begin(), k.end(), [&](int x, int y) { return v[(size_t) x] > v[(size_t) y]; });
         k.resize(top_k);
         std::sort(k.begin(), k.end());
-        bool one = true;
-        for (int r = 0; r < wide; ++r) one = one && std::equal(a.begin(), a.end(), b.begin() + (size_t) r * top_k);
-        expect(std::equal(k.begin(), k.end(), a.begin()), (std::string("idx_topk over blocks matches the reference: ") + cs.name).c_str());
-        expect(one, (std::string("idx_topk over blocks is the whole-row kernel's: ") + cs.name).c_str());
-        for (void* p : {(void*) d_s, (void*) d_p1, (void*) d_pw, (void*) d_a, (void*) d_b, scr, scr_w}) cudaFree(p);
+        for (const int64_t most : {cs.n, LK})
+            for (const int rows : {1, 3, few, 40, wide}) {
+                int32_t* const d_sel = rows > few ? d_b : d_a;
+                cudaMemset(d_sel, 0xFF, (size_t) rows * top_k * sizeof(int32_t));
+                idx_topk(d_s, 0, d_pw, rows, top_k, most, d_sel, rows > few ? scr_w : scr, nullptr);
+                const auto got = host(d_sel, (size_t) rows * top_k);
+                bool same = true;
+                for (int r = 0; r < rows; ++r) same = same && std::equal(k.begin(), k.end(), got.begin() + (size_t) r * top_k);
+                expect(same, ("idx_topk of " + std::to_string(rows) + " rows, at most " + std::to_string(most) + " keys: " + cs.name).c_str());
+            }
+        for (void* p : {(void*) d_s, (void*) d_pw, (void*) d_a, (void*) d_b, scr, scr_w}) cudaFree(p);
     }
 }
 

@@ -315,6 +315,7 @@ class Session final:public model::ModelSession {
             sdsa_attend_rows(l.proj+(size_t)r*ld,ld,l.pos+r,at,m,nh,g.top_k,1.f/16,c,l.att+(size_t)r*nh*g.head_dim,l.st);
         }
     }
+    int64_t score_floats() const { return kChunk*((std::min<int64_t>(m.ctx_,kScoreKeys)+15)/16*16); }
     void sdsa(Lane& l,const SdsaWeights& w,int layer,int n,int keys) {
         const SdsaCache& c=l.caches[layer];
         const int qd=nh*g.head_dim,ld=w.qkv.rows;
@@ -325,11 +326,12 @@ class Session final:public model::ModelSession {
         kv_store(l.proj+qd,l.proj+qd+g.head_dim,ld,l.pos,n,c,l.st);
         idx_prepare(l.iq,l.kw,w.idx_kw.rows,w.k_norm,w.k_norm_b,g.idx_eps,l.pos,n,g.idx_heads,
                     1.f/std::sqrt(float(g.idx_dim*g.idx_heads)),c,l.qf,l.qw,l.st);
-        const int slice=(int)std::min<int64_t>(n,kChunk*kScoreKeys/std::max(keys,1)), qd_idx=g.idx_heads*kIdxDim;
+        const int64_t row=(keys+15)/16*16;   // a row of scores
+        const int slice=(int)std::min<int64_t>(n,score_floats()/row), qd_idx=g.idx_heads*kIdxDim;
         for(int r=0;r<n;r+=slice) {   // rows whose scores over every key fit the scratch
             const int rows=std::min(slice,n-r);
-            idx_scores(l.qf+(size_t)r*qd_idx,l.qw+(size_t)r*g.idx_heads,l.pos+r,rows,g.idx_heads,g.top_k,c,keys,l.scores,keys,l.st);
-            idx_topk(l.scores,keys,l.pos+r,rows,g.top_k,keys,l.sel+(size_t)r*g.top_k,l.top_scr,l.st);
+            idx_scores(l.qf+(size_t)r*qd_idx,l.qw+(size_t)r*g.idx_heads,l.pos+r,rows,g.idx_heads,g.top_k,c,keys,l.scores,row,l.st);
+            idx_topk(l.scores,row,l.pos+r,rows,g.top_k,keys,l.sel+(size_t)r*g.top_k,l.top_scr,l.st);
         }
         mark(l,kIdx);
         if(l.basin.host&&l.basin.paged(keys)) attend_paged(l,layer,ld,n,keys);
@@ -625,7 +627,7 @@ public:
             l.xab=l.halves(E);l.xrb=l.halves(E);l.hnb=l.halves(E);
             l.xai=i8(l.work,kChunk,E);l.hni=i8(l.work,kChunk,E);
             l.xf={l.halves(E),kChunk,E};l.ffa={l.halves(ffw),kChunk,ffw};l.gna={l.halves(gs.out_cols()),kChunk,gs.out_cols()};
-            l.kw=l.rows(144);l.xln=l.rows(E);l.iq=l.rows(512);l.qf=l.rows(512);l.qw=l.rows(4);l.scores=l.rows((int)std::min(m.ctx_,kScoreKeys));
+            l.kw=l.rows(144);l.xln=l.rows(E);l.iq=l.rows(512);l.qf=l.rows(512);l.qw=l.rows(4);l.scores=(float*)l.work.take((size_t)score_floats()*4);
             l.att=l.rows(nh*g.head_dim);l.rw=(float*)l.work.take(P*4);l.rlog=(float*)l.work.take((size_t)kMost*NE*4);
             for(int w:{0,1}) l.sent[w]=l.halves(E+L),l.recv[w]=l.halves(E+L);
             l.lb=l.halves(L);
