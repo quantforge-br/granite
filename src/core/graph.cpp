@@ -51,7 +51,7 @@ bool CapturedGraph::begin(void* stream, std::string& err) {
     return true;
 }
 
-bool CapturedGraph::end(void* stream, std::string& err) {
+bool CapturedGraph::close(void* stream, std::string& err) {
     cudaError_t e = cudaStreamEndCapture((cudaStream_t) stream, &graph_);
     if (e != cudaSuccess) { graph_ = nullptr; return fail(err, "cudaStreamEndCapture", e); }
 
@@ -61,8 +61,11 @@ bool CapturedGraph::end(void* stream, std::string& err) {
     // A capture that recorded NOTHING is a wiring mistake, and a graph that replays nothing produces no error
     // and no output - the silent kind of failure this project keeps paying for.
     if (nodes_ == 0) { err = "end: the capture recorded ZERO nodes - the body launched nothing"; reset(); return false; }
+    return true;
+}
 
-    e = cudaGraphInstantiate(&exec_, graph_, nullptr, nullptr, 0);
+bool CapturedGraph::build(std::string& err) {
+    cudaError_t e = cudaGraphInstantiate(&exec_, graph_, nullptr, nullptr, 0);
     if (e != cudaSuccess) return fail(err, "cudaGraphInstantiate", e);
 
     // The completion event is recorded ONCE and reused: `launch` records it again after each replay, which is
