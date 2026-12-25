@@ -251,11 +251,11 @@ __global__ void __launch_bounds__(32 * kExactWarps) exact_kernel(const uint8_t* 
 #pragma unroll
     for (int i = 0; i < kExactWarps; ++i) low = fminf(low, S.range[i].x), high = fmaxf(high, S.range[i].y);
     unsigned above[kHeld];
-    // how many lie above `cut`, and in the warps before this one
-    const auto count = [&](float cut, int& before) {
+    // how many `take` takes, and in the warps before this one
+    const auto count = [&](const auto& take, int& before) {
         int own = 0;
 #pragma unroll
-        for (int i = 0; i < kHeld; ++i) own += __popc(above[i] = __ballot_sync(0xffffffffu, v[i] > cut));
+        for (int i = 0; i < kHeld; ++i) own += __popc(above[i] = __ballot_sync(0xffffffffu, take(v[i])));
         __syncthreads();
         if (lane == 0) S.count[warp] = own;
         __syncthreads();
@@ -275,15 +275,22 @@ __global__ void __launch_bounds__(32 * kExactWarps) exact_kernel(const uint8_t* 
 #pragma unroll 1
         for (int step = 0; step < 12; ++step) {
             const float mid = 0.5f * (low + high);
-            if (count(mid, before) > kPassed) low = mid;
+            if (count([&](float e) { return e > mid; }, before) > kPassed) low = mid;
             else high = mid;
         }
-    count(high, before);
+    const auto place = [&] {
 #pragma unroll
-    for (int i = 0; i < kHeld; ++i) {
-        if (above[i] >> lane & 1u) S.id[before + __popc(above[i] & ((1u << lane) - 1u))] = id[i];
-        before += __popc(above[i]);
-    }
+        for (int i = 0; i < kHeld; ++i) {
+            const int at = before + __popc(above[i] & ((1u << lane) - 1u));
+            if ((above[i] >> lane & 1u) && at < kPassed) S.id[at] = id[i];
+            before += __popc(above[i]);
+        }
+    };
+    const int passed = count([&](float e) { return e > high; }, before);
+    place();
+    count([&](float e) { return e >= low && e <= high; }, before);   // the rest of the places, by those next to the threshold
+    before += passed;
+    place();
     __syncthreads();
     constexpr int kAtOnce = kBlocks128 / (kExactWarps / 2);
     const int r = 8 * (warp >> 2) + g, b0 = (warp & 3) * kAtOnce, token = S.id[blockIdx.x * kPartRows + r];

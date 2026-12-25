@@ -30,8 +30,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <numeric>
 #include <random>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -1808,7 +1810,24 @@ void test_draft_screen() {
     std::printf("draft_screen: %d of %d columns' planted row first, %d of %d picks not the host's\n", first, C, missed, C * kDraftPicks);
     expect(bits, "draft_screen: the logits are the product's bits");
     expect(order && first == C, "draft_screen: the likeliest first");
-    expect(missed <= C * kDraftPicks / 100, "draft_screen: the picks the estimates give");   // the threshold leaves a few less than kDraftPassed
+    expect(missed <= C * kDraftPicks / 100, "draft_screen: the picks the estimates give");
+    // a column whose estimates are all the same, and one that is no number: tokens of the head all the same, of its first half alone too
+    std::vector<float> flat((size_t) 2 * K);
+    std::fill(flat.begin() + K, flat.end(), std::numeric_limits<float>::quiet_NaN());
+    float* const d_flat = dev(flat);
+    i8_rows(d_flat, q, 2, K, nullptr);
+    for (int i : {0, 1}) {
+        const int ld = i ? 40 : kDraftPicks;
+        draft_screen({signs[i], w[i], half[i], i ? half[0] : 0}, q, 2, passed, room[i], nullptr);
+        draft_pick(passed, i ? picks[0] : nullptr, 2, kDraftPicks, picks[i], ld, nullptr);
+        const auto same = host(picks[i], (size_t) 2 * ld);
+        for (int c : {0, 1}) {
+            std::set<int> ids;
+            for (int k = 0; k < kDraftPicks; ++k) ids.insert(same[(size_t) c * ld + k].id);
+            expect((int) ids.size() == kDraftPicks && *ids.begin() >= 0 && *ids.rbegin() < R, "draft_screen: tokens where the estimates tie");
+        }
+    }
+    cudaFree(d_flat);
     for (int i : {0, 1})
         for (void* v : {(void*) w[i], signs[i], room[i], (void*) picks[i]}) cudaFree(v);
     for (void* v : {(void*) passed, (void*) d_x, (void*) q.q, (void*) q.s}) cudaFree(v);
