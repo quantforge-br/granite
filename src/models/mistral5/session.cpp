@@ -220,18 +220,18 @@ class Session final:public model::ModelSession {
         std::array<core::CapturedGraph,2> made;
         std::string err;
         const auto on=[&](bool ok){if(!ok) throw std::runtime_error("a window's graph: "+err);};
-        each([&](Lane& l){on(made[l.c->index].begin(l.st,err));});
         try {
+            each([&](Lane& l){on(made[l.c->index].begin(l.st,err));});
             body();
+            each([&](Lane& l){on(made[l.c->index].close(l.st,err));});
         } catch(...) {
-            each([&](Lane& l) {
+            each([&](Lane& l) {   // of a stream that records nothing: an error, and no graph
                 cudaGraph_t dropped=nullptr;
                 cudaStreamEndCapture(l.st,&dropped);
                 if(dropped) cudaGraphDestroy(dropped);
             });
             throw;
         }
-        each([&](Lane& l){on(made[l.c->index].close(l.st,err));});
         each([&](Lane& l){room=room&&made[l.c->index].build(err);});
         if(room) return &graphs.insert(shape,std::move(made));
         log::warn("granite mistral5","%s: windows of new shapes run without graphs",err.c_str());
