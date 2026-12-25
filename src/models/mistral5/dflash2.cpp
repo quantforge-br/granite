@@ -149,6 +149,7 @@ Drafter::Drafter(Mistral5Model& m, cudaStream_t s0, cudaStream_t s1)
     Mistral5Model::Card &c = m_.cards[0], &c1 = m_.cards[1];
     const size_t B = (size_t) d_.block;
     n_ = std::clamp(m_.spec_ - 1, 1, d_.block - 1);
+    rows_ = d_.causal ? n_ + 1 : d_.block;
     top_ = std::min(d_.top_k, bk::kLogprobMaxTop);
     const size_t D = (size_t) n_;
     auto floats = [&](Mistral5Model::Card& card, size_t n) { return static_cast<float*>(card.alloc(n * 4)); };
@@ -295,7 +296,7 @@ void Drafter::forget(int64_t pos) {
 // Layer l's attention half over the block: x_ holds the rows normed for it; it leaves them normed for the MLP half.
 void Drafter::attention(int l, int64_t pos) {
     const DraftLayer& L = w_.layers[(size_t) l];
-    const int B = d_.block;
+    const int B = rows_;
     bf16_rows(x_, xb_, (int64_t) B * E_, s0_);
     bf16_mmv(L.attn_conv.w, xb_, dyn_, E_, C_, B, s0_);
     bk::dyn_conv4(x_, dyn_, C_, L.attn_base, xc_, B, E_, d_.conv_group, s0_);
@@ -323,7 +324,7 @@ void Drafter::attention(int l, int64_t pos) {
 void Drafter::mlp(int l) {
     const DraftLayer& L = w_.layers[(size_t) l];
     const Mistral5Model::Card &c = m_.cards[0], &c1 = m_.cards[1];
-    const int B = d_.block;
+    const int B = rows_;
     bf16_rows(x_, xb_, (int64_t) B * E_, s0_);
     bf16_mmv(L.ffn_conv.w, xb_, dyn_, E_, C_, B, s0_);
     bk::dyn_conv4(x_, dyn_, C_, L.ffn_base, xc_, B, E_, d_.conv_group, s0_);
@@ -416,7 +417,7 @@ void Drafter::head() {
 
 Result Drafter::begin(int32_t anchor, int64_t pos, int n) try {
     pending_ = 0;
-    const int B = d_.block;
+    const int B = rows_;
     // the block reads the context before it: the rings must hold the position before the anchor's
     if (n < 1 || pos < 1 || pos > hi_ || pos - 1 < lo_ || pos + B > INT32_MAX || anchor < 0 || anchor >= V_) return {};
     peak_ = std::max(peak_, pos + B);   // the block's own keys and values take the cells from its anchor on

@@ -110,6 +110,7 @@ private:
     const DraftWeights& w_;
     const int E_, Q_, KV_, F_, C_, V_, S_;   ///< F_: a card's hidden rows of the MLP; C_: a kernel projection's rows
     int n_ = 0, top_ = 0;
+    int rows_ = 0;                    ///< the block's rows a layer runs: those after the drafts feed none of a causal drafter's
     int64_t reach_ = 0;
     cudaStream_t s0_ = nullptr, s1_ = nullptr;
     std::vector<int64_t> cap_;        ///< a layer's ring cells
