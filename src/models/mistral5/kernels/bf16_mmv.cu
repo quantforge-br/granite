@@ -35,7 +35,8 @@ struct Products {
 };
 
 // The readers' layout: a tile is 16 rows, its blocks one after another. In a block, lane 4 g + t of a warp reads four pieces of
-// 16 bytes at 512 j + 16 (4 g + t), product j's operands: values 16 j + 4 t to 16 j + 4 t + 3 of row g, then of row g + 8.
+// 16 bytes at 512 j + 16 (4 g + t), product j's operands as the tensor core takes them: values 16 j + 4 t and the next one of
+// row g, of row g + 8, then the two after them of each.
 __global__ void __launch_bounds__(256) order_kernel(const uint16_t* __restrict__ in, uint8_t* __restrict__ out, int nb) {
     const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
     const uint16_t* row = in + ((size_t) blockIdx.x * 16 + g) * nb * kValues;
@@ -44,13 +45,13 @@ __global__ void __launch_bounds__(256) order_kernel(const uint16_t* __restrict__
         for (int j = 0; j < 4; ++j) {
             const auto four = [&](const uint16_t* from) { return *reinterpret_cast<const uint2*>(from + b * kValues + 16 * j + 4 * t); };
             const uint2 lo = four(row), hi = four(row + (size_t) 8 * nb * kValues);
-            reinterpret_cast<uint4*>(out + ((size_t) blockIdx.x * nb + b) * kTile + 512 * j)[lane] = make_uint4(lo.x, lo.y, hi.x, hi.y);
+            reinterpret_cast<uint4*>(out + ((size_t) blockIdx.x * nb + b) * kTile + 512 * j)[lane] = make_uint4(lo.x, hi.x, lo.y, hi.y);
         }
 }
 
 /// d += a b over 16 values: a piece of the weights', column g's at 4 t.
 __device__ __forceinline__ void mma(float (&d)[4], const uint4& w, uint2 x) {
-    const uint32_t a[4] = {w.x, w.z, w.y, w.w};
+    const uint32_t a[4] = {w.x, w.y, w.z, w.w};
     mma_bf16_k16(d, a, x.x, x.y, d);
 }
 /// The part of `a` that holds tile `tile` when a tile is `rows` rows, a part's last one maybe fewer; the tile's first row in it.
@@ -150,19 +151,24 @@ __global__ void __launch_bounds__(kManyThreads<TR, NT>) many_kernel(const Produc
     const int rows = (int) min((int64_t) R, p.rows - row), col0 = blockIdx.y * kCols, cols = min(kCols, a.cols - col0);
     const int wm = warp / WN * MT, wc = warp % WN * 8 * NT;
     const bool active = wc < cols && 16 * wm < rows;
-    // a column's pieces of 16 bytes turn with it, so that a warp's reads of eight columns spread over the banks
-    const auto fetch = [&](int b) {
-#pragma unroll 1
-        for (int i = tid; i < rows / 16 * (kTile / 16); i += T) {
-            const int r = i / (kTile / 16), q = i % (kTile / 16);
-            cp16(&S.w[b & 1][r][q], reinterpret_cast<const uint8_t*>(p.w + (row + 16 * r) * a.k) + b * kTile + 16 * q);
-        }
-#pragma unroll 1
-        for (int i = tid; i < cols * Q; i += T) {
-            const int c = i / Q, q = i % Q;
-            cp16(&S.x[b & 1][c][q ^ (c & 7)], p.x + (size_t) (col0 + c) * a.k + b * kValues + 8 * q);
-        }
+    // The thread's pieces, from places that move a block a step: of the tiles, and of the columns, whose pieces of 16 bytes turn
+    // with the column, so that a warp's reads of eight spread over the banks.
+    constexpr int kPieces = kTile / 16, kW = (TR * kPieces + T - 1) / T, kX = (kCols * Q + T - 1) / T;
+    static_assert(T % kPieces == 0 && T / Q % 8 == 0);   // a thread's columns turn alike
+    const uint8_t* wp = reinterpret_cast<const uint8_t*>(p.w + (row + 16 * (tid / kPieces)) * a.k) + 16 * (tid % kPieces);
+    const uint16_t* xp = p.x + (size_t) (col0 + tid / Q) * a.k + 8 * (tid % Q);
+    const size_t w_apart = (size_t) 16 * (T / kPieces) * a.k * 2, x_apart = (size_t) (T / Q) * a.k;
+    const int w_mine = rows / 16 * kPieces - tid, x_mine = cols * Q - tid;
+    uint4 *const wt = &S.w[0][tid / kPieces][tid % kPieces], *const xt = &S.x[0][tid / Q][(tid % Q) ^ (tid / Q & 7)];
+    const auto fetch = [&](int buf) {
+#pragma unroll
+        for (int j = 0; j < kW; ++j)
+            if (j * T < w_mine) cp16(wt + (buf * TR + j * (T / kPieces)) * kPieces, wp + j * w_apart);
+#pragma unroll
+        for (int j = 0; j < kX; ++j)
+            if (j * T < x_mine) cp16(xt + (buf * kCols + j * (T / Q)) * Q, xp + j * x_apart);
         asm volatile("cp.async.commit_group;\n" ::);
+        wp += kTile, xp += kValues;
     };
     float acc[MT][NT][4] = {};
     fetch(0);
@@ -170,7 +176,7 @@ __global__ void __launch_bounds__(kManyThreads<TR, NT>) many_kernel(const Produc
     for (int b = 0; b < nb; ++b) {
         asm volatile("cp.async.wait_group 0;\n" ::);
         __syncthreads();   // and the block before is done with
-        if (b + 1 < nb) fetch(b + 1);
+        if (b + 1 < nb) fetch(~b & 1);
         if (!active) continue;
         uint2 x[NT][4];
 #pragma unroll
