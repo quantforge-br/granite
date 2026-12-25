@@ -41,7 +41,7 @@ namespace bk = granite::kernels;
 namespace {
 using model::Result;
 using model::Status;
-constexpr int E=3072,L=768,K=10,NE=512,F=4096,P=kChunk*K;
+constexpr int E=3072,L=768,K=10,NE=512,F=4096,kMost=2*kChunk,P=kMost*K;   // kMost: a forward's rows
 using Card=Mistral5Model::Card;
 // --profile: the stages a forward's stamps close on each card. A wait stage holds the time a card's stream stands
 // still for the other card.
@@ -73,9 +73,9 @@ struct Experts {
     int *ids,*start,*ng,*dst,*tok;
     // A call's buffers.
     void carve(Work& w,bool tp) {
-        lat=(float*)w.take(kChunk*L*4);
+        lat=(float*)w.take(kMost*L*4);
         out=(float*)w.take(P*L*4);
-        x8=i8(w,kChunk,L);
+        x8=i8(w,kMost,L);
         h8=i8(w,P,tp?F/2:F);
         ptr=(unsigned long long*)w.take(NE*8);
         ids=(int*)w.take(P*4);
@@ -212,14 +212,22 @@ class Session final:public model::ModelSession {
     // chunk's once exchange() has brought the other card's part.
     RowsOut update(Lane& l) const{return window?RowsOut(l.upd):RowsOut(l.sent[l.wave]);}
     static HalfShare both(const Lane& l,size_t from=0){return {l.sent[l.wave]+from,l.recv[l.wave]+from};}
-    // The first `count` values of the card's part, to the other card.
-    void exchange(Lane& l,int64_t count) {
+    // The card's part of the wave's update, to the other card; with `routed`, its routed sums too, once they are there.
+    void exchange(Lane& l,int n,bool routed=false) {
         const Lane& peer=lanes[1-l.c->index];
         const int w=l.wave;
         check(cudaEventRecord(l.c->route_input,l.st));
         check(cudaStreamWaitEvent(l.c->link,l.c->route_input));
         check(cudaStreamWaitEvent(l.c->link,peer.c->taken[w]));
-        check(cudaMemcpyPeerAsync(peer.recv[w],peer.c->id,l.sent[w],l.c->id,(size_t)count*2,l.c->link));
+        const auto send=[&](size_t at,size_t count) {
+            check(cudaMemcpyPeerAsync(peer.recv[w]+at,peer.c->id,l.sent[w]+at,l.c->id,count*2,l.c->link));
+        };
+        const size_t rows=(size_t)n;
+        if(routed&&beside) {
+            send(0,rows*E);
+            check(cudaStreamWaitEvent(l.c->link,l.c->route_output[w]));
+            send(rows*E,rows*L);
+        } else send(0,rows*(routed?E+L:E));
         check(cudaEventRecord(l.c->arrived[w],l.c->link));
     }
     // The kept rows, states and histories from DeltaProduct layer `first` on, from the present ones into the others.
@@ -234,13 +242,13 @@ class Session final:public model::ModelSession {
     }
     // The rows' products with a block's BF16 matrices: the mixer's (its decay and step inputs or the indexer's keys), and the
     // router's and the projection into the latent, which begin route(): all in one launch, or these beside the mixer, whose own
-    // is launched first so that it does not wait for a card they fill.
-    void first_products(Lane& l,const BlockWeights& w,int n) {
+    // is launched first so that it does not wait for a card they fill. The rows are the forward's from r0 on.
+    void first_products(Lane& l,const BlockWeights& w,int n,int r0) {
         const bool gdp=w.b.kind==Kind::Gdp;
         const Bf16Part own=gdp?Bf16Part{w.gdp.ab.w,l.xab,window?l.wab+(size_t)w.state*kRows*abw:l.ab,abw}:Bf16Part{w.sdsa.idx_kw.w,l.xab,l.kw,w.sdsa.idx_kw.rows};
         const bool moe=w.b.moe>=0;
-        const Bf16Part router=moe?Bf16Part{w.moe.router.w,l.xrb,l.rlog,w.moe.router.rows}:Bf16Part{},
-                       down=moe?Bf16Part{w.moe.lat_down.w,l.xrb,l.ex.lat,w.moe.lat_down.rows}:Bf16Part{};
+        const Bf16Part router=moe?Bf16Part{w.moe.router.w,l.xrb,l.rlog+(size_t)r0*NE,w.moe.router.rows}:Bf16Part{},
+                       down=moe?Bf16Part{w.moe.lat_down.w,l.xrb,l.ex.lat+(size_t)r0*L,w.moe.lat_down.rows}:Bf16Part{};
         if(!beside||!moe) {
             const Bf16Part parts[kBf16Parts]={own,router,down};
             bf16_mmv_parts(parts,E,n,l.st);
@@ -331,15 +339,21 @@ class Session final:public model::ModelSession {
         mx(l,w.out,l.att,n,update(l));
         mark(l,kMixOut);
     }
-    void route(Lane& l,const MoeWeights& w,int n,cudaStream_t stream) {
+    // The routed experts of the forward's rows, both waves' in one plan: an expert's weights are decoded once for all of them.
+    void route(Lane& l,const MoeWeights& w,const int (&from)[3],cudaStream_t stream) {
+        const int total=from[waves];
         bk::RouterArgs ra{NE,E,K,g.routed_scale,bk::RouterGate::Sigmoid};
-        bk::router_select(l.rlog,w.bias,n,ra,l.ex.ids,l.rw,stream);
+        bk::router_select(l.rlog,w.bias,total,ra,l.ex.ids,l.rw,stream);
         mark(l,kRouter);
-        l.ex.run(*l.c,m.pack_.experts[w.layer],w.layer,n,g.clamp,m.tp_,stream);
-        // the card's part of a chunk's weighted sums, behind the rows' updates: the shared expert's exchange carries both
-        if(!window) latent_sum(l.ex.out,l.rw,n,K,L,l.sent[l.wave]+(size_t)n*E,stream);
+        l.ex.run(*l.c,m.pack_.experts[w.layer],w.layer,total,g.clamp,m.tp_,stream);
+        // the card's part of a chunk's weighted sums, behind its rows' updates: the shared expert's exchange carries both
+        for(int i=0;i<waves&&!window;++i) {
+            const int n=from[i+1]-from[i];
+            const size_t at=(size_t)from[i]*K;
+            latent_sum(l.ex.out+at*L,l.rw+at,n,K,L,l.sent[i]+(size_t)n*E,stream);
+            if(beside) check(cudaEventRecord(l.c->route_output[i],stream));
+        }
         mark(l,kExperts);
-        if(beside&&!window) check(cudaEventRecord(l.c->route_output[l.wave],stream));
     }
     // A window's routed sum: its kernel waits on the card for the other card's experts, so it is launched once both cards'
     // are. The first launch of a kernel can wait until the card is idle, and between the two it never would be.
@@ -347,7 +361,7 @@ class Session final:public model::ModelSession {
         latent_norm_window(l.ex.out,l.rw,n,K,L,share(l,Lane::kRouted),w.lat_norm,g.rms_eps,l.lb,stream);
         bf(stream,w.lat_up,l.lb,n,l.routed);
         mark(l,kCombine);
-        if(beside) check(cudaEventRecord(l.c->route_output[l.wave],stream));
+        if(beside) check(cudaEventRecord(l.c->route_output[0],stream));
     }
     // A chunk's routed sum, once both cards' parts of it are in.
     void finish(Lane& l,const MoeWeights& w,int n) {
@@ -370,7 +384,7 @@ class Session final:public model::ModelSession {
         clock=clocks[total>kRows].on()?&clocks[total>kRows]:nullptr;
         waves=total>kChunk?2:1;
         const int cut=waves>1?(total/2+15)/16*16:total;
-        const int from[3]={0,cut,total};
+        const int from[3]={0,cut,total};   // its last wave ends at from[waves]
         int n=total;
         window=total<=kRows;   // its exchanges are inside the kernels that read their rows
         // Each wave in turn: both cards' read of the streams (step below), once the wave's last update is in, then the rest of
@@ -436,7 +450,7 @@ class Session final:public model::ModelSession {
                 },[&](Lane& l,int) {
                     const auto& w=l.c->blocks[k];
                     mlp(l,w.up,w.down,n);
-                    if(!window) exchange(l,(int64_t)n*E);
+                    if(!window) exchange(l,n);
                 });
                 pending={k,true,false};
                 continue;
@@ -451,13 +465,13 @@ class Session final:public model::ModelSession {
                 else step(l,mixer);
             },[&](Lane& l,int r0) {
                 const auto& w=l.c->blocks[k];
-                first_products(l,w,n);
-                if(b.moe>=0) route(l,w.moe,n,beside?l.c->routed:l.st);
+                first_products(l,w,n,r0);
+                if(b.moe>=0&&r0+n==total) route(l,w.moe,from,beside?l.c->routed:l.st);
                 if(const int f=std::max(first-r0,0);f<n&&!l.c->index)
                     if(const int slot=draft->slot_before(mixer_at);slot>=0) draft->tap(slot,l.xab+(size_t)f*E,l.xai.from(f,E),n-f,r0+f-first);
                 if(b.kind==Kind::Gdp) gdp(l,w,n);
                 else sdsa(l,w.sdsa,w.state,n,at+r0+n);
-                if(!window) exchange(l,(int64_t)n*E);
+                if(!window) exchange(l,n);
             });
             pending={k,false,false};
             if(b.moe<0) continue;
@@ -469,8 +483,8 @@ class Session final:public model::ModelSession {
             },[&](Lane& l,int) {
                 const auto& w=l.c->blocks[k];
                 mlp(l,w.moe.sh_up,w.moe.sh_down,n);
-                if(beside) check(cudaStreamWaitEvent(l.st,l.c->route_output[l.wave]));
-                if(!window) exchange(l,(int64_t)n*(E+L));
+                if(!window) exchange(l,n,true);
+                else if(beside) check(cudaStreamWaitEvent(l.st,l.c->route_output[0]));
             });
             pending={k,true,true};
         }
@@ -612,7 +626,7 @@ public:
             l.xai=i8(l.work,kChunk,E);l.hni=i8(l.work,kChunk,E);
             l.xf={l.halves(E),kChunk,E};l.ffa={l.halves(ffw),kChunk,ffw};l.gna={l.halves(gs.out_cols()),kChunk,gs.out_cols()};
             l.kw=l.rows(144);l.xln=l.rows(E);l.iq=l.rows(512);l.qf=l.rows(512);l.qw=l.rows(4);l.scores=l.rows((int)std::min(m.ctx_,kScoreKeys));
-            l.att=l.rows(nh*g.head_dim);l.rw=l.rows(K);l.rlog=l.rows(NE);
+            l.att=l.rows(nh*g.head_dim);l.rw=(float*)l.work.take(P*4);l.rlog=(float*)l.work.take((size_t)kMost*NE*4);
             for(int w:{0,1}) l.sent[w]=l.halves(E+L),l.recv[w]=l.halves(E+L);
             l.lb=l.halves(L);
             l.sel=(int*)l.work.take((size_t)kChunk*g.top_k*4);

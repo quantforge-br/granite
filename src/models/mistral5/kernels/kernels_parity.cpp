@@ -1770,7 +1770,7 @@ void test_plan() {
     std::vector<unsigned long long> blobs(NE);
     for (int e = 0; e < NE; ++e) blobs[e] = e % 37 == 5 ? 0ull : 0x100000ull + 4096ull * e;
     unsigned long long* d_blobs = dev(blobs);
-    for (const int rows : {1, 16, 1024, 2048}) {
+    for (const int rows : {1, 16, 1024, 2048, 4096}) {
         const int n = rows * K;
         std::vector<int32_t> ids(n);
         for (auto& x : ids) x = (int32_t) (gen() % NE);
@@ -1799,8 +1799,8 @@ void test_plan() {
         if (grouped)
             for (int g = 0; g < groups; ++g) std::sort(to.begin() + start[g], to.begin() + start[g + 1]);
         expect(rows_of && to == dst, "moe_plan: the groups' pairs");
-        if (rows == 2048)
-            std::printf("bench moe_plan 2048 rows: %.0f us\n",
+        if (benchmarks && rows >= 2048)
+            std::printf("bench moe_plan %d rows: %.0f us\n", rows,
                         time_us([&] { moe_plan(d_ids, rows, K, NE, d_blobs, d_ptr, d_start, d_ng, d_dst, d_tok, nullptr); }, 9));
         for (void* p : {(void*) d_ids, (void*) d_start, (void*) d_ng, (void*) d_dst, (void*) d_tok, (void*) d_ptr}) cudaFree(p);
     }

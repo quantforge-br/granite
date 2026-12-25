@@ -12,7 +12,8 @@ namespace granite::models::mistral5 {
 namespace bk = granite::kernels;
 namespace {
 
-constexpr int kPlanPairs = 20480;   // a call's at most: they are staged in shared memory
+constexpr int kPlanPairs = 40960;   // a call's at most: they are staged in shared memory
+constexpr uint16_t kAway = 0xFFFF;
 
 void check(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
@@ -35,7 +36,7 @@ __global__ void __launch_bounds__(kPlanThreads) moe_plan_kernel(const int32_t* _
     unsigned long long* gblob = smb + n_expert;                    // [n_expert]: group g's blob
     int32_t* count = reinterpret_cast<int32_t*>(smb + 2 * n_expert);   // [n_expert]
     int32_t* first = count + n_expert;                             // [n_expert]: the expert's first entry
-    int32_t* sid = first + n_expert;                               // [n]: the pairs' experts, -1 one that is not on the card
+    uint16_t* sid = reinterpret_cast<uint16_t*>(first + n_expert); // [n]: the pairs' experts, kAway one that is not on the card
     __shared__ int wsum[kPlanThreads / 32][2];                     // each warp's entries and groups
     __shared__ int groups;
     const int e = threadIdx.x, w = e >> 5, lane = e & 31;
@@ -55,7 +56,7 @@ __global__ void __launch_bounds__(kPlanThreads) moe_plan_kernel(const int32_t* _
         for (int j = 0; j < kAhead; ++j) {
             if (x[j] < 0) continue;
             const bool here = blob[x[j]] != 0;
-            sid[i0 + j * kPlanThreads] = here ? x[j] : -1;
+            sid[i0 + j * kPlanThreads] = here ? (uint16_t) x[j] : kAway;
             if (here) atomicAdd(&count[x[j]], 1);
         }
     }
@@ -101,7 +102,7 @@ __global__ void __launch_bounds__(kPlanThreads) moe_plan_kernel(const int32_t* _
     if (tally && c)   // a reduction (its result unused), so no thread waits on the load a plain add would make
         atomicAdd(&tally[e], (uint32_t) c);
     for (int i = e; i < n; i += kPlanThreads)
-        if (sid[i] >= 0) {
+        if (sid[i] != kAway) {
             const int at = atomicAdd(&first[sid[i]], 1);
             dst[at] = i, tok[at] = i / k;
         }
@@ -116,7 +117,7 @@ void moe_plan(const int32_t* ids, int rows, int k, int n_expert, const unsigned 
     if (n <= 0) return;
     if (n_expert > 512 || n > kPlanPairs) throw std::runtime_error("moe_plan: more than 512 experts or too many pairs");
     const auto smem = [&](int pairs) {
-        return (size_t) n_expert * 2 * (sizeof(unsigned long long) + sizeof(int32_t)) + (size_t) pairs * sizeof(int32_t);
+        return (size_t) n_expert * 2 * (sizeof(unsigned long long) + sizeof(int32_t)) + (size_t) pairs * sizeof(uint16_t);
     };
     const auto launch = [&](auto kernel, int threads) {
         if (cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem(kPlanPairs)) != cudaSuccess)
