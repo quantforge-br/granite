@@ -332,11 +332,14 @@ class Session final:public model::ModelSession {
         // the card's part of a chunk's weighted sums, behind the rows' updates: the shared expert's exchange carries both
         if(!window) latent_sum(l.ex.out,l.rw,n,K,L,l.sent[l.wave]+(size_t)n*E,stream);
         mark(l,kExperts);
-        if(window) {
-            latent_norm_window(l.ex.out,l.rw,n,K,L,share(l,Lane::kRouted),w.lat_norm,g.rms_eps,l.lb,stream);
-            bf(stream,w.lat_up,l.lb,n,l.routed);
-            mark(l,kCombine);
-        }
+        if(beside&&!window) check(cudaEventRecord(l.c->route_output[l.wave],stream));
+    }
+    // A window's routed sum: its kernel waits on the card for the other card's experts, so it is launched once both cards'
+    // are. The first launch of a kernel can wait until the card is idle, and between the two it never would be.
+    void finish_window(Lane& l,const MoeWeights& w,int n,cudaStream_t stream) {
+        latent_norm_window(l.ex.out,l.rw,n,K,L,share(l,Lane::kRouted),w.lat_norm,g.rms_eps,l.lb,stream);
+        bf(stream,w.lat_up,l.lb,n,l.routed);
+        mark(l,kCombine);
         if(beside) check(cudaEventRecord(l.c->route_output[l.wave],stream));
     }
     // A chunk's routed sum, once both cards' parts of it are in.
@@ -449,6 +452,7 @@ class Session final:public model::ModelSession {
             });
             pending={k,false,false};
             if(b.moe<0) continue;
+            if(window) each([&](Lane& l){finish_window(l,l.c->blocks[k].moe,n,beside?l.c->routed:l.st);});
             run([&](Lane& l) {
                 const auto& w=l.c->blocks[k];
                 const Act in=l.xf.of(w.moe.sh_up);
