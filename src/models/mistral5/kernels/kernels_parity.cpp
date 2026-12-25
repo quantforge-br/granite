@@ -1579,8 +1579,7 @@ void order_experts(const ExpertShape& e, uint8_t* first, int n) {
     expert_order(first + e.down_at(), (int64_t) e.bytes(), n, 768, e.n_ff, e.down, nullptr);
 }
 
-// moe_plan at a prompt chunk's pairs, staged in the block's memory and past that: the experts on the card in order, each
-// with its pairs in order.
+// moe_plan of a window's pairs and of a prompt chunk's: the experts on the card in order, each with its pairs in any order.
 void test_plan() {
     namespace bk = granite::kernels;
     const int NE = 512, K = 10;
@@ -1588,7 +1587,7 @@ void test_plan() {
     std::vector<unsigned long long> blobs(NE);
     for (int e = 0; e < NE; ++e) blobs[e] = e % 37 == 5 ? 0ull : 0x100000ull + 4096ull * e;
     unsigned long long* d_blobs = dev(blobs);
-    for (const int rows : {1024, 2048}) {
+    for (const int rows : {1, 16, 1024, 2048}) {
         const int n = rows * K;
         std::vector<int32_t> ids(n);
         for (auto& x : ids) x = (int32_t) (gen() % NE);
@@ -1609,9 +1608,17 @@ void test_plan() {
         const int groups = (int) ptr.size();
         start.push_back((int32_t) dst.size());
         start.push_back((int32_t) dst.size());
-        expect(host(d_ng, 1)[0] == groups && host(d_ptr, groups) == ptr && host(d_start, groups + 2) == start &&
-                   host(d_dst, dst.size()) == dst && host(d_tok, tok.size()) == tok,
-               rows == 1024 ? "moe_plan: a chunk's pairs staged" : "moe_plan: a chunk's pairs read in place");
+        const bool grouped = host(d_ng, 1)[0] == groups && host(d_ptr, groups) == ptr && host(d_start, groups + 2) == start;
+        expect(grouped, "moe_plan: the groups");
+        auto to = host(d_dst, dst.size()), from = host(d_tok, tok.size());
+        bool rows_of = true;
+        for (size_t i = 0; i < to.size(); ++i) rows_of = rows_of && from[i] == to[i] / K;
+        if (grouped)
+            for (int g = 0; g < groups; ++g) std::sort(to.begin() + start[g], to.begin() + start[g + 1]);
+        expect(rows_of && to == dst, "moe_plan: the groups' pairs");
+        if (rows == 2048)
+            std::printf("bench moe_plan 2048 rows: %.0f us\n",
+                        time_us([&] { moe_plan(d_ids, rows, K, NE, d_blobs, d_ptr, d_start, d_ng, d_dst, d_tok, nullptr); }, 9));
         for (void* p : {(void*) d_ids, (void*) d_start, (void*) d_ng, (void*) d_dst, (void*) d_tok, (void*) d_ptr}) cudaFree(p);
     }
     cudaFree(d_blobs);

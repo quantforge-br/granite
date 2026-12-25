@@ -145,9 +145,9 @@ constexpr bool expert_format(int type, bool up) { return type == 18 || type == 2
 void expert_order(void* first, int64_t stride, int n, int rows, int width, int type, void* stream);
 constexpr int kPlanAhead = 8;   ///< the groups of a call moe_plan records (rec_blobs, rec_n) for a read-ahead
 /// The grouped expert kernel's plan from the router's choices: group g is an expert on the card (its blob at blobs[e], a
-/// device address; 0 when it is not on the card) and its entries are the (row, slot) pairs that chose it, in row order;
+/// device address; 0 when it is not on the card) and its entries are the (row, slot) pairs that chose it, in any order;
 /// an entry writes row r * k + slot of the output. A pair whose expert is not on the card is left out (the caller
-/// supplies its row). ptr [k rows], start [k rows + 2], n_groups [1], dst and tok [k rows]. n_expert <= 512.
+/// supplies its row). ptr [k rows], start [k rows + 2], n_groups [1], dst and tok [k rows]. n_expert <= 512, k rows <= 20480.
 /// With `tally` [n_expert], each expert on the card adds its pairs to its entry (the console's expert map); with
 /// `rec_blobs` [kPlanAhead] and `rec_n`, the first groups' blobs are recorded. A programmatic dependent (pdl.hpp).
 void moe_plan(const int32_t* ids, int rows, int k, int n_expert, const unsigned long long* blobs, unsigned long long* ptr,

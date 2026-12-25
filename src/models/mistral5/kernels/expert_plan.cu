@@ -12,53 +12,17 @@ namespace granite::models::mistral5 {
 namespace bk = granite::kernels;
 namespace {
 
-constexpr int kPlanStaged = 12288;   // the pairs a plan stages in shared memory; a longer call's are read in place
+constexpr int kPlanPairs = 20480;   // a call's at most: they are staged in shared memory
 
 void check(const char* what) {
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
 }
 
-/// The entries of the pairs sid[0..n) whose expert has a blob: pair i takes first[x] plus the pairs before it on the same
-/// expert x (dst = i, tok = i / k). NT pairs at a time (NT the block's threads): a warp finds its pairs on one expert with
-/// __match_any_sync and adds the counts of the warps before it (wcnt [NT / 32][n_expert], zero on entry and on return);
-/// first[] advances past each chunk.
-template <int NT>
-__device__ __forceinline__ void plan_entries(const int32_t* sid, int n, int k, int n_expert, const unsigned long long* blob,
-                                             int32_t* first, int32_t* wcnt, int32_t* __restrict__ dst, int32_t* __restrict__ tok) {
-    const int tid = threadIdx.x, w = tid >> 5, lane = tid & 31;
-    for (int base = 0; base < n; base += NT) {
-        const int i = base + tid;
-        int x = i < n ? sid[i] : -1;
-        if (x >= 0 && !blob[x]) x = -1;
-        const unsigned m = __match_any_sync(0xffffffffu, x);
-        const int lower = __popc(m & ((1u << lane) - 1u));
-        if (x >= 0 && lower == 0) wcnt[w * n_expert + x] = __popc(m);
-        __syncthreads();
-        if (x >= 0) {
-            int p = first[x] + lower;
-            for (int v = 0; v < w; ++v) p += wcnt[v * n_expert + x];
-            dst[p] = i;
-            tok[p] = i / k;
-        }
-        __syncthreads();
-        for (int e = tid; e < n_expert; e += NT) {
-            int t = 0;
-            for (int v = 0; v < NT / 32; ++v) {
-                t += wcnt[v * n_expert + e];
-                wcnt[v * n_expert + e] = 0;
-            }
-            first[e] += t;
-        }
-        __syncthreads();
-    }
-}
-
-// One block of NT threads (256, or 512 for more experts), a thread an expert: the (row, slot) pairs counted by expert (the
-// experts on the card); every
-// warp scans its experts' counts at once and adds the warps' before it, giving each used expert its group and first entry;
-// each pair then takes its place in its group after the pairs before it that chose the same expert (plan_entries). The
-// blob table (constant) is staged in shared memory before pdl_wait, the choices of up to kPlanStaged pairs after it.
+// One block of kPlanThreads threads (256, or 512 for more experts), a thread an expert: the (row, slot) pairs counted by expert
+// (the experts on the card); every warp scans its experts' counts at once and adds the warps' before it, giving each used
+// expert its group and first entry; each pair then takes the next place of its group. The blob table (constant) is staged in
+// shared memory before pdl_wait, the choices after it.
 template <int kPlanThreads>
 __global__ void __launch_bounds__(kPlanThreads) moe_plan_kernel(const int32_t* __restrict__ ids, int n, int n_expert,
                                                                  const unsigned long long* __restrict__ blobs, unsigned long long* __restrict__ ptr,
@@ -71,9 +35,7 @@ __global__ void __launch_bounds__(kPlanThreads) moe_plan_kernel(const int32_t* _
     unsigned long long* gblob = smb + n_expert;                    // [n_expert]: group g's blob
     int32_t* count = reinterpret_cast<int32_t*>(smb + 2 * n_expert);   // [n_expert]
     int32_t* first = count + n_expert;                             // [n_expert]: the expert's first entry
-    int32_t* wcnt = first + n_expert;                              // [kPlanThreads / 32][n_expert]: plan_entries' counts
-    int32_t* sid = wcnt + kPlanThreads / 32 * n_expert;            // [n]: the pairs' experts, if staged
-    const bool staged = n <= kPlanStaged;
+    int32_t* sid = first + n_expert;                               // [n]: the pairs' experts, -1 one that is not on the card
     __shared__ int wsum[kPlanThreads / 32][2];                     // each warp's entries and groups
     __shared__ int groups;
     const int e = threadIdx.x, w = e >> 5, lane = e & 31;
@@ -81,14 +43,21 @@ __global__ void __launch_bounds__(kPlanThreads) moe_plan_kernel(const int32_t* _
         blob[e] = blobs[e];
         count[e] = 0;
     }
-    for (int j = e; j < kPlanThreads / 32 * n_expert; j += kPlanThreads) wcnt[j] = 0;
     bk::pdl_wait();
     bk::pdl_launch_dependents();
     __syncthreads();
-    for (int i = threadIdx.x; i < n; i += blockDim.x) {
-        const int x = ids[i];
-        if (staged) sid[i] = x;
-        if (blob[x]) atomicAdd(&count[x], 1);
+    constexpr int kAhead = 4;   // loads on their way at once
+    for (int i0 = e; i0 < n; i0 += kAhead * kPlanThreads) {
+        int x[kAhead];
+#pragma unroll
+        for (int j = 0; j < kAhead; ++j) x[j] = i0 + j * kPlanThreads < n ? ids[i0 + j * kPlanThreads] : -1;
+#pragma unroll
+        for (int j = 0; j < kAhead; ++j) {
+            if (x[j] < 0) continue;
+            const bool here = blob[x[j]] != 0;
+            sid[i0 + j * kPlanThreads] = here ? x[j] : -1;
+            if (here) atomicAdd(&count[x[j]], 1);
+        }
     }
     __syncthreads();
     const int c = e < n_expert ? count[e] : 0;
@@ -131,7 +100,11 @@ __global__ void __launch_bounds__(kPlanThreads) moe_plan_kernel(const int32_t* _
     }
     if (tally && c)   // a reduction (its result unused), so no thread waits on the load a plain add would make
         atomicAdd(&tally[e], (uint32_t) c);
-    plan_entries<kPlanThreads>(staged ? sid : ids, n, k, n_expert, blob, first, wcnt, dst, tok);
+    for (int i = e; i < n; i += kPlanThreads)
+        if (sid[i] >= 0) {
+            const int at = atomicAdd(&first[sid[i]], 1);
+            dst[at] = i, tok[at] = i / k;
+        }
 }
 
 }  // namespace
@@ -141,21 +114,18 @@ void moe_plan(const int32_t* ids, int rows, int k, int n_expert, const unsigned 
               unsigned long long* rec_blobs, int32_t* rec_n) {
     const int n = rows * k;
     if (n <= 0) return;
-    if (n_expert > 512) throw std::runtime_error("moe_plan: more than 512 experts");
-    const int staged = n <= kPlanStaged ? n : 0;
-    const auto smem = [&](int nt, int pairs) {
-        return (size_t) n_expert * (2 * sizeof(unsigned long long) + (2 + nt / 32) * sizeof(int32_t)) + (size_t) pairs * sizeof(int32_t);
+    if (n_expert > 512 || n > kPlanPairs) throw std::runtime_error("moe_plan: more than 512 experts or too many pairs");
+    const auto smem = [&](int pairs) {
+        return (size_t) n_expert * 2 * (sizeof(unsigned long long) + sizeof(int32_t)) + (size_t) pairs * sizeof(int32_t);
     };
-    if (n_expert <= 256)
-        bk::launch_pdl(moe_plan_kernel<256>, dim3(1), dim3(256), smem(256, staged), (cudaStream_t) stream, ids, n,
-                       n_expert, blobs, ptr, start, n_groups, dst, tok, k, tally, rec_blobs, rec_n);
-    else {
-        const bool wide = cudaFuncSetAttribute(moe_plan_kernel<512>, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                                      (int) smem(512, kPlanStaged)) == cudaSuccess;
-        if (!wide) throw std::runtime_error("moe_plan: the 512-expert plan's shared memory");
-        bk::launch_pdl(moe_plan_kernel<512>, dim3(1), dim3(512), smem(512, staged), (cudaStream_t) stream, ids, n,
-                       n_expert, blobs, ptr, start, n_groups, dst, tok, k, tally, rec_blobs, rec_n);
-    }
+    const auto launch = [&](auto kernel, int threads) {
+        if (cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem(kPlanPairs)) != cudaSuccess)
+            throw std::runtime_error("moe_plan: the plan's shared memory");
+        bk::launch_pdl(kernel, dim3(1), dim3((unsigned) threads), smem(n), (cudaStream_t) stream, ids, n, n_expert, blobs, ptr, start, n_groups, dst,
+                       tok, k, tally, rec_blobs, rec_n);
+    };
+    if (n_expert <= 256) launch(moe_plan_kernel<256>, 256);
+    else launch(moe_plan_kernel<512>, 512);
     check("moe_plan");
 }
 
