@@ -117,6 +117,10 @@ class PieceMemo(unittest.TestCase):
         first = memo.encode(conv, parse_special=True)
         self.assertEqual(memo.encode(conv + "more", parse_special=True)[:len(first) - 1], first[:-1])
 
+    def test_a_literal_inside_a_plain_span_hides_none_after_it(self):
+        tok = make(*synthetic([], extra=("abcd", "cde")))
+        self.assertEqual(tok.encode("abcde", plain=[(1, 2)]), tok.encode("ab") + [tok.special_tokens["cde"]])
+
     def test_bounded(self):
         memo = make(*self.data, cap=5)
         plain = make(*self.data, cap=0)

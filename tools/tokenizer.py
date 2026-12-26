@@ -244,9 +244,11 @@ class Tokenizer:
         if pat is None:
             return self._encode_plain(text)
         out: list[int] = []
-        pos = 0
-        for m in pat.finditer(text):
-            if plain and any(max(a, m.start()) < min(b, m.end()) for a, b in plain):
+        pos = scan = 0
+        while (m := pat.search(text, scan)) is not None:
+            inside = any(max(a, m.start()) < min(b, m.end()) for a, b in plain)
+            scan = m.start() + 1 if inside else m.end()
+            if inside:
                 continue
             if m.start() > pos:
                 out.extend(self._encode_plain(text[pos:m.start()]))
