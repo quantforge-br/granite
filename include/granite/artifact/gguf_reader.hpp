@@ -243,6 +243,21 @@ struct TensorInfo {
     const char* type_name() const { return ggml_type_name(type); }
 };
 
+// Bytes of a tensor's payload from its shape and block geometry; 0 when the type is unknown, a row is not whole
+// blocks, or the count overflows.
+inline uint64_t tensor_payload_bytes(const TensorInfo& t) {
+    int be = 0, bb = 0;
+    if (t.shape.empty() || !block_geometry(t.type, be, bb) || t.shape[0] % (uint64_t) be) return 0;
+    uint64_t elements = 1;
+    for (uint64_t d : t.shape) {
+        if (d == 0 || elements > (std::numeric_limits<uint64_t>::max)() / d) return 0;
+        elements *= d;
+    }
+    const uint64_t blocks = elements / (uint64_t) be;
+    if (blocks > (std::numeric_limits<uint64_t>::max)() / (uint64_t) bb) return 0;
+    return blocks * (uint64_t) bb;
+}
+
 // A bounds-checked cursor over the mmapped header region. Every read is checked, so a truncated or
 // corrupt file produces a precise error rather than a segfault.
 class Cursor {
@@ -493,6 +508,9 @@ private:
         alignment_ = align;
         data_start_ = (c.pos() + align - 1) / align * align;
         if (data_start_ > size_) throw std::runtime_error("GGUF: data section starts past EOF");
+        for (const TensorInfo& t : tensors_)
+            if (t.offset > size_ - data_start_ || tensor_payload_bytes(t) > size_ - data_start_ - t.offset)
+                throw std::runtime_error("GGUF: tensor '" + t.name + "' runs past the end of the file " + path_);
     }
 
     std::string path_;
@@ -506,21 +524,6 @@ private:
     std::vector<TensorInfo> tensors_;
     std::map<std::string, MetaValue> meta_;
 };
-
-// Bytes of a tensor's payload from its shape and block geometry; 0 when the type is unknown, a row is not whole
-// blocks, or the count overflows.
-inline uint64_t tensor_payload_bytes(const TensorInfo& t) {
-    int be = 0, bb = 0;
-    if (t.shape.empty() || !block_geometry(t.type, be, bb) || t.shape[0] % (uint64_t) be) return 0;
-    uint64_t elements = 1;
-    for (uint64_t d : t.shape) {
-        if (d == 0 || elements > (std::numeric_limits<uint64_t>::max)() / d) return 0;
-        elements *= d;
-    }
-    const uint64_t blocks = elements / (uint64_t) be;
-    if (blocks > (std::numeric_limits<uint64_t>::max)() / (uint64_t) bb) return 0;
-    return blocks * (uint64_t) bb;
-}
 
 // The shards of one model (granite::gguf_split_paths), opened together; tensors are looked up across all of them.
 // Split-key validation is a property of the
@@ -561,13 +564,6 @@ public:
         if (it == index_.end()) return nullptr;
         if (shard) *shard = it->second.first;
         return it->second.second;
-    }
-    /// Whether `t` (a tensor of shard `s`) has a known byte count that lies inside its file.
-    bool in_bounds(const TensorInfo& t, size_t s) const {
-        const GgufFile& g = *shards_[s];
-        const uint64_t bytes = tensor_payload_bytes(t);
-        const uint64_t payload = g.file_size() - g.data_start();
-        return bytes != 0 && t.offset <= payload && bytes <= payload - t.offset;
     }
 
 private:
