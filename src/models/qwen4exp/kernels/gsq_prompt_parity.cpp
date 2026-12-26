@@ -133,8 +133,9 @@ bool test_quantize(int cols, cudaStream_t s) {
             float amax = 0;
             for (int k = k0; k < std::min(k0 + 32, cols); ++k) amax = std::max(amax, std::fabs(x[(size_t) r * cols + k]));
             const float d = q.scale(r, k0);
-            if (amax == 0) {   // nothing to scale: the codes of the block weigh nothing
+            if (amax == 0) {   // nothing to scale: the scale and the codes are zeros
                 ok = d == 0.0f;
+                for (int k = k0; k < k0 + 32; ++k) ok = ok && q.code(r, k) == 0;
                 continue;
             }
             ok = std::fabs(d - amax / 127.0f) <= 4e-6f * amax / 127.0f;
