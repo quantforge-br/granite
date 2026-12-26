@@ -47,7 +47,10 @@ bool int_of(const Json& m, const char* k, int& out) {
 bool read_i8(const Json& t, const core::ModelFile::Section& sec, I8Matrix& m) {
     const Json *off = t.get("offset"), *sc = t.get("scales_offset");
     if (!off || !sc || !int_of(t, "in", m.in) || !int_of(t, "out", m.out) || m.in < 1 || m.out < 1) return false;
-    if (!within(off->u64(), (uint64_t) m.in * (uint64_t) m.out, sec.bytes) || !within(sc->u64(), (uint64_t) m.out * 4, sec.bytes))
+    // the codes, then the scales
+    const uint64_t code_bytes = (uint64_t) m.in * (uint64_t) m.out;
+    if (!within(off->u64(), code_bytes, sec.bytes) || !within(sc->u64(), (uint64_t) m.out * 4, sec.bytes) ||
+        sc->u64() < off->u64() + code_bytes)
         return false;
     m.codes = sec.offset + off->u64();
     m.scales = sec.offset + sc->u64();
