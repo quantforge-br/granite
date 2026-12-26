@@ -36,7 +36,7 @@ jobs:
           ref: refs/tags/${{ env.TAG }}
           persist-credentials: false
 
-      # the same toolchain and cache keys as ci.yml, so a release build starts from main's compiler cache
+      # the same toolchain, cache keys and compiler flags as ci.yml, so a release build starts from main's compiler cache
       - uses: ./.github/actions/toolchain
         with:
           cache-key: ubuntu-24.04
@@ -49,6 +49,7 @@ jobs:
         run: >
           cmake -S . -B build -G Ninja
           -DCMAKE_BUILD_TYPE=Release
+          -DWERROR=ON
           -DBUILD_TESTING=OFF
           -DCMAKE_CUDA_ARCHITECTURES=86
           -DCMAKE_C_COMPILER_LAUNCHER=ccache
