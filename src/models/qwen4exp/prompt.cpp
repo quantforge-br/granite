@@ -350,7 +350,7 @@ public:
                         apply = false;
                     }
                     for (int c = 0; c < n_; ++c) read_hc(c, l, h, whole ? r : own(c, r), apply);
-                    if (!whole) share(s, r);
+                    if (!whole) share(s, r, h == 0 && l == pl);
                 };
                 const auto post = [&](int s) {
                     const Rows& r = slice[s];
@@ -555,15 +555,21 @@ private:
 
     /// Each card's own rows of slice r (mixed) to the other card, on the card's copy stream once they are read. A card
     /// next writes these rows after it has added the other card's parts of the next half, which the other card sends
-    /// after its mixer or feed-forward has read them.
-    void share(int s, const Rows& r) {
+    /// after its mixer or feed-forward has read them. `after_ple`: the other card's n-gram embedding read all its rows of
+    /// the slice, these too, so they land once it has.
+    void share(int s, const Rows& r, bool after_ple) {
         if (n_ < 2) return;
+        for (int c = 0; c < n_; ++c) {
+            core::OnDevice on(card_[c].device);
+            if (cudaEventRecord(card_[c].ready, strm(c)) != cudaSuccess) throw std::runtime_error("the prompt's exchange failed");
+        }
         for (int c = 0; c < n_; ++c) {
             Card& k = card_[c];
             const Rows o = own(c, r);
             const size_t at = (size_t) o.off * g_.n_embd, bytes = (size_t) o.n * g_.n_embd * 2;
             core::OnDevice on(k.device);
-            if (cudaEventRecord(k.ready, strm(c)) != cudaSuccess || cudaStreamWaitEvent(k.copy, k.ready, 0) != cudaSuccess ||
+            if (cudaStreamWaitEvent(k.copy, k.ready, 0) != cudaSuccess ||
+                (after_ple && cudaStreamWaitEvent(k.copy, card_[1 - c].ready, 0) != cudaSuccess) ||
                 (bytes > 0 && cudaMemcpyPeerAsync(card_[1 - c].b.mixed + at, card_[1 - c].device, k.b.mixed + at, k.device,
                                                   bytes, k.copy) != cudaSuccess) ||
                 cudaEventRecord(k.gathered[s], k.copy) != cudaSuccess)
