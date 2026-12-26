@@ -146,8 +146,7 @@ def _anthropic(part: dict) -> tuple:
             return (_text_item(_wrap(name, None, context, body)),)
         if not isinstance(body, list):
             raise ValueError("a content document's source.content must be a string or a list of blocks")
-        head, tail = _wrap(name, None, context, "\0").split("\0")
-        items = [_text_item(head)]
+        items = [_text_item(_header(name, None, context))]
         for block in body:
             if isinstance(block, dict) and block.get("type") == "text":
                 items.append(_text_item(block.get("text") or ""))
@@ -155,7 +154,7 @@ def _anthropic(part: dict) -> tuple:
                 items.append(block)
             else:
                 raise ValueError("a content document holds text and image blocks only")
-        items.append(_text_item(tail))
+        items.append(_text_item(_FOOTER))
         return tuple(items)
     if kind == "file":
         raise ValueError("document: this server keeps no files, so a file_id cannot be read; send the file's bytes "
@@ -172,14 +171,16 @@ def _data_url(value, kind: str) -> tuple[str, bytes]:
     """file_data as (media type, bytes): a data: URL, or bare base64 as some clients send it."""
     if not isinstance(value, str):
         raise ValueError(f"{kind}: file_data must be a string")
-    m = re.match(r"data:([^;,]*)(;[^,]*)?,", value)
-    if not m:
+    head, comma, body = value.partition(",")
+    if head[:5].lower() != "data:" or not comma:
         return "", _b64(value, f"{kind} file_data")
-    body = value[m.end():]
-    if ";base64" not in (m.group(2) or ""):
-        from urllib.parse import unquote_to_bytes
-        return m.group(1), unquote_to_bytes(body)
-    return m.group(1), _b64(body, f"{kind} file_data")
+    media, *params = head[5:].split(";")
+    if "base64" in (p.strip().lower() for p in params):
+        return media, _b64(body, f"{kind} file_data")
+    data = urllib.parse.unquote_to_bytes(body)
+    if len(data) > MAX_DOCUMENT_BYTES:
+        raise ValueError(f"{kind} file_data: a document is limited to {MAX_DOCUMENT_BYTES >> 20} MiB")
+    return media, data
 
 
 def _b64(value, what: str) -> bytes:
@@ -499,6 +500,9 @@ def _quoted(name: str) -> str:
     return '"' + re.sub(r"[\x00-\x1f\x7f]+", " ", name).replace('"', "'") + '"'
 
 
+_FOOTER = "\n</document>"
+
+
 def _header(name: str, pages: int | None, context: str | None, read: str | None = None) -> str:
     head = (f"<document name={_quoted(name)}" + (f" pages=\"{pages}\"" if pages is not None else "") +
             (f" read=\"{read}\"" if read else "") + ">\n")
@@ -509,7 +513,7 @@ def _wrap(name: str, pages: int | None, context: str | None, body: str, count: s
     head = _header(name, pages, context)
     if count:
         head = head.replace(">\n", f" {count}>\n", 1)
-    return f"{head}{body}\n</document>"
+    return head + body + _FOOTER
 
 
 def _framed(name: str, pages: int, read: str | None, context: str | None, items: tuple) -> tuple:
@@ -521,7 +525,7 @@ def _framed(name: str, pages: int, read: str | None, context: str | None, items:
     else:
         items.insert(0, _text_item(head))
     if items[-1]["type"] == "text":
-        items[-1]["text"] = items[-1]["text"].rstrip("\n") + "\n</document>"
+        items[-1]["text"] = items[-1]["text"].rstrip("\n") + _FOOTER
     else:
         items.append(_text_item("</document>"))
     return tuple(items)

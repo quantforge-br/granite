@@ -257,6 +257,27 @@ class Scans(unittest.TestCase):
         self.assertEqual(messages[0]["content"], '<document name="paper.pdf" pages="1">\n[page 1: no text]\n</document>')
 
 
+class DataUrls(unittest.TestCase):
+    def read(self, file_data):
+        messages, _, _ = openai_to_messages({"messages": [{"role": "user", "content": [
+            {"type": "file", "file": {"filename": "a.txt", "file_data": file_data}}]}]})
+        return messages[0]["content"]
+
+    def test_the_scheme_and_the_encoding_in_any_case(self):
+        want = '<document name="a.txt">\nhi there\n</document>'
+        for url in ("data:text/plain;base64,", "DATA:text/plain;charset=utf-8;BASE64,", ""):
+            self.assertEqual(self.read(url + b64(b"hi there")), want, url)
+        for url in ("data:text/plain,hi%20there", "data:text/plain;note=base64_x,hi there"):
+            self.assertEqual(self.read(url), want, url)
+
+    def test_the_size_limit_holds_in_any_encoding(self):
+        with mock.patch.object(documents, "MAX_DOCUMENT_BYTES", 8):
+            self.assertIn("8 bytes!", self.read("data:text/plain,8 bytes!"))
+            for url in ("data:text/plain,nine byte", "data:text/plain;base64," + b64(b"x" * 20)):
+                with self.assertRaisesRegex(ValueError, "limited to"):
+                    self.read(url)
+
+
 class TextDocuments(unittest.TestCase):
     def test_text_source_and_base64_text(self):
         plain, _, _ = anthropic_to_messages({"messages": [{"role": "user", "content": [
@@ -277,6 +298,12 @@ class TextDocuments(unittest.TestCase):
             {"type": "text", "text": "slide one"},
             {"type": "image", "source": "data:image/png;base64,AA=="},
             {"type": "text", "text": "\n</document>"}])
+
+    def test_any_character_in_the_context_of_a_content_source(self):
+        messages, _, _ = anthropic_to_messages({"messages": [{"role": "user", "content": [
+            {"type": "document", "title": "t", "context": "a\0b", "source": {"type": "content", "content": [
+                {"type": "text", "text": "body"}]}}]}]})
+        self.assertEqual(messages[0]["content"], '<document name="t">\n<context>a\0b</context>\nbody\n</document>')
 
 
 W = 'xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"'
