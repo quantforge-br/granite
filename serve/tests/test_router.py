@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from serve.engine.errors import EngineDied, EngineStartError
+from serve.engine.errors import EngineDied, EngineStartError, EngineStuck
 from serve.engine.mock import MockEngine
 from serve.engine.process import ProcessEngine
 from serve.frontend import ChatTemplate
@@ -603,6 +603,14 @@ class Preload(Base):
         self.assertEqual(later["A"][0], 200)
         self.assertEqual(self.order(), [("start", "A")])
         self.assertEqual(self.router.running, 0)
+
+    def test_a_load_whose_swap_cannot_end_the_old_engine_is_answered(self):
+        self.assertEqual(self.chat("B")[0], 200)
+        self.engines["B"].unload = mock.Mock(side_effect=EngineStuck("the engine is still releasing GPU/RAM"))
+        with mock.patch.object(self.router, "shown", lambda: self.svcs["A"]):
+            status, body = self.post("/load", {})
+        self.assertEqual(status, 503, body)
+        self.assertIn("still releasing", body)
 
     def test_a_failed_preload_leaves_the_server_up(self):
         self.engines["A"].fail = "boom"

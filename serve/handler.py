@@ -464,7 +464,7 @@ def make_handler(target: Service | Router):
                     self._take_turn()
                     self.svc.load()
                     self._json(200, {"status": "loaded"})
-                except (GpuBusy, EngineDied) as e:
+                except (GpuBusy, EngineDied, EngineStuck) as e:
                     self._json(503, {"error": {"type": "server_error", "message": str(e)}})
                 except ClientGone:
                     pass
