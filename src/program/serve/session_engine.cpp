@@ -1089,6 +1089,7 @@ void SessionRuntime::enc_command(const std::string& cmd) {
         const int32_t hdr[5] = {kEmbeddingsMagic, n, grid.nx, grid.ny, width};
         return std::fwrite(hdr, sizeof hdr, 1, fo) == 1 && std::fwrite(rows.data(), sizeof(float), rows.size(), fo) == rows.size();
     };
+    const auto close_file = [](std::FILE* fo) { return fo == nullptr || std::fclose(fo) == 0; };   // what the buffer held may fail here
     if (video) {
         std::string vpath, opath;
         granite::vision::VideoOptions vo;
@@ -1112,7 +1113,7 @@ void SessionRuntime::enc_command(const std::string& cmd) {
                 if (!er.ok()) fail = er.message;
                 else if (!write_record(fo, rows, nx * ny, {nx, ny})) fail = "short write to " + opath;
             }
-            if (fo) std::fclose(fo);
+            if (!close_file(fo) && fail.empty()) fail = "short write to " + opath;
             if (fail.empty())
                 replies.push_back("ENC OK " + std::to_string(groups) + " " + std::to_string(nx) + " " + std::to_string(ny) + " " +
                                   std::to_string(ms_since(te)) + " " +
@@ -1124,7 +1125,8 @@ void SessionRuntime::enc_command(const std::string& cmd) {
         in >> word;
         std::vector<std::string> words;
         while (in >> word) words.push_back(word);
-        for (size_t i = 0; i + 1 < words.size() && fail.empty(); i += 2) {
+        if (words.empty() || words.size() % 2 != 0) fail = "expected: ENC <image> <out> [<image> <out> ...]";
+        for (size_t i = 0; i < words.size() && fail.empty(); i += 2) {
             std::ifstream f(words[i], std::ios::binary);
             const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
             std::vector<float> rows;
@@ -1135,9 +1137,8 @@ void SessionRuntime::enc_command(const std::string& cmd) {
                                                            : session().encode_image(bytes.data(), bytes.size(), rows, rows_n, grid);
             if (!er.ok()) { fail = er.message; break; }
             std::FILE* fo = std::fopen(words[i + 1].c_str(), "wb");
-            const bool ok = fo && write_record(fo, rows, rows_n, grid);
-            if (fo) std::fclose(fo);
-            if (!ok) { fail = "cannot write " + words[i + 1]; break; }
+            const bool written = fo && write_record(fo, rows, rows_n, grid);
+            if (!close_file(fo) || !written) { fail = "cannot write " + words[i + 1]; break; }
             replies.push_back("ENC OK " + std::to_string(rows_n) + " " + std::to_string(grid.nx) + " " + std::to_string(grid.ny) + " " +
                               std::to_string(ms_since(te)));
         }
