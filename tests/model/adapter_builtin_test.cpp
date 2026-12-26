@@ -53,6 +53,11 @@ int main() {
 #else
     expect("muse_glimmer", false);
 #endif
+#ifdef GRANITE_MODEL_NEMOTRON_H
+    expect("nemotron_h", true);
+#else
+    expect("nemotron_h", false);
+#endif
     check(model::adapter_names().size() == built, "registering twice keeps one adapter per name");
     return failures ? 1 : 0;
 }

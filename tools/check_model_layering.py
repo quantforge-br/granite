@@ -8,8 +8,8 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 MODELS = tuple(re.search(r"^set\(GRANITE_BUILTIN_MODELS\s+([^)]*)\)", (ROOT / "cmake/models.cmake").read_text(encoding="utf-8"),
                          re.M).group(1).split())
-NAMES = re.compile(r"qwen4exp|mistral5|muse_glimmer|deepseek41|hy4flash|inkling2|Inkling|Hy4-flash|Flash-Next|DeepSeek|Qwen3\.8"
-                   r"|Mistral 5|NemoChonk|Muse Glimmer|\b(248044|248045|248046|248056|248058|248059|248320)\b")
+NAMES = re.compile(r"qwen4exp|mistral5|muse_glimmer|nemotron_h|deepseek41|hy4flash|inkling2|Inkling|Hy4-flash|Flash-Next|DeepSeek|Qwen3\.8"
+                   r"|Mistral 5|NemoChonk|Muse Glimmer|Nemotron Cascade|\b(248044|248045|248046|248056|248058|248059|248320)\b")
 status = 0
 
 
@@ -108,7 +108,7 @@ for f in py:
     if not f.endswith(".py") or f.startswith(("serve/models/", "serve/tests/")):
         continue
     for n, line in enumerate((ROOT / f).read_text(encoding="utf-8", errors="replace").splitlines(), 1):
-        if re.search(r"qwen4exp|mistral5|muse_glimmer|deepseek41|\b24804[456]\b", line):
+        if re.search(r"qwen4exp|mistral5|muse_glimmer|nemotron_h|deepseek41|\b24804[456]\b", line):
             hits.append(f"{f}:{n}: {line.strip()[:100]}")
 fail("the server names a model outside serve/models", hits)
 

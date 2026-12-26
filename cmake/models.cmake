@@ -3,9 +3,9 @@
 # `if(GRANITE_MODEL_<ARCH>)`. A model left out is not compiled, not linked and not registered.
 
 # Every model that ships: the architecture ids, as `general.architecture` names them.
-set(GRANITE_BUILTIN_MODELS inkling2 qwen4exp mistral5 muse_glimmer)
+set(GRANITE_BUILTIN_MODELS inkling2 qwen4exp mistral5 muse_glimmer nemotron_h)
 # The models in the maintenance scope (AGENTS.md).
-set(GRANITE_MAINTAINED_MODELS qwen4exp mistral5 muse_glimmer)
+set(GRANITE_MAINTAINED_MODELS qwen4exp mistral5 muse_glimmer nemotron_h)
 
 # granite builds the maintained models by default. "maintained" follows GRANITE_MAINTAINED_MODELS and "all" follows
 # GRANITE_BUILTIN_MODELS, so a build folder picks up a model added later. The cache keeps the word, not the list: a list
