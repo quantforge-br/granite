@@ -26,6 +26,7 @@
 
 #include <cuda_runtime.h>
 
+#include <cfloat>
 #include <cmath>
 #include <stdexcept>
 
@@ -138,7 +139,7 @@ __device__ void router_select_token(const float* __restrict__ logits, const floa
                                     SelectScratch& sh) {
     const int e = threadIdx.x, lane = e & 31, warp = e >> 5, nw = n_expert >> 5;
     const float s = score(logits[e], gate);
-    const float b = s + bias[e];
+    const float b = fmaxf(s + bias[e], -FLT_MAX);   // a NaN ranks last: k experts are picked whatever the logits
     float m = b;
 #pragma unroll
     for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
