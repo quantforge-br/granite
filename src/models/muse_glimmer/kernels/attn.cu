@@ -774,7 +774,7 @@ void basin_prompt_attn(const BasinStage& s, const uint8_t* host, const float* q,
         seg.first = first;
         seg.last = last;
         seg.done = last == tiles;
-        const CellCache c{const_cast<uint8_t*>(cells), kv_cell(s.bits)};
+        const CellCache c{const_cast<uint8_t*>(cells), kv_cell(s.bits), s.bits};
         const auto run = [&](auto bits) {
             attend<decltype(bits)::value, true>(q, nullptr, &c, n_head, pos0, T, 0, scratch, out, st, "basin_prompt_attn", nullptr, seg);
         };
