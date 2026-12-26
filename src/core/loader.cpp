@@ -459,17 +459,20 @@ struct Loader::Impl {
         cap = std::max(cap, piece);
         out_cap = std::max(out_cap, out_piece);
         while ((int) workers.size() < n) workers.push_back(std::make_unique<Worker>());
+        const auto refused = [&](std::string why) {   // no worker is left without its slots
+            err = std::move(why);
+            free_staging();
+            cap = out_cap = 0;
+            return false;
+        };
         for (auto& w : workers)
             for (Slot& s : w->slot) {
-                if (s.raw == nullptr && !alloc(s.raw_alloc, s.raw, cap + 2 * kAlign)) {
-                    err = std::string("no ") + (pinned ? "pinned " : "") + "memory for the file read staging (" +
-                          std::to_string(workers.size() * 2 * (cap + 2 * kAlign) >> 20) + " MiB): free memory or load again";
-                    return false;
-                }
-                if (out_cap > 0 && s.out == nullptr && !alloc(s.out_alloc, s.out, out_cap)) {
-                    err = "no memory for the file read staging";
-                    return false;
-                }
+                if (s.raw == nullptr && !alloc(s.raw_alloc, s.raw, cap + 2 * kAlign))
+                    return refused(std::string("no ") + (pinned ? "pinned " : "") + "memory for the file read staging (" +
+                                   std::to_string(workers.size() * 2 * (cap + 2 * kAlign) >> 20) +
+                                   " MiB): free memory or load again");
+                if (out_cap > 0 && s.out == nullptr && !alloc(s.out_alloc, s.out, out_cap))
+                    return refused("no memory for the file read staging");
             }
         return true;
     }
