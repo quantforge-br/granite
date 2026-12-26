@@ -417,12 +417,13 @@ class Assembler:
     def index(self) -> int:
         return len(self.response["output"]) - 1
 
-    def close(self, status="completed") -> list[dict]:
+    def close(self, status=None) -> list[dict]:
+        """Close the open item. Only its own "tool_call" completes a call: one that anything else closes was cut off."""
         item, self.item = self.item, None
         if item is None:
             return []
         at, out = self.response["output"].index(item), []
-        item["status"] = status
+        item["status"] = status or ("incomplete" if item["type"] in ("function_call", "custom_tool_call") else "completed")
         if self.want_lp and item in self.calls:
             item["logprobs"] += self.lps_tools.pop(self.calls.index(item), [])
         if item["type"] == "message":
@@ -517,7 +518,7 @@ class Assembler:
                 item["input"] = value if isinstance(value, str) else json.dumps(ev.call.arguments, ensure_ascii=False)
                 out.append(self.event("response.custom_tool_call_input.delta", item_id=item["id"],
                                       output_index=self.index, delta=item["input"]))
-            out += self.close()
+            out += self.close("completed")
         return out
 
     def _call_item(self, ev: Event) -> dict:
@@ -535,9 +536,7 @@ class Assembler:
     def finish(self, done: dict) -> list[dict]:
         """Close open items, then response.completed (or .incomplete on length)."""
         length = done.get("finish") == "length"
-        # an open call was cut off: incomplete whatever the finish
-        unfinished = self.item is not None and self.item["type"] in ("function_call", "custom_tool_call")
-        out = self.close("incomplete" if length or unfinished else "completed")
+        out = self.close("incomplete" if length else None)
         for k, entries in sorted(self.lps_tools.items()):    # a call's closing markup, after its item closed
             if k < len(self.calls):
                 self.calls[k]["logprobs"] += entries

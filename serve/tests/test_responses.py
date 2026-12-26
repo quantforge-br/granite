@@ -11,8 +11,8 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from serve.frontend import ChatTemplate  # noqa: E402
-from serve.api.responses import (ENCRYPTED_PREFIX, ResponsesError, input_messages, request_tools,  # noqa: E402
+from serve.frontend import ChatTemplate, Event, ToolCall  # noqa: E402
+from serve.api.responses import (Assembler, ENCRYPTED_PREFIX, ResponsesError, input_messages, request_tools,  # noqa: E402
                              template_kwargs, text_format)
 from serve.engine.mock import MockEngine  # noqa: E402
 from serve.handler import serve  # noqa: E402
@@ -139,6 +139,28 @@ class Parsing(unittest.TestCase):
 
 
 # ------------------------------------------------------------------------------------------------ over HTTP
+class Items(unittest.TestCase):
+    def test_a_call_that_was_cut_off_is_incomplete_whatever_follows_it(self):
+        cut, whole = ToolCall("f", {}), ToolCall("g", {"a": 1})
+        opened = [Event("tool_start", call=cut), Event("tool_args", '{"a": 1}', call=cut)]
+        for after in ([], [Event("content", ", b: 2}")], [Event("reasoning", "hm")], [Event("tool_start", call=whole)],
+                      [Event("tool_call", call=whole)]):
+            asm = Assembler({}, "m", 3, {}, False)
+            events = [e for ev in opened + after for e in asm.feed(ev)] + asm.finish({"finish": "stop"})
+            done = next(e["item"] for e in events if e["type"] == "response.output_item.done")
+            self.assertEqual((done["name"], done["status"], done["arguments"]), ("f", "incomplete", '{"a": 1}'), after)
+
+    def test_a_call_its_own_event_ends_is_completed(self):
+        call = ToolCall("f", {"a": 1})
+        for events in ([Event("tool_start", call=call), Event("tool_args", '{"a": 1}', call=call), Event("tool_call", call=call)],
+                       [Event("tool_call", call=call)]):
+            asm = Assembler({}, "m", 3, {}, False)
+            for ev in events + [Event("content", "Done.")]:
+                asm.feed(ev)
+            out = asm.finish({"finish": "stop"})[-1]["response"]["output"]
+            self.assertEqual([(i["type"], i["status"]) for i in out], [("function_call", "completed"), ("message", "completed")])
+
+
 class Server(unittest.TestCase):
     script = ANSWER
 
