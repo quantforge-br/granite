@@ -457,7 +457,8 @@ target_link_libraries(tokenizer PRIVATE warnings)
 if(BUILD_TESTING)
   # built from the tokenizer sources with the standard library range checks on, so an out-of-range index aborts the test
   add_executable(tokenizer_test tests/program/tokenizer_test.cpp src/program/tokenizer/bpe.cpp
-                 src/program/tokenizer/pretok_qwen35.cpp src/program/tokenizer/unicode_flags.cpp)
+                 src/program/tokenizer/pretok_qwen35.cpp src/program/tokenizer/pretok_cased.cpp
+                 src/program/tokenizer/unicode_flags.cpp)
   target_include_directories(tokenizer_test PRIVATE include src src/program/tokenizer)
   target_compile_definitions(tokenizer_test PRIVATE _GLIBCXX_ASSERTIONS)
   target_link_libraries(tokenizer_test PRIVATE warnings)

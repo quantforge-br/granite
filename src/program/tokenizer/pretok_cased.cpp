@@ -576,20 +576,24 @@ void pretok_cased(const char* text, size_t size, std::vector<size_t>& ends, cons
                 const uint32_t c = decode_cp(s, size, q, len);
                 return table[c] & kNumber ? q + len : 0;
             };
-            int take = 3;
+            size_t take = 3, rest = 0;   // `rest`: the run's digits after this piece, whole threes
             if (how.right_digits) {
-                int run = 1;
+                size_t run = 1;
                 for (size_t q = cur.next; (q = next_digit(q)) != 0;) ++run;
                 take = (run - 1) % 3 + 1;
+                rest = run - take;
             }
-            size_t q = cur.next;
-            for (int run = 1; run < take; ++run) {
-                const size_t e = next_digit(q);
+            pos = cur.next;
+            for (size_t i = 1; i < take; ++i) {
+                const size_t e = next_digit(pos);
                 if (e == 0) break;
-                q = e;
+                pos = e;
             }
-            pos = q;
             ends.push_back(pos);
+            for (; rest > 0; rest -= 3) {
+                for (int i = 0; i < 3; ++i) pos = next_digit(pos);
+                ends.push_back(pos);
+            }
             continue;
         }
 

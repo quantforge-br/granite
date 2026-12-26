@@ -10,6 +10,7 @@
 #include <string>
 
 #include "granite/program/tokenizer.hpp"
+#include "pretok_cased.hpp"
 #include "unicode_flags.hpp"
 
 // The Qwen pre-tokenizer is shared (the tokenizer library).
@@ -60,11 +61,12 @@ void synthetic() {
     toks.push_back("<|ctl|>");
     toks.push_back("<usr>");
     toks.push_back("[sys]");
-    // the token types: <|ctl|>, [sys] and the bytes of `controls` are control tokens, <usr> a user-defined one
+    toks.push_back("z<");
+    // the token types: <|ctl|>, [sys], z< and the bytes of `controls` are control tokens, <usr> a user-defined one
     const auto types_with = [&](const std::string& controls) {
         std::string out = "[";
         for (size_t i = 0; i < toks.size(); ++i) {
-            const bool control = i == 261 || i == 263 || (i < 256 && controls.find((char) i) != std::string::npos);
+            const bool control = i == 261 || i >= 263 || (i < 256 && controls.find((char) i) != std::string::npos);
             out += (i ? "," : "") + std::string(control ? "3" : i == 262 ? "4" : "1");
         }
         return out + "]";
@@ -110,6 +112,9 @@ void synthetic() {
     CHECK((ids == std::vector<int32_t>{'x', 261, 'y', 262}));
     CHECK(t.encode("x<|ctl|>y", true, {{1, 8}}, ids, err));
     CHECK(std::find(ids.begin(), ids.end(), 261) == ids.end());
+    // a literal that starts in a plain span is text, and one that starts after the span inside it is read
+    CHECK(t.encode("z<usr>", true, {{0, 1}}, ids, err));
+    CHECK((ids == std::vector<int32_t>{'z', 262}));
     CHECK(t.encode("", true, {}, ids, err) && ids.empty());
     // the same piece twice: the memo returns the same ids
     CHECK(t.encode("abcabc abcabc", false, {}, ids, err));
@@ -162,6 +167,23 @@ void synthetic() {
     CHECK(!t.load("{\"a\":1", "", "[]", bad));
     for (const char* id : {"-1", "4000000000", "18446744073709551617"})   // the last is 1 in 64 bits
         CHECK(!t.load(std::string("{\"a\":0,\"b\":") + id + "}", "", "[]", bad));
+}
+
+// digit runs in threes from their end, or from their start; a run of any length is read once
+void digit_runs() {
+    const auto pieces = [](const std::string& text, bool right) {
+        granite::program::tokenizer::CasedSplit how;
+        how.right_digits = right;
+        std::vector<size_t> ends;
+        granite::program::tokenizer::pretok_cased(text.data(), text.size(), ends, how);
+        return ends;
+    };
+    using Ends = std::vector<size_t>;
+    CHECK((pieces("1", true) == Ends{1}) && (pieces("123", true) == Ends{3}) && (pieces("1234", true) == Ends{1, 4}));
+    CHECK((pieces("12345678x1", true) == Ends{2, 5, 8, 9, 10}) && (pieces("12345678x1", false) == Ends{3, 6, 8, 9, 10}));
+    CHECK((pieces("1\xd9\xa2" "34", true) == Ends{1, 5}));   // a digit of two bytes
+    const Ends longest = pieces(std::string(1000001, '7'), true);
+    CHECK(longest.size() == 333334 && longest[0] == 2 && longest[1] == 5 && longest.back() == 1000001);
 }
 
 int parity(const std::string& dir, const std::string& golden) {
@@ -239,6 +261,7 @@ int parity(const std::string& dir, const std::string& golden) {
 
 int main(int argc, char** argv) {
     synthetic();
+    digit_runs();
     if (failures) return 1;
     if (argc >= 3) return parity(argv[1], argv[2]);
     std::printf("tokenizer_test: synthetic checks passed\n");

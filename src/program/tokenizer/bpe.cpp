@@ -425,7 +425,7 @@ bool Tokenizer::encode(std::string_view text, bool parse_special, const std::vec
         const size_t end = at + hit->text.size();
         bool inside = false;
         for (const Span& s : plain) inside = inside || (s.begin <= at && at < s.end);
-        scan = end;
+        scan = inside ? at + 1 : end;
         if (inside) continue;
         if (at > pos && !plain_span(pos, at)) return false;
         out.push_back(hit->id);
