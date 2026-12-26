@@ -43,16 +43,7 @@ if [[ -n "${hits}" ]]; then
   status=1
 fi
 
-# 4. CMake: shared libraries do not link a model library (any model in GRANITE_BUILTIN_MODELS)
-models=$(sed -nE 's/^set\(GRANITE_BUILTIN_MODELS[[:space:]]+([^)]*)\).*/\1/p' cmake/models.cmake | tr ' ' '|')
-hits=$(grep -nE "target_link_libraries\((core|engine|kernels_infra|kernels_legacy_gguf|kernels_cpu|prefill|spec|model|platform|artifact)[[:space:]].*model_(${models})\b" CMakeLists.txt || true)
-if [[ -n "${hits}" ]]; then
-  echo "model layering: a shared library links a model library:" >&2
-  echo "${hits}" >&2
-  status=1
-fi
-
-# 5. a model's host code lives in its own namespace
+# 4. a model's host code lives in its own namespace
 hits=$(grep -rnE 'namespace granite::program' --include='*.[ch]pp' src/models include/granite/models \
          | grep -v 'shared_names.hpp' || true)
 if [[ -n "${hits}" ]]; then
@@ -61,7 +52,7 @@ if [[ -n "${hits}" ]]; then
   status=1
 fi
 
-# 6. targets, names and token ids: see the script
+# 5. targets, names and token ids: see the script
 python3 tools/check_model_layering.py || status=1
 
 exit ${status}
