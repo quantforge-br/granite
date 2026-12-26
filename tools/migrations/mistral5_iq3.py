@@ -90,23 +90,28 @@ def convert(src, gguf, out):
                 yield read_at(a, first + e * MX, MX)
 
     meta["routed_experts"] = {"main": "GSQ-RCO IQ3_S", "mtp": "MXFP4", "gguf_sha256": IQ_SHA}
-    tmp = out.with_suffix(".partial")
+    tmp = Path(str(out) + ".partial")
     w = ModelWriter(str(tmp))
-    for key in pack.names():
-        if key == "meta":
-            w.add_bytes(key, json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode())
-        elif key == "experts.layout":
-            w.add_bytes(key, ("\n".join(layout) + "\n").encode())
-        elif key == "experts":
-            w.add_chunks(key, chunks())
-        else:
-            w.add_file(key, str(src), *pack.section(key))
-    w.close()
-    check = ModelFile(str(tmp))
-    for key in pack.names():
-        if not check.verify(key):
-            raise ValueError(f"bad hash after writing {key}")
-    tmp.rename(out)
+    try:
+        for key in pack.names():
+            if key == "meta":
+                w.add_bytes(key, json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode())
+            elif key == "experts.layout":
+                w.add_bytes(key, ("\n".join(layout) + "\n").encode())
+            elif key == "experts":
+                w.add_chunks(key, chunks())
+            else:
+                w.add_file(key, str(src), *pack.section(key))
+        w.close()
+        check = ModelFile(str(tmp))
+        for key in pack.names():
+            if not check.verify(key):
+                raise ValueError(f"bad hash after writing {key}")
+        tmp.rename(out)
+    except BaseException:                       # no partial file is left behind
+        tmp.unlink(missing_ok=True)             # before the close, which fails again on a full disk
+        w.f.close()
+        raise
 
 
 if __name__ == "__main__":

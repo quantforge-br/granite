@@ -118,22 +118,27 @@ def convert(src, out):
         at += t["bytes"]
         tensors[n] = t
     meta.setdefault("checkpoint", {})["mxfp6"] = HOW
-    tmp = out.with_suffix(".partial")
+    tmp = Path(str(out) + ".partial")
     w = ModelWriter(str(tmp))
-    for key in pack.names():
-        if key == "meta":
-            w.add_bytes(key, json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode())
-        elif key == "gguf":
-            if w.add_parts(key, parts) != [tensors[n]["offset"] for n in names]:
-                raise ValueError("tensor offsets")
-        else:
-            w.add_file(key, str(src), *pack.section(key))
-    w.close()
-    check = ModelFile(str(tmp))
-    for key in pack.names():
-        if not check.verify(key):
-            raise ValueError(f"bad hash after writing {key}")
-    tmp.rename(out)
+    try:
+        for key in pack.names():
+            if key == "meta":
+                w.add_bytes(key, json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode())
+            elif key == "gguf":
+                if w.add_parts(key, parts) != [tensors[n]["offset"] for n in names]:
+                    raise ValueError("tensor offsets")
+            else:
+                w.add_file(key, str(src), *pack.section(key))
+        w.close()
+        check = ModelFile(str(tmp))
+        for key in pack.names():
+            if not check.verify(key):
+                raise ValueError(f"bad hash after writing {key}")
+        tmp.rename(out)
+    except BaseException:                       # no partial file is left behind
+        tmp.unlink(missing_ok=True)             # before the close, which fails again on a full disk
+        w.f.close()
+        raise
     return len(hit), (total[0] / total[1]) ** 0.5 if total[1] else 0.0
 
 

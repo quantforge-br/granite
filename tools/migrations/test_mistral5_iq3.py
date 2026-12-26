@@ -65,7 +65,8 @@ class PackTest(unittest.TestCase):
         w.add_bytes("experts", bytes(112) + b"m" * (self.MX * self.EXPERTS))
         w.close()
 
-    def convert(self):
+    def convert(self, cut=0):
+        """The import, the last `cut` bytes of the GGUF missing."""
         data, tensors = bytearray(), []
 
         def add(name, type_id, shape, body):
@@ -79,6 +80,7 @@ class PackTest(unittest.TestCase):
                 add(f"blk.{layer}.ffn_{role}_exps.weight", t, [*shape, self.EXPERTS],
                     b"".join(bytes([layer, e, t]) * (imp.BLOCK_BYTES[t] // 3) + bytes(imp.BLOCK_BYTES[t] % 3)
                              for e in range(self.EXPERTS)))
+        data = data[:len(data) - cut]
         gguf = self.dir / "iq.gguf"
         gguf.write_bytes(data)
         with patch.object(imp, "GGUFFile", lambda _: SimpleNamespace(tensors=tensors, data_start=0)), \
@@ -109,3 +111,8 @@ class PackTest(unittest.TestCase):
         self.types[5] = (22, 18)
         with self.assertRaisesRegex(ValueError, "unexpected"):
             self.convert()
+
+    def test_a_failure_while_writing_leaves_no_file(self):
+        with self.assertRaisesRegex(ValueError, "short read"):
+            self.convert(cut=1)
+        self.assertEqual(sorted(p.name for p in self.dir.iterdir()), ["base.granite", "iq.gguf"])

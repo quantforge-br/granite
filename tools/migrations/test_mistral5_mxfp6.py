@@ -2,6 +2,7 @@
 
     python3 -m unittest discover -s tools/migrations -p 'test_*.py'"""
 import json
+import resource
 import sys
 import tempfile
 import unittest
@@ -173,6 +174,17 @@ class ConvertTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "invalid hash for experts"):
             M.convert(self.src, self.out)
         self.assertFalse(self.out.exists())
+
+    def test_a_full_disk_leaves_no_file(self):
+        M.convert(self.src, self.out)
+        size = self.out.stat().st_size
+        self.out.unlink()
+        limits = resource.getrlimit(resource.RLIMIT_FSIZE)
+        self.addCleanup(resource.setrlimit, resource.RLIMIT_FSIZE, limits)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (size - 1, limits[1]))
+        with self.assertRaises(OSError):
+            M.convert(self.src, self.out)
+        self.assertEqual(list(self.src.parent.iterdir()), [self.src])
 
     def test_pack_without_blocks(self):
         M.convert(self.src, self.out)
