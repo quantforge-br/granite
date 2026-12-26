@@ -17,6 +17,8 @@
 #include <string>
 #include <vector>
 
+#include <unistd.h>
+
 namespace {
 int failures = 0;
 void check(bool ok, const std::string& what) {
@@ -91,6 +93,26 @@ int main(int argc, char** argv) {
         std::string line;
         std::getline(f, line);
         check(line.rfind("child ready", 0) == 0, "its error stream went to the log file");
+    }
+    std::remove(log.c_str());
+
+    {   // this process without a standard input and output: the pipes' ends take neither descriptor
+        std::fflush(stdout);
+        const int in = dup(0), out = dup(1);
+        close(0);
+        close(1);
+        PipedChild bare;
+        std::string why, reply;
+        const bool ok = spawn_piped({self, "--echo"}, log, bare, why);
+        if (ok && pipe_write_all(bare.in_fd, "hello\n", 6)) reply = read_line(bare.out_fd);
+        close_fd(bare.in_fd);
+        close_fd(bare.out_fd);
+        const int code = ok ? child_wait(bare.child, 10000) : -1;
+        dup2(in, 0);
+        dup2(out, 1);
+        close(in);
+        close(out);
+        check(reply == "HELLO" && code == 7, "a child of a process without stdin and stdout answers");
     }
     std::remove(log.c_str());
 

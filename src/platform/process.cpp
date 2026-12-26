@@ -50,7 +50,21 @@ bool spawn_piped(const std::vector<std::string>& argv, const std::string& stderr
         for (const int fd : {in[0], in[1], outp[0], outp[1]})
             if (fd >= 0) close(fd);
     };
-    if (pipe(in) != 0 || pipe(outp) != 0) { close_pipes(); err = "pipe failed"; return false; }
+    // an end on one of the standard descriptors (closed in this process) would be lost to the child's own
+    const auto above_standard = [](int& fd) {
+        if (fd > 2) return true;
+        const int up = fcntl(fd, F_DUPFD, 3);
+        if (up < 0) return false;
+        close(fd);
+        fd = up;
+        return true;
+    };
+    if (pipe(in) != 0 || pipe(outp) != 0 || !above_standard(in[0]) || !above_standard(in[1]) ||
+        !above_standard(outp[0]) || !above_standard(outp[1])) {
+        close_pipes();
+        err = "pipe failed";
+        return false;
+    }
     std::vector<std::string> store = argv;
     std::vector<char*> av = c_argv(store);
     const pid_t pid = fork();
@@ -136,17 +150,18 @@ void child_close(Child& c) {
 }
 
 namespace {
-Child g_stop_child;   // the child a stop signal ends: the run's engine, while it is running
+std::atomic<int64_t> g_stop_child{-1};   // the child a stop signal ends: the run's engine, while it is running
+static_assert(std::atomic<int64_t>::is_always_lock_free, "a signal handler reads it");
 
 void on_stop_signal(int) noexcept {
-    if (g_stop_child.id > 0) child_terminate(g_stop_child);
+    if (const int64_t id = g_stop_child; id > 0) (void) kill((pid_t) id, SIGTERM);
     // The child has been told; this process does not wait for it to finish writing.
     ::_exit(130);
 }
 }  // namespace
 
-void set_stop_child(const Child& c) { g_stop_child = c; }
-void clear_stop_child() { g_stop_child = Child{}; }
+void set_stop_child(const Child& c) { g_stop_child = c.id; }
+void clear_stop_child() { g_stop_child = -1; }
 
 void install_child_stop_signals() {
     (void) std::signal(SIGINT, on_stop_signal);
