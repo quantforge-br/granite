@@ -770,6 +770,7 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
     struct Pins {
         ConversationStore& store;
         std::vector<std::string> refs;
+        uint64_t writes = 0;   // the writes of parts before this read
         ~Pins() {
             std::lock_guard<std::mutex> lk(store.mu_);
             store.release_locked(refs);
@@ -793,6 +794,7 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
         blocks = e.blocks;
         if (!job) {
             conversation = std::make_unique<ReadFd>(dir_ + "/" + name);
+            pins.writes = part_writes_;
             for (const auto& r : e.refs)
                 if (auto it = parts_.find(r); it != parts_.end()) {
                     ++it->second.refs;
@@ -874,10 +876,14 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
         error = "conversation store: " + name + ": " + why + "; dropped";
         std::lock_guard<std::mutex> lk(mu_);
         if (bad != SIZE_MAX && bad > 0 && bad < opened.size()) {
-            // a block or state file that does not check out goes; every conversation that refers to it fails its read
-            granite::platform::remove_file(dir_ + "/" + opened[bad].name);
-            parts_.erase(opened[bad].name);
-            std::erase(pins.refs, opened[bad].name);   // one written under its name from here on is not this read's
+            // a block or state file that does not check out goes, if it was not written again since this read began; every
+            // conversation that refers to it fails its read until it is, and stays counted
+            const auto part = parts_.find(opened[bad].name);
+            if (part != parts_.end() && part->second.written <= pins.writes) {
+                granite::platform::remove_file(dir_ + "/" + opened[bad].name);
+                part->second.lost = true;
+                part->second.bytes = 0;
+            }
             error += " (" + opened[bad].name + ")";
         }
         for (size_t i = 0; i < entries_.size(); ++i)
@@ -1345,17 +1351,17 @@ bool ConversationStore::write_job(Job& job, uint64_t& wrote, uint64_t& whole, st
         const std::string name = part_name(identity_, kind, key);
         {
             std::lock_guard<std::mutex> lk(mu_);
-            auto it = parts_.find(name);
-            if (it != parts_.end()) {   // there (or being written by this job): one more reference
-                ++it->second.refs;
-                job.held.push_back(name);
-                whole += it->second.bytes;
+            PartFile& p = parts_[name];
+            const bool there = !p.lost && (p.refs > 0 || p.bytes > 0);   // or being written by this job
+            ++p.refs;
+            job.held.push_back(name);
+            if (there) {
+                whole += p.bytes;
                 return true;
             }
-            PartFile& p = parts_[name];
-            p.refs = 1;
+            p.lost = false;
+            p.written = ++part_writes_;
             p.mtime = granite::platform::file_time_now();
-            job.held.push_back(name);
         }
         h.identity = identity_;
         h.key = key;
@@ -1366,7 +1372,9 @@ bool ConversationStore::write_job(Job& job, uint64_t& wrote, uint64_t& whole, st
         uint64_t file_bytes = 0;
         if (!write_container(dir_ + "/" + name, h, srcs, &hashes, stage, file_bytes, error)) {
             std::lock_guard<std::mutex> lk(mu_);
-            parts_.erase(name);
+            PartFile& p = parts_[name];
+            p.lost = true;
+            if (--p.refs == 0) parts_.erase(name);
             job.held.pop_back();
             return false;
         }

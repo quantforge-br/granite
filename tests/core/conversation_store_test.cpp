@@ -1,5 +1,6 @@
 // tests/core/conversation_store_test.cpp - parked conversations on disk (core/conversation_store.hpp): a round trip in
-// blocks, a match whose conversation has gone, reads while the writer evicts, and damaged files.  Host memory only.
+// blocks, a match whose conversation has gone, reads while the writer evicts, a damaged block two conversations share, and
+// damaged files.  Host memory only.
 #include "granite/core/conversation_store.hpp"
 
 #include <chrono>
@@ -168,6 +169,44 @@ void reads_beside_evictions() {
     check(all, "a read that has begun finds its files whatever the writer evicts");
 }
 
+// A block that two conversations share is damaged and one of them finds out: written again for that one, the block counts
+// both, so it stays while either is there.
+void shared_block_written_again() {
+    TempDir dir;
+    std::string err;
+    ConversationStore store;
+    store.open(dir.path.string(), 42, kNoCap, err);
+    const int64_t n = kBlockCells + 100;
+    const auto forked = [&](int32_t last) {
+        SavedConversation s = image(1, n);
+        s.live.ids.back() = last;
+        return s;
+    };
+    const SavedConversation a = forked(-10), b = forked(-20);
+    store.put(forked(-20), kNoCap);
+    store.flush();
+    const fs::path file_b = conversation_file(dir.path);
+    const auto m = match(store, prompt_after(b));
+    store.put(forked(-10), kNoCap);
+    store.flush();
+    check(files_in(dir.path) == 3, "two conversations share a block");
+    fs::path block;
+    for (const auto& f : fs::directory_iterator(dir.path))
+        if (f.path().filename().string().size() == 38) block = f.path();
+    fs::resize_file(block, fs::file_size(block) - 1);
+    SavedConversation out;
+    check(!store.load(match(store, prompt_after(a)), out, err) && !fs::exists(block), "a damaged block is refused and removed");
+    store.put(forked(-10), kNoCap);
+    store.flush();
+    check(store.load(match(store, prompt_after(a)), out, err) && same(a, out), "written again, it reads back");
+    check(store.load(m, out, err) && same(b, out), "for the other conversation too");
+    fs::resize_file(file_b, 100);
+    check(!store.load(m, out, err), "the other conversation goes, by damage to its own file");
+    store.put(image(3, 300), kNoCap);   // the writer collects what no conversation uses
+    store.flush();
+    check(store.load(match(store, prompt_after(a)), out, err) && same(a, out), "the block stays for the first one");
+}
+
 template <class T>
 void patch(std::vector<uint8_t>& bytes, size_t at, T v) { std::memcpy(bytes.data() + at, &v, sizeof v); }
 
@@ -203,6 +242,7 @@ int main() {
     round_trip();
     match_of_a_gone_conversation();
     reads_beside_evictions();
+    shared_block_written_again();
     damaged("blocks that reach past the tokens: the file is dropped",
             [](auto& h) { patch(h, kBlockCellsAt, 2 * kBlockCells); });
     damaged("blocks whose cells wrap: the file is dropped",
