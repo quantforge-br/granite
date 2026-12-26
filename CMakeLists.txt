@@ -523,7 +523,7 @@ target_compile_definitions(granite-bench PRIVATE
 
 if(BUILD_TESTING)
 # closing the engine's stdin mid-request stops it (runs the real engine on a model pack:
-# -DGRANITE_STDIN_STOP_MODEL=<pack>, with python3)
+# -DGRANITE_STDIN_STOP_MODEL=<pack>, with python3; -DGRANITE_STDIN_STOP_ARGS=<engine args, ;-separated>)
 if(GRANITE_STDIN_STOP_MODEL AND Python3_Interpreter_FOUND)
   add_test(NAME stdin_stop_test
            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/stdin_stop_test.py
@@ -534,7 +534,7 @@ if(GRANITE_STDIN_STOP_MODEL AND Python3_Interpreter_FOUND)
 endif()
 
 # the engine enforces a request grammar on what it samples (runs the real engine on a model pack:
-# -DGRANITE_GRAMMAR_MODEL=<pack>, with python3)
+# -DGRANITE_GRAMMAR_MODEL=<pack>, with python3; -DGRANITE_GRAMMAR_ARGS=<engine args, ;-separated>)
 if(GRANITE_GRAMMAR_MODEL AND Python3_Interpreter_FOUND)
   add_test(NAME grammar_engine_test
            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/grammar_engine_test.py
@@ -544,7 +544,7 @@ if(GRANITE_GRAMMAR_MODEL AND Python3_Interpreter_FOUND)
 endif()
 
 # grammar requests under --batch: each slot held to its own grammar (starts the server on a model pack, same
-# -DGRANITE_GRAMMAR_MODEL, with python3; -DGRANITE_GRAMMAR_BATCH_ARGS=<server args>)
+# -DGRANITE_GRAMMAR_MODEL, with python3; -DGRANITE_GRAMMAR_BATCH_ARGS=<server args, ;-separated>)
 if(GRANITE_GRAMMAR_MODEL AND Python3_Interpreter_FOUND)
   add_test(NAME grammar_batch_test
            COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/grammar_batch_test.py
