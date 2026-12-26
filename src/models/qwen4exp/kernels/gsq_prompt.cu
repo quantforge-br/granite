@@ -130,13 +130,13 @@ __global__ void quantize_kernel(const X* __restrict__ x, Q8Block* __restrict__ y
 #pragma unroll
     for (int offset = 4; offset > 0; offset >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xFFFFFFFF, amax, offset, 32));
 
-    const float d_inv = 127.0f / amax;
+    const float d_inv = amax > 0.0f ? 127.0f / amax : 0.0f;   // a group of zeros has the scale zero
     char4 q;
     q.x = roundf(xi.x * d_inv);
     q.y = roundf(xi.y * d_inv);
     q.z = roundf(xi.z * d_inv);
     q.w = roundf(xi.w * d_inv);
-    const float d = 1.0f / d_inv;
+    const float d = amax > 0.0f ? 1.0f / d_inv : 0.0f;
 
     const int64_t ib = k_block * rows + blockIdx.x;
     char4* yqs4 = (char4*) y[ib].qs;
