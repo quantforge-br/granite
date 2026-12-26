@@ -749,7 +749,7 @@ set_tests_properties(model_file_test PROPERTIES TIMEOUT 60)
 # the dense pool and the hc_fp8 table of the Qwen4-35B-A3B pack against the file's bytes (skipped without it or a GPU)
 add_executable(pack_sections_test tests/core/pack_sections_test.cpp)
 target_link_libraries(pack_sections_test PRIVATE core)
-granite_gpu_test(NAME pack_sections_test COMMAND pack_sections_test ${CMAKE_CURRENT_SOURCE_DIR}/models/Qwen4-35B-A3B-NVFP4.granite)
+granite_gpu_test(NAME pack_sections_test COMMAND pack_sections_test ${CMAKE_CURRENT_SOURCE_DIR}/models/Qwen4-35B-A3B-GSQ-RCO-IQ3_S.granite)
 set_tests_properties(pack_sections_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 
 add_executable(log_test tests/core/log_test.cpp)
