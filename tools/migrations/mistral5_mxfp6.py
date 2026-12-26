@@ -56,7 +56,7 @@ def round_blocks(raw):
     for s in (first, first - 1):
         a = np.ldexp(mag, -s[:, :, None])
         idx = np.searchsorted(EDGES, np.minimum(a, TOP))
-        err = ((E2M3[idx] - a) ** 2).sum(axis=2) * np.ldexp(np.float32(1), 2 * s).astype(np.float64)
+        err = ((E2M3[idx] - a) ** 2).sum(axis=2) * np.ldexp(1.0, 2 * s)
         if best is None:
             best = [idx, s, err]
         else:

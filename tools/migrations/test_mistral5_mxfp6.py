@@ -76,6 +76,25 @@ class RoundTest(unittest.TestCase):
         self.assertTrue(np.all(np.abs(ref).max(axis=2, keepdims=True) <= 7.5 * unit + 0.25 * unit))
         self.assertAlmostEqual(err, float(((got - ref) ** 2).sum()), delta=1e-6 * power)
 
+    def test_the_better_scale_wins_at_every_scale(self):
+        # the largest value is just past the lower scale's range, and that scale holds the others exactly
+        codes = np.random.default_rng(4).integers(96, 104, (64, 4, 32), dtype=np.uint8)
+        codes[:, :, 0] = 120
+
+        def rounded(scale):
+            raw, err, power = M.round_blocks(np.insert(codes.reshape(64, 128), [0] * 4, scale, axis=1).tobytes())
+            blocks = np.frombuffer(raw, np.uint8).reshape(64, 100)
+            return blocks[:, :4].astype(int) - scale, blocks[:, 4:], err / power
+
+        shift, body, error = rounded(127)
+        self.assertEqual(sorted(set(shift.flat)), [5, 6])
+        for scale in (40, 47, 185, 200):
+            with self.subTest(scale=scale):
+                far = rounded(scale)
+                np.testing.assert_array_equal(far[0], shift)
+                np.testing.assert_array_equal(far[1], body)
+                self.assertAlmostEqual(far[2], error, places=12)
+
     def test_zero_group_and_negative_zero(self):
         values = np.zeros(128)
         values[40] = -0.0
