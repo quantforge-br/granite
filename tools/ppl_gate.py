@@ -162,9 +162,10 @@ def run(a) -> int:
         eng.stdin.flush()
     finally:
         try:
-            eng.wait(timeout=60)
+            eng.communicate(timeout=60)   # closes the engine's stdin, which ends it after an error too
         except subprocess.TimeoutExpired:
             eng.kill()
+            eng.wait()
     extra = {"T": a.t, "load s": f"{t_load:.0f}", "run s": f"{t_run:.1f}",
              "prompt ms/chunk": f"{pp_ms / nc:.0f}", "decode ms/chunk": f"{dec_ms / nc:.0f}",
              "decode routed experts": f"{look + off}: VRAM hits {100.0 * hits / max(1, look + off):.1f}%, "
