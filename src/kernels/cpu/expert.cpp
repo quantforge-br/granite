@@ -196,66 +196,31 @@ CpuFeatures cpu_features() {
 
 void act_quant_q8_1(const float* x, int n, ActQ& a) {
     a.nchunks = n / QKA;
-    // AVX-512, the same operations per element as the scalar loop below (max of |x|, one multiply,
-    // +-0.5 away from zero, truncation, clamp), so the result is bitwise the scalar one.  The scalar loop is a
-    // visible cost per speculative round.
-    {
-        const __m512 half = _mm512_set1_ps(0.5f), mhalf = _mm512_set1_ps(-0.5f), zero = _mm512_setzero_ps();
-        const __m512i lo = _mm512_set1_epi32(-127), hi = _mm512_set1_epi32(127);
-        const __m512 absmask = _mm512_castsi512_ps(_mm512_set1_epi32(0x7fffffff));
-        for (int k = 0; k < a.nchunks; ++k) {
-            const float* xb = x + k * QKA;
-            const __m512 x0 = _mm512_loadu_ps(xb), x1 = _mm512_loadu_ps(xb + 16);
-            const float amax = _mm512_reduce_max_ps(_mm512_max_ps(_mm512_and_ps(x0, absmask), _mm512_and_ps(x1, absmask)));
-            const float s = amax > 0.f ? amax / 127.f : 0.f;
-            const float inv = s > 0.f ? 1.f / s : 0.f;
-            const __m512 vinv = _mm512_set1_ps(inv);
-            const __m512 t0 = _mm512_mul_ps(x0, vinv), t1 = _mm512_mul_ps(x1, vinv);
-            const __m512 r0 = _mm512_add_ps(t0, _mm512_mask_blend_ps(_mm512_cmp_ps_mask(t0, zero, _CMP_GE_OQ), mhalf, half));
-            const __m512 r1 = _mm512_add_ps(t1, _mm512_mask_blend_ps(_mm512_cmp_ps_mask(t1, zero, _CMP_GE_OQ), mhalf, half));
-            __m512i v0 = _mm512_cvttps_epi32(r0), v1 = _mm512_cvttps_epi32(r1);
-            v0 = _mm512_min_epi32(_mm512_max_epi32(v0, lo), hi);
-            v1 = _mm512_min_epi32(_mm512_max_epi32(v1, lo), hi);
-            _mm_storeu_si128((__m128i*) (a.q + k * QKA), _mm512_cvtepi32_epi8(v0));
-            _mm_storeu_si128((__m128i*) (a.q + k * QKA + 16), _mm512_cvtepi32_epi8(v1));
-            const int32_t sum = _mm512_reduce_add_epi32(_mm512_add_epi32(v0, v1));
-            a.scale[k] = s;
-            a.sum[k] = sum;
-            a.hx[k] = s * (float) sum;
-        }
-        return;
-    }
+    // a value rounds half away from zero, as lround does: +-0.5 after its sign, then truncation
+    const __m512 half = _mm512_set1_ps(0.5f), mhalf = _mm512_set1_ps(-0.5f), zero = _mm512_setzero_ps();
+    const __m512i lo = _mm512_set1_epi32(-127), hi = _mm512_set1_epi32(127);
+    const __m512 absmask = _mm512_castsi512_ps(_mm512_set1_epi32(0x7fffffff));
     for (int k = 0; k < a.nchunks; ++k) {
         const float* xb = x + k * QKA;
-        float amax = 0.f;
-        for (int j = 0; j < QKA; ++j) amax = std::fmax(amax, std::fabs(xb[j]));
+        const __m512 x0 = _mm512_loadu_ps(xb), x1 = _mm512_loadu_ps(xb + 16);
+        const float amax = _mm512_reduce_max_ps(_mm512_max_ps(_mm512_and_ps(x0, absmask), _mm512_and_ps(x1, absmask)));
         const float s = amax > 0.f ? amax / 127.f : 0.f;
         const float inv = s > 0.f ? 1.f / s : 0.f;
-        int32_t sum = 0;
-        int8_t* q = a.q + k * QKA;
-        for (int j = 0; j < QKA; ++j) {
-            // **`std::lround` IS A FUNCTION CALL.**  It respects the current rounding mode, so a compiler may not inline it
-            // to a single instruction and emits a call per element, which is pure overhead on the CPU expert path.
-            //
-            // `t + copysign(0.5, t)` is EXACTLY `lround`'s rule - round half AWAY FROM ZERO - and it is
-            // branchless and vectorizable.  It is NOT `_mm256_round_ps`, which rounds half to EVEN and would
-            // quietly change the activation on the ties.  The cast is safe because `|t| <= 127` by construction
-            // (`s = amax/127`, so `|x_j|/s <= 127`), well inside int32.
-            const float t = xb[j] * inv;
-            const float r = t + (t >= 0.f ? 0.5f : -0.5f);
-            int v = (int) r;
-            v = v < -127 ? -127 : (v > 127 ? 127 : v);
-            q[j] = (int8_t) v;
-            sum += v;
-        }
+        const __m512 vinv = _mm512_set1_ps(inv);
+        const __m512 t0 = _mm512_mul_ps(x0, vinv), t1 = _mm512_mul_ps(x1, vinv);
+        const __m512 r0 = _mm512_add_ps(t0, _mm512_mask_blend_ps(_mm512_cmp_ps_mask(t0, zero, _CMP_GE_OQ), mhalf, half));
+        const __m512 r1 = _mm512_add_ps(t1, _mm512_mask_blend_ps(_mm512_cmp_ps_mask(t1, zero, _CMP_GE_OQ), mhalf, half));
+        __m512i v0 = _mm512_cvttps_epi32(r0), v1 = _mm512_cvttps_epi32(r1);
+        v0 = _mm512_min_epi32(_mm512_max_epi32(v0, lo), hi);
+        v1 = _mm512_min_epi32(_mm512_max_epi32(v1, lo), hi);
+        _mm_storeu_si128((__m128i*) (a.q + k * QKA), _mm512_cvtepi32_epi8(v0));
+        _mm_storeu_si128((__m128i*) (a.q + k * QKA + 16), _mm512_cvtepi32_epi8(v1));
+        const int32_t sum = _mm512_reduce_add_epi32(_mm512_add_epi32(v0, v1));
         a.scale[k] = s;
         a.sum[k] = sum;
         a.hx[k] = s * (float) sum;
     }
 }
-
-namespace {
-}  // namespace
 
 // ================================ Q2_0 rows in the GGUF block layout ================================
 //
