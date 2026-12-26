@@ -609,7 +609,7 @@ private:
         if (in_slot || ppl != nullptr) return 1;
         return rt_.session().prompt_tail_rows() - (req_opening >= 0 && rt_.session().takes_guess() ? 1 : 0);
     }
-    Flow slot_bind() override { rt_.set_active(slot_b); return Flow::proceed; }
+    void slot_bind() override { rt_.set_active(slot_b); }
     // a slot's prompt lookup history: the conversation, then the token its first window feeds
     void slot_init(BSlot& sl) override {
         if (!rt_.lookup_on()) return;
@@ -639,7 +639,7 @@ private:
         return Flow::proceed;
     }
     void adopt_checkpoints() override { runtime_.checks = std::move(incoming->checkpoints); }
-    bool slot_leave() override { rt_.set_active(0); return true; }
+    void slot_unbind() override { rt_.set_active(0); }
     void slot_set_sampling(int slot) override { rt_.set_slot_sampling(slot, req_sp); }
     bool turn_checkpoint_at_last_token() const override { return true; }
     int ahead_rows() const override { return rt_.session().reads_ahead() ? rt_.session().prompt_tail_rows() : 0; }

@@ -128,7 +128,9 @@ protected:
     virtual DoneCounts done_counts() { return {}; }
     virtual void slot_set_sampling(int) {}
     virtual void slot_init(BSlot&) {}
-    virtual bool slot_leave() { return true; }
+    virtual void slot_unbind() {}
+    /// The solo session and its bookkeeping again, after a request that ran in another slot.
+    void leave_slot();
     virtual void report_request(const DoneCounts&) {}
     /// Reads `rows`, a guess of how the next prompt goes on at `at`, where the model can: whether they were read.
     virtual bool read_ahead(const std::vector<int32_t>& rows, int64_t at) { (void) rows; (void) at; return false; }
@@ -149,7 +151,7 @@ protected:
     virtual bool turn_checkpoint_at_last_token() const { return false; }
     // ---- restoring a conversation: what it does to the model's sessions.  Per request.
     virtual bool checkpoint_mount(const ConvCheckpoint& c) = 0;
-    virtual Flow slot_bind() { return Flow::proceed; }
+    virtual void slot_bind() {}
     virtual Flow restore_image() { return Flow::proceed; }
     virtual void adopt_checkpoints() {}
 };

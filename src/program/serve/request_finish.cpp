@@ -110,17 +110,7 @@ Flow Request::complete() {
         sb.cached = runtime_.live_ok && runtime_.o.prompt_cache > 0;
         if (sb.cached) sb.checks = std::move(runtime_.checks);
     }
-    if (in_slot) {   // the solo session and its bookkeeping again
-        if (!slot_leave()) {
-            std::printf("ERR %s\n", runtime_.err.c_str());
-            return Flow::error;
-        }
-        runtime_.live = std::move(solo_book.live);
-        runtime_.live_imgs = std::move(solo_book.live_imgs);
-        runtime_.live_ok = solo_book.live_ok;
-        runtime_.cvec_cached = solo_book.cvec;
-        runtime_.checks = std::move(solo_book.checks);
-    }
+    leave_slot();
     if (cancelled)
         std::snprintf(read_txt, sizeof(read_txt), "%lld of %lld", (long long) read_n, (long long) fresh);
     else
@@ -135,6 +125,16 @@ Flow Request::complete() {
     after_reply();
 
     return Flow::next;
+}
+
+void Request::leave_slot() {
+    if (!in_slot) return;
+    slot_unbind();
+    runtime_.live = std::move(solo_book.live);
+    runtime_.live_imgs = std::move(solo_book.live_imgs);
+    runtime_.live_ok = solo_book.live_ok;
+    runtime_.cvec_cached = solo_book.cvec;
+    runtime_.checks = std::move(solo_book.checks);
 }
 
 // ---- the idle time after a reply: the next request of the conversation most likely sends the reply back, ends it and

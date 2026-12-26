@@ -89,7 +89,7 @@ Flow Request::restore() {
         }
         sb.cached = false;
         sb.checks.clear();
-        if (const Flow flow = slot_bind(); flow != Flow::proceed) return flow;
+        slot_bind();
     }
     // slot 0 is the solo session: what an idle slot 0 holds is the live conversation, in place
     if (runtime_.slot0_solo() && !in_slot && !runtime_.bs.empty() && runtime_.bs[0].cached && !runtime_.bs[0].active) {
