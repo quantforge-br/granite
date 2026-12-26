@@ -204,8 +204,8 @@ __global__ void __launch_bounds__(128) window_mma_kernel(const float* q, const _
         }
     };
     bool staged = false;
-    // before the wait: the rows' ranges and, of the block's first chunk, the cells below
-    // the window's first position, which earlier windows wrote; the window's own cells and the queries come after it
+    // before the wait: the rows' ranges and, of the block's first chunk, the cells below the window's first position,
+    // which earlier windows wrote; the window's own cells and the queries come after it
     if (tid < 16) {
         const int m = m0 + tid;
         rlo[tid] = m < M ? row_lo(r, m / G) : 0;
