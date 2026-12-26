@@ -72,7 +72,7 @@ int main(int argc, char** argv) {
     if (file->size() < 20 || std::memcmp(file->data(), "_logits_", 8)) die(std::string(argv[2]) + ": not a base of llama-perplexity");
     std::memcpy(head, file->data() + 8, sizeof head);
     const int ctx = head[0], texts = std::min(head[2], most), first = ctx / 2, rows_each = ctx - 1 - first;
-    if (head[1] != kVocab || ctx < 4 || file->size() != 20 + (size_t) head[2] * (ctx * 4ull + rows_each * kStored * 2)) die(std::string(argv[2]) + ": its size is not that of its header");
+    if (head[1] != kVocab || ctx < 4 || texts < 1 || file->size() != 20 + (size_t) head[2] * (ctx * 4ull + rows_each * kStored * 2)) die(std::string(argv[2]) + ": its size is not that of its header");
     std::vector<int32_t> tokens((size_t) head[2] * ctx);
     std::memcpy(tokens.data(), file->data() + 20, tokens.size() * 4);
     const uint8_t* const stored = file->data() + 20 + tokens.size() * 4;

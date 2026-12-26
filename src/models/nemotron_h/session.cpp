@@ -560,13 +560,13 @@ public:
         lp = a.c->take<float>(bk::row_logprobs_scratch_floats(kRows, kVocab) + kRows * bk::kLogprobStride);
         picks = a.c->take<int32_t>(kRows);
         check(cudaEventCreateWithFlags(&picked, cudaEventDisableTiming));
+        if (core::diagnostics().profile)
+            for (auto& c : clocks)
+                if (!c.init({devices[0], devices[1]}, kStageNames, kStageWaits, kStamps, err)) throw std::runtime_error(err);
         if (!m.dump.empty()) {
             dumped = std::fopen((m.dump + "/nemotron_h.bin").c_str(), "wb");
             if (!dumped) throw std::runtime_error("--diag-dump: cannot write in " + m.dump);
         }
-        if (core::diagnostics().profile)
-            for (auto& c : clocks)
-                if (!c.init({devices[0], devices[1]}, kStageNames, kStageWaits, kStamps, err)) throw std::runtime_error(err);
     }
     ~Session() override {
         if (picked) cudaEventDestroy(picked);
