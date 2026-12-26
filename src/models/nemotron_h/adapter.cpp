@@ -24,8 +24,13 @@ public:
     std::string validate(const GgufFile& g) const override { return validate_meta(g); }
     model::ModelDesc describe(const GgufFile& g) const override { return describe_meta(g); }
     std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<NemotronModel>(); }
-    // <tool_call>\n<function=NAME>\n<parameter=P>\nVALUE\n</parameter>\n</function>\n</tool_call>, as Qwen's models write it
-    program::grammar::ToolForm tool_form() const override { return program::qwen_tool_form(); }
+    // <tool_call>\n<function=NAME>\n<parameter=P>\nVALUE\n</parameter>\n</function>\n</tool_call>, as Qwen's models write it, and
+    // a newline after every call, the last too
+    program::grammar::ToolForm tool_form() const override {
+        program::grammar::ToolForm f = program::qwen_tool_form();
+        f.calls_end = "\n";
+        return f;
+    }
     PreTokenizer pretokenizer() const override { return {"nemotron_h", pretok_nemotron_h, true}; }
     int max_expert_cards() const override { return 1; }   // the second card of tensor parallelism
     const char* model_name() const override { return "Nemotron Cascade 3 30B A3B"; }
