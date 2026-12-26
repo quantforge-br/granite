@@ -10,11 +10,13 @@
 //   5. the MXFP8 and BF16 products against the host, and MXFP6 rows against int8 activations against the host's exact sums:
 //      a column alone against the same column among others and a row range against the whole matrix (bitwise), the output
 //      stride
-//   6. the routed experts: their plan (moe_plan) of a window and of a chunk against the host; expert_rows against the
-//      rows ggml dequantizes, in every format, an entry alone against the same entry in its group (bitwise)
+//   6. the routed experts: their choice (router_select) against the host, a row of NaN scores among the others; their plan
+//      (moe_plan) of a window and of a chunk against the host; expert_rows against the rows ggml dequantizes, in every
+//      format, an entry alone against the same entry in its group (bitwise)
 #include "granite/models/mistral5/kernels.hpp"
 #include "granite/kernels/f16_bits.hpp"
 #include "granite/kernels/pair_sum.hpp"
+#include "granite/kernels/router.hpp"
 #include "granite/kernels/row_norm.hpp"
 
 #include "granite/ggml/ggml.h"
@@ -1984,6 +1986,65 @@ void order_experts(const ExpertShape& e, uint8_t* first, int n) {
 }
 
 // moe_plan of a window's pairs and of a prompt chunk's: the experts on the card in order, each with its pairs in any order.
+void test_router() {
+    constexpr int NE = 512, K = 10, R = 2048;
+    const granite::kernels::RouterArgs a{NE, 3072, K, 1.5f, granite::kernels::RouterGate::Sigmoid};
+    std::vector<float> logits = rnd((size_t) R * NE, -8, 8, 91), bias = rnd(NE, -0.2f, 0.2f, 92);
+    bias[7] = bias[300];
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const auto row = [&](int r) { return logits.data() + (size_t) r * NE; };
+    row(3)[7] = row(3)[300] = 9;                                    // a tie: the lower expert first
+    std::fill_n(row(5), NE, nan);
+    for (int e = 0; e < NE; ++e) if (e % 128 != 100) row(6)[e] = nan;   // four scores, fewer than a row picks
+    const float* d_l = dev(logits);
+    const float* d_b = dev(bias);
+    int32_t* d_i = dev(std::vector<int32_t>((size_t) R * K, -1));
+    float* d_w = zeros<float>((size_t) R * K);
+    granite::kernels::router_select(d_l, d_b, R, a, d_i, d_w, nullptr);
+    const std::vector<int32_t> got = host(d_i, (size_t) R * K);
+    const std::vector<float> w = host(d_w, (size_t) R * K);
+    bool chosen = true;
+    std::vector<float> finite;
+    std::vector<double> weights;
+    for (int r = 0; r < R; ++r) {
+        const int32_t* ids = &got[(size_t) r * K];
+        const auto rank = [&](int e) { return std::isnan(row(r)[e]) ? -INFINITY : sig(row(r)[e]) + bias[e]; };
+        std::vector<int> order(NE);
+        std::iota(order.begin(), order.end(), 0);
+        std::stable_sort(order.begin(), order.end(), [&](int x, int y) { return rank(x) > rank(y); });
+        if (r == 3 || r == 5 || r == 6) chosen &= std::equal(ids, ids + K, order.begin());
+        else   // two scores FP32 does not tell apart may change places
+            for (int i = 0; i < K; ++i) chosen &= ids[i] >= 0 && ids[i] < NE && std::fabs(rank(ids[i]) - rank(order[i])) < 1e-6;
+        chosen &= std::set<int32_t>(ids, ids + K).size() == K;
+        if (!chosen) break;
+        double sum = 0;
+        for (int i = 0; i < K; ++i) sum += sig(row(r)[ids[i]]);
+        for (int i = 0; i < K && !std::isnan(sum); ++i) {
+            finite.push_back(w[(size_t) r * K + i]);
+            weights.push_back(sig(row(r)[ids[i]]) / sum * a.weight_scale);
+        }
+    }
+    expect(chosen, "router_select: the experts, best first");
+    const double err = rel_err(finite, weights, 1e-6);
+    std::printf("router_select %d rows of %d experts, %d each: rel %.2e\n", R, NE, K, err);
+    expect(err < 1e-5, "router_select: the weights");
+    int32_t* d_i1 = zeros<int32_t>(K);
+    float* d_w1 = zeros<float>(K);
+    for (int r : {0, 3, 5, 6, 7, 1000, R - 1}) {
+        granite::kernels::router_select(d_l + (size_t) r * NE, d_b, 1, a, d_i1, d_w1, nullptr);
+        const std::vector<int32_t> i1 = host(d_i1, K);
+        const std::vector<float> w1 = host(d_w1, K);
+        expect(!std::memcmp(i1.data(), &got[(size_t) r * K], K * 4) && !std::memcmp(w1.data(), &w[(size_t) r * K], K * 4),
+               "router_select: a row alone, bitwise");
+    }
+    if (benchmarks) {
+        const double us = time_us([&] { granite::kernels::router_select(d_l, d_b, R, a, d_i, d_w, nullptr); }, 200);
+        std::printf("bench router_select %d rows: %.2f us, %.0f GB/s of scores\n", R, us, (double) R * NE * 4 / us * 1e-3);
+    }
+    for (const void* p : {(const void*) d_l, (const void*) d_b, (const void*) d_i, (const void*) d_w, (const void*) d_i1, (const void*) d_w1})
+        cudaFree(const_cast<void*>(p));
+}
+
 void test_plan() {
     namespace bk = granite::kernels;
     const int NE = 512, K = 10;
@@ -2197,6 +2258,7 @@ int main(int argc, char** argv) {
         for (int k : {768, 1024, 2048, 3072}) test_mx6_int8(k);
         test_draft_screen();
         if (benchmarks) bench_mx6();
+        test_router();
         test_plan();
         test_experts();
     } catch (const std::exception& e) {
