@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from serve.engine.vision import EngineVision, Vision  # noqa: E402
@@ -26,6 +28,14 @@ class WorkDir(unittest.TestCase):
         self.assertTrue(v.dir.is_dir())
         v.close()
         self.assertFalse(v.dir.exists())
+
+    def test_a_temporary_directory_the_command_lines_cannot_name_stops_the_start(self):
+        with tempfile.TemporaryDirectory(prefix="with blank ") as d, mock.patch.object(tempfile, "tempdir", d):
+            for start in (lambda: EngineVision({}),
+                          lambda: Vision({"vision_bin": "granite-vision", "model": "m.granite"}, start=False)):
+                with self.assertRaisesRegex(SystemExit, "without blanks"):
+                    start()
+            self.assertEqual(list(Path(d).iterdir()), [])
 
 
 if __name__ == "__main__":

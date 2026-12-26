@@ -89,6 +89,14 @@ def video_rows(line: str) -> VideoRows:
     return VideoRows(int(w[1]), int(w[2]) * int(w[3]), [float(t) for t in w[5].split(",")])
 
 
+def work_folder() -> Path:
+    """A new folder for the encoder's files, whose paths go into command lines the engine cuts at blanks."""
+    if any(c.isspace() for c in tempfile.gettempdir()):
+        raise SystemExit(f"[server] error: image input needs a temporary directory without blanks in its path, not "
+                         f"{tempfile.gettempdir()!r} (set TMPDIR)")
+    return Path(tempfile.mkdtemp(prefix="granite-vision-"))
+
+
 class Vision:
     """The resident `granite-vision` encoder: `ENC <image> <out>` and `ENCV <video> <out>` lines in, embeddings out,
     cached by content hash."""
@@ -96,7 +104,7 @@ class Vision:
     def __init__(self, cfg: dict, log=None, env: dict | None = None, start: bool = True):
         """`start` false: down until the service restarts it, as an unloaded encoder is."""
         args = [cfg["vision_bin"], "--model", cfg["model"]] + (["--gpu"] if cfg.get("gpu") else [])
-        self.dir = Path(tempfile.mkdtemp(prefix="granite-vision-"))
+        self.dir = work_folder()
         self.spawn = (args, log, env)                   # to start again
         self.stopped = False
         self.ready_s = 0.0                              # last start's time to READY
@@ -441,7 +449,7 @@ class EngineVision(Vision):
     in_engine = True
 
     def __init__(self, cfg: dict):
-        self.dir = Path(tempfile.mkdtemp(prefix="granite-vision-"))
+        self.dir = work_folder()
         self.engine = None                              # set by attach() once the engine exists
         self.stopped = False
         self.ready_s = 0.0
