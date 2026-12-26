@@ -287,7 +287,7 @@ def request_tools(req: dict):
         if kind in ("function", "custom"):
             add(tool, param)
         elif kind == "namespace":
-            if not isinstance(tool.get("name") or "", str):
+            if not isinstance(tool.get("name"), (str, type(None))):
                 raise ResponsesError("a namespace's name must be a string", param + ".name")
             members = tool.get("tools") or []
             if not isinstance(members, list):
