@@ -1,7 +1,7 @@
 // tests/kernels/dense_ops_parity.cpp - the dense stack's element-wise kernels (granite/kernels/dense_ops.hpp) and the block
-// drafters' windowed attention (gqa_window_attn) against CPU references in double precision, at the Qwen3.8-27B widths
-// (5120 hidden, 17408 FFN) and its DFlash 2 drafter's (32 x 128 query heads, 8 KV heads, a 2048-cell window, groups of
-// 16 channels, 16 candidates of rank 256), and Inkling 2's DSpark window (24 x 128 query heads, 8 KV heads, a block's
+// drafters' windowed attention (gqa_window_attn) against CPU references in double precision, at the Qwen3.8-27B width
+// (5120) and its DFlash 2 drafter's (32 x 128 query heads, 8 KV heads, a 2048-cell window, groups of 16 channels,
+// 16 candidates of rank 256), and Inkling 2's DSpark window (24 x 128 query heads, 8 KV heads, a block's
 // shared 1,024-position window).  Prints max abs / rel error per kernel.  Exit 77 without a GPU.
 #include "granite/kernels/dense_ops.hpp"
 #include "granite/kernels/f16_bits.hpp"
@@ -69,7 +69,7 @@ int main() {
     int n_dev = 0;
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) return 77;
     cudaStreamCreate(&S);
-    const int H = 5120, FF = 17408, T = 8;
+    const int H = 5120, T = 8;
     {   // rms_norm_rows into a strided output
         auto x = randn((size_t) T * H), w = randn(H, 0.2f);
         for (auto& v : w) v += 1.0f;
@@ -89,20 +89,6 @@ int main() {
             }
         }
         report("rms_norm_rows", got, want, 1e-4);
-    }
-    {   // swiglu_scaled with NVFP4 tensor scales
-        auto g = randn((size_t) T * FF, 3.f), u = randn((size_t) T * FF, 3.f);
-        std::vector<float> sg = {0.37f}, su = {1.9f};
-        float *dg = up(g), *du = up(u), *dsg = up(sg), *dsu = up(su), *dh = nullptr;
-        cudaMalloc(&dh, (size_t) T * FF * 4);
-        granite::kernels::swiglu_scaled(dg, du, dsg, dsu, dh, T, FF, FF, S);
-        auto h = down(dh, (size_t) T * FF);
-        std::vector<double> want(h.size());
-        for (size_t i = 0; i < h.size(); ++i) {
-            const double a = (double) g[i] * sg[0], b = (double) u[i] * su[0];
-            want[i] = a / (1 + std::exp(-a)) * b;
-        }
-        report("swiglu_scaled", h, want, 1e-4);
     }
     {   // bf16_rows_dot (the GDN gates' and the selector's projections)
         const int N = 96;

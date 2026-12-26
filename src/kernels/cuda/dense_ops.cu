@@ -53,15 +53,6 @@ __global__ void rms_norm_rows_kernel(const float* __restrict__ x, const float* _
     for (int64_t c = threadIdx.x; c < cols; c += blockDim.x) yr[c] = xr[c] * inv * w[c];
 }
 
-// (the elementwise kernels below go through launch_pdl: they read earlier kernels' outputs after pdl_wait, so those
-// pointers are not __restrict__)
-__global__ void add_scaled_kernel(float* x, const float* y, const float* __restrict__ scale, int64_t n) {
-    pdl_launch_dependents();
-    pdl_wait();
-    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) x[i] += scale ? y[i] * *scale : y[i];
-}
-
 __global__ void rms_norm_rows_bf16_kernel(const __nv_bfloat16* __restrict__ x, const float* __restrict__ w,
                                           float* __restrict__ out, int64_t cols, float eps) {
     __shared__ float red[32];
@@ -75,12 +66,6 @@ __global__ void rms_norm_rows_bf16_kernel(const __nv_bfloat16* __restrict__ x, c
     const float inv = rsqrtf(block_sum(ss, red) / (float) cols + eps);
     for (int64_t c = threadIdx.x; c < cols; c += blockDim.x) yr[c] = __bfloat162float(xr[c]) * inv * w[c];
 }
-__global__ void add_scaled_bf16_kernel(__nv_bfloat16* x, const float* y, const float* __restrict__ scale, int64_t n) {
-    pdl_launch_dependents();
-    pdl_wait();
-    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) x[i] = __float2bfloat16_rn(__bfloat162float(x[i]) + (scale ? y[i] * *scale : y[i]));
-}
 __global__ void to_bf16_kernel(const float* __restrict__ x, __nv_bfloat16* __restrict__ y, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) y[i] = __float2bfloat16_rn(x[i]);
@@ -88,22 +73,6 @@ __global__ void to_bf16_kernel(const float* __restrict__ x, __nv_bfloat16* __res
 __global__ void to_f32_kernel(const __nv_bfloat16* __restrict__ x, float* __restrict__ y, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) y[i] = __bfloat162float(x[i]);
-}
-
-__global__ void scale_values_kernel(float* __restrict__ y, const float* __restrict__ scale, int64_t n) {
-    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) y[i] *= *scale;
-}
-
-__global__ void swiglu_scaled_kernel(const float* g, const float* u, const float* __restrict__ sg,
-                                     const float* __restrict__ su, float* h, int64_t rows, int64_t width, int64_t ld) {
-    pdl_launch_dependents();
-    pdl_wait();
-    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= rows * width) return;
-    const int64_t r = i / width, c = i % width;
-    const float gv = g[r * ld + c] * (sg ? *sg : 1.0f), uv = u[r * ld + c] * (su ? *su : 1.0f);
-    h[i] = gv / (1.0f + expf(-gv)) * uv;
 }
 
 // y[t][n] = sum_k x[t][k] w[n][k], x fp32, w BF16, on tf32 tensor cores (mma m16n8k8): a warp per 16 rows x 48 outputs.
@@ -349,6 +318,7 @@ __global__ void __launch_bounds__(HDW) attn_qk_prepare_kernel(const float* q_ful
 }
 
 template <bool Add>
+// (launched through launch_pdl: x, dyn and out are read or written after pdl_wait, so they are not __restrict__)
 __global__ void dyn_conv_kernel(const float* x, const float* dyn, int64_t ld_dyn, const float* __restrict__ base, float* out,
                                 int64_t T, int64_t H, int group) {
     pdl_launch_dependents();
@@ -565,60 +535,6 @@ __global__ void attn_gate_kernel(const float* __restrict__ attn, const float* __
     out[i] = attn[i] / (1.0f + expf(-g));
 }
 
-// attn_gate_kernel's values of one token's row (block per token) for the out projection, rounded to BF16, with the token's
-// largest |value| as stored (rowmax, for prefill::fp4_dense::quantize_amax).
-template <class Q, class A>
-__global__ void __launch_bounds__(256) attn_gate_token_kernel(const A* __restrict__ attn, const Q* __restrict__ q_full,
-                                                              int n_head, __nv_bfloat16* __restrict__ out16,
-                                                              float* __restrict__ rowmax) {
-    constexpr int kPer = 8;   // groups of 4 values a thread takes: n_head * HD <= 256 * 4 * kPer
-    __shared__ float red[8];
-    const int64_t t = blockIdx.x;
-    const int cols = n_head * HD;
-    float m = 0.0f;
-#pragma unroll
-    for (int j = 0; j < kPer; ++j) {
-        const int i = (j * 256 + (int) threadIdx.x) * 4;
-        if (i >= cols) break;
-        const int h = i / HD, d = i % HD;
-        float4 a;
-        if constexpr (sizeof(A) == 4) {
-            a = *reinterpret_cast<const float4*>(attn + t * cols + i);
-        } else {
-            const uint2 u = *reinterpret_cast<const uint2*>(attn + t * cols + i);
-            const float2 x0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
-            const float2 x1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
-            a = make_float4(x0.x, x0.y, x1.x, x1.y);
-        }
-        float4 g;
-        if constexpr (sizeof(Q) == 4) {
-            g = *reinterpret_cast<const float4*>(q_full + (t * n_head + h) * 2 * HD + HD + d);
-        } else {
-            const uint2 u = *reinterpret_cast<const uint2*>(q_full + (t * n_head + h) * 2 * HD + HD + d);
-            const float2 a = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.x));
-            const float2 b = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&u.y));
-            g = make_float4(a.x, a.y, b.x, b.y);
-        }
-        const float4 val = make_float4(a.x / (1.0f + expf(-g.x)), a.y / (1.0f + expf(-g.y)),
-                                       a.z / (1.0f + expf(-g.z)), a.w / (1.0f + expf(-g.w)));
-        const __nv_bfloat162 lo = __floats2bfloat162_rn(val.x, val.y);
-        const __nv_bfloat162 hi = __floats2bfloat162_rn(val.z, val.w);
-        *reinterpret_cast<uint2*>(out16 + t * cols + i) =
-            make_uint2(*reinterpret_cast<const unsigned*>(&lo), *reinterpret_cast<const unsigned*>(&hi));
-        m = fmaxf(m, fmaxf(fmaxf(fabsf(__low2float(lo)), fabsf(__high2float(lo))),
-                           fmaxf(fabsf(__low2float(hi)), fabsf(__high2float(hi)))));
-    }
-#pragma unroll
-    for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
-    if ((threadIdx.x & 31) == 0) red[threadIdx.x >> 5] = m;
-    __syncthreads();
-    float amax = 0.0f;
-#pragma unroll
-    for (int i = 0; i < 8; ++i) amax = fmaxf(amax, red[i]);
-    if (threadIdx.x == 0 && rowmax) rowmax[t] = amax;
-}
-
-
 }  // namespace
 
 
@@ -629,23 +545,11 @@ void rms_norm_rows(const float* x, const float* w, float* out, int64_t rows, int
     check("rms_norm_rows");
 }
 
-void add_scaled(float* x, const float* y, const float* scale, int64_t n, void* stream) {
-    if (n <= 0) return;
-    launch_pdl(add_scaled_kernel, blocks_for(n), dim3(256), 0, (cudaStream_t) stream, x, y, scale, n);
-    check("add_scaled");
-}
-
 void rms_norm_rows(const uint16_t* x, const float* w, float* out, int64_t rows, int64_t cols, float eps, void* stream) {
     if (rows <= 0) return;
     rms_norm_rows_bf16_kernel<<<(unsigned) rows, 512, 0, (cudaStream_t) stream>>>(reinterpret_cast<const __nv_bfloat16*>(x), w, out,
                                                                                   cols, eps);
     check("rms_norm_rows");
-}
-void add_scaled(uint16_t* x, const float* y, const float* scale, int64_t n, void* stream) {
-    if (n <= 0) return;
-    launch_pdl(add_scaled_bf16_kernel, blocks_for(n), dim3(256), 0, (cudaStream_t) stream, reinterpret_cast<__nv_bfloat16*>(x), y,
-               scale, n);
-    check("add_scaled");
 }
 void to_bf16(const float* x, uint16_t* y, int64_t n, void* stream) {
     if (n <= 0) return;
@@ -656,20 +560,6 @@ void to_f32(const uint16_t* x, float* y, int64_t n, void* stream) {
     if (n <= 0) return;
     to_f32_kernel<<<blocks_for(n), 256, 0, (cudaStream_t) stream>>>(reinterpret_cast<const __nv_bfloat16*>(x), y, n);
     check("to_f32");
-}
-
-void scale_values(float* y, const float* scale, int64_t n, void* stream) {
-    if (n <= 0 || scale == nullptr) return;
-    scale_values_kernel<<<blocks_for(n), 256, 0, (cudaStream_t) stream>>>(y, scale, n);
-    check("scale_values");
-}
-
-void swiglu_scaled(const float* g, const float* u, const float* sg, const float* su, float* h, int64_t rows,
-                   int64_t width, int64_t ld_gu, void* stream) {
-    if (rows <= 0) return;
-    launch_pdl(swiglu_scaled_kernel, blocks_for(rows * width), dim3(256), 0, (cudaStream_t) stream, g, u, sg, su, h, rows, width,
-               ld_gu);
-    check("swiglu_scaled");
 }
 
 void bf16_rows_dot(const float* x, const uint16_t* w, float* y, int64_t T, int64_t N, int64_t K, void* stream, bool tiles) {
@@ -780,31 +670,6 @@ void attn_gate(const float* attn, const float* q_full, float* out, int64_t T, in
     if (n <= 0) return;
     attn_gate_kernel<<<blocks_for(n), 256, 0, (cudaStream_t) stream>>>(attn, q_full, out, n, n_head);
     check("attn_gate");
-}
-
-void attn_gate_bf16(const uint16_t* attn, const uint16_t* q_full, int64_t T, int n_head, uint16_t* out, float* rowmax,
-                    void* stream) {
-    if (T <= 0) return;
-    if (n_head * HD > 256 * 4 * 8) {
-        granite::log::error("granite", "attn_gate_bf16: %d heads", n_head);
-        std::abort();
-    }
-    attn_gate_token_kernel<__nv_bfloat16, __nv_bfloat16><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
-        reinterpret_cast<const __nv_bfloat16*>(attn), reinterpret_cast<const __nv_bfloat16*>(q_full), n_head,
-        reinterpret_cast<__nv_bfloat16*>(out), rowmax);
-    check("attn_gate_bf16");
-}
-void attn_gate_bf16(const float* attn, const uint16_t* q_full, int64_t T, int n_head, uint16_t* out, float* rowmax,
-                    void* stream) {
-    if (T <= 0) return;
-    if (n_head * HD > 256 * 4 * 8) {
-        granite::log::error("granite", "attn_gate_bf16: %d heads", n_head);
-        std::abort();
-    }
-    attn_gate_token_kernel<__nv_bfloat16, float><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
-        attn, reinterpret_cast<const __nv_bfloat16*>(q_full), n_head,
-        reinterpret_cast<__nv_bfloat16*>(out), rowmax);
-    check("attn_gate_bf16");
 }
 
 }  // namespace granite::kernels
