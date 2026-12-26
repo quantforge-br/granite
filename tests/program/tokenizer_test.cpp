@@ -188,11 +188,26 @@ void digit_runs() {
     CHECK(longest.size() == 333334 && longest[0] == 2 && longest[1] == 5 && longest.back() == 1000001);
 }
 
+// The split a pack's tokenizer.json names, as its model's adapter registers it; Qwen's for the others.
+template <bool Contractions, bool RightDigits, int MaxDigits>
+void cased(const char* text, size_t size, std::vector<size_t>& ends) {
+    granite::program::tokenizer::pretok_cased(text, size, ends, {Contractions, RightDigits, MaxDigits});
+}
+void split_of(const std::string& tokenizer_json, Tokenizer& t) {
+    const auto named = [&](const char* pre) { return tokenizer_json.find(std::string("\"pre\": \"") + pre + '"') != std::string::npos; };
+    PreTok split = nullptr;
+    if (named("inkling2") || named("muse_glimmer")) split = cased<true, false, 3>;
+    else if (named("mistral5")) split = cased<false, true, 3>;
+    else if (named("nemotron_h")) split = cased<false, false, 1>;
+    t.set_pretokenize(split ? split : kQwen35);
+    t.set_ignore_merges(split != nullptr);
+}
+
 int parity(const std::string& dir, const std::string& golden) {
     Tokenizer t;
     std::string err;
     const auto t0 = std::chrono::steady_clock::now();
-    t.set_pretokenize(kQwen35);
+    split_of(read_all(dir + "/tokenizer.json"), t);
     if (!t.load(read_all(dir + "/vocab.json"), read_all(dir + "/merges.txt"), read_all(dir + "/token_type.json"), err)) {
         std::fprintf(stderr, "load: %s\n", err.c_str());
         return 1;
