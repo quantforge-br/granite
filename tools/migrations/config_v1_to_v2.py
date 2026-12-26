@@ -35,6 +35,9 @@ def migrated(old) -> dict:
     extra = set(old) - {"v", "version", "server", "engine"}
     if extra:
         raise ValueError(f"not a v1 config: unexpected key {sorted(extra)[0]!r}")
+    for part in ("server", "engine"):
+        if not isinstance(old.get(part, {}), dict):
+            raise ValueError(f'"{part}" must be an object')
     server, engine, entry, shared = {}, {}, {}, {}
     for key, value in old.get("server", {}).items():
         name = name_of(key)
