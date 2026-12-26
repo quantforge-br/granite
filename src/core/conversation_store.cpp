@@ -17,8 +17,8 @@
 #include "granite/core/conversation_store.hpp"
 
 #include "granite/log.hpp"
-#include "granite/platform/direct_file.hpp"
 #include "granite/platform/file.hpp"
+#include "granite/platform/memory.hpp"
 #include "granite/platform/system.hpp"
 
 #include <algorithm>
@@ -33,8 +33,8 @@ namespace granite::core {
 // one aligned buffer, freed on scope exit
 struct ConversationStoreBuffer {
     void* p = nullptr;
-    explicit ConversationStoreBuffer(size_t n) : p(granite::platform::DirectFile::alloc_aligned(n)) {}
-    ~ConversationStoreBuffer() { granite::platform::DirectFile::free_aligned(p); }
+    explicit ConversationStoreBuffer(size_t n) : p(granite::platform::alloc_aligned(n, 4096)) {}
+    ~ConversationStoreBuffer() { granite::platform::free_aligned(p); }
     ConversationStoreBuffer(const ConversationStoreBuffer&) = delete;
     ConversationStoreBuffer& operator=(const ConversationStoreBuffer&) = delete;
     uint8_t* data() const { return static_cast<uint8_t*>(p); }
