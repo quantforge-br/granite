@@ -1027,6 +1027,15 @@ class ClientShapes(unittest.TestCase):
             urllib.request.urlopen(req, timeout=20)
         self.assertEqual(e.exception.code, 400)
 
+    def test_json_nested_past_the_parser_is_a_400(self):
+        deep = b'{"model": "granite", "input": "hi", "messages": ' + b"[" * 200000 + b"]" * 200000 + b"}"
+        for path in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
+            req = urllib.request.Request(self.base + path, headers={"Content-Type": "application/json"}, data=deep)
+            with self.subTest(path=path), self.assertRaises(urllib.error.HTTPError) as e:
+                urllib.request.urlopen(req, timeout=20)
+            self.assertEqual(e.exception.code, 400)
+            self.assertIn("nested too deeply", json.loads(e.exception.read())["error"]["message"])
+
     def test_a_tool_schema_that_is_not_an_object_is_a_400(self):
         # a string, number or list as a tool's "parameters" / "input_schema" would raise on the model's first call of
         # that tool, after the 200 and part of the reply; it is a 400 naming the tool and the field instead

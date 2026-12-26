@@ -570,6 +570,10 @@ def make_handler(target: Service | Router):
                     self._json(400, responses_error_body(str(e)))
                 else:
                     self._json(400, {"error": {"type": "invalid_request_error", "message": str(e)}})
+            except RecursionError:
+                message = "the request's JSON is nested too deeply"
+                self._json(400, responses_error_body(message) if path == "/v1/responses" else
+                           {"error": {"type": "invalid_request_error", "message": message}})
             except ModelBusy as e:
                 self._json(409, {"error": {"type": "model_busy", "message": str(e)}})
             except (GpuBusy, EngineStarting) as e:
