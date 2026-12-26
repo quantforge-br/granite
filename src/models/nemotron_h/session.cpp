@@ -529,6 +529,7 @@ class Session final : public model::ModelSession {
     Result begin(const int32_t* ids, int n, int64_t p) {
         if (!ids || p < 0 || n <= 0 || p > m.ctx - n) return {Status::Refused, "invalid token range or context exhausted"};
         if (std::any_of(ids, ids + n, [](int32_t t) { return t < 0 || t >= kVocab; })) return {Status::Refused, "invalid token id"};
+        if (words.aborted()) return {Status::Error, "an exchange between the cards timed out"};   // the states are not to be trusted
         if (p && !goes_back_to(p)) return {Status::Refused, "restore the recurrent state before changing position"};
         if (!p) {
             each([&](Lane& l) {
