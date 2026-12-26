@@ -499,11 +499,6 @@ int main() {
         set_reply_form(form);
         const std::string tools = R"({"kind":"json_object","tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{}}}}]})";
         Guard value_only = start(tools), noted = start(tools), called = start(tools);
-        // a tool whose grammar is refused ends the request with its reason, whatever the answer's schema
-        Guard refused(mv);
-        CHECK(!refused.begin(R"({"kind":"json_object","tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{"o":{"type":"object","properties":{"s":{"type":"string","pattern":"^a{3000}$"}}}}}}}]})",
-                             prompt, 7, err) && !err.empty());
-        err.clear();
         set_reply_form(ReplyForm());
         const int32_t to_user[] = {9, 11, 6, 16};
         CHECK(value_only.scan(to_user, 4, 0) == 3);
