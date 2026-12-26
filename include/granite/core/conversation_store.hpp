@@ -39,7 +39,7 @@ struct ConversationStoreBuffer;
 class ConversationStore {
 public:
     struct Match {
-        size_t index = 0;
+        uint64_t entry = 0;   ///< the stored conversation; one that has gone since is not found by it
         int64_t tokens = 0;
     };
     struct Stats {
@@ -67,7 +67,8 @@ public:
 
     /// The image of `m` cut at m.tokens: `out.live` is the state there, `out.kv` the K/V up to it, `out.checkpoints`
     /// the chain's root (its shortest checkpoint) and that state once more when it is a checkpoint.  A file that fails
-    /// any check is deleted and false returned with `error`; the file stays otherwise (a later prompt may match it).
+    /// any check is deleted and false returned with `error`; the file stays otherwise (a later prompt may match it), as
+    /// it does when there is no memory to read it with.
     bool load(const Match& m, SavedConversation& out, std::string& error);
 
     /// Queues `image` for writing; the writer thread owns it from here.  Files it supersedes (the same conversation
@@ -93,6 +94,7 @@ private:
     };
     void writer();
     bool write_job(Job& job, uint64_t& wrote, uint64_t& whole, std::string& error);
+    const Entry* find_locked(uint64_t id) const;
     void evict_locked();
     void drop_locked(size_t index);
     void release_locked(const std::vector<std::string>& refs);
@@ -106,7 +108,7 @@ private:
     std::vector<std::unique_ptr<Entry>> entries_;
     std::map<std::string, PartFile> parts_;   ///< block and state files of this identity, by name
     std::deque<std::shared_ptr<Job>> queue_;
-    uint64_t queue_bytes_ = 0, clock_ = 0;
+    uint64_t queue_bytes_ = 0, clock_ = 0, last_id_ = 0;
     bool stop_ = false, busy_ = false;
     Stats stats_;
     std::vector<std::unique_ptr<ConversationStoreBuffer>> read_bufs_;   ///< the loads' aligned read buffers, kept

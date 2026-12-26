@@ -64,6 +64,13 @@ bool file_size(const std::string& path, uint64_t& out) {
     return true;
 }
 
+bool file_size(int fd, uint64_t& out) {
+    struct stat st{};
+    if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) return false;
+    out = (uint64_t) st.st_size;
+    return true;
+}
+
 int fseek64(std::FILE* f, int64_t off, int whence) {
     return fseeko(f, (off_t) off, whence);
 }
