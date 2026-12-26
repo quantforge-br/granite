@@ -65,8 +65,8 @@ def old_sections(src: Path) -> dict[str, tuple[int, int, bytes]]:
         die(f"{src}: not a Basalt pack (bad magic)")
     if version != VERSION:
         die(f"{src}: Basalt pack version {version}; this script reads version {VERSION}")
-    if n > MAX_SECTIONS:
-        die(f"{src}: the section table is too long")
+    if n > MAX_SECTIONS or file_bytes < HEADER_BYTES:
+        die(f"{src}: a damaged header ({n} sections)")
     if src.stat().st_size < file_bytes:
         die(f"{src}: truncated ({src.stat().st_size} of {file_bytes} bytes)")
     sections = {}
@@ -74,7 +74,10 @@ def old_sections(src: Path) -> dict[str, tuple[int, int, bytes]]:
         name, off, size, digest, _ = ENTRY.unpack_from(head, HEADER.size + i * ENTRY.size)
         if off < HEADER_BYTES or off + size > file_bytes:
             die(f"{src}: section {i} lies outside the file's data")
-        sections[name.rstrip(b"\0").decode()] = (off, size, digest)
+        name = name.rstrip(b"\0").decode(errors="replace")
+        if name in sections:
+            die(f"{src}: the section {name!r} is there twice")
+        sections[name] = (off, size, digest)
     return sections
 
 

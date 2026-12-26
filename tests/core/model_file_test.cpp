@@ -26,14 +26,19 @@ void check(bool ok, const std::string& what) {
     failures |= !ok;
 }
 
-/// A file of `bytes` bytes that starts with a header of no sections.
-bool write_header(const std::string& path, const char (&magic)[9], uint32_t version, uint64_t bytes) {
+/// A file of `bytes` bytes that starts with a header of `twins` empty sections, all of one name.
+bool write_header(const std::string& path, const char (&magic)[9], uint32_t version, uint64_t bytes, uint32_t twins = 0) {
     granite::core::FileHeader h{};
+    h.n_sections = twins;
     std::memcpy(h.magic, magic, sizeof h.magic);
     h.version = version;
     h.file_bytes = bytes;
     std::vector<uint8_t> buf((size_t) bytes, 0);
     std::memcpy(buf.data(), &h, std::min(sizeof h, buf.size()));
+    granite::core::SectionEntry e{};
+    std::memcpy(e.name, "meta", 4);
+    e.offset = granite::core::kSectionAlign;
+    for (uint32_t i = 0; i < twins; ++i) std::memcpy(buf.data() + sizeof h + i * sizeof e, &e, sizeof e);
     std::FILE* f = granite::platform::open_file_utf8(path, "wb");
     if (!f) return false;
     const bool ok = std::fwrite(buf.data(), 1, buf.size(), f) == buf.size();
@@ -155,12 +160,14 @@ int main() {
     const std::string base = granite::platform::temp_dir() + "/granite_model_file_test_" +
                              std::to_string((long long) granite::platform::process_id());
     const std::string ok = base + "_ok.granite", old = base + "_old.basalt", bad = base + "_bad.granite",
-                      ver = base + "_ver.granite", cut = base + "_cut.granite";
+                      ver = base + "_ver.granite", cut = base + "_cut.granite",
+                      twin = base + "_twin.granite";
     if (!write_header(ok, "GRANITMF", kModelVersion, kHeaderBytes) ||
         !write_header(old, "BASALTMF", kModelVersion, kHeaderBytes) ||
         !write_header(bad, "NOTAFILE", kModelVersion, kHeaderBytes) ||
         !write_header(ver, "GRANITMF", kModelVersion + 1, kHeaderBytes) ||
-        !write_header(cut, "GRANITMF", kModelVersion, kHeaderBytes - 1)) {
+        !write_header(cut, "GRANITMF", kModelVersion, kHeaderBytes - 1) ||
+        !write_header(twin, "GRANITMF", kModelVersion, granite::core::kSectionAlign, 2)) {
         std::printf("model_file: cannot write the scratch files under %s\n", base.c_str());
         return 1;
     }
@@ -176,7 +183,8 @@ int main() {
                            std::to_string(kModelVersion)),
           "another version is refused");
     check(refused(cut, "not a .granite model file (too short)"), "a file shorter than the header is refused");
-    for (const std::string& p : {ok, old, bad, ver, cut}) std::remove(p.c_str());
+    check(refused(twin, "the section 'meta' is there twice"), "two sections of one name are refused");
+    for (const std::string& p : {ok, old, bad, ver, cut, twin}) std::remove(p.c_str());
     counts();
     gguf_cases(base);
     std::printf("model_file: %s\n", failures ? "FAILED" : "all passed");
