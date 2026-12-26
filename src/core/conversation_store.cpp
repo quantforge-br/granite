@@ -876,10 +876,10 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
         error = "conversation store: " + name + ": " + why + "; dropped";
         std::lock_guard<std::mutex> lk(mu_);
         if (bad != SIZE_MAX && bad > 0 && bad < opened.size()) {
-            // a block or state file that does not check out goes, if it was not written again since this read began; every
-            // conversation that refers to it fails its read until it is, and stays counted
+            // a block or state file that does not check out goes, unless it was written again since this read began or is
+            // being written; every conversation that refers to it fails its read until it is, and stays counted
             const auto part = parts_.find(opened[bad].name);
-            if (part != parts_.end() && part->second.written <= pins.writes) {
+            if (part != parts_.end() && !part->second.writing && part->second.written <= pins.writes) {
                 granite::platform::remove_file(dir_ + "/" + opened[bad].name);
                 part->second.lost = true;
                 part->second.bytes = 0;
@@ -1360,7 +1360,7 @@ bool ConversationStore::write_job(Job& job, uint64_t& wrote, uint64_t& whole, st
                 return true;
             }
             p.lost = false;
-            p.written = ++part_writes_;
+            p.writing = true;
             p.mtime = granite::platform::file_time_now();
         }
         h.identity = identity_;
@@ -1373,6 +1373,7 @@ bool ConversationStore::write_job(Job& job, uint64_t& wrote, uint64_t& whole, st
         if (!write_container(dir_ + "/" + name, h, srcs, &hashes, stage, file_bytes, error)) {
             std::lock_guard<std::mutex> lk(mu_);
             PartFile& p = parts_[name];
+            p.writing = false;
             p.lost = true;
             if (--p.refs == 0) parts_.erase(name);
             job.held.pop_back();
@@ -1381,7 +1382,10 @@ bool ConversationStore::write_job(Job& job, uint64_t& wrote, uint64_t& whole, st
         wrote += file_bytes;
         whole += file_bytes;
         std::lock_guard<std::mutex> lk(mu_);
-        parts_[name].bytes = file_bytes;
+        PartFile& p = parts_[name];
+        p.bytes = file_bytes;
+        p.writing = false;
+        p.written = ++part_writes_;
         return true;
     };
     // the K/V blocks below the tail

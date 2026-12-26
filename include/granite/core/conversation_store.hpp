@@ -91,7 +91,8 @@ private:
         uint64_t bytes = 0;
         int refs = 0;
         int64_t mtime = 0;
-        uint64_t written = 0;               ///< its write, by part_writes_; 0: before this store opened
+        uint64_t written = 0;               ///< its last write that landed, by part_writes_; 0: none since this store opened
+        bool writing = false;               ///< the writer is on it: the file may land at any moment
         bool lost = false;                  ///< it did not check out and was removed: the next conversation with it writes it
     };
     void writer();
