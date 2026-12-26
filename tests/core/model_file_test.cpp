@@ -49,6 +49,17 @@ bool refused(const std::string& path, const std::string& want) {
     return err.find(want) != std::string::npos;
 }
 
+// an offset, a size or a count that is not one lies past every bound
+void counts() {
+    const std::string s = R"({"n": 5, "minus": -5, "half": 0.5, "text": "5", "most": 18446744073709551615})";
+    granite::core::Json j;
+    std::string err;
+    check(granite::core::parse_json(s.data(), s.size(), j, err) && j.get("n")->u64() == 5 &&
+              j.get("most")->u64() == UINT64_MAX, "an integer of 0 or more is itself");
+    check(j.get("minus")->u64() == UINT64_MAX && j.get("minus")->num() == -5, "a negative integer is no count");
+    check(j.get("half")->u64() == UINT64_MAX && j.get("text")->u64() == UINT64_MAX, "nor is a fraction or a text");
+}
+
 std::string text(const std::vector<uint8_t>& b) { return std::string((const char*) b.data(), b.size()); }
 
 // The GGUF cases: a file with a byte-level BPE tokenizer and two tensors.
@@ -166,6 +177,7 @@ int main() {
           "another version is refused");
     check(refused(cut, "not a .granite model file (too short)"), "a file shorter than the header is refused");
     for (const std::string& p : {ok, old, bad, ver, cut}) std::remove(p.c_str());
+    counts();
     gguf_cases(base);
     std::printf("model_file: %s\n", failures ? "FAILED" : "all passed");
     return failures;
