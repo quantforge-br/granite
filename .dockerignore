@@ -1,15 +1,14 @@
-.git
-.github
-build
-dist
-.venv
-models
-assets
+# The context is what the build reads and the image keeps, nothing else of the checkout.
+*
+!CMakeLists.txt
+!cmake
+!src
+!include
+!tools
+!serve
+!data
+!requirements.txt
+!LICENSE
+!THIRD_PARTY_LICENSES
 **/__pycache__
 **/*.pyc
-*.basalt
-**/*.basalt
-*.granite
-**/*.granite
-**/*.tar.gz
-**/*.zip
