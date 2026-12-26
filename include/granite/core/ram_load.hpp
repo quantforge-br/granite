@@ -4,28 +4,19 @@
 #pragma once
 
 #include <cstdint>
-#include <functional>
 #include <string>
-#include <vector>
 
 namespace granite::core {
 
-/// What a pin got.  A range the driver refuses is pinned slice by slice when it has slice bounds; what stays
-/// unpinned is locked in the working set.
+/// What a pin got: the range registered with the driver, or locked in the working set where the driver refuses it.
 struct RamPin {
     uint64_t registered_bytes = 0;
-    bool sliced = false;
-    std::vector<uint64_t> slice_starts;
-    int slices = 0;
     uint64_t locked_bytes = 0;
-    uint64_t lock_off = 0;
-    std::string refused;     ///< the driver's answer to the whole range; empty when it took it
-    std::string lock_note;
+    std::string refused;     ///< the driver's answer; empty when it took the range
 };
 
 /// `device`: receives the mapped alias, a range with none counting as refused.
-RamPin pin_ram(void* base, uint64_t register_bytes, uint64_t lock_bytes, const std::vector<uint64_t>& bounds, bool mapped,
-               const uint8_t** device = nullptr);
+RamPin pin_ram(void* base, uint64_t register_bytes, uint64_t lock_bytes, bool mapped, const uint8_t** device = nullptr);
 void unpin_ram(void* base, const RamPin& pin);
 
 /// Owns an expert RAM span. pin_ram registers it after the read; a registration must be removed before reset.
@@ -47,12 +38,7 @@ private:
     uint64_t bytes_ = 0, capacity_ = 0;
 };
 
-RamPin pin_ram(const RamAllocation& allocation, const std::vector<uint64_t>& bounds, bool mapped,
-               const uint8_t** device = nullptr);
-std::vector<RamPin> pin_ram_spans(const std::vector<RamAllocation>& allocations, bool mapped);
-
-/// Page-aligned cuts at whole-object boundaries; no object may span two registrations.
-std::vector<uint64_t> ram_pin_slices(std::vector<uint64_t> starts, uint64_t end, uint64_t page, uint64_t target);
+RamPin pin_ram(const RamAllocation& allocation, bool mapped, const uint8_t** device = nullptr);
 
 /// Kernel memory the GPU driver keeps beside `pinned` bytes of page-locked host memory (its per-page tracking): a plan
 /// that pins counts it with them.
@@ -120,8 +106,5 @@ inline uint64_t file_cache_keep(uint64_t avail, uint64_t reserve, bool pinned, u
 /// Memory a pin takes whole large pages of: aligned to and padded to 2 MiB.
 uint64_t ram_padded(uint64_t bytes);
 uint8_t* alloc_ram(uint64_t bytes);
-
-/// Pins each span; what the driver refuses is locked.
-std::vector<RamPin> pin_ram_spans(const std::vector<uint8_t*>& spans, const std::vector<uint64_t>& bytes, bool mapped);
 
 }  // namespace granite::core
