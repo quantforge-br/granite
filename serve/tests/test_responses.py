@@ -101,6 +101,7 @@ class Parsing(unittest.TestCase):
             self.assertEqual(e.exception.param, f"input[0].{field}")
         for tool, param in (({"type": "function", "name": "f", "description": 5}, "tools[0].description"),
                             ({"type": "namespace", "name": "n", "tools": 5}, "tools[0].tools"),
+                            ({"type": "namespace", "name": 5, "tools": [{"name": "f"}]}, "tools[0].name"),
                             ({"type": "namespace", "name": "n", "description": ["d"], "tools": [{"name": "f"}]},
                              "tools[0].tools[0].description")):
             with self.subTest(tool=tool), self.assertRaises(ResponsesError) as e:
