@@ -187,6 +187,7 @@ class ProcessEngine:
     silence_s = ENGINE_SILENCE_S         # kept across restart()
     silent_note = None                   # why the server ended a silent engine
     last_err = None                      # an ERR that was the last stdout line
+    stopping = False                     # set at shutdown: the engine is not started from then on
     EXIT_WAIT_S = 5.0                    # how long the end of the output waits for the exit status before it is published
     slot_drafts = {}                     # batch slot -> (accepted, offered, time) of its last BDONE, counts None when absent
     batch = 0                            # --batch: the engine's batch slots (0: one request at a time)
@@ -277,7 +278,7 @@ class ProcessEngine:
         self.proc, self.pump, self.log = None, None, None
         if "slot_cv" not in self.__dict__:               # restart() wakes waiters even when the start failed
             self.slot_cv = threading.Condition()
-        if "sleep_lock" not in self.__dict__:            # sleep, wake and close never overlap, across restarts too
+        if "sleep_lock" not in self.__dict__:            # start, sleep, wake and close never overlap, across restarts too
             self.sleep_lock = threading.RLock()
         self.ended, self.unloaded = True, True
         if "loading" not in self.__dict__:               # restart() holds these across its __init__ calls
@@ -318,21 +319,27 @@ class ProcessEngine:
         sink = None if log else ProcessEngine.stderr_sink
         self.max_context = 0                            # before the new process is visible: never its predecessor's
         try:
-            self.proc = lifeline.popen([engine_bin, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE,
-                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE if sink else self.log,
-                                       text=True, encoding="utf-8", errors="replace", bufsize=1, env=env)
-        except OSError as e:                            # missing or not executable: nothing started, so this is a start error
+            with self.sleep_lock:                       # the close() of a shutdown finds this process, or none is started
+                if self.stopping:
+                    raise EngineDied("the server is stopping")
+                self.proc = lifeline.popen([engine_bin, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE,
+                                           stdout=subprocess.PIPE, stderr=subprocess.PIPE if sink else self.log,
+                                           text=True, encoding="utf-8", errors="replace", bufsize=1, env=env)
+        except (OSError, EngineDied) as e:
             loading.set()                               # the narrator stops and the log handle goes back
             if log:
                 self.log.close()
+            if isinstance(e, EngineDied):
+                raise
+            # missing or not executable: nothing started, so this is a start error
             raise EngineStartError(f"the engine could not be started: {e}", log) from e
-        frame_pipes(self.proc, sink is not None)
         proc = self.proc
+        frame_pipes(proc, sink is not None)
         if sink:
             threading.Thread(target=pump_lines, args=(proc.stderr, sink), daemon=True).start()
         # the lines come from a thread up to READY, so the read can time out and the rest of the stream stays for _pump
         ready_q: queue.Queue = queue.Queue()
-        threading.Thread(target=self._ready_pump, args=(self.proc, ready_q, self.log), daemon=True).start()
+        threading.Thread(target=self._ready_pump, args=(proc, ready_q, self.log), daemon=True).start()
         ready_deadline = time.monotonic() + ENGINE_READY_S
         timed_out = False
         while True:
@@ -365,19 +372,20 @@ class ProcessEngine:
             except OSError:
                 self.log_ready_pos = 0
         if self.max_context <= 0:
-            if timed_out:                               # still loading, or hung: end it so the turn is not held
+            if not timed_out:                           # its output ended: it is exiting
                 try:
-                    self.proc.kill()
-                except OSError:
+                    proc.wait(timeout=self.EXIT_WAIT_S)
+                except subprocess.TimeoutExpired:
                     pass
-            try:                                        # close its pipes and our log handle
-                self.proc.wait(timeout=5)
-                self.proc.stdin.close()
-                self.proc.stdout.close()
-                if log:
-                    self.log.close()
+            try:                                        # still loading, or hung: end it so the turn is not held
+                proc.kill()
+                proc.wait(timeout=20)
+                proc.stdin.close()
+                proc.stdout.close()
             except (OSError, subprocess.TimeoutExpired):
                 pass
+            if log:
+                self.log.close()
             if timed_out:
                 reason = f"the engine did not report READY within {ENGINE_READY_S:.0f} s"
             elif errors := start_errors(log, log_start):   # the engine's own reason
@@ -389,7 +397,14 @@ class ProcessEngine:
         # an engine's own version (INFO engine=) beats the BUILD.json fallback
         if self.info.get("engine"):
             self.info["version"] = str(self.info["engine"])
-        self.ended = False                              # READY: alive from here
+        with self.sleep_lock:
+            if self.proc is None:                       # a shutdown's close() ended it as it loaded
+                raise EngineDied("the server is stopping")
+            with self.slot_cv:                          # requests of the last process never see half of this one's tables
+                self._ready(args)
+
+    def _ready(self, args: list[str]) -> None:
+        """The state of an engine process that said READY: its queues, its slot tables and its `gen`."""
         # stdout is pumped on a thread so requests can wait with a timeout
         self.lines: queue.Queue = queue.Queue()
         self.prompt_q: queue.Queue = queue.Queue()      # the engine's answers to held prompts
@@ -423,14 +438,13 @@ class ProcessEngine:
         self._ctl_erred = False                         # the control lines ended on an ERR
         self.wlock = threading.Lock()                   # serializes stdin writes
         self.console = ConsoleLines()                   # this process's XSLOT and XMAP figures
+        self.ended = False                              # alive from here
         self.pump = threading.Thread(target=self._pump, daemon=True)
         self.pump.start()
-        with self.wlock:                                # the console's figures from now on
-            try:
-                self.proc.stdin.write("STATS\n")
-                self.proc.stdin.flush()
-            except OSError:
-                pass
+        try:
+            self._send("STATS")                         # the console's figures from now on
+        except EngineDied:
+            pass
 
     def _note_load(self, status: dict) -> None:
         self.load_status = status
@@ -596,10 +610,11 @@ class ProcessEngine:
                     self.__init__(*self.spawn)
                     break
                 except EngineStartError:
-                    if self.proc is None:               # the program could not be started: a retry cannot help
+                    proc = self.proc
+                    if proc is None or self.stopping:   # the program could not be started, or must not be: no retry
                         raise
                     try:
-                        self.proc.wait(timeout=60)
+                        proc.wait(timeout=60)
                     except (subprocess.TimeoutExpired, OSError):
                         pass
                     if i == tries - 1:
@@ -1698,17 +1713,19 @@ class ProcessEngine:
 
     def close(self):
         """End the engine: QUIT, then terminate, then kill, 20 s each; EngineStuck if it still runs."""
-        if self.proc is None:
-            return
-        with self.sleep_lock:                        # a sleep in progress ends first
-            if self.asleep:                          # its GPU state back first: QUIT runs CUDA calls
-                self.asleep = False
-                if suspend.resume(self.proc.pid) is not None:   # it cannot run, so QUIT would never be answered
-                    try:
-                        self.proc.kill()
-                        self.proc.wait(timeout=20)
-                    except (OSError, subprocess.TimeoutExpired):
-                        pass
+        with self.sleep_lock:                        # a start, a sleep or another close in progress ends first
+            if self.proc is not None:
+                self._end()
+
+    def _end(self):
+        if self.asleep:                              # its GPU state back first: QUIT runs CUDA calls
+            self.asleep = False
+            if suspend.resume(self.proc.pid) is not None:   # it cannot run, so QUIT would never be answered
+                try:
+                    self.proc.kill()
+                    self.proc.wait(timeout=20)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
         try:
             if self.proc.poll() is None:
                 try:

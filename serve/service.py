@@ -253,8 +253,9 @@ class Service:
             return None
 
     def stop(self):
-        """Shutdown has begun: a request still in flight no longer restarts the engine."""
+        """Shutdown has begun: a request still in flight no longer restarts the engine, nor does a load under way."""
         self.stopping.set()
+        self.engine.stopping = True
 
     def load_progress(self) -> dict | None:
         """The running load: {"kind": "weights" | "wake", and for weights "percent", "gib"} from the engine's log, else None."""
@@ -321,13 +322,13 @@ class Service:
                 raise GpuBusy(f"the GPU is in use by another program: {free} MiB of VRAM free, the model needs "
                               f"{self.min_free_vram_mib} (min_free_vram_mib)" + (f"; held by {held}" if held else "") +
                               " - it stays unloaded until that is free")
+        if self.stopping.is_set():                      # shutdown began while the hook or the VRAM wait ran
+            raise EngineDied("the server is stopping")
         if self._vision_down():                         # first: a GPU encoder takes its VRAM before the engine sizes its cache
             print("[server] restarting the vision encoder", flush=True)
             self.vision.restart()
         if self.loaded():
             return
-        if self.stopping.is_set():                      # shutdown began while the hook or the VRAM wait ran
-            raise EngineDied("the server is stopping")
         again = bool(getattr(self.engine, "known_ctx", 0))   # a first load says nothing: the load bars do
         if not again:
             pass
