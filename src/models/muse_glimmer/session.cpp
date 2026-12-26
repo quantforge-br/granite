@@ -816,6 +816,7 @@ public:
             cudaStreamSynchronize(l.st);
             Twin& t = twins[l.c->index];
             if (t.lane.st) cudaStreamSynchronize(t.lane.st);
+            if (l.stage.copies) cudaStreamSynchronize(static_cast<cudaStream_t>(l.stage.copies));   // it reads history_ram
             for (void* e : {l.stage.landed[0], l.stage.landed[1], l.stage.spent[0], l.stage.spent[1]})
                 if (e) cudaEventDestroy(static_cast<cudaEvent_t>(e));
             if (l.stage.copies) cudaStreamDestroy(static_cast<cudaStream_t>(l.stage.copies));
