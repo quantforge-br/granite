@@ -370,7 +370,7 @@ private:
             uint8_t* u = y + (size_t) w * h * bytes;
             uint8_t* v = u + (size_t) cw * ch * bytes;
             for (int r = 0; r < h; ++r) {
-                const uint8_t* s = data[0] + (size_t) r * linesize[0];
+                const uint8_t* s = data[0] + (ptrdiff_t) r * linesize[0];
                 if (!ten) {
                     std::memcpy(y + (size_t) r * w, s, (size_t) w);
                 } else {
@@ -383,7 +383,7 @@ private:
                 }
             }
             for (int r = 0; r < ch; ++r) {
-                const uint8_t* s = data[1] + (size_t) r * linesize[1];
+                const uint8_t* s = data[1] + (ptrdiff_t) r * linesize[1];
                 for (int x = 0; x < cw; ++x) {
                     if (!ten) {
                         u[(size_t) r * cw + x] = s[2 * x];
