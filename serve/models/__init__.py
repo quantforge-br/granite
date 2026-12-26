@@ -101,6 +101,9 @@ def dialect_for(arch: str | None) -> Dialect:
     if arch == "muse_glimmer":
         from serve.models.muse_glimmer import MuseGlimmer
         return MuseGlimmer()
+    if arch == "nemotron_h":
+        from serve.models.nemotron_h import NemotronH
+        return NemotronH()
     if arch == "qwen4exp":
         from serve.models.qwen4 import Qwen4
         return Qwen4()
