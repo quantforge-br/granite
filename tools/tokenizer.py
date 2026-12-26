@@ -240,13 +240,13 @@ class Tokenizer:
 
     def _encode_matching(self, text: str, pat, plain=()) -> list[int]:
         """Encode `text`, emitting literal `pat` matches as single tokens and BPE-ing the rest. The split is on raw
-        text; matches inside `plain` spans are left to the text around them."""
+        text; a match with any character in a `plain` span is left to the text around it."""
         if pat is None:
             return self._encode_plain(text)
         out: list[int] = []
         pos = 0
         for m in pat.finditer(text):
-            if plain and any(a <= m.start() < b for a, b in plain):
+            if plain and any(max(a, m.start()) < min(b, m.end()) for a, b in plain):
                 continue
             if m.start() > pos:
                 out.extend(self._encode_plain(text[pos:m.start()]))
@@ -258,7 +258,7 @@ class Tokenizer:
 
     def encode(self, text: str, parse_special: bool = False, plain=()) -> list[int]:
         """Tokenize `text`. `parse_special` governs only type-3 CONTROL literals; type-4 USER_DEFINED ones always match.
-        `plain`: (start, end) spans that stay ordinary text even where they spell a literal."""
+        `plain`: (start, end) spans that stay ordinary text even where they spell a literal, or the end of one."""
         return self._encode_matching(text, self._special_re if parse_special else self._always_re, plain)
 
     def token_bytes(self, i: int) -> bytes:
