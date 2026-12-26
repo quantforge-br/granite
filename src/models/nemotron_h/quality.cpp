@@ -4,7 +4,8 @@
 // of their second halves. The first half of a text runs as prompts of at most --prompt rows, the rest through the decode path
 // in windows of --window rows, each with --wrong more rows of other tokens that the next window drops. ROWS.f32: per scored row
 // the next token's NLL, its NLL in the base, KL(base || pack) in nats and whether the likeliest token is the base's, each as
-// llama-perplexity computes it. The rows are the same bits for every way of cutting a text.
+// llama-perplexity computes it. A row's bits do not depend on the windows, only on how the first half was cut into prompts:
+// the attention adds a prompt's positions in an order that goes with its rows.
 #include "granite/core/loader.hpp"
 #include "granite/log.hpp"
 #include "granite/platform/mapped_file.hpp"
@@ -33,6 +34,7 @@ void need(const model::Result& r) {
 struct Row { float nll, base_nll, kl, same; };
 
 // A stored row: a scale and the least log probability as fp32, then a 16-bit step a token.
+constexpr int32_t kBos = 1;
 constexpr size_t kStored = kVocab + 4;
 Row score(const float* logits, const uint16_t* base, int32_t next) {
     float scale, least;
@@ -75,6 +77,8 @@ int main(int argc, char** argv) {
     if (head[1] != kVocab || ctx < 4 || texts < 1 || file->size() != 20 + (size_t) head[2] * (ctx * 4ull + rows_each * kStored * 2)) die(std::string(argv[2]) + ": its size is not that of its header");
     std::vector<int32_t> tokens((size_t) head[2] * ctx);
     std::memcpy(tokens.data(), file->data() + 20, tokens.size() * 4);
+    // llama-perplexity reads every text with BOS in place of its first token, and writes the text's own token to the base.
+    for (int c = 0; c < head[2]; ++c) tokens[(size_t) c * ctx] = kBos;
     const uint8_t* const stored = file->data() + 20 + tokens.size() * 4;
 
     if (cudaSetDevice(gpu[0])) die("no such card");

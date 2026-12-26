@@ -36,4 +36,5 @@ cmake -B build -DGRANITE_MODELS=nemotron_h -DBUILD_TESTING=ON && cmake --build b
 build/nemotron_h_quality model.granite base.kld rows.f32 --gpu 0,1
 ```
 
-`--window`, `--wrong` and `--prompt` cut the same texts another way; the rows have to be the same bits.
+`--window` and `--wrong` cut the decoded half another way; the rows have to be the same bits. `--prompt` cuts the first half, and there the
+rows may move by a rounding: the attention adds a prompt's positions in an order that depends on how many rows the prompt has.
