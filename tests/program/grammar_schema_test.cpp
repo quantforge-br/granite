@@ -41,6 +41,8 @@ static void test_scalars() {
     CHECK(n && ok(n, "null") && !pre(n, "None"));
     auto i = build(R"({"type":"integer"})");
     CHECK(i && ok(i, "-12") && ok(i, "0") && !pre(i, "1.") && !pre(i, "01"));
+    auto below = build(R"({"type":"integer","maximum":-5})");
+    CHECK(below && ok(below, "-5") && ok(below, "-10") && ok(below, "-49") && !ok(below, "-4") && !pre(below, "-0"));
     auto f = build(R"({"type":"number"})");
     CHECK(f && ok(f, "1.5e-3") && ok(f, "-0.25") && !pre(f, "1,5"));
     auto s = build(R"({"type":"string"})");
@@ -80,6 +82,28 @@ static void test_object() {
     CHECK(open && ok(open, R"({"x":1,"y":2})") && !pre(open, R"({"x":"1")"));
     auto any = build(R"({"type":"object"})");
     CHECK(any && ok(any, R"({"x":[1,{"y":null}]})"));
+}
+
+// The keys an object takes besides its named ones: any JSON string that is none of the names.
+static void test_extra_keys() {
+    auto g = build(R"({"type":"object","properties":{"a":{"type":"integer"},"abc":{"type":"integer"}},"additionalProperties":{"type":"null"}})");
+    const auto key = [&](const char* k) { return ok(g, std::string("{") + k + ":null}"); };
+    CHECK(g && key(R"("ab")") && key(R"("abcd")") && key(R"("b")") && key(R"("")") && key(R"("ax")"));
+    CHECK(!key(R"("a")") && !key(R"("abc")"));
+    CHECK(key(R"("\n")") && key(R"("\"x")") && key(R"("a\u00e9")") && key("\"\xC3\xA9\""));
+    CHECK(!key(R"("\")") && !key("\"\n\"") && !key("\"a\n\""));   // every key is a JSON string
+    // names of the characters a class gives a meaning, and of the ones JSON escapes
+    auto odd = build(R"({"type":"object","properties":{"]":{"type":"integer"},"\\":{"type":"integer"},"^":{"type":"integer"},"!":{"type":"integer"},
+                         "-":{"type":"integer"},"0":{"type":"integer"},"\"q":{"type":"integer"},"\n":{"type":"integer"}},"additionalProperties":{"type":"null"}})");
+    CHECK(odd);
+    for (const char* name : {"]", "\\\\", "^", "!", "-", "0", "\\\"q", "\\n"}) {
+        CHECK(ok(odd, std::string("{\"") + name + "\":1}"));
+        CHECK(!ok(odd, std::string("{\"") + name + "\":null}"));
+        CHECK(ok(odd, std::string("{\"") + name + "x\":null}"));
+    }
+    CHECK(ok(odd, R"({"#":null})") && ok(odd, R"({"\"":null})") && ok(odd, R"({"\t":null})") && ok(odd, R"({"[":null})"));
+    auto empty = build(R"({"type":"object","properties":{"o":{"type":"object","properties":{"":{"type":"integer"}},"additionalProperties":{"type":"null"}}}})");
+    CHECK(empty && ok(empty, R"({"o":{"":1,"x":null}})") && !ok(empty, R"({"o":{"":null}})"));
 }
 
 static void test_array_nested() {
@@ -586,6 +610,7 @@ int main() {
     test_scalars();
     test_enum_const();
     test_object();
+    test_extra_keys();
     test_array_nested();
     test_ref();
     test_tools();

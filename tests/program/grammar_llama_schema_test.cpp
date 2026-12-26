@@ -1,6 +1,8 @@
 // tests/program/grammar_llama_schema_test.cpp - llama.cpp's tests/test-json-schema-to-grammar.cpp run against granite's
 // schema converter: every case's grammar text must equal llama.cpp's expected text (up to the whitespace its own
-// trim() ignores). Cases are copied from llama.cpp (MIT, see THIRD_PARTY_LICENSES).
+// trim() ignores). Cases are copied from llama.cpp (MIT, see THIRD_PARTY_LICENSES). Two rules differ from its text: a
+// negative maximum takes no leading zero, and an object's extra key may be the start of a named one and stays a JSON
+// string.
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
@@ -200,7 +202,7 @@ static void test_all(const std::string & title, std::function<void(const TestCas
             "maximum": -5
         })""",
         R"""(
-            root ::= ("-" ([0-4] [0-9]{1,15} | [5-9] [0-9]{0,15}))
+            root ::= ("-" ([1-4] [0-9]{1,15} | [5-9] [0-9]{0,15}))
             space ::= | " " | "\n"{1,2} [ \t]{0,20}
         )"""
     });
@@ -1002,7 +1004,7 @@ static void test_all(const std::string & title, std::function<void(const TestCas
         })""",
         R"""(
             a-kv ::= "\"a\"" space ":" space number
-            additional-k ::= ["] ( [a] char+ | [^"a] char* )? ["]
+            additional-k ::= ["] ( [a] char+ | ([^"\\\x7F\x00-\x1Fa] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})) char* )? ["]
             additional-kv ::= additional-k ":" space string
             char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
             decimal-part ::= [0-9]{1,16}
@@ -1027,7 +1029,7 @@ static void test_all(const std::string & title, std::function<void(const TestCas
         R"""(
             a-kv ::= "\"a\"" space ":" space number
             a-rest ::= ( "," space additional-kv )*
-            additional-k ::= ["] ( [a] char+ | [^"a] char* )? ["]
+            additional-k ::= ["] ( [a] char+ | ([^"\\\x7F\x00-\x1Fa] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})) char* )? ["]
             additional-kv ::= additional-k ":" space number
             char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
             decimal-part ::= [0-9]{1,16}
@@ -1051,7 +1053,7 @@ static void test_all(const std::string & title, std::function<void(const TestCas
             "additionalProperties": {"type": "number"}
         })""",
         R"""(
-            additional-k ::= ["] ( [a] ([l] ([s] ([o] char+ | [^"o] char*) | [^"s] char*) | [n] ([d] char+ | [^"d] char*) | [^"ln] char*) | [^"a] char* )? ["]
+            additional-k ::= ["] ( [a] ([l] ([s] ([o] char+ | ([^"\\\x7F\x00-\x1Fo] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})) char*)? | ([^"\\\x7F\x00-\x1Fs] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})) char*)? | [n] ([d] char+ | ([^"\\\x7F\x00-\x1Fd] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})) char*)? | ([^"\\\x7F\x00-\x1Fln] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})) char*)? | ([^"\\\x7F\x00-\x1Fa] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})) char* )? ["]
             additional-kv ::= additional-k ":" space number
             also-kv ::= "\"also\"" space ":" space number
             also-rest ::= ( "," space additional-kv )*
@@ -1080,7 +1082,7 @@ static void test_all(const std::string & title, std::function<void(const TestCas
             -rest ::= ( "," space a-kv )? a-rest
             a-kv ::= "\"a\"" space ":" space integer
             a-rest ::= ( "," space additional-kv )*
-            additional-k ::= ["] ( [a] char+ | [^"a] char* ) ["]
+            additional-k ::= ["] ( [a] char+ | ([^"\\\x7F\x00-\x1Fa] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})) char* ) ["]
             additional-kv ::= additional-k ":" space integer
             char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
             integer ::= ("-"? integral-part)
@@ -1106,7 +1108,7 @@ static void test_all(const std::string & title, std::function<void(const TestCas
             a-rest ::= ( "," space aa-kv )? aa-rest
             aa-kv ::= "\"aa\"" space ":" space integer
             aa-rest ::= ( "," space additional-kv )*
-            additional-k ::= ["] ( [a] ([a] char+ | [^"a] char*) | [^"a] char* )? ["]
+            additional-k ::= ["] ( [a] ([a] char+ | ([^"\\\x7F\x00-\x1Fa] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})) char*) | ([^"\\\x7F\x00-\x1Fa] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})) char* )? ["]
             additional-kv ::= additional-k ":" space integer
             char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
             integer ::= ("-"? integral-part)
@@ -1131,7 +1133,7 @@ static void test_all(const std::string & title, std::function<void(const TestCas
             ab-rest ::= ( "," space ac-kv )? ac-rest
             ac-kv ::= "\"ac\"" space ":" space integer
             ac-rest ::= ( "," space additional-kv )*
-            additional-k ::= ["] ( [a] ([b] char+ | [c] char+ | [^"bc] char*) | [^"a] char* )? ["]
+            additional-k ::= ["] ( [a] ([b] char+ | [c] char+ | ([^"\\\x7F\x00-\x1Fbc] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})) char*)? | ([^"\\\x7F\x00-\x1Fa] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})) char* )? ["]
             additional-kv ::= additional-k ":" space integer
             char ::= [^"\\\x7F\x00-\x1F] | [\\] (["\\bfnrt] | "u" [0-9a-fA-F]{4})
             integer ::= ("-"? integral-part)

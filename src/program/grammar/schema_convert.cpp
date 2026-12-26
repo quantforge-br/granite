@@ -246,7 +246,7 @@ void build_min_max_int(int64_t min_value, int64_t max_value, std::stringstream& 
             build_min_max_int(0, max_value, out, decimals_left, /* top_level= */ true);
         } else {
             out << "\"-\" (";
-            build_min_max_int(-max_value, (std::numeric_limits<int64_t>::max)(), out, decimals_left, /* top_level= */ false);
+            build_min_max_int(-max_value, (std::numeric_limits<int64_t>::max)(), out, decimals_left, /* top_level= */ true);
             out << ")";
         }
         return;
@@ -363,6 +363,17 @@ std::string gbnf_escape_ctl(const std::string& s) {
         } else {
             out += c;
         }
+    }
+    return out;
+}
+
+// The characters of `s` as members of a GBNF class.
+std::string gbnf_escape_class(const std::string& s) {
+    std::string out;
+    for (char c : s) {
+        if (c == '\\' || c == '[' || c == ']' || c == '-') out += '\\';
+        if (c == '^') out += "\\x5E";
+        else out += gbnf_escape_ctl(std::string(1, c));
     }
     return out;
 }
@@ -732,35 +743,35 @@ struct SchemaConverter::Impl {
 
         std::string char_rule = prim("char");
         std::ostringstream out;
-        out << "[\"] ( ";
+        // what may follow the text of `idx`: a character that leaves the strings, or one that goes on along them
         std::function<void(size_t)> walk = [&](size_t idx) {
             const auto& node = trie.nodes[idx];
-            std::string rejects;
-            auto first = true;
+            std::string rejects, escapes = "\"\\bfnrt";
             for (const auto& kv : node.children) {
-                std::string c = gbnf_escape_ctl(cpt_to_utf8(kv.first));
-                rejects += c;
-                if (first) {
-                    first = false;
-                } else {
-                    out << " | ";
+                const std::string c = cpt_to_utf8(kv.first), quoted = JsonValue::quote(c), json = quoted.substr(1, quoted.size() - 2);
+                if (json == c) {
+                    rejects += gbnf_escape_class(c);
+                    out << "[" << gbnf_escape_class(c) << "]";
+                } else {   // written as an escape
+                    out << gbnf_format_literal(json);
+                    if (json.size() == 2) escapes.erase(escapes.find(json[1]), 1);
                 }
-                out << "[" << c << "]";
-                if (!trie.nodes[kv.second].children.empty()) {
+                const auto& child = trie.nodes[kv.second];
+                if (!child.children.empty()) {
                     out << " (";
                     walk(kv.second);
-                    out << ")";
+                    out << (child.pattern < 0 ? ")? | " : ") | ");
                 } else {
-                    out << " " << char_rule << "+";
+                    out << " " << char_rule << "+ | ";
                 }
             }
-            if (!node.children.empty()) out << " | [^\"" << rejects << "] " << char_rule << "*";
+            out << "([^\"\\\\\\x7F\\x00-\\x1F" << rejects << "] | [\\\\] (";
+            if (!escapes.empty()) out << "[" << gbnf_escape_class(escapes) << "] | ";
+            out << "\"u\" [0-9a-fA-F]{4})) " << char_rule << "*";
         };
+        out << "[\"] ( ";
         walk(0);
-
-        out << " )";
-        if (trie.nodes[0].pattern < 0) out << "?";
-        out << " [\"]";
+        out << (trie.nodes[0].pattern < 0 ? " )? [\"]" : " ) [\"]");
         return out.str();
     }
 

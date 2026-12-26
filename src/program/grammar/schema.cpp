@@ -463,6 +463,7 @@ RequestGrammar grammar_from_request(const std::string& grammar_json, std::string
             gbnf = tool_call_gbnf(tools->dump(), opt, err);
             if (apart && !gbnf.empty()) {
                 out.calls = Grammar::parse(gbnf, err);
+                if (!out.calls) return out;
                 gbnf = json_schema_to_gbnf(schema, err);
             }
             for (const JsonValue& t : tools->items) {
