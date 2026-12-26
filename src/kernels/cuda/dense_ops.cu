@@ -6,7 +6,6 @@
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
-#include <cuda_fp8.h>
 #include <cuda_runtime.h>
 
 #include <cmath>
@@ -273,19 +272,14 @@ __global__ void __launch_bounds__(128) f32_rows_dot_kernel(const float* __restri
 }
 
 // Block (row t, head j): j < n_head a query head, else a key/value head; one thread per head dim.
-__device__ __forceinline__ float ldf(const float* p) { return *p; }
-__device__ __forceinline__ float ldf(const __nv_bfloat16* p) { return __bfloat162float(*p); }
-__device__ __forceinline__ void stf(float* p, float v) { *p = v; }
-__device__ __forceinline__ void stf(__nv_bfloat16* p, float v) { *p = __float2bfloat16_rn(v); }
-template <int HDW, class In = float, class QO = float>
+template <int HDW>
 // (launched through launch_pdl: the earlier kernels' outputs are read after pdl_wait, so they are not __restrict__)
-__global__ void __launch_bounds__(HDW) attn_qk_prepare_kernel(const In* q_full, const In* k, const In* v,
+__global__ void __launch_bounds__(HDW) attn_qk_prepare_kernel(const float* q_full, const float* k, const float* v,
                                                             const float* __restrict__ q_norm,
                                                             const float* __restrict__ k_norm, float eps, RopeSpec rope,
-                                                            const int32_t* pos, int n_head, int n_kv, QO* q_out,
+                                                            const int32_t* pos, int n_head, int n_kv, float* q_out,
                                                             __half* k_cache, __half* v_cache, int64_t cell0, int q_stride,
-                                                            int64_t cap, const int32_t* cell0_dev, KvInt8 q8, KvFar far_kv,
-                                                            int64_t in_ld) {
+                                                            int64_t cap, const int32_t* cell0_dev, KvInt8 q8, int64_t in_ld) {
     pdl_launch_dependents();
     pdl_wait();
     __shared__ float red[HDW / 32];
@@ -296,7 +290,7 @@ __global__ void __launch_bounds__(HDW) attn_qk_prepare_kernel(const In* q_full, 
     const int j = blockIdx.y, d = threadIdx.x;
     const bool is_q = j < n_head;
     const int head = is_q ? j : j - n_head;
-    const float x = is_q ? ldf(q_full + t * q_ld + head * q_stride + d) : ldf(k + t * kv_ld + head * HDW + d);
+    const float x = is_q ? q_full[t * q_ld + head * q_stride + d] : k[t * kv_ld + head * HDW + d];
     const float inv = rsqrtf(block_sum(x * x, red) / (float) HDW + eps);
     float y = x * inv * (is_q ? q_norm[d] : k_norm[d]);
     const int half = rope.rot / 2;
@@ -315,21 +309,18 @@ __global__ void __launch_bounds__(HDW) attn_qk_prepare_kernel(const In* q_full, 
         y = d < half ? y * cs - xs[d + half] * sn : y * cs + xs[d - half] * sn;
     }
     if (is_q) {
-        stf(q_out + (t * n_head + head) * HDW + d, y);
+        q_out[(t * n_head + head) * HDW + d] = y;
         return;
     }
     const int64_t c0 = cell0_dev ? (int64_t) *cell0_dev : cell0;
-    int64_t cell = cap > 0 ? (c0 + t) % cap : c0 + t;
-    const bool fa = cell >= far_kv.at;   // a split cache's far cell: its row in the far buffers
-    if (fa) cell -= far_kv.at;
+    const int64_t cell = cap > 0 ? (c0 + t) % cap : c0 + t;
     const int64_t at = (cell * n_kv + head) * HDW + d;
-    const float vv = ldf(v + t * kv_ld + head * HDW + d);
+    const float vv = v[t * kv_ld + head * HDW + d];
     if (!q8.k) {
-        (fa ? (__half*) far_kv.k : k_cache)[at] = __float2half_rn(y);
-        (fa ? (__half*) far_kv.v : v_cache)[at] = __float2half_rn(vv);
+        k_cache[at] = __float2half_rn(y);
+        v_cache[at] = __float2half_rn(vv);
         return;
     }
-    if (fa) q8 = far_kv.q8;
     // int8: per 64 values, scale = amax / 127 (stored fp16), codes rounded to nearest against the stored scale; a group
     // is two warps: each warp's max by shuffles, then the pair's (a max is exact in any order)
     float ak = fabsf(y), av = fabsf(vv);
@@ -574,19 +565,16 @@ __global__ void attn_gate_kernel(const float* __restrict__ attn, const float* __
     out[i] = attn[i] / (1.0f + expf(-g));
 }
 
-// attn_gate_kernel's values of one token's row (block per token) for the out projection.  E4M3: rounded with scale
-// amax / 448 as prefill::fp8::quantize rounds them (bitwise).  Else rounded to BF16 (out16) with the token's largest
-// |value| as stored (rowmax, for prefill::fp4_dense::quantize_amax).
-template <class Q, class A = float, bool E4M3 = true>
+// attn_gate_kernel's values of one token's row (block per token) for the out projection, rounded to BF16, with the token's
+// largest |value| as stored (rowmax, for prefill::fp4_dense::quantize_amax).
+template <class Q, class A>
 __global__ void __launch_bounds__(256) attn_gate_token_kernel(const A* __restrict__ attn, const Q* __restrict__ q_full,
-                                                              int n_head, uint8_t* __restrict__ codes, float* __restrict__ scales,
-                                                              __nv_bfloat16* __restrict__ out16 = nullptr,
-                                                              float* __restrict__ rowmax = nullptr) {
-    constexpr int kPer = 8;   // values a thread keeps: n_head * HD <= 256 * 4 * kPer
+                                                              int n_head, __nv_bfloat16* __restrict__ out16,
+                                                              float* __restrict__ rowmax) {
+    constexpr int kPer = 8;   // groups of 4 values a thread takes: n_head * HD <= 256 * 4 * kPer
     __shared__ float red[8];
     const int64_t t = blockIdx.x;
     const int cols = n_head * HD;
-    float4 v[kPer];
     float m = 0.0f;
 #pragma unroll
     for (int j = 0; j < kPer; ++j) {
@@ -613,17 +601,12 @@ __global__ void __launch_bounds__(256) attn_gate_token_kernel(const A* __restric
         }
         const float4 val = make_float4(a.x / (1.0f + expf(-g.x)), a.y / (1.0f + expf(-g.y)),
                                        a.z / (1.0f + expf(-g.z)), a.w / (1.0f + expf(-g.w)));
-        if constexpr (E4M3) {
-            v[j] = val;
-            m = fmaxf(m, fmaxf(fmaxf(fabsf(val.x), fabsf(val.y)), fmaxf(fabsf(val.z), fabsf(val.w))));
-        } else {
-            const __nv_bfloat162 lo = __floats2bfloat162_rn(val.x, val.y);
-            const __nv_bfloat162 hi = __floats2bfloat162_rn(val.z, val.w);
-            *reinterpret_cast<uint2*>(out16 + t * cols + i) =
-                make_uint2(*reinterpret_cast<const unsigned*>(&lo), *reinterpret_cast<const unsigned*>(&hi));
-            m = fmaxf(m, fmaxf(fmaxf(fabsf(__low2float(lo)), fabsf(__high2float(lo))),
-                               fmaxf(fabsf(__low2float(hi)), fabsf(__high2float(hi)))));
-        }
+        const __nv_bfloat162 lo = __floats2bfloat162_rn(val.x, val.y);
+        const __nv_bfloat162 hi = __floats2bfloat162_rn(val.z, val.w);
+        *reinterpret_cast<uint2*>(out16 + t * cols + i) =
+            make_uint2(*reinterpret_cast<const unsigned*>(&lo), *reinterpret_cast<const unsigned*>(&hi));
+        m = fmaxf(m, fmaxf(fmaxf(fabsf(__low2float(lo)), fabsf(__high2float(lo))),
+                           fmaxf(fabsf(__low2float(hi)), fabsf(__high2float(hi)))));
     }
 #pragma unroll
     for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
@@ -632,20 +615,7 @@ __global__ void __launch_bounds__(256) attn_gate_token_kernel(const A* __restric
     float amax = 0.0f;
 #pragma unroll
     for (int i = 0; i < 8; ++i) amax = fmaxf(amax, red[i]);
-    if constexpr (E4M3) {
-        if (threadIdx.x == 0) scales[t] = amax / 448.0f;
-        const float q = amax > 0.0f ? 448.0f / amax : 0.0f;
-#pragma unroll
-        for (int j = 0; j < kPer; ++j) {
-            const int i = (j * 256 + (int) threadIdx.x) * 4;
-            if (i >= cols) break;
-            const __nv_fp8x2_storage_t lo = __nv_cvt_float2_to_fp8x2(make_float2(v[j].x * q, v[j].y * q), __NV_SATFINITE, __NV_E4M3);
-            const __nv_fp8x2_storage_t hi = __nv_cvt_float2_to_fp8x2(make_float2(v[j].z * q, v[j].w * q), __NV_SATFINITE, __NV_E4M3);
-            *reinterpret_cast<uint32_t*>(codes + t * cols + i) = (uint32_t) lo | ((uint32_t) hi << 16);
-        }
-    } else {
-        if (threadIdx.x == 0 && rowmax) rowmax[t] = amax;
-    }
+    if (threadIdx.x == 0 && rowmax) rowmax[t] = amax;
 }
 
 
@@ -752,7 +722,7 @@ RopeSpec rope_tables(const RopeSpec& rope) {
 void attn_qk_prepare(const float* q_full, const float* k, const float* v, const float* q_norm, const float* k_norm,
                      float eps, const RopeSpec& rope, const int32_t* pos, int64_t T, int n_head, int n_kv,
                      float* q_out, uint16_t* k_cache, uint16_t* v_cache, int64_t cell0, void* stream, int hd, bool gated,
-                     int64_t cap, const int32_t* cell0_dev, KvInt8 q8, KvFar far_kv, int64_t in_ld) {
+                     int64_t cap, const int32_t* cell0_dev, KvInt8 q8, int64_t in_ld) {
     if (T <= 0) return;
     if (rope.rot < 0 || rope.rot > hd || rope.rot % 2 || (hd != 128 && hd != 256)) {
         granite::log::error("granite", "attn_qk_prepare: a rotary width of %d in %d-wide heads", rope.rot, hd);
@@ -763,30 +733,11 @@ void attn_qk_prepare(const float* q_full, const float* k, const float* v, const 
     const RopeSpec r = rope_tables(rope);
     if (hd == 256)
         launch_pdl(attn_qk_prepare_kernel<256>, grid, dim3(256), 0, (cudaStream_t) stream, q_full, k, v, q_norm, k_norm, eps, r,
-                   pos, n_head, n_kv, q_out, (__half*) k_cache, (__half*) v_cache, cell0, qs, cap, cell0_dev, q8, far_kv, in_ld);
+                   pos, n_head, n_kv, q_out, (__half*) k_cache, (__half*) v_cache, cell0, qs, cap, cell0_dev, q8, in_ld);
     else
         launch_pdl(attn_qk_prepare_kernel<128>, grid, dim3(128), 0, (cudaStream_t) stream, q_full, k, v, q_norm, k_norm, eps, r,
-                   pos, n_head, n_kv, q_out, (__half*) k_cache, (__half*) v_cache, cell0, qs, cap, cell0_dev, q8, far_kv, in_ld);
+                   pos, n_head, n_kv, q_out, (__half*) k_cache, (__half*) v_cache, cell0, qs, cap, cell0_dev, q8, in_ld);
     check("attn_qk_prepare");
-}
-
-void attn_qk_prepare_bf16(const uint16_t* q_full, const uint16_t* k, const uint16_t* v, const float* q_norm, const float* k_norm,
-                          float eps, const RopeSpec& rope, const int32_t* pos, int64_t T, int n_head, int n_kv, uint16_t* q_out,
-                          int64_t cell0, void* stream, KvInt8 q8, uint16_t* k_cache, uint16_t* v_cache, KvFar far_kv) {
-    if (T <= 0) return;
-    if (rope.rot <= 0 || rope.rot > 256 || rope.rot % 2) {
-        granite::log::error("granite", "attn_qk_prepare_bf16: a rotary width of %d", rope.rot);
-        std::exit(1);
-    }
-    const dim3 grid((unsigned) T, (unsigned) (n_head + n_kv));
-    const RopeSpec r = rope_tables(rope);
-    const __nv_bfloat16* qf = reinterpret_cast<const __nv_bfloat16*>(q_full);
-    const __nv_bfloat16* kk = reinterpret_cast<const __nv_bfloat16*>(k);
-    const __nv_bfloat16* vv = reinterpret_cast<const __nv_bfloat16*>(v);
-    launch_pdl(attn_qk_prepare_kernel<256, __nv_bfloat16, __nv_bfloat16>, grid, dim3(256), 0, (cudaStream_t) stream, qf, kk, vv,
-               q_norm, k_norm, eps, r, pos, n_head, n_kv, reinterpret_cast<__nv_bfloat16*>(q_out), (__half*) k_cache, (__half*) v_cache, cell0, 512, (int64_t) 0,
-               (const int32_t*) nullptr, q8, far_kv, (int64_t) 0);
-    check("attn_qk_prepare_bf16");
 }
 
 void dyn_conv2(const float* x, const float* dyn, int64_t ld_dyn, const float* base, float* out, int64_t T, int64_t H,
@@ -831,36 +782,6 @@ void attn_gate(const float* attn, const float* q_full, float* out, int64_t T, in
     check("attn_gate");
 }
 
-void attn_gate_e4m3(const float* attn, const float* q_full, int64_t T, int n_head, uint8_t* codes, float* scales, void* stream) {
-    if (T <= 0) return;
-    if (n_head * HD > 256 * 4 * 8) {
-        granite::log::error("granite", "attn_gate_e4m3: %d heads", n_head);
-        std::abort();
-    }
-    attn_gate_token_kernel<float><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(attn, q_full, n_head, codes, scales);
-    check("attn_gate_e4m3");
-}
-void attn_gate_e4m3(const uint16_t* attn, const uint16_t* q_full, int64_t T, int n_head, uint8_t* codes, float* scales,
-                    void* stream) {
-    if (T <= 0) return;
-    if (n_head * HD > 256 * 4 * 8) {
-        granite::log::error("granite", "attn_gate_e4m3: %d heads", n_head);
-        std::abort();
-    }
-    attn_gate_token_kernel<__nv_bfloat16, __nv_bfloat16><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
-        reinterpret_cast<const __nv_bfloat16*>(attn), reinterpret_cast<const __nv_bfloat16*>(q_full), n_head, codes, scales);
-    check("attn_gate_e4m3");
-}
-void attn_gate_e4m3(const float* attn, const uint16_t* q_full, int64_t T, int n_head, uint8_t* codes, float* scales, void* stream) {
-    if (T <= 0) return;
-    if (n_head * HD > 256 * 4 * 8) {
-        granite::log::error("granite", "attn_gate_e4m3: %d heads", n_head);
-        std::abort();
-    }
-    attn_gate_token_kernel<__nv_bfloat16><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
-        attn, reinterpret_cast<const __nv_bfloat16*>(q_full), n_head, codes, scales);
-    check("attn_gate_e4m3");
-}
 void attn_gate_bf16(const uint16_t* attn, const uint16_t* q_full, int64_t T, int n_head, uint16_t* out, float* rowmax,
                     void* stream) {
     if (T <= 0) return;
@@ -868,9 +789,9 @@ void attn_gate_bf16(const uint16_t* attn, const uint16_t* q_full, int64_t T, int
         granite::log::error("granite", "attn_gate_bf16: %d heads", n_head);
         std::abort();
     }
-    attn_gate_token_kernel<__nv_bfloat16, __nv_bfloat16, false><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
-        reinterpret_cast<const __nv_bfloat16*>(attn), reinterpret_cast<const __nv_bfloat16*>(q_full), n_head, nullptr,
-        nullptr, reinterpret_cast<__nv_bfloat16*>(out), rowmax);
+    attn_gate_token_kernel<__nv_bfloat16, __nv_bfloat16><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(attn), reinterpret_cast<const __nv_bfloat16*>(q_full), n_head,
+        reinterpret_cast<__nv_bfloat16*>(out), rowmax);
     check("attn_gate_bf16");
 }
 void attn_gate_bf16(const float* attn, const uint16_t* q_full, int64_t T, int n_head, uint16_t* out, float* rowmax,
@@ -880,8 +801,8 @@ void attn_gate_bf16(const float* attn, const uint16_t* q_full, int64_t T, int n_
         granite::log::error("granite", "attn_gate_bf16: %d heads", n_head);
         std::abort();
     }
-    attn_gate_token_kernel<__nv_bfloat16, float, false><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
-        attn, reinterpret_cast<const __nv_bfloat16*>(q_full), n_head, nullptr, nullptr,
+    attn_gate_token_kernel<__nv_bfloat16, float><<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(
+        attn, reinterpret_cast<const __nv_bfloat16*>(q_full), n_head,
         reinterpret_cast<__nv_bfloat16*>(out), rowmax);
     check("attn_gate_bf16");
 }

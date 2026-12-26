@@ -2,8 +2,8 @@
 // read back, list with sizes and write times, replace by rename, touch, remove, nested directories and free space, on a
 // directory with a non-ASCII name (the bytes must reach the OS as UTF-8); the new
 // directories and files are owner-only and an existing directory keeps its mode. CPU only.
-#include "granite/platform/direct_file.hpp"
 #include "granite/platform/file.hpp"
+#include "granite/platform/memory.hpp"
 #include "granite/platform/system.hpp"
 
 #include <sys/stat.h>
@@ -87,11 +87,11 @@ int main() {
 
     const int direct = open_write_unbuffered(dir + "/c.bin");
     if (direct >= 0) {   // where the platform offers unbuffered writes: aligned buffer, offset and count
-        void* buf = DirectFile::alloc_aligned(8192);
+        void* buf = alloc_aligned(8192, 4096);
         if (buf != nullptr) {
             std::memset(buf, 0x5a, 8192);
             check(pwrite_all(direct, buf, 8192, 4096) && sync_fd(direct), "unbuffered aligned writes");
-            DirectFile::free_aligned(buf);
+            free_aligned(buf);
         }
         close_fd(direct);
         check(mode_of(dir + "/c.bin") == 0600, "an unbuffered file is owner-only");

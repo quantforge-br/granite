@@ -17,8 +17,8 @@
 #include "granite/core/conversation_store.hpp"
 
 #include "granite/log.hpp"
-#include "granite/platform/direct_file.hpp"
 #include "granite/platform/file.hpp"
+#include "granite/platform/memory.hpp"
 #include "granite/platform/system.hpp"
 
 #include <algorithm>
@@ -33,8 +33,8 @@ namespace granite::core {
 // one aligned buffer, freed on scope exit
 struct ConversationStoreBuffer {
     void* p = nullptr;
-    explicit ConversationStoreBuffer(size_t n) : p(granite::platform::DirectFile::alloc_aligned(n)) {}
-    ~ConversationStoreBuffer() { granite::platform::DirectFile::free_aligned(p); }
+    explicit ConversationStoreBuffer(size_t n) : p(granite::platform::alloc_aligned(n, 4096)) {}
+    ~ConversationStoreBuffer() { granite::platform::free_aligned(p); }
     ConversationStoreBuffer(const ConversationStoreBuffer&) = delete;
     ConversationStoreBuffer& operator=(const ConversationStoreBuffer&) = delete;
     uint8_t* data() const { return static_cast<uint8_t*>(p); }
@@ -333,6 +333,7 @@ struct ConversationStore::Job {
 };
 
 struct ConversationStore::Entry {
+    uint64_t id = 0;                          ///< its own for as long as the store is open (Match::entry)
     std::string name;                         ///< file name in the directory
     uint64_t key = 0, bytes = 0, used = 0;
     bool mine = true;                         ///< written under this identity (others count for the budget only)
@@ -371,8 +372,10 @@ bool read_index(int fd, uint64_t file_bytes, Header& h, std::vector<Section>& ta
     if (h.file_bytes != file_bytes || h.n_sections == 0 || h.n_sections > 100000 || h.file_kind > kStateFile ||
         h.table_offset != kAlign || h.table_bytes != (uint64_t) h.n_sections * sizeof(Section) ||
         h.hash_offset != align_up(h.table_offset + h.table_bytes, kAlign) || h.hash_count > file_bytes / 8 ||
-        (conv && (h.n_ids <= 0 || h.n_ids > (int64_t) (file_bytes / 4))) || h.n_imgs < 0 || h.n_checks < 0 ||
-        h.n_kv < 0 || h.n_blocks < 0 || h.block_cells < 0) {
+        (conv && (h.n_ids <= 0 || h.n_ids > (int64_t) (file_bytes / 4))) || h.n_imgs < 0 ||
+        h.n_imgs > (int64_t) (file_bytes / sizeof(ConversationImageKey)) || h.n_checks < 0 ||
+        h.n_checks > (int64_t) h.n_sections || h.n_kv < 0 || h.n_kv > (int64_t) h.n_sections || h.n_blocks < 0 ||
+        h.block_cells < 0 || (h.n_blocks > 0 && (h.block_cells == 0 || h.n_blocks > h.n_ids / h.block_cells))) {
         error = "inconsistent header";
         return false;
     }
@@ -420,9 +423,10 @@ struct Part {
 };
 
 // Reads the parts with a few threads (each its own aligned buffer of kPiece bytes from `bufs`, allocated on first
-// use and kept); false at the first failed read or block hash, with the file it was in.
+// use and kept); false at the first failed read or block hash, with the file it was in, or without memory for the
+// buffers (`no_memory`: the files are as good as they were).
 bool read_parts(const std::vector<Source>& files, const std::vector<Part>& parts, uint64_t& bytes_read,
-                std::string& error, size_t& bad_file, std::vector<std::unique_ptr<Aligned>>& bufs) {
+                std::string& error, size_t& bad_file, bool& no_memory, std::vector<std::unique_ptr<Aligned>>& bufs) {
     struct Piece { const Part* part; uint64_t from, to; };   // [from, to): whole blocks of one section
     std::vector<Piece> pieces;
     for (const Part& p : parts) {
@@ -435,7 +439,15 @@ bool read_parts(const std::vector<Source>& files, const std::vector<Part>& parts
     std::atomic<uint64_t> got{0};
     std::mutex emu;
     const int n_threads = (int) std::min<size_t>(kReaders, std::max<size_t>(1, pieces.size()));
-    while ((int) bufs.size() < n_threads) bufs.push_back(std::make_unique<Aligned>(kPiece));
+    while ((int) bufs.size() < n_threads) {
+        auto buf = std::make_unique<Aligned>(kPiece);
+        if (!buf->p) {
+            error = "no read buffer";
+            no_memory = true;
+            return false;
+        }
+        bufs.push_back(std::move(buf));
+    }
     auto fail = [&](const char* why, size_t file) {
         failed = true;
         std::lock_guard<std::mutex> lk(emu);
@@ -444,7 +456,6 @@ bool read_parts(const std::vector<Source>& files, const std::vector<Part>& parts
     };
     auto work = [&](int t) {
         Aligned& buf = *bufs[(size_t) t];
-        if (!buf.p) { fail("no read buffer", SIZE_MAX); return; }
         for (;;) {
             const size_t i = next.fetch_add(1);
             if (failed || i >= pieces.size()) break;
@@ -539,6 +550,7 @@ bool ConversationStore::open(const std::string& dir, uint64_t identity, uint64_t
             continue;
         }
         auto e = std::make_unique<Entry>();
+        e->id = ++last_id_;
         e->name = f.name;
         e->bytes = f.bytes;
         e->used = ++clock_;
@@ -582,7 +594,12 @@ bool ConversationStore::open(const std::string& dir, uint64_t identity, uint64_t
                                     std::memcpy(reinterpret_cast<uint8_t*>(e->blocks.data()) + at, p, n); }};
                     uint64_t read = 0;
                     size_t bad = 0;
-                    ok = read_parts({Source{rf.fd, &hashes}}, parts, read, why, bad, read_bufs_);
+                    bool no_memory = false;
+                    ok = read_parts({Source{rf.fd, &hashes}}, parts, read, why, bad, no_memory, read_bufs_);
+                    if (no_memory) {
+                        error = "conversation store: " + why;
+                        return false;
+                    }
                 }
                 ok = ok && key_of(e->ids, e->imgs, e->head.cvec != 0) == e->head.key;
                 for (int64_t c : e->checks) ok = ok && c > 0 && c <= e->head.n_ids;
@@ -630,14 +647,19 @@ bool ConversationStore::open(const std::string& dir, uint64_t identity, uint64_t
 
 // ------------------------------------------------------------------------------------------------ matching
 
+const ConversationStore::Entry* ConversationStore::find_locked(uint64_t id) const {
+    for (const auto& e : entries_) if (e->id == id) return e.get();
+    return nullptr;
+}
+
 ConversationStore::Match ConversationStore::best(const int32_t* prompt, size_t n,
                                                  const std::vector<ConversationImageKey>& images, bool cvec) const {
     Match best;
     if (!open_ || n < 2) return best;
     std::lock_guard<std::mutex> lk(mu_);
     uint64_t best_used = 0;
-    for (size_t i = 0; i < entries_.size(); ++i) {
-        const Entry& e = *entries_[i];
+    for (const auto& entry : entries_) {
+        const Entry& e = *entry;
         if (!e.mine || e.cvec != cvec || e.ids.empty()) continue;
         // the common prefix, in bulk first
         const size_t lim = std::min(e.ids.size(), n - 1);
@@ -657,7 +679,7 @@ ConversationStore::Match ConversationStore::best(const int32_t* prompt, size_t n
         };
         auto consider = [&](int64_t len) {
             if (usable(len) && (len > best.tokens || (len == best.tokens && e.used > best_used))) {
-                best = {i, len};
+                best = {e.id, len};
                 best_used = e.used;
             }
         };
@@ -711,8 +733,9 @@ uint64_t kv_part_bytes(uint32_t kind, uint64_t stored, int64_t stored_cells, int
 
 uint64_t ConversationStore::load_bytes(const Match& m) const {
     std::lock_guard<std::mutex> lk(mu_);
-    if (m.index >= entries_.size()) return 0;
-    const Entry& e = *entries_[m.index];
+    const Entry* found = find_locked(m.entry);
+    if (found == nullptr) return 0;
+    const Entry& e = *found;
     if (e.job) return e.job->image.bytes();   // an upper bound for a copy out of the queue
     uint64_t n = (uint64_t) m.tokens * 4 * 3, state = 0;
     for (const Section& s : e.table) {
@@ -741,10 +764,23 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
     std::vector<int64_t> checks;
     std::vector<uint64_t> check_keys, blocks;
     std::vector<uint8_t> kinds;
+    std::unique_ptr<ReadFd> conversation;
+    // The writer evicts and collects while the files are read: the conversation's is opened with its entry, and its
+    // block and state files count this read as one more conversation that uses them.
+    struct Pins {
+        ConversationStore& store;
+        std::vector<std::string> refs;
+        uint64_t writes = 0;   // the writes of parts before this read
+        ~Pins() {
+            std::lock_guard<std::mutex> lk(store.mu_);
+            store.release_locked(refs);
+        }
+    } pins{*this, {}};
     {
         std::lock_guard<std::mutex> lk(mu_);
-        if (m.index >= entries_.size() || m.tokens <= 0) { error = "conversation store: no such entry"; return false; }
-        Entry& e = *entries_[m.index];
+        const auto found = std::find_if(entries_.begin(), entries_.end(), [&](const auto& e) { return e->id == m.entry; });
+        if (found == entries_.end() || m.tokens <= 0) { error = "conversation store: no such entry"; return false; }
+        Entry& e = **found;
         e.used = ++clock_;
         job = e.job;
         name = e.name;
@@ -756,6 +792,15 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
         check_keys = e.check_keys;
         kinds = e.sources;
         blocks = e.blocks;
+        if (!job) {
+            conversation = std::make_unique<ReadFd>(dir_ + "/" + name);
+            pins.writes = part_writes_;
+            for (const auto& r : e.refs)
+                if (auto it = parts_.find(r); it != parts_.end()) {
+                    ++it->second.refs;
+                    pins.refs.push_back(r);
+                }
+        }
     }
     ids.assign(all_ids.begin(), all_ids.begin() + std::min<size_t>(all_ids.size(), (size_t) m.tokens));
     imgs = imgs_below(all_imgs, m.tokens);
@@ -828,34 +873,38 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
     opened.reserve(3 + blocks.size());   // no reallocation: parts point into the tables
     auto fail = [&](const std::string& why, size_t bad) {
         for (auto& f : opened) f.rf->close();
-        error = "conversation store: " + name + ": " + why;
+        error = "conversation store: " + name + ": " + why + "; dropped";
         std::lock_guard<std::mutex> lk(mu_);
         if (bad != SIZE_MAX && bad > 0 && bad < opened.size()) {
-            // a block or state file that does not check out goes; every conversation that refers to it fails its read
-            granite::platform::remove_file(dir_ + "/" + opened[bad].name);
-            parts_.erase(opened[bad].name);
+            // a block or state file that does not check out goes, unless it was written again since this read began or is
+            // being written; every conversation that refers to it fails its read until it is, and stays counted
+            const auto part = parts_.find(opened[bad].name);
+            if (part != parts_.end() && !part->second.writing && part->second.written <= pins.writes) {
+                granite::platform::remove_file(dir_ + "/" + opened[bad].name);
+                part->second.lost = true;
+                part->second.bytes = 0;
+            }
             error += " (" + opened[bad].name + ")";
         }
         for (size_t i = 0; i < entries_.size(); ++i)
-            if (entries_[i]->name == name && !entries_[i]->job) { drop_locked(i); break; }
+            if (entries_[i]->id == m.entry) { drop_locked(i); break; }
         ++stats_.dropped;
         return false;
     };
-    auto open_file = [&](const std::string& fname, uint32_t kind, uint64_t key) -> bool {
+    auto open_file = [&](const std::string& fname, uint32_t kind, uint64_t key, std::unique_ptr<ReadFd> rf) -> bool {
         Opened f;
         f.name = fname;
-        const std::string path = dir_ + "/" + fname;
-        f.rf = std::make_unique<ReadFd>(path);
+        f.rf = std::move(rf);
         uint64_t file_bytes = 0;
         std::string why;
-        const bool ok = f.rf->fd >= 0 && granite::platform::file_size(path, file_bytes) &&
+        const bool ok = f.rf->fd >= 0 && granite::platform::file_size(f.rf->fd, file_bytes) &&
                         read_index(f.rf->fd, file_bytes, f.h, f.tab, f.hashes, why) && f.h.identity == identity_ &&
                         f.h.file_kind == kind && f.h.key == key;
         opened.push_back(std::move(f));
         if (!ok) error = why.empty() ? "a file of the read does not check out" : why;
         return ok;
     };
-    if (!open_file(name, kConversationFile, head.key)) return fail(error, SIZE_MAX);
+    if (!open_file(name, kConversationFile, head.key, std::move(conversation))) return fail(error, SIZE_MAX);
     const Header h = opened[0].h;
     if (std::memcmp(&h, &head, sizeof h) != 0) return fail("changed on disk", SIZE_MAX);
     const Cut cut = plan_cut(checks, P);
@@ -867,7 +916,9 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
     const bool cvec = h.cvec != 0;
     // a block or state file checks out against the token prefix it belongs to as well as its bytes
     auto open_part = [&](char kind, uint64_t key, int64_t prefix_tokens, int64_t position) -> bool {
-        if (!open_file(part_name(identity_, kind, key), kind == 'b' ? kBlockFile : kStateFile, key)) return false;
+        const std::string fname = part_name(identity_, kind, key);
+        if (!open_file(fname, kind == 'b' ? kBlockFile : kStateFile, key, std::make_unique<ReadFd>(dir_ + "/" + fname)))
+            return false;
         const Opened& f = opened.back();
         const uint64_t prefix = key_of(all_ids.data(), (size_t) prefix_tokens, all_imgs, cvec);
         if (f.h.prefix_key != prefix || f.h.position != position ||
@@ -1016,7 +1067,12 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
     size_t bad = SIZE_MAX;
     std::vector<Source> sources;
     for (const auto& f : opened) sources.push_back({f.rf->fd, &f.hashes});
-    if (!read_parts(sources, parts, read, error, bad, read_bufs_)) return fail(error, bad);
+    bool no_memory = false;
+    if (!read_parts(sources, parts, read, error, bad, no_memory, read_bufs_)) {
+        if (!no_memory) return fail(error, bad);
+        error = "conversation store: " + name + ": " + error;
+        return false;
+    }
     auto source_of = [&](int j) {
         return j >= 0 && (size_t) j < kinds.size() ? (ConversationCheckpoint::Source) kinds[(size_t) j]
                                                       : ConversationCheckpoint::kTurnEnd;
@@ -1114,6 +1170,7 @@ bool ConversationStore::put(SavedConversation&& image, uint64_t queue_cap) {
     }
     job->image = std::move(image);
     auto e = std::make_unique<Entry>();
+    e->id = ++last_id_;
     e->name = job->name;
     e->key = job->key;
     e->bytes = bytes;
@@ -1294,17 +1351,17 @@ bool ConversationStore::write_job(Job& job, uint64_t& wrote, uint64_t& whole, st
         const std::string name = part_name(identity_, kind, key);
         {
             std::lock_guard<std::mutex> lk(mu_);
-            auto it = parts_.find(name);
-            if (it != parts_.end()) {   // there (or being written by this job): one more reference
-                ++it->second.refs;
-                job.held.push_back(name);
-                whole += it->second.bytes;
+            PartFile& p = parts_[name];
+            const bool there = !p.lost && (p.refs > 0 || p.bytes > 0);   // or being written by this job
+            ++p.refs;
+            job.held.push_back(name);
+            if (there) {
+                whole += p.bytes;
                 return true;
             }
-            PartFile& p = parts_[name];
-            p.refs = 1;
+            p.lost = false;
+            p.writing = true;
             p.mtime = granite::platform::file_time_now();
-            job.held.push_back(name);
         }
         h.identity = identity_;
         h.key = key;
@@ -1315,14 +1372,20 @@ bool ConversationStore::write_job(Job& job, uint64_t& wrote, uint64_t& whole, st
         uint64_t file_bytes = 0;
         if (!write_container(dir_ + "/" + name, h, srcs, &hashes, stage, file_bytes, error)) {
             std::lock_guard<std::mutex> lk(mu_);
-            parts_.erase(name);
+            PartFile& p = parts_[name];
+            p.writing = false;
+            p.lost = true;
+            if (--p.refs == 0) parts_.erase(name);
             job.held.pop_back();
             return false;
         }
         wrote += file_bytes;
         whole += file_bytes;
         std::lock_guard<std::mutex> lk(mu_);
-        parts_[name].bytes = file_bytes;
+        PartFile& p = parts_[name];
+        p.bytes = file_bytes;
+        p.writing = false;
+        p.written = ++part_writes_;
         return true;
     };
     // the K/V blocks below the tail

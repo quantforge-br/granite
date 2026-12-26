@@ -39,6 +39,11 @@ class Migration(unittest.TestCase):
         self.assertEqual(new["models"], [{"model": "m", "slot-full-context": True, "max-context": 8192}])
         self.assertNotIn("v", new)
 
+    def test_every_option_of_a_model_leaves_the_server(self):
+        from serve.config import MODEL_OPTIONS
+        old = {"server": {"model": "m", "port": 8080, **{name: 1 for name in MODEL_OPTIONS}}}
+        self.assertEqual(migrate.migrated(old)["server"], {"port": 8080})
+
     def test_a_single_model_file_marked_version_2(self):
         # the server refuses it as v1 and names this tool, so the tool takes it
         marked = {"version": 2, **OLD}

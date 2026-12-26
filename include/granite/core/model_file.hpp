@@ -76,7 +76,8 @@ struct Json {
     /// A member of an object, or nullptr.
     const Json* get(const std::string& key) const;
     double num() const;
-    uint64_t u64() const { return u; }
+    /// A count, a size or an offset; for anything but an integer of 0 or more the largest value, past every bound.
+    uint64_t u64() const { return type == Type::Int && !neg ? u : UINT64_MAX; }
 };
 
 /// Parses `text`.  False with `err` (and the position) on a syntax error.

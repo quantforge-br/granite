@@ -41,12 +41,6 @@ void roundtrip(uint8_t* host, size_t bytes, int cards) {
 
 int main() {
     using namespace granite::core;
-    require(ram_pin_slices({80, 0, 32, 16, 48, 64, 32}, 80, 16, 32) ==
-            std::vector<uint64_t>({0, 32, 64, 80}), "slice cuts must be sorted and page aligned");
-    require(ram_pin_slices({0, 12, 24, 36, 48, 60, 72}, 72, 16, 32) ==
-            std::vector<uint64_t>({0, 48, 72}), "an object straddles a registration");
-    require(ram_pin_slices({}, 0, 4096, 32).size() == 1, "empty registration");
-
     int cards = 0;
     if (cudaGetDeviceCount(&cards) != cudaSuccess || cards == 0) return 77;
     ck(cudaSetDevice(0));
@@ -55,7 +49,7 @@ int main() {
     require(host != nullptr, "allocate registration fixture");
     std::memset(host, 0x6d, 3 * chunk);
     const uint8_t* device = nullptr;
-    RamPin whole = pin_ram(host, 3 * chunk, 3 * chunk, {}, true, &device);
+    RamPin whole = pin_ram(host, 3 * chunk, 3 * chunk, true, &device);
     require(whole.registered_bytes == 3 * chunk && device, "whole registration has no mapped alias");
     std::printf("whole range roundtrip\n");
     roundtrip(host, 3 * chunk, cards);
@@ -68,17 +62,17 @@ int main() {
     require(allocations[0].allocate(chunk + 1), "allocate shared expert span");
     require(allocations[1].allocate(chunk + 1), "allocate a second span");
     for (auto& span : allocations) std::memset(span.data(), 0x71, (size_t) span.bytes());
-    auto pins = pin_ram_spans(allocations, false);
-    for (size_t i = 0; i < allocations.size(); ++i) {
-        require(pins[i].registered_bytes >= allocations[i].bytes(), "shared pin did not cover its span");
-        roundtrip(allocations[i].data(), (size_t) allocations[i].bytes(), cards);
-        unpin_ram(allocations[i].data(), pins[i]);
+    for (const auto& span : allocations) {
+        const RamPin pin = pin_ram(span, false);
+        require(pin.registered_bytes >= span.bytes(), "shared pin did not cover its span");
+        roundtrip(span.data(), (size_t) span.bytes(), cards);
+        unpin_ram(span.data(), pin);
     }
     const auto* at = allocations[0].data();
     RamAllocation moved = std::move(allocations[0]);
     require(!allocations[0].data() && moved.data() == at, "allocation move copied or lost the span");
     const uint8_t* alias = nullptr;
-    const RamPin mapped_pin = pin_ram(moved, {}, true, &alias);
+    const RamPin mapped_pin = pin_ram(moved, true, &alias);
     require(alias && mapped_pin.registered_bytes >= moved.bytes(), "shared mapped alias");
     int32_t* gpu_values = nullptr;
     ck(cudaMalloc(&gpu_values, 128));

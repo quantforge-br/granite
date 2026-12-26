@@ -4,6 +4,8 @@
 #include "granite/kernels/logprobs.hpp"
 #include "granite/models/muse_glimmer/kernels.hpp"
 
+#include <cmath>
+
 namespace granite::models::muse_glimmer {
 
 using core::Json;
@@ -76,12 +78,14 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     }
     for (const Json& j : pattern->items) g.sliding.push_back(j.type == Json::Type::Bool && j.b);
     // what the kernels run: heads of 128 values, a key and value head a card, widths in whole groups and tiles
-    if (g.n_layers < 1 || g.n_layers > 64 || g.head_dim != kHeadDim || g.n_kv != 2 || g.n_head < 2 || g.n_head % 2 ||
-        g.n_embd <= 0 || g.n_embd % kWGroup || g.n_embd > 16384 || g.n_ff <= 0 || g.n_ff % (2 * kWGroup) || g.n_ff > 65536 ||
-        (g.n_head / 2 * kHeadDim) % kWGroup || g.n_vocab <= 0 || g.n_vocab % 32 || weight_group != kWGroup ||
+    const auto positive = [](float v) { return v > 0 && std::isfinite(v); };
+    if (g.n_layers < 1 || g.n_layers > 64 || g.head_dim != kHeadDim || g.n_kv != 2 || g.n_head < 2 || g.n_head % 2 || g.n_head > 32 ||
+        g.n_embd <= 0 || g.n_embd % kWGroup || g.n_embd > 8192 || g.n_ff <= 0 || g.n_ff % (2 * kWGroup) ||
+        g.n_ff / 2 > kIqGroups * kWGroup || (g.n_head / 2 * kHeadDim) % kWGroup || g.n_vocab <= 0 || g.n_vocab % 32 ||
+        g.n_vocab > 262144 || weight_group != kWGroup ||
         kv_group != kKvGroup || g.kv_bits == 0 || g.window < 1 || g.window > 8192 || g.window_layers() == 0 || g.global_layers() == 0 ||
-        g.context_length < 1 || g.context_length > 1048576 || !(g.rms_eps > 0) || !(g.post_eps > 0) || !(g.qk_scale > 0) ||
-        !(g.rope_base > 1) || !(g.output_mult > 0) || !(g.softcap > 0)) {
+        g.context_length < 1 || g.context_length > 1048576 || !positive(g.rms_eps) || !positive(g.post_eps) || !positive(g.qk_scale) ||
+        !positive(g.rope_base - 1) || !positive(g.output_mult) || !positive(g.softcap)) {
         err = path + ": a Muse Glimmer geometry this engine does not run";
         return false;
     }
@@ -106,9 +110,9 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         for (size_t i = 1; i < d.targets.size(); ++i) ordered = ordered && d.targets[i] > d.targets[i - 1];
         // what the drafter's kernels run: a block within a window's rows, heads and widths in whole tiles and groups
         if (!missing.empty() || !ordered || num("dflash2.attention.key_length") != kHeadDim || d.layers < 1 || d.layers > 15 ||
-            d.block < 2 || d.block > kRows || d.n_kv < 1 || d.n_head < d.n_kv || d.n_head % d.n_kv ||
-            (d.n_head * kHeadDim) % kWGroup || (d.n_kv * kHeadDim) % 64 || d.n_ff <= 0 || d.n_ff % kWGroup || d.n_ff > 32768 ||
-            d.window < 1 || d.window > 8192 || !(d.eps > 0) || !(d.theta > 1) || d.mask_id < 0 || d.mask_id >= g.n_vocab ||
+            d.block < 2 || d.block > kRows || d.n_kv < 1 || d.n_head < d.n_kv || d.n_head % d.n_kv || d.n_head / d.n_kv > 8 ||
+            (d.n_head * kHeadDim) % kWGroup || (d.n_kv * kHeadDim) % 64 || d.n_ff < 2 * kWGroup || d.n_ff % kWGroup || d.n_ff > 32768 ||
+            d.window < 1 || d.window > 8192 || !positive(d.eps) || !positive(d.theta - 1) || d.mask_id < 0 || d.mask_id >= g.n_vocab ||
             d.conv_group < 1 || g.n_embd % d.conv_group || (g.n_embd / d.conv_group) % 4 || d.rank < 1 || d.rank % 16 || d.top_k < 1 || d.top_k > kernels::kLogprobMaxTop) {
             err = path + ": a DFlash 2 drafter this engine does not run" + (missing.empty() ? "" : " (meta.gguf_kv lacks " + missing + ")");
             return false;
@@ -121,7 +125,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         r.type = t.get("type_id") ? (int) t.get("type_id")->num() : 0;
         if (const Json* sh = t.get("shape"))
             for (const Json& dd : sh->items) r.shape.push_back(dd.u64());
-        r.bytes = t.get("bytes") ? (uint64_t) t.get("bytes")->num() : 0;
+        r.bytes = t.get("bytes") ? t.get("bytes")->u64() : 0;
         if (!sec || !t.get("offset") || !r.bytes || t.get("offset")->u64() > sec->bytes ||
             r.bytes > sec->bytes - t.get("offset")->u64()) {
             err = path + ": tensor " + name + " has no place in the gguf section";

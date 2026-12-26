@@ -51,6 +51,9 @@ __device__ __forceinline__ uint2 pack_query(float4 v) {
     return make_uint2(pack_bf16(v.x * 0x1p60f, v.y * 0x1p60f), pack_bf16(v.z * 0x1p60f, v.w * 0x1p60f));
 }
 
+/// A key's score as idx_topk takes it: finite, so that a pass over the scores always parts them. NaN is the least.
+__device__ __forceinline__ float bounded(float v) { return fminf(fmaxf(v, -1e37f), 1e37f); }
+
 // ---- a window's scores --------------------------------------------------------------------------------------------------
 constexpr int kWindowWarps = 8, kTurns = 4;   // a warp's turns of 16 keys each
 // CT tiles of eight columns, two rows' four heads each.
@@ -100,7 +103,7 @@ __global__ void __launch_bounds__(32 * kWindowWarps) score_window_kernel(const f
 #pragma unroll
             for (int k = 0; k < 2; ++k) {
                 v[k] = __fadd_rn(__fmul_rn(w[c].x, fmaxf(acc[2 * k], 0.f)), __fmul_rn(w[c].y, fmaxf(acc[2 * k + 1], 0.f)));
-                v[k] = __fmul_rn(__fadd_rn(v[k], __shfl_xor_sync(0xffffffffu, v[k], 1)), ks[k]);
+                v[k] = bounded(__fmul_rn(__fadd_rn(v[k], __shfl_xor_sync(0xffffffffu, v[k], 1)), ks[k]));
             }
             if (!(t & 1) && key < n[c]) *reinterpret_cast<float2*>(scores + (size_t) (2 * c + (t >> 1)) * ld + key) = make_float2(v[0], v[1]);
         }
@@ -181,7 +184,7 @@ __global__ void __launch_bounds__(kThreads) score_rows_kernel(const float* __res
             for (int i = 0; i < 2; ++i) {   // rows 2 t + i
                 const int n = S.n[8 * e + 2 * t + i];
                 const auto score = [&](int k) {
-                    return __fmul_rn(__fadd_rn(__fadd_rn(m[0][2 * k + i], m[1][2 * k + i]), __fadd_rn(m[2][2 * k + i], m[3][2 * k + i])), ks[k]);
+                    return bounded(__fmul_rn(__fadd_rn(__fadd_rn(m[0][2 * k + i], m[1][2 * k + i]), __fadd_rn(m[2][2 * k + i], m[3][2 * k + i])), ks[k]));
                 };
                 if (now < n)   // the key after a row's last lies in its scratch
                     *reinterpret_cast<float2*>(scores + (size_t) (r0 + 8 * e + 2 * t + i) * ld + now) = make_float2(score(0), score(1));
@@ -394,7 +397,8 @@ __device__ __forceinline__ float floor_of(TopSmem& S, const Row& row, int top_k)
         else row.load(j < own ? (int) (i * (row.n / 4) / (sample / 4)) * 4 : row.n, mine.x + j);
     }
     const float share = (float) top_k * sample / row.n;   // of the sample; some deviations past it
-    return bound_of<T, true>(S, mine, sample, (int) (share + (kBeside == 1 ? 4.f : 5.f) * sqrtf(share))).score;
+    const int want = (int) (share + (kBeside == 1 ? 4.f : 5.f) * sqrtf(share));
+    return want < sample ? bound_of<T, true>(S, mine, sample, want).score : -INFINITY;   // a row of hardly more than top_k: all of it
 }
 
 /// Rows of at most T N keys, held in the block's registers.

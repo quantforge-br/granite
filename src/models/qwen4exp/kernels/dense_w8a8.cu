@@ -17,8 +17,6 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <map>
-#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -29,7 +27,7 @@ namespace {
 using granite::kernels::launch_pdl;
 using granite::kernels::pdl_wait;
 
-constexpr int kMaxTok = 1024;   // columns a call takes in one scratch
+constexpr int kMaxTok = 1024;   // columns a call takes
 constexpr int kMaxIn = 8192;
 constexpr int kGemvMaxT = 8;    // the widest window the warp-a-row form takes
 
@@ -303,41 +301,18 @@ __global__ void __launch_bounds__(I4_WARPS * 32) head_i4_kernel(const __grid_con
         if (t < p.ntok) p.y[(int64_t) t * p.ld + row] = __fmul_rn(acc[t], p.a_scale[t]);
 }
 
-// one plane a (device, activation buffer): a plane follows its buffer's stream order
-struct Plane {
-    uint8_t* p = nullptr;
-    int n_in = 0, ncols = 0;
-};
-Plane& scratch_of(const void* key) {
-    static std::mutex mu;
-    static std::map<std::pair<int, const void*>, Plane> all;
-    int dev = 0;
-    cudaGetDevice(&dev);
-    std::lock_guard<std::mutex> lk(mu);
-    Plane& pl = all[{dev, key}];
-    cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;   // the first call may come inside a graph capture
-    cudaThreadExchangeStreamCaptureMode(&mode);
-    const bool fail = (!pl.p && cudaMalloc(&pl.p, plane_bytes(kMaxTok, kMaxIn)) != cudaSuccess);
-    cudaThreadExchangeStreamCaptureMode(&mode);
-    if (fail) throw std::runtime_error(std::string("w8a8: scratch allocation failed: ") + cudaGetErrorString(cudaGetLastError()));
-    return pl;
-}
-
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
 }
 
-void run_head(const void* plane, int n_in, int n_out, const int32_t* ids, int first, int n_rows, const void* key, int ncols, float* y,
+void run_head(const void* plane, int n_in, int n_out, const int32_t* ids, int first, int n_rows, const void* act, int ncols, float* y,
               int64_t ld, void* stream, const char* what) {
-    if (!stream || !plane || !y || reinterpret_cast<uintptr_t>(plane) % 16 != 0 || n_rows < 1 || n_out < 1 ||
+    if (!stream || !plane || !act || !y || ncols < 1 || ncols > kMaxTok || reinterpret_cast<uintptr_t>(plane) % 16 != 0 || n_rows < 1 || n_out < 1 ||
         first < 0 || (ids == nullptr && first > n_out - n_rows) || ld < n_rows)
         throw std::invalid_argument(std::string(what) + ": a stream, a 16-byte aligned plane and its rows");
-    Plane& pl = scratch_of(key);
-    if (pl.n_in != n_in || pl.ncols != ncols)
-        throw std::invalid_argument(std::string(what) + ": no int8 plane quantized for this activation buffer");
     const HeadArgs p{static_cast<const int8_t*>(plane) + (size_t) first * n_in, plane_scales(plane, n_out, n_in) + first, ids, n_rows,
-                     reinterpret_cast<const int8_t*>(pl.p), plane_scales(pl.p, ncols, n_in), ncols, n_in, y, ld};
+                     static_cast<const int8_t*>(act), plane_scales(act, ncols, n_in), ncols, n_in, y, ld};
     const auto s = (cudaStream_t) stream;
     if (ncols <= kGemvMaxT) {
         const dim3 grid((unsigned) ((n_rows + GV_WARPS - 1) / GV_WARPS));
@@ -355,24 +330,21 @@ void run_head(const void* plane, int n_in, int n_out, const int32_t* ids, int fi
     check(what);
 }
 
-void run_head4(const void* plane, int n_in, int n_out, int n_rows, const void* key, int ncols, float* y, int64_t ld,
+void run_head4(const void* plane, int n_in, int n_out, int n_rows, const void* act, int ncols, float* y, int64_t ld,
                void* stream) {
-    if (!stream || !plane || !y || reinterpret_cast<uintptr_t>(plane) % 16 != 0 || n_in < 32 || n_in % 32 != 0 ||
+    if (!stream || !plane || !act || !y || ncols < 1 || ncols > kMaxTok || reinterpret_cast<uintptr_t>(plane) % 16 != 0 || n_in < 32 || n_in % 32 != 0 ||
         n_in > I4_MAX_IN || n_out < 32 || n_out % 32 != 0 || n_rows < 32 || n_rows % 32 != 0 || n_rows > n_out ||
         ld < n_rows)
         throw std::invalid_argument("w4a8_head_part: a stream, a 16-byte aligned plane, rows in blocks of 32, K up to 4096");
-    Plane& pl = scratch_of(key);
-    if (pl.n_in != n_in || pl.ncols != ncols)
-        throw std::invalid_argument("w4a8_head_part: no int8 plane quantized for this activation buffer");
     const auto* base = static_cast<const uint8_t*>(plane);
-    const auto* act = reinterpret_cast<const int8_t*>(pl.p);
-    const float* a_scale = plane_scales(pl.p, ncols, n_in);
+    const auto* codes = static_cast<const int8_t*>(act);
+    const float* a_scale = plane_scales(act, ncols, n_in);
     const auto s = (cudaStream_t) stream;
     const dim3 grid((unsigned) ((n_rows / 32 + I4_WARPS - 1) / I4_WARPS));
     for (int t0 = 0; t0 < ncols; t0 += I4_MAX_T) {
         const int nt = std::min(I4_MAX_T, ncols - t0);
         const Head4Args p{reinterpret_cast<const uint4*>(base), reinterpret_cast<const __half*>(base + (size_t) n_out * n_in / 2),
-                          n_rows, act + (size_t) t0 * n_in, a_scale + t0, nt, n_in, y + (int64_t) t0 * ld, ld};
+                          n_rows, codes + (size_t) t0 * n_in, a_scale + t0, nt, n_in, y + (int64_t) t0 * ld, ld};
         const int tw = nt == 1 ? 1 : nt == 2 ? 2 : nt <= 4 ? 4 : 8;
         const size_t smem = (size_t) tw * n_in;
         switch (tw) {
@@ -387,33 +359,32 @@ void run_head4(const void* plane, int n_in, int n_out, int n_rows, const void* k
 
 }  // namespace
 
-void w8a8_quantize(const float* x, const void* key, int n_in, int ncols, void* stream) {
-    if (!stream || !x || reinterpret_cast<uintptr_t>(x) % 16 != 0 || n_in < 64 || n_in % 64 != 0 || n_in > kMaxIn ||
-        ncols < 1 || ncols > kMaxTok)
+std::size_t w8a8_act_bytes(int n_in, int ncols) { return plane_bytes(ncols, n_in); }
+
+void w8a8_quantize(const float* x, void* act, int n_in, int ncols, void* stream) {
+    if (!stream || !x || !act || (reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(act)) % 16 != 0 ||
+        n_in < 64 || n_in % 64 != 0 || n_in > kMaxIn || ncols < 1 || ncols > kMaxTok)
         throw std::invalid_argument("w8a8_quantize: aligned rows of a multiple of 64 up to 8192, 1..1024 columns");
-    Plane& pl = scratch_of(key);
-    pl.n_in = n_in;
-    pl.ncols = ncols;
     launch_pdl(w8a8_quantize_kernel, dim3((unsigned) ncols), dim3(256), (size_t) 0, (cudaStream_t) stream, x,
-               (int8_t*) pl.p, const_cast<float*>(plane_scales(pl.p, ncols, n_in)), n_in, ncols);
+               static_cast<int8_t*>(act), const_cast<float*>(plane_scales(act, ncols, n_in)), n_in, ncols);
     check("w8a8_quantize");
 }
 
 std::size_t w8a8_plane_bytes(long long n_out, int n_in) { return plane_bytes(n_out, n_in); }
 
-void w8a8_head(const void* plane, int n_in, int n_out, const void* x_q8_1, int ncols, float* y, void* stream) {
-    run_head(plane, n_in, n_out, nullptr, 0, n_out, x_q8_1, ncols, y, n_out, stream, "w8a8_head");
+void w8a8_head(const void* plane, int n_in, int n_out, const void* act, int ncols, float* y, void* stream) {
+    run_head(plane, n_in, n_out, nullptr, 0, n_out, act, ncols, y, n_out, stream, "w8a8_head");
 }
 
-void w8a8_head_part(const void* plane, int n_in, int n_out, int first, int n_rows, const void* x_q8_1, int ncols, float* y,
+void w8a8_head_part(const void* plane, int n_in, int n_out, int first, int n_rows, const void* act, int ncols, float* y,
                     int64_t ld, void* stream) {
-    run_head(plane, n_in, n_out, nullptr, first, n_rows, x_q8_1, ncols, y, ld, stream, "w8a8_head_part");
+    run_head(plane, n_in, n_out, nullptr, first, n_rows, act, ncols, y, ld, stream, "w8a8_head_part");
 }
 
-void w8a8_head_rows(const void* plane, int n_in, int n_out, const int32_t* ids, int n_rows, const void* x_q8_1, int ncols,
+void w8a8_head_rows(const void* plane, int n_in, int n_out, const int32_t* ids, int n_rows, const void* act, int ncols,
                     float* y, int64_t ld, void* stream) {
     if (!ids) throw std::invalid_argument("w8a8_head_rows: a row map");
-    run_head(plane, n_in, n_out, ids, 0, n_rows, x_q8_1, ncols, y, ld, stream, "w8a8_head_rows");
+    run_head(plane, n_in, n_out, ids, 0, n_rows, act, ncols, y, ld, stream, "w8a8_head_rows");
 }
 
 namespace {
@@ -472,9 +443,9 @@ void draft_map_tokens(float* lp, int n, int top, const int32_t* ids, int boundar
 
 std::size_t w4a8_plane_bytes(long long n_out, int n_in) { return (size_t) n_out * n_in / 2 + (size_t) n_out * (n_in / 32) * 2; }
 
-void w4a8_head_part(const void* plane, int n_in, int n_out, int n_rows, const void* x_q8_1, int ncols, float* y, int64_t ld,
+void w4a8_head_part(const void* plane, int n_in, int n_out, int n_rows, const void* act, int ncols, float* y, int64_t ld,
                     void* stream) {
-    run_head4(plane, n_in, n_out, n_rows, x_q8_1, ncols, y, ld, stream);
+    run_head4(plane, n_in, n_out, n_rows, act, ncols, y, ld, stream);
 }
 
 }  // namespace granite::models::qwen4exp::kernels

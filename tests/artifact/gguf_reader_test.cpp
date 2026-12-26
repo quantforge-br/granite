@@ -5,7 +5,7 @@
 //   2. the same name twice: refused at open, and the error names the tensor and the file - GGUF has no
 //      index to say which of the two a name means, and find() is first-match, so the alternative is a
 //      lookup that silently picks by position;
-//   3. a count, a length or an alignment past the file: refused, before anything of that size is allocated.
+//   3. a count, a length, an alignment or a tensor past the file: refused, before anything of that size is allocated.
 //
 // The fixture is a minimal GGUF v3 written here (header, no metadata, two F32[8] tensors, 32-byte
 // alignment), so the test needs neither gguf-py nor a shard.  The file is closed before it is removed.
@@ -111,6 +111,10 @@ int main() {
         check(refused(8, ~uint64_t{0}), "  and at the largest count");
         check(refused(24, ~uint64_t{0}), "a name whose length wraps the position: refused");
         check(refused(24, ~uint64_t{0} - 31), "  and one that wraps it back into the file");
+        // the 19 letters of the name at 32, then n_dims, the dimension at 55, the type and the offset at 67
+        check(refused(55, 1 << 20), "a tensor longer than the file: refused");
+        check(refused(67, 64), "a tensor that starts past the end: refused");
+        check(refused(67, ~uint64_t{0} - 31), "  and one whose end wraps back into the file");
     }
     for (const uint32_t align : {uint32_t{1} << 31, ~uint32_t{0}}) {
         std::vector<uint8_t> b;

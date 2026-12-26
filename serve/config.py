@@ -384,7 +384,10 @@ def model_line(name: str, width: int, items: list[str]) -> str:
 
 
 def _num(v):
-    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+    try:
+        return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+    except OverflowError:                               # an integer past a float's range
+        return False
 
 
 def _whole(v):
@@ -460,9 +463,12 @@ def sampling_option(key: str):
 
     def parse(text: str):
         try:
-            value = float(text)
+            value = int(text)                           # first: a float keeps 53 bits of a seed's 64
         except ValueError:
-            raise argparse.ArgumentTypeError(f"expected {expected}, not {text!r}") from None
+            try:
+                value = float(text)
+            except ValueError:
+                raise argparse.ArgumentTypeError(f"expected {expected}, not {text!r}") from None
         if not ok(value):
             raise argparse.ArgumentTypeError(f"expected {expected}, not {text!r}")
         return convert(value)

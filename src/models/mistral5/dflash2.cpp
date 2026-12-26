@@ -273,7 +273,7 @@ void Drafter::commit(int64_t pos0, int rows, const Scratch& x) {
         if (l == 0 || L.kv.six != w_.layers[(size_t) l - 1].kv.six) round_rows(L.kv, x.normed, x.in, rows, s0_);
         product(L.kv, x.in, rows, x.kv, s0_);
         bk::attn_qk_prepare(nullptr, x.kv, x.kv + KV_, nullptr, L.k_norm, d_.eps, rope_of(d_, l), pos_, rows, 0, d_.n_kv, nullptr,
-                            ring(l, 0), ring(l, 1), pos0, s0_, kDraftHeadDim, false, cap_[(size_t) l], nullptr, {}, {},
+                            ring(l, 0), ring(l, 1), pos0, s0_, kDraftHeadDim, false, cap_[(size_t) l], nullptr, {},
                             2 * (int64_t) KV_);
     }
 }
@@ -314,7 +314,7 @@ void Drafter::attention(int l) {
     draft_conv_in({L.attn_base, dyn_, C_, d_.conv_group}, x_, in.b, in.i, B, E_, s0_);
     product(L.qkv, in, B, qkv_, s0_);
     bk::attn_qk_prepare(qkv_, qkv_ + Q_, qkv_ + Q_ + KV_, L.q_norm, L.k_norm, d_.eps, rope_of(d_, l), meta_ + B, B, d_.n_head,
-                        d_.n_kv, q_, ring(l, 0), ring(l, 1), 0, s0_, kDraftHeadDim, false, cap_[(size_t) l], meta_ + B, {}, {},
+                        d_.n_kv, q_, ring(l, 0), ring(l, 1), 0, s0_, kDraftHeadDim, false, cap_[(size_t) l], meta_ + B, {},
                         (int64_t) Q_ + 2 * KV_);
     const Act heads = room(in_, Q_).of(L.out);
     DraftAttn a;   // a row reads its window back, stopped at the first position the ring holds

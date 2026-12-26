@@ -907,7 +907,7 @@ public:
         if(auto z=begin(&zero,1,p);!z.ok())return z;
         tap_from=0;
         std::vector<int> pads(kChunk,g.img_token);
-        for(int i=0;i<n;i+=kChunk)forward(pads.data(),std::min(kChunk,n-i),0,image+i*E);
+        for(int i=0;i<n;i+=kChunk)forward(pads.data(),std::min(kChunk,n-i),0,image+(size_t)i*E);
         return {};
     }catch(const std::exception& e){return {Status::Error,e.what()};}
     Result prefill_chunk(const model::PrefillRequest& r) override try {

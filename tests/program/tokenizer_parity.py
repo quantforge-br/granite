@@ -53,6 +53,7 @@ def corpus(tk, big):
         add("lit_%s" % lit, "x" + lit + "y")
         add("lit_%s_sp" % lit, "x" + lit + "y", True)
         add("lit_%s_plain" % lit, "x" + lit + "y", True, [(1, 1 + len(lit))])
+        add("lit_%s_plain_end" % lit, "x" + lit + "y", True, [(len(lit), 2 + len(lit))])
         add("lit_%s_dbl" % lit, lit + lit, True)
         add("lit_%s_edge" % lit, lit[:-1] + lit, True)
     chat = "<|im_start|>user\nHi <think>x</think> <tool_call>{}</tool_call><|im_end|>\n<|im_start|>assistant\n"

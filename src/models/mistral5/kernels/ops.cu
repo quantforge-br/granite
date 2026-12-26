@@ -546,6 +546,7 @@ void gdp_conv(const float* proj, int64_t ld, const float* w, const float* state,
 void gdp_conv_commit(const float* in, int64_t ld, int64_t in_stride, float* state, int layers, int rows, const GdpShape& s,
                      void* stream) {
     if (rows <= 0 || layers <= 0) return;
+    if (s.conv < 2 || s.conv > 9) throw std::runtime_error("mistral5 gdp_conv_commit: 2 to 9 taps");
     const int cols = s.conv_cols();
     gdp_conv_commit_kernel<<<dim3((unsigned) ((cols + 255) / 256), (unsigned) layers), 256, 0, (cudaStream_t) stream>>>(
         in, ld, in_stride, state, (int64_t) (s.conv - 1) * cols, rows, cols, s.conv);

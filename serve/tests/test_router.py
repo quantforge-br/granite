@@ -588,6 +588,9 @@ class FailedLoad(Base):
         self.assertEqual(status, 503, body)
         self.assertIs(self.router.current, self.svcs["A"])
         self.assertEqual(self.events.count(("start", "B")), 0)
+        self.assertIn("A could not be ended", body)
+        listed = {m["id"]: m["status"]["value"] for m in self.get("/v1/models")[1]["data"]}
+        self.assertEqual(listed["B"], "unloaded")       # never started, so it did not fail
 
 
 class Preload(Base):

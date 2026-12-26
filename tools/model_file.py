@@ -172,7 +172,10 @@ class ModelFile:
             name, off, size, digest, _ = ENTRY.unpack_from(head, HEADER.size + i * ENTRY.size)
             if off < HEADER_BYTES or off + size > file_bytes:
                 raise ValueError(f"{path}: section {i} lies outside the file's data")
-            self.sections[name.rstrip(b"\0").decode()] = (off, size, digest)
+            name = name.rstrip(b"\0").decode()
+            if name in self.sections:
+                raise ValueError(f"{path}: the section {name!r} is there twice")
+            self.sections[name] = (off, size, digest)
 
     def names(self) -> list[str]:
         return list(self.sections)

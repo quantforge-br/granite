@@ -114,7 +114,7 @@ struct PleTable::Impl {
     }
     // after the read: registered with the driver with a mapped alias, else locked in the working set
     bool pin_table() {
-        pin = core::pin_ram(ram, {}, /*mapped=*/true, &device);
+        pin = core::pin_ram(ram, /*mapped=*/true, &device);
         pin_ran = true;
         const double gib = (double) ram.bytes() / (1u << 30);
         if (device == nullptr)

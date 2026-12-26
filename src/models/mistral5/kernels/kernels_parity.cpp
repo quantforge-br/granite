@@ -4,7 +4,8 @@
 //   1. the wide residual: stream_step (write, reads, their BF16 rounding); the glue: relu2, latent_sum, mtp_concat
 //   2. the DeltaProduct: gdp_conv, gdp_prep and gdp_scan (one call against row by row, bitwise),
 //      gdp_gate_norm
-//   3. the sparse MQA: kv_store (FP8, int8) and sdsa_attend over the stored rows; idx_prepare, idx_scores, idx_topk
+//   3. the sparse MQA: kv_store (FP8, int8) and sdsa_attend over the stored rows; idx_prepare, idx_scores, idx_topk, rows
+//      and keys that are not finite among the others
 //   4. the vision glue: v_qkv_rope, v_softmax_bf16, v_unfold2, v_swiglu
 //      the drafter's steps: draft_conv_in, draft_conv_out, draft_swiglu, draft_attn, draft_screen, draft_pick
 //   5. the MXFP8 and BF16 products against the host, and MXFP6 rows against int8 activations against the host's exact sums:
@@ -1179,6 +1180,67 @@ void test_topk_split() {
     }
 }
 
+// Rows whose head weights and keys whose scales are not finite: every score is held to +-1e37, a NaN to the least, each such
+// row still gets its top_k keys in order, and the rows and keys beside them keep their bits.
+void test_scores_not_finite() {
+    const int heads = 4, top_k = 2048;
+    const float nan = std::numeric_limits<float>::quiet_NaN(), inf = std::numeric_limits<float>::infinity();
+    for (const int n : {3000, 9000, 40000}) {   // in a block's registers, by its list, sifted
+        std::mt19937 gen(90);
+        std::vector<uint8_t> keys((size_t) n * kIdxRowBytes);
+        const auto scale_of = [&](std::vector<uint8_t>& k, int at, float s) { std::memcpy(k.data() + (size_t) at * kIdxRowBytes + kIdxDim, &s, 4); };
+        for (int k = 0; k < n; ++k) {
+            for (int i = 0; i < kIdxDim; ++i) keys[(size_t) k * kIdxRowBytes + i] = (uint8_t) (gen() % 0x60 | (gen() & 1) << 7);
+            scale_of(keys, k, 0.01f + (float) (gen() % 100) * 1e-3f);
+        }
+        auto bad = keys;
+        scale_of(bad, 7, nan);
+        scale_of(bad, 11, inf);
+        SdsaCache c, cb;
+        c.idx = dev(keys), cb.idx = dev(bad);
+        const int64_t ld = (n + 15) / 16 * 16;
+        for (const int rows : {1, 3, 8, 100}) {   // the window's kernels and the prompt's
+            std::vector<int32_t> pos((size_t) rows);
+            for (int r = 0; r < rows; ++r) pos[(size_t) r] = n - rows + r;
+            const auto qw = rnd((size_t) rows * heads, 0.1f, 1, 91);
+            auto qb = qw;
+            for (int r = 0; r < rows; ++r)
+                if (r % 5 != 1) qb[(size_t) r * heads + r % heads] = r % 5 == 0 ? nan : r % 5 == 2 ? inf : r % 5 == 3 ? -inf : 1e38f;
+            int32_t *d_pos = dev(pos), *d_sel = zeros<int32_t>((size_t) rows * top_k);
+            float *d_qf = dev(rnd((size_t) rows * heads * kIdxDim, -1, 1, 92)), *d_qw = dev(qw), *d_qb = dev(qb);
+            float *d_s = zeros<float>((size_t) rows * ld), *d_sb = zeros<float>((size_t) rows * ld);
+            void* scr = zeros<uint8_t>(idx_topk_scratch_bytes(rows, top_k, n));
+            idx_scores(d_qf, d_qw, d_pos, rows, heads, top_k, c, n, d_s, ld, nullptr);
+            idx_scores(d_qf, d_qb, d_pos, rows, heads, top_k, cb, n, d_sb, ld, nullptr);
+            idx_topk(d_sb, ld, d_pos, rows, top_k, n, d_sel, scr, nullptr);
+            const auto s = host(d_s, (size_t) rows * ld), sb = host(d_sb, (size_t) rows * ld);
+            const auto sel = host(d_sel, (size_t) rows * top_k);
+            bool held = true, same = true, right = true;
+            for (int r = 0; r < rows; ++r) {
+                const float *a = s.data() + (size_t) r * ld, *b = sb.data() + (size_t) r * ld;
+                std::vector<int> k((size_t) pos[(size_t) r] + 1);
+                std::iota(k.begin(), k.end(), 0);
+                for (const int i : k) {
+                    held = held && std::fabs(b[i]) <= 1e37f;
+                    if (r % 5 == 1 && i != 7 && i != 11) same = same && std::memcmp(a + i, b + i, 4) == 0;
+                }
+                held = held && b[7] == -1e37f && (r % 5 != 0 || b[20] == -1e37f);
+                std::stable_sort(k.begin(), k.end(), [&](int x, int y) { return b[x] > b[y]; });
+                k.resize(top_k);
+                std::sort(k.begin(), k.end());
+                right = right && std::equal(k.begin(), k.end(), sel.begin() + (size_t) r * top_k);
+            }
+            const std::string of = std::to_string(rows) + " rows of " + std::to_string(n) + " keys, some not finite: ";
+            expect(held, (of + "the scores are").c_str());
+            expect(same, (of + "the rows beside them keep their bits").c_str());
+            expect(right, (of + "every row has its top_k").c_str());
+            for (void* p : {(void*) d_pos, (void*) d_sel, (void*) d_qf, (void*) d_qw, (void*) d_qb, (void*) d_s, (void*) d_sb, scr}) cudaFree(p);
+        }
+        cudaFree(c.idx);
+        cudaFree(cb.idx);
+    }
+}
+
 // ---- 4. the vision glue ---------------------------------------------------------------------------------------------
 void test_vision() {
     const int gx = 6, gy = 4, rows = gx * gy, heads = 2, hd = 64;
@@ -2255,6 +2317,7 @@ int main(int argc, char** argv) {
         test_sdsa(KvFmt::Int8);
         test_small_codes();
         test_topk_split();
+        test_scores_not_finite();
         test_vision();
         test_draft();
         test_draft_attn();

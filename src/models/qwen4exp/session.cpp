@@ -111,7 +111,7 @@ struct Bufs {
     float* recv = nullptr;
     uint32_t* ll[2] = {};
     float* head_mixed = nullptr;
-    void *xq = nullptr, *sh_xq = nullptr;
+    void *xq = nullptr, *sh_xq = nullptr, *head_act = nullptr;
     void* hc_scr = nullptr;
     // GDN: what a commit replays (per layer), the window's own rows
     float *qkv = nullptr, *h = nullptr, *gate = nullptr, *beta = nullptr, *z = nullptr, *o = nullptr;
@@ -160,6 +160,7 @@ void lay(Bufs& b, Carve& c, const Geometry& g, const Dims& d, bool basin) {
     b.head_mixed = c.take<float>(R * N);
     b.xq = c.take<uint8_t>(bk::native_q8_1_bytes((int) std::max(V, (uint64_t) g.n_head * g.head_dim), kMaxRows));
     b.sh_xq = c.take<uint8_t>(bk::native_q8_1_bytes((int) N, kMaxRows));
+    b.head_act = c.take<uint8_t>(qk::w8a8_act_bytes((int) N, kMaxRows));
     b.hc_scr = c.take<uint8_t>(hc_read_scratch_bytes());
     b.qkv = c.take<float>(ng * R * C);
     b.h = c.take<float>(ng * R * C);
@@ -1263,7 +1264,7 @@ private:
         for (int c = n_ - 1; c >= 0; --c) {
             const Lane& k = lane_[c];
             core::OnDevice on(k.device);
-            qk::w8a8_quantize(k.b.head_mixed, k.b.xq, N, T, k.s);
+            qk::w8a8_quantize(k.b.head_mixed, k.b.head_act, N, T, k.s);
             const HeadDev& h = m_.head(c);
             const int first = m_.head_first(c);
             const int chunk = c > 0 && h.bits == 8 ? (T > 6 ? 32768 : 49152) : h.out;
@@ -1272,9 +1273,9 @@ private:
                 const int count = std::min(chunk, h.out - i);
                 float* y = k.b.logits + first + i;
                 if (h.bits == 4)
-                    qk::w4a8_head_part(h.plane, N, h.out, h.out, k.b.xq, T, y, g.n_vocab, k.s);
+                    qk::w4a8_head_part(h.plane, N, h.out, h.out, k.b.head_act, T, y, g.n_vocab, k.s);
                 else
-                    qk::w8a8_head_part(h.plane, N, h.out, i, count, k.b.xq, T, y, g.n_vocab, k.s);
+                    qk::w8a8_head_part(h.plane, N, h.out, i, count, k.b.head_act, T, y, g.n_vocab, k.s);
                 if (c == 0) continue;
                 if (chunk < h.out) fork(k);
                 if (cudaMemcpy2DAsync(lane_[0].b.logits + first + i, row, y, row, (size_t) count * sizeof(float), (size_t) T,

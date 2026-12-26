@@ -54,6 +54,7 @@ class Verify(unittest.TestCase):
         at = HEADER.size + ENTRY.size                                  # the second entry: a 64-byte name, then its offset
         for what, data in (("short", whole[:40]), ("no table", whole[:HEADER.size]),
                            ("sections", whole[:12] + (MAX_SECTIONS + 1).to_bytes(4, "little") + whole[16:]),
+                           ("the same name twice", whole[:at] + whole[at - ENTRY.size:at - ENTRY.size + 64] + whole[at + 64:]),
                            ("past the end", whole[:at + 64] + b"\xff" * 8 + whole[at + 72:]),
                            ("in the header", whole[:at + 64] + bytes(8) + whole[at + 72:])):
             with self.subTest(what=what):

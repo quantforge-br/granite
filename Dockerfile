@@ -25,6 +25,11 @@
 #            per model under ~/.cache/granite: its engine log and, when the
 #            conversation disk tier is on, that tier
 #   /models  the .granite model files
+#
+# The server runs as user 1000:1000. A named volume on /data belongs to that
+# user from the start; a folder of the host mounted there has to be writable by
+# it (chown -R 1000:1000 FOLDER), or the container runs as the folder's owner
+# (docker run --user UID:GID). /models only has to be readable.
 
 ARG CUDA_TAG=13.4.3
 
@@ -39,7 +44,7 @@ RUN apt-get update \
 WORKDIR /opt/granite
 COPY . /opt/granite/
 
-RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release \
+RUN cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DGRANITE_MODELS=all \
     && cmake --build build -j"$(nproc)" \
     && python3 -m venv .venv \
     && .venv/bin/pip install --no-cache-dir -r requirements.txt
@@ -78,5 +83,10 @@ ENV HOME=/data \
 # the image name follow the entrypoint, e.g. --api-key KEY. The served port is
 # server.port (8080) and the host mapping has to match it.
 EXPOSE 8080
+
+# Numeric, so that an orchestrator can tell it is not root. HOME is the server's
+# only writable folder.
+RUN install -d -o 1000 -g 1000 /data
+USER 1000:1000
 
 ENTRYPOINT ["granite", "serve", "--config", "/data/granite_config.json", "--host", "0.0.0.0"]

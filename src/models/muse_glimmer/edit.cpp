@@ -52,9 +52,9 @@ bool read_edit(const Pack& pack, const EditOptions& options, Edit& edit, std::st
         const bool vector = count == kEditWidth;
         if (!type || type->s != "F32" || !shape || !shape->is_array() ||
             shape->count != (vector ? 2u : 1u) || !offsets || !offsets->is_array() || offsets->count != 2 ||
-            (vector ? (shape->items[0].u != count || shape->items[1].u != 1) : shape->items[0].u != 1))
+            (vector ? (shape->items[0].u64() != count || shape->items[1].u64() != 1) : shape->items[0].u64() != 1))
             return false;
-        const size_t lo = offsets->items[0].u, hi = offsets->items[1].u;
+        const size_t lo = offsets->items[0].u64(), hi = offsets->items[1].u64();
         if (lo > hi || hi > payload_size || hi - lo != count * sizeof(float)) return false;
         std::memcpy(dst, payload + lo, hi - lo);
         for (size_t i = 0; i < count; ++i) if (!std::isfinite(dst[i])) return false;

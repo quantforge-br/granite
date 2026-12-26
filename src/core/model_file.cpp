@@ -317,6 +317,7 @@ bool ModelFile::open(const std::string& path, std::string& err) {
             err = path + ": section '" + s.name + "' lies outside the file or is misaligned";
             return false;
         }
+        if (find(s.name) != nullptr) { err = path + ": the section '" + s.name + "' is there twice"; return false; }
         sections_.push_back(std::move(s));
     }
     return true;

@@ -79,7 +79,7 @@ class Builder {
         const JsonValue* target = &root_;
         auto tokens = split(ref.substr(1), "/");
         for (size_t i = 1; i < tokens.size(); i++) {
-            const std::string& sel = tokens[i];
+            const std::string sel = pointer_key(tokens[i]);
             if (target->type == Type::Object && target->contains(sel)) {
                 target = target->get(sel);
             } else if (target->type == Type::Array) {
@@ -239,18 +239,18 @@ class Builder {
     SchemaPtr build_integer(const JsonValue& schema, const std::string& path) {
         auto node = std::make_unique<SchemaNode>();
         node->kind = SchemaNode::Integer;
+        // an exclusive bound beside the inclusive one: the tighter holds. Draft 4 states a boolean there, no bound of its own.
+        const auto exclusive = [&](const char* key) { return schema.contains(key) && schema.get(key)->type != Type::Bool; };
         // the ends of the range stay out of the arithmetic: past an end there is no bound to move
-        if (schema.contains("minimum")) {
-            node->minimum = get_bound(schema, "minimum", path, /* round_up */ true);
-        } else if (schema.contains("exclusiveMinimum")) {
+        if (schema.contains("minimum")) node->minimum = get_bound(schema, "minimum", path, /* round_up */ true);
+        if (exclusive("exclusiveMinimum")) {
             const int64_t v = get_bound(schema, "exclusiveMinimum", path, /* round_up */ false);
-            node->minimum = v == INT64_MIN || v == INT64_MAX ? v : v + 1;
+            node->minimum = std::max(node->minimum, v == INT64_MIN || v == INT64_MAX ? v : v + 1);
         }
-        if (schema.contains("maximum")) {
-            node->maximum = get_bound(schema, "maximum", path, /* round_up */ false);
-        } else if (schema.contains("exclusiveMaximum")) {
+        if (schema.contains("maximum")) node->maximum = get_bound(schema, "maximum", path, /* round_up */ false);
+        if (exclusive("exclusiveMaximum")) {
             const int64_t v = get_bound(schema, "exclusiveMaximum", path, /* round_up */ true);
-            node->maximum = v == INT64_MIN || v == INT64_MAX ? v : v - 1;
+            node->maximum = std::min(node->maximum, v == INT64_MIN || v == INT64_MAX ? v : v - 1);
         }
         node->maximum = std::max(node->maximum, -INT64_MAX);   // the converter negates it
         if (node->minimum > node->maximum) fail(path, "the minimum is above the maximum, no value is valid");

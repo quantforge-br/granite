@@ -23,7 +23,7 @@ KV_FORMATS = ("fp16", "int8", "q4_0", "k8v4", "fp8+fp4", "fp8")  # the cache for
 
 
 def is_num(v):
-    return isinstance(v, (int, float)) and not isinstance(v, bool)
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and abs(v) < float("inf")   # NaN is not either
 
 
 def is_pos(v):

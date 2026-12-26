@@ -115,6 +115,11 @@ void synthetic() {
     // a literal that starts in a plain span is text, and one that starts after the span inside it is read
     CHECK(t.encode("z<usr>", true, {{0, 1}}, ids, err));
     CHECK((ids == std::vector<int32_t>{'z', 262}));
+    // one that ends in a plain span is text too, and an empty span holds nothing back
+    CHECK(t.encode("x<|ctl|>y", true, {{6, 9}}, ids, err));
+    CHECK(std::find(ids.begin(), ids.end(), 261) == ids.end());
+    CHECK(t.encode("x<|ctl|>y", true, {{0, 1}, {4, 4}, {8, 9}}, ids, err));
+    CHECK((ids == std::vector<int32_t>{'x', 261, 'y'}));
     CHECK(t.encode("", true, {}, ids, err) && ids.empty());
     // the same piece twice: the memo returns the same ids
     CHECK(t.encode("abcabc abcabc", false, {}, ids, err));

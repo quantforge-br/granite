@@ -181,6 +181,15 @@ class Convert(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, "section 4 lies outside the file's data"):
             M.convert(bad, self.t / "bad.granite")
 
+    def test_a_section_named_twice_is_refused(self):
+        raw = bytearray(self.old.read_bytes())
+        first, second = model_file.HEADER.size, model_file.HEADER.size + model_file.ENTRY.size
+        raw[second:second + 64] = raw[first:first + 64]
+        bad = self.t / "bad.basalt"
+        bad.write_bytes(raw)
+        with self.assertRaisesRegex(SystemExit, "is there twice"):
+            M.convert(bad, self.t / "bad.granite")
+
     def test_the_cli_writes_the_pack(self):
         out = self.t / "cli.granite"
         r = self.run_script(self.old, out)

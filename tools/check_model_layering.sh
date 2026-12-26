@@ -24,9 +24,10 @@ if [[ -n "${hits}" ]]; then
 fi
 
 # 2. a model includes only itself (plus shared code)
-for dir in src/models/*/; do
+for dir in src/models/*/ include/granite/models/*/; do
   name=$(basename "${dir}")
-  hits=$(grep -rnE '#[[:space:]]*include[[:space:]]*"models/' "${dir}" | grep -vE "\"models/${name}/" || true)
+  hits=$(grep -rnE '#[[:space:]]*include[[:space:]]*"(granite/)?models/' "${dir}" \
+           | grep -vE "\"(granite/)?models/(${name}/|builtin\.hpp)" || true)
   if [[ -n "${hits}" ]]; then
     echo "model layering: model ${name} includes another model:" >&2
     echo "${hits}" >&2

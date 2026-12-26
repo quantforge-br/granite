@@ -28,9 +28,10 @@ class Turn:
         self.svc, self.holds, self.state, self.error, self.at = svc, holds, WAITING, None, time.time()
 
 
-def load_failure(name: str, e: Exception) -> Exception:
-    """The error a waiting request gets for a failed load: the kind the API maps to its status, naming the model."""
-    text = f"{name} did not load: {e}"
+def load_failure(name: str, e: Exception, before: str | None = None) -> Exception:
+    """The error a waiting request gets for a failed load: the kind the API maps to its status, naming the model.
+    `before`: the loaded model whose end failed, so that `name` was never started."""
+    text = f"{name} did not load: " + (f"{before} could not be ended: " if before else "") + str(e)
     if isinstance(e, EngineStartError):
         return EngineStartError(text, e.log)
     return (type(e) if isinstance(e, (GpuBusy, EngineStuck)) else EngineDied)(text)
@@ -211,6 +212,10 @@ class Router:
                              "phase": "unloading" if self.current else "loading", "since": time.time()}
                 old, waiting = self.current, len(self.queue)
             failure = self._swap(old, head, waiting)
+            if failure is not None:                     # a model still current is one whose end failed
+                stuck = self.current
+                error = load_failure(head.model, failure, stuck.model if stuck else None)
+                print(f"[server] error: {error}", flush=True)
             with self.cv:
                 if failure is None:
                     self.current = head
@@ -218,8 +223,9 @@ class Router:
                     self.errors.pop(id(head), None)
                     self._grant_batch(head)
                 else:
-                    self.errors[id(head)] = str(failure)
-                    self._fail_batch(head, load_failure(head.model, failure))
+                    if stuck is None:
+                        self.errors[id(head)] = str(failure)
+                    self._fail_batch(head, error)
                 self.swap = None
                 self.cv.notify_all()
 
@@ -238,7 +244,6 @@ class Router:
                     self.swap["phase"] = "loading"
             new.load()
         except Exception as e:  # noqa: BLE001 - any failure ends in the batch's error, and the server stays up for the others
-            print(f"[server] error: {new.model} did not load: {e}", flush=True)
             return e
         finally:
             new.loading = False

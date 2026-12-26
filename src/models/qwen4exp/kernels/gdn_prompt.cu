@@ -639,7 +639,10 @@ int sm_count(int dev) {
     static std::atomic<int> sms[64];
     int n = sms[dev].load(std::memory_order_relaxed);
     if (!n) {
-        cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev);
+        if (cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, dev) != cudaSuccess || n < 1) {
+            granite::log::error("granite", "gdn_recurrence_bf16: device %d does not say how many SMs it has", dev);
+            std::exit(1);
+        }
         sms[dev].store(n, std::memory_order_relaxed);
     }
     return n;

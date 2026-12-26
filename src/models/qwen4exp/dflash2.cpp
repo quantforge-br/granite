@@ -121,7 +121,7 @@ void lay(Dflash2Bufs& b, Carve& c, const Dflash2Meta& d, const Dims& m) {
     ws_need(m, pf, tk);
     b.ws_partial = c.take<float>(std::max<size_t>(pf, 1));
     b.ws_tickets = c.take<int32_t>(std::max<size_t>(tk, 1));
-    b.hq_key = c.take<uint8_t>(256);
+    b.head_act = c.take<uint8_t>(qk::w8a8_act_bytes((int) m.N, kDrafts));
     b.map = c.take<int32_t>((uint64_t) m.V);
     b.logits = c.take<float>((uint64_t) kDrafts * (uint64_t) m.V);
     b.lp = c.take<float>(bk::row_logprobs_scratch_floats(kDrafts, (int) m.V) + (uint64_t) kDrafts * bk::kLogprobStride);
@@ -402,9 +402,10 @@ void Dflash2Hook::note(int64_t pos0, int rows) {
     hi_ = pos0 + rows;
 }
 
+// The rows up to hi_ and a block after them took the cells of the positions a ring's length before them.
 void Dflash2Hook::rewind(int64_t pos) {
     if (hi_ <= pos) return;
-    lo_ = std::min(std::max(lo_, hi_ - cap_), pos);
+    lo_ = std::min(std::max(lo_, hi_ + kDfBlock - cap_), pos);
     hi_ = pos;
 }
 
@@ -473,18 +474,18 @@ void Dflash2Hook::stage(int k, cudaStream_t s) {
     // rows 1 .. 7: the target's head over every token, each row's likeliest; the selector's projection; one path
     const float* xd = b_.x + N;
     bk::rms_norm_rows(xd, w.norm, b_.xn, kDrafts, N, d.eps, s);
-    qk::w8a8_quantize(b_.xn, b_.hq_key, (int) N, kDrafts, s);
+    qk::w8a8_quantize(b_.xn, b_.head_act, (int) N, kDrafts, s);
     // Only proposals use a shortlist. Target verification scores every row of both shards.
     const int n0 = draft_range(w.head, 0).size();
     const int width = w.head.bits == 4 ? (int) m.V : n0 + (w.head.parts == 2 ? draft_range(w.head, 1).size() : 0);
     for (int p = 0; p < w.head.parts; ++p) {
         if (w.head.bits == 4) {
-            qk::w4a8_head_part(w.head.plane[p], (int) N, w.head.rows[p], w.head.rows[p], b_.hq_key, kDrafts,
+            qk::w4a8_head_part(w.head.plane[p], (int) N, w.head.rows[p], w.head.rows[p], b_.head_act, kDrafts,
                                 b_.logits + w.head.first[p], width, s);
         } else {
             const int start = p == 0 ? 0 : n0;
             qk::w8a8_head_rows(w.head.plane[p], (int) N, w.head.rows[p], b_.map + start, draft_range(w.head, p).size(),
-                                b_.hq_key, kDrafts, b_.logits + start, width, s);
+                                b_.head_act, kDrafts, b_.logits + start, width, s);
         }
     }
     float* lp_out = b_.lp + bk::row_logprobs_scratch_floats(kDrafts, (int) m.V);
@@ -532,7 +533,7 @@ model::Result Dflash2Hook::draft_begin(int32_t anchor, int64_t pos, int n, const
     pending_ = 0;
     if (!w_) return {model::Status::NotImplemented, "qwen4exp: the session has no drafter"};
     // the block reads the context before it: the rings must hold the position before the anchor's
-    if (n < 1 || pos < 1 || pos > hi_ || pos - 1 < lo_ || pos + kDfBlock > INT32_MAX) return {};
+    if (n < 1 || anchor < 0 || pos < 1 || pos > hi_ || pos - 1 < lo_ || pos + kDfBlock > INT32_MAX) return {};
     const Dflash2Meta& d = w_->meta;
     const cudaStream_t s = (cudaStream_t) stream;
     if (!mask_set_) {   // the mask's rows once, from the target's embedding (in place once the start has run)
@@ -547,8 +548,10 @@ model::Result Dflash2Hook::draft_begin(int32_t anchor, int64_t pos, int n, const
     meta_h_[1] = (int32_t) pos;
     for (int t = 0; t < kDfBlock; ++t) meta_h_[2 + 3 * t] = meta_h_[3 + 3 * t] = meta_h_[4 + 3 * t] = (int32_t) (pos + t);
     cudaMemcpyAsync(b_.meta, meta_h_, (2 + 3 * kDfBlock) * 4, cudaMemcpyHostToDevice, s);
-    // the stages captured as graphs; the attention between them runs directly: its window follows the position
-    const int64_t lo = std::max<int64_t>(0, pos - d.window + 1);
+    // the stages captured as graphs; the attention between them runs directly: its window follows the position, and
+    // stops at the first position the rings hold
+    const int64_t window = std::min<int64_t>(d.window, pos - lo_ + 1);
+    const int64_t lo = std::max<int64_t>(0, pos - window + 1);
     const int64_t cells = std::min(cap_, pos + kDfBlock - lo + 64);
     try {
         const DraftHead& h = w_->head;
@@ -562,7 +565,7 @@ model::Result Dflash2Hook::draft_begin(int32_t anchor, int64_t pos, int n, const
         for (int k = 0; k <= d.layers; ++k) {
             if (k > 0)
                 bk::gqa_window_attn(b_.qr, ring(k - 1, 0), ring(k - 1, 1), d.n_head, d.n_kv, d.head_dim, pos, kDfBlock, pos + kDfBlock,
-                                    d.window, cap_, b_.att_scr, cells, b_.attn, s, false, {}, true);
+                                    window, cap_, b_.att_scr, cells, b_.attn, s, false, {}, true);
             if (!graphs_ || !stage_graph(k, s)) {
                 graphs_ = false;
                 stage(k, s);

@@ -114,6 +114,13 @@ __global__ void q8_to_planes_kernel(const uint8_t* __restrict__ blocks, int64_t 
     *reinterpret_cast<uint2*>(dst + r * (K / 2) + g * 8) = make_uint2(w[0], w[1]);
     dst[scale_offset(rows, K) + scale_index(r, g, K)] = (uint8_t) sb;
 }
+
+void check_launch() {
+    const cudaError_t e = cudaGetLastError();
+    if (e == cudaSuccess) return;
+    granite::log::error("granite", "nvfp4 planes: %s", cudaGetErrorString(e));
+    std::exit(1);
+}
 }  // namespace
 
 void to_blocks(const void* planes, int64_t rows, int64_t K, void* blocks, void* stream) {
@@ -124,11 +131,7 @@ void to_blocks(const void* planes, int64_t rows, int64_t K, void* blocks, void* 
     const int64_t n = rows * (K / 64);
     to_blocks_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>((const uint8_t*) planes, rows, K,
                                                                                       (uint8_t*) blocks);
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        granite::log::error("granite", "nvfp4 planes: %s", cudaGetErrorString(e));
-        std::exit(1);
-    }
+    check_launch();
 }
 
 void from_blocks(const void* blocks, int64_t rows, int64_t K, void* planes, void* stream) {
@@ -139,11 +142,7 @@ void from_blocks(const void* blocks, int64_t rows, int64_t K, void* planes, void
     const int64_t n = rows * (K / 64);
     from_blocks_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, (cudaStream_t) stream>>>((const uint8_t*) blocks, rows, K,
                                                                                         (uint8_t*) planes);
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) {
-        granite::log::error("granite", "nvfp4 planes: %s", cudaGetErrorString(e));
-        std::exit(1);
-    }
+    check_launch();
 }
 
 void from_q8(const void* q8_blocks, int64_t rows, int64_t K, void* planes, float* scale, void* stream) {
@@ -158,6 +157,7 @@ void from_q8(const void* q8_blocks, int64_t rows, int64_t K, void* planes, float
     q8_gs_kernel<<<1, 1, 0, s>>>(amax);
     const int64_t n = rows * (K / 16);
     q8_to_planes_kernel<<<(unsigned) ((n + 255) / 256), 256, 0, s>>>((const uint8_t*) q8_blocks, rows, K, scale, (uint8_t*) planes);
+    check_launch();
 }
 
 }  // namespace granite::kernels::nvfp4p

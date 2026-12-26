@@ -468,6 +468,16 @@ static void test_boolean_schemas() {
           err.find("false") != std::string::npos);
 }
 
+// A $ref's segments are JSON Pointer keys (~1 a slash, ~0 a tilde), and a lone surrogate in a text is U+FFFD.
+static void test_pointers_and_surrogates() {
+    auto escaped = build(R"({"$ref":"#/$defs/a~1b~0c~01","$defs":{"a/b~c~1":{"type":"integer"}}})");
+    CHECK(escaped && ok(escaped, "7") && !ok(escaped, "\"x\""));
+    auto lone = build(R"({"const":"a\ud800b"})");
+    CHECK(lone && ok(lone, "\"a\xEF\xBF\xBD" "b\""));
+    auto pair = build(R"({"const":"\ud83d\ude00"})");
+    CHECK(pair && ok(pair, "\"\xF0\x9F\x98\x80\""));
+}
+
 // Limits no value meets are refused (an inverted repetition once grew rules without end), and bounds at the ends of the
 // range stay in it.
 static void test_limits() {
@@ -507,6 +517,13 @@ static void test_limits() {
         auto g = build(open);
         CHECK(g && ok(g, "-7") && ok(g, "7"));
     }
+    // an inclusive and an exclusive bound together: the tighter one holds, whichever it is
+    auto inner = build(R"({"type":"integer","minimum":0,"exclusiveMinimum":5,"maximum":20,"exclusiveMaximum":10})");
+    CHECK(inner && !ok(inner, "5") && ok(inner, "6") && ok(inner, "9") && !ok(inner, "10"));
+    auto outer = build(R"({"type":"integer","minimum":6,"exclusiveMinimum":0,"maximum":9,"exclusiveMaximum":30})");
+    CHECK(outer && !ok(outer, "5") && ok(outer, "6") && ok(outer, "9") && !ok(outer, "10"));
+    auto draft4 = build(R"({"type":"integer","minimum":6,"exclusiveMinimum":false})");
+    CHECK(draft4 && !ok(draft4, "5") && ok(draft4, "6"));
     auto large = build(R"({"const":1e999})");
     CHECK(large && ok(large, "1e999"));
 
@@ -619,6 +636,7 @@ int main() {
     test_control_escapes();
     test_multibyte_text_end();
     test_boolean_schemas();
+    test_pointers_and_surrogates();
     test_limits();
     if (g_fail) { std::printf("grammar_schema_test: %d failures\n", g_fail); return 1; }
     std::printf("grammar_schema_test: ok\n");

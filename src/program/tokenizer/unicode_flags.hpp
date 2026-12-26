@@ -14,8 +14,8 @@ enum CptFlag : uint16_t {
     kWhitespace = 0x0100,   // \s
 };
 
-inline // A stray or truncated byte stands for U+FFFD and consumes one byte.
-uint32_t decode_cp(const uint8_t* s, size_t n, size_t i, size_t& len) {
+// A stray or truncated byte, or one of a surrogate's, stands for U+FFFD and consumes one byte.
+inline uint32_t decode_cp(const uint8_t* s, size_t n, size_t i, size_t& len) {
     const uint8_t c = s[i];
     len = 1;
     if (c < 0x80) return c;
@@ -30,7 +30,7 @@ uint32_t decode_cp(const uint8_t* s, size_t n, size_t i, size_t& len) {
         if ((s[i + (size_t) k] & 0xC0) != 0x80) return 0xFFFD;
         v = (v << 6) | (s[i + (size_t) k] & 0x3F);
     }
-    if (v < lo || v > 0x10FFFF) return 0xFFFD;
+    if (v < lo || v > 0x10FFFF || (v >= 0xD800 && v < 0xE000)) return 0xFFFD;
     len = (size_t) extra + 1;
     return v;
 }

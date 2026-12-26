@@ -193,8 +193,11 @@ def input_messages(req: dict) -> list[dict]:
             name = item.get("name")
             if not isinstance(name, str) or not name:
                 raise ResponsesError("a function_call needs a name", param + ".name")
-            if item.get("namespace"):
-                name = f"{item['namespace']}.{name}"
+            namespace = item.get("namespace")
+            if namespace is not None and not isinstance(namespace, str):
+                raise ResponsesError("a namespace must be a string", param + ".namespace")
+            if namespace:
+                name = f"{namespace}.{name}"
             if kind == "function_call":
                 args = _arguments(item.get("arguments"), param + ".arguments")
             else:
@@ -284,6 +287,8 @@ def request_tools(req: dict):
         if kind in ("function", "custom"):
             add(tool, param)
         elif kind == "namespace":
+            if not isinstance(tool.get("name"), (str, type(None))):
+                raise ResponsesError("a namespace's name must be a string", param + ".name")
             members = tool.get("tools") or []
             if not isinstance(members, list):
                 raise ResponsesError("a namespace's tools must be an array", param + ".tools")

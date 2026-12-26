@@ -20,7 +20,7 @@ endif()
 # standalone test programs can all link it.
 add_library(platform STATIC
   ${GRANITE_CMAKE_ROOT}/src/platform/file.cpp ${GRANITE_CMAKE_ROOT}/src/platform/memory.cpp
-  ${GRANITE_CMAKE_ROOT}/src/platform/direct_file.cpp ${GRANITE_CMAKE_ROOT}/src/platform/process.cpp
+  ${GRANITE_CMAKE_ROOT}/src/platform/process.cpp
   ${GRANITE_CMAKE_ROOT}/src/platform/mapped_file.cpp ${GRANITE_CMAKE_ROOT}/src/platform/cpu.cpp
   ${GRANITE_CMAKE_ROOT}/src/platform/system.cpp ${GRANITE_CMAKE_ROOT}/src/platform/dynlib.cpp)
 target_include_directories(platform PUBLIC ${GRANITE_CMAKE_ROOT}/include)

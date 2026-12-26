@@ -70,7 +70,13 @@ bool ElasticArray::ensure(uint64_t bytes, uint64_t keep_free, std::string& err) 
         err = "out of device memory for the array";
         return false;
     }
-    cudaMemset(base_ + backed_, 0, n);
+    // the zeros are down before a stream of the caller's writes there
+    if (cudaMemset(base_ + backed_, 0, n) != cudaSuccess || cudaStreamSynchronize(nullptr) != cudaSuccess) {
+        (void) cudaGetLastError();
+        vmm::unmap(base_ + backed_, n, h);
+        err = "cannot clear the array's new memory";
+        return false;
+    }
     extents_.push_back({backed_, n, h});
     backed_ = want;
     return true;

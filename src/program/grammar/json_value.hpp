@@ -146,6 +146,17 @@ struct JsonValue {
     }
 };
 
+/// The key a segment of a JSON Pointer (RFC 6901) names: `~1` is a slash and `~0` a tilde.
+inline std::string pointer_key(const std::string& segment) {
+    std::string key;
+    for (size_t i = 0; i < segment.size(); ++i) {
+        const char next = segment[i] == '~' && i + 1 < segment.size() ? segment[i + 1] : '\0';
+        if (next == '0' || next == '1') ++i;
+        key += next == '0' ? '~' : next == '1' ? '/' : segment[i];
+    }
+    return key;
+}
+
 class JsonReader {
 public:
     static bool parse(const std::string& text, JsonValue& out, std::string& err) {
@@ -216,7 +227,7 @@ private:
                         if (lo >= 0xDC00 && lo < 0xE000) v = 0x10000 + ((v - 0xD800) << 10) + (lo - 0xDC00);
                         else p = save;
                     }
-                    utf8(o, v);
+                    utf8(o, v >= 0xD800 && v < 0xE000 ? 0xFFFD : v);   // a lone surrogate is no character
                     break;
                 }
                 default: return fail("bad escape");

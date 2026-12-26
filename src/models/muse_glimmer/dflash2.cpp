@@ -201,7 +201,7 @@ void Drafter::commit(int64_t pos0, int rows, cudaStream_t s) {
         const DraftLayer& L = w_.layers[(size_t) l];
         fq4_rows(L.kv, act_c_, rows, kvc_, 0, s);
         bk::attn_qk_prepare(nullptr, kvc_, kvc_ + KV_, nullptr, L.k_norm, d_.eps, rope, pos_, rows, 0, d_.n_kv, nullptr,
-                            ring(l, 0), ring(l, 1), pos0, s, kHeadDim, false, cap_, nullptr, {}, {}, 2 * (int64_t) KV_);
+                            ring(l, 0), ring(l, 1), pos0, s, kHeadDim, false, cap_, nullptr, {}, 2 * (int64_t) KV_);
     }
 }
 
@@ -269,7 +269,7 @@ void Drafter::stage(int k, int piece, cudaStream_t s) {
         wide_rows(u_, E_, B, E_, act_e_, s);
         fq4_rows(L.qkv, act_e_, B, qkv_, 0, s);
         bk::attn_qk_prepare(qkv_, qkv_ + Q_, qkv_ + Q_ + KV_, L.q_norm, L.k_norm, d_.eps, rope_of(d_), meta_ + 2, B, d_.n_head,
-                            d_.n_kv, qr_, ring(k, 0), ring(k, 1), 0, s, kHeadDim, false, cap_, meta_ + 1, {}, {},
+                            d_.n_kv, qr_, ring(k, 0), ring(k, 1), 0, s, kHeadDim, false, cap_, meta_ + 1, {},
                             (int64_t) Q_ + 2 * KV_);
         return;
     }

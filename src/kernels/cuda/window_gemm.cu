@@ -215,10 +215,10 @@ void gemm(const Call& c, const void* act, int T, const Workspace& ws, void* stre
         refuse("matrices", c);
     if (c.act_out && c.epi != Epilogue::SwiGLU) refuse("bf16 rows out of a product other than SwiGLU", c);
     const Plan p = plan_for(c);
-    if (c.K % p.k->ch != 0) refuse("K is not a multiple of the chunk", c);
+    if (c.K <= 0 || c.K % p.k->ch != 0) refuse("K is not a multiple of the chunk", c);
     for (int i = 0; i < c.n; ++i) {
         if (((uintptr_t) c.m[i].w & 15) != 0) refuse("unaligned matrix", c);
-        if (c.m[i].rows % 128 != 0) refuse("rows not a multiple of 128", c);
+        if (c.m[i].rows <= 0 || c.m[i].rows % 128 != 0) refuse("rows not a multiple of 128", c);
     }
     const int64_t pr = part_rows(c);
     if (p.ks > 1 && ((size_t) p.ks * kRows * pr > ws.partial_floats || (size_t) p.tiles > ws.tickets_n))

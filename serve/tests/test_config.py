@@ -393,7 +393,8 @@ class SamplingOptions(unittest.TestCase):
         for flag, bad in (("--temperature", "-1"), ("--temperature", "hot"), ("--temperature", "nan"),
                           ("--top-p", "0"), ("--top-p", "1.5"), ("--min-p", "2"), ("--top-k", "-2"),
                           ("--top-k", "2.5"), ("--presence-penalty", "inf"), ("--repetition-penalty", "0"),
-                          ("--penalty-last-n", "-1"), ("--penalty-last-n", "4097"), ("--seed", "1.5")):
+                          ("--penalty-last-n", "-1"), ("--penalty-last-n", "4097"), ("--seed", "1.5"),
+                          ("--temperature", "1" + "0" * 400)):
             with self.assertRaises(SystemExit, msg=(flag, bad)):
                 parse([flag, bad])
         with self.assertRaises(SystemExit):
@@ -403,6 +404,8 @@ class SamplingOptions(unittest.TestCase):
         a = parse(["--top-k", "0", "--seed", "0", "--presence-penalty", "-0.5", "--penalty-last-n", "4096"])[0]
         self.assertEqual(a.sampling_launch, {"top_k": 0, "seed": 0, "presence_penalty": -0.5, "penalty_last_n": 4096})
         self.assertEqual(parse(["--top-k", "1000"])[0].sampling_launch, {"top_k": 1000})
+        for seed in (2 ** 53 + 1, 2 ** 64 - 1, -2 ** 63):      # every bit of a 64-bit seed
+            self.assertEqual(parse([f"--seed={seed}"])[0].sampling_launch, {"seed": seed})
 
     def test_the_model_file_check_is_the_same(self):
         with self.assertRaisesRegex(SystemExit, "sampling.top_k=-5"):

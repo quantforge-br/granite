@@ -185,8 +185,7 @@ Flow Request::restore() {
                               "admission; need %llu MiB)", (long long) on_disk.tokens,
                               (unsigned long long) (need >> 20));
         } else if (!runtime_.disk.load(on_disk, image, de)) {
-            granite::log::warn("granite serve", "conversation cache: reading from disk failed (%s); the file is "
-                              "dropped", de.c_str());
+            granite::log::warn("granite serve", "conversation cache: reading from disk failed (%s)", de.c_str());
         } else {
             const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
             granite::log::info("granite serve", "conversation cache: read %lld tokens from disk in %.1f ms "

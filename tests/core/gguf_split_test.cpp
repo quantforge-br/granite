@@ -103,10 +103,10 @@ int real_model(const std::string& any) {
             size_t s = 0;
             const granite::TensorInfo* t = m.find(name, &s);
             if (!t) { std::printf("  %-30s absent\n", name); continue; }
-            const bool ok = m.in_bounds(*t, s);
+            const bool ok = granite::tensor_payload_bytes(*t) != 0;
             bad += !ok;
             std::printf("  %-30s shard %zu, %s, %llu B, %s\n", name, s + 1, t->type_name(),
-                        (unsigned long long) granite::tensor_payload_bytes(*t), ok ? "in bounds" : "OUT OF BOUNDS");
+                        (unsigned long long) granite::tensor_payload_bytes(*t), ok ? "ok" : "NO SIZE");
         }
         return bad ? 1 : 0;
     } catch (const std::exception& e) {
@@ -140,7 +140,7 @@ int main(int argc, char** argv) {
             const granite::TensorInfo* down = m.find("blk.11.ffn_down_exps.weight", &s_down);
             check(m.size() == 4 && m.meta().get("general.architecture") && m.meta().tensors().empty(),
                   "shard 1: the metadata, no tensor");
-            check(out && s_out == 1 && m.in_bounds(*out, s_out), "output.weight found in shard 2, in bounds");
+            check(out && s_out == 1, "output.weight found in shard 2");
             check(gate && up && down && s_gate == 2 && s_up == 2 && s_down == 1,
                   "layer 11 per role: gate/up in shard 3, down in shard 2");
             check(m.find("blk.99.ffn_gate_exps.weight") == nullptr, "an absent tensor is nullptr");
@@ -208,16 +208,9 @@ int main(int argc, char** argv) {
         const auto paths = write_model(d.path, [](int i, auto&, auto&, uint64_t& cut) {
             if (i == 2) cut = 100;                          // the last tensor of shard 3 is cut short
         });
-        bool truncated = false, first_ok = false;
-        try {
-            const granite::GgufModel m(paths);
-            size_t s = 0;
-            const granite::TensorInfo* q = m.find("blk.12.attn_q.weight", &s);
-            const granite::TensorInfo* g = m.find("blk.11.ffn_gate_exps.weight");
-            truncated = q && !m.in_bounds(*q, s);
-            first_ok = g && m.in_bounds(*g, 2);
-        } catch (...) {}
-        check(truncated && first_ok, "a truncated shard: its last tensor is out of bounds, the others are not");
+        const std::string err = error_of(paths);
+        check(err.find("blk.12.attn_q.weight") != std::string::npos && err.find("past the end") != std::string::npos,
+              "a truncated shard is refused by the tensor it cuts short");
     }
     std::printf(g_fail ? "gguf_split_test: %d FAILED\n" : "gguf_split_test: all passed\n", g_fail);
     return g_fail ? 1 : 0;

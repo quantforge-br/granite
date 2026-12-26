@@ -33,14 +33,28 @@ std::vector<uint64_t> u64s(const Json* j) {
     return v;
 }
 
-bool read_i8(const Json& t, uint64_t base, I8Matrix& m) {
-    const Json *off = t.get("offset"), *in = t.get("in"), *out = t.get("out"), *sc = t.get("scales_offset");
-    if (!off || !in || !out || !sc) return false;
-    m.codes = base + off->u64();
-    m.scales = base + sc->u64();
-    m.in = (int) in->u64();
-    m.out = (int) out->u64();
-    return m.in > 0 && m.out > 0;
+// Whether [at, at + bytes) lies within `size` bytes.
+bool within(uint64_t at, uint64_t bytes, uint64_t size) { return at <= size && bytes <= size - at; }
+
+// An integer setting in int's range, or false.
+bool int_of(const Json& m, const char* k, int& out) {
+    const Json* v = m.get(k);
+    if (v == nullptr || v->type != Json::Type::Int || v->neg || v->u > (uint64_t) INT32_MAX) return false;
+    out = (int) v->u;
+    return true;
+}
+
+bool read_i8(const Json& t, const core::ModelFile::Section& sec, I8Matrix& m) {
+    const Json *off = t.get("offset"), *sc = t.get("scales_offset");
+    if (!off || !sc || !int_of(t, "in", m.in) || !int_of(t, "out", m.out) || m.in < 1 || m.out < 1) return false;
+    // the codes, then the scales
+    const uint64_t code_bytes = (uint64_t) m.in * (uint64_t) m.out;
+    if (!within(off->u64(), code_bytes, sec.bytes) || !within(sc->u64(), (uint64_t) m.out * 4, sec.bytes) ||
+        sc->u64() < off->u64() + code_bytes)
+        return false;
+    m.codes = sec.offset + off->u64();
+    m.scales = sec.offset + sc->u64();
+    return true;
 }
 
 bool read_gguf_tensor(const core::ModelFile& f, const Json& tensors, const char* name, GgufTensor& t, std::string& err) {
@@ -55,19 +69,11 @@ bool read_gguf_tensor(const core::ModelFile& f, const Json& tensors, const char*
         for (const Json& d : sh->items) t.shape.push_back(d.u64());
     t.bytes = j->get("bytes") ? j->get("bytes")->u64() : 0;
     const uint64_t at = j->get("offset")->u64();
-    if (at > sec->bytes || t.bytes > sec->bytes - at) {
+    if (!within(at, t.bytes, sec->bytes)) {
         err = std::string(name) + " runs past the gguf section";
         return false;
     }
     t.offset = sec->offset + at;
-    return true;
-}
-
-// An integer setting in int's range, or false.
-bool int_of(const Json& m, const char* k, int& out) {
-    const Json* v = m.get(k);
-    if (v == nullptr || v->type != Json::Type::Int || v->neg || v->u > (uint64_t) INT32_MAX) return false;
-    out = (int) v->u;
     return true;
 }
 
@@ -104,7 +110,7 @@ bool read_dflash2(const core::ModelFile& f, const Geometry& g, Dflash2Meta& d, s
         x.type = type == "BF16" ? 30 : type == "Q8_0" ? kTypeQ8_0 : type == "F32" ? 0 : -1;
         if (sh != nullptr)
             for (const Json& v : sh->items) x.shape.push_back(v.u64());
-        if (x.type < 0 || off == nullptr || by == nullptr || off->u64() + by->u64() > sec->bytes) {
+        if (x.type < 0 || off == nullptr || by == nullptr || !within(off->u64(), by->u64(), sec->bytes)) {
             err = "dflash2 tensor " + name + " has no type the engine reads or runs past its section";
             return false;
         }
@@ -135,7 +141,7 @@ bool read_residual_edit(const core::ModelFile& f, const Geometry& g, std::vector
         const Json *scale = x.get("scale"), *off = x.get("offset");
         if (!int_of(x, "layer", e.layer) || e.layer >= g.n_layers || (!out.empty() && e.layer <= out.back().layer) ||
             scale == nullptr || !scale->is_number() || !std::isfinite(scale->num()) || off == nullptr ||
-            off->type != Json::Type::Int || off->u64() % 16 != 0 || off->u64() + bytes > sec->bytes) {
+            off->type != Json::Type::Int || off->u64() % 16 != 0 || !within(off->u64(), bytes, sec->bytes)) {
             err = "meta.residual_edit has an entry that is not a layer in order, a scale and a basis in its section";
             return false;
         }
@@ -344,7 +350,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     }
     for (const auto& [name, t] : di->get("tensors")->members) {
         I8Matrix x;
-        if (!read_i8(t, dsec->offset, x) || x.scales + (uint64_t) x.out * 4 > dsec->offset + dsec->bytes) {
+        if (!read_i8(t, *dsec, x)) {
             err = path + ": dense_i8 " + name + " is malformed";
             return false;
         }
@@ -359,15 +365,14 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     }
     p.head.bits = hname[6] == '4' ? 4 : 8;
     p.head.codes = hsec->offset;
-    p.head.scales = hsec->offset + (hi->get("scales_offset") ? hi->get("scales_offset")->u64() : 0);
-    p.head.in = hi->get("in") ? (int) hi->get("in")->u64() : 0;
-    p.head.out = hi->get("out") ? (int) hi->get("out")->u64() : 0;
-    const uint64_t code_bytes = (uint64_t) p.head.in * p.head.out / (p.head.bits == 4 ? 2 : 1);
-    if (p.head.in != p.geo.n_embd || p.head.out != (int) kVocab || p.head.scales < p.head.codes + code_bytes ||
-        p.head.scales + p.head.scale_bytes() > hsec->offset + hsec->bytes) {
+    const uint64_t scales = hi->get("scales_offset") ? hi->get("scales_offset")->u64() : 0;
+    const uint64_t code_bytes = (uint64_t) p.geo.n_embd * kVocab / (p.head.bits == 4 ? 2 : 1);
+    if (!int_of(*hi, "in", p.head.in) || !int_of(*hi, "out", p.head.out) || p.head.in != p.geo.n_embd ||
+        p.head.out != (int) kVocab || scales < code_bytes || !within(scales, p.head.scale_bytes(), hsec->bytes)) {
         err = path + ": " + hname + " is not [" + std::to_string(kVocab) + "][" + std::to_string(p.geo.n_embd) + "]";
         return false;
     }
+    p.head.scales = hsec->offset + scales;
     p.geo.n_vocab = p.head.out;
 
     // the hyper-connection matrices
@@ -382,22 +387,26 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         !read_gguf_tensor(p.file, *tensors, "per_layer_token_embd.weight", p.ple_table, err))
         return false;
     if (p.token_embd.type != kTypeQ8_0 || p.token_embd.shape.size() != 2 || p.token_embd.shape[0] != (uint64_t) p.geo.n_embd ||
-        p.token_embd.shape[1] != (uint64_t) kVocab) {
+        p.token_embd.shape[1] != (uint64_t) kVocab || p.token_embd.bytes != (uint64_t) kVocab * (uint64_t) p.geo.n_embd / 32 * 34) {
         err = path + ": token_embd.weight is not Q8_0 [" + std::to_string(kVocab) + "][" + std::to_string(p.geo.n_embd) + "]";
+        return false;
+    }
+    if (p.ple_table.shape.size() != 2 || p.ple_table.shape[1] > (uint64_t) UINT32_MAX + 1) {
+        err = path + ": per_layer_token_embd.weight is not a table of rows";
         return false;
     }
     uint64_t ple_rows = 0;
     for (size_t h = 0; h < p.geo.ple_head_rows.size(); ++h) {
-        if (p.geo.ple_head_offsets[h] != ple_rows) {
-            err = path + ": the n-gram table's heads are not one after another";
+        if (p.geo.ple_head_offsets[h] != ple_rows || p.geo.ple_head_rows[h] == 0 ||
+            p.geo.ple_head_rows[h] > p.ple_table.shape[1] - ple_rows) {
+            err = path + ": the n-gram table's heads are not runs of its rows, one after another";
             return false;
         }
         ple_rows += p.geo.ple_head_rows[h];
     }
     const uint64_t block_bytes = p.ple_table.type == kTypeQ8_0 ? 34 : 18;
     if ((p.ple_table.type != kTypeIq4Nl && p.ple_table.type != kTypeQ8_0) ||
-        p.ple_table.shape.size() != 2 || p.ple_table.shape[0] != (uint64_t) p.geo.ple_dim ||
-        p.ple_table.shape[1] < ple_rows || p.ple_table.bytes != p.ple_table.shape[1] * (uint64_t) p.geo.ple_dim / 32 * block_bytes) {
+        p.ple_table.shape[0] != (uint64_t) p.geo.ple_dim || p.ple_table.bytes != p.ple_table.shape[1] * (uint64_t) p.geo.ple_dim / 32 * block_bytes) {
         err = path + ": per_layer_token_embd.weight is not IQ4_NL or Q8_0 [" + std::to_string(ple_rows) + "][" + std::to_string(p.geo.ple_dim) + "]";
         return false;
     }
