@@ -152,6 +152,7 @@ private:
     struct Utf8 {
         uint32_t value = 0;
         int n_remain = 0;
+        bool take(unsigned char b);
     };
     bool feed(const std::string_view& bytes, std::vector<uint32_t>& stacks, Utf8& u) const;
     bool advance(std::vector<uint32_t>& stacks, Utf8& u, std::string_view bytes, int32_t token_id) const;

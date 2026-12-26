@@ -29,6 +29,7 @@ using Rule = std::vector<Element>;
 bool left_recursive(const std::vector<Rule>& rules, size_t idx, std::vector<bool>& visited,
                     std::vector<bool>& in_progress, std::vector<bool>& may_be_empty) {
     if (in_progress[idx]) return true;
+    if (visited[idx]) return false;
     in_progress[idx] = true;
     const Rule& rule = rules[idx];
     bool at_start = true;
@@ -72,7 +73,7 @@ void check_rules(const std::vector<Rule>& rules, const std::function<std::string
     }
     std::vector<bool> visited(rules.size()), in_progress(rules.size()), may_be_empty(rules.size());
     for (size_t i = 0; i < rules.size(); ++i) {
-        if (!visited[i] && left_recursive(rules, i, visited, in_progress, may_be_empty))
+        if (left_recursive(rules, i, visited, in_progress, may_be_empty))
             throw std::runtime_error("left recursion in rule '" + name_of((uint32_t) i) + "'");
     }
 }
@@ -539,29 +540,33 @@ struct GrammarState::Arena {
         return found == positive;
     }
 
+    // Whether f(lo, hi) is true for one of the ranges of the class at `p`.
+    template <class F>
+    static bool any_range(const Element* p, F&& f) {
+        do {
+            const bool range = p[1].type == ElemType::CharRngUpper;
+            if (p->type == ElemType::CharAny ? f(0u, UINT32_MAX) : f(p->value, range ? p[1].value : p->value)) return true;
+            p += range ? 2 : 1;
+        } while (p->type == ElemType::CharAlt);
+        return false;
+    }
+
     // Whether some completion of a partial UTF-8 sequence could match the class at element `e`.
     bool match_partial(uint32_t e, uint32_t value, int n_remain) const {
         const Element* p = &g->elements()[e];
-        bool positive = p->type == ElemType::Char || p->type == ElemType::CharAny;
-        if (n_remain < 0 || (n_remain == 1 && value < 2)) return false;
         uint32_t low = value << (n_remain * 6);
-        uint32_t high = low | ((1u << (n_remain * 6)) - 1);
-        if (low == 0) {
-            if (n_remain == 2) low = 1u << 11;
-            else if (n_remain == 3) low = 1u << 16;
-        }
-        do {
-            if (p[1].type == ElemType::CharRngUpper) {
-                if (p->value <= high && low <= p[1].value) return positive;
-                p += 2;
-            } else if (p->type == ElemType::CharAny) {
-                return true;
-            } else {
-                if (low <= p->value && p->value <= high) return positive;
-                p += 1;
-            }
-        } while (p->type == ElemType::CharAlt);
-        return !positive;
+        uint32_t high = std::min<uint32_t>(low | ((1u << (n_remain * 6)) - 1), 0x10FFFF);
+        if (low == 0) low = n_remain == 2 ? 0x800 : 0x10000;   // no overlong form
+        if (n_remain == 2 && low == 0xD000) high = 0xD7FF;     // no surrogate
+        if (p->type != ElemType::CharNot)
+            return any_range(p, [&](uint32_t lo, uint32_t hi) { return lo <= high && low <= hi; });
+        // a negated class takes one of them unless its ranges cover them all
+        while (low <= high && any_range(p, [&](uint32_t lo, uint32_t hi) {
+            if (low < lo || low > hi) return false;
+            low = std::min(hi, high) + 1;
+            return true;
+        })) {}
+        return low <= high;
     }
 
     // The stacks after `s` consumes `cp`; empty when it does not match.
@@ -705,37 +710,35 @@ bool GrammarState::accepting() const {
     return utf8_.n_remain == 0 && !stacks_.empty() && stacks_.front() == 0;
 }
 
+// The next byte of a sequence: false where no valid UTF-8 has it. The code point is whole when none remains.
+bool GrammarState::Utf8::take(unsigned char b) {
+    if (n_remain == 0) {
+        if (b < 0x80) *this = {b, 0};
+        else if (b >= 0xC2 && b <= 0xDF) *this = {(uint32_t) (b & 0x1F), 1};
+        else if (b >= 0xE0 && b <= 0xEF) *this = {(uint32_t) (b & 0x0F), 2};
+        else if (b >= 0xF0 && b <= 0xF4) *this = {(uint32_t) (b & 0x07), 3};
+        else return false;
+        return true;
+    }
+    if ((b & 0xC0) != 0x80) return false;
+    value = (value << 6) | (b & 0x3F);
+    --n_remain;
+    // the second byte tells an overlong form, a surrogate and a value past the last code point
+    if (n_remain == 2) return value >= 0x10 && value < 0x110;
+    if (n_remain == 1) return value >= 0x20 && (value < 0x360 || value > 0x37F);
+    return true;
+}
+
 // Feeds bytes through the stacks. False on a byte that no stack accepts.
 bool GrammarState::feed(const std::string_view& bytes, std::vector<uint32_t>& stacks, Utf8& u) const {
     Arena& a = *arena_;
     std::vector<uint32_t> tmp;
     for (unsigned char b : bytes) {
-        uint32_t cp;
-        if (u.n_remain == 0) {
-            if (b < 0x80) {
-                cp = b;
-            } else if (b >= 0xC2 && b <= 0xDF) {
-                u = {(uint32_t) (b & 0x1F), 1};
-                continue;
-            } else if (b >= 0xE0 && b <= 0xEF) {
-                u = {(uint32_t) (b & 0x0F), 2};
-                continue;
-            } else if (b >= 0xF0 && b <= 0xF4) {
-                u = {(uint32_t) (b & 0x07), 3};
-                continue;
-            } else {
-                return false;
-            }
-        } else {
-            if ((b & 0xC0) != 0x80) return false;
-            u.value = (u.value << 6) | (b & 0x3F);
-            if (--u.n_remain > 0) continue;
-            cp = u.value;
-            if (cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) return false;
-        }
+        if (!u.take(b)) return false;
+        if (u.n_remain > 0) continue;
         tmp.clear();
         for (uint32_t s : stacks) {
-            const std::vector<uint32_t>& r = a.step(s, cp);
+            const std::vector<uint32_t>& r = a.step(s, u.value);
             tmp.insert(tmp.end(), r.begin(), r.end());
         }
         std::sort(tmp.begin(), tmp.end());
@@ -773,6 +776,8 @@ bool GrammarState::advance(std::vector<uint32_t>& stacks, Utf8& u, std::string_v
     if (!text.empty() && is_text && feed(bytes, text, nu)) {
         out.insert(out.end(), text.begin(), text.end());
         u = nu;
+    } else {
+        u = {};
     }
     std::sort(out.begin(), out.end());
     out.erase(std::unique(out.begin(), out.end()), out.end());
@@ -885,31 +890,15 @@ void GrammarState::walk(const Vocab& v, uint32_t node, const std::vector<uint32_
     for (uint32_t c = v.nodes_[node].first_child; c != 0; c = v.nodes_[c].next_sibling) {
         unsigned char b = v.nodes_[c].byte;
         Utf8 nu = u;
+        if (!nu.take(b)) continue;
         const std::vector<uint32_t>* next = &stacks;
-        uint32_t cp = 0;
-        bool complete = false;
         if (nu.n_remain == 0) {
-            if (b < 0x80) { cp = b; complete = true; }
-            else if (b >= 0xC2 && b <= 0xDF) nu = {(uint32_t) (b & 0x1F), 1};
-            else if (b >= 0xE0 && b <= 0xEF) nu = {(uint32_t) (b & 0x0F), 2};
-            else if (b >= 0xF0 && b <= 0xF4) nu = {(uint32_t) (b & 0x07), 3};
-            else continue;
-        } else {
-            if ((b & 0xC0) != 0x80) continue;
-            nu.value = (nu.value << 6) | (b & 0x3F);
-            if (--nu.n_remain == 0) {
-                cp = nu.value;
-                if (cp > 0x10FFFF || (cp >= 0xD800 && cp <= 0xDFFF)) continue;
-                complete = true;
-            }
-        }
-        if (complete) {
             if (stacks.size() == 1) {
-                next = &a.step(stacks[0], cp);
+                next = &a.step(stacks[0], nu.value);
             } else {
                 tmp.clear();
                 for (uint32_t s : stacks) {
-                    const std::vector<uint32_t>& r = a.step(s, cp);
+                    const std::vector<uint32_t>& r = a.step(s, nu.value);
                     tmp.insert(tmp.end(), r.begin(), r.end());
                 }
                 std::sort(tmp.begin(), tmp.end());

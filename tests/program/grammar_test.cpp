@@ -63,6 +63,15 @@ static void test_parse() {
     CHECK(Grammar::parse("# comment\nroot ::= \"a\" # tail\n", err));
 }
 
+// Rules that refer to the next one twice: each is read once.
+static void test_shared_rules() {
+    std::string text = "root ::= r0\n";
+    for (int i = 0; i < 200; ++i) text += "r" + std::to_string(i) + " ::= r" + std::to_string(i + 1) + " | r" + std::to_string(i + 1) + "\n";
+    CHECK(full(parse(text + "r200 ::= \"a\"\n"), "a"));
+    std::string err;
+    CHECK(!Grammar::parse(text + "r200 ::= r0 \"a\" | \"b\"\n", err) && err.find("left recursion") != std::string::npos);
+}
+
 static void test_basic() {
     auto g = parse("root ::= \"ab\" [0-9]+ (\"x\" | \"yz\")? \"!\"");
     CHECK(g);
@@ -120,6 +129,19 @@ static void test_utf8_tokens() {
     auto latin = parse("root ::= [\\u00e0-\\u00ff]+");
     GrammarState l(latin);
     CHECK(l.allows("\xC3") && !l.allows("\xE4"));
+    // a negated class takes a lead byte unless it excludes everything the byte can start
+    GrammarState one(parse("root ::= [^\\u00e9]+"));
+    CHECK(one.allows("\xC3") && one.allows("\xC3\xA7") && !one.allows("\xC3\xA9"));
+    CHECK(one.accept("\xC3") && one.allows("\xA7") && !one.allows("\xA9"));
+    GrammarState all(parse("root ::= [^\\u00e0-\\u00ff\\u00c0-\\u00df]+"));
+    CHECK(!all.allows("\xC3") && all.allows("\xC2") && all.allows("\xC4"));
+    GrammarState below(parse("root ::= [^\\ud000-\\ud7ff]+"));   // what is left of the lead byte is the surrogates
+    CHECK(!below.allows("\xED") && below.allows("\xEE"));
+    // no overlong form, whole or cut, and nothing past the last code point
+    GrammarState any(parse("root ::= [^\"]+"));
+    CHECK(!any.allows("\xE0\x81\x81") && !any.allows("\xE0\x81") && any.allows("\xE0\xA0\x80"));
+    CHECK(!any.allows("\xF0\x80\x81\x81") && !any.allows("\xF0\x8F") && any.allows("\xF0\x90\x80\x80"));
+    CHECK(any.allows("\xF4\x8F\xBF\xBF") && !any.allows("\xF4\x90"));
 }
 
 static void test_clone_rewind() {
@@ -267,6 +289,9 @@ static void test_token_refs() {
     // a token that is not the named id does not take a reference's place, whatever its text says
     GrammarState t(g);
     CHECK(!t.accept("<[300]>", 5) && !t.accept("a", 5));
+    // a token by id, then text, beside a text whose character the token's bytes begin: only the reference goes on
+    GrammarState pair(parse("root ::= !<[301]> !<[301]> \"a\" | \"\xC3\xA9\""));
+    CHECK(pair.accept("\xC3", 0xC3) && pair.accept("z", 'z') && pair.accept("a") && pair.accepting());
     // <name> needs a resolver
     std::string err;
     CHECK(!Grammar::parse("root ::= <think> \"a\"", err) && !err.empty());
@@ -467,6 +492,7 @@ static void bench() {
 int main() {
     set_test_tool_form();
     test_parse();
+    test_shared_rules();
     test_basic();
     test_json();
     test_utf8_tokens();
