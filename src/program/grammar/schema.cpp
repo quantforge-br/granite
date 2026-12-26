@@ -56,7 +56,7 @@ const JsonValue* deref(const JsonValue* root, const JsonValue* s) {
         size_t pos = 2;
         while (cur && pos <= r->s.size()) {
             size_t e = r->s.find('/', pos);
-            std::string part = r->s.substr(pos, e == std::string::npos ? std::string::npos : e - pos);
+            const std::string part = pointer_key(r->s.substr(pos, e == std::string::npos ? std::string::npos : e - pos));
             cur = cur->is(Type::Object) ? cur->get(part) : cur->item(part);
             if (e == std::string::npos) break;
             pos = e + 1;
