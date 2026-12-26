@@ -52,6 +52,7 @@ jobs:
           -DWERROR=ON
           -DBUILD_TESTING=OFF
           -DCMAKE_CUDA_ARCHITECTURES=86
+          -DGRANITE_MODELS=all
           -DCMAKE_C_COMPILER_LAUNCHER=ccache
           -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
           -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
