@@ -207,7 +207,7 @@ The server uses the release's chat template. A reply is a list of messages, each
 | --- | --- |
 | `to=self` | reasoning |
 | `to=user`, `to=commentary` | text |
-| any other name | a tool call |
+| any other name, or one of these that the request names a tool by | a tool call |
 
 A call is an `<atem:function_calls>` block with one `<atem:invoke name="...">` and an `<atem:parameter>` per argument.
 The tool grammar starts only where the block opens a message, right after its header: the same tag quoted inside the

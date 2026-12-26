@@ -215,6 +215,17 @@ class Parse(unittest.TestCase):
         for header, kind in ((USER, "content"), (COMMENTARY, "content"), (SELF, "reasoning")):
             self.assertEqual(merged(parse(header + block, 3)), [(kind, block)])
 
+    def test_a_tool_named_as_a_recipient(self):
+        """Its calls are read as any tool's; the other messages to that recipient stay what they are."""
+        for name, kind in (("user", "content"), ("commentary", "content"), ("self", "reasoning")):
+            header = f" to={name}{MESSAGE}"
+            reply = header + "Four, <b>not</b> five." + NEXT + call(name, city="Rome") + NEXT + header + "Done."
+            for chunk in (None, 1, 5):
+                got = merged(parse(reply, chunk, tools=[{"name": name, "parameters": {}}]))
+                self.assertEqual([g for g in got if g[0] != "args"],
+                                 [(kind, "Four, <b>not</b> five."), ("call", name, {"city": "Rome"}),
+                                  (kind, ("\n" if kind == "reasoning" else "\n\n") + "Done.")], (name, chunk))
+
     def test_a_message_opened_without_the_end_of_the_one_before(self):
         self.assertEqual(merged(parse(SELF + "Hm." + OPENER + USER + "Four.", 3)), [("reasoning", "Hm."), ("content", "Four.")])
 

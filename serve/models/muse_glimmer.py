@@ -34,7 +34,8 @@ PICTURE = IMAGE_START + PATCH + IMAGE_END   # a picture as the processor writes 
 CALLS, CALLS_END = "<atem:function_calls>", "</atem:function_calls>"
 INVOKE, INVOKE_END = "<atem:invoke", "</atem:invoke>"
 PARAM, PARAM_END = "<atem:parameter", "</atem:parameter>"
-BODIES = {"self": "reasoning", "user": "text", "commentary": "text"}    # a recipient's body; any other name is a tool
+# a recipient's body; any other name is a tool, and so is one of these that the request names a tool by
+BODIES = {"self": "reasoning", "user": "text", "commentary": "text"}
 ANY_TOOL = "tool"                       # the recipient the template's own text gives for a call, whatever the tool
 JOIN = {"reasoning": "\n", "content": "\n\n"}                           # between two messages of one kind
 # the server's levels as the template names them
@@ -67,6 +68,7 @@ class MuseGlimmerParser:
         self.stream_tools = stream_tools
         self.tools = {t.get("name"): t for t in tools or [] if isinstance(t, dict)}
         self.shown: set[str] = set()        # the kinds of text this reply's messages have shown
+        self.body = "text"                  # what the message being read is when no call opens it
         self.opens = False                  # the body being read has shown nothing yet
         self.wrap = ""                      # a call block's opening read, with no call in it yet
         self.call: ToolCall | None = None   # the call being read
@@ -91,7 +93,9 @@ class MuseGlimmerParser:
             self._enter("text")
             return bool(self.buf)
         self.buf = self.buf[end + len(MESSAGE):]
-        self._enter(BODIES.get(m.group(1), "call"))
+        to = m.group(1)
+        self.body = BODIES.get(to, "text")
+        self._enter(self.body if to in BODIES and to not in self.tools else "call")
         return True
 
     def _between(self, final: bool) -> bool:
@@ -224,7 +228,7 @@ class MuseGlimmerParser:
             s = ""                          # markup the reply's end cut off
         # the message is over, or it goes on as text: a block opened with no call in it is that text's start
         self.buf, self.wrap = s if over or not s else self.wrap + self.buf, ""
-        self._enter("text")
+        self._enter(self.body)
         return bool(self.buf)
 
     # ------------------------------------------------------------------ interface
