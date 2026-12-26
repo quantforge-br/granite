@@ -402,9 +402,10 @@ void Dflash2Hook::note(int64_t pos0, int rows) {
     hi_ = pos0 + rows;
 }
 
+// The rows up to hi_ and a block after them took the cells of the positions a ring's length before them.
 void Dflash2Hook::rewind(int64_t pos) {
     if (hi_ <= pos) return;
-    lo_ = std::min(std::max(lo_, hi_ - cap_), pos);
+    lo_ = std::min(std::max(lo_, hi_ + kDfBlock - cap_), pos);
     hi_ = pos;
 }
 
@@ -547,8 +548,10 @@ model::Result Dflash2Hook::draft_begin(int32_t anchor, int64_t pos, int n, const
     meta_h_[1] = (int32_t) pos;
     for (int t = 0; t < kDfBlock; ++t) meta_h_[2 + 3 * t] = meta_h_[3 + 3 * t] = meta_h_[4 + 3 * t] = (int32_t) (pos + t);
     cudaMemcpyAsync(b_.meta, meta_h_, (2 + 3 * kDfBlock) * 4, cudaMemcpyHostToDevice, s);
-    // the stages captured as graphs; the attention between them runs directly: its window follows the position
-    const int64_t lo = std::max<int64_t>(0, pos - d.window + 1);
+    // the stages captured as graphs; the attention between them runs directly: its window follows the position, and
+    // stops at the first position the rings hold
+    const int64_t window = std::min<int64_t>(d.window, pos - lo_ + 1);
+    const int64_t lo = std::max<int64_t>(0, pos - window + 1);
     const int64_t cells = std::min(cap_, pos + kDfBlock - lo + 64);
     try {
         const DraftHead& h = w_->head;
@@ -562,7 +565,7 @@ model::Result Dflash2Hook::draft_begin(int32_t anchor, int64_t pos, int n, const
         for (int k = 0; k <= d.layers; ++k) {
             if (k > 0)
                 bk::gqa_window_attn(b_.qr, ring(k - 1, 0), ring(k - 1, 1), d.n_head, d.n_kv, d.head_dim, pos, kDfBlock, pos + kDfBlock,
-                                    d.window, cap_, b_.att_scr, cells, b_.attn, s, false, {}, true);
+                                    window, cap_, b_.att_scr, cells, b_.attn, s, false, {}, true);
             if (!graphs_ || !stage_graph(k, s)) {
                 graphs_ = false;
                 stage(k, s);
