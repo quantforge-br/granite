@@ -378,5 +378,13 @@ class ToolRoundTrip(Server):
                          ["multi_agent_v1.spawn_agent", "apply_patch"])
 
 
+    def test_a_custom_call_without_its_closing_tag_keeps_its_input(self):
+        self.engine.script = self.tok.encode("</think>\n\n<tool_call>\n<function=apply_patch>\n<parameter=input>\n*** Begin Patch\n"
+                                             "</parameter>\n</function><|im_end|>", parse_special=True)
+        self.engine.scripts = [self.engine.script]
+        code, r = self.post({"model": "granite", "input": "go", "tools": [{"type": "custom", "name": "apply_patch", "description": "Edit files."}]})
+        self.assertEqual((code, r["output"][-1]["status"], r["output"][-1]["input"]), (200, "completed", "*** Begin Patch"))
+
+
 if __name__ == "__main__":
     unittest.main()

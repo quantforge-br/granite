@@ -784,6 +784,13 @@ class UnfinishedToolCall(unittest.TestCase):
                         self.assertEqual(len(calls), 1)
                         self.assertEqual(json.loads(streamed), {"path": "notes.txt", "content": content})
 
+    def test_a_call_that_ends_with_the_reply_has_its_arguments(self):
+        from serve.frontend import OutputParser
+        p = OutputParser(thinking=True, tools=[{"name": "write", "parameters": {"properties": self.PROPS}}], stream_tools=True)
+        events = p.feed(self.WHOLE[:-len("</tool_call>")]) + p.finish()
+        start, end = (next(e.call for e in events if e.kind == kind) for kind in ("tool_start", "tool_call"))
+        self.assertEqual((end.id, end.arguments), (start.id, {"path": "notes.txt", "content": "all of it"}))
+
     def answers(self, script, max_tokens=500):
         """(finish reason, the call's arguments) from OpenAI and Anthropic, whole and streamed, for the model's `script`."""
         tok = ByteTokenizer()

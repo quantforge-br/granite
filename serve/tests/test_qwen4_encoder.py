@@ -241,6 +241,19 @@ class ParseTest(unittest.TestCase):
         r, c, calls = self.parse(self.reply("</think>ok<tool_call>not a call</tool_call>", a={}))
         self.assertEqual((c, calls), ("ok<tool_call>not a call</tool_call>", []))
 
+    def test_a_call_that_streamed_and_does_not_parse_is_not_text_too(self):
+        events = self.events(self.reply("</think>ok<tool_call><function=f>\n<parameter=a\n</tool_call>", a={}))
+        self.assertEqual("".join(e.text for e in events if e.kind == "content"), "ok")
+        self.assertEqual("".join(e.text for e in events if e.kind == "tool_args"), "{}")
+        self.assertFalse([e for e in events if e.kind == "tool_call"])
+
+    def test_a_value_the_calls_end_cuts_off_streams_without_the_tag(self):
+        for kind in ("string", "integer"):
+            events = self.events(self.reply("</think><tool_call><function=f>\n<parameter=a>\nabc</tool_call>", a={"type": kind}))
+            (call,) = [e.call for e in events if e.kind == "tool_call"]
+            self.assertEqual(call.arguments, {"a": "abc"})
+            self.assertEqual(json.loads("".join(e.text for e in events if e.kind == "tool_args")), {"a": "abc"}, kind)
+
     def test_a_reply_that_never_closes_is_kept_as_text(self):
         # the reference raises on a reply missing its </think> or its </tool_call>; the server answers with what came
         self.assertEqual(self.parse(self.reply("still thinking")), ("still thinking", "", []))

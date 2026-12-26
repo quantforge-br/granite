@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 import threading
@@ -1350,8 +1351,8 @@ class OutputParser(CodeTracker):
                 i = self._call_end(final)
                 if self.stream_tools:
                     if i >= 0:
-                        # scan only the call, closed: its </tool_call> tells a quoted close inside a value
-                        whole, self.buf = self.buf, self.buf[:i + len(self.call_close)]
+                        # scan only the call; closed, where its </tool_call> tells a quoted close inside a value
+                        whole, self.buf = self.buf, self.buf[:i + (0 if self.by_id else len(self.call_close))]
                         out += self._scan(final=True)
                         out += self._close_scan()
                         self.buf = whole
@@ -1364,9 +1365,10 @@ class OutputParser(CodeTracker):
                 name = body.strip()[len("<function="):].split(">", 1)[0]
                 try:
                     call = parse_tool_call(body, self.schemas.get(name))
-                except ValueError:                  # not a call: the text the model wrote
-                    out.append(Event("reasoning" if self.think_open else "content",
-                                     self.call_open + body + self.call_close))
+                except ValueError:                  # not a call: the text the model wrote, unless it streamed as one
+                    if self.scall is None:
+                        out.append(Event("reasoning" if self.think_open else "content",
+                                         self.call_open + body + self.call_close))
                     self._reset_scan()
                     self.state, self.lead = "content", True
                     continue
@@ -1382,7 +1384,10 @@ class OutputParser(CodeTracker):
         out = self.feed("", final=True)
         if self.state == "call" and self.stream_tools and self.scall is not None:
             if self.ss == "done":               # only </tool_call> is missing
-                out.append(Event("tool_call", call=self.scall))
+                with contextlib.suppress(ValueError):
+                    call = parse_tool_call(self.buf[:self.sp], self.schemas.get(self.scall.name))
+                    call.id = self.scall.id
+                    out.append(Event("tool_call", call=call))
             self.buf = ""
             self._reset_scan()
             return out
