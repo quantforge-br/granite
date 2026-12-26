@@ -1058,6 +1058,7 @@ public:
         bool ok = true;
         for (int i : {1, 0}) {
             check(cudaSetDevice(lanes[i].c->id));
+            check(cudaStreamSynchronize(lanes[i].st));   // a tree's kept rows may still be moving
             kv.emplace_back();
             core::ConversationKv& k = kv.back();
             k.format = kCellFormat + i;
@@ -1083,6 +1084,7 @@ public:
             if ((i != 0 && i != 1) || k.cells != p || k.head_dim != (int64_t) cell_stride || k.k.size() < (size_t) p * cell_stride)
                 return {Status::Error, "incompatible cache"};
             check(cudaSetDevice(lanes[i].c->id));
+            check(cudaStreamSynchronize(lanes[i].st));
             ok = ok && k.k.visit(0, (size_t) p * cell_stride, [&](auto* in, size_t n, size_t off) {
                 return cudaMemcpy(lanes[i].cells + off, in, n, cudaMemcpyHostToDevice) == cudaSuccess;
             });

@@ -148,7 +148,8 @@ private:
     uint64_t draw_seed_ = 0;
     uint64_t draw_at_ = 0;        ///< the draft stream's next index
     bool drawn_ = false;
-    int32_t *meta_h_ = nullptr, *ids_h_ = nullptr, *pos_h_ = nullptr;   ///< pinned
+    int32_t *meta_h_ = nullptr, *ids_h_ = nullptr;   ///< pinned
+    std::vector<int32_t> pos_h_;   ///< a forward's positions, pageable: a copy has read them when it returns
     float* conf_h_ = nullptr;
     std::vector<cudaGraphExec_t> graph_;
     bool graphs_ = true, mask_set_ = false;

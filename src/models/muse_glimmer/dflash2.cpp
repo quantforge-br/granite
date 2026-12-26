@@ -79,7 +79,7 @@ Drafter::Drafter(MuseModel& m, cudaStream_t peer)
     };
     const size_t ring_bytes = (size_t) d_.layers * 2 * (size_t) cap_ * (size_t) KV_ * 2;
     rings_ = static_cast<uint16_t*>(c.alloc(ring_bytes));
-    check(cudaMemset(rings_, 0, ring_bytes));
+    check(cudaMemsetAsync(rings_, 0, ring_bytes, c.stream));
     ctx_ = floats((size_t) kChunk * E_);
     tmp_ = floats((size_t) kChunk * E_);
     kvc_ = floats((size_t) kChunk * 2 * KV_);
@@ -126,16 +126,16 @@ Drafter::Drafter(MuseModel& m, cudaStream_t peer)
     ids_ = ints(B);
     q_ids_ = ints(D * (size_t) d_.top_k);
     q_p_ = floats(D * (size_t) d_.top_k);
-    check(cudaMemset(picks_, 0, B * 4));
+    check(cudaMemsetAsync(picks_, 0, B * 4, c.stream));
     tree_ = static_cast<bk::DraftTree*>(c.alloc(sizeof(bk::DraftTree)));
     tree_nodes_ = std::min({d_.block, kRows, m_.spec_, bk::kDraftTreeNodes});
     check(cudaMallocHost(reinterpret_cast<void**>(&tree_h_), sizeof(bk::DraftTree)));
-    // pinned: the block's words, the drafts and their chances, a forward's positions
+    // pinned: the block's words, the drafts and their chances
     const size_t words = 2 + 3 * B;
-    check(cudaMallocHost(reinterpret_cast<void**>(&meta_h_), (words + 2 * B + 3 * (size_t) kChunk) * 4));
+    check(cudaMallocHost(reinterpret_cast<void**>(&meta_h_), (words + 2 * B) * 4));
     ids_h_ = meta_h_ + words;
     conf_h_ = reinterpret_cast<float*>(ids_h_ + B);
-    pos_h_ = ids_h_ + 2 * B;
+    pos_h_.resize(3 * (size_t) kChunk);
     graph_.assign(3 * ((size_t) d_.layers + 1), nullptr);
     check(cudaEventCreateWithFlags(&sent_, cudaEventDisableTiming));
     // the second card's half of the head over the drafts' rows
@@ -193,7 +193,7 @@ void Drafter::keep(const int32_t* row, int n, cudaStream_t s) {
 
 void Drafter::commit(int64_t pos0, int rows, cudaStream_t s) {
     for (int t = 0; t < rows; ++t) pos_h_[3 * t] = pos_h_[3 * t + 1] = pos_h_[3 * t + 2] = (int32_t) (pos0 + t);
-    check(cudaMemcpyAsync(pos_, pos_h_, (size_t) rows * 12, cudaMemcpyHostToDevice, s));
+    check(cudaMemcpyAsync(pos_, pos_h_.data(), (size_t) rows * 12, cudaMemcpyHostToDevice, s));
     const bk::RopeSpec rope = rope_of(d_);
     bk::rms_norm_rows(ctx_, w_.hidden_norm, tmp_, rows, E_, d_.eps, s);
     wide_rows(tmp_, E_, rows, E_, act_c_, s);
