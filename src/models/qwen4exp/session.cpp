@@ -1345,7 +1345,10 @@ private:
                 d_hist_len_ = want;
             }
             d_hist_ = (int32_t*) hist_;
-            cudaMemcpyAsync(d_hist_, r.history, (size_t) r.n_tokens * history_len_ * 4, cudaMemcpyHostToDevice, k.s);
+            if (cudaMemcpyAsync(d_hist_, r.history, (size_t) r.n_tokens * history_len_ * 4, cudaMemcpyHostToDevice, k.s) != cudaSuccess) {
+                err = "the sampling history's copy failed";
+                return nullptr;
+            }
         }
         sampling_ = sp;
         bk::sample_tokens(k.b.logits + (size_t) first * g_.n_vocab, n, g_.n_vocab,

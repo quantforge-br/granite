@@ -340,7 +340,8 @@ bool Dflash2Hook::init(const Dflash2Weights* w, std::string& err) {
     // the rings and the selector's picks start at zero
     if (cudaStreamCreateWithFlags(&side_, cudaStreamNonBlocking) != cudaSuccess ||
         cudaEventCreateWithFlags(&fork_ev_, cudaEventDisableTiming) != cudaSuccess ||
-        cudaEventCreateWithFlags(&join_ev_, cudaEventDisableTiming) != cudaSuccess || cudaMemset(arena_, 0, count.bytes()) != cudaSuccess) {
+        cudaEventCreateWithFlags(&join_ev_, cudaEventDisableTiming) != cudaSuccess ||
+        cudaMemsetAsync(arena_, 0, count.bytes(), side_) != cudaSuccess || cudaStreamSynchronize(side_) != cudaSuccess) {
         err = "cannot set up the drafter's session";
         return false;
     }
