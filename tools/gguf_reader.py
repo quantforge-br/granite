@@ -6,6 +6,7 @@ gguf-py cannot open these files: its quantization enum has no type 42 (`Q2_0`). 
 from __future__ import annotations
 
 import dataclasses
+import os
 import pathlib
 import struct
 from typing import Any
@@ -26,12 +27,8 @@ GGML_TYPES: dict[int, str] = {
     39: "MXFP4", 40: "NVFP4", 41: "Q1_0", 42: "Q2_0", 43: "F8_E4M3_RAW", 44: "F8_E4M3", 45: "NVFP4_PLANES",
 }
 
-# GGUF metadata value type ids
-GGUF_META = {
-    0: ("u8", 1), 1: ("i8", 1), 2: ("u16", 2), 3: ("i16", 2), 4: ("u32", 4), 5: ("i32", 4),
-    6: ("f32", 4), 7: ("bool", 1), 8: ("string", None), 9: ("array", None),
-    10: ("u64", 8), 11: ("i64", 8), 12: ("f64", 8),
-}
+# GGUF metadata value types: a scalar's struct format
+GGUF_META = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 8: "string", 9: "array", 10: "Q", 11: "q", 12: "d"}
 
 # ggml block geometry per encoding: (block elements, bytes per block); makes tensor byte counts checkable
 BLOCK_GEOMETRY: dict[str, tuple[int, int]] = {
@@ -85,50 +82,62 @@ class GGUFFile:
 
     # ------------------------------------------------------------------ internals
     def _parse(self, fh) -> None:
-        magic = struct.unpack("<I", fh.read(4))[0]
+        self._size = os.fstat(fh.fileno()).st_size
+        (magic,) = self._unpack(fh, "<I")
         if magic != GGUF_MAGIC:
             raise ValueError(f"{self.path.name}: not a GGUF file (magic {magic:#x})")
-        self.version, n_tensors, n_kv = struct.unpack("<IQQ", fh.read(20))
+        self.version, n_tensors, n_kv = self._unpack(fh, "<IQQ")
         if self.version != 3:
             raise ValueError(f"{self.path.name}: GGUF v{self.version}, this reader handles v3")
         for _ in range(n_kv):
             key = self._str(fh)
-            self.metadata[key] = self._value(fh)
+            self.metadata[key] = self._value(fh, self._kind(fh))
         for _ in range(n_tensors):
             name = self._str(fh)
-            (n_dims,) = struct.unpack("<I", fh.read(4))
-            shape = list(struct.unpack(f"<{n_dims}Q", fh.read(8 * n_dims)))
-            type_id, offset = struct.unpack("<IQ", fh.read(12))
+            (n_dims,) = self._unpack(fh, "<I")
+            if not 1 <= n_dims <= 4:
+                raise ValueError(f"{self.path.name}: tensor {name!r} has {n_dims} dimensions")
+            shape = list(self._unpack(fh, f"<{n_dims}Q"))
+            type_id, offset = self._unpack(fh, "<IQ")
             self.tensors.append(TensorInfo(name, shape, type_id,
                                            GGML_TYPES.get(type_id, f"type{type_id}"), offset))
-        align = self.metadata.get("general.alignment")
-        if isinstance(align, int) and align:
-            self.alignment = align
+        align = self.metadata.get("general.alignment", self.alignment)
+        if type(align) is not int or align < 1 or align & (align - 1):
+            raise ValueError(f"{self.path.name}: general.alignment is {align!r}, not a power of two")
+        self.alignment = align
         pos = fh.tell()
         self._data_start = (pos + self.alignment - 1) // self.alignment * self.alignment
 
-    def _str(self, fh) -> str:
-        (n,) = struct.unpack("<Q", fh.read(8))
-        return fh.read(n).decode("utf-8", "replace")
+    def _read(self, fh, n: int) -> bytes:
+        raw = fh.read(n) if n <= self._size else b""
+        if len(raw) != n:
+            raise ValueError(f"{self.path.name}: the header runs past the end of the file")
+        return raw
 
-    def _value(self, fh):
-        (t,) = struct.unpack("<I", fh.read(4))
-        name, size = GGUF_META[t]
-        if name == "string":
+    def _unpack(self, fh, fmt: str) -> tuple:
+        return struct.unpack(fmt, self._read(fh, struct.calcsize(fmt)))
+
+    def _str(self, fh) -> str:
+        (n,) = self._unpack(fh, "<Q")
+        return self._read(fh, n).decode("utf-8", "replace")
+
+    def _kind(self, fh) -> str:
+        (t,) = self._unpack(fh, "<I")
+        if t not in GGUF_META:
+            raise ValueError(f"{self.path.name}: unknown metadata type {t}")
+        return GGUF_META[t]
+
+    def _value(self, fh, kind: str):
+        if kind == "string":
             return self._str(fh)
-        if name == "array":
-            (et,) = struct.unpack("<I", fh.read(4))
-            (count,) = struct.unpack("<Q", fh.read(8))
-            ename, esize = GGUF_META[et]
-            if ename == "string":
-                return [self._str(fh) for _ in range(count)]
-            fmt = {"u8": "B", "i8": "b", "u16": "H", "i16": "h", "u32": "I", "i32": "i",
-                   "f32": "f", "bool": "?", "u64": "Q", "i64": "q", "f64": "d"}[ename]
-            raw = fh.read(esize * count)
-            return list(struct.unpack(f"<{count}{fmt}", raw))
-        fmt = {"u8": "B", "i8": "b", "u16": "H", "i16": "h", "u32": "I", "i32": "i",
-               "f32": "f", "bool": "?", "u64": "Q", "i64": "q", "f64": "d"}[name]
-        return struct.unpack(f"<{fmt}", fh.read(size))[0]
+        if kind == "array":
+            elem = self._kind(fh)
+            (count,) = self._unpack(fh, "<Q")
+            if elem in ("string", "array"):
+                return [self._value(fh, elem) for _ in range(count)]
+            raw = self._read(fh, count * struct.calcsize(elem))
+            return list(struct.unpack(f"<{count}{elem}", raw))
+        return self._unpack(fh, "<" + kind)[0]
 
     # ------------------------------------------------------------------ helpers
     def by_type(self) -> dict[str, int]:

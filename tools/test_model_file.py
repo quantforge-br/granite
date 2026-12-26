@@ -1,8 +1,10 @@
-"""`model_file.py verify` checks every section of a .granite file against the SHA-256 in its table.
+"""`model_file.py verify` checks every section of a .granite file against the SHA-256 in its table; `gguf_reader.py`
+refuses a damaged GGUF header.
 
     python3 -m unittest tools.test_model_file
 """
 import io
+import struct
 import sys
 import tempfile
 import unittest
@@ -10,6 +12,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from gguf_reader import GGUFFile  # noqa: E402
 from model_file import ENTRY, HEADER, MAX_SECTIONS, ModelFile, ModelWriter, main  # noqa: E402
 
 
@@ -65,6 +68,45 @@ class Verify(unittest.TestCase):
         rc, text = self.run_main("verify", str(other))
         self.assertEqual(rc, 2)
         self.assertIn("not a .granite model file", text)
+
+
+class GgufHeader(unittest.TestCase):
+    def read(self, data: bytes) -> GGUFFile:
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "tiny.gguf"
+            path.write_bytes(data)
+            return GGUFFile(path)
+
+    @staticmethod
+    def header(kind=4, value=struct.pack("<I", 64), n_dims=2) -> bytes:
+        """One metadata value, general.alignment, and one F32 tensor of 4 x 2 values."""
+        key, name = b"general.alignment", b"t"
+        return (b"GGUF" + struct.pack("<IQQ", 3, 1, 1) + struct.pack("<Q", len(key)) + key + struct.pack("<I", kind) + value +
+                struct.pack("<Q", len(name)) + name + struct.pack("<I2QIQ", n_dims, 4, 2, 0, 0))
+
+    def test_an_intact_header(self):
+        g = self.read(self.header())
+        self.assertEqual((g.alignment, g.data_start, g.tensors[0].shape), (64, 128, [4, 2]))
+
+    def test_a_header_cut_anywhere_is_refused(self):
+        whole = self.header()
+        for size in range(len(whole)):
+            with self.subTest(size=size), self.assertRaisesRegex(ValueError, "past the end"):
+                self.read(whole[:size])
+
+    def test_a_damaged_field_is_refused(self):
+        text, array = 8, 9
+        for what, data, why in (
+                ("string length", self.header(text, struct.pack("<Q", 1 << 63)), "past the end"),
+                ("array length", self.header(array, struct.pack("<IQ", 4, 1 << 61)), "past the end"),
+                ("value type", self.header(13), "metadata type 13"),
+                ("element type", self.header(array, struct.pack("<IQ", 13, 1)), "metadata type 13"),
+                ("dimensions", self.header(n_dims=5), "5 dimensions"),
+                ("alignment", self.header(value=struct.pack("<I", 65)), "general.alignment"),
+                ("negative alignment", self.header(5, struct.pack("<i", -32)), "general.alignment"),
+                ("alignment of another type", self.header(7, b"\1"), "general.alignment")):
+            with self.subTest(what=what), self.assertRaisesRegex(ValueError, why):
+                self.read(data)
 
 
 if __name__ == "__main__":

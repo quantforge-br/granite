@@ -14,7 +14,6 @@ and `blk.L.ffn_in.apart`, and `blk.L.attn_out.apart.0` and `.1` of each card's h
 from __future__ import annotations
 
 import pathlib
-import struct
 
 import numpy as np
 
@@ -50,7 +49,7 @@ def rope_rows(raw: np.ndarray, heads: int, dim: int) -> np.ndarray:
 def read_gguf(path: pathlib.Path) -> GGUFFile:
     try:
         return GGUFFile(path)
-    except (ValueError, KeyError, struct.error) as e:
+    except ValueError as e:
         raise S.ConvertError(f"{path}: {e}") from None
 
 
