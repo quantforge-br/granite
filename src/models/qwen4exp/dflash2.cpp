@@ -121,7 +121,7 @@ void lay(Dflash2Bufs& b, Carve& c, const Dflash2Meta& d, const Dims& m) {
     ws_need(m, pf, tk);
     b.ws_partial = c.take<float>(std::max<size_t>(pf, 1));
     b.ws_tickets = c.take<int32_t>(std::max<size_t>(tk, 1));
-    b.hq_key = c.take<uint8_t>(256);
+    b.head_act = c.take<uint8_t>(qk::w8a8_act_bytes((int) m.N, kDrafts));
     b.map = c.take<int32_t>((uint64_t) m.V);
     b.logits = c.take<float>((uint64_t) kDrafts * (uint64_t) m.V);
     b.lp = c.take<float>(bk::row_logprobs_scratch_floats(kDrafts, (int) m.V) + (uint64_t) kDrafts * bk::kLogprobStride);
@@ -474,18 +474,18 @@ void Dflash2Hook::stage(int k, cudaStream_t s) {
     // rows 1 .. 7: the target's head over every token, each row's likeliest; the selector's projection; one path
     const float* xd = b_.x + N;
     bk::rms_norm_rows(xd, w.norm, b_.xn, kDrafts, N, d.eps, s);
-    qk::w8a8_quantize(b_.xn, b_.hq_key, (int) N, kDrafts, s);
+    qk::w8a8_quantize(b_.xn, b_.head_act, (int) N, kDrafts, s);
     // Only proposals use a shortlist. Target verification scores every row of both shards.
     const int n0 = draft_range(w.head, 0).size();
     const int width = w.head.bits == 4 ? (int) m.V : n0 + (w.head.parts == 2 ? draft_range(w.head, 1).size() : 0);
     for (int p = 0; p < w.head.parts; ++p) {
         if (w.head.bits == 4) {
-            qk::w4a8_head_part(w.head.plane[p], (int) N, w.head.rows[p], w.head.rows[p], b_.hq_key, kDrafts,
+            qk::w4a8_head_part(w.head.plane[p], (int) N, w.head.rows[p], w.head.rows[p], b_.head_act, kDrafts,
                                 b_.logits + w.head.first[p], width, s);
         } else {
             const int start = p == 0 ? 0 : n0;
             qk::w8a8_head_rows(w.head.plane[p], (int) N, w.head.rows[p], b_.map + start, draft_range(w.head, p).size(),
-                                b_.hq_key, kDrafts, b_.logits + start, width, s);
+                                b_.head_act, kDrafts, b_.logits + start, width, s);
         }
     }
     float* lp_out = b_.lp + bk::row_logprobs_scratch_floats(kDrafts, (int) m.V);

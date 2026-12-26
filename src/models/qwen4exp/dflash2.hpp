@@ -105,7 +105,7 @@ struct Dflash2Bufs {
     float* ws_partial = nullptr;
     int32_t* ws_tickets = nullptr;
     // the drafts
-    void* hq_key = nullptr;              ///< the head's int8 rows are kept for this key
+    void* head_act = nullptr;            ///< the head's input rows in int8
     float *logits = nullptr, *lp = nullptr, *selh = nullptr, *conf = nullptr;
     int32_t *map = nullptr, *picks = nullptr, *ids = nullptr;
 };

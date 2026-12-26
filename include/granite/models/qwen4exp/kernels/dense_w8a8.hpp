@@ -7,25 +7,26 @@
 
 namespace granite::models::qwen4exp::kernels {
 
-/// The window's activation rows (ncols rows of n_in floats, 16-byte aligned) quantized once to a per-token int8 plane
-/// kept for `key` (the q8_1 buffer the head names): a token's scale is its largest magnitude / 127, its codes round
-/// once from the floats. n_in a multiple of 64, at most 8192; ncols 1..1024. The plane is allocated on the first call
-/// for a (device, key), in relaxed capture mode so that call may come inside a graph capture.
-void w8a8_quantize(const float* x, const void* key, int n_in, int ncols, void* stream);
+/// The bytes of a window's int8 activations: ncols rows of n_in codes, then a FP32 scale a row.
+std::size_t w8a8_act_bytes(int n_in, int ncols);
+/// The window's activation rows (ncols rows of n_in floats) quantized once into `act` (w8a8_act_bytes; both 16-byte
+/// aligned): a token's scale is its largest magnitude / 127, its codes round once from the floats. n_in a multiple of
+/// 64, at most 8192; ncols 1..1024. A head reads `act` with the same n_in and ncols.
+void w8a8_quantize(const float* x, void* act, int n_in, int ncols, void* stream);
 /// The bytes of a row-scaled int8 plane of n_out rows of n_in: the codes [n_out][n_in], then n_out FP32 row scales at
 /// the next 16-byte boundary.
 std::size_t w8a8_plane_bytes(long long n_out, int n_in);
 /// The W8A8 head: y[t * n_out + r] = (int dot of row r with column t of the window's int8 plane) * the token's scale *
 /// the row's scale, every row and every column of the window (full logits). The integer dot is exact, so a token's
 /// logits are the same bits in a window of any width. `plane` 16-byte aligned (w8a8_plane_bytes layout).
-void w8a8_head(const void* plane, int n_in, int n_out, const void* x_q8_1, int ncols, float* y, void* stream);
+void w8a8_head(const void* plane, int n_in, int n_out, const void* act, int ncols, float* y, void* stream);
 /// w8a8_head over rows [first, first + n_rows) of the plane's n_out. y[t * ld + r] (ld >= n_rows) holds
 /// row first + r with the same bits as w8a8_head.
-void w8a8_head_part(const void* plane, int n_in, int n_out, int first, int n_rows, const void* x_q8_1, int ncols, float* y,
+void w8a8_head_part(const void* plane, int n_in, int n_out, int first, int n_rows, const void* act, int ncols, float* y,
                     int64_t ld, void* stream);
 /// w8a8_head over the rows ids[0, n_rows) of the plane's n_out. y[t * ld + i] scores row ids[i], with a
 /// negative id scoring row 0. Each score has the same bits as that row of w8a8_head.
-void w8a8_head_rows(const void* plane, int n_in, int n_out, const int32_t* ids, int n_rows, const void* x_q8_1, int ncols,
+void w8a8_head_rows(const void* plane, int n_in, int n_out, const int32_t* ids, int n_rows, const void* act, int ncols,
                     float* y, int64_t ld, void* stream);
 
 /// A draft's frequent prefix, reserved suffix and the strongest recent prediction per remaining group. Row ids
@@ -49,7 +50,7 @@ std::size_t w4a8_plane_bytes(long long n_out, int n_in);
 /// (ld >= n_rows): the logit of row r for token t is the token's scale times the sum, over the row's groups in order,
 /// of the group's scale times the exact int dot of its 32 codes with the token's (FMA, FP32). A token's logits are the
 /// same bits in a window of any width. n_in at most 4096; `plane` 16-byte aligned (w4a8_plane_bytes layout).
-void w4a8_head_part(const void* plane, int n_in, int n_out, int n_rows, const void* x_q8_1, int ncols, float* y, int64_t ld,
+void w4a8_head_part(const void* plane, int n_in, int n_out, int n_rows, const void* act, int ncols, float* y, int64_t ld,
                     void* stream);
 
 }  // namespace granite::models::qwen4exp::kernels

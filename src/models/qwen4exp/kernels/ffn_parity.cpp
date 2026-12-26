@@ -668,18 +668,19 @@ void test_head(cudaStream_t st) {
         for (int i = 0; i < E; ++i) dot += (int) w[i] * (int) q[t][i];
         return (double) dot * sa[t] * wsc[r];
     };
-    // windows of several widths, each its own activation buffer (key)
+    // windows of several widths, each its own int8 activations
     const int widths[] = {1, 2, 3, 5, 8, 9, TMAX};
-    std::vector<char> keys(16);
+    std::vector<uint8_t*> acts;
+    for (int nc : widths) acts.push_back(zeros<uint8_t>(w8a8_act_bytes(E, nc)));
     float* y = zeros<float>((size_t) TMAX * V);
     std::vector<float> y8, y100;
     std::vector<float> y_prev;
     bool width_same = true;
     for (int wi = 0; wi < 7; ++wi) {
         const int nc = widths[wi];
-        w8a8_quantize(dx, &keys[wi], E, nc, st);
+        w8a8_quantize(dx, acts[wi], E, nc, st);
         cudaMemsetAsync(y, 0xff, 4 * (size_t) nc * V, st);
-        w8a8_head(dplane, E, V, &keys[wi], nc, y, st);
+        w8a8_head(dplane, E, V, acts[wi], nc, y, st);
         cudaStreamSynchronize(st);
         std::vector<float> got = host(y, (size_t) nc * V);
         if (wi > 0)   // the tokens this window shares with the last
@@ -732,7 +733,7 @@ void test_head(cudaStream_t st) {
         float* yr = zeros<float>((size_t) TMAX * ld);
         bool same = true;
         for (const auto& [wi, nc] : {std::pair{4, 8}, std::pair{6, TMAX}}) {
-            w8a8_head_rows(dplane, E, V, di, NR, &keys[wi], nc, yr, ld, st);
+            w8a8_head_rows(dplane, E, V, di, NR, acts[wi], nc, yr, ld, st);
             cudaStreamSynchronize(st);
             const std::vector<float> got = host(yr, (size_t) nc * ld);
             const std::vector<float>& full = nc == 8 ? y8 : y100;
@@ -756,13 +757,13 @@ void test_head(cudaStream_t st) {
         bool same = true;
         for (const auto& [wi, nc] : {std::pair{0, 1}, std::pair{4, 8}, std::pair{6, TMAX}}) {
             cudaMemsetAsync(y, 0xff, 4 * (size_t) nc * V, st);
-            w8a8_head_part(dplane, E, V, 0, split, &keys[wi], nc, y, V, st);
+            w8a8_head_part(dplane, E, V, 0, split, acts[wi], nc, y, V, st);
             const int chunk = nc == 1 ? 49152 : 32768;
             for (int i = 0; i < rest; i += chunk)
-                w8a8_head_part(dtail, E, rest, i, std::min(chunk, rest - i), &keys[wi], nc, y + split + i, V, st);
+                w8a8_head_part(dtail, E, rest, i, std::min(chunk, rest - i), acts[wi], nc, y + split + i, V, st);
             cudaStreamSynchronize(st);
             const std::vector<float> got = host(y, (size_t) nc * V);
-            w8a8_head(dplane, E, V, &keys[wi], nc, y, st);
+            w8a8_head(dplane, E, V, acts[wi], nc, y, st);
             cudaStreamSynchronize(st);
             same = same && std::memcmp(got.data(), host(y, (size_t) nc * V).data(), 4 * got.size()) == 0;
         }
@@ -771,11 +772,12 @@ void test_head(cudaStream_t st) {
         cudaFree(dtail);
     }
     for (const auto& [wi, nc] : {std::pair{0, 1}, std::pair{4, 8}, std::pair{6, TMAX}}) {
-        const double us = time_us([&] { w8a8_head(dplane, E, V, &keys[wi], nc, y, st); }, 20);
+        const double us = time_us([&] { w8a8_head(dplane, E, V, acts[wi], nc, y, st); }, 20);
         std::printf("  head %d x %d, %d token%s: %.1f us, %.0f GB/s\n", V, E, nc, nc > 1 ? "s" : "", us,
                     (double) plane_bytes / us / 1e3);
     }
-    std::printf("  w8a8_quantize 8 tokens: %.2f us\n", time_us([&] { w8a8_quantize(dx, &keys[4], E, 8, st); }));
+    std::printf("  w8a8_quantize 8 tokens: %.2f us\n", time_us([&] { w8a8_quantize(dx, acts[4], E, 8, st); }));
+    for (uint8_t* a : acts) cudaFree(a);
     cudaFree(dplane); cudaFree(dx); cudaFree(y);
 }
 
@@ -848,15 +850,16 @@ void test_head4(cudaStream_t st) {
         return f;
     };
     const int widths[] = {1, 2, 3, 5, 8, 9, TMAX};
-    std::vector<char> keys(16);
+    std::vector<uint8_t*> acts;
+    for (int nc : widths) acts.push_back(zeros<uint8_t>(w8a8_act_bytes(E, nc)));
     float* y = zeros<float>((size_t) TMAX * V);
     std::vector<float> y8, y100, y_prev;
     bool width_same = true;
     for (int wi = 0; wi < 7; ++wi) {
         const int nc = widths[wi];
-        w8a8_quantize(dx, &keys[wi], E, nc, st);
+        w8a8_quantize(dx, acts[wi], E, nc, st);
         cudaMemsetAsync(y, 0xff, 4 * (size_t) nc * V, st);
-        w4a8_head_part(dplane, E, V, V, &keys[wi], nc, y, V, st);
+        w4a8_head_part(dplane, E, V, V, acts[wi], nc, y, V, st);
         cudaStreamSynchronize(st);
         std::vector<float> got = host(y, (size_t) nc * V);
         if (wi > 0) width_same = width_same && std::memcmp(got.data(), y_prev.data(), 4 * y_prev.size()) == 0;
@@ -911,8 +914,8 @@ void test_head4(cudaStream_t st) {
         bool same = true;
         for (const auto& [wi, nc] : {std::pair{0, 1}, std::pair{4, 8}, std::pair{6, TMAX}}) {
             cudaMemsetAsync(y, 0xff, 4 * (size_t) nc * V, st);
-            w4a8_head_part(dplane, E, V, split, &keys[wi], nc, y, V, st);
-            w4a8_head_part(dtail, E, rest, rest, &keys[wi], nc, y + split, V, st);
+            w4a8_head_part(dplane, E, V, split, acts[wi], nc, y, V, st);
+            w4a8_head_part(dtail, E, rest, rest, acts[wi], nc, y + split, V, st);
             cudaStreamSynchronize(st);
             const std::vector<float> got = host(y, (size_t) nc * V);
             same = same && std::memcmp(got.data(), y100.data(), 4 * got.size()) == 0;   // a token's bits at any width
@@ -924,7 +927,7 @@ void test_head4(cudaStream_t st) {
     {
         bool refused = false;
         try {
-            w4a8_head_part(dplane, E, V, V - 16, &keys[0], 1, y, V, st);
+            w4a8_head_part(dplane, E, V, V - 16, acts[0], 1, y, V, st);
         } catch (const std::invalid_argument&) {
             refused = true;
         }
@@ -933,10 +936,11 @@ void test_head4(cudaStream_t st) {
     const int half = V / 2;
     for (const auto& [wi, nc, rows] : {std::tuple{0, 1, V}, std::tuple{0, 1, half}, std::tuple{4, 8, half},
                                        std::tuple{6, TMAX, half}}) {
-        const double us = time_us([&] { w4a8_head_part(dplane, E, V, rows, &keys[wi], nc, y, V, st); }, 20);
+        const double us = time_us([&] { w4a8_head_part(dplane, E, V, rows, acts[wi], nc, y, V, st); }, 20);
         std::printf("  head4 %d x %d, %d token%s: %.1f us, %.0f GB/s\n", rows, E, nc, nc > 1 ? "s" : "", us,
                     (double) w4a8_plane_bytes(rows, E) / us / 1e3);
     }
+    for (uint8_t* a : acts) cudaFree(a);
     cudaFree(dplane); cudaFree(dx); cudaFree(y);
 }
 
