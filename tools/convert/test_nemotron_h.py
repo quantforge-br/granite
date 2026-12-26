@@ -130,6 +130,7 @@ class Fixture:
             "added_tokens": [{"id": V - 4 + i, "content": t, "special": t != "<think>"} for i, t in enumerate(self.tokens[V - 4:])],
             "pre_tokenizer": {"type": "Sequence", "pretokenizers": [{"type": "Split", "pattern": {"Regex": N.SPLIT}}, {"type": "ByteLevel"}]}}))
         self.w = {"token_embd.weight": bf16(rng, V, E), "output.weight": bf16(rng, V, E), "output_norm.weight": rng.random(E, np.float32)}
+        self.w["output.weight"][5, :32] = 0x0001   # a block of denormals: its scale is zero
         self.blocks = {}
         for l, k in enumerate(PATTERN):
             b = f"blk.{l}."
@@ -248,9 +249,10 @@ class ConvertTest(unittest.TestCase):
         def near(name: str, want: np.ndarray):
             q, (d,) = self.units(name, U.Q8_0, *want.shape)
             d = d.view(np.float16).astype(np.float32)
-            np.testing.assert_allclose(d, np.abs(want.reshape(*d.shape, 32)).max(-1) / 127, rtol=1e-3)
-            off = np.abs(q.view(np.int8) * d[..., None] - want.reshape(*d.shape, 32)) / d[..., None]
+            np.testing.assert_allclose(d, np.abs(want.reshape(*d.shape, 32)).max(-1) / 127, rtol=1e-3, atol=1e-9)
+            off = np.abs(q.view(np.int8) * d[..., None] - want.reshape(*d.shape, 32)) / np.maximum(d[..., None], 1e-20)
             self.assertLess(off.max(), 0.57)   # half a step, and the scale's rounding to fp16 at 127 steps
+        self.assertFalse(self.units("output.0", U.Q8_0, V // 2, E)[0][5, 0].any())
         for c in range(2):
             near(f"output.{c}", np.split(widen(w["output.weight"]), 2)[c])
             near(f"blk.1.shared_up.{c}", np.split(widen(w["blk.1.ffn_up_shexp.weight"]), 2)[c])

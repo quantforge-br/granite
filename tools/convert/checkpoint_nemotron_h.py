@@ -233,7 +233,9 @@ class Plan:
 
         def make():
             x = np.concatenate([self._bits(name, n, n_cols)[a:a + k, first:first + width] for name, n, a, k in parts])
-            blocks = np.frombuffer(S.q8_0(S._bf16_to_f32(x)), np.uint8)
+            f = S._bf16_to_f32(x)
+            f[np.abs(f) < 1e-30] = 0   # a row the training switched off: a block of denormals has no scale
+            blocks = np.frombuffer(S.q8_0(f), np.uint8)
             return U.pack(U.Q8_0, blocks.reshape(total, width // 32, U.BLOCK[U.Q8_0]))
         self.tensors[to] = Tensor(UNITS + U.Q8_0, [width, total], total * (width // 32) * U.BLOCK[U.Q8_0], make)
 
