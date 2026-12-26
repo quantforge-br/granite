@@ -113,6 +113,7 @@ class Tokenizer:
 
     @staticmethod
     def _alt(literals: list[str]):
+        literals = [s for s in literals if s]   # an empty one matches nowhere
         if not literals:
             return None
         return regex.compile("|".join(regex.escape(s) for s in sorted(literals, key=len, reverse=True)))
