@@ -402,6 +402,7 @@ Mistral5Model::~Mistral5Model() {
         cudaSetDevice(c.id);
         cudaStreamSynchronize(c.stream);
         if(c.routed) cudaStreamSynchronize(c.routed);
+        if(c.link) cudaStreamSynchronize(c.link);
     }
     for(auto p:pinned) cudaFreeHost(p);
 }
