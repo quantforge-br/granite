@@ -252,7 +252,8 @@ void Drafter::walk() {
 int Drafter::end(int32_t* ids, float* conf, int max_n) {
     if (!pending_) return 0;
     check(cudaEventSynchronize(done_));
-    const int n = std::min(pending_, max_n);
+    // a row with no candidate, of logits that are no numbers, ends the path
+    const int n = (int) (std::find(ids_h_, ids_h_ + std::min(pending_, max_n), -1) - ids_h_);
     std::copy_n(ids_h_, n, ids);
     std::copy_n(conf_h_, n, conf);
     pending_ = 0;
