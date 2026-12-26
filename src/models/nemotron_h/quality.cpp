@@ -1,9 +1,10 @@
 // Nemotron Cascade 3's quality against a base of llama.cpp's (docs/precision/nemotron_h.md):
-//   nemotron_h_quality PACK BASE.kld ROWS.f32 [--gpu 0,1] [--window 16] [--prompt 4096] [--chunks N]
+//   nemotron_h_quality PACK BASE.kld ROWS.f32 [--gpu 0,1] [--window 16] [--wrong 0] [--prompt 4096] [--chunks N]
 // BASE is what llama-perplexity --kl-divergence-base writes: texts of n_ctx tokens and the log probabilities after each token
 // of their second halves. The first half of a text runs as prompts of at most --prompt rows, the rest through the decode path
-// in windows of --window rows. ROWS.f32: per scored row the next token's NLL, its NLL in the base, KL(base || pack) in nats and
-// whether the likeliest token is the base's, each as llama-perplexity computes it.
+// in windows of --window rows, each with --wrong more rows of other tokens that the next window drops. ROWS.f32: per scored row
+// the next token's NLL, its NLL in the base, KL(base || pack) in nats and whether the likeliest token is the base's, each as
+// llama-perplexity computes it. The rows are the same bits for every way of cutting a text.
 #include "granite/core/loader.hpp"
 #include "granite/log.hpp"
 #include "granite/platform/mapped_file.hpp"
@@ -53,15 +54,17 @@ Row score(const float* logits, const uint16_t* base, int32_t next) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc < 4 || argc % 2) die("usage: nemotron_h_quality PACK BASE.kld ROWS.f32 [--gpu A,B] [--window N] [--prompt N] [--chunks N]");
-    int gpu[2] = {0, 1}, window = kRows, prompt = 2 * kChunk, most = 1 << 30;
+    if (argc < 4 || argc % 2) die("usage: nemotron_h_quality PACK BASE.kld ROWS.f32 [--gpu A,B] [--window N] [--wrong N] [--prompt N] [--chunks N]");
+    int gpu[2] = {0, 1}, window = kRows, wrong = 0, prompt = 2 * kChunk, most = 1 << 30;
     for (int i = 4; i < argc; i += 2) {
         const std::string flag = argv[i], value = argv[i + 1];
         if (flag == "--window") window = std::clamp(std::atoi(value.c_str()), 1, kRows);
+        else if (flag == "--wrong") wrong = std::clamp(std::atoi(value.c_str()), 0, kRows - 1);
         else if (flag == "--prompt") prompt = std::max(std::atoi(value.c_str()), 1);
         else if (flag == "--chunks") most = std::atoi(value.c_str());
         else if (flag != "--gpu" || std::sscanf(value.c_str(), "%d,%d", gpu, gpu + 1) != 2) die("unknown argument: " + flag + " " + value);
     }
+    window = std::min(window, kRows - wrong);
     std::string err;
     const auto file = platform::MappedFile::open_ro(argv[2], &err);
     if (!file) die(err);
@@ -78,7 +81,7 @@ int main(int argc, char** argv) {
     model::LoadRequest req;
     req.paths = {argv[1]};
     req.peer_devices = {gpu[1]};
-    req.max_context = ctx;
+    req.max_context = ctx + kRows;
     core::Loader loader;
     core::LoadPlan reads;
     std::vector<std::unique_ptr<model::ModelSession>> sessions;
@@ -101,14 +104,17 @@ int main(int argc, char** argv) {
             need(session.prefill_chunk(p));
         }
         for (int r = 0; r < rows_each; r += window) {
-            int32_t picks[kRows];
+            int32_t rows[kRows], picks[kRows];
+            const int n = std::min(window, rows_each - r);
+            std::copy_n(ids + first + r, n, rows);
+            for (int k = 0; k < wrong; ++k) rows[n + k] = (rows[k % n] + 7919 * (k + 1)) % kVocab;
             model::DecodeRequest d;
-            d.tokens = ids + first + r;
-            d.n_tokens = std::min(window, rows_each - r);
+            d.tokens = rows;
+            d.n_tokens = n + wrong;
             d.pos = first + r;
             d.row_tokens = picks;
             need(session.decode_window(d));
-            for (int k = 0; k < d.n_tokens; ++k) need(session.copy_logits(k, logits.data() + (size_t) (r + k) * kVocab));
+            for (int k = 0; k < n; ++k) need(session.copy_logits(k, logits.data() + (size_t) (r + k) * kVocab));
         }
         std::atomic<int> next{0};
         std::vector<std::thread> pool;
