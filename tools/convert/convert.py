@@ -17,6 +17,13 @@ From Meta's Muse Glimmer 1.5 INT4 release (tools/convert/checkpoint_muse_glimmer
   --imatrix FILE     with --gguf: an importance matrix of the model (GGUF), which names the columns of the products'
                      inputs that a prompt takes apart
 
+From NVIDIA's Nemotron Cascade 3 30B A3B with 5-bit experts (tools/convert/checkpoint_nemotron_h.py)
+  --checkpoint DIR   the release's config.json (model type nemotron_h), generation_config.json, tokenizer files and chat
+                     template; no weights are read from it
+  --trunk FILE       a BF16 GGUF of the model, the first part when it is split: everything but the routed experts
+  --gguf FILE        a GGUF of the same model with Q5_0 / Q5_1 routed experts, which are taken block for block
+  --sums FILE        sha256sum's list of those files, which each of them has to match
+
 Options
   --name NAME        the model's name, reported by the server
   --workers N        converter processes
@@ -99,9 +106,11 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", help="the .granite file to write")
     ap.add_argument("--name")
-    ap.add_argument("--checkpoint", metavar="DIR", help="a safetensors checkpoint (inkling2_loop or muse_glimmer): a whole pack")
+    ap.add_argument("--checkpoint", metavar="DIR", help="a checkpoint (inkling2_loop, muse_glimmer or nemotron_h): a whole pack")
     ap.add_argument("--drafter", metavar="DIR", help="a DFlash 2 drafter's checkpoint to carry in the pack (muse_glimmer)")
-    ap.add_argument("--gguf", metavar="FILE", help="a GGUF of the same model to take the weights from (muse_glimmer)")
+    ap.add_argument("--gguf", metavar="FILE", help="a GGUF of the same model to take the weights from (muse_glimmer), or the routed experts (nemotron_h)")
+    ap.add_argument("--trunk", metavar="FILE", help="a BF16 GGUF with everything but the routed experts (nemotron_h)")
+    ap.add_argument("--sums", metavar="FILE", help="sha256sum's list of the source files (nemotron_h)")
     ap.add_argument("--imatrix", metavar="FILE", help="with --gguf: the model's importance matrix (muse_glimmer)")
     ap.add_argument("--workers", type=int, default=16, help="converter processes (inkling2_loop)")
     ap.add_argument("--force", action="store_true", help="overwrite --out")
@@ -115,17 +124,25 @@ def main():
     model_type = checkpoint_model_type(Path(a.checkpoint))
     if a.drafter and (model_type != "muse_glimmer" or not Path(a.drafter).is_dir()):
         ap.error("--drafter takes a drafter's directory, with a muse_glimmer checkpoint")
-    if a.gguf and (model_type != "muse_glimmer" or not Path(a.gguf).is_file()):
-        ap.error("--gguf takes a GGUF file, with a muse_glimmer checkpoint")
-    if a.imatrix and not (a.gguf and Path(a.imatrix).is_file()):
-        ap.error("--imatrix takes an importance matrix's file, with --gguf")
+    if a.gguf and (model_type not in ("muse_glimmer", "nemotron_h") or not Path(a.gguf).is_file()):
+        ap.error("--gguf takes a GGUF file, with a muse_glimmer or a nemotron_h checkpoint")
+    if a.imatrix and not (a.gguf and model_type == "muse_glimmer" and Path(a.imatrix).is_file()):
+        ap.error("--imatrix takes an importance matrix's file, with --gguf and a muse_glimmer checkpoint")
+    if model_type == "nemotron_h":
+        if not a.gguf or not a.trunk:
+            ap.error("a nemotron_h checkpoint takes --trunk, its BF16 GGUF, and --gguf, the one with the experts")
+        import checkpoint_nemotron_h as N
+        N.build(a, Job, die)
+        return
+    if a.trunk or a.sums:
+        ap.error("--trunk and --sums go with a nemotron_h checkpoint")
     if model_type == "muse_glimmer":
         import checkpoint_muse_glimmer as M
         M.build(a, Job, fingerprint, die)
         return
     if model_type != "inkling2_loop":
-        ap.error(f"{a.checkpoint}: model type {model_type!r}; --checkpoint takes an Inkling 2 (inkling2_loop) or a Muse "
-                 "Glimmer (muse_glimmer) checkpoint")
+        ap.error(f"{a.checkpoint}: model type {model_type!r}; --checkpoint takes an Inkling 2 (inkling2_loop), a Muse Glimmer "
+                 "(muse_glimmer) or a Nemotron Cascade 3 (nemotron_h) checkpoint")
     import checkpoint_inkling2 as I
     I.build(a, Job, fingerprint, die)
 
