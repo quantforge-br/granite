@@ -11,8 +11,10 @@ import shutil
 import subprocess
 import sys
 
-# Objects built with AVX-512 flags on purpose; their kernels are reached through a run-time CPU check.
-AVX512_OBJECTS = ("iq_avx512", "nvfp4_avx512", "ggml_dots_avx512", "gemm_cpu_avx512", "src/kernels/cpu/expert.cpp")
+# The ends of the paths of the objects built with AVX-512 flags on purpose; their kernels are reached through a run-time
+# CPU check.
+AVX512_OBJECTS = ("src/kernels/cpu/iq_avx512.cpp.o", "src/kernels/cpu/nvfp4_avx512.cpp.o", "src/kernels/cpu/expert.cpp.o",
+                  "ggml_dots_avx512.dir/src/kernels/cpu/ggml/ggml_cpu_dots.c.o", "src/vision/gemm_cpu_avx512.cpp.o")
 # EVEX-encoded instructions start with byte 0x62 in 64-bit mode, whatever registers they name.
 # A long instruction wraps onto continuation lines that carry no mnemonic, so the mnemonic is required.
 EVEX = re.compile(r"^\s*[0-9a-f]+:[\t ]+62 [0-9a-f ]*\t\s*[a-z]")
@@ -28,10 +30,12 @@ def disassembler():
 
 
 def scan(tool, obj):
-    out = subprocess.run([tool, "-d", "-r", str(obj)], capture_output=True, text=True, check=False).stdout
+    run = subprocess.run([tool, "-d", "-r", str(obj)], capture_output=True, text=True, check=False)
+    if run.returncode:
+        sys.exit(f"{obj}: {run.stderr.strip()}")
     sym = None
     found = {}
-    for line in out.splitlines():
+    for line in run.stdout.splitlines():
         m = re.match(r"[0-9a-f]+ <(.+)>:", line)
         if m:
             sym = m.group(1)
@@ -44,9 +48,12 @@ def main():
     build = pathlib.Path(sys.argv[1])
     listing = "--list" in sys.argv
     tool = disassembler()
+    objects = sorted(build.rglob("*.o"))
+    if not objects:
+        sys.exit(f"no object files under {build}")
     bad = 0
-    for obj in sorted(build.rglob("*.o")):
-        dedicated = any(k in obj.as_posix() for k in AVX512_OBJECTS)
+    for obj in objects:
+        dedicated = obj.as_posix().endswith(AVX512_OBJECTS)
         for sym, (n, first) in scan(tool, obj).items():
             wrong = not dedicated or bool(STATIC_INIT.match(sym))
             if wrong or listing:
