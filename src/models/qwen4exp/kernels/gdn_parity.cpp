@@ -1,14 +1,12 @@
 // src/models/qwen4exp/kernels/gdn_parity.cpp - the Gated DeltaNet decode window and its commit against a plain CPU
 // reference (double accumulation) at the model's geometry: the conv (kernel 4) and SiLU, the q/k L2 norm, the alpha/beta
 // gates, the delta-rule recurrence and the gated RMS norm with its q8_1 blocks, over windows of 1 to 8 rows whose
-// accepted rows the commit replays into the state the next window starts from.  The scheduled commits (claimed items,
-// the finisher, the lazy layers, layers written in place) against the plain one, bit for bit; a one-row window that
-// writes its state in place, then the conv-only commit, against the window and the replay, bit for bit; a row's outputs
-// against the same row in windows of other widths, bit for bit; then the kernels timed.  Exit 77 without a GPU.
+// accepted rows the commit replays into the state the next window starts from.  A one-row window that writes its state
+// in place, then the conv-only commit, against the window and the replay, bit for bit; a row's outputs against the same
+// row in windows of other widths, bit for bit; then the kernels timed.  Exit 77 without a GPU.
 #include "granite/kernels/bf16_bits.hpp"
 #include "granite/kernels/f16_bits.hpp"
 #include "granite/models/qwen4exp/kernels/gdn_window.hpp"
-#include "granite/models/qwen4exp/kernels/gdn_commit.hpp"
 #include "granite/models/qwen4exp/shape.hpp"
 
 #include <cuda_runtime.h>
@@ -102,10 +100,6 @@ struct Same {
 void report(const char* what, const Same& s) {
     std::printf("%-34s %s (%d cases)\n", what, s.ok && s.cases > 0 ? "bitwise" : "FAIL", s.cases);
     failures += !(s.ok && s.cases > 0);
-}
-void check(const char* what, bool ok) {
-    std::printf("%-34s %s\n", what, ok ? "ok" : "FAIL");
-    failures += !ok;
 }
 
 // The q8_1 blocks against a CPU rounding of the kernel's own fp32 values: scale and codes exact, but for a scale or a
@@ -368,7 +362,7 @@ struct Net {   // L layers' constants and window inputs (MT rows each)
         }
     }
     // the commit of every layer of `state` from `out`'s window rows
-    qk::GdnCommitLayers commit(const Outs& out, float* state, const int32_t* in_place = nullptr) const {
+    qk::GdnCommitLayers commit(const Outs& out, float* state) const {
         qk::GdnCommitLayers c;
         c.state = state;
         c.h = out.h;
@@ -383,7 +377,6 @@ struct Net {   // L layers' constants and window inputs (MT rows each)
         c.h_v = HV;
         c.n_layers = L;
         c.n_keep = keep;
-        c.in_place = in_place;
         return c;
     }
     void set_keep(int n) const { cudaMemcpy(keep, &n, 4, cudaMemcpyHostToDevice); }
@@ -394,62 +387,34 @@ struct Net {   // L layers' constants and window inputs (MT rows each)
     }
 };
 
-struct Sched {   // the scheduled commit's control words
-    qk::CommitCtl* ctl = zeros<qk::CommitCtl>(1);
-    int32_t* epoch_d = zeros<int32_t>(1);
-    uint32_t* begun = zeros<uint32_t>(1);
-    uint32_t* stop = zeros<uint32_t>(1);
-    unsigned long long* abort = zeros<unsigned long long>(1);
-    int epoch = 0;
-    Sched() { qk::gdn_commit_lazy_none(ctl); }
-    void begin(cudaStream_t s) {
-        ++epoch;
-        cudaMemcpy(epoch_d, &epoch, 4, cudaMemcpyHostToDevice);
-        qk::gdn_commit_begin(ctl, epoch_d, begun, s);
-    }
-    void set_stop(uint32_t v) const { cudaMemcpy(stop, &v, 4, cudaMemcpyHostToDevice); }
-    bool clean() const { return host(abort, 1)[0] == 0 && host(begun, 1)[0] == (uint32_t) epoch; }
-    void release() const {
-        for (void* p : {(void*) ctl, (void*) epoch_d, (void*) begun, (void*) stop, (void*) abort}) cudaFree(p);
-    }
-};
-
 std::vector<double> to_double(const float* p, size_t n) { return std::vector<double>(p, p + n); }
 
 // ---- windows with the state carried by the commit ----------------------------------------------------------------------
 
 // Two layers over a run of windows of widths 1..8, each keeping a random number of rows.  Every output against the
-// reference from the state the window read; the state the window left untouched; the commit (by one of four schedules,
-// in turn) against the plain commit bit for bit and against the reference; the state after the run against a reference
-// that carried its own state through every window.
+// reference from the state the window read; the state the window left untouched; the commit against the reference; the
+// state after the run against a reference that carried its own state through every window.
 void test_windows() {
     constexpr int L = 2;
     std::vector<Consts> ks(L);
     for (auto& k : ks) k = make_consts();
     const Net net(L, ks);
     Outs out(L);
-    Sched sc;
     const std::vector<float> st0 = make_state(L);
     put(net.st, st0);
-    float* plain = zeros<float>((size_t) L * SST);
     std::vector<std::vector<double>> carried(L);
     for (int l = 0; l < L; ++l) carried[l] = to_double(st0.data() + l * SST, SST);
-    cudaStream_t s1, s2;
-    cudaStreamCreateWithFlags(&s1, cudaStreamNonBlocking);
-    cudaStreamCreateWithFlags(&s2, cudaStreamNonBlocking);
-    cudaEvent_t ev;
-    cudaEventCreateWithFlags(&ev, cudaEventDisableTiming);
+    cudaStream_t s;
+    cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking);
 
     Err e_h, e_gate, e_beta, e_o, e_y, e_commit, e_carried;
-    Same untouched, gates_same, sched[4], lazy_first, finish_again;
+    Same untouched, gates_same;
     Q8 q8;
-    bool clean = true;
-    const char* sched_name[4] = {"  commit, plain (again)", "  commit, claimed items", "  commit, finisher beside it",
-                                 "  commit, lazy layers"};
     const int widths[] = {8, 3, 1, 5, 8, 2, 7, 4, 6, 1, 8, 3};
     int n_win = 0;
     for (const int T : widths) {
-        const int keep = 1 + (int) (rng() % T), v = n_win++ % 4;
+        const int keep = 1 + (int) (rng() % T);
+        ++n_win;
         std::vector<Rows> rows(L);
         for (int l = 0; l < L; ++l) {
             rows[l] = make_rows(T);
@@ -457,7 +422,7 @@ void test_windows() {
         }
         out.poison(L);
         const std::vector<float> before = host(net.st, (size_t) L * SST);
-        net.window(out, T, s1);
+        net.window(out, T, s);
         if (!cuda_ok("gdn window")) return;
         const HostOuts g(out, L);
         untouched.add(before.data(), host(net.st, (size_t) L * SST).data(), (size_t) L * SST * 4);
@@ -478,40 +443,10 @@ void test_windows() {
         }
 
         net.set_keep(keep);
-        cudaMemcpy(plain, net.st, (size_t) L * SST * 4, cudaMemcpyDeviceToDevice);
-        qk::gdn_commit_layers(net.commit(out, plain), s1);
-        const qk::GdnCommitLayers ca = net.commit(out, net.st);
-        if (v == 0) {
-            qk::gdn_commit_layers(ca, s1);
-        } else if (v == 1) {
-            sc.begin(s1);
-            qk::gdn_commit_layers_dyn(ca, sc.ctl, s1);
-        } else if (v == 2) {   // the finisher's blocks take most items, the commit kernel's one block the rest
-            sc.begin(s1);
-            cudaEventRecord(ev, s1);
-            cudaStreamWaitEvent(s2, ev, 0);
-            qk::gdn_commit_finish(ca, sc.ctl, sc.abort, s2, 8);
-            qk::gdn_commit_layers_dyn(ca, sc.ctl, s1, 1);
-            if (!cuda_ok("gdn commit finisher")) return;
-            const std::vector<float> done = host(net.st, (size_t) L * SST);
-            qk::gdn_commit_finish(ca, sc.ctl, sc.abort, s1, 8);   // the epoch is finished: a no-op
-            if (!cuda_ok("gdn commit finisher")) return;
-            finish_again.add(done.data(), host(net.st, (size_t) L * SST).data(), (size_t) L * SST * 4);
-            clean = clean && sc.clean();
-        } else {   // the first layer owed, the stop word set; then the rest while it is not
-            sc.begin(s1);
-            sc.set_stop(5);
-            qk::gdn_commit_lazy(ca, sc.ctl, 1, sc.stop, 5, s1, 4);
-            if (!cuda_ok("gdn commit lazy")) return;
-            lazy_first.add(host(net.st, SST).data(), host(plain, SST).data(), SST * 4);
-            sc.set_stop(0);
-            qk::gdn_commit_lazy(ca, sc.ctl, 0, sc.stop, 5, s1, 4);
-            clean = clean && sc.clean();
-        }
+        qk::gdn_commit_layers(net.commit(out, net.st), s);
         if (!cuda_ok("gdn commit")) return;
-        const std::vector<float> got = host(net.st, (size_t) L * SST), want = host(plain, (size_t) L * SST);
-        sched[v].add(got.data(), want.data(), (size_t) L * SST * 4);
-        for (int l = 0; l < L; ++l) e_commit.add(&want[(size_t) l * SST], after[l].data(), SST);
+        const std::vector<float> got = host(net.st, (size_t) L * SST);
+        for (int l = 0; l < L; ++l) e_commit.add(&got[(size_t) l * SST], after[l].data(), SST);
     }
     const std::vector<float> fin = host(net.st, (size_t) L * SST);
     for (int l = 0; l < L; ++l) e_carried.add(&fin[(size_t) l * SST], carried[l].data(), SST);
@@ -526,17 +461,9 @@ void test_windows() {
     report("  dec_gdn_gates = the window's gates", gates_same);
     report("  the state untouched by the window", untouched);
     report("  commit (state after n_keep rows)", e_commit, 1e-5);
-    for (int v = 0; v < 4; ++v) report(sched_name[v], sched[v]);
-    report("  lazy: the owed layer first", lazy_first);
-    report("  finisher of a finished epoch", finish_again);
-    check("  no wait gave up, begun published", clean);
     report("  state carried through the run", e_carried, 1e-4);
 
-    cudaEventDestroy(ev);
-    cudaStreamDestroy(s1);
-    cudaStreamDestroy(s2);
-    cudaFree(plain);
-    sc.release();
+    cudaStreamDestroy(s);
     out.release();
     net.release();
 }
@@ -640,59 +567,6 @@ void test_gates_batch() {
     cudaFree(g37);
     cudaFree(g5);
     o.release();
-    net.release();
-}
-
-// Layers whose windows wrote them in place: their items pass, in every schedule.
-void test_in_place() {
-    constexpr int L = 2;
-    std::vector<Consts> ks(L);
-    for (auto& k : ks) k = make_consts();
-    const Net net(L, ks);
-    const Outs out(L);
-    Sched sc;
-    put(net.st, make_state(L));
-    for (int l = 0; l < L; ++l) net.put_rows(l, make_rows(4));
-    net.window(out, 4, nullptr);
-    net.set_keep(3);
-    float* plain = zeros<float>((size_t) L * SST);
-    float* work = zeros<float>((size_t) L * SST);
-    int32_t* ip = zeros<int32_t>(L);
-    cudaMemcpy(plain, net.st, (size_t) L * SST * 4, cudaMemcpyDeviceToDevice);
-    qk::gdn_commit_layers(net.commit(out, plain), nullptr);
-    if (!cuda_ok("gdn in place")) return;
-    const std::vector<float> pre = host(net.st, (size_t) L * SST), done = host(plain, (size_t) L * SST);
-    Same same;
-    // which: layer l's word; expect: per layer, committed (1) or untouched (0)
-    auto run = [&](std::vector<int32_t> which, int how) {
-        put(ip, which);
-        cudaMemcpy(work, net.st, (size_t) L * SST * 4, cudaMemcpyDeviceToDevice);
-        const qk::GdnCommitLayers ca = net.commit(out, work, ip);
-        sc.begin(nullptr);
-        if (how == 0) qk::gdn_commit_layers_dyn(ca, sc.ctl, nullptr);
-        if (how == 1) {
-            qk::gdn_commit_layers_dyn(ca, sc.ctl, nullptr, 1);
-            qk::gdn_commit_finish(ca, sc.ctl, sc.abort, nullptr, 8);
-        }
-        if (how == 2) qk::gdn_commit_lazy(ca, sc.ctl, L, nullptr, 0, nullptr, 4);
-        if (!cuda_ok("gdn in place")) return;
-        const std::vector<float> got = host(work, (size_t) L * SST);
-        for (int l = 0; l < L; ++l)
-            same.add(&got[(size_t) l * SST], &(which[l] ? pre : done)[(size_t) l * SST], SST * 4);
-    };
-    for (int how = 0; how < 3; ++how) {
-        run({1, 0}, how);
-        run({0, 1}, how);
-        run({1, 1}, how);
-    }
-    std::printf("gdn commit, layers written in place:\n");
-    report("  their items pass (3 schedules)", same);
-    check("  no wait gave up", sc.clean());
-    cudaFree(plain);
-    cudaFree(work);
-    cudaFree(ip);
-    sc.release();
-    out.release();
     net.release();
 }
 
@@ -821,7 +695,6 @@ int main() {
     test_windows();
     test_width();
     test_gates_batch();
-    test_in_place();
     test_single_in_place();
     bench();
     std::printf("qwen4exp_gdn_parity: %d failures\n", failures);

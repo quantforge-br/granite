@@ -1,6 +1,5 @@
 // include/granite/models/qwen4exp/kernels/gdn_commit.cuh - the GDN commit's device code (no kernels): the conv history and the
 // recurrent state replayed over a window's accepted rows, from the rows dec_gdn_rec_split stored (gdn_window.hpp).
-// Shared by the plain commit and the variants the decode loop schedules (gdn_commit.cu).
 //
 // Work items: per layer, h_v * 4 state items (a value head's 32-column quarter, block (32, 4): thread (c, rg) owns rows
 // [32 rg, 32 rg + 32) of column 32 * quarter + c) followed by the conv items (128 channels each).  The state sums are the
