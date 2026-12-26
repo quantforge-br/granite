@@ -84,8 +84,8 @@ int main(int argc, char** argv) {
     req.max_context = ctx + kRows;
     core::Loader loader;
     core::LoadPlan reads;
+    NemotronModel model;   // outlives its sessions
     std::vector<std::unique_ptr<model::ModelSession>> sessions;
-    NemotronModel model;
     if (!loader.prepare({-1}, err)) die(err);
     need(model.plan(req, reads, sessions));
     if (!core::place_start(loader, reads, err)) die(err);
