@@ -328,7 +328,10 @@ int run_session_model(granite::program::CommonOptions& o, const granite::model::
     }
     o.native_shards = {o.model};
     g_diag_serial_prompt = o.diag_serial_prompt;
-    if (!o.diag_logits.empty()) g_diag_logits = std::fopen(o.diag_logits.c_str(), "wb");
+    if (!o.diag_logits.empty()) {
+        g_diag_logits = std::fopen(o.diag_logits.c_str(), "wb");
+        if (g_diag_logits == nullptr) return fatal_start_error("--diag-logits: cannot write " + o.diag_logits);
+    }
     try {
         const granite::GgufFile model_gguf(o.native_shards.front());
         std::string err = adapter->validate(model_gguf);

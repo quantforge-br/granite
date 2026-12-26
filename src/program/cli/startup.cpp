@@ -133,6 +133,11 @@ std::optional<int> prepare_model_process(const CommonOptions& o) {
         usage();
         return 2;
     }
+    if (!o.serve && o.tokens.empty()) {
+        granite::log::error("granite generate", "--tokens LIST or --tokens-file FILE is required");
+        usage();
+        return 2;
+    }
     // a load that exhausts the RAM ends here instead of swapping the machine to a halt; stopped at READY
     if (o.serve) granite::platform::start_memory_watchdog(1ull << 30);
     return std::nullopt;
