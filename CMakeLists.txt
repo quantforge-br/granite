@@ -125,6 +125,8 @@ if(BUILD_TESTING)
   target_include_directories(inkling2_prompt_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(inkling2_prompt_parity PRIVATE inkling2_kernels kernels_legacy_gguf mmq ggml_quants ${_gpu_runtime_target})
   granite_gpu_test(NAME inkling2_prompt_parity COMMAND inkling2_prompt_parity)
+  set_tests_properties(inkling2_kernels_parity inkling2_iq_experts_parity inkling2_iq_dense_parity inkling2_dspark_parity
+                       inkling2_dflash2_parity inkling2_prompt_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
   add_executable(inkling2_pretok_test src/models/inkling2/pretok_test.cpp)
   target_include_directories(inkling2_pretok_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
   target_link_libraries(inkling2_pretok_test PRIVATE tokenizer)
