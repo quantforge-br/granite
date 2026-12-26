@@ -366,6 +366,10 @@ bool ImageEncoder::stage(const std::string& projector, int n_embd, std::string& 
         return false;
     }
     m->eps = m->merge_eps = (float) (*eps)[0];   // llama.cpp's merger norm takes the tower's
+    if (!(m->eps > 0.0f && std::isfinite(m->eps) && m->theta > 0.0f && std::isfinite(m->theta))) {
+        err = "a projector whose clip.rope.freq_base or layer_norm_epsilon is not a positive number";
+        return false;
+    }
     if (hp.proj != n_embd) {
         err = "the projector ends at width " + std::to_string(hp.proj) + ", the model's is " + std::to_string(n_embd);
         return false;
