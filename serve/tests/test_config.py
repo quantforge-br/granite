@@ -393,7 +393,8 @@ class SamplingOptions(unittest.TestCase):
         for flag, bad in (("--temperature", "-1"), ("--temperature", "hot"), ("--temperature", "nan"),
                           ("--top-p", "0"), ("--top-p", "1.5"), ("--min-p", "2"), ("--top-k", "-2"),
                           ("--top-k", "2.5"), ("--presence-penalty", "inf"), ("--repetition-penalty", "0"),
-                          ("--penalty-last-n", "-1"), ("--penalty-last-n", "4097"), ("--seed", "1.5")):
+                          ("--penalty-last-n", "-1"), ("--penalty-last-n", "4097"), ("--seed", "1.5"),
+                          ("--temperature", "1" + "0" * 400)):
             with self.assertRaises(SystemExit, msg=(flag, bad)):
                 parse([flag, bad])
         with self.assertRaises(SystemExit):

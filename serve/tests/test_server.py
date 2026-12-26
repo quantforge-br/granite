@@ -1166,7 +1166,8 @@ class SamplingChecked(unittest.TestCase):
                 "relaxed_drafting": False}
         checked_sampling(good)
         checked_sampling({"top_k": -1, "seed": -7, "top_k_unknown": "x", "temperature": None})
-        bad = [("temperature", -0.1), ("temperature", float("nan")), ("temperature", "0.7"), ("top_p", 0),
+        bad = [("temperature", -0.1), ("temperature", float("nan")), ("temperature", "0.7"), ("temperature", 10 ** 400),
+               ("top_p", 0),
                ("top_p", 1.5), ("top_k", -2), ("top_k", 2.5), ("top_k", True), ("min_p", 1.5),
                ("repetition_penalty", 0), ("presence_penalty", float("inf")), ("penalty_last_n", 4097),
                ("penalty_last_n", -1), ("seed", 1.5), ("seed", 2 ** 64), ("relaxed_drafting", 1.5),
