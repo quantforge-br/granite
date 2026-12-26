@@ -593,11 +593,6 @@ add_executable(gqa_attn_parity tests/kernels/gqa_attn_parity.cpp)
 target_link_libraries(gqa_attn_parity PRIVATE kernels_infra ${_gpu_runtime_target})
 granite_gpu_test(NAME gqa_attn_parity COMMAND gqa_attn_parity)
 set_tests_properties(gqa_attn_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
-# a cache split in two places (K/V streaming): every attention kernel and the cache writes bitwise their one-buffer launches
-add_executable(gqa_far_parity tests/kernels/gqa_far_parity.cpp)
-target_link_libraries(gqa_far_parity PRIVATE kernels_infra ${_gpu_runtime_target})
-granite_gpu_test(NAME gqa_far_parity COMMAND gqa_far_parity)
-set_tests_properties(gqa_far_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 find_package(Python3 COMPONENTS Interpreter QUIET)
 
 # appending a community row to docs/community/benchmarks.json: formatting cases, and a byte comparison with

@@ -407,7 +407,7 @@ void Dflash2Hook::commit(const int32_t* pos_d, int rows, void* stream, int row0)
             const Dflash2Layer& L = w.layer[(size_t) l];
             bk::native_q8_0_mmvq(L.kv_ctx, b_.xq_ctx, b_.kv, (int) kE, 2 * KV, n, stream);
             bk::attn_qk_prepare(nullptr, b_.kv, b_.kv + KV, nullptr, L.k_norm, d.rms_eps, rope, b_.pos3, n, 0, d.n_head_kv, nullptr,
-                                ring(l, 0), ring(l, 1), 0, stream, d.head_dim, false, cap_, pos_d + r0, {}, {}, 2 * KV);
+                                ring(l, 0), ring(l, 1), 0, stream, d.head_dim, false, cap_, pos_d + r0, {}, 2 * KV);
         }
     }
 }

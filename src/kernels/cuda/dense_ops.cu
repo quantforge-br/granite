@@ -273,19 +273,14 @@ __global__ void __launch_bounds__(128) f32_rows_dot_kernel(const float* __restri
 }
 
 // Block (row t, head j): j < n_head a query head, else a key/value head; one thread per head dim.
-__device__ __forceinline__ float ldf(const float* p) { return *p; }
-__device__ __forceinline__ float ldf(const __nv_bfloat16* p) { return __bfloat162float(*p); }
-__device__ __forceinline__ void stf(float* p, float v) { *p = v; }
-__device__ __forceinline__ void stf(__nv_bfloat16* p, float v) { *p = __float2bfloat16_rn(v); }
-template <int HDW, class In = float, class QO = float>
+template <int HDW>
 // (launched through launch_pdl: the earlier kernels' outputs are read after pdl_wait, so they are not __restrict__)
-__global__ void __launch_bounds__(HDW) attn_qk_prepare_kernel(const In* q_full, const In* k, const In* v,
+__global__ void __launch_bounds__(HDW) attn_qk_prepare_kernel(const float* q_full, const float* k, const float* v,
                                                             const float* __restrict__ q_norm,
                                                             const float* __restrict__ k_norm, float eps, RopeSpec rope,
-                                                            const int32_t* pos, int n_head, int n_kv, QO* q_out,
+                                                            const int32_t* pos, int n_head, int n_kv, float* q_out,
                                                             __half* k_cache, __half* v_cache, int64_t cell0, int q_stride,
-                                                            int64_t cap, const int32_t* cell0_dev, KvInt8 q8, KvFar far_kv,
-                                                            int64_t in_ld) {
+                                                            int64_t cap, const int32_t* cell0_dev, KvInt8 q8, int64_t in_ld) {
     pdl_launch_dependents();
     pdl_wait();
     __shared__ float red[HDW / 32];
@@ -296,7 +291,7 @@ __global__ void __launch_bounds__(HDW) attn_qk_prepare_kernel(const In* q_full, 
     const int j = blockIdx.y, d = threadIdx.x;
     const bool is_q = j < n_head;
     const int head = is_q ? j : j - n_head;
-    const float x = is_q ? ldf(q_full + t * q_ld + head * q_stride + d) : ldf(k + t * kv_ld + head * HDW + d);
+    const float x = is_q ? q_full[t * q_ld + head * q_stride + d] : k[t * kv_ld + head * HDW + d];
     const float inv = rsqrtf(block_sum(x * x, red) / (float) HDW + eps);
     float y = x * inv * (is_q ? q_norm[d] : k_norm[d]);
     const int half = rope.rot / 2;
@@ -315,21 +310,18 @@ __global__ void __launch_bounds__(HDW) attn_qk_prepare_kernel(const In* q_full, 
         y = d < half ? y * cs - xs[d + half] * sn : y * cs + xs[d - half] * sn;
     }
     if (is_q) {
-        stf(q_out + (t * n_head + head) * HDW + d, y);
+        q_out[(t * n_head + head) * HDW + d] = y;
         return;
     }
     const int64_t c0 = cell0_dev ? (int64_t) *cell0_dev : cell0;
-    int64_t cell = cap > 0 ? (c0 + t) % cap : c0 + t;
-    const bool fa = cell >= far_kv.at;   // a split cache's far cell: its row in the far buffers
-    if (fa) cell -= far_kv.at;
+    const int64_t cell = cap > 0 ? (c0 + t) % cap : c0 + t;
     const int64_t at = (cell * n_kv + head) * HDW + d;
-    const float vv = ldf(v + t * kv_ld + head * HDW + d);
+    const float vv = v[t * kv_ld + head * HDW + d];
     if (!q8.k) {
-        (fa ? (__half*) far_kv.k : k_cache)[at] = __float2half_rn(y);
-        (fa ? (__half*) far_kv.v : v_cache)[at] = __float2half_rn(vv);
+        k_cache[at] = __float2half_rn(y);
+        v_cache[at] = __float2half_rn(vv);
         return;
     }
-    if (fa) q8 = far_kv.q8;
     // int8: per 64 values, scale = amax / 127 (stored fp16), codes rounded to nearest against the stored scale; a group
     // is two warps: each warp's max by shuffles, then the pair's (a max is exact in any order)
     float ak = fabsf(y), av = fabsf(vv);
@@ -752,7 +744,7 @@ RopeSpec rope_tables(const RopeSpec& rope) {
 void attn_qk_prepare(const float* q_full, const float* k, const float* v, const float* q_norm, const float* k_norm,
                      float eps, const RopeSpec& rope, const int32_t* pos, int64_t T, int n_head, int n_kv,
                      float* q_out, uint16_t* k_cache, uint16_t* v_cache, int64_t cell0, void* stream, int hd, bool gated,
-                     int64_t cap, const int32_t* cell0_dev, KvInt8 q8, KvFar far_kv, int64_t in_ld) {
+                     int64_t cap, const int32_t* cell0_dev, KvInt8 q8, int64_t in_ld) {
     if (T <= 0) return;
     if (rope.rot < 0 || rope.rot > hd || rope.rot % 2 || (hd != 128 && hd != 256)) {
         granite::log::error("granite", "attn_qk_prepare: a rotary width of %d in %d-wide heads", rope.rot, hd);
@@ -763,30 +755,11 @@ void attn_qk_prepare(const float* q_full, const float* k, const float* v, const 
     const RopeSpec r = rope_tables(rope);
     if (hd == 256)
         launch_pdl(attn_qk_prepare_kernel<256>, grid, dim3(256), 0, (cudaStream_t) stream, q_full, k, v, q_norm, k_norm, eps, r,
-                   pos, n_head, n_kv, q_out, (__half*) k_cache, (__half*) v_cache, cell0, qs, cap, cell0_dev, q8, far_kv, in_ld);
+                   pos, n_head, n_kv, q_out, (__half*) k_cache, (__half*) v_cache, cell0, qs, cap, cell0_dev, q8, in_ld);
     else
         launch_pdl(attn_qk_prepare_kernel<128>, grid, dim3(128), 0, (cudaStream_t) stream, q_full, k, v, q_norm, k_norm, eps, r,
-                   pos, n_head, n_kv, q_out, (__half*) k_cache, (__half*) v_cache, cell0, qs, cap, cell0_dev, q8, far_kv, in_ld);
+                   pos, n_head, n_kv, q_out, (__half*) k_cache, (__half*) v_cache, cell0, qs, cap, cell0_dev, q8, in_ld);
     check("attn_qk_prepare");
-}
-
-void attn_qk_prepare_bf16(const uint16_t* q_full, const uint16_t* k, const uint16_t* v, const float* q_norm, const float* k_norm,
-                          float eps, const RopeSpec& rope, const int32_t* pos, int64_t T, int n_head, int n_kv, uint16_t* q_out,
-                          int64_t cell0, void* stream, KvInt8 q8, uint16_t* k_cache, uint16_t* v_cache, KvFar far_kv) {
-    if (T <= 0) return;
-    if (rope.rot <= 0 || rope.rot > 256 || rope.rot % 2) {
-        granite::log::error("granite", "attn_qk_prepare_bf16: a rotary width of %d", rope.rot);
-        std::exit(1);
-    }
-    const dim3 grid((unsigned) T, (unsigned) (n_head + n_kv));
-    const RopeSpec r = rope_tables(rope);
-    const __nv_bfloat16* qf = reinterpret_cast<const __nv_bfloat16*>(q_full);
-    const __nv_bfloat16* kk = reinterpret_cast<const __nv_bfloat16*>(k);
-    const __nv_bfloat16* vv = reinterpret_cast<const __nv_bfloat16*>(v);
-    launch_pdl(attn_qk_prepare_kernel<256, __nv_bfloat16, __nv_bfloat16>, grid, dim3(256), 0, (cudaStream_t) stream, qf, kk, vv,
-               q_norm, k_norm, eps, r, pos, n_head, n_kv, reinterpret_cast<__nv_bfloat16*>(q_out), (__half*) k_cache, (__half*) v_cache, cell0, 512, (int64_t) 0,
-               (const int32_t*) nullptr, q8, far_kv, (int64_t) 0);
-    check("attn_qk_prepare_bf16");
 }
 
 void dyn_conv2(const float* x, const float* dyn, int64_t ld_dyn, const float* base, float* out, int64_t T, int64_t H,
