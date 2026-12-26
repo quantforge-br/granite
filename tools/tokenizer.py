@@ -66,12 +66,24 @@ MISTRAL5_PATTERNS = [
     r"|\s+(?!\S)"
     r"|\s+",
 ]
+# `nemotron_h` (Nemotron Cascade 3): Tekken's cased letter runs with one digit a piece, the one regex of the checkpoint's
+# tokenizer.json (llama.cpp reads the model as LLAMA_VOCAB_PRE_TYPE_TEKKEN's).
+NEMOTRON_H_PATTERNS = [
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+    r"|\p{N}"
+    r"| ?[^\s\p{L}\p{N}]+[\r\n/]*"
+    r"|\s*[\r\n]+"
+    r"|\s+(?!\S)"
+    r"|\s+",
+]
 # `muse_glimmer` (Muse Glimmer 1.5): the same o200k split.
-PRE_PATTERNS = {"inkling2": INKLING2_PATTERNS, "mistral5": MISTRAL5_PATTERNS, "muse_glimmer": INKLING2_PATTERNS}
-PRE_SOURCES = {"inkling2": "GPT4O", "mistral5": "TEKKEN", "muse_glimmer": "GPT4O"}
+PRE_PATTERNS = {"inkling2": INKLING2_PATTERNS, "mistral5": MISTRAL5_PATTERNS, "muse_glimmer": INKLING2_PATTERNS,
+                "nemotron_h": NEMOTRON_H_PATTERNS}
+PRE_SOURCES = {"inkling2": "GPT4O", "mistral5": "TEKKEN", "muse_glimmer": "GPT4O", "nemotron_h": "TEKKEN"}
 # pre-tokenizers whose checkpoint sets Hugging Face BPE's ignore_merges: a piece that is a vocabulary entry is that token
 # (llama.cpp sets ignore_merges for the same pre-types)
-IGNORE_MERGES = {"inkling2", "mistral5", "muse_glimmer"}
+IGNORE_MERGES = {"inkling2", "mistral5", "muse_glimmer", "nemotron_h"}
 
 
 class Tokenizer:
