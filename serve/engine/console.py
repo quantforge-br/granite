@@ -164,6 +164,7 @@ class ConsoleLines:
         now = self.clock()
         with self.lock:
             m = self.map
+            lines = list(m["lines"]) if m is not None else []
         if m is None:
             return None
         age = max(0.0, now - m["t"])
@@ -172,7 +173,7 @@ class ConsoleLines:
         # only a moment, and alone would read as no lookups for most experts
         span, sums = 0.0, [0] * len(m["recent"])
         if age <= STALE_S:
-            for t, dt, routed in reversed(m["lines"]):
+            for t, dt, routed in reversed(lines):
                 if span >= RATE_MAP_S:
                     break
                 span += dt

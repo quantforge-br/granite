@@ -2,7 +2,9 @@
 import threading
 import unittest
 from pathlib import Path
+from unittest import mock
 
+from serve.engine import console
 from serve.engine.console import (ConsoleLines, engine_facts, hardware_view, parse_cards, parse_l3, parse_xmap,
                                   parse_xslot)
 from serve.engine.mock import MockEngine
@@ -81,6 +83,19 @@ class Lines(unittest.TestCase):
         self.assertEqual(c.slot(0)["accept_pos"], [0.5])                     # no start given: the last run
         clk.t += 5
         self.assertEqual(c.slot(0, since=clk.t - 1), {"accept_pos": None, "accept_hist": None, "hit": None})   # still reading
+
+    def test_the_expert_map_is_read_while_lines_come(self):
+        c = ConsoleLines(clock=Clock())
+        for _ in range(3):
+            c.feed("XMAP 8 0123 2,0,0,4")
+        want, real = c.expert_map(), zip
+
+        def fed(*args):                 # a line arrives in the middle of the sum
+            with mock.patch.object(console, "zip", real, create=True):
+                c.feed("XMAP 8 0123 1,1,1,1")
+            return real(*args)
+        with mock.patch.object(console, "zip", fed, create=True):
+            self.assertEqual(c.expert_map(), want)
 
     def test_the_expert_map_fades(self):
         clk = Clock()
