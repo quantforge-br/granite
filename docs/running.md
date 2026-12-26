@@ -14,7 +14,7 @@ each slot holds `max-context / N` tokens (`--parallel 4 --max-context 262144` gi
 is refused with a 400 that names the length; the start log's `slots` line shows the context each slot gets. `--slot-full-context` gives every slot the whole `--max-context`, at N times the KV cache.
 
 Slots depend on the model: `inkling2` runs the slots' windows as one batch through the weights, `qwen4exp` decodes them one slot
-after another, and `mistral5` and `muse_glimmer` run one session, so their start stops with `--parallel` above 1.
+after another, and `mistral5`, `muse_glimmer` and `nemotron_h` run one session, so their start stops with `--parallel` above 1.
 
 Each slot keeps two checkpoints (end of the system prompt, last turn), so a request that starts like the conversation its slot holds
 reads only what differs. No slot takes a conversation's state from another: each one reads a shared system prompt itself.
@@ -117,15 +117,14 @@ write always leaves 4 GiB of the volume free. After a restart, a prompt that sta
 After the given seconds without requests, the engine frees its VRAM: the card's copies of the experts planned into RAM go back to
 RAM, and the driver moves the rest of the GPU state to host memory. The process stays. The next request wakes it in seconds. The
 server stays awake when the GPU state would not fit in free RAM with 8 GiB to spare. `--idle-unload` ends the process instead.
-Details: [Inkling 2 Mini](models/inkling2.md#memory). Only `inkling2` sleeps: `qwen4exp`, `mistral5` and `muse_glimmer` cannot give
-their VRAM back, and the server warns `the model stays awake (this model cannot give VRAM back)`.
+Details: [Inkling 2 Mini](models/inkling2.md#memory). Only `inkling2` sleeps: the other models cannot give their VRAM back, and the server warns `the model stays awake (this model cannot give VRAM back)`.
 
 ## Lending VRAM: `POST /v1/vram`
 
 `POST /v1/vram` with `{"reserve_mib": N}` moves the card's copies of the experts planned into RAM back to RAM, or returns them,
 to keep N MiB free (`null`: the start's `--vram-reserve-mib`, default 0). Only those copies are lendable: the experts the card
 keeps have no RAM copy, so a reserve above what the copies free is refused (`400`) ([Inkling 2 Mini](models/inkling2.md#memory)).
-Only `inkling2` lends VRAM: `qwen4exp`, `mistral5` and `muse_glimmer` refuse every resize (`400`, or `vram.error` for a queued one).
+Only `inkling2` lends VRAM: the other models refuse every resize (`400`, or `vram.error` for a queued one).
 A resize needs a gap between requests. Idle, it applies at once and answers `200` with the new figures. While a request runs it is
 queued and answered `202 {"status": "pending"}`: it applies when the running requests have finished, and requests that arrive meanwhile
 wait for it, so steady traffic cannot hold it off. A later POST replaces a queued one (`"replaced": true`). A malformed body is a

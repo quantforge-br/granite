@@ -63,7 +63,7 @@ Command line `--name`; the Where column says which config block takes it.
 | `open` | server | switch | off | Open the web page when ready. |
 | `lazy` | server | switch | off | Start unloaded; load on the first request. |
 | `idle-unload` | entry | seconds | off | Unload after this long idle. Frees VRAM for other programs. |
-| `idle-sleep` | entry | seconds | off | Sleep after this long idle: VRAM freed, RAM kept, wake in seconds. Only `inkling2` gives its VRAM back; `qwen4exp`, `mistral5` and `muse_glimmer` stay awake. [running](../running.md#sleep---idle-sleep) |
+| `idle-sleep` | entry | seconds | off | Sleep after this long idle: VRAM freed, RAM kept, wake in seconds. Only `inkling2` gives its VRAM back; the other models stay awake. [running](../running.md#sleep---idle-sleep) |
 | `min-free-vram-mib` | entry | integer | off | Load an unloaded model only when this much VRAM is free; else 503. |
 | `start-canary` | server | switch | off | After each load, read a fixed text greedily; the load fails, the engine unloaded, unless the picks and their log probabilities hash as they did before for that model file, engine binary and engine command line. The first load records the hash, in `canary.json` in the model's cache folder: remove it when a change is meant. |
 | `grammar` | entry | switch (`--no-grammar`) | on | Hold tool calls and JSON formats (`json_object`, `json_schema`) to their schema inside the engine. Without it, other JSON formats are refused with 400. |
@@ -71,7 +71,7 @@ Command line `--name`; the Where column says which config block takes it.
 | `debug` | server | switch | off | One log line per request, and the raw model text. |
 | `request-lines` | server | switch | off | Echo the per-request summary on stdout. |
 | `temperature`, `top-p`, `top-k`, `min-p`, `presence-penalty`, `frequency-penalty`, `repetition-penalty`, `penalty-last-n`, `seed` | entry | number (`top-k`, `penalty-last-n`, `seed`: integer) | the model file's `sampling`, else the engine's | Default for a request that leaves the field out. See [sampling](sampling.md). |
-| `reasoning-effort` | entry | `none`, `low`, `medium`, `high`, `xhigh` or `max` | unset (the template's default) | Reasoning effort for requests that name no effort, thinking switch or budget. Each model maps the levels to its own: [`qwen4exp`](../models/qwen4exp.md#chat-thinking-and-tools), [`mistral5`](../models/mistral5.md#chat-thinking-and-tools), [`muse_glimmer`](../models/muse_glimmer.md#chat-tools-and-thinking). See [sampling](sampling.md). |
+| `reasoning-effort` | entry | `none`, `low`, `medium`, `high`, `xhigh` or `max` | unset (the template's default) | Reasoning effort for requests that name no effort, thinking switch or budget. Each model maps the levels to its own: [`qwen4exp`](../models/qwen4exp.md#chat-thinking-and-tools), [`mistral5`](../models/mistral5.md#chat-thinking-and-tools), [`muse_glimmer`](../models/muse_glimmer.md#chat-tools-and-thinking), [`nemotron_h`](../models/nemotron_h.md#chat-thinking-and-tools). See [sampling](sampling.md). |
 | `reasoning-budget-tokens` | entry | integer | `0` | Thinking budget for requests that name none. A request's own value wins. |
 | `thinking-loop-tokens` | entry | integer | `256` | End thinking when one token repeats this many times in a row; `0` turns it off. |
 | `answer-room` | entry | `auto` or integer | `auto` | Output tokens kept for closing the thinking and the answer: `auto`, or a fixed number (`0`: none). See [sampling](sampling.md#thinking). |
@@ -81,14 +81,14 @@ Command line `--name`; the Where column says which config block takes it.
 
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
-| `gpu` | entry, `granite`, `granite-bench` | `"0"`, `"0,1"`, `"auto"` | GPU 0 alone | Cards, numbered as `nvidia-smi`. The first is the main card. Every card must be `sm_86`. `auto` takes every `sm_86` card and makes the one with the most memory bandwidth main. Two cards run tensor parallel (`mistral5` and `muse_glimmer` require two). [GPUs](gpus.md) |
+| `gpu` | entry, `granite`, `granite-bench` | `"0"`, `"0,1"`, `"auto"` | GPU 0 alone | Cards, numbered as `nvidia-smi`. The first is the main card. Every card must be `sm_86`. `auto` takes every `sm_86` card and makes the one with the most memory bandwidth main. Two cards run tensor parallel (`mistral5`, `muse_glimmer` and `nemotron_h` require two). [GPUs](gpus.md) |
 
 ## Context and KV cache
 
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
 | `max-context` | engine | tokens | `8192` | Longest context, up to the pack's context length (`inkling2` and `qwen4exp`: at least 1,024). Shared by `parallel` slots. The KV cache grows with it. |
-| `kv` | engine | `fp16`, `fp8`, `int8`, `basinkv` | model | `inkling2`: `fp16` (default), `fp8`, `int8` ([guide](../models/inkling2.md#memory)). `qwen4exp`: `int8` (default), `basinkv` ([sparse KV offload](../models/qwen4exp.md#sparse-kv-offload)). `mistral5`: `fp8` (default), `int8`, `basinkv` ([guide](../models/mistral5.md#kv-in-ram)). `muse_glimmer` keeps its trained 4-bit global / FP16 sliding cache; `basinkv` moves to RAM what only prompts read of it, exactly ([guide](../models/muse_glimmer.md#kv-in-ram)). |
+| `kv` | engine | `fp16`, `fp8`, `int8`, `basinkv` | model | `inkling2`: `fp16` (default), `fp8`, `int8` ([guide](../models/inkling2.md#memory)). `qwen4exp`: `int8` (default), `basinkv` ([sparse KV offload](../models/qwen4exp.md#sparse-kv-offload)). `mistral5`: `fp8` (default), `int8`, `basinkv` ([guide](../models/mistral5.md#kv-in-ram)). `muse_glimmer` keeps its trained 4-bit global / FP16 sliding cache; `basinkv` moves to RAM what only prompts read of it, exactly ([guide](../models/muse_glimmer.md#kv-in-ram)). `nemotron_h` keeps FP16 and has no choice. |
 
 ## Experts and memory
 
@@ -97,7 +97,7 @@ Command line `--name`; the Where column says which config block takes it.
 | `expert-mode` | engine (`mistral5`) | `peer`, `tp` | `peer` | `mistral5` routed-expert placement across the two cards: `peer` keeps whole experts per card; `tp` splits every expert across both cards and stops the start when they do not all fit on the cards ([guide](../models/mistral5.md#two-cards)). Another value is an unknown-argument error. |
 | `expert-cache` | engine (`inkling2`) | `auto` or a count | `auto` | `auto`: every expert on the card when it fits beside the context, else the least routed go to page-locked RAM, just enough, and the CPU computes them ([guide](../models/inkling2.md#memory)). A count keeps at most N on the card: a diagnostic for one card (a second card then idles). |
 | `expert-profile` | engine (`inkling2`) | file | `data/profiles/inkling2-24x128.prof` | The routing counts that pick which experts go to RAM first. |
-| `vram-reserve-mib` | engine | MiB | 0 | `inkling2`: the free VRAM that `POST /v1/vram` with `"reserve_mib": null` goes back to ([lending VRAM](../running.md#lending-vram-post-v1vram)); its start's sizing keeps its own margin and does not read it. `qwen4exp`: on two cards the n-gram table leaves 2 GiB plus this much free on each card. `mistral5`, `muse_glimmer`: the VRAM each card keeps free beyond what the start places (at least 256 MiB). |
+| `vram-reserve-mib` | engine | MiB | 0 | `inkling2`: the free VRAM that `POST /v1/vram` with `"reserve_mib": null` goes back to ([lending VRAM](../running.md#lending-vram-post-v1vram)); its start's sizing keeps its own margin and does not read it. `qwen4exp`: on two cards the n-gram table leaves 2 GiB plus this much free on each card. `mistral5`, `muse_glimmer`, `nemotron_h`: the VRAM each card keeps free beyond what the start places (at least 256 MiB). |
 | `ram-reserve-mib` | engine | MiB | 2048 | RAM left free for the rest of the system: while serving, the RAM guard holds it. `0` turns the guard off. [memory floors](../running.md#memory-floors) |
 
 ## Drafting
@@ -106,8 +106,8 @@ Output is exactly plain decoding's (greedy) or matches the target distribution (
 
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
-| `spec` | engine | integer | model and drafter | Verify windows of at most N tokens: the last accepted token plus up to N-1 drafts. `0` or `1` turns it off. Defaults: `inkling2` 8 with DSpark; `qwen4exp` 8 with packed DFlash 2; `muse_glimmer` the packed DFlash 2 block (16); `mistral5` 8 with `--drafter`, else 0. Without a drafter, 2 or more is turned off with a warning (`inkling2`, `qwen4exp`) or stops the start (`mistral5`, `muse_glimmer`). |
-| `drafter` | engine (`inkling2`, `mistral5`) | path | pack's drafter (`inkling2`), none (`mistral5`) | External drafter file, relative to the config file: a `.granite` pack carrying a drafter (or Unsloth's DSpark GGUF or `inkling2_dflash2.py` output for `inkling2`; `mistral5_dflash2.py` output for `mistral5`). `qwen4exp` and `muse_glimmer` read only their packed DFlash 2 drafter and reject `--drafter`. |
+| `spec` | engine | integer | model and drafter | Verify windows of at most N tokens: the last accepted token plus up to N-1 drafts. `0` or `1` turns it off. Defaults: `inkling2` 8 with DSpark; `qwen4exp` 8 with packed DFlash 2; `muse_glimmer` the packed DFlash 2 block (16); `mistral5` and `nemotron_h` 8 with `--drafter`, else 0. Without a drafter, 2 or more is turned off with a warning (`inkling2`, `qwen4exp`) or stops the start (`mistral5`, `muse_glimmer`, `nemotron_h`). |
+| `drafter` | engine (`inkling2`, `mistral5`, `nemotron_h`) | path | pack's drafter (`inkling2`), none (`mistral5`, `nemotron_h`) | External drafter file, relative to the config file: a `.granite` pack carrying a drafter (or Unsloth's DSpark GGUF or `inkling2_dflash2.py` output for `inkling2`; `mistral5_dflash2.py` output for `mistral5`, `nemotron_h_dflash2.py` output for `nemotron_h`). `qwen4exp` and `muse_glimmer` read only their packed DFlash 2 drafter and reject `--drafter`. |
 
 ## Residual edits
 
@@ -120,13 +120,13 @@ Output is exactly plain decoding's (greedy) or matches the target distribution (
 
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
-| `parallel` | entry | 1..8 | 1 | Serve N requests at once. Sets the engine's `batch`. `inkling2` batches the slots' windows through the weights; `qwen4exp` decodes them one slot after another; `mistral5` and `muse_glimmer` run one session and refuse more. [running](../running.md#concurrent-requests---parallel-n) |
+| `parallel` | entry | 1..8 | 1 | Serve N requests at once. Sets the engine's `batch`. `inkling2` batches the slots' windows through the weights; `qwen4exp` decodes them one slot after another; `mistral5`, `muse_glimmer` and `nemotron_h` run one session and refuse more. [running](../running.md#concurrent-requests---parallel-n) |
 | `slot-full-context` | entry | switch | off | Give every slot the whole `max-context`, at N times the KV. |
 
 ## Conversation cache
 
 Checkpoints (`prompt-cache`) work on every model. Parking conversations in RAM or on disk (`conversation-cache-*`) works on
-`inkling2`, `mistral5` and `muse_glimmer`; `qwen4exp` parks none.
+`inkling2`, `mistral5`, `muse_glimmer` and `nemotron_h`; `qwen4exp` parks none.
 
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
