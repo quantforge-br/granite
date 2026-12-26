@@ -114,8 +114,8 @@ def check_row(r, err):
         err("model must be one of " + ", ".join(MODELS))
     if "kv" in r and r["kv"] not in KV_FORMATS:
         err("kv must be one of " + ", ".join(KV_FORMATS))
-    if "notes" in r and not (isinstance(r["notes"], str) and len(r["notes"]) <= 200 and not CONTROL.search(r["notes"])):
-        err("notes must be a string of at most 200 characters, without control characters")
+    if "notes" in r and not (isinstance(r["notes"], str) and len(r["notes"]) <= 200):
+        err("notes must be a string of at most 200 characters")
 
 
 ROW_ORDER = ("submitter", "date", "commit", "preset", "model", "gpus", "ram_gib", "cpu", "ram_gbps", "os",
