@@ -7,11 +7,11 @@ A conversation renders as
     [MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]user[/INST][THINK]T[/THINK]answer</s>
     [INST]user[/INST][TOOL_CALLS]f[ARGS]{"a": 1}</s>[TOOL_RESULTS]result[/TOOL_RESULTS]
 
-the tools and the settings ahead of the first user turn. Consecutive user messages are one turn and consecutive
-assistant messages one reply, their texts a blank line apart, as the release's request normalizer aggregates them. Each
-piece of text is tokenized on its own, as the instruct tokenizer encodes each, and control-token text inside it is
-text. A picture in a user turn is one `[IMG]` the server expands to the engine's rows (the engine hands back the whole
-block, its breaks and its end included).
+the tools and the settings ahead of the first user turn (of the first turn that is not the system's, where the user has
+none). Consecutive user messages are one turn and consecutive assistant messages one reply, their texts a blank line
+apart, as the release's request normalizer aggregates them. Each piece of text is tokenized on its own, as the instruct
+tokenizer encodes each, and control-token text inside it is text. A picture in a user turn is one `[IMG]` the server
+expands to the engine's rows (the engine hands back the whole block, its breaks and its end included).
 """
 from __future__ import annotations
 
@@ -100,9 +100,18 @@ class Mistral5Template:
         def data(t):
             if t:
                 segs.append((t, False))
+
+        def head():
+            if tools:
+                ctl(TOOLS)
+                data(json.dumps([_tool(t) for t in tools], ensure_ascii=False))
+                ctl(TOOLS_END)
+            ctl(SETTINGS)
+            data(json.dumps({"reasoning_effort": effort}, ensure_ascii=False))
+            ctl(SETTINGS_END)
         users = [i for i, m in enumerate(messages) if m.get("role") == "user"]
         last_user = users[-1] if users else -1
-        head_done = False
+        head_at = next(iter(users or (i for i, m in enumerate(messages) if m.get("role") != "system")), len(messages))
         i = 0
         while i < len(messages):
             m = messages[i]
@@ -110,6 +119,8 @@ class Mistral5Template:
             end = i + 1
             while role in ("user", "assistant") and end < len(messages) and messages[end].get("role") == role:
                 end += 1
+            if i == head_at:
+                head()
             run, first, i = messages[i:end], i, end
             if role == "system":
                 ctl(SYSTEM)
@@ -117,15 +128,6 @@ class Mistral5Template:
                     data(p or "")
                 ctl(SYSTEM_END)
             elif role == "user":
-                if not head_done:
-                    if tools:
-                        ctl(TOOLS)
-                        data(json.dumps([_tool(t) for t in tools], ensure_ascii=False))
-                        ctl(TOOLS_END)
-                    ctl(SETTINGS)
-                    data(json.dumps({"reasoning_effort": effort}, ensure_ascii=False))
-                    ctl(SETTINGS_END)
-                    head_done = True
                 pieces: list = []
                 for u in run:
                     _join(pieces, _text(u.get("content")))
@@ -173,6 +175,8 @@ class Mistral5Template:
                 ctl(RESULTS_END)
             else:
                 raise frontend.TemplateRequestError(f"unknown role {role!r}")
+        if head_at == len(messages):
+            head()
         texts, plain, at = [], [], 0
         for text, special in segs:
             if not special:

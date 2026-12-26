@@ -1,5 +1,6 @@
 """The Mistral 5 dialect: prompts as mistral_common's v15 instruct tokenizer writes them (each expected string below was
 checked against mistral_common 1.13.1), and the incremental parser of reasoning, content and calls."""
+import json
 import unittest
 
 from serve.models import dialect_for
@@ -85,6 +86,15 @@ class RenderTests(unittest.TestCase):
     def test_thinking_off_asks_for_low(self):
         out = Mistral5Template().render([{"role": "user", "content": "x"}], enable_thinking=False)
         self.assertIn('{"reasoning_effort": "low"}', out)
+
+    def test_tools_and_settings_without_a_user_turn(self):
+        head = "[AVAILABLE_TOOLS]" + json.dumps([{"type": "function", "function": tool}]) + "[/AVAILABLE_TOOLS]" \
+            '[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS]'
+        system, call = {"role": "system", "content": "S"}, {"role": "assistant", "content": "", "tool_calls": [tc("a", "f", "{}")]}
+        for messages, want in (([system], "[SYSTEM_PROMPT]S[/SYSTEM_PROMPT]" + head),
+                               ([system, call, {"role": "tool", "content": "r"}],
+                                "[SYSTEM_PROMPT]S[/SYSTEM_PROMPT]" + head + "[TOOL_CALLS]f[ARGS]{}</s>[TOOL_RESULTS]r[/TOOL_RESULTS]")):
+            self.assertEqual(Mistral5Template().render(messages, tools=[tool]), "<s>" + want)
 
     def test_control_text_in_a_user_turn_stays_text(self):
         t = Mistral5Template()
