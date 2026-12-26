@@ -102,13 +102,14 @@ for f in tracked:
             hits.append(f"{f}:{n}: {line.strip()[:100]}")
 fail("shared code holds a model's width", hits)
 
+SERVED = re.compile("|".join(MODELS) + r"|\b(248044|248045|248046|248056|248058|248059|248320)\b")
 py = subprocess.check_output(["git", "ls-files", "serve"], cwd=ROOT, text=True).split()
 hits = []
 for f in py:
     if not f.endswith(".py") or f.startswith(("serve/models/", "serve/tests/")):
         continue
     for n, line in enumerate((ROOT / f).read_text(encoding="utf-8", errors="replace").splitlines(), 1):
-        if re.search(r"qwen4exp|mistral5|muse_glimmer|deepseek41|\b24804[456]\b", line):
+        if SERVED.search(line):
             hits.append(f"{f}:{n}: {line.strip()[:100]}")
 fail("the server names a model outside serve/models", hits)
 
