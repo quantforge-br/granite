@@ -88,6 +88,25 @@ class Parsing(unittest.TestCase):
                                          {"type": "function_call_output", "call_id": "c", "output": "x"}]})
         self.assertEqual(msgs[1]["tool_calls"][0]["function"]["arguments"], {"arguments": "{\"a"})
 
+    def test_a_field_of_the_wrong_type_is_named(self):
+        damaged = ENCRYPTED_PREFIX + base64.b64encode(b'{"text": 5}').decode()
+        call = {"type": "function_call", "call_id": "c", "name": "f", "arguments": "{}"}
+        for item, field in (({"type": "reasoning", "content": 5}, "content"),
+                            ({"type": "reasoning", "content": [{"type": "reasoning_text", "text": ["x"]}]}, "content"),
+                            ({"type": "reasoning", "encrypted_content": damaged}, "encrypted_content"),
+                            ({**call, "call_id": ["c"]}, "call_id"),
+                            ({"type": "function_call_output", "call_id": {"c": 1}, "output": "x"}, "call_id")):
+            with self.subTest(item=item), self.assertRaises(ResponsesError) as e:
+                input_messages({"input": [item]})
+            self.assertEqual(e.exception.param, f"input[0].{field}")
+        for tool, param in (({"type": "function", "name": "f", "description": 5}, "tools[0].description"),
+                            ({"type": "namespace", "name": "n", "tools": 5}, "tools[0].tools"),
+                            ({"type": "namespace", "name": "n", "description": ["d"], "tools": [{"name": "f"}]},
+                             "tools[0].tools[0].description")):
+            with self.subTest(tool=tool), self.assertRaises(ResponsesError) as e:
+                request_tools({"tools": [tool]})
+            self.assertEqual(e.exception.param, param)
+
     def test_unsupported_items_are_named(self):
         for items, param in (([{"type": "item_reference", "id": "msg_1"}], "input[0]"),
                              ([{"type": "web_search_call"}], "input[0].type"),

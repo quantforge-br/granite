@@ -72,12 +72,21 @@ class ChatTemplate:
 
 
 # ------------------------------------------------------------------------------------------------ requests
+def _text(part: dict) -> str:
+    text = part.get("text", "")
+    if not isinstance(text, str):
+        raise ValueError("the text of a content part must be a string")
+    return text
+
+
 def _text_of(content) -> str:
     if content is None:
         return ""
     if isinstance(content, str):
         return content
-    return "".join(part.get("text", "") for part in content if isinstance(part, dict) and part.get("type") in
+    if not isinstance(content, list):
+        raise ValueError("content must be a string or a list of parts")
+    return "".join(_text(part) for part in content if isinstance(part, dict) and part.get("type") in
                    ("text", "input_text", None))
 
 
@@ -211,7 +220,7 @@ def _parts_of(content):
         elif part.get("type") in VIDEO_PARTS:
             items.append(_video_item(part))
         elif part.get("type") in ("text", "input_text", None) and "text" in part:
-            items.append({"type": "text", "text": part.get("text", "")})
+            items.append({"type": "text", "text": _text(part)})
     return items
 
 
@@ -445,6 +454,13 @@ def _tool_list(value, wrapper: str | None) -> list[dict]:
     return stable_tool_order(tools, lambda t: (t.get(wrapper, t) if wrapper and t.get("type") == wrapper else t)["name"])
 
 
+def _call_name(call: dict) -> str:
+    name = call.get("name")
+    if not isinstance(name, str):
+        raise ValueError("a tool call needs the name of its function")
+    return name
+
+
 def _order_chat_tool_results(messages: list[dict]) -> None:
     """Restore a complete, unambiguous run of tool results to its assistant's call order."""
     i = 0
@@ -490,7 +506,7 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
                 args = fn.get("arguments")
                 if isinstance(args, str):               # the template needs a mapping
                     args = json.loads(args) if args.strip() else {}
-                calls.append({"function": {"name": fn.get("name"), "arguments": args or {}}, "_call_id": c.get("id")})
+                calls.append({"function": {"name": _call_name(fn), "arguments": args or {}}, "_call_id": c.get("id")})
             out["tool_calls"] = calls
         messages.append(out)
     _order_chat_tool_results(messages)
@@ -502,6 +518,8 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
     # (-1: the highest, N: as Anthropic's budget_tokens)
     reasoning = req.get("reasoning") if isinstance(req.get("reasoning"), dict) else {}
     template_kw = req.get("chat_template_kwargs") or {}
+    if not isinstance(template_kw, dict):
+        raise ValueError("chat_template_kwargs must be an object")
     kwargs = {**llama_budget(req.get("reasoning_budget")),
               **effort_kwargs(req.get("reasoning_effort") or reasoning.get("effort"))}
     if reasoning.get("enabled") is False:                 # the generic off switch; true is the route's default
@@ -574,7 +592,7 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
             elif kind == "thinking":
                 reasoning.append(block.get("thinking", ""))
             elif kind == "tool_use":
-                calls.append({"function": {"name": block.get("name"), "arguments": block.get("input") or {}}})
+                calls.append({"function": {"name": _call_name(block), "arguments": block.get("input") or {}}})
             elif kind == "tool_result":
                 messages.append({"role": "tool", "content": _parts_of(block.get("content"))})
         if parts or calls or reasoning:

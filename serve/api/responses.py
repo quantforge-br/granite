@@ -95,17 +95,23 @@ def _content(content, param):
 
 def _reasoning_text(item, param) -> str:
     """The thinking of a reasoning item: reasoning_text content, else our own encrypted_content."""
-    texts = [p.get("text") or "" for p in item.get("content") or [] if isinstance(p, dict)
-             and p.get("type") in ("reasoning_text", "text")]
+    parts = item.get("content") or []
+    texts = [p.get("text") or "" for p in parts if isinstance(p, dict)
+             and p.get("type") in ("reasoning_text", "text")] if isinstance(parts, list) else [parts]
+    if not all(isinstance(t, str) for t in texts):
+        raise ResponsesError("a reasoning item's content must be a string or a list of text parts", param + ".content")
     if texts:
         return "".join(texts)
     enc = item.get("encrypted_content")
     if isinstance(enc, str) and enc.startswith(ENCRYPTED_PREFIX):
         try:
-            return json.loads(base64.b64decode(enc[len(ENCRYPTED_PREFIX):], validate=True).decode("utf-8"))["text"]
+            text = json.loads(base64.b64decode(enc[len(ENCRYPTED_PREFIX):], validate=True).decode("utf-8"))["text"]
         except (ValueError, KeyError, TypeError, UnicodeError):
+            text = None
+        if not isinstance(text, str):
             raise ResponsesError("this reasoning item's encrypted_content is damaged", param + ".encrypted_content",
-                                 "invalid_encrypted_content") from None
+                                 "invalid_encrypted_content")
+        return text
     return ""
 
 
@@ -164,6 +170,8 @@ def input_messages(req: dict) -> list[dict]:
         if not isinstance(item, dict):
             raise ResponsesError("expected an input item object", param)
         kind = item.get("type") or ("message" if "role" in item else None)
+        if not isinstance(item.get("call_id"), (str, type(None))):
+            raise ResponsesError("call_id must be a string", param + ".call_id")
         if kind == "message":
             role = item.get("role")
             if role not in ("user", "assistant", "system", "developer"):
@@ -249,6 +257,8 @@ def request_tools(req: dict):
             raise ResponsesError("a tool needs a name", param + ".name")
         flat = f"{namespace}.{name}" if namespace else name
         description = tool.get("description") or ""
+        if not isinstance(description, str) or not isinstance(ns_description, str):
+            raise ResponsesError("a tool's description must be a string", param + ".description")
         if ns_description:
             description = ns_description + ("\n\n" + description if description else "")
         if kind == "function":
@@ -274,7 +284,10 @@ def request_tools(req: dict):
         if kind in ("function", "custom"):
             add(tool, param)
         elif kind == "namespace":
-            for j, member in enumerate(tool.get("tools") or []):
+            members = tool.get("tools") or []
+            if not isinstance(members, list):
+                raise ResponsesError("a namespace's tools must be an array", param + ".tools")
+            for j, member in enumerate(members):
                 if not isinstance(member, dict) or member.get("type", "function") not in ("function", "custom"):
                     raise ResponsesError("a namespace holds function tools", f"{param}.tools[{j}]")
                 add({"type": "function", **member}, f"{param}.tools[{j}]", tool.get("name"),

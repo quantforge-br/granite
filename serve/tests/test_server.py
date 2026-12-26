@@ -985,6 +985,48 @@ class ClientShapes(unittest.TestCase):
         status, b = self.post("/v1/chat/completions", {"model": "granite", "max_tokens": 8, "messages": msgs})
         self.assertEqual(status, 200, b)                            # the server goes on
 
+    def test_a_field_of_the_wrong_type_is_a_400(self):
+        call = {"id": "c", "type": "function", "function": {"name": 5, "arguments": "{}"}}
+        user = {"role": "user", "content": "hi"}
+        for path, body in (
+                ("/v1/chat/completions", {"messages": [{"role": "user", "content": 5}]}),
+                ("/v1/chat/completions", {"messages": [{"role": "user", "content": [{"type": "text", "text": None}]}]}),
+                ("/v1/chat/completions", {"messages": [user, {"role": "assistant", "content": "", "tool_calls": [call]}, user]}),
+                ("/v1/messages", {"system": 5, "messages": [user]}),
+                ("/v1/messages", {"messages": [{"role": "user", "content": [{"type": "text", "text": ["hi"]}]}]}),
+                ("/v1/messages", {"messages": [user, {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "c", "name": ["f"], "input": {}}]}, user]}),
+                ("/v1/messages", {"messages": [user, {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "c", "content": True}]}]}),
+                *(("/v1/chat/completions", {"messages": [user], "chat_template_kwargs": bad}) for bad in ("low", [1], 5)),
+                *(("/v1/chat/completions", {"messages": [user], key: bad}) for key in ("max_tokens", "max_completion_tokens")
+                  for bad in (True, 1.5, "8", [8], {"n": 8})),
+                *(("/v1/messages", {"messages": [user], "max_tokens": bad}) for bad in (True, 1.5, "8", [8]))):
+            with self.subTest(path=path, body=body):
+                status, b = self.post(path, {"model": "granite", "max_tokens": 8, **body})
+                self.assertEqual(status, 400, b)
+        for cap in (8.0, 0, -1, None):
+            self.assertEqual(self.post("/v1/chat/completions", {"model": "granite", "messages": [user], "max_tokens": cap})[0], 200, cap)
+
+    def test_a_number_json_does_not_have_is_a_400(self):
+        """NaN and the infinities reach neither the prompt nor the engine's line, in a schema as anywhere else."""
+        user = [{"role": "user", "content": "hi"}]
+        for number in (float("nan"), float("inf"), float("-inf")):
+            schema = {"type": "object", "properties": {"n": {"type": "number", "maximum": number}}}
+            for path, body in (("/v1/chat/completions", {"response_format": {"type": "json_schema", "json_schema": {"name": "n", "schema": schema}}}),
+                               ("/v1/chat/completions", {"stream": True, "tools": [{"type": "function", "function": {
+                                   "name": "f", "strict": True, "parameters": schema}}]}),
+                               ("/v1/messages", {"tools": [{"name": "f", "input_schema": schema}]})):
+                with self.subTest(number=number, path=path):
+                    status, b = self.post(path, {"model": "granite", "max_tokens": 8, "messages": user, **body})
+                    self.assertEqual(status, 400, b)
+                    self.assertIn("is not a JSON number", b["error"]["message"])
+        req = urllib.request.Request(self.base + "/v1/chat/completions", headers={"Content-Type": "application/json"},
+                                     data=b'{"model": "granite", "messages": [{"role": "user", "content": "hi"}], "x": 1e999}')
+        with self.assertRaises(urllib.error.HTTPError) as e:
+            urllib.request.urlopen(req, timeout=20)
+        self.assertEqual(e.exception.code, 400)
+
     def test_a_tool_schema_that_is_not_an_object_is_a_400(self):
         # a string, number or list as a tool's "parameters" / "input_schema" would raise on the model's first call of
         # that tool, after the 200 and part of the reply; it is a 400 naming the tool and the field instead

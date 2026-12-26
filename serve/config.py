@@ -421,6 +421,15 @@ def checked_sampling(req: dict) -> None:
         raise ValueError(f"relaxed_drafting: expected false or a number 0..1, not {rd!r}")
 
 
+def checked_answer_cap(req: dict, *keys: str) -> int:
+    """An answer's most tokens: the first of `keys` a request sets to anything but 0; else 0, which like any negative
+    number means the rest of the context. ValueError for one that is not a whole number."""
+    for key in keys:
+        if req.get(key) is not None and not _whole(req[key]):
+            raise ValueError(f"{key}: expected an integer, not {req[key]!r}")
+    return int(next((req[k] for k in keys if req.get(k)), 0))
+
+
 def sampling_defaults_from_config(cfg: dict) -> dict:
     """The model file's sampling defaults (its GGUF metadata's general.sampling.* keys, serve/engine/modelfile.py):
     defaults for fields a request omits (temperature, top_p, top_k, min_p,
