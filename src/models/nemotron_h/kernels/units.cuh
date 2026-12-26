@@ -22,6 +22,7 @@ namespace granite::models::nemotron_h {
 
 // prompts.cu: more rows than a window's
 void experts_up_prompt(const ExpertWeights& w, const ExpertPlan& plan, int T, const Act8& x, const Act8& hidden, void* stream);
+void draft_rows_prompt(const uint8_t* w, int rows, int cols, const Act8& x, int T, float* y, int64_t ld, void* stream);
 void experts_down_prompt(const ExpertWeights& w, const ExpertPlan& plan, int T, const Act8& hidden, uint16_t* out, void* stream);
 
 namespace {
@@ -206,6 +207,18 @@ struct Scale {
         return q;
     }
 };
+/// A warp's 128 values, four a lane, as int8 in groups of eight lanes: the lane's go to `at` of `out`.
+__device__ __forceinline__ void put8(const float (&x)[4], const Act8& out, size_t at) {
+    float amax = fmaxf(fmaxf(fabsf(x[0]), fabsf(x[1])), fmaxf(fabsf(x[2]), fabsf(x[3])));
+#pragma unroll
+    for (int o = 4; o; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+    const Scale s(amax, 127.0f);
+    uint32_t w = 0;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) w |= (s.s8(x[k]) & 255u) << (8 * k);
+    *reinterpret_cast<uint32_t*>(out.q + at) = w;
+    if ((threadIdx.x & 7) == 0) out.s[at / kUnit] = s.s;
+}
 
 }  // namespace
 }  // namespace granite::models::nemotron_h

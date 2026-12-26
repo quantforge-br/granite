@@ -1,12 +1,12 @@
 set(_nh src/models/nemotron_h)
-add_library(nemotron_h_kernels STATIC ${_nh}/kernels/attention.cu ${_nh}/kernels/experts.cu ${_nh}/kernels/products.cu
+add_library(nemotron_h_kernels STATIC ${_nh}/kernels/attention.cu ${_nh}/kernels/draft.cu ${_nh}/kernels/experts.cu ${_nh}/kernels/products.cu
   ${_nh}/kernels/prompts.cu ${_nh}/kernels/residual.cu ${_nh}/kernels/ssm.cu)
 target_include_directories(nemotron_h_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(nemotron_h_kernels PUBLIC ${_gpu_runtime_target})
 if(BUILD_TESTING)
   add_executable(nemotron_h_kernels_parity ${_nh}/kernels/kernels_parity.cpp)
   target_include_directories(nemotron_h_kernels_parity PRIVATE ${_gpu_include_directories})
-  target_link_libraries(nemotron_h_kernels_parity PRIVATE nemotron_h_kernels ${_gpu_runtime_target})
+  target_link_libraries(nemotron_h_kernels_parity PRIVATE nemotron_h_kernels kernels_infra ${_gpu_runtime_target})
   granite_gpu_test(NAME nemotron_h_kernels_parity COMMAND nemotron_h_kernels_parity)
 endif()
 add_library(model_nemotron_h STATIC ${_nh}/adapter.cpp ${_nh}/pack.cpp ${_nh}/model.cpp ${_nh}/session.cpp)

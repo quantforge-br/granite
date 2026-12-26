@@ -73,6 +73,10 @@ __global__ void __launch_bounds__(kThreads) residual_kernel(float* __restrict__ 
             *reinterpret_cast<float4*>(h + at) = v;
         }
     }
+    if (r.tap.q != nullptr && t >= r.tap_first) {
+        const float x[4] = {v.x, v.y, v.z, v.w};
+        put8(x, r.tap, (size_t) (t - r.tap_first) * r.tap_ld + col);
+    }
     if (r.norm == nullptr) return;
     float ss = __fmaf_rn(v.w, v.w, __fmaf_rn(v.z, v.z, __fmaf_rn(v.y, v.y, __fmul_rn(v.x, v.x))));
 #pragma unroll
@@ -83,7 +87,7 @@ __global__ void __launch_bounds__(kThreads) residual_kernel(float* __restrict__ 
         float s = part[0];
 #pragma unroll
         for (int i = 1; i < kWarps; ++i) s = __fadd_rn(s, part[i]);
-        inv = rsqrtf(__fmaf_rn(s, 1.0f / kEmbd, kNormEps));
+        inv = rsqrtf(__fmaf_rn(s, 1.0f / kEmbd, r.eps));
     }
     __syncthreads();
     const float4 g = __ldg(reinterpret_cast<const float4*>(r.norm + col));
@@ -93,17 +97,7 @@ __global__ void __launch_bounds__(kThreads) residual_kernel(float* __restrict__ 
         const __nv_bfloat162 p = __floats2bfloat162_rn(x[0], x[1]), q = __floats2bfloat162_rn(x[2], x[3]);
         *reinterpret_cast<uint2*>(r.b + at) = make_uint2(*reinterpret_cast<const uint32_t*>(&p), *reinterpret_cast<const uint32_t*>(&q));
     }
-    if (r.q.q != nullptr) {   // eight lanes a group of 32
-        float amax = fmaxf(fmaxf(fabsf(x[0]), fabsf(x[1])), fmaxf(fabsf(x[2]), fabsf(x[3])));
-#pragma unroll
-        for (int o = 4; o; o >>= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-        const Scale s(amax, 127.0f);
-        uint32_t w = 0;
-#pragma unroll
-        for (int k = 0; k < 4; ++k) w |= (s.s8(x[k]) & 255u) << (8 * k);
-        *reinterpret_cast<uint32_t*>(r.q.q + at) = w;
-        if ((lane & 7) == 0) r.q.s[at / kUnit] = s.s;
-    }
+    if (r.q.q != nullptr) put8(x, r.q, at);
 }
 
 __global__ void __launch_bounds__(kThreads) slots_kernel(const uint16_t* __restrict__ slots, uint16_t* __restrict__ own) {

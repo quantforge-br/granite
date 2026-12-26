@@ -298,6 +298,12 @@ void attn_in_prompt(const uint8_t* w, const Act8& x, int T, float* q, const Cell
 void attn_out_prompt(const uint8_t* w, const Act8& x, int T, uint16_t* own, void* stream) {
     dense<Integers<Units::Q8_0, false>, kQShare / kUnit, kQShare / kUnit / 4>(w, x, kEmbd, T, ToOwn{own}, stream, "attn_out of a prompt");
 }
+void draft_rows_prompt(const uint8_t* w, int rows, int cols, const Act8& x, int T, float* y, int64_t ld, void* stream) {
+    if (cols == 5 * kEmbd) dense<Integers<Units::Q8_0, false>, 5 * kEmbdUnits, 5 * kEmbdUnits / 4>(w, x, rows, T, ToRows{y, ld}, stream, "draft_rows of a prompt");
+    else if (cols == 6 * kEmbd) dense<Integers<Units::Q8_0, false>, 6 * kEmbdUnits, 6 * kEmbdUnits / 4>(w, x, rows, T, ToRows{y, ld}, stream, "draft_rows of a prompt");
+    else if (cols == kEmbd) dense<Integers<Units::Q8_0, false>, kEmbdUnits, kEmbdUnits / 4>(w, x, rows, T, ToRows{y, ld}, stream, "draft_rows of a prompt");
+    else throw std::runtime_error("nemotron_h draft_rows: columns");
+}
 void ssm_in_prompt(const uint8_t* w, const uint16_t* x, int T, float* rows, void* stream) {
     dense<Bf16, kEmbd / 16, kEmbd / 32>(w, x, kSsmInRows, T, ToRows{rows, kSsmInRows}, stream, "ssm_in of a prompt");
 }

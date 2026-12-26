@@ -43,13 +43,47 @@ __device__ __forceinline__ uint32_t half2_word(float x, float y) {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4+" #bytes "];\n"             \
                  : "=r"((w)[0]), "=r"((w)[1]), "=r"((w)[2]), "=r"((w)[3]) : "r"(addr))
 
-__global__ void __launch_bounds__(256, 2) attend_kernel(const float* __restrict__ q, const Cells cells, const Place* __restrict__ at, int T,
+/// What a row reads of the cells, 0 .. end - 1: those of the conversation up to the row itself.
+struct Causal {
+    struct Row {
+        int end, hi;
+        __device__ __forceinline__ bool past(int cell) const { return cell >= hi; }
+        __device__ __forceinline__ bool cuts(int cell) const { return cell + 16 > hi; }
+        __device__ __forceinline__ bool reads(int cell) const { return cell < hi; }
+    };
+    const Place* at;
+    __device__ __forceinline__ Row row(int t, int first, int T) const { return {at->pos + min(first + 8, T), at->pos + t + 1}; }
+};
+/// Those of a drafter's ring: a cell holds the last position up to the block's last that falls on it.
+struct Ring {
+    struct Row {
+        int end, newest, last, from, to;   // the last position and its cell; the positions the row reads
+        __device__ __forceinline__ bool past(int) const { return false; }
+        __device__ __forceinline__ bool cuts(int) const { return true; }
+        __device__ __forceinline__ bool reads(int cell) const {
+            const int back = newest - cell, p = last - (back < 0 ? back + end : back);
+            return p >= from && p <= to;
+        }
+    };
+    const Place* at;
+    const int32_t* floor;
+    int cells, window;
+    bool causal;
+    __device__ __forceinline__ Row row(int t, int, int T) const {
+        const int pos = at->pos, last = pos + T - 1;
+        return {cells, last % cells, last, max(max(*floor, 0), pos + t - window + 1), causal ? pos + t : last};
+    }
+};
+
+template <class Reads>
+__global__ void __launch_bounds__(256, 2) attend_kernel(const float* __restrict__ q, const Cells cells, const Reads reads, int T,
                                                         float* __restrict__ part) {
     __shared__ __align__(16) uint32_t ks[kTile][kRowLd], vs[kTile][kRowLd];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, c = lane & 3;
-    const int first = blockIdx.x * 8, t = first + warp, split = blockIdx.y, splits = gridDim.y, pos0 = at->pos;
+    const int first = blockIdx.x * 8, t = first + warp, split = blockIdx.y, splits = gridDim.y;
     const bool live = t < T;
-    const int hi = pos0 + t + 1, end = pos0 + min(first + 8, T);   // the positions the row reads, and the block's rows
+    const typename Reads::Row its = reads.row(t, first, T);
+    const int end = its.end;   // of what the block's rows read
     if (split * kTile >= end) {   // a short conversation: the split has nothing
         if (live && c == 0)
 #pragma unroll
@@ -94,7 +128,7 @@ __global__ void __launch_bounds__(256, 2) attend_kernel(const float* __restrict_
 #pragma unroll 1
             for (int sub = 0; sub < kTile / 16; ++sub) {
                 const int sb = base + 16 * sub;
-                if (sb >= hi) break;
+                if (its.past(sb)) break;
                 float s0[4] = {}, s1[4] = {};
                 // the rows of ks for the scores: of the first 8 positions (lanes 0 .. 15) and the last, a lane's 8 values and the
                 // next 8 lanes' 8 after them; of vs for the sums: the first 8 and the last by turns of 8 lanes, the later 16
@@ -114,10 +148,10 @@ __global__ void __launch_bounds__(256, 2) attend_kernel(const float* __restrict_
 #undef GRANITE_SCORES
                 // the lane's positions 2 c, 2 c + 1, 8 + 2 c, 9 + 2 c of the sixteen: head g's scores, then head g + 8's
                 float x[8] = {s0[0], s0[1], s1[0], s1[1], s0[2], s0[3], s1[2], s1[3]};
-                if (sb + 16 > hi)
+                if (its.cuts(sb))
 #pragma unroll
                     for (int e = 0; e < 4; ++e)
-                        if (sb + 2 * c + (e & 1) + (e & 2) * 4 >= hi) x[e] = x[e + 4] = -INFINITY;
+                        if (!its.reads(sb + 2 * c + (e & 1) + (e & 2) * 4)) x[e] = x[e + 4] = -INFINITY;
                 float a0 = fmaxf(fmaxf(x[0], x[1]), fmaxf(x[2], x[3])), a1 = fmaxf(fmaxf(x[4], x[5]), fmaxf(x[6], x[7]));
                 a0 = fmaxf(a0, __shfl_xor_sync(0xffffffffu, a0, 1)), a1 = fmaxf(a1, __shfl_xor_sync(0xffffffffu, a1, 1));
                 a0 = fmaxf(a0, __shfl_xor_sync(0xffffffffu, a0, 2)), a1 = fmaxf(a1, __shfl_xor_sync(0xffffffffu, a1, 2));
@@ -214,10 +248,19 @@ size_t attention_scratch_floats() { return (size_t) std::max(kMostParts, 2048) *
 
 void attention(const float* q, const Cells& cells, const Place* at, int T, int64_t end, float* scratch, const Act8& out, void* stream) {
     const int splits = splits_of(T, end);
-    attend_kernel<<<dim3((T + 7) / 8, splits), 256, 0, (cudaStream_t) stream>>>(q, cells, at, T, scratch);
+    attend_kernel<<<dim3((T + 7) / 8, splits), 256, 0, (cudaStream_t) stream>>>(q, cells, Causal{at}, T, scratch);
     check_launch("attention");
     merge_kernel<<<dim3(kHeadsShare, T), kHeadDim, 0, (cudaStream_t) stream>>>(scratch, splits, out);
     check_launch("attention's merge");
+}
+void draft_attention(const float* q, const Cells& ring, int cells, const Place* at, const int32_t* floor, int window, bool causal, int T,
+                     float* scratch, const Act8& out, void* stream) {
+    const int splits = cells / kTile;
+    if (T < 1 || T > kBlock || cells % kTile || cells > kDraftCells || window < 1 || window + T > cells) throw std::runtime_error("nemotron_h draft_attention: the ring");
+    attend_kernel<<<dim3(1, splits), 256, 0, (cudaStream_t) stream>>>(q, ring, Ring{at, floor, cells, window, causal}, T, scratch);
+    check_launch("draft_attention");
+    merge_kernel<<<dim3(kHeadsShare, T), kHeadDim, 0, (cudaStream_t) stream>>>(scratch, splits, out);
+    check_launch("draft_attention's merge");
 }
 
 }  // namespace granite::models::nemotron_h

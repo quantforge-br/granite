@@ -81,9 +81,13 @@ struct Update {
 /// h += the update; then x = h normed to a mean square of 1, times the gain, in each form that is asked for.
 struct Read {
     const float* norm = nullptr;   ///< [kEmbd]
+    float eps = kNormEps;
     float* x = nullptr;            ///< [T][kEmbd]
     uint16_t* b = nullptr;         ///< BF16
     Act8 q;                        ///< int8; without `sum`
+    /// h itself as int8, for a drafter: the rows from `tap_first` on, `tap_ld` values apart (their scales tap_ld / 32).
+    Act8 tap;
+    int tap_first = 0, tap_ld = 0;
 };
 void residual(float* h, const Update& u, const Read& r, int T, void* stream);
 
@@ -179,5 +183,72 @@ void ssm_ring(const float* rows, int T, const Place* at, float* ring, void* stre
 /// The rows before at->pos that the convolution of the next one reads, of `layers` rings one after another: into `history`
 /// [layers][kTaps - 1][kSsmInRows], or with `back` from it.
 void ssm_history(float* rings, const Place* at, float* history, int layers, bool back, void* stream);
+
+// ---- the DFlash 2 drafter ---------------------------------------------------------------------------------------------
+//
+// Layers as wide as the model's residual with the attention's heads (geometry.hpp), so each card runs its share of them and the
+// cards add their parts like the model's. Around each half of a layer a convolution mixes a row with the one before it:
+//   conv(z, e, b)[t] = (b[0] + e[t][0]) z[t] + (b[1] + e[t][1]) z[t - 1], z[-1] = 0, with an e per kConvGroup columns
+// whose e = `w` x is a product of the half's input: kConvRows values a row, the first half for its input, the rest for its output.
+
+constexpr int kBlock = 8;                                  ///< the most rows of a block of drafts: the anchor, then the drafts'
+constexpr int kConvTaps = 2, kConvGroup = 16, kConvGroups = kEmbd / kConvGroup;
+constexpr int kConvRows = 2 * kConvTaps * kConvGroups;                 ///< 672: [input, output][z[t], z[t - 1]][kConvGroups]
+constexpr int kSelector = 256, kDraftTop = 16;             ///< the selector's width; the candidates of a draft
+constexpr int kDraftCells = 16384;                         ///< the most cells of a layer's ring
+
+/// y[t][r] = w x[t], T <= kChunk, Q8_0 of `rows` by `cols`: kEmbd, or 5 or 6 times it (the taps' projection).
+void draft_rows(const uint8_t* w, int rows, int cols, const Act8& x, int T, float* y, int64_t ld, void* stream);
+/// The card's part of a half's output, w [kEmbd][cols] Q8_0, cols 2048 or 3584: as attn_out.
+void draft_part(const uint8_t* w, int cols, const Act8& x, int T, uint16_t* own, const Link& link, void* stream);
+/// y[t][r] = w x[t], BF16 of `rows` by kEmbd, T <= kRows.
+void draft_bf16(const uint8_t* w, int rows, const uint16_t* x, int T, float* y, int64_t ld, void* stream);
+
+/// The residual h [T][kEmbd] of a block between two halves: it starts as the tokens' embeddings, or takes the last half's output,
+/// both cards' parts through the output convolution; then normed as `residual` does, in the forms that are asked for.
+struct DraftStep {
+    const int32_t* tokens = nullptr;
+    const uint16_t* embd = nullptr;
+    const uint16_t* own = nullptr;
+    Link link;
+    const float *e = nullptr, *base = nullptr;   ///< the last half's [T][kConvRows]; its output's [2][kEmbd]
+    const float* norm = nullptr;
+    float eps = 0.0f;
+    float* x = nullptr;
+    uint16_t* b = nullptr;
+    Act8 q;
+};
+void draft_step(float* h, const DraftStep& s, int T, void* stream);
+/// The input convolution of x [T][kEmbd], rounded for the half's products.
+void draft_conv(const float* x, const float* e, const float* base, int T, const Act8& out, void* stream);
+/// silu(y[t][i]) * y[t][width + i] rounded to int8, width 2048 or 3584.
+void draft_swiglu(const float* y, int width, int T, const Act8& out, void* stream);
+
+/// The drafter's queries and keys turn with their position p: value i of a head with value i + 64, by p * inv_freq[i].
+struct DraftRope {
+    float inv_freq[kHeadDim / 2] = {};
+    explicit DraftRope(double theta);
+};
+/// The heads of a block's rows from their product y [T][kAttnRows] (q, k, v): queries and keys normed to a mean square of 1, times
+/// q_norm and k_norm [kHeadDim], and rotated; q [T][kQShare], the key and the value into the ring.
+void draft_heads(const float* y, const float* q_norm, const float* k_norm, float eps, const DraftRope& rope, const Place* at, int T, const Cells& ring, int cells,
+                 float* q, void* stream);
+/// The context's keys and values, kv [T][layers][k, v][kHeadDim], into the layers' rings from at->pos on, as a block's are; k_norm
+/// [layers][kHeadDim]. Ring l has cells[l] positions, p's at p % cells[l]; T is at most the least of them.
+struct DraftRings {
+    static constexpr int kMost = 8;
+    Cells ring[kMost];
+    int cells[kMost] = {};
+    int layers = 0;
+};
+void draft_context(const float* kv, const float* k_norm, float eps, const DraftRope& rope, const Place* at, int T, const DraftRings& rings, void* stream);
+/// The attention of a block's rows at->pos .. at->pos + T - 1 over a ring: row t reads the positions from
+/// max(*floor, at->pos + t - window + 1) to the block's last, or with `causal` its own. q and out as attention's; `cells` whole 64s.
+void draft_attention(const float* q, const Cells& ring, int cells, const Place* at, const int32_t* floor, int window, bool causal, int T,
+                     float* scratch, const Act8& out, void* stream);
+/// The kDraftTop likeliest of a row's `lists` sorted lists of (id, value) pairs (sampler.hpp, sample_part), 32 at most, as
+/// candidate_path reads them: [T][kDraftStride].
+constexpr int kDraftStride = 2 + 2 * kDraftTop;
+void draft_pick(const int32_t* lists, int per_row, int T, float* rows, void* stream);
 
 }  // namespace granite::models::nemotron_h

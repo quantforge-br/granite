@@ -5,6 +5,8 @@
 
 #include "granite/kernels/peer_exchange.cuh"
 
+#include <type_traits>
+
 namespace granite::models::nemotron_h {
 namespace {
 
@@ -165,6 +167,31 @@ void ssm_in(const uint8_t* w, const uint16_t* x, int T, const Place* at, float* 
     static_assert(kSsmInRows % kUnit == 0);
     bf16_kernel<kEmbd><<<kSsmInRows / kUnit, 32 * kBfParts, 0, (cudaStream_t) stream>>>(w, x, kSsmInRows / kUnit, T, ToRing{ring, at});
     check_launch("ssm_in");
+}
+void draft_rows(const uint8_t* w, int rows, int cols, const Act8& x, int T, float* y, int64_t ld, void* stream) {
+    if (T > kRows) return draft_rows_prompt(w, rows, cols, x, T, y, ld, stream);
+    if (cols == kEmbd) return q8_rows(w, rows, x, T, y, ld, stream);
+    const int tiles = rows / kUnit;
+    const auto launch = [&](auto steps) {
+        q8_kernel<decltype(steps)::value><<<tiles, 32 * kQ8Parts, 0, (cudaStream_t) stream>>>(w, x, tiles, T, ToRows{y, ld});
+    };
+    if (T < 1 || rows % kUnit || rows > kEmbd) throw std::runtime_error("nemotron_h draft_rows: rows");
+    if (cols == 5 * kEmbd) launch(std::integral_constant<int, 5 * kEmbd / kUnit>{});
+    else if (cols == 6 * kEmbd) launch(std::integral_constant<int, 6 * kEmbd / kUnit>{});
+    else throw std::runtime_error("nemotron_h draft_rows: columns");
+    check_launch("draft_rows");
+}
+void draft_part(const uint8_t* w, int cols, const Act8& x, int T, uint16_t* own, const Link& link, void* stream) {
+    if (cols == kQShare) return attn_out(w, x, T, own, link, stream);
+    if (cols != 3584) throw std::runtime_error("nemotron_h draft_part: columns");
+    q8_kernel<3584 / kUnit><<<kEmbd / kUnit, 32 * kQ8Parts, 0, (cudaStream_t) stream>>>(w, x, kEmbd / kUnit, T, ToBoth{own, link});
+    check_launch("draft_part");
+}
+void draft_bf16(const uint8_t* w, int rows, const uint16_t* x, int T, float* y, int64_t ld, void* stream) {
+    if (T < 1 || T > kRows || rows % kUnit || rows > kEmbd) throw std::runtime_error("nemotron_h draft_bf16: rows");
+    const int tiles = rows / kUnit;
+    bf16_kernel<kEmbd><<<tiles, 32 * kBfParts, 0, (cudaStream_t) stream>>>(w, x, tiles, T, ToRows{y, ld});
+    check_launch("draft_bf16");
 }
 void ssm_out(const uint8_t* w, const uint16_t* x, int T, uint16_t* own, const Link& link, void* stream) {
     bf16_kernel<kInnerShare><<<kEmbd / kUnit, 32 * kBfParts, 0, (cudaStream_t) stream>>>(w, x, kEmbd / kUnit, T, ToBoth{own, link});

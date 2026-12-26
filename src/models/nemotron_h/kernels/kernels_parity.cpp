@@ -1,9 +1,10 @@
 // src/models/nemotron_h/kernels/kernels_parity.cpp - GPU parity of Nemotron Cascade 3's kernels (granite/models/nemotron_h/
 // kernels.hpp) against FP64 host references, the row-independence they promise (a row's bits the same alone, anywhere in a
 // window and in a prompt), and a microbench line for each kernel a window or a prompt spends its time in.
-//   kernels_parity [--no-bench] [SECTION...]     sections: experts ssm products attention residual
+//   kernels_parity [--no-bench] [SECTION...]     sections: experts ssm products attention residual draft
 #include "granite/models/nemotron_h/kernels.hpp"
 #include "granite/kernels/f16_bits.hpp"
+#include "granite/kernels/sampler.hpp"
 
 #include <cuda_runtime.h>
 
@@ -747,6 +748,9 @@ void residual_rows() {
     Acts q(T, kEmbd);
     q.blank();
     r.q = q.on;
+    Acts tap(2 * T, kEmbd);   // of rows 2 .. , every second place
+    tap.blank();
+    r.tap = tap.on, r.tap_first = 2, r.tap_ld = 2 * kEmbd;
     // kinds: the embedding, an MoE's slots over the link, a part of its own over the link, both parts here, no update
     const char* const names[] = {"tokens", "slots", "own, linked", "own and other", "none"};
     for (int kind = 0; kind < 5; ++kind) {
@@ -783,6 +787,11 @@ void residual_rows() {
                 q_err = std::max(q_err, std::fabs(q.value(t, c, true) - x[i]) / q.s[i / kUnit]);
             }
         }
+        tap.q = host(r.tap.q, tap.q.size()), tap.s = host(r.tap.s, tap.s.size());
+        double tap_err = 0;
+        for (int t = 2; t < T; ++t)
+            for (int c = 0; c < kEmbd; ++c) tap_err = std::max(tap_err, std::fabs(tap.value(2 * (t - 2), c, true) - hd[(size_t) t * kEmbd + c]) / tap.s[(size_t) (2 * (t - 2)) * (kEmbd / kUnit) + c / kUnit]);
+        expect(tap_err < 0.5001, "residual: a drafter's tap within a rounding");
         char line[200];
         std::snprintf(line, sizeof line, "residual, %s: h %.1e, x %.1e, int8 within %.3f of a step", names[kind], h_err, x_err, q_err);
         // a part whose sum lies at a rounding's middle may fall to either side: an FP16 step of a sum of eight in [-1, 1]
@@ -816,6 +825,262 @@ void residual_rows() {
     }
 }
 
+// The drafter's products and steps.
+void draft_products() {
+    char line[200];
+    const auto of = [](const Matrix& w) { return [&w](int r, int c) { return w.value[(size_t) r * w.cols + c]; }; };
+    constexpr int N = 70;   // more than a prompt's pass
+    for (const int taps : {5, 6}) {   // the taps' projection: its first tiles are enough
+        const Matrix w(Units::Q8_0, 128, taps * kEmbd, 60 + taps);
+        Acts x(N, w.cols);
+        x.random(70 + taps, true);
+        const uint8_t* const wd = dev(w.units);
+        float* const y = alloc<float>((size_t) N * w.rows);
+        draft_rows(wd, w.rows, w.cols, x.on, N, y, w.rows, nullptr);
+        const std::vector<float> all = host(y, (size_t) N * w.rows);
+        const double err = product_error(w.rows, w.cols, N, of(w), [&](int t, int c) { return x.value(t, c, true); }, [&](int t, int r) { return (double) all[(size_t) t * w.rows + r]; });
+        std::snprintf(line, sizeof line, "draft_rows, %d taps: %d rows within %.1e of their terms", taps, N, err);
+        expect(err < 5e-7, line);
+        const Act8 from{x.on.q + 60 * w.cols, x.on.s + 60 * (w.cols / kUnit), nullptr};
+        draft_rows(wd, w.rows, w.cols, from, 3, y, w.rows, nullptr);
+        expect(same(host(y, 3 * w.rows).data(), &all[60 * w.rows], 3 * w.rows), "draft_rows: three rows alone, the same bits");
+    }
+    {
+        const Matrix w(Units::Q8_0, 7 * 256, kEmbd, 66);
+        Acts x(20, kEmbd);
+        x.random(76, true);
+        const uint8_t* const wd = dev(w.units);
+        float* const y = alloc<float>((size_t) 20 * w.rows);
+        draft_rows(wd, w.rows, kEmbd, x.on, 20, y, w.rows, nullptr);
+        const std::vector<float> all = host(y, (size_t) 20 * w.rows);
+        const Act8 from{x.on.q + 9 * kEmbd, x.on.s + 9 * (kEmbd / kUnit), nullptr};
+        draft_rows(wd, w.rows, kEmbd, from, 8, y, w.rows, nullptr);
+        expect(same(host(y, (size_t) 8 * w.rows).data(), &all[(size_t) 9 * w.rows], (size_t) 8 * w.rows), "draft_rows: a window's rows of a prompt, the same bits");
+    }
+    for (const int cols : {kQShare, 3584}) {
+        const Matrix w(Units::Q8_0, kEmbd, cols, 80);
+        Acts x(kBlock, cols);
+        x.random(81, true);
+        uint16_t* const own = alloc<uint16_t>((size_t) kBlock * kEmbd);
+        std::vector<uint32_t> none((size_t) kBlock * kEmbd / 2);
+        uint32_t* const to = dev(none);
+        draft_part(dev(w.units), cols, x.on, kBlock, own, {to, nullptr, nullptr}, nullptr);
+        const std::vector<uint16_t> y = host(own, (size_t) kBlock * kEmbd);
+        const std::vector<uint32_t> sent = host(to, none.size());
+        const double err = product_error(kEmbd, cols, kBlock, of(w), [&](int t, int c) { return x.value(t, c, true); },
+                                         [&](int t, int r) { return (double) granite::kernels::f32_from_f16(y[(size_t) t * kEmbd + r]); }, true);
+        bool alike = true;
+        for (size_t i = 0; i < y.size(); ++i) alike = alike && y[i] == (uint16_t) (~sent[i / 2] >> (16 * (i % 2)));
+        std::snprintf(line, sizeof line, "draft_part, %d columns: within %.1e of its terms, and sent as kept", cols, err);
+        expect(err < 5e-7 && alike, line);
+    }
+    {
+        const Bf16Matrix w(kConvRows, kEmbd, 90);
+        std::vector<uint16_t> x;
+        for (const float f : uniform((size_t) kBlock * kEmbd, -3, 3, 91)) x.push_back(bf16_bits(f));
+        float* const y = alloc<float>((size_t) kBlock * kConvRows);
+        draft_bf16(reinterpret_cast<const uint8_t*>(dev(w.units)), kConvRows, dev(x), kBlock, y, kConvRows, nullptr);
+        const std::vector<float> all = host(y, (size_t) kBlock * kConvRows);
+        const double err = product_error(kConvRows, kEmbd, kBlock, [&](int r, int c) { return (double) bf16_value(w.bits[(size_t) r * kEmbd + c]); },
+                                         [&](int t, int c) { return (double) bf16_value(x[(size_t) t * kEmbd + c]); }, [&](int t, int r) { return (double) all[(size_t) t * kConvRows + r]; });
+        std::snprintf(line, sizeof line, "draft_bf16: within %.1e of its terms", err);
+        expect(err < 1e-6, line);
+    }
+}
+
+void draft_steps() {
+    constexpr int T = kBlock;
+    char line[200];
+    const std::vector<float> h0 = uniform((size_t) T * kEmbd, -4, 4, 101), norm = uniform(kEmbd, 0.2f, 3, 102), base = uniform(2 * kEmbd, -1, 1, 103),
+                             e = uniform((size_t) T * kConvRows, -0.5f, 0.5f, 104);
+    std::vector<uint16_t> part((size_t) T * kEmbd), embd((size_t) 64 * kEmbd);
+    std::vector<uint32_t> words(part.size() / 2);
+    const std::vector<float> f = uniform(part.size(), -3, 3, 105);
+    for (size_t i = 0; i < part.size(); ++i) part[i] = granite::kernels::f16_from_f32(f[i]);
+    std::vector<uint16_t> other(part.rbegin(), part.rend());
+    for (size_t i = 0; i < words.size(); ++i) words[i] = ~(other[2 * i] | (uint32_t) other[2 * i + 1] << 16);
+    for (size_t i = 0; i < embd.size(); ++i) embd[i] = bf16_bits(std::sin((float) i));
+    const std::vector<int32_t> tokens = {5, 0, 63, 17, 5, 1, 2, 3};
+    Acts q(T, kEmbd), u(T, kEmbd);
+    q.blank(), u.blank();
+    DraftStep s;
+    s.norm = dev(norm), s.eps = 1e-5f, s.x = alloc<float>(h0.size()), s.b = alloc<uint16_t>(h0.size()), s.q = q.on;
+    const double top = 0.5 + 1e-3;
+    for (const bool first : {true, false}) {
+        float* const h = dev(h0);
+        uint32_t* const from = dev(words);
+        if (first) s.tokens = dev(tokens), s.embd = dev(embd);
+        else s.tokens = nullptr, s.own = dev(part), s.link = {nullptr, from, nullptr}, s.e = dev(e), s.base = dev(base);
+        draft_step(h, s, T, nullptr);
+        const std::vector<float> hd = host(h, h0.size()), x = host(s.x, h0.size());
+        const std::vector<uint16_t> b = host(s.b, h0.size());
+        q.q = host(s.q.q, q.q.size()), q.s = host(s.q.s, q.s.size());
+        double h_err = 0, x_err = 0, q_err = 0;
+        bool bits = true;
+        for (int t = 0; t < T; ++t) {
+            std::vector<double> v(kEmbd);
+            double ss = 0;
+            const auto z = [&](int row, int c) {
+                const size_t i = (size_t) row * kEmbd + c;
+                return row < 0 ? 0.0 : (double) granite::kernels::f32_from_f16(part[i]) + granite::kernels::f32_from_f16(other[i]);
+            };
+            for (int c = 0; c < kEmbd; ++c) {
+                const size_t i = (size_t) t * kEmbd + c;
+                const float* const mine = &e[(size_t) t * kConvRows + 2 * kConvGroups + c / kConvGroup];
+                v[c] = first ? bf16_value(embd[(size_t) tokens[t] * kEmbd + c])
+                             : h0[i] + ((double) base[c] + mine[0]) * z(t, c) + ((double) base[kEmbd + c] + mine[kConvGroups]) * z(t - 1, c);
+                h_err = std::max(h_err, std::fabs(hd[i] - v[c]));
+                ss += v[c] * v[c];
+            }
+            const double inv = 1 / std::sqrt(ss / kEmbd + s.eps);
+            for (int c = 0; c < kEmbd; ++c) {
+                const size_t i = (size_t) t * kEmbd + c;
+                x_err = std::max(x_err, std::fabs(x[i] - v[c] * inv * norm[c]) / (std::fabs(v[c] * inv * norm[c]) + 1e-1));
+                bits = bits && b[i] == bf16_bits(x[i]);
+                q_err = std::max(q_err, std::fabs(q.value(t, c, true) - x[i]) / q.s[i / kUnit]);
+            }
+        }
+        std::snprintf(line, sizeof line, "draft_step, %s: h %.1e, x %.1e, int8 within %.3f of a step", first ? "tokens" : "a half's output", h_err, x_err, q_err);
+        expect(h_err < 3e-6 && x_err < 3e-6 && q_err < top && bits, line);
+        if (!first) {
+            const std::vector<uint32_t> left = host(from, words.size());
+            expect(std::all_of(left.begin(), left.end(), [](uint32_t w) { return w == 0; }), "draft_step: the words taken are left empty");
+        }
+    }
+    draft_conv(s.x, s.e, s.base, T, u.on, nullptr);
+    u.fetch();
+    const std::vector<float> x = host(s.x, h0.size());
+    double err = 0;
+    for (int t = 0; t < T; ++t)
+        for (int c = 0; c < kEmbd; ++c) {
+            const float* const mine = &e[(size_t) t * kConvRows + c / kConvGroup];
+            const double want = ((double) base[c] + mine[0]) * x[(size_t) t * kEmbd + c] + (t ? ((double) base[kEmbd + c] + mine[kConvGroups]) * x[(size_t) (t - 1) * kEmbd + c] : 0.0);
+            err = std::max(err, std::fabs(u.value(t, c, true) - want) / u.s[((size_t) t * kEmbd + c) / kUnit]);
+        }
+    std::snprintf(line, sizeof line, "draft_conv: int8 within %.3f of a step", err);
+    expect(err < top, line);
+    for (const int width : {kQShare, 3584}) {
+        const std::vector<float> y = uniform((size_t) T * 2 * width, -4, 4, 110);
+        Acts out(T, width);
+        out.blank();
+        draft_swiglu(dev(y), width, T, out.on, nullptr);
+        out.fetch();
+        double off = 0;
+        for (int t = 0; t < T; ++t)
+            for (int c = 0; c < width; ++c) {
+                const double a = y[(size_t) t * 2 * width + c], g = y[((size_t) t * 2 + 1) * width + c];
+                off = std::max(off, std::fabs(out.value(t, c, true) - a / (1 + std::exp(-a)) * g) / out.s[((size_t) t * width + c) / kUnit]);
+            }
+        std::snprintf(line, sizeof line, "draft_swiglu, %d: int8 within %.3f of a step", width, off);
+        expect(off < top, line);
+    }
+}
+
+void draft_reads() {
+    char line[200];
+    // two layers of 128 and 192 cells: a context of 100 rows at 90, then a block at 190, whose first positions fall on old cells
+    constexpr int kFrom = 90, N = 100, T = kBlock, layers = 2;
+    const DraftRope rope(1e7);
+    const float eps = 1e-6f;
+    const std::vector<float> kv = uniform((size_t) N * layers * 2 * kHeadDim, -3, 3, 120), kn = uniform(layers * kHeadDim, 0.5f, 2, 121), qn = uniform(kHeadDim, 0.5f, 2, 122),
+                             y = uniform((size_t) T * kAttnRows, -3, 3, 123);
+    DraftRings rings;
+    rings.layers = layers, rings.cells[0] = 128, rings.cells[1] = 192;
+    for (int l = 0; l < layers; ++l)
+        for (uint16_t** p : {&rings.ring[l].k, &rings.ring[l].v}) *p = dev(std::vector<uint16_t>((size_t) rings.cells[l] * kHeadDim));
+    draft_context(dev(kv), dev(kn), eps, rope, dev(std::vector<Place>{Place{kFrom, kFrom}}), N, rings, nullptr);
+    const Place* const at = dev(std::vector<Place>{Place{kFrom + N, kFrom + N}});
+    const auto turned = [&](const float* x, const float* gain, int pos) {
+        std::vector<double> v(kHeadDim), o(kHeadDim);
+        double ss = 0;
+        for (int d = 0; d < kHeadDim; ++d) ss += (double) x[d] * x[d];
+        for (int d = 0; d < kHeadDim; ++d) v[d] = x[d] / std::sqrt(ss / kHeadDim + eps) * gain[d];
+        for (int d = 0; d < kHeadDim / 2; ++d) {
+            const double a = pos * std::pow(1e7, -2.0 * d / kHeadDim), c = std::cos(a), s = std::sin(a);
+            o[d] = v[d] * c - v[d + kHeadDim / 2] * s, o[d + kHeadDim / 2] = v[d + kHeadDim / 2] * c + v[d] * s;
+        }
+        return o;
+    };
+    float *const q = alloc<float>((size_t) T * kQShare), *const scratch = alloc<float>(attention_scratch_floats());
+    Acts out(T, kQShare);
+    out.blank();
+    for (int l = 0; l < layers; ++l) {
+        const float* const gain = &kn[l * kHeadDim];
+        draft_heads(dev(y), dev(qn), dev(std::vector<float>(gain, gain + kHeadDim)), eps, rope, at, T, rings.ring[l], rings.cells[l], q, nullptr);
+        std::vector<std::vector<double>> keys, values;   // of positions kFrom ..
+        for (int p = 0; p < N + T; ++p) {
+            const float* const row = p < N ? &kv[((size_t) p * layers + l) * 2 * kHeadDim] : &y[(size_t) (p - N) * kAttnRows + kQShare];
+            keys.push_back(turned(row, gain, kFrom + p));
+            values.emplace_back(row + kHeadDim, row + 2 * kHeadDim);
+        }
+        const std::vector<uint16_t> k = host(rings.ring[l].k, (size_t) rings.cells[l] * kHeadDim), v = host(rings.ring[l].v, k.size());
+        double kv_err = 0;
+        for (int p = std::max(0, N + T - rings.cells[l]); p < N + T; ++p)
+            for (int d = 0; d < kHeadDim; ++d) {
+                const size_t cell = (size_t) ((kFrom + p) % rings.cells[l]) * kHeadDim + d;
+                kv_err = std::max({kv_err, std::fabs(granite::kernels::f32_from_f16(k[cell]) - keys[p][d]), std::fabs(granite::kernels::f32_from_f16(v[cell]) - values[p][d])});
+            }
+        std::snprintf(line, sizeof line, "draft ring of %d cells: keys and values within %.1e", rings.cells[l], kv_err);
+        expect(kv_err < 5e-3, line);
+        for (const bool causal : {false, true})
+            for (const int floor : {0, kFrom + 60})
+                for (const int window : {40, 120}) {
+                    draft_attention(q, rings.ring[l], rings.cells[l], at, dev(std::vector<int32_t>{std::max(floor, kFrom)}), window, causal, T, scratch, out.on, nullptr);
+                    out.fetch();
+                    double err = 0;
+                    for (int t = 0; t < T; ++t)
+                        for (int h = 0; h < kHeadsShare; ++h) {
+                            const std::vector<double> row = turned(&y[(size_t) t * kAttnRows + h * kHeadDim], qn.data(), kFrom + N + t);
+                            const int lo = std::max({0, floor - kFrom, N + t - window + 1}), hi = causal ? N + t : N + T - 1;
+                            std::vector<double> p(hi + 1), want(kHeadDim);
+                            double best = -1e300, sum = 0;
+                            for (int i = lo; i <= hi; ++i) {
+                                for (int d = 0; d < kHeadDim; ++d) p[i] += row[d] * keys[i][d];
+                                p[i] /= std::sqrt((double) kHeadDim), best = std::max(best, p[i]);
+                            }
+                            for (int i = lo; i <= hi; ++i) sum += p[i] = std::exp(p[i] - best);
+                            for (int i = lo; i <= hi; ++i)
+                                for (int d = 0; d < kHeadDim; ++d) want[d] += p[i] / sum * values[i][d];
+                            for (int d = 0; d < kHeadDim; ++d) {
+                                const int c = h * kHeadDim + d;
+                                err = std::max(err, std::fabs(out.value(t, c, true) - want[d]) / (0.5 * out.s[(size_t) t * (kQShare / kUnit) + c / kUnit] + 1.5e-2));
+                            }
+                        }
+                    std::snprintf(line, sizeof line, "draft_attention, %d cells, a window of %d from %d%s: within %.3f of its rounding", rings.cells[l], window, floor, causal ? ", causal" : "", err);
+                    expect(err < 1.0, line);
+                }
+    }
+}
+
+void draft_picks() {
+    constexpr int kSide = kVocab / 2;
+    // each half of the vocabulary's lists by the sampler, then a row's likeliest: ties go to the lower id
+    std::vector<float> logits = uniform((size_t) 2 * kVocab, -5, 5, 130);
+    logits[77] = logits[kSide + 3] = logits[kVocab - 1] = 9.0f;
+    granite::kernels::SamplerParams p;
+    p.temperature = 1.0f, p.top_k = kDraftTop;
+    const int half = granite::kernels::sampler_part_lists(kSide), all = 2 * half;
+    int32_t* const lists = alloc<int32_t>((size_t) 2 * all * kDraftTop * 2);
+    const float* const d = dev(logits);
+    for (int side = 0; side < 2; ++side) granite::kernels::sample_part(d + side * kSide, kVocab, 2, kSide, side * kSide, kVocab, p, lists, all, side * half, nullptr);
+    float* const rows = alloc<float>(2 * kDraftStride);
+    draft_pick(lists, all, 2, rows, nullptr);
+    const std::vector<float> got = host(rows, 2 * kDraftStride);
+    bool ok = true;
+    for (int t = 0; t < 2; ++t) {
+        std::vector<int> id(kVocab);
+        std::iota(id.begin(), id.end(), 0);
+        const float* const l = &logits[(size_t) t * kVocab];
+        std::partial_sort(id.begin(), id.begin() + kDraftTop, id.end(), [&](int a, int b) { return l[a] > l[b] || (l[a] == l[b] && a < b); });
+        for (int k = 0; k < kDraftTop; ++k) {
+            int32_t bits;
+            std::memcpy(&bits, &got[t * kDraftStride + 2 + 2 * k], 4);
+            ok = ok && bits == id[k] && got[t * kDraftStride + 3 + 2 * k] == l[id[k]];
+        }
+    }
+    expect(ok, "draft_pick: the likeliest of both halves' lists, in order");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -836,6 +1101,10 @@ int main(int argc, char** argv) {
     if (g_bench) section("products", prompt_bench);
     section("attention", attention_rows);
     section("residual", residual_rows);
+    section("draft", draft_products);
+    section("draft", draft_steps);
+    section("draft", draft_reads);
+    section("draft", draft_picks);
     std::printf("%s\n", g_fail ? "FAILED" : "all ok");
     return g_fail != 0;
 }
