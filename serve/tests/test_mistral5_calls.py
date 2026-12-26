@@ -10,7 +10,7 @@ from serve.engine.mock import MockEngine
 from serve.engine.process import AHEAD_KEY, OPENING_KEY, REPLY_AT_KEY, ProcessEngine
 from serve.handler import serve
 from serve.models import STATED_SCHEMA
-from serve.models.mistral5 import EOS, Mistral5, Mistral5Template
+from serve.models.mistral5 import EOS, MARK, Mistral5, Mistral5Template
 from serve.service import Service
 from serve.util.text import ByteTokenizer
 
@@ -174,6 +174,52 @@ class Replies(Base):
         self.assertEqual(len({c["id"] for c in calls}), 2)
         streamed = self.streamed({"messages": self.MSG, "tools": TOOLS})[2]
         self.assertEqual([(n, json.loads(a)) for n, a in streamed], [("get_weather", {"city": "Paris"}), ("time", {})])
+
+    def write(self, *pieces):
+        """The engine's reply: a tag alone in its piece is its control token, any other text ordinary tokens."""
+        self.serve("x")
+        self.engine.script = [t for p in (*pieces, EOS) for t in self.tok.encode(p, parse_special=p in SPECIALS)]
+        self.engine.scripts = [self.engine.script]
+
+    def test_arguments_that_quote_a_call(self):
+        """The tags as ordinary text inside a string neither end the call nor open another."""
+        args = {"path": "notes.md", "content": "example: [TOOL_CALLS]foo[ARGS]{} and [/THINK]"}
+        reply = ("[THINK]", "It ends with [/THINK], quoted.", "[/THINK]", "[TOOL_CALLS]", "get_weather", "[ARGS]", json.dumps(args))
+        body = {"messages": self.MSG, "tools": TOOLS, "max_tokens": 1000}
+        self.write(*reply)
+        c = self.post(body)["choices"][0]
+        self.assertEqual((c["finish_reason"], c["message"]["content"]), ("tool_calls", None))
+        self.assertEqual(c["message"]["reasoning_content"], "It ends with [/THINK], quoted.")
+        (call,) = c["message"]["tool_calls"]
+        self.assertEqual(json.loads(call["function"]["arguments"]), args)
+        self.write(*reply)
+        self.assertEqual(self.streamed(body),
+                         ("It ends with [/THINK], quoted.", "", [("get_weather", json.dumps(args))], "tool_calls"))
+
+    def test_a_call_the_token_limit_cuts_off(self):
+        reply = ("[TOOL_CALLS]", "get_weather", "[ARGS]", '{"city": "Paris"}')
+        cap = {"max_tokens": 1 + len("get_weather") + 1 + len('{"city": "Pa')}
+        body = {"messages": self.MSG, "tools": TOOLS, **cap}
+        self.write(*reply)
+        self.assertEqual(self.streamed(body), ("", "", [("get_weather", '{"city": "Pa"}')], "length"))
+        self.write(*reply)
+        c = self.post(body)["choices"][0]
+        self.assertEqual((c["finish_reason"], c["message"]["content"]), ("length", None))
+        self.write(*reply)
+        req = urllib.request.Request(self.base + "/v1/responses", headers={"Content-Type": "application/json"}, data=json.dumps(
+            {"model": "m5", "input": "x", "max_output_tokens": cap["max_tokens"],
+             "tools": [{"type": "function", **t["function"]} for t in TOOLS]}).encode())
+        with urllib.request.urlopen(req, timeout=20) as r:
+            got = json.load(r)
+        self.assertEqual([(i["type"], i["status"]) for i in got["output"]], [("function_call", "incomplete")])
+
+    def test_a_tokenizer_that_reads_the_thinking_tags_in_any_text(self):
+        """The release's tokenizer has them as user-defined tokens, which encode the same with special parsing off."""
+        class UserDefined(Tok):
+            def encode(self, text, parse_special=True):
+                return super().encode(text, parse_special=parse_special or text in ("[THINK]", "[/THINK]"))
+        svc = Service(MockEngine(UserDefined(), "x"), UserDefined(), Mistral5Template(), model_name="m5", dialect=Mistral5())
+        self.assertEqual(svc.marks, {svc.tok.encode(tag)[0]: mark for tag, mark in MARK.items()})
 
     def test_tool_results_in_a_follow_up_turn(self):
         self.serve(ONE, "[THINK]Done.[/THINK]Sunny in Paris.")

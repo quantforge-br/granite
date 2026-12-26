@@ -16,6 +16,7 @@ expands to the engine's rows (the engine hands back the whole block, its breaks 
 from __future__ import annotations
 
 import json
+import re
 
 from serve import frontend
 from serve.frontend import Event, ToolCall
@@ -32,8 +33,11 @@ CALL, ARGS = "[TOOL_CALLS]", "[ARGS]"
 IMAGE = "[IMG]"
 EFFORTS = ("low", "high", "max")      # the settings' reasoning_effort values; `high` is the release's default
 TURN_JOIN = "\n\n"                    # between the texts of consecutive messages of one role
-HOLD = (THINK, THINK_END, CALL, ARGS, EOS)
-_CALL_HOLD = (CALL, EOS)
+# the control tokens a reply is read by, as the marks the Detokenizer writes for their ids: the same text spelled in
+# ordinary tokens (a quoted example, a string in a call's arguments) is text
+MARK = {tag: chr(0xF2500 + k) for k, tag in enumerate((THINK, THINK_END, CALL, ARGS))}
+_TAGS = str.maketrans({mark: tag for tag, mark in MARK.items()})
+_NO_NAME = re.compile("[\n{" + "".join(MARK.values()) + "]")     # what no tool's name holds
 
 
 def _text(content) -> list:
@@ -187,116 +191,114 @@ class Mistral5Template:
 
 
 class Mistral5Parser:
-    """Incremental parser of the model's text. `state` is "reasoning", "content" or "call". The model opens its thinking
-    with [THINK] and closes it with [/THINK]; a call is [TOOL_CALLS]NAME[ARGS] then its arguments as one JSON object,
-    up to the next call or the reply's end. Text that may still grow into a marker is held back."""
+    """Incremental parser of the model's text, fed the Detokenizer's marks for its control tokens (MARK). `state` is
+    "reasoning", "content" or "call". The model opens its thinking with [THINK] and closes it with [/THINK]; a call is
+    [TOOL_CALLS]NAME[ARGS] then its arguments as one JSON object. The arguments stream as they come, up to where they
+    can be closed: those of a call that is cut off or malformed are closed there, it gets no "tool_call", and what the
+    model wrote after a mistake is text."""
 
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = True):
         self.state = "content"
         self.buf = ""
         self.stream_tools = stream_tools
-        self.call: ToolCall | None = None
-        self.name_done = False
-        self._args: list[str] = []
-        self.lead = True                  # nothing of the answer written yet: leading newlines are format
+        self.call: ToolCall | None = None   # the call whose arguments are being read
+        self.raw = ""                       # its arguments so far
+        self.json = frontend.JsonPrefix()   # reads them: up to where they can be closed, and their end
+        self.streamed = 0                   # characters of them already streamed
+        self.lead = True                    # nothing of the answer written since the reply's start or a call: newlines are format
 
     def _emit(self, out: list, kind: str, text: str) -> None:
-        if not text:
-            return
         if kind == "content" and self.lead:
             text = text.lstrip("\n")
-            if not text:
-                return
+        if not text:
+            return
+        if kind == "content":
             self.lead = False
-        out.append(Event(kind, text))
+        out.append(Event(kind, text.translate(_TAGS)))
 
-    def _end_call(self, out: list) -> None:
-        raw = "".join(self._args).strip()
-        try:
-            args = json.loads(raw) if raw else {}
-        except ValueError:
-            args = None
-        if isinstance(args, dict):
-            out.append(Event("tool_call", call=ToolCall(name=self.call.name, arguments=args, id=self.call.id)))
-        else:                             # arguments that do not parse: the text as the model wrote it
-            self._emit(out, "content", CALL + self.call.name + ARGS + raw)
-        self.call, self.name_done, self._args = None, False, []
+    def _text(self, out: list, marks: str) -> str:
+        """The reasoning or answer text up to the first of `marks`, which is returned (nothing when none has come)."""
+        at = min((i for m in marks if (i := self.buf.find(m)) >= 0), default=len(self.buf))
+        self._emit(out, self.state, self.buf[:at])
+        mark, self.buf = self.buf[at:at + 1], self.buf[at + 1:]
+        return mark
 
-    def _step(self, out: list) -> bool:
-        buf = self.buf
-        if not buf:
+    def _name(self, out: list, final: bool) -> bool:
+        """The call's name, up to [ARGS]; without one, the opener and what follows it are text."""
+        self.buf = self.buf.lstrip()
+        stop = _NO_NAME.search(self.buf)
+        if stop is None and not final:
+            return False
+        at = stop.start() if stop else len(self.buf)
+        if stop and stop.group() == MARK[ARGS]:
+            self.call, self.raw, self.streamed = ToolCall(self.buf[:at].strip(), {}), "", 0
+            self.json = frontend.JsonPrefix()
+            self.buf = self.buf[at + 1:]
+            return True
+        self.state = "content"
+        self._emit(out, "content", CALL + self.buf[:at])
+        self.buf = self.buf[at:]
+        return bool(self.buf)
+
+    def _stream(self, out: list, text: str) -> None:
+        if self.stream_tools and text:
+            if not self.streamed:
+                out.append(Event("tool_start", call=self.call))
+            out.append(Event("tool_args", text, call=self.call))
+            self.streamed += len(text)
+
+    def _args(self, out: list, final: bool) -> bool:
+        """The call's arguments, up to the end of their object; a mistake, the next call or the reply's end cuts them off."""
+        cut = self.buf.find(MARK[CALL])
+        rest = "" if cut < 0 else self.buf[cut:]
+        new = self.buf[:len(self.buf) - len(rest)].translate(_TAGS)
+        new = new if self.raw else new.lstrip() or ("{}" if rest or final else "")     # nothing written: no arguments
+        self.raw += new
+        self.json.feed(new)
+        if self.raw and self.raw[0] != "{":     # no arguments: the text as the model wrote it
+            self.buf, self.state = self.raw + rest, "content"
+            self._emit(out, "content", CALL + self.call.name + ARGS)
+            self.call = None
+            return True
+        over = self.json.state in ("end", "bad")
+        self.buf = self.raw[self.json.safe:] + rest if over else rest
+        self._stream(out, self.raw[self.streamed:self.json.safe])
+        if not (over or rest or final):
+            return False
+        if self.json.state == "end":
+            try:
+                self.call.arguments = json.loads(self.raw[:self.json.safe])
+                out.append(Event("tool_call", call=self.call))
+            except ValueError:                  # such as a line break inside a string
+                pass
+        else:
+            self._stream(out, self.json.closer)
+        self.call, self.state, self.lead = None, "content", True
+        return True
+
+    def _step(self, out: list, final: bool) -> bool:
+        if self.state == "call":
+            return self._name(out, final) if self.call is None else self._args(out, final)
+        if not self.buf:
             return False
         if self.state == "reasoning":
-            end = buf.find(THINK_END)
-            if end >= 0:
-                self._emit(out, "reasoning", buf[:end])
-                self.buf, self.state = buf[end + len(THINK_END):], "content"
-                return True
-            keep = frontend.hold_back(buf, HOLD)
-            self._emit(out, "reasoning", buf[:len(buf) - keep])
-            self.buf = buf[len(buf) - keep:]
-            return False
-        if self.state == "content":
-            think, call = buf.find(THINK), buf.find(CALL)
-            if think >= 0 and (call < 0 or think < call):
-                self._emit(out, "content", buf[:think])
-                self.buf, self.state = buf[think + len(THINK):], "reasoning"
-                return True
-            if call >= 0:
-                self._emit(out, "content", buf[:call].rstrip("\n") if self.lead else buf[:call])
-                self.buf, self.state = buf[call + len(CALL):], "call"
-                return True
-            keep = frontend.hold_back(buf, HOLD)
-            self._emit(out, "content", buf[:len(buf) - keep])
-            self.buf = buf[len(buf) - keep:]
-            return False
-        # a call: its name up to [ARGS], then the arguments up to the next call
-        if not self.name_done:
-            at = buf.find(ARGS)
-            if at < 0:
-                return False
-            self.call = ToolCall(buf[:at].strip(), {})
-            self.name_done = True
-            self.buf = buf[at + len(ARGS):]
-            if self.stream_tools:
-                out.append(Event("tool_start", call=self.call))
-            return True
-        nxt = buf.find(CALL)
-        piece = buf[:nxt] if nxt >= 0 else buf[:len(buf) - frontend.hold_back(buf, _CALL_HOLD)]
-        if piece:
-            self._args.append(piece)
-            if self.stream_tools:
-                out.append(Event("tool_args", piece, call=self.call))
-        self.buf = buf[len(piece):]
-        if nxt >= 0:
-            self._end_call(out)
-            self.buf = self.buf[len(CALL):]
-            return True
-        return False
+            if self._text(out, MARK[THINK_END]):
+                self.state = "content"
+        elif mark := self._text(out, MARK[THINK] + MARK[CALL]):
+            self.state = "reasoning" if mark == MARK[THINK] else "call"
+        return True
 
     def feed(self, delta: str) -> list:
         self.buf += delta
         out: list = []
-        while self._step(out):
+        while self._step(out, False):
             pass
         return out
 
     def finish(self) -> list:
         out: list = []
-        while self._step(out):
+        while self._step(out, True):
             pass
-        if self.state == "call":
-            if self.name_done:
-                self._args.append(self.buf)
-                self.buf = ""
-                self._end_call(out)
-            else:
-                self._emit(out, "content", CALL + self.buf)
-                self.buf = ""
-            self.state = "content"
-        if self.buf:
-            self._emit(out, self.state if self.state != "call" else "content", self.buf)
-            self.buf = ""
         return out
 
 
@@ -309,6 +311,7 @@ class Mistral5(Dialect):
     thinks_in_reply = True
     next_turn = (EOS, INST, CALL, RESULTS)
     reasoning_ban = THINK
+    marked_controls = MARK
     call_newlines = 0
     image_pad = IMAGE
     image_start = ""                  # every [IMG] the template writes is a picture: the server expands it to its rows

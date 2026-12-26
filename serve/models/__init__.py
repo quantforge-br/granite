@@ -27,7 +27,7 @@ class Dialect:
     in_engine_vision = False                # granite-vision cannot run its encoder: only --vision dynamic
     vision_layers_key = ""                  # a meta key that says the pack carries that encoder's own weights (no vision/mmproj)
     effort_turn = ""                        # a trailing turn that states the reasoning effort ("{}" for its text)
-    marked_controls: tuple[str, ...] = ()   # control tokens the reply parser reads by id, as the Detokenizer's marks
+    marked_controls: dict[str, str] = {}    # tokens the reply parser reads by id -> the mark the Detokenizer writes for each
     thinks_in_reply = False                 # it opens its thinking itself: the grammar is told when it is off
     minimal_effort = False                  # the template has a `minimal` level (else minimal is thinking off)
     states_schema_with_tools = True         # a json_schema format is stated in the prompt also when tools are offered

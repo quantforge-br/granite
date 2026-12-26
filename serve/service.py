@@ -18,7 +18,7 @@ from serve.engine.console import engine_facts, hardware_view
 from serve.engine.mock import Engine
 from serve.engine.process import AHEAD_KEY, OPENING_KEY, REPLY_AT_KEY
 from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY
-from serve.frontend import (LITERAL_TAGS, ChatTemplate, Event, effort_kwargs, images_of, mark_think_literals, media_of,
+from serve.frontend import (ChatTemplate, Event, effort_kwargs, images_of, mark_think_literals, media_of,
                             unmark_think_literals)
 from serve.util import vram
 from serve.util.logbuf import LogBuffer
@@ -963,13 +963,13 @@ class Service:
                         "total_gib": scaled(ram.get("ram_total"), 2 ** 30, 1)} if ram.get("ram_total") else None}}
 
     def _control_marks(self) -> dict:
-        """Control token id -> the mark the Detokenizer writes for it: the dialect's tags its reply parser reads by id."""
+        """Token id -> the mark the Detokenizer writes for it: the dialect's tags its reply parser reads by id."""
         marks = {}
-        for tag in self.dialect.marked_controls:
+        for tag, mark in self.dialect.marked_controls.items():
             ids = self.tok.encode(tag, parse_special=True)
-            if len(ids) != 1 or ids == self.tok.encode(tag, parse_special=False):
-                raise ValueError(f"the tokenizer has no control token {tag}, which this model's replies are read by")
-            marks[ids[0]] = LITERAL_TAGS[tag]
+            if len(ids) != 1:
+                raise ValueError(f"the tokenizer has no token {tag}, which this model's replies are read by")
+            marks[ids[0]] = mark
         return marks
 
     def _opening_id(self) -> int | None:

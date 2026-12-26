@@ -4,7 +4,7 @@ import json
 import unittest
 
 from serve.models import dialect_for
-from serve.models.mistral5 import Mistral5, Mistral5Parser, Mistral5Template
+from serve.models.mistral5 import MARK, Mistral5, Mistral5Parser, Mistral5Template
 
 tool = {"name": "f", "description": "d", "parameters": {"type": "object", "properties": {}}}
 tc = lambda i, n, a: {"id": i, "type": "function", "function": {"name": n, "arguments": a}}
@@ -40,6 +40,13 @@ cases = {
 }
 
 
+def controls(text):
+    """`text` as the Detokenizer writes it when the model wrote each tag in it as its control token."""
+    for tag, mark in MARK.items():
+        text = text.replace(tag, mark)
+    return text
+
+
 def parse(pieces, **kw):
     p = Mistral5Parser(**kw)
     events = []
@@ -47,6 +54,20 @@ def parse(pieces, **kw):
         events += p.feed(piece)
     events += p.finish()
     return events
+
+
+def told(text, step=None, **kw):
+    """What a client is told of the reply `text` (its control tokens already marks), fed `step` characters at a time:
+    the text of each kind joined, a call's name at its start, its arguments' text, and "whole" at its end."""
+    out = []
+    for e in parse([text[i:i + (step or len(text))] for i in range(0, len(text), step or len(text))], **kw):
+        kind, value = {"tool_start": lambda: ("call", e.call.name), "tool_args": lambda: ("args", e.text),
+                       "tool_call": lambda: ("whole", e.call.arguments)}.get(e.kind, lambda: (e.kind, e.text))()
+        if out and out[-1][0] == kind and kind in ("args", "content", "reasoning"):
+            out[-1] = (kind, out[-1][1] + value)
+        else:
+            out.append((kind, value))
+    return out
 
 
 class RenderTests(unittest.TestCase):
@@ -104,7 +125,7 @@ class RenderTests(unittest.TestCase):
 
 class ParserTests(unittest.TestCase):
     def test_reasoning_content_and_calls_split_at_any_cut(self):
-        text = '[THINK]let me think[/THINK]\n\nHello there[TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}[TOOL_CALLS]f[ARGS]{}'
+        text = controls('[THINK]let me think[/THINK]\n\nHello there[TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}[TOOL_CALLS]f[ARGS]{}')
         for step in (1, 3, 7, len(text)):
             with self.subTest(step=step):
                 ev = parse([text[i:i + step] for i in range(0, len(text), step)])
@@ -113,6 +134,64 @@ class ParserTests(unittest.TestCase):
                 calls = [e.call for e in ev if e.kind == "tool_call"]
                 self.assertEqual([c.name for c in calls], ["get_weather", "f"])
                 self.assertEqual(calls[0].arguments, {"city": "Paris"})
+
+    STEPS = (None, 1, 2, 5)
+
+    def test_a_tag_spelled_in_ordinary_tokens_is_text(self):
+        quoted = "a call is [TOOL_CALLS]f[ARGS]{} and thinking ends in [/THINK] after [THINK]"
+        args = json.dumps({"text": quoted})
+        reply = MARK["[THINK]"] + quoted + MARK["[/THINK]"] + quoted + controls("[TOOL_CALLS]write[ARGS]") + args
+        for step in self.STEPS:
+            self.assertEqual(told(reply, step), [("reasoning", quoted), ("content", quoted), ("call", "write"), ("args", args),
+                                                 ("whole", {"text": quoted})], step)
+
+    def test_a_control_token_out_of_place_is_shown_as_its_tag(self):
+        reply = controls('[THINK]a[ARGS]b[/THINK]c[/THINK]d[TOOL_CALLS]f[ARGS]{"x": "[THINK]"}')
+        for step in self.STEPS:
+            self.assertEqual(told(reply, step), [("reasoning", "a[ARGS]b"), ("content", "c[/THINK]d"), ("call", "f"),
+                                                 ("args", '{"x": "[THINK]"}'), ("whole", {"x": "[THINK]"})], step)
+
+    def test_a_cut_off_call_is_not_a_call_and_streams_valid_json(self):
+        whole = controls('[TOOL_CALLS]f[ARGS]{"city": "Paris", "days": 2, "tags": ["a"]}')
+        start = whole.index("{")
+        for end in range(start + 1, len(whole)):
+            for step in self.STEPS:
+                kinds = told(whole[:end], step)
+                self.assertEqual([k for k, _ in kinds], ["call", "args"], (whole[:end], step))
+                self.assertIsInstance(json.loads(kinds[1][1]), dict, (whole[:end], step))
+        self.assertEqual(told(whole[:whole.index("ris")])[1], ("args", '{"city": "Pa"}'))
+
+    def test_a_malformed_call_is_told_once(self):
+        """What was streamed of it is closed, the text after the mistake is text, and the next call is still read."""
+        reply = controls('[TOOL_CALLS]f[ARGS]{"a": 1, b: 2}[TOOL_CALLS]g[ARGS]{"c": 3}')
+        for step in self.STEPS:
+            self.assertEqual(told(reply, step), [("call", "f"), ("args", '{"a": 1}'), ("content", ", b: 2}"), ("call", "g"),
+                                                 ("args", '{"c": 3}'), ("whole", {"c": 3})], step)
+
+    def test_arguments_that_are_no_object_are_text(self):
+        for args in ("[1, 2]", "null", "get it"):
+            for step in self.STEPS:
+                self.assertEqual(told(controls("[TOOL_CALLS]f[ARGS]") + args, step), [("content", "[TOOL_CALLS]f[ARGS]" + args)], (args, step))
+
+    def test_a_call_without_arguments(self):
+        for step in self.STEPS:
+            self.assertEqual(told(controls("[TOOL_CALLS]f[ARGS][TOOL_CALLS]g[ARGS]"), step),
+                             [("call", "f"), ("args", "{}"), ("whole", {}), ("call", "g"), ("args", "{}"), ("whole", {})], step)
+
+    def test_text_goes_on_after_a_call(self):
+        reply = controls('[TOOL_CALLS]f[ARGS]{"a": 1}\n\nDone.\n')
+        for step in self.STEPS:
+            self.assertEqual(told(reply, step)[2:], [("whole", {"a": 1}), ("content", "Done.\n")], step)
+
+    def test_an_opener_with_no_arguments_is_text(self):
+        for text in ("Sorry, I cannot.\nIt is closed.", 'f{"a": 1}', "f"):
+            reply = controls("[TOOL_CALLS]") + text
+            for step in self.STEPS:
+                self.assertEqual(told(reply, step), [("content", "[TOOL_CALLS]" + text)], (text, step))
+                self.assertEqual(told(reply + controls("[TOOL_CALLS]g[ARGS]{}"), step),
+                                 [("content", "[TOOL_CALLS]" + text), ("call", "g"), ("args", "{}"), ("whole", {})], (text, step))
+        p = Mistral5Parser()                # prose is shown as it comes, not at the reply's end
+        self.assertEqual("".join(e.text for e in p.feed(controls("[TOOL_CALLS]") + "Sorry.\nIt is closed.")), "[TOOL_CALLS]Sorry.\nIt is closed.")
 
     def test_dialect_is_registered(self):
         self.assertIsInstance(dialect_for("mistral5"), Mistral5)

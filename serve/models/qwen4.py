@@ -11,8 +11,7 @@ from serve.models.qwen import Qwen
 from serve.models.qwen4_encoding import Qwen4ChatEncoder
 
 # the control tokens the model's reference parser splits a reply on, by id; the parser reads them as their marks
-MARKED = ("<think>", "</think>", "<tool_call>", "</tool_call>")
-MARK = {tag: frontend.LITERAL_TAGS[tag] for tag in MARKED}
+MARK = {tag: frontend.LITERAL_TAGS[tag] for tag in ("<think>", "</think>", "<tool_call>", "</tool_call>")}
 TAG_OF = {mark: tag for tag, mark in MARK.items()}
 # the server's levels as the encoder takes them: it knows xhigh, high and low, so medium is high (its default) and
 # minimal is low
@@ -107,7 +106,7 @@ class Qwen4(Qwen):
     effort_turn = ""
     call_newlines = 0                   # the encoder writes a call right after the thinking's close or the answer
     minimal_effort = True               # minimal is the encoder's low, not thinking off
-    marked_controls = MARKED
+    marked_controls = MARK
     states_schema_with_tools = False    # told the schema, it calls tools a question does not need
 
     def template(self, source):
