@@ -504,6 +504,22 @@ class Session final : public model::ModelSession {
         check(cudaSetDevice(a.c->id));
         apart = 0;
     }
+    // copy(host, cells, bytes, stream) for the first `p` positions of every cache, each on its card's stream; done when it returns.
+    template <class Kv, class Copy>
+    Result copy_cells(Kv& kv, int64_t p, Copy&& copy) try {
+        each([&](Lane& l) {
+            for (size_t i = l.c->index; i < kv.size(); i += kCards) {
+                const Cells& c = l.cells[i / kCards];
+                for (auto [buffer, cells] : {std::pair{&kv[i].k, c.k}, std::pair{&kv[i].v, c.v}})
+                    buffer->visit(0, (size_t) p * kCellBytes, [&, at = (uint8_t*) cells](auto* host, size_t n, size_t off) {
+                        check(copy(host, at + off, n, l.st));
+                        return true;
+                    });
+            }
+            check(cudaStreamSynchronize(l.st));
+        });
+        return {};
+    } catch (const std::exception& e) { return {Status::Error, std::string("a parked cache: ") + e.what()}; }
     int mambas() const { return m.geo.count(Block::Mamba); }
     size_t state_bytes() const { return mambas() * kStateShare * 4; }
     size_t history_bytes() const { return mambas() * kHistoryFloats * 4; }
@@ -709,7 +725,9 @@ public:
 
     Result set_logit_bias(const float* src) override try {
         biased = src != nullptr;
-        if (src) check(cudaMemcpy(bias, src, kVocab * 4, cudaMemcpyHostToDevice));
+        if (!src) return {};
+        check(cudaMemcpyAsync(bias, src, kVocab * 4, cudaMemcpyHostToDevice, st));
+        check(cudaStreamSynchronize(st));
         return {};
     } catch (const std::exception& e) { return {Status::Error, e.what()}; }
     Result resample_row(int row, const float* src, int32_t& token) override try {
@@ -784,33 +802,21 @@ public:
         if (p < 0 || p > at) return {Status::Error, "invalid cache position"};
         kv.clear();
         kv.resize(cell_layers() * kCards);
-        for (size_t i = 0; i < kv.size(); ++i) {
-            const Cells& c = lanes[i % kCards].cells[i / kCards];
-            core::ConversationKv& to = kv[i];
+        for (core::ConversationKv& to : kv) {
             to.format = kCellsFormat;
             to.cells = p;
             to.heads = to.page_size = 1;
             to.head_dim = kHeadDim;
-            for (auto [buffer, cells] : {std::pair{&to.k, c.k}, std::pair{&to.v, c.v}}) {
-                buffer->resize_for_overwrite((size_t) p * kCellBytes);
-                if (!buffer->visit(0, buffer->size(), [&, from = (const uint8_t*) cells](auto* out, size_t n, size_t off) { return cudaMemcpy(out, from + off, n, cudaMemcpyDefault) == cudaSuccess; }))
-                    return {Status::Error, "cache save failed"};
-            }
+            for (auto* buffer : {&to.k, &to.v}) buffer->resize_for_overwrite((size_t) p * kCellBytes);
         }
-        return {};
+        return copy_cells(kv, p, [](auto* host, uint8_t* cells, size_t n, cudaStream_t s) { return cudaMemcpyAsync(host, cells, n, cudaMemcpyDeviceToHost, s); });
     }
     Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t p) override {
         bool ok = p >= 0 && p <= m.ctx && kv.size() == cell_layers() * kCards;
         for (const auto& k : kv)
             ok = ok && k.format == kCellsFormat && k.cells == p && k.page_size == 1 && k.head_dim == kHeadDim && k.k.size() >= p * kCellBytes && k.v.size() >= p * kCellBytes;
         if (!ok) return {Status::Error, "incompatible cache"};
-        for (size_t i = 0; i < kv.size(); ++i) {
-            const Cells& c = lanes[i % kCards].cells[i / kCards];
-            for (auto [buffer, cells] : {std::pair{&kv[i].k, c.k}, std::pair{&kv[i].v, c.v}})
-                if (!buffer->visit(0, (size_t) p * kCellBytes, [&, to = (uint8_t*) cells](auto* in, size_t n, size_t off) { return cudaMemcpy(to + off, in, n, cudaMemcpyDefault) == cudaSuccess; }))
-                    return {Status::Error, "cache restore failed"};
-        }
-        return {};
+        return copy_cells(kv, p, [](auto* host, uint8_t* cells, size_t n, cudaStream_t s) { return cudaMemcpyAsync(cells, host, n, cudaMemcpyHostToDevice, s); });
     }
     int64_t kv_bytes() const override { return (int64_t) (cells_bytes(m.ctx) / kCards); }
 };
