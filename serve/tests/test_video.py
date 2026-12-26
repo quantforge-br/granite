@@ -7,6 +7,7 @@ import io
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -14,7 +15,7 @@ from unittest import mock
 from serve.api.responses import input_messages
 from serve.engine.mock import MockEngine
 from serve.engine.process import ProcessEngine
-from serve.engine.vision import VideoRows, video_rows
+from serve.engine.vision import VIDEO_READS, VideoRows, video_rows
 from serve.frontend import ChatTemplate, anthropic_to_messages, media_of, openai_to_messages
 from serve.models.inkling2 import Inkling2
 from serve.service import Service
@@ -155,6 +156,27 @@ class Limits(unittest.TestCase):
             with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(error):
                 svc.prepare(user(*[dict(VIDEO, source=f"{i}.mp4") for i in range(4)]), None, {})
             self.assertEqual(read, ["0.mp4", "1.mp4"])
+            self.assertEqual(svc.images_waiting, 0)
+
+    def test_videos_read_at_once(self):
+        """A video counts as waiting once it is whole, so only so many are read together; the others wait, not fail."""
+        with tempfile.TemporaryDirectory() as d:
+            vision, reading, most, go = FakeVision(d), [], [], threading.Event()
+
+            def read(source, allowed=None):
+                reading.append(source)
+                most.append(len(reading))
+                go.wait(0.2)
+                reading.remove(source)
+                return b"x"
+            vision.read_video = read
+            svc = service(vision)[1]
+            threads = [threading.Thread(target=svc.prepare, args=(user(dict(VIDEO, source=f"{i}.mp4")), None, {})) for i in range(6)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(20)
+            self.assertEqual((len(most), max(most)), (6, VIDEO_READS))
             self.assertEqual(svc.images_waiting, 0)
 
     def test_one_requests_videos(self):

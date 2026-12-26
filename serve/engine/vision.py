@@ -27,6 +27,7 @@ VISION_CACHE_BYTES = 1 << 30                    # room for about 64 images
 IMAGE_REQUEST_BYTES = 1 << 30                   # one request's images, as the encoder will get them
 IMAGE_WAITING_BYTES = 2 << 30                   # all requests' read images waiting for their turn to encode
 VIDEO_REQUEST_BYTES = 1 << 30                   # one request's videos, as read
+VIDEO_READS = 2                                 # videos read at once: one counts as waiting only when it is whole
 VIDEO_MAX_TOKENS = 8192                         # one video's merged tokens over all its groups (--video-max-tokens)
 # what Pillow decodes for a client: formats whose header gives the size that decoding will produce, and whose cost is
 # in proportion. Out: EPS (runs Ghostscript), ICO (the size checked is not the size decoded), JPEG 2000 (seconds of
