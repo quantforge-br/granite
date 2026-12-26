@@ -11,6 +11,7 @@ import os
 import shutil
 import socket
 import ssl
+import struct
 import subprocess
 import sys
 import tempfile
@@ -1457,6 +1458,24 @@ class WaitingImages(ImageServer):
             first.join(30)
         self.assertEqual(out[0][0], 200)
         self.assertEqual(self.svc.images_waiting, 0)
+
+    def test_a_client_that_left_during_the_encode_leaves_no_embeddings(self):
+        self.start()
+        encode, leave, ended = self.vision.encode, self.httpd.router.leave, threading.Event()
+        self.httpd.router.leave = lambda turn: (leave(turn), ended.set())
+        for path, body in (frontends(DATA)[k] for k in ("openai stream", "responses stream", "anthropic stream")):
+            c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+
+            def leaves(images):
+                c.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                c.close()                                        # a reset: the server's first write fails
+                return encode(images)
+            self.vision.encode = leaves
+            with self.subTest(path=path):
+                ended.clear()
+                c.request("POST", path, json.dumps(body), {"Content-Type": "application/json"})
+                self.assertTrue(ended.wait(20))
+                self.assertEqual(list(self.vision.dir.iterdir()), [])
 
     def test_a_failed_encode_gives_its_budget_back(self):
         self.start()

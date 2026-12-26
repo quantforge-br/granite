@@ -81,6 +81,7 @@ def make_handler(target: Service | Router):
         timeout = HTTP_BODY_S                               # StreamRequestHandler.setup puts it on the connection:
         # every header, body read and write carries the deadline, so no half-open client holds a thread forever
 
+        svc = None                                          # the model this request is for
         watch_done = None                                   # stops this request's disconnect watcher
         cancel = None                                       # set when the client left
         turn = None                                         # this request's router turn
@@ -583,6 +584,8 @@ def make_handler(target: Service | Router):
                 self._end_request()
 
         def _end_request(self) -> None:
+            if self.svc is not None:
+                self.svc.drop_embeddings()
             if self.turn is not None:
                 router.leave(self.turn)
                 self.turn = None
@@ -735,8 +738,8 @@ def make_handler(target: Service | Router):
                                           session=self._session_id(req), live=self.live), ids)
             if not req.get("stream"):
                 return self._json(200, openai_collect(chunks))
-            self._sse()
             try:
+                self._sse()
                 for c in chunks:
                     if c is None:
                         self.wfile.write(b": keep-alive\n\n")      # SSE comment
@@ -746,13 +749,14 @@ def make_handler(target: Service | Router):
                 self.wfile.write(b"data: [DONE]\n\n")
             except OSError:
                 cancel.set()                                 # client left: stop the engine
-                chunks.close()
             except EngineDied as e:                          # mid-stream
                 err = {"error": {"type": "server_error", "message": self._died(e)}}
                 self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
             except ValueError as e:                          # engine ERR after the stream started: no 400 now
                 err = {"error": {"type": "server_error", "message": str(e)}}
                 self.wfile.write(b"data: " + json.dumps(err).encode() + b"\n\ndata: [DONE]\n\n")
+            finally:
+                chunks.close()
 
         def _responses(self, req):
             """POST /v1/responses (serve/api/responses.py); after the stream starts, errors are response.failed."""
@@ -953,8 +957,8 @@ def make_handler(target: Service | Router):
                                               session=self._session_id(req), live=self.live), ids)
             if not req.get("stream"):
                 return self._json(200, anthropic_collect(events))
-            self._sse()
             try:
+                self._sse()
                 for item in events:
                     if item is None:
                         self.wfile.write(b": keep-alive\n\n")
@@ -965,13 +969,14 @@ def make_handler(target: Service | Router):
                     self.wfile.flush()
             except OSError:
                 cancel.set()
-                events.close()
             except EngineDied as e:                          # mid-stream: an Anthropic error event
                 err = {"type": "error", "error": {"type": "api_error", "message": self._died(e)}}
                 self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
             except ValueError as e:                          # engine ERR after the stream started
                 err = {"type": "error", "error": {"type": "api_error", "message": str(e)}}
                 self.wfile.write(b"event: error\ndata: " + json.dumps(err).encode() + b"\n\n")
+            finally:
+                events.close()
 
     return Handler
 

@@ -1116,10 +1116,14 @@ class Service:
         try:
             return self._prepare(messages, tools, kwargs, max_new, force, image_access or self.image_sources)
         except BaseException:
-            if self.embeddings.path:
-                Path(self.embeddings.path).unlink(missing_ok=True)
-                self.embeddings.path = None
+            self.drop_embeddings()
             raise
+
+    def drop_embeddings(self) -> None:
+        """Remove the embeddings file of this thread's request, which may end before run() takes the file over."""
+        path, self.embeddings.path = getattr(self.embeddings, "path", None), None
+        if path:
+            Path(path).unlink(missing_ok=True)
 
     def _prepare_text(self, messages, tools, kwargs, max_new, force):
         """The text path: the engine tokenizes, so the server sends the rendered prompt as it is and settles the
