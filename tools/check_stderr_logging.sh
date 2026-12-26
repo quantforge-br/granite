@@ -21,12 +21,13 @@ while IFS= read -r row; do
   path="${row%%:*}"
   code="${row#*:}"; code="${code#*:}"
   code="${code#"${code%%[![:space:]]*}"}"
-  [[ "${code}" == //* || "${code}" == \** || "${code}" == /\** ]] && continue
+  [[ "${code}" == //* || "${code}" == /\** || "${code}" == \*[[:space:]/]* ]] && continue
   code="${code%%//*}"
   [[ "${code}" =~ ${pattern} ]] || continue
   hits["${path}"]=$(( ${hits["${path}"]:-0} + 1 ))
 done < <(git grep -nE "${pattern}" -- src include \
-           ':!*parity*' ':!*_test.*' ':!*_bench.*' ':!src/kernels/cpu/ggml' ':!include/granite/log.hpp' || true)
+           ':!*parity*' ':!*_test.*' ':!*_bench.*' ':!src/kernels/cpu/ggml' ':!include/granite/log.hpp' |
+         sed -E 's@/\*([^*]|\*+[^*/])*\*+/@@g' || true)   # a comment closed on its line, which code can follow
 
 status=0
 for path in "${!hits[@]}"; do
