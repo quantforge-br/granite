@@ -20,7 +20,7 @@ namespace granite::vision {
 namespace {
 // What NVDEC takes for frames of `px` pixels: its surfaces (the reference frames and the output pool, about 40 frames
 // of 1.5 bytes a pixel, counted at 16 bits a sample, as a 10-bit stream's) and its own state.
-int64_t nvdec_need(int64_t px) { return px * 3 / 2 * 40 * 2 + (64ll << 20); }
+int64_t nvdec_need(int64_t px) { return std::clamp<int64_t>(px, 0, 1ll << 40) * 3 / 2 * 40 * 2 + (64ll << 20); }
 
 }  // namespace
 
@@ -49,7 +49,8 @@ Size fit_video(int frames, int w, int h, const VideoOptions& o) {
     }
     if (std::max(hh, ww) / std::min(hh, ww) > 200) return {0, 0};
     const int64_t max_px = (int64_t) o.max_tokens * 2048, min_px = o.min_volume;
-    const int64_t t_bar = (int64_t) std::nearbyint(frames / 2.0) * 2;
+    // a lone frame is encoded as a pair with itself: as no frames at all it would shrink to the smallest volume
+    const int64_t t_bar = std::max<int64_t>((int64_t) std::nearbyint(frames / 2.0), 1) * 2;
     int64_t hb = (int64_t) std::nearbyint(hh / f) * f, wb = (int64_t) std::nearbyint(ww / f) * f;
     const double vol = (double) frames * hh * ww;
     if (t_bar * hb * wb > max_px) {
