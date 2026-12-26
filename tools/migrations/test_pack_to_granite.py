@@ -2,6 +2,7 @@
 
     python3 -m unittest discover -s tools/migrations -p 'test_*.py'"""
 import json
+import resource
 import subprocess
 import sys
 import tempfile
@@ -151,6 +152,34 @@ class Convert(unittest.TestCase):
             M.convert(bad, out)
         self.assertFalse(out.exists())
         self.assertFalse(Path(str(out) + ".partial").exists())
+
+    def test_a_full_disk_leaves_no_file(self):
+        out = self.t / "new.granite"
+        M.convert(self.old, out)
+        size = out.stat().st_size
+        out.unlink()
+        limits = resource.getrlimit(resource.RLIMIT_FSIZE)
+        self.addCleanup(resource.setrlimit, resource.RLIMIT_FSIZE, limits)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (size - 1, limits[1]))
+        with self.assertRaises(OSError):
+            M.convert(self.old, out)
+        self.assertEqual(list(self.t.iterdir()), [self.old])
+
+    def test_an_output_that_cannot_be_replaced_leaves_no_file(self):
+        out = self.t / "folder"
+        out.mkdir()
+        with self.assertRaises(OSError):
+            M.convert(self.old, out)
+        self.assertEqual(sorted(self.t.iterdir()), [out, self.old])
+
+    def test_a_section_outside_the_file_is_refused(self):
+        raw = bytearray(self.old.read_bytes())
+        at = model_file.HEADER.size + 4 * model_file.ENTRY.size + 72     # the size of the fifth section, meta
+        raw[at:at + 8] = b"\xff" * 8
+        bad = self.t / "bad.basalt"
+        bad.write_bytes(raw)
+        with self.assertRaisesRegex(SystemExit, "section 4 lies outside the file's data"):
+            M.convert(bad, self.t / "bad.granite")
 
     def test_the_cli_writes_the_pack(self):
         out = self.t / "cli.granite"

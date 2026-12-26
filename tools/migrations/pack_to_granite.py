@@ -72,6 +72,8 @@ def old_sections(src: Path) -> dict[str, tuple[int, int, bytes]]:
     sections = {}
     for i in range(n):
         name, off, size, digest, _ = ENTRY.unpack_from(head, HEADER.size + i * ENTRY.size)
+        if off < HEADER_BYTES or off + size > file_bytes:
+            die(f"{src}: section {i} lies outside the file's data")
         sections[name.rstrip(b"\0").decode()] = (off, size, digest)
     return sections
 
@@ -98,12 +100,12 @@ def convert(src: Path, out: Path) -> None:
                         die(f"section {name}: its bytes do not match the SHA-256 in {src}'s table")
                 print(f"  {name:<44} {size / (1 << 30):9.3f} GiB", flush=True)
         w.close()
+        os.replace(partial, out)
         ok = True
     finally:
         if not ok:
+            partial.unlink(missing_ok=True)     # before the close, which fails again on a full disk
             w.f.close()
-            partial.unlink(missing_ok=True)
-    os.replace(partial, out)
     print(f"done: {len(w.entries)} sections, {out.stat().st_size / (1 << 30):.3f} GiB, {time.time() - t0:.1f} s -> {out}")
 
 
