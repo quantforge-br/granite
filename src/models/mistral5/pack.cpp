@@ -195,7 +195,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         g.gdp.n < 1 || g.gdp.n > kGdpMaxN || g.head_dim != kSdsaHeadDim || g.n_head > kSdsaMaxHeads ||
         g.idx_dim != kIdxDim || g.idx_heads > kIdxMaxHeads || g.n_expert > 512 || g.n_used > 16 || g.n_latent % 256 ||
         g.n_ff_exp % 256 || g.top_k <= 0 || g.top_k % 128 || !positive(g.rms_eps) || !positive(g.idx_eps) ||
-        !positive(g.max_forget) || !positive(g.routed_scale) || !positive(g.clamp)) {
+        !positive(g.max_forget) || !positive(g.routed_scale) || !positive(g.clamp) || !positive(g.v_theta)) {
         err = path + ": a Mistral 5 geometry this engine does not run";
         return false;
     }
