@@ -460,9 +460,12 @@ def sampling_option(key: str):
 
     def parse(text: str):
         try:
-            value = float(text)
+            value = int(text)                           # first: a float keeps 53 bits of a seed's 64
         except ValueError:
-            raise argparse.ArgumentTypeError(f"expected {expected}, not {text!r}") from None
+            try:
+                value = float(text)
+            except ValueError:
+                raise argparse.ArgumentTypeError(f"expected {expected}, not {text!r}") from None
         if not ok(value):
             raise argparse.ArgumentTypeError(f"expected {expected}, not {text!r}")
         return convert(value)

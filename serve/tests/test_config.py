@@ -403,6 +403,8 @@ class SamplingOptions(unittest.TestCase):
         a = parse(["--top-k", "0", "--seed", "0", "--presence-penalty", "-0.5", "--penalty-last-n", "4096"])[0]
         self.assertEqual(a.sampling_launch, {"top_k": 0, "seed": 0, "presence_penalty": -0.5, "penalty_last_n": 4096})
         self.assertEqual(parse(["--top-k", "1000"])[0].sampling_launch, {"top_k": 1000})
+        for seed in (2 ** 53 + 1, 2 ** 64 - 1, -2 ** 63):      # every bit of a 64-bit seed
+            self.assertEqual(parse([f"--seed={seed}"])[0].sampling_launch, {"seed": seed})
 
     def test_the_model_file_check_is_the_same(self):
         with self.assertRaisesRegex(SystemExit, "sampling.top_k=-5"):
