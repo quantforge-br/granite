@@ -155,7 +155,7 @@ Drafter::Drafter(Mistral5Model& m, cudaStream_t s0, cudaStream_t s1)
     rows_ = d_.causal ? n_ + 1 : d_.block;
     screens_ = w_.signs[0] && w_.signs[1];
     top_ = std::min(d_.top_k, screens_ ? kDraftPicks : bk::kLogprobMaxTop);
-    stride_ = 2 + 2 * top_;
+    stride_ = screens_ ? 2 + 2 * top_ : bk::kLogprobStride;   // the screen's rows, or the log probabilities'
     const size_t D = (size_t) n_;
     auto floats = [&](Mistral5Model::Card& card, size_t n) { return static_cast<float*>(card.alloc(n * 4)); };
     auto halves = [&](Mistral5Model::Card& card, size_t n) { return static_cast<uint16_t*>(card.alloc(n * 2)); };
@@ -168,7 +168,7 @@ Drafter::Drafter(Mistral5Model& m, cudaStream_t s0, cudaStream_t s1)
         for (int kv = 0; kv < 2; ++kv) {
             const size_t bytes = (size_t) cap_.back() * (size_t) KV_ * 2;
             rings_.push_back(static_cast<uint16_t*>(c.alloc(bytes)));
-            check(cudaMemset(rings_.back(), 0, bytes));
+            check(cudaMemsetAsync(rings_.back(), 0, bytes, s0_));
         }
     }
     const size_t taps = (size_t) kChunk * S_ * E_, wide = (size_t) std::max({E_, Q_, F_});
@@ -194,18 +194,18 @@ Drafter::Drafter(Mistral5Model& m, cudaStream_t s0, cudaStream_t s1)
         logits_ = floats(c, D * V_);
         lp_ = floats(c, bk::row_logprobs_scratch_floats((int) D, V_) + D * bk::kLogprobStride);
         picks_ = ints(B);
-        check(cudaMemset(picks_, 0, B * 4));
+        check(cudaMemsetAsync(picks_, 0, B * 4, s0_));
     }
     ids0_ = ints(D);
     q_ids_ = ints(D * (size_t) top_);
     q_p_ = floats(c, D * (size_t) top_);
     check(cudaEventCreateWithFlags(&sent_, cudaEventDisableTiming));
-    // pinned: the block's tokens, positions and floors, the drafts and their chances, a forward's positions
+    // pinned: the block's tokens, positions and floors, the drafts and their chances
     const size_t meta = 4 * B + (size_t) d_.layers;
-    check(cudaMallocHost(reinterpret_cast<void**>(&meta_h_), (meta + 2 * B + 3 * (size_t) kChunk) * 4));
+    check(cudaMallocHost(reinterpret_cast<void**>(&meta_h_), (meta + 2 * B) * 4));
     ids_h_ = meta_h_ + meta;
     conf_h_ = reinterpret_cast<float*>(ids_h_ + B);
-    pos_h_ = ids_h_ + 2 * B;
+    pos_h_.resize(3 * (size_t) kChunk);
     const OnCard on(c1.id, c.id);
     in1_ = Act(halves(c1, B * wide), (int64_t) B, (int) wide);
     hb1_ = halves(c1, D * E_);
@@ -265,7 +265,7 @@ void Drafter::tap(int slot, const uint16_t* x, const I8Rows& xi, int rows, int a
 
 void Drafter::commit(int64_t pos0, int rows, const Scratch& x) {
     for (int t = 0; t < rows; ++t) pos_h_[3 * t] = pos_h_[3 * t + 1] = pos_h_[3 * t + 2] = (int32_t) (pos0 + t);
-    check(cudaMemcpyAsync(pos_, pos_h_, (size_t) rows * 12, cudaMemcpyHostToDevice, s0_));
+    check(cudaMemcpyAsync(pos_, pos_h_.data(), (size_t) rows * 12, cudaMemcpyHostToDevice, s0_));
     product(w_.fc, taps_, rows, x.wide, s0_);
     bk::rms_norm_rows(x.wide, w_.hidden_norm, rows, E_, d_.eps, x.normed, s0_);
     for (int l = 0; l < d_.layers; ++l) {

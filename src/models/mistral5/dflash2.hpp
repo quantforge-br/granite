@@ -144,7 +144,8 @@ private:
     int32_t* picks_ = nullptr;
     float *rows1_ = nullptr, *selh_ = nullptr, *conf_ = nullptr;
     int32_t *anchor1_ = nullptr, *ids_ = nullptr;
-    int32_t *meta_h_ = nullptr, *ids_h_ = nullptr, *pos_h_ = nullptr;   ///< pinned
+    int32_t *meta_h_ = nullptr, *ids_h_ = nullptr;   ///< pinned
+    std::vector<int32_t> pos_h_;   ///< a forward's positions, pageable: a copy has read them when it returns
     float* conf_h_ = nullptr;
     int64_t lo_ = 0, hi_ = 0;         ///< positions [lo_, hi_) have their context in the rings ...
     int64_t peak_ = 0;                ///< ... but for a ring's cells that positions up to this one took again

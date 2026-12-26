@@ -733,8 +733,9 @@ public:
             for(int k:{0,1}) for(auto& w:l.words[k]) {
                 const size_t bytes=(size_t)kRows*(k==Lane::kUpdate?E:L)*2;
                 w=(uint32_t*)c.alloc(bytes);
-                check(cudaMemset(w,0,bytes));
+                check(cudaMemsetAsync(w,0,bytes,l.st));
             }
+            check(cudaStreamSynchronize(l.st));   // the other card writes them on its own stream
             for(int k:{0,1}) {
                 l.states[k]=(float*)c.alloc(state_bytes);
                 l.hist[k]=(float*)c.alloc(conv_bytes);
