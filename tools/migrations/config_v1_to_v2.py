@@ -17,8 +17,8 @@ VERSION = 2
 # stays with the model: its identity, what it costs and how it answers
 ENTRY_KEYS = {"model", "alias", "gpu", "vision", "parallel", "slot-full-context", "max-context", "kv",
               "temperature", "top-p", "top-k", "min-p", "presence-penalty", "frequency-penalty", "repetition-penalty",
-              "penalty-last-n", "seed", "reasoning-budget-tokens", "thinking-loop-tokens", "answer-room", "grammar",
-              "fit-max-tokens"}
+              "penalty-last-n", "seed", "reasoning-effort", "reasoning-budget-tokens", "thinking-loop-tokens", "answer-room", "grammar",
+              "fit-max-tokens", "video-max-tokens"}
 # server options that apply per model and leave "server"
 MODEL_OPTIONS = ENTRY_KEYS | {"idle-sleep", "idle-unload", "min-free-vram-mib"}
 
