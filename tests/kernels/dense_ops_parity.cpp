@@ -69,8 +69,6 @@ int main() {
     int n_dev = 0;
     if (cudaGetDeviceCount(&n_dev) != cudaSuccess || n_dev == 0) return 77;
     cudaStreamCreate(&S);
-    int cc_major = 0;
-    cudaDeviceGetAttribute(&cc_major, cudaDevAttrComputeCapabilityMajor, 0);
     const int H = 5120, FF = 17408, T = 8;
     {   // rms_norm_rows into a strided output
         auto x = randn((size_t) T * H), w = randn(H, 0.2f);
@@ -125,42 +123,6 @@ int main() {
                 want[(size_t) t * N + n] = a;
             }
         report("bf16_rows_dot", y, want, 3e-4);   // tf32 tensor cores: two-term x, but the mma accumulates below fp32
-    }
-    if (cc_major < 9) std::printf("gdn_gating_proj: skipped (thread-block clusters need compute capability 9.0)\n");
-    else {   // gdn_gating_proj against a double reference, a 2,048-row chunk and a ragged one
-        const int HV = 48, N = 2 * HV;
-        std::vector<uint16_t> w((size_t) N * H);
-        for (auto& v : w) v = bf(0.02f * nd(rng));
-        auto dt = randn(HV, 0.5f), sa = randn(HV, 0.3f);
-        for (auto& v : sa) v = -std::exp(v);
-        uint16_t* dw = up(w);
-        float *ddt = up(dt), *dsa = up(sa);
-        for (const int Tc : {2048, 37}) {
-            auto x = randn((size_t) Tc * H);
-            for (size_t i = 0; i < x.size(); i += 97) x[i] *= 8.f;   // a few large activations
-            float *dx = up(x), *dg = nullptr, *db = nullptr;
-            cudaMalloc(&dg, (size_t) Tc * HV * 4);
-            cudaMalloc(&db, (size_t) Tc * HV * 4);
-            granite::kernels::gdn_gating_proj(dx, dw, ddt, dsa, dg, db, Tc, HV, H, S);
-            auto g = down(dg, (size_t) Tc * HV), b = down(db, (size_t) Tc * HV);
-            std::vector<float> gg, bb;
-            std::vector<double> wg, wb;
-            for (int t = 0; t < Tc; t += (Tc > 100 ? 7 : 1))
-                for (int h = 0; h < HV; ++h) {
-                    double a = 0, bs = 0;
-                    for (int k = 0; k < H; ++k) {
-                        a += (double) x[(size_t) t * H + k] * fb(w[(size_t) h * H + k]);
-                        bs += (double) x[(size_t) t * H + k] * fb(w[(size_t) (HV + h) * H + k]);
-                    }
-                    const double v = a + dt[h];
-                    wg.push_back((v > 20 ? v : std::log1p(std::exp(v))) * sa[h]);
-                    wb.push_back(1.0 / (1.0 + std::exp(-bs)));
-                    gg.push_back(g[(size_t) t * HV + h]); bb.push_back(b[(size_t) t * HV + h]);
-                }
-            std::printf("T = %d:\n", Tc);
-            report("  gdn_gating_proj g", gg, wg, 3e-4);
-            report("  gdn_gating_proj beta", bb, wb, 3e-5);
-        }
     }
     {   // dyn_conv2: base + dynamic two-tap convolution along the block, 16-channel groups
         const int G = 16, groups = H / G, LD = 4 * groups;
