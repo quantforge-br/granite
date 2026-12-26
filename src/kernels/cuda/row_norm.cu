@@ -166,19 +166,21 @@ layernorm_rows_kernel(const float* __restrict__ x, const float* __restrict__ w, 
 }
 
 void check_geometry(int n) {
-    if (n % 4 || n > 4 * kMaxVec * kThreads) throw std::invalid_argument("row norm: unsupported width");
+    if (n <= 0 || n % 4 || n > 4 * kMaxVec * kThreads) throw std::invalid_argument("row norm: unsupported width");
 }
 
 }  // namespace
 
 void rms_norm_rows(const float* x, const float* w, int n_tokens, int n, float eps, float* out, void* stream) {
     check_geometry(n);
+    if (n_tokens <= 0) return;
     rms_norm_rows_kernel<<<n_tokens, kThreads, 0, (cudaStream_t) stream>>>(x, w, n, eps, out);
     if (!stream) cudaStreamSynchronize(nullptr);
 }
 
 void rms_norm_bf16(const float* x, const float* w, int n_tokens, int n, float eps, uint16_t* out, void* stream) {
     check_geometry(n);
+    if (n_tokens <= 0) return;
     rms_norm_rows_kernel<<<n_tokens, kThreads, 0, (cudaStream_t) stream>>>(x, w, n, eps, out);
     if (!stream) cudaStreamSynchronize(nullptr);
 }
@@ -186,6 +188,7 @@ void rms_norm_bf16(const float* x, const float* w, int n_tokens, int n, float ep
 void hc_pre_rms_norm(const float* x, const float* pre, int pre_stride, const float* w, int n_tokens, int n, float eps,
                      float* cur, float* out, void* stream) {
     check_geometry(n);
+    if (n_tokens <= 0) return;
     hc_pre_rms_norm_kernel<<<n_tokens, kThreads, 0, (cudaStream_t) stream>>>(x, pre, pre_stride, w, n, eps, cur, out);
     if (!stream) cudaStreamSynchronize(nullptr);
 }

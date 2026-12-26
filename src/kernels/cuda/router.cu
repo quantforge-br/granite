@@ -213,6 +213,7 @@ void router_select(const float* logits, const float* bias, int n_tokens, const R
                    void* stream) {
     if (a.n_expert % 32 || a.n_expert > kMaxExpert || a.k < 1 || a.k > 16 || a.k > a.n_expert)
         throw std::invalid_argument("router_select: unsupported geometry");
+    if (n_tokens <= 0) return;
     cudaStream_t st = (cudaStream_t) stream;
     launch_pdl(router_select_kernel, dim3(n_tokens), dim3(a.n_expert), 0, st, logits, bias, a.n_expert, a.k, a.weight_scale,
                (int) a.gate, ids, weights);
