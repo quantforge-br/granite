@@ -720,7 +720,7 @@ uint64_t ConversationStore::load_bytes(const Match& m) const {
         if (s.kind == kKvRate) {   // the cells up to the match, at most the stored ones
             const int64_t cells = std::min<int64_t>(m.tokens + 4, s.meta[5]);
             n += (s.meta[0] + s.meta[1] + s.meta[2] + s.meta[3]) * (uint64_t) cells +
-                 (uint64_t) s.meta[4] * (uint64_t) (cells / std::max<int64_t>(1, row_cells_) + 1);
+                 (uint64_t) s.meta[4] * (uint64_t) (cells + 1);
         }
     }
     if (state == 0)   // stored as of a checkpoint: its state file's size
@@ -799,7 +799,7 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
             k.format = kv.format; k.heads = kv.heads; k.head_dim = kv.head_dim; k.page_size = kv.page_size;
             k.idx_dim = kv.idx_dim;
             k.cells = kv.page_size > 0 ? (P + kv.page_size - 1) / kv.page_size * kv.page_size : 0;
-            k.pooled_rows = kv.pooled_rows > 0 ? P / row_cells_ + 1 : 0;
+            k.pooled_rows = kv.pooled_rows > 0 ? P + 1 : 0;
             const ConversationBuffer* from[5] = {&kv.k, &kv.v, &kv.k_scale, &kv.v_scale, &kv.pooled};
             ConversationBuffer* to[5] = {&k.k, &k.v, &k.k_scale, &k.v_scale, &k.pooled};
             for (int b = 0; b < 5; ++b) {
@@ -933,7 +933,7 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
             kv_rows[s.index] = s.meta[5];
             if (k.page_size <= 0 || s.meta[1] < tail_from || s.meta[5] < 0 || k.idx_dim < 0) return fail("bad K/V extents", SIZE_MAX);
             k.cells = (P + k.page_size - 1) / k.page_size * k.page_size;
-            k.pooled_rows = s.meta[5] > 0 ? P / row_cells_ + 1 : 0;
+            k.pooled_rows = s.meta[5] > 0 ? P + 1 : 0;
             if (k.cells > s.meta[1] || k.pooled_rows > s.meta[5]) return fail("K/V shorter than the match", SIZE_MAX);
         } else if (s.kind == kKvRate) {
             if (s.index >= (uint32_t) h.n_kv) return fail("a K/V layer out of range", SIZE_MAX);
@@ -948,7 +948,7 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
     for (int64_t i = 0; i < h.n_kv; ++i)
         if (kv_cells[(size_t) i] < 0 || !rated[(size_t) i]) return fail("a K/V layer without its shapes", SIZE_MAX);
     if (B <= 0 && h.n_blocks > 0) return fail("blocks of no size", SIZE_MAX);
-    if (h.n_blocks > 0 && (B % row_cells_ != 0 || (int64_t) blocks.size() != h.n_blocks))
+    if (h.n_blocks > 0 && (int64_t) blocks.size() != h.n_blocks)
         return fail("inconsistent blocks", SIZE_MAX);
     // the destination of each layer's buffer, sized for the match
     std::vector<std::array<ConversationBuffer*, 5>> dsts((size_t) h.n_kv);
@@ -977,14 +977,13 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
                          }});
         return true;
     };
-    const int64_t ib = std::max<int64_t>(1, row_cells_);
     for (int64_t b = 0; b < h.n_blocks; ++b) {
         // whether the match reaches into this block (cells, or the pooled row past the last whole one)
         const int64_t c0 = b * B;
         bool needed = false;
         for (int64_t i = 0; i < h.n_kv; ++i) {
             const ConversationKv& k = img.kv[(size_t) i];
-            needed = needed || c0 < k.cells || (k.pooled_rows > 0 && c0 / ib < k.pooled_rows);
+            needed = needed || c0 < k.cells || c0 < k.pooled_rows;
         }
         if (!needed) break;
         if (!open_part('b', blocks[(size_t) b], (b + 1) * B, b)) return fail(error, opened.size() - 1);
@@ -999,8 +998,8 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
             const Rate& r = rates[(size_t) i];
             const bool ok = kind < 4 ? s.bytes == r.cell[kind] * (uint64_t) B &&
                                            take(file, s, i, kind, c0, std::min<int64_t>(k.cells, c0 + B))
-                                     : s.bytes == r.row * (uint64_t) (B / ib) &&
-                                           take(file, s, i, kind, c0 / ib, std::min<int64_t>(k.pooled_rows, (c0 + B) / ib));
+                                     : s.bytes == r.row * (uint64_t) B &&
+                                           take(file, s, i, kind, c0, std::min<int64_t>(k.pooled_rows, c0 + B));
             if (!ok) return fail("a block of another shape", file);
         }
     }
@@ -1010,7 +1009,7 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
         const int64_t i = s.index;
         const int kind = (int) (s.kind - kK);
         const ConversationKv& k = img.kv[(size_t) i];
-        const bool ok = kind < 4 ? take(0, s, i, kind, tail_from, k.cells) : take(0, s, i, kind, tail_from / ib, k.pooled_rows);
+        const bool ok = take(0, s, i, kind, tail_from, kind < 4 ? k.cells : k.pooled_rows);
         if (!ok) return fail("K/V sizes do not line up", SIZE_MAX);
     }
     uint64_t read = 0;
@@ -1264,10 +1263,9 @@ void ConversationStore::writer() {
 bool ConversationStore::write_job(Job& job, uint64_t& wrote, uint64_t& whole, std::string& error) {
     const SavedConversation& img = job.image;
     const int64_t n_ids = (int64_t) img.live.ids.size();
-    const int64_t ib = std::max<int64_t>(1, row_cells_);
     // each layer's bytes per cell and per pooled row; whole blocks need every layer's buffers to divide evenly
     std::vector<Rate> rates(img.kv.size());
-    bool blocky = !img.kv.empty() && kBlockCells % ib == 0;
+    bool blocky = !img.kv.empty();
     for (size_t i = 0; i < img.kv.size(); ++i) {
         const ConversationKv& kv = img.kv[i];
         const ConversationBuffer* b[4] = {&kv.k, &kv.v, &kv.k_scale, &kv.v_scale};
@@ -1280,7 +1278,7 @@ bool ConversationStore::write_job(Job& job, uint64_t& wrote, uint64_t& whole, st
             (kv.pooled_rows == 0 && kv.pooled.size() != 0))
             blocky = false;
         if (kv.page_size <= 0 || kBlockCells % kv.page_size || kv.cells < n_ids ||
-            (kv.pooled_rows > 0 && kv.pooled_rows < n_ids / ib))
+            (kv.pooled_rows > 0 && kv.pooled_rows < n_ids))
             blocky = false;
     }
     const int64_t nb = blocky ? n_ids / kBlockCells : 0;
@@ -1338,8 +1336,8 @@ bool ConversationStore::write_job(Job& job, uint64_t& wrote, uint64_t& whole, st
             for (int k = 0; k < 5; ++k) {
                 const ConversationBuffer* buf = bufs[k];
                 const uint64_t unit = k < 4 ? rates[i].cell[k] : rates[i].row;
-                const uint64_t base = unit * (uint64_t) (k < 4 ? c0 : c0 / ib);
-                const uint64_t n = unit * (uint64_t) (k < 4 ? kBlockCells : kBlockCells / ib);
+                const uint64_t base = unit * (uint64_t) c0;
+                const uint64_t n = unit * (uint64_t) kBlockCells;
                 add_kv(srcs, kK + k, (uint32_t) i, n, buf, base);
             }
         }
@@ -1400,7 +1398,7 @@ bool ConversationStore::write_job(Job& job, uint64_t& wrote, uint64_t& whole, st
             const ConversationBuffer* buf = bufs[k];
             // with no blocks the rates are not needed: the whole buffer is the tail
             const uint64_t base = nb == 0 ? 0 : (k < 4 ? rates[i].cell[k] * (uint64_t) tail_from
-                                                       : rates[i].row * (uint64_t) (tail_from / ib));
+                                                       : rates[i].row * (uint64_t) tail_from);
             const uint64_t n = buf->size() > base ? buf->size() - base : 0;
             add_kv(srcs, kK + k, (uint32_t) i, n, buf, base);
         }
