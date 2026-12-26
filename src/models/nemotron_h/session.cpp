@@ -24,6 +24,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <set>
 
 namespace granite::models::nemotron_h {
@@ -177,6 +178,7 @@ class Session final : public model::ModelSession {
     model::GraphLru<std::array<core::CapturedGraph, kCards>> graphs{4 * kRows};
     std::set<Shape> direct;
     bool room = true;                    // for more graphs
+    std::FILE* dumped = nullptr;         // --diag-dump
     double once = 0;                     // ms of the last decode_window that went into graphs
 
     // Each card in turn, its device current; the first card's is current after.
@@ -186,6 +188,16 @@ class Session final : public model::ModelSession {
             check(cudaSetDevice(lanes[i].c->id));
             f(lanes[i]);
         }
+    }
+    // --diag-dump: the first card's residual before block k (kLayers: the head's), n rows from `pos` on, after what the file holds:
+    // a line of JSON (its name, sizes and position), then the values.
+    void dump(Lane& l, int w, int n, int k, int64_t pos) {
+        if (!dumped || l.c->index) return;
+        std::vector<float> h((size_t) n * kEmbd);
+        check(cudaStreamSynchronize(l.st));
+        check(cudaMemcpy(h.data(), l.waves[w].h, h.size() * 4, cudaMemcpyDeviceToHost));
+        std::fprintf(dumped, "{\"name\": \"residual-%d\", \"ne\": [%d, %d, 1, 1], \"type\": \"f32\", \"pos\": %lld}\n", k, kEmbd, n, (long long) pos);
+        if (std::fwrite(h.data(), 4, h.size(), dumped) != h.size()) throw std::runtime_error("--diag-dump: the write failed");
     }
     // Runs `body`, a window's launches, by replaying its shape's graphs: a kernel starts sooner after the one before than on a
     // stream. A shape's first window runs direct, which also loads its kernels, and its second is captured.
@@ -361,6 +373,7 @@ class Session final : public model::ModelSession {
                 for (int w = 0; w < waves; ++w) {
                     const int n = from[w + 1] - from[w];
                     each([&](Lane& l) { residual_for(l, w, n, k, window); });
+                    dump(a, w, n, k, at + from[w]);
                     each([&](Lane& l) {
                         const BlockWeights& b = l.c->blocks[k];
                         const bool state_only = !window && k == last_state;
@@ -372,6 +385,7 @@ class Session final : public model::ModelSession {
                 }
             if (!window) return;
             each([&](Lane& l) { residual_for(l, 0, total, kLayers, true); });
+            dump(a, 0, total, kLayers, at);
             if (head) each([&](Lane& l) {
                 Act8 rows;
                 rows.q = l.q.q + (size_t) (total - head) * kEmbd;
@@ -380,7 +394,7 @@ class Session final : public model::ModelSession {
                 mark(l, kHead);
             });
         };
-        if (window && !clock) replay({(uint64_t) shape}, blocks);
+        if (window && !clock && !dumped) replay({(uint64_t) shape}, blocks);
         else blocks();
         list_len = lists ? bk::sampler_part_entries(*lists, kVocab) : 0;
         if (head) each([&](Lane& l) { gather(l, head, lists); });
@@ -546,12 +560,17 @@ public:
         lp = a.c->take<float>(bk::row_logprobs_scratch_floats(kRows, kVocab) + kRows * bk::kLogprobStride);
         picks = a.c->take<int32_t>(kRows);
         check(cudaEventCreateWithFlags(&picked, cudaEventDisableTiming));
+        if (!m.dump.empty()) {
+            dumped = std::fopen((m.dump + "/nemotron_h.bin").c_str(), "wb");
+            if (!dumped) throw std::runtime_error("--diag-dump: cannot write in " + m.dump);
+        }
         if (core::diagnostics().profile)
             for (auto& c : clocks)
                 if (!c.init({devices[0], devices[1]}, kStageNames, kStageWaits, kStamps, err)) throw std::runtime_error(err);
     }
     ~Session() override {
         if (picked) cudaEventDestroy(picked);
+        if (dumped) std::fclose(dumped);
         for (auto& c : clocks)
             if (c.on()) c.report(kTag);
     }

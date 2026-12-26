@@ -101,6 +101,7 @@ model::Result NemotronModel::plan(const model::LoadRequest& req, core::LoadPlan&
     ctx = req.max_context > 0 ? req.max_context : 32768;
     if (ctx > geo.context_length) return fail("--max-context passes the model's " + std::to_string(geo.context_length));
     tp_check = req.diag_tp_check;
+    dump = req.diag_dump;
     check(cudaGetDevice(&cards[0].id));
     cards[1].id = req.peer_devices[0];
     cards[1].index = 1;

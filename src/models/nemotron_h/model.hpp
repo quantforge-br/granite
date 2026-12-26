@@ -11,6 +11,7 @@
 
 #include <memory>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace granite::models::nemotron_h {
@@ -62,6 +63,7 @@ public:
     Geometry geo;
     int64_t ctx = 0;
     bool tp_check = false;
+    std::string dump;                     ///< --diag-dump: the directory of the residuals (Session::dump), or empty
 
 private:
     /// Queues a tensor of the pack for the card; it must have this type and these bytes.
