@@ -7,6 +7,30 @@ namespace granite::models::nemotron_h {
 
 using core::Json;
 
+bool read_tensors(const core::ModelFile& file, const std::string& section, Tensors& tensors, std::string& err) {
+    const core::ModelFile::Section* sec = file.find(section);
+    const Json* table = file.meta().get("tensors");
+    if (!sec || !table || !table->is_object()) {
+        err = file.path() + ": no tensors, or no " + section + " section";
+        return false;
+    }
+    for (const auto& [name, t] : table->members) {
+        TensorRef r;
+        r.name = name;
+        r.type = t.get("type_id") ? (int) t.get("type_id")->num() : -1;
+        if (const Json* sh = t.get("shape"))
+            for (const Json& d : sh->items) r.shape.push_back(d.u64());
+        r.bytes = t.get("bytes") ? t.get("bytes")->u64() : 0;
+        if (!t.get("offset") || !r.bytes || t.get("offset")->u64() > sec->bytes || r.bytes > sec->bytes - t.get("offset")->u64()) {
+            err = file.path() + ": tensor " + name + " has no place in the " + section + " section";
+            return false;
+        }
+        r.offset = sec->offset + t.get("offset")->u64();
+        tensors.emplace(name, std::move(r));
+    }
+    return true;
+}
+
 bool open_pack(const std::string& path, Pack& p, std::string& err) {
     if (!p.file.open(path, err) || !p.file.load_meta(err)) return false;
     const Json& meta = p.file.meta();
@@ -16,9 +40,8 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         return false;
     }
     const Json* kv = meta.get("gguf_kv");
-    const Json* tj = meta.get("tensors");
-    if (!kv || !kv->is_object() || !tj || !tj->is_object()) {
-        err = path + ": meta has no gguf_kv / tensors";
+    if (!kv || !kv->is_object()) {
+        err = path + ": meta has no gguf_kv";
         return false;
     }
     // the kernels are compiled for one size of everything
@@ -45,23 +68,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     }
     for (int l = 0; l < kLayers; ++l)
         p.geo.block[l] = pattern->s[l] == 'M' ? Block::Mamba : pattern->s[l] == 'E' ? Block::Moe : Block::Attention;
-    const core::ModelFile::Section* sec = p.file.find("gguf");
-    for (const auto& [name, t] : tj->members) {
-        TensorRef r;
-        r.name = name;
-        r.type = t.get("type_id") ? (int) t.get("type_id")->num() : -1;
-        if (const Json* sh = t.get("shape"))
-            for (const Json& d : sh->items) r.shape.push_back(d.u64());
-        r.bytes = t.get("bytes") ? t.get("bytes")->u64() : 0;
-        if (!sec || !t.get("offset") || !r.bytes || t.get("offset")->u64() > sec->bytes ||
-            r.bytes > sec->bytes - t.get("offset")->u64()) {
-            err = path + ": tensor " + name + " has no place in the gguf section";
-            return false;
-        }
-        r.offset = sec->offset + t.get("offset")->u64();
-        p.tensors.emplace(name, std::move(r));
-    }
-    return true;
+    return read_tensors(p.file, "gguf", p.tensors, err);
 }
 
 }  // namespace granite::models::nemotron_h

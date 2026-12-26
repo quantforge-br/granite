@@ -33,6 +33,30 @@ struct BlockWeights {
     ExpertWeights experts;
 };
 
+/// A DFlash 2 drafter (tools/convert/nemotron_h_dflash2.py) on a card: its share of the products, the rest whole.
+struct DraftWeights {
+    struct Half {                              ///< of a layer: its attention, or its MLP
+        const float *norm = nullptr, *base = nullptr;   ///< base: [input, output][kConvTaps][kEmbd]
+        const uint8_t *conv = nullptr, *in = nullptr, *out = nullptr;
+    };
+    struct Layer {
+        Half attn, ffn;
+        const float* q_norm = nullptr;
+    };
+    std::vector<Layer> layers;
+    const uint8_t *fc = nullptr, *context = nullptr;
+    const float *hidden_norm = nullptr, *norm = nullptr, *k_norm = nullptr;
+    const uint8_t* selector = nullptr;         ///< the first card alone, with its two tables
+    const uint16_t *pred = nullptr, *succ = nullptr;
+};
+struct DraftGeometry {
+    int layers = 0, block = 0, mask = 0, ff = 0;
+    bool causal = false;
+    float eps = 0.0f;
+    double theta = 0.0;
+    std::vector<int> targets, windows;         ///< the model's blocks whose residual it reads; a layer's window
+};
+
 class NemotronModel final : public model::LoadedModel {
 public:
     ~NemotronModel() override;
@@ -63,12 +87,16 @@ public:
     Geometry geo;
     int64_t ctx = 0;
     bool tp_check = false;
+    int spec = 0;                         ///< the rows of a window of drafts
+    DraftGeometry draft;                  ///< without layers: no drafter
+    DraftWeights drafter[2];
     std::string dump;                     ///< --diag-dump: the directory of the residuals (Session::dump), or empty
 
 private:
-    /// Queues a tensor of the pack for the card; it must have this type and these bytes.
-    const void* tensor(Card& c, const std::string& name, int type, uint64_t bytes, core::LoadPlan& reads, int file);
-    void load(Card& c, core::LoadPlan& reads, int file);
+    /// Queues tensors of a file for a card; each must have the type and the bytes that are asked for.
+    struct Reader;
+    void load(const Reader& r);
+    void load_drafter(const std::string& path, core::LoadPlan& reads);
 
     Pack pack_;
     model::ModelDesc desc_;

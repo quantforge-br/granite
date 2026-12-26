@@ -38,16 +38,20 @@ struct TensorRef {
     uint64_t bytes = 0;
 };
 
+struct Tensors : std::map<std::string, TensorRef> {
+    const TensorRef* get(const std::string& n) const {
+        auto it = find(n);
+        return it == end() ? nullptr : &it->second;
+    }
+};
 struct Pack {
     core::ModelFile file;
     Geometry geo;
-    std::map<std::string, TensorRef> tensors;
-
-    const TensorRef* find(const std::string& n) const {
-        auto it = tensors.find(n);
-        return it == tensors.end() ? nullptr : &it->second;
-    }
+    Tensors tensors;
 };
+
+/// The tensors of a file's meta, whose bytes are in `section`. False with `err` when one lies outside it.
+bool read_tensors(const core::ModelFile& file, const std::string& section, Tensors& tensors, std::string& err);
 
 /// Opens the pack and fills `p`. False with `err` when it is not a Nemotron Cascade 3 pack, is malformed or has sizes
 /// this engine does not run.

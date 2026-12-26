@@ -35,6 +35,10 @@ public:
     bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int&) const override {
         return model::parse_draft_flag(a, args, o);
     }
+    std::optional<int> finish_flags(program::CommonOptions& o) const override {
+        if (!o.spec_given) o.spec = o.drafter.empty() ? 0 : kBlock;
+        return std::nullopt;
+    }
 };
 
 }  // namespace

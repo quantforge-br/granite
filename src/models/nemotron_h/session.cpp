@@ -7,6 +7,9 @@
 //
 // Mamba's states follow the conversation late: a window whose rows may be dropped leaves them where it starts, its rows stay in
 // the layers' rings, and the next run takes the kept ones first. Going back is a change of position.
+//
+// A start with a drafter (dflash2.hpp) runs windows of drafts: the residual's launches also leave the rows it reads, which become
+// its context after the forward, and a block of drafts follows a window whose picks are known.
 #include "granite/core/card_pair.hpp"
 #include "granite/core/checkpoint_regions.hpp"
 #include "granite/core/conversation_cache.hpp"
@@ -18,7 +21,7 @@
 #include "granite/kernels/sampler.hpp"
 #include "granite/log.hpp"
 #include "granite/model/batch_window.hpp"
-#include "models/nemotron_h/model.hpp"
+#include "models/nemotron_h/dflash2.hpp"
 
 #include <algorithm>
 #include <array>
@@ -175,11 +178,14 @@ class Session final : public model::ModelSession {
     core::StageClock* clock = nullptr;
     // A window's launches by its shape, a graph a card, which the driver keeps memory for. `direct`: the shapes seen.
     using Shape = std::vector<uint64_t>;
-    model::GraphLru<std::array<core::CapturedGraph, kCards>> graphs{4 * kRows};
+    model::GraphLru<std::array<core::CapturedGraph, kCards>> graphs{6 * kRows};
     std::set<Shape> direct;
     bool room = true;                    // for more graphs
     std::FILE* dumped = nullptr;         // --diag-dump
     double once = 0;                     // ms of the last decode_window that went into graphs
+    std::unique_ptr<Drafter> draft;
+    int64_t tap_from = 0;                // the drafter reads a prompt's rows from this position on
+    int tapped[2] = {};                  // the first row of each wave that it reads
 
     // Each card in turn, its device current; the first card's is current after.
     template <class Fn>
@@ -259,8 +265,9 @@ class Session final : public model::ModelSession {
         check(cudaMemcpyPeerAsync(peer.waves[w].other, peer.c->id, l.waves[w].own, l.c->id, (size_t) n * kEmbd * 2, l.c->link));
         check(cudaEventRecord(l.c->arrived[w], l.c->link));
     }
-    // The residual with block k - 1's output (k = 0: the embeddings), read for block k, or for the head after the last.
-    void residual_for(Lane& l, int w, int n, int k, bool window) {
+    // The residual with block k - 1's output (k = 0: the embeddings), read for block k, or for the head after the last; `ends`: for
+    // the drafter alone.
+    void residual_for(Lane& l, int w, int n, int k, bool window, bool ends) {
         const Lane::Wave& v = l.waves[w];
         Update u;
         if (k == 0) {
@@ -281,7 +288,10 @@ class Session final : public model::ModelSession {
             u.other = v.other;
         }
         Read r;
-        if (k == kLayers) {
+        if (draft && tapped[w] < n) draft->tap(l.c->index, w, k, tapped[w], r);
+        if (ends) {
+            // no block reads it
+        } else if (k == kLayers) {
             r.norm = l.c->output_norm;
             r.q = l.q;
         } else {
@@ -356,6 +366,7 @@ class Session final : public model::ModelSession {
         const int shape = total | head << 13 | (int) keep << 20;
         if (clock) clock->record(shape);
         staging.assign(ids, ids + total);
+        for (int w = 0; w < waves; ++w) tapped[w] = window ? 0 : (int) std::clamp<int64_t>(tap_from - at - from[w], 0, from[w + 1] - from[w]);
         Place place[2];
         for (int w = 0; w < waves; ++w) place[w] = {(int32_t) (at + from[w]), (int32_t) (w ? at + from[w] : state_at)};
         each([&](Lane& l) {
@@ -368,15 +379,20 @@ class Session final : public model::ModelSession {
         // Block after block, wave after wave: both cards' residual first, which waits for the other card, then the rest, so that
         // what a card waits for has been launched before anything after the wait is.
         const auto blocks = [&] {
-            const int n_blocks = window ? kLayers : last_state + 1;
-            for (int k = 0; k < n_blocks; ++k)
+            int ends[2];   // the block that a wave stops at: a prompt's last with a state, or past it the one after the drafter's last tap
+            for (int w = 0; w < waves; ++w)
+                ends[w] = window ? kLayers : std::max(last_state, draft && tapped[w] < from[w + 1] - from[w] ? draft->last_tap() : 0);
+            for (int k = 0; k <= std::max(ends[0], ends[waves - 1]); ++k)
                 for (int w = 0; w < waves; ++w) {
+                    if (k > ends[w] || (window && k == kLayers)) continue;
                     const int n = from[w + 1] - from[w];
-                    each([&](Lane& l) { residual_for(l, w, n, k, window); });
+                    const bool tap_only = !window && k > last_state && k == ends[w];
+                    each([&](Lane& l) { residual_for(l, w, n, k, window, tap_only); });
                     dump(a, w, n, k, at + from[w]);
+                    if (tap_only) continue;
                     each([&](Lane& l) {
                         const BlockWeights& b = l.c->blocks[k];
-                        const bool state_only = !window && k == last_state;
+                        const bool state_only = !window && k == ends[w];
                         if (b.kind == Block::Mamba) mamba(l, w, n, b, window, keep || !window, state_only);
                         else if (b.kind == Block::Attention) attend(l, w, n, b, window, at + from[w]);
                         else experts(l, w, n, b, window);
@@ -384,7 +400,7 @@ class Session final : public model::ModelSession {
                     });
                 }
             if (!window) return;
-            each([&](Lane& l) { residual_for(l, 0, total, kLayers, true); });
+            each([&](Lane& l) { residual_for(l, 0, total, kLayers, true, false); });
             dump(a, 0, total, kLayers, at);
             if (head) each([&](Lane& l) {
                 Act8 rows;
@@ -396,6 +412,18 @@ class Session final : public model::ModelSession {
         };
         if (window && !clock && !dumped) replay({(uint64_t) shape}, blocks);
         else blocks();
+        if (draft && !window) {
+            for (int w = 0; w < waves; ++w) {
+                const int rows = from[w + 1] - from[w] - tapped[w];
+                if (!rows) continue;
+                place[w].pos += tapped[w];
+                each([&](Lane& l) {
+                    check(cudaMemcpyAsync(l.waves[w].at, &place[w], sizeof(Place), cudaMemcpyHostToDevice, l.st));
+                    draft->commit(l.c->index, w, rows, l.waves[w].at);
+                });
+                draft->note(place[w].pos, rows);
+            }
+        }
         list_len = lists ? bk::sampler_part_entries(*lists, kVocab) : 0;
         if (head) each([&](Lane& l) { gather(l, head, lists); });
         heads = head;
@@ -495,8 +523,14 @@ class Session final : public model::ModelSession {
         }
         at = p;
         held_at = -1;
+        if (draft) p ? draft->rewind(p) : draft->forget(0);
         check(cudaSetDevice(a.c->id));
         return {};
+    }
+    // The last window's rows, n of them, into the drafter's context.
+    void feed(int n) {
+        replay({1ull << 40 | (uint64_t) n}, [&] { each([&](Lane& l) { draft->commit(l.c->index, 0, n, l.waves[0].at); }); });
+        draft->note(at - n, n);
     }
     // Where the states are read or written whole: a run of no rows brings them to `at`, and the rings' last rows go to `history`,
     // or come back from it.
@@ -560,6 +594,11 @@ public:
         lp = a.c->take<float>(bk::row_logprobs_scratch_floats(kRows, kVocab) + kRows * bk::kLogprobStride);
         picks = a.c->take<int32_t>(kRows);
         check(cudaEventCreateWithFlags(&picked, cudaEventDisableTiming));
+        if (m.draft.layers) {
+            std::array<Drafter::Lend, kCards> lent;
+            for (int i : {0, 1}) lent[(size_t) i] = {lanes[i].x, lanes[i].q, lanes[i].rows, lanes[i].scratch, words.of(i).abort};
+            draft = std::make_unique<Drafter>(m, lent);
+        }
         if (core::diagnostics().profile)
             for (auto& c : clocks)
                 if (!c.init({devices[0], devices[1]}, kStageNames, kStageWaits, kStamps, err)) throw std::runtime_error(err);
@@ -580,9 +619,29 @@ public:
     bool takes_guess() const override { return true; }
     int prompt_tail_rows() const override { return kRows; }
     double once_ms() const override { return once; }
+    int max_window() const override { return draft ? std::clamp(m.spec, 1, kRows) : 1; }
+    bool copy_drafts() const override { return draft != nullptr; }
+
+    Result draft_begin(int32_t anchor, int64_t pos, int n) override try {
+        if (!draft) return {Status::NotImplemented, "this start has no drafter"};
+        if (const int rows = draft->begin(anchor, pos, n)) {
+            replay({2ull << 40 | (uint64_t) rows}, [&] { draft->block(rows); });
+            draft->walk();
+        }
+        return {};
+    } catch (const std::exception& e) { return {Status::Error, std::string("the drafter: ") + e.what()}; }
+    bool drafts_drawn() const override { return draft && draft->drawn(); }
+    Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed&) override try {
+        n = 0;
+        if (!draft) return {Status::NotImplemented, "this start has no drafter"};
+        n = draft->end(ids, conf, max_n);
+        if (words.aborted()) throw std::runtime_error("an exchange between the cards timed out");
+        return {};
+    } catch (const std::exception& e) { return {Status::Error, std::string("the drafter: ") + e.what()}; }
 
     Result prefill_chunk(const model::PrefillRequest& r) override try {
         if (auto z = begin(r.tokens, r.n_tokens, r.pos); !z.ok()) return z;
+        if (draft) tap_from = r.pos + r.n_tokens + std::max<int64_t>(r.rows_after, 0) - draft->reach();
         const int most = clocks[1].on() ? kChunk : 2 * kChunk;   // the stage clock times one wave
         for (int i = 0, n; i < r.n_tokens; i += n) {
             n = std::min(most, r.n_tokens - i);
@@ -611,6 +670,20 @@ public:
             sampling = params(r);
             sampling.counter += i + skipped;
             sampling.logit_bias = biased ? bias : nullptr;
+            // Speculative sampling (sampler.hpp): for a sampled request on the narrow lists that gives no seed, the drafter draws its
+            // next drafts, and a window of them keeps each by its proposal, so that the tokens are distributed as the model's
+            if (draft) {
+                const bool draws = !sampling.greedy && sampling.temperature > 0.0f && sampling.draw_drafts &&
+                                   bk::sampler_list_len(sampling.top_k, kVocab) <= bk::kSamplerNarrowMax;
+                if (draws && r.drawn_drafts && draft->drawn() && i == 0 && skipped == 0 && heads > 1) {
+                    sampling.drafts = draft->ids();
+                    sampling.q_ids = draft->proposal_ids();
+                    sampling.q_p = draft->proposal();
+                    sampling.q_n = kDraftTop;
+                    sampling.n_drawn = heads - 1;
+                }
+                draft->set_draw(draws ? sampling.temperature : 0.0f, sampling.seed);
+            }
             hist_len = r.history ? r.history_len : 0;
             if (hist_len > 0) {
                 const size_t bytes = (size_t) hist_len * heads * 4;
@@ -626,6 +699,7 @@ public:
             if (last && r.next_token) check(cudaMemcpyAsync(r.next_token, picks + heads - 1, 4, cudaMemcpyDeviceToHost, st));
             if (last && r.logits) check(cudaMemcpyAsync(r.logits, a.logits + (size_t) (heads - 1) * kVocab, kVocab * 4, cudaMemcpyDeviceToHost, st));
             check(cudaEventRecord(picked, st));
+            if (draft) feed(n);   // while the host reads the picks
             check(cudaEventSynchronize(picked));
             if (words.aborted()) throw std::runtime_error("an exchange between the cards timed out");
             if (clock || m.tp_check) finished(n | heads << 13 | (int) !drops << 20, n, n);
@@ -644,6 +718,7 @@ public:
         join_logits();
         auto sp = sampling;
         sp.counter += row;
+        sp.n_drawn = 0;   // whatever its draft was
         if (src) {
             check(cudaMemcpyAsync(mask, src, kVocab * 4, cudaMemcpyHostToDevice, st));
             sp.logit_bias = mask;
@@ -672,24 +747,34 @@ public:
         return {};
     } catch (const std::exception& e) { return {Status::Error, e.what()}; }
 
-    size_t running_bytes() const override { return kCards * (state_bytes() + history_bytes()); }
+    size_t running_bytes() const override {
+        return kCards * (state_bytes() + history_bytes() + (draft ? draft->rings(0).bytes : 0)) + (draft ? Drafter::kRecord : 0);
+    }
     Result running_state(int64_t p, bool save, core::RunningState& r) override try {
         if (p < 0 || p > m.ctx || (save && !goes_back_to(p))) return {Status::Error, "invalid checkpoint position"};
         if (save) {
             at = p;
             checkpoint(false);
+            if (draft) draft->rewind(p);
         }
         r.regions = {{lanes[0].states, state_bytes()}, {lanes[0].history, history_bytes()}};
         r.stream = lanes[0].st;
         r.peer_regions = {{lanes[1].states, state_bytes()}, {lanes[1].history, history_bytes()}};
         r.peer_stream = lanes[1].st;
         r.peer_device = lanes[1].c->id;
+        if (draft) {
+            r.regions.push_back(draft->rings(0));
+            r.peer_regions.push_back(draft->rings(1));
+            r.head.resize(Drafter::kRecord);
+            draft->record(r.head.data());
+        }
         return {};
     } catch (const std::exception& e) { return {Status::Error, e.what()}; }
-    Result running_restored(int64_t p, const uint8_t*) override try {
+    Result running_restored(int64_t p, const uint8_t* head) override try {
         at = state_at = p;
         heads = 0;
         checkpoint(true);
+        if (draft) draft->restored(p, head);
         return {};
     } catch (const std::exception& e) { return {Status::Error, e.what()}; }
 

@@ -9,7 +9,7 @@ if(BUILD_TESTING)
   target_link_libraries(nemotron_h_kernels_parity PRIVATE nemotron_h_kernels kernels_infra ${_gpu_runtime_target})
   granite_gpu_test(NAME nemotron_h_kernels_parity COMMAND nemotron_h_kernels_parity)
 endif()
-add_library(model_nemotron_h STATIC ${_nh}/adapter.cpp ${_nh}/pack.cpp ${_nh}/model.cpp ${_nh}/session.cpp)
+add_library(model_nemotron_h STATIC ${_nh}/adapter.cpp ${_nh}/dflash2.cpp ${_nh}/pack.cpp ${_nh}/model.cpp ${_nh}/session.cpp)
 target_include_directories(model_nemotron_h PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
   PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
 target_link_libraries(model_nemotron_h PUBLIC model tokenizer engine_session nemotron_h_kernels kernels_infra core ${_gpu_runtime_target})
