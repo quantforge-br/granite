@@ -10,6 +10,7 @@ namespace {
 
 using core::Json;
 double num_or(const Json* j, double d) { return j && j->is_number() ? j->num() : d; }
+bool positive(float v) { return v > 0 && std::isfinite(v); }
 
 constexpr uint64_t kExpertValues = 768 * 4096;   // of an expert's up rows, and of its down rows
 
@@ -37,17 +38,18 @@ bool read_experts_layout(const std::string& text, int n_moe, int n_layers, int n
     while (std::getline(in, line)) {
         if (line.empty() || line[0] == '#') continue;
         std::istringstream ls(line);
-        long long l, up, down;
+        long long l;
+        int up, down;
         unsigned long long off, by;
         std::string more;
         const bool read = (bool) (ls >> l >> up >> down >> off >> by) && !(ls >> more);
-        const uint64_t want_up = read ? role_bytes((int) up, true) : 0, want_down = read ? role_bytes((int) down, false) : 0;
+        const uint64_t want_up = read ? role_bytes(up, true) : 0, want_down = read ? role_bytes(down, false) : 0;
         if (!read || l < 0 || l >= n_layers || experts[(size_t) l].blob_bytes || !want_up || !want_down ||
             (up == kTypeMxfp4) != (down == kTypeMxfp4) || (l >= n_moe && up != kTypeMxfp4) || by != want_up + want_down) {
             err = "experts.layout: bad line '" + line + "'";
             return false;
         }
-        experts[(size_t) l] = {(int) up, (int) down, off, by};
+        experts[(size_t) l] = {up, down, off, by};
     }
     uint64_t at = 0;
     for (size_t l = 0; l < experts.size(); ++l) {
@@ -101,7 +103,7 @@ bool read_tensors(const core::ModelFile& file, const core::Json& table, const st
         r.type = t.get("type_id") ? (int) t.get("type_id")->num() : 0;
         if (const Json* sh = t.get("shape"))
             for (const Json& dd : sh->items) r.shape.push_back(dd.u64());
-        r.bytes = t.get("bytes") ? (uint64_t) t.get("bytes")->num() : 0;
+        r.bytes = t.get("bytes") ? t.get("bytes")->u64() : 0;
         if (!sec || !t.get("offset") || !r.bytes || t.get("offset")->u64() > sec->bytes || r.bytes > sec->bytes - t.get("offset")->u64()) {
             err = file.path() + ": tensor " + name + " has no place in the " + section + " section";
             return false;
@@ -189,10 +191,11 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         g.gdp_layers() != 32 || g.sdsa_layers() != 8 || g.n_moe != 28 || g.pattern.size() != 72 ||
         g.gdp.heads != 24 || g.gdp.n != 3 || g.gdp.conv != 4 || g.n_head != 16 || g.idx_heads != 4 ||
         g.top_k != 2048 || g.n_expert != 512 || g.n_used != 10 || g.n_latent != 768 || g.n_ff_exp != 4096 ||
-        g.context_length < 1 || g.context_length > 1048576 || g.mtp_layers != 1 || g.clamp <= 0 || streams != kStreams || gk != kGdpK || gv != kGdpV ||
+        g.context_length < 1 || g.context_length > 1048576 || g.mtp_layers != 1 || streams != kStreams || gk != kGdpK || gv != kGdpV ||
         g.gdp.n < 1 || g.gdp.n > kGdpMaxN || g.head_dim != kSdsaHeadDim || g.n_head > kSdsaMaxHeads ||
         g.idx_dim != kIdxDim || g.idx_heads > kIdxMaxHeads || g.n_expert > 512 || g.n_used > 16 || g.n_latent % 256 ||
-        g.n_ff_exp % 256 || g.top_k <= 0 || g.top_k % 128) {
+        g.n_ff_exp % 256 || g.top_k <= 0 || g.top_k % 128 || !positive(g.rms_eps) || !positive(g.idx_eps) ||
+        !positive(g.max_forget) || !positive(g.routed_scale) || !positive(g.clamp)) {
         err = path + ": a Mistral 5 geometry this engine does not run";
         return false;
     }
