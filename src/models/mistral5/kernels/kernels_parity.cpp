@@ -2003,7 +2003,7 @@ void test_router() {
     granite::kernels::router_select(d_l, d_b, R, a, d_i, d_w, nullptr);
     const std::vector<int32_t> got = host(d_i, (size_t) R * K);
     const std::vector<float> w = host(d_w, (size_t) R * K);
-    bool chosen = true;
+    bool chosen = true, nans = true;
     std::vector<float> finite;
     std::vector<double> weights;
     for (int r = 0; r < R; ++r) {
@@ -2019,12 +2019,18 @@ void test_router() {
         if (!chosen) break;
         double sum = 0;
         for (int i = 0; i < K; ++i) sum += sig(row(r)[ids[i]]);
-        for (int i = 0; i < K && !std::isnan(sum); ++i) {
-            finite.push_back(w[(size_t) r * K + i]);
+        for (int i = 0; i < K; ++i) {
+            const float got_w = w[(size_t) r * K + i];
+            if (std::isnan(sum)) {   // a NaN among the chosen reaches every weight
+                nans &= std::isnan(got_w);
+                continue;
+            }
+            finite.push_back(got_w);
             weights.push_back(sig(row(r)[ids[i]]) / sum * a.weight_scale);
         }
     }
     expect(chosen, "router_select: the experts, best first");
+    expect(nans, "router_select: the weights of a row that chose a NaN score");
     const double err = rel_err(finite, weights, 1e-6);
     std::printf("router_select %d rows of %d experts, %d each: rel %.2e\n", R, NE, K, err);
     expect(err < 1e-5, "router_select: the weights");
