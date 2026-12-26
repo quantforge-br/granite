@@ -533,7 +533,7 @@ model::Result Dflash2Hook::draft_begin(int32_t anchor, int64_t pos, int n, const
     pending_ = 0;
     if (!w_) return {model::Status::NotImplemented, "qwen4exp: the session has no drafter"};
     // the block reads the context before it: the rings must hold the position before the anchor's
-    if (n < 1 || pos < 1 || pos > hi_ || pos - 1 < lo_ || pos + kDfBlock > INT32_MAX) return {};
+    if (n < 1 || anchor < 0 || pos < 1 || pos > hi_ || pos - 1 < lo_ || pos + kDfBlock > INT32_MAX) return {};
     const Dflash2Meta& d = w_->meta;
     const cudaStream_t s = (cudaStream_t) stream;
     if (!mask_set_) {   // the mask's rows once, from the target's embedding (in place once the start has run)
