@@ -327,7 +327,10 @@ class Service:
             raise EngineDied("the server is stopping")
         if self._vision_down():                         # first: a GPU encoder takes its VRAM before the engine sizes its cache
             print("[server] restarting the vision encoder", flush=True)
-            self.vision.restart()
+            try:
+                self.vision.restart()
+            except (OSError, RuntimeError) as e:
+                raise EngineDied(str(e)) from None
         if self.loaded():
             return
         again = bool(getattr(self.engine, "known_ctx", 0))   # a first load says nothing: the load bars do

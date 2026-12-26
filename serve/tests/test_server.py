@@ -1074,9 +1074,13 @@ class ClientShapes(unittest.TestCase):
 
         v = Vision.__new__(Vision)
         v.dir, v.lock, v.cache, v.cache_bytes, v.pinned = Path(tempfile.mkdtemp(prefix="granite-vision-test-")), threading.Lock(), {}, 0, {}
-        v.proc = mock.Mock(stdin=Gone())
-        with self.assertRaises(BrokenPipeError):
-            v.encode([b"png"])
+        for stdin in (Gone(), mock.Mock()):              # the pipe breaks at the write, or ends before the answer
+            for encode in (lambda: v.encode([b"png"]), lambda: v.encode_media([("video", b"mp4", None)])):
+                v.stopped, v.proc = False, mock.Mock(stdin=stdin)
+                v.proc.poll.return_value, v.proc.stdout.readline.return_value = None, ""       # still exiting
+                with self.assertRaisesRegex(ValueError, "the vision encoder stopped"):      # answered, not a dropped connection
+                    encode()
+                self.assertFalse(v.alive())              # the next request starts it again
         self.assertEqual(list(v.dir.iterdir()), [])
         v.dir.rmdir()
 

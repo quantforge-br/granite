@@ -1459,6 +1459,14 @@ class WaitingImages(ImageServer):
         self.assertEqual(out[0][0], 200)
         self.assertEqual(self.svc.images_waiting, 0)
 
+    def test_an_encoder_that_does_not_start_is_a_503(self):
+        self.start()
+        self.vision.alive = lambda: False
+        self.vision.restart = mock.Mock(side_effect=RuntimeError("the vision encoder did not start"))
+        status, text = self.post("/v1/chat/completions", openai_body(DATA))
+        self.assertEqual(status, 503, text)
+        self.assertIn("the vision encoder did not start", text)
+
     def test_a_client_that_left_during_the_encode_leaves_no_embeddings(self):
         self.start()
         encode, leave, ended = self.vision.encode, self.httpd.router.leave, threading.Event()

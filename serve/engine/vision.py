@@ -350,13 +350,7 @@ class Vision:
 
     def _encv(self, video: Path, out: Path, words: str) -> str:
         """One ENCV round trip with the sidecar: its `OK <groups> ...` or `ERR ...` line."""
-        self.proc.stdin.write(f"ENCV {video} {out} {words}\n".rstrip() + "\n")
-        self.proc.stdin.flush()
-        try:
-            return self._readline(VISION_ENCODE_S, "the video could not be read").strip()
-        except RuntimeError as e:
-            self.stopped = True
-            raise ValueError(str(e)) from None
+        return self._ask(f"ENCV {video} {out} {words}".rstrip(), "the video could not be read")
 
     def _pin(self, key: str, pins: list[str]) -> None:
         self.pinned[key] = self.pinned.get(key, 0) + 1
@@ -391,13 +385,23 @@ class Vision:
 
     def _enc(self, img: Path, out: Path) -> str:
         """One ENC round trip with the sidecar: its `OK <n> ...` or `ERR ...` line."""
-        self.proc.stdin.write(f"ENC {img} {out}\n")
-        self.proc.stdin.flush()
+        return self._ask(f"ENC {img} {out}", "the image could not be read")
+
+    def _ask(self, command: str, what: str) -> str:
+        """The sidecar's answer to one command; nothing when it has ended, which a process still exiting does not show."""
+        line = ""
         try:
-            return self._readline(VISION_ENCODE_S, "the image could not be read").strip()
+            self.proc.stdin.write(command + "\n")
+            self.proc.stdin.flush()
+            line = self._readline(VISION_ENCODE_S, what)
+        except OSError:                                 # ended since this request found it alive
+            pass
         except RuntimeError as e:                       # silent: the encoder was ended
-            self.stopped = True                         # alive() is False, so the next request starts it again
             raise ValueError(str(e)) from None
+        finally:
+            if not line:
+                self.stopped = True                     # alive() is False, so the next request starts it again
+        return line.strip()
 
     def _remember(self, key: str, out: Path, n: int) -> tuple[Path, int, int]:
         size = out.stat().st_size
