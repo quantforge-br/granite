@@ -408,6 +408,7 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
     c.add_rule("call", form_text(form.call_open, opt.tags) + " " + (shared_block ? one + " (" + literal("\n") + " " + one + ")*" : one) + " " +
                            form_text(form.call_close, opt.tags));
     std::string root = opt.multiple_calls && !form.calls_share_block ? "call ([ \\t\\n]* call)*" : "call";
+    if (!form.calls_end.empty()) root += " (" + form_text(form.calls_end, opt.tags) + ")?";
     if (!opt.answer_schema.empty()) {
         JsonValue answer;
         if (!read_json(opt.answer_schema, answer, err)) return "";
