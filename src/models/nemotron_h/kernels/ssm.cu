@@ -197,6 +197,18 @@ __global__ void ring_kernel(const float* __restrict__ rows, int T, const Place* 
     }
 }
 
+__global__ void history_kernel(float* __restrict__ rings, const Place* __restrict__ at, float* __restrict__ history, int layers, bool back) {
+    constexpr int kKept = kTaps - 1;
+    const int pos = at->pos;
+#pragma unroll 1
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < layers * kKept * kSsmInRows; i += gridDim.x * blockDim.x) {
+        const int row = i / kSsmInRows, layer = row / kKept, p = pos - kKept + row % kKept;
+        float* const in = rings + ((size_t) layer * kRing + (p + kRing) % kRing) * kSsmInRows + i % kSsmInRows;
+        if (back) *in = history[i];
+        else history[i] = *in;
+    }
+}
+
 }  // namespace
 
 void ssm_run(const SsmRun& r, void* stream) {
@@ -211,6 +223,11 @@ void ssm_run(const SsmRun& r, void* stream) {
 void ssm_ring(const float* rows, int T, const Place* at, float* ring, void* stream) {
     ring_kernel<<<64, 256, 0, (cudaStream_t) stream>>>(rows, T, at, ring);
     check_launch("ssm ring");
+}
+
+void ssm_history(float* rings, const Place* at, float* history, int layers, bool back, void* stream) {
+    history_kernel<<<82, 256, 0, (cudaStream_t) stream>>>(rings, at, history, layers, back);
+    check_launch("ssm history");
 }
 
 }  // namespace granite::models::nemotron_h

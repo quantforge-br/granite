@@ -176,5 +176,8 @@ struct SsmRun {
 void ssm_run(const SsmRun& r, void* stream);
 /// The last rows of a run's [T] into the ring, for the runs after it.
 void ssm_ring(const float* rows, int T, const Place* at, float* ring, void* stream);
+/// The rows before at->pos that the convolution of the next one reads, of `layers` rings one after another: into `history`
+/// [layers][kTaps - 1][kSsmInRows], or with `back` from it.
+void ssm_history(float* rings, const Place* at, float* history, int layers, bool back, void* stream);
 
 }  // namespace granite::models::nemotron_h

@@ -36,11 +36,17 @@ void must(cudaError_t e) {
         std::exit(1);
     }
 }
+std::vector<void*> g_memory;   // a section's
 template <class T>
 T* alloc(size_t n) {
     void* p = nullptr;
     must(cudaMalloc(&p, std::max<size_t>(n * sizeof(T), 16)));
+    g_memory.push_back(p);
     return static_cast<T*>(p);
+}
+void release() {
+    for (void* p : g_memory) must(cudaFree(p));
+    g_memory.clear();
 }
 template <class T>
 T* dev(const std::vector<T>& h) {
@@ -235,11 +241,9 @@ void experts(Units down_type) {
         // the plan: every (row, slot) once, an expert's entries together in groups of at most a pass
         std::set<std::pair<int, int>> seen;
         bool planned = p.groups <= plan_groups(T, pass);
-        std::map<int, int> groups;
         for (int g = 0; planned && g < p.groups; ++g) {
             const int n = p.start[g + 1] - p.start[g];
             planned = n >= 1 && n <= pass;
-            ++groups[p.expert[g]];
             for (int e = p.start[g]; planned && e < p.start[g + 1]; ++e) {
                 const int r = p.row[e], s = p.slot[e], want = s < kUsed ? ids[(first + r) * kUsed + s] : kExperts + s - kUsed;
                 planned = seen.insert({r, s}).second && want == p.expert[g] && p.weight[e] == (s < kUsed ? weights[(first + r) * kUsed + s] : 1.0f);
@@ -284,7 +288,6 @@ void experts(Units down_type) {
         } else {
             expect(same(got.data(), whole.data() + first * row_values, T * row_values), name + ": " + std::to_string(T) + " rows alone, the same bits");
         }
-        for (const void* q : {(const void*) id, (const void*) wt, (const void*) out, (const void*) h.on.q, (const void*) h.on.s, (const void*) h.on.sum}) must(cudaFree(const_cast<void*>(q)));
     }
     if (g_bench) {
         std::vector<int32_t> spread(kChunk * kUsed);   // experts as a model's rows choose them: mostly apart
@@ -313,7 +316,6 @@ void experts(Units down_type) {
                         up_mb * 1e3 / tu, gmac * 1e3 / tu, td, down_mb * 1e3 / td, gmac * 1e3 / td);
         }
     }
-    must(cudaFree(up)), must(cudaFree(down));
 }
 
 std::vector<float> uniform(size_t n, float lo, float hi, unsigned seed) {
@@ -441,6 +443,13 @@ void ssm() {
     run.rows = nullptr;
     go(0, true);
     now.state = now.pos;
+    {   // a conversation that is put away and taken back: its state and the rows its convolution still reads
+        float* const history = alloc<float>((size_t) (kTaps - 1) * kSsmInRows);
+        ssm_history(ring, at, history, 1, false, nullptr);
+        must(cudaMemset(ring, 0x7F, (size_t) kRing * kSsmInRows * 4));
+        ssm_history(ring, at, history, 1, true, nullptr);
+        must(cudaDeviceSynchronize());
+    }
     window(2, 2);
     prompt(N - now.pos);
     got = host(out, got.size());
@@ -815,13 +824,18 @@ int main(int argc, char** argv) {
         if (!std::strcmp(argv[i], "--no-bench")) g_bench = false;
         else want.insert(argv[i]);
     }
-    const auto on = [&](const char* s) { return want.empty() || want.count(s) != 0; };
-    if (on("experts")) experts(Units::Q5_1), experts(Units::Q5_0);
-    if (on("ssm")) ssm();
-    if (on("products")) products();
-    if (on("products") && g_bench) prompt_bench();
-    if (on("attention")) attention_rows();
-    if (on("residual")) residual_rows();
+    const auto section = [&](const char* s, void (*run)()) {
+        if (!want.empty() && !want.count(s)) return;
+        run();
+        release();
+    };
+    section("experts", [] { experts(Units::Q5_1); });
+    section("experts", [] { experts(Units::Q5_0); });
+    section("ssm", ssm);
+    section("products", products);
+    if (g_bench) section("products", prompt_bench);
+    section("attention", attention_rows);
+    section("residual", residual_rows);
     std::printf("%s\n", g_fail ? "FAILED" : "all ok");
     return g_fail != 0;
 }
