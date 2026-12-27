@@ -87,9 +87,10 @@ __global__ void __launch_bounds__(256) expert_order_kernel(uint8_t* first, int64
     }
 }
 
-// A window's experts run beside its other kernels: on part of the SMs, and asking for more than half of an SM's shared memory,
-// since an SM that holds a small request keeps what fits of it for this kernel's own blocks and none for another's.
-constexpr int kFewEntries = kRows * 16;   // a window's entries at most: a block keeps its plan
+// A window's experts run beside its other kernels: on part of the SMs (a short prompt's on all), and asking for more than half of
+// an SM's shared memory, since an SM that holds a small request keeps what fits of it for this kernel's own blocks and none for
+// another's.
+constexpr int kFewEntries = 480;   // the entries at most: a block keeps the plan
 constexpr int kWarps = 16, kWindowBlocks = 50, kRoomBytes = (64 << 10) + 16;
 template <int F, bool UP>
 struct Smem {
@@ -234,7 +235,8 @@ void launch(const ExpertRun& r, const int32_t* ent, const I8Rows& x, size_t off,
     constexpr int bytes = std::max<int>(sizeof(Smem<F, UP>), kRoomBytes);
     if (cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) != cudaSuccess)
         throw std::runtime_error("mistral5 expert_rows: shared memory");
-    kernel<<<std::min(r.groups * (rows / 16), kWindowBlocks), 32 * kWarps, bytes, st>>>(Plan{r.ptr, r.start, r.n_groups, ent, r.groups, r.entries}, x,
+    const int blocks = r.entries > kRows * 16 ? 82 : kWindowBlocks;
+    kernel<<<std::min(r.groups * (rows / 16), blocks), 32 * kWarps, bytes, st>>>(Plan{r.ptr, r.start, r.n_groups, ent, r.groups, r.entries}, x,
                                                                                         off, rows, SquaredRelu(r.cap), y, out);
 }
 template <int F>

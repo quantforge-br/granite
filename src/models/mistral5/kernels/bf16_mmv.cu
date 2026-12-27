@@ -223,18 +223,25 @@ void run(const Products& a, cudaStream_t st) {
         return (unsigned) n;
     };
     if (!tiles(16)) return;
-    const auto few = [&]<int CT>() {
-        const int n = tiles(16);
-        few_kernel<CT><<<std::min(n, kFewBlocks), 32 * kFewWarps, 0, st>>>(a, n);
+    const auto few = [&](const Products& p) {
+        const int n = tiles(16), blocks = std::min(n, kFewBlocks);
+        if (p.cols <= 8) few_kernel<1><<<blocks, 32 * kFewWarps, 0, st>>>(p, n);
+        else few_kernel<2><<<blocks, 32 * kFewWarps, 0, st>>>(p, n);
     };
     const auto many = [&]<int TR, int NT>() {
         constexpr auto kernel = many_kernel<TR, NT>;
         cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(ManySmem<TR>));
         kernel<<<dim3(tiles(16 * TR), (a.cols + kCols - 1) / kCols), kManyThreads<TR, NT>, sizeof(ManySmem<TR>), st>>>(a);
     };
-    if (a.cols <= 8) few.template operator()<1>();
-    else if (a.cols <= 16) few.template operator()<2>();
-    else many.template operator()<8, 4>();
+    // Matrices of few rows give many_kernel fewer blocks than the card has SMs: few_kernel takes more columns of them, 16 a launch.
+    if (const unsigned launches = (a.cols + 15) / 16; launches == 1 || launches * tiles(16) <= 96) {
+        for (int c = 0; c < a.cols; c += 16) {
+            Products p = a;
+            p.cols = std::min(a.cols - c, 16);
+            for (Bf16Part& q : p.part) q.x += (size_t) c * a.k, q.y += c * (a.ld ? a.ld : q.rows);
+            few(p);
+        }
+    } else many.template operator()<8, 4>();
     check("bf16_mmv");
 }
 

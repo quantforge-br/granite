@@ -44,6 +44,7 @@
 #include "granite/kernels/sampler.hpp"
 #include "granite/log.hpp"
 #include "granite/platform/memory.hpp"
+#include "granite/program/expert_spill.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -1215,6 +1216,9 @@ public:
     }
     int64_t kv_bytes() const override {
         return (int64_t) (ring_bytes + cell_stride * (size_t) m.ctx_);
+    }
+    std::string info_words() const override {   // a dense model has no experts
+        return std::string("kv=") + (m.far_copy_ ? "basinkv" : g.kv_bits == 8 ? "int8" : "int4") + " " + program::spill_words({});
     }
 };
 
