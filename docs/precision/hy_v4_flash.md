@@ -1,0 +1,72 @@
+# Hy4.1-flash
+
+The [supported pack](../models/hy_v4_flash.md#pack) keeps every block of ISTA-DASLab's GSQ-RCO IQ2_XXS GGUF, and its BF16 tensors as they are. The
+quantization is a strong one, 2.25 bits a weight on average with 27 of the 123 expert matrices at one bit, and what it loses against
+the release is most of what this page measures.
+
+## Arithmetic
+
+- **Integer products** (experts, attention's gate, query and output, shared expert, head). A row is rounded once, in groups of 32
+  values under one FP32 scale. A unit's 32 products are an exact int32; times the two scales they enter the row's FP32 sum.
+- **BF16 matrices** multiply BF16 rows in FP32 sums.
+- **The caches** hold a position's 512 latent values as int8 under eight FP16 scales, and its 64 turned values in BF16. A head's query
+  is rounded the same way in the latents' space. Scores and softmax are FP32; the weighted sum of the latents has FP16 weights and an FP32 sum.
+- **The indexer** scores pools in FP32 from BF16 keys, and a tie goes to the lowest position.
+- **The streams** are FP32 on both cards. A block's output is the sum of the two cards' parts, each rounded to FP16, added in one
+  order on both. The router's scores are FP32; a tie goes to the expert of the lowest number.
+
+A window's kernel gives a row bits that depend on its own input alone: not on its place in the window, on the rows beside it, or on how many
+wrong drafts came before it. A prompt's kernels compute the same with sums in another order, and there a sparse layer's row
+depends on the group of eight that it is in.
+
+## Kernel checks
+
+Three tests compare each kernel with an FP64 reference on the host, within the error its own rounding allows, and check bitwise that a row
+alone and in a window is the same: `hy_v4_flash_kernels_parity` (a window's), `hy_v4_flash_prompts_parity` (a prompt's) and
+`hy_v4_flash_draft_parity` (the drafter's). `--small` cuts the sizes for a run under `compute-sanitizer`.
+
+## Against the same weights in FP32
+
+`tests/model/hy_v4_flash_reference.py` computes the model from the GGUF with numpy in FP32. It is slow and stays a test:
+
+```sh
+python3 tests/model/hy_v4_flash_reference.py IQ2_XXS.gguf ENGRAM.gguf IDS OUT --keep '^streams'
+```
+
+A sublayer's own error is what it adds to the streams against the reference given the engine's streams before it, over the 512 rows of a text,
+beside what the formats above cause when the reference itself rounds as they do (relative RMS, a layer's median):
+
+| | Engine | Its formats, simulated |
+| --- | ---: | ---: |
+| Attention, 42 layers | 0.55% to 1.78% | 0.55% to 1.78% |
+| Dense block and experts, 38 layers | 0.72% to 1.10% | 0.71% to 1.10% |
+
+In 2% of the rows of a layer the engine takes another expert than the reference for the last of the 16 places. The two are then less than 0.001 apart in the
+router's score, and the block's output moves by 5% to 17%.
+
+The model carries small errors far, and not in the same rows for two engines. With the embeddings moved by 0.1% of their RMS, the reference against
+itself ends the last layer 5% off, at a KL divergence of 0.020 and 95.7% of equal top tokens; llama.cpp's streams end 8% off, this engine's 9%. So logits do not
+tell a wrong kernel from a rounded one here: the sublayers do, and the loss against BF16.
+
+## Against BF16
+
+`hy_v4_flash_quality` runs the texts of a base that llama.cpp's `llama-perplexity --kl-divergence-base` wrote, through the same prompts and
+windows the engine serves, and gives KL(base || pack), the perplexity and the share of equal top tokens:
+
+```sh
+cmake -B build -DGRANITE_MODELS=hy_v4_flash -DBUILD_TESTING=ON && cmake --build build --target hy_v4_flash_quality
+build/hy_v4_flash_quality model.granite base.kld rows.f32 --engram Hy4.1-flash-Engram-BF16.gguf --gpu 0,1
+```
+
+`--window` and `--wrong` cut the decoded half another way; the rows have to be the same bits.
+
+Over 100 texts of WikiText-2 (25,500 rows, 512 tokens a text, no chat template):
+
+| | BF16 | Pack |
+| --- | ---: | ---: |
+| Perplexity | 31.74 | 39.46 |
+| KL(BF16 \|\| pack), nats: mean, median | | 0.849 ± 0.065, 0.177 |
+| Same top token | | 71.95% |
+
+This is what the weights lose, not the engine: on the first 8 texts (2,040 rows) the same weights in FP32 are at 0.941 and 72.99%, and the engine
+at 0.894 and 72.84%, -0.048 ± 0.074 apart in pairs. The mean is far above the median because a few rows move a lot.

@@ -7,8 +7,8 @@ Anthropic APIs.
 
 ## Supported models
 
-The codebase builds five architectures (`-DGRANITE_MODELS=all`, or a semicolon list; default `maintained`, the four
-below). Active maintenance and tuning ([AGENTS.md](AGENTS.md)) focus on four models and quantizations:
+The codebase builds six architectures (`-DGRANITE_MODELS=all`, or a semicolon list; default `maintained`, the five
+below). Active maintenance and tuning ([AGENTS.md](AGENTS.md)) focus on five models and quantizations:
 
 - **Qwen4-35B-A3B** (`qwen4exp`): hybrid 40-layer Gated DeltaNet + sparse attention MoE, targeting the GSQ-RCO IQ3_S
   pack and the AutoRound W4G32 one (int4 experts), both with a Q8_0 n-gram table, DFlash 2 drafting, `--kv int8|basinkv`, and vision
@@ -21,6 +21,9 @@ below). Active maintenance and tuning ([AGENTS.md](AGENTS.md)) focus on four mod
   vision (`--vision dynamic`) and runtime residual edits (`--edit`). Also runs the GSQ-RCO IQ3_S GGUF, a type a tensor.
 - **Nemotron Cascade 3 30B A3B** (`nemotron_h`): hybrid of 23 Mamba-2, 6 attention and 23 MoE layers with 5-bit experts and
   a BF16 Mamba, two cards in tensor parallel, optional external DFlash 2 drafter (`--drafter`). Text only.
+- **Hy4.1-flash GSQ-RCO IQ2_XXS** (`hy_v4_flash`): mixture of 512 experts a layer at 1 to 3 bits, with sliding-window and sparse
+  attention, four residual streams and an n-gram table read from the drive (`--engram`), two cards in tensor parallel, DFly2.1 drafter in
+  the pack. Text only.
 
 The build also retains **Inkling 2 Mini** (`inkling2`, NVFP4-DQ8 pack and `inkling2_loop` GGUFs, DSpark drafter,
 `--vision dynamic`), which is outside the active maintenance scope.

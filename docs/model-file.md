@@ -12,7 +12,8 @@ with default sampling. Flags and expert profiles are not stored in the file.
 - **Optional architecture sections:** `dense_i8`, `head_i8` or `head_i4`, `hc_fp8`, `dflash2`, and `residual_edit` are
   described in [granite-file-changelog.md](granite-file-changelog.md) and in each model's pack section:
   [Qwen4-35B-A3B](models/qwen4exp.md#pack), [NemoChonk Nano 95B A7B](models/mistral5.md),
-  [Muse Glimmer 1.5 30B](models/muse_glimmer.md#pack), and [Nemotron Cascade 3 30B A3B](models/nemotron_h.md#pack).
+  [Muse Glimmer 1.5 30B](models/muse_glimmer.md#pack), [Nemotron Cascade 3 30B A3B](models/nemotron_h.md#pack), and
+  [Hy4.1-flash](models/hy_v4_flash.md#pack).
 
 ## `NVFP4_PLANES` (tensor type 45)
 
