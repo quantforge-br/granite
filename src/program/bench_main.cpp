@@ -978,7 +978,8 @@ int main(int argc, char** argv) {
             if (spill != 0.0) {
                 eng.stop();
                 if (spill < 0)
-                    granite::log::warn("granite-bench", "the engine did not report where the experts live; cannot check for SSD spill");
+                    granite::log::error("granite-bench", "the engine did not report where the experts live, so the bench cannot tell "
+                                 "whether any is read from the SSD. No row was written.");
                 else
                     granite::log::error("granite-bench", "this run would read %.1f GiB of experts from the SSD. Community runs need every "
                                  "expert in VRAM, the peer GPU or RAM: free roughly %.0f GiB more RAM (close other programs) "
