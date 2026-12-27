@@ -115,6 +115,10 @@ rows. The W4G32 pack over the rows above, each line with the changes before it, 
 | Experts' int8 rows, one scale each | 0.0452 | +0.0007 | −0.0001 to +0.0015 |
 | Experts' int8 outputs; the shared expert on the experts' rows | 0.0452 | +0.0007 | −0.0001 to +0.0014 |
 
+These are runs on two cards. The order of the sums moves the loss as much: the engine without the roundings loses
+0.0007 more on one card than on two, and 0.0025 more on the Python rows alone. There, each window's mean of a run on one
+card and one on two puts all the roundings together at +0.0006 (95% interval −0.0003 to +0.0015).
+
 `qwen4exp_f16_gemm_parity`, `qwen4exp_qsa_parity` and `qwen4exp_w4_experts_parity` compare the products with a CPU
 reference in double precision, and `qwen4exp_basinkv_parity` the attention through the offloaded cache bit for bit with the resident one.
 

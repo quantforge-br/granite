@@ -110,7 +110,7 @@ shared expert; vocabulary 248,320.
 ## Memory
 
 With AutoRound W4G32 the weights take 20.1 GiB of a single card, drafter included, and the whole n-gram table stays in
-RAM (20.3 GiB, page-locked), read by the card through its mapping, 16 rows a token. On two cards they take 11.0 and
+RAM (20.3 GiB, page-locked), read by the card through its mapping, 16 rows a token. On two cards they take 10.8 and
 10.3 GiB. There a 524,288-token context leaves room for 6.0 GiB of the table on each card and 8.3 GiB stay in RAM; the
 GSQ-RCO pack, 2.3 GiB smaller a card, places 8.5 GiB on each and 3.3 GiB in RAM. `--max-context` defaults to 8,192. The
 drafter takes 0.5 GiB of weights and its session's rings and scratch on the first card. The loader sizes the
@@ -291,5 +291,9 @@ and FP16 shares and the window's plan became records:
 | Prompt (tok/s) | 10,720 → 11,978 | 12,260 → 13,905 |
 | Tokens a window, mean paired change (95% interval) | +0.0% (−1.4% to +1.4%) | +1.6% (−0.04% to +3.3%) |
 
-A cold prompt of 500,000 tokens reads at 12,000 tok/s with W4G32 and 10,700 tok/s with IQ3_S, with
+W4G32 before and after the prompt's FP16 and int8 products, the drafter's own block kernels and the launches beside a
+window's: a window at `--spec 8` takes 5.73 → 5.47 ms in conversation and 7.28 → 6.88 ms in structured text, and a prompt
+of 33,323 tokens reads at 15,270 → 18,826 tok/s at `--spec 0`. The tables above are older than these changes.
+
+A cold prompt of 500,000 tokens read at 12,000 tok/s with W4G32 and 10,700 tok/s with IQ3_S before them, with
 `--max-context 524288`.
