@@ -108,12 +108,21 @@ struct Twin {
     cudaEvent_t fork = nullptr, join = nullptr;   // the input of both shares is there; the other share's part is
 };
 
+// The residual of a long prompt's pieces on its way from the second card's stage to the first's: it crosses on a stream
+// of its own while the second card is on the next piece. Both cards hold two pieces' rows, by the piece's parity: the
+// second card in its Lane::h, the first in its recv[1], where its stage works on them.
+struct Handoff {
+    cudaStream_t st = nullptr;
+    cudaEvent_t made[2] = {}, landed[2] = {};   // the second card's stage of the piece is done; its rows are over
+};
+
 class Session final : public model::ModelSession {
     MuseModel& m;
     const Geometry& g;
     Lane lanes[2];
     Lane& a;   // the first card's: the logits and the draws
     Twin twins[2];
+    Handoff handoff;
     cudaStream_t st;
     core::PairWords words;
     const int E, nh, qd, hf, V;
@@ -276,12 +285,12 @@ class Session final : public model::ModelSession {
         if (slot == draft->slots() - 1 && !tree_rows) draft->commit(p, rows, a.st);
         mark(a, kContext);
     }
-    // The first card's rows after layer k of `n` at `pos`: those from tap_from on.
-    void tap(int k, int n, int64_t pos) {
+    // The first card's rows h after layer k of `n` at `pos`: those from tap_from on.
+    void tap(int k, const float* h, int n, int64_t pos) {
         const int slot = draft->slot_of(k);
         const int first = (int) std::clamp<int64_t>(tap_from - pos, 0, n);
         if (slot < 0 || first == n) return;
-        tap_rows(slot, a.h + (size_t) first * E, pos + first, n - first);
+        tap_rows(slot, h + (size_t) first * E, pos + first, n - first);
     }
 
     // ---- a long prompt: pieces of its rows through two stages of the layers, a card each ---------------------------------
@@ -300,10 +309,10 @@ class Session final : public model::ModelSession {
         check(cudaEventRecord(t.join, t.lane.st));
         check(cudaStreamWaitEvent(l.st, t.join));
     }
-    // Layer k whole on one card, its MLP over the first `rows` of the piece's: both cards' shares of each projection side
-    // by side, each over the head's own keys and values, and the sum of their parts as the two cards hold it in tensor
-    // parallel.
-    void whole_layer(Lane& l, int k, int n, int64_t pos, int rows) {
+    // Layer k whole on one card over the residual's rows at h, its MLP over the first `rows` of them: both cards' shares
+    // of each projection side by side, each over the head's own keys and values, and the sum of their parts as the two
+    // cards hold it in tensor parallel.
+    void whole_layer(Lane& l, int k, float* h, int n, int64_t pos, int rows) {
         const LayerWeights& w = l.c->layers[(size_t) k];
         const LayerWeights& o = l.c->whole[(size_t) (k - l.c->first)];
         Lane& b = beside(l);
@@ -330,10 +339,10 @@ class Session final : public model::ModelSession {
             far_ahead = false;
         }
         rejoin(l);
-        residual_input(l.h, l.upd, w.attn_post_norm, g.post_eps, w.ffn_norm, g.rms_eps, n, E, l.act_e, l.st,
+        residual_input(h, l.upd, w.attn_post_norm, g.post_eps, w.ffn_norm, g.rms_eps, n, E, l.act_e, l.st,
                        w.ffn_in.map, w.edit_attn, w.edit_attn_s, l.recv[0]);
         mark(l, kNorm);
-        whole_mlp(l, k, o, l.h, rows);
+        whole_mlp(l, k, o, h, rows);
     }
     // The MLP of layer k over the `n` rows of the residual at h, which l.act_e holds; `o` has the other card's share.
     void whole_mlp(Lane& l, int k, const LayerWeights& o, float* h, int n) {
@@ -347,60 +356,67 @@ class Session final : public model::ModelSession {
                        next_map(l, k), w.edit_mlp, w.edit_mlp_s, l.recv[0]);
         mark(l, kNorm);
     }
-    // The second card's stage of a piece: its layers, then the residual's rows to the first card once that card has read
-    // the piece before, with the rows the drafter reads of this stage's layers.
-    void lower(const int32_t* ids, int n, int64_t pos) {
+    // The rows of the piece of parity `turn` in a buffer of a chunk's.
+    float* half_of(float* rows, int turn) const { return rows + (size_t) turn * kPiece * (size_t) g.n_embd; }
+    // The second card's stage of a piece: its layers, then the residual's rows on their way to the first card, with the
+    // rows the drafter reads of this stage's layers. The first card is done with the piece two before, whose place these
+    // rows take there.
+    void lower(const int32_t* ids, int n, int64_t pos, int turn) {
         Lane& l = lanes[1];
         const Card& c = *l.c;
+        float* const h = half_of(l.h, turn);
         const int first = (int) std::clamp<int64_t>(tap_from - pos, 0, n);
         const size_t tapped = draft ? (size_t) (n - first) * E * 4 : 0;
         check(cudaSetDevice(c.id));
         mark(l, -1);
         check(cudaMemcpyAsync(l.tokens, ids, (size_t) n * 4, cudaMemcpyHostToDevice, l.st));
-        c.embd.rows(l.tokens, n, E, g.rms_eps, l.h, l.st);
-        residual_input(l.h, nullptr, nullptr, 0.f, c.layers[0].attn_norm, g.rms_eps, n, E, l.act_e, l.st, c.layers[0].attn_in.map);
+        check(cudaStreamWaitEvent(l.st, handoff.landed[turn]));
+        c.embd.rows(l.tokens, n, E, g.rms_eps, h, l.st);
+        residual_input(h, nullptr, nullptr, 0.f, c.layers[0].attn_norm, g.rms_eps, n, E, l.act_e, l.st, c.layers[0].attn_in.map);
         mark(l, kEmbed);
         size_t kept = 0;
         for (int k = c.first; k < c.last; ++k) {
-            whole_layer(l, k, n, pos, k + 1 < c.last ? n : seam_rows(n));
+            whole_layer(l, k, h, n, pos, k + 1 < c.last ? n : seam_rows(n));
             if (tapped && k + 1 < c.last && draft->slot_of(k) >= 0)
-                check(cudaMemcpyAsync(l.early[kept++], l.h + (size_t) first * E, tapped, cudaMemcpyDeviceToDevice, l.st));
+                check(cudaMemcpyAsync(half_of(l.early[kept++], turn), h + (size_t) first * E, tapped, cudaMemcpyDeviceToDevice, l.st));
         }
-        check(cudaStreamWaitEvent(l.st, a.c->ready));
-        for (size_t j = 0; j < kept; ++j) check(cudaMemcpyPeerAsync(a.early[j], a.c->id, l.early[j], c.id, tapped, l.st));
-        check(cudaMemcpyPeerAsync(a.recv[1], a.c->id, l.h, c.id, (size_t) n * E * 4, l.st));
-        check(cudaEventRecord(c.ready, l.st));
+        check(cudaEventRecord(handoff.made[turn], l.st));
+        const cudaStream_t over = handoff.st;
+        check(cudaStreamWaitEvent(over, handoff.made[turn]));
+        for (size_t j = 0; j < kept; ++j)
+            check(cudaMemcpyPeerAsync(half_of(a.early[j], turn), a.c->id, half_of(l.early[j], turn), c.id, tapped, over));
+        check(cudaMemcpyPeerAsync(half_of(a.recv[1], turn), a.c->id, h, c.id, (size_t) n * E * 4, over));
+        check(cudaEventRecord(handoff.landed[turn], over));
         mark(l, kExchange);
     }
     // The first card's stage of the piece: the second card's residual through the rest of the layers, the drafter reading
     // both stages' rows.
-    void upper(int n, int64_t pos) {
+    void upper(int n, int64_t pos, int turn) {
         Lane& l = a;
         const Card& c = *l.c;
+        float* const h = half_of(l.recv[1], turn);
         const int first = (int) std::clamp<int64_t>(tap_from - pos, 0, n);
         check(cudaSetDevice(c.id));
         mark(l, -1);
-        check(cudaStreamWaitEvent(l.st, lanes[1].c->ready));
-        check(cudaMemcpyAsync(l.h, l.recv[1], (size_t) n * E * 4, cudaMemcpyDeviceToDevice, l.st));
+        check(cudaStreamWaitEvent(l.st, handoff.landed[turn]));
         mark(l, kExchange);
         if (draft && first < n) {
             size_t kept = 0;
             for (int k = 0; k + 1 < c.first; ++k)
-                if (const int slot = draft->slot_of(k); slot >= 0) tap_rows(slot, l.early[kept++], pos + first, n - first);
+                if (const int slot = draft->slot_of(k); slot >= 0) tap_rows(slot, half_of(l.early[kept++], turn), pos + first, n - first);
         }
-        check(cudaEventRecord(c.ready, l.st));
         // the rows whose MLP of the second card's last layer it left to this one
         const LayerWeights& s = c.layers[(size_t) c.first - 1];
-        float* const h = l.h + (size_t) seam_rows(n) * E;
-        residual_input(h, nullptr, nullptr, 0.f, s.ffn_norm, g.rms_eps, n - seam_rows(n), E, l.act_e, l.st, s.ffn_in.map);
-        whole_mlp(l, c.first - 1, c.seam, h, n - seam_rows(n));
-        if (draft) tap(c.first - 1, n, pos);
-        residual_input(l.h, nullptr, nullptr, 0.f, c.layers[(size_t) c.first].attn_norm, g.rms_eps, n, E, l.act_e, l.st,
+        float* const rest = h + (size_t) seam_rows(n) * E;
+        residual_input(rest, nullptr, nullptr, 0.f, s.ffn_norm, g.rms_eps, n - seam_rows(n), E, l.act_e, l.st, s.ffn_in.map);
+        whole_mlp(l, c.first - 1, c.seam, rest, n - seam_rows(n));
+        if (draft) tap(c.first - 1, h, n, pos);
+        residual_input(h, nullptr, nullptr, 0.f, c.layers[(size_t) c.first].attn_norm, g.rms_eps, n, E, l.act_e, l.st,
                        c.layers[(size_t) c.first].attn_in.map);
         mark(l, kNorm);
         for (int k = c.first; k < c.last; ++k) {
-            whole_layer(l, k, n, pos, n);
-            if (draft) tap(k, n, pos);
+            whole_layer(l, k, h, n, pos, n);
+            if (draft) tap(k, h, n, pos);
         }
     }
     // Positions [from, to) of a stage's window layers from one card's rings into the other's, by the card that `s` is of:
@@ -475,11 +491,11 @@ class Session final : public model::ModelSession {
         copies(p0);
         clock = clocks[1].on() ? &clocks[1] : nullptr;
         const auto rows = [&, piece = piece_rows(g.gguf, total)](int i) { return std::min(piece, total - i); };
-        int queued = 0, done = 0;
+        int queued = 0, done = 0, sent = 0, read = 0;   // rows, and pieces
         const auto ahead = [&] {
             const int n = rows(queued);
             if (clock) clock->record(n);
-            lower(ids + queued, n, p0 + queued);
+            lower(ids + queued, n, p0 + queued, sent++ & 1);
             queued += n;
         };
         if (!clock) ahead();
@@ -487,7 +503,7 @@ class Session final : public model::ModelSession {
             const int n = rows(done);
             const int64_t pos = p0 + done;
             if (clock) ahead();
-            upper(n, pos);
+            upper(n, pos, read++ & 1);
             if (!clock && queued < total) ahead();
             check(cudaSetDevice(a.c->id));
             check(cudaStreamSynchronize(a.st));
@@ -501,6 +517,7 @@ class Session final : public model::ModelSession {
             if (r.stop && r.stop()) break;
         }
         each([&](Lane& l) { check(cudaStreamSynchronize(l.st)); });
+        check(cudaStreamSynchronize(handoff.st));
         hand_over(p0, p0 + done);
         at = copied = p0 + done;
         hw = std::max(hw, p0 + queued);
@@ -536,7 +553,7 @@ class Session final : public model::ModelSession {
             }
             each([&](Lane& l) { attention(l, k, n); });
             each([&](Lane& l) { mlp(l, k, n); });
-            if (draft) tap(k, n, at);
+            if (draft) tap(k, a.h, n, at);
         }
         // the second card's half of the vocabulary lands in the first card's logits before the first card's stream ends,
         // or its lists in the first card's
@@ -795,6 +812,10 @@ public:
             t.lane.part = static_cast<float*>(c.alloc(attn_scratch_floats() * 4));
             check(cudaStreamCreateWithFlags(&t.lane.st, cudaStreamNonBlocking));
             for (cudaEvent_t* e : {&t.fork, &t.join}) check(cudaEventCreateWithFlags(e, cudaEventDisableTiming));
+            if (!c.index) return;
+            check(cudaStreamCreateWithFlags(&handoff.st, cudaStreamNonBlocking));
+            for (int i : {0, 1})
+                for (cudaEvent_t* e : {&handoff.made[i], &handoff.landed[i]}) check(cudaEventCreateWithFlags(e, cudaEventDisableTiming));
         });
         logits = a.logits;
         auto floats = [&](size_t count) { return static_cast<float*>(a.c->alloc(count * 4)); };
@@ -822,6 +843,12 @@ public:
             if (l.stage.copies) cudaStreamDestroy(static_cast<cudaStream_t>(l.stage.copies));
             for (cudaEvent_t e : {t.fork, t.join})
                 if (e) cudaEventDestroy(e);
+            if (l.c->index) {
+                if (handoff.st) cudaStreamSynchronize(handoff.st);
+                for (cudaEvent_t e : {handoff.made[0], handoff.made[1], handoff.landed[0], handoff.landed[1]})
+                    if (e) cudaEventDestroy(e);
+                if (handoff.st) cudaStreamDestroy(handoff.st);
+            }
             if (t.lane.st && t.lane.st != l.st) cudaStreamDestroy(t.lane.st);
         }
         for (void* p : history_ram) cudaFreeHost(p);
