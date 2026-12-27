@@ -86,6 +86,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         if ((int) (*heads)[l].num() != p.geo.heads(l)) return refuse("attention.head_count");
         if (l > 0 && (*clamp)[l].num() != kExpertClamp) return refuse("swiglu_clamp_exp");
     }
+    if (p.geo.window[kLayers - 1]) return refuse("attention.sliding_window_pattern");   // a prompt's pass leaves out what only a next layer reads
     const auto *layers = list("ple.layers", kEngramLayers), *mult = list("ple.layer_multipliers", kEngramLayers * kNgram);
     const auto *first = list("ple.head_offsets", kEngramLayers * kEngramRows), *size = list("ple.head_vocab_sizes", kEngramLayers * kEngramRows);
     const Json* pad = get("engram.pad_token_id");
@@ -93,7 +94,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     if (!pad || !pad->is_number() || pad->num() < 0 || pad->num() >= kVocab) return refuse("engram.pad_token_id");
     for (int e = 0; e < kEngramLayers; ++e) {
         const uint64_t l = (*layers)[e].u64();
-        if (l >= (uint64_t) kLayers || p.geo.engram[l] >= 0) return refuse("ple.layers");
+        if (l >= (uint64_t) kLayers || l <= (e ? (*layers)[e - 1].u64() : 0)) return refuse("ple.layers");   // in order, none at layer 0
         p.geo.engram[l] = e;
         for (int i = 0; i < kNgram; ++i) {
             const Json& m = (*mult)[e * kNgram + i];

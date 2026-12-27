@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cstring>
 #include <new>
+#include <numeric>
 
 namespace granite::models::hy_v4_flash {
 namespace {
@@ -113,7 +114,14 @@ bool EngramTable::open(const std::string& path, uint64_t rows, std::string& err)
     if (!r->ring.open(r->file, kDepth, err)) return false;
     for (uint32_t i = 0; i < kDepth; ++i) r->free.push_back(i);
     reader_ = std::move(r);
-    return true;
+    // the first rows lie over every place a read can start at: a drive with larger blocks refuses some
+    std::vector<uint32_t> first((size_t) std::min<uint64_t>(rows, kSlot / kRowBytes + 1));
+    std::iota(first.begin(), first.end(), 0u);
+    std::vector<uint16_t> got(first.size() * kEngramWidth);
+    if (read(first.data(), first.size(), got.data(), err)) return true;
+    err = path + ": the drive does not take direct reads of " + std::to_string(kBlock) + " bytes (" + err + ")";
+    reader_.reset();
+    return false;
 } catch (const std::exception& e) {
     err = e.what();
     return false;
