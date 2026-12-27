@@ -27,6 +27,7 @@ E, V, FF, QA, KV, R, D, VD, M, FX, X, T = 256, 128, 128, 256, 64, 64, 80, 256, 2
 HEADS, WINDOW = [2, 2, 4], [False, False, True]
 IH, ID, POOL, ORDER, GRAMS, ENGRAM = 2, 32, 4, 3, 2, 1
 COLS = (ORDER - 1) * GRAMS
+DRAFT_FF, RANK, BLOCK = 512, 128, 4                        # the drafter's, of one layer that reads layer 1
 TEMPLATE = "{{ messages }}"
 
 
@@ -35,7 +36,7 @@ class Fixture:
 
     def __init__(self, root: Path):
         self.rng = np.random.default_rng(11)
-        self.dir, self.gguf, self.mmproj = root / "release", root / "m-IQ2_XXS.gguf", root / "mmproj.gguf"
+        self.dir, self.gguf, self.mmproj, self.drafter = root / "release", root / "m-IQ2_XXS.gguf", root / "mmproj.gguf", root / "dfly-BF16.gguf"
         self.dir.mkdir()
         self.tokens = [chr(0x21 + i) if i < 90 else f"<t{i}>" for i in range(V)]
         self.config = {"model_type": "hy_v4_flash", "text_config": {
@@ -55,15 +56,46 @@ class Fixture:
                    A + "expert_count": X, A + "expert_feed_forward_length": FX, A + "expert_latent_length": M, A + "hyper_connection.count": 4,
                    A + "attention.indexer.head_count": IH, A + "attention.indexer.key_length": ID, A + "attention.indexer.kpool": POOL,
                    A + "ple.layers": [ENGRAM], A + "ple.ngram_size": ORDER, A + "ple.heads_per_ngram": GRAMS, A + "embedding_length_per_layer_input": T,
+                   A + "rope.freq_base": 1e4, A + "attention.layer_norm_rms_epsilon": 1e-5, A + "attention.indexer.top_k": 8,
                    A + "engram.token_map": [-1 if i % 9 == 0 else 7 * i for i in range(V)],
                    "tokenizer.ggml.model": "gpt2", "tokenizer.ggml.pre": "hy_v4", "tokenizer.ggml.tokens": self.tokens,
                    "tokenizer.ggml.token_type": [1] * V, "tokenizer.ggml.merges": ["! !"], "tokenizer.chat_template": TEMPLATE}
         self.t: dict[str, tuple[int, list[int], np.ndarray]] = {}
         self.make()
         self.write()
+        self.model, self.t = self.t, {}
+        self.make_drafter()
+        self.draft, self.t = self.t, self.model
+        self.write_drafter()
         self.mmproj.write_bytes(b"GGUF" + bytes(self.rng.integers(0, 256, 5000, np.uint8)))
         self.sums = root / "SHA256SUMS"
-        self.sums.write_text("".join(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n" for p in (self.gguf, self.mmproj)))
+        self.sums.write_text("".join(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}\n" for p in (self.gguf, self.drafter, self.mmproj)))
+
+    def make_drafter(self) -> None:
+        A = H.DRAFT + "."
+        shared = ("attention.q_lora_rank", "attention.kv_lora_rank", "attention.key_length_mla", "attention.value_length_mla", "rope.dimension_count", "embedding_length",
+                  "rope.freq_base", "attention.layer_norm_rms_epsilon")
+        self.draft_kv = {A + k: self.kv["hy_v4_flash." + k] for k in shared} | {
+            "general.architecture": H.DRAFT, "tokenizer.ggml.tokens": self.tokens, "tokenizer.ggml.mask_token_id": 9, A + "schema_version": 2, A + "mtp_fusion": "fuse012",
+            A + "rope_layout": "norm_adjacent", A + "has_confidence_head": True, A + "attention.causal": True, A + "target_index_top_k": 8, A + "target_kv_layers": [1],
+            A + "target_index_layers": [1], A + "block_count": 1, A + "attention.head_count": HEADS[1], A + "feed_forward_length": DRAFT_FF, A + "logit_correction_rank": RANK,
+            A + "block_size": BLOCK}
+        self.latents("blk.0.", HEADS[1])
+        self.half("blk.0.attn_q_b", QA, HEADS[1] * D), self.half("blk.0.attn_gate", E, HEADS[1] * VD), self.half("blk.0.attn_output", HEADS[1] * VD, E)
+        self.half("blk.0.ffn_gate", E, DRAFT_FF), self.half("blk.0.ffn_up", E, DRAFT_FF), self.half("blk.0.ffn_down", DRAFT_FF, E)
+        for n in ("blk.0.attn_norm", "blk.0.post_attention_norm", "blk.0.ffn_norm", "output_norm", "dfly_fusion_enorm", "dfly_fusion_hnorm", "dfly_fusion_gate",
+                  "dfly_fusion_gate1", "dfly_fusion_gate2", "dfly_correction_enorm", "dfly_correction_hnorm"):
+            self.f32(n + ".weight", E)
+        for n in ("dfly_fusion_eh", "dfly_correction_gate", "dfly_correction_up"):
+            self.half(n, 2 * E, E)
+        self.half("dfly_correction_down", E, RANK), self.half("dfly_correction_out", RANK, V), self.f32("dfly_correction_scale.weight", BLOCK - 1)
+        self.f32("dfly_confidence.weight", E + RANK), self.f32("dfly_confidence.bias", 1)
+
+    def latents(self, b: str, heads: int) -> None:
+        self.half(b + "attn_q_a", E, QA), self.f32(b + "attn_q_a_norm.weight", QA)
+        self.half(b + "attn_kv_a_mqa", E, KV + R), self.f32(b + "attn_kv_a_norm.weight", KV)
+        self.half(b + "attn_k_b", D - R, KV, heads), self.half(b + "attn_v_b", KV, VD, heads)
+        self.f32(b + "attn_sinks.weight", heads)
 
     def f32(self, name: str, *shape) -> None:
         self.t[name] = (H.F32, list(shape), self.rng.random(tuple(reversed(shape)), np.float32))
@@ -82,10 +114,8 @@ class Fixture:
                 self.f32(b + n + "_fn.weight", 4 * E, 8), self.f32(b + n + "_base.weight", 8), self.f32(b + n + "_scale.weight", 2)
             for n in ("attn_norm", "post_attention_norm", "ffn_norm", "post_ffw_norm"):
                 self.f32(b + n + ".weight", E)
-            self.half(b + "attn_q_a", E, QA), self.f32(b + "attn_q_a_norm.weight", QA)
-            self.half(b + "attn_kv_a_mqa", E, KV + R), self.f32(b + "attn_kv_a_norm.weight", KV)
-            self.quant(b + "attn_q_b", F.Q8_0, QA, heads * D), self.half(b + "attn_k_b", D - R, KV, heads), self.half(b + "attn_v_b", KV, VD, heads)
-            self.f32(b + "attn_sinks.weight", heads)
+            self.latents(b, heads)
+            self.quant(b + "attn_q_b", F.Q8_0, QA, heads * D)
             self.quant(b + "attn_gate", F.IQ4_XS if l else F.Q4_K, E, heads * VD), self.quant(b + "attn_output", F.Q4_K, heads * VD, E)
             if not WINDOW[l]:
                 i, c = b + "indexer.", b + "indexer_compressor_"
@@ -112,6 +142,10 @@ class Fixture:
     def write(self, change=None) -> None:
         write_gguf(self.gguf, self.kv, [(n, ty, shape, x.tobytes()) for n, (ty, shape, x) in (self.t | (change or {})).items()])
 
+    def write_drafter(self, **change) -> None:
+        kv = self.draft_kv | {H.DRAFT + "." + k: v for k, v in change.items()}
+        write_gguf(self.drafter, kv, [(n, ty, shape, x.tobytes()) for n, (ty, shape, x) in self.draft.items()])
+
     def write_config(self, c: dict) -> None:
         (self.dir / "config.json").write_text(json.dumps(c))
 
@@ -127,7 +161,7 @@ class ConvertTest(unittest.TestCase):
         cls.root = Path(cls.tmp.name)
         cls.fx = Fixture(cls.root)
         cls.out = cls.root / "m.granite"
-        cls.args = ("--sums", str(cls.fx.sums), "--mmproj", str(cls.fx.mmproj), "--name", "A name")
+        cls.args = ("--sums", str(cls.fx.sums), "--mmproj", str(cls.fx.mmproj), "--drafter", str(cls.fx.drafter), "--name", "A name")
         r = cls.fx.convert(cls.out, *cls.args)
         if r.returncode:
             raise AssertionError(r.stdout + r.stderr)
@@ -225,7 +259,66 @@ class ConvertTest(unittest.TestCase):
 
     def test_every_bit_of_the_file_has_one_place(self):
         weights = 4 * V + sum(x.nbytes for _, _, x in self.fx.t.values()) - 2 * sum(self.source(f"blk.{l}.ffn_gate_inp.weight").size for l in (1, 2))
-        self.assertEqual(sum(t["bytes"] for t in self.meta["tensors"].values()), weights)
+        self.assertEqual(sum(t["bytes"] for n, t in self.meta["tensors"].items() if not n.startswith("draft.")), weights)
+
+    def blocks(self, name: str) -> np.ndarray:
+        """A drafter's matrix as blocks of 256 columns, from a plain reading of quantize_row_q8_0_ref."""
+        x = self.fx.draft[name + ".weight"][2]
+        v = (x.astype(np.uint32) << 16).view(np.float32).reshape(-1, 32)
+        out = b""
+        for row in v:
+            d = np.float32(max(abs(float(e)) for e in row)) / np.float32(127)
+            y = [float(np.float32(e * (np.float32(1) / d))) for e in row]
+            out += np.float16(d).tobytes() + bytes((int(e + 0.5) if e >= 0 else -int(-e + 0.5)) & 255 for e in y)
+        return np.frombuffer(out, np.uint8).reshape(-1, x.shape[-1] // 32, 34)
+
+    def test_the_drafter_has_the_blocks_of_llama_cpp(self):
+        def whole(name):
+            b = self.blocks(name)
+            return b.reshape(len(b), -1, 272)
+        Q, b = H.TILES + F.Q8_0, "draft.blk.0."
+        for to, name, cols, rows in ((b + "q_b", "blk.0.attn_q_b", QA, HEADS[1] * D), (b + "attn_gate", "blk.0.attn_gate", E, HEADS[1] * VD), ("draft.fuse", "dfly_fusion_eh", 2 * E, E)):
+            np.testing.assert_array_equal(self.held(to, Q, cols, rows), self.tiles(F.Q8_0, whole(name)))
+        gate, up = whole("blk.0.ffn_gate"), whole("blk.0.ffn_up")
+        got = self.held(b + "ffn_in", Q, E, 2 * DRAFT_FF).reshape(DRAFT_FF // 16, 2, -1)
+        for i in (0, 9, DRAFT_FF // 16 - 1):
+            for k, w in enumerate((gate, up)):
+                np.testing.assert_array_equal(got[i, k], self.tiles(F.Q8_0, w[16 * i:16 * i + 16]))
+        for c in range(2):
+            np.testing.assert_array_equal(self.held(b + f"ffn_out.{c}", Q, DRAFT_FF // 2, E), self.tiles(F.Q8_0, whole("blk.0.ffn_down")[:, c:c + 1]))
+            down = np.split(self.fx.draft["dfly_correction_down.weight"][2], 2, axis=1)[c]
+            np.testing.assert_array_equal(self.held(f"draft.correct_down.{c}", H.UNITS, E // 2, RANK).view("<u2"), U.pack_bf16(np.ascontiguousarray(down)).reshape(-1))
+        gate, up = whole("dfly_correction_gate"), whole("dfly_correction_up")
+        for i, to in enumerate(("draft.correct_state", "draft.correct_token")):
+            got = self.held(to, Q, E, 2 * E).reshape(E // 16, 2, -1)
+            for t in (0, 5):
+                np.testing.assert_array_equal(got[t, 1], self.tiles(F.Q8_0, up[16 * t:16 * t + 16, i:i + 1]))
+                np.testing.assert_array_equal(got[t, 0], self.tiles(F.Q8_0, gate[16 * t:16 * t + 16, i:i + 1]))
+
+    def test_a_tile_of_the_correction_has_32_tokens(self):
+        rows = self.blocks("dfly_correction_out")          # [tokens][4 blocks of 32 columns]
+        got = self.held("draft.correct_out", H.TILES + F.Q8_0, RANK, V).reshape(V // 32, -1)
+        for t in range(V // 32):
+            two = np.concatenate([rows[32 * t:32 * t + 16], rows[32 * t + 16:32 * t + 32]], axis=1).reshape(16, 1, 272)
+            np.testing.assert_array_equal(got[t], self.tiles(F.Q8_0, two))
+
+    def test_the_drafter_settings_and_what_is_copied(self):
+        for to, name in (("draft.fuse_gate.2", "dfly_fusion_gate2.weight"), ("draft.confidence_bias", "dfly_confidence.bias"), ("draft.blk.0.sinks", "blk.0.attn_sinks.weight"),
+                         ("draft.correct_token_norm", "dfly_correction_enorm.weight")):
+            ty, shape, x = self.fx.draft[name]
+            self.assertEqual(self.held(to, ty, *shape).tobytes(), x.tobytes())
+        np.testing.assert_array_equal(self.held("draft.blk.0.kv_a", H.UNITS, E, KV + R).view("<u2"), U.pack_bf16(self.fx.draft["blk.0.attn_kv_a_mqa.weight"][2]).reshape(-1))
+        kv = self.meta["gguf_kv"]
+        self.assertEqual((kv[H.DRAFT + ".mask_token_id"], kv[H.DRAFT + ".target_kv_layers"], kv["general.architecture"]), (9, [1], "hy_v4_flash"))
+
+    def test_a_drafter_of_another_model_is_refused(self):
+        try:
+            for message, change in {"another form": {"schema_version": 1}, "attention.q_lora_rank": {"attention.q_lora_rank": 512},
+                                    "choose positions": {"target_kv_layers": [2], "target_index_layers": [2]}}.items():
+                self.fx.write_drafter(**change)
+                self.refused(message, "--drafter", str(self.fx.drafter))
+        finally:
+            self.fx.write_drafter()
 
     def test_the_settings_and_the_sources(self):
         kv, A = self.meta["gguf_kv"], "hy_v4_flash."

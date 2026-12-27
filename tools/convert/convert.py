@@ -28,6 +28,7 @@ From Tencent's Hy4.1-flash in a GGUF with a type a tensor (tools/convert/checkpo
   --checkpoint DIR   the release's config.json (model type hy_v4_flash), tokenizer.json and chat template, which the GGUF has to
                      agree with; no weights are read from it
   --gguf FILE        the model, its blocks taken as they are. The n-gram table stays a file of its own
+  --drafter FILE     the release's DFly2 drafter, the BF16 GGUF, carried in the same pack
   --mmproj FILE      the model's vision projector (GGUF), carried whole
   --sums FILE        sha256sum's list of those files, which each of them has to match
 
@@ -114,7 +115,7 @@ def main():
     ap.add_argument("--out", help="the .granite file to write")
     ap.add_argument("--name")
     ap.add_argument("--checkpoint", metavar="DIR", help="a checkpoint (inkling2_loop, muse_glimmer, nemotron_h or hy_v4_flash): a whole pack")
-    ap.add_argument("--drafter", metavar="DIR", help="a DFlash 2 drafter's checkpoint to carry in the pack (muse_glimmer)")
+    ap.add_argument("--drafter", metavar="PATH", help="a drafter to carry in the pack: a DFlash 2 checkpoint's directory (muse_glimmer) or a DFly2 BF16 GGUF (hy_v4_flash)")
     ap.add_argument("--gguf", metavar="FILE", help="a GGUF of the same model to take the weights from (muse_glimmer, hy_v4_flash), or the routed experts (nemotron_h)")
     ap.add_argument("--trunk", metavar="FILE", help="a BF16 GGUF with everything but the routed experts (nemotron_h)")
     ap.add_argument("--mmproj", metavar="FILE", help="a vision projector's GGUF to carry in the pack (hy_v4_flash)")
@@ -130,8 +131,8 @@ def main():
     if not Path(a.checkpoint).is_dir():
         ap.error(f"missing input: {a.checkpoint}")
     model_type = checkpoint_model_type(Path(a.checkpoint))
-    if a.drafter and (model_type != "muse_glimmer" or not Path(a.drafter).is_dir()):
-        ap.error("--drafter takes a drafter's directory, with a muse_glimmer checkpoint")
+    if a.drafter and not (Path(a.drafter).is_dir() if model_type == "muse_glimmer" else model_type == "hy_v4_flash" and Path(a.drafter).is_file()):
+        ap.error("--drafter takes a drafter's directory with a muse_glimmer checkpoint, its GGUF file with a hy_v4_flash one")
     if a.gguf and (model_type not in ("muse_glimmer", "nemotron_h", "hy_v4_flash") or not Path(a.gguf).is_file()):
         ap.error("--gguf takes a GGUF file, with a muse_glimmer, a nemotron_h or a hy_v4_flash checkpoint")
     if a.mmproj and (model_type != "hy_v4_flash" or not Path(a.mmproj).is_file()):
