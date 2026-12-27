@@ -87,13 +87,14 @@ struct Unit {
 };
 
 /// c = bias + a b, sixteen rows of 32 bytes against eight columns: c[0], c[1] row g by entries 2 t and 2 t + 1, c[2], c[3] row
-/// g + 8. AU, BU: the operand is uint8.
+/// g + 8. AU, BU: the operand is uint8. `bias` is kBiasBits four times; one that the compiler cannot see through stays in its
+/// registers, where a constant is written anew for every product.
 template <bool AU, bool BU>
-__device__ __forceinline__ void mma8(int (&c)[4], const uint32_t* a, uint2 b) {
+__device__ __forceinline__ void mma8(int (&c)[4], const uint32_t* a, uint2 b, const int4& bias = {kBiasBits, kBiasBits, kBiasBits, kBiasBits}) {
 #define GRANITE_NEMOTRON_MMA(A, B)                                                                                          \
-    asm("mma.sync.aligned.m16n8k32.row.col.s32." A "." B ".s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%10,%10,%10};\n"  \
+    asm("mma.sync.aligned.m16n8k32.row.col.s32." A "." B ".s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};\n"  \
         : "=r"(c[0]), "=r"(c[1]), "=r"(c[2]), "=r"(c[3])                                                                   \
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b.x), "r"(b.y), "r"(kBiasBits))
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b.x), "r"(b.y), "r"(bias.x), "r"(bias.y), "r"(bias.z), "r"(bias.w))
     if constexpr (AU && BU) GRANITE_NEMOTRON_MMA("u8", "u8");
     else if constexpr (AU) GRANITE_NEMOTRON_MMA("u8", "s8");
     else if constexpr (BU) GRANITE_NEMOTRON_MMA("s8", "u8");

@@ -2,8 +2,8 @@
 // them, not the weights' bytes: a block has 128 rows of a matrix and 64 entries, whose activations its four warps share, and a
 // warp unpacks each unit of its 32 rows once for all of them.
 //
-// The sums are the window's: where its kernel splits the columns between warps, a chain of additions ends here too, and
-// the chains are added in the same order.
+// The sums are the window's, so that a state does not depend on where a prompt was cut: where the window's kernel splits the
+// columns between warps, a chain of additions ends here too, and the chains are added in the same order.
 #include "units.cuh"
 
 #include "granite/kernels/half_bits.cuh"
@@ -17,7 +17,7 @@ namespace bk = granite::kernels;
 
 constexpr int kWarps = 4, kThreads = 32 * kWarps, kEights = kChunkPass / 8;
 constexpr int kStage = 4;          // units whose activations a block has at a time: 128 bytes of an entry
-constexpr int kStrip = 8;          // tiles that run side by side over the same rows, so that both sides of a product stay in L2
+constexpr int kReady = 2;          // units of weights on their way to a lane
 constexpr int kEmbdUnits = kEmbd / kUnit, kHiddenUnits = kFfShare / kUnit;
 
 __device__ __forceinline__ void copy16(void* shared, const void* global) {
@@ -28,9 +28,15 @@ __device__ __forceinline__ void copy4(void* shared, const void* global) {
 }
 
 /// The activations of kStage units. Those of unit j of entry e are at place j ^ (e & 3): a warp's lanes then read from every bank.
-struct Stage {
+template <bool SCALED>
+struct alignas(128) Stage {
     uint4 x[kChunkPass][2 * kStage];
-    float4 s[kStage][kChunkPass / 2];   // two entries' scales, then their sums; integers only
+    float4 s[SCALED ? kStage : 1][SCALED ? kChunkPass / 2 : 1];   // two entries' scales, then their sums; integers only
+};
+template <bool SCALED>
+struct Room {
+    Stage<SCALED> stage[2];
+    int4 bias;   // the integer products' start: read once, a lane keeps it in the four registers that every product takes
 };
 
 /// The formats: what a lane keeps of a unit, and its products with eight entries.
@@ -44,20 +50,42 @@ struct Integers {
     __device__ __forceinline__ void load(const uint8_t* p, int lane) { w.load(p, lane); }
     struct Ready {
         uint32_t o[8];
-        uint2 d, m;
+        float d[4], m[4];   // of rows g, g + 8, g + 16, g + 24
     };
     __device__ __forceinline__ Ready ready() const {
         Ready r;
         w.operands(r.o);
-        r.d = w.d, r.m = w.m;
+        const float2 a = halves(w.d.x), b = halves(w.d.y);
+        const float d[4] = {a.x, a.y, b.x, b.y};
+#pragma unroll
+        for (int i = 0; i < 4; ++i) r.d[i] = __fmul_rn(d[i], Unit<U>::scale);   // exact, as the activations' scale takes it in Sums
+        if constexpr (offset) {
+            const float2 e = halves(w.m.x), f = halves(w.m.y);
+            r.m[0] = e.x, r.m[1] = e.y, r.m[2] = f.x, r.m[3] = f.y;
+        }
         return r;
     }
-    static __device__ __forceinline__ void add(Sums& f, const Ready& r, uint2 b, const float4* s) {
+    static __device__ __forceinline__ void add(Sums& f, const Ready& r, uint2 b, const float4* at, const int4& bias) {
+        float s[2], sum[2] = {};
         if constexpr (offset) {
-            const float4 v = *s;
-            f.add<U, BU>(r.o, r.d, r.m, b, make_float2(v.x, v.y), make_float2(v.z, v.w));
+            const float4 v = *at;
+            s[0] = v.x, s[1] = v.y, sum[0] = v.z, sum[1] = v.w;
         } else {
-            f.add<U, BU>(r.o, r.d, r.m, b, *reinterpret_cast<const float2*>(s), make_float2(0.0f, 0.0f));
+            const float2 v = *reinterpret_cast<const float2*>(at);
+            s[0] = v.x, s[1] = v.y;
+        }
+        const float z[2] = {__fmul_rn(s[0], -kBias), __fmul_rn(s[1], -kBias)};
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            int c[4];
+            mma8<Unit<U>::is_unsigned, BU>(c, r.o + 4 * h, b, bias);
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const int u = 2 * h + (k >> 1), i = k & 1;
+                float& v = f.v[u][i];
+                v = __fmaf_rn(__fmaf_rn(__int_as_float(c[k]), s[i], z[i]), r.d[u], v);
+                if constexpr (offset) v = __fmaf_rn(sum[i], r.m[u], v);
+            }
         }
     }
 };
@@ -71,77 +99,142 @@ struct Bf16 {
     } w;
     __device__ __forceinline__ void load(const uint8_t* p, int lane) { w.a[0] = weights4(p + 16 * lane), w.a[1] = weights4(p + 512 + 16 * lane); }
     __device__ __forceinline__ Ready ready() const { return w; }
-    static __device__ __forceinline__ void add(Sums& f, const Ready& r, uint2 b, const float4*) { f.add(r.a, b); }
+    static __device__ __forceinline__ void add(Sums& f, const Ready& r, uint2 b, const float4*, const int4&) { f.add(r.a, b); }
 };
 
-/// f[n] = the sums of a warp's 32 rows, whose UNITS units start at `w` (null: the warp has none), by entries 8 n .. 8 n + 7 of `ne`.
-/// `row(e)`: the row of x that entry e is.
-template <class F, int UNITS, int CHAIN, class Row>
-__device__ __forceinline__ void product(Sums (&f)[kEights], Stage (&stage)[2], const uint8_t* w, const typename F::X& x, int ne, const Row& row) {
-    constexpr int kChains = UNITS / CHAIN;
-    static_assert(UNITS % CHAIN == 0);
+template <int V>
+struct Place {
+    static constexpr int value = V;
+};
+static_assert(kStage == 4);
+
+/// For each of ITEMS tiles, one after the other, f[n] = the sums of a warp's 32 rows, whose UNITS units start at weights(item) (null:
+/// the warp has none), by entries 8 n .. 8 n + 7 of `ne`; then done(item). `row(e)`: the row of x that entry e is. A chain of additions
+/// has CHAIN units. N >= ne / 8 is how many eights are computed: nothing in the loop asks which of them exist, so the compiler
+/// overlaps their products.
+template <class F, int UNITS, int CHAIN, int ITEMS, int N, class Weights, class Row, class Done>
+__device__ __forceinline__ void product(Sums (&f)[kEights], Room<F::scaled>& room, const Weights& weights, const typename F::X& x, int ne, const Row& row, const Done& done) {
+    constexpr int kCopies = (16 * kStage * N + kThreads - 1) / kThreads, kScales = (8 * kStage * N + kThreads - 1) / kThreads;
+    constexpr bool kChains = CHAIN < UNITS;
+    static_assert(UNITS % CHAIN == 0 && kThreads % (8 * kStage) == 0 && kStage % kReady == 0 && (ITEMS == 1 || UNITS >= 2 * kReady));
     const int tid = threadIdx.x, lane = tid & 31, g = lane >> 2, t = lane & 3;
-    const auto fetch = [&](int k) {   // units k .. k + kStage - 1, on their way
-        Stage& to = stage[k / kStage & 1];
-#pragma unroll 1
-        for (int i = tid; i < 2 * kStage * ne; i += kThreads) {
-            const int e = i / (2 * kStage), j = i % (2 * kStage);
-            if (2 * k + j < 2 * UNITS) copy16(&to.x[e][j ^ (e & 3) << 1], F::row(x, row(e), UNITS) + 32 * k + 16 * j);
+    // a thread copies the same place of a stage for entries kThreads / (2 kStage) apart, and one scale of kThreads / kStage apart
+    const int xe = tid / (2 * kStage), xj = tid % (2 * kStage), se = tid / kStage, sj = tid % kStage;
+    const uint8_t* const rows = F::row(x, 0, UNITS);
+    uint32_t from[kCopies], scale[kScales];   // offsets
+#pragma unroll
+    for (int i = 0; i < kCopies; ++i) {
+        const int e = xe + i * (kThreads / (2 * kStage));
+        from[i] = (uint32_t) (F::row(x, row(e < ne ? e : 0), UNITS) - rows) + 16 * xj;
+    }
+    if constexpr (F::scaled) {
+#pragma unroll
+        for (int i = 0; i < kScales; ++i) {
+            const int e = se + i * (kThreads / kStage);
+            scale[i] = (uint32_t) row(e < ne ? e : 0) * UNITS + sj;
         }
-        if constexpr (F::scaled) {   // the braces matter: without them nvcc drops the statement after the pragma's loop too
-#pragma unroll 1
-            for (int i = tid; i < kStage * ne; i += kThreads) {
-                const int e = i / kStage, j = i % kStage;
-                if (k + j >= UNITS) continue;
-                float* const s = reinterpret_cast<float*>(&to.s[j][e >> 1]) + (e & 1);
-                const size_t at = (size_t) row(e) * UNITS + k + j;
-                copy4(s, x.s + at);
-                if constexpr (F::offset) copy4(s + 2, x.sum + at);
+    }
+    constexpr int kStages = (UNITS + kStage - 1) / kStage;
+    const auto fetch = [&](int s) {   // the units of stage s, on their way
+        auto& to = room.stage[s & 1];
+        const int k = s % kStages * kStage;
+        if (UNITS % kStage == 0 || k + xj / 2 < UNITS) {
+#pragma unroll
+            for (int i = 0; i < kCopies; ++i)
+                if (xe + i * (kThreads / (2 * kStage)) < 8 * N) copy16(&to.x[xe + i * (kThreads / (2 * kStage))][xj ^ (xe & 3) << 1], rows + (from[i] + 32 * k));
+        }
+        if constexpr (F::scaled) {
+            if (UNITS % kStage == 0 || k + sj < UNITS) {
+                float* const s = reinterpret_cast<float*>(&to.s[sj][se >> 1]) + (se & 1);
+#pragma unroll
+                for (int i = 0; i < kScales; ++i) {
+                    if (se + i * (kThreads / kStage) >= 8 * N) continue;
+                    copy4(s + i * (kThreads / kStage) * 2, x.s + (scale[i] + k));
+                    if constexpr (F::offset) copy4(s + i * (kThreads / kStage) * 2 + 2, x.sum + (scale[i] + k));
+                }
             }
         }
         asm volatile("cp.async.commit_group;" ::: "memory");
     };
-    F ahead[2];
-    if (w) ahead[0].load(w, lane), ahead[1].load(w + F::bytes, lane);
+    const uint8_t* w = weights(0);
+    F ahead[kReady];
+    if (w)
+#pragma unroll
+        for (int i = 0; i < kReady; ++i) ahead[i].load(w + i * F::bytes, lane);
     fetch(0);
-    Sums total[kChains > 1 ? kEights : 1];
+    int4 bias = {};
+    if constexpr (F::scaled) {
+        if (tid == 0) room.bias = make_int4(kBiasBits, kBiasBits, kBiasBits, kBiasBits);
+        __syncthreads();
+        bias = room.bias;
+    }
 #pragma unroll
     for (int n = 0; n < kEights; ++n) f[n] = Sums{};
+    Sums total[kChains ? N : 1];
 #pragma unroll 1
-    for (int k0 = 0; k0 < UNITS; k0 += kStage) {
-        asm volatile("cp.async.wait_group 0;" ::: "memory");
-        __syncthreads();   // the units are there, and nobody reads those before them any more
-        if (k0 + kStage < UNITS) fetch(k0 + kStage);
-        if (!w) continue;
-        const Stage& at = stage[k0 / kStage & 1];
+    for (int item = 0; item < ITEMS; ++item) {
+        const uint8_t* const next = item + 1 < ITEMS ? weights(item + 1) : nullptr;
+#pragma unroll 1
+        for (int k0 = 0; k0 < UNITS; k0 += kStage) {
+            const int s = item * kStages + k0 / kStage;
+            asm volatile("cp.async.wait_group 0;" ::: "memory");
+            __syncthreads();   // the units are there, and nobody reads those before them any more
+            if (s + 1 < ITEMS * kStages) fetch(s + 1);
+            if (!w) continue;
+            const auto& at = room.stage[s & 1];
+            const auto units = [&](auto place) {   // the stage's; a chain ends with unit `place` of it, or none does
+                constexpr int kEnd = decltype(place)::value;
 #pragma unroll
-        for (int j = 0; j < kStage; ++j) {
-            const int k = k0 + j;
-            if (k >= UNITS) break;
-            F& now = ahead[j & 1];
-            const typename F::Ready ready = now.ready();
-            if (k + 2 < UNITS) now.load(w + (size_t) (k + 2) * F::bytes, lane);
+                for (int j = 0; j < kStage; ++j) {
+                    const int k = k0 + j;
+                    if (UNITS % kStage != 0 && j == UNITS % kStage && k0 + kStage > UNITS) break;
+                    F& now = ahead[j % kReady];
+                    const typename F::Ready ready = now.ready();
+                    if (k + kReady < UNITS) now.load(w + (size_t) (k + kReady) * F::bytes, lane);
+                    else if (next) now.load(next + j % kReady * F::bytes, lane);
+                    const uint2* const b = reinterpret_cast<const uint2*>(&at.x[g][(j ^ (g & 3)) << 1]) + t;
+                    const float4* const scales = &at.s[j][t];
 #pragma unroll
-            for (int n = 0; n < kEights; ++n) {
-                if (8 * n >= ne) break;
-                const uint2 b = reinterpret_cast<const uint2*>(&at.x[8 * n + g][(j ^ (g & 3)) << 1])[t];
-                F::add(f[n], ready, b, &at.s[j][4 * n + t]);
-            }
-            if constexpr (kChains > 1) {
-                if ((k + 1) % CHAIN == 0)
+                    for (int n = 0; n < N; ++n) F::add(f[n], ready, b[n * 8 * 4 * kStage], scales + 4 * n, bias);
+                    if (j != kEnd) continue;
 #pragma unroll
-                    for (int n = 0; n < kEights; ++n)
+                    for (int n = 0; n < N; ++n)
 #pragma unroll
-                        for (int r = 0; r < 4; ++r)
-#pragma unroll
-                            for (int i = 0; i < 2; ++i) {
-                                float &sum = total[n].v[r][i], &v = f[n].v[r][i];
-                                sum = k + 1 == CHAIN ? v : __fadd_rn(sum, v);
-                                v = k + 1 == UNITS ? sum : 0.0f;
-                            }
+                        for (int i = 0; i < 8; ++i) {
+                            float &sum = total[kChains ? n : 0].v[i >> 1][i & 1], &v = f[n].v[i >> 1][i & 1];
+                            sum = __fadd_rn(sum, v), v = 0.0f;
+                        }
+                }
+            };
+            if constexpr (!kChains) {
+                units(Place<kStage>{});
+            } else {
+                const int end = CHAIN - 1 - k0 % CHAIN;
+                if (end >= kStage) units(Place<kStage>{});
+                else if (CHAIN % kStage == 0 || end == 3) units(Place<3>{});
+                else if (end == 0) units(Place<0>{});
+                else if (end == 1) units(Place<1>{});
+                else units(Place<2>{});
             }
         }
+        if constexpr (kChains)
+#pragma unroll
+            for (int n = 0; n < N; ++n) f[n] = total[n];
+        if (w) done(item);
+        w = next;
+        if (item + 1 < ITEMS)
+#pragma unroll
+            for (int n = 0; n < N; ++n) f[n] = Sums{};
     }
+}
+/// The product with as few eights as `ne` needs, of the counts that have a loop of their own.
+template <class F, int UNITS, int CHAIN, int ITEMS, class Weights, class Row, class Done>
+__device__ __forceinline__ void product_of(Sums (&f)[kEights], Room<F::scaled>& room, const Weights& w, const typename F::X& x, int ne, const Row& row, const Done& done) {
+    constexpr int P = kChunkPass;
+    if (ne <= P / 4) product<F, UNITS, CHAIN, ITEMS, P / 32>(f, room, w, x, ne, row, done);
+    else if (ne <= P / 2) product<F, UNITS, CHAIN, ITEMS, P / 16>(f, room, w, x, ne, row, done);
+    else if (ne <= P / 4 * 3) product<F, UNITS, CHAIN, ITEMS, P / 32 * 3>(f, room, w, x, ne, row, done);
+    else product<F, UNITS, CHAIN, ITEMS, P / 8>(f, room, w, x, ne, row, done);
 }
 
 /// put(entry, row of the tile, value) for each of a lane's values.
@@ -178,16 +271,20 @@ struct ToHeads {
     }
 };
 
+/// The blocks of tiles that run side by side over the same rows, so that both sides of the product stay in L2.
+template <class F>
+constexpr int kStrip = F::scaled ? 8 : 4;
+
 template <class F, int UNITS, int CHAIN, class To>
 __global__ void __launch_bounds__(kThreads) dense_kernel(const uint8_t* __restrict__ w, const typename F::X x, int tiles, int T, const To to) {
-    __shared__ __align__(16) Stage stage[2];
+    __shared__ Room<F::scaled> room;
     // blocks go over the rows' passes within a strip of tiles
     const int warp = threadIdx.x >> 5, blocks = (tiles + kWarps - 1) / kWarps, passes = (T + kChunkPass - 1) / kChunkPass;
-    const int strip = blockIdx.x / (kStrip * passes), in = blockIdx.x - strip * kStrip * passes, wide = min(kStrip, blocks - strip * kStrip);
-    const int first = in / wide * kChunkPass, tile = (strip * kStrip + in % wide) * kWarps + warp, ne = min(T - first, kChunkPass);
+    const int strip = blockIdx.x / (kStrip<F> * passes), in = blockIdx.x - strip * kStrip<F> * passes, wide = min(kStrip<F>, blocks - strip * kStrip<F>);
+    const int first = in / wide * kChunkPass, tile = (strip * kStrip<F> + in % wide) * kWarps + warp, ne = min(T - first, kChunkPass);
     Sums f[kEights];
-    product<F, UNITS, CHAIN>(f, stage, tile < tiles ? w + (size_t) tile * UNITS * F::bytes : nullptr, x, ne, [&](int e) { return first + e; });
-    if (tile < tiles) each(f, ne, [&](int e, int r, float v) { to(first + e, tile * kUnit + r, v); });
+    product_of<F, UNITS, CHAIN, 1>(f, room, [&](int) { return tile < tiles ? w + (size_t) tile * UNITS * F::bytes : nullptr; }, x, ne, [&](int e) { return first + e; },
+                            [&](int) { each(f, ne, [&](int e, int r, float v) { to(first + e, tile * kUnit + r, v); }); });
 }
 
 template <class F, int UNITS, int CHAIN, class To>
@@ -211,10 +308,10 @@ __device__ __forceinline__ Group group_of(const ExpertPlan& plan, int items) {
     return {plan.expert[group], at, plan.start[group + 1] - at};
 }
 
-constexpr int kUpItems = (kHiddenUnits + kWarps - 1) / kWarps, kDownItems = kEmbdUnits / kWarps;
+constexpr int kUpItems = (kHiddenUnits + kWarps - 1) / kWarps, kDownTiles = 3, kDownItems = kEmbdUnits / kWarps / kDownTiles;   // a block has kDownTiles times four tiles of `down`
 
 __global__ void __launch_bounds__(kThreads) up_prompt_kernel(const ExpertWeights W, const ExpertPlan plan, const Act8 x, const Act8 h) {
-    __shared__ __align__(16) Stage stage[2];
+    __shared__ Room<true> room;
     __shared__ int32_t rows[kChunkPass];
     const int tid = threadIdx.x, lane = tid & 31, tile = blockIdx.x % kUpItems * kWarps + (tid >> 5);
     const Group G = group_of(plan, kUpItems);
@@ -223,9 +320,10 @@ __global__ void __launch_bounds__(kThreads) up_prompt_kernel(const ExpertWeights
     __syncthreads();
     const auto row = [&](int e) { return rows[e]; };
     Sums f[kEights];
-    const auto of = [&](const uint8_t* w, int e, int bytes) { return tile < kHiddenUnits ? w + ((size_t) e * kHiddenUnits + tile) * kEmbdUnits * bytes : nullptr; };
-    if (G.expert < kExperts) product<Integers<Units::Q5_0, false>, kEmbdUnits, kEmbdUnits / 4>(f, stage, of(W.up, G.expert, Unit<Units::Q5_0>::bytes), x, G.n, row);
-    else product<Integers<Units::Q8_0, false>, kEmbdUnits, kEmbdUnits / 4>(f, stage, of(W.shared_up, G.expert - kExperts, Unit<Units::Q8_0>::bytes), x, G.n, row);
+    const auto of = [&](const uint8_t* w, int e, int bytes) { return [=](int) { return tile < kHiddenUnits ? w + ((size_t) e * kHiddenUnits + tile) * kEmbdUnits * bytes : nullptr; }; };
+    const auto leave = [](int) {};
+    if (G.expert < kExperts) product_of<Integers<Units::Q5_0, false>, kEmbdUnits, kEmbdUnits / 4, 1>(f, room, of(W.up, G.expert, Unit<Units::Q5_0>::bytes), x, G.n, row, leave);
+    else product_of<Integers<Units::Q8_0, false>, kEmbdUnits, kEmbdUnits / 4, 1>(f, room, of(W.shared_up, G.expert - kExperts, Unit<Units::Q8_0>::bytes), x, G.n, row, leave);
     if (tile >= kHiddenUnits) return;
     // an entry's 32 values are in the eight lanes of a column: their squares under one scale
     const int g = lane >> 2, t = lane & 3;
@@ -261,21 +359,30 @@ __global__ void __launch_bounds__(kThreads) up_prompt_kernel(const ExpertWeights
 
 template <Units DOWN>
 __global__ void __launch_bounds__(kThreads) down_prompt_kernel(const ExpertWeights W, const ExpertPlan plan, const Act8 h, uint16_t* __restrict__ out) {
-    __shared__ __align__(16) Stage stage[2];
-    const int tile = blockIdx.x % kDownItems * kWarps + (threadIdx.x >> 5);
+    __shared__ Room<true> room;
+    __shared__ struct {
+        uint32_t at[kChunkPass];   // the part of `out` that an entry writes
+        float weight[kChunkPass];
+    } to;
+    static_assert(kEmbdUnits % (kWarps * kDownTiles) == 0);
+    const int tid = threadIdx.x, first = blockIdx.x % kDownItems * kDownTiles * kWarps + (tid >> 5);
     const Group G = group_of(plan, kDownItems);
     if (G.n == 0) return;
+    if (tid < G.n) to.at[tid] = plan.row[G.at + tid] * kSlots + plan.slot[G.at + tid], to.weight[tid] = plan.weight[G.at + tid];
     const auto row = [&](int e) { return G.at + e; };
     Sums f[kEights];
-    if (G.expert < kExperts)
-        product<Integers<DOWN, true>, kHiddenUnits, kHiddenUnits>(f, stage, W.down + ((size_t) G.expert * kEmbdUnits + tile) * kHiddenUnits * Unit<DOWN>::bytes, h, G.n, row);
-    else
-        product<Integers<Units::Q8_0, true>, kHiddenUnits, kHiddenUnits>(
-            f, stage, W.shared_down + ((size_t) tile * 2 + (G.expert - kExperts)) * kHiddenUnits * Unit<Units::Q8_0>::bytes, h, G.n, row);
-    each(f, G.n, [&](int e, int r, float v) {
-        const int at = G.at + e;
-        out[((size_t) plan.row[at] * kSlots + plan.slot[at]) * kEmbd + tile * kUnit + r] = (uint16_t) bk::half_bits(__fmul_rn(v, plan.weight[at]));
-    });
+    const auto done = [&](int item) {
+        each(f, G.n, [&](int e, int r, float v) {
+            out[(size_t) to.at[e] * kEmbd + (first + item * kWarps) * kUnit + r] = (uint16_t) bk::half_bits(__fmul_rn(v, to.weight[e]));
+        });
+    };
+    if (G.expert < kExperts) {
+        const uint8_t* const w = W.down + ((size_t) G.expert * kEmbdUnits + first) * kHiddenUnits * Unit<DOWN>::bytes;
+        product_of<Integers<DOWN, true>, kHiddenUnits, kHiddenUnits, kDownTiles>(f, room, [&](int i) { return w + i * kWarps * kHiddenUnits * Unit<DOWN>::bytes; }, h, G.n, row, done);
+    } else {   // a tile of the shared one has both halves' columns
+        const uint8_t* const w = W.shared_down + ((size_t) first * 2 + (G.expert - kExperts)) * kHiddenUnits * Unit<Units::Q8_0>::bytes;
+        product_of<Integers<Units::Q8_0, true>, kHiddenUnits, kHiddenUnits, kDownTiles>(f, room, [&](int i) { return w + 2 * i * kWarps * kHiddenUnits * Unit<Units::Q8_0>::bytes; }, h, G.n, row, done);
+    }
 }
 
 }  // namespace
