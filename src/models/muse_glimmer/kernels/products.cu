@@ -262,6 +262,163 @@ __global__ void __launch_bounds__(32 * kChunkTiles) fq4_chunk_kernel(const uint4
     }
 }
 
+constexpr int kPieceWarps = 8;    // warps of a block of a long chunk's product, four over the rows by two over the tokens
+constexpr int kPieceSide = 8;     // token tiles of a warp, and the most row tiles of a pass
+constexpr int kStep = 4 * 32;     // operands of a tile's group: [step][lane]
+// A block's shared memory, in operands of 16 bytes: the tokens' operands [2][kPieceActs] of the group in hand and of the
+// one after it, the weights [2][kPieceWeights] of the pass in hand and of the one after it, and beside them the tokens'
+// sums [2][32] and the rows' scales [2][32].
+constexpr int kPieceActs = 2 * kPieceSide * kStep, kPieceWeights = kPieceSide * kStep;
+constexpr int kAtWeights = 2 * kPieceActs, kAtSums = kAtWeights + 2 * kPieceWeights, kAtScales = kAtSums + 2 * 32;
+constexpr int kPieceSmem = (kAtScales + 2 * 32) * 16;
+
+// The product of a chunk of whole 128s of tokens. A block takes 4 ROWS row tiles for 128 of them. A warp has ROWS of the
+// row tiles and eight token tiles, whose sums fill its registers, and goes through a group in passes of two row tiles: a
+// token's operand read from shared memory feeds four tensor core products, a weight's sixteen. All a pass reads was
+// asked for a pass before, so the block waits for no memory in the middle of one. Block i takes the token column i % ny
+// of row block i / ny: the blocks that run together read the same weights, once from the card's memory. A row's sums are
+// fq4_rows_kernel's, in its order.
+//
+// Against fq4_chunk_kernel this shape reads a weight from the cache once for twice the tokens, which the power limit
+// pays back. A block fills a processor, so ROWS is what divides a product among them (piece_rows_of).
+//
+// With four rows a warp the registers are all in use. The addresses are worked out where they are used: kept across the
+// loop they push sums into local memory, which costs the product more than the arithmetic does.
+template <int ROWS>
+__global__ void __launch_bounds__(32 * kPieceWarps) fq4_piece_kernel(const uint4* __restrict__ wfrag,
+                                                                      const uint2* __restrict__ sfrag,
+                                                                      const uint4* __restrict__ afrag,
+                                                                      const float2* __restrict__ asum,
+                                                                      const float* __restrict__ sa, float* __restrict__ y,
+                                                                      int64_t ld, int K, int64_t T, int tiles, int ny) {
+    constexpr int kPasses = (ROWS + 1) / 2;
+    extern __shared__ __align__(16) uint4 sm[];
+    const int lane = threadIdx.x & 31, gid = lane >> 2, tg = lane & 3, warp = threadIdx.x >> 5;
+    const int wr = warp & 3, wt = warp >> 2;   // the warp's place over the rows and over the tokens
+    const int G = K / kWGroup, KS = K / 64;
+    const int rt0 = (int) (blockIdx.x / ny) * 4 * ROWS, tile0 = (int) (blockIdx.x % ny) * 2 * kPieceSide;
+    // A thread copies its lane of step (warp & 3) of the tiles (warp >> 2) + 2 i. The pointers walk a group at a time.
+    const uint32_t base = (uint32_t) __cvta_generic_to_shared(sm) + lane * 16;
+    const size_t two = (size_t) 2 * KS * 32 * 16;
+    const char* pa = reinterpret_cast<const char*>(afrag + ((size_t) (tile0 + (warp >> 2)) * KS + (warp & 3)) * 32 + lane);
+    const char* pw = reinterpret_cast<const char*>(wfrag + ((size_t) (rt0 + (warp >> 2)) * KS + (warp & 3)) * 32 + lane);
+    const char* ps = reinterpret_cast<const char*>(asum + (size_t) (tile0 + (lane >> 1)) * G * 4) + (lane & 1) * 16;
+    const char* po = reinterpret_cast<const char*>(sfrag + (size_t) (rt0 + (lane >> 2)) * G * 8) + (lane & 3) * 16;
+    const auto bring = [&](int at, const char* from) {
+        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(base + (uint32_t) (at * 16)), "l"(from) : "memory");
+    };
+    const auto bring_tokens = [&](int buf) {
+#pragma unroll
+        for (int i = 0; i < kPieceSide; ++i)
+            bring(buf * kPieceActs + (((warp >> 2) + 2 * i) * 4 + (warp & 3)) * 32, pa + i * two);
+        if (warp == 0) bring(kAtSums + buf * 32, ps);
+        pa += kStep * 16;
+        ps += 4 * sizeof(float2);
+    };
+    const auto rows_of = [](int pass) { return ROWS - 2 * pass < 2 ? 1 : 2; };   // a warp's row tiles of a pass
+    const auto held = [&](int tile) { return ROWS == 4 || rt0 + tile < tiles; };   // blocks of 16 row tiles are whole
+    const auto bring_weights = [&](int pass, int buf) {
+#pragma unroll
+        for (int i = 0; i < 2 * rows_of(pass); ++i)
+            if (held(8 * pass + (warp >> 2) + 2 * i))
+                bring(kAtWeights + buf * kPieceWeights + (((warp >> 2) + 2 * i) * 4 + (warp & 3)) * 32, pw + (4 * pass + i) * two);
+        if (warp == 1 && lane < 16 * rows_of(pass) && held(8 * pass + (lane >> 2)))
+            bring(kAtScales + buf * 32, po + (size_t) pass * 8 * G * 8 * sizeof(uint2));
+        if (pass + 1 == kPasses) {
+            pw += kStep * 16;
+            po += 8 * sizeof(uint2);
+        }
+    };
+    float f[ROWS][kPieceSide][4];
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r)
+#pragma unroll
+        for (int t = 0; t < kPieceSide; ++t) f[r][t][0] = f[r][t][1] = f[r][t][2] = f[r][t][3] = 0.0f;
+    bring_tokens(0);
+    bring_weights(0, 0);
+    asm volatile("cp.async.commit_group;" ::: "memory");
+    for (int g = 0; g < G; ++g) {
+        const uint4* const ap = sm + (g & 1) * kPieceActs + wt * kPieceSide * kStep + lane;
+        const float2* const sums = reinterpret_cast<const float2*>(sm + kAtSums + (g & 1) * 32) + wt * kPieceSide * 4 + tg;
+#pragma unroll
+        for (int pass = 0; pass < kPasses; ++pass) {
+            const int buf = kPasses == 2 ? pass : g & 1, n = rows_of(pass);
+            asm volatile("cp.async.wait_group 0;" ::: "memory");
+            __syncthreads();   // this pass's reads have landed, and no warp still reads what the copies below overwrite
+            if (pass + 1 < kPasses) {
+                bring_weights(pass + 1, buf ^ 1);
+            } else if (g + 1 < G) {
+                bring_tokens((g + 1) & 1);
+                bring_weights(0, buf ^ 1);
+            }
+            asm volatile("cp.async.commit_group;" ::: "memory");
+            const uint4* const wp = sm + kAtWeights + buf * kPieceWeights + n * wr * kStep + lane;
+            const uint2* const scales = reinterpret_cast<const uint2*>(sm + kAtScales + buf * 32) + n * wr * 8 + gid;
+            uint2 so[2];
+            uint4 w[2][4];
+#pragma unroll
+            for (int r = 0; r < n; ++r) so[r] = scales[r * 8];
+#pragma unroll
+            for (int r = 0; r < n; ++r)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) w[r][j] = wp[(r * 4 + j) * 32];
+#pragma unroll
+            for (int t = 0; t < kPieceSide; ++t) {
+                int ch[2][4] = {}, cl[2][4] = {};
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const uint4 a = ap[(t * 4 + j) * 32];
+#pragma unroll
+                    for (int r = 0; r < n; ++r) {
+                        mma_u4s4(ch[r], w[r][j], a.x, a.y);
+                        mma_u4u4(cl[r], w[r][j], a.z, a.w);
+                    }
+                }
+                const float2 sum = sums[t * 4];
+#pragma unroll
+                for (int r = 0; r < n; ++r) {
+                    const float s0 = h2f(so[r].x & 0xffffu), o0 = h2f(so[r].x >> 16);
+                    const float s1 = h2f(so[r].y & 0xffffu), o1 = h2f(so[r].y >> 16);
+                    float (&d)[4] = f[2 * pass + r][t];
+                    d[0] = __fmaf_rn(s0, __fmaf_rn(o0, sum.x, (float) (16 * ch[r][0] + cl[r][0])), d[0]);
+                    d[1] = __fmaf_rn(s0, __fmaf_rn(o0, sum.y, (float) (16 * ch[r][1] + cl[r][1])), d[1]);
+                    d[2] = __fmaf_rn(s1, __fmaf_rn(o1, sum.x, (float) (16 * ch[r][2] + cl[r][2])), d[2]);
+                    d[3] = __fmaf_rn(s1, __fmaf_rn(o1, sum.y, (float) (16 * ch[r][3] + cl[r][3])), d[3]);
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < kPieceSide; ++t)
+#pragma unroll
+        for (int e = 0; e < 2; ++e) {
+            const int64_t tok = (tile0 + wt * kPieceSide + t) * 8 + 2 * tg + e;
+            if (tok >= T) continue;
+            const float a = sa[tok];
+#pragma unroll
+            for (int r = 0; r < ROWS; ++r) {
+                const int pass = r >> 1, tile = 8 * pass + rows_of(pass) * wr + (r & 1);
+                if (!held(tile)) continue;
+                float* const to = y + (size_t) tok * ld + (rt0 + tile) * 16 + gid;
+                to[0] = f[r][t][e] * a;
+                to[8] = f[r][t][2 + e] * a;
+            }
+        }
+}
+
+// The row tiles a warp takes: a block's time goes by them, and the blocks run a card's processors at a time. Four only
+// where every block is whole.
+int piece_rows_of(int tiles, int ny) {
+    int device = 0, processors = 0;
+    cudaGetDevice(&device);
+    cudaDeviceGetAttribute(&processors, cudaDevAttrMultiProcessorCount, device);
+    const auto time = [&](int rows) {
+        const int blocks = (tiles + 4 * rows - 1) / (4 * rows) * ny;
+        return (blocks + processors - 1) / std::max(processors, 1) * rows;
+    };
+    return tiles % 16 == 0 && time(4) <= std::min(time(3), time(2)) ? 4 : time(3) <= time(2) ? 3 : 2;
+}
+
 constexpr int kBfSlices = 16;  // warps a block of bf16_rows: each takes a slice of K
 
 __device__ __forceinline__ void mma_bf16(float (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
@@ -387,6 +544,21 @@ void fq4_rows(const Fq4& w, const Act& a, int64_t T, float* y, int64_t ld, void*
     const int64_t stride = ld > 0 ? ld : w.rows;
     const auto run = [&](auto kernel) { kernel<<<grid, 32, 0, st>>>(wf, sf, af, lf, as, a.scale, y, stride, (int) w.K, T, mult, cap,
                                                                                 static_cast<uint2*>(peer)); };
+    if (pad % 128 == 0 && !lf && cap <= 0.0f) {
+        const int tiles = (int) (w.rows / 16), ny = (int) (pad / 128);
+        const auto piece = [&](auto kernel, int rows) {
+            cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kPieceSmem);
+            kernel<<<(unsigned) ((tiles + 4 * rows - 1) / (4 * rows) * ny), 32 * kPieceWarps, kPieceSmem, st>>>(
+                wf, sf, af, as, a.scale, y, stride, (int) w.K, T, tiles, ny);
+        };
+        switch (piece_rows_of(tiles, ny)) {
+            case 2: piece(fq4_piece_kernel<2>, 2); break;
+            case 3: piece(fq4_piece_kernel<3>, 3); break;
+            default: piece(fq4_piece_kernel<4>, 4); break;
+        }
+        check("fq4_rows");
+        return;
+    }
     if (nt == 8 && !lf && cap <= 0.0f) {
         const int64_t tiles = w.rows / 16, nx = (tiles + kChunkTiles - 1) / kChunkTiles, ny = pad / 64;
         const int sx = (int) ((nx + kChunkRows - 1) / kChunkRows), sy = (int) ((ny + kChunkTokens - 1) / kChunkTokens);

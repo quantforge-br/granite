@@ -225,6 +225,41 @@ size_t sent_at(int64_t t, int64_t r, int64_t T) {
 }
 
 // ---- 1. the int8 rounding and the products ---------------------------------------------------------------------------
+// A long chunk's rows are those of its tokens in short calls, bit for bit: the wide blocks against the tiles beside them, at
+// row counts that make a warp take two, three and four row tiles, whole blocks and not.
+void test_long_chunks() {
+    const int64_t K = 512;
+    for (const int64_t rows : {48, 4352, 6656, 19968, 20000}) {
+        const Weights w = random_weights(rows, K, 11);
+        Fq4 m;
+        m.w = dev(frag_codes(w));
+        m.s = dev(frag_scales(w));
+        m.rows = rows;
+        m.K = K;
+        for (const int64_t T : {100, 256, 330, 384}) {
+            const int64_t ld = rows + 16;
+            float* d_x = dev(rnd((size_t) (T * K), -3, 3, 40 + (unsigned) T));
+            DevAct act(T, K);
+            quant(d_x, T, K, act.a);
+            float* d_y = zeros<float>((size_t) (T * ld));
+            fq4_rows(m, act.a, T, d_y, ld, nullptr);
+            const auto y = host(d_y, (size_t) (T * ld));
+            bool same = true;
+            for (int64_t at = 0; at < T; at += 64) {
+                const int64_t n = std::min<int64_t>(64, T - at);
+                DevAct part(n, K);
+                quant(d_x + at * K, n, K, part.a);
+                float* d_p = zeros<float>((size_t) (n * ld));
+                fq4_rows(m, part.a, n, d_p, ld, nullptr);
+                const auto p = host(d_p, (size_t) (n * ld));
+                same = same && std::equal(p.begin(), p.end(), y.begin() + at * ld);
+            }
+            expect(same, "fq4_rows: a long chunk's rows are those of its tokens in short calls, bitwise");
+            cudaFree(d_x), cudaFree(d_y);
+        }
+    }
+}
+
 void test_products() {
     const int64_t rows = 48, K = 512, ld = rows + 5;
     const Weights w = random_weights(rows, K, 7);
@@ -234,7 +269,7 @@ void test_products() {
     m.s = dev(sf);
     m.rows = rows;
     m.K = K;
-    for (const int64_t T : {1, 5, 8, 13, 16, 24, 32, 70}) {
+    for (const int64_t T : {1, 5, 8, 13, 16, 24, 32, 70, 128, 180, 330}) {
         std::vector<float> x = rnd((size_t) (T * K), -3, 3, 20 + (unsigned) T);
         float* d_x = dev(x);
         DevAct act(T, K);
@@ -1266,6 +1301,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         test_products();
+        test_long_chunks();
         test_bf16_rows();
         test_wide();
         test_residual();

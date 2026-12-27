@@ -58,8 +58,10 @@ struct Act {
     float* scale = nullptr;
     uint32_t* low = nullptr;
 };
-/// The tokens a call of T tokens is padded to: the products take 8, 16, 32 or blocks of 64.
-inline int64_t act_tokens(int64_t T) { return T <= 8 ? 8 : T <= 16 ? 16 : T <= 32 ? 32 : (T + 63) / 64 * 64; }
+/// The tokens a call of T tokens is padded to: the products take 8, 16, 32, 64, 128, 192 or blocks of 128.
+inline int64_t act_tokens(int64_t T) {
+    return T <= 8 ? 8 : T <= 16 ? 16 : T <= 32 ? 32 : T <= 192 ? (T + 63) / 64 * 64 : (T + 127) / 128 * 128;
+}
 inline size_t act_frag_bytes(int64_t T, int64_t K) { return (size_t) act_tokens(T) * (size_t) K; }
 inline size_t act_sum_bytes(int64_t T, int64_t K) { return (size_t) act_tokens(T) * (size_t) (K / kWGroup) * 4; }
 
