@@ -1,13 +1,15 @@
 set(_hy src/models/hy_v4_flash)
-add_library(hy_v4_flash_kernels STATIC ${_hy}/kernels/experts.cu ${_hy}/kernels/products.cu ${_hy}/kernels/sparse.cu ${_hy}/kernels/streams.cu
-  ${_hy}/kernels/window.cu)
+add_library(hy_v4_flash_kernels STATIC ${_hy}/kernels/experts.cu ${_hy}/kernels/products.cu ${_hy}/kernels/prompt_experts.cu
+  ${_hy}/kernels/prompts.cu ${_hy}/kernels/sparse.cu ${_hy}/kernels/streams.cu ${_hy}/kernels/window.cu)
 target_include_directories(hy_v4_flash_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(hy_v4_flash_kernels PUBLIC ${_gpu_runtime_target})
 if(BUILD_TESTING)
-  add_executable(hy_v4_flash_kernels_parity ${_hy}/kernels/kernels_parity.cpp)
-  target_include_directories(hy_v4_flash_kernels_parity PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/tests)
-  target_link_libraries(hy_v4_flash_kernels_parity PRIVATE hy_v4_flash_kernels ${_gpu_runtime_target})
-  granite_gpu_test(NAME hy_v4_flash_kernels_parity COMMAND hy_v4_flash_kernels_parity)
+  foreach(_test kernels prompts)
+    add_executable(hy_v4_flash_${_test}_parity ${_hy}/kernels/${_test}_parity.cpp)
+    target_include_directories(hy_v4_flash_${_test}_parity PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/tests)
+    target_link_libraries(hy_v4_flash_${_test}_parity PRIVATE hy_v4_flash_kernels ${_gpu_runtime_target})
+    granite_gpu_test(NAME hy_v4_flash_${_test}_parity COMMAND hy_v4_flash_${_test}_parity)
+  endforeach()
 endif()
 add_library(model_hy_v4_flash STATIC ${_hy}/adapter.cpp ${_hy}/engram.cpp ${_hy}/model.cpp ${_hy}/pack.cpp ${_hy}/pretok.cpp ${_hy}/session.cpp
   ${_hy}/vision.cpp)

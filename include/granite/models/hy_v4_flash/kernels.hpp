@@ -268,4 +268,67 @@ void experts_close(const ExpertWeights& w, int T, const ExpertWork& k, uint16_t*
 /// logits[t][r] of the card's half of the vocabulary.
 void head_rows(const Tiles& w, const Act8& x, int T, float* logits, int64_t ld, void* stream);
 
+// ---- a prompt's rows, T <= kChunk -------------------------------------------------------------------------------------------
+//
+// The same arithmetic but for the order of the additions, and for three values between launches that are FP16: the output gate, an
+// expert's part of a row, its card's part of the experts' sum. No launch waits for the other card: what crosses does so between them.
+
+/// The gate's product as its sigmoid, FP16 [T][heads kHeadDim]; the others as `out` says.
+void prompt_open(const LatentWeights& w, const uint8_t* index_key, const Tiles& gate, int heads, const uint16_t* b, const Act8& x, int T, const Opened& out,
+                 uint16_t* sigmoids, void* stream);
+/// The rows q [T][kQueryRank] normed: int8, and BF16 into b unless it is null.
+void prompt_inner(const LatentWeights& w, const float* q, int T, const Act8& out, uint16_t* b, void* stream);
+/// The heads' queries as an attention takes them: in the latents' space int8 [T][heads][kLatent] under scales [T][heads][kKeyGroups], and
+/// the rope part turned, BF16 [T][heads][kRope].
+struct HeadQueries {
+    int8_t* codes = nullptr;
+    float* scale = nullptr;
+    uint16_t* turned = nullptr;
+};
+void prompt_queries(const HeadWeights& w, int heads, bool sparse, const Act8& inner, const Place* at, int T, const HeadQueries& out, void* stream);
+/// The card's part of an attention's output, FP16 [T][kEmbd].
+void prompt_attention_out(const Tiles& w, int heads, const Act8& x, int T, uint16_t* own, void* stream);
+/// The first layer's dense block; hidden BF16 [T][kDenseFf / 2].
+void prompt_dense(const DenseWeights& w, const uint16_t* x, int T, uint16_t* hidden, uint16_t* own, void* stream);
+/// The card's half of an n-gram layer's keys and value (EngramKeys::halves); x BF16 [T][kEngramIn] is the launch's own.
+void prompt_engram(const EngramWeights& w, int card, const uint16_t* rows, const int32_t* valid, int T, uint16_t* x, uint16_t* own, void* stream);
+/// own = w x, and `more` [T][kEmbd] unless it is null: BF16 units [kEmbd][cols], x BF16 [T][cols].
+void prompt_back(const uint8_t* w, int cols, const uint16_t* x, int T, const float* more, uint16_t* own, void* stream);
+
+/// The experts of a prompt's rows. A row's picks are in the order of the experts' numbers; an entry is a row's pick, and an expert's entries go one
+/// after the other, in groups of up to kGroupRows.
+constexpr int kGroupRows = 128;
+constexpr int prompt_groups(int T) { return kExperts + (T * kUsed) / kGroupRows; }   ///< at most
+struct PromptPlan {
+    uint16_t* pick = nullptr;       ///< [T][kUsed]: the experts
+    float* share = nullptr;         ///< [T][kUsed]: their weights
+    int32_t* count = nullptr;       ///< [2][kExperts]: an expert's entries, and those that have their place
+    int32_t* start = nullptr;       ///< [kExperts]: its first entry
+    int32_t* entry = nullptr;       ///< [T kUsed]: kUsed times the row plus the pick
+    int32_t* groups = nullptr;      ///< how many
+    struct Group {
+        int32_t expert, first, n;   ///< its entries
+        int32_t kin;                ///< the first group of the expert, and how many it has times 65536
+    }* group = nullptr;             ///< [prompt_groups(T)]
+};
+struct PromptExperts {
+    float* scores = nullptr;        ///< [T][kExperts]
+    Act8 input[kCards];             ///< [T][kExpertWidth / 2]: each card makes a half
+    Act8 shared;                    ///< [T][kFfShare]
+    PromptPlan plan;
+    Act8 hidden;                    ///< [T kUsed][kFfShare], by entry
+    uint16_t* parts = nullptr;      ///< FP16 [T][kUsed][kExpertWidth]: a row's experts times their weights
+    float* sum = nullptr;           ///< [T][kExpertWidth / 2]: the card's half of its experts' sum
+    uint16_t *give = nullptr, *got = nullptr;   ///< FP16, the other half for the other card, and what that one gives
+    uint16_t* wide = nullptr;       ///< BF16 [T][kExpertWidth / 2]: the whole sum's half
+    float* back = nullptr;          ///< [T][kEmbd]: the shared expert's part of the output
+};
+/// The scores, the card's half of `input`, and `shared`.
+void prompt_experts_open(const ExpertWeights& w, int card, const uint16_t* b, const Act8& x, int T, const PromptExperts& k, void* stream);
+void prompt_experts_choose(const float* bias, int T, const PromptExperts& k, void* stream);
+/// The experts of every group, once both halves of `input` are here: `sum` and `give`.
+void prompt_experts(const Tiles& in, const Tiles& out, int card, int T, const PromptExperts& k, void* stream);
+/// The card's part of the block's output, once `got` is here.
+void prompt_experts_close(const ExpertWeights& w, int T, const PromptExperts& k, uint16_t* own, void* stream);
+
 }  // namespace granite::models::hy_v4_flash

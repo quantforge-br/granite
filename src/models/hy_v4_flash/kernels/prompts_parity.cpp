@@ -1,0 +1,602 @@
+// src/models/hy_v4_flash/kernels/prompts_parity.cpp - GPU parity of the kernels of a prompt's rows (granite/models/hy_v4_flash/kernels.hpp):
+// against FP64 host references that round where the kernels round, or against the window kernels where both have the same bits; a row's
+// bits the same alone and among others; and a microbench line for each kernel at a full run.
+//   prompts_parity [--no-bench] [--small] [SECTION...]     sections: open out dense streams engram experts
+#include "parity.hpp"
+
+namespace {
+
+constexpr int kSome = 131;                       // rows: a full pass over a matrix and the start of another
+const std::vector<int> kLooked = {0, 6, 127, 128, 130};
+constexpr int kAlone = 129;                       // the row that is also run alone
+
+/// How far an FP16 value is from `want`, but for its own rounding.
+double beyond16(double got, double want) { return std::max(0.0, std::fabs(got - want) - std::fabs(want) * 0x1p-11 - 0x1p-25); }
+
+void open_section() {
+    for (const int type : {iqt::IQ4_XS, iqt::Q4_K}) {
+        Rng rng(11);
+        const bool sparse = type == iqt::Q4_K;
+        const int heads = g_small ? 2 : sparse ? kHeadsSparse / 2 : kHeadsWide / 2, cols = heads * kHeadDim, T = kSome;
+        Units qa(kQueryRank, kEmbd, 0.02, rng), kv(kKeyRow, kEmbd, 0.02, rng), key(kIndexDim, kEmbd, 0.02, rng);
+        Matrix gate(type, cols, kEmbd, rng), qb(iqt::Q8_0, cols, kQueryRank, rng);
+        Units kb(heads * kLatent, kPlain, 0.06, rng);
+        const std::vector<float> q_norm = floats(kQueryRank, 1, 0.2, rng);
+        Rows x(T, kEmbd, rng);
+        LatentWeights l;
+        l.q_a = qa.on, l.kv_a = kv.on, l.q_norm = dev(q_norm);
+        HeadWeights w;
+        w.q_b = qb.on, w.k_b = kb.on;
+        const int pos = 70001;
+        struct Out {
+            Opened o;
+            uint16_t *sigmoids, *b;
+            Act8 inner;
+            HeadQueries q;
+        };
+        const auto run = [&](int first, int n) {
+            Out r;
+            r.o = {alloc<float>((size_t) n * kQueryRank), alloc<float>((size_t) n * kKeyRow), nullptr, sparse ? alloc<float>((size_t) n * kIndexDim) : nullptr};
+            r.sigmoids = alloc<uint16_t>((size_t) n * cols), r.b = sparse ? alloc<uint16_t>((size_t) n * kQueryRank) : nullptr, r.inner = blank(n, kQueryRank);
+            r.q = {alloc<int8_t>((size_t) n * heads * kLatent), alloc<float>((size_t) n * heads * kKeyGroups), alloc<uint16_t>((size_t) n * heads * kRope)};
+            prompt_open(l, sparse ? key.on : nullptr, gate.on, heads, x.on_b + (size_t) first * kEmbd, x.from(first), n, r.o, r.sigmoids, nullptr);
+            prompt_inner(l, r.o.q, n, r.inner, r.b, nullptr);
+            prompt_queries(w, heads, sparse, r.inner, dev(std::vector<Place>{{pos + first, 1}}), n, r.q, nullptr);
+            return r;
+        };
+        const Out all = run(0, T), one = run(kAlone, 1);
+        const std::string name = std::string("open ") + (sparse ? "sparse" : "wide");
+        const auto check = [&](const char* what, const Units& u, const float* got, const float* alone) {
+            const auto y = host(got, (size_t) T * u.rows), z = host(alone, (size_t) u.rows);
+            double worst = 0;
+            for (int t : kLooked)
+                for (int r = 0; r < u.rows; r += g_small ? 7 : 1) {
+                    Sum s;
+                    for (int c = 0; c < u.cols; ++c) s.add(u(r, c), x.wide(t, c));
+                    worst = larger(worst, s.error(y[(size_t) t * u.rows + r]));
+                }
+            within(worst, 2e-6, name + " " + what);
+            expect(same(y, (size_t) kAlone * u.rows, z, 0, u.rows), name + " " + what + ": a row alone has the same bits");
+        };
+        check("q_a", qa, all.o.q, one.o.q), check("kv_a", kv, all.o.kv, one.o.kv);
+        if (sparse) check("index key", key, all.o.key, one.o.key);
+        const auto g = host(all.sigmoids, (size_t) T * cols), g1 = host(one.sigmoids, (size_t) cols);
+        double worst = 0;
+        for (int r = 0; r < cols; r += g_small ? 5 : 37) {
+            const Values v = gate.row(r);
+            for (int t : kLooked) {
+                Sum s;
+                for (int c = 0; c < kEmbd; ++c) s.add(v[c], x.code(t, c));
+                worst = larger(worst, beyond16(f32_from_f16(g[(size_t) t * cols + r]), sigmoid(s.v)));
+            }
+        }
+        within(worst, 2e-5, name + " gate");
+        expect(same(g, (size_t) kAlone * cols, g1, 0, cols), name + " gate: a row alone has the same bits");
+        // the inner queries
+        const auto q = host(all.o.q, (size_t) T * kQueryRank);
+        const Fetched inner(all.inner, T, kQueryRank), inner1(one.inner, 1, kQueryRank);
+        const auto wide = sparse ? host(all.b, (size_t) T * kQueryRank) : std::vector<uint16_t>();
+        double steps = 0, far = 0;
+        for (int t = 0; t < T; t += 3) {
+            Values v(q.begin() + (size_t) t * kQueryRank, q.begin() + (size_t) (t + 1) * kQueryRank);
+            norm_row(v.data(), kQueryRank, q_norm.data());
+            for (int c = 0; c < kQueryRank; ++c) {
+                steps = larger(steps, std::fabs(inner(t, c) - v[c]) / std::max(inner.s[((size_t) t * kQueryRank + c) / kUnit], 1e-30f));
+                if (sparse) far = larger(far, std::max(0.0, std::fabs(bf16_value(wide[(size_t) t * kQueryRank + c]) - v[c]) - std::fabs(v[c]) * 0x1p-8));
+            }
+        }
+        within(steps, 0.501, name + " inner queries, in steps"), within(far, 1e-6, name + " inner queries, BF16");
+        expect(inner.same_row(kAlone, inner1, 0), name + " inner queries: a row alone has the same bits");
+        // a head's
+        const size_t lat = (size_t) heads * kLatent, groups = (size_t) heads * kKeyGroups, rope = (size_t) heads * kRope;
+        const auto codes = host(all.q.codes, T * lat), codes1 = host(one.q.codes, lat);
+        const auto scale = host(all.q.scale, T * groups), scale1 = host(one.q.scale, groups);
+        const auto turned = host(all.q.turned, T * rope), turned1 = host(one.q.turned, rope);
+        steps = far = 0;
+        for (int h = 0; h < heads; h += heads > 2 ? 7 : 1) {
+            std::vector<Values> rows;
+            for (int r = 0; r < kHeadDim; ++r) rows.push_back(qb.row(h * kHeadDim + r));
+            for (int t : kLooked) {
+                Values v(kHeadDim);
+                for (int r = 0; r < kHeadDim; ++r)
+                    for (int c = 0; c < kQueryRank; ++c) v[r] += rows[r][c] * inner(t, c);
+                for (int c = 0; c < kPlain; ++c) v[c] = bf16(v[c]);
+                for (int i = 0; i < kRope / 2; ++i) {
+                    double &a = v[kPlain + 2 * i], &b = v[kPlain + 2 * i + 1];
+                    const double top = std::hypot(a, b);
+                    turn(a, b, pos + t, i, sparse ? kThetaSparse : kThetaWindow);
+                    const auto off = [&](int c, double want) { return std::fabs(bf16_value(turned[t * rope + (size_t) h * kRope + c]) - want) - std::fabs(want) * 0x1p-8; };
+                    far = larger(far, std::max({0.0, off(2 * i, a), off(2 * i + 1, b)}) / top);
+                }
+                for (int r = 0; r < kLatent; r += g_small ? 3 : 1) {
+                    double want = 0;
+                    for (int c = 0; c < kPlain; ++c) want += kb(h * kLatent + r, c) * v[c];
+                    const double s = 16.0 * scale[t * groups + (size_t) h * kKeyGroups + r / kKeyGroup];
+                    steps = larger(steps, std::fabs(codes[t * lat + (size_t) h * kLatent + r] - want / s));
+                }
+            }
+        }
+        within(steps, 0.51, name + " queries, in steps"), within(far, 3e-6, name + " queries, turned");
+        expect(same(codes, kAlone * lat, codes1, 0, lat) && same(scale, kAlone * groups, scale1, 0, groups) && same(turned, kAlone * rope, turned1, 0, rope),
+               name + " queries: a row alone has the same bits");
+        if (g_bench) {
+            const int n = kChunk;
+            Rows many(n, kEmbd, rng);
+            const Place* at = dev(std::vector<Place>{{pos, 1}});
+            const Opened o{alloc<float>((size_t) n * kQueryRank), alloc<float>((size_t) n * kKeyRow), nullptr, sparse ? alloc<float>((size_t) n * kIndexDim) : nullptr};
+            uint16_t *sig = alloc<uint16_t>((size_t) n * cols), *b = sparse ? alloc<uint16_t>((size_t) n * kQueryRank) : nullptr;
+            const Act8 in = blank(n, kQueryRank);
+            const HeadQueries hq{alloc<int8_t>((size_t) n * lat), alloc<float>((size_t) n * groups), alloc<uint16_t>((size_t) n * rope)};
+            bench(name + " T=2048", (double) (qa.bytes.size() + kv.bytes.size() + gate.bytes.size()),
+                  [&] { prompt_open(l, sparse ? key.on : nullptr, gate.on, heads, many.on_b, many.on, n, o, sig, nullptr); }, 40);
+            bench(name + " inner T=2048", 0, [&] { prompt_inner(l, o.q, n, in, b, nullptr); }, 40);
+            bench(name + " queries T=2048", (double) (qb.bytes.size() + kb.bytes.size()), [&] { prompt_queries(w, heads, sparse, in, at, n, hq, nullptr); }, 40);
+        }
+        release();
+    }
+}
+
+/// Checks an output of [T][kEmbd] FP16 values, and one row's bits against its launch alone.
+void check_own(const std::string& name, const uint16_t* own, const uint16_t* alone, const std::function<Sum(int, int)>& want, int step) {
+    const auto y = host(own, (size_t) kSome * kEmbd), z = host(alone, (size_t) kEmbd);
+    double worst = 0;
+    for (int t : kLooked)
+        for (int r = 0; r < kEmbd; r += step) {
+            const Sum s = want(t, r);
+            worst = larger(worst, beyond16(f32_from_f16(y[(size_t) t * kEmbd + r]), s.v) / std::max(s.size, 1e-30));
+        }
+    within(worst, 2e-6, name);
+    expect(same(y, (size_t) kAlone * kEmbd, z, 0, kEmbd), name + ": a row alone has the same bits");
+}
+
+void out_section() {
+    for (const int type : {iqt::IQ4_XS, iqt::Q4_K}) {
+        Rng rng(12);
+        const int heads = type == iqt::Q4_K ? 16 : 32, cols = heads * kHeadDim, T = kSome;
+        Matrix w(type, kEmbd, cols, rng);
+        Rows x(T, cols, rng);
+        uint16_t *own = alloc<uint16_t>((size_t) T * kEmbd), *alone = alloc<uint16_t>(kEmbd);
+        prompt_attention_out(w.on, heads, x.on, T, own, nullptr);
+        prompt_attention_out(w.on, heads, x.from(kAlone), 1, alone, nullptr);
+        std::vector<Values> rows((size_t) kEmbd);
+        const int step = g_small ? 61 : 17;
+        for (int r = 0; r < kEmbd; r += step) rows[r] = w.row(r);
+        const std::string name = "out " + std::to_string(type) + ", " + std::to_string(heads) + " heads";
+        check_own(name, own, alone, [&](int t, int r) {
+            Sum s;
+            for (int c = 0; c < cols; ++c) s.add(rows[r][c], x.code(t, c));
+            return s;
+        }, step);
+        if (g_bench) {
+            Rows many(kChunk, cols, rng);
+            uint16_t* to = alloc<uint16_t>((size_t) kChunk * kEmbd);
+            bench(name + " T=2048", (double) w.bytes.size(), [&] { prompt_attention_out(w.on, heads, many.on, kChunk, to, nullptr); }, 40);
+        }
+        release();
+    }
+}
+
+void dense_section() {
+    Rng rng(13);
+    constexpr int kHidden = kDenseFf / 2;
+    const int T = kSome;
+    Units gate(kHidden, kEmbd, 0.02, rng), up(kHidden, kEmbd, 0.02, rng), down(kEmbd, kHidden, 0.02, rng);
+    Rows x(T, kEmbd, rng);
+    const DenseWeights w{gate.on, up.on, down.on};
+    uint16_t *hidden = alloc<uint16_t>((size_t) T * kHidden), *lone = alloc<uint16_t>(kHidden), *own = alloc<uint16_t>((size_t) T * kEmbd), *alone = alloc<uint16_t>(kEmbd);
+    prompt_dense(w, x.on_b, T, hidden, own, nullptr);
+    prompt_dense(w, x.on_b + (size_t) kAlone * kEmbd, 1, lone, alone, nullptr);
+    const auto h = host(hidden, (size_t) T * kHidden);
+    double worst = 0;
+    for (int t : kLooked)
+        for (int r = 0; r < kHidden; r += g_small ? 53 : 3) {
+            Sum g, u;
+            for (int c = 0; c < kEmbd; ++c) g.add(gate(r, c), x.wide(t, c)), u.add(up(r, c), x.wide(t, c));
+            const double want = silu(g.v) * u.v;
+            worst = larger(worst, std::max(0.0, std::fabs(bf16_value(h[(size_t) t * kHidden + r]) - want) - std::fabs(want) * 0x1p-8) / (g.size * u.size));
+        }
+    within(worst, 1e-6, "dense in");
+    check_own("dense out", own, alone, [&](int t, int r) {
+        Sum s;
+        for (int c = 0; c < kHidden; ++c) s.add(down(r, c), bf16_value(h[(size_t) t * kHidden + c]));
+        return s;
+    }, g_small ? 61 : 5);
+    if (g_bench) {
+        Rows many(kChunk, kEmbd, rng);
+        uint16_t *mid = alloc<uint16_t>((size_t) kChunk * kHidden), *to = alloc<uint16_t>((size_t) kChunk * kEmbd);
+        bench("dense T=2048", (double) (gate.bytes.size() + up.bytes.size() + down.bytes.size()), [&] { prompt_dense(w, many.on_b, kChunk, mid, to, nullptr); }, 40);
+    }
+    release();
+}
+
+/// Words as a window's row finds them, of FP16 values here.
+std::vector<uint32_t> words_of(const uint16_t* v, size_t n) {
+    std::vector<uint32_t> w(n / 2);
+    for (size_t i = 0; i < w.size(); ++i) w[i] = filled(v[2 * i] | (uint32_t) v[2 * i + 1] << 16);
+    return w;
+}
+struct Launch {   // what the stream kernels need of their own
+    float* sums = alloc<float>((size_t) 2 * kRows * kStreamSums);
+    uint32_t* arrived = alloc<uint32_t>(2 * kRows);
+};
+
+/// The rows of a prompt have the bits that a window gives them.
+void streams_section() {
+    Rng rng(14);
+    const int T = 3 * kStreamGroups + 2;
+    const size_t kRow = (size_t) kStreams * kEmbd;
+    MixOnBoth mix(kMixes, rng);
+    const std::vector<float> norm = floats(kEmbd, 1, 0.2, rng), post_norm = floats(kEmbd, 0.5, 0.2, rng);
+    const Launch own;
+    const auto reads = [&](int rows) {
+        Read r;
+        r.mix = mix.on, r.mixes = kMixes, r.norm = dev(norm), r.b = alloc<uint16_t>((size_t) rows * kEmbd), r.q = blank(rows, kEmbd);
+        return r;
+    };
+    constexpr int kTokens = 8, kFirst = kVocab / 2;
+    std::vector<uint16_t> embd((size_t) 2 * kTokens * kEmbd);
+    std::normal_distribution<double> d(0, 0.05);
+    for (uint16_t& e : embd) e = bf16_bits(d(rng));
+    std::vector<int32_t> tokens((size_t) T);
+    for (int32_t& t : tokens) t = (int32_t) (rng() % kTokens) + (rng() & 1 ? kFirst : 0);
+    float *h = alloc<float>(T * kRow), *post = alloc<float>((size_t) T * kStreams);
+    float *h1 = alloc<float>(kRow), *post1 = alloc<float>(kStreams);
+    const std::vector<int> looked = g_small ? std::vector<int>{0, kStreamGroups, T - 1} : [&] {
+        std::vector<int> v((size_t) T);
+        for (int t = 0; t < T; ++t) v[t] = t;
+        return v;
+    }();
+    const Read all = reads(T), one = reads(1);
+    const auto check = [&](const std::string& name, const std::function<void(int)>& alone) {
+        const auto y = host(h, T * kRow), p = host(post, (size_t) T * kStreams);
+        const auto b = host(all.b, (size_t) T * kEmbd);
+        const Fetched q(all.q, T, kEmbd);
+        bool ok = true;
+        for (int t : looked) {
+            alone(t);
+            ok = ok && same(y, t * kRow, host(h1, kRow), 0, kRow) && same(p, (size_t) t * kStreams, host(post1, kStreams), 0, kStreams) &&
+                 same(b, (size_t) t * kEmbd, host(one.b, kEmbd), 0, kEmbd) && q.same_row(t, Fetched(one.q, 1, kEmbd), 0);
+        }
+        expect(ok, name + ": a window's bits");
+        expect(all_zero(host(own.arrived, 2 * kRows)) && *g_abort == 0, name + ": the counts are empty again");
+        double size = 0;
+        for (float v : y) size += std::fabs(v);
+        expect(size > 0, name + ": there is something to compare");
+    };
+    Update u;
+    u.tokens = dev(tokens), u.first = kFirst, u.embd = dev(std::vector<uint16_t>(embd.begin() + kTokens * kEmbd, embd.end())), u.embd_other = dev(embd);
+    streams(h, post, u, all, T, own.sums, own.arrived, g_abort, nullptr);
+    check("streams from tokens", [&](int t) {
+        Update v = u;
+        v.tokens = u.tokens + t, v.embd_other = nullptr;
+        std::vector<uint32_t> words((size_t) kEmbd / 2, 0u);
+        if (tokens[t] < kFirst) words = words_of(embd.data() + (size_t) tokens[t] * kEmbd, kEmbd);
+        v.link = {alloc<uint32_t>(kEmbd / 2), dev(words)};
+        streams(h1, post1, v, one, 1, own.sums, own.arrived, g_abort, nullptr);
+    });
+    const Output out(T, rng);
+    std::vector<uint16_t> other((size_t) T * kEmbd);
+    for (size_t i = 0; i < other.size(); ++i) other[i] = (uint16_t) (~out.words[i / 2] >> (16 * (i & 1)));
+    const auto before = host(h, T * kRow), posts = host(post, (size_t) T * kStreams);
+    Update v;
+    v.own = dev(out.own), v.other = dev(other), v.norm = dev(post_norm);
+    streams(h, post, v, all, T, own.sums, own.arrived, g_abort, nullptr);
+    check("streams and an output", [&](int t) {
+        must(cudaMemcpy(h1, before.data() + t * kRow, kRow * 4, cudaMemcpyHostToDevice));
+        must(cudaMemcpy(post1, posts.data() + (size_t) t * kStreams, kStreams * 4, cudaMemcpyHostToDevice));
+        Update a = v;
+        a.own = v.own + (size_t) t * kEmbd, a.other = nullptr, a.link = {nullptr, dev(words_of(other.data() + (size_t) t * kEmbd, kEmbd))};
+        streams(h1, post1, a, one, 1, own.sums, own.arrived, g_abort, nullptr);
+    });
+    if (g_bench) {
+        const size_t n = kChunk;
+        float *hh = alloc<float>(n * kRow), *pp = alloc<float>(n * kStreams);
+        Update a = v;
+        a.own = alloc<uint16_t>(n * kEmbd), a.other = alloc<uint16_t>(n * kEmbd);
+        const Read r = reads(kChunk);
+        bench("streams T=2048", (double) n * (2 * kRow * 4 + 4 * kEmbd), [&] { streams(hh, pp, a, r, kChunk, own.sums, own.arrived, g_abort, nullptr); }, 40);
+    }
+    release();
+}
+
+void engram_section() {
+    Rng rng(15);
+    const int T = kSome;
+    constexpr int kVectors = kStreams + 1, kHalf = kEmbd / kCards;
+    const size_t kRow = (size_t) kStreams * kEmbd;
+    std::vector<uint16_t> rows((size_t) T * kEngramIn);
+    std::normal_distribution<double> d(0, 0.4);
+    for (uint16_t& r : rows) r = bf16_bits(d(rng));
+    std::vector<int32_t> valid((size_t) T, 1);
+    valid[4] = valid[128] = 0;
+    const std::vector<float> bias = floats((size_t) kVectors * kEmbd, 0, 0.02, rng), row_norm = floats(kEngramIn, 1, 0.2, rng), gain = floats(kEmbd, 0.3, 0.1, rng),
+                             gate = floats(kRow, 0, 1, rng), scale = floats(kRow, 0, 0.1, rng), post_norm = floats(kEmbd, 0.5, 0.2, rng);
+    const auto* on_rows = dev(rows);
+    const auto* on_valid = dev(valid);
+    EngramWeights w;
+    w.kv_bias = dev(bias), w.row_norm = dev(row_norm), w.gate = dev(gate), w.scale = dev(scale), w.gain = dev(gain);
+    uint16_t* x = alloc<uint16_t>(std::max(T, g_bench ? kChunk : 0) * (size_t) kEngramIn);
+    EngramKeys keys;
+    std::vector<uint16_t> made[kCards];
+    double worst = 0;
+    bool alone = true;
+    for (int card = 0; card < kCards; ++card) {
+        Units m(kVectors * kHalf, kEngramIn, 0.03, rng);
+        w.kv = m.on;
+        uint16_t *own = alloc<uint16_t>((size_t) T * kVectors * kHalf), *one = alloc<uint16_t>((size_t) kVectors * kHalf);
+        prompt_engram(w, card, on_rows, on_valid, T, x, own, nullptr);
+        const auto& y = made[card] = host(own, (size_t) T * kVectors * kHalf);
+        prompt_engram(w, card, on_rows + (size_t) kAlone * kEngramIn, on_valid + kAlone, 1, x, one, nullptr);
+        alone = alone && same(y, (size_t) kAlone * kVectors * kHalf, host(one, (size_t) kVectors * kHalf), 0, (size_t) kVectors * kHalf);
+        keys.halves[card] = own;
+        for (int t : kLooked) {
+            Values v(kEngramIn);
+            for (int e = 0; e < kEngramRows; ++e) {
+                double ss = 0;
+                const uint16_t* const from = rows.data() + (size_t) t * kEngramIn + e * kEngramWidth;
+                for (int c = 0; c < kEngramWidth; ++c) ss += std::pow(bf16_value(from[c]), 2);
+                ss = valid[t] ? 1 / std::sqrt(ss / kEngramWidth + 0x1p-23) : 0;
+                for (int c = 0; c < kEngramWidth; ++c) v[e * kEngramWidth + c] = bf16(bf16_value(from[c]) * ss * row_norm[e * kEngramWidth + c]);
+            }
+            for (int r = 0; r < m.rows; r += g_small ? 97 : 11) {
+                Sum s;
+                for (int k = 0; k < kEngramIn; ++k) s.add(m(r, k), v[k]);
+                s.add(1, bias[(size_t) (r / kHalf) * kEmbd + card * kHalf + r % kHalf]);
+                worst = larger(worst, beyond16(f32_from_f16(y[(size_t) t * kVectors * kHalf + r]), s.v) / s.size);
+            }
+        }
+        if (card == 0 && g_bench) {
+            uint16_t *many = alloc<uint16_t>((size_t) kChunk * kEngramIn), *to = alloc<uint16_t>((size_t) kChunk * kVectors * kHalf);
+            const int32_t* ok = dev(std::vector<int32_t>((size_t) kChunk, 1));
+            bench("engram T=2048", (double) m.bytes.size(), [&] { prompt_engram(w, card, many, ok, kChunk, x, to, nullptr); }, 40);
+        }
+    }
+    within(worst, 2e-6, "engram keys");
+    expect(alone, "engram keys: a row alone has the same bits");
+    // the streams take them as a window does
+    const std::vector<float> start = floats(T * kRow, 0, 1, rng), post = floats((size_t) T * kStreams, 1, 0.3, rng);
+    float *h = dev(start), *h1 = alloc<float>(kRow), *posts = dev(post);
+    const Launch own;
+    const Output out(T, rng);
+    std::vector<uint16_t> other((size_t) T * kEmbd);
+    for (size_t i = 0; i < other.size(); ++i) other[i] = (uint16_t) (~out.words[i / 2] >> (16 * (i & 1)));
+    Update u;
+    u.own = dev(out.own), u.other = dev(other), u.norm = dev(post_norm);
+    engram_add(w, h, posts, u, keys, on_valid, T, own.sums, own.arrived, g_abort, nullptr);
+    const auto y = host(h, T * kRow);
+    bool ok = true;
+    for (int t : {0, 4, kStreamGroups, kAlone, T - 1}) {
+        std::vector<uint16_t> kv((size_t) kVectors * kEmbd);
+        for (int v = 0; v < kVectors; ++v)
+            for (int c = 0; c < kEmbd; ++c) kv[(size_t) v * kEmbd + c] = made[c / kHalf][((size_t) t * kVectors + v) * kHalf + c % kHalf];
+        must(cudaMemcpy(h1, start.data() + t * kRow, kRow * 4, cudaMemcpyHostToDevice));
+        Update a = u;
+        a.own = u.own + (size_t) t * kEmbd, a.other = nullptr, a.link = {nullptr, dev(words_of(other.data() + (size_t) t * kEmbd, kEmbd))};
+        engram_add(w, h1, posts + (size_t) t * kStreams, a, {{nullptr, dev(words_of(kv.data(), kv.size()))}, {}}, on_valid + t, 1, own.sums, own.arrived, g_abort, nullptr);
+        ok = ok && same(y, t * kRow, host(h1, kRow), 0, kRow);
+    }
+    expect(ok, "engram add: a window's bits");
+    expect(all_zero(host(own.arrived, 2 * kRows)) && *g_abort == 0, "engram add: the counts are empty again");
+    if (g_bench) {
+        const size_t n = kChunk;
+        EngramKeys k;
+        for (auto& half : k.halves) half = alloc<uint16_t>(n * kVectors * kHalf);
+        Update a = u;
+        a.own = alloc<uint16_t>(n * kEmbd), a.other = alloc<uint16_t>(n * kEmbd);
+        float *hh = alloc<float>(n * kRow), *pp = alloc<float>(n * kStreams);
+        const int32_t* yes = dev(std::vector<int32_t>(n, 1));
+        bench("engram add T=2048", (double) n * (2 * kRow * 4 + 4 * kEmbd + 2 * kVectors * kEmbd), [&] { engram_add(w, hh, pp, a, k, yes, kChunk, own.sums, own.arrived, g_abort, nullptr); }, 40);
+    }
+    release();
+}
+
+// ---- the experts ----
+
+constexpr int kHalf = kExpertWidth / kCards;
+struct Experts {   // work memory for T rows
+    PromptExperts k;
+    explicit Experts(int T) {
+        const size_t n = (size_t) T, entries = n * kUsed;
+        k.scores = alloc<float>(n * kExperts);
+        for (Act8& half : k.input) half = blank(T, kHalf);
+        k.shared = blank(T, kFfShare);
+        k.plan = {alloc<uint16_t>(entries), alloc<float>(entries), alloc<int32_t>(2 * kExperts), alloc<int32_t>(kExperts), alloc<int32_t>(entries), alloc<int32_t>(1),
+                  alloc<PromptPlan::Group>((size_t) prompt_groups(T))};
+        k.hidden = blank((int) entries, kFfShare);
+        k.parts = alloc<uint16_t>(entries * kExpertWidth), k.sum = alloc<float>(n * kHalf), k.give = alloc<uint16_t>(n * kHalf), k.got = alloc<uint16_t>(n * kHalf);
+        k.wide = alloc<uint16_t>(n * kHalf), k.back = alloc<float>(n * kEmbd);
+    }
+};
+struct PlanOnHost {
+    int T;
+    std::vector<uint16_t> pick;
+    std::vector<float> share;
+    std::vector<int32_t> entry;
+    std::vector<PromptPlan::Group> group;
+    std::vector<int> place;                      // of a row's pick among the entries
+    PlanOnHost(const PromptPlan& p, int T) : T(T), pick(host(p.pick, (size_t) T * kUsed)), share(host(p.share, (size_t) T * kUsed)), entry(host(p.entry, (size_t) T * kUsed)),
+                                             group(host(p.group, (size_t) host(p.groups, 1)[0])), place((size_t) T * kUsed, -1) {}
+    void check(const std::string& name, const std::vector<float>& scores, const std::vector<float>& bias) {
+        bool ok = true;
+        double worst = 0;
+        for (int t = 0; t < T; ++t) {
+            std::vector<int> order((size_t) kExperts);
+            for (int e = 0; e < kExperts; ++e) order[e] = e;
+            const auto p = [&](int e) { return sigmoid(scores[(size_t) t * kExperts + e]); };
+            std::stable_sort(order.begin(), order.end(), [&](int i, int j) { return p(i) + bias[i] > p(j) + bias[j]; });
+            std::sort(order.begin(), order.begin() + kUsed);
+            double sum = 0;
+            for (int i = 0; i < kUsed; ++i) sum += p(order[i]);
+            for (int i = 0; i < kUsed; ++i) {
+                ok = ok && pick[(size_t) t * kUsed + i] == order[i];
+                worst = larger(worst, std::fabs(share[(size_t) t * kUsed + i] - p(order[i]) / sum * kExpertScale));
+            }
+        }
+        expect(ok, name + ": the likeliest, in order"), within(worst, 1e-5, name + ": weights");
+        int at = 0, first = 0, before = -1, most = 0;
+        for (int g = 0; g < (int) group.size(); ++g) {
+            const auto& G = group[g];
+            if (G.expert != before) first = g;
+            const int many = G.kin >> 16;
+            ok = ok && G.first == at && G.n >= 1 && G.n <= kGroupRows && G.expert >= before && (G.kin & 0xffff) == first && g < first + many &&
+                 (g + 1 == first + many) == (g + 1 == (int) group.size() || group[g + 1].expert != G.expert) && (G.n == kGroupRows || g + 1 == first + many);
+            for (int i = at; i < at + G.n && ok; ++i) {
+                const int e = entry[i];
+                ok = e >= 0 && e < T * kUsed && pick[e] == G.expert && place[e] < 0;
+                if (ok) place[e] = i;
+            }
+            at += G.n, before = G.expert, most = std::max(most, many);
+        }
+        expect(ok && at == T * kUsed, name + ": every pick is an entry of its expert's groups, up to " + std::to_string(most) + " of them");
+    }
+};
+
+void experts_section() {
+    Rng rng(17);
+    const int T = kSome, card = 1;
+    Units router(kExperts, kEmbd, 0.02, rng), down(kHalf, kEmbd, 0.02, rng), up(kEmbd, kHalf, 0.02, rng);
+    Matrix shared_in(iqt::Q8_0, 2 * kFfShare, kEmbd, rng), shared_out(iqt::Q8_0, kEmbd, kFfShare, rng);
+    Rows x(T, kEmbd, rng), half(T, kHalf, rng);
+    ExpertWeights w;
+    w.router = router.on, w.down = down.on, w.up = up.on, w.shared_in = shared_in.on, w.shared_out = shared_out.on;
+    Experts all(T), one(1);
+    prompt_experts_open(w, card, x.on_b, x.on, T, all.k, nullptr);
+    prompt_experts_open(w, card, x.on_b + (size_t) kAlone * kEmbd, x.from(kAlone), 1, one.k, nullptr);
+    const Fetched mine(all.k.input[card], T, kHalf), shared(all.k.shared, T, kFfShare);
+    {
+        const auto scores = host(all.k.scores, (size_t) T * kExperts);
+        double es = 0, ei = 0, eh = 0;
+        for (int t : kLooked) {
+            for (int r = 0; r < kExperts; r += g_small ? 7 : 1) {
+                Sum s;
+                for (int c = 0; c < kEmbd; ++c) s.add(router(r, c), x.wide(t, c));
+                es = larger(es, s.error(scores[(size_t) t * kExperts + r]));
+            }
+            for (int r = 0; r < kHalf; r += g_small ? 7 : 1) {
+                Sum s;
+                for (int c = 0; c < kEmbd; ++c) s.add(down(r, c), x.wide(t, c));
+                ei = larger(ei, std::fabs(mine(t, r) - s.v) / mine.s[((size_t) t * kHalf + r) / kUnit]);
+            }
+            for (int r = 0; r < kFfShare; r += g_small ? 31 : 5) {
+                const Values g = shared_in.row(r / 16 * 32 + r % 16), u = shared_in.row(r / 16 * 32 + 16 + r % 16);
+                double a = 0, b = 0;
+                for (int c = 0; c < kEmbd; ++c) a += g[c] * x.code(t, c), b += u[c] * x.code(t, c);
+                eh = larger(eh, std::fabs(shared(t, r) - silu(a) * b) / std::max(shared.s[((size_t) t * kFfShare + r) / kUnit], 1e-30f));
+            }
+        }
+        within(es, 2e-6, "experts open: scores"), within(ei, 0.501, "experts open: input, in steps"), within(eh, 0.501, "experts open: shared expert, in steps");
+        expect(same(scores, (size_t) kAlone * kExperts, host(one.k.scores, kExperts), 0, kExperts) && mine.same_row(kAlone, Fetched(one.k.input[card], 1, kHalf), 0) &&
+                   shared.same_row(kAlone, Fetched(one.k.shared, 1, kFfShare), 0),
+               "experts open: a row alone has the same bits");
+    }
+    // the choice, from scores with ties; then of few experts, some of them every row's
+    std::vector<float> scores = floats((size_t) T * kExperts, -2, 1.5, rng), bias = floats(kExperts, 0, 0.05, rng);
+    for (int e = 0; e < kExperts; ++e) scores[(size_t) 2 * kExperts + e] = -1.0f - (float) (e % 40 != 7), bias[e] = 0;
+    must(cudaMemcpy(all.k.scores, scores.data(), scores.size() * 4, cudaMemcpyHostToDevice));
+    prompt_experts_choose(dev(bias), T, all.k, nullptr);
+    PlanOnHost(all.k.plan, T).check("experts choose", scores, bias);
+    const std::vector<int> pool = {0, 3, 31, 32, 77, 100, 101, 102, 200, 255, 256, 300, 333, 400, 401, 480, 500, 510, 511};
+    for (int e = 0; e < kExperts; ++e) {
+        const auto at = std::find(pool.begin(), pool.end(), e) - pool.begin();
+        bias[e] = at == (long) pool.size() ? -5.0f : at % 7 == 1 ? 3.0f : 0.02f * (float) (at % 3);
+    }
+    prompt_experts_choose(dev(bias), T, all.k, nullptr);
+    PlanOnHost plan(all.k.plan, T);
+    plan.check("experts choose, few of them", scores, bias);
+    must(cudaMemcpy(one.k.scores, scores.data() + (size_t) kAlone * kExperts, kExperts * 4, cudaMemcpyHostToDevice));
+    prompt_experts_choose(dev(bias), 1, one.k, nullptr);
+    all.k.input[1 - card] = half.on, one.k.input[1 - card] = half.from(kAlone);
+    const auto input = [&](int t, int c) { return c / kHalf == card ? mine(t, c % kHalf) : half.code(t, c % kHalf); };
+    for (const int type : {iqt::Q1_0, iqt::IQ2_XXS, iqt::IQ2_XS, iqt::IQ2_S, iqt::IQ3_XXS}) {
+        if (g_small && type != iqt::Q1_0 && type != iqt::IQ2_XS) continue;
+        const std::string name = "experts " + std::to_string(type);
+        const Pool in(type, 2 * kFfShare, kExpertWidth, pool, rng), out(type, kExpertWidth, kFfShare, pool, rng);
+        prompt_experts(in.on, out.on, card, T, all.k, nullptr);
+        prompt_experts(in.on, out.on, card, 1, one.k, nullptr);
+        const Fetched hidden(all.k.hidden, T * kUsed, kFfShare);
+        const auto parts = host(all.k.parts, (size_t) T * kUsed * kExpertWidth);
+        const auto sum = host(all.k.sum, (size_t) T * kHalf), sum1 = host(one.k.sum, kHalf);
+        const auto give = host(all.k.give, (size_t) T * kHalf), give1 = host(one.k.give, kHalf);
+        double eh = 0, ep = 0, es = 0;
+        for (int t : kLooked) {
+            for (int p = 0; p < kUsed; p += g_small ? 7 : 2) {
+                const size_t slot = (size_t) t * kUsed + p;
+                const int e = (int) (std::find(pool.begin(), pool.end(), plan.pick[slot]) - pool.begin()), at = plan.place[slot];
+                for (int r = 0; r < kFfShare; r += g_small ? 101 : 37) {
+                    double a = 0, b = 0;
+                    for (int c = 0; c < kExpertWidth; ++c) a += in.value(e, kExpertWidth, r / 16 * 32 + r % 16, c) * input(t, c), b += in.value(e, kExpertWidth, r / 16 * 32 + 16 + r % 16, c) * input(t, c);
+                    eh = larger(eh, std::fabs(hidden(at, r) - std::min(silu(a), 10.0) * std::clamp(b, -10.0, 10.0)) / std::max(hidden.s[((size_t) at * kFfShare + r) / kUnit], 1e-30f));
+                }
+                for (int r = 0; r < kExpertWidth; r += g_small ? 211 : 41) {
+                    Sum s;
+                    for (int c = 0; c < kFfShare; ++c) s.add(out.value(e, kFfShare, r, c) * plan.share[slot], hidden(at, c));
+                    ep = larger(ep, beyond16(f32_from_f16(parts[slot * kExpertWidth + r]), s.v) / s.size);
+                }
+            }
+            for (int r = 0; r < kExpertWidth; ++r) {
+                Sum s;
+                for (int p = 0; p < kUsed; ++p) s.add(1, f32_from_f16(parts[((size_t) t * kUsed + p) * kExpertWidth + r]));
+                const size_t at = (size_t) t * kHalf + r % kHalf;
+                es = larger(es, r / kHalf == card ? s.error(sum[at]) : beyond16(f32_from_f16(give[at]), s.v) / std::max(s.size, 1e-30));
+            }
+        }
+        within(eh, 0.501, name + " in, in steps"), within(ep, 2e-6, name + " out"), within(es, 1e-6, name + " sums");
+        expect(same(sum, (size_t) kAlone * kHalf, sum1, 0, kHalf) && same(give, (size_t) kAlone * kHalf, give1, 0, kHalf), name + ": a row alone has the same bits");
+        for (void* p : {(void*) in.on.w, (void*) out.on.w}) must(cudaFree(p)), g_memory.erase(std::find(g_memory.begin(), g_memory.end(), p));
+    }
+    // the way back, with the other card's part of the half
+    const auto sum = host(all.k.sum, (size_t) T * kHalf);
+    std::vector<uint16_t> got(sum.size());
+    std::vector<double> whole(sum.size());
+    std::normal_distribution<double> d(0, 0.02);
+    for (size_t i = 0; i < got.size(); ++i) got[i] = f16_from_f32((float) d(rng)), whole[i] = bf16(sum[i] + f32_from_f16(got[i]));
+    must(cudaMemcpy(all.k.got, got.data(), got.size() * 2, cudaMemcpyHostToDevice));
+    must(cudaMemcpy(one.k.got, got.data() + (size_t) kAlone * kHalf, kHalf * 2, cudaMemcpyHostToDevice));
+    uint16_t *own = alloc<uint16_t>((size_t) T * kEmbd), *alone = alloc<uint16_t>(kEmbd);
+    prompt_experts_close(w, T, all.k, own, nullptr);
+    prompt_experts_close(w, 1, one.k, alone, nullptr);
+    const int step = g_small ? 61 : 7;
+    std::vector<Values> rows((size_t) kEmbd);
+    for (int r = 0; r < kEmbd; r += step) rows[r] = shared_out.row(r);
+    check_own("experts close", own, alone, [&](int t, int r) {
+        Sum s;
+        for (int c = 0; c < kHalf; ++c) s.add(up(r, c), whole[(size_t) t * kHalf + c]);
+        for (int c = 0; c < kFfShare; ++c) s.add(rows[r][c], shared(t, c));
+        return s;
+    }, step);
+    release();
+    if (!g_bench) return;
+    // a full run, its choice as skewed as scores of any rows make it: every expert has weights of its own
+    const int n = kChunk;
+    Rows many(n, kEmbd, rng);
+    Experts k(n);
+    w = {};
+    Units router2(kExperts, kEmbd, 0.02, rng), down2(kHalf, kEmbd, 0.02, rng), up2(kEmbd, kHalf, 0.02, rng);
+    Matrix in2(iqt::Q8_0, 2 * kFfShare, kEmbd, rng), out2(iqt::Q8_0, kEmbd, kFfShare, rng);
+    w.router = router2.on, w.down = down2.on, w.up = up2.on, w.shared_in = in2.on, w.shared_out = out2.on;
+    const float* on_bias = dev(std::vector<float>(kExperts, 0.0f));
+    uint16_t* to = alloc<uint16_t>((size_t) n * kEmbd);
+    bench("experts open T=2048", 0, [&] { prompt_experts_open(w, card, many.on_b, many.on, n, k.k, nullptr); }, 40);
+    must(cudaMemcpy(k.k.scores, floats((size_t) n * kExperts, -2, 1.5, rng).data(), (size_t) n * kExperts * 4, cudaMemcpyHostToDevice));
+    bench("experts choose T=2048", 0, [&] { prompt_experts_choose(on_bias, n, k.k, nullptr); }, 40);
+    for (const int type : {iqt::Q1_0, iqt::IQ2_XXS, iqt::IQ2_XS, iqt::IQ2_S, iqt::IQ3_XXS}) {
+        const Matrix one_in(type, 2 * kFfShare, kExpertWidth, rng), one_out(type, kExpertWidth, kFfShare, rng);
+        uint8_t *a = alloc<uint8_t>(one_in.bytes.size() * kExperts), *b = alloc<uint8_t>(one_out.bytes.size() * kExperts);
+        for (int e = 0; e < kExperts; ++e) {
+            must(cudaMemcpy(a + one_in.bytes.size() * e, one_in.bytes.data(), one_in.bytes.size(), cudaMemcpyHostToDevice));
+            must(cudaMemcpy(b + one_out.bytes.size() * e, one_out.bytes.data(), one_out.bytes.size(), cudaMemcpyHostToDevice));
+        }
+        bench("experts " + std::to_string(type) + " T=2048", (double) (one_in.bytes.size() + one_out.bytes.size()) * kExperts,
+              [&] { prompt_experts({a, type}, {b, type}, card, n, k.k, nullptr); }, 20);
+        for (void* p : {(void*) a, (void*) b}) must(cudaFree(p)), g_memory.erase(std::find(g_memory.begin(), g_memory.end(), p));
+    }
+    bench("experts close T=2048", 0, [&] { prompt_experts_close(w, n, k.k, to, nullptr); }, 40);
+    release();
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    return run_sections(argc, argv, {{"open", open_section}, {"out", out_section}, {"dense", dense_section}, {"streams", streams_section}, {"engram", engram_section},
+                                     {"experts", experts_section}});
+}
