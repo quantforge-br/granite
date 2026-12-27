@@ -291,6 +291,14 @@ int main() {
         const int32_t late[] = {12, 4, 13, 0, 12};        // not in a call
         CHECK(j.scan(late, 5, 0) == 4);
     }
+    {   // a forced call whose opening tag is an added token: the prompt's text starts the grammar, an earlier turn's does not
+        const PackVocab tv = load();
+        const int64_t forced[] = {12, 11}, earlier[] = {11, 12, 8, 12};
+        const int32_t text[] = {12};
+        Guard g(tv), h(tv);
+        CHECK(g.begin(kTools, forced, 2, err) && g.scan(text, 1, 0) == 0);
+        CHECK(h.begin(kTools, earlier, 4, err) && h.scan(text, 1, 0) == -1);
+    }
     {   // a reply of blocks whose calls open with the header every block has: the name after it tells a call
         ToolForm f;
         f.call_open = "<|m|>";

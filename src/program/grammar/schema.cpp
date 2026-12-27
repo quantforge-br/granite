@@ -405,7 +405,7 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
     }
     const std::string one = "(" + join(fns, " | ") + ")";
     const bool shared_block = form.calls_share_block && opt.multiple_calls;
-    c.add_rule("call", form_text(form.call_open, opt.tags) + " " + (shared_block ? one + " (" + literal("\n") + " " + one + ")*" : one) + " " +
+    c.add_rule("call", form_text(form.call_open, opt.tags) + " " + (shared_block ? one + " (" + (form.calls_between.empty() ? "" : literal(form.calls_between) + " ") + one + ")*" : one) + " " +
                            form_text(form.call_close, opt.tags));
     std::string root = opt.multiple_calls && !form.calls_share_block ? "call ([ \\t\\n]* call)*" : "call";
     if (!form.calls_end.empty()) root += " (" + form_text(form.calls_end, opt.tags) + ")?";

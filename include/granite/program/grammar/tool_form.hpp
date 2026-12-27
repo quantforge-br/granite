@@ -13,7 +13,8 @@ struct ToolForm {
     std::string fn_open, fn_mid, fn_close;            ///< fn_open NAME fn_mid PARAMETERS fn_close
     std::string param_open, param_mid_text, param_mid_value, param_close;   ///< param_open NAME param_mid_* VALUE param_close
     std::string text_end;                             ///< what ends a parameter's free text
-    bool calls_share_block = false;                   ///< several calls in one call_open .. call_close, joined by a newline
+    bool calls_share_block = false;                   ///< several calls in one call_open .. call_close, `calls_between` between two
+    std::string calls_between = "\n";
     std::string calls_end;                            ///< text the model may write after its last call, before it ends the turn
     std::string trigger;                              ///< the text that starts a call: the lazy trigger
     /// A regex in place of `trigger`, for a call whose start is told apart only by what follows a shared opening; the
