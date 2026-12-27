@@ -1074,13 +1074,9 @@ private:
         const int qi = of_[(size_t) l], N = g.n_embd, ID = g.idx_dim, IQ = g.idx_heads * ID;
         const int Q = g.n_head * g.head_dim * 2, KVW = g.n_head_kv * g.head_dim;
         const int32_t* steps = k.b.stage + kStStep;
-        // the indexer's projections run beside q, k and v
+        // the selection needs nothing of q, k and v: the indexer's projections, its append, the scores and the top-k run
+        // beside their product and the cache's append
         float* raw = b.idx_raw + (size_t) qi * kMaxRows * ID;
-        fork(k);
-        bk::bf16_gemv_fp32_mmvf_pair(b.mixed, N, w.idx_q, b.qidx, IQ, IQ, w.idx_k, raw, ID, ID, N, T, k.side);
-        const qk::I8RowMat mats[3] = {{w.q.codes, b.qfull, Q}, {w.k.codes, b.kcur, KVW}, {w.v.codes, b.vcur, KVW}};
-        qk::i8row_mmvq_multi(mats, 3, b.xq, N, T, s);
-        join(k);
         qk::QsaDecQPost qp;
         qp.q_full = b.qfull;
         qp.qcur = b.qcur;
@@ -1090,7 +1086,6 @@ private:
         qp.pos_i = k.b.stage + kStPosI;
         qp.idx_q_norm = w.idx_q_norm;
         qp.eps = g.eps;
-        qk::qsa_dec_q_post(qp, T, shapes_, rope_, s);
         const qk::QsaIndexerBuffers x = indexer_of(b, qi);
         qk::QsaDecKvPost kp;
         kp.kcur = b.kcur;
@@ -1109,10 +1104,20 @@ private:
         kp.pooled_stride = ID;
         kp.eps = g.eps;
         auto pools = b.kv.bind(kp, qi, paged);
-        qk::qsa_dec_kv_post(kp, T, shapes_, rope_, s);
+        fork(k);
+        qp.part = kp.part = 2;   // the indexer's
+        bk::bf16_gemv_fp32_mmvf_pair(b.mixed, N, w.idx_q, b.qidx, IQ, IQ, w.idx_k, raw, ID, ID, N, T, k.side);
+        qk::qsa_dec_q_post(qp, T, shapes_, rope_, k.side);
+        qk::qsa_dec_kv_post(kp, T, shapes_, rope_, k.side);
         // no active count: a replayed window's context grows past its capture's
-        qk::qsa_block_scores(x.pooled, ID, x.dead, b.qidx, steps, T, d_.max_blocks, shapes_, b.scores, s, -1, true);
-        qk::qsa_block_topk(b.scores, steps, T, d_.max_blocks, d_.cap, shapes_, b.sel, s, bound, b.topk_scratch);
+        qk::qsa_block_scores(x.pooled, ID, x.dead, b.qidx, steps, T, d_.max_blocks, shapes_, b.scores, k.side, -1, true);
+        qk::qsa_block_topk(b.scores, steps, T, d_.max_blocks, d_.cap, shapes_, b.sel, k.side, bound, b.topk_scratch);
+        qp.part = kp.part = 1;   // the attention's
+        const qk::I8RowMat mats[3] = {{w.q.codes, b.qfull, Q}, {w.k.codes, b.kcur, KVW}, {w.v.codes, b.vcur, KVW}};
+        qk::i8row_mmvq_multi(mats, 3, b.xq, N, T, s);
+        qk::qsa_dec_q_post(qp, T, shapes_, rope_, s);
+        qk::qsa_dec_kv_post(kp, T, shapes_, rope_, s);
+        join(k);
         if (paged) {
             qk::basin_written(b.kv.basin, qi, steps, T, s);
             pools = qk::basin_gather(b.kv.basin, qi, pools, b.sel, steps, (int) d_.cap, T, s);
