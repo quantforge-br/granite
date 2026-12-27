@@ -161,6 +161,7 @@ private:
     std::vector<cudaGraphExec_t> graph_;
     bool graphs_ = true, mask_set_ = false;
     int64_t lo_ = 0, hi_ = 0;     ///< positions [lo_, hi_) have their context in the rings
+    int64_t end_ = 0;             ///< the end of the rows whose context went to the rings last
     int pending_ = 0;             ///< drafts of the block in flight
     kernels::DraftTree *tree_ = nullptr, *tree_h_ = nullptr;   ///< the last block's tree: device, pinned
     int tree_nodes_ = 0;          ///< the nodes a tree holds; under 3 no tree is made
