@@ -4,7 +4,6 @@
 
 #include <cerrno>
 #include <charconv>
-#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -75,11 +74,11 @@ struct JsonValue {
     std::string number_text() const {
         if (is_integer()) {
             if (s.size() < 19) return std::to_string(std::strtoll(s.c_str(), nullptr, 10));
+            errno = 0;
             if (s[0] != '-') {
                 unsigned long long u = std::strtoull(s.c_str(), nullptr, 10);
-                if (u != ULLONG_MAX) return std::to_string(u);
+                if (errno == 0) return std::to_string(u);
             } else {
-                errno = 0;
                 long long i = std::strtoll(s.c_str(), nullptr, 10);
                 if (errno == 0) return std::to_string(i);
             }
@@ -237,6 +236,25 @@ private:
         ++p;
         return true;
     }
+    bool digits() {
+        const char* s = p;
+        while (p < end && *p >= '0' && *p <= '9') ++p;
+        return p > s;
+    }
+    // RFC 8259: no leading zero, and digits after a point and after an exponent
+    bool number(std::string& o) {
+        const char* s = p;
+        if (*p == '-') ++p;
+        if (p < end && *p == '0') ++p;
+        else if (!digits()) return fail("bad number");
+        if (p < end && *p == '.' && (++p, !digits())) return fail("bad number");
+        if (p < end && (*p == 'e' || *p == 'E')) {
+            if (++p < end && (*p == '+' || *p == '-')) ++p;
+            if (!digits()) return fail("bad number");
+        }
+        o.assign(s, p);
+        return true;
+    }
     bool value(JsonValue& v, int depth) {
         if (depth > 200) return fail("nesting too deep");
         if (p >= end) return fail("unexpected end");
@@ -285,12 +303,8 @@ private:
         if (lit("false")) { v.type = JsonValue::Type::Bool; v.b = false; return true; }
         if (lit("null")) { v.type = JsonValue::Type::Null; return true; }
         if (c == '-' || (c >= '0' && c <= '9')) {
-            const char* s = p;
-            ++p;
-            while (p < end && ((*p >= '0' && *p <= '9') || *p == '.' || *p == 'e' || *p == 'E' || *p == '+' || *p == '-')) ++p;
             v.type = JsonValue::Type::Number;
-            v.s.assign(s, p);
-            return true;
+            return number(v.s);
         }
         return fail("unexpected character");
     }

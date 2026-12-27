@@ -555,6 +555,17 @@ static void test_limits() {
     CHECK(draft4 && !ok(draft4, "5") && ok(draft4, "6"));
     auto large = build(R"({"const":1e999})");
     CHECK(large && ok(large, "1e999"));
+    auto widest = build(R"({"const":18446744073709551615})");
+    CHECK(widest && ok(widest, "18446744073709551615"));
+    for (const char* number : {"-", "01", "-01", "1.", ".5", "1.e2", "1e", "1e+", "1-2", "1.2.3", "+1"}) {
+        CHECK(json_schema_to_gbnf("{\"const\":" + std::string(number) + "}", err).empty() && err.find("json") != std::string::npos);
+    }
+    for (const char* number : {"0", "-7", "10", "12345678901234567890"}) {
+        auto g = build("{\"const\":" + std::string(number) + "}");
+        CHECK(g && ok(g, number));
+    }
+    auto fraction = build(R"({"enum":[0.5,-0.25,1.5e+3,2E-1]})");
+    CHECK(fraction && ok(fraction, "0.5") && ok(fraction, "-0.25") && ok(fraction, "1500.0") && ok(fraction, "0.2"));
 
     // a $ref's index past any array: the parameter has no schema of its own, and the engine goes on
     const std::string tools = R"([{"name":"w","parameters":{"type":"object","properties":{"a":{"$ref":"#/list/99999999999999999999999"}},"list":[{"type":"integer"}]}}])";
