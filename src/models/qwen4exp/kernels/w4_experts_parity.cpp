@@ -323,6 +323,8 @@ void test_window(const Experts& s) {
     release({dx});
 }
 
+constexpr int kPartTops = N / w4::kPartRun;   // scales of a part
+
 // A chunk's plan and buffers: `rows` rows of x, and per expert the rows it takes.
 struct Prompt {
     w4::Chunk c;
@@ -347,11 +349,11 @@ struct Prompt {
         c.tops = tops;
         c.h = zeros<uint16_t>((size_t) pairs * s.ff);
         c.map = zeros<int32_t>(w4::map_entries(pairs, c.n_expert));
-        c.parts = zeros<uint16_t>((size_t) pairs * N);
+        c.parts = {zeros<int8_t>((size_t) pairs * N), zeros<uint16_t>((size_t) pairs * kPartTops)};
     }
     Prompt(const Prompt&) = delete;
     Prompt& operator=(const Prompt&) = delete;
-    ~Prompt() { release({(void*) c.bounds, (void*) c.tok, (void*) c.dst, c.h, c.map, c.parts}); }
+    ~Prompt() { release({(void*) c.bounds, (void*) c.tok, (void*) c.dst, c.h, c.map, c.parts.codes, c.parts.tops}); }
 };
 
 // An expert's weights as a chunk multiplies them: int8 under one scale a row, gate rows, up rows, down rows.
@@ -394,7 +396,8 @@ struct Folded {
 };
 
 // Entry `at` of h and its output against expert f's on row x of codes under scale sx, in units of what rounding may lose.
-void compare_chunk(const Folded& f, int ff, const int8_t* x, double sx, const uint16_t* h, const uint16_t* out, Error& err) {
+void compare_chunk(const Folded& f, int ff, const int8_t* x, double sx, const uint16_t* h,
+                   const int8_t* out, const uint16_t* tops, Error& err) {
     std::vector<double> v((size_t) ff);
     double top = 0;
     for (int r = 0; r < ff; ++r) {
@@ -406,8 +409,9 @@ void compare_chunk(const Folded& f, int ff, const int8_t* x, double sx, const ui
     std::vector<int8_t> q((size_t) ff);
     for (int r = 0; r < ff && top > 0; ++r) q[(size_t) r] = (int8_t) std::nearbyint(v[(size_t) r] * (double) (127.0f / (float) top));   // rounded once
     for (int r = 0; r < N; ++r) {
-        const double want = f.dot(2 * ff + r, q.data(), top / 127);
-        err.out = std::max(err.out, std::abs(ggml_fp16_to_fp32(out[r]) - want) / ((0x1p-11 + 2e-6) * std::abs(want) + kHalfStep));
+        const double want = f.dot(2 * ff + r, q.data(), top / 127), step = ggml_fp16_to_fp32(tops[r / w4::kPartRun]) / 127;
+        err.out = std::max(err.out,
+                           std::abs(out[r] * step - want) / ((0x1p-11 + 2e-6) * std::abs(want) + kHalfStep + 0.5001 * step));
     }
 }
 
@@ -450,17 +454,24 @@ void test_chunk(const Experts& s) {
     rows[2][0] = kHugeRow;
     const Prompt p(s, tops, xq, xs, rows);
     w4::chunk(s.L, p.c, work);
-    const std::vector<uint16_t> parts = host(p.c.parts, (size_t) p.c.pairs * N);
+    const std::vector<int8_t> parts = host(p.c.parts.codes, (size_t) p.c.pairs * N);
+    const std::vector<uint16_t> part_tops = host(p.c.parts.tops, (size_t) p.c.pairs * kPartTops);
     const std::vector<uint16_t> h = host(p.c.h, (size_t) p.c.pairs * s.ff);
     Error err;
     bool finite = true;
     for (int e = 0; e < s.n; ++e)
         for (int i = p.bounds[e]; i < p.bounds[e + 1]; ++i) {
-            const uint16_t* y = &parts[(size_t) p.dst[i] * N];
-            for (int r = 0; r < N; ++r) finite = finite && std::isfinite(ggml_fp16_to_fp32(y[r]));
+            const int8_t* y = &parts[(size_t) p.dst[i] * N];
+            const uint16_t* t = &part_tops[(size_t) p.dst[i] * kPartTops];
+            for (int j = 0; j < kPartTops; ++j) {   // the run's largest value is 127 steps, whatever the block had beside it
+                int most = 0;
+                for (int r = 0; r < w4::kPartRun; ++r) most = std::max(most, std::abs((int) y[j * w4::kPartRun + r]));
+                finite = finite && std::isfinite(ggml_fp16_to_fp32(t[j])) && most == (t[j] ? 127 : 0);
+            }
             const int k = i - p.bounds[e];
             if (p.tok[i] != kHugeRow && (k % 8 == 0 || p.bounds[e + 1] - i < 8 || (k > 60 && k < 70)))
-                compare_chunk(folded[(size_t) e], s.ff, &codes[(size_t) p.tok[i] * N], scales[(size_t) p.tok[i]], &h[(size_t) i * s.ff], y, err);
+                compare_chunk(folded[(size_t) e], s.ff, &codes[(size_t) p.tok[i] * N], scales[(size_t) p.tok[i]],
+                              &h[(size_t) i * s.ff], y, t, err);
         }
     verdict(name, err.ok() && finite, err.text());
 
@@ -472,11 +483,15 @@ void test_chunk(const Experts& s) {
     }
     const Prompt q(s, tops, xq, xs, less);
     w4::chunk(s.L, q.c, work);
-    const std::vector<uint16_t> other = host(q.c.parts, (size_t) q.c.pairs * N);
+    const std::vector<int8_t> other = host(q.c.parts.codes, (size_t) q.c.pairs * N);
+    const std::vector<uint16_t> other_tops = host(q.c.parts.tops, (size_t) q.c.pairs * kPartTops);
     bool same = true;
     for (int e = 0; e < s.n; ++e)
-        for (size_t i = 0; i < less[e].size(); ++i)
-            same = same && !std::memcmp(&other[(size_t) q.dst[q.bounds[e] + i] * N], &parts[(size_t) p.dst[p.bounds[e] + rows[e].size() - 1 - i] * N], N * 2);
+        for (size_t i = 0; i < less[e].size(); ++i) {
+            const size_t a = (size_t) q.dst[q.bounds[e] + i], b = (size_t) p.dst[p.bounds[e] + rows[e].size() - 1 - i];
+            same = same && !std::memcmp(&other[a * N], &parts[b * N], N) &&
+                   !std::memcmp(&other_tops[a * kPartTops], &part_tops[b * kPartTops], kPartTops * 2);
+        }
     verdict(name + ", any entries beside", same);
     release({half, xq, plane, ref, tops});
 }
@@ -484,23 +499,29 @@ void test_chunk(const Experts& s) {
 void test_combine() {
     constexpr int R = 9, K = 8;
     std::normal_distribution<float> normal;
-    std::vector<uint16_t> parts((size_t) R * K * N);
-    for (uint16_t& v : parts) v = ggml_fp32_to_fp16(normal(rng));
-    std::vector<float> weights(R * K), shared((size_t) R * N), gate(R);
-    for (std::vector<float>* v : {&weights, &shared, &gate})
+    std::uniform_int_distribution<int> any(-127, 127);
+    std::vector<int8_t> parts((size_t) R * K * N);
+    std::vector<uint16_t> tops((size_t) R * K * kPartTops), shared((size_t) R * N);
+    for (int8_t& v : parts) v = (int8_t) any(rng);
+    for (uint16_t& v : tops) v = ggml_fp32_to_fp16(std::abs(normal(rng)));
+    for (uint16_t& v : shared) v = ggml_fp32_to_fp16(normal(rng));
+    std::vector<float> weights(R * K), gate(R);
+    for (std::vector<float>* v : {&weights, &gate})
         for (float& f : *v) f = normal(rng);
-    uint16_t* dp = dev(parts);
-    float *dw = dev(weights), *ds = dev(shared), *dg = dev(gate);
-    uint16_t* out = zeros<uint16_t>((size_t) R * N);
+    const w4::Parts dp{dev(parts), dev(tops)};
+    float *dw = dev(weights), *dg = dev(gate);
+    uint16_t *ds = dev(shared), *out = zeros<uint16_t>((size_t) R * N);
     w4::combine(dp, dw, ds, dg, out, R, work);
     const std::vector<uint16_t> got = host(out, (size_t) R * N);
     double worst = 0;
     for (int r = 0; r < R; ++r)
         for (int j = 0; j < N; ++j) {
-            const double last = (double) shared[(size_t) r * N + j] / (1.0 + std::exp(-(double) gate[r]));
+            const double last = (double) ggml_fp16_to_fp32(shared[(size_t) r * N + j]) / (1.0 + std::exp(-(double) gate[r]));
             double sum = last, size = std::abs(last);
             for (int k = 0; k < K; ++k) {
-                const double v = (double) ggml_fp16_to_fp32(parts[((size_t) r * K + k) * N + j]) * weights[r * K + k];
+                const size_t part = (size_t) r * K + k;
+                const double v = parts[part * N + j] *
+                                 (double) ggml_fp16_to_fp32(tops[part * kPartTops + j / w4::kPartRun]) / 127 * weights[part];
                 sum += v, size += std::abs(v);
             }
             const double y = ggml_fp16_to_fp32(got[(size_t) r * N + j]);   // half an FP16 step at most: 2^-11 of it, or 2^-25
@@ -509,7 +530,7 @@ void test_combine() {
     char t[48];
     std::snprintf(t, sizeof t, "%.2f of the bound  ", worst);
     verdict("a row's parts together", worst <= 1, t);
-    release({dp, dw, ds, dg, out});
+    release({dp.codes, dp.tops, dw, ds, dg, out});
 }
 
 double time_us(const std::function<void(int)>& f, int n) {
@@ -601,11 +622,11 @@ void bench(int ff) {
         w4::row_tops(L, blobs[kInt4], NE, tops, work);
         c.experts = blobs[kInt4], c.n_expert = NE, c.pairs = pairs, c.bounds = bounds, c.tok = tok, c.dst = dst, c.xq = codes, c.map = map;
         c.xs = i8::plane_scales(plane, rows, N), c.tops = tops, c.h = reinterpret_cast<uint16_t*>(h);
-        c.parts = reinterpret_cast<uint16_t*>(parts);
+        c.parts = {reinterpret_cast<int8_t*>(parts), reinterpret_cast<uint16_t*>(parts) + (size_t) pairs * N};
         const double int4 = time_us([&](int) {
             w4::quantize(dx, codes, plane, i8::plane_scales(plane, rows, N), rows, work);
             w4::chunk(L, c, work);
-            w4::combine(c.parts, weights, shared, gate, sum, rows, work);
+            w4::combine(c.parts, weights, reinterpret_cast<const uint16_t*>(shared), gate, sum, rows, work);
         }, 8);
         const double iq3 = time_us([&](int) {
             gp::quantize(dx, xt, N, rows, work);

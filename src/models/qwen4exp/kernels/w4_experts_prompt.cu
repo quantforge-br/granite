@@ -4,8 +4,8 @@
 // of up, or 256 down rows. A warp folds each group's scale into its codes, int8 weights with one scale a row, and an
 // activation row has one scale too, so a sum stays an integer over all its columns and is scaled once. Entries go to the
 // tensor cores in tiles of 8, whose products are independent of each other. The activations come 256 columns at a time as
-// asynchronous copies, the next ones on their way while these are multiplied. h and the sums leave as fp16 through shared
-// memory in runs of 16 bytes.
+// asynchronous copies, the next ones on their way while these are multiplied. h leaves as fp16 through shared memory in
+// runs of 16 bytes, the sums as int8 in runs of 16 values under one scale.
 #include "w4_experts.cuh"
 #include "granite/kernels/half_bits.cuh"
 #include "granite/models/qwen4exp/kernels/i8_rows.cuh"
@@ -271,6 +271,26 @@ __device__ __forceinline__ void round_entries(const Chunk& c, const Item& it, Do
     __syncthreads();
 }
 
+// A run of a part, 16 fp16 values, as the codes and the largest magnitude of Parts.
+__device__ __forceinline__ uint4 run_codes(const uint4* v, uint16_t& top) {
+    float2 x[8];
+    float m = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const uint4 w = v[i];
+        x[4 * i] = halves(w.x), x[4 * i + 1] = halves(w.y), x[4 * i + 2] = halves(w.z), x[4 * i + 3] = halves(w.w);
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) m = fmaxf(m, fmaxf(fabsf(x[i].x), fabsf(x[i].y)));
+    top = __half_as_ushort(__float2half_rn(m));   // one of the values: exact
+    const float in = m > 0.0f ? 127.0f / m : 0.0f;
+    const auto two = [&](const float2& f) {
+        return __byte_perm(__float_as_uint(__fmaf_rn(f.x, in, kBias)), __float_as_uint(__fmaf_rn(f.y, in, kBias)), 0x0040);
+    };
+    const auto four = [&](int i) { return __byte_perm(two(x[i]), two(x[i + 1]), 0x5410); };
+    return make_uint4(four(0), four(2), four(4), four(6));
+}
+
 // Block (x, y): row tiles kDownRun x .. of item y.
 template <int FF>
 __global__ void __launch_bounds__(kThreads, 1) down_chunk_kernel(const ExpertBlob L, const Chunk c) {
@@ -315,11 +335,12 @@ __global__ void __launch_bounds__(kThreads, 1) down_chunk_kernel(const ExpertBlo
                     __float2half_rn(q8_1_finite(__fmul_rn(__fmul_rn(f, m.scale[first * kEntryTile + e]), i & 2 ? r8.out : r.out))));
             }
             __syncthreads();
-            constexpr int kWords = kRows / 8;   // 16-byte words of an entry's rows
-            for (int i = threadIdx.x; i < min(left, M::kPart * kEntryTile) * kWords; i += kThreads) {
-                const int j = i / kWords, q = i % kWords;
-                reinterpret_cast<uint4*>(c.parts + (size_t) c.dst[it.first + first * kEntryTile + j] * kEmbd + row0)[q] =
-                    reinterpret_cast<const uint4*>(m.sums[j])[q];
+            constexpr int kRuns = kRows / kPartRun;
+            for (int i = threadIdx.x; i < min(left, M::kPart * kEntryTile) * kRuns; i += kThreads) {
+                const int j = i / kRuns, q = i % kRuns;
+                const size_t at = (size_t) c.dst[it.first + first * kEntryTile + j] * kEmbd + row0 + q * kPartRun;
+                *reinterpret_cast<uint4*>(c.parts.codes + at) =
+                    run_codes(reinterpret_cast<const uint4*>(m.sums[j] + q * kPartRun), c.parts.tops[at / kPartRun]);
             }
             __syncthreads();
         }
@@ -362,38 +383,40 @@ __global__ void __launch_bounds__(256) quantize_kernel(const uint16_t* __restric
     if (i == 0) scales[blockIdx.x] = i8::row_scale(top);
 }
 
-// Block (x, y): 512 columns of row y, eight a thread; every part on its way before the sum.
-__global__ void __launch_bounds__(64) combine_kernel(const uint16_t* __restrict__ parts, const float* __restrict__ weights,
-                                                     const float* __restrict__ shared, const float* __restrict__ gate, uint16_t* __restrict__ out) {
+// Block (x, y): 1,024 columns of row y, a run a thread; every part on its way before the sum.
+__global__ void __launch_bounds__(64) combine_kernel(const Parts parts, const float* __restrict__ weights,
+                                                     const uint16_t* __restrict__ shared,
+                                                     const float* __restrict__ gate, uint16_t* __restrict__ out) {
     constexpr int kPicks = 8;
     const size_t row = blockIdx.y;
-    const int col = (blockIdx.x * 64 + threadIdx.x) * 8;
-    const uint8_t* p = reinterpret_cast<const uint8_t*>(parts + row * kPicks * kEmbd + col);
+    const int run = blockIdx.x * 64 + threadIdx.x, col = run * kPartRun;
     uint4 x[kPicks];
+    float w[kPicks];
 #pragma unroll
-    for (int k = 0; k < kPicks; ++k) x[k] = weights4(p + (size_t) k * kEmbd * 2);
-    const float4 s0 = reinterpret_cast<const float4*>(shared + row * kEmbd + col)[0], s1 = reinterpret_cast<const float4*>(shared + row * kEmbd + col)[1];
-    const float4 w0 = reinterpret_cast<const float4*>(weights + row * kPicks)[0], w1 = reinterpret_cast<const float4*>(weights + row * kPicks)[1];
-    const float w[kPicks] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+    for (int k = 0; k < kPicks; ++k) {
+        const size_t part = row * kPicks + k;
+        x[k] = weights4(reinterpret_cast<const uint8_t*>(parts.codes + part * kEmbd + col));
+        w[k] = __half2float(__ushort_as_half(parts.tops[part * (kEmbd / kPartRun) + run])) * weights[part] * (1.0f / 127.0f);
+    }
+    const uint4* sh = reinterpret_cast<const uint4*>(shared + row * kEmbd + col);
     const float g = 1.0f / (1.0f + __expf(-gate[row]));
-    const auto sum = [&](auto lane) {
-        constexpr int J = decltype(lane)::value;   // columns 2 J and 2 J + 1
-        const auto word = [&](int k) { return halves(J == 0 ? x[k].x : J == 1 ? x[k].y : J == 2 ? x[k].z : x[k].w); };
-        const float2 first = word(0);
-        float2 y = make_float2(__fmul_rn(first.x, w[0]), __fmul_rn(first.y, w[0]));
+    // columns 2 J and 2 J + 1, as the word they leave in
+    const auto sum = [&](auto lane, const uint4& own) {
+        constexpr int J = decltype(lane)::value, B = 16 * (J & 1);
+        const auto word = [](const uint4& v, int i) { return i == 0 ? v.x : i == 1 ? v.y : i == 2 ? v.z : v.w; };
+        const auto code = [&](int k, int at) { return (float) (int8_t) (word(x[k], J >> 1) >> (B + at)); };
+        float2 y = make_float2(__fmul_rn(code(0, 0), w[0]), __fmul_rn(code(0, 8), w[0]));
 #pragma unroll
-        for (int k = 1; k < kPicks; ++k) {
-            const float2 v = word(k);
-            y = make_float2(__fmaf_rn(v.x, w[k], y.x), __fmaf_rn(v.y, w[k], y.y));
-        }
-        const float4& h = J < 2 ? s0 : s1;
-        const float2 sh = J & 1 ? make_float2(h.z, h.w) : make_float2(h.x, h.y);
-        return make_float2(__fadd_rn(y.x, __fmul_rn(sh.x, g)), __fadd_rn(y.y, __fmul_rn(sh.y, g)));
+        for (int k = 1; k < kPicks; ++k) y = make_float2(__fmaf_rn(code(k, 0), w[k], y.x), __fmaf_rn(code(k, 8), w[k], y.y));
+        const float2 h = halves(word(own, J & 3));
+        return granite::kernels::half_bits(__fmaf_rn(h.x, g, y.x)) | granite::kernels::half_bits(__fmaf_rn(h.y, g, y.y)) << 16;
     };
-    const float2 a = sum(std::integral_constant<int, 0>{}), b = sum(std::integral_constant<int, 1>{});
-    const float2 c = sum(std::integral_constant<int, 2>{}), d = sum(std::integral_constant<int, 3>{});
-    const uint2 lo = granite::kernels::half_words(make_float4(a.x, a.y, b.x, b.y)), hi = granite::kernels::half_words(make_float4(c.x, c.y, d.x, d.y));
-    *reinterpret_cast<uint4*>(out + row * kEmbd + col) = make_uint4(lo.x, lo.y, hi.x, hi.y);
+    uint4* to = reinterpret_cast<uint4*>(out + row * kEmbd + col);
+    const uint4 s0 = sh[0], s1 = sh[1];
+    to[0] = make_uint4(sum(std::integral_constant<int, 0>{}, s0), sum(std::integral_constant<int, 1>{}, s0),
+                       sum(std::integral_constant<int, 2>{}, s0), sum(std::integral_constant<int, 3>{}, s0));
+    to[1] = make_uint4(sum(std::integral_constant<int, 4>{}, s1), sum(std::integral_constant<int, 5>{}, s1),
+                       sum(std::integral_constant<int, 6>{}, s1), sum(std::integral_constant<int, 7>{}, s1));
 }
 
 }  // namespace
@@ -446,10 +469,11 @@ void chunk(const ExpertBlob& L, const Chunk& c, void* stream) {
     check("a chunk's down");
 }
 
-void combine(const uint16_t* parts, const float* weights, const float* shared, const float* gate, uint16_t* out, int rows,
+void combine(const Parts& parts, const float* weights, const uint16_t* shared, const float* gate, uint16_t* out, int rows,
              void* stream) {
     if (rows <= 0) return;
-    combine_kernel<<<dim3(kEmbd / 512, (unsigned) rows), 64, 0, (cudaStream_t) stream>>>(parts, weights, shared, gate, out);
+    combine_kernel<<<dim3(kEmbd / (64 * kPartRun), (unsigned) rows), 64, 0, (cudaStream_t) stream>>>(
+        parts, weights, shared, gate, out);
     check("a chunk's sum");
 }
 

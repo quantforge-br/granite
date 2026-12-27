@@ -45,8 +45,15 @@ size_t tops_count(const ExpertBlob& L, int n);
 void row_tops(const ExpertBlob& L, const uint8_t* experts, int n, uint16_t* tops, void* stream);
 /// Entries of `chunk`'s item map for `pairs` pairs over `n_expert` experts.
 size_t map_entries(int64_t pairs, int n_expert);
+/// The experts' outputs as `combine` reads them: int8 codes, each run of kPartRun columns under one scale, its largest
+/// magnitude being 127.
+constexpr int kPartRun = 16;
+struct Parts {
+    int8_t* codes = nullptr;     ///< [pairs][2048]
+    uint16_t* tops = nullptr;    ///< [pairs][2048 / kPartRun]: a run's largest magnitude, fp16
+};
 /// A prompt chunk's experts: `pairs` entries sorted by expert, expert e's at [bounds[e], bounds[e + 1]), entry i reading
-/// row tok[i] of `xq` and `xs` (quantize's scales) and writing row dst[i] of `parts` (fp16 [pairs][2048]). `tops`: the
+/// row tok[i] of `xq` and `xs` (quantize's scales) and writing row dst[i] of `parts`. `tops`: the
 /// experts' (row_tops). Scratch: h, fp16 [pairs][n_ff], and map, map_entries(pairs, n_expert).
 struct Chunk {
     const uint8_t* experts = nullptr;
@@ -57,12 +64,12 @@ struct Chunk {
     const uint16_t* tops = nullptr;
     uint16_t* h = nullptr;
     int32_t* map = nullptr;
-    uint16_t* parts = nullptr;
+    Parts parts;
 };
 void chunk(const ExpertBlob& L, const Chunk& c, void* stream);
 /// out[r] = the sum over r's eight parts times their weights, then sigmoid(gate[r]) * shared[r]: native_moe_combine_multi's
-/// arithmetic on fp16 parts, the sum in fp16 (half_bits.cuh). Rows of 2048.
-void combine(const uint16_t* parts, const float* weights, const float* shared, const float* gate, uint16_t* out, int rows,
+/// arithmetic on the parts' values, `shared` and the sum in fp16 (half_bits.cuh). Rows of 2048.
+void combine(const Parts& parts, const float* weights, const uint16_t* shared, const float* gate, uint16_t* out, int rows,
              void* stream);
 
 }  // namespace granite::models::qwen4exp::kernels::w4

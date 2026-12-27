@@ -100,8 +100,9 @@ struct Bufs {
     float *sgu = nullptr, *hsh = nullptr, *shared = nullptr;
     int32_t *ids = nullptr, *bounds = nullptr, *tok = nullptr, *dst = nullptr, *exp = nullptr, *ident = nullptr, *map = nullptr;
     void *sort = nullptr, *xq = nullptr, *xt = nullptr;
-    int8_t* xq4 = nullptr;       // int4 experts: the activations' codes, h and the parts in fp16
-    uint16_t *h4 = nullptr, *parts4 = nullptr;
+    int8_t* xq4 = nullptr;       // int4 experts: the activations' codes; h and the shared expert's rows in fp16; the parts
+    uint16_t *h4 = nullptr, *shared4 = nullptr;
+    qk::w4::Parts parts4;
 };
 
 /// The sizes the buffers follow from.
@@ -200,7 +201,8 @@ void lay(Bufs& b, uint8_t* base, const Shape& sh, uint64_t& total) {
             b.map = w.take<int32_t>(qk::w4::map_entries((int64_t) pairs, (int) E));
             b.xq4 = w.take<int8_t>(R * N);
             b.h4 = w.take<uint16_t>(pairs * F);
-            b.parts4 = w.take<uint16_t>(pairs * N);
+            b.parts4 = {w.take<int8_t>(pairs * N), w.take<uint16_t>(pairs * N / qk::w4::kPartRun)};
+            b.shared4 = w.take<uint16_t>(R * N);
         } else {
             b.map = w.take<int32_t>(gp::map_entries((int64_t) pairs, (int) E));
             b.xq = w.take<uint8_t>(gp::q8_bytes((int64_t) pairs, (int64_t) std::max(N, F)));
@@ -209,10 +211,10 @@ void lay(Bufs& b, uint8_t* base, const Shape& sh, uint64_t& total) {
             // its activation have both been consumed by the quantizer.
             b.parts = b.gu = w.take<float>(pairs * std::max(3 * F, N));
             b.h = b.gu ? b.gu + pairs * 2 * F : nullptr;
+            b.shared = w.take<float>(R * N);
         }
         b.sgu = w.take<float>(R * 2 * F);
         b.hsh = w.take<float>(R * F);
-        b.shared = w.take<float>(R * N);
     });
     total = at + work;
 }
@@ -877,11 +879,12 @@ private:
         i8::gemm_segmented(gu, 2, N, b.plane, T, i8::Epilogue::Store, s);
         gp::swiglu(b.sgu, b.hsh, T, F, s);
         i8::quantize(b.hsh, i8::In::F32, T, F, F, b.plane, s);
-        const i8::Segment down{w.sh_down.codes, N, b.shared, N, w.sh_down.scales};
-        i8::gemm_segmented(&down, 1, F, b.plane, T, i8::Epilogue::Store, s);
+        const bool int4 = m_.pack().int4;
+        const i8::Segment down{w.sh_down.codes, N, int4 ? static_cast<void*>(b.shared4) : b.shared, N, w.sh_down.scales};
+        i8::gemm_segmented(&down, 1, F, b.plane, T, int4 ? i8::Epilogue::StoreF16 : i8::Epilogue::Store, s);
         uint16_t* bo = b.bo + (size_t) r.off * N;
-        if (m_.pack().int4) {
-            qk::w4::combine(b.parts4, b.w, b.shared, b.shg, bo, T, s);
+        if (int4) {
+            qk::w4::combine(b.parts4, b.w, b.shared4, b.shg, bo, T, s);
             return;
         }
         qk::CombineMore more;

@@ -81,7 +81,8 @@ At load each card arranges its rows in place in tiles of 16 rows by 64 inputs, 5
 kernels (`src/models/qwen4exp/kernels/w4_experts*.cu`) take int8 products of those tiles on the tensor cores. A decode
 window makes two launches: gate and up with the activation between them, then down. A prompt chunk sorts its (row,
 expert) pairs by expert and runs the two products over blocks of them, the weights' group scales folded into int8 codes
-under one scale a row, then adds each row's parts in one order, so a row's bits do not depend on its neighbours. Quality and speed against the GSQ-RCO pack:
+under one scale a row, leaves each pair's output as int8 codes with an fp16 scale every 16 columns, then adds each row's
+parts in one order, so a row's bits do not depend on its neighbours. Quality and speed against the GSQ-RCO pack:
 [precision](../precision/qwen4exp.md#int4-experts-in-groups-of-32) and [speed](#speed).
 
 ### Residual edits
@@ -184,7 +185,7 @@ blocks for the IQ experts, to int8 under one scale for the int4 ones) and copied
 decode kernels over the chunk's queries; the attention takes eight adjacent rows a block over the union of their
 selected 4-cell blocks, each block's keys and values staged once for the eight and each row multiplying its own cells, its
 scores int8 products of the cache's codes, so a row's softmax runs over its neighbours' stages and its bits depend on
-their selections. What each rounding costs is [measured](../precision/qwen4exp.md#the-prompt-paths-roundings). With two
+their selections. What each rounding costs is [measured](../precision/qwen4exp.md#the-engines-own-roundings). With two
 cards each card embeds the n-grams and reads the hyper-connections of half the rows, from the embedding's layer on (the
 reads before it take every row on both): a half's inputs cross to the other card before its mixer or FFN, and each
 card sends the other the parts of the other's rows and adds the other's parts of its own. Inputs and parts are FP16, as
