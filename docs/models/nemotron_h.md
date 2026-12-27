@@ -98,23 +98,24 @@ The most memory each card held while a server with leventct's drafter read a pro
 
 | `--max-context` | Prompt (tokens) | GPU 0, GPU 1 (MiB) | Whole request (s) |
 | ---: | ---: | ---: | ---: |
-| 262,144 | 218,933 | 14,211, 14,021 | 31 |
-| 524,288 | 474,261 | 14,979, 14,789 | 116 |
-| 1,048,576 | 959,582 | 16,515, 16,325 | 423 |
+| 262,144 | 218,933 | 14,211, 14,021 | 27 |
+| 524,288 | 474,261 | 14,979, 14,789 | 95 |
+| 1,048,576 | 959,582 | 16,515, 16,325 | 330 |
 
 A layer of attention compares each position with every one before it, so the longest prompts read more slowly.
 
-`granite-bench` on two RTX 3090s at 270 W each, seed 7, two or three repetitions:
+`granite-bench` on two RTX 3090s at 270 W each, seed 7, three repetitions:
 
 | | No drafter | latencylabs | leventct |
 | --- | ---: | ---: | ---: |
-| 512-token prompt (tok/s) | 12,020 | | |
-| 2k prompt (tok/s) | 15,385 | 14,283 | 15,068 |
-| 16k prompt (tok/s) | 15,485 | 15,111 | 15,470 |
-| 64k prompt (tok/s) | 11,888 | | |
-| Decode: conversation, structured, prose (tok/s) | 298, 299, 298 | 347, 804, 299 | 388, 822, 319 |
-| Window: conversation, structured, prose (ms) | 3.35 | 5.33, 6.79, 5.10 | 5.24, 6.85, 5.01 |
-| Tokens a window: conversation, structured, prose | 1 | 1.85, 5.46, 1.52 | 2.03, 5.63, 1.60 |
+| 512-token prompt (tok/s) | 11,955 | | |
+| 2k prompt (tok/s) | 14,945 | 14,050 | 14,628 |
+| 16k prompt (tok/s) | 15,126 | 14,767 | 15,086 |
+| 64k prompt (tok/s) | 12,364 | | |
+| 128k prompt (tok/s) | 9,832 | | |
+| Decode: conversation, structured, prose (tok/s) | 297, 299, 297 | 345, 801, 298 | 386, 819, 317 |
+| Window: conversation, structured, prose (ms) | 3.37 | 5.34, 6.84, 5.11 | 5.26, 6.85, 5.05 |
+| Tokens a window: conversation, structured, prose | 1 | 1.84, 5.48, 1.52 | 2.03, 5.61, 1.60 |
 
 leventct's drafter is ahead in all three texts. Both cards stay at their power limit through a long prompt, so its kernels run at
 about 1.3 GHz instead of 1.9.
