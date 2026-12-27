@@ -498,7 +498,8 @@ void load_code(Kernel... kernel) {
 }
 void w8_order(const uint16_t* w, void* out, int k, int64_t n, void* stream) {
     if (n <= 0 || n % 16 || k <= 0 || k % 128) throw std::invalid_argument("mistral5 w8_order: the matrix's shape");
-    load_code(few_kernel<Eight, 1, 6>, few_kernel<Eight, 1, 12>, few_kernel<Eight, 2, 8>, many_kernel<Eight, 5, Rows>, many_kernel<Eight, 6, Rows>);
+    load_code(few_kernel<Eight, 1, 6>, few_kernel<Eight, 1, 12>, few_kernel<Eight, 2, 8>, few_kernel<Eight, 2, 12>, many_kernel<Eight, 5, Rows>,
+              many_kernel<Eight, 6, Rows>);
     w8_order_kernel<<<(unsigned) (n / 16), 256, 0, (cudaStream_t) stream>>>(w, static_cast<uint8_t*>(out), k / 128);
     check("w8_order");
 }
