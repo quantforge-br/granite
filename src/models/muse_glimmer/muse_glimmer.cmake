@@ -25,6 +25,7 @@ if(BUILD_TESTING)
   granite_gpu_test(NAME muse_glimmer_vision_test COMMAND muse_glimmer_vision_test)
   add_executable(muse_glimmer_edit_test ${_mg}/edit_test.cpp)
   target_link_libraries(muse_glimmer_edit_test PRIVATE model_muse_glimmer)
+  granite_cpu_test(NAME muse_glimmer_edit_test COMMAND muse_glimmer_edit_test)
 endif()
 add_library(model_muse_glimmer STATIC ${_mg}/adapter.cpp ${_mg}/pack.cpp ${_mg}/model.cpp ${_mg}/session.cpp ${_mg}/edit.cpp
   ${_mg}/dflash2.cpp ${_mg}/vision.cpp)
