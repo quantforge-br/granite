@@ -27,10 +27,16 @@ constexpr int kGdpMaxN = 4;          ///< its Householder steps a token at most
 
 // ---- the wide residual ------------------------------------------------------------------------------------------------
 
-/// streams[r][s] = bf16 table[tokens[r]] widened, for every stream s (the table may be mapped host memory).
-void embed_streams(const uint16_t* table, const int32_t* tokens, int rows, int width, float* streams, void* stream);
-/// out[r] = bf16 table[tokens[r]] widened.
-void embed_rows(const uint16_t* table, const int32_t* tokens, int rows, int width, float* out, void* stream);
+/// The tokens' BF16 rows in two places, those from `split` on in the second. A kernel may read either from another card's memory
+/// or the host's.
+struct TokenTable {
+    const uint16_t* part[2] = {};
+    int split = 0;
+};
+/// streams[r][s] = table[tokens[r]] widened, for every stream s.
+void embed_streams(const TokenTable& table, const int32_t* tokens, int rows, int width, float* streams, void* stream);
+/// out[r] = table[tokens[r]] widened.
+void embed_rows(const TokenTable& table, const int32_t* tokens, int rows, int width, float* out, void* stream);
 /// streams[r][s] = x[r] for every stream s.
 void replicate_streams(const float* x, int rows, int width, float* streams, void* stream);
 /// Activations as int8: a row's groups of 128 values each under one scale, the largest magnitude over 127 with 16
@@ -67,6 +73,7 @@ struct RowsOut {
     uint16_t* half = nullptr;
     RowsOut(float* y) : y(y) {}
     RowsOut(uint16_t* half) : half(half) {}
+    RowsOut from(int64_t i) const { return half ? RowsOut(half + i) : RowsOut(y + i); }
 };
 /// A sublayer's write, then up to two reads: with `write`, streams[r][s] = streams[r][s] (1 - max_forget
 /// sigmoid(-retain[s])) + 2 sigmoid(write[s]) (update[r] + update2[r]) (update2 may be null); then reads[0..n_reads)
@@ -83,11 +90,11 @@ void stream_step(float* streams, const float* update, const float* update2, cons
 void relu2(const float* x, float* y, uint16_t* yb, const I8Rows& yi, int64_t n, float cap, void* stream);
 /// out[r] = sum_j w[r][j] e[r * k + j] (j in slot order): a card's part of the routed experts' weighted latent sum.
 void latent_sum(const float* e, const float* w, int rows, int k, int width, RowsOut out, void* stream);
-/// out[r] = bf16(rms(x[r]) * norm) of both cards' latent sums x; latent_norm_window makes the card's sum itself (latent_sum's
+/// out[r] = rms(x[r]) * norm of both cards' latent sums x, as int8; latent_norm_window makes the card's sum itself (latent_sum's
 /// arguments) and adds the other card's through `share`, to the same bits. Rows of up to 1,024 values, a multiple of 128.
-void latent_norm(const HalfShare& x, const float* norm, float eps, int rows, int width, uint16_t* out, void* stream);
+void latent_norm(const HalfShare& x, const float* norm, float eps, int rows, int width, const I8Rows& out, void* stream);
 void latent_norm_window(const float* e, const float* w, int rows, int k, int width, const LlShare& share, const float* norm,
-                        float eps, uint16_t* out, void* stream);
+                        float eps, const I8Rows& out, void* stream);
 /// y = a + b over n values.
 void add(const float* a, const float* b, float* y, int64_t n, void* stream);
 /// lo[i] = bf16(x[i] - hi[i]) in place over hi[i] = bf16(x[i]): x's BF16 split hi + lo (about 16 significant bits), for
@@ -118,6 +125,12 @@ void mx6_order(void* w, int k, int64_t n, void* scratch, void* stream);
 /// y[c][r] = W[r] . x[c] against `n` MXFP6 rows of `k` values in mx6_order's order (a range of them starts at a multiple of 16), with
 /// exact sums a block of 128 values. A column's bits do not depend on the other columns nor on how many there are.
 void mx6_mmvq(const void* w, const I8Rows& x, RowsOut y, int k, int n, int cols, void* stream, int64_t ld = 0);
+/// relu2 of mx6_mmvq's product as int8, to the same bits; `n` a multiple of 128, `scratch` [cols][n].
+void mx6_relu2(const void* w, const I8Rows& x, const I8Rows& y, int k, int n, int cols, float cap, float* scratch, void* stream);
+/// The same with `n` rows of int8 weights that w8_order made of BF16 ones, a row's blocks of 128 values rounded as i8_rows does.
+void w8_mmvq(const void* w, const I8Rows& x, RowsOut y, int k, int n, int cols, void* stream);
+size_t w8_bytes(int k, int64_t n);
+void w8_order(const uint16_t* w, void* out, int k, int64_t n, void* stream);
 /// Puts `n` BF16 rows (a multiple of 16) of `k` values (of 64) in the order bf16_mmv reads, in place; `scratch` holds as many bytes.
 void bf16_order(uint16_t* w, int k, int64_t n, void* scratch, void* stream);
 /// y[c][r] = W[r] . x[c] against `n` BF16 rows of `k` values, up to 3072, in bf16_order's order (a range of them starts at a multiple
@@ -130,7 +143,7 @@ struct Bf16Part {
     float* y = nullptr;
     int64_t rows = 0;
 };
-constexpr int kBf16Parts = 3;
+constexpr int kBf16Parts = 2;
 void bf16_mmv_parts(const Bf16Part (&parts)[kBf16Parts], int k, int cols, void* stream);
 
 // ---- the routed experts -------------------------------------------------------------------------------------------------
@@ -153,6 +166,22 @@ constexpr int kPlanAhead = 8;   ///< the groups of a call moe_plan records (rec_
 void moe_plan(const int32_t* ids, int rows, int k, int n_expert, const unsigned long long* blobs, unsigned long long* ptr,
               int32_t* start, int32_t* n_groups, int32_t* dst, int32_t* tok, void* stream, uint32_t* tally = nullptr,
               unsigned long long* rec_blobs = nullptr, int32_t* rec_n = nullptr);
+/// What stands between the router and the experts, in one launch: the rows' choice of experts and their latents as int8, the bits of
+/// router_select (sigmoid gates, 512 experts) and i8_rows; and with `done`, for a window's rows, moe_plan's groups of them, a
+/// group's pairs in the rows' order.
+struct RouteArgs {
+    const float *rows = nullptr, *bias = nullptr;     ///< [rows][512 + width], a row's router scores, then its latent; [512]
+    const unsigned long long* blobs = nullptr;        ///< moe_plan's
+    int k = 0, width = 0;                             ///< a row's experts, 16 at most; at most 2,048 values, a multiple of 128
+    float scale = 1;                                  ///< multiplies the normed weights
+    int32_t* ids = nullptr;                           ///< [rows][k]
+    float* weights = nullptr;                         ///< [rows][k]
+    I8Rows x;                                         ///< the latents
+    unsigned long long* ptr = nullptr;                ///< the plan: moe_plan's
+    int32_t *start = nullptr, *n_groups = nullptr, *dst = nullptr, *tok = nullptr;
+    uint32_t* done = nullptr;                         ///< [1], 0 before a call and after it: a stream's own
+};
+void route_rows(const RouteArgs& a, int rows, void* stream);
 /// A moe_plan of (row, slot) pairs over a layer's experts: group g is the blob at ptr[g] (the card's n_ff up rows of n_embd
 /// values, then n_embd down rows of n_ff values, their blocks in expert_order's order) with entries start[g] .. start[g + 1); entry e
 /// reads row tok[e] and writes output row dst[e]. `groups` bounds the plan's group count (n_groups, on the card).
@@ -334,23 +363,35 @@ void sdsa_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const in
                       float scale, const SdsaCache& c, float* out, void* stream);
 
 // ---- the drafter's steps between its products ----------------------------------------------------------------------------
+// A card makes half of every row's values, from its products' and its own half of the row before. A product reads whole rows: the
+// kernel that makes them leaves its half on both cards and ends once it has taken the other card's.
+
+/// The rows a product takes, [rows][width] on each card: BF16, or int8 without `half`. The width is a multiple of 256, 8192 at most.
+struct DraftRows {
+    uint16_t* half = nullptr;
+    I8Rows ints = {};
+    int width = 0, card = 0;   ///< this card makes the values from card * width / 2 on
+    LlShare share = {};        ///< draft_share_words(width) a row
+};
+constexpr int64_t draft_share_words(int64_t width) { return 16 + width / 4; }
 /// The dynamic convolution of a block's rows, x[-1] = 0: conv(x)[t][c] = sum over o in 0 .. 3 of
-/// (base[o][c] + dyn[t][o * width / group + c / group]) * x[t - o][c]. `ld` is a row of dyn's, group a multiple of 4.
+/// (base[o][c] + dyn[t][o * groups + c / group]) * x[t - o][c]. A card has the dyn of its half's groups. `ld` is a row of dyn's,
+/// group a multiple of 4.
 struct DraftConv {
     const float *base = nullptr, *dyn = nullptr;
     int64_t ld = 0;
     int group = 0;
 };
-/// conv(x) as a product takes it: BF16 into `half`, int8 into `ints`, either may be null. x [rows][width].
-void draft_conv_in(const DraftConv& c, const float* x, uint16_t* half, const I8Rows& ints, int rows, int width, void* stream);
-/// resid += conv(y + y2) (y2 may be null; without y the residual stays), then x = rms(resid) * norm and its BF16 rounding xb.
-void draft_conv_out(const DraftConv& c, const float* y, const float* y2, float* resid, const float* norm, float eps, float* x, uint16_t* xb,
-                    int rows, int width, void* stream);
-/// silu(gu[r][0..width)) * gu[r][width..2 width) as a product takes it, as draft_conv_in's.
-void draft_swiglu(const float* gu, uint16_t* half, const I8Rows& ints, int rows, int width, void* stream);
+/// out = conv(x), x [rows][width] of which the card's half is read.
+void draft_conv_in(const DraftConv& c, const float* x, const DraftRows& out, int rows, void* stream);
+/// resid += conv(y) (without y the residual stays), then out = rms(resid) * norm and the card's half of it in fp32 in x (may be
+/// null). y, resid, x [rows][width], the card's half of each.
+void draft_conv_out(const DraftConv& c, const float* y, float* resid, const float* norm, float eps, float* x, const DraftRows& out, int rows, void* stream);
+/// out = silu(gate) * up of gu [rows][gate, up], each the card's half of the values.
+void draft_swiglu(const float* gu, const DraftRows& out, int rows, void* stream);
 /// The attention of a block's rows over the rings of keys and values, position p in cell p % cells. Row r, at position pos + r,
 /// reads the last `window` positions, from `floor` on, up to its own if causal, else up to the block's last. Both numbers are read
-/// on the card. The rows leave as a product takes them.
+/// on the card. `heads` and `kv_heads` are the card's, with their queries, keys and values.
 constexpr int kDraftCells = 18432;                   ///< a ring's cells at most
 struct DraftAttn {
     const float* q = nullptr;                        ///< [rows][heads][128]
@@ -359,8 +400,7 @@ struct DraftAttn {
     int rows = 0, heads = 0, kv_heads = 0;
     int cells = 0, window = 0;                       ///< cells: a multiple of 64, the window and the block at least
     bool causal = false;
-    uint16_t* half = nullptr;                        ///< BF16 [rows][heads * 128], or int8; either may be null
-    I8Rows ints = {};
+    DraftRows out;                                   ///< of both cards' heads
 };
 size_t draft_attn_scratch_bytes(int rows, int heads, int kv_heads, int cells);
 void draft_attn(const DraftAttn& a, void* scratch, void* stream);

@@ -47,13 +47,14 @@ __device__ float block_sum(float v) {
     return r;
 }
 
-// The table may sit in host memory (a read there is one round trip over the bus), so a thread issues all its row's loads
-// before its first store, kUnroll values at a time.
-__global__ void __launch_bounds__(kThreads) embed_streams_kernel(const uint16_t* __restrict__ table, const int32_t* __restrict__ tokens,
+// The row may sit in another memory than the card's (a read there is one round trip over the bus), so a thread issues all its
+// loads before its first store, kUnroll values at a time.
+__global__ void __launch_bounds__(kThreads) embed_streams_kernel(const TokenTable table, const int32_t* __restrict__ tokens,
                                                                   int width, int copies, float* __restrict__ out) {
     constexpr int kUnroll = 12;
-    const int r = blockIdx.x;
-    const uint16_t* row = table + (size_t) tokens[r] * width;
+    const int r = blockIdx.x, token = tokens[r];
+    const bool second = token >= table.split;
+    const uint16_t* row = (second ? table.part[1] : table.part[0]) + (size_t) (second ? token - table.split : token) * width;
     float* o = out + (size_t) r * copies * width;
     for (int base = 0; base < width; base += kThreads * kUnroll) {
         uint16_t b[kUnroll];
@@ -152,7 +153,7 @@ __global__ void __launch_bounds__(kThreads) latent_sum_kernel(const float* __res
 template <bool WINDOW>
 __global__ void __launch_bounds__(kThreads) latent_norm_kernel(const float* __restrict__ x, const float* __restrict__ w, int k, int width,
                                                                 const LlShare share, const HalfShare halves, const float* __restrict__ norm, float eps,
-                                                                uint16_t* __restrict__ out) {
+                                                                const I8Rows out) {
     __shared__ float part[kThreads / 32];
     const int r = blockIdx.x, i = 4 * threadIdx.x;
     const size_t at = (size_t) r * width + i;
@@ -170,7 +171,8 @@ __global__ void __launch_bounds__(kThreads) latent_norm_kernel(const float* __re
     for (int g = 0; g < width / 128; ++g) t += part[g];
     const float inv = rsqrtf(t / (float) width + eps);
 #pragma unroll
-    for (int c = 0; c < 4; ++c) out[at + c] = __bfloat16_as_ushort(__float2bfloat16_rn(v[c] * inv * norm[i + c]));
+    for (int c = 0; c < 4; ++c) v[c] = v[c] * inv * norm[i + c];
+    i8_group(v, threadIdx.x & 31, out.q + at / 128 * 32, out.s + at / 128);
 }
 
 __global__ void __launch_bounds__(kThreads) mtp_concat_kernel(const float* __restrict__ e, const float* __restrict__ h,
@@ -463,13 +465,13 @@ unsigned elems_grid(int64_t n) { return (unsigned) std::min<int64_t>((n + 255) /
 
 }  // namespace
 
-void embed_streams(const uint16_t* table, const int32_t* tokens, int rows, int width, float* streams, void* stream) {
+void embed_streams(const TokenTable& table, const int32_t* tokens, int rows, int width, float* streams, void* stream) {
     if (rows <= 0) return;
     embed_streams_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(table, tokens, width, kStreams, streams);
     check("embed_streams");
 }
 
-void embed_rows(const uint16_t* table, const int32_t* tokens, int rows, int width, float* out, void* stream) {
+void embed_rows(const TokenTable& table, const int32_t* tokens, int rows, int width, float* out, void* stream) {
     if (rows <= 0) return;
     embed_streams_kernel<<<rows, kThreads, 0, (cudaStream_t) stream>>>(table, tokens, width, 1, out);
     check("embed_rows");
@@ -496,7 +498,7 @@ void latent_sum(const float* e, const float* w, int rows, int k, int width, Rows
     check("latent_sum");
 }
 
-void latent_norm(const HalfShare& x, const float* norm, float eps, int rows, int width, uint16_t* out, void* stream) {
+void latent_norm(const HalfShare& x, const float* norm, float eps, int rows, int width, const I8Rows& out, void* stream) {
     if (rows <= 0) return;
     if (width % 128 || width > 4 * kThreads) throw std::runtime_error("mistral5 latent_norm: the rows' width");
     bk::launch_pdl(latent_norm_kernel<false>, dim3(rows), dim3(width / 4), 0, (cudaStream_t) stream, nullptr, nullptr, 0, width,
@@ -505,7 +507,7 @@ void latent_norm(const HalfShare& x, const float* norm, float eps, int rows, int
 }
 
 void latent_norm_window(const float* e, const float* w, int rows, int k, int width, const LlShare& share, const float* norm,
-                        float eps, uint16_t* out, void* stream) {
+                        float eps, const I8Rows& out, void* stream) {
     if (rows <= 0) return;
     if (k > kMaxSlots || rows > kRows || width % 128 || width > 4 * kThreads)
         throw std::runtime_error("mistral5 latent_norm_window: the rows, their slots or their width");

@@ -100,6 +100,7 @@ struct Inputs {
 };
 __global__ void __launch_bounds__(32 * kBlockWarps) gdp_blocks_kernel(const Inputs in, Block* __restrict__ out) {
     __shared__ __align__(16) Vectors sm;
+    __shared__ __align__(16) Values sv;
     __shared__ float s_decay[16], s_dec[17][16], s_beta[16 * kTiles];   // s_dec [s + 1][t]: D(s, t), of s = -1 P_t
     __shared__ float s_l[kTiles][16][16], s_inv[kTiles][16][16];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
@@ -144,7 +145,7 @@ __global__ void __launch_bounds__(32 * kBlockWarps) gdp_blocks_kernel(const Inpu
 #pragma unroll
                 for (int k = 0; k < 8; ++k) {
                     const int step = kN * (first + k) + v / kGdpV;
-                    float2* const at = reinterpret_cast<float2*>(&to->v.v[col >> 3][step >> 4][4 * (step & 7) + (col & 7) / 2]) + (step >> 3 & 1);
+                    float2* const at = reinterpret_cast<float2*>(&sv.v[col >> 3][step >> 4][4 * (step & 7) + (col & 7) / 2]) + (step >> 3 & 1);
                     at[0] = make_float2(y[k][0], y[k][1]), at[2] = make_float2(y[k][2], y[k][3]);
                 }
             }
@@ -162,6 +163,8 @@ __global__ void __launch_bounds__(32 * kBlockWarps) gdp_blocks_kernel(const Inpu
     __syncthreads();
 #pragma unroll 1
     for (int i = tid; i < (int) (sizeof(Vectors) / 16); i += 32 * kBlockWarps) reinterpret_cast<uint4*>(&to->x)[i] = reinterpret_cast<const uint4*>(&sm)[i];
+#pragma unroll 1
+    for (int i = tid; i < (int) (sizeof(Values) / 16); i += 32 * kBlockWarps) reinterpret_cast<uint4*>(&to->v)[i] = reinterpret_cast<const uint4*>(&sv)[i];
     if (tid < 16 * kTiles) {
         const int k = tid / kN;
         to->s.beta[tid] = s_beta[tid], to->s.beta_p[tid] = s_beta[tid] * s_dec[0][k], to->s.after[tid] = s_dec[k + 1][15];

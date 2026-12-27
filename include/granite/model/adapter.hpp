@@ -234,7 +234,8 @@ public:
         (void) total; (void) homes; (void) routed;
         return false;
     }
-    /// Facts for the engine's INFO lines once the session is loaded: `key=value` words.
+    /// Facts for the engine's INFO lines once the session is loaded: `key=value` words. A community benchmark row needs
+    /// `kv=`, the KV cache's format, and program::spill_words.
     virtual std::string info_words() const { return {}; }
     /// An encoded picture: `n_rows` embedding rows of the model's width (the encoder's whole block), and its grid of
     /// merged tokens when the model places rows by it (else {0, 0}). Rows with no vision support leave the default.
