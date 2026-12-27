@@ -61,6 +61,8 @@ public:
         const float* output_norm = nullptr;
         Tiles output;                          ///< the head's rows of that half
         std::vector<LayerWeights> layers;
+        DraftWeights draft;                    ///< with `spec` above 1: the drafter's
+        std::vector<DraftLayer> draft_layers;
         void* alloc(size_t bytes);
         template <class T>
         T* take(size_t n) { return static_cast<T*>(alloc(n * sizeof(T))); }
@@ -71,6 +73,7 @@ public:
     EngramHash hash;
     EngramTable table;
     int64_t ctx = 0;
+    int spec = 0;                              ///< the most rows of a window of drafts, 0: there is no drafter
     bool tp_check = false;
     std::string dump;                          ///< --diag-dump: the directory of the streams (Session::dump), or empty
 
@@ -78,6 +81,7 @@ private:
     /// Queues tensors of a file for a card; each must have the type and the bytes that are asked for.
     struct Reader;
     void load(const Reader& r);
+    void load_drafter(const Reader& r);
 
     Pack pack_;
     model::ModelDesc desc_;

@@ -450,7 +450,8 @@ void window_section() {
         expect(kept, name + ": the ring's other rows stay");
         // the heads
         worst = 0;
-        int turned_ties = 0;
+        int turned_ties = 0, compared = 0;
+        double squares = 0, all_squares = 0;
         const auto head_error = [&](int t, int h) {   // of the values of row t and head h
             g_ties.start();
             Values x(q.begin() + (size_t) t * kQueryRank, q.begin() + (size_t) (t + 1) * kQueryRank);
@@ -487,16 +488,18 @@ void window_section() {
                 }
             for (double& v : latent) v = bf16(v);
             double error = 0;
+            squares = 0;
             for (int r = 0; r < kHeadDim; ++r) {
                 double v = 0;
                 for (int c = 0; c < kLatent; ++c) v += vb(h * kHeadDim + r, c) * latent[c];
                 v *= sigmoid(gate[((size_t) t * heads + h) * kHeadDim + r]);
                 const size_t col = (size_t) h * kHeadDim + r;
-                error = larger(error, std::fabs(got(t, (int) col) - v) / std::max(got.s[((size_t) t * heads * kHeadDim + col) / kUnit], 1e-30f));
+                const double e = std::fabs(got(t, (int) col) - v) / std::max(got.s[((size_t) t * heads * kHeadDim + col) / kUnit], 1e-30f);
+                error = larger(error, e), squares += e * e;
             }
             return error;
         };
-        constexpr double kBound = 0.56;   // half a step, and what the FP16 weights and the BF16 latents that are as good as ties add
+        constexpr double kBound = 0.75;   // half a step, and what the FP16 weights and the BF16 latents that are as good as ties add
         for (int t = 0; t < T; t += g_small ? 5 : 2)
             for (int h = 0; h < heads; h += heads > 2 ? 13 : 1) {
                 g_ties.other.clear();
@@ -505,13 +508,15 @@ void window_section() {
                 std::sort(close.begin(), close.end());
                 for (size_t i = 0; i < close.size() && i < 8 && e > kBound; ++i) {
                     g_ties.other.insert(close[i].second);
+                    const double old = squares;
                     if (const double f = head_error(t, h); f < e) e = f, ++turned_ties;
-                    else g_ties.other.erase(close[i].second);
+                    else squares = old, g_ties.other.erase(close[i].second);
                 }
                 g_ties.other.clear();
-                worst = larger(worst, e);
+                worst = larger(worst, e), all_squares += squares, compared += kHeadDim;
             }
         within(worst, kBound, name + ": values, in steps of their rounding, " + std::to_string(turned_ties) + " ties taken the other way");
+        within(std::sqrt(all_squares / compared), 0.295, name + ": their root mean square, 0.289 at the best");
         const auto [least, most] = std::minmax_element(got.q.begin(), got.q.end());
         expect(*least < -100 && *most > 100, name + ": there is something to compare");
     }

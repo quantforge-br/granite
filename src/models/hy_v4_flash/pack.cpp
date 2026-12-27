@@ -107,6 +107,28 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             p.hash.table = std::max(p.hash.table, from + rows);
         }
     }
+    if (kv->get("hy_v4_next_dfly.block_count")) {
+        const auto of = [&](const std::string& name) { return kv->get("hy_v4_next_dfly." + name); };
+        const std::pair<const char*, int> same[] = {{"block_count", kDraftLayers}, {"block_size", kDraftBlock}, {"embedding_length", kEmbd}, {"feed_forward_length", kDraftFf},
+                                                    {"attention.head_count", kHeadsSparse}, {"logit_correction_rank", kDraftRank}, {"target_index_top_k", kPicked}};
+        const Json *reads = of("target_kv_layers"), *mask = of("mask_token_id");
+        bool ok = reads && reads->is_array() && reads->items.size() == (size_t) kDraftLayers && mask && mask->is_number() && mask->num() >= 0 && mask->num() < kVocab;
+        for (const auto& [name, want] : same) {
+            const Json* j = of(name);
+            ok = ok && j && j->is_number() && j->num() == want;
+        }
+        for (int i = 0; ok && i < kDraftLayers; ++i) {
+            const uint64_t l = reads->items[(size_t) i].u64();
+            ok = l < (uint64_t) kLayers && !p.geo.window[l];
+            p.geo.draft.reads[(size_t) i] = (int) l;
+        }
+        if (!ok) {
+            err = path + ": a drafter this engine does not run";
+            return false;
+        }
+        p.geo.draft.present = true;
+        p.geo.draft.mask = (int32_t) mask->num();
+    }
     if (!read_tensors(p.file, "gguf", p.tensors, err)) return false;
     const TensorRef* map = p.tensors.get("engram_tokens");
     p.hash.token_map.resize(kVocab);

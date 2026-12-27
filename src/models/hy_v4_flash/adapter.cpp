@@ -1,6 +1,7 @@
 // Hy4.1-flash adapter: registers the architecture, validates and describes the file from its `hy_v4_flash.*` metadata, and
 // loads the pack into a HyModel.
 #include "granite/artifact/gguf_reader.hpp"
+#include "granite/log.hpp"
 #include "granite/model/flags.hpp"
 #include "granite/program/options.hpp"
 #include "models/hy_v4_flash/meta.hpp"
@@ -41,10 +42,17 @@ public:
             o.engram = args.next("--engram");
             return true;
         }
-        return model::parse_draft_flag(a, args, o);
+        return a != "--drafter" && model::parse_draft_flag(a, args, o);
     }
+    // the pack's drafter makes a whole block unless --spec caps the window or turns it off
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
-        if (!o.spec_given) o.spec = o.drafter.empty() ? 0 : kDraftBlock;
+        Pack p;
+        std::string err;
+        if (!o.model.empty() && !open_pack(o.model, p, err)) {
+            log::error("granite hy_v4_flash", "%s", err.c_str());
+            return 2;
+        }
+        if (!o.spec_given) o.spec = p.geo.draft.present ? kDraftBlock : 0;
         return std::nullopt;
     }
 };

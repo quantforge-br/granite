@@ -432,13 +432,13 @@ struct DraftAdd {
     Link link;
     const float* norm = nullptr;
 };
-/// The rows normed and weighed, in each form that is asked for; after the last layer (`last`) also normed again for the correction: `state`.
+/// The rows normed and weighed: `q`, and `b` when it has a place; after the last layer (`last`) also normed again for the correction: `state`.
 struct DraftRead {
     const float* norm = nullptr;
     uint16_t* b = nullptr;
     Act8 q;
     bool last = false;
-    Act8 state;
+    Act8 state = {};
 };
 void draft_step(const DraftWeights& w, int card, const DraftAdd& a, const DraftRead& r, int T, const DraftWork& k, uint32_t* abort, void* stream);
 /// The heads' queries, the rows' latents into k.own, and the list `picked` [][kPools + 1] of the row before the block as the block's.

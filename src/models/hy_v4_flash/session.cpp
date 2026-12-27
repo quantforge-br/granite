@@ -19,6 +19,7 @@
 #include "granite/kernels/sampler.hpp"
 #include "granite/log.hpp"
 #include "granite/model/batch_window.hpp"
+#include "models/hy_v4_flash/drafter.hpp"
 #include "models/hy_v4_flash/model.hpp"
 #include "models/hy_v4_flash/prompt.hpp"
 
@@ -180,6 +181,7 @@ class Session final : public model::ModelSession {
     bool room = true;                    // for more graphs
     std::FILE* dumped = nullptr;         // --diag-dump
     std::unique_ptr<PromptPass> prompts;
+    std::unique_ptr<Drafter> draft;      // null when windows hold no drafts
     double once = 0;                     // ms of the last decode_window that went into graphs
 
     // Each card in turn, its device current; the first card's is current after.
@@ -245,6 +247,13 @@ class Session final : public model::ModelSession {
         return nullptr;
     }
 
+    void run(const Graphs& of) {
+        std::string err;
+        each([&](Lane& l) {
+            if (!of[l.c->index].launch(l.st, err)) throw std::runtime_error("a window's graph: " + err);
+        });
+    }
+
     // The words that `of` picks in a lane, this card's and the other's.
     Link link(Lane& l, uint32_t* Lane::*of) { return {lanes[1 - l.c->index].*of, l.*of}; }
 
@@ -294,7 +303,7 @@ class Session final : public model::ModelSession {
                 step(l, ngrams >= 0 ? Update{} : left(l, k, false), {w.attn_mix, kMixes, w.attn_norm, l.b, w.head.gate.type == kTypeQ4K ? l.q : without_sums(l.q)}, T);
             });
             if (k > 0 && ngrams < 0) dump("l_out", k - 1, T);
-            each([&](Lane& l) { attention(l, l.c->layers[k], T); });
+            each([&](Lane& l) { attention(l, l.c->layers[k], T, draft ? draft->work(l.c->index, k, l.sparse) : l.sparse); });
             each([&](Lane& l) {
                 const LayerWeights& w = l.c->layers[k];
                 step(l, left(l, k, true), {w.ffn_mix, kMixes, w.ffn_norm, l.b, k ? without_sums(l.q) : Act8{}}, T);
@@ -325,7 +334,7 @@ class Session final : public model::ModelSession {
                 mark(l, sClose);
             });
         }
-        each([&](Lane& l) { step(l, left(l, kLayers, false), {l.c->out_mix, kStreams, l.c->output_norm, nullptr, without_sums(l.q)}, T); });
+        each([&](Lane& l) { step(l, left(l, kLayers, false), {l.c->out_mix, kStreams, l.c->output_norm, draft ? draft->states(l.c->index) : nullptr, without_sums(l.q)}, T); });
         dump("l_out", kLayers - 1, T);
         if (head) each([&](Lane& l) {
             const size_t from = (size_t) (T - head);
@@ -333,7 +342,7 @@ class Session final : public model::ModelSession {
             mark(l, sHead);
         });
     }
-    void attention(Lane& l, const LayerWeights& w, int T) {
+    void attention(Lane& l, const LayerWeights& w, int T, const SparseWork& sparse) {
         Opened o = l.opened;
         if (w.window) o.key = nullptr;
         attention_open(w.latent, w.index.key, w.head.gate, w.heads, l.b, l.q, T, o, l.st);
@@ -344,15 +353,15 @@ class Session final : public model::ModelSession {
             mark(l, sSliding);
         } else {
             const SparseCache& c = l.caches[w.cache];
-            sparse_open(w.latent, w.head, w.index, w.heads, o, l.b, l.at, T, c, l.sparse, l.st);
+            sparse_open(w.latent, w.head, w.index, w.heads, o, l.b, l.at, T, c, sparse, l.st);
             mark(l, sQueries);
-            sparse_score(l.at, T, c, l.sparse, l.st);
+            sparse_score(l.at, T, c, sparse, l.st);
             mark(l, sScore);
-            sparse_pick(l.at, 0, T, l.sparse, l.st);
+            sparse_pick(l.at, 0, T, sparse, l.st);
             mark(l, sPick);
-            sparse_heads(w.heads, l.at, T, c, l.sparse, l.st);
+            sparse_heads(w.heads, l.at, T, c, sparse, l.st);
             mark(l, sRead);
-            sparse_values(w.head, w.heads, o.gate, T, l.sparse, out, l.st);
+            sparse_values(w.head, w.heads, o.gate, T, sparse, out, l.st);
             mark(l, sValues);
         }
         attention_out(w.head.out, w.heads, out, T, l.own, link(l, &Lane::attn_words), l.st);
@@ -395,10 +404,7 @@ class Session final : public model::ModelSession {
         });
         const auto body = [&] { launch(T, head); };
         if (const Graphs* of = clock.on() || dumped ? nullptr : graphs_of({shape}, body)) {
-            std::string err;
-            each([&](Lane& l) {
-                if (!(*of)[l.c->index].launch(l.st, err)) throw std::runtime_error("a window's graph: " + err);
-            });
+            run(*of);
             feed(ids, T, slot);
         } else {   // a launch may block until the card is idle: nothing on it may wait for this thread
             feed(ids, T, slot);
@@ -410,6 +416,7 @@ class Session final : public model::ModelSession {
         heads = head;
         apart = lists ? head : 0;
         text.insert(text.end(), ids, ids + T);
+        if (draft) draft->window(at, T);
         at += T;
         top = std::max(top, at);
         if (!head && (clock.on() || m.tp_check)) finished(shape, T);
@@ -485,7 +492,10 @@ class Session final : public model::ModelSession {
         if (std::any_of(ids, ids + n, [](int32_t t) { return t < 0 || t >= kVocab; })) return {Status::Refused, "invalid token id"};
         if (words.aborted()) return {Status::Error, "a wait of the cards timed out"};   // the caches are not to be trusted
         if (p && !goes_back_to(p)) return {Status::Refused, "restore the caches before changing position"};
-        if (!p) top = known = 0;
+        if (!p) {
+            top = known = 0;
+            if (draft) draft->window(0, 0);
+        }
         at = p;
         text.resize((size_t) p);
         check(cudaSetDevice(a.c->id));
@@ -577,6 +587,14 @@ public:
         PromptPass::Dump to;
         if (dumped) to = [this](const char* name, int layer, const float* h, int n, int64_t pos) { write(name, layer, h, n, pos); };
         prompts = std::make_unique<PromptPass>(m, sides, positions, abort, std::move(to));
+        if (m.spec) {
+            DraftSide by[kCards];
+            for (int i : {0, 1}) {
+                const Lane& l = lanes[i];
+                by[i] = {l.c, l.opened, l.sparse, l.q, l.heads, l.b, l.own, l.embd_words, l.attn_words, l.ffn_words, &l.caches};
+            }
+            draft = std::make_unique<Drafter>(m, by, abort);
+        }
     }
     ~Session() override {
         for (Lane& l : lanes)
@@ -586,6 +604,7 @@ public:
         if (picked) cudaEventDestroy(picked);
         if (dumped) std::fclose(dumped);
         if (clock.on()) clock.report(kTag), prompts->report();
+        if (draft) draft->report();
     }
 
     // Back from `top`, the rings still hold what a row reads, and `tail` the start of the pool that the row at p is in.
@@ -596,6 +615,26 @@ public:
     bool takes_guess() const override { return true; }
     int prompt_tail_rows() const override { return kRows; }
     double once_ms() const override { return once; }
+    int max_window() const override { return draft ? m.spec : 1; }
+    bool copy_drafts() const override { return draft != nullptr; }
+
+    Result draft_begin(int32_t anchor, int64_t pos, int n) override try {
+        if (!draft) return {Status::NotImplemented, "this start has no drafter"};
+        const int rows = draft->begin(anchor, pos, n);
+        if (!rows) return {};
+        const auto body = [&] { draft->launch(rows); };
+        if (const Graphs* of = draft->timed() ? nullptr : graphs_of({1ull << 32 | (uint64_t) rows}, body)) run(*of);
+        else body();
+        draft->launched(rows);
+        return {};
+    } catch (const std::exception& e) { return {Status::Error, std::string("the drafter: ") + e.what()}; }
+    Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed&) override try {
+        n = 0;
+        if (!draft) return {Status::NotImplemented, "this start has no drafter"};
+        n = draft->end(ids, conf, max_n);
+        given_up();
+        return {};
+    } catch (const std::exception& e) { return {Status::Error, std::string("the drafter: ") + e.what()}; }
 
     Result prefill_chunk(const model::PrefillRequest& r) override try {
         if (auto z = begin(r.tokens, r.n_tokens, r.pos); !z.ok()) return z;
@@ -603,6 +642,7 @@ public:
             PromptRead p;
             p.tokens = r.tokens, p.n = r.n_tokens, p.pos = at, p.progress = r.progress, p.stop = r.stop;
             for (int i = 1; i < kNgram; ++i) p.before[i - 1] = at >= i ? text[(size_t) (at - i)] : -1;
+            if (draft) draft->window(0, 0);
             const int n = prompts->run(p);
             given_up();
             text.insert(text.end(), r.tokens, r.tokens + n);
@@ -724,6 +764,7 @@ public:
         at = p;
         top = h.top;
         heads = 0;
+        if (draft) draft->window(0, 0);
         text.resize((size_t) p);
         for (int i = 1; i < kNgram && i <= p; ++i) text[(size_t) (p - i)] = h.before[i - 1];
         known = std::max<int64_t>(p - (kNgram - 1), 0);

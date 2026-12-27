@@ -22,6 +22,11 @@ struct Geometry {
     int64_t context_length = 0;
     std::array<bool, kLayers> window{};      ///< a sliding layer; else one that picks its rows
     std::array<int, kLayers> engram{};       ///< which of the n-gram layers it is, -1: none
+    struct {
+        bool present = false;
+        std::array<int, kDraftLayers> reads{};   ///< the model's layer whose cache a layer of it reads
+        int32_t mask = 0;                        ///< the token in the block's rows after the first
+    } draft;
 
     int heads(int layer) const { return window[layer] ? kHeadsWide : kHeadsSparse; }
 };
