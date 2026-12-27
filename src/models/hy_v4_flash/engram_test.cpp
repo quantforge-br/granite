@@ -80,6 +80,15 @@ void test_reads() {
                 for (size_t i = 0; i < n; ++i)
                     same = same && std::memcmp(&got[i * kEngramWidth], &table[(size_t) rows[i] * kEngramWidth], kEngramWidth * 2) == 0;
                 check(same, "the rows read are the table's");
+                // the leading ones are there before the others are waited for
+                std::fill(got.begin(), got.end(), (uint16_t) 0);
+                const size_t lead = n / 4;
+                same = t.start(rows.data(), n, lead, got.data(), err) && t.wait_lead(err);
+                for (size_t i = 0; i < n; ++i) {
+                    if (i == lead) same = t.wait(err) && same;
+                    same = same && std::memcmp(&got[i * kEngramWidth], &table[(size_t) rows[i] * kEngramWidth], kEngramWidth * 2) == 0;
+                }
+                check(same && t.wait(err), "the leading rows are there first");
             }
             const uint32_t past = kRows;
             uint16_t one[kEngramWidth];

@@ -1,7 +1,7 @@
 // src/models/hy_v4_flash/engram.hpp - the n-gram table: the rows a token's last n-grams name, and their reads from the drive.
 //
 // The table is larger than the memory of the machine, and a row is 192 bytes at a random place. So the reads go past the
-// system's cache, many at once, a drive block or two each, through an io_uring of the reader's own.
+// system's cache, many at once, a drive block or two each (granite/platform/read_ring.hpp).
 #pragma once
 
 #include "granite/models/hy_v4_flash/geometry.hpp"
@@ -47,16 +47,18 @@ public:
 
     /// False with `err` when the file is not a table of `rows` rows.
     bool open(const std::string& path, uint64_t rows, std::string& err);
-    /// Starts reading rows[0 .. n) into out[i * kEngramWidth ..]. `out` stays the caller's until wait() returns. False with
-    /// `err` when the drive refuses.
-    bool start(const uint32_t* rows, size_t n, uint16_t* out, std::string& err);
+    /// Starts reading rows[0 .. n) into out[i * kEngramWidth ..], the first `lead` of them before the others. `out` stays the
+    /// table's until wait() returns. False with `err` when the drive refuses.
+    bool start(const uint32_t* rows, size_t n, size_t lead, uint16_t* out, std::string& err);
+    /// Until the first `lead` rows of start() are there.
+    bool wait_lead(std::string& err);
     /// Until every row of start() is there.
     bool wait(std::string& err);
-    bool read(const uint32_t* rows, size_t n, uint16_t* out, std::string& err) { return start(rows, n, out, err) && wait(err); }
+    bool read(const uint32_t* rows, size_t n, uint16_t* out, std::string& err) { return start(rows, n, 0, out, err) && wait(err); }
 
 private:
-    struct Ring;
-    std::unique_ptr<Ring> ring_;
+    struct Reader;
+    std::unique_ptr<Reader> reader_;
 };
 
 }  // namespace granite::models::hy_v4_flash
