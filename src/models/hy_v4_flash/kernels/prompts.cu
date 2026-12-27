@@ -19,16 +19,17 @@ __device__ __forceinline__ uint16_t half_of(float x) { return (uint16_t) bk::hal
 
 // ---- an attention's first products ----
 
+// Blocks of the gate, then of q_a, kv_a and the indexer's key; the first of them is `from`.
 template <int TY>
-__global__ void __launch_bounds__(kPromptThreads) open_kernel(const LatentWeights l, const uint8_t* __restrict__ key, const uint8_t* __restrict__ gate, int heads,
+__global__ void __launch_bounds__(kPromptThreads) open_kernel(const LatentWeights l, const uint8_t* __restrict__ key, const uint8_t* __restrict__ gate, int heads, int from,
                                                               const uint16_t* __restrict__ b, const Act8 x, int T, const Opened out, uint16_t* __restrict__ sigmoids) {
     extern __shared__ __align__(16) char shared[];
-    const int warp = threadIdx.x >> 5, parts = heads * kHeadDim / kPartRows;
+    const int warp = threadIdx.x >> 5, parts = heads * kHeadDim / kPartRows, block = from + blockIdx.y;
     const Pass rows(blockIdx.x, T);
-    if ((int) blockIdx.y < parts) {
+    if (block < parts) {
         auto& room = *reinterpret_cast<TileRoom<TY>*>(shared);
         stage_grid<TY>(room.grid);
-        const int tile = (blockIdx.y * kPromptWarps + warp) * kTwo;
+        const int tile = (block * kPromptWarps + warp) * kTwo;
         float f[kTwo][kEights][4];
         tile_product<TY>(f, room, gate + (size_t) tile * (kEmbd / kTileCols) * kTileBytes<TY>, kEmbd / kTileCols, Whole{x, kEmbd}, rows.n, rows);
 #pragma unroll
@@ -39,7 +40,7 @@ __global__ void __launch_bounds__(kPromptThreads) open_kernel(const LatentWeight
         return;
     }
     constexpr int kQ = kQueryRank / 32, kKv = kKeyRow / 32;
-    const int unit = (blockIdx.y - parts) * kPromptWarps + warp, all = kQ + kKv + (key != nullptr ? kIndexDim / 32 : 0);
+    const int unit = (block - parts) * kPromptWarps + warp, all = kQ + kKv + (key != nullptr ? kIndexDim / 32 : 0);
     const int which = unit < kQ ? 0 : unit < kQ + kKv ? 1 : 2, at = unit - (which == 0 ? 0 : which == 1 ? kQ : kQ + kKv);
     const uint8_t* const w = which == 0 ? l.q_a : which == 1 || unit >= all ? l.kv_a : key;
     float* const y = which == 0 ? out.q : which == 1 ? out.kv : out.key;
@@ -255,12 +256,14 @@ constexpr int kRowBlocks = 82 * 4;                             // of kernels who
 void prompt_open(const LatentWeights& w, const uint8_t* index_key, const Tiles& gate, int heads, const uint16_t* b, const Act8& x, int T, const Opened& out,
                  uint16_t* sigmoids, void* stream) {
     require(prompt_rows(T) && (index_key == nullptr) == (out.key == nullptr) && heads * kHeadDim % kPartRows == 0, "prompt_open: rows");
-    const int units = (kQueryRank + kKeyRow + (index_key ? kIndexDim : 0)) / 32, parts = heads * kHeadDim / kPartRows + (units + kPromptWarps - 1) / kPromptWarps;
+    static_assert(kQueryRank % kPartUnits == 0);
+    const int units = (kQueryRank + kKeyRow + (index_key ? kIndexDim : 0)) / 32, gates = heads * kHeadDim / kPartRows, from = sigmoids ? 0 : gates + kQueryRank / kPartUnits,
+              parts = gates + (units + kPromptWarps - 1) / kPromptWarps - from;
     switch (gate.type) {
 #define GRANITE_HY_CASE(TY)                                                                                                                                        \
     case iq::TY:                                                                                                                                                   \
         allow_shared(open_kernel<iq::TY>, kOpenShared<iq::TY>, "prompt_open");                                                                                     \
-        open_kernel<iq::TY><<<dim3(passes(T), parts), kPromptThreads, kOpenShared<iq::TY>, (cudaStream_t) stream>>>(w, index_key, gate.w, heads, b, x, T, out, sigmoids); \
+        open_kernel<iq::TY><<<dim3(passes(T), parts), kPromptThreads, kOpenShared<iq::TY>, (cudaStream_t) stream>>>(w, index_key, gate.w, heads, from, b, x, T, out, sigmoids); \
         break;
         GRANITE_HY_GATE_TYPES(GRANITE_HY_CASE)
 #undef GRANITE_HY_CASE

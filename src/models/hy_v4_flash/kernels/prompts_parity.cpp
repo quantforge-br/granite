@@ -63,6 +63,11 @@ void open_section() {
         };
         check("q_a", qa, all.o.q, one.o.q), check("kv_a", kv, all.o.kv, one.o.kv);
         if (sparse) check("index key", key, all.o.key, one.o.key);
+        {   // what a cache takes, alone
+            const Opened o{nullptr, alloc<float>((size_t) T * kKeyRow), nullptr, sparse ? alloc<float>((size_t) T * kIndexDim) : nullptr};
+            prompt_open(l, sparse ? key.on : nullptr, gate.on, heads, x.on_b, x.on, T, o, nullptr, nullptr);
+            expect(host(o.kv, (size_t) T * kKeyRow) == host(all.o.kv, (size_t) T * kKeyRow) && (!sparse || host(o.key, (size_t) T * kIndexDim) == host(all.o.key, (size_t) T * kIndexDim)), name + " without the queries");
+        }
         const auto g = host(all.sigmoids, (size_t) T * cols), g1 = host(one.sigmoids, (size_t) cols);
         double worst = 0;
         for (int r = 0; r < cols; r += g_small ? 5 : 37) {
@@ -260,7 +265,7 @@ void window_section() {
     Ring kept, kept1;
     kept.tiles = host(ring, kRing / kTileRows), kept1.tiles = host(ring1, kRing / kTileRows);
     bool ok = true, turns = true;
-    for (int p = std::max(0, kAll - kWindow); p < kAll; ++p) {
+    for (int p = std::max(0, kAll - kRing); p < kAll; ++p) {
         Values a(kRope);
         for (int c = 0; c < kLatent; ++c)
             ok = ok && kept.code(p, c) == all.latent[(size_t) p * kLatent + c] && kept.turned(p, c) == kept.code(p, c) + 128 && kept1.code(p, c) == kept.code(p, c) && kept1.turned(p, c) == kept.turned(p, c) &&
@@ -381,6 +386,12 @@ void sparse_section() {
         run(0, T, c, k, out);
         const Fetched y(out, T, cols);
         for (int at = 0, i = 0; i < (int) now.runs.size(); at += now.runs[i++]) run(at, now.runs[i], c1, k1, out1);
+        {
+            const SparseCache c2 = on_card(tail);
+            prompt_index(x, nullptr, nullptr, on_key, dev(std::vector<Place>{{pos, 1}}), T, c2, k1, nullptr);
+            expect(host(c2.tail, tail.size()) == host(c.tail, tail.size()) && std::memcmp(host(c2.pools, pools.size()).data(), host(c.pools, pools.size()).data(), pools.size() * sizeof(PoolTile)) == 0,
+                   name + ": the pools without the queries");
+        }
         const Fetched y1(out1, T, cols);
         const auto latents = host(c.latent, latent.size());
         const auto keys = host(c.pools, pools.size());
@@ -965,8 +976,8 @@ void experts_section() {
     must(cudaMemcpy(all.k.got, got.data(), got.size() * 2, cudaMemcpyHostToDevice));
     must(cudaMemcpy(one.k.got, got.data() + (size_t) kAlone * kHalf, kHalf * 2, cudaMemcpyHostToDevice));
     uint16_t *own = alloc<uint16_t>((size_t) T * kEmbd), *alone = alloc<uint16_t>(kEmbd);
-    prompt_experts_close(w, T, all.k, own, nullptr);
-    prompt_experts_close(w, 1, one.k, alone, nullptr);
+    prompt_experts_shared(w, T, all.k, nullptr), prompt_experts_close(w, T, all.k, own, nullptr);
+    prompt_experts_shared(w, 1, one.k, nullptr), prompt_experts_close(w, 1, one.k, alone, nullptr);
     const int step = g_small ? 61 : 7;
     std::vector<Values> rows((size_t) kEmbd);
     for (int r = 0; r < kEmbd; r += step) rows[r] = shared_out.row(r);
@@ -1002,6 +1013,7 @@ void experts_section() {
               [&] { prompt_experts({a, type}, {b, type}, card, n, k.k, nullptr); }, 20);
         for (void* p : {(void*) a, (void*) b}) must(cudaFree(p)), g_memory.erase(std::find(g_memory.begin(), g_memory.end(), p));
     }
+    bench("experts shared T=2048", 0, [&] { prompt_experts_shared(w, n, k.k, nullptr); }, 40);
     bench("experts close T=2048", 0, [&] { prompt_experts_close(w, n, k.k, to, nullptr); }, 40);
     release();
 }

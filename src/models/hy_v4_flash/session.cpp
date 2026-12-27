@@ -20,6 +20,7 @@
 #include "granite/log.hpp"
 #include "granite/model/batch_window.hpp"
 #include "models/hy_v4_flash/model.hpp"
+#include "models/hy_v4_flash/prompt.hpp"
 
 #include <algorithm>
 #include <array>
@@ -178,6 +179,7 @@ class Session final : public model::ModelSession {
     std::set<Shape> direct;              // shapes that have run once
     bool room = true;                    // for more graphs
     std::FILE* dumped = nullptr;         // --diag-dump
+    std::unique_ptr<PromptPass> prompts;
     double once = 0;                     // ms of the last decode_window that went into graphs
 
     // Each card in turn, its device current; the first card's is current after.
@@ -191,13 +193,16 @@ class Session final : public model::ModelSession {
     void mark(Lane& l, int stage) {
         if (clock.on()) clock.stamp(l.c->index, stage, l.st);
     }
-    // --diag-dump: the first card's streams of n rows, after what the file holds: a line of JSON (their name as llama.cpp's graph
+    // --diag-dump: the first card's streams h of n rows, after what the file holds: a line of JSON (their name as llama.cpp's graph
     // has it, sizes, position), then the values.
     void dump(const char* name, int layer, int n) {
         if (!dumped) return;
-        std::vector<float> v((size_t) n * kStreams * kEmbd);
         check(cudaStreamSynchronize(a.st));
-        check(cudaMemcpy(v.data(), a.h, v.size() * 4, cudaMemcpyDeviceToHost));
+        write(name, layer, a.h, n, at);
+    }
+    void write(const char* name, int layer, const float* h, int n, int64_t at) {
+        std::vector<float> v((size_t) n * kStreams * kEmbd);
+        check(cudaMemcpy(v.data(), h, v.size() * 4, cudaMemcpyDeviceToHost));
         std::fprintf(dumped, "{\"name\": \"%s-%d\", \"ne\": [%d, %d, %d, 1], \"type\": \"f32\", \"pos\": %lld}\n", name, layer, kEmbd, kStreams, n, (long long) at);
         if (std::fwrite(v.data(), 4, v.size(), dumped) != v.size()) throw std::runtime_error("--diag-dump: the write failed");
     }
@@ -366,7 +371,7 @@ class Session final : public model::ModelSession {
         }
         uint16_t* const to = feed_rows + (size_t) slot * kEngramLayers * kRows * kEngramIn;
         const auto told = [&](bool others) { std::atomic_ref<uint32_t>(feed_ready[2 * slot + others]).store(turn, std::memory_order_release); };
-        bool ok = m.table.start(wanted.data(), wanted.size(), (size_t) T * kEngramRows, to, err) && m.table.wait_lead(err);
+        bool ok = m.table.start(wanted.data(), wanted.size(), (size_t) T * kEngramRows, to, err) && m.table.wait_part(0, err);
         if (ok) told(false), ok = m.table.wait(err);
         if (ok) return told(true);
         std::atomic_ref<uint32_t>(*abort).store(1, std::memory_order_release);
@@ -567,6 +572,11 @@ public:
             dumped = std::fopen((m.dump + "/hy_v4_flash.bin").c_str(), "wb");
             if (!dumped) throw std::runtime_error("--diag-dump: cannot write in " + m.dump);
         }
+        PromptSide sides[kCards];
+        for (int i : {0, 1}) sides[i] = {lanes[i].c, lanes[i].sums, lanes[i].arrived, &lanes[i].rings, &lanes[i].caches};
+        PromptPass::Dump to;
+        if (dumped) to = [this](const char* name, int layer, const float* h, int n, int64_t pos) { write(name, layer, h, n, pos); };
+        prompts = std::make_unique<PromptPass>(m, sides, positions, abort, std::move(to));
     }
     ~Session() override {
         for (Lane& l : lanes)
@@ -575,7 +585,7 @@ public:
             if (p) cudaFreeHost(p);
         if (picked) cudaEventDestroy(picked);
         if (dumped) std::fclose(dumped);
-        if (clock.on()) clock.report(kTag);
+        if (clock.on()) clock.report(kTag), prompts->report();
     }
 
     // Back from `top`, the rings still hold what a row reads, and `tail` the start of the pool that the row at p is in.
@@ -589,6 +599,17 @@ public:
 
     Result prefill_chunk(const model::PrefillRequest& r) override try {
         if (auto z = begin(r.tokens, r.n_tokens, r.pos); !z.ok()) return z;
+        if (r.n_tokens >= PromptPass::kFewest) {
+            PromptRead p;
+            p.tokens = r.tokens, p.n = r.n_tokens, p.pos = at, p.progress = r.progress, p.stop = r.stop;
+            for (int i = 1; i < kNgram; ++i) p.before[i - 1] = at >= i ? text[(size_t) (at - i)] : -1;
+            const int n = prompts->run(p);
+            given_up();
+            text.insert(text.end(), r.tokens, r.tokens + n);
+            at += n;
+            top = std::max(top, at);
+            return {};
+        }
         for (int i = 0, n; i < r.n_tokens; i += n) {
             n = std::min(kRows, r.n_tokens - i);
             forward(r.tokens + i, n, 0);

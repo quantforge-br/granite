@@ -11,7 +11,7 @@ if(BUILD_TESTING)
     granite_gpu_test(NAME hy_v4_flash_${_test}_parity COMMAND hy_v4_flash_${_test}_parity)
   endforeach()
 endif()
-add_library(model_hy_v4_flash STATIC ${_hy}/adapter.cpp ${_hy}/engram.cpp ${_hy}/model.cpp ${_hy}/pack.cpp ${_hy}/pretok.cpp ${_hy}/session.cpp
+add_library(model_hy_v4_flash STATIC ${_hy}/adapter.cpp ${_hy}/engram.cpp ${_hy}/model.cpp ${_hy}/pack.cpp ${_hy}/pretok.cpp ${_hy}/prompt.cpp ${_hy}/session.cpp
   ${_hy}/vision.cpp)
 target_include_directories(model_hy_v4_flash PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
   PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)

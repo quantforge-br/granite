@@ -273,7 +273,7 @@ void head_rows(const Tiles& w, const Act8& x, int T, float* logits, int64_t ld, 
 // The same arithmetic but for the order of the additions, and for three values between launches that are FP16: the output gate, an
 // expert's part of a row, its card's part of the experts' sum. No launch waits for the other card: what crosses does so between them.
 
-/// The gate's product as its sigmoid, FP16 [T][heads kHeadDim]; the others as `out` says.
+/// The gate's product as its sigmoid, FP16 [T][heads kHeadDim]; the others as `out` says. `sigmoids` null: out.kv and out.key alone.
 void prompt_open(const LatentWeights& w, const uint8_t* index_key, const Tiles& gate, int heads, const uint16_t* b, const Act8& x, int T, const Opened& out,
                  uint16_t* sigmoids, void* stream);
 /// The rows q [T][kQueryRank] normed: int8, and BF16 into b unless it is null.
@@ -319,7 +319,7 @@ struct PromptSparse {
     uint16_t* means = nullptr;      ///< BF16 [T][heads][kLatent]
 };
 /// The indexer's queries and weights from the inner queries b, BF16, and the residual x, BF16; the pools that the rows complete, and the cache's
-/// tail, from key [T][kIndexDim].
+/// tail, from key [T][kIndexDim]. b null: the pools and the tail alone.
 void prompt_index(const IndexWeights& w, const uint16_t* b, const uint16_t* x, const float* key, const Place* at, int T, const SparseCache& c, const PromptSparse& k,
                   void* stream);
 void prompt_choose(const Place* at, int T, const SparseCache& c, const PromptSparse& k, void* stream);
@@ -368,7 +368,9 @@ void prompt_experts_open(const ExpertWeights& w, int card, const uint16_t* b, co
 void prompt_experts_choose(const float* bias, int T, const PromptExperts& k, void* stream);
 /// The experts of every group, once both halves of `input` are here: `sum` and `give`.
 void prompt_experts(const Tiles& in, const Tiles& out, int card, int T, const PromptExperts& k, void* stream);
-/// The card's part of the block's output, once `got` is here.
+/// The shared expert's part of the output, `back`.
+void prompt_experts_shared(const ExpertWeights& w, int T, const PromptExperts& k, void* stream);
+/// The card's part of the block's output, once `got` and `back` are here.
 void prompt_experts_close(const ExpertWeights& w, int T, const PromptExperts& k, uint16_t* own, void* stream);
 
 }  // namespace granite::models::hy_v4_flash

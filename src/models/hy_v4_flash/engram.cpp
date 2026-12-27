@@ -30,8 +30,9 @@ struct EngramTable::Reader {
     struct Want {
         uint32_t row, at;                        // a table row, and which of the caller's it is
     };
-    std::vector<Want> want;                      // the leading ones first, each part by row, so that equal ones are one read
-    size_t lead = 0, leading = 0;                // the caller's first rows, and how many of them are not there yet
+    std::vector<Want> want;                      // part after part, each by row, so that equal ones are one read
+    size_t part = 1;                             // the caller's rows in a part
+    std::vector<size_t> missing;                 // of each part, how many are not there yet
     std::vector<uint32_t> free;                  // slots
     uint32_t first[kDepth] = {};                 // the want a slot's read answers first
     size_t next = 0;                             // the first want not asked for
@@ -45,7 +46,7 @@ struct EngramTable::Reader {
     /// The end of the wants that the read of want `i` answers.
     size_t same(size_t i) const {
         const Want w = want[i];
-        while (i < want.size() && want[i].row == w.row && (want[i].at < lead) == (w.at < lead)) ++i;
+        while (i < want.size() && want[i].row == w.row && want[i].at / part == w.at / part) ++i;
         return i;
     }
     bool left() const { return next < want.size() || ring.queued() != 0; }
@@ -81,7 +82,7 @@ struct EngramTable::Reader {
                 const char* const got = slots.get() + slot * kSlot + from;
                 for (size_t i = first[slot], end = same(i); i < end; ++i) {
                     std::memcpy(out + (size_t) want[i].at * kEngramWidth, got, kRowBytes);
-                    if (want[i].at < lead) --leading;
+                    --missing[want[i].at / part];
                 }
             }
             free.push_back(slot);
@@ -118,13 +119,14 @@ bool EngramTable::open(const std::string& path, uint64_t rows, std::string& err)
     return false;
 }
 
-bool EngramTable::start(const uint32_t* rows, size_t n, size_t lead, uint16_t* out, std::string& err) {
+bool EngramTable::start(const uint32_t* rows, size_t n, size_t part, uint16_t* out, std::string& err) {
     Reader& r = *reader_;
     if (r.ring.broken()) {
         err = "the n-gram table: its reads have failed";
         return false;
     }
     if ((r.busy() || r.left()) && !wait(err)) return false;
+    part = std::max<size_t>(part, 1);
     r.want.resize(n);
     for (size_t i = 0; i < n; ++i) {
         if (rows[i] >= r.rows) {
@@ -135,22 +137,25 @@ bool EngramTable::start(const uint32_t* rows, size_t n, size_t lead, uint16_t* o
         r.want[i] = {rows[i], (uint32_t) i};
     }
     std::sort(r.want.begin(), r.want.end(), [&](const Reader::Want& a, const Reader::Want& b) {
-        const bool late = a.at >= lead, later = b.at >= lead;
-        return late != later ? later : a.row < b.row;
+        const size_t p = a.at / part, q = b.at / part;
+        return p != q ? p < q : a.row < b.row;
     });
-    r.next = 0, r.out = out, r.lead = r.leading = std::min(lead, n);
+    r.next = 0, r.out = out, r.part = part;
+    r.missing.assign((n + part - 1) / part, part);
+    if (n % part) r.missing.back() = n % part;
     return r.submit(err);
 }
 
-bool EngramTable::wait_lead(std::string& err) {
+bool EngramTable::wait_part(size_t p, std::string& err) {
     Reader& r = *reader_;
-    while (r.leading != 0 && !r.ring.broken()) {
-        if (!r.collect(err) || (r.left() && !r.submit(err))) {
-            std::string later;   // the first failure is the one to tell
-            wait(later);
-            return false;
+    for (size_t i = 0; i <= p && i < r.missing.size(); ++i)
+        while (r.missing[i] != 0 && !r.ring.broken()) {
+            if (!r.collect(err) || (r.left() && !r.submit(err))) {
+                std::string later;   // the first failure is the one to tell
+                wait(later);
+                return false;
+            }
         }
-    }
     return !r.ring.broken();
 }
 

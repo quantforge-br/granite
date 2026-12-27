@@ -287,8 +287,10 @@ void prompt_index(const IndexWeights& w, const uint16_t* b, const uint16_t* x, c
     const cudaStream_t st = (cudaStream_t) stream;
     constexpr size_t kBytes = sizeof(UnitRoom<kStageUnits>);
     allow_shared(queries_kernel, kBytes, "prompt_index"), allow_shared(own_kernel, kBytes, "prompt_index");
-    queries_kernel<<<dim3(passes(T), kQueryUnits / kPromptWarps), kPromptThreads, kBytes, st>>>(w.query, b, at, T, {k.k.index, k.k.index_scale, nullptr});
-    weights_kernel<<<dim3(kIndexHeads / kWeightHeads, (T + kWeightRows - 1) / kWeightRows), kPromptThreads, 0, st>>>(w.weight, x, T, k.k.index_weight);
+    if (b != nullptr) {
+        queries_kernel<<<dim3(passes(T), kQueryUnits / kPromptWarps), kPromptThreads, kBytes, st>>>(w.query, b, at, T, {k.k.index, k.k.index_scale, nullptr});
+        weights_kernel<<<dim3(kIndexHeads / kWeightHeads, (T + kWeightRows - 1) / kWeightRows), kPromptThreads, 0, st>>>(w.weight, x, T, k.k.index_weight);
+    }
     keys_kernel<<<std::min((T + 7) / 8, kRowBlocks), 256, 0, st>>>(key, w.key_norm, T, k.key);
     own_kernel<<<passes(T), kPromptThreads, kBytes, st>>>(w, k.key, at, T, k.own);
     pools_kernel<<<std::min(T / (8 * kPool) + 1, kRowBlocks), 256, 0, st>>>(w.norm, k.own, at, T, c);

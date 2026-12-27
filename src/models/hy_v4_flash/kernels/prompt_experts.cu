@@ -286,12 +286,15 @@ void prompt_experts(const Tiles& in, const Tiles& out, int card, int T, const Pr
     sum_kernel<<<std::min((T * (kExpertWidth / 32) + 7) / 8, kRowBlocks), 256, 0, st>>>(card, T, k);
     check_launch("prompt_experts");
 }
+void prompt_experts_shared(const ExpertWeights& w, int T, const PromptExperts& k, void* stream) {
+    require(prompt_rows(T) && w.shared_out.type == iq::Q8_0, "prompt_experts_shared: rows");
+    allow_shared(shared_kernel, sizeof(TileRoom<iq::Q8_0>), "prompt_experts_shared");
+    shared_kernel<<<dim3(passes(T), kEmbd / kOutRows), kPromptThreads, sizeof(TileRoom<iq::Q8_0>), (cudaStream_t) stream>>>(w.shared_out.w, k, T);
+    check_launch("prompt_experts_shared");
+}
 void prompt_experts_close(const ExpertWeights& w, int T, const PromptExperts& k, uint16_t* own, void* stream) {
-    require(prompt_rows(T) && w.shared_out.type == iq::Q8_0, "prompt_experts_close: rows");
-    const cudaStream_t st = (cudaStream_t) stream;
-    allow_shared(shared_kernel, sizeof(TileRoom<iq::Q8_0>), "prompt_experts_close");
-    wide_kernel<<<std::min((T * kHalfLatent + 255) / 256, kRowBlocks), 256, 0, st>>>(T, k, k.got == nullptr);
-    shared_kernel<<<dim3(passes(T), kEmbd / kOutRows), kPromptThreads, sizeof(TileRoom<iq::Q8_0>), st>>>(w.shared_out.w, k, T);
+    require(prompt_rows(T), "prompt_experts_close: rows");
+    wide_kernel<<<std::min((T * kHalfLatent + 255) / 256, kRowBlocks), 256, 0, (cudaStream_t) stream>>>(T, k, k.got == nullptr);
     check_launch("prompt_experts_close");
     prompt_back(w.up, kHalfLatent, k.wide, T, k.back, own, stream);
 }

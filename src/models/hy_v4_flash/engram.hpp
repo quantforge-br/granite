@@ -47,14 +47,14 @@ public:
 
     /// False with `err` when the file is not a table of `rows` rows.
     bool open(const std::string& path, uint64_t rows, std::string& err);
-    /// Starts reading rows[0 .. n) into out[i * kEngramWidth ..], the first `lead` of them before the others. `out` stays the
+    /// Starts reading rows[0 .. n) into out[i * kEngramWidth ..], one part of `part` rows after the other. `out` stays the
     /// table's until wait() returns. False with `err` when the drive refuses.
-    bool start(const uint32_t* rows, size_t n, size_t lead, uint16_t* out, std::string& err);
-    /// Until the first `lead` rows of start() are there.
-    bool wait_lead(std::string& err);
+    bool start(const uint32_t* rows, size_t n, size_t part, uint16_t* out, std::string& err);
+    /// Until the rows of start()'s parts 0 .. p are there. Reads go on only in here and in wait().
+    bool wait_part(size_t p, std::string& err);
     /// Until every row of start() is there.
     bool wait(std::string& err);
-    bool read(const uint32_t* rows, size_t n, uint16_t* out, std::string& err) { return start(rows, n, 0, out, err) && wait(err); }
+    bool read(const uint32_t* rows, size_t n, uint16_t* out, std::string& err) { return start(rows, n, n, out, err) && wait(err); }
 
 private:
     struct Reader;
