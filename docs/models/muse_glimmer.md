@@ -128,9 +128,10 @@ which meet in the card's memory for the row's norm and its largest value. A wind
 card that this card's part has crossed, reads its own arrays while it waits for the other's, and adds that part
 itself.
 
-A window's layers are graphs, captured on each card the first time the window's number of rows is seen, once for a path
-and once for a tree, and cut at the layers the drafter reads. The kernels read the window's position from the card's
-memory, so a graph serves every window of its size.
+A window's layers on the INT4 pack are graphs, captured on each card the first time the window's number of rows is
+seen, once for a path and once for a tree, and cut at the layers the drafter reads. The kernels read the window's
+position from the card's memory, so a graph serves every window of its size. With `--profile`, and on a pack from a
+GGUF, the same kernels are launched one by one.
 
 `--gpu A,B` names the cards. The first makes the draws and holds the drafter, so name the card that drives no
 display first. One card is refused.
