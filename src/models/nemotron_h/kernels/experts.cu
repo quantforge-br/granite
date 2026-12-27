@@ -29,6 +29,8 @@ __global__ void __launch_bounds__(kExperts) plan_kernel(const int32_t* __restric
     }
     __syncthreads();
     const int count = next[tid], groups = (count + pass - 1) / pass;
+    // an expert's groups in a prompt are of like sizes, in quarters of a pass: the counts that a product has a loop for
+    const int step = pass == kChunkPass && groups ? ((count + groups - 1) / groups + pass / 4 - 1) / (pass / 4) * (pass / 4) : pass;
     int entry = count, group = groups;
 #pragma unroll
     for (int o = 1; o < 32; o <<= 1) {
@@ -40,7 +42,7 @@ __global__ void __launch_bounds__(kExperts) plan_kernel(const int32_t* __restric
     const int shared = (T + pass - 1) / pass;   // the groups of each half of the shared expert, which come first
     entry += 2 * T - count, group += 2 * shared - groups;
     for (int w = 0; w < warp; ++w) entry += sums[w][0], group += sums[w][1];
-    for (int g = 0; g < groups; ++g) plan.expert[group + g] = tid, plan.start[group + g] = entry + g * pass;
+    for (int g = 0; g < groups; ++g) plan.expert[group + g] = tid, plan.start[group + g] = entry + g * step;
     if (tid == kExperts - 1) plan.start[group + groups] = entry + count, *plan.groups = group + groups;
     next[tid] = entry;
     __syncthreads();
