@@ -227,8 +227,7 @@ if(BUILD_TESTING)
   target_link_libraries(qwen4exp_gdn_prompt_parity PRIVATE qwen4exp_kernels ${_gpu_runtime_target})
   granite_gpu_test(NAME qwen4exp_gdn_prompt_parity COMMAND qwen4exp_gdn_prompt_parity)
   set_tests_properties(qwen4exp_gdn_prompt_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
-  # the int8 prompt GEMM: every route (gemv, the tile shapes, split-K, stream-K) bitwise against a CPU reference and
-  # across token counts
+  # the int8 prompt GEMM: every route (gemv, the tile shapes) bitwise against a CPU reference and across token counts
   add_executable(qwen4exp_i8_gemm_test ${_q4k}/i8_gemm_test.cu)
   target_link_libraries(qwen4exp_i8_gemm_test PRIVATE qwen4exp_kernels ${_gpu_runtime_target})
   granite_gpu_test(NAME qwen4exp_i8_gemm_test COMMAND qwen4exp_i8_gemm_test)
