@@ -73,6 +73,7 @@ struct Lane {
     ExpertWork experts;
     // the words the other card writes, by what they carry
     uint32_t *embd_words = nullptr, *attn_words = nullptr, *ffn_words = nullptr, *sum_words = nullptr, *ngram_words[kEngramLayers] = {};
+    uint32_t* told = nullptr;          // window_heads'
     // of the conversation, by layer of a kind
     std::vector<WindowTile*> rings;
     std::vector<SparseCache> caches;
@@ -129,6 +130,7 @@ struct Lane {
         experts.sum = c->take<float>((size_t) kRows * (kExpertWidth / 2));
         sum_words = words((size_t) kRows * (kExpertWidth / 4));
         for (uint32_t** w : {&embd_words, &attn_words, &ffn_words}) *w = words((size_t) kRows * kEmbd / 2);
+        told = words((size_t) 2 * kRows * kMostHeads * kToldWords);
         for (uint32_t*& w : ngram_words) w = words((size_t) kRows * (kStreams + 1) * kEmbd / 2);
         for (const LayerWeights& w : c->layers) {
             if (w.window) {
@@ -351,7 +353,7 @@ class Session final : public model::ModelSession {
         mark(l, sOpen);
         const Act8 out = w.head.out.type == kTypeQ4K ? l.heads : without_sums(l.heads);
         if (w.window) {
-            window_heads(w.latent, w.head, w.heads, o, l.at, T, l.rings[w.cache], out, l.st);
+            window_heads(w.latent, w.head, w.heads, o, l.at, T, l.rings[w.cache], out, l.told, abort, l.st);
             mark(l, sSliding);
         } else {
             const SparseCache& c = l.caches[w.cache];

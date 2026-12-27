@@ -179,10 +179,12 @@ struct WindowTile {
     uint8_t columns[kLatent / 16][32][8];   ///< the codes plus 128 [16 columns][lane]: columns g and g + 8, rows 4 t .. 4 t + 3
     float scale[kKeyGroups][kTileRows];
 };
-/// The attention of a sliding layer's heads, a block a head: queries from o.q, the scores of the last kWindow rows, their
-/// values, times the sigmoid of o.gate: out [T][heads kHeadDim] int8. The rows' own latents enter the ring.
+/// The attention of a sliding layer's heads: queries from o.q, the scores of the last kWindow rows, their values, times the sigmoid of
+/// o.gate: out [T][heads kHeadDim] int8. The rows' own latents enter the ring. `told` [2 kRows][heads][kToldWords] are the words that a
+/// head's two blocks tell each other, zero before and after.
+constexpr int kToldWords = kHeadDim / 4 + kWindow + 2 * kTileRows + kHeadDim / 2;   ///< of a block and row: query, scores, value
 void window_heads(const LatentWeights& l, const HeadWeights& w, int heads, const Opened& o, const Place* at, int T, WindowTile* ring,
-                  const Act8& out, void* stream);
+                  const Act8& out, uint32_t* told, uint32_t* abort, void* stream);
 /// A sparse layer's cache, a row a position: int8 latents under a scale a kKeyGroup values, and the rope part turned by its position.
 /// Then what the layer chooses rows by: a key for every kPool positions, int8 under a scale a half of it, in tiles of 16; and what the
 /// last kTail positions, at p % kTail, give the key of their pool.

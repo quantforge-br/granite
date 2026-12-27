@@ -389,6 +389,7 @@ void window_section() {
     l.q_norm = dev(q_norm), l.kv_norm = dev(kv_norm);
     HeadWeights w;
     w.q_b = qb.on, w.k_b = kb.on, w.v_b = vb.on, w.sinks = dev(sinks);
+    uint32_t* const told = alloc<uint32_t>((size_t) 2 * kRows * heads * kToldWords);
     std::vector<std::vector<Values>> q_rows((size_t) heads);
     for (int h = 0; h < heads; h += heads > 2 ? 13 : 1)
         for (int r = 0; r < kHeadDim; ++r) q_rows[h].push_back(qb.row(h * kHeadDim + r));
@@ -408,7 +409,7 @@ void window_section() {
             const Opened o{dev(std::vector<float>(q.begin() + (size_t) first * kQueryRank, q.end())), dev(std::vector<float>(kv.begin() + (size_t) first * kKeyRow, kv.end())),
                            dev(std::vector<float>(gate.begin() + (size_t) first * heads * kHeadDim, gate.end())), nullptr};
             const Act8 out = blank(n, heads * kHeadDim);
-            window_heads(l, w, heads, o, dev(std::vector<Place>{{pos + first}}), n, on, out, nullptr);
+            window_heads(l, w, heads, o, dev(std::vector<Place>{{pos + first}}), n, on, out, told, g_abort, nullptr);
             return out;
         };
         WindowTile *on = dev(ring.tiles), *step = dev(ring.tiles);
@@ -421,6 +422,7 @@ void window_section() {
         ring.tiles = host(on, ring.tiles.size());
         const auto stepped = host(step, ring.tiles.size());
         expect(std::memcmp(ring.tiles.data(), stepped.data(), stepped.size() * sizeof(WindowTile)) == 0, name + ": and leave the same ring");
+        expect(all_zero(host(told, (size_t) 2 * kRows * heads * kToldWords)) && *g_abort == 0, name + ": the words are empty again");
         // the rows that entered the ring
         double worst = 0, turned = 0;
         bool kept = true;
@@ -529,7 +531,7 @@ void window_section() {
     const Act8 out = blank(8, heads * kHeadDim);
     for (int n : {1, 8})
         bench("window " + std::to_string(heads) + " heads T=" + std::to_string(n), (double) (qb.bytes.size() + kb.bytes.size() + vb.bytes.size()),
-              [&] { window_heads(l, w, heads, o, at, n, on, out, nullptr); });
+              [&] { window_heads(l, w, heads, o, at, n, on, out, told, g_abort, nullptr); });
     release();
 }
 
