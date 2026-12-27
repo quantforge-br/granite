@@ -114,7 +114,7 @@ inline size_t iq_sums_bytes(int64_t T, int64_t K) { return (size_t) iq_act_token
 /// window's rows do not read it.
 void iq_act(const float* x, int64_t ld, int64_t T, int64_t K, const IqAct& a, void* stream, const uint16_t* map = nullptr);
 /// residual_norm_quant, gate_quant and swiglu_quant with their values rounded for iq_rows, and embed_rows over an embedding
-/// held as BF16 [vocab][E].
+/// held as BF16 [vocab][E]. `edit` is aligned to four floats.
 void iq_residual(float* h, const float* upd, const float* post_gain, float post_eps, const float* gain, float eps, int64_t T,
                  int64_t E, const IqAct& a, void* stream, const float* edit = nullptr, float edit_s = 0,
                  const uint16_t* map = nullptr);

@@ -434,19 +434,24 @@ model::Result MuseModel::plan(const model::LoadRequest& req, core::LoadPlan& rea
             else (sliding ? c.windows : c.globals)++;
         }
     for (int i : {1, 0}) trunk(cards[i], reads, file);
+    // A card's own copy of the edit: a layer's two vectors, each at a multiple of its width, so the kernels that read
+    // several values at a time find them aligned.
+    const auto edit_of = [&](const Card& c, int layer, LayerWeights& w) {
+        const float* const file = edit_.data.data() + (size_t) layer * kEditStride;
+        w.edit_attn = c.edit + (size_t) layer * 2 * kEditWidth;
+        w.edit_attn_s = file[kEditWidth];
+        w.edit_mlp = w.edit_attn + kEditWidth;
+        w.edit_mlp_s = file[2 * kEditWidth + 1];
+    };
     if (!edit_.data.empty()) {
+        std::vector<float> vectors((size_t) g.n_layers * 2 * kEditWidth);
+        for (size_t v = 0; v < (size_t) g.n_layers * 2; ++v)
+            std::copy_n(edit_.data.data() + v * (kEditWidth + 1), kEditWidth, vectors.data() + v * kEditWidth);
         for (Card& c : cards) {
             check(cudaSetDevice(c.id));
-            c.edit = static_cast<float*>(c.alloc(edit_.data.size() * sizeof(float)));
-            check(cudaMemcpy(c.edit, edit_.data.data(), edit_.data.size() * sizeof(float), cudaMemcpyHostToDevice));
-            for (int layer = 0; layer < g.n_layers; ++layer) {
-                LayerWeights& w = c.layers[(size_t) layer];
-                const float* e = c.edit + (size_t) layer * kEditStride;
-                w.edit_attn = e;
-                w.edit_attn_s = edit_.data[(size_t) layer * kEditStride + kEditWidth];
-                w.edit_mlp = e + kEditWidth + 1;
-                w.edit_mlp_s = edit_.data[(size_t) layer * kEditStride + kEditWidth + 1 + kEditWidth];
-            }
+            c.edit = static_cast<float*>(c.alloc(vectors.size() * sizeof(float)));
+            check(cudaMemcpy(c.edit, vectors.data(), vectors.size() * sizeof(float), cudaMemcpyHostToDevice));
+            for (int layer = 0; layer < g.n_layers; ++layer) edit_of(c, layer, c.layers[(size_t) layer]);
         }
     }
     for (int i : {1, 0}) stage(cards[i], cards[1 - i], reads);
@@ -454,18 +459,9 @@ model::Result MuseModel::plan(const model::LoadRequest& req, core::LoadPlan& rea
     // LayerWeights metadata by value.  Residual-edit pointers must instead
     // refer to the edit buffer resident on the card executing the whole layer.
     // Rebind them after staging to avoid dereferencing peer-device addresses.
-    if (!edit_.data.empty()) {
-        for (Card& c : cards) {
-            for (int layer = c.first; layer < c.last; ++layer) {
-                LayerWeights& w = c.whole[(size_t) (layer - c.first)];
-                const float* e = c.edit + (size_t) layer * kEditStride;
-                w.edit_attn = e;
-                w.edit_attn_s = edit_.data[(size_t) layer * kEditStride + kEditWidth];
-                w.edit_mlp = e + kEditWidth + 1;
-                w.edit_mlp_s = edit_.data[(size_t) layer * kEditStride + kEditWidth + 1 + kEditWidth];
-            }
-        }
-    }
+    if (!edit_.data.empty())
+        for (Card& c : cards)
+            for (int layer = c.first; layer < c.last; ++layer) edit_of(c, layer, c.whole[(size_t) (layer - c.first)]);
     const uint64_t before[2] = {cards[0].bytes, cards[1].bytes};
     if (spec_) drafter(reads, file);
     if (req.vision_encoder) {

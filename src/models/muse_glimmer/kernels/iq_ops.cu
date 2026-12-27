@@ -11,6 +11,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <cstdint>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -253,7 +254,8 @@ void iq_act(const float* x, int64_t ld, int64_t T, int64_t K, const IqAct& a, vo
 void iq_residual(float* h, const float* upd, const float* post_gain, float post_eps, const float* gain, float eps, int64_t T,
                  int64_t E, const IqAct& a, void* stream, const float* edit, float edit_s, const uint16_t* map) {
     if (T <= 0) return;
-    need((!upd || post_gain) && E > 0 && E % kWGroup == 0 && E / kWGroup <= kRowGroups, "iq_residual");
+    need((!upd || post_gain) && E > 0 && E % kWGroup == 0 && E / kWGroup <= kRowGroups &&
+             reinterpret_cast<uintptr_t>(edit) % sizeof(float4) == 0, "iq_residual");
     const int m = (int) (E / kWGroup);
     const auto run = [&](auto kernel) {
         kernel<<<(unsigned) iq_act_tokens(T), 32 * m, 0, (cudaStream_t) stream>>>(h, upd, post_gain, post_eps, gain, eps, T, m, a, edit,

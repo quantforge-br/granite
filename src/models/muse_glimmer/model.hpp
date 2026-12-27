@@ -124,7 +124,7 @@ public:
         cudaStream_t stream = nullptr;
         cudaEvent_t ready = nullptr;
         std::vector<void*> allocations;
-        float* edit = nullptr;
+        float* edit = nullptr;   // layer by layer, the attention's vector and the MLP's: their scales stay on the host
         uint64_t bytes = 0;
         Embedding embd;
         std::vector<LayerWeights> layers;
