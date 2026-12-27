@@ -2378,7 +2378,8 @@ void test_experts() {
     const float cap = 6.f;
     for (const ExpertShape shape : {ExpertShape{18, 18, 2048}, {21, 21, 2048}, {16, 22, 2048}, {18, 18, 4096}, {21, 21, 4096},
                                     {16, 22, 4096}})
-        for (const std::vector<int>& sizes : {std::vector<int>{1, 2, 9, 33, 40}, {1, 80, 9, 171, 65}}) {   // a window's entries, a chunk's
+        for (const std::vector<int>& sizes : {std::vector<int>{1, 2, 9, 33, 40}, {1, 80, 9, 171, 65},
+                                              {1, 80, 9, 171, 220}}) {   // a window's entries, a short prompt's, a chunk's
             const int NF = shape.n_ff;
             std::vector<std::vector<uint8_t>> blob;
             std::vector<unsigned long long> ptr;
@@ -2435,7 +2436,7 @@ void test_experts() {
             expect(worst < 2e-3 * scale, "expert_rows against the host");
             // an entry alone: the bits it has in its group, at any place of a pass
             bool alone = true;
-            for (const int e : {0, 2, 3, 11, 12, 20, 43, 44, 45, 76, 77, 84, 153, 154, 169, 170, 260, 261, 324, 325}) {
+            for (const int e : {0, 2, 3, 11, 12, 20, 43, 44, 45, 76, 77, 84, 153, 154, 169, 170, 260, 261, 324, 325, 479, 480}) {
                 if (e >= entries) break;
                 size_t gi = 0;
                 while (start[gi + 1] <= e) ++gi;
