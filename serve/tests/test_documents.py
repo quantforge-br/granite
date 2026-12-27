@@ -270,6 +270,13 @@ class DataUrls(unittest.TestCase):
         for url in ("data:text/plain,hi%20there", "data:text/plain;note=base64_x,hi there"):
             self.assertEqual(self.read(url), want, url)
 
+    def test_line_wrapped_base64_is_read(self):
+        block = anthropic_doc(PAPER, "paper.pdf")
+        whole = documents.expand_documents([block])
+        data = block["source"]["data"]
+        block["source"]["data"] = "\r\n".join(data[i:i + 76] for i in range(0, len(data), 76))
+        self.assertEqual(documents.expand_documents([block]), whole)
+
     def test_the_size_limit_holds_in_any_encoding(self):
         with mock.patch.object(documents, "MAX_DOCUMENT_BYTES", 8):
             self.assertIn("8 bytes!", self.read("data:text/plain,8 bytes!"))
