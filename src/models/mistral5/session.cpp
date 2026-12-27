@@ -32,6 +32,7 @@
 #include "granite/kernels/sampler.hpp"
 #include "granite/log.hpp"
 #include "granite/model/batch_window.hpp"
+#include "granite/program/expert_spill.hpp"
 
 #include <algorithm>
 #include <array>
@@ -1055,6 +1056,11 @@ public:
         return {};
     }catch(const std::exception& e){return {Status::Error,e.what()};}
     int64_t kv_bytes()const override{return running_bytes()+cells_bytes(m.ctx_);}
+    // an expert the cards have no room for is in mapped host memory
+    std::string info_words()const override{
+        return std::string("kv=")+(m.basin_?"basinkv":m.kv_==KvFmt::Int8?"int8":"fp8")+" "+
+               program::spill_words({0,(int64_t)m.pack_.experts.size()*g.n_expert,0});
+    }
 };
 }
 std::unique_ptr<model::ModelSession> make_session(Mistral5Model& m){return std::make_unique<Session>(m);}

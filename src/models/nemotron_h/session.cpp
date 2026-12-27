@@ -21,6 +21,7 @@
 #include "granite/kernels/sampler.hpp"
 #include "granite/log.hpp"
 #include "granite/model/batch_window.hpp"
+#include "granite/program/expert_spill.hpp"
 #include "models/nemotron_h/dflash2.hpp"
 
 #include <algorithm>
@@ -827,6 +828,10 @@ public:
         return copy_cells(kv, p, [](auto* host, uint8_t* cells, size_t n, cudaStream_t s) { return cudaMemcpyAsync(cells, host, n, cudaMemcpyHostToDevice, s); });
     }
     int64_t kv_bytes() const override { return (int64_t) (cells_bytes(m.ctx) / kCards); }
+    std::string info_words() const override {   // the cards hold every expert
+        const int64_t routed = std::count(m.geo.block.begin(), m.geo.block.end(), Block::Moe);
+        return "kv=fp16 " + program::spill_words({0, routed * kExperts, 0});
+    }
 };
 
 }  // namespace
