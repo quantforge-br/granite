@@ -153,7 +153,8 @@ __global__ void __launch_bounds__(256) narrow_kernel(const X* __restrict__ x, in
     __syncthreads();
 #pragma unroll
     for (int i = 0; i < 8; ++i) m = fmaxf(m, top[i]);
-    const int e = m > 0.0f && isfinite(m) ? ilogbf(m) - kTopExponent : 0;
+    // the scale stays a normal number: a row under 2^(kTopExponent - 126) keeps fewer bits
+    const int e = m > 0.0f && isfinite(m) ? max(ilogbf(m) - kTopExponent, -126) : 0;
     if (tid == 0) scale[blockIdx.x] = ldexpf(1.0f, e);
     // the power in two factors: a row of very small values needs more than FP32's largest
     const float up = ldexpf(1.0f, -(e / 2)), up2 = ldexpf(1.0f, -(e - e / 2));
