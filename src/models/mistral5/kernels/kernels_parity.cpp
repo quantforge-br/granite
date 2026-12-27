@@ -1,7 +1,8 @@
 // src/models/mistral5/kernels/kernels_parity.cpp - GPU parity of the Mistral 5 kernels (granite/models/mistral5/kernels.hpp)
 // against FP64 host references, the row-independence every kernel promises (a row's bits the same whether it runs alone,
 // in a window or in a chunk), and one microbench line each for the kernels a prompt chunk spends its time in:
-//   1. the wide residual: stream_step (write, reads, their BF16 rounding); the glue: relu2, latent_sum, mtp_concat
+//   1. the token table in two parts; the wide residual: stream_step (write, reads, their BF16 rounding); the glue: relu2,
+//      latent_sum, mtp_concat
 //   2. the DeltaProduct: gdp_conv, gdp_prep and gdp_scan (one call against row by row, bitwise),
 //      gdp_gate_norm
 //   3. the sparse MQA: kv_store (FP8, int8) and sdsa_attend over the stored rows; idx_prepare, idx_scores, idx_topk, rows
@@ -203,6 +204,38 @@ void test_norm_bf16() {
         cudaFree(one);
     }
     cudaStreamDestroy(st);
+}
+
+// Rows of a token table in two parts, one in another memory: each token's row, on either side of the split.
+void test_token_table() {
+    const int W = 3072, V = 64, split = 24;
+    const auto x = rnd((size_t) V * W, -2, 2, 11);
+    std::vector<uint16_t> rows(x.size());
+    for (size_t i = 0; i < x.size(); ++i) rows[i] = (uint16_t) (std::bit_cast<uint32_t>(x[i]) >> 16);
+    TokenTable table;
+    uint16_t* far = nullptr;
+    cudaMallocHost(&far, (size_t) (V - split) * W * 2);
+    std::copy(rows.begin() + split * W, rows.end(), far);
+    table.part[0] = dev(std::vector<uint16_t>(rows.begin(), rows.begin() + split * W));
+    table.part[1] = far;
+    table.split = split;
+    const std::vector<int32_t> tokens = {0, split - 1, split, V - 1, 5, split, 40};
+    const int n = (int) tokens.size();
+    int32_t* const d_tokens = dev(tokens);
+    float *one = zeros<float>((size_t) n * W), *three = zeros<float>((size_t) n * kStreams * W);
+    embed_rows(table, d_tokens, n, W, one, nullptr);
+    embed_streams(table, d_tokens, n, W, three, nullptr);
+    const auto a = host(one, (size_t) n * W), b = host(three, (size_t) n * kStreams * W);
+    bool same = true;
+    for (int r = 0; r < n; ++r)
+        for (int i = 0; i < W; ++i) {
+            const float v = bf16(rows[(size_t) tokens[r] * W + i]);
+            same = same && a[(size_t) r * W + i] == v;
+            for (int k = 0; k < kStreams; ++k) same = same && b[((size_t) r * kStreams + k) * W + i] == v;
+        }
+    expect(same, "a token table in two parts: every token's own row");
+    cudaFreeHost(far);
+    for (void* p : {(void*) table.part[0], (void*) d_tokens, (void*) one, (void*) three}) cudaFree(p);
 }
 
 void test_residual() {
@@ -2379,6 +2412,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     try {
+        test_token_table();
         test_residual();
         test_norm_bf16();
         test_gdp();
