@@ -1,8 +1,8 @@
 // src/models/mistral5/kernels/gdp_window.cu - the DeltaProduct of a window's rows in one launch (gdp_window in
 // include/granite/models/mistral5/kernels.hpp).
 //
-// A block is eight value rows of a head: it makes the head's q and k and its own rows' v of every row (convolution, SiLU,
-// norm), the decays and the betas, then two of its warps scan the rows in order. The states it reads and those it
+// A block is half a head's value rows: it makes the head's q and k and its own rows' v of every row (convolution, SiLU,
+// norm), the decays and the betas, then all of its warps scan the rows in order. The states it reads and those it
 // writes are apart, so no block waits for another to be done with them.
 #include "gdp_row.cuh"
 
@@ -14,28 +14,29 @@
 namespace granite::models::mistral5 {
 namespace {
 
-constexpr int kWindowThreads = 256;
+constexpr int kBlockRows = kGdpV / 2, kWindowThreads = 8 * kBlockRows;   // a block's value rows of a head, eight threads to one
 
 template <int N, int TAPS>
 __global__ void __launch_bounds__(kWindowThreads) gdp_window_kernel(const GdpWindow a) {
     constexpr int kSlots = 3, kQk = (1 + N) * kGdpK, kBack = TAPS - 1;   // a thread's channels, q's and the k's
-    static_assert(kQk == 512 && kScanRows * N <= 256, "q and the k two channels a thread, the block's v one more");
+    static_assert(kQk == 2 * kWindowThreads && kBlockRows * N <= kWindowThreads, "q and the k two channels a thread, the block's v one more");
     extern __shared__ __align__(16) char smem[];
-    GdpRec<N>* const rec = reinterpret_cast<GdpRec<N>*>(smem);
+    using Rec = GdpRec<N, kBlockRows>;
+    Rec* const rec = reinterpret_cast<Rec*>(smem);
     const int tid = threadIdx.x, lane = tid & 31, w = tid >> 5, y = blockIdx.y;
-    const int gw = blockIdx.x * kScanRows, h = gw / kGdpV, v0 = gw % kGdpV, H = a.heads;
+    const int gw = blockIdx.x * kBlockRows, h = gw / kGdpV, v0 = gw % kGdpV, H = a.heads;
     const int qc = H * kGdpK, kc = qc * N, cols = qc + kc + H * N * kGdpV;
     GdpLayer L = a.layer[0];
     if (gridDim.y > 1)   // by constant places, which stay in the parameters' own memory
 #pragma unroll
         for (int l = 1; l < kGdpLayers; ++l)
             if (l == y) L = a.layer[l];
-    const int part = tid % 8, v = tid / 8;   // of the first kScanThreads
+    const int part = tid % 8, v = tid / 8;
     const size_t at = (((size_t) y * H + h) * kGdpV + v0 + v) * kGdpK;
     alignas(16) float s[kScanPart];
 #pragma unroll
     for (int i = 0; i < kScanPart; i += 4)
-        *reinterpret_cast<float4*>(s + i) = tid < kScanThreads ? *reinterpret_cast<const float4*>(a.state + at + gdp_at(part, i)) : make_float4(0.f, 0.f, 0.f, 0.f);
+        *reinterpret_cast<float4*>(s + i) = *reinterpret_cast<const float4*>(a.state + at + gdp_at(part, i));
     // the channels: their inputs from the history on, their taps
     const float* const in = a.in + (size_t) y * a.in_stride;
     const float* const hist = a.hist + (size_t) y * kBack * cols;
@@ -43,8 +44,8 @@ __global__ void __launch_bounds__(kWindowThreads) gdp_window_kernel(const GdpWin
     float x[kSlots][kBack + kRows], taps[kSlots][TAPS];
 #pragma unroll
     for (int k = 0; k < kSlots; ++k) {
-        const int e = tid + 256 * k, vec = e / kGdpK, step = (e - kQk) / kScanRows;
-        if (k == kSlots - 1) col[k] = tid < kScanRows * N ? qc + kc + (h * N + step) * kGdpV + v0 + e % kScanRows : -1;
+        const int e = tid + kWindowThreads * k, vec = e / kGdpK, step = (e - kQk) / kBlockRows;
+        if (k == kSlots - 1) col[k] = tid < kBlockRows * N ? qc + kc + (h * N + step) * kGdpV + v0 + e % kBlockRows : -1;
         else col[k] = (vec ? qc + (h * N + vec - 1) * kGdpK : h * kGdpK) + e % kGdpK;
         const bool on = col[k] >= 0;
 #pragma unroll
@@ -63,7 +64,7 @@ __global__ void __launch_bounds__(kWindowThreads) gdp_window_kernel(const GdpWin
 #pragma unroll
     for (int k = 0; k < kSlots; ++k) {
         if (col[k] < 0) continue;
-        const int e = tid + 256 * k;
+        const int e = tid + kWindowThreads * k;
 #pragma unroll
         for (int r = 0; r < kRows; ++r) {   // the taps' inputs slide to the first places of x
             if (r >= a.rows) break;
@@ -72,7 +73,7 @@ __global__ void __launch_bounds__(kWindowThreads) gdp_window_kernel(const GdpWin
             for (int j = 0; j < TAPS; ++j) acc += taps[k][j] * (j < kBack ? x[k][j] : x[k][kBack + r]);
 #pragma unroll
             for (int j = 0; j < kBack; ++j) x[k][j] = j + 1 < kBack ? x[k][j + 1] : x[k][kBack + r];
-            float* const to = k == kSlots - 1 ? reinterpret_cast<float*>(rec[r].v) + 4 * (e % kScanRows) + (e - kQk) / kScanRows
+            float* const to = k == kSlots - 1 ? reinterpret_cast<float*>(rec[r].v) + 4 * (e % kBlockRows) + (e - kQk) / kBlockRows
                                               : rec[r].qk[e / kGdpK] + e % kGdpK;
             *to = gdp_silu(acc);
         }
@@ -94,7 +95,6 @@ __global__ void __launch_bounds__(kWindowThreads) gdp_window_kernel(const GdpWin
     static_assert(kWindowThreads / 8 >= kRows);
     gdp_pairs(rec[v < a.rows ? v : 0], part, v < a.rows);   // by every lane: the sums cross the warp
     __syncthreads();
-    if (tid >= kScanThreads) return;
     for (int r = 0; r < a.rows; ++r) {
         const float o = gdp_step<N>(rec[r], part, v, s);
         if (part == 0 && a.out) a.out[((size_t) r * H + h) * kGdpV + v0 + v] = o;
@@ -110,7 +110,7 @@ void gdp_window(const GdpWindow& a, int layers, const GdpShape& s, void* stream)
     if (s.n != 3 || s.conv != 4) throw std::runtime_error("mistral5 gdp_window: 3 Householder steps and 4 taps");
     if (a.rows > kRows || layers > kGdpLayers || a.heads != s.heads || (a.out && layers > 1))
         throw std::runtime_error("mistral5 gdp_window: a window's rows, the model's layers, one layer's outputs");
-    gdp_window_kernel<3, 4><<<dim3(s.heads * kGdpV / kScanRows, layers), kWindowThreads, a.rows * sizeof(GdpRec<3>), (cudaStream_t) stream>>>(a);
+    gdp_window_kernel<3, 4><<<dim3(s.heads * kGdpV / kBlockRows, layers), kWindowThreads, a.rows * sizeof(GdpRec<3, kBlockRows>), (cudaStream_t) stream>>>(a);
     if (const cudaError_t e = cudaGetLastError(); e != cudaSuccess)
         throw std::runtime_error(std::string("mistral5 gdp_window: ") + cudaGetErrorString(e));
 }
