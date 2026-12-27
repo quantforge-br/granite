@@ -1252,8 +1252,7 @@ private:
             join_drafter();
             return;
         }
-        // Each card scores its rows of the vocabulary. On the second card start copying each part of the int8
-        // head's logits as soon as it is ready, while the main stream scores the next part.
+        // Each card scores its rows of the vocabulary into the first card's logits.
         for (int c = 0; c < n_; ++c) {
             const Lane& k = lane_[c];
             core::OnDevice on(k.device);
@@ -1267,24 +1266,10 @@ private:
             core::OnDevice on(k.device);
             qk::w8a8_quantize(k.b.head_mixed, k.b.head_act, N, T, k.s);
             const HeadDev& h = m_.head(c);
-            const int first = m_.head_first(c);
-            const int chunk = c > 0 && h.bits == 8 ? (T > 6 ? 32768 : 49152) : h.out;
-            const size_t row = (size_t) g.n_vocab * sizeof(float);
-            for (int i = 0; i < h.out; i += chunk) {
-                const int count = std::min(chunk, h.out - i);
-                float* y = k.b.logits + first + i;
-                if (h.bits == 4)
-                    qk::w4a8_head_part(h.plane, N, h.out, h.out, k.b.head_act, T, y, g.n_vocab, k.s);
-                else
-                    qk::w8a8_head_part(h.plane, N, h.out, i, count, k.b.head_act, T, y, g.n_vocab, k.s);
-                if (c == 0) continue;
-                if (chunk < h.out) fork(k);
-                if (cudaMemcpy2DAsync(lane_[0].b.logits + first + i, row, y, row, (size_t) count * sizeof(float), (size_t) T,
-                                      cudaMemcpyDefault, chunk < h.out ? k.side : k.s) != cudaSuccess)
-                    throw std::runtime_error("the head's copy to the first card failed");
-            }
+            float* y = lane_[0].b.logits + m_.head_first(c);
+            if (h.bits == 4) qk::w4a8_head_part(h.plane, N, h.out, h.out, k.b.head_act, T, y, g.n_vocab, k.s);
+            else qk::w8a8_head_part(h.plane, N, h.out, 0, h.out, k.b.head_act, T, y, g.n_vocab, k.s);
             if (c > 0) {
-                if (chunk < h.out) join(k);
                 if (cudaEventRecord(k.head_ev, k.s) != cudaSuccess) throw std::runtime_error("the head's event failed");
             } else if (n_ > 1 && cudaStreamWaitEvent(k.s, lane_[1].head_ev, 0) != cudaSuccess) {
                 throw std::runtime_error("the head's wait on the second card failed");

@@ -87,43 +87,50 @@ __device__ __forceinline__ int64_t head_row(const HeadArgs& p, int row) {
 }
 
 // The few-token form: one warp a head row, the row read once for every token, the exact int32 dot product and the
-// epilogue's arithmetic
-constexpr int GV_WARPS = 8;
+// epilogue's arithmetic. A block takes 32 rows, four a warp, and stores a token's 32 logits with one instruction: a whole
+// 128-byte line where `y` and ld allow it, which is what makes the stores cheap when `y` is on the other card.
+constexpr int GV_WARPS = 8, GV_ROWS = 32;
 template <int T>
 __global__ void __launch_bounds__(GV_WARPS * 32) head_gemv_kernel(const __grid_constant__ HeadArgs p) {
+    __shared__ float out[T][GV_ROWS];
     pdl_wait();
-    const int lane = threadIdx.x & 31;
-    const int row = (int) blockIdx.x * GV_WARPS + (int) (threadIdx.x >> 5);
-    if (row >= p.n_rows) return;
-    const int64_t wrow = head_row(p, row);
-    const int8_t* wr = p.w + wrow * p.K;
-    int sum[T];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, row0 = (int) blockIdx.x * GV_ROWS;
+    for (int i = warp * (GV_ROWS / GV_WARPS); i < (warp + 1) * (GV_ROWS / GV_WARPS); ++i) {
+        const int row = row0 + i;
+        if (row >= p.n_rows) break;
+        const int64_t wrow = head_row(p, row);
+        const int8_t* wr = p.w + wrow * p.K;
+        int sum[T];
 #pragma unroll
-    for (int t = 0; t < T; ++t) sum[t] = 0;
-    for (int off = lane * 16; off < p.K; off += 512) {
-        const int4 wv = __ldg(reinterpret_cast<const int4*>(wr + off));
+        for (int t = 0; t < T; ++t) sum[t] = 0;
+        for (int off = lane * 16; off < p.K; off += 512) {
+            const int4 wv = __ldg(reinterpret_cast<const int4*>(wr + off));
+#pragma unroll
+            for (int t = 0; t < T; ++t)
+                if (t < p.ntok) {
+                    const int4 av = __ldg(reinterpret_cast<const int4*>(p.act + (int64_t) t * p.K + off));
+                    sum[t] = __dp4a(wv.x, av.x, sum[t]);
+                    sum[t] = __dp4a(wv.y, av.y, sum[t]);
+                    sum[t] = __dp4a(wv.z, av.z, sum[t]);
+                    sum[t] = __dp4a(wv.w, av.w, sum[t]);
+                }
+        }
 #pragma unroll
         for (int t = 0; t < T; ++t)
-            if (t < p.ntok) {
-                const int4 av = __ldg(reinterpret_cast<const int4*>(p.act + (int64_t) t * p.K + off));
-                sum[t] = __dp4a(wv.x, av.x, sum[t]);
-                sum[t] = __dp4a(wv.y, av.y, sum[t]);
-                sum[t] = __dp4a(wv.z, av.z, sum[t]);
-                sum[t] = __dp4a(wv.w, av.w, sum[t]);
-            }
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) sum[t] += __shfl_xor_sync(0xffffffffu, sum[t], o);
+        if (lane < T && lane < p.ntok) {
+            int s = sum[0];
+#pragma unroll
+            for (int t = 1; t < T; ++t)
+                if (lane == t) s = sum[t];
+            out[lane][i] = i8_value(s, p.a_scale[lane], p.w_scale[wrow]);
+        }
     }
-#pragma unroll
-    for (int t = 0; t < T; ++t)
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) sum[t] += __shfl_xor_sync(0xffffffffu, sum[t], o);
-    if (lane < T && lane < p.ntok) {
-        int s = sum[0];
-#pragma unroll
-        for (int t = 1; t < T; ++t)
-            if (lane == t) s = sum[t];
-        p.y[(int64_t) lane * p.ld + row] = i8_value(s, p.a_scale[lane], p.w_scale[wrow]);
-    }
+    __syncthreads();
+    if (warp < T && warp < p.ntok && row0 + lane < p.n_rows) p.y[(int64_t) warp * p.ld + row0 + lane] = out[warp][lane];
 }
+static_assert(kGemvMaxT <= GV_WARPS, "a warp stores a token's logits");
 
 // The wide form: a block a tile of 64 head rows x 64 tokens, K in stages of 64 bytes (16-byte cp.async into padded
 // rows, ldmatrix, s8 m16n8k32), four warps of 32 rows x 32 tokens
@@ -315,7 +322,7 @@ void run_head(const void* plane, int n_in, int n_out, const int32_t* ids, int fi
                      static_cast<const int8_t*>(act), plane_scales(act, ncols, n_in), ncols, n_in, y, ld};
     const auto s = (cudaStream_t) stream;
     if (ncols <= kGemvMaxT) {
-        const dim3 grid((unsigned) ((n_rows + GV_WARPS - 1) / GV_WARPS));
+        const dim3 grid((unsigned) ((n_rows + GV_ROWS - 1) / GV_ROWS));
         switch (ncols) {
         case 1: launch_pdl(head_gemv_kernel<1>, grid, dim3(GV_WARPS * 32), 0, s, p); break;
         case 2: launch_pdl(head_gemv_kernel<2>, grid, dim3(GV_WARPS * 32), 0, s, p); break;
