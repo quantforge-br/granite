@@ -6,7 +6,6 @@
 // without a GPU.
 #include "granite/kernels/bf16_gemv.hpp"
 #include "granite/kernels/f16_bits.hpp"
-#include "granite/kernels/logprobs.hpp"
 #include "granite/kernels/native_mmvq.hpp"
 #include "granite/models/qwen4exp/kernels/dense_i8row.hpp"
 #include "granite/models/qwen4exp/kernels/dense_w8a8.hpp"
@@ -616,21 +615,6 @@ void test_draft_rows(cudaStream_t st) {
         }
         cudaStreamSynchronize(st);
         same_bits("draft rows vs CPU, including ties and tails", host(ids, ref.size()).data(), ref.data(), ref.size() * 4);
-        const int boundary = DraftRange{0, split, 32768, 0}.size();
-        std::vector<float> lp(7 * bk::kLogprobStride, -1.f), expected = lp;
-        for (int t = 0; t < 7; ++t)
-            for (int j = 0; j < 16; ++j) {
-                const int i = t * bk::kLogprobStride + 2 + 2 * j;
-                const int k = j == 0 ? -1 : j <= 2 ? boundary + j - 2 : (int) (rng() % ref.size());
-                const int token = k < 0 ? k : ref[k] + (k < boundary ? 0 : split);
-                std::memcpy(&lp[i], &k, 4);
-                std::memcpy(&expected[i], &token, 4);
-            }
-        float* dl = dev(lp);
-        draft_map_tokens(dl, 7, 16, ids, boundary, split, st);
-        cudaStreamSynchronize(st);
-        same_bits("draft ids in both shards vs CPU", host(dl, lp.size()).data(), expected.data(), lp.size() * 4);
-        cudaFree(dl);
     }
     cudaFree(logits); cudaFree(ids);
 }

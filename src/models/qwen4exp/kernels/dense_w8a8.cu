@@ -8,7 +8,6 @@
 // row, eight tokens a launch; each group's dot is exact and the groups add in the row's order, so a token's logits
 // are the same bits at any width.
 #include "granite/models/qwen4exp/kernels/dense_w8a8.hpp"
-#include "granite/kernels/logprobs.hpp"
 #include "granite/kernels/pdl.hpp"
 
 #include <cuda_fp16.h>
@@ -420,16 +419,6 @@ __global__ void draft_row_map_kernel(const float* logits, int vocab, int nt, Dra
     map_group((int) (blockIdx.x * blockDim.x + threadIdx.x), logits, vocab, nt, r, ids);
 }
 
-__device__ __forceinline__ void map_token(float& token, const int32_t* ids, int boundary, int offset) {
-    const int k = __float_as_int(token);
-    if (k >= 0) token = __int_as_float(ids[k] + (k >= boundary ? offset : 0));
-}
-
-__global__ void draft_map_tokens_kernel(float* lp, int top, const int32_t* ids, int boundary, int offset) {
-    if (threadIdx.x < top)
-        map_token(lp[blockIdx.x * granite::kernels::kLogprobStride + 2 + 2 * threadIdx.x], ids, boundary, offset);
-}
-
 }  // namespace
 
 void draft_row_map(const float* logits, int vocab, int nt, DraftRange r, int32_t* ids, void* stream) {
@@ -439,13 +428,6 @@ void draft_row_map(const float* logits, int vocab, int nt, DraftRange r, int32_t
     const int work = std::max({r.prefix, r.suffix, r.rows - r.prefix - r.suffix});
     draft_row_map_kernel<<<(work + 255) / 256, 256, 0, (cudaStream_t) stream>>>(logits, vocab, nt, r, ids);
     check("draft_row_map");
-}
-
-void draft_map_tokens(float* lp, int n, int top, const int32_t* ids, int boundary, int offset, void* stream) {
-    if (!stream || !lp || !ids || n < 1 || top < 1 || top > granite::kernels::kLogprobMaxTop || boundary < 1 || offset < 0)
-        throw std::invalid_argument("draft_map_tokens: invalid row map or candidates");
-    draft_map_tokens_kernel<<<n, 32, 0, (cudaStream_t) stream>>>(lp, top, ids, boundary, offset);
-    check("draft_map_tokens");
 }
 
 std::size_t w4a8_plane_bytes(long long n_out, int n_in) { return (size_t) n_out * n_in / 2 + (size_t) n_out * (n_in / 32) * 2; }
