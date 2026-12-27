@@ -461,7 +461,7 @@ class Session final : public model::ModelSession {
         each([&](Lane& l) { check(cudaStreamSynchronize(l.st)); });
         if (words.aborted()) throw std::runtime_error("an exchange between the cards timed out");
         if (clock) clock->collect(shape, n, kTag, n > kRows ? kChunkEvery : kDecodeEvery);
-        if (m.tp_check) cards_agree(n > kChunk ? 1 : 0, tail);
+        if (m.tp_check) cards_agree(n > kOneWave ? 1 : 0, tail);
     }
     // --diag-tp-check, both cards synced: they hold the same bits of the last forward's residual, and finite states.
     void cards_agree(int wave, int n) {
@@ -803,7 +803,7 @@ public:
 
     // A parked cache: an entry a layer and card, each card's one key and value head.
     size_t cells_bytes(int64_t p) const override { return (size_t) p * 2 * kCellBytes * cell_layers() * kCards; }
-    Result save_cells(std::vector<core::ConversationKv>& kv, int64_t p) override {
+    Result save_cells(std::vector<core::ConversationKv>& kv, int64_t p) override try {
         if (p < 0 || p > at) return {Status::Error, "invalid cache position"};
         kv.clear();
         kv.resize(cell_layers() * kCards);
@@ -815,7 +815,7 @@ public:
             for (auto* buffer : {&to.k, &to.v}) buffer->resize_for_overwrite((size_t) p * kCellBytes);
         }
         return copy_cells(kv, p, [](auto* host, uint8_t* cells, size_t n, cudaStream_t s) { return cudaMemcpyAsync(host, cells, n, cudaMemcpyDeviceToHost, s); });
-    }
+    } catch (const std::exception& e) { return {Status::Error, e.what()}; }
     Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t p) override {
         bool ok = p >= 0 && p <= m.ctx && kv.size() == cell_layers() * kCards;
         for (const auto& k : kv)

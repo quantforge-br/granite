@@ -1033,13 +1033,13 @@ public:
         return {};
     }
     size_t cells_bytes(int64_t p)const override{return (size_t)p*cell_stride+(size_t)p*kIdxRowBytes*g.sdsa_layers();}
-    Result save_cells(std::vector<core::ConversationKv>& kv,int64_t p) override {
+    Result save_cells(std::vector<core::ConversationKv>& kv,int64_t p) override try {
         if(p<0||p>at)return {Status::Error,"invalid cache position"};
         if(!CellImage{a.caches}.save(kv,p,[](auto* out,auto* in,size_t n){
             return cudaMemcpy(out,in,n,cudaMemcpyDefault)==cudaSuccess;
         }))return {Status::Error,"cache save failed"};
         return {};
-    }
+    }catch(const std::exception& e){return {Status::Error,e.what()};}
     Result restore_cells(const std::vector<core::ConversationKv>& kv,int64_t p) override try {
         if(p<0||p>m.ctx_||!CellImage{a.caches}.compatible(kv,p))return {Status::Error,"incompatible cache"};
         bool ok=true;
