@@ -98,7 +98,7 @@ and is the one the kernels read, and that a matrix names the columns that stand 
 
 ## Drafter
 
-The pack's [drafter](../models/muse_glimmer.md#drafting) has 4-bit projections trained over floating point rows, so
+The pack's [drafter](../models/muse_glimmer-drafting.md) has 4-bit projections trained over floating point rows, so
 their inputs are rounded to 16 bits and multiplied as four 4-bit planes. Its small BF16 projections run on the BF16
 tensor cores.
 

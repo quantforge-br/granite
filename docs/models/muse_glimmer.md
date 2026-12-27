@@ -25,12 +25,13 @@ read them:
 | output head | two shares, half of the vocabulary each |
 | token embedding | 4-bit codes row by row with their group scales and offsets, on both cards |
 | norms | F32 |
-| `dflash2.*` | the drafter ([drafting](#drafting)), with the converter's `--drafter` |
+| `dflash2.*` | the drafter ([drafting](muse_glimmer-drafting.md)), with the converter's `--drafter` |
 | `tokenizer/*` | the release's tokenizer and chat template |
 
-The converter's `--drafter DIR` is the assistant checkpoint's directory. Without it the pack is 13.4 GiB and the engine
-drafts from the prompt only ([drafting](#drafting)). The engine takes no `--drafter`: the drafter comes from the pack.
-The vision tower is not in the pack: `--mmproj` reads Meta's projector file ([images](#images)).
+The converter's `--drafter DIR` is the assistant checkpoint's directory. Without it the pack is 13.4 GiB and the
+engine drafts from the prompt only ([drafting](muse_glimmer-drafting.md)). The engine takes no `--drafter`: the
+drafter comes from the pack. The vision tower is not in the pack: `--mmproj` reads Meta's projector file
+([images](#images)).
 
 ## GSQ-RCO IQ3_S
 
@@ -101,7 +102,7 @@ card sends back its chunks' entries (212 KB): the entries a whole row gives, bit
 
 A prompt of 256 rows or more crosses the layers in two stages instead, a card each. The second card runs the first 26
 layers on a piece of the rows and sends the piece's residual to the first card, which runs the other 26 while the
-second card is on the next piece. A piece is 128 rows, 192 from a prompt of 640 on and 384 from 3,072 on. The first card
+second card is on the next piece. A piece is 128 rows, 256 from a prompt of 640 on and 384 from 1,536 on. The first card
 also runs the MLP of layer 25 for three rows in eight, so that both stages take the same time. A stage runs both cards'
 shares of a projection side by side, on two streams, and rounds and adds their parts as the link would have: a staged
 prompt leaves the bits tensor parallelism leaves over the same pieces. A stage writes both heads of its layers' keys
@@ -109,20 +110,27 @@ and values, and the cards trade the rows of the other card's head before and aft
 in tensor parallel. Rows read with no logits stop at the last layer's keys and values, which is all a later row reads of
 it.
 
-A chunk's products run sixteen tiles of rows a block, a warp each, over 64 tokens whose operands the block reads once,
-in squares of blocks that share what they read in the card's cache. A block asks for the next group's weights and
-operands while it runs the products of the group it is on.
+A long chunk's products run 256 rows by 128 tokens a block: what the block reads of a group stands in its shared memory,
+and each value read from there feeds as many tensor core products as the registers can hold sums for. A long prompt runs
+under the power limit, where a byte read less is worth more than a cycle. The MLP's first product ends with the SwiGLU,
+so its rows go to the card's memory once, half as many. A chunk of another shape takes blocks of 256 rows by 64 tokens.
 
 The attention deals its positions in tiles of 64 to 64 splits, a block a split for each eight rows, and a second
-kernel merges the splits' sums. A decode window launches only the splits its positions fall in: 33 or 34 for a
-sliding layer's 2,048 positions. A prompt's piece takes fewer splits, and over a global layer's 8,192 positions or more
-as many as leave the fewest processors idle. A block stages a tile's keys and values in shared memory as FP16 rows,
-which the tensor cores' operands are read from with `ldmatrix`; a global layer's next tile of cells arrives while a tile
-is computed.
+kernel merges the splits' sums. A decode window needs only the splits its positions fall in, 33 or 34 for a sliding
+layer's 2,048 positions: the other blocks end at once. A prompt's piece takes fewer splits, and over a global layer's
+8,192 positions or more as many as leave the fewest processors idle. A block stages a tile's keys and values in shared
+memory as FP16 rows, which the tensor cores' operands are read from with `ldmatrix`; a global layer's next tile of
+cells arrives while a tile is computed.
 
-Between the products a row is one block, which holds its values in registers from the first read to the rounding. A
-window's residual norm tells the other card that this card's part has crossed, reads its own arrays while it waits for
-the other's, and adds that part itself.
+Between the products a chunk's row is one block, which holds its values in registers from the first read to the
+rounding. A window has too few rows to fill a card that way, so each of its rows is dealt to four to eight blocks,
+which meet in the card's memory for the row's norm and its largest value. A window's residual norm tells the other
+card that this card's part has crossed, reads its own arrays while it waits for the other's, and adds that part
+itself.
+
+A window's layers are graphs, captured on each card the first time the window's number of rows is seen, once for a path
+and once for a tree, and cut at the layers the drafter reads. The kernels read the window's position from the card's
+memory, so a graph serves every window of its size.
 
 `--gpu A,B` names the cards. The first makes the draws and holds the drafter, so name the card that drives no
 display first. One card is refused.
@@ -130,8 +138,10 @@ display first. One card is refused.
 ## Memory
 
 A card's own shares take 7.2 GiB and the other card's shares of its stage's layers 3.0 GiB more, copied from that
-card when the pack is read. The drafter takes 1.2 GiB of the first card and 0.5 GiB of the second: its head is the
-model's, a half on each card, and the second card holds half of each layer's MLP.
+card when the pack is read. The drafter takes 1.2 GiB of the first card and 0.4 GiB of the second: its head is the
+model's, a half on each card, and the second card holds a part of each layer's MLP. The windows' graphs grow to about
+120 MiB a card as windows of new sizes come.
+
 `--max-context` defaults to 8,192 and goes up to the model's 1,048,576:
 
 | `--max-context` | MiB a card beside the weights |
@@ -166,38 +176,9 @@ The model fits the cards at its longest context without it, so it only frees VRA
 
 ## Drafting
 
-The pack's drafter is the release's assistant: five layers over a block of 16 rows, the model's last pick and 15 mask
-rows, which read keys and values made from the model's residual after layers 1, 13, 25, 37 and 49. The block's rows go
-through the model's own output head and a candidate selector that walks one token a row. The model verifies the drafts
-in its next window, so a draft changes the speed and never what the text is drawn from.
-
-- `--spec N` caps the window at N rows, `--spec 0` turns the drafter off. The default is the block, 16.
-- The engine picks each window's size from the drafts' stated chances and the measured cost of a window.
-- Where a prompt-lookup draft is likelier to pay, the window takes it instead.
-- A sampled request with `top_k` up to 64 and no `seed` has the selector draw each draft from its own distribution at
-  the request's temperature. The window keeps a draft with probability min(1, p / q), p the model's chance of it and
-  q the selector's, and draws from what is left of p otherwise: every token has the model's distribution, and more
-  drafts are kept than where the model's own draw must be the drafter's best guess.
-- That holds only where no draw goes untested because of its own value or of a draw after it. A window of drawn
-  drafts therefore grows a draft at a time, by the chances of the drafts before, and nothing else about the round is
-  chosen by the draws: a lookup draft and the tree below are weighed against what the drafter's best guesses promise.
-- A request with a `seed`, a greedy one or one with a wider list keeps the drafter's best guesses and the model's own
-  draws: the same seed gives the same reply whatever the windows were.
-- The selector also grows its candidates into a tree: the block's likeliest drafts, several of which may follow one
-  token. Where the tree's first drafts promise more tokens per ms than the path, they are the window's rows: each row
-  sits at its depth, reads its ancestors' keys and values and holds the bits of a window whose rows are its path. The
-  window keeps the path the model's picks follow and moves its keys and values to that path's positions. A tree's
-  rows draw as the model does, with or without a `seed`. `--draft-log` marks such a window with 2.
-- A restored checkpoint starts the drafter's context again: its first windows after a restore draft from less.
-
-The drafter's 4-bit projections were trained over floating point rows, so their inputs are rounded to 16 bits and
-multiplied as four 4-bit planes. A layer's query, key and value projections are one product: their rows are loaded one
-after the other, and the three small products each waited on its few warps' reads. A layer's MLP is two halves of its
-hidden rows, a card each: the second card reads the MLP's input from the first, rounds its own hidden rows by their
-own largest value and sends its part of the output, which the first card adds to its own. The pack holds the drafter
-whole; the halves are cut when it is read. Its small BF16 projections run on the BF16 tensor cores, their weights put
-in the
-product's order when the model is attached: a thread's four pairs of a step are one 16-byte load.
+The pack's DFlash 2 drafter proposes up to 15 tokens a window, as a path or a tree, and the model verifies them in its
+next window: a draft changes the speed and never what the text is drawn from. `--spec N` caps the window at N rows
+(default 16) and `--spec 0` turns the drafter off. How it works: [drafting](muse_glimmer-drafting.md).
 
 ## Chat, tools and thinking
 
@@ -225,9 +206,9 @@ decode rows in their last bits, so the text after such a cut can vary at tempera
 
 Granite can apply the residual edit published with
 [`OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored`](https://huggingface.co/OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored)
-without changing the INT4 pack. The edit is loaded at runtime and projected out of the attention and MLP updates before
-the post-residual norm. Its two rank-1 bases per layer remain separate from the quantized weights and are copied to both
-cards.
+without changing the INT4 pack. The edit is loaded at runtime and projected out of the attention and MLP updates
+before the post-residual norm. Its two rank-1 bases per layer remain separate from the quantized weights and are
+copied to both cards.
 
 ```sh
 bin/granite --serve \
@@ -246,45 +227,28 @@ A short comparison of strengths: [precision](../precision/muse_glimmer.md#residu
 ## Measured
 
 Two RTX 3090 at a power limit of 270 W each,
-`granite-bench --gpu 1,0 -p 1024,2048,8192,32768,131072,262144 -t conv,struct,prose --seed 7`:
+`granite-bench --gpu 1,0 -p 512,1024,2048,8192,32768,131072,262144 -t conv,struct,prose --seed 7`:
 
 | Test | tok/s | Tokens a window | Rows a window |
 | --- | ---: | ---: | ---: |
-| prompt of 1.1k tokens | 4,100 | | |
-| prompt of 2.0k tokens | 4,328 | | |
-| prompt of 7.4k tokens | 4,707 | | |
-| prompt of 29k tokens | 4,650 | | |
-| prompt of 116k tokens | 3,756 | | |
-| prompt of 232k tokens | 2,956 | | |
-| conversation | 234 | 3.9 | 13.8 |
-| structured output | 886 | 15.9 | 15.9 |
-| prose | 160 | 2.5 | 9.2 |
+| prompt of 0.6k tokens | 3,857 | | |
+| prompt of 1.1k tokens | 4,268 | | |
+| prompt of 2.0k tokens | 4,710 | | |
+| prompt of 7.4k tokens | 5,177 | | |
+| prompt of 29k tokens | 5,050 | | |
+| prompt of 116k tokens | 3,960 | | |
+| prompt of 232k tokens | 3,065 | | |
+| conversation | 259 | 3.9 | 14.0 |
+| structured output | 1,000 | 15.9 | 15.9 |
+| prose | 178 | 2.5 | 8.9 |
 
-When the tree of drafts landed, the three replies went from 164, 696 and 123 tok/s to 186, 704 and 128; the rest is the
-round's cost since then, with the same tokens. At temperature 1 and top-k 64 over three seeds the tree gave the
-conversation 175 tok/s against 158 and the prose 130 against 119.
-
-Without `--seed` the drafter draws its drafts ([drafting](#drafting)) and the text differs from run to run. Six runs
-each at temperature 1 and top-k 64: the conversation 204 tok/s (189 to 221) and the prose 154 (146 to 158).
-
-The pairs below were each measured on one earlier build. The tree against windows whose rows are always the drawn
-path, six runs each: the conversation 177 tok/s against 160 and the prose 129 against 119; 48 replies of up to 1,200
-tokens to each prompt in one `--serve` process: 163 against 156 and 123 against 118. Drawn paths against the
-drafter's best guesses on a path, before the tree: the conversation 169 against 142 (three runs each), the prose 118
-against 110 (twelve replies each); at temperature 0.6 and top-k 20, 167 against 154 and 115 against 115.
-
-With `--spec 0` and prompt-lookup drafts alone the same tests gave 96, 172 and 91 tok/s. A window of one row takes
-11.7 ms and one of 16 rows 14.1 to 14.6 ms; a block of drafts takes 3.3 ms.
-
-Where a window's time goes, one row: the MLP's two products 7.2 ms, the attention's two 2.8 ms, the norms and what they
-wait for the other card's parts 1.3 ms, the attention itself 0.8 ms and the head 0.5 ms. The products read 7.2 GiB of
-weights a window on each card. At 16 rows the products take 13% more and the attention itself 1.4 ms. A sum is 213 KB
-each way at 16 rows, which cross at 12 GB/s: the link's rate, whatever the width of the stores.
+A window of one row takes 10.5 ms and one of 16 rows 12.7 to 13.3 ms; a whole round, with its block of drafts, 14.3 to
+15.9 ms. Reading the weights alone takes 7 ms of any window: 7.2 GiB on each card.
 
 A prompt in tensor parallel spends 35 to 40% of its time on the link: each sum moves the chunk's rows both ways. A
-staged prompt spends none there, and both cards then draw their power limit from the first piece to the last: a stage of
-a 384-row piece takes about 83 ms, two thirds of it in the products and a quarter in the attention. Past 100k positions
-the global layers' attention over every earlier position takes a growing part.
+staged prompt spends none there, and both cards then draw their power limit from the first piece to the last: two
+thirds of a stage are in the products and a quarter in the attention. Past 100k positions the global layers' attention
+over every earlier position takes a growing part.
 
 Quality against the checkpoint in exact arithmetic: [precision](../precision/muse_glimmer.md#validation).
 
@@ -294,12 +258,12 @@ The same tests beside the INT4 pack, the mean of two runs or more:
 
 | Test | IQ3_S | INT4 |
 | --- | ---: | ---: |
-| prompt of 7.4k tokens | 3,183 | 4,707 |
-| prompt of 29k tokens | 3,198 | 4,650 |
-| prompt of 116k tokens | 2,710 | 3,756 |
-| conversation | 221 | 234 |
-| structured output | 800 | 886 |
-| prose | 152 | 160 |
+| prompt of 2.0k tokens | 2,801 | 4,710 |
+| prompt of 7.4k tokens | 3,158 | 5,177 |
+| prompt of 29k tokens | 3,158 | 5,050 |
+| conversation | 224 | 259 |
+| structured output | 832 | 1,000 |
+| prose | 154 | 178 |
 
 A block of these types takes more work to decode than 4-bit codes, and a prompt has no memory traffic to hide it
 behind: both cards run at their power limit. At `--max-context 1048576` the caches and buffers take 6,517 and
