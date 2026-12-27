@@ -11,6 +11,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -687,13 +688,24 @@ unsigned row_threads(int64_t T) { return T <= kRows ? kWide : kThreads; }
 // The same for a row of n values rounded item by item: of a window's threads only the last warp's may have no item.
 unsigned item_threads(int64_t T, int64_t n) { return T <= kRows ? std::min(kWide, (int) (n / kItem + 31) & ~31) : kThreads; }
 
-// Whether the card holds `blocks` blocks of a kernel at once, for one whose blocks wait for each other.
+// Whether the current card holds kMeetBlocks blocks of each kernel at once, for kernels whose blocks wait for each other:
+// a kernel and its threads in turn. `known` keeps each card's answer.
+constexpr int kCards = 64;
 template <class Kernel>
-bool together(Kernel kernel, int blocks, int threads) {
-    int device = 0, processors = 0, each = 0;
-    return cudaGetDevice(&device) == cudaSuccess &&
-           cudaDeviceGetAttribute(&processors, cudaDevAttrMultiProcessorCount, device) == cudaSuccess &&
-           cudaOccupancyMaxActiveBlocksPerMultiprocessor(&each, kernel, threads, 0) == cudaSuccess && processors * each >= blocks;
+bool together(int processors, Kernel kernel, int threads) {
+    int each = 0;
+    return cudaOccupancyMaxActiveBlocksPerMultiprocessor(&each, kernel, threads, 0) == cudaSuccess && processors * each >= kMeetBlocks;
+}
+template <class First, class Second>
+bool together(std::atomic<signed char> (&known)[kCards], First first, int first_threads, Second second, int second_threads) {
+    int device = 0, processors = 0;
+    if (cudaGetDevice(&device) != cudaSuccess || device >= kCards) return false;
+    if (known[device] == 0)
+        known[device] = cudaDeviceGetAttribute(&processors, cudaDevAttrMultiProcessorCount, device) == cudaSuccess &&
+                                together(processors, first, first_threads) && together(processors, second, second_threads)
+                            ? 1
+                            : -1;
+    return known[device] > 0;
 }
 
 void need(bool ok, const char* what) {
@@ -726,8 +738,8 @@ void residual_norm_quant(float* h, const float* upd, const float* post_gain, flo
             h, upd, post_gain, post_eps, gain, eps, T, act.frag, act.sum, act.scale, link, static_cast<uint4*>(meet));
     };
     static_assert(8 * 8 <= kMeetBlocks && kRows * 4 <= kMeetBlocks);
-    static const bool held = together(norm_quant_split_kernel<8>, kMeetBlocks, 128) && together(norm_quant_split_kernel<4>, kMeetBlocks, 224);
-    if (link.recv && meet && !edit && held) T <= 8 ? split(norm_quant_split_kernel<8>, 8, 128) : split(norm_quant_split_kernel<4>, 4, 224);
+    static std::atomic<signed char> known[kCards];
+    if (link.recv && meet && !edit && together(known, norm_quant_split_kernel<8>, 128, norm_quant_split_kernel<4>, 224)) T <= 8 ? split(norm_quant_split_kernel<8>, 8, 128) : split(norm_quant_split_kernel<4>, 4, 224);
     else if (link.recv) own(residual_norm_quant_own_kernel<true>);
     else if (E == kOwn * kThreads) own(residual_norm_quant_own_kernel<false>);
     else
@@ -755,11 +767,12 @@ void swiglu_wide(const float* gu, int64_t ld, int64_t T, int64_t n, const Act& a
 // The same of a window of T rows of n values, each dealt to as many blocks as the card holds at once. False: it does not.
 bool value_quant_split(bool swiglu, const float* att, const float* gu, int64_t ld, int64_t T, int64_t n, const Act& act, void* stream,
                        void* meet) {
-    static const bool held = together(value_quant_split_kernel<true>, kMeetBlocks, kWide) &&
-                             together(value_quant_split_kernel<false>, kMeetBlocks, kWide);
+    static std::atomic<signed char> known[kCards];
     const int groups = (int) (n / kWGroup), parts = std::min({kMeetBlocks / (int) act_tokens(T), 8, groups});
     const int threads = (groups + parts - 1) / parts * 32;
-    if (!meet || T > kRows || !held || threads > kWide) return false;
+    if (!meet || T > kRows || threads > kWide ||
+        !together(known, value_quant_split_kernel<true>, kWide, value_quant_split_kernel<false>, kWide))
+        return false;
     const auto run = [&](auto kernel) {
         kernel<<<(unsigned) (act_tokens(T) * parts), threads, 0, (cudaStream_t) stream>>>(att, gu, ld, T, (int) n, parts, act.frag, act.sum,
                                                                                           act.scale, static_cast<uint4*>(meet));
