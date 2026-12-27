@@ -499,7 +499,9 @@ void window_section() {
             }
             return error;
         };
-        constexpr double kBound = 0.75;   // half a step, and what the FP16 weights and the BF16 latents that are as good as ties add
+        // Half a step, and the latents that round to another BF16 value than the reference's: the kernel's sums of FP16 products of 1152 + code
+        // are FP32, so a sum near a tie can fall on its other side. For 512 rows that moves a value by up to a quarter of a step.
+        constexpr double kBound = 0.75;
         for (int t = 0; t < T; t += g_small ? 5 : 2)
             for (int h = 0; h < heads; h += heads > 2 ? 13 : 1) {
                 g_ties.other.clear();
