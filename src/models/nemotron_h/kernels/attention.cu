@@ -206,28 +206,62 @@ __global__ void __launch_bounds__(256, 2) attend_kernel(const float* __restrict_
     }
 }
 
-// Block (head, row), a thread a value: the row's splits as one softmax, in the splits' order; a split with nothing adds exact
-// zeros. Then the head's 128 values as four groups of int8.
+// Block (head, row), a thread a value: the row's splits as one softmax, in the splits' order. A split with nothing has sums nobody
+// wrote, and they are not read. Then the head's 128 values as four groups of int8.
+constexpr int kFew = 8;                          // splits whose partials a thread has registers for: all of them at once
+constexpr int kMostSplits = 512;
+static_assert(kSplits <= kMostSplits && kMostParts / (kRows + 1) <= kMostSplits && kDraftCells / kTile <= kMostSplits);
+
 __global__ void __launch_bounds__(kHeadDim) merge_kernel(const float* __restrict__ part, int splits, const Act8 out) {
+    __shared__ float weight[kMostSplits], sum[kMostSplits], most[kHeadDim / 32];
     const int tid = threadIdx.x, lane = tid & 31;
     const size_t head = (size_t) blockIdx.y * kHeadsShare + blockIdx.x;
     const float* const p = part + head * splits * kPart;
     float m = kNeg, l = 0.0f, a = 0.0f;
-#pragma unroll 1
-    for (int i = 0; i < splits; ++i) m = fmaxf(m, p[(size_t) i * kPart + kHeadDim]);
-#pragma unroll 1
-    for (int i = 0; i < splits; i += 8) {
-        float pm[8], pl[8], pa[8];
+    if (splits <= kFew) {
+        float pm[kFew], pl[kFew], pa[kFew];
 #pragma unroll
-        for (int e = 0; e < 8; ++e) {
-            const float* const pb = p + (size_t) (i + e < splits ? i + e : 0) * kPart;
-            pm[e] = i + e < splits ? pb[kHeadDim] : kNeg, pl[e] = pb[kHeadDim + 1], pa[e] = pb[tid];
+        for (int i = 0; i < kFew; ++i) {
+            const float* const pb = p + (size_t) (i < splits ? i : 0) * kPart;
+            pm[i] = i < splits ? pb[kHeadDim] : kNeg, pl[i] = pb[kHeadDim + 1], pa[i] = pb[tid];
         }
 #pragma unroll
-        for (int e = 0; e < 8; ++e) {
-            if (pm[e] == kNeg) continue;   // the split's sums were not written
-            const float w = exp2f(pm[e] - m);
-            l = __fmaf_rn(pl[e], w, l), a = __fmaf_rn(pa[e], w, a);
+        for (int i = 0; i < kFew; ++i) m = fmaxf(m, pm[i]);
+#pragma unroll
+        for (int i = 0; i < kFew; ++i) {
+            if (pm[i] == kNeg) continue;
+            const float w = exp2f(pm[i] - m);
+            l = __fmaf_rn(pl[i], w, l), a = __fmaf_rn(pa[i], w, a);
+        }
+    } else {
+        // a thread a split: its largest score, then its weight; below zero: the split has nothing
+#pragma unroll 1
+        for (int i = tid; i < splits; i += kHeadDim) {
+            const float* const pb = p + (size_t) i * kPart + kHeadDim;
+            weight[i] = pb[0], sum[i] = pb[1];
+            m = fmaxf(m, pb[0]);
+        }
+#pragma unroll
+        for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+        if (lane == 0) most[tid >> 5] = m;
+        __syncthreads();
+#pragma unroll
+        for (int w = 0; w < kHeadDim / 32; ++w) m = fmaxf(m, most[w]);
+#pragma unroll 1
+        for (int i = tid; i < splits; i += kHeadDim) weight[i] = weight[i] == kNeg ? -1.0f : exp2f(weight[i] - m);
+        __syncthreads();
+        constexpr int kReads = 16;
+#pragma unroll 1
+        for (int i = 0; i < splits; i += kReads) {
+            float w[kReads], pa[kReads];
+#pragma unroll
+            for (int e = 0; e < kReads; ++e) {
+                w[e] = i + e < splits ? weight[i + e] : -1.0f;
+                if (!(w[e] < 0.0f)) pa[e] = p[(size_t) (i + e) * kPart + tid];
+            }
+#pragma unroll
+            for (int e = 0; e < kReads; ++e)
+                if (!(w[e] < 0.0f)) l = __fmaf_rn(sum[i + e], w[e], l), a = __fmaf_rn(pa[e], w[e], a);
         }
     }
     const float v = __fdividef(a, l);
