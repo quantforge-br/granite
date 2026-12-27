@@ -223,7 +223,7 @@ void experts(Units down_type) {
     Acts x(N, kEmbd);
     x.random(5, true);
     const size_t row_values = (size_t) kSlots * kEmbd;
-    for (const int T : {N, 16, 1, 3}) {   // a prompt, then windows of its rows from `first` on
+    for (const int T : {N, 33, 16, 1, 3}) {   // a prompt, then a shorter one and windows of its rows from `first` on
         const int first = T == N ? 0 : 5;
         const int32_t* const id = dev(std::vector<int32_t>(ids.begin() + first * kUsed, ids.begin() + (first + T) * kUsed));
         const float* const wt = dev(std::vector<float>(weights.begin() + first * kUsed, weights.begin() + (first + T) * kUsed));
