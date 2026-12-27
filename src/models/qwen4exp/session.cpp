@@ -835,6 +835,7 @@ private:
         rotary_ = {};
         prev_[0] = prev_[1] = TOKEN_NULL;
         rows_ = 0;
+        head_rows_ = 0;
         pos0_ = 0;
         return {};
     }
