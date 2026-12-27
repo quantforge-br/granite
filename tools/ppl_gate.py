@@ -30,6 +30,8 @@ def read_base(path: str):
         if f.read(8) != b"_logits_":
             sys.exit(f"{path}: not a llama.cpp KL-divergence base")
         n_ctx, n_vocab, n_chunk = struct.unpack("<Iii", f.read(12))
+        if n_chunk < 1:
+            sys.exit(f"{path}: the base holds no chunk")
         toks = struct.unpack(f"<{n_ctx * n_chunk}i", f.read(4 * n_ctx * n_chunk))
     return n_ctx, n_vocab, n_chunk, [toks[k * n_ctx:(k + 1) * n_ctx] for k in range(n_chunk)]
 
