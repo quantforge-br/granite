@@ -115,7 +115,7 @@ bool Tokenizer::load(std::string_view vocab_json, std::string_view merges_txt, s
     }
     if (max_id < 0) { err = "vocab.json: empty"; return false; }
     raw_.assign((size_t) max_id + 1, std::string());
-    std::vector<uint8_t> have((size_t) max_id + 1, 0);   // 1: an entry outside the byte alphabet, 2: a pure one
+    std::vector<uint8_t> have((size_t) max_id + 1, 0);   // 1: an entry outside the byte alphabet or an added token, 2: a pure one
     std::unordered_map<std::string_view, int32_t> by_bytes;   // raw bytes -> id, load only
     by_bytes.reserve(entries.size() * 2);
     std::vector<Literal> literals_all;
@@ -123,14 +123,15 @@ bool Tokenizer::load(std::string_view vocab_json, std::string_view merges_txt, s
     for (auto& [key, id] : entries) {
         const bool pure = unspell(key, bytes);
         const int ty = (size_t) id < types.size() ? types[(size_t) id] : -1;
-        if (ty == 3 || ty == 4) {
+        const bool added = ty == 3 || ty == 4;
+        if (added) {
             bytes = key;   // an added token keeps its literal text
             literals_all.push_back({key, (int32_t) id, ty == 3});
         }
         raw_[(size_t) id] = bytes;
-        have[(size_t) id] = pure ? 2 : 1;
+        have[(size_t) id] = pure && !added ? 2 : 1;
     }
-    // a pure token wins a bytes collision with an impure one
+    // a pure token wins a bytes collision with any other
     for (size_t id = 0; id < raw_.size(); ++id) {
         if (!have[id]) continue;
         auto [it, fresh] = by_bytes.try_emplace(std::string_view(raw_[id]), (int32_t) id);
@@ -143,10 +144,8 @@ bool Tokenizer::load(std::string_view vocab_json, std::string_view merges_txt, s
     }
     // ignore_merges: the entries a piece can be (a literal is split off before the pieces)
     if (ignore_merges_)
-        for (const auto& [bytes_of, id] : by_bytes) {
-            const int ty = (size_t) id < types.size() ? types[(size_t) id] : -1;
-            if (have[(size_t) id] == 2 && ty != 3 && ty != 4) whole_.emplace(bytes_of, id);
-        }
+        for (const auto& [bytes_of, id] : by_bytes)
+            if (have[(size_t) id] == 2) whole_.emplace(bytes_of, id);
 
     // merges.txt -> open-addressed table; a repeated pair keeps its last rank
     size_t n_merges = 0;

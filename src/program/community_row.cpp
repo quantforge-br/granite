@@ -80,7 +80,12 @@ std::string cpu_label(const std::string& raw_name, int physical_cores) {
     return out;
 }
 
-std::string pack_quant_label(const std::string& name) {
+std::string pack_quant_label(const std::string& name, const std::string& experts) {
+    if (!experts.empty()) {
+        std::string q = experts;
+        std::replace(q.begin(), q.end(), ' ', '-');
+        return q;
+    }
     size_t b = 0, e = name.size();
     while (b < e && std::isspace((unsigned char) name[b])) ++b;
     while (e > b && std::isspace((unsigned char) name[e - 1])) --e;
@@ -218,7 +223,7 @@ bool json_unquote(const std::string& lit, std::string& out) {
                     v = 0x10000 + ((v - 0xD800) << 10) + (lo - 0xDC00);
                     i += 6;
                 }
-                append_utf8(out, v);
+                append_utf8(out, v >= 0xD800 && v < 0xE000 ? 0xFFFD : v);   // a lone surrogate is no character
                 break;
             }
             default: return false;

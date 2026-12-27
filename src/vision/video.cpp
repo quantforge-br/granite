@@ -44,8 +44,8 @@ Size fit_video(int frames, int w, int h, const VideoOptions& o) {
     double hh = h, ww = w;
     if (h < f || w < f) {   // a frame under one merged token is scaled up first, aspect kept
         const double scale = std::max((double) f / h, (double) f / w);
-        hh = (double) (int) (h * scale);
-        ww = (double) (int) (w * scale);
+        hh = std::trunc(h * scale);
+        ww = std::trunc(w * scale);
     }
     if (std::max(hh, ww) / std::min(hh, ww) > 200) return {0, 0};
     const int64_t max_px = (int64_t) o.max_tokens * 2048, min_px = o.min_volume;

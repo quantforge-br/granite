@@ -113,7 +113,9 @@ public:
             const granite::core::Json* kv = model_file.meta().get("gguf_kv");
             quant = granite::program::gguf_quant_label(model_file.path(), text(kv != nullptr ? kv->get("general.basename") : nullptr));
         } else {
-            quant = granite::program::pack_quant_label(text(model_file.meta().get("name")));
+            const granite::core::Json* experts = model_file.meta().get("routed_experts");
+            quant = granite::program::pack_quant_label(text(model_file.meta().get("name")),
+                                                       text(experts != nullptr ? experts->get("main") : nullptr));
             if (quant == "unknown" && !o.community_quant.empty()) quant = o.community_quant;   // the model names it when the pack's name does not
         }
         return "quant=" + quant + " gpus=" + ids + " ";

@@ -18,8 +18,8 @@ cache in page-locked RAM instead ([sparse KV offload](../models/qwen4exp.md#spar
 
 ## NemoChonk Nano 95B A7B
 
-Like the first, with the Mistral 5 pack, `"kv": "fp8"`, `"expert-mode": "tp"` (every expert split across both cards) and
-`"vision": "dynamic"` (the encoder runs in the engine). The pack carries no drafter: `"drafter": "drafter.granite"` adds the
+Like the first, with the Mistral 5 pack, `"kv": "fp8"` and `"vision": "dynamic"` (the encoder runs in the engine). Every
+expert is split across both cards. The pack carries no drafter: `"drafter": "drafter.granite"` adds the
 converted DFlash 2 file ([drafting](../models/mistral5.md#drafting)). `"kv": "basinkv"` keeps most of the attention cache in
 page-locked RAM, for contexts the cards have no room for ([KV in RAM](../models/mistral5.md#kv-in-ram)). Two cards and one slot
 only.

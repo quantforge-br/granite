@@ -464,7 +464,9 @@ size_t chunk_shared(int type) {
 
 }  // namespace
 
-size_t iq_bytes(int type, int64_t rows, int64_t K) { return (size_t) rows * (size_t) (K / kWGroup) * (size_t) iq::block_bytes(type); }
+size_t iq_bytes(int type, int64_t rows, int64_t K) {
+    return chunk_shared(type) ? (size_t) rows * (size_t) (K / kWGroup) * (size_t) iq::block_bytes(type) : 0;
+}
 
 void iq_rows(const Iq* w, int parts, const IqAct& a, int64_t T, float* y, int64_t ld, void* stream, float mult, float cap) {
     if (T <= 0) return;

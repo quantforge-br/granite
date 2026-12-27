@@ -12,6 +12,7 @@
 #include <charconv>
 #include <cstdlib>
 #include <sstream>
+#include <type_traits>
 
 namespace granite::program::cli {
 namespace {
@@ -44,6 +45,7 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
             if (i + 1 >= argc) { granite::log::error("granite", "%s needs a value", what); std::exit(2); }
             return argv[++i];
         };
+        auto number = [&](auto& to) { to = model::flag_integer<std::remove_reference_t<decltype(to)>>(a.c_str(), next(a.c_str())); };
         bool parsed = true;
         if (a == "--help" || a == "-h") { usage(); return 0; }
         else if (a == "--model") o.model = next("--model");
@@ -58,8 +60,8 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
             if (const auto code = load_tokens_file(next("--tokens-file"), o.tokens)) return *code;
             have_tokens = true;
         }
-        else if (a == "--max-new") o.max_new = std::atoll(next("--max-new"));
-        else if (a == "--max-context") { o.max_context = std::atoll(next("--max-context")); }
+        else if (a == "--max-new") number(o.max_new);
+        else if (a == "--max-context") { number(o.max_context); }
         else if (a == "--diag-dump") o.diag_dump = next("--diag-dump");
         else if (a == "--diag-serial-prompt") o.diag_serial_prompt = true;
         else if (a == "--diag-logits") o.diag_logits = next("--diag-logits");
@@ -67,9 +69,9 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         else if (a == "--diag-tp-check") o.diag_tp_check = true;
         else if (a == "--profile") granite::core::diagnostics().profile = true;
         else if (a == "--image") o.images.push_back(next("--image"));
-        else if (a == "--image-at") o.image_at.push_back(std::atoll(next("--image-at")));
-        else if (a == "--image-pad-id") { o.image_pad_id = std::atoll(next("--image-pad-id")); o.image_pad_given = true; }
-        else if (a == "--pool-workers") { o.pool_workers = std::atoi(next("--pool-workers")); o.pool_workers_given = true; }
+        else if (a == "--image-at") number(o.image_at.emplace_back());
+        else if (a == "--image-pad-id") { number(o.image_pad_id); o.image_pad_given = true; }
+        else if (a == "--pool-workers") { number(o.pool_workers); o.pool_workers_given = true; }
         else if (a == "--pool-affinity") {
             const std::string v = next("--pool-affinity");
             o.pool_affinity_given = true;
@@ -86,15 +88,15 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         if (!parsed) {
         if (a == "--expert-cache") {
             const std::string v = next("--expert-cache");
-            o.expert_cache = (v == "auto") ? -1 : std::atoi(v.c_str());
+            o.expert_cache = (v == "auto") ? -1 : model::flag_integer<int>("--expert-cache", v);
         }
         else if (a == "--gpu") o.gpu = next("--gpu");
         else if (a == "--gpu-plan") o.gpu_plan = true;
         else if (a == "--ppl-base") o.ppl_base = next("--ppl-base");
         else if (a == "--ppl-out") o.ppl_out = next("--ppl-out");
-        else if (a == "--vram-reserve-mib") { o.vram_reserve_mib = std::atoi(next("--vram-reserve-mib")); o.vram_reserve_given = true; }
-        else if (a == "--batch") o.batch = std::atoi(next("--batch"));
-        else if (a == "--slots") o.batch = std::atoi(next("--slots"));   // the same as --batch
+        else if (a == "--vram-reserve-mib") { number(o.vram_reserve_mib); o.vram_reserve_given = true; }
+        else if (a == "--batch") number(o.batch);
+        else if (a == "--slots") number(o.batch);   // the same as --batch
         else if (a == "--grammar") {
             const std::string v = next("--grammar");
             if (v != "on" && v != "off") { granite::log::error("granite", "--grammar: on or off"); return 2; }
@@ -105,7 +107,7 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
         else if (a == "--vision") { o.vision = true; o.vision_in_engine = true; }
         else if (a == "--vision-external") o.vision = true;
         else if (a == "--mmproj") o.mmproj = next("--mmproj");
-        else if (a == "--prompt-cache") o.prompt_cache = std::max(0, std::atoi(next("--prompt-cache")));
+        else if (a == "--prompt-cache") { number(o.prompt_cache); o.prompt_cache = std::max(0, o.prompt_cache); }
         else if (a == "--conversation-cache-dir") o.conversation_cache_dir = next("--conversation-cache-dir");
         else if (a == "--conversation-cache-mib" || a == "--conversation-cache-slots" ||
                  a == "--conversation-cache-min-free-mib" || a == "--conversation-cache-disk-mib" ||
@@ -126,9 +128,9 @@ std::optional<int> parse_options(int argc, char** argv, CommonOptions& o, const 
             else if (a == "--ram-reserve-mib") o.ram_reserve_mib = number;
             else o.conversation_cache_slots = (int) number;
         }
-        else if (a == "--prompt-cache-root") o.prompt_cache_root = std::max(0LL, std::atoll(next("--prompt-cache-root")));
-        else if (a == "--turn-token") { o.turn_token = std::atoll(next("--turn-token")); o.turn_token_given = true; }
-        else if (a == "--tail-role-token") o.tail_role_token = std::atoll(next("--tail-role-token"));
+        else if (a == "--prompt-cache-root") { number(o.prompt_cache_root); o.prompt_cache_root = std::max<int64_t>(0, o.prompt_cache_root); }
+        else if (a == "--turn-token") { number(o.turn_token); o.turn_token_given = true; }
+        else if (a == "--tail-role-token") number(o.tail_role_token);
         else if (a == "--eos-ids") {
             std::string e;
             if (!parse_i64_list(next("--eos-ids"), o.eos_ids, e)) { granite::log::error("granite", "--eos-ids: %s", e.c_str()); return 2; }

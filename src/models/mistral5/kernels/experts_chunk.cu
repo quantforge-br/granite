@@ -1,5 +1,5 @@
 // src/models/mistral5/kernels/experts_chunk.cu - a prompt chunk's routed experts (expert_rows of
-// granite/models/mistral5/kernels.hpp past a window's entries). experts.cuh has the arithmetic.
+// granite/models/mistral5/kernels.hpp past the entries of a short prompt). experts.cuh has the arithmetic.
 //
 // A warp takes sixteen rows of a matrix and goes along their pieces: it decodes one into its registers and multiplies it by
 // up to 8 NT entries' activations, whose sums stay in registers from piece to piece. So a piece is read and decoded once for

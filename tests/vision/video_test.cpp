@@ -60,6 +60,7 @@ void rules() {
                                               std::to_string(s.w) + "x" + std::to_string(s.h) + ")");
     }
     check(fit_video(4, 4000, 10, o).w == 0, "an aspect ratio past 200 is refused");
+    check(fit_video(4, 1 << 30, 1, o).w == 0, "  and one whose scaled side 32 bits do not hold");
     // the patch row: channel, frame of the pair, row, column; a lone last frame pairs with itself
     const Size c{32, 32};
     std::vector<uint8_t> fr((size_t) 3 * 32 * 32 * 3);

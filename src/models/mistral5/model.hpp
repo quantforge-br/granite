@@ -15,11 +15,17 @@ constexpr int kChunk = 2048;   ///< rows of a prompt chunk: its experts' weights
 /// its scores take the same room at any context.
 constexpr int64_t kScoreKeys = 65536;
 /// An MXFP8 (type 46) or MXFP6 (kMxfp6Type) matrix [rows][K] on a card: the card's rows of a matrix split by rows,
-/// its columns of one split by columns.
+/// its columns of one split by columns. An array of two holds a matrix's halves for the cards, both on each card: a window's
+/// rows run the card's own, a prompt's all on the card that has the rows.
 struct Mx {
     const uint8_t* w = nullptr;
     int64_t rows = 0, K = 0;
     bool six = false;
+};
+/// A BF16 matrix [rows][K] of the pack, or several one below another, as int8 on the card (w8_order).
+struct Int8 {
+    const uint8_t* w = nullptr;
+    int64_t rows = 0, K = 0;
 };
 /// A BF16 matrix [rows][K] on the card.
 struct Bf16 {
@@ -38,14 +44,14 @@ struct SdsaWeights {
 };
 struct GdpWeights {
     Mx in, out;
-    Bf16 ab;       ///< the decay inputs (heads) and the steps' betas (heads x n)
+    Bf16 ab[2];    ///< by card: its heads' decay inputs, then their steps' betas (heads x n)
     const float *conv = nullptr, *a_log = nullptr, *dt_bias = nullptr, *norm = nullptr;
 };
 struct MoeWeights {
     int layer = -1;   ///< the experts' layer (the tier's index)
     const float *read = nullptr, *norm = nullptr, *bias = nullptr, *lat_norm = nullptr;
-    Bf16 router, lat_down, lat_up;
-    Mx sh_up, sh_down;
+    Int8 route, lat_up;   ///< route: the router's rows, then those of the projection into the latent
+    Mx sh_up[2], sh_down[2];
 };
 struct BlockWeights {
     Block b;
@@ -54,7 +60,7 @@ struct BlockWeights {
     Ports attn, ffn;
     GdpWeights gdp;
     SdsaWeights sdsa;
-    Mx up, down;     ///< a dense MLP block's
+    Mx up[2], down[2];   ///< a dense MLP block's
     MoeWeights moe;   ///< layer -1: none
 };
 /// Rows of activations for the products of a matrix: int8 for MXFP6, else BF16. Both halves may be the same memory.
@@ -92,23 +98,26 @@ struct DraftGeometry {
     std::vector<int> windows;       ///< a layer's positions back from a row
     std::vector<int> rope;          ///< whether a layer rotates its heads
 };
-/// A drafter layer: the attention half and the kernel projections on the first card, a half of the MLP's hidden rows
-/// on each.
+/// A card's half of a drafter layer: half the heads, half the MLP's hidden values, and half the values of a row that the
+/// projections back and the kernel projections make.
 struct DraftLayer {
     Mx qkv, kv, out;                ///< kv: qkv's key and value rows, what the context runs
-    Mx gate_up[2], down[2];         ///< by card: its gate rows then its up rows; its columns of down
-    Bf16 attn_conv, ffn_conv;       ///< a half's kernel projection: [2 sides][taps][groups] a row
+    Mx gate_up, down;               ///< gate_up: the gate rows, then the up rows
+    Bf16 attn_conv, ffn_conv;       ///< the kernels of the attention's convolutions, of the MLP's: [2 sides][taps][groups] a row
     const float *attn_norm = nullptr, *ffn_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr;
     const float *attn_base = nullptr, *ffn_base = nullptr;   ///< [2 sides][taps][n_embd]
 };
 struct DraftWeights {
+    struct Side {
+        Mx fc;                      ///< whole, [n_embd][slots * n_embd]
+        const float *hidden_norm = nullptr, *norm = nullptr;
+        std::vector<DraftLayer> layers;
+        void* signs = nullptr;      ///< draft_signs of the card's half of the head; null for one that draft_screen does not take
+    };
     DraftGeometry geo;
-    Mx fc;                          ///< [n_embd][slots * n_embd]
-    const float *hidden_norm = nullptr, *norm = nullptr;
+    Side sides[2];                  ///< by card
     Bf16 selector;                  ///< the second card's, like its tables
     const uint16_t *pred = nullptr, *succ = nullptr;   ///< the selector's tables, BF16 [n_vocab][rank]
-    std::vector<DraftLayer> layers;
-    void* signs[2] = {};            ///< draft_signs of each card's half of the head; null for one that draft_screen does not take
 };
 class Mistral5Model final : public model::LoadedModel {
 public:
@@ -125,28 +134,37 @@ public:
         int layer, n;
         uint8_t* first;
     };
-    /// A card of the pair and its share of the model. Both cards read the residual streams, route and index whole; each
-    /// holds half the DeltaProduct heads, half the attention's query heads (with the one key and value head), half the
-    /// rows of every up projection and of the head, and half the columns of every projection back to the streams.
+    /// BF16 rows of the pack that attach() rounds to int8 at `w`.
+    struct Rounded {
+        const TensorRef* from;
+        uint8_t* w;
+        int64_t rows, K;
+    };
+    /// A card of the pair and its share of the model. Both hold what reads the residual streams, routes, indexes and the
+    /// MLPs whole; each has half the DeltaProduct heads, half the attention's query heads (with the one key and value head),
+    /// half the rows of the head and of every expert's up projection, and half the columns of the mixers' and the experts'
+    /// projections back.
     struct Card {
         int id = -1, index = 0;
         cudaStream_t stream = nullptr;
         cudaEvent_t ready = nullptr;
         cudaStream_t routed = nullptr;      ///< the routed experts, beside `stream`
-        cudaStream_t link = nullptr;        ///< a chunk's parts on their way to the other card
-        cudaEvent_t route_input = nullptr;  ///< what either of them starts from is there
-        cudaEvent_t route_read = nullptr;   ///< the routed stream is done with the rows it reads
-        cudaEvent_t route_output[2] = {};   ///< a wave's routed sums are there
-        cudaEvent_t arrived[2] = {};        ///< a wave's part is on the other card
-        cudaEvent_t taken[2] = {};          ///< the other card's part of a wave has been read
+        cudaStream_t link = nullptr;        ///< a prompt's rows on their way to the other card
+        cudaEvent_t ahead = nullptr;        ///< what another of its streams starts from is there
+        cudaEvent_t routed_sums = nullptr;  ///< the routed experts' sums are there, a prompt's also on the other card
+        // a prompt's rows from this card, on the other one
+        cudaEvent_t inputs = nullptr;       ///< the mixer's input of its wave
+        cudaEvent_t sides = nullptr;        ///< what else the mixer takes of its wave
+        cudaEvent_t routes = nullptr;       ///< its wave's experts and latents
+        cudaEvent_t part = nullptr;         ///< its part of the mixer's update of the other card's wave
         std::vector<void*> allocations;
         std::vector<Mx> six;     ///< its MXFP6 matrices, which attach() puts in the kernels' order
+        std::vector<Rounded> rounded;
         float* edit = nullptr;
         unsigned long long* table = nullptr;
         uint64_t bytes = 0;
         std::vector<ExpertRange> experts;
         std::vector<BlockWeights> blocks;
-        const uint16_t* embd = nullptr;
         Mx head;                 ///< the card's half of the vocabulary's rows
         float *readout = nullptr, *output_norm = nullptr;
         void* alloc(size_t n);
@@ -155,6 +173,7 @@ public:
     /// Parts of a tensor's leading dimension (first, count), in order.
     using Parts = std::vector<std::pair<int64_t, int64_t>>;
     Card cards[2];
+    TokenTable embd;          ///< half the vocabulary's rows on each card, or whole in host memory
     bool tp_;
     EditOptions edit_options_;
     Edit edit_;
@@ -172,16 +191,16 @@ public:
              std::string& err, const Parts& parts = {});
     bool mx(Card& c, const TensorRef* t, const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file,
              Mx& m, std::string& err, const Parts& parts = {});
-    bool mx_cols(Card& c, const std::string& name, int64_t rows, int64_t K, Mx& m, std::string& err);
-    /// `t` of the file at `path`.
-    bool mx_cols(Card& c, const TensorRef* t, const std::string& path, const std::string& name, int64_t rows, int64_t K,
-                 Mx& m, std::string& err);
+    /// Card `of`'s half of the columns, on card c.
+    bool mx_cols(Card& c, int of, const std::string& name, int64_t rows, int64_t K, Mx& m, std::string& err);
     bool bf16(Card& c, const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Bf16& m,
               std::string& err, const Parts& parts = {});
     bool bf16(Card& c, const TensorRef* t, const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file,
               Bf16& m, std::string& err, const Parts& parts = {});
     bool ports(Card& c, const std::string& b, const char* port, core::LoadPlan& reads, int file, Ports& p, std::string& err);
     bool sdsa(Card& c, const std::string& b, core::LoadPlan& reads, int file, SdsaWeights& w, std::string& err);
+    bool mlp(Card& c, const std::string& up, const std::string& down, int64_t n_ff, core::LoadPlan& reads, int file, Mx (&ups)[2],
+             Mx (&downs)[2], std::string& err);
     bool moe(Card& c, const std::string& b, int layer, core::LoadPlan& reads, int file, MoeWeights& w, std::string& err);
     bool trunk(Card& c, core::LoadPlan& reads, int file, std::string& err);
 

@@ -61,12 +61,14 @@ struct Scan {
                     uint32_t v = 0;
                     if (!hex4(v)) return false;
                     if (v >= 0xD800 && v < 0xDC00 && i + 1 < s.size() && s[i] == '\\' && s[i + 1] == 'u') {
+                        const size_t next = i;
                         i += 2;
                         uint32_t lo = 0;
                         if (!hex4(lo)) return false;
-                        v = 0x10000 + ((v - 0xD800) << 10) + (lo - 0xDC00);
+                        if (lo >= 0xDC00 && lo < 0xE000) v = 0x10000 + ((v - 0xD800) << 10) + (lo - 0xDC00);
+                        else i = next;
                     }
-                    put_utf8(out, v);
+                    put_utf8(out, v >= 0xD800 && v < 0xE000 ? 0xFFFD : v);   // a lone surrogate is no character
                     break;
                 }
                 default: out += e; break;   // " \ /

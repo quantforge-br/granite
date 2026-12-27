@@ -32,6 +32,10 @@ int main() {
     EXPECT(context_no_room_line(4000, 4000),
            "ERR context_no_room prompt=4000 context=4000: prompt (4000 tokens) leaves no room to answer in the context (4000)\n");
 
+    // a message that quotes a request's schema stays one line
+    EXPECT(error_line("grammar: conversion failed:\nUnresolved $ref a\r\nDONE 1"),
+           "ERR grammar: conversion failed: Unresolved $ref a  DONE 1\n");
+
     if (g_fail == 0) std::printf("protocol lines OK\n");
     return g_fail == 0 ? 0 : 1;
 }

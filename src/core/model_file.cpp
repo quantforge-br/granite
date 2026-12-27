@@ -606,7 +606,7 @@ bool ModelFile::register_gguf_view(std::string& err) const {
             }
         }
         const Json* nb = t.get("bytes");
-        const uint64_t bytes = nb != nullptr ? nb->u64() : tensor_payload_bytes(ti);
+        const uint64_t bytes = std::max(nb != nullptr ? nb->u64() : 0, tensor_payload_bytes(ti));   // 0: a type of no known size
         if (off->u64() > sec->bytes || bytes > sec->bytes - off->u64()) {
             err = path_ + ": tensor " + name + " runs past the end of its section";
             return false;

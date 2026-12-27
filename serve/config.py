@@ -292,7 +292,10 @@ def parse_settings(ap: argparse.ArgumentParser, cli: list[str], server_argv=(), 
             if at is None:
                 a.split_default = True
             else:
-                ctx = int(src[at + 1])
+                try:
+                    ctx = int(src[at + 1])
+                except ValueError:
+                    raise ValueError(f"--max-context: expected a whole number, not {src[at + 1]!r}") from None
                 src[at + 1] = str(slot_share(ctx, a.parallel))
                 a.shared_context = ctx                     # the total, for the startup line
     return a, file_argv + cli, file_words, cli_words
@@ -447,11 +450,6 @@ def sampling_defaults_from_config(cfg: dict) -> dict:
             if not ok(value):
                 raise SystemExit(f"[server] error: sampling.{key}={value!r}: expected {expected}")
             out[key] = convert(value)
-        elif key == "experimental_speed_projection":
-            if not isinstance(value, bool):
-                raise SystemExit(f"[server] error: sampling.{key}={value!r}: expected true or "
-                                 "false (the default for requests that leave it out, when the engine has the vector)")
-            out[key] = value
         else:
             print(f"[server] warning: sampling.{key} is not a known key, ignored", flush=True)
     return out
@@ -512,6 +510,13 @@ def parallel_count(text: str) -> int:
     if not 1 <= n <= PARALLEL_MAX:
         raise argparse.ArgumentTypeError(f"expected 1..{PARALLEL_MAX}, not {n}")
     return n
+
+
+def tcp_port(text: str) -> int:
+    """argparse type: a TCP port, 0 (any free one) to 65535."""
+    if not text.isdecimal() or int(text) > 65535:
+        raise argparse.ArgumentTypeError(f"expected a port from 0 to 65535, not {text!r}")
+    return int(text)
 
 
 def budget_count(text: str) -> int:
@@ -593,7 +598,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--script", action="append",
                     help="the mock engine's answer (default: a short greeting); given more than once, requests get "
                          "them in turn and the last one repeats")
-    ap.add_argument("--port", type=int, default=8080, help="the TCP port to listen on (default 8080)")
+    ap.add_argument("--port", type=tcp_port, default=8080, help="the TCP port to listen on (default 8080)")
     ap.add_argument("--gpu", help="the GPUs to use, as nvidia-smi numbers them: exactly these, the first is the main "
                                   "card and the engine gives the rest their roles (\"0,1\"); auto = every sm_86 "
                                   "card, the fastest as main (default: GPU 0 alone)")

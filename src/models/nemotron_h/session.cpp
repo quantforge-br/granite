@@ -21,6 +21,7 @@
 #include "granite/kernels/sampler.hpp"
 #include "granite/log.hpp"
 #include "granite/model/batch_window.hpp"
+#include "granite/program/expert_spill.hpp"
 #include "models/nemotron_h/dflash2.hpp"
 
 #include <algorithm>
@@ -497,7 +498,7 @@ class Session final : public model::ModelSession {
         each([&](Lane& l) { check(cudaStreamSynchronize(l.st)); });
         if (words.aborted()) throw std::runtime_error("an exchange between the cards timed out");
         if (clock) clock->collect(shape, n, kTag, n > kRows ? kChunkEvery : kDecodeEvery);
-        if (m.tp_check) cards_agree(n > kChunk ? 1 : 0, tail);
+        if (m.tp_check) cards_agree(n > kOneWave ? 1 : 0, tail);
     }
     // --diag-tp-check, both cards synced: they hold the same bits of the last forward's residual, and finite states.
     void cards_agree(int wave, int n) {
@@ -722,7 +723,10 @@ public:
             const int picked_rows = r.row_tokens ? n - skip : last && (r.next_token || r.logits) ? 1 : 0;
             bk::SamplerParams by;
             forward(r.tokens + i, n, picked_rows, !drops, picked_rows && lists_ok(r, by) ? &by : nullptr);
-            if (!heads) continue;
+            if (!heads) {
+                if (draft) feed(n);   // rows nothing is picked from are its context too
+                continue;
+            }
             skipped = n - heads;
             sampling = params(r);
             sampling.counter += i + skipped;
@@ -839,7 +843,7 @@ public:
 
     // A parked cache: an entry a layer and card, each card's one key and value head.
     size_t cells_bytes(int64_t p) const override { return (size_t) p * 2 * kCellBytes * cell_layers() * kCards; }
-    Result save_cells(std::vector<core::ConversationKv>& kv, int64_t p) override {
+    Result save_cells(std::vector<core::ConversationKv>& kv, int64_t p) override try {
         if (p < 0 || p > at) return {Status::Error, "invalid cache position"};
         kv.clear();
         kv.resize(cell_layers() * kCards);
@@ -851,7 +855,7 @@ public:
             for (auto* buffer : {&to.k, &to.v}) buffer->resize_for_overwrite((size_t) p * kCellBytes);
         }
         return copy_cells(kv, p, [](auto* host, uint8_t* cells, size_t n, cudaStream_t s) { return cudaMemcpyAsync(host, cells, n, cudaMemcpyDeviceToHost, s); });
-    }
+    } catch (const std::exception& e) { return {Status::Error, e.what()}; }
     Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t p) override {
         bool ok = p >= 0 && p <= m.ctx && kv.size() == cell_layers() * kCards;
         for (const auto& k : kv)
@@ -860,6 +864,10 @@ public:
         return copy_cells(kv, p, [](auto* host, uint8_t* cells, size_t n, cudaStream_t s) { return cudaMemcpyAsync(cells, host, n, cudaMemcpyHostToDevice, s); });
     }
     int64_t kv_bytes() const override { return (int64_t) (cells_bytes(m.ctx) / kCards); }
+    std::string info_words() const override {   // the cards hold every expert
+        const int64_t routed = std::count(m.geo.block.begin(), m.geo.block.end(), Block::Moe);
+        return "kv=fp16 " + program::spill_words({0, routed * kExperts, 0});
+    }
 };
 
 }  // namespace

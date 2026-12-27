@@ -174,6 +174,33 @@ void synthetic() {
         CHECK(!t.load(std::string("{\"a\":0,\"b\":") + id + "}", "", "[]", bad));
 }
 
+// An added token keeps its literal text, which may be the bytes that an ordinary token spells: text is that one, whatever
+// their order, and the literal is the added one.
+void added_token_bytes() {
+    const std::string e = "\xc3\xa9";
+    std::string vocab = "{", types = "[";
+    for (int b = 0; b < 256; ++b) {
+        const std::string key = spell(std::string(1, (char) b));
+        vocab += '"' + (key == "\"" || key == "\\" ? "\\" + key : key) + "\":" + std::to_string(b) + ",";
+        types += "1,";
+    }
+    vocab += '"' + e + e + "\":256,\"" + spell(e) + "\":257,\"" + spell(e + e) + "\":258}";
+    types += "3,1,1]";
+    const std::string merges = spell("\xc3") + " " + spell("\xa9") + "\n" + spell(e) + " " + spell(e);
+    for (const bool ignore_merges : {false, true}) {
+        Tokenizer t;
+        std::string err;
+        std::vector<int32_t> ids;
+        t.set_pretokenize(kQwen35);
+        t.set_ignore_merges(ignore_merges);
+        CHECK(t.load(vocab, merges, types, err));
+        CHECK(t.encode(e + e, false, {}, ids, err));
+        CHECK((ids == std::vector<int32_t>{258}));
+        CHECK(t.encode(e + e, true, {}, ids, err));
+        CHECK((ids == std::vector<int32_t>{256}));
+    }
+}
+
 // digit runs in threes from their end or from their start, or a digit a piece; a run of any length is read once
 void digit_runs() {
     const auto pieces = [](const std::string& text, bool right, size_t most = 3) {
@@ -283,6 +310,7 @@ int parity(const std::string& dir, const std::string& golden) {
 
 int main(int argc, char** argv) {
     synthetic();
+    added_token_bytes();
     digit_runs();
     if (failures) return 1;
     if (argc >= 3) return parity(argv[1], argv[2]);

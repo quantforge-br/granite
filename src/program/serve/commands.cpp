@@ -2,6 +2,8 @@
 #include "state.hpp"
 #include "../cli/tokens.hpp"
 
+#include <charconv>
+
 namespace granite::program::serve {
 
 uint64_t fnv1a(const void* data, size_t n, uint64_t h) {
@@ -66,8 +68,9 @@ Flow Runtime::dispatch() {
     // --batch: BSTOP <slot> ends that slot at its next batch window; BGEN <slot> <max_new> ... reads the
     // request's prompt and first token as a GEN 1, then continues it in that slot
     if (line.rfind("BSTOP ", 0) == 0) {
-        const int b = std::atoi(line.c_str() + 6);
-        if (b >= 0 && b < (int) bs.size()) bs[(size_t) b].stop = true;
+        size_t b = bs.size();
+        const auto read = std::from_chars(line.data() + 6, line.data() + line.size(), b);
+        if (read.ec == std::errc{} && read.ptr == line.data() + line.size() && b < bs.size()) bs[b].stop = true;
         return Flow::next;
     }
     if (line.rfind("ENC ", 0) == 0 || line.rfind("ENCV ", 0) == 0) {   // the in-engine encoder, between requests and windows

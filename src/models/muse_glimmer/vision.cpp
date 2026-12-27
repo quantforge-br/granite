@@ -360,7 +360,7 @@ bool ImageEncoder::stage(const core::FileRange& projector, int text_width, float
     const int pp = 3 * kPatch * kPatch;
     const TensorRef* pos = mp.find("v.position_embd.weight");
     if (pos && pos->ne.size() == 2) m->side = (int) std::lround(std::sqrt((double) pos->ne[1]));
-    if (!pos || pos->ne.size() != 2 || pos->ne[0] != W || (int64_t) m->side * m->side != pos->ne[1]) {
+    if (!pos || pos->ne.size() != 2 || pos->ne[0] != W || m->side < 1 || (int64_t) m->side * m->side != pos->ne[1]) {
         err = "the projector's v.position_embd.weight is not a square table of the encoder's width";
         return false;
     }

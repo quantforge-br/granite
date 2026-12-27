@@ -1,6 +1,7 @@
 // tests/program/grammar_guard_test.cpp - the pack vocabulary reader and the per-request window check (CPU only).
 #include "tool_form_fixture.hpp"
 #include "granite/program/grammar/guard.hpp"
+#include "granite/program/json_scan.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -143,6 +144,17 @@ int main() {
         std::string err;
         CHECK(!vocab_from_pack("[1]", kTypes, 14, {}, bad, err));
         CHECK(!vocab_from_pack(kVocab, "{}", 14, {}, bad, err));
+    }
+    {   // a pair of surrogates is one character, one alone is none and leaves what follows it
+        const auto text = [](const char* json) {
+            granite::program::json::Scan s{json};
+            std::string out;
+            return s.str(out) ? out : "refused";
+        };
+        CHECK(text(R"("\ud83d\ude00")") == "\xF0\x9F\x98\x80");
+        CHECK(text(R"("\ud83d\u0041")") == "\xEF\xBF\xBD" "A");
+        CHECK(text(R"("\ud83dx\ude00")") == "\xEF\xBF\xBD" "x" "\xEF\xBF\xBD");
+        CHECK(text(R"("\ud83d\u00")") == "refused");
     }
 
     const std::string jo = R"({"kind":"json_object"})";

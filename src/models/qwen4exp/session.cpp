@@ -55,6 +55,7 @@
 #include "granite/models/qwen4exp/kernels/w4_experts.hpp"
 #include "granite/models/qwen4exp/kernels/window_inputs.hpp"
 #include "granite/platform/memory.hpp"
+#include "granite/program/expert_spill.hpp"
 
 #include <cuda_runtime.h>
 
@@ -619,7 +620,7 @@ public:
         return {};
     }
 
-    std::string info_words() const override {
+    std::string info_words() const override {   // the cards hold every expert
         std::string link;
         if (n_ > 1) {
             const core::PairLink& l = m_.link();
@@ -629,7 +630,8 @@ public:
         }
         const bool basin = lane_[0].b.kv.basin.map != nullptr;
         return (basin ? "kv=basinkv window=" : "kv=int8 window=") + std::to_string(kMaxRows) + " cards=" + std::to_string(n_) +
-               " session_mib=" + std::to_string(session_bytes(g_, ctx_, basin) >> 20) + (df_ ? " drafter=dflash2" : "") + link;
+               " session_mib=" + std::to_string(session_bytes(g_, ctx_, basin) >> 20) + (df_ ? " drafter=dflash2" : "") + link + " " +
+               program::spill_words({0, (int64_t) g_.n_layers * g_.n_expert, 0});
     }
 
 private:
@@ -835,6 +837,7 @@ private:
         rotary_ = {};
         prev_[0] = prev_[1] = TOKEN_NULL;
         rows_ = 0;
+        head_rows_ = 0;
         pos0_ = 0;
         return {};
     }
@@ -1329,8 +1332,9 @@ private:
             sp.greedy = true;
             sp.temperature = 0.f;
         }
-        sp.counter += (uint64_t) first;
         sp.logit_bias = bias_on_ ? k.b.bias : nullptr;
+        sampling_ = sp;   // of row 0: resample_row adds its row
+        sp.counter += (uint64_t) first;
         history_len_ = r.history != nullptr ? r.history_len : 0;
         if (history_len_ > 0) {
             const size_t want = (size_t) kMaxRows * history_len_;
@@ -1351,7 +1355,6 @@ private:
                 return nullptr;
             }
         }
-        sampling_ = sp;
         bk::sample_tokens(k.b.logits + (size_t) first * g_.n_vocab, n, g_.n_vocab,
                           history_len_ > 0 ? d_hist_ + (size_t) first * history_len_ : nullptr, history_len_, sp, k.b.pick, k.s);
         if (cudaMemcpyAsync(pick_h_, k.b.pick, (size_t) n * 4, cudaMemcpyDeviceToHost, k.s) != cudaSuccess) {

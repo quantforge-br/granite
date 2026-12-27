@@ -77,7 +77,7 @@ public:
     }
     model::TokenNames token_names() const override { return {{"</s>"}, "[INST]", "[IMG]", "", ""}; }
 private:
-    mutable bool tp_ = false;
+    mutable bool tp_ = true;
     mutable EditOptions edit_;
 };
 

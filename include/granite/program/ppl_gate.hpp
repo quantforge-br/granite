@@ -76,7 +76,7 @@ public:
         stream_ = true;
         s_first_ = first;
         s_top_ = top;
-        n_vocab_ = n_vocab;
+        s_vocab_ = n_vocab;
         return true;
     }
 
@@ -152,7 +152,7 @@ private:
 
     // a stream row: its log probabilities, as score=N says
     bool stream_row(int64_t pos, const std::vector<float>& lg) {
-        const int64_t V = n_vocab_;
+        const int64_t V = s_vocab_;
         if (out_ == nullptr || V <= 0 || pos < 0 || (size_t) (pos + 1) >= tok_.size() || (int64_t) lg.size() < V)
             return false;
         const int32_t tgt = tok_[(size_t) pos + 1];
@@ -223,10 +223,10 @@ private:
 
     int fd_ = -1;
     std::FILE* out_ = nullptr;
-    int64_t n_ctx_ = 0, n_vocab_ = 0, n_chunk_ = 0, row_u16_ = 0;
+    int64_t n_ctx_ = 0, n_vocab_ = 0, n_chunk_ = 0, row_u16_ = 0;   // the base's
     int chunk_ = -1;
     bool stream_ = false;   // score=N: the request's own stream, no base
-    int64_t s_first_ = 0;
+    int64_t s_first_ = 0, s_vocab_ = 0;
     int s_top_ = 0;
     std::vector<int32_t> tok_;
     std::vector<uint16_t> base_;

@@ -31,7 +31,6 @@ protected:
     bool req_bias_present{};
     int64_t req_gprompt{};
     std::string req_grammar_text{};   // grammar=<compact ASCII JSON, spaces as \u0020>: the request's grammar (--grammar on)
-    int req_cvec{};
     float req_relax{};
     int req_ppl{};
     int req_ppl_t{};

@@ -874,8 +874,7 @@ class ProcessEngine:
             keys += " relax=0"
         elif _number(rd):
             keys += f" relax={float(rd)!r}"
-        return keys + ProcessEngine.projection_key(sampling) + bias_key(sampling.get(BIAS_KEY)) \
-            + grammar_key(sampling.get(GRAMMAR_KEY)) + logprobs_key(sampling.get(LOGPROBS_KEY))
+        return keys + bias_key(sampling.get(BIAS_KEY)) + grammar_key(sampling.get(GRAMMAR_KEY)) + logprobs_key(sampling.get(LOGPROBS_KEY))
 
     @staticmethod
     def opening_key(sampling: dict) -> str:
@@ -897,12 +896,6 @@ class ProcessEngine:
         reads the rest as what it already allowed."""
         at = sampling.get(REPLY_AT_KEY)
         return f" gprompt={int(at)}" if at and sampling.get(GRAMMAR_KEY) else ""
-
-    @staticmethod
-    def projection_key(sampling: dict) -> str:
-        """`cvec=0|1` key for the speed-projection control vector (ignored by engines without one)."""
-        on = sampling.get("experimental_speed_projection")
-        return f" cvec={int(on)}" if isinstance(on, bool) else ""
 
     def _send(self, text: str):
         self._check_up()

@@ -461,6 +461,17 @@ def _call_name(call: dict) -> str:
     return name
 
 
+def call_arguments(raw) -> dict:
+    """A call's arguments as the mapping the template renders; what is no JSON object, as a call cut off leaves, is
+    kept as it is under one name."""
+    if raw is None or (isinstance(raw, str) and not raw.strip()):
+        return {}
+    if isinstance(raw, str):
+        with contextlib.suppress(ValueError):
+            raw = json.loads(raw)
+    return raw if isinstance(raw, dict) else {"arguments": raw}
+
+
 def _order_chat_tool_results(messages: list[dict]) -> None:
     """Restore a complete, unambiguous run of tool results to its assistant's call order."""
     i = 0
@@ -503,10 +514,8 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
                 fn = c.get("function", c)
                 if not isinstance(fn, dict):
                     raise ValueError("tool_calls must be a list of objects (each with a \"function\" object)")
-                args = fn.get("arguments")
-                if isinstance(args, str):               # the template needs a mapping
-                    args = json.loads(args) if args.strip() else {}
-                calls.append({"function": {"name": _call_name(fn), "arguments": args or {}}, "_call_id": c.get("id")})
+                calls.append({"function": {"name": _call_name(fn), "arguments": call_arguments(fn.get("arguments"))},
+                              "_call_id": c.get("id")})
             out["tool_calls"] = calls
         messages.append(out)
     _order_chat_tool_results(messages)
@@ -592,9 +601,11 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
             elif kind == "thinking":
                 reasoning.append(block.get("thinking", ""))
             elif kind == "tool_use":
-                calls.append({"function": {"name": _call_name(block), "arguments": block.get("input") or {}}})
+                calls.append({"function": {"name": _call_name(block), "arguments": block.get("input") or {}},
+                              "_call_id": block.get("id")})
             elif kind == "tool_result":
-                messages.append({"role": "tool", "content": _parts_of(block.get("content"))})
+                messages.append({"role": "tool", "content": _parts_of(block.get("content")),
+                                 "_call_id": block.get("tool_use_id")})
         if parts or calls or reasoning:
             out = {"role": role, "content": _parts_of(parts)}
             if reasoning:
@@ -602,6 +613,7 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
             if calls:
                 out["tool_calls"] = calls
             messages.append(out)
+    _order_chat_tool_results(messages)
     tools = [{"name": t["name"], "description": t.get("description", ""), "parameters": t.get("input_schema", {})}
              for t in _tool_list(req.get("tools"), None)] or None
     kwargs = {}

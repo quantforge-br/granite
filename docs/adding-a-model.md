@@ -25,6 +25,8 @@ The router then needs one config entry. Nothing in the server outside `serve/mod
 ## Fixtures, flags and loading
 
 - Benchmark token ids go in `data/bench/<arch>`. `--quality` needs a BF16 reference.
+- A [community row](community.md) needs the adapter's `model_name`, listed in `tools/check_benchmarks.py`, and the session's
+  `info_words` with `kv=` and `program::spill_words`.
 - Flags: `parse_flag` and `finish_flags`. A flag a model lacks is the normal unknown-argument error. Token id flags default to the pack's tokens.
 - The start (`ModelAdapter::start`) runs in three steps. The model's `plan` decides and allocates everything, in the order its
   sizing depends on (weights, then what is sized from the memory left: caches, the RAM tier), and queues every

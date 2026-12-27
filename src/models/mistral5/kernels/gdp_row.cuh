@@ -28,13 +28,13 @@ constexpr int kScanRows = 8, kScanPart = 16, kScanThreads = kScanRows * kGdpK / 
 static_assert(kScanThreads == 64);
 __device__ __forceinline__ constexpr int gdp_at(int part, int i) { return 8 * i + 4 * part; }   // of a part's values from i, a multiple of 4
 
-/// A row's inputs to the scan of a block's value rows: q, then each step's k, and their inner products, each step's v by value
+/// A row's inputs to the scan of a block's V value rows: q, then each step's k, and their inner products, each step's v by value
 /// row, the steps' betas, the decay.
-template <int N>
+template <int N, int V = kScanRows>
 struct GdpRec {
     static constexpr int kPairs = N * (N + 1) / 2;
     alignas(16) float qk[1 + N][kGdpK];
-    float4 v[kScanRows];
+    float4 v[V];
     float4 beta;
     alignas(16) float pair[(kPairs + 3) & ~3];   // of vectors a < b, q the first: at gdp_pair(a, b)
     float4 decay;                                // x
@@ -42,8 +42,8 @@ struct GdpRec {
 __device__ __forceinline__ constexpr int gdp_pair(int a, int b) { return b * (b - 1) / 2 + a; }
 
 /// A row's vectors as thread `part` of a value row's eight takes them.
-template <int N>
-__device__ __forceinline__ void gdp_parts(const GdpRec<N>& rec, int part, float (&x)[1 + N][kScanPart]) {
+template <int N, int V>
+__device__ __forceinline__ void gdp_parts(const GdpRec<N, V>& rec, int part, float (&x)[1 + N][kScanPart]) {
 #pragma unroll
     for (int j = 0; j <= N; ++j)
 #pragma unroll
@@ -67,8 +67,8 @@ __device__ __forceinline__ void gdp_part_sums(float (&v)[M]) {
         for (int m = 0; m < M; ++m) v[m] += __shfl_xor_sync(0xffffffffu, v[m], o);
 }
 /// A row's inner products, by eight threads: every lane of a warp calls it, those with `keep` write.
-template <int N>
-__device__ __forceinline__ void gdp_pairs(GdpRec<N>& rec, int part, bool keep = true) {
+template <int N, int V>
+__device__ __forceinline__ void gdp_pairs(GdpRec<N, V>& rec, int part, bool keep = true) {
     float x[1 + N][kScanPart], p[GdpRec<N>::kPairs];
     gdp_parts(rec, part, x);
 #pragma unroll
@@ -83,8 +83,8 @@ __device__ __forceinline__ void gdp_pairs(GdpRec<N>& rec, int part, bool keep = 
 
 /// The row over value row v of the state, of which the thread holds s; its output. The steps are taken together: the decayed
 /// state's products with q and every k first, then each step's change to the ones after it by the k's own products.
-template <int N>
-__device__ __forceinline__ float gdp_step(const GdpRec<N>& rec, int part, int v, float (&s)[kScanPart]) {
+template <int N, int V>
+__device__ __forceinline__ float gdp_step(const GdpRec<N, V>& rec, int part, int v, float (&s)[kScanPart]) {
     const float4 v4 = rec.v[v], b4 = rec.beta;
     const float decay = rec.decay.x, vj[4] = {v4.x, v4.y, v4.z, v4.w}, beta[4] = {b4.x, b4.y, b4.z, b4.w};
     float x[1 + N][kScanPart], t[1 + N], d[N], pair[(GdpRec<N>::kPairs + 3) & ~3];
