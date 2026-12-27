@@ -77,10 +77,18 @@ NEMOTRON_H_PATTERNS = [
     r"|\s+(?!\S)"
     r"|\s+",
 ]
+# `hy_v4` (Hy4.1-flash; llama.cpp's LLAMA_VOCAB_PRE_TYPE_HY_V4): the three regexes of the checkpoint's tokenizer.json, each
+# splitting the pieces the one before left; text a regex does not match stays a piece for the next.
+HY_V4_PATTERNS = [
+    r"\p{N}{1,3}",
+    "[\u4e00-\u9fa5\u3040-\u309f\u30a0-\u30ff]+",
+    r"[!\"#$%&'()*+,\-./:;<=>?@\[\\\]^_`{|}~][A-Za-z]+|[^\r\n\p{L}\p{P}\p{S}]?[\p{L}\p{M}]+"
+    r"| ?[\p{P}\p{S}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+]
 # `muse_glimmer` (Muse Glimmer 1.5): the same o200k split.
 PRE_PATTERNS = {"inkling2": INKLING2_PATTERNS, "mistral5": MISTRAL5_PATTERNS, "muse_glimmer": INKLING2_PATTERNS,
-                "nemotron_h": NEMOTRON_H_PATTERNS}
-PRE_SOURCES = {"inkling2": "GPT4O", "mistral5": "TEKKEN", "muse_glimmer": "GPT4O", "nemotron_h": "TEKKEN"}
+                "nemotron_h": NEMOTRON_H_PATTERNS, "hy_v4": HY_V4_PATTERNS}
+PRE_SOURCES = {"inkling2": "GPT4O", "mistral5": "TEKKEN", "muse_glimmer": "GPT4O", "nemotron_h": "TEKKEN", "hy_v4": "HY_V4"}
 # pre-tokenizers whose checkpoint sets Hugging Face BPE's ignore_merges: a piece that is a vocabulary entry is that token
 # (llama.cpp sets ignore_merges for the same pre-types)
 IGNORE_MERGES = {"inkling2", "mistral5", "muse_glimmer", "nemotron_h"}
