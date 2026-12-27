@@ -418,13 +418,14 @@ __global__ void __launch_bounds__(ITEMS == 1 ? kWide : kThreads) swiglu_quant_ke
 // by while each row waits for its own reads and barriers. Here a row's `parts` blocks take a share of its columns each and
 // meet where the row needs one value of them all.
 //
-// A meeting goes over the card's memory: a slot of 16 bytes a block, {round, two values}, stored and loaded whole, so a
-// block that reads this round's number has its values. A block has two slots and takes them by turns: one that has met
-// may be at the next meeting before a slower one has read its slot of this one, and never at the meeting after, which
-// waits for the slower one too. A row's first word holds the rounds it has met so far, which the first block moves on as
-// it ends. The blocks spin for each other, so they have to be on the card together: a launch is
-// kMeetBlocks at most, on a card that holds as many (together()), and one stream alone makes such launches (kernels.hpp
-// meet_bytes). What other streams run beside them ends by itself. A launch that asks the driver for the same promise
+// A meeting goes over the card's memory: a slot of 16 bytes a block, {round, two values}, stored and loaded as one value
+// (a vector's elements would be four accesses, in any order), so a block that reads this round's number has its values,
+// and sees what the thread that stored them wrote before a fence. A block has two slots and takes them by turns: one that
+// has met may be at the next meeting before a slower one has read its slot of this one, and never at the meeting after,
+// which waits for the slower one too. A row's first word holds the rounds it has met so far, which the first block moves
+// on as it ends. The blocks spin for each other, so they have to be on the card together: a launch is kMeetBlocks at
+// most, on a card that holds as many (together()), and one stream alone makes such launches (kernels.hpp meet_bytes).
+// What other streams run beside them ends by itself. A launch that asks the driver for the same promise
 // (cudaLaunchAttributeCooperative) starts later by more than half of what the blocks save.
 constexpr int kMeetParts = 8;     // the most blocks of a row
 constexpr int kMeetSlots = 32;    // uint4 of a row: its count, then from kMeetParts on a slot a block, twice
@@ -447,12 +448,14 @@ __device__ __forceinline__ float2 meet(Meet& m, float a, float b) {
     ++m.round;
     const uint4* const slots = m.row + kMeetParts * (1 + (m.round & 1u));
     if (tid == 0)
-        asm volatile("st.volatile.global.v4.u32 [%0], {%1,%2,%3,%4};" ::"l"(slots + m.part), "r"(m.round),
-                     "r"(__float_as_uint(a)), "r"(__float_as_uint(b)), "r"(0u) : "memory");
+        asm volatile("{ .reg .b64 lo, hi; .reg .b128 v; mov.b64 lo, {%1,%2}; mov.b64 hi, {%3,%4}; mov.b128 v, {lo,hi};"
+                     " st.relaxed.gpu.global.b128 [%0], v; }" ::"l"(slots + m.part), "r"(m.round), "r"(__float_as_uint(a)),
+                     "r"(__float_as_uint(b)), "r"(0u) : "memory");
     uint4 v = make_uint4(0u, 0u, 0u, 0u);
     if (tid < m.parts)
         for (unsigned polls = 0;; ++polls) {
-            asm volatile("ld.volatile.global.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
+            asm volatile("{ .reg .b64 lo, hi; .reg .b128 v; ld.acquire.gpu.global.b128 v, [%4]; mov.b128 {lo,hi}, v;"
+                         " mov.b64 {%0,%1}, lo; mov.b64 {%2,%3}, hi; }" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
                          : "l"(slots + tid) : "memory");
             if (v.x == m.round) break;
             if (polls == kMeetPolls) __trap();
@@ -610,8 +613,8 @@ __global__ void __launch_bounds__(1024 / PARTS) norm_quant_split_kernel(float* _
     const bool own = k < G;
     uint32_t* const to = words_of(frag, t, E / 64, c);
     float* const sums = sum + ((size_t) (t >> 3) * G + tid) * 8 + (t & 7);   // tid < G
-    if (part == 0 && tid < G) *sums = 0.0f;
     if (t >= T) {
+        if (part == 0 && tid < G) *sums = 0.0f;
         if (own) to[0] = to[2] = 0u;
         if (part == 0 && tid == 0) scales[t] = 0.0f;
         return;
@@ -620,6 +623,10 @@ __global__ void __launch_bounds__(1024 / PARTS) norm_quant_split_kernel(float* _
     if (blockIdx.x == 0 && tid == 0) {
         *link.sent = link.count;
         bk::st_release_sys(link.x.peer_box, link.count);
+    }
+    if (part == 0 && tid == 0) {   // the zeros, before the blocks that add to them have met this thread
+        for (int i = 0; i < G; ++i) sums[8 * i] = 0.0f;
+        __threadfence();
     }
     Meet m = meet_row(box, t, part, PARTS);
     if (tid < G) gsum[tid] = 0;
@@ -631,7 +638,6 @@ __global__ void __launch_bounds__(1024 / PARTS) norm_quant_split_kernel(float* _
         load8(post_gain + c, pg);
         load8(gain + c, g);
     }
-    if (part == 0 && tid < G) __threadfence();   // the zeros, before the blocks that add to them have met this one
     if (tid == 0) bk::exchange_wait(link.x, link.count);
     __syncthreads();
     if (own) {   // the other card's part, in the order fq4_rows sent it (residual_norm_quant_own_kernel)
