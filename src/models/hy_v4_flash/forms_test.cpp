@@ -10,8 +10,7 @@ namespace granite::models::hy_v4_flash {
 std::unique_ptr<model::ModelAdapter> make_adapter();
 }
 
-using namespace granite;
-using namespace granite::program::grammar;
+namespace gr = granite::program::grammar;
 
 namespace {
 
@@ -21,8 +20,8 @@ void check(bool ok, const char* what) {
 }
 
 // the token that breaks the reply, or -1
-int breaks(const PackVocab& v, const char* request, const std::vector<int64_t>& prompt, const std::vector<int32_t>& reply) {
-    Guard g(v);
+int breaks(const gr::PackVocab& v, const char* request, const std::vector<int64_t>& prompt, const std::vector<int32_t>& reply) {
+    gr::Guard g(v);
     std::string err;
     if (!g.begin(request, prompt.data(), prompt.size(), err)) return std::printf("%s\n", err.c_str()), -2;
     return g.scan(reply.data(), (int) reply.size(), 0);
@@ -31,13 +30,13 @@ int breaks(const PackVocab& v, const char* request, const std::vector<int64_t>& 
 }  // namespace
 
 int main() {
-    const std::unique_ptr<model::ModelAdapter> a = models::hy_v4_flash::make_adapter();
-    set_tool_form(a->tool_form());
-    set_reply_form(a->reply_form());
+    const std::unique_ptr<granite::model::ModelAdapter> a = granite::models::hy_v4_flash::make_adapter();
+    gr::set_tool_form(a->tool_form());
+    gr::set_reply_form(a->reply_form());
     enum { Think, EndThink, Calls, EndCalls, Call, EndCall, Key, EndKey, Value, EndValue, End, F, G, City, Oslo, Days, Two, Open, Close, Hello, Line };
-    PackVocab v;
+    gr::PackVocab v;
     std::string err;
-    check(vocab_from_pack("{\"<think>\": 0, \"</think>\": 1, \"<tool_calls>\": 2, \"</tool_calls>\": 3, \"<tool_call>\": 4, \"</tool_call>\": 5, \"<arg_key>\": 6, "
+    check(gr::vocab_from_pack("{\"<think>\": 0, \"</think>\": 1, \"<tool_calls>\": 2, \"</tool_calls>\": 3, \"<tool_call>\": 4, \"</tool_call>\": 5, \"<arg_key>\": 6, "
                           "\"</arg_key>\": 7, \"<arg_value>\": 8, \"</arg_value>\": 9, \"<end>\": 10, \"f\": 11, \"g\": 12, \"city\": 13, \"Oslo\": 14, \"days\": 15, "
                           "\"2\": 16, \"{\": 17, \"}\": 18, \"hello\": 19, \"\xC4\x8A\": 20}",
                           "[4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1]", 21, {End}, v, err), "the vocabulary is read");
