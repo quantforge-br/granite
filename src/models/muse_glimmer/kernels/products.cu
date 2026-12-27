@@ -611,7 +611,7 @@ void fq4_rows(const Fq4& w, const Act& a, int64_t T, float* y, int64_t ld, void*
 bool fq4_swiglu(const Fq4& w, const Act& a, int64_t T, float* y, uint32_t* peak, void* stream) {
     const int64_t pad = act_tokens(T);
     const int tiles = (int) (w.rows / 16), ny = (int) (pad / 128);
-    if (T <= 0 || pad % 128 || a.low || !peak || w.rows % (2 * kWGroup) || w.K <= 0 || w.K % kWGroup) return false;
+    if (T <= 0 || pad % 128 || a.low || !peak || w.rows <= 0 || w.rows % (2 * kWGroup) || w.K <= 0 || w.K % kWGroup) return false;
     static_assert(2 * kWGroup % (32 * kPieceSide) == 0, "whole blocks");
     const auto kernel = fq4_piece_kernel<4, true>;
     cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kPieceSmem);

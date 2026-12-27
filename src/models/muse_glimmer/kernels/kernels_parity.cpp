@@ -258,6 +258,7 @@ void test_long_chunks() {
             expect(same, "fq4_rows: a long chunk's rows are those of its tokens in short calls, bitwise");
             uint32_t* const d_peak = zeros<uint32_t>((size_t) T);
             float* const d_v = zeros<float>((size_t) (T * rows / 2));
+            expect(!fq4_swiglu(Fq4{m.w, m.s, 0, m.K}, act.a, T, d_v, d_peak, nullptr), "fq4_swiglu: no rows are left");
             if (rows % 512 == 0) {   // the SwiGLU in the product's last step
                 DevAct two(T, rows / 2), one(T, rows / 2);
                 swiglu_quant(d_y, ld, T, rows / 2, two.a, nullptr);
