@@ -3,6 +3,8 @@
 #include "../cli/tokens.hpp"
 #include "logprobs.hpp"
 
+#include "granite/protocol.hpp"
+
 namespace granite::program::serve {
 
 Flow Request::parse() {
@@ -182,7 +184,7 @@ Flow Request::parse() {
             }
         }
         else if (!gguard->on()) gguard.reset();
-        if (!gerr.empty()) { std::printf("ERR grammar: %s\n", gerr.c_str()); return Flow::next; }
+        if (!gerr.empty()) { std::fputs(granite::protocol::error_line("grammar: " + gerr).c_str(), stdout); return Flow::next; }
     } else if (!req_grammar_text.empty()) {
         granite::log::warn("granite grammar", "the request has a grammar but this engine runs with --grammar off; ignored");
     }
