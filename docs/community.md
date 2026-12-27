@@ -10,8 +10,8 @@ The rows submitted to upstream Basalt before the fork, of its models and cards, 
 1. Stop any running granite server (the GPUs must be free), then run `granite-bench --community --model PACK`. It starts
    its own engine (three times, once per measurement), shows the load progress on stderr while each one starts, adds its row
    to `docs/community/benchmarks.json` and prints it. It uses every visible sm_86 card (`--gpu auto`): two alike cards run
-   tensor parallel (NemoChonk Nano places whole experts on each, its default), and `CUDA_VISIBLE_DEVICES=0` gives a
-   single-card row of a model that runs on one. The preset takes no engine flag, so only a drafter in the pack drafts.
+   tensor parallel, and `CUDA_VISIBLE_DEVICES=0` gives a single-card row of a model that runs on one. The preset takes no
+   engine flag, so only a drafter in the pack drafts.
 2. `--submitter NAME` is required: the name you want shown (one name with no spaces, up to 40 characters; it is not verified). `notes` (up to 200 characters) is optional and added by hand.
 3. Review the row in `docs/community/benchmarks.json`, commit it and open a pull request. If the file already has a row of your setup (see below), the bench replaces that row in place, keeps its `notes` and says so; check the notes still apply. If the bench could not write the file, it prints the row and says where to paste it.
 
@@ -26,8 +26,8 @@ part of the file name after its `general.basename` (`Inkling-2-Mini-UD-Q4_K_XL.g
 `unknown`.
 
 The bench refuses a row when the engine reports experts read from the SSD, or does not report where its experts live. No
-model reads them from there: Inkling 2 Mini and NemoChonk Nano keep those the cards have no room for in page-locked RAM, the
-others hold every expert on the cards, and Muse Glimmer has none.
+model reads them from there: Inkling 2 Mini keeps those the cards have no room for in page-locked RAM, the others hold every
+expert on the cards, and Muse Glimmer has none.
 
 Optional fields, recorded by `--community` before the engine starts (`granite-bench --hardware` prints them alone):
 

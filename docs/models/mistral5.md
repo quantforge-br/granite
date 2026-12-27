@@ -38,7 +38,7 @@ Use one session, two peer cards and an explicit KV format.
 ```sh
 bin/granite --serve \
   --model /models/NemoChonk-Nano-95B-A7B-GSQ-IQ3_S-MXFP6-Granite/model.granite \
-  --gpu 1,0 --expert-mode tp --kv fp8 --spec 0 --max-context 262144
+  --gpu 1,0 --kv fp8 --spec 0 --max-context 262144
 ```
 
 The path requires two cards and one session; `--spec 0` is the default without a [drafter](#drafting).
@@ -92,10 +92,10 @@ the columns of every projection back to the streams.
 
 `--expert-mode` places the routed experts:
 
-- `peer` (the default): whole experts, up to half of each layer's on the first card and the rest on the second; what
-  does not fit stays in mapped page-locked RAM.
-- `tp`: every expert split across the pair (up by rows, down by blocks of columns). All of them must fit on the cards,
-  or the start stops.
+- `tp` (the default): every expert split across the pair (up by rows, down by blocks of columns). All of them must fit on
+  the cards, or the start stops and says how much memory is missing: a shorter context or `peer` makes the room.
+- `peer`: whole experts, up to half of each layer's on the first card and the rest on the second; what does not fit stays
+  in mapped page-locked RAM. Replies are slower than with `tp`.
 
 ## Drafting
 
@@ -106,7 +106,7 @@ keeps more drafts everywhere but in short function calls ([the comparison](#two-
 ```sh
 python3 tools/convert/mistral5_dflash2.py NemoChonk-Nano-95B-A7B-DFlash2 drafter.granite
 bin/granite --serve --model model.granite --drafter drafter.granite \
-  --gpu 1,0 --expert-mode tp --kv basinkv --max-context 262144
+  --gpu 1,0 --kv basinkv --max-context 262144
 ```
 
 `mistral5_dflash2.py` reads the checkpoint's `config.json` and `model.safetensors` and writes a `dflash2` section of
@@ -242,7 +242,7 @@ The optional `--edit` flag loads an OpenUncensored safetensors residual edit. It
 bin/granite --serve \
   --model /models/NemoChonk-Nano-95B-A7B-GSQ-IQ3_S-MXFP6-Granite/model.granite \
   --edit /models/OpenUncensored/abliteration_edit.safetensors \
-  --edit-strength 1.0 --gpu 1,0 --expert-mode tp --kv fp8 --spec 0 --max-context 262144
+  --edit-strength 1.0 --gpu 1,0 --kv fp8 --spec 0 --max-context 262144
 ```
 
 The edit loader accepts the rank-3, width-3072 file format for mixers 8 to 35. It verifies finite values and orthonormal bases before allocating the edit. Strength zero leaves all edit pointers disabled, which is the force-zero control. Strength values are limited to `[0, 2]`. A pack that carries its own `residual_edit` section in this format applies it, and `--edit` is then refused.
