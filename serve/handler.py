@@ -608,7 +608,7 @@ def make_handler(target: Service | Router):
             try:
                 if not router.multi:
                     svc.wait_load()                          # a load in progress is waited for, not refused
-            except (GpuBusy, EngineDied) as e:
+            except (GpuBusy, EngineDied, EngineStuck) as e:
                 self._json(503, {"error": {"type": "server_error", "message": str(e)}})
                 return
             if not svc.loaded() and not getattr(svc.engine, "unloaded", False):
