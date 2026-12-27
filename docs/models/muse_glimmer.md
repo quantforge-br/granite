@@ -128,10 +128,9 @@ which meet in the card's memory for the row's norm and its largest value. A wind
 card that this card's part has crossed, reads its own arrays while it waits for the other's, and adds that part
 itself.
 
-A window's layers are graphs, captured on each card the first time the window's number of rows is
-seen, once for a path and once for a tree, and cut at the layers the drafter reads. The kernels read the window's
-position from the card's memory, so a graph serves every window of its size. With `--profile` the same kernels are
-launched one by one.
+A window's layers are graphs, captured on each card the first time the window's number of rows is seen, once for a path
+and once for a tree, and cut at the layers the drafter reads. The kernels read the window's position from the card's
+memory, so a graph serves every window of its size. With `--profile` the same kernels are launched one by one.
 
 `--gpu A,B` names the cards. The first makes the draws and holds the drafter, so name the card that drives no
 display first. One card is refused.
@@ -207,9 +206,9 @@ decode rows in their last bits, so the text after such a cut can vary at tempera
 
 Granite can apply the residual edit published with
 [`OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored`](https://huggingface.co/OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored)
-without changing the pack, either of the two. The edit is loaded at runtime and projected out of the attention and MLP updates
-before the post-residual norm. Its two rank-1 bases per layer remain separate from the quantized weights and are
-copied to both cards.
+over either pack, which stays as it is. The edit is loaded at runtime and projected out of the attention and MLP
+updates before the post-residual norm. Its two rank-1 bases per layer remain separate from the quantized weights and
+are copied to both cards.
 
 ```sh
 bin/granite --serve \
