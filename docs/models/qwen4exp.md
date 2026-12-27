@@ -218,9 +218,10 @@ only scores its part of the head. While a block runs, the rows that the last win
 - **Drafts.** Each card scores the tokens of its half of the head; the second also holds the int8 head's first 14,336
   rows, so that both end together. For proposals the int8 head scores the first 32,768 and last 512 tokens plus one per
   group of 32 elsewhere, chosen by the largest target logit in the preceding window. With no preceding logits the first
-  id wins each group. The int4 head scores every id. The selector takes each row's 16 likeliest candidates and walks one
-  path from the anchor by log probability plus a low-rank pair score. Each draft carries its chance, which the draft
-  policy reads to pick the window (`include/granite/spec/draft_policy.hpp`).
+  id wins each group. The int4 head scores every id. The card picks each row's 16 likeliest candidates and scores every
+  pair of neighbouring rows' candidates, and the host walks one path from the anchor by logit plus that low-rank pair
+  score. Each draft carries its chance, which the draft policy reads to pick the window
+  (`include/granite/spec/draft_policy.hpp`).
 
 The block's products are the pack's Q8_0 (or BF16 rounded to Q8_0) rounded once more to NVFP4 planes at load, the
 context's projections stay Q8_0 (a prompt's rows read them as FP16), and the convolutions, norms, attention and selector run in fp32. The target checks
