@@ -1,0 +1,398 @@
+// src/models/hy_v4_flash/kernels/experts.cu - a window's experts (granite/models/hy_v4_flash/kernels.hpp): what they read, which of them, their
+// products in the narrow width, and the way back with the shared expert's part.
+//
+// How fast weights stream bounds every kernel here but the choice, so a warp goes along the tiles of its rows alone, straight
+// from memory into registers. A row's experts are summed in the order of their numbers, one after another, whatever else the
+// window's other rows read.
+#include "words.cuh"
+
+namespace granite::models::hy_v4_flash {
+namespace {
+
+constexpr int kHalfLatent = kExpertWidth / kCards, kHalfUnits = kHalfLatent / kUnit;   // a card's half of a row in the experts' width
+constexpr int kCodeWords = kHalfLatent / 4;
+static_assert(kLatentWords == kCodeWords + kHalfUnits && kLatentWords % 4 == 0);
+constexpr uint32_t kCodeBias = 0x80808080u;                // a word of codes, none of them -128, is never empty with it
+
+template <int N>
+__device__ __forceinline__ float added(const Left<4> (&part)[N], int first, int n, int r, int e) {
+    float v = part[first].at(r, e);
+    for (int p = 1; p < n; ++p) v = __fadd_rn(v, part[first + p].at(r, e));
+    return v;
+}
+
+// ---- the scores, the input and the shared expert's hidden values ----
+
+constexpr int kOpenWarps = 8, kEmbdUnits = kEmbd / 16, kEmbdTiles = kEmbd / kTileCols;
+
+// An item is 32 rows of the router, of the card's half of routed_down, or of the shared expert's two projections. Eight warps: a part of a
+// BF16 matrix's columns each; or a tile of 16 rows, one of the two projections and half of the columns.
+__global__ void __launch_bounds__(32 * kOpenWarps) open_kernel(const ExpertWeights w, int card, const uint16_t* __restrict__ b, const Act8 x, int T,
+                                                               const ExpertWork k) {
+    __shared__ union {
+        Left<4> unit[kOpenWarps];
+        Left<2> tile[kOpenWarps];
+    } part;
+    constexpr int kShared = kFfShare / 32, kDown = kHalfUnits;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, item = blockIdx.x;
+#pragma unroll 1
+    for (int first = 0; first < T; first += kPass) {
+        const int n = min(T - first, kPass);
+        if (item < kShared) {
+            TileSums f;
+            const int tile = 2 * item + (warp >> 2), kind = warp >> 1 & 1;
+            run_tiles<iq::Q8_0>(f, w.shared_in.w + (size_t) (2 * tile + kind) * kEmbdTiles * kTileBytes<iq::Q8_0>, nullptr,
+                                entries(x, kEmbd, lane, [&](int e) { return e < n ? first + e : -1; }), (warp & 1) * (kEmbdTiles / 2), kEmbdTiles / 2);
+            part.tile[warp].put(f);
+            __syncthreads();
+#pragma unroll 1
+            for (int e = warp; e < n; e += kOpenWarps) {
+                const Left<2>* const p = part.tile + 4 * (lane >> 4);
+                const int r = lane & 15;
+                const float g = __fadd_rn(p[0].at(r, e), p[1].at(r, e)), u = __fadd_rn(p[2].at(r, e), p[3].at(r, e));
+                put_unit(__fmul_rn(silu(g), u), k.shared, (size_t) (first + e) * (kFfShare / kUnit) + item);
+            }
+            __syncthreads();
+            continue;
+        }
+        const bool down = item < kShared + kDown;
+        const int tile = item - kShared - (down ? 0 : kDown);
+        constexpr int kUnits = kEmbdUnits / kOpenWarps;
+        UnitSums f;
+        run_units(f, (down ? w.down : w.router) + (size_t) tile * kEmbdUnits * kUnitBytes, warp * kUnits, kUnits, BfRows(b, kEmbd, first, T));
+        part.unit[warp].put(f);
+        __syncthreads();
+#pragma unroll 1
+        for (int e = warp; e < n; e += kOpenWarps) {
+            const float v = added(part.unit, 0, kOpenWarps, lane, e);
+            if (!down) {
+                k.scores[(size_t) (first + e) * kExperts + 32 * tile + lane] = v;
+                continue;
+            }
+            // the codes four a word, eight words in two stores; then the unit's scale
+            const Scale s(warp_max(fabsf(v)));
+            uint32_t q = (uint32_t) (s.code(v) & 255) << (8 * (lane & 3));
+            q |= __shfl_xor_sync(0xffffffffu, q, 1), q |= __shfl_xor_sync(0xffffffffu, q, 2);
+            q ^= kCodeBias;
+            const uint32_t q1 = __shfl_sync(0xffffffffu, q, (lane & ~15) + 4), q2 = __shfl_sync(0xffffffffu, q, (lane & ~15) + 8);
+            const uint32_t q3 = __shfl_sync(0xffffffffu, q, (lane & ~15) + 12);
+            const size_t row = (size_t) (first + e) * kCards * kLatentWords;
+            if ((lane & 15) == 0) {
+                const uint4 words = make_uint4(q, q1, q2, q3);
+                const size_t at = 8 * tile + (lane >> 2);
+                *reinterpret_cast<uint4*>(k.input + row + card * kLatentWords + at) = words;
+                if (k.input_link.to != nullptr) bk::ll_send(k.input_link.to + row + card * kLatentWords + at, words);
+            }
+            if (lane == 0) {
+                const uint32_t word = __float_as_uint(s.s) | 1u;
+                k.input[row + card * kLatentWords + kCodeWords + tile] = word;
+                if (k.input_link.to != nullptr) *const_cast<volatile uint32_t*>(k.input_link.to + row + card * kLatentWords + kCodeWords + tile) = word;
+            }
+        }
+        __syncthreads();
+    }
+}
+
+// ---- the choice ----
+
+/// Order of floats as unsigned integers.
+__device__ __forceinline__ uint32_t order_key(float x) {
+    const uint32_t b = __float_as_uint(x);
+    return b & 0x80000000u ? ~b : b | 0x80000000u;
+}
+constexpr int kChooseWarps = kRows, kEach = kExperts / 32;
+
+// A warp a row picks its experts; then a thread an expert lays out the groups.
+__global__ void __launch_bounds__(32 * kChooseWarps) choose_kernel(const float* __restrict__ scores, const float* __restrict__ bias, int T, Plan* plan) {
+    __shared__ uint32_t rows[kExperts];
+    __shared__ float weight[kRows][kExperts];
+    __shared__ int before[kChooseWarps];
+    static_assert(kExperts == 32 * kChooseWarps);
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    rows[tid] = 0;
+    __syncthreads();
+    if (warp < T) {
+        float p[kEach];
+        uint32_t key[kEach];
+#pragma unroll
+        for (int i = 0; i < kEach; ++i) {   // a lane has consecutive experts: the lowest lane of a tie has the lowest number
+            const int e = lane * kEach + i;
+            p[i] = sigmoid(scores[(size_t) warp * kExperts + e]);
+            key[i] = order_key(__fadd_rn(p[i], __ldg(bias + e)));
+        }
+        uint32_t picked = 0;
+#pragma unroll 1
+        for (int n = 0; n < kUsed; ++n) {
+            uint32_t best = 0;
+            int at = 0;
+#pragma unroll
+            for (int i = kEach - 1; i >= 0; --i)
+                if (key[i] >= best) best = key[i], at = i;
+            uint32_t top;
+            asm("redux.sync.max.u32 %0, %1, 0xffffffff;" : "=r"(top) : "r"(best));
+            if (__ffs(__ballot_sync(0xffffffffu, best == top)) - 1 == lane) {
+                picked |= 1u << at;
+#pragma unroll
+                for (int i = 0; i < kEach; ++i)
+                    if (i == at) key[i] = 0;
+            }
+        }
+        // the picks' sum in the order of their numbers: each lane's, then the lanes'
+        float all = 0.0f;
+#pragma unroll
+        for (int i = 0; i < kEach; ++i)
+            if (picked >> i & 1) all = __fadd_rn(all, p[i]);
+        const float scale = __fdiv_rn(kExpertScale, fmaxf(warp_sum(all), 6.103515625e-5f));
+#pragma unroll
+        for (int i = 0; i < kEach; ++i)
+            if (picked >> i & 1) atomicOr(rows + lane * kEach + i, 1u << warp), weight[warp][lane * kEach + i] = __fmul_rn(p[i], scale);
+    }
+    __syncthreads();
+    const uint32_t mine = rows[tid];
+    const int groups = (__popc(mine) + kPass - 1) / kPass;
+    int at = groups;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const int v = __shfl_up_sync(0xffffffffu, at, o);
+        if (lane >= o) at += v;
+    }
+    if (lane == 31) before[warp] = at;
+    __syncthreads();
+    at -= groups;
+#pragma unroll 1
+    for (int w = 0; w < warp; ++w) at += before[w];
+    if (tid == kExperts - 1) plan->groups = at + groups;
+    uint32_t left = mine;
+#pragma unroll 1
+    for (int g = 0; g < groups; ++g) {
+        plan->expert[at + g] = tid;
+#pragma unroll 1
+        for (int t = 0; t < kRows; ++t) plan->entry[at + g][t] = -1;
+#pragma unroll 1
+        for (int i = 0; i < kPass; ++i) {
+            const int t = left ? __ffs(left) - 1 : -1;
+            plan->row[at + g][i] = (int8_t) t;
+            if (t < 0) continue;
+            plan->entry[at + g][t] = (int8_t) i;
+            plan->weight[at + g][i] = weight[t][tid];
+            left &= left - 1;
+        }
+    }
+}
+
+// ---- the experts ----
+
+constexpr int kInWarps = 4, kLatentTiles = kExpertWidth / kTileCols, kInItems = kFfShare / 32;
+
+// An item is 32 of a group's hidden values: a warp a tile of 16 rows of one of the two projections.
+template <int TY>
+__global__ void __launch_bounds__(32 * kInWarps) in_kernel(const uint8_t* __restrict__ w, const uint32_t* __restrict__ input, const Plan* __restrict__ plan,
+                                                           const Act8 hidden, uint32_t* abort) {
+    __shared__ uint32_t grid[iq::Grid<TY>::kWords > 0 ? iq::Grid<TY>::kWords : 1];
+    __shared__ __align__(16) uint32_t codes[kPass][kCards * kCodeWords];
+    __shared__ __align__(16) float scale[kPass][kCards * kHalfUnits];
+    __shared__ int8_t rows[kPass];
+    __shared__ Left<2> part[kInWarps];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, items = plan->groups * kInItems;
+    stage_grid<TY>(grid);
+    if (tid < kPass) rows[tid] = -2;
+    __syncthreads();
+#pragma unroll 1
+    for (int item = blockIdx.x; item < items; item += gridDim.x) {
+        const int group = item / kInItems, unit = item % kInItems, e = plan->expert[group];
+        // the group's rows, of which a block's last item may have left some; the other card's half once it is here
+#pragma unroll 1
+        for (int i = tid; i < kPass * kCards * kLatentWords / 4; i += 32 * kInWarps) {
+            constexpr int kRowWords = kCards * kLatentWords / 4, kHalfWords = kLatentWords / 4;
+            const int entry = i / kRowWords, at = i % kRowWords, half = at / kHalfWords, place = at % kHalfWords, row = plan->row[group][entry];
+            if (row < 0 || rows[entry] == row) continue;
+            const uint4 v = take_words(input + ((size_t) row * kRowWords + at) * 4, abort);
+            if (place < kCodeWords / 4)
+                *reinterpret_cast<uint4*>(codes[entry] + half * kCodeWords + 4 * place) = make_uint4(v.x ^ kCodeBias, v.y ^ kCodeBias, v.z ^ kCodeBias, v.w ^ kCodeBias);
+            else
+                *reinterpret_cast<uint4*>(scale[entry] + half * kHalfUnits + 4 * (place - kCodeWords / 4)) = make_uint4(v.x & ~1u, v.y & ~1u, v.z & ~1u, v.w & ~1u);
+        }
+        __syncthreads();
+        if (tid < kPass) rows[tid] = plan->row[group][tid];
+        __syncthreads();
+        struct {
+            const uint32_t (&codes_)[kPass][kCards * kCodeWords];
+            const float (&scale)[kPass][kCards * kHalfUnits];
+            const int8_t* rows;
+            int lane;
+            __device__ __forceinline__ uint2 codes(int column) const {
+                const int e = lane >> 2;
+                return rows[e] < 0 ? make_uint2(0u, 0u) : *reinterpret_cast<const uint2*>(codes_[e] + column / 4 + 2 * (lane & 3));
+            }
+            __device__ __forceinline__ void scales(int unit, float (&s)[2]) const {
+                s[0] = rows[2 * (lane & 3)] < 0 ? 0.0f : scale[2 * (lane & 3)][unit], s[1] = rows[2 * (lane & 3) + 1] < 0 ? 0.0f : scale[2 * (lane & 3) + 1][unit];
+            }
+            __device__ __forceinline__ void sums(int, float (&)[2]) const {}
+        } x = {codes, scale, rows, lane};
+        TileSums f;
+        const int tile = 2 * unit + (warp >> 1);
+        run_tiles<TY>(f, w + (((size_t) e * 2 * kInItems + tile) * 2 + (warp & 1)) * kLatentTiles * kTileBytes<TY>, grid, x, 0, kLatentTiles);
+        part[warp].put(f);
+        __syncthreads();
+#pragma unroll 1
+        for (int i = warp; i < kPass; i += kInWarps) {
+            if (rows[i] < 0) continue;
+            const Left<2>* const p = part + 2 * (lane >> 4);
+            const float g = fminf(silu(p[0].at(lane & 15, i)), kExpertClamp), u = fmaxf(fminf(p[1].at(lane & 15, i), kExpertClamp), -kExpertClamp);
+            put_unit(__fmul_rn(g, u), hidden, ((size_t) group * kPass + i) * (kFfShare / kUnit) + unit);
+        }
+        __syncthreads();
+    }
+}
+
+constexpr int kOutWarps = 8, kOutTiles = kFfShare / kTileCols;
+
+// A block has 16 rows of every expert's down projection, the warps a group each at a time.
+template <int TY>
+__global__ void __launch_bounds__(32 * kOutWarps) out_kernel(const uint8_t* __restrict__ w, int card, int T, const ExpertWork k) {
+    __shared__ uint32_t grid[iq::Grid<TY>::kWords > 0 ? iq::Grid<TY>::kWords : 1];
+    __shared__ Left<2> part[kOutWarps];
+    __shared__ int8_t entry[kOutWarps][kRows];
+    __shared__ float weight[kOutWarps][kPass];
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, tile = blockIdx.x, groups = k.plan->groups;
+    const Plan& plan = *k.plan;
+    stage_grid<TY>(grid);
+    // the input's words of the other card, which nobody reads any more: the launch that read them is over
+    if (k.input_link.from != nullptr)
+#pragma unroll 1
+        for (int i = tile * 32 * kOutWarps + tid; i < T * kLatentWords / 4; i += gridDim.x * 32 * kOutWarps) {
+            const int row = i / (kLatentWords / 4), at = i % (kLatentWords / 4);
+            reinterpret_cast<uint4*>(k.input_link.from + ((size_t) row * kCards + 1 - card) * kLatentWords)[at] = make_uint4(0u, 0u, 0u, 0u);
+        }
+    const int cell = tid / kTileRows, r = tid % kTileRows;      // a window's row, one of the tile's
+    float sum = 0.0f;
+#pragma unroll 1
+    for (int first = 0; first < groups; first += kOutWarps) {
+        const int group = first + warp;
+        if (group < groups) {
+            TileSums f;
+            run_tiles<TY>(f, w + ((size_t) plan.expert[group] * (kExpertWidth / kTileRows) + tile) * kOutTiles * kTileBytes<TY>, grid,
+                          entries(k.hidden, kFfShare, lane, [&](int e) { return plan.row[group][e] < 0 ? -1 : group * kPass + e; }), 0, kOutTiles);
+            part[warp].put(f);
+            if (lane < kRows) entry[warp][lane] = plan.entry[group][lane];
+            if (lane < kPass) weight[warp][lane] = plan.weight[group][lane];
+        } else if (lane < kRows) {
+            entry[warp][lane] = -1;
+        }
+        __syncthreads();
+        if (cell < T)
+#pragma unroll
+            for (int g = 0; g < kOutWarps; ++g)
+                if (const int e = entry[g][cell]; e >= 0) sum = __fmaf_rn(weight[g][e], part[g].at(r, e), sum);
+        __syncthreads();
+    }
+    const float next = __shfl_xor_sync(0xffffffffu, sum, 1);
+    if (cell >= T) return;
+    // the half of the width that this card sums, or the other's
+    const int owner = tile / (kHalfLatent / kTileRows), at = tile % (kHalfLatent / kTileRows) * kTileRows + r;
+    if (owner == card) {
+        k.sum[(size_t) cell * kHalfLatent + at] = sum;
+        return;
+    }
+    if (k.sum_link.to != nullptr && !(r & 1))
+        *const_cast<volatile uint32_t*>(k.sum_link.to + ((size_t) cell * kHalfLatent + at) / 2) = filled(half2_bits(sum, next));
+}
+
+// ---- the way back ----
+
+constexpr int kCloseWarps = 4;
+
+// 32 of the residual's columns: two warps routed_up, half of its columns each, and two the shared expert's, a tile of 16 rows each.
+__global__ void __launch_bounds__(32 * kCloseWarps) close_kernel(const ExpertWeights w, int T, const ExpertWork k, const ToBoth to, uint32_t* abort) {
+    __shared__ uint16_t x[kPass][kHalfLatent];
+    __shared__ Left<4> up[2];
+    __shared__ Left<2> shared[2];
+    constexpr int kUnits = kHalfLatent / 16;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, tile = blockIdx.x;
+#pragma unroll 1
+    for (int first = 0; first < T; first += kPass) {
+        const int n = min(T - first, kPass);
+#pragma unroll 1
+        for (int i = tid; i < n * kHalfLatent / 8; i += 32 * kCloseWarps) {   // eight values a thread
+            const size_t at = (size_t) first * kHalfLatent + 8 * i;
+            float other[8] = {};
+            if (k.sum_link.from != nullptr) {
+                const uint4 v = take_words(k.sum_link.from + at / 2, abort);
+                other[0] = half_low(~v.x), other[1] = half_high(~v.x), other[2] = half_low(~v.y), other[3] = half_high(~v.y);
+                other[4] = half_low(~v.z), other[5] = half_high(~v.z), other[6] = half_low(~v.w), other[7] = half_high(~v.w);
+            }
+#pragma unroll
+            for (int j = 0; j < 8; ++j) x[0][8 * i + j] = (uint16_t) bf_bits(__fadd_rn(k.sum[at + j], other[j]));
+        }
+        __syncthreads();
+        if (warp < 2) {
+            UnitSums f;
+            run_units(f, w.up + (size_t) tile * kUnits * kUnitBytes, warp * (kUnits / 2), kUnits / 2, [&](int unit) {
+                return (lane >> 2) < n ? *reinterpret_cast<const uint2*>(x[lane >> 2] + 16 * unit + 4 * (lane & 3)) : make_uint2(0u, 0u);
+            });
+            up[warp].put(f);
+        } else {
+            TileSums f;
+            run_tiles<iq::Q8_0>(f, w.shared_out.w + (size_t) (2 * tile + warp - 2) * kOutTiles * kTileBytes<iq::Q8_0>, nullptr,
+                                entries(k.shared, kFfShare, lane, [&](int e) { return e < n ? first + e : -1; }), 0, kOutTiles);
+            shared[warp - 2].put(f);
+        }
+        __syncthreads();
+#pragma unroll 1
+        for (int i = tid; i < 4 * n; i += 32 * kCloseWarps) {
+            const int e = i >> 2, r = 8 * (i & 3);
+            float v[8];
+#pragma unroll
+            for (int j = 0; j < 8; ++j)
+                v[j] = __fadd_rn(__fadd_rn(up[0].at(r + j, e), up[1].at(r + j, e)), shared[r >> 4].at((r + j) & 15, e));
+            to.put(first + e, 32 * tile + r, v);
+        }
+        __syncthreads();
+    }
+}
+
+bool window_rows(int T) { return T >= 1 && T <= kRows; }
+constexpr int kInBlocks = 82 * 6;
+
+}  // namespace
+
+void experts_open(const ExpertWeights& w, int card, const uint16_t* b, const Act8& x, int T, const ExpertWork& k, void* stream) {
+    require(window_rows(T) && w.shared_in.type == iq::Q8_0, "experts_open: rows");
+    open_kernel<<<(kFfShare + kHalfLatent + kExperts) / 32, 32 * kOpenWarps, 0, (cudaStream_t) stream>>>(w, card, b, x, T, k);
+    check_launch("experts_open");
+}
+void experts_choose(const float* bias, int T, const ExpertWork& k, void* stream) {
+    require(window_rows(T), "experts_choose: rows");
+    choose_kernel<<<1, 32 * kChooseWarps, 0, (cudaStream_t) stream>>>(k.scores, bias, T, k.plan);
+    check_launch("experts_choose");
+}
+void experts_in(const Tiles& w, int T, const ExpertWork& k, uint32_t* abort, void* stream) {
+    require(window_rows(T), "experts_in: rows");
+    const int most = T * kUsed * kInItems, blocks = most < kInBlocks ? most : kInBlocks;
+    switch (w.type) {
+#define GRANITE_HY_CASE(TY) \
+    case iq::TY: in_kernel<iq::TY><<<blocks, 32 * kInWarps, 0, (cudaStream_t) stream>>>(w.w, k.input, k.plan, k.hidden, abort); break;
+        GRANITE_HY_EXPERT_TYPES(GRANITE_HY_CASE)
+#undef GRANITE_HY_CASE
+        default: throw std::runtime_error("hy_v4_flash experts_in: no kernel for its type");
+    }
+    check_launch("experts_in");
+}
+void experts_out(const Tiles& w, int card, int T, const ExpertWork& k, void* stream) {
+    require(window_rows(T), "experts_out: rows");
+    switch (w.type) {
+#define GRANITE_HY_CASE(TY) \
+    case iq::TY: out_kernel<iq::TY><<<kExpertWidth / kTileRows, 32 * kOutWarps, 0, (cudaStream_t) stream>>>(w.w, card, T, k); break;
+        GRANITE_HY_EXPERT_TYPES(GRANITE_HY_CASE)
+#undef GRANITE_HY_CASE
+        default: throw std::runtime_error("hy_v4_flash experts_out: no kernel for its type");
+    }
+    check_launch("experts_out");
+}
+void experts_close(const ExpertWeights& w, int T, const ExpertWork& k, uint16_t* own, const Link& link, uint32_t* abort, void* stream) {
+    require(window_rows(T) && w.shared_out.type == iq::Q8_0, "experts_close: rows");
+    close_kernel<<<kEmbd / 32, 32 * kCloseWarps, 0, (cudaStream_t) stream>>>(w, T, k, ToBoth{own, link}, abort);
+    check_launch("experts_close");
+}
+
+}  // namespace granite::models::hy_v4_flash

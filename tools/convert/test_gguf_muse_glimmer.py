@@ -30,7 +30,7 @@ VOCAB = TOKENS + [f"[PAD{i}]" for i in range(len(TOKENS), V)]
 ORDER = {"IQ1_S": "74f30e79f6c0ba93", "IQ1_M": "ddf6fb2d7a8fb0c2", "IQ2_XXS": "7700f64548a99152", "IQ2_XS": "63a2758a0754d083",
          "IQ2_S": "423078938cbba889", "Q2_K": "fc417a774128f20f", "IQ3_XXS": "a37c849416933a48", "IQ3_S": "a9dcf5ccf52685c8",
          "Q3_K": "ac5c3073a0b92f62", "IQ4_XS": "4207cfb6330cb7df", "Q4_K": "bbaa2267c319af80", "Q8_0": "edd503b4a163ea8d",
-         "Q2_0": "fc4aaa688b861738"}
+         "Q2_0": "fc4aaa688b861738", "Q1_0": "5789d5c57dd6faa8"}
 
 
 def bit_map(ty: int) -> np.ndarray:
@@ -49,7 +49,7 @@ def gguf_value(v):
     if isinstance(v, bool):
         return 7, struct.pack("<B", v)
     if isinstance(v, int):
-        return 4, struct.pack("<I", v)
+        return (4, struct.pack("<I", v)) if v >= 0 else (5, struct.pack("<i", v))
     if isinstance(v, float):
         return 6, struct.pack("<f", v)
     if isinstance(v, str):

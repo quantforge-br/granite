@@ -24,6 +24,14 @@ From NVIDIA's Nemotron Cascade 3 30B A3B with 5-bit experts (tools/convert/check
   --gguf FILE        a GGUF of the same model with Q5_0 / Q5_1 routed experts, which are taken block for block
   --sums FILE        sha256sum's list of those files, which each of them has to match
 
+From Tencent's Hy4.1-flash in a GGUF with a type a tensor (tools/convert/checkpoint_hy_v4_flash.py)
+  --checkpoint DIR   the release's config.json (model type hy_v4_flash), tokenizer.json and chat template, which the GGUF has to
+                     agree with; no weights are read from it
+  --gguf FILE        the model, its blocks taken as they are. The n-gram table stays a file of its own
+  --drafter FILE     the release's DFly2 drafter, the BF16 GGUF, carried in the same pack
+  --mmproj FILE      the model's vision projector (GGUF), carried whole
+  --sums FILE        sha256sum's list of those files, which each of them has to match
+
 Options
   --name NAME        the model's name, reported by the server
   --workers N        converter processes
@@ -106,11 +114,12 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", help="the .granite file to write")
     ap.add_argument("--name")
-    ap.add_argument("--checkpoint", metavar="DIR", help="a checkpoint (inkling2_loop, muse_glimmer or nemotron_h): a whole pack")
-    ap.add_argument("--drafter", metavar="DIR", help="a DFlash 2 drafter's checkpoint to carry in the pack (muse_glimmer)")
-    ap.add_argument("--gguf", metavar="FILE", help="a GGUF of the same model to take the weights from (muse_glimmer), or the routed experts (nemotron_h)")
+    ap.add_argument("--checkpoint", metavar="DIR", help="a checkpoint (inkling2_loop, muse_glimmer, nemotron_h or hy_v4_flash): a whole pack")
+    ap.add_argument("--drafter", metavar="PATH", help="a drafter to carry in the pack: a DFlash 2 checkpoint's directory (muse_glimmer) or a DFly2 BF16 GGUF (hy_v4_flash)")
+    ap.add_argument("--gguf", metavar="FILE", help="a GGUF of the same model to take the weights from (muse_glimmer, hy_v4_flash), or the routed experts (nemotron_h)")
     ap.add_argument("--trunk", metavar="FILE", help="a BF16 GGUF with everything but the routed experts (nemotron_h)")
-    ap.add_argument("--sums", metavar="FILE", help="sha256sum's list of the source files (nemotron_h)")
+    ap.add_argument("--mmproj", metavar="FILE", help="a vision projector's GGUF to carry in the pack (hy_v4_flash)")
+    ap.add_argument("--sums", metavar="FILE", help="sha256sum's list of the source files (nemotron_h, hy_v4_flash)")
     ap.add_argument("--imatrix", metavar="FILE", help="with --gguf: the model's importance matrix (muse_glimmer)")
     ap.add_argument("--workers", type=int, default=16, help="converter processes (inkling2_loop)")
     ap.add_argument("--force", action="store_true", help="overwrite --out")
@@ -122,10 +131,12 @@ def main():
     if not Path(a.checkpoint).is_dir():
         ap.error(f"missing input: {a.checkpoint}")
     model_type = checkpoint_model_type(Path(a.checkpoint))
-    if a.drafter and (model_type != "muse_glimmer" or not Path(a.drafter).is_dir()):
-        ap.error("--drafter takes a drafter's directory, with a muse_glimmer checkpoint")
-    if a.gguf and (model_type not in ("muse_glimmer", "nemotron_h") or not Path(a.gguf).is_file()):
-        ap.error("--gguf takes a GGUF file, with a muse_glimmer or a nemotron_h checkpoint")
+    if a.drafter and not (Path(a.drafter).is_dir() if model_type == "muse_glimmer" else model_type == "hy_v4_flash" and Path(a.drafter).is_file()):
+        ap.error("--drafter takes a drafter's directory with a muse_glimmer checkpoint, its GGUF file with a hy_v4_flash one")
+    if a.gguf and (model_type not in ("muse_glimmer", "nemotron_h", "hy_v4_flash") or not Path(a.gguf).is_file()):
+        ap.error("--gguf takes a GGUF file, with a muse_glimmer, a nemotron_h or a hy_v4_flash checkpoint")
+    if a.mmproj and (model_type != "hy_v4_flash" or not Path(a.mmproj).is_file()):
+        ap.error("--mmproj takes a projector's GGUF file, with a hy_v4_flash checkpoint")
     if a.imatrix and not (a.gguf and model_type == "muse_glimmer" and Path(a.imatrix).is_file()):
         ap.error("--imatrix takes an importance matrix's file, with --gguf and a muse_glimmer checkpoint")
     if model_type == "nemotron_h":
@@ -134,15 +145,23 @@ def main():
         import checkpoint_nemotron_h as N
         N.build(a, Job, die)
         return
-    if a.trunk or a.sums:
-        ap.error("--trunk and --sums go with a nemotron_h checkpoint")
+    if a.trunk:
+        ap.error("--trunk goes with a nemotron_h checkpoint")
+    if model_type == "hy_v4_flash":
+        if not a.gguf:
+            ap.error("a hy_v4_flash checkpoint takes --gguf, the file with its weights")
+        import checkpoint_hy_v4_flash as H
+        H.build(a, Job, die)
+        return
+    if a.sums:
+        ap.error("--sums goes with a nemotron_h or a hy_v4_flash checkpoint")
     if model_type == "muse_glimmer":
         import checkpoint_muse_glimmer as M
         M.build(a, Job, fingerprint, die)
         return
     if model_type != "inkling2_loop":
         ap.error(f"{a.checkpoint}: model type {model_type!r}; --checkpoint takes an Inkling 2 (inkling2_loop), a Muse Glimmer "
-                 "(muse_glimmer) or a Nemotron Cascade 3 (nemotron_h) checkpoint")
+                 "(muse_glimmer), a Nemotron Cascade 3 (nemotron_h) or a Hy4.1-flash (hy_v4_flash) checkpoint")
     import checkpoint_inkling2 as I
     I.build(a, Job, fingerprint, die)
 

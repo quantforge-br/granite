@@ -1,0 +1,131 @@
+# Hy4.1-flash
+
+Granite's `hy_v4_flash` path runs Tencent's Hy4.1-flash, a mixture-of-experts model with sliding-window and sparse attention, four
+residual streams and a table of n-grams, in tensor parallel over two sm_86 cards. Build it with `-DGRANITE_MODELS=hy_v4_flash`,
+`maintained` or `all` ([building](../building.md#models-in-the-build)). The supported pack keeps ISTA-DASLab's GSQ-RCO IQ2_XXS
+build. What granite supports: [models](index.md). Rounding and validation: [precision](../precision/hy_v4_flash.md).
+
+## Pack
+
+One `.granite` file from the release's directory (its configuration, tokenizer and chat template; no weights are read from it) and
+the files of [ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/Hy4.1-flash-GSQ-RCO-GGUF):
+
+```sh
+python3 tools/convert/convert.py --checkpoint RELEASE_DIR --gguf Hy4.1-flash-GSQ-RCO-IQ2_XXS.gguf \
+  --drafter dfly-Hy4.1-flash-BF16.gguf --mmproj mmproj-Hy4.1-flash-BF16.gguf \
+  --sums SHA256SUMS --name "Hy4.1 flash GSQ-RCO" --out model.granite
+python3 tools/model_file.py verify model.granite
+```
+
+| Tensors | Format |
+| --- | --- |
+| Routed experts | Q1_0, IQ2_XXS, IQ2_XS, IQ2_S or IQ3_XXS, a type a layer and role, the GGUF's blocks bit for bit |
+| Attention gate and output | IQ4_XS or Q4_K, a type a layer |
+| Head; query up-projection and shared expert | IQ3_S; Q8_0 |
+| The other projections, router, first layer's MLP, indexer, token embedding | BF16 |
+| Norms, stream mixers, sinks, routing bias | FP32 |
+| Drafter | BF16 where it makes the latent rows and the correction's way down, the rest Q8_0 as llama.cpp rounds it |
+
+Blocks change place and nothing else: tiles of 16 rows by 256 columns, a part a card where the cards share a matrix by columns.
+The router is FP32 in the GGUF and every value of it is a BF16 one; a value that is not stops the conversion. `--sums` names a list by
+`sha256sum`: a source file that does not match its line stops it too. Without `--drafter` the pack is the same without a drafter.
+
+### The n-gram table
+
+The table (`Hy4.1-flash-Engram-BF16.gguf`, 118 GiB) stays a file of its own, larger than the machine's memory. `--engram FILE` is
+required and the engine reads from the drive, past the system's cache, the 64 rows of 192 bytes that each token names. Keep it on
+the fastest NVMe drive: a prompt asks for about 50 distinct rows a token, at random places.
+
+## Architecture
+
+Width 3,072, vocabulary 120,832, 42 layers over four residual streams that a hyper-connection mixes into and out of every block.
+
+- **Attention.** Heads share one latent of 512 values and a turned key of 64 a position; a query's 192 plain values are taken into
+  the latent's space. A learned sink takes a share of each head's probability, and a sigmoid gate multiplies its output. 30 layers have
+  64 heads over the last 512 positions. 12 have 32 heads over 2,048 positions, in pools of four, that an indexer of 16 heads
+  picks from the whole context.
+- **Experts.** The first layer is dense. The others have 512 routed experts, 16 a token, in a latent of 1,536 values, and one
+  shared expert.
+- **N-grams.** Four layers add to the streams what the token's last bigram and trigram have in the table.
+
+## Running the pack
+
+```sh
+bin/granite serve --model model.granite --engram Hy4.1-flash-Engram-BF16.gguf --gpu 0,1 --max-context 65536
+```
+
+The path takes exactly two alike cards with peer access and one session. There is no `--kv` choice: the sparse layers keep int8
+latents and BF16 turned keys, on both cards; the sliding layers keep the same in a ring.
+
+A window's kernels replay from captured graphs, one a card for each shape of window: a shape's first window runs from the
+stream, its second is captured.
+
+## Two cards
+
+Both cards hold the same bits of the four streams, of the caches and of the routing. Each computes its share of every product: half
+of the heads, of every expert's hidden rows, of the vocabulary in the embedding and the head. They exchange their parts of a
+block's output, rounded to FP16, and add them in one order.
+
+- **A window** (up to 16 rows) exchanges inside its kernels, through words in the other card's memory. Its first kernels start
+  while the drive still reads its n-gram rows, and those that need the rows wait for the host's word that they are there.
+- **A prompt** runs up to 2,048 rows at a time. From 256 rows on two waves share the cards: a card computes one while the other's
+  parts cross the link. A thread reads the n-gram rows a wave ahead. Prompts of fewer than 32 rows run as windows.
+
+## Conversations
+
+Going back up to 512 positions is a change of position: the sliding layers' rings still hold what a row reads. Further back a
+conversation starts at a checkpoint, which holds the rings and the start of the pool that the next row is in. With
+`conversation-cache-mib` set, a conversation that another one replaces is parked in RAM or on disk with its sparse caches.
+
+## Drafting
+
+The pack carries the release's DFly2.1 drafter: five dense layers that read the sparse layers' own caches, at the positions
+the model picked for its last row, and a correction that lets each draft depend on the one before.
+
+- `--spec` defaults to 8, the drafter's block: the last pick and seven drafts. `--spec N` lowers the cap, `--spec 0` turns drafting
+  off and frees its memory. There is no `--drafter`.
+- The model verifies the drafts in its next window, so a greedy reply is the reply `--spec 0` gives. A sampled request
+  without a seed has its drafts drawn at the request's temperature, and a window keeps each by speculative sampling.
+
+## Chat, thinking and tools
+
+The server renders the pack's chat template and reads the reply by its control tokens: reasoning up to `</think>`, the answer, and
+calls as `<tool_calls>` blocks. The release's tags end in a word of its own, `<tool_calls:opensource>`: the server reads it from
+the template and the engine's grammar from the pack's vocabulary. Thinking is on by default. The template knows two levels of
+effort: `none`, or `enable_thinking: false`, turns thinking off, and every other level is `high`. The pack's sampling defaults are
+temperature 0.9 and top-p 1.
+
+## Memory and speed
+
+The most memory each card held during a request, and the least it had free:
+
+| `--max-context` | Drafter | Prompt (tokens) | Used on GPU 0, GPU 1 (MiB) | Free (MiB) |
+| ---: | --- | ---: | ---: | ---: |
+| 65,536 | yes | 3,195 | 23,393, 23,333 | 753, 813 |
+| 131,072 | yes | 124,945 | 23,909, 23,849 | 237, 297 |
+| 196,608 | `--spec 0` | 191,161 | 23,923, 23,887 | 223, 259 |
+
+The caches are whole from the start: a longer prompt takes no more of them. The weights take 21,899 MiB a card with the drafter and
+21,416 without, a position 8.1 KiB a card, in the 12 sparse layers alone. Use 65,536 with the drafter: it leaves room for whatever else
+is on the cards. Do not use 131,072 with the drafter on a card that also draws the desktop: another program's window can take what is
+left. A longer context gains from `--spec 0`, which frees the drafter's memory. A start that does not fit says so. The kernels take at
+most 196,608 of context.
+
+The request with 124,945 tokens took 45 s; the one with 191,161 took 71 s, and the reply had both of the notes that stood a tenth and two thirds into it.
+
+`granite-bench` on two RTX 3090s at 270 W each, seed 7:
+
+| | No drafter | Drafter |
+| --- | ---: | ---: |
+| 512-token prompt (tok/s) | 1,925 | 1,923 |
+| 2k prompt (tok/s) | 2,965 | 2,892 |
+| 16k prompt (tok/s) | 3,122 | 3,114 |
+| 64k prompt (tok/s) | 3,023 | 3,035 |
+| Decode: conversation, structured, prose (tok/s) | 109, 107, 108 | 184, 404, 144 |
+| Tokens a window: conversation, structured, prose | 1 | 2.50, 7.87, 1.76 |
+
+## Limits
+
+- Text only: the pack carries the image encoder, but the engine does not run it, and a start with `--vision` is refused.
+- One session; no idle sleep and no lent VRAM.
+- No other build of the model: the kernels are compiled for these sizes and these formats.

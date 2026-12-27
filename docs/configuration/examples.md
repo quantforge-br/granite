@@ -35,6 +35,11 @@ slot only.
 Like the first, with the Nemotron pack, no `kv` and no `vision` key, and `"drafter": "drafter.granite"` naming the converted
 DFlash 2 file ([drafting](../models/nemotron_h.md#drafting)). Two cards and one slot only.
 
+## Hy4.1-flash
+
+Like the first, with the Hy4.1-flash pack, no `kv` and no `vision` key, and `"engram": "Hy4.1-flash-Engram-BF16.gguf"` naming the
+[n-gram table](../models/hy_v4_flash.md#the-n-gram-table), which it cannot start without. Two cards and one slot only.
+
 ## Inkling 2 Mini on one card
 
 `inkling2` is outside the maintained scope. On one card every expert sits on the card while the context leaves room; past that

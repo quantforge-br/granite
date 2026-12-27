@@ -423,6 +423,25 @@ static void test_calls_end() {
     set_tool_form(saved);
 }
 
+// Several calls in one block, with a text between two or side by side.
+static void test_calls_share_block() {
+    const std::string one = "<function=w>\n<parameter=c>\nParis\n</parameter>\n</function>";
+    const ToolForm saved = tool_form();
+    for (const std::string between : {"\n", ""}) {
+        ToolForm f = saved;
+        f.calls_share_block = true;
+        f.calls_between = between;
+        set_tool_form(f);
+        std::string err;
+        auto g = Grammar::parse(tool_call_gbnf(R"([{"name":"w","parameters":{"type":"object","properties":{"c":{"type":"string"}},"required":["c"]}}])", ToolGrammarOptions{}, err), err);
+        CHECK(g);
+        if (!g) continue;
+        CHECK(call_ok(g, "<tool_call>\n" + one + "\n</tool_call>") && call_ok(g, "<tool_call>\n" + one + between + one + between + one + "\n</tool_call>"));
+        CHECK(!call_ok(g, "<tool_call>\n" + one + (between.empty() ? "\n" : "") + one + "\n</tool_call>"));
+    }
+    set_tool_form(saved);
+}
+
 // Boolean schemas: `true` is the empty schema (any value), `false` has no valid value.
 static void test_boolean_schemas() {
     std::string err;
@@ -676,6 +695,7 @@ int main() {
     test_control_escapes();
     test_multibyte_text_end();
     test_calls_end();
+    test_calls_share_block();
     test_boolean_schemas();
     test_pointers_and_surrogates();
     test_limits();

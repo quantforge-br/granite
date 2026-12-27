@@ -57,7 +57,8 @@ class Stated(unittest.TestCase):
     SAID = STATED_SCHEMA + json.dumps(SCHEMA, ensure_ascii=False)
     TOOLS = [{"name": "time", "description": "clock", "parameters": {"type": "object", "properties": {}}}]
     SOURCES = {"inkling2": "tests/fixtures/inkling2_chat_template.jinja", "muse_glimmer": "tests/fixtures/muse_glimmer_chat_template.jinja",
-               "nemotron_h": "tests/fixtures/nemotron_h_chat_template.jinja", "mistral5": None, "qwen4exp": None, None: "chat_template.jinja"}
+               "nemotron_h": "tests/fixtures/nemotron_h_chat_template.jinja", "hy_v4_flash": "tests/fixtures/hy_v4_flash_chat_template.jinja",
+               "mistral5": None, "qwen4exp": None, None: "chat_template.jinja"}
 
     def prompt(self, arch, form, tools=None, system="Be brief."):
         dialect, source = dialect_for(arch), self.SOURCES[arch]

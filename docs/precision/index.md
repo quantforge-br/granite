@@ -10,6 +10,8 @@ Each model documents what it computes in and what each rounding costs. The gate 
   what two cards round, and teacher-forced comparison against exact reference arithmetic.
 - [Nemotron Cascade 3 30B A3B](nemotron_h.md): 5-bit experts, 11-bit Mamba, int8 activations in groups of 32, and the loss
   against BF16.
+- [Hy4.1-flash](hy_v4_flash.md): the GSQ-RCO IQ2_XXS blocks, int8 latents, FP16 exchanges, and the loss against the same weights in FP32
+  and against BF16.
 - [Inkling 2 Mini](inkling2.md): weights, stages, the attention caches and quality against its reference (the release
   with its experts dequantized to BF16, not a true BF16 model).
 - [How quality is measured](quality.md): the gate, the BF16 references, greedy identity and reproduction commands.

@@ -18,12 +18,13 @@ from __future__ import annotations
 import numpy as np
 
 IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, Q2_K = 19, 29, 16, 17, 22, 10
-IQ3_XXS, IQ3_S, Q3_K, IQ4_XS, Q4_K, Q8_0, Q2_0 = 18, 21, 11, 23, 12, 8, 42
+IQ3_XXS, IQ3_S, Q3_K, IQ4_XS, Q4_K, Q8_0, Q2_0, Q1_0 = 18, 21, 11, 23, 12, 8, 42, 41
 NAME = {IQ1_S: "IQ1_S", IQ1_M: "IQ1_M", IQ2_XXS: "IQ2_XXS", IQ2_XS: "IQ2_XS", IQ2_S: "IQ2_S", Q2_K: "Q2_K",
-        IQ3_XXS: "IQ3_XXS", IQ3_S: "IQ3_S", Q3_K: "Q3_K", IQ4_XS: "IQ4_XS", Q4_K: "Q4_K", Q8_0: "Q8_0", Q2_0: "Q2_0"}
-# bytes of 256 weights as GGUF holds them (Q8_0: eight blocks of 32, Q2_0: four of 64)
+        IQ3_XXS: "IQ3_XXS", IQ3_S: "IQ3_S", Q3_K: "Q3_K", IQ4_XS: "IQ4_XS", Q4_K: "Q4_K", Q8_0: "Q8_0", Q2_0: "Q2_0",
+        Q1_0: "Q1_0"}
+# bytes of 256 weights as GGUF holds them (Q8_0: eight blocks of 32, Q2_0: four of 64, Q1_0: two of 128)
 BYTES = {IQ1_S: 50, IQ1_M: 56, IQ2_XXS: 66, IQ2_XS: 74, IQ2_S: 82, Q2_K: 84, IQ3_XXS: 98, IQ3_S: 110, Q3_K: 110,
-         IQ4_XS: 136, Q4_K: 144, Q8_0: 272, Q2_0: 72}
+         IQ4_XS: 136, Q4_K: 144, Q8_0: 272, Q2_0: 72, Q1_0: 36}
 SIGNED = {IQ3_XXS: IQ3_XXS + 64, IQ3_S: IQ3_S + 64}
 NAME |= {to: NAME[ty] + "_SIGNED" for ty, to in SIGNED.items()}
 PACKED = BYTES | {SIGNED[IQ3_XXS]: 102, SIGNED[IQ3_S]: 110}      # and as an order of pack() holds them
@@ -267,6 +268,14 @@ def pack(ty: int, b: np.ndarray) -> np.ndarray:
         t.lanes(_twos(t, q.reshape(R, B, 8, 4, 8).astype(np.uint32)))
         d0, d1 = t.pair(_u16(x[..., :2]).reshape(R, B, 4))
         t.rows(_halves(d0, d1))
+    elif ty == Q1_0:
+        x = b.reshape(R, B, 2, 18)
+        # a step's signs of a lane are a byte a row: four words hold all of its 256 columns
+        q0, q1 = t.pair(x[..., 2:].reshape(R, B, 8, 4))
+        f = q0.astype(np.uint32) | q1.astype(np.uint32) << 8
+        t.lanes(_halves(f[..., 0::2, :], f[..., 1::2, :]))
+        d0, d1 = t.pair(_u16(x[..., :2]).reshape(R, B, 2))
+        t.rows(np.stack([_halves(d[..., 0], d[..., 1]) for d in (d0, d1)], -1))
     elif ty == Q8_0:
         x = b.reshape(R, B, 8, 34)
         v = _u32(x[..., 2:]).reshape(R, B, 8, 4, 2)

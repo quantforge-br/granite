@@ -174,7 +174,8 @@ bool Guard::begin(const std::string& grammar_json, const int64_t* prompt, size_t
     if (rg.triggers.lazy() && !thinking_) {   // a forced call: the prompt holds its opening
         const auto& starts = rg.triggers.tokens;
         const auto& ends = pv_.vocab->end_ids();
-        const auto opens = [&](int32_t t) { return t == pv_.message || std::find(starts.begin(), starts.end(), t) != starts.end(); };
+        const int32_t by_text = rg.triggers.words.empty() ? -1 : pv_.call_open;   // an added token, whose text starts the grammar
+        const auto opens = [&](int32_t t) { return t >= 0 && (t == pv_.message || t == by_text || std::find(starts.begin(), starts.end(), t) != starts.end()); };
         size_t at = n_prompt;
         while (at > 0 && !opens((int32_t) prompt[at - 1]) && std::find(ends.begin(), ends.end(), (int32_t) prompt[at - 1]) == ends.end()) --at;
         if (at > 0 && opens((int32_t) prompt[at - 1])) {

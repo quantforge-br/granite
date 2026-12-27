@@ -14,7 +14,7 @@ each slot holds `max-context / N` tokens (`--parallel 4 --max-context 262144` gi
 is refused with a 400 that names the length; the start log's `slots` line shows the context each slot gets. `--slot-full-context` gives every slot the whole `--max-context`, at N times the KV cache.
 
 Slots depend on the model: `inkling2` runs the slots' windows as one batch through the weights, `qwen4exp` decodes them one slot
-after another, and `mistral5`, `muse_glimmer` and `nemotron_h` run one session, so their start stops with `--parallel` above 1.
+after another, and `mistral5`, `muse_glimmer`, `nemotron_h` and `hy_v4_flash` run one session, so their start stops with `--parallel` above 1.
 
 Each slot keeps two checkpoints (end of the system prompt, last turn), so a request that starts like the conversation its slot holds
 reads only what differs. No slot takes a conversation's state from another: each one reads a shared system prompt itself.

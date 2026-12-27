@@ -185,6 +185,9 @@ endif()
 if(GRANITE_MODEL_NEMOTRON_H)
   include(src/models/nemotron_h/nemotron_h.cmake)
 endif()
+if(GRANITE_MODEL_HY_V4_FLASH)
+  include(src/models/hy_v4_flash/hy_v4_flash.cmake)
+endif()
 if(GRANITE_MODEL_QWEN4EXP)
 set(_q4k src/models/qwen4exp/kernels)
 add_library(qwen4exp_kernels STATIC
@@ -723,7 +726,7 @@ set_tests_properties(mapped_file_large_test PROPERTIES TIMEOUT 60)
 
 # the platform seams below the engine: thread placement and topology, the compiler helpers, large host regions, the
 # piped child, the system questions, the dynamic loader and the file writes and directory calls (CPU only).
-foreach(_t cpu_test compiler_test region_test process_pipe_test system_test file_write_test)
+foreach(_t cpu_test compiler_test region_test process_pipe_test system_test file_write_test read_ring_test)
   add_executable(platform_${_t} tests/platform/${_t}.cpp)
   target_link_libraries(platform_${_t} PRIVATE platform Threads::Threads)
   target_include_directories(platform_${_t} PRIVATE include)

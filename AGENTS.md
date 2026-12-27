@@ -12,6 +12,7 @@ Maintain these models:
 - **Muse Glimmer 1.5 30B INT4** (`muse_glimmer`). The pack keeps the release's 4-bit weights bit for bit, in groups of 256, and the engine runs the trained arithmetic: int8 activations per token (a card rounds its half of a row the cards split by that half's own largest value) and a 4-bit KV cache on the global layers.
 - **Muse Glimmer 1.5 30B GSQ-RCO IQ3_S** (`muse_glimmer`). The [pack](docs/models/muse_glimmer.md#gsq-rco-iq3_s) keeps ISTA-DASLab's GGUF blocks bit for bit, a type a tensor, with int8 activations in two scale levels and an int8 KV cache on the global layers.
 - **Nemotron Cascade 3 30B A3B with 5-bit experts** (`nemotron_h`). The [pack](docs/models/nemotron_h.md#pack) keeps the LayerFit GGUF's Q5_0 and Q5_1 experts bit for bit, the Mamba-2 projections in BF16 and the rest in Q8_0.
+- **Hy4.1-flash GSQ-RCO IQ2_XXS** (`hy_v4_flash`). The [pack](docs/models/hy_v4_flash.md#pack) keeps ISTA-DASLab's GGUF blocks bit for bit, a type a tensor, with the release's DFly2.1 drafter; the n-gram table stays a file on the drive.
 
 The target is one Linux workstation with **two NVIDIA GeForce RTX 3090s** (Ampere `sm_86`, 24 GiB of VRAM each), an **AMD Ryzen 9 9950X3D** and **64 GB of system RAM**. The GPUs run in tensor parallel (TP2) over PCIe with peer-to-peer access and no NVLink.
 
