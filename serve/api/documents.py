@@ -258,9 +258,6 @@ def _read_pdf(data: bytes, name: str, want) -> tuple[int, str | None, tuple]:
     except Exception as e:  # noqa: BLE001  pypdf raises many kinds on a damaged file
         raise ValueError(f"document {name!r} could not be read as a PDF: {e}") from None
     chosen, read = _page_list(want, n, name)
-    if len(chosen) > MAX_PAGES:
-        raise ValueError(f"document {name!r}: {len(chosen)} pages; at most {MAX_PAGES} are read per document "
-                         "(name the ones to read with \"pages\")")
     items, text, scans, chars, image_bytes = [], [], 0, 0, 0
     for k in chosen:
         try:
@@ -294,8 +291,13 @@ def _read_pdf(data: bytes, name: str, want) -> tuple[int, str | None, tuple]:
 
 def _page_list(want, n: int, name: str) -> tuple[list[int], str | None]:
     """The 0-based pages `want` names ("3", "1-5", "1-5,8", or a number), in order without repeats, and the 1-based
-    ranges as text; None names every page."""
+    ranges as text; None names every page. ValueError for more than MAX_PAGES, before they are listed."""
+    def at_most(count: int) -> None:
+        if count > MAX_PAGES:
+            raise ValueError(f"document {name!r}: {count} pages; at most {MAX_PAGES} are read per document "
+                             "(name the ones to read with \"pages\")")
     if want is None:
+        at_most(n)
         return list(range(n)), None
     if isinstance(want, int) and not isinstance(want, bool):
         want = str(want)
@@ -312,7 +314,9 @@ def _page_list(want, n: int, name: str) -> tuple[list[int], str | None]:
             raise ValueError(usage)
         if last > n:
             raise ValueError(f"document {name!r}: page {last} is past its end ({n} pages)")
+        at_most(last - first + 1)
         chosen.update(range(first - 1, last))
+        at_most(len(chosen))
     pages = sorted(chosen)
     runs, start = [], pages[0]
     for a, b in zip(pages, pages[1:] + [None]):

@@ -447,6 +447,10 @@ class Refusals(unittest.TestCase):
         with mock.patch.object(documents, "MAX_PAGES", 1):
             documents._cache.clear()
             self.refused(anthropic_doc(PAPER), "2 pages; at most 1 are read")
+        for want in (None, "1-2000000", "1-600,599-601", 601 * "7," + "1-601"):   # refused before the pages are listed
+            with self.subTest(want=want), self.assertRaisesRegex(ValueError, "at most 600 are read"):
+                documents._page_list(want, 2000000, "big.pdf")
+        self.assertEqual(documents._page_list("1-600,2-3", 2000000, "big.pdf"), (list(range(600)), "1-600"))
 
 
 class ByUrlOrPath(unittest.TestCase):
