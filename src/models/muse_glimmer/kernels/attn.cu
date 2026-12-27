@@ -734,11 +734,12 @@ constexpr int kBlockTile = 32, kBlockWarps = 4;
 constexpr int kBlockSplits = 8;   // by the drafter's eight KV heads: a block a processor
 __global__ void __launch_bounds__(32 * kBlockWarps, 2) attend_block_kernel(const float* __restrict__ q, const uint16_t* __restrict__ rk,
                                                                           const uint16_t* __restrict__ rv, int cap, int n_head, int n_kv,
-                                                                          int pos0, int T, int window, float* __restrict__ part) {
+                                                                          int from, int pos0, int T, int window,
+                                                                          float* __restrict__ part) {
     __shared__ __align__(16) uint32_t mem[2 * 2 * kBlockTile * kRowLd];
     const int tid = threadIdx.x, warp = tid >> 5, kvh = (int) blockIdx.y, heads = n_head / n_kv;
     const int splits = (int) gridDim.x, split = (int) blockIdx.x, hi = pos0 + T;
-    const auto lo_of = [&](int m) { return max(0, pos0 + m / heads - window + 1); };   // the first position query row m sees
+    const auto lo_of = [&](int m) { return max(from, pos0 + m / heads - window + 1); };   // the first position query row m sees
     uint32_t qa[kHeadDim / 16][4];
     query_rows(qa, [&](int i) {
         const int m = 16 * warp + i;
@@ -924,17 +925,17 @@ void attn_prepare(const float* proj, int64_t ld, int64_t T, int n_head, int64_t 
 
 size_t block_attn_scratch_floats(int64_t T, int n_head) { return (size_t) T * n_head * kBlockSplits * kPart; }
 
-void block_attn(const float* q, const WindowCache& c, int n_head, int n_kv, int64_t pos0, int64_t T, int64_t window, float* scratch,
-                float* out, void* stream) {
+void block_attn(const float* q, const WindowCache& c, int n_head, int n_kv, int64_t from, int64_t pos0, int64_t T, int64_t window,
+                float* scratch, float* out, void* stream) {
     if (T <= 0) return;
-    need(n_kv > 0 && n_head > 0 && n_head % n_kv == 0 && T * (n_head / n_kv) <= 16 * kBlockWarps && pos0 >= 0 && window > 0 &&
+    need(n_kv > 0 && n_head > 0 && n_head % n_kv == 0 && T * (n_head / n_kv) <= 16 * kBlockWarps && from >= 0 && from <= pos0 && window > 0 &&
              c.cap >= window + T - 1 && c.cap >= kBlockTile && pos0 + T + kBlockTile < INT32_MAX && c.cap < INT32_MAX && c.k && c.v &&
              reinterpret_cast<uintptr_t>(scratch) % 16 == 0,
          "block_attn");
-    const int64_t first = std::max<int64_t>(0, pos0 - window + 1) / kBlockTile, tiles = (pos0 + T - 1) / kBlockTile - first + 1;
+    const int64_t first = std::max(from, pos0 - window + 1) / kBlockTile, tiles = (pos0 + T - 1) / kBlockTile - first + 1;
     const int splits = (int) std::min<int64_t>(kBlockSplits, tiles);
     attend_block_kernel<<<dim3((unsigned) splits, (unsigned) n_kv), 32 * kBlockWarps, 0, (cudaStream_t) stream>>>(
-        q, c.k, c.v, (int) c.cap, n_head, n_kv, (int) pos0, (int) T, (int) window, scratch);
+        q, c.k, c.v, (int) c.cap, n_head, n_kv, (int) from, (int) pos0, (int) T, (int) window, scratch);
     check("block_attn");
     attend_merge_kernel<<<dim3((unsigned) n_head, (unsigned) T), kHeadDim, 0, (cudaStream_t) stream>>>(scratch, n_head, splits, 0, out, nullptr, 0, 0, 0);
     check("block_attn");

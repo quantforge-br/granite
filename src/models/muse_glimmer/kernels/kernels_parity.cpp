@@ -891,14 +891,16 @@ void test_block_attention(int n_head, int n_kv, int T, int window, int64_t cap) 
     const auto q = rnd((size_t) (T * n_head * kHeadDim), -2, 2, 73);
     const WindowCache ring{dev(k), dev(v), cap};
     float *d_q = dev(q), *d_o = zeros<float>(q.size()), *d_part = zeros<float>(block_attn_scratch_floats(T, n_head));
-    for (const int64_t pos : {(int64_t) 1, (int64_t) 45, (int64_t) window - 3, 3 * cap - 7, 3 * cap + 5}) {
-        block_attn(d_q, ring, n_head, n_kv, pos, T, window, d_part, d_o, nullptr);
+    struct At { int64_t from, pos; };
+    for (const auto [from, pos] : {At{0, 1}, At{0, 45}, At{0, window - 3}, At{44, 45}, At{40, 45}, At{2 * cap + 1, 2 * cap + 40},
+                                   At{0, 3 * cap - 7}, At{0, 3 * cap + 5}, At{3 * cap + 4, 3 * cap + 5}}) {
+        block_attn(d_q, ring, n_head, n_kv, from, pos, T, window, d_part, d_o, nullptr);
         const auto o = host(d_o, q.size());
         double err = 0;
         for (int t = 0; t < T; ++t)
             for (int h = 0; h < n_head; ++h) {
                 const float* qv = &q[(size_t) (t * n_head + h) * kHeadDim];
-                const int64_t lo = std::max<int64_t>(0, pos + t - window + 1), n = pos + T - lo;
+                const int64_t lo = std::max(from, pos + t - window + 1), n = pos + T - lo;
                 std::vector<double> sc((size_t) n), acc(kHeadDim, 0.0);
                 const auto at = [&](int64_t j) { return (size_t) ((lo + j) % cap) * width + (size_t) (h / (n_head / n_kv)) * kHeadDim; };
                 for (int64_t j = 0; j < n; ++j) {
@@ -1388,7 +1390,7 @@ void bench() {
         const WindowCache ring{zeros<uint16_t>((size_t) bcap * 8 * kHeadDim), zeros<uint16_t>((size_t) bcap * 8 * kHeadDim), bcap};
         for (const int64_t at : {(int64_t) 700, 3 * bcap})
             std::printf("bench block_attn  T=%-4d heads=32 over 8, window=%d, position %-5lld %10.1f us\n", kRows, window, (long long) at,
-                        time_us([&] { block_attn(d_bq, ring, 32, 8, at, kRows, window, d_bp, d_bo, nullptr); }, 50));
+                        time_us([&] { block_attn(d_bq, ring, 32, 8, 0, at, kRows, window, d_bp, d_bo, nullptr); }, 50));
     }
     // a tree window: each row after the first follows one of the two rows before it
     std::vector<int32_t> tab((size_t) kRows * kTreeSlots, 0);

@@ -472,13 +472,12 @@ Result Drafter::begin(int32_t anchor, int64_t pos, int n, cudaStream_t s) try {
     check(cudaMemcpyAsync(meta_, meta_h_, (size_t) (2 + 3 * B) * 4, cudaMemcpyHostToDevice, s));
     // The block's first attention waits for the context before it, and its first keys and values too where they take the
     // cells of rows that the last window tested and left. The stages are captured as graphs; the attention between them
-    // runs directly: its window follows the position, and stops at the first position the rings hold.
-    const int64_t window = std::min<int64_t>(d_.window, pos - lo_ + 1);
+    // runs directly: its window follows the position, and starts at the first position the rings hold.
     const int first = end_ > pos ? 0 : 1;
     for (int k = 0; k <= d_.layers; ++k) {
         if (k == first) check(cudaStreamWaitEvent(s, read_));
         if (k > 0) {
-            block_attn(qr_, {ring(k - 1, 0), ring(k - 1, 1), cap_}, d_.n_head, d_.n_kv, pos, B, window, att_scr_, attn_, s);
+            block_attn(qr_, {ring(k - 1, 0), ring(k - 1, 1), cap_}, d_.n_head, d_.n_kv, lo_, pos, B, d_.window, att_scr_, attn_, s);
             run(k, 0, s);
             mlp_peer(k - 1, s);
             run(k, 1, s);
