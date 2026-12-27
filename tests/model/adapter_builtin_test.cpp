@@ -58,6 +58,11 @@ int main() {
 #else
     expect("nemotron_h", false);
 #endif
+#ifdef GRANITE_MODEL_HY_V4_FLASH
+    expect("hy_v4_flash", true);
+#else
+    expect("hy_v4_flash", false);
+#endif
     check(model::adapter_names().size() == built, "registering twice keeps one adapter per name");
     return failures ? 1 : 0;
 }
