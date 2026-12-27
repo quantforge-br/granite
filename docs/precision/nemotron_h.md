@@ -16,8 +16,9 @@ are FP32.
 - **The residual** is FP32 on both cards. A block's output is the sum of the two cards' parts, each rounded to FP16, added in one
   order on both.
 
-A row's bits depend on its own input alone: not on its place in a window, on the rows beside it, on how many wrong drafts came
-before it, or on how a prompt was cut into runs. A prompt's kernels compute what a window's do.
+A kernel gives a row bits that depend on its own input alone: not on its place in a window, on the rows beside it, on how many wrong
+drafts came before it, or on how a prompt was cut into runs. A prompt's kernels compute what a window's do. The attention is the one
+exception: the order in which it adds a prompt's positions depends on how many rows the run has.
 
 ## Kernel checks
 
