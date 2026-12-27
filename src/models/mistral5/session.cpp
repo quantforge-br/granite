@@ -1174,7 +1174,7 @@ public:
     }catch(const std::exception& e){return {Status::Error,e.what()};}
     Result set_logit_bias(const float* src) override try {
         biased=src!=nullptr;
-        if(src)check(cudaMemcpy(bias,src,g.n_vocab*4,cudaMemcpyHostToDevice));
+        if(src)check(cudaMemcpyAsync(bias,src,g.n_vocab*4,cudaMemcpyHostToDevice,st));   // in the order of the windows that read it
         return {};
     }catch(const std::exception& e){return {Status::Error,e.what()};}
     Result resample_row(int row,const float* src,int32_t& token) override try {
@@ -1242,6 +1242,7 @@ public:
                 if(ram&&l.c->index==0&&out>=ram&&out<ram+l.basin.host_bytes()) return true;   // the other card's pass wrote it
                 return cudaMemcpy(out,in,n,cudaMemcpyDefault)==cudaSuccess;
             });
+            check(cudaStreamSynchronize(nullptr));   // a copy from pageable memory returns before the card holds all of it
             if(ram) basin_reset(l.basin,l.st);
         });
         if(!ok)return {Status::Error,"cache restore failed"};
