@@ -8,6 +8,10 @@
 //
 // kStreamParts blocks share a row. Each leaves its sums in memory and counts itself, waits until all have, and adds the parts in
 // their order; so the row's bits depend on the row alone. It then writes its columns, which it still has in registers.
+//
+// A prompt's rows go to kStreamGroups groups of blocks, all of them on the card at once: a block goes from row to row, with the
+// mixer's columns in the processor's cache, and never waits for one that has no place yet. A group's turns count on, and
+// the sums of two of them have a place each: a block that adds a turn's parts may be behind one that leaves the next turn's.
 #include "words.cuh"
 
 namespace granite::models::hy_v4_flash {
@@ -47,6 +51,8 @@ __device__ __forceinline__ Added added_by(const Update& u, const float* post, in
                 bk::ll_send(u.link.to + ((size_t) t * kEmbd + col) / 2, make_uint4(filled(x.x), filled(x.y), filled(x.z), filled(x.w)));
             }
             w = __ldg(e + col);
+        } else if (u.embd_other != nullptr) {
+            w = u.embd_other[(size_t) (u.tokens[t] - (kVocab / 2 - u.first)) * kEmbd + col];
         } else {
             take_block(got, u.link.from + ((size_t) t * kEmbd + first) / 2, abort);
             w = ~got[tid / 2] >> (16 * (tid & 1)) & 0xffffu;
@@ -56,7 +62,9 @@ __device__ __forceinline__ Added added_by(const Update& u, const float* post, in
         for (int s = 0; s < kStreams; ++s) a.post[s] = 1.0f;
     } else if (u.own != nullptr) {
         a.u = bk::half_value(u.own[(size_t) t * kEmbd + col]);
-        if (u.link.from != nullptr) {
+        if (u.other != nullptr) {
+            a.u = __fadd_rn(a.u, bk::half_value(u.other[(size_t) t * kEmbd + col]));
+        } else if (u.link.from != nullptr) {
             take_block(got, u.link.from + ((size_t) t * kEmbd + first) / 2, abort);
             a.u = __fadd_rn(a.u, bk::half_value(~got[tid / 2] >> (16 * (tid & 1)) & 0xffffu));
         }
@@ -68,9 +76,11 @@ __device__ __forceinline__ Added added_by(const Update& u, const float* post, in
     return a;
 }
 
-/// The sums over a row of each thread's x, for everyone in `all`: over the warp, the block's warps, the row's blocks.
-__device__ __forceinline__ void sum_row(float (&x)[kSums], float (&part)[kWarps][kSums], float (&all)[kSums], float* sums, uint32_t* arrived, int t, uint32_t* abort) {
-    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+/// The sums over a row of each thread's x, for everyone in `all`: over the warp, the block's warps, the row's blocks. `turn`: how many rows
+/// the group has had before it; `last`: it has none after it.
+__device__ __forceinline__ void sum_row(float (&x)[kSums], float (&part)[kWarps][kSums], float (&all)[kSums], float* sums, uint32_t* arrived, int turn, bool last,
+                                        uint32_t* abort) {
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, group = blockIdx.y;
     // a step halves the sums that a lane still has a part of: lane l ends with 2 l and 2 l + 1
     const auto fold = [&](auto count, int apart) {
         constexpr int n = decltype(count)::value;
@@ -85,7 +95,7 @@ __device__ __forceinline__ void sum_row(float (&x)[kSums], float (&part)[kWarps]
     fold(std::integral_constant<int, 4>{}, 2), fold(std::integral_constant<int, 2>{}, 1);
     part[warp][2 * lane] = x[0], part[warp][2 * lane + 1] = x[1];
     __syncthreads();
-    volatile float* const mine = sums + (size_t) t * kStreamSums;
+    volatile float* const mine = sums + (size_t) (2 * group + (turn & 1)) * kStreamSums;
     if (tid < kSums) {
         float s = part[0][tid];
 #pragma unroll
@@ -95,11 +105,11 @@ __device__ __forceinline__ void sum_row(float (&x)[kSums], float (&part)[kWarps]
     __threadfence();
     __syncthreads();
     if (tid == 0) {
-        atomicAdd(arrived + t, 1u);
-        volatile uint32_t* const count = arrived + t;
-        for (Patience wait(abort); *count != kStreamParts && wait.more();) {}
+        atomicAdd(arrived + group, 1u);
+        volatile uint32_t* const count = arrived + group;
+        for (Patience wait(abort); *count < (uint32_t) (turn + 1) * kStreamParts && wait.more();) {}
         // the last block that has seen them all empties the counts for the next launch
-        if (atomicAdd(arrived + kRows + t, 1u) == kStreamParts - 1) arrived[t] = arrived[kRows + t] = 0u;
+        if (last && atomicAdd(arrived + kRows + group, 1u) == kStreamParts - 1) arrived[group] = arrived[kRows + group] = 0u;
         __threadfence();
     }
     __syncthreads();
@@ -123,76 +133,79 @@ __device__ __forceinline__ void pairs(const F& f) {
 }
 constexpr int kWith = 10, kOwn = 14, kPlainOwn = 15, kMixed = 16, kMixedOwn = 32;   // places in the sums
 
-__global__ void __launch_bounds__(kCols) streams_kernel(float* __restrict__ h, float* __restrict__ post, const Update u, const Read r, float* sums,
-                                                        uint32_t* arrived, uint32_t* abort) {
+__global__ void __launch_bounds__(kCols) streams_kernel(float* __restrict__ h, float* __restrict__ post, const Update u, const Read r, int T,
+                                                        float* sums, uint32_t* arrived, uint32_t* abort) {
     __shared__ __align__(16) uint32_t got[kCols / 2];
     __shared__ float part[kWarps][kSums], all[kSums];
     __shared__ struct {
         float take[kStreams], read[kStreams], post[kStreams], inv;
     } C;
-    const int tid = threadIdx.x, lane = tid & 31, t = blockIdx.y, first = blockIdx.x * kCols, col = first + tid;
-    float* const row = h + (size_t) t * kStreams * kEmbd + col;
-    if (u.done != nullptr && tid < kExpertWidth / 4 / kStreamParts / 4)
-        reinterpret_cast<uint4*>(u.done + (size_t) t * (kExpertWidth / 4) + blockIdx.x * (kExpertWidth / 4 / kStreamParts))[tid] = make_uint4(0u, 0u, 0u, 0u);
-    const Added a = added_by(u, post, t, first, got, abort);
-    float y[kStreams], x[kSums];
+    const int tid = threadIdx.x, lane = tid & 31, first = blockIdx.x * kCols, col = first + tid;
+#pragma unroll 1
+    for (int t = blockIdx.y, turn = 0; t < T; t += gridDim.y, ++turn) {
+        float* const row = h + (size_t) t * kStreams * kEmbd + col;
+        if (u.done != nullptr && tid < kExpertWidth / 4 / kStreamParts / 4)
+            reinterpret_cast<uint4*>(u.done + (size_t) t * (kExpertWidth / 4) + blockIdx.x * (kExpertWidth / 4 / kStreamParts))[tid] = make_uint4(0u, 0u, 0u, 0u);
+        const Added a = added_by(u, post, t, first, got, abort);
+        float y[kStreams], x[kSums];
 #pragma unroll
-    for (int s = 0; s < kStreams; ++s) y[s] = u.tokens != nullptr ? 0.0f : row[s * kEmbd];
+        for (int s = 0; s < kStreams; ++s) y[s] = u.tokens != nullptr ? 0.0f : row[s * kEmbd];
 #pragma unroll
-    for (int i = 0; i < kSums; ++i) x[i] = 0.0f;
-    pairs([&](int s, int z, int at) { x[at] = __fmul_rn(y[s], y[z]); });
+        for (int i = 0; i < kSums; ++i) x[i] = 0.0f;
+        pairs([&](int s, int z, int at) { x[at] = __fmul_rn(y[s], y[z]); });
 #pragma unroll
-    for (int s = 0; s < kStreams; ++s) x[kWith + s] = __fmul_rn(y[s], a.v);
-    x[kOwn] = __fmul_rn(a.v, a.v), x[kPlainOwn] = __fmul_rn(a.u, a.u);
+        for (int s = 0; s < kStreams; ++s) x[kWith + s] = __fmul_rn(y[s], a.v);
+        x[kOwn] = __fmul_rn(a.v, a.v), x[kPlainOwn] = __fmul_rn(a.u, a.u);
 #pragma unroll
-    for (int j = 0; j < kMixes; ++j) {
-        if (j >= r.mixes) continue;
+        for (int j = 0; j < kMixes; ++j) {
+            if (j >= r.mixes) continue;
+#pragma unroll
+            for (int s = 0; s < kStreams; ++s) {
+                const float f = __ldg(r.mix.fn + (size_t) (j * kStreams + s) * kEmbd + col);
+                x[kMixed + j] = __fmaf_rn(f, y[s], x[kMixed + j]);
+                x[kMixedOwn + j * kStreams + s] = __fmul_rn(f, a.v);
+            }
+        }
+        sum_row(x, part, all, sums, arrived, turn, t + (int) gridDim.y >= T, abort);
+        if (tid < 32) {
+            const float scale = a.normed ? rsqrtf(__fmaf_rn(all[kPlainOwn], 1.0f / kEmbd, kNormEps)) : 1.0f;
+            float k[kStreams], g[10], flat = 0.0f, square = 0.0f, mix[kStreams];
+#pragma unroll
+            for (int s = 0; s < kStreams; ++s) k[s] = __fmul_rn(scale, a.post[s]);
+            pairs([&](int s, int z, int at) {
+                g[at] = __fmaf_rn(__fmul_rn(k[s], k[z]), all[kOwn], __fmaf_rn(k[z], all[kWith + s], __fmaf_rn(k[s], all[kWith + z], all[at])));
+                if (s == z) flat = __fadd_rn(flat, g[at]);
+            });
+            const float norm = rsqrtf(__fmaf_rn(flat, 1.0f / (kStreams * kEmbd), kNormEps));
+            const int j = lane % kMixes, group = j / kStreams;
+            float m = all[kMixed + j];
+#pragma unroll
+            for (int s = 0; s < kStreams; ++s) m = __fmaf_rn(k[s], all[kMixedOwn + j * kStreams + s], m);
+            m = j < r.mixes ? sigmoid(__fmaf_rn(__fmul_rn(m, norm), r.mix.scale[group], r.mix.base[j])) : 0.0f;
+            m = __fadd_rn(group ? __fmul_rn(m, 2.0f) : m, kStreamEps);
+#pragma unroll
+            for (int s = 0; s < kStreams; ++s) mix[s] = __shfl_sync(0xffffffffu, m, s);
+            pairs([&](int s, int z, int at) {
+                const float both = __fmul_rn(__fmul_rn(mix[s], mix[z]), g[at]);
+                square = __fadd_rn(square, s == z ? both : __fmul_rn(2.0f, both));
+            });
+            if (lane < kStreams) C.take[lane] = k[lane], C.read[lane] = m;
+            else if (lane < kMixes) C.post[lane - kStreams] = m;
+            if (lane == 0) C.inv = rsqrtf(__fmaf_rn(square, 1.0f / kEmbd, kNormEps));
+        }
+        __syncthreads();
+        float v = 0.0f;
 #pragma unroll
         for (int s = 0; s < kStreams; ++s) {
-            const float f = __ldg(r.mix.fn + (size_t) (j * kStreams + s) * kEmbd + col);
-            x[kMixed + j] = __fmaf_rn(f, y[s], x[kMixed + j]);
-            x[kMixedOwn + j * kStreams + s] = __fmul_rn(f, a.v);
+            y[s] = __fmaf_rn(C.take[s], a.v, y[s]);
+            if (u.tokens != nullptr || u.own != nullptr) row[s * kEmbd] = y[s];
+            v = __fmaf_rn(C.read[s], y[s], v);
         }
+        v = __fmul_rn(__fmul_rn(v, C.inv), __ldg(r.norm + col));
+        if (r.b != nullptr) r.b[(size_t) t * kEmbd + col] = (uint16_t) bf_bits(v);
+        if (r.q.q != nullptr) put_unit(v, r.q, ((size_t) t * kEmbd + first) / kUnit + (tid >> 5));
+        if (blockIdx.x == 0 && r.mixes == kMixes && tid < kStreams) post[t * kStreams + tid] = C.post[tid];
     }
-    sum_row(x, part, all, sums, arrived, t, abort);
-    if (tid < 32) {
-        const float scale = a.normed ? rsqrtf(__fmaf_rn(all[kPlainOwn], 1.0f / kEmbd, kNormEps)) : 1.0f;
-        float k[kStreams], g[10], flat = 0.0f, square = 0.0f, mix[kStreams];
-#pragma unroll
-        for (int s = 0; s < kStreams; ++s) k[s] = __fmul_rn(scale, a.post[s]);
-        pairs([&](int s, int z, int at) {
-            g[at] = __fmaf_rn(__fmul_rn(k[s], k[z]), all[kOwn], __fmaf_rn(k[z], all[kWith + s], __fmaf_rn(k[s], all[kWith + z], all[at])));
-            if (s == z) flat = __fadd_rn(flat, g[at]);
-        });
-        const float norm = rsqrtf(__fmaf_rn(flat, 1.0f / (kStreams * kEmbd), kNormEps));
-        const int j = lane % kMixes, group = j / kStreams;
-        float m = all[kMixed + j];
-#pragma unroll
-        for (int s = 0; s < kStreams; ++s) m = __fmaf_rn(k[s], all[kMixedOwn + j * kStreams + s], m);
-        m = j < r.mixes ? sigmoid(__fmaf_rn(__fmul_rn(m, norm), r.mix.scale[group], r.mix.base[j])) : 0.0f;
-        m = __fadd_rn(group ? __fmul_rn(m, 2.0f) : m, kStreamEps);
-#pragma unroll
-        for (int s = 0; s < kStreams; ++s) mix[s] = __shfl_sync(0xffffffffu, m, s);
-        pairs([&](int s, int z, int at) {
-            const float both = __fmul_rn(__fmul_rn(mix[s], mix[z]), g[at]);
-            square = __fadd_rn(square, s == z ? both : __fmul_rn(2.0f, both));
-        });
-        if (lane < kStreams) C.take[lane] = k[lane], C.read[lane] = m;
-        else if (lane < kMixes) C.post[lane - kStreams] = m;
-        if (lane == 0) C.inv = rsqrtf(__fmaf_rn(square, 1.0f / kEmbd, kNormEps));
-    }
-    __syncthreads();
-    float v = 0.0f;
-#pragma unroll
-    for (int s = 0; s < kStreams; ++s) {
-        y[s] = __fmaf_rn(C.take[s], a.v, y[s]);
-        if (u.tokens != nullptr || u.own != nullptr) row[s * kEmbd] = y[s];
-        v = __fmaf_rn(C.read[s], y[s], v);
-    }
-    v = __fmul_rn(__fmul_rn(v, C.inv), __ldg(r.norm + col));
-    if (r.b != nullptr) r.b[(size_t) t * kEmbd + col] = (uint16_t) bf_bits(v);
-    if (r.q.q != nullptr) put_unit(v, r.q, ((size_t) t * kEmbd + first) / kUnit + (tid >> 5));
-    if (blockIdx.x == 0 && r.mixes == kMixes && tid < kStreams) post[t * kStreams + tid] = C.post[tid];
 }
 
 // ---- the n-gram table -----------------------------------------------------------------------------------------------------
@@ -279,49 +292,59 @@ __global__ void __launch_bounds__(32 * kOpenWarps) engram_open_kernel(const Engr
 }
 
 __global__ void __launch_bounds__(kCols) engram_add_kernel(const EngramWeights w, float* __restrict__ h, const float* __restrict__ post, const Update u,
-                                                           const Link kv, const int32_t* __restrict__ valid, float* sums, uint32_t* arrived, uint32_t* abort) {
+                                                           const EngramKeys kv, const int32_t* __restrict__ valid, int T, float* sums, uint32_t* arrived,
+                                                           uint32_t* abort) {
     __shared__ __align__(16) uint32_t got[kCols / 2], words[kVectors][kCols / 2];
     __shared__ float part[kWarps][kSums], all[kSums];
-    const int tid = threadIdx.x, t = blockIdx.y, first = blockIdx.x * kCols, col = first + tid;
-    float* const row = h + (size_t) t * kStreams * kEmbd + col;
-    if (u.done != nullptr && tid < kExpertWidth / 4 / kStreamParts / 4)
-        reinterpret_cast<uint4*>(u.done + (size_t) t * (kExpertWidth / 4) + blockIdx.x * (kExpertWidth / 4 / kStreamParts))[tid] = make_uint4(0u, 0u, 0u, 0u);
-    const Added a = added_by(u, post, t, first, got, abort);
-    float y[kStreams], key[kVectors], x[kSums];
+    const int tid = threadIdx.x, first = blockIdx.x * kCols, col = first + tid;
+#pragma unroll 1
+    for (int t = blockIdx.y, turn = 0; t < T; t += gridDim.y, ++turn) {
+        float* const row = h + (size_t) t * kStreams * kEmbd + col;
+        if (u.done != nullptr && tid < kExpertWidth / 4 / kStreamParts / 4)
+            reinterpret_cast<uint4*>(u.done + (size_t) t * (kExpertWidth / 4) + blockIdx.x * (kExpertWidth / 4 / kStreamParts))[tid] = make_uint4(0u, 0u, 0u, 0u);
+        const Added a = added_by(u, post, t, first, got, abort);
+        float y[kStreams], key[kVectors], x[kSums];
 #pragma unroll
-    for (int i = 0; i < kVectors; ++i) {
-        take_block(words[i], kv.from + (((size_t) t * kVectors + i) * kEmbd + first) / 2, abort);
-        key[i] = bk::half_value(~words[i][tid / 2] >> (16 * (tid & 1)) & 0xffffu);
-    }
+        for (int i = 0; i < kVectors; ++i) {
+            if (kv.halves[0] != nullptr) {
+                key[i] = bk::half_value(kv.halves[col / kHalf][((size_t) t * kVectors + i) * kHalf + col % kHalf]);
+                continue;
+            }
+            take_block(words[i], kv.link.from + (((size_t) t * kVectors + i) * kEmbd + first) / 2, abort);
+            key[i] = bk::half_value(~words[i][tid / 2] >> (16 * (tid & 1)) & 0xffffu);
+        }
 #pragma unroll
-    for (int i = 0; i < kSums; ++i) x[i] = 0.0f;
+        for (int i = 0; i < kSums; ++i) x[i] = 0.0f;
 #pragma unroll
-    for (int s = 0; s < kStreams; ++s) {
-        y[s] = row[s * kEmbd];
-        const float k = __fmul_rn(key[s], __ldg(w.gate + s * kEmbd + col));
-        x[s] = __fmul_rn(y[s], y[s]), x[4 + s] = __fmul_rn(y[s], a.v), x[8 + s] = __fmul_rn(key[s], key[s]);
-        x[12 + s] = __fmul_rn(y[s], k), x[16 + s] = __fmul_rn(a.v, k);
-    }
-    x[20] = __fmul_rn(a.v, a.v), x[21] = __fmul_rn(a.u, a.u), x[22] = __fmul_rn(key[kStreams], key[kStreams]);
-    sum_row(x, part, all, sums, arrived, t, abort);
-    const float scale = a.normed ? rsqrtf(__fmaf_rn(all[21], 1.0f / kEmbd, kNormEps)) : 1.0f;
-    const float value = valid[t] ? key[kStreams] * rsqrtf(__fmaf_rn(all[22], 1.0f / kEmbd, kRowEps)) * __ldg(w.gain + col) : 0.0f;
+        for (int s = 0; s < kStreams; ++s) {
+            y[s] = row[s * kEmbd];
+            const float k = __fmul_rn(key[s], __ldg(w.gate + s * kEmbd + col));
+            x[s] = __fmul_rn(y[s], y[s]), x[4 + s] = __fmul_rn(y[s], a.v), x[8 + s] = __fmul_rn(key[s], key[s]);
+            x[12 + s] = __fmul_rn(y[s], k), x[16 + s] = __fmul_rn(a.v, k);
+        }
+        x[20] = __fmul_rn(a.v, a.v), x[21] = __fmul_rn(a.u, a.u), x[22] = __fmul_rn(key[kStreams], key[kStreams]);
+        sum_row(x, part, all, sums, arrived, turn, t + (int) gridDim.y >= T, abort);
+        const float scale = a.normed ? rsqrtf(__fmaf_rn(all[21], 1.0f / kEmbd, kNormEps)) : 1.0f;
+        const float value = valid[t] ? key[kStreams] * rsqrtf(__fmaf_rn(all[22], 1.0f / kEmbd, kRowEps)) * __ldg(w.gain + col) : 0.0f;
 #pragma unroll
-    for (int s = 0; s < kStreams; ++s) {
-        const float k = __fmul_rn(scale, a.post[s]);
-        const float hh = __fmaf_rn(__fmul_rn(k, k), all[20], __fmaf_rn(__fmul_rn(2.0f, k), all[4 + s], all[s]));
-        const float dot = __fmaf_rn(k, all[16 + s], all[12 + s]) * rsqrtf(__fmaf_rn(hh, 1.0f / kEmbd, kRowEps)) *
-                          rsqrtf(__fmaf_rn(all[8 + s], 1.0f / kEmbd, kRowEps)) * 0.018042195912175804f;   // kEmbd^-1/2
-        const float gate = sigmoid(copysignf(sqrtf(fmaxf(fabsf(dot), 1e-6f)), dot));
-        row[s * kEmbd] = __fmaf_rn(value, __fadd_rn(gate, __ldg(w.scale + s * kEmbd + col)), __fmaf_rn(k, a.v, y[s]));
+        for (int s = 0; s < kStreams; ++s) {
+            const float k = __fmul_rn(scale, a.post[s]);
+            const float hh = __fmaf_rn(__fmul_rn(k, k), all[20], __fmaf_rn(__fmul_rn(2.0f, k), all[4 + s], all[s]));
+            const float dot = __fmaf_rn(k, all[16 + s], all[12 + s]) * rsqrtf(__fmaf_rn(hh, 1.0f / kEmbd, kRowEps)) *
+                              rsqrtf(__fmaf_rn(all[8 + s], 1.0f / kEmbd, kRowEps)) * 0.018042195912175804f;   // kEmbd^-1/2
+            const float gate = sigmoid(copysignf(sqrtf(fmaxf(fabsf(dot), 1e-6f)), dot));
+            row[s * kEmbd] = __fmaf_rn(value, __fadd_rn(gate, __ldg(w.scale + s * kEmbd + col)), __fmaf_rn(k, a.v, y[s]));
+        }
     }
 }
+
+int stream_groups(int T) { return T <= kRows ? T : kStreamGroups; }
 
 }  // namespace
 
 void streams(float* h, float* post, const Update& u, const Read& r, int T, float* sums, uint32_t* arrived, uint32_t* abort, void* stream) {
-    require(T >= 1 && T <= kRows && (r.mixes == kMixes || r.mixes == kStreams), "streams: rows");
-    streams_kernel<<<dim3(kStreamParts, T), kCols, 0, (cudaStream_t) stream>>>(h, post, u, r, sums, arrived, abort);
+    require(T >= 1 && T <= kChunk && (T <= kRows || u.link.from == nullptr) && (r.mixes == kMixes || r.mixes == kStreams), "streams: rows");
+    streams_kernel<<<dim3(kStreamParts, stream_groups(T)), kCols, 0, (cudaStream_t) stream>>>(h, post, u, r, T, sums, arrived, abort);
     check_launch("streams");
 }
 void engram_fetch(const EngramFeed& from, const Place* at, bool first, int T, uint16_t* rows, int32_t* valid, uint32_t* abort, void* stream) {
@@ -334,10 +357,10 @@ void engram_open(const EngramWeights& w, int card, const uint16_t* rows, const i
     engram_open_kernel<<<kVectors * kHalf / 32, 32 * kOpenWarps, 0, (cudaStream_t) stream>>>(w, card, rows, valid, T, kv);
     check_launch("engram_open");
 }
-void engram_add(const EngramWeights& w, float* h, const float* post, const Update& u, const Link& kv, const int32_t* valid, int T, float* sums,
+void engram_add(const EngramWeights& w, float* h, const float* post, const Update& u, const EngramKeys& kv, const int32_t* valid, int T, float* sums,
                 uint32_t* arrived, uint32_t* abort, void* stream) {
-    require(T >= 1 && T <= kRows && u.tokens == nullptr, "engram_add: rows");
-    engram_add_kernel<<<dim3(kStreamParts, T), kCols, 0, (cudaStream_t) stream>>>(w, h, post, u, kv, valid, sums, arrived, abort);
+    require(T >= 1 && T <= kChunk && (T <= kRows || kv.link.from == nullptr) && u.tokens == nullptr, "engram_add: rows");
+    engram_add_kernel<<<dim3(kStreamParts, stream_groups(T)), kCols, 0, (cudaStream_t) stream>>>(w, h, post, u, kv, valid, T, sums, arrived, abort);
     check_launch("engram_add");
 }
 

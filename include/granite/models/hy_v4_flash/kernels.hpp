@@ -117,6 +117,8 @@ struct Update {
     int first = 0;
     const uint16_t* own = nullptr;     ///< the card's part [T][kEmbd] of the sublayer's output, FP16; the other card's: over `link`
     Link link;
+    const uint16_t* embd_other = nullptr;   ///< a prompt's: the other card's embeddings, read in its memory,
+    const uint16_t* other = nullptr;        ///< and its part of the output, which is here already
     const float* norm = nullptr;       ///< the output's [kEmbd]
     uint32_t* done = nullptr;          ///< words [T][kExpertWidth / 4] that nobody reads any more: emptied
 };
@@ -129,10 +131,11 @@ struct Read {
     Act8 q;                            ///< with `sum` when it has a place
 };
 /// h [T][kStreams][kEmbd] += the update, to each stream by its number in `post` [T][kStreams] normed to a mean square of 1; then
-/// the next sublayer's rows, and its numbers into `post`. `sums` [kRows][kStreamSums] and `arrived` [2 kRows] are the launch's
-/// own; `arrived` is zero before and after.
+/// the next sublayer's rows, and its numbers into `post`. `sums` [2 kRows][kStreamSums] and `arrived` [2 kRows] are the launch's
+/// own; `arrived` is zero before and after. T <= kChunk; past kRows nothing comes over `link`.
 void streams(float* h, float* post, const Update& u, const Read& r, int T, float* sums, uint32_t* arrived, uint32_t* abort, void* stream);
 constexpr int kStreamParts = 16, kStreamSums = kStreamParts * 64;
+constexpr int kStreamGroups = 15;    ///< of blocks over a prompt's rows
 
 /// What the host reads from the n-gram table for a window, in memory of its own that both cards see: the first n-gram layer's rows are
 /// there once ready[slot][0] is the window's turn, the others' once ready[slot][1] is.
@@ -148,9 +151,14 @@ void engram_fetch(const EngramFeed& from, const Place* at, bool first, int T, ui
 /// card's half of each, into its own words (kv.from) and the other card's. valid[T]: 0 for a token without n-grams, whose rows
 /// count as zero.
 void engram_open(const EngramWeights& w, int card, const uint16_t* rows, const int32_t* valid, int T, const Link& kv, void* stream);
+/// The keys and the value of an n-gram layer: a window's words, or a prompt's halves by card, FP16 [T][kStreams + 1][kEmbd / 2].
+struct EngramKeys {
+    Link link;
+    const uint16_t* halves[kCards] = {};
+};
 /// h += what the n-grams give each stream, after `u` as `streams` adds it; empties the words of engram_open. post, sums and
 /// arrived: as for `streams`.
-void engram_add(const EngramWeights& w, float* h, const float* post, const Update& u, const Link& kv, const int32_t* valid, int T, float* sums,
+void engram_add(const EngramWeights& w, float* h, const float* post, const Update& u, const EngramKeys& kv, const int32_t* valid, int T, float* sums,
                 uint32_t* arrived, uint32_t* abort, void* stream);
 
 /// An attention's products of the residual: q_a x [T][kQueryRank], kv_a x [T][kKeyRow] and gate x [T][heads kHeadDim]; a sparse

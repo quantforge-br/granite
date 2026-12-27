@@ -96,7 +96,7 @@ struct Lane {
         at = c->take<Place>(1);
         h = c->take<float>((size_t) kRows * kStreams * kEmbd);
         post = c->take<float>((size_t) kRows * kStreams);
-        sums = c->take<float>((size_t) kRows * kStreamSums);
+        sums = c->take<float>((size_t) 2 * kRows * kStreamSums);
         arrived = words(2 * kRows);
         rows = c->take<uint16_t>((size_t) kEngramLayers * kRows * kEngramIn);
         valid = c->take<int32_t>(kRows);
@@ -279,7 +279,7 @@ class Session final : public model::ModelSession {
                     engram_open(w.ngrams, l.c->index, l.rows + (size_t) ngrams * kRows * kEngramIn, l.valid, T, {lanes[1 - l.c->index].ngram_words[ngrams], l.ngram_words[ngrams]}, l.st);
                 });
                 each([&](Lane& l) {
-                    engram_add(l.c->layers[k].ngrams, l.h, l.post, left(l, k, false), {nullptr, l.ngram_words[ngrams]}, l.valid, T, l.sums, l.arrived, abort, l.st);
+                    engram_add(l.c->layers[k].ngrams, l.h, l.post, left(l, k, false), {{nullptr, l.ngram_words[ngrams]}, {}}, l.valid, T, l.sums, l.arrived, abort, l.st);
                     mark(l, sNgrams);
                 });
                 dump("engram_out", k, T);
