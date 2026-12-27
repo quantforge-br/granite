@@ -64,6 +64,19 @@ a window and in a chunk:
   long cache;
 - a tree window's rows against a window of their path, and the caches a kept path leaves.
 
+## Against BF16
+
+`muse_glimmer_quality` runs the texts of a base that llama.cpp's `llama-perplexity --kl-divergence-base` wrote, through the
+same prompts and windows the engine serves, and gives KL(base || pack), the perplexity and the share of equal top tokens:
+
+```sh
+cmake -B build -DGRANITE_MODELS=muse_glimmer -DBUILD_TESTING=ON && cmake --build build --target muse_glimmer_quality
+build/muse_glimmer_quality model.granite base.kld rows.f32 --gpu 0,1
+```
+
+`--window` and `--wrong` cut the decoded half another way; the rows have to be the same bits. `--prompt` cuts the first
+half, and there the rows move ([validation](#validation)).
+
 ## GSQ-RCO IQ3_S
 
 The [pack](../models/muse_glimmer.md#gsq-rco-iq3_s) holds the GGUF's blocks bit for bit, and its products use the exact
