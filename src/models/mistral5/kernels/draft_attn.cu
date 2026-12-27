@@ -3,10 +3,10 @@
 //
 // The rings are split by cell, not by position, so that a launch is the same wherever the block stands: a block of the first
 // kernel takes 64 cells of a key head and 64 of its queries, reads the cells once for all of them, and leaves each query's
-// maximum, weight and output there. The second kernel weighs a query's parts, a warp a query, and rounds the row.
+// maximum, weight and output there. The second kernel weighs a query's parts, a warp a query, rounds them and exchanges them.
 #include "granite/models/mistral5/kernels.hpp"
 
-#include "i8_group.cuh"
+#include "draft_rows.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -151,7 +151,7 @@ __global__ void __launch_bounds__(kThreads) part_kernel(const DraftAttn a, float
     }
 }
 
-/// Grid (4 queries): a query's rows of the parts by their weights, over their sum.
+/// Grid (4 queries): a query's rows of the parts by their weights, over their sum, to both cards.
 __global__ void __launch_bounds__(32 * kMergeWarps) merge_kernel(const DraftAttn a, int parts, int groups, const float2* __restrict__ stat,
                                                                  const float* __restrict__ part) {
     __shared__ float weight[kMergeWarps][kMostParts];
@@ -197,11 +197,7 @@ __global__ void __launch_bounds__(32 * kMergeWarps) merge_kernel(const DraftAttn
     const float over = 1.f / sum;
 #pragma unroll
     for (int k = 0; k < 4; ++k) v[k] *= over;
-    const size_t group = (size_t) row * a.heads + h;
-    if (a.half)
-#pragma unroll
-        for (int k = 0; k < 4; ++k) a.half[group * kDim + 4 * lane + k] = __bfloat16_as_ushort(__float2bfloat16_rn(v[k]));
-    if (a.ints.q) i8_group(v, lane, a.ints.q + group * 32, a.ints.s + group);
+    put_shared(a.out, v, row, h);
 }
 
 int groups_of(int rows, int heads, int kv_heads) { return (rows * (heads / kv_heads) + kQueries - 1) / kQueries; }
@@ -214,7 +210,7 @@ size_t draft_attn_scratch_bytes(int rows, int heads, int kv_heads, int cells) {
 
 void draft_attn(const DraftAttn& a, void* scratch, void* stream) {
     if (a.rows <= 0) return;
-    if (a.kv_heads < 1 || a.heads % a.kv_heads || a.cells % kCells || a.cells > kDraftCells || a.window < 1 || a.window + a.rows > a.cells)
+    if (a.out.width != 2 * a.heads * kDim || a.kv_heads < 1 || a.heads % a.kv_heads || a.cells % kCells || a.cells > kDraftCells || a.window < 1 || a.window + a.rows > a.cells)
         throw std::invalid_argument("mistral5 draft_attn: the heads, the cells or the window");
     const cudaStream_t st = (cudaStream_t) stream;
     const int parts = a.cells / kCells, groups = groups_of(a.rows, a.heads, a.kv_heads);

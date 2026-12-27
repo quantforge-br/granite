@@ -1,17 +1,22 @@
 // src/models/mistral5/session.cpp - a Mistral 5 conversation on two cards in tensor parallel.
 //
-// Each card runs every block on the same rows with its own state: the residual streams, the router, the projection into
-// the latent, the indexer and the attention's caches whole (so both select the same experts and keys), and its share of
-// the rest (model.hpp Card). A projection back to the streams and the experts' weighted latent sum are each card's part
-// of the rows, and what reads them adds the two, each rounded to FP16, so both cards hold the same bits of the streams. A
-// window's parts cross inside the kernel that reads them (share); a prompt chunk's are written as FP16 and copied to the
-// other card (exchange), a longer prompt in two waves of rows so that a card computes while the other wave's rows cross.
-// Each card scores its half of the vocabulary into the first card's logits; the draws are the first card's.
+// Both cards run the mixers and the routed experts on every row, each with its state and its share of the weights (model.hpp
+// Card). The mixers' projection back to the streams and the experts' weighted latent sum are each card's part of the rows, and
+// what reads them adds the two, each rounded to FP16.
+//
+// In a window (forward) both cards also run the rest on every row: the residual streams, the router, the latents and the
+// indexer whole, and their half of the MLPs, whose parts are added like the mixers'. The parts cross inside the kernel that
+// reads them (share), so both cards hold the same bits of the streams. Each card scores its half of the vocabulary into the
+// first card's logits; the draws are the first card's.
+//
+// A prompt's rows (chunk) go in two waves, and each card runs the rest of one wave alone, on both halves of the MLPs: it alone
+// has the wave's streams. It sends the other card what the mixers and the experts take of its rows, and gets the other's part of
+// what they make of them, while either computes the other wave. A row's bits are a window's.
 //
 // A block's routed experts run beside its mixer on a stream of their own (Card::routed), from the read that makes both their
 // inputs until the shared expert's rows have been computed; the next read adds what they made.
 //
-// A start with a drafter (dflash2.hpp) runs windows of drafts: the drafter reads the first card's rows of a forward, a
+// A start with a drafter (dflash2.hpp) runs windows of drafts: the drafter reads both cards' rows of a forward, a
 // decode window all of them and a prompt the last ones a block can reach. A window leaves the DeltaProduct states it starts
 // from as they are and keeps each layer's projected rows, so the rows kept of it run again from there without a forward.
 #include "models/mistral5/model.hpp"
@@ -27,7 +32,6 @@
 #include "granite/core/stage_clock.hpp"
 #include "granite/kernels/logprobs.hpp"
 #include "granite/kernels/pair_sum.hpp"
-#include "granite/kernels/router.hpp"
 #include "granite/kernels/row_norm.hpp"
 #include "granite/kernels/sampler.hpp"
 #include "granite/log.hpp"
@@ -73,13 +77,11 @@ I8Rows i8(Work& w,size_t rows,int width) {
 }
 
 struct Experts {
-    float *lat,*out;
+    float* out;
     I8Rows x8,h8;
     unsigned long long* ptr;
     int *ids,*start,*ng,*dst,*tok;
-    // A call's buffers.
     void carve(Work& w,bool tp) {
-        lat=(float*)w.take(kMost*L*4);
         out=(float*)w.take(P*L*4);
         x8=i8(w,kMost,L);
         h8=i8(w,P,tp?F/2:F);
@@ -90,12 +92,13 @@ struct Experts {
         dst=(int*)w.take(P*4);
         tok=(int*)w.take(P*4);
     }
-    // The card's part of every chosen expert: a row a (row, slot) pair, zero where the card holds none of the expert.
-    void run(Card& c,const ExpertLayer& formats,int layer,int rows,float cap,bool tp,cudaStream_t st) {
+    static const unsigned long long* blobs(const Card& c,int layer){return c.table+layer*NE;}
+    void plan(const Card& c,int layer,int rows,cudaStream_t st){moe_plan(ids,rows,K,NE,blobs(c,layer),ptr,start,ng,dst,tok,st);}
+    // The card's part of every chosen expert, once they are planned: a row a (row, slot) pair, zero where the card holds none of
+    // the expert.
+    void run(const ExpertLayer& formats,int rows,float cap,bool tp,cudaStream_t st) {
         const int pairs=rows*K;
         if(!tp) check(cudaMemsetAsync(out,0,pairs*L*4,st));
-        moe_plan(ids,rows,K,NE,c.table+layer*NE,ptr,start,ng,dst,tok,st);
-        i8_rows(lat,x8,rows,L,st);
         ExpertRun r;
         r.ptr=ptr;r.start=start;r.n_groups=ng;r.tok=tok;r.dst=dst;
         r.groups=std::min(pairs,NE);r.entries=pairs;r.n_embd=L;r.n_ff=tp?F/2:F;r.cap=cap;
@@ -104,29 +107,38 @@ struct Experts {
     }
 };
 
-// A card's side of the conversation: its buffers and its share of the state.
+// A card's side of the conversation: its buffers and its share of the state. What there is one of for each wave of a prompt is
+// at the wave's number; a card's own wave, whose place a window's rows take, is that of its index.
 struct Lane {
     Card* c=nullptr;
     cudaStream_t st=nullptr;
+    int own=0;
     Experts ex;
     Work work;   // the forward's buffers: the experts' and the lane's rows, halves and scratch
-    float *streams,*xa,*upd,*routed,*ff,*proj,*ab,*go;
+    float *streams,*xa,*upd,*routed,*ff,*proj,*go;
     void* blocks;   // gdp_prompt's
-    uint16_t *xab,*xrb,*hnb;   // activations their producers leave as BF16
-    I8Rows xai,hni;            // the same rows as int8
-    Act xf,ffa,gna,xba;        // a product's activations, in the form its matrix takes
+    uint16_t* hnb;        // what the head reads, as its producer leaves it
+    I8Rows hni;           // hnb's rows as int8
+    Act x[2];             // the mixers' inputs: the own rows in both forms, the other card's in those that are read of them
+    float *ab[2],*ab_out;       // the card's decays and betas of the rows; the other card's of the own ones
+    float *iq[2],*kw[2];        // the indexer's queries and keys
+    int *tokens,*pos[2];
+    Act xf,ffa,gna,xba;         // a product's activations, in the form its matrix takes
     float *states[2],*hist[2];   // the DeltaProduct's states and convolution histories: Session::now names the present ones
     float *win,*wab;             // the last window's rows of every DeltaProduct layer: as projected, their decay and step inputs
-    float *kw,*xln,*iq,*qf,*qw,*scores,*att,*rw,*rlog,*logits;
-    uint16_t *sent[2],*recv[2];   // a wave's update and routed sums as FP16: the card's part and the other card's
+    I8Rows xr;            // what the router reads
+    float* route;         // its scores of a row, then the row's latent
+    float *xln,*qf,*qw,*scores,*att,*rw,*logits;
+    uint16_t *part[2],*other;   // a wave's update and routed sums as FP16: the card's part, and the other card's of the own rows
     // A window's exchanges, on low-latency words: the sublayers' updates and the routed experts' sums, by the parity of
     // each kind's count.
     enum Kind { kUpdate, kRouted };
     uint32_t* words[2][2];
     unsigned shares[2]={};
-    uint16_t* lb;     // the routed sums, normed
+    uint32_t* routes_done;   // route_rows', on the stream of a window's experts
+    I8Rows lat;       // the routed sums, normed
     int32_t* lists;   // a window's candidates by span of the vocabulary (sample_part): the first card's hold every list of a row
-    int *sel,*tokens,*pos;
+    int* sel;
     std::vector<SdsaCache> caches;
     BasinKV basin;        // --kv basinkv: the cache rows are its own, and `caches` name them
     int* placed=nullptr;  // where each selected row is on the card
@@ -135,16 +147,6 @@ struct Lane {
     uint16_t* xb;
     uint8_t* cells;
     uint8_t* idx_cells;
-    // A wave of a prompt call: the rows that live from a block to the next while the card runs the other wave's block.
-    struct Wave {
-        float* streams;
-        int *tokens,*pos;
-    } waves[2];
-    int wave=0;
-    void turn(int w) {
-        wave=w;
-        streams=waves[w].streams;tokens=waves[w].tokens;pos=waves[w].pos;
-    }
     float* rows(int width){return (float*)work.take((size_t)kChunk*width*4);}
     uint16_t* halves(int width){return (uint16_t*)work.take((size_t)kChunk*width*2);}
 };
@@ -189,8 +191,8 @@ class Session final:public model::ModelSession {
     int64_t tap_from=0;               // the drafter reads a forward's rows from this position on
     bool window=false;                // the forward's rows are a window's
     bool beside=false;                // its routed experts and its small products run beside the forward, on Card::routed
+    bool halves_cross=false;          // the other card's mixers, or the drafter, read a wave's rows as BF16
     int abw=0;                        // a card's decays and betas a row
-    int waves=1;                      // the forward's
     bool even=false;                  // a window's exchanges of each kind are even in number, so that it starts from the same words
     // The kernels of a window by its shape (rows, rows with logits, `now`, keys), a graph a card: some 6 MiB of each card's
     // memory, which the driver keeps for the next ones. `direct`: the shapes seen.
@@ -244,12 +246,6 @@ class Session final:public model::ModelSession {
         round_rows(w,x,l.xba,n,l.st);
         product(w,l.xba,n,y,l.st);
     }
-    // xab's rows as w's product takes them.
-    static Act mixer_in(const Lane& l,const Mx& w) {
-        Act a;
-        a.b=l.xab;a.i=l.xai;
-        return a.of(w);
-    }
     void bf(cudaStream_t stream,const Bf16& w,const uint16_t* x,int n,float* y) {
         bf16_mmv(w.w,x,y,w.K,w.rows,n,stream);
     }
@@ -257,27 +253,19 @@ class Session final:public model::ModelSession {
         const int i=l.c->index,parity=l.shares[kind]++&1;
         return {lanes[1-i].words[kind][parity],l.words[kind][parity],words.of(i).abort};
     }
-    // Where the card's part of a sublayer's update goes: a window's rows are summed inside the kernel that reads them, a
-    // chunk's once exchange() has brought the other card's part.
-    RowsOut update(Lane& l) const{return window?RowsOut(l.upd):RowsOut(l.sent[l.wave]);}
-    static HalfShare both(const Lane& l,size_t from=0){return {l.sent[l.wave]+from,l.recv[l.wave]+from};}
-    // The card's part of the wave's update, to the other card; with `routed`, its routed sums too, once they are there.
-    void exchange(Lane& l,int n,bool routed=false) {
-        const Lane& peer=lanes[1-l.c->index];
-        const int w=l.wave;
-        check(cudaEventRecord(l.c->route_input,l.st));
-        check(cudaStreamWaitEvent(l.c->link,l.c->route_input));
-        check(cudaStreamWaitEvent(l.c->link,peer.c->taken[w]));
-        const auto send=[&](size_t at,size_t count) {
-            check(cudaMemcpyPeerAsync(peer.recv[w]+at,peer.c->id,l.sent[w]+at,l.c->id,count*2,l.c->link));
-        };
-        const size_t rows=(size_t)n;
-        if(routed&&beside) {
-            send(0,rows*E);
-            check(cudaStreamWaitEvent(l.c->link,l.c->route_output[w]));
-            send(rows*E,rows*L);
-        } else send(0,rows*(routed?E+L:E));
-        check(cudaEventRecord(l.c->arrived[w],l.c->link));
+    // Where the card's part of a mixer's update goes: a window's rows are summed inside the kernel that reads them, a prompt's
+    // once the owner of their wave has the other card's part.
+    RowsOut update(Lane& l,int wave) const{return window?RowsOut(l.upd):RowsOut(l.part[wave]);}
+    static HalfShare both(const Lane& l,size_t from=0){return {l.part[l.own]+from,l.other+from};}
+    // `count` values from the card's memory into the other card's.
+    template<class T> void send(const Lane& l,T* to,const T* from,size_t count,cudaStream_t stream) {
+        check(cudaMemcpyPeerAsync(to,lanes[!l.own].c->id,from,l.c->id,count*sizeof(T),stream));
+    }
+    // `stream` goes on once what the card's own stream has so far is done.
+    void after(Lane& l,cudaStream_t stream) {
+        if(stream==l.st) return;
+        check(cudaEventRecord(l.c->ahead,l.st));
+        check(cudaStreamWaitEvent(stream,l.c->ahead));
     }
     // The kept rows, states and histories from DeltaProduct layer `first` on, from the present ones into the others.
     GdpWindow layer_rows(const Lane& l,int first) const {
@@ -289,34 +277,25 @@ class Session final:public model::ModelSession {
         x.heads=gs.heads;
         return x;
     }
-    // The rows' products with a block's BF16 matrices: the mixer's (its decay and step inputs or the indexer's keys), and the
-    // router's and the projection into the latent, which begin route(): all in one launch, or these beside the mixer, whose own
-    // is launched first so that it does not wait for a card they fill. The rows are the forward's from r0 on.
-    void first_products(Lane& l,const BlockWeights& w,int n,int r0) {
-        const bool gdp=w.b.kind==Kind::Gdp;
-        const Bf16Part own=gdp?Bf16Part{w.gdp.ab.w,l.xab,window?l.wab+(size_t)w.state*kRows*abw:l.ab,abw}:Bf16Part{w.sdsa.idx_kw.w,l.xab,l.kw,w.sdsa.idx_kw.rows};
-        const bool moe=w.b.moe>=0;
-        const Bf16Part router=moe?Bf16Part{w.moe.router.w,l.xrb,l.rlog+(size_t)r0*NE,w.moe.router.rows}:Bf16Part{},
-                       down=moe?Bf16Part{w.moe.lat_down.w,l.xrb,l.ex.lat+(size_t)r0*L,w.moe.lat_down.rows}:Bf16Part{};
-        if(!beside||!moe) {
-            const Bf16Part parts[kBf16Parts]={own,router,down};
-            bf16_mmv_parts(parts,E,n,l.st);
-        } else {
-            const cudaStream_t routed=l.c->routed;
-            check(cudaEventRecord(l.c->route_input,l.st));
-            check(cudaStreamWaitEvent(routed,l.c->route_input));
-            bf16_mmv(own.w,own.x,own.y,E,own.rows,n,l.st);
-            const Bf16Part parts[kBf16Parts]={router,down};
-            bf16_mmv_parts(parts,E,n,routed);
-            if(!window) check(cudaEventRecord(l.c->route_read,routed));
-        }
+    // A window's first products of a block: the mixer's with its BF16 matrix (its decay and step inputs or the indexer's keys), and
+    // the router's, which begins route(). Beside the mixer it is launched second, so that the mixer's does not wait for a card
+    // it fills.
+    void first_products(Lane& l,const BlockWeights& w,int n) {
+        const uint16_t* const x=l.x[l.own].b;
+        const cudaStream_t stream=beside?l.c->routed:l.st;
+        if(w.b.moe>=0) after(l,stream);
+        if(w.b.kind==Kind::Gdp) bf(l.st,w.gdp.ab[l.own],x,n,l.wab+(size_t)w.state*kRows*abw);
+        else bf(l.st,w.sdsa.idx_kw,x,n,l.kw[l.own]);
+        if(w.b.moe>=0) scores(l,w.moe,n,stream);
         mark(l,kRouter);
     }
-    void gdp(Lane& l,const BlockWeights& w,int n) {
+    // The router's scores and the latents of `n` rows.
+    static void scores(Lane& l,const MoeWeights& w,int n,cudaStream_t stream){w8_mmvq(w.route.w,l.xr,l.route,E,NE+L,n,stream);}
+    void gdp(Lane& l,const BlockWeights& w,int wave,int n) {
         const auto& d=w.gdp;
         const int cc=gs.conv_cols(),ld=d.in.rows;
         float* const in=window?l.win+(size_t)w.state*kRows*ld:l.proj;
-        product(d.in,mixer_in(l,d.in),n,in,l.st);
+        product(d.in,l.x[wave].of(d.in),n,in,l.st);
         mark(l,kMixIn);
         if(window) {
             GdpWindow x=layer_rows(l,w.state);
@@ -324,9 +303,10 @@ class Session final:public model::ModelSession {
             x.rows=n;x.out=l.go;
             gdp_window(x,1,gs,l.st);
         } else {
+            sides(l,wave);
             float *state=l.states[now]+w.state*state_floats, *history=l.hist[now]+w.state*hist_floats;
             GdpPrompt x;
-            x.in=in;x.ab=l.ab;x.ld=ld;x.ld_ab=abw;x.conv=d.conv;x.a_log=d.a_log;x.dt_bias=d.dt_bias;
+            x.in=in;x.ab=l.ab[wave];x.ld=ld;x.ld_ab=abw;x.conv=d.conv;x.a_log=d.a_log;x.dt_bias=d.dt_bias;
             x.hist=history;x.state=x.state_out=state;x.out=l.go;
             gdp_prompt(x,n,gs,l.blocks,l.st);
             gdp_conv_commit(in,ld,0,history,1,n,gs,l.st);
@@ -334,26 +314,24 @@ class Session final:public model::ModelSession {
         const Act go=l.gna.of(d.out);
         gdp_gate_norm(l.go,in+cc,ld,d.norm,g.rms_eps,n,gs,nullptr,go.b,go.i,l.st);
         mark(l,kGdp);
-        product(d.out,go,n,update(l),l.st);
+        product(d.out,go,n,update(l,wave),l.st);
         mark(l,kMixOut);
     }
     // The attention of `n` rows of which some lie past the resident positions: the rows their selection reads come to
-    // the card, for as many rows at a time as have room whatever they select.
-    void attend_paged(Lane& l,int layer,int64_t ld,int n,int keys) {
+    // the card, for as many rows at a time as have room whatever they select. A prompt's rows wait here for select()'s counts.
+    void attend_paged(Lane& l,int layer,int64_t ld,const int* pos,int n,int keys) {
         SdsaCache c=l.caches[layer];
         c.kv=l.basin.rows;
         c.cs=(int64_t)kv_row_bytes(c.fmt);
         c.far=nullptr;
-        basin_written(l.basin,layer,l.pos,n,l.st);
-        if(n<=kRows) {
+        if(window) {
             basin_gather(l.basin,layer,l.sel,n,l.placed,l.st);
-            sdsa_attend(l.proj,ld,l.pos,l.placed,n,nh,g.top_k,1.f/16,c,keys,l.att_scr,l.att,l.st);
+            sdsa_attend(l.proj,ld,pos,l.placed,n,nh,g.top_k,1.f/16,c,keys,l.att_scr,l.att,l.st);
             return;
         }
         const bool whole=l.basin.holds(keys);
         if(!whole) {
             batch.resize(n);
-            basin_count(l.basin,l.sel,n,l.counts,l.st);
             check(cudaMemcpyAsync(batch.data(),l.counts,n*sizeof(BasinCount),cudaMemcpyDeviceToHost,l.st));
             check(cudaStreamSynchronize(l.st));
         }
@@ -361,7 +339,7 @@ class Session final:public model::ModelSession {
             if(!whole) m=basin_take(batch.data(),r,n);
             int* at=l.placed+(size_t)r*g.top_k;
             basin_gather(l.basin,layer,l.sel+(size_t)r*g.top_k,m,at,l.st);
-            sdsa_attend_rows(l.proj+(size_t)r*ld,ld,l.pos+r,at,m,nh,g.top_k,1.f/16,c,l.att+(size_t)r*nh*g.head_dim,l.st);
+            sdsa_attend_rows(l.proj+(size_t)r*ld,ld,pos+r,at,m,nh,g.top_k,1.f/16,c,l.att+(size_t)r*nh*g.head_dim,l.st);
         }
     }
     // The keys a window's kernels are launched for, `end` of them there: twice as many at each step, so that few shapes of window
@@ -372,191 +350,205 @@ class Session final:public model::ModelSession {
         return (int)std::min<int64_t>(most,std::bit_ceil((uint64_t)std::max<int64_t>(end,g.top_k)));
     }
     int64_t score_floats() const { return kChunk*((std::min<int64_t>(m.ctx_,kScoreKeys)+15)/16*16); }
-    void sdsa(Lane& l,const SdsaWeights& w,int layer,int n,int keys) {
+    // The indexer's queries of the card's own rows.
+    void queries(Lane& l,const SdsaWeights& w,int n) {
+        bk::layernorm_rows(l.xa,w.q_norm,w.q_norm_b,n,E,g.idx_eps,l.xln,l.st);
+        mx(l,w.idx_q,l.xln,n,l.iq[l.own]);
+    }
+    static bool paged(const Lane& l,int keys){return l.basin.host&&l.basin.paged(keys);}
+    // A sparse attention's keys and values and what each row selects of them.
+    void select(Lane& l,const SdsaWeights& w,int layer,int wave,int n,int keys) {
         const SdsaCache& c=l.caches[layer];
         const int qd=nh*g.head_dim,ld=w.qkv.rows;
-        product(w.qkv,mixer_in(l,w.qkv),n,l.proj,l.st);
+        const int* const pos=l.pos[wave];
+        product(w.qkv,l.x[wave].of(w.qkv),n,l.proj,l.st);
         mark(l,kMixIn);
-        bk::layernorm_rows(l.xa,w.q_norm,w.q_norm_b,n,E,g.idx_eps,l.xln,l.st);
-        mx(l,w.idx_q,l.xln,n,l.iq);
-        kv_store(l.proj+qd,l.proj+qd+g.head_dim,ld,l.pos,n,c,l.st);
-        idx_prepare(l.iq,l.kw,w.idx_kw.rows,w.k_norm,w.k_norm_b,g.idx_eps,l.pos,n,g.idx_heads,
+        if(window) queries(l,w,n);
+        else sides(l,wave);
+        kv_store(l.proj+qd,l.proj+qd+g.head_dim,ld,pos,n,c,l.st);
+        idx_prepare(l.iq[wave],l.kw[wave],w.idx_kw.rows,w.k_norm,w.k_norm_b,g.idx_eps,pos,n,g.idx_heads,
                     1.f/std::sqrt(float(g.idx_dim*g.idx_heads)),c,l.qf,l.qw,l.st);
         const int64_t row=(keys+15)/16*16;   // a row of scores
         const int slice=(int)std::min<int64_t>(n,score_floats()/row), qd_idx=g.idx_heads*kIdxDim;
         for(int r=0;r<n;r+=slice) {   // rows whose scores over every key fit the scratch
             const int rows=std::min(slice,n-r);
-            idx_scores(l.qf+(size_t)r*qd_idx,l.qw+(size_t)r*g.idx_heads,l.pos+r,rows,g.idx_heads,g.top_k,c,keys,l.scores,row,l.st);
-            idx_topk(l.scores,row,l.pos+r,rows,g.top_k,keys,l.sel+(size_t)r*g.top_k,l.top_scr,l.st);
+            idx_scores(l.qf+(size_t)r*qd_idx,l.qw+(size_t)r*g.idx_heads,pos+r,rows,g.idx_heads,g.top_k,c,keys,l.scores,row,l.st);
+            idx_topk(l.scores,row,pos+r,rows,g.top_k,keys,l.sel+(size_t)r*g.top_k,l.top_scr,l.st);
+        }
+        if(paged(l,keys)) {
+            basin_written(l.basin,layer,pos,n,l.st);
+            if(!window&&!l.basin.holds(keys)) basin_count(l.basin,l.sel,n,l.counts,l.st);
         }
         mark(l,kIdx);
-        if(l.basin.host&&l.basin.paged(keys)) attend_paged(l,layer,ld,n,keys);
-        else if(n<=kRows) sdsa_attend(l.proj,ld,l.pos,l.sel,n,nh,g.top_k,1.f/16,c,keys,l.att_scr,l.att,l.st);
-        else sdsa_attend_rows(l.proj,ld,l.pos,l.sel,n,nh,g.top_k,1.f/16,c,l.att,l.st);
+    }
+    // The attention over what select() chose, and its projection back.
+    void attend(Lane& l,const SdsaWeights& w,int layer,int wave,int n,int keys) {
+        const SdsaCache& c=l.caches[layer];
+        const int ld=w.qkv.rows;
+        const int* const pos=l.pos[wave];
+        if(paged(l,keys)) attend_paged(l,layer,ld,pos,n,keys);
+        else if(window) sdsa_attend(l.proj,ld,pos,l.sel,n,nh,g.top_k,1.f/16,c,keys,l.att_scr,l.att,l.st);
+        else sdsa_attend_rows(l.proj,ld,pos,l.sel,n,nh,g.top_k,1.f/16,c,l.att,l.st);
         mark(l,kAttend);
-        mx(l,w.out,l.att,n,update(l));
+        mx(l,w.out,l.att,n,update(l,wave));
         mark(l,kMixOut);
     }
-    // The routed experts of the forward's rows, both waves' in one plan: an expert's weights are decoded once for all of them.
-    void route(Lane& l,const MoeWeights& w,const int (&from)[3],cudaStream_t stream) {
-        const int total=from[waves];
-        bk::RouterArgs ra{NE,E,K,g.routed_scale,bk::RouterGate::Sigmoid};
-        bk::router_select(l.rlog,w.bias,total,ra,l.ex.ids,l.rw,stream);
+    // The choice of experts and the int8 latents of the rows that scores() took, the forward's from r0 on.
+    RouteArgs choice(Lane& l,const MoeWeights& w,int r0) const {
+        RouteArgs r;
+        r.rows=l.route;r.bias=w.bias;r.k=K;r.width=L;r.scale=g.routed_scale;
+        r.ids=l.ex.ids+(size_t)r0*K;r.weights=l.rw+(size_t)r0*K;r.x=l.ex.x8.from(r0,L);
+        return r;
+    }
+    void experts(Lane& l,const MoeWeights& w,int total,cudaStream_t stream) {
+        l.ex.plan(*l.c,w.layer,total,stream);
+        l.ex.run(m.pack_.experts[w.layer],total,g.clamp,m.tp_,stream);
+        mark(l,kExperts);
+    }
+    // A window's rows through the experts, their choice in one launch with the plan.
+    void route(Lane& l,const MoeWeights& w,int n,cudaStream_t stream) {
+        Experts& x=l.ex;
+        RouteArgs r=choice(l,w,0);
+        r.blobs=x.blobs(*l.c,w.layer);r.ptr=x.ptr;r.start=x.start;r.n_groups=x.ng;r.dst=x.dst;r.tok=x.tok;r.done=l.routes_done;
+        route_rows(r,n,stream);
         mark(l,kRouter);
-        l.ex.run(*l.c,m.pack_.experts[w.layer],w.layer,total,g.clamp,m.tp_,stream);
-        // the card's part of a chunk's weighted sums, behind its rows' updates: the shared expert's exchange carries both
-        for(int i=0;i<waves&&!window;++i) {
-            const int n=from[i+1]-from[i];
-            const size_t at=(size_t)from[i]*K;
-            latent_sum(l.ex.out+at*L,l.rw+at,n,K,L,l.sent[i]+(size_t)n*E,stream);
-            if(beside) check(cudaEventRecord(l.c->route_output[i],stream));
-        }
+        x.run(m.pack_.experts[w.layer],n,g.clamp,m.tp_,stream);
         mark(l,kExperts);
     }
     // A window's routed sum: its kernel waits on the card for the other card's experts, so it is launched once both cards'
     // are. The first launch of a kernel can wait until the card is idle, and between the two it never would be.
     void finish_window(Lane& l,const MoeWeights& w,int n,cudaStream_t stream) {
-        latent_norm_window(l.ex.out,l.rw,n,K,L,share(l,Lane::kRouted),w.lat_norm,g.rms_eps,l.lb,stream);
-        bf(stream,w.lat_up,l.lb,n,l.routed);
+        latent_norm_window(l.ex.out,l.rw,n,K,L,share(l,Lane::kRouted),w.lat_norm,g.rms_eps,l.lat,stream);
+        w8_mmvq(w.lat_up.w,l.lat,l.routed,L,E,n,stream);
         mark(l,kCombine);
-        if(beside) check(cudaEventRecord(l.c->route_output[0],stream));
+        if(beside) check(cudaEventRecord(l.c->routed_sums,stream));
     }
-    // A chunk's routed sum, once both cards' parts of it are in.
+    // The routed sum of the card's own wave, once both cards' parts of it are in.
     void finish(Lane& l,const MoeWeights& w,int n) {
-        latent_norm(both(l,(size_t)n*E),w.lat_norm,g.rms_eps,n,L,l.lb,l.st);
-        bf(l.st,w.lat_up,l.lb,n,l.routed);
+        for(const Card& c:m.cards) check(cudaStreamWaitEvent(l.st,c.routed_sums));
+        latent_norm(both(l,(size_t)n*E),w.lat_norm,g.rms_eps,n,L,l.lat,l.st);
+        w8_mmvq(w.lat_up.w,l.lat,l.routed,L,E,n,l.st);
         mark(l,kCombine);
     }
-    void mlp(Lane& l,const Mx& up,const Mx& down,int n) {
-        product(up,l.xf,n,l.ff,l.st);
+    void mlp(Lane& l,const Mx& up,const Mx& down,int n,RowsOut out) {
         const Act hidden=l.ffa.of(down);
-        relu2(l.ff,nullptr,hidden.b,hidden.i,(int64_t)n*up.rows,g.clamp,l.st);
+        if(up.six&&down.six) mx6_relu2(up.w,l.xf.i,hidden.i,up.K,up.rows,n,g.clamp,l.ff,l.st);
+        else {
+            product(up,l.xf,n,l.ff,l.st);
+            relu2(l.ff,nullptr,hidden.b,hidden.i,(int64_t)n*up.rows,g.clamp,l.st);
+        }
         mark(l,kMlpUp);
-        product(down,hidden,n,update(l),l.st);
+        product(down,hidden,n,out,l.st);
         mark(l,kMlpDown);
     }
-    // Up to two waves of rows, each a chunk: a card runs a block of one while the exchange of the other's crosses the link.
-    // With `lists`, how a window's rows are drawn, the head leaves each half's candidates (sample_part) in place of whole rows.
-    // A window with picks ends in decode_window: nothing waits for the cards here.
-    void forward(const int* ids,int total,int head,const float* image=nullptr,const bk::SamplerParams* lists=nullptr) {
-        clock=clocks[total>kRows].on()?&clocks[total>kRows]:nullptr;
-        waves=total>kChunk?2:1;
-        const int cut=waves>1?(total/2+15)/16*16:total;
-        const int from[3]={0,cut,total};   // its last wave ends at from[waves]
-        int n=total;
-        window=total<=kRows;   // its exchanges are inside the kernels that read their rows
-        // Each wave in turn: both cards' read of the streams (step below), once the wave's last update is in, then the rest of
-        // the block, whose exchange waits until the other card has read what it writes over.
-        Write pending;
-        auto run=[&](auto&& read,auto&& rest) {
-            for(int w=0;w<waves;++w) {
-                n=from[w+1]-from[w];
-                each([&](Lane& l) {
-                    l.turn(w);
-                    if(pending.block>=0&&!window) {   // the other card's part is here, and the card's own has left
-                        for(const Card& c:m.cards) check(cudaStreamWaitEvent(l.st,c.arrived[w]));
-                        mark(l,kExchange);
-                    }
-                    if(pending.routed&&!window) finish(l,l.c->blocks[pending.block].moe,n);
-                    read(l);
-                });
-                each([&](Lane& l){rest(l,from[w]);});
-            }
-            n=total;
-        };
+    // `done`'s update into the streams of `n` rows, then up to two reads of them.
+    void step(Lane& l,const Write& done,int n,StreamRead x,StreamRead y={}) {
+        const Ports* port=nullptr;
+        if(done.block>=0) {
+            const auto& w=l.c->blocks[done.block];
+            port=done.ffn?&w.ffn:&w.attn;
+        }
+        StreamRead rd[]={x,y};
+        const int edit_offset=done.block>=0&&done.block<(int)m.edit_.offsets.size()?m.edit_.offsets[done.block]:-1;
+        const float* edit=l.c->edit&&edit_offset>=0?l.c->edit+edit_offset:nullptr;
+        stream_step(l.streams,port&&window?l.upd:nullptr,done.routed?l.routed:nullptr,port?port->write:nullptr,
+                    port?port->retain:nullptr,g.max_forget,rd,y.logit?2:1,g.rms_eps,n,E,l.st,edit,
+                    port&&window?share(l,Lane::kUpdate):LlShare{},port&&!window?both(l):HalfShare{});
+        mark(l,kStep);
+    }
+    // What a block's first sublayer reads of the streams: its mixer's input, and with experts the router's.
+    void read_mixer(Lane& l,const Write& done,const BlockWeights& w,int n) {
+        const Act& x=l.x[l.own];
+        // the sparse attention's indexer also normalizes the read itself
+        const StreamRead mixer{w.attn.read,w.attn_norm,w.b.kind==Kind::Gdp?nullptr:l.xa,x.b,x.i};
+        if(w.b.moe>=0) step(l,done,n,{w.moe.read,w.moe.norm,nullptr,nullptr,l.xr},mixer);
+        else step(l,done,n,mixer);
+    }
+    void read_mlp(Lane& l,const Write& done,const BlockWeights& w,int n) {
+        const Act in=l.xf.of(w.b.moe>=0?w.moe.sh_up[0]:w.up[0]);
+        step(l,done,n,{w.ffn.read,w.ffn_norm,nullptr,in.b,in.i});
+    }
+    void read_head(Lane& l,const Write& done,int n){step(l,done,n,{l.c->readout,l.c->output_norm,nullptr,l.hnb,l.hni});}
+    // The streams of `n` rows from their tokens at `ids`, or from their embeddings.
+    void embed(Lane& l,const int* ids,int n,const float* image) {
+        mark(l,-1);
+        check(cudaMemcpyAsync(l.tokens,ids,n*4,cudaMemcpyHostToDevice,l.st));
+        if(image) {
+            check(cudaMemcpyAsync(l.xa,image,(size_t)n*E*4,cudaMemcpyHostToDevice,l.st));
+            replicate_streams(l.xa,n,E,l.streams,l.st);
+        } else embed_streams(m.embd,l.tokens,n,E,l.streams,l.st);
+        mark(l,kEmbed);
+    }
+    // The drafter reads the mixers' inputs its slots name, of a wave's rows from `f` on, row `to` of its own.
+    void tap(Lane& l,int mixer,int wave,int f,int n,int to) {
+        if(!draft||f>=n) return;
+        const int slot=draft->slot_before(mixer);
+        if(slot<0) return;
+        const Act& x=l.x[wave];
+        draft->tap(l.own,slot,x.b?x.b+(size_t)f*E:nullptr,x.i.from(f,E),n-f,to);
+    }
+    // The first of a forward's rows that the drafter reads.
+    int first_tapped(int n) const{return draft?(int)std::clamp<int64_t>(tap_from-at,0,n):n;}
+    void begin_forward(const int* ids,int n) {
+        window=n<=kRows;   // its exchanges are inside the kernels that read their rows
+        clock=clocks[!window].on()?&clocks[!window]:nullptr;
+        beside=m.tp_&&!clock;
         if(clock) clock->record(n);
         staging.resize(2*n);
         std::copy_n(ids,n,staging.begin());
         std::iota(staging.begin()+n,staging.end(),int(at));
-        run([](Lane&){},[&](Lane& l,int r0) {
-            mark(l,-1);
-            check(cudaMemcpyAsync(l.tokens,staging.data()+r0,n*4,cudaMemcpyHostToDevice,l.st));
-            check(cudaMemcpyAsync(l.pos,staging.data()+total+r0,n*4,cudaMemcpyHostToDevice,l.st));
-            if(image) {
-                check(cudaMemcpyAsync(l.xa,image+(size_t)r0*E,(size_t)n*E*4,cudaMemcpyHostToDevice,l.st));
-                replicate_streams(l.xa,n,E,l.streams,l.st);
-            } else embed_streams(l.c->embd,l.tokens,n,E,l.streams,l.st);
-            mark(l,kEmbed);
+    }
+    // A window. With `lists`, how its rows are drawn, the head leaves each half's candidates (sample_part) in place of whole
+    // rows. One with picks ends in decode_window: nothing waits for the cards here.
+    void forward(const int* ids,int n,int head,const float* image=nullptr,const bk::SamplerParams* lists=nullptr) {
+        begin_forward(ids,n);
+        each([&](Lane& l) {
+            embed(l,staging.data(),n,image);
+            check(cudaMemcpyAsync(l.pos[l.own],staging.data()+n,n*4,cudaMemcpyHostToDevice,l.st));
         });
-        beside=m.tp_&&!clock;
-        // the drafter reads the first card's rows from `first` on: the mixers' inputs its slots name, then the head's
-        const int first=draft?(int)std::clamp<int64_t>(tap_from-at,0,n):n;
-        int mixer=0;
-        auto step=[&](Lane& l,StreamRead x,StreamRead y={}) {
-            const Ports* port=nullptr;
-            if(pending.block>=0) {
-                const auto& w=l.c->blocks[pending.block];
-                port=pending.ffn?&w.ffn:&w.attn;
-            }
-            StreamRead rd[]={x,y};
-            const int edit_offset = pending.block >= 0 && pending.block < (int) m.edit_.offsets.size()
-                                      ? m.edit_.offsets[pending.block] : -1;
-            const float* edit = l.c->edit && edit_offset >= 0 ? l.c->edit + edit_offset : nullptr;
-            stream_step(l.streams,port&&window?l.upd:nullptr,pending.routed?l.routed:nullptr,port?port->write:nullptr,
-                        port?port->retain:nullptr,g.max_forget,rd,y.logit?2:1,g.rms_eps,n,E,l.st,edit,
-                        port&&window?share(l,Lane::kUpdate):LlShare{},port&&!window?both(l):HalfShare{});
-            if(port&&!window) check(cudaEventRecord(l.c->taken[l.wave],l.st));
-            mark(l,kStep);
-        };
-        const auto readout=[&](Lane& l){step(l,{l.c->readout,l.c->output_norm,nullptr,l.hnb,l.hni});};
-        const int keys=window?window_keys(at+n):0;
+        const int first=first_tapped(n), keys=window_keys(at+n);
         const auto blocks=[&] {
+            Write done;
+            int mixer=0;
             for(int k=0;k<(int)g.blocks.size();++k) {
                 const Block& b=g.blocks[k];
+                const auto weights=[&](Lane& l)->const BlockWeights&{return l.c->blocks[k];};
                 if(b.kind==Kind::Mlp) {
-                    run([&](Lane& l) {
-                        const auto& w=l.c->blocks[k];
-                        const Act in=l.xf.of(w.up);
-                        step(l,{w.ffn.read,w.ffn_norm,nullptr,in.b,in.i});
-                    },[&](Lane& l,int) {
-                        const auto& w=l.c->blocks[k];
-                        mlp(l,w.up,w.down,n);
-                        if(!window) exchange(l,n);
-                    });
-                    pending={k,true,false};
+                    each([&](Lane& l){read_mlp(l,done,weights(l),n);});
+                    each([&](Lane& l){mlp(l,weights(l).up[l.own],weights(l).down[l.own],n,l.upd);});
+                    done={k,true,false};
                     continue;
                 }
-                const int mixer_at=mixer++;
-                run([&](Lane& l) {
-                    const auto& w=l.c->blocks[k];
-                    // the sparse attention's indexer also normalizes the read itself
-                    const StreamRead mixer{w.attn.read,w.attn_norm,b.kind==Kind::Gdp?nullptr:l.xa,l.xab,l.xai};
-                    if(b.moe>=0&&beside&&!window) check(cudaStreamWaitEvent(l.st,l.c->route_read));   // the other wave's rows
-                    if(b.moe>=0) step(l,{w.moe.read,w.moe.norm,nullptr,l.xrb},mixer);
-                    else step(l,mixer);
-                },[&](Lane& l,int r0) {
-                    const auto& w=l.c->blocks[k];
-                    first_products(l,w,n,r0);
-                    if(b.moe>=0&&r0+n==total) route(l,w.moe,from,beside?l.c->routed:l.st);
-                    if(const int f=std::max(first-r0,0);f<n&&!l.c->index)
-                        if(const int slot=draft->slot_before(mixer_at);slot>=0) draft->tap(slot,l.xab+(size_t)f*E,l.xai.from(f,E),n-f,r0+f-first);
-                    if(b.kind==Kind::Gdp) gdp(l,w,n);
-                    else sdsa(l,w.sdsa,w.state,n,window?keys:at+r0+n);
-                    if(!window) exchange(l,n);
+                each([&](Lane& l){read_mixer(l,done,weights(l),n);});
+                each([&](Lane& l) {
+                    const auto& w=weights(l);
+                    const cudaStream_t routed=beside?l.c->routed:l.st;
+                    first_products(l,w,n);
+                    if(b.moe>=0) route(l,w.moe,n,routed);
+                    tap(l,mixer,l.own,first,n,0);
+                    if(b.kind==Kind::Gdp) gdp(l,w,l.own,n);
+                    else select(l,w.sdsa,w.state,l.own,n,keys),attend(l,w.sdsa,w.state,l.own,n,keys);
                 });
-                pending={k,false,false};
+                ++mixer;
+                done={k,false,false};
                 if(b.moe<0) continue;
-                if(window) each([&](Lane& l){finish_window(l,l.c->blocks[k].moe,n,beside?l.c->routed:l.st);});
-                run([&](Lane& l) {
-                    const auto& w=l.c->blocks[k];
-                    const Act in=l.xf.of(w.moe.sh_up);
-                    step(l,{w.ffn.read,w.ffn_norm,nullptr,in.b,in.i});
-                },[&](Lane& l,int) {
-                    const auto& w=l.c->blocks[k];
-                    mlp(l,w.moe.sh_up,w.moe.sh_down,n);
-                    if(!window) exchange(l,n,true);
-                    else if(beside) check(cudaStreamWaitEvent(l.st,l.c->route_output[0]));
+                each([&](Lane& l){finish_window(l,weights(l).moe,n,beside?l.c->routed:l.st);});
+                each([&](Lane& l){read_mlp(l,done,weights(l),n);});
+                each([&](Lane& l) {
+                    const auto& w=weights(l).moe;
+                    mlp(l,w.sh_up[l.own],w.sh_down[l.own],n,l.upd);
+                    if(beside) check(cudaStreamWaitEvent(l.st,l.c->routed_sums));
                 });
-                pending={k,true,true};
+                done={k,true,true};
             }
-            if(window) run(readout,[&](Lane& l,int) {
-                if(!head) return;
+            each([&](Lane& l){read_head(l,done,n);});
+            if(head) each([&](Lane& l) {
                 Act last;
                 last.b=l.hnb+(size_t)(n-head)*E;last.i=l.hni.from(n-head,E);
                 product(l.c->head,last,head,l.logits,l.st,l.c->index?g.n_vocab/2:g.n_vocab);
             });
         };
-        if(window&&head&&beside&&even) replay({(uint64_t)n,(uint64_t)head,(uint64_t)now,(uint64_t)keys},blocks);
+        if(head&&beside&&even) replay({(uint64_t)n,(uint64_t)head,(uint64_t)now,(uint64_t)keys},blocks);
         else blocks();
         // the second card's half of the vocabulary lands in the first card's logits before the first card's stream ends, or its
         // lists in the first card's
@@ -564,7 +556,7 @@ class Session final:public model::ModelSession {
         const int own=bk::sampler_part_lists(int(V-half));   // the second card's lists, after the first's
         list_len=lists?bk::sampler_part_entries(*lists,(int)V):0;
         const size_t entry=(size_t)list_len*8;   // a list's bytes
-        run([&](Lane& l){if(!window) readout(l);},[&](Lane& l,int r0) {
+        each([&](Lane& l) {
             if(head) {
                 if(lists) {
                     if(l.c->index) bk::sample_part(l.logits,half,head,int(V-half),(int)half,(int)V,*lists,l.lists,own,0,l.st);
@@ -578,27 +570,203 @@ class Session final:public model::ModelSession {
                 } else check(cudaStreamWaitEvent(l.st,lanes[1].c->ready));
             }
             mark(l,kHead);
-            if(const int f=std::max(first-r0,0);f<n&&!l.c->index&&!(window&&head)) feed(f,n-f,r0+f-first,r0+n==total?total-first:0,at+first);
+            if(!head&&first<n) feed(l,l.hnb,l.hni,first,n-first,0);
         });
+        if(!head&&first<n) commit(at+first,n-first);
         heads=head;
         apart=lists?head:0;
         at+=n;
-        now^=window;
+        now^=1;
         if(first<n) draft->note(at-n+first,n-first);
-        if(!(window&&head)) finished(n,total-from[waves-1]);
+        if(!head) finished(n);
     }
-    // The head's input of `n` rows from the forward's row `row` on as the drafter's last slot; with the forward's last of them,
-    // `total` rows' keys and values go into its rings, the first at `pos`.
-    void feed(int row,int n,int slot_row,int total,int64_t pos) {
-        draft->tap(draft->slots()-1,a.hnb+(size_t)row*E,a.hni.from(row,E),n,slot_row);
-        if(total) draft->commit(pos,total,{a.xa,a.xln,a.xba,a.proj});
+    // The other card gets the mixer's input of the card's own wave, in the forms its mixers and the drafter read.
+    void give(Lane& l,int n) {
+        const Act &x=l.x[l.own],&to=lanes[!l.own].x[l.own];
+        const cudaStream_t link=l.c->link;
+        const size_t values=(size_t)n*E;
+        after(l,link);
+        if(to.b) send(l,to.b,x.b,values,link);
+        send(l,to.i.q,x.i.q,values/4,link);
+        send(l,to.i.s,x.i.s,values/128,link);
+        check(cudaEventRecord(l.c->inputs,link));
     }
-    // Waits for the cards after a forward of n rows, the last wave's `tail`.
-    void finished(int n,int tail) {
-        each([&](Lane& l){check(cudaStreamSynchronize(l.st));});
+    // What a mixer takes of the own rows beside its input, for each card: the decays and betas of its heads, or the indexer's
+    // queries and keys.
+    void give_sides(Lane& l,const BlockWeights& w,int n) {
+        const Lane& peer=lanes[!l.own];
+        const cudaStream_t link=l.c->link;
+        const uint16_t* const x=l.x[l.own].b;
+        if(w.b.kind==Kind::Gdp) {
+            const Bf16Part parts[kBf16Parts]={{w.gdp.ab[l.own].w,x,l.ab[l.own],abw},{w.gdp.ab[!l.own].w,x,l.ab_out,abw}};
+            bf16_mmv_parts(parts,E,n,l.st);
+            after(l,link);
+            send(l,peer.ab[l.own],l.ab_out,(size_t)n*abw,link);
+        } else {
+            const Bf16& kw=w.sdsa.idx_kw;
+            bf16_mmv(kw.w,x,l.kw[l.own],E,kw.rows,n,l.st);
+            queries(l,w.sdsa,n);
+            after(l,link);
+            send(l,peer.kw[l.own],l.kw[l.own],(size_t)n*kw.rows,link);
+            send(l,peer.iq[l.own],l.iq[l.own],(size_t)n*w.sdsa.idx_q.rows,link);
+        }
+        check(cudaEventRecord(l.c->sides,link));
+        mark(l,kRouter);
+    }
+    // The rows of `wave` have what give_sides made.
+    void sides(Lane& l,int wave){if(wave!=l.own) check(cudaStreamWaitEvent(l.st,lanes[wave].c->sides));}
+    // The experts and the latents of the card's own rows, on both cards.
+    void give_routes(Lane& l,const MoeWeights& w,int r0,int n,cudaStream_t stream) {
+        const Experts &from=l.ex,&to=lanes[!l.own].ex;
+        const size_t at=(size_t)r0*K,pairs=(size_t)n*K;
+        after(l,stream);
+        scores(l,w,n,stream);
+        route_rows(choice(l,w,r0),n,stream);
+        mark(l,kRouter);
+        const I8Rows x=from.x8.from(r0,L),y=to.x8.from(r0,L);
+        send(l,to.ids+at,from.ids+at,pairs,stream);
+        send(l,lanes[!l.own].rw+at,l.rw+at,pairs,stream);
+        send(l,y.q,x.q,(size_t)n*L/4,stream);
+        send(l,y.s,x.s,(size_t)n*L/128,stream);
+        check(cudaEventRecord(l.c->routes,stream));
+    }
+    // A prompt's rows, more than a window's: from[w] on are wave w's, card w's own. The cards wait for each other's rows by the
+    // events a copy leaves (Card). A buffer another card writes is free by then: what the writer sends follows from what the
+    // reader sent after it had read the last.
+    void chunk(const int* ids,int total,const float* image=nullptr) {
+        begin_forward(ids,total);
+        const int from[3]={0,(total/2+15)/16*16,total};
+        const auto count=[&](int wave){return from[wave+1]-from[wave];};
+        each([&](Lane& l) {
+            const int r0=from[l.own];
+            embed(l,staging.data()+r0,count(l.own),image?image+(size_t)r0*E:nullptr);
+            for(int w:{0,1}) check(cudaMemcpyAsync(l.pos[w],staging.data()+total+from[w],count(w)*4,cudaMemcpyHostToDevice,l.st));
+        });
+        const int first=first_tapped(total);
+        // both halves of an MLP over the card's own rows, each rounded as a card's part
+        const auto whole_mlp=[&](Lane& l,const Mx (&up)[2],const Mx (&down)[2]) {
+            uint16_t* const out[2]={l.part[l.own],l.other};
+            for(int i:{0,1}) mlp(l,up[i],down[i],count(l.own),out[i]);
+        };
+        // the owner reads the streams, once the pending update is whole
+        Write done;
+        const auto ready=[&](Lane& l) {
+            if(done.routed) finish(l,l.c->blocks[done.block].moe,count(l.own));
+            if(done.block>=0&&!done.ffn) check(cudaStreamWaitEvent(l.st,lanes[!l.own].c->part));
+            mark(l,kExchange);
+        };
+        int mixer=0;
+        for(int k=0;k<(int)g.blocks.size();++k) {
+            const Block& b=g.blocks[k];
+            if(b.kind==Kind::Mlp) {
+                each([&](Lane& l) {
+                    const auto& w=l.c->blocks[k];
+                    ready(l);
+                    read_mlp(l,done,w,count(l.own));
+                    whole_mlp(l,w.up,w.down);
+                });
+                done={k,true,false};
+                continue;
+            }
+            each([&](Lane& l) {
+                const auto& w=l.c->blocks[k];
+                const int n=count(l.own);
+                ready(l);
+                read_mixer(l,done,w,n);
+                give(l,n);
+                if(b.moe>=0) give_routes(l,w.moe,from[l.own],n,beside?l.c->routed:l.st);
+                give_sides(l,w,n);
+            });
+            if(b.moe>=0) each([&](Lane& l) {
+                const auto& w=l.c->blocks[k].moe;
+                const cudaStream_t stream=beside?l.c->routed:l.st;
+                check(cudaStreamWaitEvent(stream,lanes[!l.own].c->routes));
+                experts(l,w,total,stream);
+                for(int v:{0,1}) {   // the weighted sums, behind the rows' updates
+                    const size_t n=count(v),at=(size_t)from[v]*K;
+                    latent_sum(l.ex.out+at*L,l.rw+at,(int)n,K,L,l.part[v]+n*E,stream);
+                    if(v!=l.own) send(l,lanes[v].other+n*E,l.part[v]+n*E,n*L,stream);
+                }
+                check(cudaEventRecord(l.c->routed_sums,stream));
+            });
+            for(int v:{0,1}) {
+                const int n=count(v), keys=at+from[v+1];
+                each([&](Lane& l) {
+                    const auto& w=l.c->blocks[k];
+                    if(v!=l.own) check(cudaStreamWaitEvent(l.st,lanes[v].c->inputs));
+                    tap(l,mixer,v,std::max(first-from[v],0),n,std::max(from[v]-first,0));
+                    if(b.kind==Kind::Gdp) gdp(l,w,v,n);
+                    else select(l,w.sdsa,w.state,v,n,keys);
+                });
+                each([&](Lane& l) {   // the attention may wait for its card, by when the other has work
+                    const auto& w=l.c->blocks[k];
+                    if(b.kind!=Kind::Gdp) attend(l,w.sdsa,w.state,v,n,keys);
+                    if(v==l.own) return;
+                    after(l,l.c->link);
+                    send(l,lanes[v].other,l.part[v],(size_t)n*E,l.c->link);
+                    check(cudaEventRecord(l.c->part,l.c->link));
+                });
+            }
+            ++mixer;
+            done={k,false,false};
+            if(b.moe<0) continue;
+            each([&](Lane& l) {
+                const auto& w=l.c->blocks[k];
+                ready(l);
+                read_mlp(l,done,w,count(l.own));
+                whole_mlp(l,w.moe.sh_up,w.moe.sh_down);
+            });
+            done={k,true,true};
+        }
+        if(first<total) {   // the drafter's last slot, and the rows' keys and values into its rings
+            const auto read=[&](int wave){return first<from[wave+1];};
+            each([&](Lane& l) {
+                if(!read(l.own)) return;
+                const size_t values=(size_t)count(l.own)*E;
+                const Act& to=lanes[!l.own].x[l.own];   // where the mixers' inputs came: the last mixer has read them
+                ready(l);
+                read_head(l,done,count(l.own));
+                after(l,l.c->link);
+                if(to.b) send(l,to.b,l.hnb,values,l.c->link);
+                send(l,to.i.q,l.hni.q,values/4,l.c->link);
+                send(l,to.i.s,l.hni.s,values/128,l.c->link);
+                check(cudaEventRecord(l.c->inputs,l.c->link));
+            });
+            each([&](Lane& l) {
+                for(int w:{0,1}) {
+                    if(!read(w)) continue;
+                    if(w!=l.own) check(cudaStreamWaitEvent(l.st,lanes[w].c->inputs));
+                    const int f=std::max(first-from[w],0);
+                    feed(l,w==l.own?l.hnb:l.x[w].b,w==l.own?l.hni:l.x[w].i,f,count(w)-f,from[w]+f-first);
+                }
+            });
+            commit(at+first,total-first);
+        }
+        heads=apart=0;
+        at+=total;
+        if(first<total) draft->note(at-total+first,total-first);
+        finished(total);
+    }
+    // Rows of which none is drawn from.
+    void prompt(const int* ids,int n,const float* image=nullptr) {
+        if(n>kRows) chunk(ids,n,image);
+        else forward(ids,n,0,image);
+    }
+    // The head's input, rows `row` on of b and i, as the drafter's last slot.
+    void feed(Lane& l,const uint16_t* b,const I8Rows& i,int row,int n,int slot_row) {
+        draft->tap(l.own,draft->slots()-1,b?b+(size_t)row*E:nullptr,i.from(row,E),n,slot_row);
+    }
+    // The keys and values of the rows the drafter has read into its rings, the first at `pos`.
+    void commit(int64_t pos,int rows) {
+        const auto room=[](const Lane& l){return Drafter::Scratch{l.xa,l.xln,l.xba,l.proj};};
+        draft->commit(pos,rows,{room(lanes[0]),room(lanes[1])});
+    }
+    // Waits for the cards after a forward of n rows.
+    void finished(int n) {
+        each([&](Lane& l){for(cudaStream_t s:{l.st,l.c->routed,l.c->link}) check(cudaStreamSynchronize(s));});
         if(words.aborted()) throw std::runtime_error("an exchange between the cards timed out");
         if(clock) clock->collect(n,n,"granite mistral5",n>kRows?kChunkEvery:kDecodeEvery);
-        if(m.tp_check_) cards_agree(tail);
+        if(m.tp_check_) cards_agree(n);
     }
     // Whether a window's picks can come from the cards' lists (sampler.hpp, sample_part): a greedy request or a narrow list, with
     // no bias and no penalty, whose caller reads no row of logits with the picks. `sp` is then what the lists are made by.
@@ -620,8 +788,8 @@ class Session final:public model::ModelSession {
         check(cudaSetDevice(a.c->id));
         apart=0;
     }
-    // --diag-tp-check, both cards synced: what both run whole holds the same bits on each (the last forward's rows of
-    // the streams and of the head's input, the cache rows it stored), and each card's DeltaProduct states are finite.
+    // --diag-tp-check, both cards synced: what both hold is the same bits on each (a window's rows of the streams and of the
+    // head's input, the cache rows of the forward's last n rows), and each card's DeltaProduct states are finite.
     void cards_agree(int n) {
         auto read=[&](int i,const void* p,size_t bytes) {
             seen[i].resize(bytes);
@@ -637,8 +805,10 @@ class Session final:public model::ModelSession {
                                          std::to_string(d-seen[0].begin())+" before position "+std::to_string(at));
         };
         const Lane &x=lanes[0],&y=lanes[1];
-        same("residual streams",x.streams,y.streams,(size_t)n*kStreams*E*4);
-        same("head input",x.hnb,y.hnb,(size_t)n*E*2);
+        if(window) {
+            same("residual streams",x.streams,y.streams,(size_t)n*kStreams*E*4);
+            same("head input",x.hnb,y.hnb,(size_t)n*E*2);
+        }
         // BasinKV's rows past the resident positions are one copy
         const int64_t kept=std::min<int64_t>(x.basin.host?x.basin.hot:at,at)-(at-n);
         if(kept>0) same("attention caches",x.cells+(at-n)*cell_stride,y.cells+(at-n)*cell_stride,kept*cell_stride);
@@ -672,30 +842,38 @@ public:
         idx_layer_stride=(size_t)m.ctx_*kIdxRowBytes;
         int ffw=0,projw=0;
         for(const auto& w:m.cards[0].blocks) {
-            ffw=std::max<int>(ffw,std::max(w.up.rows,w.moe.sh_up.rows));
+            ffw=std::max<int>(ffw,std::max(w.up[0].rows,w.moe.sh_up[0].rows));
             projw=std::max<int>(projw,std::max(w.gdp.in.rows,w.sdsa.qkv.rows));
+            halves_cross=halves_cross||!(w.b.kind==Kind::Gdp?w.gdp.in.six:w.b.kind==Kind::Mlp||w.sdsa.qkv.six);
         }
+        if(m.draft_) halves_cross=halves_cross||!m.draft_->sides[0].fc.six;
         const int devices[2]={m.cards[0].id,m.cards[1].id};
         std::string err;
         if(!words.init(devices,err)) throw std::runtime_error(err);
-        for(int i:{0,1}){lanes[i].c=&m.cards[i];lanes[i].st=m.cards[i].stream;}
+        for(int i:{0,1}){lanes[i].c=&m.cards[i];lanes[i].st=m.cards[i].stream;lanes[i].own=i;}
         if(m.basin_) plan_basin();
         auto carve=[&](Lane& l) {
             l.work.bytes=0;
             l.ex.carve(l.work,m.tp_);
-            for(auto& w:l.waves) {
-                w.streams=l.rows(kStreams*E);
-                w.tokens=(int*)l.work.take(kChunk*4);w.pos=(int*)l.work.take(kChunk*4);
+            l.streams=l.rows(kStreams*E);
+            l.tokens=(int*)l.work.take(kChunk*4);
+            for(int w:{0,1}) {
+                l.pos[w]=(int*)l.work.take(kChunk*4);
+                l.x[w].b=w==l.own||halves_cross?l.halves(E):nullptr;l.x[w].i=i8(l.work,kChunk,E);
+                l.ab[w]=l.rows(abw);l.iq[w]=l.rows(512);l.kw[w]=l.rows(144);
+                l.part[w]=l.halves(E+L);
             }
-            l.turn(0);
+            l.ab_out=l.rows(abw);
+            l.other=l.halves(E+L);
             l.xa=l.rows(E);l.routed=l.rows(E);l.upd=(float*)l.work.take(kRows*E*4);
             l.proj=l.rows(projw);l.xln=l.rows(E);
-            l.xab=l.halves(E);l.xrb=l.halves(E);l.hnb=l.halves(E);
-            l.xai=i8(l.work,kChunk,E);l.hni=i8(l.work,kChunk,E);
+            l.hnb=l.halves(E);
+            l.xr=i8(l.work,kChunk,E);
+            l.hni=i8(l.work,kChunk,E);
             l.xf={l.halves(E),kChunk,E};
-            l.rw=(float*)l.work.take(P*4);l.rlog=(float*)l.work.take((size_t)kMost*NE*4);
-            for(int w:{0,1}) l.sent[w]=l.halves(E+L),l.recv[w]=l.halves(E+L);
-            l.lb=l.halves(L);
+            l.rw=(float*)l.work.take(P*4);
+            l.route=l.rows(NE+L);
+            l.lat=i8(l.work,kChunk,L);
             // What only a DeltaProduct, only a sparse attention or only an MLP reads and writes, each within itself and on the
             // lane's stream: one place for the three.
             const size_t from=l.work.bytes;
@@ -707,12 +885,12 @@ public:
             };
             only([&] {
                 l.blocks=l.work.take(gdp_prompt_bytes(kChunk,gs));
-                l.ab=l.rows(abw);l.go=l.rows(gs.out_cols());
+                l.go=l.rows(gs.out_cols());
                 l.gna={l.halves(gs.out_cols()),kChunk,gs.out_cols()};
             });
             only([&]{l.ff=l.rows(ffw);l.ffa={l.halves(ffw),kChunk,ffw};});
             only([&] {
-                l.kw=l.rows(144);l.iq=l.rows(512);l.qf=l.rows(512);l.qw=l.rows(4);l.scores=(float*)l.work.take((size_t)score_floats()*4);
+                l.qf=l.rows(512);l.qw=l.rows(4);l.scores=(float*)l.work.take((size_t)score_floats()*4);
                 l.att=l.rows(nh*g.head_dim);
                 l.sel=(int*)l.work.take((size_t)kChunk*g.top_k*4);
                 l.top_scr=l.work.take(idx_topk_scratch_bytes(kChunk,g.top_k,m.ctx_));
@@ -736,7 +914,9 @@ public:
                 w=(uint32_t*)c.alloc(bytes);
                 check(cudaMemsetAsync(w,0,bytes,l.st));
             }
-            check(cudaStreamSynchronize(l.st));   // the other card writes them on its own stream
+            l.routes_done=(uint32_t*)c.alloc(4);
+            check(cudaMemsetAsync(l.routes_done,0,4,l.st));
+            check(cudaStreamSynchronize(l.st));   // the other card writes the words on its own stream
             for(int k:{0,1}) {
                 l.states[k]=(float*)c.alloc(state_bytes);
                 l.hist[k]=(float*)c.alloc(conv_bytes);
@@ -782,15 +962,15 @@ public:
         logits=a.logits;
         m.image_lend_=a.work.bytes;
         if(m.draft_) {
-            if(projw<2*m.draft_->geo.n_kv*kDraftHeadDim) throw std::runtime_error("the drafter's keys and values pass the session's rows");
-            draft=std::make_unique<Drafter>(m,lanes[0].st,lanes[1].st);
+            draft=std::make_unique<Drafter>(m,lanes[0].st,lanes[1].st,words.of(0).abort,words.of(1).abort);
+            if(projw<draft->kv_cols()) throw std::runtime_error("the drafter's keys and values pass the session's rows");
         }
         auto floats=[&](size_t count){return (float*)a.c->alloc(count*4);};
         bias=floats(g.n_vocab);mask=floats(g.n_vocab);
         lp=floats(bk::row_logprobs_scratch_floats(kRows,g.n_vocab)+kRows*bk::kLogprobStride);
         picks=(int*)a.c->alloc(kRows*4);
         check(cudaEventCreateWithFlags(&picked,cudaEventDisableTiming));
-        graphs=decltype(graphs)(2*(size_t)max_window()+2);   // every size of window by its two states, and a prompt's last rows
+        graphs=decltype(graphs)(2*(size_t)max_window()+3);   // every size of window by its two states, a prompt's last rows, the drafter's block
         if(core::diagnostics().profile)
             for(auto& c:clocks) if(!c.init({devices[0],devices[1]},kStageNames,kStageWaits,kStamps,err)) throw std::runtime_error(err);
     }
@@ -874,14 +1054,21 @@ public:
     Result draft_begin(int32_t anchor,int64_t pos,int n) override try {
         if(!draft)return {Status::NotImplemented,"this start has no drafter"};
         check(cudaSetDevice(a.c->id));
-        return draft->begin(anchor,pos,n);
+        if(draft->begin(anchor,pos,n)) {
+            replay({},[&]{draft->block();});
+            draft->walk();
+            check(cudaGetLastError());
+        }
+        return {};
     } catch(const std::exception& e){return {Status::Error,e.what()};}
     bool drafts_drawn() const override{return draft&&draft->drawn();}
-    Result draft_end(int32_t* ids,float* conf,int max_n,int& n,const DraftNeed&) override {
+    Result draft_end(int32_t* ids,float* conf,int max_n,int& n,const DraftNeed&) override try {
         n=0;
         if(!draft)return {Status::NotImplemented,"this start has no drafter"};
-        return draft->end(ids,conf,max_n,n);
-    }
+        draft->end(ids,conf,max_n,n);
+        if(words.aborted()) throw std::runtime_error("an exchange between the cards timed out");
+        return {};
+    } catch(const std::exception& e){return {Status::Error,e.what()};}
     Result encode_image(const uint8_t* data,size_t bytes,std::vector<float>& out,int& n,model::ImageGrid& grid) override try {
         if(!m.encoder.staged())return {Status::Refused,"start mistral5 with --vision for images"};
         check(cudaSetDevice(a.c->id));
@@ -889,7 +1076,8 @@ public:
         std::vector<float> brk(E),end(E);
         std::vector<uint16_t> row(E);
         auto read=[&](int token,float* dst){
-            check(cudaMemcpy(row.data(),a.c->embd+(size_t)token*E,E*2,cudaMemcpyDefault));
+            const bool second=token>=m.embd.split;
+            check(cudaMemcpy(row.data(),m.embd.part[second]+(size_t)(token-second*m.embd.split)*E,E*2,cudaMemcpyDefault));
             for(int i=0;i<E;++i)dst[i]=std::bit_cast<float>(uint32_t(row[i])<<16);
         };
         read(g.img_break,brk.data());
@@ -908,17 +1096,19 @@ public:
         if(auto z=begin(&zero,1,p);!z.ok())return z;
         tap_from=0;
         std::vector<int> pads(kChunk,g.img_token);
-        for(int i=0;i<n;i+=kChunk)forward(pads.data(),std::min(kChunk,n-i),0,image+(size_t)i*E);
+        for(int i=0,most;i<n;i+=most) {
+            most=std::min(kChunk,n-i);
+            prompt(pads.data(),most,image+(size_t)i*E);
+        }
         return {};
     }catch(const std::exception& e){return {Status::Error,e.what()};}
     Result prefill_chunk(const model::PrefillRequest& r) override try {
         if(auto z=begin(r.tokens,r.n_tokens,r.pos);!z.ok())return z;
         if(draft) tap_from=r.pos+r.n_tokens-draft->reach();   // the positions a block after the prompt can reach
-        // two waves a call, unless the stage clock times them or the drafter reads more rows than it has room for
-        const int most=clocks[1].on()||(draft&&draft->reach()>kChunk)?kChunk:2*kChunk;
+        const int most=draft&&draft->reach()>kChunk?kChunk:kMost;   // the drafter has room for a chunk's rows
         for(int i=0,n;i<r.n_tokens;i+=n){
             n=std::min(most,r.n_tokens-i);
-            forward(r.tokens+i,n,0);
+            prompt(r.tokens+i,n);
             if(r.progress)r.progress(i+n);
             if(r.stop && r.stop())break;
         }
@@ -973,16 +1163,19 @@ public:
             if(last&&r.next_token)check(cudaMemcpyAsync(r.next_token,picks+heads-1,4,cudaMemcpyDeviceToHost,st));
             if(last&&r.logits)check(cudaMemcpyAsync(r.logits,logits+(heads-1)*g.n_vocab,g.n_vocab*4,cudaMemcpyDeviceToHost,st));
             check(cudaEventRecord(picked,st));
-            if(draft) feed(0,n,0,n,at-n);   // while the host reads the picks
+            if(draft) {   // while the host reads the picks
+                each([&](Lane& l){feed(l,l.hnb,l.hni,0,n,0);});
+                commit(at-n,n);
+            }
             check(cudaEventSynchronize(picked));
             if(words.aborted()) throw std::runtime_error("an exchange between the cards timed out");
-            if(clock||m.tp_check_) finished(n,n);
+            if(clock||m.tp_check_) finished(n);
         }
         return {};
     }catch(const std::exception& e){return {Status::Error,e.what()};}
     Result set_logit_bias(const float* src) override try {
         biased=src!=nullptr;
-        if(src)check(cudaMemcpy(bias,src,g.n_vocab*4,cudaMemcpyHostToDevice));
+        if(src)check(cudaMemcpyAsync(bias,src,g.n_vocab*4,cudaMemcpyHostToDevice,st));   // in the order of the windows that read it
         return {};
     }catch(const std::exception& e){return {Status::Error,e.what()};}
     Result resample_row(int row,const float* src,int32_t& token) override try {
@@ -1050,6 +1243,7 @@ public:
                 if(ram&&l.c->index==0&&out>=ram&&out<ram+l.basin.host_bytes()) return true;   // the other card's pass wrote it
                 return cudaMemcpy(out,in,n,cudaMemcpyDefault)==cudaSuccess;
             });
+            check(cudaStreamSynchronize(nullptr));   // a copy from pageable memory returns before the card holds all of it
             if(ram) basin_reset(l.basin,l.st);
         });
         if(!ok)return {Status::Error,"cache restore failed"};

@@ -9,10 +9,13 @@ Preview. The MTP layer's experts stay MXFP4 and nothing reads them. The token em
 
 Activations are FP32 rows, as are the three residual streams and the DeltaProduct state. MXFP6 products and the routed
 experts read their input as int8, 128 values under one scale: the largest magnitude over 127, kept to 16 significant
-bits. Their weights are exact int8 operands: a block of 128 MXFP6 values under the largest of its four scales, an IQ block's
-signed magnitudes. A block's product is then an exact int32 sum, and an output adds its row's blocks in FP32 in a fixed
-order. The router, the latent projections, the DeltaProduct's decay and step inputs and the indexer's keys are BF16 on
-both sides, in blocks of 64 values added the same way; an MXFP8 matrix also reads BF16. The attention's softmax is FP32.
+bits. Their weights are exact int8 operands: a block of 128 MXFP6 values under the largest of its four scales, an IQ
+block's signed magnitudes. A block's product is then an exact int32 sum, and an output adds its row's blocks in FP32 in
+a fixed order. The pack's BF16 router and latent projections become int8 at load, rounded as activations are, and read
+int8. Over 200,006 rows of 166 conversations that moved the KL against the release by +0.0001 [−0.0001, +0.0003] from the
+BF16 products, and the same top-1 by −0.08 points [−0.14, −0.01]. The DeltaProduct's decay and step inputs and the
+indexer's keys are BF16 on both sides, in blocks of 64 values added the same way; an MXFP8 matrix also reads BF16. The
+attention's softmax is FP32.
 
 A prompt's rows take two shorter ways. The DeltaProduct runs them in blocks of 16: its vectors and a copy of the state
 are BF16 in the products, and the FP32 state is updated once a block. The sparse attention reads its queries and keys as
@@ -26,7 +29,8 @@ keys are 128 E4M3 codes under a power-of-two scale, and a query is rounded per r
 them. Among equal scores the lower position is selected.
 
 On two cards each card computes its part of a row, and the kernel that reads the row adds the two parts, each rounded to
-FP16, on both cards, so both hold the same bits of the streams.
+FP16: in a window on both cards, so both hold the same bits of the streams, and for a prompt's row on the one card that
+keeps its streams. The bits are the same either way.
 
 A row's result does not depend on how many rows share its call or where it sits among them, and each row reduces in
 its own fixed order. A reply cut before the end of its last window is read again from a checkpoint as a prompt, and
@@ -77,20 +81,21 @@ alone, in a window and in a chunk:
   three, bitwise, and a prompt's blocks of 16 rows against the reference over 16k rows of slow decay;
 - the two forms of an exchange, words inside the kernel and FP16 parts, against a sum made before it, bitwise;
 - the cache rows in FP8 and int8 and the attention over them, the indexer's scores and its top-k;
-- the MXFP8, MXFP6 and BF16 products: a column alone against the same column among others and a row range against the
-  whole matrix, bitwise, and MXFP6 rows against the host's exact sums;
+- the MXFP8, MXFP6, int8 and BF16 products: a column alone against the same column among others and a row range against the
+  whole matrix, bitwise, MXFP6 and int8 rows against the host's exact sums, and the int8 rounding against the host's;
 - the routed experts in every format against the rows ggml dequantizes, and an entry alone against the same entry in its
   group, bitwise;
-- the drafter's attention against the reference where its rings wrap, and the picks of its screen of the head against
-  the exact products, bitwise.
+- the drafter's steps, each half of a row made on a stream of its own: against the reference, with the same bits left on both
+  sides, its attention also where the rings wrap; and the picks of its screen of the head against the exact products,
+  bitwise.
 
-Greedy text across the paths, over 12 turns:
+Text across the paths, 98 prompts of 1 to 1,027 tokens with replies of up to 200, seven of them sampled with a seed:
 
 | Compared | Same text |
 |---|---:|
-| `--spec 0` against the drafter | 12 of 12 |
-| the same pair with `--edit` at strength 0.75 | 12 of 12 |
-| two `--spec 0` runs with `--edit` | 12 of 12 |
+| `--spec 0` against the drafter | 98 of 98 |
+| the same pair with `--edit` at strength `0.75,0,0` | 98 of 98 |
+| the same pair, 400 tokens after 19k, 89k and 213k tokens | 3 of 3 |
 
 A start with `--vision dynamic` and one without it also wrote the same tokens on three chat prompts and after a
 40,512-token prompt.
