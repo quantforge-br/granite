@@ -21,6 +21,7 @@
 #include "granite/kernels/sampler.hpp"
 #include "granite/log.hpp"
 #include "granite/model/batch_window.hpp"
+#include "granite/program/expert_spill.hpp"
 #include "models/nemotron_h/dflash2.hpp"
 
 #include <algorithm>
@@ -84,13 +85,13 @@ struct Lane {
         uint16_t *own, *other;   ///< the cards' parts of the last block's output
     } waves[2];
     float* x;                    ///< the residual normed, in the forms a block reads
-    uint16_t* b;
+    uint16_t* half;
     Act8 q;
     float *rows, *inputs, *y;    ///< Mamba's
     uint16_t* mixed;
     float *query, *scratch;      ///< an attention's
     Act8 heads;
-    float *scores, *weights;     ///< the experts'
+    float *parts, *scores, *weights;   ///< the experts'
     int32_t* ids;
     ExpertPlan plan;
     Act8 hidden;
@@ -114,7 +115,7 @@ struct Lane {
             w.other = work.take<uint16_t>((size_t) kChunk * kEmbd);
         }
         x = work.take<float>((size_t) kChunk * kEmbd);
-        b = work.take<uint16_t>((size_t) kChunk * kEmbd);
+        half = work.take<uint16_t>((size_t) kChunk * kEmbd);
         q = work.act8(kChunk, kEmbd, false);
         // one place for what lives inside a block of each kind
         const size_t from = work.bytes;
@@ -137,6 +138,7 @@ struct Lane {
         });
         inside([&] {
             const size_t entries = plan_entries(kChunk);
+            parts = work.take<float>((size_t) kRouterParts * kChunk * kExperts);
             scores = work.take<float>((size_t) kChunk * kExperts);
             weights = work.take<float>((size_t) kChunk * kUsed);
             ids = work.take<int32_t>((size_t) kChunk * kUsed);
@@ -179,9 +181,13 @@ class Session final : public model::ModelSession {
     std::vector<uint8_t> seen[kCards];   // --diag-tp-check: a card's bytes read back
     core::StageClock clocks[2];          // decode windows, prompts
     core::StageClock* clock = nullptr;
-    // A window's launches by its shape, a graph a card, which the driver keeps memory for. `direct`: the shapes seen.
+    // A window's launches by its shape, as graphs, which the driver keeps memory for. `direct`: the shapes seen. A card starts a graph
+    // when all of it has been submitted, so a window is several, each longer than the one before: a card works on the first while
+    // the rest is on its way.
     using Shape = std::vector<uint64_t>;
-    model::GraphLru<std::array<core::CapturedGraph, kCards>> graphs{6 * kRows};
+    using Parts = std::vector<std::array<core::CapturedGraph, kCards>>;
+    model::GraphLru<Parts> graphs{6 * kRows};
+    Parts* recording = nullptr;
     std::set<Shape> direct;
     bool room = true;                    // for more graphs
     std::FILE* dumped = nullptr;         // --diag-dump
@@ -220,23 +226,38 @@ class Session final : public model::ModelSession {
         }
         if (!of) return body();
         std::string err;
-        each([&](Lane& l) {
-            if (!(*of)[l.c->index].launch(l.st, err)) throw std::runtime_error("a window's graph: " + err);
-        });
+        for (const auto& part : *of)
+            each([&](Lane& l) { captured(part[l.c->index].launch(l.st, err), err); });
+    }
+    static void captured(bool ok, const std::string& err) {
+        if (!ok) throw std::runtime_error("a window's graph: " + err);
+    }
+    void begin_part() {
+        std::string err;
+        recording->emplace_back();
+        each([&](Lane& l) { captured(recording->back()[l.c->index].begin(l.st, err), err); });
+    }
+    void end_part() {
+        std::string err;
+        each([&](Lane& l) { captured(recording->back()[l.c->index].close(l.st, err), err); });
+    }
+    // Between two blocks of a window that is being recorded: what follows is another graph.
+    void cut_after(int block) {
+        if (!recording || (block != 0 && block != 3 && block != 11)) return;
+        end_part();
+        begin_part();
     }
     // Both cards' graphs of `body` at once; none, and none after them, when the driver has no memory for them.
     template <class Fn>
-    std::array<core::CapturedGraph, kCards>* capture(const Shape& shape, Fn&& body) {
-        std::array<core::CapturedGraph, kCards> made;
-        std::string err;
-        const auto on = [&](bool ok) {
-            if (!ok) throw std::runtime_error("a window's graph: " + err);
-        };
+    Parts* capture(const Shape& shape, Fn&& body) {
+        Parts made;
+        recording = &made;
         try {
-            each([&](Lane& l) { on(made[l.c->index].begin(l.st, err)); });
+            begin_part();
             body();
-            each([&](Lane& l) { on(made[l.c->index].close(l.st, err)); });
+            end_part();
         } catch (...) {
+            recording = nullptr;
             each([&](Lane& l) {   // of a stream that records nothing: an error, and no graph
                 cudaGraph_t dropped = nullptr;
                 cudaStreamEndCapture(l.st, &dropped);
@@ -244,7 +265,9 @@ class Session final : public model::ModelSession {
             });
             throw;
         }
-        each([&](Lane& l) { room = room && made[l.c->index].build(err); });
+        recording = nullptr;
+        std::string err;
+        for (auto& part : made) each([&](Lane& l) { room = room && part[l.c->index].build(err); });
         if (room) return &graphs.insert(shape, std::move(made));
         log::warn(kTag, "%s: windows of new shapes run without graphs", err.c_str());
         return nullptr;
@@ -300,19 +323,27 @@ class Session final : public model::ModelSession {
         } else {
             const BlockWeights& b = l.c->blocks[k];
             r.norm = b.norm;
-            if (b.kind == Block::Mamba) r.b = l.b;
+            if (b.kind == Block::Mamba) r.half = l.half;
             else r.q = l.q;
             if (b.kind == Block::Moe) r.x = l.x;
         }
-        residual(v.h, u, r, n, l.st);
+        residual(v.h, u, r, n, l.st, window ? ahead_of(*l.c, k) : Ahead{});
         if (k && !window) check(cudaEventRecord(l.c->taken[w], l.st));
         mark(l, kResidual);
+    }
+    // The weights that a window reads after the residual for block k.
+    static Ahead ahead_of(const Card& c, int k) {
+        if (k == kLayers) return q8_ahead(c.head, kHalf, kEmbd);
+        const BlockWeights& b = c.blocks[k];
+        if (b.kind == Block::Mamba) return ssm_in_ahead(b.in);
+        if (b.kind == Block::Attention) return q8_ahead(b.in, kAttnRows, kEmbd);
+        return q8_ahead(b.experts.shared_up, kSharedShare, kEmbd);
     }
     void mamba(Lane& l, int w, int n, const BlockWeights& b, bool window, bool keep, bool state_only) {
         const Lane::Wave& v = l.waves[w];
         float* const ring = l.rings + b.index * kRingFloats;
-        if (window) ssm_in(b.in, l.b, n, v.at, ring, l.st);
-        else ssm_in_prompt(b.in, l.b, n, l.rows, l.st);
+        if (window) ssm_in(b.in, l.half, n, v.at, ring, l.st);
+        else ssm_in_prompt(b.in, l.half, n, l.rows, l.st);
         mark(l, kSsmIn);
         SsmRun r;
         r.w = b.ssm;
@@ -348,7 +379,12 @@ class Session final : public model::ModelSession {
     }
     void experts(Lane& l, int w, int n, const BlockWeights& b, bool window) {
         const bk::RouterArgs by{kExperts, kEmbd, kUsed, kExpertScale, bk::RouterGate::Sigmoid};
-        bk::router(l.x, b.router, b.router_bias, n, by, l.scores, l.ids, l.weights, l.st);
+        if (window) {
+            bk::router(l.x, b.router, b.router_bias, n, by, l.scores, l.ids, l.weights, l.st);
+        } else {
+            router_logits_prompt(l.x, b.router, n, l.parts, l.scores, l.st);
+            bk::router_select(l.scores, b.router_bias, n, by, l.ids, l.weights, l.st);
+        }
         mark(l, kRouter);
         expert_plan(l.ids, l.weights, n, l.plan, l.st);
         mark(l, kPlan);
@@ -402,6 +438,7 @@ class Session final : public model::ModelSession {
                         else experts(l, w, n, b, window);
                         if (!window && !state_only) send(l, w, n);
                     });
+                    if (window) cut_after(k);
                 }
             if (!window) return;
             each([&](Lane& l) { residual_for(l, 0, total, kLayers, true, false); });
@@ -827,6 +864,10 @@ public:
         return copy_cells(kv, p, [](auto* host, uint8_t* cells, size_t n, cudaStream_t s) { return cudaMemcpyAsync(cells, host, n, cudaMemcpyHostToDevice, s); });
     }
     int64_t kv_bytes() const override { return (int64_t) (cells_bytes(m.ctx) / kCards); }
+    std::string info_words() const override {   // the cards hold every expert
+        const int64_t routed = std::count(m.geo.block.begin(), m.geo.block.end(), Block::Moe);
+        return "kv=fp16 " + program::spill_words({0, routed * kExperts, 0});
+    }
 };
 
 }  // namespace

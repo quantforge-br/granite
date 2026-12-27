@@ -101,7 +101,7 @@ with tempfile.TemporaryDirectory() as d:
     print("community_row_fix crlf checker: " + ("ok" if ok else "FAILED"))
     failed |= not ok
 # the model and the KV format are required and checked against the names the engine uses
-for key, bad in (("model", "Qwen"), ("kv", "int4"), ("model", None), ("kv", None)):
+for key, bad in (("model", "Qwen"), ("kv", "q4"), ("model", None), ("kv", None)):
     data = one_row()
     if bad is None:
         del data["runs"][0][key]
@@ -116,7 +116,7 @@ for key, bad in (("model", "Qwen"), ("kv", "int4"), ("model", None), ("kv", None
     failed |= not ok
 # every model the engine names is accepted, with the cache formats it reports
 for model, kv in (("Qwen4-35B-A3B", "int8"), ("NemoChonk Nano 95B A7B Preview", "fp8"), ("Muse Glimmer 1.5 30B", "int8"),
-                  ("Inkling-2-Mini", "fp16"), ("Inkling-2-Mini", "fp8")):
+                  ("Muse Glimmer 1.5 30B", "int4"), ("Nemotron Cascade 3 30B A3B", "fp16"), ("Inkling-2-Mini", "fp16"), ("Inkling-2-Mini", "fp8")):
     data = one_row()
     data["runs"][0]["model"], data["runs"][0]["kv"] = model, kv
     p = os.path.join(tempfile.gettempdir(), "cb_good_row.json")

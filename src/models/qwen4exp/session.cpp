@@ -55,6 +55,7 @@
 #include "granite/models/qwen4exp/kernels/w4_experts.hpp"
 #include "granite/models/qwen4exp/kernels/window_inputs.hpp"
 #include "granite/platform/memory.hpp"
+#include "granite/program/expert_spill.hpp"
 
 #include <cuda_runtime.h>
 
@@ -633,7 +634,7 @@ public:
         return {};
     }
 
-    std::string info_words() const override {
+    std::string info_words() const override {   // the cards hold every expert
         std::string link;
         if (n_ > 1) {
             const core::PairLink& l = m_.link();
@@ -643,7 +644,8 @@ public:
         }
         const bool basin = lane_[0].b.kv.basin.map != nullptr;
         return (basin ? "kv=basinkv window=" : "kv=int8 window=") + std::to_string(kMaxRows) + " cards=" + std::to_string(n_) +
-               " session_mib=" + std::to_string(session_bytes(g_, ctx_, basin) >> 20) + (df_ ? " drafter=dflash2" : "") + link;
+               " session_mib=" + std::to_string(session_bytes(g_, ctx_, basin) >> 20) + (df_ ? " drafter=dflash2" : "") + link + " " +
+               program::spill_words({0, (int64_t) g_.n_layers * g_.n_expert, 0});
     }
 
 private:

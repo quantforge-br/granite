@@ -38,7 +38,7 @@ Use one session, two peer cards and an explicit KV format.
 ```sh
 bin/granite --serve \
   --model /models/NemoChonk-Nano-95B-A7B-GSQ-IQ3_S-MXFP6-Granite/model.granite \
-  --gpu 1,0 --expert-mode tp --kv fp8 --spec 0 --max-context 262144
+  --gpu 1,0 --kv fp8 --spec 0 --max-context 262144
 ```
 
 The path requires two cards and one session; `--spec 0` is the default without a [drafter](#drafting).
@@ -47,13 +47,14 @@ Two RTX 3090 at 270 W each, `basinkv` cache, `granite-bench`:
 
 | | tokens a second |
 | --- | ---: |
-| prompt of 500 tokens | 7,361 |
-| prompt of 2.1k tokens | 11,107 |
-| prompt of 4.1k tokens | 11,240 |
-| prompt of 16.4k tokens | 11,510 |
-| prompt of 65.6k tokens | 11,034 |
-| conversation, `--spec 0` | 234.9 (4.26 ms a token) |
-| conversation, `--spec 8` | 330.4 (6.30 ms a window) |
+| prompt of 64 tokens | 2,721 (23.5 ms) |
+| prompt of 512 tokens | 8,405 (60.9 ms) |
+| prompt of 2,048 tokens | 12,760 (160.5 ms) |
+| prompt of 4.1k tokens | 12,850 |
+| prompt of 16.4k tokens | 13,102 |
+| prompt of 65.6k tokens | 12,562 |
+| conversation, `--spec 0` | 243.0 (4.12 ms a token) |
+| conversation, `--spec 8` | 333.0 (5.70 ms a window) |
 
 A window's kernels replay from captured graphs, one a card for each shape of window: a shape's first window runs from the
 stream, its second is captured. The graphs take up to 32 MiB a card without the drafter and 120 MiB at `--spec 8`; where the
@@ -67,35 +68,37 @@ recurrent states stay on the cards. A call fetches the rows its indexer selected
 at a time, into 131,072 slots the eight layers share, and the attention reads them in the order it always does: the text
 is that of `--kv fp8`, bit for bit. The start stops when the history does not fit in RAM beside `--ram-reserve-mib`.
 
-Two RTX 3090 at 270 W, tensor parallel, `--spec 8`. `fp8` with the drafter starts at 245,760 positions and not at 262,144;
-`basinkv` starts at 262,144 with 918 MiB free on the tighter card, at 524,288 with 640 MiB and at 786,432 with 362 MiB. The
-greedy replies after 19k, 89k and 213k tokens were the same text.
+Two RTX 3090 at 270 W, tensor parallel, `--spec 8`. `fp8` with the drafter starts at 262,144 positions and answers there after
+250k tokens. With `--vision` too, `basinkv` starts at 262,144 with 1,337 MiB free on the tighter card, at 524,288 with
+1,059 MiB and at 786,432 with 781 MiB. The greedy replies after 19k, 89k and 213k tokens were the same text.
 
 | | `fp8`, 245,760 | `basinkv`, 262,144 |
 | --- | ---: | ---: |
-| prompt of 19k tokens | 11,451 tok/s | 11,429 tok/s |
-| prompt of 89k tokens | 10,847 tok/s | 10,797 tok/s |
-| prompt of 213k tokens | 9,728 tok/s | 9,311 tok/s |
-| the reply after 213k | 284.1 tok/s | 277.9 tok/s |
-| prompt of 483k tokens, at 524,288 | no room | 6,353 tok/s |
+| prompt of 19k tokens | 13,189 tok/s | 13,226 tok/s |
+| prompt of 89k tokens | 12,398 tok/s | 12,343 tok/s |
+| prompt of 213k tokens | 10,969 tok/s | 10,598 tok/s |
+| the reply after 213k | 313.9 tok/s | 305.0 tok/s |
 
-`--max-context 1048576` starts without a drafter and without `--vision`, with 508 MiB free on the tighter card and 3,960 MiB
-pinned.
+`--max-context 1048576` starts without a drafter and without `--vision`, with 3,960 MiB pinned.
 With IQ3_XXS experts, sixteen codes spread over 483k and over 920k tokens of documents all came back.
 
 ## Two cards
 
-`--gpu A,B` names the pair, the first the main card. One card, a third card or a second session stops the start. Both
-cards read the residual streams, route and run the indexer whole. Each holds half the DeltaProduct heads, half the
-attention's query heads with the one key and value head, half the rows of every up projection and of the head, and half
-the columns of every projection back to the streams.
+`--gpu A,B` names the pair, the first the main card. One card, a third card or a second session stops the start. Each card
+holds half the DeltaProduct heads, half the attention's query heads with the one key and value head, half the rows of the
+head and half the token embedding, which either reads from the other's memory. Every MLP lies whole on both.
+
+In a window both cards read the residual streams, route and run the indexer whole, and each computes its half of the heads
+and of the MLPs. A prompt's rows go in two waves, one a card: a card alone keeps its wave's streams, routes it and runs its
+MLPs whole. It sends the other card what the heads, the indexer and the experts read of its rows, and both run the indexer
+whole and their halves of the heads and of the experts over both waves.
 
 `--expert-mode` places the routed experts:
 
-- `peer` (the default): whole experts, up to half of each layer's on the first card and the rest on the second; what
-  does not fit stays in mapped page-locked RAM.
-- `tp`: every expert split across the pair (up by rows, down by blocks of columns). All of them must fit on the cards,
-  or the start stops.
+- `tp` (the default): every expert split across the pair (up by rows, down by blocks of columns). All of them must fit on
+  the cards, or the start stops and says how much memory is missing: a shorter context or `peer` makes the room.
+- `peer`: whole experts, up to half of each layer's on the first card and the rest on the second; what does not fit stays
+  in mapped page-locked RAM. Replies are slower than with `tp`.
 
 ## Drafting
 
@@ -106,7 +109,7 @@ keeps more drafts everywhere but in short function calls ([the comparison](#two-
 ```sh
 python3 tools/convert/mistral5_dflash2.py NemoChonk-Nano-95B-A7B-DFlash2 drafter.granite
 bin/granite --serve --model model.granite --drafter drafter.granite \
-  --gpu 1,0 --expert-mode tp --kv basinkv --max-context 262144
+  --gpu 1,0 --kv basinkv --max-context 262144
 ```
 
 `mistral5_dflash2.py` reads the checkpoint's `config.json` and `model.safetensors` and writes a `dflash2` section of
@@ -143,9 +146,10 @@ pack's token embedding and output head.
 
 ### Drafter on two cards
 
-The drafter's layers run on the first card. A layer's MLP is two halves of its hidden rows, a card each: the second card reads
-the MLP's input from the first and sends back its part of the output. The head is the model's, half of the vocabulary on
-each card, and each card screens its half. The selector's tables and its walk are the second card's.
+Both cards run every step of a layer side by side, a half each: half the heads with their rings, half of the MLP's hidden
+values, half of the values of the residual. The kernel that makes a card's half of the rows a product reads swaps it with
+the other card's while it runs. A block's layers replay as one graph a card, like a window. The head is the model's, half of
+the vocabulary on each card, and each card screens its half. The selector's tables and its walk are the second card's.
 
 A window of drafts may be dropped from its first wrong draft. The session holds the recurrent state before such a
 window and keeps each DeltaProduct layer's prepared rows, so the rows it keeps are scanned again from the held state
@@ -153,21 +157,22 @@ instead of run through the model.
 
 ### Measured
 
-Two RTX 3090 at 270 W, tlwu's drafter in MXFP6, `basinkv` cache, greedy; both sides write the same text.
+Two RTX 3090 at 270 W, tlwu's drafter in MXFP6, `basinkv` cache, greedy; both sides write the same text. Replies of 200 tokens
+to 70 public conversations:
 
-| | `--spec 0` | `--spec 8` | drafts kept |
+| | `--spec 0` | `--spec 8` | tokens a window |
 | --- | ---: | ---: | ---: |
-| ten public prompts, 131,072 positions | 236.6 tok/s | 366.6 tok/s | 53% |
-| the same with the [residual edit](#residual-refusal-edit) | 227.4 tok/s | 357.4 tok/s | 52% |
+| all | 247.1 tok/s | 422.8 tok/s | 2.51 |
+| the same with the [residual edit](#residual-refusal-edit) | | 420.5 tok/s | 2.51 |
 
 How the gain falls with the context, 400 tokens after a long document:
 
 | After | prompt | `--spec 0` | `--spec 8` | drafts kept |
 | --- | ---: | ---: | ---: | ---: |
-| 8k tokens | 11,799 tok/s | 226.3 tok/s | 300.9 tok/s | 51% |
-| 32k tokens | 11,400 tok/s | 222.7 tok/s | 284.3 tok/s | 42% |
-| 97k tokens | 10,711 tok/s | 212.5 tok/s | 286.9 tok/s | 45% |
-| 228k tokens | 9,065 tok/s | 200.8 tok/s | 300.2 tok/s | 46% |
+| 8k tokens | 13,467 tok/s | 234.7 tok/s | 351.0 tok/s | 52% |
+| 32k tokens | 13,112 tok/s | 230.3 tok/s | 333.0 tok/s | 42% |
+| 97k tokens | 12,208 tok/s | 220.3 tok/s | 331.4 tok/s | 46% |
+| 228k tokens | 10,393 tok/s | 209.6 tok/s | 319.6 tok/s | 50% |
 
 A block of eight rows takes 1.1 ms: 0.8 ms in the five layers, a layer's attention over the rings 13 µs of it, and 0.15 ms in
 the screen of the head and the walk. `--spec 12` and `--spec 16` only gained on structured output, and an MXFP8 drafter is no
@@ -242,7 +247,7 @@ The optional `--edit` flag loads an OpenUncensored safetensors residual edit. It
 bin/granite --serve \
   --model /models/NemoChonk-Nano-95B-A7B-GSQ-IQ3_S-MXFP6-Granite/model.granite \
   --edit /models/OpenUncensored/abliteration_edit.safetensors \
-  --edit-strength 1.0 --gpu 1,0 --expert-mode tp --kv fp8 --spec 0 --max-context 262144
+  --edit-strength 1.0 --gpu 1,0 --kv fp8 --spec 0 --max-context 262144
 ```
 
 The edit loader accepts the rank-3, width-3072 file format for mixers 8 to 35. It verifies finite values and orthonormal bases before allocating the edit. Strength zero leaves all edit pointers disabled, which is the force-zero control. Strength values are limited to `[0, 2]`. A pack that carries its own `residual_edit` section in this format applies it, and `--edit` is then refused.

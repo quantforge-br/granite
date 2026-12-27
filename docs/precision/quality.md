@@ -67,6 +67,24 @@ Compare per position.
 Gate rows of two builds: run `granite-bench --quality --logs DIR` with each, then
 `python3 tools/ppl_gate.py --diff DIR1/rows.tsv DIR2/rows.tsv`.
 
+## Long copies
+
+The gate puts the right token before every row, and its windows are short: it does not see a copy that leaves its source,
+nor what a cache format costs far back. `tools/long_copy.py` lets the model write. Made-up code files stand in a long text,
+and a greedy request in the model's chat template asks for each again, word for word. Half of them stand there in two
+revisions that differ in single digits.
+
+```sh
+python3 tools/long_copy.py --model MODEL.granite --text CORPUS.txt --out DIR --context 32768,131072 -- --gpu 0,1 --spec 8
+python3 tools/long_copy.py --diff DIR1/rows.jsonl DIR2/rows.jsonl
+```
+
+- **Text:** any that does not repeat and is at least as long as the largest context. The same text and numbers give the same
+  prompts, so two builds or two cache formats answer equal requests.
+- **Reported:** passages without a wrong token, first wrong tokens per 100 written, the edit similarity, and the NLL a token
+  before the first wrong one, which moves before the copies break.
+- **When:** a change to what the cache keeps (its format, its scales, what stays on the cards), beside the KLD.
+
 ## Reproduce the reference
 
 A base is the model's BF16 GGUF through `llama-perplexity`, with the llama.cpp commit and flags its row in

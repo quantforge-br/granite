@@ -1,7 +1,8 @@
 // src/models/mistral5/kernels/kernels_parity.cpp - GPU parity of the Mistral 5 kernels (granite/models/mistral5/kernels.hpp)
 // against FP64 host references, the row-independence every kernel promises (a row's bits the same whether it runs alone,
 // in a window or in a chunk), and one microbench line each for the kernels a prompt chunk spends its time in:
-//   1. the wide residual: stream_step (write, reads, their BF16 rounding); the glue: relu2, latent_sum, mtp_concat
+//   1. the token table in two parts; the wide residual: stream_step (write, reads, their BF16 rounding); the glue: relu2,
+//      latent_sum, mtp_concat
 //   2. the DeltaProduct: gdp_conv, gdp_prep and gdp_scan (one call against row by row, bitwise),
 //      gdp_gate_norm
 //   3. the sparse MQA: kv_store (FP8, int8) and sdsa_attend over the stored rows; idx_prepare, idx_scores, idx_topk, rows
@@ -12,7 +13,8 @@
 //      a column alone against the same column among others and a row range against the whole matrix (bitwise), the output
 //      stride
 //   6. the routed experts: their choice (router_select) against the host, a row of NaN scores among the others; their plan
-//      (moe_plan) of a window and of a chunk against the host; expert_rows against the rows ggml dequantizes, in every
+//      (moe_plan) of a window and of a chunk against the host; a window's router_select, i8_rows and moe_plan in one launch
+//      (route_rows) against the three, bitwise; expert_rows against the rows ggml dequantizes, in every
 //      format, an entry alone against the same entry in its group (bitwise)
 #include "granite/models/mistral5/kernels.hpp"
 #include "granite/kernels/f16_bits.hpp"
@@ -203,6 +205,38 @@ void test_norm_bf16() {
         cudaFree(one);
     }
     cudaStreamDestroy(st);
+}
+
+// Rows of a token table in two parts, one in another memory: each token's row, on either side of the split.
+void test_token_table() {
+    const int W = 3072, V = 64, split = 24;
+    const auto x = rnd((size_t) V * W, -2, 2, 11);
+    std::vector<uint16_t> rows(x.size());
+    for (size_t i = 0; i < x.size(); ++i) rows[i] = (uint16_t) (std::bit_cast<uint32_t>(x[i]) >> 16);
+    TokenTable table;
+    uint16_t* far = nullptr;
+    cudaMallocHost(&far, (size_t) (V - split) * W * 2);
+    std::copy(rows.begin() + split * W, rows.end(), far);
+    table.part[0] = dev(std::vector<uint16_t>(rows.begin(), rows.begin() + split * W));
+    table.part[1] = far;
+    table.split = split;
+    const std::vector<int32_t> tokens = {0, split - 1, split, V - 1, 5, split, 40};
+    const int n = (int) tokens.size();
+    int32_t* const d_tokens = dev(tokens);
+    float *one = zeros<float>((size_t) n * W), *three = zeros<float>((size_t) n * kStreams * W);
+    embed_rows(table, d_tokens, n, W, one, nullptr);
+    embed_streams(table, d_tokens, n, W, three, nullptr);
+    const auto a = host(one, (size_t) n * W), b = host(three, (size_t) n * kStreams * W);
+    bool same = true;
+    for (int r = 0; r < n; ++r)
+        for (int i = 0; i < W; ++i) {
+            const float v = bf16(rows[(size_t) tokens[r] * W + i]);
+            same = same && a[(size_t) r * W + i] == v;
+            for (int k = 0; k < kStreams; ++k) same = same && b[((size_t) r * kStreams + k) * W + i] == v;
+        }
+    expect(same, "a token table in two parts: every token's own row");
+    cudaFreeHost(far);
+    for (void* p : {(void*) table.part[0], (void*) d_tokens, (void*) one, (void*) three}) cudaFree(p);
 }
 
 void test_residual() {
@@ -402,7 +436,7 @@ void test_residual() {
         const auto other = rnd((size_t) R * L, -1, 1, 47), ln = rnd(L, 0.5f, 1.5f, 48);
         float *d_other = dev(other), *d_ln = dev(ln);
         uint32_t *in = dev(ll_words(other)), *sent = zeros<uint32_t>((size_t) R * L / 2);
-        uint16_t *a = zeros<uint16_t>((size_t) R * L), *b = zeros<uint16_t>((size_t) R * L);
+        const I8Rows a = i8_room(R, L), b = i8_room(R, L);
         latent_norm_window(d_e, d_wr, R, K, L, {sent, in, nullptr}, d_ln, eps, a, nullptr);
         expect(host(sent, (size_t) R * L / 2) == ll_words(host(d_lc, lc.size())), "latent_norm_window: the share it sends");
         granite::kernels::pair_sum_half_local(d_lc, d_other, (int64_t) R * L, nullptr);
@@ -410,20 +444,24 @@ void test_residual() {
         latent_sum(d_e, d_wr, R, K, L, h_own, nullptr);
         latent_norm({h_own, h_other}, d_ln, eps, R, L, b, nullptr);
         cudaFree(h_own), cudaFree(h_other);
-        expect(host(a, lc.size()) == host(b, lc.size()), "latent_norm_window: the bits of the kernels one after another");
+        expect(same_i8(a, b, R, L), "latent_norm_window: the bits of the kernels one after another");
         const auto both = host(d_lc, lc.size());
-        const auto got = host(b, lc.size());
-        double worst = 0;
+        const auto words = host(b.q, lc.size() / 4);
+        const auto steps = host(b.s, lc.size() / 128);
+        double worst = 0;   // in steps of the int8
         for (int r = 0; r < R; ++r) {
             double ss = 0;
             for (int i = 0; i < L; ++i) ss += (double) both[(size_t) r * L + i] * both[(size_t) r * L + i];
             for (int i = 0; i < L; ++i) {
                 const double want = both[(size_t) r * L + i] / std::sqrt(ss / L + eps) * ln[i];
-                worst = std::max(worst, std::fabs(bf16(got[(size_t) r * L + i]) - want) / std::max(std::fabs(want), 1e-2));
+                const size_t group = ((size_t) r * L + i) / 128;
+                const int lane = i % 128 / 4, place = (lane & 16) + 4 * (lane & 3) + 2 * (lane >> 3 & 1) + (lane >> 2 & 1);
+                const int got = (int8_t) (words[group * 32 + place] >> 8 * (i % 4));
+                worst = std::max(worst, std::fabs(got - want / steps[group]));
             }
         }
-        expect(worst < 4e-3, "latent_norm");   // half a BF16 step
-        for (void* p : {(void*) d_other, (void*) d_ln, (void*) in, (void*) sent, (void*) a, (void*) b}) cudaFree(p);
+        expect(worst < 0.501, "latent_norm");
+        for (void* p : {(void*) d_other, (void*) d_ln, (void*) in, (void*) sent, (void*) a.q, (void*) a.s, (void*) b.q, (void*) b.s}) cudaFree(p);
     }
 
     // mtp_concat
@@ -1318,6 +1356,75 @@ void test_vision() {
 }
 
 // ---- the drafter's steps between its products ------------------------------------------------------------------------
+/// Both cards' halves of a step on this one card, a stream each, which exchange what they make.
+struct TwoCards {
+    int rows, width;
+    bool ints;
+    cudaStream_t s[2];
+    uint32_t *words[2][2], *abort = zeros<uint32_t>(1);   // by card and turn
+    int turn = 0;
+    DraftRows out[2];
+    TwoCards(int rows, int width, bool ints) : rows(rows), width(width), ints(ints) {
+        for (int c : {0, 1}) {
+            cudaStreamCreate(&s[c]);
+            for (uint32_t*& w : words[c]) w = zeros<uint32_t>((size_t) rows * draft_share_words(width));
+            out[c].width = width, out[c].card = c;
+            if (ints) out[c].ints = i8_room(rows, width);
+            else out[c].half = zeros<uint16_t>((size_t) rows * width);
+        }
+    }
+    ~TwoCards() {
+        for (int c : {0, 1}) {
+            cudaStreamDestroy(s[c]);
+            for (void* p : {(void*) words[c][0], (void*) words[c][1], (void*) out[c].half, (void*) out[c].ints.q, (void*) out[c].ints.s}) cudaFree(p);
+        }
+        cudaFree(abort);
+    }
+    template <class Fn>
+    void run(Fn&& step) {
+        for (int c : {0, 1}) out[c].share = {words[1 - c][turn], words[c][turn], abort};
+        for (int c : {1, 0}) step(c, out[c], s[c]);
+        turn ^= 1;
+    }
+    void wait() {
+        for (int c : {0, 1}) cudaStreamSynchronize(s[c]);
+    }
+    template <class Fn>
+    double time(Fn&& step) {
+        const auto from = std::chrono::steady_clock::now();
+        for (int n = 0; n < 200; ++n) run(step);
+        wait();
+        return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - from).count() / 200;
+    }
+    /// step(card, its rows, its stream) on both; the largest error of the rows both cards hold against `ref`: of BF16 values over
+    /// their size, of int8 ones in steps of their group.
+    template <class Fn>
+    double error(const std::vector<double>& ref, double least, Fn&& step) {
+        run(step);
+        wait();
+        bool empty = host(abort, 1)[0] == 0;
+        for (int c : {0, 1})
+            for (const uint32_t* const at : words[c])
+                for (const uint32_t w : host(at, (size_t) rows * draft_share_words(width))) empty = empty && w == 0;
+        expect(empty, "a drafter step takes every word and leaves it empty");
+        double e = 0;
+        if (!ints) {
+            const auto h = host(out[0].half, ref.size());
+            expect(h == host(out[1].half, ref.size()), "both cards hold a drafter step's rows");
+            for (size_t i = 0; i < ref.size(); ++i) e = std::max(e, std::fabs(bf16(h[i]) - ref[i]) / (std::fabs(ref[i]) + least));
+            return e;
+        }
+        const auto w = host(out[0].ints.q, ref.size() / 4);
+        const auto sc = host(out[0].ints.s, ref.size() / 128);
+        expect(w == host(out[1].ints.q, w.size()) && sc == host(out[1].ints.s, sc.size()), "both cards hold a drafter step's rows");
+        for (size_t i = 0; i < ref.size(); ++i) {
+            const int l = i % 128 / 4;
+            const uint32_t word = w[i / 128 * 32 + (l & 16) + 4 * (l & 3) + 2 * ((l >> 3) & 1) + ((l >> 2) & 1)];
+            e = std::max(e, std::fabs((int8_t) (word >> (8 * (i % 4))) - ref[i] / sc[i / 128]));
+        }
+        return e;
+    }
+};
 void test_draft_attn() {
     const int H = 16, KV = 2, D = 128;
     struct Case {
@@ -1357,98 +1464,98 @@ void test_draft_attn() {
                 for (int d = 0; d < D; ++d) o[d] /= sum;
             }
         }
-        DraftAttn a;
-        a.q = dev(q);
-        a.k = dev(k);
-        a.v = dev(v);
-        a.pos = dev(std::vector<int32_t>{c.pos});
-        a.floor = dev(std::vector<int32_t>{c.floor});
-        a.rows = c.rows, a.heads = H, a.kv_heads = KV, a.cells = c.cells, a.window = c.window, a.causal = c.causal;
-        a.half = zeros<uint16_t>(ref.size());
-        a.ints = i8_room(c.rows, H * D);
-        void* const scratch = zeros<uint8_t>(draft_attn_scratch_bytes(c.rows, H, KV, c.cells));
-        draft_attn(a, scratch, nullptr);
-        const auto got = host(a.half, ref.size());
-        const auto w = host(a.ints.q, ref.size() / 4);
-        const auto sc = host(a.ints.s, ref.size() / 128);
-        double worst = 0, peak = 0, steps = 0;
-        for (size_t i = 0; i < ref.size(); ++i) {
-            const int l = i % 128 / 4;
-            const uint32_t word = w[i / 128 * 32 + (l & 16) + 4 * (l & 3) + 2 * ((l >> 3) & 1) + ((l >> 2) & 1)];
-            worst = std::max(worst, std::fabs(bf16(got[i]) - ref[i])), peak = std::max(peak, std::fabs(ref[i]));
-            steps = std::max(steps, std::fabs((int8_t) (word >> (8 * (i % 4))) - ref[i] / sc[i / 128]));
+        const auto heads = [&](const auto& x, size_t rows, int n, int card) {   // a card's of n heads a row
+            std::decay_t<decltype(x)> o;
+            for (size_t row = 0; row < rows; ++row) o.insert(o.end(), x.begin() + (2 * row + card) * n / 2 * D, x.begin() + (2 * row + card + 1) * n / 2 * D);
+            return o;
+        };
+        DraftAttn a[2];
+        void* scratch[2];
+        for (int card : {0, 1}) {
+            DraftAttn& x = a[card];
+            x.q = dev(heads(q, c.rows, H, card));
+            x.k = dev(heads(k, c.cells, KV, card));
+            x.v = dev(heads(v, c.cells, KV, card));
+            x.pos = dev(std::vector<int32_t>{c.pos});
+            x.floor = dev(std::vector<int32_t>{c.floor});
+            x.rows = c.rows, x.heads = H / 2, x.kv_heads = KV / 2, x.cells = c.cells, x.window = c.window, x.causal = c.causal;
+            scratch[card] = zeros<uint8_t>(draft_attn_scratch_bytes(c.rows, H / 2, KV / 2, c.cells));
         }
-        std::printf("draft_attn %2d rows, %5d cells, position %5d: BF16 %.2g of the peak, int8 %.2f steps\n", c.rows, c.cells, c.pos, worst / peak, steps);
-        expect(worst < 5e-3 * peak && steps < 0.6, "draft_attn against the host");
-        if (c.rows == 8 && c.pos > 10000)
-            std::printf("bench draft_attn 8 rows x 16 heads over 2,048 positions: %.1f us\n", time_us([&] { draft_attn(a, scratch, nullptr); }, 200));
-        for (const void* x : {(const void*) a.q, (const void*) a.k, (const void*) a.v, (const void*) a.pos, (const void*) a.floor, (const void*) a.half,
-                              (const void*) a.ints.q, (const void*) a.ints.s, (const void*) scratch})
-            cudaFree(const_cast<void*>(x));
+        const auto step = [&](int card, const DraftRows& out, cudaStream_t s) {
+            a[card].out = out;
+            draft_attn(a[card], scratch[card], s);
+        };
+        double peak = 0;
+        for (const double x : ref) peak = std::max(peak, std::fabs(x));
+        TwoCards halves_of(c.rows, H * D, false), ints_of(c.rows, H * D, true);
+        const double worst = halves_of.error(ref, peak, step), steps = ints_of.error(ref, 0, step);
+        std::printf("draft_attn %2d rows, %5d cells, position %5d: BF16 %.2g of the peak, int8 %.2f steps\n", c.rows, c.cells, c.pos, worst, steps);
+        expect(worst < 5e-3 && steps < 0.6, "draft_attn against the host");
+        for (int card : {0, 1})
+            for (const void* x : {(const void*) a[card].q, (const void*) a[card].k, (const void*) a[card].v, (const void*) a[card].pos,
+                                  (const void*) a[card].floor, (const void*) scratch[card]})
+                cudaFree(const_cast<void*>(x));
     }
 }
 
 void test_draft() {
-    const int T = 8, W = 3072, G = 16, C = 2 * 4 * (W / G);
+    const int T = 8, W = 3072, G = 16, groups = W / G, C = 2 * 4 * groups;
     const double eps = 1e-6;
-    const auto x = rnd((size_t) T * W, -2, 2, 70), x2 = rnd((size_t) T * W, -1, 1, 71), dyn = rnd((size_t) T * C, -0.5f, 0.5f, 72),
-               base = rnd((size_t) 4 * W, -1, 1, 73), norm = rnd(W, 0.5f, 1.5f, 74), res = rnd((size_t) T * W, -3, 3, 75);
-    float *d_x = dev(x), *d_x2 = dev(x2), *d_dyn = dev(dyn), *d_base = dev(base), *d_norm = dev(norm), *d_res = dev(res);
-    float *d_y = zeros<float>(x.size());
-    uint16_t *d_h = zeros<uint16_t>(x.size()), *d_href = zeros<uint16_t>(x.size());
-    const I8Rows q = i8_room(T, W);
-    const DraftConv c{d_base, d_dyn, C, G};
-    const auto conv = [&](bool both) {
-        std::vector<double> o(x.size());
+    const auto x = rnd((size_t) T * W, -2, 2, 70), dyn = rnd((size_t) T * C, -0.5f, 0.5f, 72), base = rnd((size_t) 4 * W, -1, 1, 73),
+               norm = rnd(W, 0.5f, 1.5f, 74), res = rnd((size_t) T * W, -3, 3, 75);
+    float *d_x = dev(x), *d_base = dev(base), *d_norm = dev(norm), *d_res = dev(res), *d_y = zeros<float>(x.size());
+    float* d_dyn[2];
+    for (int card : {0, 1}) {   // a side's rows of its half's groups
+        std::vector<float> half((size_t) T * C / 2);
         for (int t = 0; t < T; ++t)
-            for (int i = 0; i < W; ++i)
-                for (int k = 0; k < 4 && k <= t; ++k)
-                    o[(size_t) t * W + i] += ((double) base[(size_t) k * W + i] + dyn[(size_t) t * C + k * (W / G) + i / G]) *
-                                             ((double) x[(size_t) (t - k) * W + i] + (both ? x2[(size_t) (t - k) * W + i] : 0.f));
-        return o;
-    };
-    const auto halves = [&](const std::vector<double>& ref) {   // the largest error of BF16 values
-        const auto h = host(d_h, ref.size());
-        double e = 0;
-        for (size_t i = 0; i < ref.size(); ++i) e = std::max(e, std::fabs(bf16(h[i]) - ref[i]) / (std::fabs(ref[i]) + 1e-2));
-        return e;
-    };
-    const auto ints = [&](const std::vector<double>& ref, int rows, int width) {   // the largest error of int8 values, in steps of their group
-        const auto w = host(q.q, (size_t) rows * width / 4);
-        const auto sc = host(q.s, (size_t) rows * width / 128);
-        double e = 0;
-        for (int g = 0; g < rows * width / 128; ++g)
-            for (int l = 0; l < 32; ++l) {
-                const uint32_t v = w[(size_t) g * 32 + (l & 16) + 4 * (l & 3) + 2 * ((l >> 3) & 1) + ((l >> 2) & 1)];
-                for (int k = 0; k < 4; ++k) e = std::max(e, std::fabs((int8_t) (v >> (8 * k)) - ref[(size_t) g * 128 + 4 * l + k] / sc[g]));
-            }
-        return e;
-    };
-    const auto in = conv(false);
-    draft_conv_in(c, d_x, d_h, q, T, W, nullptr);
-    expect(halves(in) < 5e-3 && ints(in, T, W) < 0.501, "draft_conv_in");
+            for (int k = 0; k < 8; ++k)
+                std::copy_n(&dyn[(size_t) t * C + k * groups + card * groups / 2], groups / 2, &half[(size_t) t * C / 2 + k * groups / 2]);
+        d_dyn[card] = dev(half);
+    }
+    const auto conv = [&](int card) { return DraftConv{d_base, d_dyn[card], C / 2, G}; };
+    std::vector<double> in(x.size());
+    for (int t = 0; t < T; ++t)
+        for (int i = 0; i < W; ++i)
+            for (int k = 0; k < 4 && k <= t; ++k)
+                in[(size_t) t * W + i] += ((double) base[(size_t) k * W + i] + dyn[(size_t) t * C + k * groups + i / G]) * x[(size_t) (t - k) * W + i];
+    TwoCards halves(T, W, false), ints(T, W, true);
+    const auto conv_in = [&](int card, const DraftRows& out, cudaStream_t s) { draft_conv_in(conv(card), d_x, out, T, s); };
+    expect(halves.error(in, 1e-2, conv_in) < 5e-3 && ints.error(in, 0, conv_in) < 0.501, "draft_conv_in");
 
-    auto sum = conv(true), out = sum;
+    auto sum = in, out = in;
     for (int t = 0; t < T; ++t) {
         double ss = 0;
         for (int i = 0; i < W; ++i) sum[(size_t) t * W + i] += res[(size_t) t * W + i], ss += sum[(size_t) t * W + i] * sum[(size_t) t * W + i];
         for (int i = 0; i < W; ++i) out[(size_t) t * W + i] = sum[(size_t) t * W + i] / std::sqrt(ss / W + eps) * norm[i];
     }
-    draft_conv_out(c, d_x, d_x2, d_res, d_norm, (float) eps, d_y, d_h, T, W, nullptr);
+    // the cards' halves of the residual and of the normed rows lie side by side
+    expect(halves.error(out, 1e-2, [&](int card, const DraftRows& to, cudaStream_t s) { draft_conv_out(conv(card), d_x, d_res, d_norm, (float) eps, d_y, to, T, s); }) < 5e-3,
+           "draft_conv_out: the rows");
     expect(rel_err(host(d_res, sum.size()), sum, 1e-1) < 1e-5, "draft_conv_out: the residual");
     expect(rel_err(host(d_y, out.size()), out, 1e-1) < 1e-5, "draft_conv_out: the normed rows");
+    uint16_t* const d_href = zeros<uint16_t>(x.size());
     bf16_rows(d_y, d_href, (int64_t) out.size(), nullptr);
-    expect(host(d_h, out.size()) == host(d_href, out.size()), "draft_conv_out: the BF16 rounding is bf16_rows' bits");
-    draft_conv_out({}, nullptr, nullptr, d_res, d_norm, (float) eps, d_y, d_h, T, W, nullptr);
-    expect(rel_err(host(d_y, out.size()), out, 1e-1) < 1e-5, "draft_conv_out: the norm alone");
+    expect(host(halves.out[0].half, out.size()) == host(d_href, out.size()), "draft_conv_out: the BF16 rounding is bf16_rows' bits");
+    expect(ints.error(out, 0, [&](int, const DraftRows& to, cudaStream_t s) { draft_conv_out({}, nullptr, d_res, d_norm, (float) eps, nullptr, to, T, s); }) < 0.501,
+           "draft_conv_out: the norm alone");
 
-    const int F = W / 2;
-    std::vector<double> act((size_t) T * F);
+    std::vector<double> act((size_t) T * W);   // each card [gates, ups] of its half
+    std::vector<float> gu[2];
+    for (int card : {0, 1}) gu[card] = rnd((size_t) T * W, -2, 2, 76 + card);
     for (int t = 0; t < T; ++t)
-        for (int i = 0; i < F; ++i) act[(size_t) t * F + i] = x[(size_t) t * W + i] * sig(x[(size_t) t * W + i]) * x[(size_t) t * W + F + i];
-    draft_swiglu(d_x, d_h, q, T, F, nullptr);
-    expect(halves(act) < 5e-3 && ints(act, T, F) < 0.501, "draft_swiglu");
-    for (void* p : {(void*) d_x, (void*) d_x2, (void*) d_dyn, (void*) d_base, (void*) d_norm, (void*) d_res, (void*) d_y, (void*) d_h, (void*) d_href, (void*) q.q, (void*) q.s})
+        for (int i = 0; i < W; ++i) {
+            const float* const own = &gu[i / (W / 2)][(size_t) t * W + i % (W / 2)];
+            act[(size_t) t * W + i] = own[0] * sig(own[0]) * own[W / 2];
+        }
+    float* const d_gu[2] = {dev(gu[0]), dev(gu[1])};
+    const auto swiglu = [&](int card, const DraftRows& to, cudaStream_t s) { draft_swiglu(d_gu[card], to, T, s); };
+    expect(halves.error(act, 1e-2, swiglu) < 5e-3 && ints.error(act, 0, swiglu) < 0.501, "draft_swiglu");
+    std::printf("bench a drafter's steps, both halves on this card: conv_in %.1f us, conv_out %.1f, swiglu %.1f\n",
+                ints.time(conv_in), halves.time([&](int card, const DraftRows& to, cudaStream_t s) { draft_conv_out(conv(card), d_x, d_res, d_norm, (float) eps, d_y, to, T, s); }),
+                ints.time(swiglu));
+    for (int n = 0; n < 4000; ++n) ints.run(conv_in), halves.run([&](int, const DraftRows& to, cudaStream_t s) { draft_conv_out({}, nullptr, d_res, d_norm, (float) eps, nullptr, to, T, s); });
+    expect(ints.error(in, 0, conv_in) < 0.501, "draft_conv_in after 4,000 exchanges without a wait");
+    for (void* p : {(void*) d_x, (void*) d_dyn[0], (void*) d_dyn[1], (void*) d_base, (void*) d_norm, (void*) d_res, (void*) d_y, (void*) d_href, (void*) d_gu[0], (void*) d_gu[1]})
         cudaFree(p);
 }
 
@@ -1675,7 +1782,7 @@ void test_products(int K) {
            "bf16_mmv: a column alone and a few have their bits among the others");
     for (int cols : {1, 5, 8, 12, 16, 17, C - 1}) {   // several matrices in one launch, one of them empty
         float *y0 = zeros<float>((size_t) cols * R), *y1 = zeros<float>((size_t) cols * 48), *ref = zeros<float>((size_t) cols * 48);
-        bf16_mmv_parts({{d_wb, d_q, y0, R}, {}, {d_wb + 16 * (size_t) K, d_q + K, y1, 48}}, K, cols, st);
+        bf16_mmv_parts({{d_wb, d_q, y0, R}, {d_wb + 16 * (size_t) K, d_q + K, y1, 48}}, K, cols, st);
         bf16_mmv(d_wb + 16 * (size_t) K, d_q + K, ref, K, 48, cols, st);
         const auto wide = host(d_wide, (size_t) cols * R);
         expect(host(y0, wide.size()) == wide && host(y1, (size_t) cols * 48) == host(ref, (size_t) cols * 48),
@@ -1974,6 +2081,112 @@ void test_mx6_int8(int K) {
     for (void* v : {(void*) w, (void*) scratch, (void*) d_x, (void*) q.q, (void*) q.s, (void*) y, (void*) half, (void*) back, (void*) p.q, (void*) p.s}) cudaFree(v);
 }
 
+// w8_order against the host's rounding, and w8_mmvq against FP64 on the rounded values.
+void test_w8(int R, int K) {
+    constexpr int C = 200;
+    const int B = K / 128;
+    std::mt19937 gen(77);
+    std::normal_distribution<float> draw(0.f, 0.02f);
+    std::vector<uint16_t> w16((size_t) R * K);
+    std::vector<float> w(w16.size());
+    for (size_t i = 0; i < w.size(); ++i) {
+        const size_t block = i / 128;
+        float v = block % 97 == 5 ? 0.f : draw(gen) * (block % 13 == 3 ? 1e-6f : 1.f);
+        if (i % 641 == 0) v *= 9.f;
+        uint32_t u;
+        std::memcpy(&u, &v, 4);
+        w16[i] = (uint16_t) (u >> 16), w[i] = bf16(w16[i]);
+    }
+    auto x = rnd((size_t) C * K, -3, 3, 78);
+    std::fill_n(x.begin() + 5 * K, 256, 0.f);
+    uint16_t* d_in = dev(w16);
+    uint8_t* d_w = zeros<uint8_t>(w8_bytes(K, R));
+    float *d_x = dev(x), *y = zeros<float>((size_t) C * R);
+    const I8Rows q = i8_room(C, K);
+    w8_order(d_in, d_w, K, R, nullptr);
+    i8_rows(d_x, q, C, K, nullptr);
+    w8_mmvq(d_w, q, y, K, R, C, nullptr);
+    cudaDeviceSynchronize();
+    const auto tiles = host(d_w, w8_bytes(K, R));
+    const size_t tile = tiles.size() / (R / 16) / B;
+    std::vector<int> v, hx;
+    std::vector<double> scale, hxs;
+    i8_values(w, &v, &scale);
+    double noise = 0, power = 0;
+    bool rounded = true;
+    for (int row = 0; row < R; ++row)
+        for (int b = 0; b < B; ++b) {
+            const uint8_t* const at = tiles.data() + ((size_t) row / 16 * B + b) * tile;
+            const size_t block = (size_t) row * B + b;
+            float s;
+            std::memcpy(&s, at + 2048 + 4 * (row % 16), 4);
+            rounded = rounded && s == (float) scale[block];
+            for (int i = 0; i < 128; ++i) {   // value i: group i / 32, then a half, a lane's four, one of them
+                const int place = 512 * (i / 32) + 16 * (4 * (row % 8) + i % 16 / 4) + 4 * (2 * (i % 32 / 16) + row % 16 / 8) + i % 4;
+                rounded = rounded && (int8_t) at[place] == v[block * 128 + i];
+                const double from = w[block * 128 + i], d = v[block * 128 + i] * scale[block] - from;
+                noise += d * d, power += from * from;
+            }
+        }
+    std::printf("w8_order K=%d: relative RMS error %.3g\n", K, std::sqrt(noise / power));
+    expect(rounded, "w8_order: the host's rounding, each value in its place");
+    i8_values(x, &hx, &hxs);
+    const auto all = host(y, (size_t) C * R);
+    double worst = 0, peak = 0;
+    for (int c = 0; c < C; ++c)
+        for (int row = 0; row < R; ++row) {
+            double acc = 0;
+            for (int b = 0; b < B; ++b) {
+                int64_t n = 0;
+                for (int i = 0; i < 128; ++i) n += (int64_t) v[((size_t) row * B + b) * 128 + i] * hx[((size_t) c * B + b) * 128 + i];
+                acc += (double) n * scale[(size_t) row * B + b] * hxs[(size_t) c * B + b];
+            }
+            worst = std::max(worst, std::fabs(all[(size_t) c * R + row] - acc)), peak = std::max(peak, std::fabs(acc));
+        }
+    std::printf("w8_mmvq K=%d vs FP64 on the rounded values (relative to peak): %.3g\n", K, worst / peak);
+    expect(worst < 1e-6 * peak, "w8_mmvq against the host");
+    bool same = true;
+    for (int cols : {1, 5, 8, 9, 16, 17, 40, 96, 97, 160, 191, 193}) {
+        const int first = C - cols;
+        w8_mmvq(d_w, {q.q + (size_t) first * K / 4, q.s + (size_t) first * K / 128}, y, K, R, cols, nullptr);
+        cudaDeviceSynchronize();
+        const auto part = host(y, (size_t) cols * R);
+        same &= std::memcmp(part.data(), all.data() + (size_t) first * R, part.size() * 4) == 0;
+    }
+    expect(same, "w8_mmvq: a column's bits depend on neither its place nor its company");
+    for (void* p : {(void*) d_in, (void*) d_w, (void*) d_x, (void*) y, (void*) q.q, (void*) q.s}) cudaFree(p);
+}
+
+// mx6_relu2 against the product and the squared ReLU one after another, bitwise, with a column of zeros.
+void test_mx6_relu2() {
+    constexpr int C = 200;
+    constexpr float cap = 6.f;
+    for (const auto& [R, K] : {std::pair{128, 768}, {2048, 3072}, {6144, 3072}}) {
+        const auto w6 = mx6_matrix(R, K, 75);
+        auto x = rnd((size_t) C * K, -3, 3, 76);
+        std::fill_n(x.begin() + 3 * K, K, 0.f);
+        uint8_t *w = dev(w6), *scratch = zeros<uint8_t>(w6.size());
+        float *d_x = dev(x), *y = zeros<float>((size_t) C * R), *few = zeros<float>((size_t) C * R);
+        const I8Rows q = i8_room(C, K);
+        mx6_order(w, K, R, scratch, nullptr);
+        i8_rows(d_x, q, C, K, nullptr);
+        bool same = true, kept = true;
+        for (int cols : {1, 16, 17, 41, 64, 65, 128, 160, 191, 193, C}) {
+            const I8Rows a = i8_room(C, R), b = i8_room(C, R);
+            for (const I8Rows& r : {a, b}) cudaMemset(r.q, 0x5a, (size_t) C * R), cudaMemset(r.s, 0x5a, (size_t) C * R / 32);
+            mx6_mmvq(w, q, y, K, R, cols, nullptr);
+            relu2(y, nullptr, nullptr, a, (int64_t) cols * R, cap, nullptr);
+            mx6_relu2(w, q, b, K, R, cols, cap, few, nullptr);
+            cudaDeviceSynchronize();
+            same &= same_i8(a, b, cols, R), kept &= same_i8(a, b, C, R);
+            for (void* p : {(void*) a.q, (void*) a.s, (void*) b.q, (void*) b.s}) cudaFree(p);
+        }
+        expect(same, "mx6_relu2: the bits of the kernels one after another");
+        expect(kept, "mx6_relu2: nothing past its columns");
+        for (void* p : {(void*) w, (void*) scratch, (void*) d_x, (void*) y, (void*) few, (void*) q.q, (void*) q.s}) cudaFree(p);
+    }
+}
+
 // A card's MXFP6 projections at a window's rows and a prompt chunk's.
 void bench_mx6() {
     struct Shape {
@@ -1985,17 +2198,37 @@ void bench_mx6() {
         const auto w = mx6_matrix(s.rows, s.k, 23);
         uint8_t *d_w = dev(w), *scratch = zeros<uint8_t>(w.size());
         mx6_order(d_w, s.k, s.rows, scratch, nullptr);
-        for (int cols : {1, 4, 9, 16, 2048}) {
+        for (int cols : {1, 4, 9, 16, 32, 64, 2048}) {
             float *d_x = dev(rnd((size_t) cols * s.k, -3, 3, 24)), *d_y = zeros<float>((size_t) cols * s.rows);
             const I8Rows q = i8_room(cols, s.k);
             i8_rows(d_x, q, cols, s.k, nullptr);
             const double us = time_us([&] { mx6_mmvq(d_w, q, d_y, s.k, s.rows, cols, nullptr); }, 10);
             std::printf("bench mx6_mmvq %-18s [%4d][%4d] x %4d columns: %8.1f us, %6.1f GiB/s of weights, %6.2f TFLOP/s\n", s.what, s.rows, s.k,
                         cols, us, w.size() / us * 1e6 / (1 << 30), 2.0 * s.rows * s.k * cols / us * 1e-6);
+            if (cols > 16 && s.rows == 2048) {
+                const I8Rows h = i8_room(cols, s.rows);
+                const double fused = time_us([&] { mx6_relu2(d_w, q, h, s.k, s.rows, cols, 6.f, d_y, nullptr); }, 10);
+                const double after = time_us([&] { relu2(d_y, nullptr, nullptr, h, (int64_t) cols * s.rows, 6.f, nullptr); }, 10);
+                std::printf("bench mx6_relu2 [%4d][%4d] x %4d columns: %8.1f us, the product and relu2 %.1f\n", s.rows, s.k, cols, fused, us + after);
+                for (void* p : {(void*) h.q, (void*) h.s}) cudaFree(p);
+            }
             for (void* p : {(void*) d_x, (void*) d_y, (void*) q.q, (void*) q.s}) cudaFree(p);
         }
         cudaFree(d_w);
         cudaFree(scratch);
+    }
+    for (const auto& [rows, k] : {std::pair{1280, 3072}, {3072, 768}}) {   // the router with the projection into the latent, and the one back
+        uint16_t* d_in = dev(std::vector<uint16_t>((size_t) rows * k, 0x3c12));
+        uint8_t* d_w = zeros<uint8_t>(w8_bytes(k, rows));
+        w8_order(d_in, d_w, k, rows, nullptr);
+        for (int cols : {1, 9, 16, 32, 96, 2048}) {
+            float *d_x = dev(rnd((size_t) cols * k, -3, 3, 27)), *d_y = zeros<float>((size_t) cols * rows);
+            const I8Rows q = i8_room(cols, k);
+            i8_rows(d_x, q, cols, k, nullptr);
+            std::printf("bench w8_mmvq [%4d][%4d] x %4d columns: %8.1f us\n", rows, k, cols, time_us([&] { w8_mmvq(d_w, q, d_y, k, rows, cols, nullptr); }, 10));
+            for (void* p : {(void*) d_x, (void*) d_y, (void*) q.q, (void*) q.s}) cudaFree(p);
+        }
+        cudaFree(d_in), cudaFree(d_w);
     }
     {   // a card's half of the model's head, for a drafter's rows
         constexpr int R = 131072, K = 3072, C = 7;
@@ -2157,12 +2390,113 @@ void test_plan() {
     cudaFree(d_blobs);
 }
 
+// route_rows against router_select, i8_rows and moe_plan, bitwise: rows of ties, of NaN scores, that all choose the same experts and
+// that choose ones the card does not hold, in windows of every size, one after another without a wait; and a chunk's rows.
+void test_route_rows() {
+    namespace bk = granite::kernels;
+    const int NE = 512, K = 10, L = 768;
+    const bk::RouterArgs ra{NE, 3072, K, 1.5f, bk::RouterGate::Sigmoid};
+    std::vector<float> logits = rnd((size_t) kRows * NE, -8, 8, 101), bias = rnd(NE, -0.2f, 0.2f, 102), lat = rnd((size_t) kRows * L, -3, 3, 103);
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const auto row = [&](int t) { return logits.data() + (size_t) t * NE; };
+    bias[7] = bias[300];
+    row(0)[7] = row(0)[300] = 9;
+    std::fill_n(row(2), NE, 1.f);
+    std::fill_n(row(3), NE, nan);
+    for (int e = 0; e < NE; ++e) if (e % 128 != 100) row(5)[e] = nan;
+    for (int e = 0; e < 32; ++e) row(6)[64 + e] = 7.f + e * 0.01f;   // all of a warp's
+    std::copy_n(row(6), NE, row(7));
+    std::vector<unsigned long long> blobs(NE);
+    for (int e = 0; e < NE; ++e) blobs[e] = e % 37 == 5 ? 0ull : 0x100000ull + 4096ull * e;
+    struct Out {
+        int32_t *ids = zeros<int32_t>(kRows * 10), *start = zeros<int32_t>(kRows * 10 + 2), *ng = zeros<int32_t>(1), *dst = zeros<int32_t>(kRows * 10), *tok = zeros<int32_t>(kRows * 10);
+        float* w = zeros<float>(kRows * 10);
+        unsigned long long* ptr = zeros<unsigned long long>(kRows * 10);
+        I8Rows x = i8_room(kRows, 768);
+    } a, b;
+    const auto beside = [&](const std::vector<float>& l, const std::vector<float>& x) {   // a row's scores, then its latent
+        std::vector<float> all;
+        for (size_t t = 0; t < l.size() / NE; ++t) {
+            all.insert(all.end(), l.begin() + t * NE, l.begin() + (t + 1) * NE);
+            all.insert(all.end(), x.begin() + t * L, x.begin() + (t + 1) * L);
+        }
+        return all;
+    };
+    float *d_l = dev(logits), *d_b = dev(bias), *d_lat = dev(lat), *d_rows = dev(beside(logits, lat));
+    unsigned long long* const d_blobs = dev(blobs);
+    uint32_t* const done = zeros<uint32_t>(1);
+    const auto args = [&](int from) {
+        RouteArgs r;
+        r.rows = d_rows + (size_t) from * (NE + L), r.bias = d_b, r.blobs = d_blobs, r.k = K, r.width = L, r.scale = ra.weight_scale;
+        r.ids = b.ids, r.weights = b.w, r.x = b.x, r.ptr = b.ptr, r.start = b.start, r.n_groups = b.ng, r.dst = b.dst, r.tok = b.tok, r.done = done;
+        return r;
+    };
+    bool choice = true, latents = true, groups = true, pairs = true;
+    for (int rows = 1; rows <= kRows; ++rows)
+        for (int from = 0; from + rows <= kRows; ++from) {
+            const int n = rows * K;
+            bk::router_select(d_l + (size_t) from * NE, d_b, rows, ra, a.ids, a.w, nullptr);
+            i8_rows(d_lat + (size_t) from * L, a.x, rows, L, nullptr);
+            moe_plan(a.ids, rows, K, NE, d_blobs, a.ptr, a.start, a.ng, a.dst, a.tok, nullptr);
+            route_rows(args(from), rows, nullptr);
+            const auto wa = host(a.w, n), wb = host(b.w, n);
+            choice = choice && host(a.ids, n) == host(b.ids, n) && !std::memcmp(wa.data(), wb.data(), (size_t) n * 4);
+            latents = latents && same_i8(a.x, b.x, rows, L);
+            const int ng = host(a.ng, 1)[0];
+            const auto start = host(a.start, ng + 2);
+            groups = groups && host(b.ng, 1)[0] == ng && host(a.ptr, ng) == host(b.ptr, ng) && start == host(b.start, ng + 2);
+            auto to = host(a.dst, start[ng]);
+            for (int g = 0; g < ng; ++g) std::sort(to.begin() + start[g], to.begin() + start[g + 1]);
+            const auto got = host(b.dst, start[ng]), tok = host(b.tok, start[ng]);
+            pairs = pairs && got == to;
+            for (size_t i = 0; i < got.size(); ++i) pairs = pairs && tok[i] == got[i] / K;
+        }
+    expect(choice, "route_rows: router_select's experts and weights, bitwise");
+    expect(latents, "route_rows: i8_rows' latents, bitwise");
+    expect(groups && pairs, "route_rows: moe_plan's groups");
+    const auto last = [&] { return host(b.dst, host(b.start, host(b.ng, 1)[0] + 1).back()); };
+    const auto pairs_of = last();   // of the widest window
+    for (int n = 0; n < 2000; ++n) route_rows(args(n % 5), 1 + n % 11, nullptr);
+    route_rows(args(0), kRows, nullptr);
+    expect(last() == pairs_of && host(done, 1)[0] == 0, "route_rows: the same after 2,000 windows without a wait");
+    {
+        const int n = 700;
+        const auto cl = rnd((size_t) n * NE, -8, 8, 104), cx = rnd((size_t) n * L, -3, 3, 105);
+        float *d_cl = dev(cl), *d_cx = dev(cx), *d_c = dev(beside(cl, cx)), *wa = zeros<float>((size_t) n * K), *wb = zeros<float>((size_t) n * K);
+        int32_t *ia = zeros<int32_t>((size_t) n * K), *ib = zeros<int32_t>((size_t) n * K);
+        const I8Rows xa = i8_room(n, L), xb = i8_room(n, L);
+        bk::router_select(d_cl, d_b, n, ra, ia, wa, nullptr);
+        i8_rows(d_cx, xa, n, L, nullptr);
+        RouteArgs r = args(0);
+        r.rows = d_c, r.ids = ib, r.weights = wb, r.x = xb, r.done = nullptr;
+        route_rows(r, n, nullptr);
+        expect(host(ia, (size_t) n * K) == host(ib, (size_t) n * K) && host(wa, (size_t) n * K) == host(wb, (size_t) n * K) && same_i8(xa, xb, n, L),
+               "route_rows: a chunk's rows, bitwise");
+        for (void* p : {(void*) d_cl, (void*) d_cx, (void*) d_c, (void*) wa, (void*) wb, (void*) ia, (void*) ib, (void*) xa.q, (void*) xa.s, (void*) xb.q, (void*) xb.s})
+            cudaFree(p);
+    }
+    cudaStream_t stream;   // router_select waits on the null one
+    cudaStreamCreate(&stream);
+    if (benchmarks)
+        for (const int rows : {1, 3, 9})
+            std::printf("bench %d rows: router_select %.2f us, i8_rows %.2f, moe_plan %.2f; route_rows %.2f\n", rows,
+                        time_us([&] { bk::router_select(d_l, d_b, rows, ra, a.ids, a.w, stream); }, 500),
+                        time_us([&] { i8_rows(d_lat, a.x, rows, L, nullptr); }, 500),
+                        time_us([&] { moe_plan(a.ids, rows, K, NE, d_blobs, a.ptr, a.start, a.ng, a.dst, a.tok, nullptr); }, 500),
+                        time_us([&] { route_rows(args(0), rows, nullptr); }, 500));
+    cudaStreamDestroy(stream);
+    for (const Out* o : {&a, &b})
+        for (void* p : {(void*) o->ids, (void*) o->start, (void*) o->ng, (void*) o->dst, (void*) o->tok, (void*) o->w, (void*) o->ptr, (void*) o->x.q, (void*) o->x.s}) cudaFree(p);
+    for (void* p : {(void*) d_l, (void*) d_b, (void*) d_lat, (void*) d_rows, (void*) d_blobs, (void*) done}) cudaFree(p);
+}
+
 void test_experts() {
     const int NE = 768, T = 40;   // the latent, rows
     const float cap = 6.f;
     for (const ExpertShape shape : {ExpertShape{18, 18, 2048}, {21, 21, 2048}, {16, 22, 2048}, {18, 18, 4096}, {21, 21, 4096},
                                     {16, 22, 4096}})
-        for (const std::vector<int>& sizes : {std::vector<int>{1, 2, 9, 33, 40}, {1, 80, 9, 171, 65}}) {   // a window's entries, a chunk's
+        for (const std::vector<int>& sizes : {std::vector<int>{1, 2, 9, 33, 40}, {1, 80, 9, 171, 65},
+                                              {1, 80, 9, 171, 221}}) {   // a window's entries, a short prompt's, a chunk's
             const int NF = shape.n_ff;
             std::vector<std::vector<uint8_t>> blob;
             std::vector<unsigned long long> ptr;
@@ -2177,7 +2511,7 @@ void test_experts() {
                 start.push_back((int32_t) tok.size());
             }
             const int entries = (int) tok.size();
-            for (int e = 0; e < entries; ++e) dst.push_back((e * 37) % entries);
+            for (int e = 0; e < entries; ++e) dst.push_back((e * 37) % entries);   // a row each: no plan has a multiple of 37
             const auto lat = rnd((size_t) T * NE, -2, 2, 92);
             float* d_lat = dev(lat);
             const I8Rows d_x = i8_room(T, NE), d_hid = i8_room(entries, NF);
@@ -2219,7 +2553,7 @@ void test_experts() {
             expect(worst < 2e-3 * scale, "expert_rows against the host");
             // an entry alone: the bits it has in its group, at any place of a pass
             bool alone = true;
-            for (const int e : {0, 2, 3, 11, 12, 20, 43, 44, 45, 76, 77, 84, 153, 154, 169, 170, 260, 261, 324, 325}) {
+            for (const int e : {0, 2, 3, 11, 12, 20, 43, 44, 45, 76, 77, 84, 153, 154, 169, 170, 260, 261, 324, 325, 479, 480}) {
                 if (e >= entries) break;
                 size_t gi = 0;
                 while (start[gi + 1] <= e) ++gi;
@@ -2277,18 +2611,19 @@ void test_experts() {
                 most = std::max(most, by[(size_t) x].size());
             }
             const std::vector<int32_t> ng{(int32_t) ptr.size()};
+            ptr.resize((size_t) std::min(rows * K, NX)), start.resize(ptr.size() + 1);   // a call's room for its groups
             ExpertRun run;
             run.ptr = dev(ptr), run.start = dev(start), run.n_groups = dev(ng), run.tok = dev(tok), run.dst = dev(dst);
-            run.groups = std::min(rows * K, NX), run.entries = rows * K, run.n_embd = NE, run.n_ff = NF, run.cap = cap;
+            run.groups = (int) ptr.size(), run.entries = rows * K, run.n_embd = NE, run.n_ff = NF, run.cap = cap;
         run.up_type = shape.up, run.down_type = shape.down;
             const I8Rows d_x = i8_room(rows, NE), d_hid = i8_room(rows * K, NF);
             float* d_lat = dev(rnd((size_t) rows * NE, -2, 2, 94));
             float* d_out = zeros<float>((size_t) rows * K * NE);
             i8_rows(d_lat, d_x, rows, NE, nullptr);
             const double us = time_us([&] { expert_rows(run, d_x, d_hid, d_out, nullptr); }, 10);
-            std::printf("bench expert_rows types %d %d %4d rows x %d experts (%zu groups, %zu entries at most): %8.1f us, %6.1f GiB/s of weights, "
+            std::printf("bench expert_rows types %d %d %4d rows x %d experts (%d groups, %zu entries at most): %8.1f us, %6.1f GiB/s of weights, "
                         "%5.2f TFLOP/s\n",
-                        up, down, rows, K, ptr.size(), most, us, (double) ptr.size() * bytes / us * 1e6 / (1 << 30),
+                        up, down, rows, K, ng[0], most, us, (double) ng[0] * bytes / us * 1e6 / (1 << 30),
                         4.0 * rows * K * NF * NE / us * 1e-6);
             for (const void* q : {(const void*) run.ptr, (const void*) run.start, (const void*) run.n_groups, (const void*) run.tok,
                                   (const void*) run.dst, (const void*) d_x.q, (const void*) d_x.s, (const void*) d_hid.q,
@@ -2310,6 +2645,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     try {
+        test_token_table();
         test_residual();
         test_norm_bf16();
         test_gdp();
@@ -2325,10 +2661,13 @@ int main(int argc, char** argv) {
         test_products(2048);
         test_products(3072);
         for (int k : {768, 1024, 2048, 3072}) test_mx6_int8(k);
+        test_mx6_relu2();
+        for (const auto& [rows, k] : {std::pair{1280, 3072}, {3072, 768}}) test_w8(rows, k);
         test_draft_screen();
         if (benchmarks) bench_mx6();
         test_router();
         test_plan();
+        test_route_rows();
         test_experts();
     } catch (const std::exception& e) {
         std::printf("FAIL %s\n", e.what());

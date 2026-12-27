@@ -1,6 +1,6 @@
 // src/models/nemotron_h/kernels/prompts.cu - a prompt's products (granite/models/nemotron_h/kernels.hpp). The arithmetic bounds
-// them, not the weights' bytes: a block has 128 rows of a matrix and 64 entries, whose activations its four warps share, and a
-// warp unpacks each unit of its 32 rows once for all of them.
+// them, not the weights' bytes: a block has 128 rows of a matrix and 64 entries, or 256 and 128, whose activations its warps share,
+// and a warp unpacks each unit of its 32 rows once for all of them.
 //
 // The sums are the window's, so that a state does not depend on where a prompt was cut: where the window's kernel splits the
 // columns between warps, a chain of additions ends here too, and the chains are added in the same order.
@@ -15,10 +15,15 @@ namespace {
 
 namespace bk = granite::kernels;
 
-constexpr int kWarps = 4, kThreads = 32 * kWarps, kEights = kChunkPass / 8;
-constexpr int kStage = 4;          // units whose activations a block has at a time: 128 bytes of an entry
-constexpr int kReady = 2;          // units of weights on their way to a lane
+constexpr int kStage = 4;          // steps whose activations a block has at a time: 128 bytes of an entry
 constexpr int kEmbdUnits = kEmbd / kUnit, kHiddenUnits = kFfShare / kUnit;
+
+/// A block: `warps` of 32 rows each, and up to `pass` entries.
+template <int WARPS, int PASS>
+struct Tiles {
+    static constexpr int warps = WARPS, threads = 32 * WARPS, pass = PASS, eights = PASS / 8;
+};
+using Few = Tiles<4, kChunkPass>;
 
 __device__ __forceinline__ void copy16(void* shared, const void* global) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"((uint32_t) __cvta_generic_to_shared(shared)), "l"(global) : "memory");
@@ -27,32 +32,34 @@ __device__ __forceinline__ void copy4(void* shared, const void* global) {
     asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" :: "r"((uint32_t) __cvta_generic_to_shared(shared)), "l"(global) : "memory");
 }
 
-/// The activations of kStage units. Those of unit j of entry e are at place j ^ (e & 3): a warp's lanes then read from every bank.
-template <bool SCALED>
+/// The activations of kStage steps. Those of step j of entry e are at place j ^ (e & 3): a warp's lanes then read from every bank.
+template <bool SCALED, int PASS>
 struct alignas(128) Stage {
-    uint4 x[kChunkPass][2 * kStage];
-    float4 s[SCALED ? kStage : 1][SCALED ? kChunkPass / 2 : 1];   // two entries' scales, then their sums; integers only
+    uint4 x[PASS][2 * kStage];
+    float4 s[SCALED ? kStage : 1][SCALED ? PASS / 2 : 1];   // two entries' scales, then their sums; integers only
 };
-template <bool SCALED>
+template <bool SCALED, int PASS>
 struct Room {
-    Stage<SCALED> stage[2];
+    Stage<SCALED, PASS> stage[2];
     int4 bias;   // the integer products' start: read once, a lane keeps it in the four registers that every product takes
 };
 
-/// The formats: what a lane keeps of a unit, and its products with eight entries.
-template <Units U, bool BU>
+/// The formats: what a lane keeps of 32 rows of a unit, and its products with eight entries. A step is a product's 32 bytes of columns,
+/// a unit `span` of them; `reach`: the steps whose weights are on their way.
+template <Units U, bool BU, class BLOCK = Few>
 struct Integers {
-    static constexpr int bytes = Unit<U>::bytes;
+    using Block = BLOCK;
+    static constexpr int bytes = Unit<U>::bytes, span = 1, reach = 2;
     static constexpr bool scaled = true, offset = Unit<U>::offset;
     using X = Act8;
     static __device__ __forceinline__ const uint8_t* row(const X& x, size_t r, int units) { return x.q + r * units * kUnit; }
     Unit<U> w;
-    __device__ __forceinline__ void load(const uint8_t* p, int lane) { w.load(p, lane); }
+    __device__ __forceinline__ void load(const uint8_t* tile, int unit, int lane) { w.load(tile + (size_t) unit * bytes, lane); }
     struct Ready {
         uint32_t o[8];
         float d[4], m[4];   // of rows g, g + 8, g + 16, g + 24
     };
-    __device__ __forceinline__ Ready ready() const {
+    __device__ __forceinline__ Ready ready(int) const {
         Ready r;
         w.operands(r.o);
         const float2 a = halves(w.d.x), b = halves(w.d.y);
@@ -89,17 +96,27 @@ struct Integers {
         }
     }
 };
-struct Bf16 {
-    static constexpr int bytes = kBfUnit;
+template <int COLS>
+struct Halves {   // FP16
+    using Block = Tiles<8, 128>;
+    static constexpr int bytes = 2 * Small::bytes, span = Small::steps, reach = 2 * span;
     static constexpr bool scaled = false;
     using X = const uint16_t*;
-    static __device__ __forceinline__ const uint8_t* row(X x, size_t r, int units) { return reinterpret_cast<const uint8_t*>(x + r * units * 16); }
+    static __device__ __forceinline__ const uint8_t* row(X x, size_t r, int steps) { return reinterpret_cast<const uint8_t*>(x + r * steps * 16); }
+    Small w[2];   // of rows 0 .. 15 and 16 .. 31
+    __device__ __forceinline__ void load(const uint8_t* tile, int unit, int lane) {
+#pragma unroll
+        for (int h = 0; h < 2; ++h) w[h].load(tile + (size_t) (h * (COLS / Small::cols) + unit) * Small::bytes, lane);
+    }
     struct Ready {
-        uint4 a[2];
-    } w;
-    __device__ __forceinline__ void load(const uint8_t* p, int lane) { w.a[0] = weights4(p + 16 * lane), w.a[1] = weights4(p + 512 + 16 * lane); }
-    __device__ __forceinline__ Ready ready() const { return w; }
-    static __device__ __forceinline__ void add(Sums& f, const Ready& r, uint2 b, const float4*, const int4&) { f.add(r.a, b); }
+        uint32_t o[8];
+    };
+    __device__ __forceinline__ Ready ready(int step) const {
+        Ready r;
+        w[0].operands(r.o, step), w[1].operands(r.o + 4, step);
+        return r;
+    }
+    static __device__ __forceinline__ void add(Sums& f, const Ready& r, uint2 b, const float4*, const int4&) { f.add(r.o, b); }
 };
 
 template <int V>
@@ -108,15 +125,18 @@ struct Place {
 };
 static_assert(kStage == 4);
 
-/// For each of ITEMS tiles, one after the other, f[n] = the sums of a warp's 32 rows, whose UNITS units start at weights(item) (null:
+/// For each of ITEMS tiles, one after the other, f[n] = the sums of a warp's 32 rows, whose UNITS steps start at weights(item) (null:
 /// the warp has none), by entries 8 n .. 8 n + 7 of `ne`; then done(item). `row(e)`: the row of x that entry e is. A chain of additions
-/// has CHAIN units. N >= ne / 8 is how many eights are computed: nothing in the loop asks which of them exist, so the compiler
+/// has CHAIN steps. N >= ne / 8 is how many eights are computed: nothing in the loop asks which of them exist, so the compiler
 /// overlaps their products.
 template <class F, int UNITS, int CHAIN, int ITEMS, int N, class Weights, class Row, class Done>
-__device__ __forceinline__ void product(Sums (&f)[kEights], Room<F::scaled>& room, const Weights& weights, const typename F::X& x, int ne, const Row& row, const Done& done) {
+__device__ __forceinline__ void product(Sums (&f)[F::Block::eights], Room<F::scaled, F::Block::pass>& room, const Weights& weights, const typename F::X& x, int ne, const Row& row, const Done& done) {
+    constexpr int kThreads = F::Block::threads, kEights = F::Block::eights;
     constexpr int kCopies = (16 * kStage * N + kThreads - 1) / kThreads, kScales = (8 * kStage * N + kThreads - 1) / kThreads;
     constexpr bool kChains = CHAIN < UNITS;
-    static_assert(UNITS % CHAIN == 0 && kThreads % (8 * kStage) == 0 && kStage % kReady == 0 && (ITEMS == 1 || UNITS >= 2 * kReady));
+    constexpr int kReady = F::reach, kSpan = F::span;
+    static_assert(UNITS % CHAIN == 0 && kThreads % (8 * kStage) == 0 && kStage % kSpan == 0 && kReady % kSpan == 0 && UNITS % kSpan == 0 &&
+                  (ITEMS == 1 || UNITS >= 2 * kReady));
     const int tid = threadIdx.x, lane = tid & 31, g = lane >> 2, t = lane & 3;
     // a thread copies the same place of a stage for entries kThreads / (2 kStage) apart, and one scale of kThreads / kStage apart
     const int xe = tid / (2 * kStage), xj = tid % (2 * kStage), se = tid / kStage, sj = tid % kStage;
@@ -135,7 +155,7 @@ __device__ __forceinline__ void product(Sums (&f)[kEights], Room<F::scaled>& roo
         }
     }
     constexpr int kStages = (UNITS + kStage - 1) / kStage;
-    const auto fetch = [&](int s) {   // the units of stage s, on their way
+    const auto fetch = [&](int s) {   // the steps of stage s, on their way
         auto& to = room.stage[s & 1];
         const int k = s % kStages * kStage;
         if (UNITS % kStage == 0 || k + xj / 2 < UNITS) {
@@ -157,10 +177,10 @@ __device__ __forceinline__ void product(Sums (&f)[kEights], Room<F::scaled>& roo
         asm volatile("cp.async.commit_group;" ::: "memory");
     };
     const uint8_t* w = weights(0);
-    F ahead[kReady];
+    F ahead[kReady / kSpan];
     if (w)
 #pragma unroll
-        for (int i = 0; i < kReady; ++i) ahead[i].load(w + i * F::bytes, lane);
+        for (int i = 0; i < kReady / kSpan; ++i) ahead[i].load(w, i, lane);
     fetch(0);
     int4 bias = {};
     if constexpr (F::scaled) {
@@ -178,20 +198,28 @@ __device__ __forceinline__ void product(Sums (&f)[kEights], Room<F::scaled>& roo
         for (int k0 = 0; k0 < UNITS; k0 += kStage) {
             const int s = item * kStages + k0 / kStage;
             asm volatile("cp.async.wait_group 0;" ::: "memory");
-            __syncthreads();   // the units are there, and nobody reads those before them any more
+            __syncthreads();   // the steps are there, and nobody reads those before them any more
             if (s + 1 < ITEMS * kStages) fetch(s + 1);
             if (!w) continue;
             const auto& at = room.stage[s & 1];
-            const auto units = [&](auto place) {   // the stage's; a chain ends with unit `place` of it, or none does
+            const auto steps = [&](auto place) {   // the stage's; a chain ends with step `place` of it, or none does
                 constexpr int kEnd = decltype(place)::value;
 #pragma unroll
                 for (int j = 0; j < kStage; ++j) {
                     const int k = k0 + j;
                     if (UNITS % kStage != 0 && j == UNITS % kStage && k0 + kStage > UNITS) break;
-                    F& now = ahead[j % kReady];
-                    const typename F::Ready ready = now.ready();
-                    if (k + kReady < UNITS) now.load(w + (size_t) (k + kReady) * F::bytes, lane);
-                    else if (next) now.load(next + j % kReady * F::bytes, lane);
+                    constexpr bool kMoves = kReady > kStage;   // a stage does not go through all of `ahead`: its first is the next one
+                    F& now = ahead[kMoves ? 0 : j % kReady / kSpan];
+                    const typename F::Ready ready = now.ready(j % kSpan);
+                    if (j % kSpan == kSpan - 1) {   // the last of its unit's
+                        if constexpr (kMoves) {
+                            static_assert(ITEMS == 1 && kReady / kSpan == 2);
+                            ahead[0] = ahead[1];
+                        }
+                        F& later = kMoves ? ahead[1] : now;
+                        if (k + kReady < UNITS) later.load(w, (k + kReady) / kSpan, lane);
+                        else if (next) later.load(next, j % kReady / kSpan, lane);
+                    }
                     const uint2* const b = reinterpret_cast<const uint2*>(&at.x[g][(j ^ (g & 3)) << 1]) + t;
                     const float4* const scales = &at.s[j][t];
 #pragma unroll
@@ -207,14 +235,14 @@ __device__ __forceinline__ void product(Sums (&f)[kEights], Room<F::scaled>& roo
                 }
             };
             if constexpr (!kChains) {
-                units(Place<kStage>{});
+                steps(Place<kStage>{});
             } else {
                 const int end = CHAIN - 1 - k0 % CHAIN;
-                if (end >= kStage) units(Place<kStage>{});
-                else if (CHAIN % kStage == 0 || end == 3) units(Place<3>{});
-                else if (end == 0) units(Place<0>{});
-                else if (end == 1) units(Place<1>{});
-                else units(Place<2>{});
+                if (end >= kStage) steps(Place<kStage>{});
+                else if (CHAIN % kStage == 0 || end == 3) steps(Place<3>{});
+                else if (end == 0) steps(Place<0>{});
+                else if (end == 1) steps(Place<1>{});
+                else steps(Place<2>{});
             }
         }
         if constexpr (kChains)
@@ -229,8 +257,8 @@ __device__ __forceinline__ void product(Sums (&f)[kEights], Room<F::scaled>& roo
 }
 /// The product with as few eights as `ne` needs, of the counts that have a loop of their own.
 template <class F, int UNITS, int CHAIN, int ITEMS, class Weights, class Row, class Done>
-__device__ __forceinline__ void product_of(Sums (&f)[kEights], Room<F::scaled>& room, const Weights& w, const typename F::X& x, int ne, const Row& row, const Done& done) {
-    constexpr int P = kChunkPass;
+__device__ __forceinline__ void product_of(Sums (&f)[F::Block::eights], Room<F::scaled, F::Block::pass>& room, const Weights& w, const typename F::X& x, int ne, const Row& row, const Done& done) {
+    constexpr int P = F::Block::pass;
     if (ne <= P / 4) product<F, UNITS, CHAIN, ITEMS, P / 32>(f, room, w, x, ne, row, done);
     else if (ne <= P / 2) product<F, UNITS, CHAIN, ITEMS, P / 16>(f, room, w, x, ne, row, done);
     else if (ne <= P / 4 * 3) product<F, UNITS, CHAIN, ITEMS, P / 32 * 3>(f, room, w, x, ne, row, done);
@@ -238,11 +266,11 @@ __device__ __forceinline__ void product_of(Sums (&f)[kEights], Room<F::scaled>& 
 }
 
 /// put(entry, row of the tile, value) for each of a lane's values.
-template <class Put>
-__device__ __forceinline__ void each(const Sums (&f)[kEights], int ne, const Put& put) {
+template <int EIGHTS, class Put>
+__device__ __forceinline__ void each(const Sums (&f)[EIGHTS], int ne, const Put& put) {
     const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
 #pragma unroll
-    for (int n = 0; n < kEights; ++n)
+    for (int n = 0; n < EIGHTS; ++n)
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
             const int e = 8 * n + 2 * t + i;
@@ -273,50 +301,58 @@ struct ToHeads {
 
 /// The blocks of tiles that run side by side over the same rows, so that both sides of the product stay in L2.
 template <class F>
-constexpr int kStrip = F::scaled ? 8 : 4;
+constexpr int kStrip = F::scaled ? 8 : 2;
 
 template <class F, int UNITS, int CHAIN, class To>
-__global__ void __launch_bounds__(kThreads) dense_kernel(const uint8_t* __restrict__ w, const typename F::X x, int tiles, int T, const To to) {
-    __shared__ Room<F::scaled> room;
+__global__ void __launch_bounds__(F::Block::threads) dense_kernel(const uint8_t* __restrict__ w, const typename F::X x, int tiles, int T, const To to) {
+    constexpr int kWarps = F::Block::warps, kPassRows = F::Block::pass;
+    __shared__ Room<F::scaled, F::Block::pass> room;
     // blocks go over the rows' passes within a strip of tiles
-    const int warp = threadIdx.x >> 5, blocks = (tiles + kWarps - 1) / kWarps, passes = (T + kChunkPass - 1) / kChunkPass;
+    const int warp = threadIdx.x >> 5, blocks = (tiles + kWarps - 1) / kWarps, passes = (T + kPassRows - 1) / kPassRows;
     const int strip = blockIdx.x / (kStrip<F> * passes), in = blockIdx.x - strip * kStrip<F> * passes, wide = min(kStrip<F>, blocks - strip * kStrip<F>);
-    const int first = in / wide * kChunkPass, tile = (strip * kStrip<F> + in % wide) * kWarps + warp, ne = min(T - first, kChunkPass);
-    Sums f[kEights];
-    product_of<F, UNITS, CHAIN, 1>(f, room, [&](int) { return tile < tiles ? w + (size_t) tile * UNITS * F::bytes : nullptr; }, x, ne, [&](int e) { return first + e; },
-                            [&](int) { each(f, ne, [&](int e, int r, float v) { to(first + e, tile * kUnit + r, v); }); });
+    const int first = in / wide * kPassRows, tile = (strip * kStrip<F> + in % wide) * kWarps + warp, ne = min(T - first, kPassRows);
+    Sums f[F::Block::eights];
+    product_of<F, UNITS, CHAIN, 1>(f, room, [&](int) { return tile < tiles ? w + (size_t) tile * (UNITS / F::span) * F::bytes : nullptr; }, x, ne, [&](int e) { return first + e; },
+                            [&](int) { each(f, ne, [&](int e, int r, float v) { to(first + e, tile * kUnit + r, F::scaled ? v : __fmul_rn(v, kSmallScale)); }); });
 }
 
 template <class F, int UNITS, int CHAIN, class To>
 void dense(const uint8_t* w, const typename F::X& x, int rows, int T, const To& to, void* stream, const char* what) {
     if (T < 1 || T > kChunk) throw std::runtime_error(std::string("nemotron_h ") + what + ": rows");
+    using B = typename F::Block;
     const int tiles = rows / kUnit;
-    dense_kernel<F, UNITS, CHAIN><<<(tiles + kWarps - 1) / kWarps * ((T + kChunkPass - 1) / kChunkPass), kThreads, 0, (cudaStream_t) stream>>>(w, x, tiles, T, to);
+    dense_kernel<F, UNITS, CHAIN><<<(tiles + B::warps - 1) / B::warps * ((T + B::pass - 1) / B::pass), B::threads, 0, (cudaStream_t) stream>>>(w, x, tiles, T, to);
     check_launch(what);
 }
 
-// ---- the experts: a block has one item, four tiles of 32 rows of a group's matrix ----
+// ---- the experts: a block has one item, a tile a warp, of a group's matrix ----
 
 struct Group {
     int expert, at, n, item;
 };
-/// The block's group and which of its `items` it has; n is 0 past the last. Blocks go over the groups of an expert within an item, so
-/// that they read its weights at the same time, and some of the reads end in the L2.
+/// The block's group, of up to PASS entries, and which of its `items` it has; n is 0 past the last. Blocks go over the groups of an
+/// expert within an item, so that they read its weights at the same time, and some of the reads end in the L2.
+template <int PASS>
 __device__ __forceinline__ Group group_of(const ExpertPlan& plan, int items) {
     const int any = blockIdx.x / items;
     if (any >= *plan.groups) return {0, 0, 0, 0};
-    const int kin = plan.kin[any], first = kin & 0xffff, many = kin >> 16, in = blockIdx.x - first * items, group = first + in % many;
-    const int at = plan.start[group];
-    return {plan.expert[group], at, plan.start[group + 1] - at, in / many};
+    const int kin = plan.kin[any], first = kin & 0xffff, in = blockIdx.x - first * items, at = plan.start[first], n = plan.start[first + (kin >> 16)] - at;
+    // the expert's entries again, in as few groups as PASS allows: like sizes, in the quarters that product_of has a loop for
+    const int many = (n + PASS - 1) / PASS, step = ((n + many - 1) / many + PASS / 4 - 1) / (PASS / 4) * (PASS / 4), group = in % many, item = in / many;
+    if (item >= items) return {0, 0, 0, 0};
+    return {plan.expert[first], at + group * step, min(step, n - group * step), item};
 }
 
-constexpr int kUpItems = (kHiddenUnits + kWarps - 1) / kWarps, kDownTiles = 3, kDownItems = kEmbdUnits / kWarps / kDownTiles;   // a block has kDownTiles times four tiles of `down`
+using UpBlock = Tiles<8, kChunkPass>;        // a chain a quarter of the columns: twice the sums of `down`
+using DownBlock = Tiles<4, kChunkPass * 3 / 2>;
+constexpr int kUpItems = (kHiddenUnits + UpBlock::warps - 1) / UpBlock::warps, kDownTiles = 3, kDownItems = kEmbdUnits / DownBlock::warps / kDownTiles;   // a warp of `down` has kDownTiles tiles
 
-__global__ void __launch_bounds__(kThreads) up_prompt_kernel(const ExpertWeights W, const ExpertPlan plan, const Act8 x, const Act8 h) {
-    __shared__ Room<true> room;
-    __shared__ int32_t rows[kChunkPass];
+__global__ void __launch_bounds__(UpBlock::threads) up_prompt_kernel(const ExpertWeights W, const ExpertPlan plan, const Act8 x, const Act8 h) {
+    constexpr int kWarps = UpBlock::warps, kEights = UpBlock::eights;
+    __shared__ Room<true, UpBlock::pass> room;
+    __shared__ int32_t rows[UpBlock::pass];
     const int tid = threadIdx.x, lane = tid & 31;
-    const Group G = group_of(plan, kUpItems);
+    const Group G = group_of<UpBlock::pass>(plan, kUpItems);
     const int tile = G.item * kWarps + (tid >> 5);
     if (G.n == 0) return;
     if (tid < G.n) rows[tid] = plan.row[G.at + tid];
@@ -325,8 +361,8 @@ __global__ void __launch_bounds__(kThreads) up_prompt_kernel(const ExpertWeights
     Sums f[kEights];
     const auto of = [&](const uint8_t* w, int e, int bytes) { return [=](int) { return tile < kHiddenUnits ? w + ((size_t) e * kHiddenUnits + tile) * kEmbdUnits * bytes : nullptr; }; };
     const auto leave = [](int) {};
-    if (G.expert < kExperts) product_of<Integers<Units::Q5_0, false>, kEmbdUnits, kEmbdUnits / 4, 1>(f, room, of(W.up, G.expert, Unit<Units::Q5_0>::bytes), x, G.n, row, leave);
-    else product_of<Integers<Units::Q8_0, false>, kEmbdUnits, kEmbdUnits / 4, 1>(f, room, of(W.shared_up, G.expert - kExperts, Unit<Units::Q8_0>::bytes), x, G.n, row, leave);
+    if (G.expert < kExperts) product_of<Integers<Units::Q5_0, false, UpBlock>, kEmbdUnits, kEmbdUnits / 4, 1>(f, room, of(W.up, G.expert, Unit<Units::Q5_0>::bytes), x, G.n, row, leave);
+    else product_of<Integers<Units::Q8_0, false, UpBlock>, kEmbdUnits, kEmbdUnits / 4, 1>(f, room, of(W.shared_up, G.expert - kExperts, Unit<Units::Q8_0>::bytes), x, G.n, row, leave);
     if (tile >= kHiddenUnits) return;
     // an entry's 32 values are in the eight lanes of a column: their squares under one scale
     const int g = lane >> 2, t = lane & 3;
@@ -361,15 +397,16 @@ __global__ void __launch_bounds__(kThreads) up_prompt_kernel(const ExpertWeights
 }
 
 template <Units DOWN>
-__global__ void __launch_bounds__(kThreads) down_prompt_kernel(const ExpertWeights W, const ExpertPlan plan, const Act8 h, uint16_t* __restrict__ out) {
-    __shared__ Room<true> room;
+__global__ void __launch_bounds__(DownBlock::threads) down_prompt_kernel(const ExpertWeights W, const ExpertPlan plan, const Act8 h, uint16_t* __restrict__ out) {
+    constexpr int kWarps = DownBlock::warps, kEights = DownBlock::eights;
+    __shared__ Room<true, DownBlock::pass> room;
     __shared__ struct {
-        uint32_t at[kChunkPass];   // the part of `out` that an entry writes
-        float weight[kChunkPass];
+        uint32_t at[DownBlock::pass];   // the part of `out` that an entry writes
+        float weight[DownBlock::pass];
     } to;
     static_assert(kEmbdUnits % (kWarps * kDownTiles) == 0);
     const int tid = threadIdx.x;
-    const Group G = group_of(plan, kDownItems);
+    const Group G = group_of<DownBlock::pass>(plan, kDownItems);
     const int first = G.item * kDownTiles * kWarps + (tid >> 5);
     if (G.n == 0) return;
     if (tid < G.n) to.at[tid] = plan.row[G.at + tid] * kSlots + plan.slot[G.at + tid], to.weight[tid] = plan.weight[G.at + tid];
@@ -382,23 +419,23 @@ __global__ void __launch_bounds__(kThreads) down_prompt_kernel(const ExpertWeigh
     };
     if (G.expert < kExperts) {
         const uint8_t* const w = W.down + ((size_t) G.expert * kEmbdUnits + first) * kHiddenUnits * Unit<DOWN>::bytes;
-        product_of<Integers<DOWN, true>, kHiddenUnits, kHiddenUnits, kDownTiles>(f, room, [&](int i) { return w + i * kWarps * kHiddenUnits * Unit<DOWN>::bytes; }, h, G.n, row, done);
+        product_of<Integers<DOWN, true, DownBlock>, kHiddenUnits, kHiddenUnits, kDownTiles>(f, room, [&](int i) { return w + i * kWarps * kHiddenUnits * Unit<DOWN>::bytes; }, h, G.n, row, done);
     } else {   // a tile of the shared one has both halves' columns
         const uint8_t* const w = W.shared_down + ((size_t) first * 2 + (G.expert - kExperts)) * kHiddenUnits * Unit<Units::Q8_0>::bytes;
-        product_of<Integers<Units::Q8_0, true>, kHiddenUnits, kHiddenUnits, kDownTiles>(f, room, [&](int i) { return w + 2 * i * kWarps * kHiddenUnits * Unit<Units::Q8_0>::bytes; }, h, G.n, row, done);
+        product_of<Integers<Units::Q8_0, true, DownBlock>, kHiddenUnits, kHiddenUnits, kDownTiles>(f, room, [&](int i) { return w + 2 * i * kWarps * kHiddenUnits * Unit<Units::Q8_0>::bytes; }, h, G.n, row, done);
     }
 }
 
 }  // namespace
 
 void experts_up_prompt(const ExpertWeights& w, const ExpertPlan& plan, int T, const Act8& x, const Act8& hidden, void* stream) {
-    up_prompt_kernel<<<plan_groups(T, kChunkPass) * kUpItems, kThreads, 0, (cudaStream_t) stream>>>(w, plan, x, hidden);
+    up_prompt_kernel<<<plan_groups(T, kChunkPass) * kUpItems, UpBlock::threads, 0, (cudaStream_t) stream>>>(w, plan, x, hidden);
     check_launch("up of a prompt");
 }
 void experts_down_prompt(const ExpertWeights& w, const ExpertPlan& plan, int T, const Act8& hidden, uint16_t* out, void* stream) {
     const int blocks = plan_groups(T, kChunkPass) * kDownItems;
-    if (w.down_type == Units::Q5_1) down_prompt_kernel<Units::Q5_1><<<blocks, kThreads, 0, (cudaStream_t) stream>>>(w, plan, hidden, out);
-    else down_prompt_kernel<Units::Q5_0><<<blocks, kThreads, 0, (cudaStream_t) stream>>>(w, plan, hidden, out);
+    if (w.down_type == Units::Q5_1) down_prompt_kernel<Units::Q5_1><<<blocks, DownBlock::threads, 0, (cudaStream_t) stream>>>(w, plan, hidden, out);
+    else down_prompt_kernel<Units::Q5_0><<<blocks, DownBlock::threads, 0, (cudaStream_t) stream>>>(w, plan, hidden, out);
     check_launch("down of a prompt");
 }
 
@@ -416,10 +453,10 @@ void draft_rows_prompt(const uint8_t* w, int rows, int cols, const Act8& x, int 
     else throw std::runtime_error("nemotron_h draft_rows: columns");
 }
 void ssm_in_prompt(const uint8_t* w, const uint16_t* x, int T, float* rows, void* stream) {
-    dense<Bf16, kEmbd / 16, kEmbd / 32>(w, x, kSsmInRows, T, ToRows{rows, kSsmInRows}, stream, "ssm_in of a prompt");
+    dense<Halves<kEmbd>, kEmbd / 16, kEmbd / 16>(w, x, kSsmInRows, T, ToRows{rows, kSsmInRows}, stream, "ssm_in of a prompt");
 }
 void ssm_out_prompt(const uint8_t* w, const uint16_t* x, int T, uint16_t* own, void* stream) {
-    dense<Bf16, kInnerShare / 16, kInnerShare / 32>(w, x, kEmbd, T, ToOwn{own}, stream, "ssm_out of a prompt");
+    dense<Halves<kInnerShare>, kInnerShare / 16, kInnerShare / 16>(w, x, kEmbd, T, ToOwn{own}, stream, "ssm_out of a prompt");
 }
 
 }  // namespace granite::models::nemotron_h

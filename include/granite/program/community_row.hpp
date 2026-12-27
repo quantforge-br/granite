@@ -40,8 +40,9 @@ inline constexpr const char* kCommunityTestNames[3] = {"conv", "struct", "prose"
 std::string cpu_label(const std::string& raw_name, int physical_cores);
 
 /// The quant label of a pack from its name: the last word, without the publisher's prefixes; "unknown" when empty or when that word has no digit
-/// (a name ending in a plain word carries no quant; the model's adapter names it, see community_quant).
-std::string pack_quant_label(const std::string& pack_name);
+/// (a name ending in a plain word carries no quant; the model's adapter names it, see community_quant). `experts` is what
+/// the pack says of routed experts taken from another file than the rest, which its name does not follow: the label then.
+std::string pack_quant_label(const std::string& pack_name, const std::string& experts = {});
 
 /// The quant label of a GGUF from its file name, `BASENAME-LABEL.gguf` with `basename` its general.basename: LABEL by
 /// pack_quant_label's rules (the file's general.name and general.file_type do not name a mix). "unknown" when the name
