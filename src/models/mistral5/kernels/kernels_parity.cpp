@@ -2146,7 +2146,7 @@ void test_w8(int R, int K) {
     std::printf("w8_mmvq K=%d vs FP64 on the rounded values (relative to peak): %.3g\n", K, worst / peak);
     expect(worst < 1e-6 * peak, "w8_mmvq against the host");
     bool same = true;
-    for (int cols : {1, 5, 8, 9, 16, 17, 160, 191, 193}) {
+    for (int cols : {1, 5, 8, 9, 16, 17, 40, 96, 97, 160, 191, 193}) {
         const int first = C - cols;
         w8_mmvq(d_w, {q.q + (size_t) first * K / 4, q.s + (size_t) first * K / 128}, y, K, R, cols, nullptr);
         cudaDeviceSynchronize();
@@ -2166,12 +2166,12 @@ void test_mx6_relu2() {
         auto x = rnd((size_t) C * K, -3, 3, 76);
         std::fill_n(x.begin() + 3 * K, K, 0.f);
         uint8_t *w = dev(w6), *scratch = zeros<uint8_t>(w6.size());
-        float *d_x = dev(x), *y = zeros<float>((size_t) C * R), *few = zeros<float>((size_t) 16 * R);
+        float *d_x = dev(x), *y = zeros<float>((size_t) C * R), *few = zeros<float>((size_t) C * R);
         const I8Rows q = i8_room(C, K);
         mx6_order(w, K, R, scratch, nullptr);
         i8_rows(d_x, q, C, K, nullptr);
         bool same = true, kept = true;
-        for (int cols : {1, 16, 17, 41, 160, 191, 193, C}) {
+        for (int cols : {1, 16, 17, 41, 64, 65, 128, 160, 191, 193, C}) {
             const I8Rows a = i8_room(C, R), b = i8_room(C, R);
             for (const I8Rows& r : {a, b}) cudaMemset(r.q, 0x5a, (size_t) C * R), cudaMemset(r.s, 0x5a, (size_t) C * R / 32);
             mx6_mmvq(w, q, y, K, R, cols, nullptr);
@@ -2198,7 +2198,7 @@ void bench_mx6() {
         const auto w = mx6_matrix(s.rows, s.k, 23);
         uint8_t *d_w = dev(w), *scratch = zeros<uint8_t>(w.size());
         mx6_order(d_w, s.k, s.rows, scratch, nullptr);
-        for (int cols : {1, 4, 9, 16, 2048}) {
+        for (int cols : {1, 4, 9, 16, 32, 64, 2048}) {
             float *d_x = dev(rnd((size_t) cols * s.k, -3, 3, 24)), *d_y = zeros<float>((size_t) cols * s.rows);
             const I8Rows q = i8_room(cols, s.k);
             i8_rows(d_x, q, cols, s.k, nullptr);
@@ -2221,7 +2221,7 @@ void bench_mx6() {
         uint16_t* d_in = dev(std::vector<uint16_t>((size_t) rows * k, 0x3c12));
         uint8_t* d_w = zeros<uint8_t>(w8_bytes(k, rows));
         w8_order(d_in, d_w, k, rows, nullptr);
-        for (int cols : {1, 9, 16, 2048}) {
+        for (int cols : {1, 9, 16, 32, 96, 2048}) {
             float *d_x = dev(rnd((size_t) cols * k, -3, 3, 27)), *d_y = zeros<float>((size_t) cols * rows);
             const I8Rows q = i8_room(cols, k);
             i8_rows(d_x, q, cols, k, nullptr);

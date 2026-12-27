@@ -419,17 +419,26 @@ void launch_many(const Product& a, const Out& to, cudaStream_t st) {
     else launch_blocks<F, 6>(a, to, st);
 }
 
+// Whether few_kernel takes the columns, 16 a launch: a matrix of few rows gives many_kernel fewer blocks than the card has SMs.
+bool takes_few(const Product& a) {
+    const int launches = (a.cols + 15) / 16;
+    return launches == 1 || (launches <= 8 && launches * a.tiles <= 512);
+}
 template <class F>
 void products(const Product& a, const Rows& to, cudaStream_t st) {
-    const auto few = [&]<int CT>() {
-        const unsigned grid = (unsigned) std::min(a.tiles, kFewBlocks);
-        if (a.blocks % 12 == 0) few_kernel<F, CT, 12><<<grid, 384, 0, st>>>(a, to);
-        else if (CT > 1 || a.blocks % 8 == 0) few_kernel<F, CT, 8><<<grid, 256, 0, st>>>(a, to);
-        else if constexpr (CT == 1) few_kernel<F, CT, 6><<<grid, 192, 0, st>>>(a, to);
-    };
-    if (a.cols <= 8) few.template operator()<1>();
-    else if (a.cols <= 16) few.template operator()<2>();
-    else launch_many<F>(a, to, st);
+    if (!takes_few(a)) return launch_many<F>(a, to, st);
+    for (int c = 0; c < a.cols; c += 16) {
+        const Product p{a.w, a.x.from(c, a.blocks * 128), a.blocks, a.tiles, std::min(a.cols - c, 16)};
+        const Rows out{to.y.from(c * to.ld), to.ld};
+        const auto few = [&]<int CT>() {
+            const unsigned grid = (unsigned) std::min(a.tiles, kFewBlocks);
+            if (a.blocks % 12 == 0) few_kernel<F, CT, 12><<<grid, 384, 0, st>>>(p, out);
+            else if (CT > 1 || a.blocks % 8 == 0) few_kernel<F, CT, 8><<<grid, 256, 0, st>>>(p, out);
+            else if constexpr (CT == 1) few_kernel<F, CT, 6><<<grid, 192, 0, st>>>(p, out);
+        };
+        if (p.cols <= 8) few.template operator()<1>();
+        else few.template operator()<2>();
+    }
 }
 
 /// A row's groups of 128 values, a warp each: x rounded to int8 under the group's largest magnitude.
@@ -500,13 +509,13 @@ void w8_mmvq(const void* w, const I8Rows& x, RowsOut y, int k, int n, int cols, 
 }
 
 void mx6_relu2(const void* w, const I8Rows& x, const I8Rows& y, int k, int n, int cols, float cap, float* scratch, void* stream) {
-    if (n % 128) throw std::invalid_argument("mx6_relu2 geometry");
-    if (cols <= 16) {
-        mx6_mmvq(w, x, scratch, k, n, cols, stream);
+    if (k <= 0 || k % 128 || n <= 0 || n % 128 || cols <= 0) throw std::invalid_argument("mx6_relu2 geometry");
+    const Product a{static_cast<const uint8_t*>(w), x, k / 128, n / 16, cols};
+    if (takes_few(a)) {
+        products<Six>(a, {scratch, n}, (cudaStream_t) stream);
         return relu2(scratch, nullptr, nullptr, y, (int64_t) n * cols, cap, stream);
     }
-    if (k <= 0 || k % 128 || n <= 0) throw std::invalid_argument("mx6_relu2 geometry");
-    launch_many<Six>(Product{static_cast<const uint8_t*>(w), x, k / 128, n / 16, cols}, Hidden{y, SquaredRelu(cap)}, (cudaStream_t) stream);
+    launch_many<Six>(a, Hidden{y, SquaredRelu(cap)}, (cudaStream_t) stream);
     check("mx6_relu2");
 }
 
