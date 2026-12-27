@@ -175,7 +175,7 @@ inline size_t tile_size(int ty) {
         case IQ2_XXS: return 16 * 66;
         case IQ2_XS: return 16 * 74;
         case IQ3_XXS: return 16 * 98;
-        case IQ1_S: return 16 * 48;
+        case IQ1_S: return 16 * 50;
         case IQ3_S: return 16 * 110;
         case IQ2_S: return 16 * 82;
         case IQ4_XS: return 16 * 136;

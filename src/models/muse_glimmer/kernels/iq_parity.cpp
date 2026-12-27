@@ -179,6 +179,7 @@ void product(const std::vector<int>& types, int64_t rows, int64_t K, int64_t T, 
     std::vector<std::vector<uint8_t>> host;
     std::vector<Iq> parts;
     for (const int ty : types) {
+        if (tile_size(ty) != iq_bytes(ty, 16, kWGroup)) throw std::runtime_error("the test and the kernels have tiles of two sizes for type " + std::to_string(ty));
         host.push_back(weights(ty, rows, K, rng));
         parts.push_back({put(host.back()), ty, rows, K});
     }
