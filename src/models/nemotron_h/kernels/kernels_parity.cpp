@@ -586,7 +586,6 @@ double product_error(int rows, int cols, int T, const W& w, const X& x, const Y&
 
 void products() {
     constexpr int T = 11, N = 75;   // more than a pass of a window's, and of a prompt's
-    char line[160];
     const auto report = [](const char* what, double err, double most) {
         char line[160];
         std::snprintf(line, sizeof line, "%s: %.1e of the products' sizes", what, err);
