@@ -118,7 +118,7 @@ class HyParser:
                 self.buf, self.state, self.calls_seen = s[len(t.calls_end):], "content", True
                 return True
             if s.startswith(t.call):
-                self.buf, self.sub = s[len(t.call):], "name"
+                self.buf, self.sub, self.calls_seen = s[len(t.call):], "name", True
                 return True
             if s and not (t.calls_end.startswith(s) or t.call.startswith(s)):
                 self.buf, self.state, self.calls_seen = t.calls + self.buf, "content", True     # not a call block: text

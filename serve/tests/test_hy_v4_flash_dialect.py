@@ -284,6 +284,11 @@ class Parse(unittest.TestCase):
         self.assertEqual(done, [])
         self.assertEqual(json.loads(streamed[0]), {"city": "Par"})
 
+    def test_a_second_call_cut_in_its_marker_leaves_no_text(self):
+        for cut in (T.call[:6], T.call + "get_we"):
+            _, c, done, _ = parse(T.calls + call("ping") + cut, False)
+            self.assertEqual((c, [x.name for x in done]), ("", ["ping"]))
+
     def test_a_held_start_that_never_completes_is_text(self):
         self.assertEqual(parse("answer <tool_c", False)[1], "answer <tool_c")
 
