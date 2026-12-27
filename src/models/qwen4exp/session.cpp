@@ -1329,8 +1329,9 @@ private:
             sp.greedy = true;
             sp.temperature = 0.f;
         }
-        sp.counter += (uint64_t) first;
         sp.logit_bias = bias_on_ ? k.b.bias : nullptr;
+        sampling_ = sp;   // of row 0: resample_row adds its row
+        sp.counter += (uint64_t) first;
         history_len_ = r.history != nullptr ? r.history_len : 0;
         if (history_len_ > 0) {
             const size_t want = (size_t) kMaxRows * history_len_;
@@ -1351,7 +1352,6 @@ private:
                 return nullptr;
             }
         }
-        sampling_ = sp;
         bk::sample_tokens(k.b.logits + (size_t) first * g_.n_vocab, n, g_.n_vocab,
                           history_len_ > 0 ? d_hist_ + (size_t) first * history_len_ : nullptr, history_len_, sp, k.b.pick, k.s);
         if (cudaMemcpyAsync(pick_h_, k.b.pick, (size_t) n * 4, cudaMemcpyDeviceToHost, k.s) != cudaSuccess) {
