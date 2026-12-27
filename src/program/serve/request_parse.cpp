@@ -147,12 +147,18 @@ Flow Request::parse() {
             } else {
                 ids.assign(it->second.ids.begin(), it->second.ids.end());
                 std::vector<int64_t> more;
-                ids_ok = *after != '+' || cli::parse_i64_list(after + 1, more, pe);
+                if (*after == '+') ids_ok = cli::parse_i64_list(after + 1, more, pe);
+                else if (*after == '\0' || *after == ' ') ids_ok = true;
+                else pe = "after a held prompt: +<id,id,...>";
                 ids.insert(ids.end(), more.begin(), more.end());
             }
         } else {
             ids_ok = cli::parse_i64_list(endp, ids, pe);
         }
+    }
+    if (ids_ok && ids.empty()) {
+        ids_ok = false;
+        pe = "the prompt is empty";
     }
     if (max_new < 1 || endp == nullptr || (geni && emb_path.empty()) || !ids_ok) {
         std::printf("ERR bad request: %s\n", pe.empty() ? "max_new" : pe.c_str());

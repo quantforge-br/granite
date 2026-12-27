@@ -4,6 +4,8 @@
 #include "granite_git.h"
 #include "granite/platform/cpu.hpp"
 
+#include <charconv>
+
 namespace granite::program::serve {
 
 // ---- what the watchdog prints before it stops a stalled engine
@@ -201,7 +203,10 @@ int Runtime::init_protocol() {
                 if (i < lead) head += " " + tk[i];
                 else if (tk[i].rfind("plain=", 0) == 0) plain_text = tk[i].substr(6);
                 else if (tk[i].find('=') != std::string::npos) head += " " + tk[i];
-                else if (nbytes < 0) nbytes = std::atoll(tk[i].c_str());
+                else if (nbytes < 0) {
+                    const auto read = std::from_chars(tk[i].data(), tk[i].data() + tk[i].size(), nbytes);
+                    if (read.ec != std::errc{} || read.ptr != tk[i].data() + tk[i].size()) { nbytes = -1; break; }
+                }
             }
             if (tk.size() < lead || nbytes < 0 || nbytes > (1LL << 31)) {
                 line_out = "ERR_GENT bad header: GENT <max_new> [k=v ...] <nbytes> [plain=a:b,...]";
@@ -242,7 +247,7 @@ int Runtime::init_protocol() {
         while (getline_fd(l)) {
             if (!l.empty() && l.back() == '\r') l.pop_back();
             if (l == "STOP") { stop_req.store(true); continue; }
-            if (l.rfind("PROMPTI", 0) == 0) {
+            if (l.rfind("PROMPTI ", 0) == 0) {
                 take_prompt_ids(l);
                 continue;
             }
