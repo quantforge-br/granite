@@ -128,10 +128,10 @@ which meet in the card's memory for the row's norm and its largest value. A wind
 card that this card's part has crossed, reads its own arrays while it waits for the other's, and adds that part
 itself.
 
-A window's layers on the INT4 pack are graphs, captured on each card the first time the window's number of rows is
+A window's layers are graphs, captured on each card the first time the window's number of rows is
 seen, once for a path and once for a tree, and cut at the layers the drafter reads. The kernels read the window's
-position from the card's memory, so a graph serves every window of its size. With `--profile`, and on a pack from a
-GGUF, the same kernels are launched one by one.
+position from the card's memory, so a graph serves every window of its size. With `--profile` the same kernels are
+launched one by one.
 
 `--gpu A,B` names the cards. The first makes the draws and holds the drafter, so name the card that drives no
 display first. One card is refused.
@@ -207,7 +207,7 @@ decode rows in their last bits, so the text after such a cut can vary at tempera
 
 Granite can apply the residual edit published with
 [`OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored`](https://huggingface.co/OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored)
-without changing the INT4 pack. The edit is loaded at runtime and projected out of the attention and MLP updates
+without changing the pack, either of the two. The edit is loaded at runtime and projected out of the attention and MLP updates
 before the post-residual norm. Its two rank-1 bases per layer remain separate from the quantized weights and are
 copied to both cards.
 
@@ -262,13 +262,13 @@ The same tests beside the INT4 pack, the mean of two runs or more:
 | prompt of 2.0k tokens | 2,801 | 4,710 |
 | prompt of 7.4k tokens | 3,158 | 5,177 |
 | prompt of 29k tokens | 3,158 | 5,050 |
-| conversation | 224 | 259 |
-| structured output | 832 | 1,000 |
-| prose | 154 | 178 |
+| conversation | 233 | 259 |
+| structured output | 860 | 1,000 |
+| prose | 161 | 178 |
 
 A block of these types takes more work to decode than 4-bit codes, and a prompt has no memory traffic to hide it
 behind: both cards run at their power limit. At `--max-context 1048576` the caches and buffers take 6,517 and
-6,231 MiB beside the 11,644 and 10,851 of weights, and 4.7 GiB of the fuller card stay free.
+6,231 MiB beside the 11,644 and 10,851 of weights, and 4.7 GiB of the fuller card stay free before the windows' graphs.
 
 `--kv basinkv` moves 3,744 MiB of int8 cells to pinned RAM, which leaves 4,565 and 4,567 MiB beside the weights and
 6.6 GiB free. A prompt of 100,000 tokens reads at 2,758 tok/s against 2,790, and a greedy reply of 586 tokens after it is
