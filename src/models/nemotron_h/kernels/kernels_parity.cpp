@@ -1,9 +1,10 @@
 // src/models/nemotron_h/kernels/kernels_parity.cpp - GPU parity of Nemotron Cascade 3's kernels (granite/models/nemotron_h/
 // kernels.hpp) against FP64 host references, the row-independence they promise (a row's bits the same alone, anywhere in a
 // window and in a prompt), and a microbench line for each kernel a window or a prompt spends its time in.
-//   kernels_parity [--no-bench] [SECTION...]     sections: experts ssm products attention residual draft
+//   kernels_parity [--no-bench] [SECTION...]     sections: experts router ssm products attention residual draft
 #include "granite/models/nemotron_h/kernels.hpp"
 #include "granite/kernels/f16_bits.hpp"
+#include "granite/kernels/router.hpp"
 #include "granite/kernels/sampler.hpp"
 
 #include <cuda_runtime.h>
@@ -1068,6 +1069,30 @@ void draft_reads() {
     }
 }
 
+// A prompt's logits against the window's router.
+void router_rows() {
+    const granite::kernels::RouterArgs by{kExperts, kEmbd, kUsed, kExpertScale, granite::kernels::RouterGate::Sigmoid};
+    const float *const x = dev(uniform((size_t) kChunk * kEmbd, -4, 4, 61)), *const gate = dev(uniform((size_t) kExperts * kEmbd, -0.1f, 0.1f, 62)),
+                *const bias = dev(uniform(kExperts, -0.1f, 0.1f, 63));
+    float *const logits = alloc<float>((size_t) kChunk * kExperts), *const weights = alloc<float>((size_t) kChunk * kUsed);
+    int32_t* const ids = alloc<int32_t>((size_t) kChunk * kUsed);
+    granite::kernels::router(x, gate, bias, kChunk, by, logits, ids, weights, nullptr);
+    const std::vector<float> want = host(logits, (size_t) kChunk * kExperts);
+    float* const parts = alloc<float>((size_t) kRouterParts * kChunk * kExperts);
+    for (const int T : {1, 17, 170, 1001, kChunk}) {
+        must(cudaMemset(logits, 0xFF, (size_t) kChunk * kExperts * 4));
+        router_logits_prompt(x, gate, T, parts, logits, nullptr);
+        const std::vector<float> got = host(logits, (size_t) kChunk * kExperts);
+        uint32_t past = 0xFFFFFFFFu;
+        if (T < kChunk) std::memcpy(&past, &got[(size_t) T * kExperts], 4);
+        expect(same(got.data(), want.data(), (size_t) T * kExperts) && past == 0xFFFFFFFFu, "router: the logits of " + std::to_string(T) + " rows of a prompt, a window's bits");
+    }
+    if (g_bench) {
+        std::printf("bench router, %d rows: %.1f us, a window's kernel %.1f us\n", kChunk, time_us([&] { router_logits_prompt(x, gate, kChunk, parts, logits, nullptr); }),
+                    time_us([&] { granite::kernels::router(x, gate, bias, kChunk, by, logits, ids, weights, nullptr); }));
+    }
+}
+
 void draft_picks() {
     constexpr int kSide = kVocab / 2;
     // each half of the vocabulary's lists by the sampler, then a row's likeliest: ties go to the lower id
@@ -1112,6 +1137,7 @@ int main(int argc, char** argv) {
     };
     section("experts", [] { experts(Units::Q5_1); });
     section("experts", [] { experts(Units::Q5_0); });
+    section("router", router_rows);
     section("ssm", ssm);
     section("products", products);
     if (g_bench) section("products", prompt_bench);

@@ -125,6 +125,10 @@ struct ExpertWeights {
 void experts_up(const ExpertWeights& w, const ExpertPlan& plan, int T, const Act8& x, const Act8& hidden, void* stream);
 /// out[row][slot][kEmbd] = weight * (down hidden[entry]) of every entry, FP16.
 void experts_down(const ExpertWeights& w, const ExpertPlan& plan, int T, const Act8& hidden, uint16_t* out, void* stream);
+/// A prompt's router logits [T][kExperts] = gate x, fp32, T <= kChunk: the bits of granite::kernels::router's, for its router_select.
+/// `parts`: scratch, [kRouterParts][T][kExperts].
+constexpr int kRouterParts = 8;
+void router_logits_prompt(const float* x, const float* gate, int T, float* parts, float* logits, void* stream);
 /// The card's part of a prompt's MoE layer: own [T][kEmbd] is the sum of the slots, FP16, as `residual` makes a window's.
 void slots_sum(const uint16_t* slots, int T, uint16_t* own, void* stream);
 

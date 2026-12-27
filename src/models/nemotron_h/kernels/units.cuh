@@ -221,5 +221,18 @@ __device__ __forceinline__ void put8(const float (&x)[4], const Act8& out, size_
     if ((threadIdx.x & 7) == 0) out.s[at / kUnit] = s.s;
 }
 
+/// Sums of 2 M values over a warp, all at once: a lane keeps half of them at each step and hands the other half over, and is left
+/// with y[0], that of its own number. A recursion, since the compiler gives a loop's y memory instead of registers.
+template <int M, int N>
+__device__ __forceinline__ void cross(float (&y)[N], int lane) {
+    const bool high = (lane & M) != 0;
+#pragma unroll
+    for (int i = 0; i < M; ++i) {
+        const float give = high ? y[i] : y[M + i], hold = high ? y[M + i] : y[i];
+        y[i] = __fadd_rn(hold, __shfl_xor_sync(0xffffffffu, give, M));
+    }
+    if constexpr (M > 1) cross<M / 2>(y, lane);
+}
+
 }  // namespace
 }  // namespace granite::models::nemotron_h

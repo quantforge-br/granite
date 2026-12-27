@@ -24,7 +24,7 @@ exception: the order in which it adds a prompt's positions depends on how many r
 
 `nemotron_h_kernels_parity` compares each kernel with an FP64 reference on the host, within the error its own rounding allows, and
 checks bitwise that a row alone, in a window and in a prompt is the same: the products of the three unit formats and BF16, the
-residual's updates and reads, the experts' plan and passes, the scan with rows left over from a window, the attention at the edges
+residual's updates and reads, the router's scores, the experts' plan and passes, the scan with rows left over from a window, the attention at the edges
 of its tiles, and the drafter's kernels.
 
 ## Against BF16

@@ -90,7 +90,7 @@ struct Lane {
     uint16_t* mixed;
     float *query, *scratch;      ///< an attention's
     Act8 heads;
-    float *scores, *weights;     ///< the experts'
+    float *parts, *scores, *weights;   ///< the experts'
     int32_t* ids;
     ExpertPlan plan;
     Act8 hidden;
@@ -137,6 +137,7 @@ struct Lane {
         });
         inside([&] {
             const size_t entries = plan_entries(kChunk);
+            parts = work.take<float>((size_t) kRouterParts * kChunk * kExperts);
             scores = work.take<float>((size_t) kChunk * kExperts);
             weights = work.take<float>((size_t) kChunk * kUsed);
             ids = work.take<int32_t>((size_t) kChunk * kUsed);
@@ -348,7 +349,12 @@ class Session final : public model::ModelSession {
     }
     void experts(Lane& l, int w, int n, const BlockWeights& b, bool window) {
         const bk::RouterArgs by{kExperts, kEmbd, kUsed, kExpertScale, bk::RouterGate::Sigmoid};
-        bk::router(l.x, b.router, b.router_bias, n, by, l.scores, l.ids, l.weights, l.st);
+        if (window) {
+            bk::router(l.x, b.router, b.router_bias, n, by, l.scores, l.ids, l.weights, l.st);
+        } else {
+            router_logits_prompt(l.x, b.router, n, l.parts, l.scores, l.st);
+            bk::router_select(l.scores, b.router_bias, n, by, l.ids, l.weights, l.st);
+        }
         mark(l, kRouter);
         expert_plan(l.ids, l.weights, n, l.plan, l.st);
         mark(l, kPlan);
