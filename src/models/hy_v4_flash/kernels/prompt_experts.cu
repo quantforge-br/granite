@@ -64,11 +64,6 @@ __global__ void __launch_bounds__(kPromptThreads) open_kernel(const ExpertWeight
 
 // ---- the choice ----
 
-/// Order of floats as unsigned integers.
-__device__ __forceinline__ uint32_t order_key(float x) {
-    const uint32_t b = __float_as_uint(x);
-    return b & 0x80000000u ? ~b : b | 0x80000000u;
-}
 constexpr int kEach = kExperts / 32;
 
 // A warp a row: its kUsed best, their weights, and one more entry for each of them.
@@ -82,7 +77,7 @@ __global__ void __launch_bounds__(256) choose_kernel(const float* __restrict__ s
         for (int i = 0; i < kEach; ++i) {   // a lane has consecutive experts: the lowest lane of a tie has the lowest number
             const int e = lane * kEach + i;
             p[i] = sigmoid(scores[(size_t) t * kExperts + e]);
-            key[i] = order_key(__fadd_rn(p[i], __ldg(bias + e)));
+            key[i] = order(__fadd_rn(p[i], __ldg(bias + e)));
         }
         uint32_t picked = 0;
 #pragma unroll 1

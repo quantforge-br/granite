@@ -1,8 +1,11 @@
 // src/models/hy_v4_flash/kernels/prompts_parity.cpp - GPU parity of the kernels of a prompt's rows (granite/models/hy_v4_flash/kernels.hpp):
 // against FP64 host references that round where the kernels round, or against the window kernels where both have the same bits; a row's
 // bits the same alone and among others; and a microbench line for each kernel at a full run.
-//   prompts_parity [--no-bench] [--small] [SECTION...]     sections: open out window dense streams engram experts
+//   prompts_parity [--no-bench] [--small] [SECTION...]     sections: open out window sparse dense streams engram experts
 #include "parity.hpp"
+
+#include <map>
+#include <numeric>
 
 namespace {
 
@@ -304,6 +307,243 @@ void window_section() {
         bench("window latents T=2048", 0, [&] { prompt_latents(l, false, on_kv, at, kChunk, rows, nullptr); }, 40);
         bench("window ring T=2048", 0, [&] { prompt_window_open(ring, at, rows, nullptr), prompt_window_close(rows, at, kChunk, ring, nullptr); }, 40);
         bench("window T=2048", (double) vb.bytes.size(), [&] { prompt_window(w, heads, q.on, rows, on_open, at, kChunk, to, nullptr); }, 40);
+    }
+    release();
+}
+
+double pool_code(const std::vector<PoolTile>& t, int n, int c) {
+    const PoolTile& at = t[(size_t) n / kTileRows];
+    return (double) at.keys[c / 32][4 * (n % 8) + c % 32 / 8][c % 8 / 4 * 8 + n % 16 / 8 * 4 + c % 4] * at.scale[c / 64][n % 16];
+}
+
+void sparse_section() {
+    Rng rng(17);
+    const int heads = g_small ? 8 : kHeadsSparse / kCards, cols = heads * kHeadDim, kPositions = g_small ? 4096 : 40960;
+    Units vb(heads * kHeadDim, kLatent, 0.05, rng), query(kIndexHeads * kIndexDim, kQueryRank, 0.03, rng), pool_value(kIndexDim, kIndexDim, 0.08, rng), pool_gate(kIndexDim, kIndexDim, 0.08, rng);
+    const std::vector<float> kv_norm = floats(kLatent, 1, 0.2, rng), sinks = floats(heads, 1, 1, rng), key_norm = floats(kIndexDim, 1, 0.2, rng), pool_norm = floats(kIndexDim, 1, 0.2, rng),
+                             proj = floats((size_t) kIndexHeads * kEmbd, 0.01, 0.03, rng), place = floats((size_t) kPool * kIndexDim, 0, 0.5, rng);
+    LatentWeights l;
+    l.kv_norm = dev(kv_norm);
+    HeadWeights w;
+    w.v_b = vb.on, w.sinks = dev(sinks);
+    IndexWeights x;
+    x.query = query.on, x.value = pool_value.on, x.gate = pool_gate.on, x.key_norm = dev(key_norm), x.norm = dev(pool_norm), x.weight = dev(proj), x.place = dev(place);
+    // rows of any codes before the run
+    std::vector<int8_t> latent((size_t) kPositions * kLatent);
+    std::vector<uint16_t> scale((size_t) kPositions * kKeyGroups), rope((size_t) kPositions * kRope);
+    std::vector<PoolTile> pools((size_t) kPositions / (kPool * kTileRows));
+    std::uniform_real_distribution<float> size(0.01f, 0.03f);
+    std::normal_distribution<double> d(0, 1);
+    for (int8_t& v : latent) v = (int8_t) ((int) (rng() % 255) - 127);
+    for (uint16_t& v : scale) v = f16_from_f32(size(rng));
+    for (uint16_t& v : rope) v = bf16_bits(d(rng));
+    for (PoolTile& t : pools) {
+        for (auto& a : t.keys) for (auto& b : a) for (int8_t& v : b) v = (int8_t) ((int) (rng() % 255) - 127);
+        for (auto& a : t.scale) for (float& v : a) v = size(rng);
+    }
+    const auto on_card = [&](const std::vector<float>& tail) {
+        SparseCache c;
+        c.latent = dev(latent), c.scale = dev(scale), c.rope = dev(rope), c.pools = dev(pools), c.tail = dev(tail);
+        return c;
+    };
+    const auto work = [&](int T) {
+        PromptSparse k;
+        k.key = alloc<uint16_t>((size_t) T * kIndexDim), k.own = alloc<float>((size_t) T * 2 * kIndexDim);
+        k.k.index = alloc<int8_t>((size_t) T * kIndexHeads * kIndexDim), k.k.index_scale = alloc<float>((size_t) T * kIndexHeads * kIndexDim / 32), k.k.index_weight = alloc<float>((size_t) T * kIndexHeads);
+        k.k.pools = kPositions / kPool, k.k.scores = alloc<float>((size_t) kScoreRows * k.k.pools), k.k.picked = alloc<int32_t>((size_t) T * (kPools + 1));
+        k.read = alloc<uint32_t>((size_t) prompt_eights(T) * kMostTogether), k.many = alloc<int32_t>(prompt_eights(T)), k.means = alloc<uint16_t>((size_t) T * heads * kLatent);
+        return k;
+    };
+    struct Case { int pos; std::vector<int> runs; };
+    const std::vector<Case> cases = g_small ? std::vector<Case>{{0, {16, 3}}, {2043, {5, 24, 42}}, {3501, {3, 200}}} : std::vector<Case>{{0, {1024, 1016, 8}}, {2043, {5, 24, 271}}, {30001, {7, 960, 1080}}};
+    for (const Case& now : cases) {
+        const int pos = now.pos, T = std::accumulate(now.runs.begin(), now.runs.end(), 0);
+        const std::string name = "sparse at " + std::to_string(pos) + ", T=" + std::to_string(T);
+        const size_t kept = g_memory.size();
+        const Rows inner(T, kQueryRank, rng), rows(T, kEmbd, rng);
+        const std::vector<float> kv = floats((size_t) T * kKeyRow, 0, 2, rng), key = floats((size_t) T * kIndexDim, 0, 2, rng), tail = floats((size_t) kTail * 2 * kIndexDim, 0, 1, rng);
+        const AnyQueries q(T, heads, 2e-4f, rng);
+        std::vector<uint16_t> open((size_t) T * cols);
+        for (uint16_t& g : open) g = f16_from_f32((float) (rng() % 1000) / 999);
+        const float *on_kv = dev(kv), *on_key = dev(key);
+        const uint16_t* on_open = dev(open);
+        const Act8 out = blank(T, cols), out1 = blank(T, cols);
+        const SparseCache c = on_card(tail), c1 = on_card(tail);
+        const PromptSparse k = work(T), k1 = work(T);
+        const auto run = [&](int first, int n, const SparseCache& c, const PromptSparse& k, const Act8& out) {
+            const Place* at = dev(std::vector<Place>{{pos + first, 1}});
+            prompt_latents(l, true, on_kv + (size_t) first * kKeyRow, at, n, {c.latent, c.scale, c.rope}, nullptr);
+            prompt_index(x, inner.on_b + (size_t) first * kQueryRank, rows.on_b + (size_t) first * kEmbd, on_key + (size_t) first * kIndexDim, at, n, c, k, nullptr);
+            prompt_choose(at, n, c, k, nullptr);
+            prompt_sparse(w, heads, q.from(first), c, at, n, k, nullptr);
+            prompt_values(w, heads, on_open + (size_t) first * cols, n, k, {out.q + (size_t) first * cols, out.s + (size_t) first * cols / kUnit, out.sum + (size_t) first * cols / kUnit}, nullptr);
+        };
+        run(0, T, c, k, out);
+        const Fetched y(out, T, cols);
+        for (int at = 0, i = 0; i < (int) now.runs.size(); at += now.runs[i++]) run(at, now.runs[i], c1, k1, out1);
+        const Fetched y1(out1, T, cols);
+        const auto latents = host(c.latent, latent.size());
+        const auto keys = host(c.pools, pools.size());
+        const auto tails = host(c.tail, tail.size());
+        expect(y.q == y1.q && y.s == y1.s && host(out.sum, (size_t) T * cols / kUnit) == host(out1.sum, (size_t) T * cols / kUnit), name + ": runs that end at a multiple of eight have the same bits");
+        expect(latents == host(c1.latent, latent.size()) && host(c.scale, scale.size()) == host(c1.scale, scale.size()) && host(c.rope, rope.size()) == host(c1.rope, rope.size()) && tails == host(c1.tail, tail.size()) &&
+                   std::memcmp(keys.data(), host(c1.pools, pools.size()).data(), keys.size() * sizeof(PoolTile)) == 0,
+               name + ": and leave the same cache");
+        expect(same(latents, 0, latent, 0, (size_t) pos * kLatent) && same(latents, (size_t) (pos + T) * kLatent, latent, (size_t) (pos + T) * kLatent, latent.size() - (size_t) (pos + T) * kLatent),
+               name + ": the cache's other rows stay");
+        check_latents(name, RowsOnHost({c.latent, c.scale, c.rope}, (size_t) pos, (size_t) T), kv, kv_norm, pos, kThetaSparse);
+        // the rows' values and gates, the cache's last ones, the pools that they complete
+        const auto own = host(k.own, (size_t) T * 2 * kIndexDim);
+        const auto normed = host(k.key, (size_t) T * kIndexDim);
+        std::vector<Values> want((size_t) T, Values(2 * kIndexDim));
+        double worst = 0, off = 0;
+        for (int t = 0; t < T; ++t) {
+            if (t >= 64 && t < T - kTail && t % 41) continue;
+            Values v(key.begin() + (size_t) t * kIndexDim, key.begin() + (size_t) (t + 1) * kIndexDim);
+            norm_row(v.data(), kIndexDim, key_norm.data());
+            for (int j = 0; j < kIndexDim; ++j) {
+                const double have = bf16_value(normed[(size_t) t * kIndexDim + j]);
+                off = larger(off, std::fabs(have - v[j]) - std::fabs(v[j]) * 0x1p-8), v[j] = have;
+            }
+            for (int r = 0; r < kIndexDim; ++r) {
+                want[t][kIndexDim + r] = place[(size_t) ((pos + t) % kPool) * kIndexDim + r];
+                for (int j = 0; j < kIndexDim; ++j) want[t][r] += pool_value(r, j) * v[j], want[t][kIndexDim + r] += pool_gate(r, j) * v[j];
+            }
+            for (int r = 0; r < 2 * kIndexDim; ++r) worst = larger(worst, std::fabs(own[((size_t) t * 2) * kIndexDim + r] - want[t][r]));
+        }
+        within(off, 1e-6, name + ": the rows' keys, but for their rounding"), within(worst, 1e-5, name + ": the rows' values and gates");
+        bool last = true;
+        for (int p = std::max(0, pos + T - kTail); p < pos + T; ++p)
+            last = last && (p < pos ? same(tails, (size_t) (p % kTail) * 2 * kIndexDim, tail, (size_t) (p % kTail) * 2 * kIndexDim, 2 * kIndexDim) : same(tails, (size_t) (p % kTail) * 2 * kIndexDim, own, (size_t) (p - pos) * 2 * kIndexDim, 2 * kIndexDim));
+        expect(last, name + ": the cache has the last ones");
+        double ek = 0;
+        bool others = true;
+        for (int n = 0; n < kPositions / kPool; ++n) {
+            if (n < pos / kPool || n >= (pos + T) / kPool) {
+                for (int j = 0; j < kIndexDim; ++j) others = others && pool_code(keys, n, j) == pool_code(pools, n, j);
+                continue;
+            }
+            Values v((size_t) kIndexDim);
+            for (int r = 0; r < kIndexDim; ++r) {
+                double all = 0;
+                for (int j = 0; j < kPool; ++j) {
+                    const int p = n * kPool + j;
+                    const auto of = [&](int half) { return (double) (p >= pos ? own[(size_t) (p - pos) * 2 * kIndexDim + half * kIndexDim + r] : tail[(size_t) (p % kTail) * 2 * kIndexDim + half * kIndexDim + r]); };
+                    all += std::exp(of(1)), v[r] += std::exp(of(1)) * of(0);
+                }
+                v[r] /= all;
+            }
+            norm_row(v.data(), kIndexDim, pool_norm.data());
+            for (int i = 0; i < 32; ++i) turn(v[64 + 2 * i], v[65 + 2 * i], n * kPool, i, kThetaSparse);
+            for (int j = 0; j < kIndexDim; ++j) ek = larger(ek, std::fabs(pool_code(keys, n, j) - v[j]) / keys[(size_t) n / 16].scale[j / 64][n % 16]);
+        }
+        within(ek, 0.501, name + ": the new pools' keys, in steps"), expect(others, name + ": the other pools stay");
+        // the indexer's queries and weights, the choice
+        const auto iq = host(k.k.index, (size_t) T * kIndexHeads * kIndexDim);
+        const auto is = host(k.k.index_scale, (size_t) T * kIndexHeads * kIndexDim / 32), iw = host(k.k.index_weight, (size_t) T * kIndexHeads), scores = host(k.k.scores, (size_t) kScoreRows * k.k.pools);
+        const auto picked = host(k.k.picked, (size_t) T * (kPools + 1));
+        double eq = 0, ew = 0, es = 0;
+        bool picks = true, chosen = false;
+        for (int t = 0; t < T; ++t) {
+            const int before = (pos + t) / kPool, batch = (T - 1) / kScoreRows * kScoreRows;   // the scores of the last ones are there
+            if (t % 31 == 0 || t == T - 1)
+                for (int h = 0; h < kIndexHeads; h += t % 5 ? 7 : 1) {
+                    Values v((size_t) kIndexDim);
+                    for (int r = 0; r < kIndexDim; ++r)
+                        for (int j = 0; j < kQueryRank; ++j) v[r] += query(h * kIndexDim + r, j) * inner.wide(t, j);
+                    for (int i = 0; i < 32; ++i) turn(v[64 + 2 * i], v[65 + 2 * i], pos + t, i, kThetaSparse);
+                    for (int r = 0; r < kIndexDim; ++r) {
+                        const double s = is[((size_t) t * kIndexHeads + h) * 4 + r / 32];
+                        eq = larger(eq, std::fabs(iq[((size_t) t * kIndexHeads + h) * kIndexDim + r] * s - v[r]) / s);
+                    }
+                    Sum s;
+                    for (int j = 0; j < kEmbd; ++j) s.add(proj[(size_t) h * kEmbd + j] / std::sqrt(2048.0), rows.wide(t, j));
+                    ew = larger(ew, s.error(iw[(size_t) t * kIndexHeads + h]));
+                }
+            const int32_t* const have = picked.data() + (size_t) t * (kPools + 1);
+            std::vector<int> order((size_t) before);
+            std::iota(order.begin(), order.end(), 0);
+            if (before >= kPools) {
+                // of the last rows by their scores, of a few of the others by the exact ones, where a choice may only differ among equals
+                const bool there = t >= batch;
+                if (!there && t % 97) continue;
+                chosen = true;
+                std::vector<double> exact((size_t) before);
+                if (!there || t % 9 == 0)
+                    for (int n = 0; n < before; n += there ? 37 : 1) {
+                        Sum s;
+                        for (int h = 0; h < kIndexHeads; ++h) {
+                            Sum dot;
+                            for (int j = 0; j < kIndexDim; ++j) dot.add(pool_code(keys, n, j), iq[((size_t) t * kIndexHeads + h) * kIndexDim + j] * (double) is[((size_t) t * kIndexHeads + h) * 4 + j / 32]);
+                            const double weight = iw[(size_t) t * kIndexHeads + h];
+                            s.v += weight * std::max(dot.v, 0.0), s.size += std::fabs(weight) * dot.size;
+                        }
+                        exact[n] = s.v;
+                        if (there) es = larger(es, s.error(scores[(size_t) (t - batch) * k.k.pools + n]));
+                    }
+                if (!there) {
+                    std::vector<char> in((size_t) before + 1);
+                    for (int i = 0; i < have[0]; ++i) in[(size_t) have[1 + i]] = 1;
+                    double least = INFINITY, most = -INFINITY, top = 0;
+                    for (int n = 0; n < before; ++n) (in[n] ? least = std::min(least, exact[n]) : most = std::max(most, exact[n])), top = std::max(top, std::fabs(exact[n]));
+                    picks = picks && have[0] == kPools && have[kPools] == before && std::is_sorted(have + 1, have + 1 + kPools) && least >= most - 1e-5 * top;
+                    continue;
+                }
+                const float* const s = scores.data() + (size_t) (t - batch) * k.k.pools;
+                std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return s[a] > s[b]; });
+                order.resize((size_t) kPools - 1);
+                std::sort(order.begin(), order.end());
+            }
+            order.push_back(before);
+            picks = picks && have[0] == (int) order.size() && std::equal(order.begin(), order.end(), have + 1);
+        }
+        within(eq, 0.51, name + ": the indexer's queries, in steps"), within(ew, 1e-6, name + ": its weights"), within(es, 1e-6, name + ": the pools' scores");
+        expect(picks && chosen == (pos + T > kPools * kPool + kPool), name + ": the best pools, ascending, and the row's own");
+        // what eight rows read
+        const auto many = host(k.many, prompt_eights(T));
+        const auto read = host(k.read, (size_t) prompt_eights(T) * kMostTogether);
+        bool together = true;
+        for (int g = 0; g < prompt_eights(T); ++g) {
+            const int first = (pos / kTogether + g) * kTogether;
+            std::map<int, uint32_t> all;
+            for (int row = std::max(first, pos); row < std::min(first + kTogether, pos + T); ++row) {
+                const int32_t* const have = picked.data() + (size_t) (row - pos) * (kPools + 1);
+                for (int i = 0; i < have[0]; ++i) all[have[1 + i]] |= 1u << (row - first);
+            }
+            together = together && many[g] == (int) all.size();
+            size_t i = (size_t) g * kMostTogether;
+            for (const auto& [pool, who] : all) together = together && read[i++] == ((uint32_t) pool << 8 | who);
+        }
+        expect(together, name + ": the pools that eight rows read");
+        // the values
+        const RowsOnHost all({c.latent, c.scale, c.rope}, 0, (size_t) (pos + T));
+        Steps values;
+        for (int t = 0; t < T; t += T < 100 ? 7 : 83) {
+            const int h = t % heads;
+            std::vector<size_t> cells;
+            const int32_t* const have = picked.data() + (size_t) t * (kPools + 1);
+            for (int n = 0; n < have[0] * kPool; ++n)
+                if (const int p = have[1 + n / kPool] * kPool + n % kPool; p <= pos + t) cells.push_back((size_t) p);
+            const Values mean = mean_of(q, (size_t) t * heads + h, all, cells, sinks[h]);
+            for (int r = 0; r < kHeadDim; ++r) {
+                const size_t col = (size_t) h * kHeadDim + r;
+                double v = 0;
+                for (int j = 0; j < kLatent; ++j) v += vb((int) col, j) * mean[j];
+                values.add(y(t, (int) col), v * f32_from_f16(open[(size_t) t * cols + col]), y.s[((size_t) t * cols + col) / kUnit]);
+            }
+        }
+        values.check(name + ": values");
+        const auto [least, most] = std::minmax_element(y.q.begin(), y.q.end());
+        expect(*least < -100 && *most > 100, name + ": there is something to compare");
+        if (g_bench && T >= 2000) {
+            const Place* at = dev(std::vector<Place>{{pos, 1}});
+            const std::string end = " at " + std::to_string(pos) + " T=" + std::to_string(T);
+            bench("prompt index" + end, 0, [&] { prompt_index(x, inner.on_b, rows.on_b, on_key, at, T, c, k, nullptr); }, 40);
+            bench("prompt choose" + end, 0, [&] { prompt_choose(at, T, c, k, nullptr); }, 40);
+            bench("prompt sparse" + end, 0, [&] { prompt_sparse(w, heads, q.on, c, at, T, k, nullptr); }, 40);
+            bench("prompt values" + end, 0, [&] { prompt_values(w, heads, on_open, T, k, out, nullptr); }, 40);
+        }
+        while (g_memory.size() > kept) must(cudaFree(g_memory.back())), g_memory.pop_back();
     }
     release();
 }
@@ -769,6 +1009,6 @@ void experts_section() {
 }  // namespace
 
 int main(int argc, char** argv) {
-    return run_sections(argc, argv, {{"open", open_section}, {"out", out_section}, {"window", window_section}, {"dense", dense_section}, {"streams", streams_section}, {"engram", engram_section},
+    return run_sections(argc, argv, {{"open", open_section}, {"out", out_section}, {"window", window_section}, {"sparse", sparse_section}, {"dense", dense_section}, {"streams", streams_section}, {"engram", engram_section},
                                      {"experts", experts_section}});
 }

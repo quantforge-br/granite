@@ -359,39 +359,11 @@ __global__ void __launch_bounds__(32 * kScoreWarps) score_kernel(const Place* at
 // the scores in registers.
 constexpr int kPickThreads = 512, kKeys = kMostPools / kPickThreads, kBest = kPools - 1, kBins = 2048, kCopies = 4;
 
-/// Bits in the order of the values.
-__device__ __forceinline__ uint32_t order(float x) {
-    const uint32_t v = __float_as_uint(x + 0.0f);
-    return v & 0x80000000u ? ~v : v | 0x80000000u;
-}
-/// The sum of v over the threads before this one, and over all of them.
-__device__ __forceinline__ int before(int v, int* warps, int& all) {
-    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
-    int x = v;
-#pragma unroll
-    for (int d = 1; d < 32; d <<= 1) {
-        const int y = __shfl_up_sync(0xffffffffu, x, d);
-        if (lane >= d) x += y;
-    }
-    if (lane == 31) warps[warp] = x;
-    __syncthreads();
-    int below = 0;
-    all = 0;
-#pragma unroll
-    for (int w = 0; w < kPickThreads / 32; ++w) {
-        const int s = warps[w];
-        if (w < warp) below += s;
-        all += s;
-    }
-    __syncthreads();
-    return below + x - v;
-}
-
-__global__ void __launch_bounds__(kPickThreads, 1) pick_kernel(const Place* at, const SparseWork k) {
+__global__ void __launch_bounds__(kPickThreads, 1) pick_kernel(const Place* at, int first, const SparseWork k) {
     __shared__ int bins[kCopies][kBins], warps[kPickThreads / 32], cut[2];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, row = blockIdx.x;
-    const int own = (at->pos + row) / kPool;                  // the row's own pool: the others are before it
-    int32_t* const out = k.picked + (size_t) row * (kPools + 1);
+    const int own = (at->pos + first + row) / kPool;          // the row's own pool: the others are before it
+    int32_t* const out = k.picked + (size_t) (first + row) * (kPools + 1);
     if (own <= kBest) {
 #pragma unroll 1
         for (int i = tid; i <= own; i += kPickThreads) out[1 + i] = i;
@@ -692,9 +664,9 @@ void sparse_score(const Place* at, int T, const SparseCache& c, const SparseWork
     score_kernel<<<kScoreBlocks, 32 * kScoreWarps, 0, (cudaStream_t) stream>>>(at, T, c.pools, k);
     check_launch("sparse_score");
 }
-void sparse_pick(const Place* at, int T, const SparseWork& k, void* stream) {
-    require(window_rows(T) && k.pools <= kMostPools, "sparse_pick: rows");
-    pick_kernel<<<T, kPickThreads, 0, (cudaStream_t) stream>>>(at, k);
+void sparse_pick(const Place* at, int first, int T, const SparseWork& k, void* stream) {
+    require(T >= 1 && T <= kScoreRows && k.pools <= kMostPools, "sparse_pick: rows");
+    pick_kernel<<<T, kPickThreads, 0, (cudaStream_t) stream>>>(at, first, k);
     check_launch("sparse_pick");
 }
 void sparse_heads(int heads, const Place* at, int T, const SparseCache& c, const SparseWork& k, void* stream) {

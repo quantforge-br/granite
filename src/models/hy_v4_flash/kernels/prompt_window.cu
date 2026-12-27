@@ -110,11 +110,12 @@ struct WindowCells {
         const int p = at(chunk, cell);
         return p >= max(pos - kWindow, 0) && p < end ? p - run_base(pos) : -1;
     }
-    __device__ __forceinline__ bool any(int chunk, int tile, int group) const {
+    __device__ __forceinline__ void bring(int, uint32_t*) const {}
+    __device__ __forceinline__ bool any(const uint32_t*, int chunk, int tile, int group) const {
         const int key = at(chunk, 16 * tile), low = max(first + 8 * group, pos), high = min(first + 8 * group + 8, end);
         return low < high && key < high && key + 15 > low - kWindow;
     }
-    __device__ __forceinline__ bool sees(int chunk, int cell, int query) const {
+    __device__ __forceinline__ bool sees(const uint32_t*, int chunk, int cell, int query) const {
         const int p = at(chunk, cell), row = first + query;
         return row >= pos && row < end && p <= row && p > row - kWindow;
     }

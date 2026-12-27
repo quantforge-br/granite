@@ -20,6 +20,7 @@ constexpr int kLatentPieces = kLatent / 16, kRopePieces = kRope / 8;
 static_assert(kLatent == kPromptWarps * kKeyGroup && kKeyGroup == 64);
 
 struct CellStage {
+    uint32_t note[kCells / kPool];                            // what `cells` has to say of them
     // 16-byte pieces, each exchanged with another of its eight so that a fragment's come from different banks
     uint4 latent[kCells][kLatentPieces], rope[kCells][kRopePieces];
     uint16_t scale[kCells][kKeyGroups];
@@ -87,10 +88,10 @@ __device__ __forceinline__ void bring_queries(HeadsMemory& S, const HeadQueries&
 /// The queries' means of the latents into S.means. `cells` has
 ///   chunks                  how many times kCells
 ///   place(chunk, cell)      a cell's row in the cache, below 0: none
-///   any(chunk, tile, group) whether one of the group's queries sees one of 16 cells
-///   sees(chunk, cell, query)
-/// and may change what these read in next(chunk), which every thread calls once before the chunk is asked for. sink(query): the score of
-/// what gives nothing.
+///   bring(chunk, note)      copies what the next two read of note, with the chunk's cells
+///   any(note, chunk, tile, group)   whether one of the group's queries sees one of 16 cells
+///   sees(note, chunk, cell, query)
+/// sink(query): the score of what gives nothing.
 template <class Cells, class Sink>
 __device__ __forceinline__ void latent_means(HeadsMemory& S, const LatentRows& cache, const Cells& cells, const Sink& sink) {
     constexpr int kUnits = kKeyGroup / 16;
@@ -112,6 +113,7 @@ __device__ __forceinline__ void latent_means(HeadsMemory& S, const LatentRows& c
                 copy16(to.scale[cell], cache.scale + p * kKeyGroups);
             }
         }
+        cells.bring(chunk, to.note);
         copies_commit();
     };
     float sum[kPromptWarps][kUnits][2][2];
@@ -132,7 +134,7 @@ __device__ __forceinline__ void latent_means(HeadsMemory& S, const LatentRows& c
 #pragma unroll
         for (int tile = 0; tile < kCellTiles; ++tile) {
             float v[2][2] = {}, turn[2][2] = {};
-            const bool any = cells.any(k, tile, warp);
+            const bool any = cells.any(at.note, k, tile, warp);
             if (any) {
 #pragma unroll
                 for (int n = 0; n < kKeyGroups; ++n) {
@@ -162,7 +164,7 @@ __device__ __forceinline__ void latent_means(HeadsMemory& S, const LatentRows& c
             for (int r = 0; r < 2; ++r)
 #pragma unroll
                 for (int i = 0; i < 2; ++i) {
-                    s[tile][r][i] = any && cells.sees(k, 16 * tile + g + 8 * r, 8 * warp + 2 * t + i) ? __fmaf_rn(turn[r][i], 1.0f / 16, v[r][i]) : -INFINITY;
+                    s[tile][r][i] = any && cells.sees(at.note, k, 16 * tile + g + 8 * r, 8 * warp + 2 * t + i) ? __fmaf_rn(turn[r][i], 1.0f / 16, v[r][i]) : -INFINITY;
                     top[i] = fmaxf(top[i], s[tile][r][i]);
                 }
         }
@@ -210,7 +212,7 @@ __device__ __forceinline__ void latent_means(HeadsMemory& S, const LatentRows& c
             }
 #pragma unroll
             for (int q = 0; q < kPromptWarps; ++q) {
-                if (!cells.any(k, tile, q)) continue;
+                if (!cells.any(at.note, k, tile, q)) continue;
                 const uint2 b = shares(S.p, q, tile);
 #pragma unroll
                 for (int u = 0; u < kUnits; ++u) mma_f16(sum[q][u], a[u], b);

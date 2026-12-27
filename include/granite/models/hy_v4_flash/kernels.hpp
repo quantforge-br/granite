@@ -219,9 +219,9 @@ constexpr int kMostPools = 49152;   ///< of a cache: what sparse_pick chooses fr
 void sparse_open(const LatentWeights& l, const HeadWeights& w, const IndexWeights& x, int heads, const Opened& o, const uint16_t* b, const Place* at, int T,
                  const SparseCache& c, const SparseWork& k, void* stream);
 /// The scores of the pools before each row's own, the sum over the indexer's heads of weight max(0, query key), and the kPools - 1 best
-/// of them (the lower number wins a tie).
+/// of them (the lower number wins a tie). `first`: what row of `picked` the scores' first is.
 void sparse_score(const Place* at, int T, const SparseCache& c, const SparseWork& k, void* stream);
-void sparse_pick(const Place* at, int T, const SparseWork& k, void* stream);
+void sparse_pick(const Place* at, int first, int T, const SparseWork& k, void* stream);
 /// What the heads read of the picked rows, a part of them a block; then the parts as one, the values times the sigmoid of `gate`:
 /// out [T][heads kHeadDim] int8.
 void sparse_heads(int heads, const Place* at, int T, const SparseCache& c, const SparseWork& k, void* stream);
@@ -304,6 +304,28 @@ void prompt_window_close(const LatentRows& from, const Place* at, int T, WindowT
 /// A sliding layer's heads: their values times the sigmoids, out [T][heads kHeadDim] int8.
 void prompt_window(const HeadWeights& w, int heads, const HeadQueries& q, const LatentRows& rows, const uint16_t* sigmoids, const Place* at, int T, const Act8& out,
                    void* stream);
+/// A sparse layer's choice for a run. Eight rows side by side, from a multiple of eight on, read together the pools that one of them chose: a
+/// row's values depend on these eight.
+constexpr int kScoreRows = 160;      ///< whose scores are there at a time
+constexpr int kTogether = 8;
+constexpr int kMostTogether = kTogether * kPools;
+constexpr int prompt_eights(int T) { return (T + kTogether - 1) / kTogether + 1; }   ///< at most
+struct PromptSparse {
+    uint16_t* key = nullptr;        ///< BF16 [T][kIndexDim]: the rows' keys for the indexer, normed
+    float* own = nullptr;           ///< [T][2][kIndexDim]: their values and gates
+    SparseWork k;                   ///< index, index_scale, index_weight and picked of T rows, scores [kScoreRows][pools]
+    uint32_t* read = nullptr;       ///< [prompt_eights(T)][kMostTogether]: 256 times a pool plus a bit for each row that reads it, ascending
+    int32_t* many = nullptr;        ///< [prompt_eights(T)]
+    uint16_t* means = nullptr;      ///< BF16 [T][heads][kLatent]
+};
+/// The indexer's queries and weights from the inner queries b, BF16, and the residual x, BF16; the pools that the rows complete, and the cache's
+/// tail, from key [T][kIndexDim].
+void prompt_index(const IndexWeights& w, const uint16_t* b, const uint16_t* x, const float* key, const Place* at, int T, const SparseCache& c, const PromptSparse& k,
+                  void* stream);
+void prompt_choose(const Place* at, int T, const SparseCache& c, const PromptSparse& k, void* stream);
+/// What the heads read, k.means; then the values times the sigmoids, out [T][heads kHeadDim] int8.
+void prompt_sparse(const HeadWeights& w, int heads, const HeadQueries& q, const SparseCache& c, const Place* at, int T, const PromptSparse& k, void* stream);
+void prompt_values(const HeadWeights& w, int heads, const uint16_t* sigmoids, int T, const PromptSparse& k, const Act8& out, void* stream);
 /// The card's part of an attention's output, FP16 [T][kEmbd].
 void prompt_attention_out(const Tiles& w, int heads, const Act8& x, int T, uint16_t* own, void* stream);
 /// The first layer's dense block; hidden BF16 [T][kDenseFf / 2].

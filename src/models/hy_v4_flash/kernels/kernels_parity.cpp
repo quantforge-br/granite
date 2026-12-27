@@ -595,7 +595,7 @@ void sparse_section() {
             const Act8 out = blank(n, kHeads * kHeadDim);
             sparse_open(l, w, x, kHeads, o, rows.on_b + (size_t) first * kEmbd, at, n, c, k, nullptr);
             sparse_score(at, n, c, k, nullptr);
-            sparse_pick(at, n, k, nullptr);
+            sparse_pick(at, 0, n, k, nullptr);
             sparse_heads(kHeads, at, n, c, k, nullptr);
             sparse_values(w, kHeads, dev(std::vector<float>(gate.begin() + (size_t) first * kHeads * kHeadDim, gate.end())), n, k, out, nullptr);
             return out;
@@ -792,7 +792,7 @@ void sparse_section() {
                 const std::string end = " at " + std::to_string(pos) + " T=" + std::to_string(n);
                 bench("sparse open" + end, (double) (qb.bytes.size() + kb.bytes.size() + index_query.bytes.size()), [&] { sparse_open(l, w, x, kHeads, o, rows.on_b, at, n, c, k, nullptr); });
                 bench("sparse score" + end, pos / kPool * 136.0, [&] { sparse_score(at, n, c, k, nullptr); });
-                bench("sparse pick" + end, 0, [&] { sparse_pick(at, n, k, nullptr); });
+                bench("sparse pick" + end, 0, [&] { sparse_pick(at, 0, n, k, nullptr); });
                 bench("sparse heads" + end, (double) n * kPicked * (kLatent + 2 * kKeyGroups + 2 * kRope), [&] { sparse_heads(kHeads, at, n, c, k, nullptr); });
                 bench("sparse values" + end, (double) vb.bytes.size(), [&] { sparse_values(w, kHeads, g, n, k, out, nullptr); });
             }

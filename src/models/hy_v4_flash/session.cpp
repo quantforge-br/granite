@@ -343,7 +343,7 @@ class Session final : public model::ModelSession {
             mark(l, sQueries);
             sparse_score(l.at, T, c, l.sparse, l.st);
             mark(l, sScore);
-            sparse_pick(l.at, T, l.sparse, l.st);
+            sparse_pick(l.at, 0, T, l.sparse, l.st);
             mark(l, sPick);
             sparse_heads(w.heads, l.at, T, c, l.sparse, l.st);
             mark(l, sRead);

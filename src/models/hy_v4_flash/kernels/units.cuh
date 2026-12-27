@@ -290,6 +290,35 @@ struct Left {
     __device__ __forceinline__ float at(int r, int e) const { return v[r >> 3][e & 1][4 * (r & 7) + (e >> 1)]; }
 };
 
+/// A value's bits in the order of the values, never 0 for a number.
+__device__ __forceinline__ uint32_t order(float x) {
+    const uint32_t v = __float_as_uint(x + 0.0f);
+    return v & 0x80000000u ? ~v : v | 0x80000000u;
+}
+/// The sum of v over the block's threads before this one, and over all of them.
+template <int WARPS>
+__device__ __forceinline__ int before(int v, int (&warps)[WARPS], int& all) {
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    int x = v;
+#pragma unroll
+    for (int d = 1; d < 32; d <<= 1) {
+        const int y = __shfl_up_sync(0xffffffffu, x, d);
+        if (lane >= d) x += y;
+    }
+    if (lane == 31) warps[warp] = x;
+    __syncthreads();
+    int below = 0;
+    all = 0;
+#pragma unroll
+    for (int w = 0; w < WARPS; ++w) {
+        const int s = warps[w];
+        if (w < warp) below += s;
+        all += s;
+    }
+    __syncthreads();
+    return below + x - v;
+}
+
 /// switch over a tensor's type: CASE(TY) for each of a set.
 #define GRANITE_HY_GATE_TYPES(X) X(IQ4_XS) X(Q4_K)
 #define GRANITE_HY_EXPERT_TYPES(X) X(Q1_0) X(IQ2_XXS) X(IQ2_XS) X(IQ2_S) X(IQ3_XXS)
