@@ -56,7 +56,11 @@ void attention_section() {
     const std::vector<int> cases = g_small ? std::vector<int>{1, 2050} : std::vector<int>{1, 3, 64, 2050, 16000};
     for (const int pos : cases) {
         const std::string name = "attention at " + std::to_string(pos);
-        const std::vector<float> q = floats((size_t) T * kQueryRank, 0, 2, rng), kv = floats((size_t) T * kKeyRow, 0, 2, rng), gate = floats((size_t) T * kHeads * kHeadDim, 0, 1, rng);
+        const std::vector<float> q = floats((size_t) T * kQueryRank, 0, 2, rng), gate = floats((size_t) T * kHeads * kHeadDim, 0, 1, rng);
+        std::vector<float> kv = floats((size_t) T * kKeyRow, 0, 2, rng);
+        // among thousands of rows the block's few count only when their scores stand out: their turned values, which no norm evens out, do it
+        for (size_t i = 0; i < kv.size() && pos > kPicked; ++i)
+            if (i % kKeyRow >= kLatent) kv[i] *= 2;
         // the list of the third row of a window: its pools at random, and its own
         const int row = 2, own_pool = (pos - 1) / kPool;
         std::vector<int32_t> pools;
@@ -180,7 +184,7 @@ void attention_section() {
             }
         within(worst, kBound, name + ": values, in steps of their rounding, " + std::to_string(ties) + " ties taken the other way");
         within(std::sqrt(all_squares / compared), 0.31, name + ": their root mean square, 0.289 at the best");
-        expect(inside > 0.1, name + ": the block's own rows have a share of a row's probability");
+        expect(inside > 0.1, name + ": the block's own rows have a share of a row's probability, " + std::to_string(inside));
     }
     release();
 }
