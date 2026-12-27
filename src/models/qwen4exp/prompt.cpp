@@ -91,7 +91,7 @@ struct Bufs {
     // sparse attention
     float *qfull = nullptr, *qcur = nullptr, *kcur = nullptr, *vcur = nullptr, *qidx = nullptr, *raw = nullptr;
     void* topk_scratch = nullptr;
-    float *attn32 = nullptr, *scores = nullptr, *attn_scr = nullptr;
+    float *scores = nullptr, *attn_scr = nullptr;
     int32_t* sel = nullptr;
     // feed-forward
     float *rlog = nullptr, *shg = nullptr, *w = nullptr, *gu = nullptr, *h = nullptr, *parts = nullptr;
@@ -172,7 +172,6 @@ void lay(Bufs& b, uint8_t* base, const Shape& sh, uint64_t& total) {
         b.vcur = w.take<float>(R * KVW);
         b.qidx = w.take<float>(R * IQ);
         b.raw = w.take<float>(R * (uint64_t) g.idx_dim);
-        b.attn32 = w.take<float>(R * HD);
         b.topk_scratch = w.take<uint8_t>(qk::qsa_topk_scratch_bytes(R));
         b.scores = w.take<float>(nb * (uint64_t) d.max_blocks);
         b.sel = w.take<int32_t>(R * (uint64_t) d.cap);
@@ -781,18 +780,19 @@ private:
                 qk::qsa_block_scores_bf16(packed, x.dead, b.qidx + t0 * IQ, st0, n, stride, shapes, b.scores, s, active);
             qk::qsa_block_topk(b.scores, st0, n, stride, d_.cap, shapes, b.sel + t0 * d_.cap, s, active, b.topk_scratch);
         }
-        // the slice's rows at once, eight neighbours over the union of their selections
+        // the slice's rows at once, eight neighbours over the union of their selections, into the output product's rows
         const int prefix = slice_last[qk::kStepNKv];
+        auto* codes = static_cast<int8_t*>(b.plane);
+        float* scales = i8::plane_scales(b.plane, T, HD);
         for (int off = 0; off < T;) {
             const int rows = paged ? qk::basin_batch(T - off, prefix) : T;
             const int32_t* selection = b.sel + off * d_.cap;
             const int32_t* batch = steps + off * qk::kStepCount;
             const auto view = paged ? qk::basin_gather(sc.kv.basin, qi, pools, selection, batch, (int) d_.cap, rows, s, prefix) : pools;
             qk::qsa_prompt_attn(b.qcur + off * HD, b.qfull + off * Q, view, selection, batch, d_.cap, shapes,
-                                b.attn_scr, b.attn32 + off * HD, rows, s, T_ > kPromptChunk ? kPromptChunk / 2 : T);
+                                b.attn_scr, codes + (size_t) off * HD, scales + off, rows, s, T_ > kPromptChunk ? kPromptChunk / 2 : T);
             off += rows;
         }
-        i8::quantize(b.attn32, i8::In::F32, T, HD, HD, b.plane, s);
         const i8::Segment out{w.o.codes, N, b.bo + (size_t) r.off * N, N, w.o.scales};
         i8::gemm_segmented(&out, 1, HD, b.plane, T, i8::Epilogue::StoreF16, s);
     }

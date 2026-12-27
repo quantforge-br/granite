@@ -100,6 +100,20 @@ The last row is against the W4G32 pack itself (0.0454). Weight groups of 128 los
 groups of 128 cost nothing measurable against BF16. AutoRound's groups of 32 lose 0.0013 less than plain rounding (95%
 interval 0.0000 to 0.0025).
 
+### The prompt path's roundings
+
+The prompt path rounds where a decode window does not: the BF16 matrices' products take FP16 rows, and the attention's
+scores take the queries as int8 codes, a scale every 64 values of a head. The W4G32 pack over the rows above, each line
+with the changes before it, against the engine without them (mean KLD 0.0445):
+
+| Prompt path | Mean KLD | Difference | 95% interval |
+|---|---:|---:|---:|
+| BF16 matrices as FP16 rows | 0.0447 | +0.0002 | −0.0006 to +0.0009 |
+| Attention scores on int8 queries | 0.0448 | +0.0004 | −0.0004 to +0.0012 |
+
+`qwen4exp_f16_gemm_parity` and `qwen4exp_qsa_parity` compare the products with a CPU reference in double precision, and
+`qwen4exp_basinkv_parity` the attention through the offloaded cache bit for bit with the resident one.
+
 ## Exact sparse selection
 
 At 270 W per RTX 3090, the tiled selection for four queries at 480,628 cells took 23.5 µs,
