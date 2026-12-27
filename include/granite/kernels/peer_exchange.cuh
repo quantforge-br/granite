@@ -50,8 +50,8 @@ __device__ __forceinline__ void ll_send(uint32_t* to, uint4 words) {
     asm volatile("st.volatile.global.v4.u32 [%0], {%1, %2, %3, %4};" ::"l"(to), "r"(words.x), "r"(words.y), "r"(words.z),
                  "r"(words.w) : "memory");
 }
-/// The eight values of four words, once all four are there. With `abort`, exchange_wait's bound on the wait.
-__device__ __forceinline__ void ll_take(const uint32_t* from, float (&x)[8], uint32_t* abort) {
+/// Four words, once all four are there. With `abort`, exchange_wait's bound on the wait.
+__device__ __forceinline__ uint4 ll_words(const uint32_t* from, uint32_t* abort) {
     uint4 w;
     uint64_t t0 = 0;
     unsigned polls = 0;
@@ -72,6 +72,11 @@ __device__ __forceinline__ void ll_take(const uint32_t* from, float (&x)[8], uin
             break;
         }
     }
+    return w;
+}
+/// The eight values of four of ll_word's.
+__device__ __forceinline__ void ll_take(const uint32_t* from, float (&x)[8], uint32_t* abort) {
+    const uint4 w = ll_words(from, abort);
     const uint32_t v[4] = {~w.x, ~w.y, ~w.z, ~w.w};
 #pragma unroll
     for (int i = 0; i < 4; ++i) {

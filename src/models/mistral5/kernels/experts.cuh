@@ -22,7 +22,7 @@
 
 namespace granite::models::mistral5 {
 
-/// expert_rows for more entries than a window has (experts_chunk.cu).
+/// expert_rows for more entries than a short prompt has (experts_chunk.cu).
 void expert_chunk(const ExpertRun& r, const I8Rows& x, const I8Rows& hidden, float* out, cudaStream_t stream);
 
 namespace {

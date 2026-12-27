@@ -72,13 +72,9 @@ bool Mistral5Model::mx(Card& c, const TensorRef* t, const std::string& name, int
     return true;
 }
 
-// The card's half of every row's columns, repacked through host memory: a row's blocks of 128 values are whole on a card.
-bool Mistral5Model::mx_cols(Card& c, const std::string& name, int64_t rows, int64_t K, Mx& m, std::string& err) {
-    return mx_cols(c, pack_.find(name), path_, name, rows, K, m, err);
-}
-
-bool Mistral5Model::mx_cols(Card& c, const TensorRef* t, const std::string& path, const std::string& name, int64_t rows,
-                            int64_t K, Mx& m, std::string& err) {
+// A half of every row's columns, repacked through host memory: a row's blocks of 128 values are whole in it.
+bool Mistral5Model::mx_cols(Card& c, int of, const std::string& name, int64_t rows, int64_t K, Mx& m, std::string& err) {
+    const TensorRef* const t = pack_.find(name);
     if (!t || t->shape != std::vector<uint64_t>{(uint64_t)K,(uint64_t)rows} || !mx_type(t->type) || K % 256 || rows % 16 || t->bytes != mx_bytes(t->type, rows, K)) {
         err = name + (t ? " is not MXFP8 or MXFP6 [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
         return false;
@@ -86,8 +82,8 @@ bool Mistral5Model::mx_cols(Card& c, const TensorRef* t, const std::string& path
     const uint64_t row = mx_bytes(t->type, 1, K), half = row / 2;
     staged_.resize(t->bytes + (uint64_t) rows * half);
     uint8_t* mine = staged_.data() + t->bytes;
-    if (!core::read_range_at(core::FileRange(path, t->offset, t->bytes), 0, staged_.data(), t->bytes, err)) return false;
-    for (int64_t r = 0; r < rows; ++r) std::memcpy(mine + r * half, staged_.data() + r * row + c.index * half, half);
+    if (!core::read_range_at(core::FileRange(path_, t->offset, t->bytes), 0, staged_.data(), t->bytes, err)) return false;
+    for (int64_t r = 0; r < rows; ++r) std::memcpy(mine + r * half, staged_.data() + r * row + of * half, half);
     check(cudaSetDevice(c.id));
     void* p = c.alloc((uint64_t) rows * half);
     check(cudaMemcpy(p, mine, (uint64_t) rows * half, cudaMemcpyHostToDevice));
@@ -125,7 +121,7 @@ bool Mistral5Model::sdsa(Card& c, const std::string& b, core::LoadPlan& reads, i
     const int64_t E = g.n_embd, qd = (int64_t) g.n_head * g.head_dim, hq = qd / 2;
     const int64_t kw_rows = ((int64_t) g.idx_dim + g.idx_heads + 15) / 16 * 16;
     return mx(c, b + "attn_qkv", qd + 2 * g.head_dim, E, reads, file, w.qkv, err, {{c.index * hq, hq}, {qd, 2 * g.head_dim}}) &&
-           mx_cols(c, b + "attn_out", E, qd, w.out, err) &&
+           mx_cols(c, c.index, b + "attn_out", E, qd, w.out, err) &&
            mx(c, b + "idx_q", (int64_t) g.idx_heads * g.idx_dim, E, reads, file, w.idx_q, err) &&
            bf16(c, b + "idx_kw", kw_rows, E, reads, file, w.idx_kw, err) &&
            (w.q_norm = small(c, b + "idx_q_norm", (uint64_t) E, reads, file, err)) &&
@@ -134,8 +130,7 @@ bool Mistral5Model::sdsa(Card& c, const std::string& b, core::LoadPlan& reads, i
            (w.k_norm_b = small(c, b + "idx_k_norm_b", (uint64_t) g.idx_dim, reads, file, err));
 }
 
-// The router and the projections into and out of the latent whole (both cards route alike, run their part of every
-// chosen expert and read the summed latent); the card's half of the shared expert's up rows and of its down columns.
+// The router, the projections into and out of the latent and both halves of the shared expert.
 bool Mistral5Model::moe(Card& c, const std::string& b, int layer, core::LoadPlan& reads, int file, MoeWeights& w, std::string& err) {
     const Geometry& g = pack_.geo;
     const int64_t E = g.n_embd, LT = g.n_latent;
@@ -143,14 +138,37 @@ bool Mistral5Model::moe(Card& c, const std::string& b, int layer, core::LoadPlan
     const TensorRef* up = pack_.find(b + "shexp_up");
     const int64_t sf = up && up->shape.size() == 2 ? (int64_t) up->shape[1] : 0;
     if (sf <= 0 || sf > 32768 || sf % 256) { err = "invalid shared expert width"; return false; }
+    const auto int8 = [&](std::initializer_list<std::pair<const char*, int64_t>> parts, int64_t K, Int8& m) {
+        int64_t rows = 0;
+        for (const auto& [name, n] : parts) rows += n;
+        auto* w = (uint8_t*) c.alloc(w8_bytes((int) K, rows));
+        m = {w, rows, K};
+        for (const auto& [name, n] : parts) {
+            const TensorRef* const t = pack_.find(b + name);
+            if (!t || t->type != kTypeBF16 || t->shape != std::vector<uint64_t>{(uint64_t) K, (uint64_t) n} || K % 128 || n % 16) {
+                err = b + name + (t ? " is not BF16 [" + std::to_string(n) + "][" + std::to_string(K) + "]" : " is missing");
+                return false;
+            }
+            c.rounded.push_back({t, w, n, K});
+            w += w8_bytes((int) K, n);
+        }
+        return true;
+    };
     return (w.norm = small(c, b + "moe_norm", (uint64_t) E, reads, file, err)) &&
            (w.bias = small(c, b + "moe_router_bias", (uint64_t) g.n_expert, reads, file, err)) &&
            (w.lat_norm = small(c, b + "moe_lat_norm", (uint64_t) LT, reads, file, err)) &&
-           bf16(c, b + "moe_router", g.n_expert, E, reads, file, w.router, err) &&
-           bf16(c, b + "moe_lat_down", LT, E, reads, file, w.lat_down, err) &&
-           bf16(c, b + "moe_lat_up", E, LT, reads, file, w.lat_up, err) &&
-           mx(c, b + "shexp_up", sf, E, reads, file, w.sh_up, err, {{c.index * sf / 2, sf / 2}}) &&
-           mx_cols(c, b + "shexp_down", E, sf, w.sh_down, err);
+           int8({{"moe_router", g.n_expert}, {"moe_lat_down", LT}}, E, w.route) && int8({{"moe_lat_up", E}}, LT, w.lat_up) &&
+           mlp(c, b + "shexp_up", b + "shexp_down", sf, reads, file, w.sh_up, w.sh_down, err);
+}
+
+// An MLP of n_ff hidden rows as the cards' halves: half its up rows and half its down columns each.
+bool Mistral5Model::mlp(Card& c, const std::string& up, const std::string& down, int64_t n_ff, core::LoadPlan& reads, int file,
+                        Mx (&ups)[2], Mx (&downs)[2], std::string& err) {
+    const int64_t E = pack_.geo.n_embd;
+    for (int i : {0, 1})
+        if (!mx(c, up, n_ff, E, reads, file, ups[i], err, {{i * n_ff / 2, n_ff / 2}}) || !mx_cols(c, i, down, E, n_ff, downs[i], err))
+            return false;
+    return true;
 }
 
 // A card's share of the head and of every block.
@@ -177,8 +195,7 @@ bool Mistral5Model::trunk(Card& c, core::LoadPlan& reads, int file, std::string&
         auto S = [&](const std::string& n, uint64_t f) { return small(c, b + n, f, reads, file, err); };
         if (w.b.kind == Kind::Mlp) {
             if (!(w.ffn_norm = S("ffn_norm", (uint64_t) E)) || !ports(c, b, "ffn", reads, file, w.ffn, err) ||
-                !mx(c, b + "ffn_up", g.n_ff, E, reads, file, w.up, err, {{i * g.n_ff / 2, g.n_ff / 2}}) ||
-                !mx_cols(c, b + "ffn_down", E, g.n_ff, w.down, err))
+                !mlp(c, b + "ffn_up", b + "ffn_down", g.n_ff, reads, file, w.up, w.down, err))
                 return false;
             continue;
         }
@@ -188,8 +205,9 @@ bool Mistral5Model::trunk(Card& c, core::LoadPlan& reads, int file, std::string&
             GdpWeights& d = w.gdp;
             const int64_t in_rows = gs.conv_cols() + gs.out_cols();
             if (!mx(c, b + "gdp_in", in_rows, E, reads, file, d.in, err, in_parts) ||
-                !mx_cols(c, b + "gdp_out", E, gs.out_cols(), d.out, err) ||
-                !bf16(c, b + "gdp_ab", H * (1 + N), E, reads, file, d.ab, err, {{h0, hn}, {H + h0 * N, hn * N}}) ||
+                !mx_cols(c, c.index, b + "gdp_out", E, gs.out_cols(), d.out, err) ||
+                !bf16(c, b + "gdp_ab", H * (1 + N), E, reads, file, d.ab[0], err, {{0, hn}, {H, hn * N}}) ||
+                !bf16(c, b + "gdp_ab", H * (1 + N), E, reads, file, d.ab[1], err, {{hn, hn}, {H + hn * N, hn * N}}) ||
                 !(d.conv = small(c, b + "gdp_conv", (uint64_t) gs.conv_cols() * gs.conv, reads, file, err, gs.conv, conv_parts)) ||
                 !(d.a_log = small(c, b + "gdp_a_log", (uint64_t) H, reads, file, err, 1, {{h0, hn}})) ||
                 !(d.dt_bias = small(c, b + "gdp_dt_bias", (uint64_t) H, reads, file, err, 1, {{h0, hn}})) ||
@@ -233,14 +251,10 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         auto& c = cards[i];
         check(cudaSetDevice(c.id));
         check(cudaStreamCreateWithFlags(&c.stream, cudaStreamNonBlocking));
-        check(cudaEventCreateWithFlags(&c.ready, cudaEventDisableTiming));
         check(cudaStreamCreateWithFlags(&c.routed, cudaStreamNonBlocking));
         check(cudaStreamCreateWithFlags(&c.link, cudaStreamNonBlocking));
-        check(cudaEventCreateWithFlags(&c.route_input, cudaEventDisableTiming));
-        check(cudaEventCreateWithFlags(&c.route_read, cudaEventDisableTiming));
-        for (auto& e : c.route_output) check(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
-        for (auto& e : c.arrived) check(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
-        for (auto& e : c.taken) check(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
+        for (cudaEvent_t* e : {&c.ready, &c.ahead, &c.routed_sums, &c.inputs, &c.sides, &c.routes, &c.part})
+            check(cudaEventCreateWithFlags(e, cudaEventDisableTiming));
     }
     pack_.experts.resize(pack_.geo.n_moe);   // nothing reads the MTP block's experts
     for (const ExpertLayer& e : pack_.experts)
@@ -277,15 +291,16 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     if (!embd || embd->type != kTypeBF16 || embd->bytes != (uint64_t) V * E * 2)
         return fail("token_embd is not BF16 [n_vocab][n_embd]");
     if (tp_) {
-        for (auto& c : cards)
-            c.embd = static_cast<const uint16_t*>(part(c, *embd, E * 2, {}, reads, file));
+        this->embd.split = (int) (V / 2);
+        for (Card& c : cards)
+            this->embd.part[c.index] = static_cast<const uint16_t*>(part(c, *embd, E * 2, {{c.index * V / 2, V / 2}}, reads, file));
     } else {
         core::LoadItem it;
         it.file = file;
         it.off = embd->offset;
         it.bytes = embd->bytes;
         it.host = static_cast<uint8_t*>(pin(it.bytes));
-        for (auto& c : cards) c.embd = reinterpret_cast<const uint16_t*>(it.host);
+        this->embd = {{reinterpret_cast<const uint16_t*>(it.host)}, (int) V};
         reads.add(it);
     }
     for (Card& c : cards)
@@ -343,15 +358,16 @@ model::Result Mistral5Model::attach(const model::LoadRequest&, std::vector<std::
         check(cudaSetDevice(c.id));
         std::vector<Bf16> rows;
         for (const BlockWeights& w : c.blocks)
-            for (const Bf16& m : {w.sdsa.idx_kw, w.gdp.ab, w.moe.router, w.moe.lat_down, w.moe.lat_up})
+            for (const Bf16& m : {w.sdsa.idx_kw, w.gdp.ab[0], w.gdp.ab[1]})
                 if (m.w) rows.push_back(m);
         if (draft_ && c.index) rows.push_back(draft_->selector);
-        if (draft_ && !c.index)
-            for (const DraftLayer& l : draft_->layers) rows.insert(rows.end(), {l.attn_conv, l.ffn_conv});
+        if (draft_)
+            for (const DraftLayer& l : draft_->sides[c.index].layers) rows.insert(rows.end(), {l.attn_conv, l.ffn_conv});
         constexpr int64_t kSlice = 2048;
         size_t room = 0;   // of a matrix's slice of rows
         for (const Mx& m : c.six) room = std::max<size_t>(room, mx_bytes(kTypeMxfp6, std::min(kSlice, m.rows), m.K));
         for (const Bf16& m : rows) room = std::max<size_t>(room, std::min(kSlice, m.rows) * m.K * 2);
+        for (const Rounded& m : c.rounded) room = std::max<size_t>(room, m.from->bytes);
         void* scratch = nullptr;
         check(cudaMalloc(&scratch, room));
         for (const Mx& m : c.six)
@@ -360,8 +376,18 @@ model::Result Mistral5Model::attach(const model::LoadRequest&, std::vector<std::
         for (const Bf16& m : rows)
             for (int64_t r = 0; r < m.rows; r += kSlice)
                 bf16_order(const_cast<uint16_t*>(m.w) + r * m.K, (int) m.K, std::min(kSlice, m.rows - r), scratch, c.stream);
-        if (draft_ && draft_->signs[c.index]) draft_signs(c.head.w, (int) c.head.rows, draft_->signs[c.index], c.stream);
+        for (const Rounded& m : c.rounded) {
+            std::string err;
+            check(cudaStreamSynchronize(c.stream));   // the copy before is done with the buffer
+            staged_.resize(m.from->bytes);
+            if (!core::read_range_at(core::FileRange(path_, m.from->offset, m.from->bytes), 0, staged_.data(), staged_.size(), err))
+                return {model::Status::Error, err};
+            check(cudaMemcpyAsync(scratch, staged_.data(), staged_.size(), cudaMemcpyHostToDevice, c.stream));
+            w8_order(static_cast<const uint16_t*>(scratch), m.w, (int) m.K, m.rows, c.stream);
+        }
+        if (draft_ && draft_->sides[c.index].signs) draft_signs(c.head.w, (int) c.head.rows, draft_->sides[c.index].signs, c.stream);
         check(cudaStreamSynchronize(c.stream));
+        staged_ = {};
         check(cudaFree(scratch));
     }
     check(cudaSetDevice(cards[0].id));
@@ -380,15 +406,10 @@ Mistral5Model::Card::~Card() {
     if (stream) cudaStreamSynchronize(stream);
     if (routed) cudaStreamSynchronize(routed);
     if (link) cudaStreamSynchronize(link);
-    if (route_input) cudaEventDestroy(route_input);
-    if (route_read) cudaEventDestroy(route_read);
-    for (auto e : route_output) if (e) cudaEventDestroy(e);
-    for (auto e : arrived) if (e) cudaEventDestroy(e);
-    for (auto e : taken) if (e) cudaEventDestroy(e);
+    for (cudaEvent_t e : {ready, ahead, routed_sums, inputs, sides, routes, part}) if (e) cudaEventDestroy(e);
     if (routed) cudaStreamDestroy(routed);
     if (link) cudaStreamDestroy(link);
     for (auto p:allocations) cudaFree(p);
-    if (ready) cudaEventDestroy(ready);
     if (stream) cudaStreamDestroy(stream);
 }
 void* Mistral5Model::pin(size_t bytes) {
@@ -431,7 +452,7 @@ void Mistral5Model::place(core::LoadPlan& reads, int file, int reserve) {
         if(bytes>std::min(budget[0],budget[1]))
             throw std::runtime_error("insufficient device memory for tensor-parallel experts: "+std::to_string(bytes/MiB)+
                                      " MiB a card, "+std::to_string(budget[0]/MiB)+" and "+std::to_string(budget[1]/MiB)+" MiB free");
-        log::info("granite mistral5","token embedding: %zu MiB per device",size_t(desc_.n_vocab*desc_.n_embd*2)/MiB);
+        log::info("granite mistral5","token embedding: %zu MiB per device",size_t(desc_.n_vocab*desc_.n_embd)/MiB);
     }
     for(size_t l=0;l<layers.size();++l) {
         const auto& layer=layers[l];

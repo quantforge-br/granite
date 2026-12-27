@@ -22,11 +22,11 @@
 //             candidate, or for a sampled request a draw from the softmax of the row's scores at the request's
 //             temperature: the window then keeps each draft by that proposal (speculative sampling, sampler.hpp).
 //
-// The head is the model's, half of the vocabulary on each card, and a layer's MLP is half of its hidden rows on each:
-// the second card reads the first's input, runs its part and sends back what the first needs. The selector's tables and
-// the walk are the second card's. The rest is the first card's alone. Numerics: the projections are MXFP6 or MXFP8 like
-// the model's own; norms, convolutions and attention are fp32 over FP16 rings. A draft only changes the speed: the model
-// verifies every row.
+// Both cards run every step of a block side by side, half of it each: half the heads, with their rings, half of the MLP's
+// hidden values and half of the values of the residual. Every product reads whole rows, so the kernel that makes a card's half
+// of them exchanges it with the other's (DraftRows). The head is the model's, half of the vocabulary on each card; the
+// selector's tables and the walk are the second card's. Numerics: the projections are MXFP6 or MXFP8 like the model's own;
+// norms, convolutions and attention are fp32 over FP16 rings. A draft only changes the speed: the model verifies every row.
 #pragma once
 
 #include "models/mistral5/model.hpp"
@@ -45,11 +45,11 @@ constexpr int kDraftTaps = 4;        ///< its convolutions' taps
 bool load_drafter(Mistral5Model& m, const std::string& path, core::LoadPlan& reads, std::string& err);
 
 /// What a session holds of the drafter: the rings of the context's keys and values, the block's rows. Every call runs
-/// with the first card's device current.
+/// with the first card's device current, and leaves it so.
 class Drafter {
 public:
-    /// `s0`, `s1`: the first and the second card's streams.
-    Drafter(Mistral5Model& m, cudaStream_t s0, cudaStream_t s1);
+    /// Each card's stream, and the word that ends its waits for the other card.
+    Drafter(Mistral5Model& m, cudaStream_t s0, cudaStream_t s1, uint32_t* abort0, uint32_t* abort1);
     ~Drafter();
     Drafter(const Drafter&) = delete;
     Drafter& operator=(const Drafter&) = delete;
@@ -61,18 +61,19 @@ public:
     /// The slot that reads the input of mixer `mixer` (from 0), or -1; the last slot reads the head's input.
     int slot_before(int mixer) const;
     int slots() const { return S_; }
-    /// `rows` rows (n_embd apart, BF16 and int8) a slot reads, the first the forward's tapped row `at`. A forward's slots
-    /// each take the same rows; commit() follows the last.
-    void tap(int slot, const uint16_t* x, const I8Rows& xi, int rows, int at);
-    /// Rows of scratch commit() may write: n_embd floats twice and as activations, and 2 kv_cols() floats a row.
+    /// `rows` rows (n_embd apart, BF16 and int8) a slot reads, the first the forward's tapped row `at`: both cards tap the same
+    /// rows, each from its own memory. A forward's slots each take the same rows; commit() follows the last.
+    void tap(int card, int slot, const uint16_t* x, const I8Rows& xi, int rows, int at);
+    /// Rows of a card's scratch commit() may write: n_embd floats twice and as activations, and kv_cols() floats a row.
     struct Scratch {
         float *wide = nullptr, *normed = nullptr;
         Act in;
         float* kv = nullptr;
     };
     int kv_cols() const { return KV_; }
-    /// The tapped rows' keys and values into the rings, the first row at position pos0.
-    void commit(int64_t pos0, int rows, const Scratch& x);
+    /// The tapped rows' keys and values into the rings, the first row at position pos0. A window's rows are exchanged with the
+    /// other card, which takes both cards' streams empty of an earlier commit.
+    void commit(int64_t pos0, int rows, const Scratch (&room)[2]);
     /// The host's record of the same rows.
     void note(int64_t pos0, int rows);
     /// The record ends at `pos`: the session went back there.
@@ -80,10 +81,15 @@ public:
     /// The record starts again at `pos`: the session took another conversation's state, which keeps no rings.
     void forget(int64_t pos);
 
-    /// Queues the block after `anchor` at position `pos` when the rings hold the context before it (n drafts wanted).
-    model::Result begin(int32_t anchor, int64_t pos, int n);
+    /// Takes the block after `anchor` at position `pos` (n drafts wanted); false when the rings do not hold the context before
+    /// it. Then block() and walk() follow.
+    bool begin(int32_t anchor, int64_t pos, int n);
+    /// The block's layers on both cards: the same launches with the same arguments every time.
+    void block();
+    /// The drafts from its last rows.
+    void walk();
     /// The block's drafts and each one's chance, at most `max_n`, once the streams have run.
-    model::Result end(int32_t* ids, float* conf, int max_n, int& n);
+    void end(int32_t* ids, float* conf, int max_n, int& n);
     /// How the blocks queued from now on pick each row's draft: its best candidate (temperature 0), or a draw from the
     /// softmax of the row's scores at `temperature`, on the draft stream of `seed` at indices no other block draws at.
     void set_draw(float temperature, uint64_t seed) {
@@ -99,51 +105,67 @@ public:
     int candidates() const { return top_; }
 
 private:
-    /// w's product of BF16 rows, through the card's `room` where w takes int8.
-    static void mx(const Mx& w, uint16_t* x, const Act& room, int rows, float* y, cudaStream_t s, int64_t ld = 0);
+    /// A card's half of the work and what it holds for it.
+    struct Side {
+        Mistral5Model::Card* c = nullptr;
+        cudaStream_t s = nullptr;
+        const DraftWeights::Side* w = nullptr;
+        int own = 0;
+        std::vector<uint16_t*> rings;     ///< fp16 [layers][key, value][cap][the card's kv heads][128]
+        // the context of a forward's rows
+        Act taps;                         ///< [rows][slots * n_embd], as fc's products read them
+        int32_t* pos = nullptr;
+        // the block
+        int32_t* meta = nullptr;          ///< its tokens [block], its rows' positions [block][3], the first one each layer's ring holds
+        float *resid = nullptr, *x = nullptr, *y = nullptr;   ///< [rows][n_embd], the card's half of each row
+        float *dyn = nullptr, *qkv = nullptr, *q = nullptr, *gu = nullptr;
+        void* attn = nullptr;
+        uint16_t *in = nullptr, *head = nullptr;              ///< whole rows: what the next product reads, the head's input
+        uint32_t* words[2] = {};          ///< what the other card sends, by turns
+        uint32_t* abort = nullptr;
+        int turn = 0;
+        // the head's half
+        DraftPick* passed = nullptr;      ///< draft_screen's
+        void* screen = nullptr;
+        float *logits = nullptr, *lp = nullptr;   ///< the whole product's
+        uint16_t* ring(int l, int kv) const { return rings[2 * (size_t) l + (size_t) kv]; }
+    };
+    /// The second card first, so that the first card's device is current at the end. A kernel that exchanges rows is the last of its
+    /// call: the first launch of a kernel can wait until its card is idle, which it is once the other card's part is launched too.
+    template <class Fn>
+    void each(Fn&& f) {
+        for (int i : {1, 0}) {
+            check(cudaSetDevice(m_.cards[i].id));
+            f(sides_[i]);
+        }
+    }
+    /// The rows of `width` values that the card's next exchange leaves at `to`.
+    DraftRows rows_to(Side& d, const Act& to, int width);
+    /// The block's rows of `width` values in the memory of a card's `in`.
+    Act block_rows(const Side& d, int width) const { return Act(d.in, rows_, width); }
     void attention(int l);
     void mlp(int l);
-    void head();
-    void screen();
+    void add_half(Side& d, const Mx& w, const Act& from, const float* base, const float* norm, uint16_t* to);
+    void pick();
     void rank();
     int64_t floor_of(int l) const;
-    /// The block's rows of `width` values in the memory of `a`.
-    Act room(const Act& a, int width) const { return Act((uint16_t*) a.i.q, rows_, width); }
-    uint16_t* ring(int l, int kv) const { return rings_[2 * (size_t) l + (size_t) kv]; }
 
     Mistral5Model& m_;
     const DraftGeometry& d_;
     const DraftWeights& w_;
-    const int E_, Q_, KV_, F_, C_, V_, S_;   ///< F_: a card's hidden rows of the MLP; C_: a kernel projection's rows
+    const int E_, Q_, KV_, F_, C_, V_, S_;   ///< both cards' heads, hidden values and kernels
     int n_ = 0, top_ = 0, stride_ = 0;   ///< the drafts; a draft's candidates, and the floats of its row of them
     bool screens_ = false;            ///< whether the head is screened for them
     int rows_ = 0;                    ///< the block's rows a layer runs: those after the drafts feed none of a causal drafter's
     int64_t reach_ = 0;
-    cudaStream_t s0_ = nullptr, s1_ = nullptr;
     std::vector<int64_t> cap_;        ///< a layer's ring cells
-    std::vector<uint16_t*> rings_;    ///< fp16 [layers][key, value][cap][kv heads][128]
-    // the context of a forward's rows
-    Act taps_;                        ///< [rows][slots * n_embd], as fc's products read them
-    int32_t* pos_ = nullptr;
-    // the block
-    int32_t* meta_ = nullptr;         ///< the block's tokens [block], its rows' positions [block][3], the first one each layer's ring holds
-    float *resid_ = nullptr, *x_ = nullptr, *dyn_ = nullptr, *qkv_ = nullptr, *q_ = nullptr;
-    float *y_ = nullptr, *y_peer_ = nullptr, *gu_ = nullptr;
-    void* att_scr_ = nullptr;
-    uint16_t *xb_ = nullptr, *hb_ = nullptr;
-    Act in_;                          ///< a product's activations: the block's rows in xb_'s memory
-    // the second card's part of an MLP and of the head
-    uint16_t* hb1_ = nullptr;
-    Act in1_;
-    float *gu1_ = nullptr, *y1_ = nullptr, *logits1_ = nullptr, *lp1_ = nullptr;
+    Side sides_[2];
     cudaEvent_t sent_ = nullptr, back_ = nullptr;
     // the drafts: the rows' likeliest on the first card, the path through them on the second
-    DraftPick *passed_ = nullptr, *passed1_ = nullptr, *others1_ = nullptr;   ///< draft_screen's, a card each; the first's best
-    void *screen_scr_ = nullptr, *screen_scr1_ = nullptr;
-    float *logits_ = nullptr, *lp_ = nullptr;   ///< the whole product's
+    DraftPick* others1_ = nullptr;    ///< the first card's best
     int32_t* picks_ = nullptr;
     float *rows1_ = nullptr, *selh_ = nullptr, *conf_ = nullptr;
-    int32_t *anchor1_ = nullptr, *ids_ = nullptr;
+    int32_t* ids_ = nullptr;
     int32_t *meta_h_ = nullptr, *ids_h_ = nullptr;   ///< pinned
     std::vector<int32_t> pos_h_;   ///< a forward's positions, pageable: a copy has read them when it returns
     float* conf_h_ = nullptr;
