@@ -150,6 +150,16 @@ class PreTokenizers(unittest.TestCase):
             self.assertEqual("".join(tk._split(s)), s)
             self.assertEqual(tk.decode(tk.encode(s)), s)
 
+    def test_a_gguf_that_names_tekken_is_split_as_one(self):
+        tokens, merges, types = synthetic(CORPUS)
+        whole = ".\n//"             # an entry the merges do not build
+        tokens.append("".join(T.BYTE_TO_UNICODE[b] for b in whole.encode()))
+        md = {"tokenizer.ggml.model": "gpt2", "tokenizer.ggml.tokens": tokens, "tokenizer.ggml.merges": merges,
+              "tokenizer.ggml.token_type": [*types, 1], "tokenizer.ggml.pre": "tekken"}
+        tk = T.Tokenizer.from_metadata(md)
+        self.assertEqual(tk._split("read.\n// 123 MixedCASE"), ["read", ".\n//", " ", "1", "2", "3", " Mixed", "CASE"])
+        self.assertEqual(tk.encode(whole), [len(tokens) - 1])
+
     def test_a_pack_states_the_pattern_it_was_split_with(self):
         self.assertEqual(set(T.PRE_PATTERNS), set(T.PRE_SOURCES))
         self.assertLessEqual(T.IGNORE_MERGES, set(T.PRE_PATTERNS))
