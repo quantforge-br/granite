@@ -39,7 +39,7 @@ __device__ __forceinline__ void norm_row(const SsmRun& a, int t, int group) {
     float ss = 0.0f;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-        v[i] = *reinterpret_cast<const float4*>(a.y + from + 128 * i);
+        v[i] = __ldcg(reinterpret_cast<const float4*>(a.y + from + 128 * i));
         ss = __fmaf_rn(v[i].x, v[i].x, __fmaf_rn(v[i].y, v[i].y, __fmaf_rn(v[i].z, v[i].z, __fmaf_rn(v[i].w, v[i].w, ss))));
     }
 #pragma unroll
@@ -153,6 +153,7 @@ __global__ void __launch_bounds__(256) ssm_kernel(const SsmRun a) {
             }
 #pragma unroll
             for (int i = 0; i < kBatch; ++i) {
+                if (n * kBatch + i >= total) break;
                 float v[3];
 #pragma unroll
                 for (int k = 0; k < 3; ++k) {
