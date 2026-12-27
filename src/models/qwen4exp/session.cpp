@@ -238,6 +238,7 @@ public:
         for (int c = 0; c < n_; ++c) {
             core::OnDevice on(lane_[c].device);
             if (lane_[c].s) cudaStreamSynchronize(lane_[c].s);
+            if (lane_[c].side) cudaStreamSynchronize(lane_[c].side);   // a commit whose draft nobody asked for
         }
         graphs_.clear();
         if (df_) {
