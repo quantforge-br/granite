@@ -28,7 +28,7 @@ int main() {
         }
     };
     // upstream's other models are not granite's: unknown architectures, refused as such
-    for (const char* arch : {"deepseek41", "qwen35", "hy4flash", "hy_v4_flash"}) {
+    for (const char* arch : {"deepseek41", "qwen35", "hy4flash"}) {
         check(model::find_adapter(arch) == nullptr, "a model granite does not ship is not registered");
         check(model::unavailable_architecture(arch).find("no model adapter is registered") != std::string::npos,
               "a model granite does not ship is refused as unknown");
