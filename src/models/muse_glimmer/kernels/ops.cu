@@ -238,6 +238,7 @@ __global__ void __launch_bounds__(kThreads) residual_norm_quant_own_kernel(float
     }
     const int tid = (int) threadIdx.x;
     if constexpr (LINK) {
+        if (tid == 0 && link.base) link.count += *link.base;
         if (t == 0 && tid == 0) {
             *link.sent = link.count;
             bk::st_release_sys(link.x.peer_box, link.count);
@@ -615,6 +616,7 @@ __global__ void __launch_bounds__(1024 / PARTS) norm_quant_split_kernel(float* _
         if (part == 0 && tid == 0) scales[t] = 0.0f;
         return;
     }
+    if (tid == 0 && link.base) link.count += *link.base;
     if (blockIdx.x == 0 && tid == 0) {
         *link.sent = link.count;
         bk::st_release_sys(link.x.peer_box, link.count);

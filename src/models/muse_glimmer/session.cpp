@@ -83,6 +83,12 @@ struct Lane {
     Input act_e, act_o, act_d;   // the inputs of the projections that read the residual, the heads and the hidden rows
     float* recv[2] = {};       // the other card's parts, by the exchange's parity
     int32_t* tokens = nullptr;
+    // a window's own words, which its kernels read when they run: its first position, the card's exchanges before it, its
+    // tokens. What else a window's layers are launched with is the same at every position, so they are graphs, one a
+    // number of rows, a path's or a tree's, and a stop (Session::stops), captured when first run
+    int32_t* turn = nullptr;
+    std::vector<cudaGraphExec_t> graphs;
+    unsigned before = 0;   // the exchanges before the window
     uint16_t* ring = nullptr;  // [window layers][key, value][cap][128]
     uint8_t* cells = nullptr;  // [positions][global layers][cell]
     // the other card's head of the layers of this card's stage: [its window layers][key, value][cap][128] and
@@ -147,6 +153,8 @@ class Session final : public model::ModelSession {
     bk::SamplerParams sampling;
     bool biased = false;
     std::unique_ptr<Drafter> draft;   // a start that drafts
+    std::vector<int> stops;           // a window's layers go in runs up to these: the drafter reads the residual there
+    bool graphs = true;   // a run of them is a graph of its card
     int64_t tap_from = 0;             // the drafter reads a forward's rows from this position on
     bool far_ahead = false;           // the layer's cells of the other head are on their way (basin_prompt_ahead)
     bool tree_rows = false;           // the forward's rows are a tree's nodes: the lanes' tables say how
@@ -200,7 +208,7 @@ class Session final : public model::ModelSession {
         const int i = l.c->index;
         const bool sent = there(l, n) != nullptr;
         const unsigned parity = l.exchanges++ & 1;
-        if (sent) return {l.recv[parity], words.of(i), words.sent(i), l.exchanges};
+        if (sent) return {l.recv[parity], words.of(i), words.sent(i), l.exchanges - l.before, reinterpret_cast<uint32_t*>(l.turn) + 1};
         bk::PairSum x;
         x.y = y;
         x.recv = l.recv[parity];
@@ -214,17 +222,18 @@ class Session final : public model::ModelSession {
         return {};
     }
     // A share's heads of a layer's attention at `pos`: they read l.act_e and the head's keys and values (a ring or
-    // cells, which take the rows' own first), and their part of the residual's update goes to `out`, and to `peer`.
+    // cells, which take the rows' own first), and their part of the residual's update goes to `out`, and to `peer`. With
+    // `now` the kernels read the position there.
     void attend(Lane& l, const LayerWeights& w, const WindowCache* r, const CellCache* c, int n, int64_t pos, float* out,
-                float* peer = nullptr) {
+                float* peer = nullptr, const int32_t* now = nullptr) {
         const int64_t ld = w.attn_in.rows;
         product(w.attn_in, l.act_e, n, l.proj, 0, l.st);
         mark(l, kAttnIn);
         const int32_t* tree = tree_rows ? l.tree : nullptr;
-        attn_prepare(l.proj, ld, n, nh, pos, g.rms_eps, g.qk_scale, r ? l.inv_freq : nullptr, l.q, r, c, l.st, tree);
-        if (r) window_attn(l.q, *r, nh, pos, n, g.window, l.part, l.att, l.st, tree);
+        attn_prepare(l.proj, ld, n, nh, pos, g.rms_eps, g.qk_scale, r ? l.inv_freq : nullptr, l.q, r, c, l.st, tree, now);
+        if (r) window_attn(l.q, *r, nh, pos, n, g.window, l.part, l.att, l.st, tree, now);
         else if (c->host) basin_prompt_attn(l.stage, c->cells, l.q, nh, pos, n, l.part, l.att, l.st, far_ahead);
-        else cell_attn(l.q, *c, nh, pos, n, l.part, l.att, l.st, tree);
+        else cell_attn(l.q, *c, nh, pos, n, l.part, l.att, l.st, tree, now);
         mark(l, kAttend);
         if (g.gguf) iq_gate(l.att, l.proj + qd, ld, n, qd, l.act_o.iq, l.st, w.attn_out.map);
         else gate_quant(l.att, l.proj + qd, ld, n, qd, l.act_o.act, l.st, l.meet);
@@ -263,12 +272,13 @@ class Session final : public model::ModelSession {
     // The attention of layer k: the card's heads read l.act_e, and the residual takes the cards' sum.
     void attention(Lane& l, int k, int n) {
         const LayerWeights& w = l.c->layers[(size_t) k];
+        const int32_t* now = n <= kRows ? l.turn : nullptr;
         if (w.sliding) {
             const WindowCache r = ring(l, w.state);
-            attend(l, w, &r, nullptr, n, at, l.upd, there(l, n));
+            attend(l, w, &r, nullptr, n, at, l.upd, there(l, n), now);
         } else {
             const CellCache c = cells(l, w.state);
-            attend(l, w, nullptr, &c, n, at, l.upd, there(l, n));
+            attend(l, w, nullptr, &c, n, at, l.upd, there(l, n), now);
         }
         const PeerPart part = exchange(l, l.upd, n);
         residual_input(l.h, l.upd, w.attn_post_norm, g.post_eps, w.ffn_norm, g.rms_eps, n, E, l.act_e, l.st,
@@ -283,6 +293,43 @@ class Session final : public model::ModelSession {
         residual_input(l.h, l.upd, w.ffn_post_norm, g.post_eps, next_norm(l, k), g.rms_eps, n, E, l.act_e, l.st,
                        next_map(l, k), w.edit_mlp, w.edit_mlp_s, nullptr, part, l.meet);
         mark(l, kNorm);
+    }
+    // The window's layers up to stop s, from the one before it.
+    void run(Lane& l, size_t s, int n) {
+        for (int k = s ? stops[s - 1] : 0; k < stops[s]; ++k) {
+            attention(l, k, n);
+            mlp(l, k, n);
+        }
+    }
+    // The same as a graph of the card, captured the first time. False when the card makes none: every window's layers are
+    // then launched one by one.
+    bool run_graph(Lane& l, size_t s, int n) {
+        cudaGraphExec_t& exec = l.graphs[((tree_rows ? kRows : 0) + (size_t) n - 1) * stops.size() + s];
+        const unsigned exchanges = l.exchanges;
+        if (!exec) {
+            cudaGraph_t graph = nullptr;
+            cudaError_t made = cudaStreamBeginCapture(l.st, cudaStreamCaptureModeRelaxed);
+            if (made == cudaSuccess) {
+                try {
+                    run(l, s, n);
+                } catch (const std::exception&) {   // the stream must not stay in capture
+                    made = cudaErrorUnknown;
+                }
+                l.exchanges = exchanges;
+                const cudaError_t ended = cudaStreamEndCapture(l.st, &graph);
+                if (made == cudaSuccess) made = ended == cudaSuccess ? cudaGraphInstantiateWithFlags(&exec, graph, 0) : ended;
+                if (graph) cudaGraphDestroy(graph);
+            }
+            if (made != cudaSuccess) {
+                (void) cudaGetLastError();
+                exec = nullptr;
+                log::warn("granite muse_glimmer", "a graph of a window's layers failed (%s); windows run without graphs", cudaGetErrorString(made));
+                return false;
+            }
+        }
+        check(cudaGraphLaunch(exec, l.st));
+        l.exchanges = exchanges + 2 * (unsigned) (stops[s] - (s ? stops[s - 1] : 0));
+        return true;
     }
     // The drafter's read of `rows` rows of the residual after one of its layers, the first at position p; after its last
     // layer it reads their keys and values, a tree's once its kept rows are known. The first card's device is current.
@@ -540,14 +587,31 @@ class Session final : public model::ModelSession {
         each([&](Lane& l) {
             const Card& c = *l.c;
             mark(l, -1);
-            check(cudaMemcpyAsync(l.tokens, ids, (size_t) n * 4, cudaMemcpyHostToDevice, l.st));
+            int32_t* tokens = l.tokens;
+            if (n <= kRows) {
+                int32_t turn[2 + kRows] = {(int32_t) at, (int32_t) (l.before = l.exchanges)};   // pageable: read when the copy returns
+                std::copy_n(ids, n, turn + 2);
+                check(cudaMemcpyAsync(l.turn, turn, (size_t) (2 + n) * 4, cudaMemcpyHostToDevice, l.st));
+                tokens = l.turn + 2;
+            } else {
+                check(cudaMemcpyAsync(tokens, ids, (size_t) n * 4, cudaMemcpyHostToDevice, l.st));
+            }
             if (tree_rows) check(cudaMemcpyAsync(l.tree, tree_h.data(), tree_h.size() * 4, cudaMemcpyHostToDevice, l.st));
             if (image) check(cudaMemcpyAsync(l.h, image, (size_t) n * E * 4, cudaMemcpyHostToDevice, l.st));
-            else c.embd.rows(l.tokens, n, E, g.rms_eps, l.h, l.st);
+            else c.embd.rows(tokens, n, E, g.rms_eps, l.h, l.st);
             residual_input(l.h, nullptr, nullptr, 0.f, c.layers[0].attn_norm, g.rms_eps, n, E, l.act_e, l.st, c.layers[0].attn_in.map);
             mark(l, kEmbed);
         });
-        for (int k = 0; k < g.n_layers; ++k) {
+        // the exchanges' buffers go by turns: a graph holds those of a window that starts at the first
+        const bool window = head && n <= kRows && !g.gguf && !clock && !((a.exchanges | lanes[1].exchanges) & 1);
+        for (size_t s = 0; window && s < stops.size(); ++s) {
+            each([&](Lane& l) {
+                if (graphs && (graphs = run_graph(l, s, n))) return;
+                run(l, s, n);
+            });
+            if (draft) tap(stops[s] - 1, a.h, n, at);
+        }
+        for (int k = 0; !window && k < g.n_layers; ++k) {
             if (!head && m.keys_only(k)) {
                 each([&](Lane& l) {
                     const LayerWeights& w = l.c->layers[(size_t) k];
@@ -794,6 +858,7 @@ public:
             l.act_d = act(hf);
             for (float*& r : l.recv) r = rows(E);
             l.tokens = static_cast<int32_t*>(c.alloc((size_t) kChunk * 4));
+            l.turn = static_cast<int32_t*>(c.alloc((size_t) (2 + kRows) * 4));
             l.ring = static_cast<uint16_t*>(c.alloc(ring_bytes));
             l.ring2 = static_cast<uint16_t*>(c.alloc((size_t) c.windows * layer_ring));
             l.cells = static_cast<uint8_t*>(c.alloc(cell_stride * (size_t) m.ctx_));
@@ -836,6 +901,9 @@ public:
         lp = floats(bk::row_logprobs_scratch_floats(kRows, V) + (size_t) kRows * bk::kLogprobStride);
         picks = static_cast<int*>(a.c->alloc((size_t) kRows * 4));
         if (m.draft_) draft = std::make_unique<Drafter>(m, lanes[1].st);
+        for (int k = 0; k < g.n_layers; ++k)
+            if (k + 1 == g.n_layers || (draft && draft->slot_of(k) >= 0)) stops.push_back(k + 1);
+        for (Lane& l : lanes) l.graphs.assign(2 * kRows * stops.size(), nullptr);
         tree_h.assign((size_t) kRows * (kTreeSlots + 1), 0);
         if (core::diagnostics().profile)
             for (core::StageClock& c : clocks)
@@ -847,6 +915,8 @@ public:
         for (Lane& l : lanes) {
             if (cudaSetDevice(l.c->id) != cudaSuccess) continue;
             cudaStreamSynchronize(l.st);
+            for (cudaGraphExec_t graph : l.graphs)
+                if (graph) cudaGraphExecDestroy(graph);
             Twin& t = twins[l.c->index];
             if (t.lane.st) cudaStreamSynchronize(t.lane.st);
             if (l.stage.copies) cudaStreamSynchronize(static_cast<cudaStream_t>(l.stage.copies));   // it reads history_ram

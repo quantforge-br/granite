@@ -79,9 +79,10 @@ __global__ void __launch_bounds__(kHeadDim) attn_prepare_kernel(const float* __r
                                                                  const float* __restrict__ inv_freq, float* __restrict__ q,
                                                                  uint16_t* __restrict__ rk, uint16_t* __restrict__ rv,
                                                                  int64_t cap, uint8_t* __restrict__ cells, int64_t stride,
-                                                                 const int32_t* __restrict__ tree) {
+                                                                 const int32_t* __restrict__ tree, const int32_t* __restrict__ now) {
     __shared__ float x[kHeadDim];
     __shared__ float part[kHeadDim / 32];
+    if (now) pos0 = *now;
     const int64_t t = blockIdx.x, at = pos0 + t, pos = tree ? pos0 + tree[t * kTreeSlots] : at;
     const int s = blockIdx.y, d = threadIdx.x;
     const bool key = s == n_head;
@@ -137,6 +138,20 @@ constexpr int kPart = kHeadDim + 4;          // a block's partial of a head: the
 constexpr int kRowLd = kHeadDim / 2 + 4;     // words between a tile's rows of keys or values: a read's lanes take 32 banks
 constexpr float kNeg = -1e30f;
 constexpr float kScoreLog2 = 0.08838834764831845f * 1.4426950408889634f;   // 128^-1/2 log2(e)
+
+// The splits a window's launch runs. Its rows reach the tiles from the first row's first position to the last row's own:
+// where those are fewer than the splits, each is a split's only tile and the other splits are left out. Launched split y
+// is then split (rot + y) % splits, and the merge takes the launched ones from `start` on and around, their splits' order.
+struct Turn {
+    int slots, rot, start;
+};
+__host__ __device__ __forceinline__ Turn turn_of(int64_t pos0, int T, int window, int splits) {
+    const int64_t from = pos0 + 1 - window;
+    const int first = (int) ((window > 0 && from > 0 ? from : 0) / kTile), last = (int) ((pos0 + T - 1) / kTile);
+    if (last - first + 1 >= splits) return {splits, 0, 0};
+    const int slots = last - first + 1, rot = first % splits;
+    return {slots, rot, rot + slots > splits ? splits - rot : 0};
+}
 
 // c += a b on the tensor cores: a 16 x 16 FP16 (lane 4 g + c holds rows g and g + 8, columns 2 c, 2 c + 1 and those
 // 8 on: a[0] row g, a[1] row g + 8, a[2] and a[3] the same rows' later columns), b 16 x 8 (the lane's column g, its rows
@@ -233,7 +248,8 @@ __global__ void __launch_bounds__(256, 2) attend_kernel(const float* __restrict_
                                                       const uint8_t* __restrict__ cells, int stride, int n_head,
                                                       int pos0, int T, int window, int splits, int slots,
                                                       int rot, float* __restrict__ part, float* __restrict__ out,
-                                                      const int32_t* __restrict__ tree, const Segment seg) {
+                                                      const int32_t* __restrict__ tree, const int32_t* __restrict__ now,
+                                                      const Segment seg) {
     constexpr bool CELLS = BITS != 0, PACKED = BITS == 4;
     static_assert(!SEGMENT || CELLS, "a ring is on the card whole");
     __shared__ __align__(16) uint32_t ks[kTile][kRowLd];
@@ -245,6 +261,13 @@ __global__ void __launch_bounds__(256, 2) attend_kernel(const float* __restrict_
     // tree's block has the nodes to hold and asks for the values once the keys are decoded)
     constexpr int kPartWords = (kKvCodes + kKvWords) / 16, kRawWords = TREE ? kPartWords : 2 * kPartWords;
     __shared__ uint4 raw[PACKED ? kTile * kRawWords : 1];
+    if (now) {
+        pos0 = *now;
+        const Turn turn = turn_of(pos0, T, window, splits);
+        slots = turn.slots;
+        rot = turn.rot;
+        if ((int) blockIdx.y >= slots) return;
+    }
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, c = lane & 3;
     const int t0 = (int) blockIdx.x * 8, t = t0 + warp, tl = min(t0 + 7, T - 1);
     const bool live = t < T;
@@ -759,7 +782,13 @@ __global__ void __launch_bounds__(32 * kBlockWarps, 2) attend_block_kernel(const
 // from `start` on and around, which is their splits' order. Eight slots' values are read before the first is added:
 // the sums are a chain, the reads are not.
 __global__ void __launch_bounds__(kHeadDim) attend_merge_kernel(const float* __restrict__ part, int n_head, int slots,
-                                                                 int start, float* __restrict__ out) {
+                                                                 int start, float* __restrict__ out, const int32_t* __restrict__ now,
+                                                                 int T, int window, int splits) {
+    if (now) {
+        const Turn turn = turn_of(*now, T, window, splits);
+        slots = turn.slots;
+        start = turn.start;
+    }
     const size_t at = (size_t) blockIdx.y * n_head + blockIdx.x;
     const float* p = part + at * slots * kPart;
     float m = kNeg;
@@ -843,36 +872,28 @@ int attn_splits(int64_t T, int64_t positions) {
 template <int BITS, bool SEGMENT = false>
 void attend(const float* q, const WindowCache* ring, const CellCache* cells, int n_head, int64_t pos0, int64_t T,
             int64_t window, float* scratch, float* out, cudaStream_t s, const char* what, const int32_t* tree,
-            const Segment& seg = {}) {
+            const int32_t* now = nullptr, const Segment& seg = {}) {
     const int splits = attn_splits(T, cells ? pos0 + T : 0);
     need(pos0 + T + kTile < INT32_MAX && window < INT32_MAX && (!ring || ring->cap < INT32_MAX) && (!cells || cells->stride < INT32_MAX),
          what);
     float* part = splits > 1 ? scratch : nullptr;
     need(!part || (reinterpret_cast<uintptr_t>(part) & 15) == 0, what);
-    // a window's rows reach the tiles from the first row's first position to the last row's own: where those are fewer
-    // than the splits, each is a split's only tile and the other splits are left out
-    int slots = splits, rot = 0;
-    if (T <= kRows) {
-        const int64_t first = (window > 0 ? std::max<int64_t>(0, pos0 + 1 - window) : 0) / kTile, last = (pos0 + T - 1) / kTile;
-        if (last - first + 1 < splits) {
-            slots = (int) (last - first + 1);
-            rot = (int) (first % splits);
-        }
-    }
-    const dim3 grid((unsigned) ((T + 7) / 8), (unsigned) slots);
+    const Turn turn = T <= kRows ? turn_of(pos0, (int) T, (int) window, splits) : Turn{splits, 0, 0};
+    // a position the kernels read when they run: the blocks of the most tiles any window reaches, the rest return
+    const int most = now && window > 0 ? (int) std::min<int64_t>(splits, (window + T + kTile - 3) / kTile + 1) : splits;
+    const dim3 grid((unsigned) ((T + 7) / 8), (unsigned) (now ? most : turn.slots));
     const auto launch = [&](auto kernel) {
         kernel<<<grid, 256, 0, s>>>(q, ring ? ring->k : nullptr, ring ? ring->v : nullptr, ring ? (int) ring->cap : 1,
                                     cells ? cells->cells : nullptr, cells ? (int) cells->stride : 0, n_head, (int) pos0, (int) T,
-                                    (int) window, splits, slots, rot, part, out, tree, seg);
+                                    (int) window, splits, turn.slots, turn.rot, part, out, tree, now, seg);
     };
     if constexpr (SEGMENT) launch(attend_kernel<BITS, false, true>);
     else if (tree) launch(attend_kernel<BITS, true>);
     else launch(attend_kernel<BITS, false>);
     check(what);
     if (!part || (SEGMENT && !seg.done)) return;
-    // the launched splits in their order: the ones past the turn of the splits' count first
-    const int start = rot + slots > splits ? splits - rot : 0;
-    attend_merge_kernel<<<dim3((unsigned) n_head, (unsigned) T), kHeadDim, 0, s>>>(part, n_head, slots, start, out);
+    attend_merge_kernel<<<dim3((unsigned) n_head, (unsigned) T), kHeadDim, 0, s>>>(part, n_head, turn.slots, turn.start, out, now, (int) T,
+                                                                                   (int) window, splits);
     check(what);
 }
 
@@ -882,19 +903,19 @@ size_t attn_scratch_floats() { return (size_t) kPartials * 16 * kPart; }
 
 void attn_prepare(const float* proj, int64_t ld, int64_t T, int n_head, int64_t pos0, float eps, float qk_scale,
                   const float* inv_freq, float* q, const WindowCache* ring, const CellCache* cells, void* stream,
-                  const int32_t* tree) {
+                  const int32_t* tree, const int32_t* now) {
     if (T <= 0) return;
     need(n_head >= 0 && (n_head == 0 || q) && ld >= (int64_t) (2 * n_head + 2) * kHeadDim && pos0 >= 0 &&
              (ring != nullptr) != (cells != nullptr) &&
              (!ring || (ring->cap > 0 && ring->k && ring->v)) && (!cells || (cells->cells && cells->stride >= kv_cell(cells->bits))) &&
              (!cells || cells->bits == 4 || cells->bits == 8) &&
-             (!tree || T <= kRows),
+             ((!tree && !now) || T <= kRows),
          "attn_prepare");
     const dim3 grid((unsigned) T, (unsigned) (n_head + 1));
     const auto launch = [&](auto kernel) {
         kernel<<<grid, kHeadDim, 0, (cudaStream_t) stream>>>(
             proj, ld, n_head, pos0, eps, qk_scale, inv_freq, q, ring ? ring->k : nullptr, ring ? ring->v : nullptr,
-            ring ? ring->cap : 1, cells ? cells->cells : nullptr, cells ? cells->stride : 0, tree);
+            ring ? ring->cap : 1, cells ? cells->cells : nullptr, cells ? cells->stride : 0, tree, now);
     };
     if (cells && cells->bits == 8) launch(attn_prepare_kernel<8>);
     else launch(attn_prepare_kernel<4>);
@@ -915,27 +936,27 @@ void block_attn(const float* q, const WindowCache& c, int n_head, int n_kv, int6
     attend_block_kernel<<<dim3((unsigned) splits, (unsigned) n_kv), 32 * kBlockWarps, 0, (cudaStream_t) stream>>>(
         q, c.k, c.v, (int) c.cap, n_head, n_kv, (int) pos0, (int) T, (int) window, scratch);
     check("block_attn");
-    attend_merge_kernel<<<dim3((unsigned) n_head, (unsigned) T), kHeadDim, 0, (cudaStream_t) stream>>>(scratch, n_head, splits, 0, out);
+    attend_merge_kernel<<<dim3((unsigned) n_head, (unsigned) T), kHeadDim, 0, (cudaStream_t) stream>>>(scratch, n_head, splits, 0, out, nullptr, 0, 0, 0);
     check("block_attn");
 }
 
 void window_attn(const float* q, const WindowCache& c, int n_head, int64_t pos0, int64_t T, int64_t window, float* scratch,
-                 float* out, void* stream, const int32_t* tree) {
+                 float* out, void* stream, const int32_t* tree, const int32_t* now) {
     if (T <= 0) return;
     need(n_head > 0 && n_head <= 16 && pos0 >= 0 && window > 0 && c.cap >= window + T - 1 && c.k && c.v && scratch &&
-             (!tree || T <= kRows),
+             ((!tree && !now) || T <= kRows),
          "window_attn");
-    attend<0>(q, &c, nullptr, n_head, pos0, T, window, scratch, out, (cudaStream_t) stream, "window_attn", tree);
+    attend<0>(q, &c, nullptr, n_head, pos0, T, window, scratch, out, (cudaStream_t) stream, "window_attn", tree, now);
 }
 
 void cell_attn(const float* q, const CellCache& c, int n_head, int64_t pos0, int64_t T, float* scratch, float* out,
-               void* stream, const int32_t* tree) {
+               void* stream, const int32_t* tree, const int32_t* now) {
     if (T <= 0) return;
     need(n_head > 0 && n_head <= 16 && pos0 >= 0 && c.cells && c.stride >= kv_cell(c.bits) && c.stride % 16 == 0 && (c.bits == 4 || c.bits == 8) &&
-             (uintptr_t) c.cells % 16 == 0 && scratch && (!tree || T <= kRows),
+             (uintptr_t) c.cells % 16 == 0 && scratch && ((!tree && !now) || T <= kRows),
          "cell_attn");
-    if (c.bits == 8) attend<8>(q, nullptr, &c, n_head, pos0, T, 0, scratch, out, (cudaStream_t) stream, "cell_attn", tree);
-    else attend<4>(q, nullptr, &c, n_head, pos0, T, 0, scratch, out, (cudaStream_t) stream, "cell_attn", tree);
+    if (c.bits == 8) attend<8>(q, nullptr, &c, n_head, pos0, T, 0, scratch, out, (cudaStream_t) stream, "cell_attn", tree, now);
+    else attend<4>(q, nullptr, &c, n_head, pos0, T, 0, scratch, out, (cudaStream_t) stream, "cell_attn", tree, now);
 }
 
 // A call's rows by its splits are at most a chunk's rows and one split more of each block's eight.
@@ -977,7 +998,7 @@ void basin_prompt_attn(const BasinStage& s, const uint8_t* host, const float* q,
         seg.done = last == tiles;
         const CellCache c{const_cast<uint8_t*>(cells), kv_cell(s.bits), s.bits};
         const auto run = [&](auto bits) {
-            attend<decltype(bits)::value, true>(q, nullptr, &c, n_head, pos0, T, 0, scratch, out, st, "basin_prompt_attn", nullptr, seg);
+            attend<decltype(bits)::value, true>(q, nullptr, &c, n_head, pos0, T, 0, scratch, out, st, "basin_prompt_attn", nullptr, nullptr, seg);
         };
         if (s.bits == 8) run(std::integral_constant<int, 8>{});
         else run(std::integral_constant<int, 4>{});

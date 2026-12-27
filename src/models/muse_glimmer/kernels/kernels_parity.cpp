@@ -849,6 +849,20 @@ void test_attention(int n_head, int window, int64_t cap, int64_t positions, cons
         below(err_w, 1e-2, "window_attn: against FP64 over the ring's rows, across its wrap");
         below(err_g, 1e-2, "cell_attn: against FP64 over the cells");
 
+        // a window's calls that read their position on the card hold the bits of those told it
+        if (T <= kRows) {
+            const size_t n = (size_t) (T * n_head * kHeadDim);
+            const int32_t* now = dev(std::vector<int32_t>{(int32_t) pos});
+            float *d_q2 = zeros<float>(n), *d_o2 = zeros<float>(n);
+            const auto same = [&](const float* x, const float* y) { return host(x, n) == host(y, n); };
+            attn_prepare(d_proj, ld, T, n_head, 0, eps, qk, d_inv, d_q2, &ring, nullptr, nullptr, nullptr, now);
+            window_attn(d_q2, ring, n_head, 0, T, window, d_part, d_o2, nullptr, nullptr, now);
+            expect(same(d_q, d_q2) && same(d_o, d_o2), "window_attn: the position read on the card");
+            attn_prepare(d_proj, ld, T, n_head, 0, eps, qk, nullptr, d_q2, nullptr, &cells, nullptr, nullptr, now);
+            cell_attn(d_q2, cells, n_head, 0, T, d_part, d_o2, nullptr, nullptr, now);
+            expect(same(d_qg, d_q2) && same(d_og, d_o2), "cell_attn: the position read on the card");
+        }
+
         // a row alone holds the bits it has in its window
         if (T > 1 && T <= kRows) {
             const int64_t t = T - 1;
@@ -1026,6 +1040,8 @@ void test_row_calls() {
             // the same of a part that came over the link: this card plays both, its box the one it tells
             uint32_t* words = zeros<uint32_t>(4);
             void* const d_meet = zeros<uint8_t>(meet_bytes());
+            constexpr uint32_t kBase = 5;   // a count's part that the card's memory holds
+            const uint32_t* const d_base = dev(std::vector<uint32_t>{kBase});
             PeerPart link;
             link.sent = words;
             link.x.sent = words;
@@ -1037,11 +1053,13 @@ void test_row_calls() {
                     for (int64_t r = 0; r < E; ++r) part[sent_at(t, r, rows)] = half_of(other[(size_t) (t * E + r)]);
                 link.recv = dev(part);
                 ++link.count;
-                for (void* const box : {(void*) nullptr, d_meet, d_meet}) {
-                    if (box) ++link.count;
+                for (const auto& [box, base] : {std::pair<void*, const uint32_t*>{nullptr, nullptr}, {d_meet, nullptr}, {nullptr, d_base}, {d_meet, d_base}}) {
+                    if (box || base) ++link.count;
+                    PeerPart call = link;
+                    if ((call.base = base)) call.count -= kBase;
                     float *d_mine = dev(upd), *d_h2 = dev(h);
                     DevAct a2(rows, E);
-                    residual_norm_quant(d_h2, d_mine, d_pg, post_eps, d_gn, eps, rows, E, a2.a, nullptr, nullptr, 0.0f, nullptr, link, box);
+                    residual_norm_quant(d_h2, d_mine, d_pg, post_eps, d_gn, eps, rows, E, a2.a, nullptr, nullptr, 0.0f, nullptr, call, box);
                     same = host(words, 2) == std::vector<uint32_t>{link.count, link.count};
                     for (int64_t t = 0; t < rows; ++t) same = same && row_bits(d_h0, a0, t, E) == row_bits(d_h2, a2, t, E);
                     expect(same, box ? "residual_norm_quant: the same with its rows dealt to blocks"

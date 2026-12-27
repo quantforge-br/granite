@@ -140,6 +140,7 @@ struct PeerPart {
     granite::kernels::Exchange x;
     uint32_t* sent = nullptr;
     uint32_t count = 0;
+    const uint32_t* base = nullptr;   ///< not null: the count is `count` past what the card's memory holds here
 };
 
 /// A window's rows dealt to several blocks each: what residual_norm_quant (with `link`, without `edit`), gate_quant and
@@ -217,18 +218,20 @@ constexpr int kTreeSlots = 1 + kRows;
 /// n_head 0: the key head and the value head alone, and no q.
 void attn_prepare(const float* proj, int64_t ld, int64_t T, int n_head, int64_t pos0, float eps, float qk_scale,
                   const float* inv_freq, float* q, const WindowCache* ring, const CellCache* cells, void* stream,
-                  const int32_t* tree = nullptr);
+                  const int32_t* tree = nullptr, const int32_t* now = nullptr);
 
 /// Causal attention of rows at positions pos0 + t, scores scaled by 128^-1/2: over the window (pos0 + t - window,
 /// pos0 + t] of a ring, or over every position up to pos0 + t of a cache of cells. q and out [T][n_head][128], n_head at
 /// most 16; scratch attn_scratch_floats() floats. Queries, keys, values and probabilities enter the products as FP16
 /// and every sum is fp32. A row of a window (T <= kRows) holds the same bits at any T; a chunk's rows may differ in
 /// their last bits with the chunk's size.
+/// With `now` a window's call reads its position from the card's memory when it runs, in place of pos0 (which is then any
+/// position it is valid for), as attn_prepare does: the same launch serves every position.
 size_t attn_scratch_floats();
 void window_attn(const float* q, const WindowCache& c, int n_head, int64_t pos0, int64_t T, int64_t window, float* scratch,
-                 float* out, void* stream, const int32_t* tree = nullptr);
+                 float* out, void* stream, const int32_t* tree = nullptr, const int32_t* now = nullptr);
 void cell_attn(const float* q, const CellCache& c, int n_head, int64_t pos0, int64_t T, float* scratch, float* out,
-               void* stream, const int32_t* tree = nullptr);
+               void* stream, const int32_t* tree = nullptr, const int32_t* now = nullptr);
 /// The block drafter's: row t at position pos0 + t sees [pos0 + t - window + 1, pos0 + T), so the block's rows see each
 /// other. The ring holds n_kv heads a position ([cap][n_kv][128], keys and values apart) and query head h reads KV head
 /// h / (n_head / n_kv); at most 64 query rows a KV head. Scratch block_attn_scratch_floats floats, 16-byte aligned.
