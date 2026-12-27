@@ -92,6 +92,7 @@ struct Lane {
     int32_t* tree = nullptr;     // a tree window's rows: [kRows][kTreeSlots], then their depths [kRows]
     int32_t* lists = nullptr;    // a window's candidates by span of the vocabulary (sample_part): the first card's hold
                                  // every list of a row, the second card's its own
+    void* meet = nullptr;        // where the blocks of a window's row meet (meet_bytes)
     std::vector<float*> early;   // the rows the drafter reads of the second card's stage, a layer each
     unsigned exchanges = 0;
     // --kv basinkv: `cells2` is not there; the other head's cells of the stage's layers are here, mapped host memory,
@@ -225,7 +226,7 @@ class Session final : public model::ModelSession {
         else cell_attn(l.q, *c, nh, pos, n, l.part, l.att, l.st, tree);
         mark(l, kAttend);
         if (g.gguf) iq_gate(l.att, l.proj + qd, ld, n, qd, l.act_o.iq, l.st, w.attn_out.map);
-        else gate_quant(l.att, l.proj + qd, ld, n, qd, l.act_o.act, l.st);
+        else gate_quant(l.att, l.proj + qd, ld, n, qd, l.act_o.act, l.st, l.meet);
         product(w.attn_out, l.act_o, n, out, 0, l.st, 1.0f, 0.0f, peer);
         mark(l, kAttnOut);
     }
@@ -241,7 +242,7 @@ class Session final : public model::ModelSession {
     void hidden(Lane& l, const LayerWeights& w, int n, float* out, float* peer = nullptr) {
         product(w.ffn_in, l.act_e, n, l.gu, 0, l.st);
         if (g.gguf) iq_swiglu(l.gu, w.ffn_in.rows, n, hf, l.act_d.iq, l.st);
-        else swiglu_quant(l.gu, w.ffn_in.rows, n, hf, l.act_d.act, l.st);
+        else swiglu_quant(l.gu, w.ffn_in.rows, n, hf, l.act_d.act, l.st, l.meet);
         mark(l, kFfnIn);
         product(w.ffn_out, l.act_d, n, out, 0, l.st, 1.0f, 0.0f, peer);
         mark(l, kFfnOut);
@@ -266,7 +267,7 @@ class Session final : public model::ModelSession {
         }
         const PeerPart part = exchange(l, l.upd, n);
         residual_input(l.h, l.upd, w.attn_post_norm, g.post_eps, w.ffn_norm, g.rms_eps, n, E, l.act_e, l.st,
-                       w.ffn_in.map, w.edit_attn, w.edit_attn_s, nullptr, part);
+                       w.ffn_in.map, w.edit_attn, w.edit_attn_s, nullptr, part, l.meet);
         mark(l, kNorm);
     }
     // The MLP of layer k, and the read of the residual that follows it.
@@ -275,7 +276,7 @@ class Session final : public model::ModelSession {
         hidden(l, w, n, l.upd, there(l, n));
         const PeerPart part = exchange(l, l.upd, n);
         residual_input(l.h, l.upd, w.ffn_post_norm, g.post_eps, next_norm(l, k), g.rms_eps, n, E, l.act_e, l.st,
-                       next_map(l, k), w.edit_mlp, w.edit_mlp_s, nullptr, part);
+                       next_map(l, k), w.edit_mlp, w.edit_mlp_s, nullptr, part, l.meet);
         mark(l, kNorm);
     }
     // The drafter's read of `rows` rows of the residual after one of its layers, the first at position p; after its last
@@ -799,9 +800,12 @@ public:
             l.tree = static_cast<int32_t*>(c.alloc((size_t) kRows * (kTreeSlots + 1) * 4));
             l.lists = static_cast<int32_t*>(
                 c.alloc((size_t) kRows * (size_t) (c.index ? bk::sampler_part_lists(V - V / 2) : row_lists) * bk::kSamplerNarrowMax * 8));
+            l.meet = c.alloc(meet_bytes());
+            check(cudaMemset(l.meet, 0, meet_bytes()));
             l.logits = static_cast<float*>(c.alloc((size_t) kRows * (size_t) (c.index ? V / 2 : V) * 4));
             Twin& t = twins[c.index];
             t.lane = l;
+            t.lane.meet = nullptr;   // its launches run beside the card's own
             t.lane.proj += (size_t) kPiece * (2 * qd + 2 * kHeadDim);
             t.lane.q += (size_t) kPiece * qd;
             t.lane.att += (size_t) kPiece * qd;

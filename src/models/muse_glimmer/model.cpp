@@ -141,8 +141,8 @@ void product(const Weight& w, const Input& a, int64_t T, float* y, int64_t ld, v
 
 void residual_input(float* h, const float* upd, const float* post_gain, float post_eps, const float* gain, float eps, int64_t T,
                     int64_t E, const Input& a, void* stream, const uint16_t* map, const float* edit, float edit_s, const float* other,
-                    const PeerPart& link) {
-    if (!a.gguf) return residual_norm_quant(h, upd, post_gain, post_eps, gain, eps, T, E, a.act, stream, edit, edit_s, other, link);
+                    const PeerPart& link, void* meet) {
+    if (!a.gguf) return residual_norm_quant(h, upd, post_gain, post_eps, gain, eps, T, E, a.act, stream, edit, edit_s, other, link, meet);
     if (other) granite::kernels::pair_sum_half_local(const_cast<float*>(upd), other, T * E, stream);
     iq_residual(h, upd, post_gain, post_eps, gain, eps, T, E, a.iq, stream, edit, edit_s, map);
 }
@@ -377,7 +377,7 @@ uint64_t MuseModel::session_bytes(const Card& c) const {
     return rows * kChunk + beside + (uint64_t) (g.window_layers() + c.windows) * ring +
            (uint64_t) (g.global_layers() + (far_copy_ ? 0 : c.globals)) * (uint64_t) kv_cell(g.kv_bits) * (uint64_t) ctx_ +
            (far_copy_ ? BasinStage::bytes(g.kv_bits) : 0) +
-           (uint64_t) kRows * (uint64_t) g.n_vocab * 4 * 2 +
+           (uint64_t) kRows * (uint64_t) g.n_vocab * 4 * 2 + meet_bytes() +
            (uint64_t) kRows * 64 * 64 * 8;   // a window's candidate lists: at most 64 a row of 64 entries
 }
 

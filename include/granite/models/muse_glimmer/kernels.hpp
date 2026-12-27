@@ -142,13 +142,19 @@ struct PeerPart {
     uint32_t count = 0;
 };
 
+/// A window's rows dealt to several blocks each: what residual_norm_quant (with `link`, without `edit`), gate_quant and
+/// swiglu_quant take as `meet`, where a row's blocks meet: meet_bytes() of the card's memory, zeroed once and then theirs.
+/// The bits are those of a call without it, which a card that cannot hold a call's blocks at once makes instead. The blocks
+/// of a call wait for each other, so no two streams of a card may run such calls at the same time.
+constexpr size_t meet_bytes() { return (size_t) kRows * 256; }
+
 /// The step between two sublayers, a block a token: h[t] += rms_norm(upd[t], post_eps) * post_gain (upd null: h stays),
 /// then the next product's input rms_norm(h[t], eps) * gain rounded to int8 into `act`.
 /// `other` (of rows of the model's width): the update is upd + other, each rounded to FP16, the bits pair_sum_half_local
 /// leaves of two parts on one card. `link`: the same of a part from the other card, for a window (T <= kRows).
 void residual_norm_quant(float* h, const float* upd, const float* post_gain, float post_eps, const float* gain, float eps,
                          int64_t T, int64_t E, const Act& act, void* stream, const float* edit = nullptr, float edit_s = 0,
-                         const float* other = nullptr, const PeerPart& link = {});
+                         const float* other = nullptr, const PeerPart& link = {}, void* meet = nullptr);
 
 /// x's rows (`ld` floats apart) rounded to 16 bits, each by its own largest magnitude over 32767, into a 16-bit `act`:
 /// the input of a product whose weights were trained over floating point rows.
@@ -238,8 +244,8 @@ void cells_copy(const uint8_t* src, int64_t src_stride, uint8_t* dst, int64_t ds
 
 /// A card's heads of the attention's output, a block a token: att[t][i] * sigmoid(gate[t][i]) for i < n (gate's rows `ld`
 /// apart) rounded to int8 into `act`, each row by its own largest magnitude: the card's part of the token's row.
-void gate_quant(const float* att, const float* gate, int64_t ld, int64_t T, int64_t n, const Act& act, void* stream);
+void gate_quant(const float* att, const float* gate, int64_t ld, int64_t T, int64_t n, const Act& act, void* stream, void* meet = nullptr);
 /// A card's hidden rows of the MLP: silu(gu[t][i]) * gu[t][n + i] for i < n (gu's rows `ld` apart), rounded as gate_quant's.
-void swiglu_quant(const float* gu, int64_t ld, int64_t T, int64_t n, const Act& act, void* stream);
+void swiglu_quant(const float* gu, int64_t ld, int64_t T, int64_t n, const Act& act, void* stream, void* meet = nullptr);
 
 }  // namespace granite::models::muse_glimmer

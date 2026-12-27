@@ -960,6 +960,7 @@ void test_row_calls() {
             expect(same, "residual_norm_quant: an update in two parts leaves the bits of their FP16 sum");
             // the same of a part that came over the link: this card plays both, its box the one it tells
             uint32_t* words = zeros<uint32_t>(4);
+            void* const d_meet = zeros<uint8_t>(meet_bytes());
             PeerPart link;
             link.sent = words;
             link.x.sent = words;
@@ -971,12 +972,16 @@ void test_row_calls() {
                     for (int64_t r = 0; r < E; ++r) part[sent_at(t, r, rows)] = half_of(other[(size_t) (t * E + r)]);
                 link.recv = dev(part);
                 ++link.count;
-                float *d_mine = dev(upd), *d_h2 = dev(h);
-                DevAct a2(rows, E);
-                residual_norm_quant(d_h2, d_mine, d_pg, post_eps, d_gn, eps, rows, E, a2.a, nullptr, nullptr, 0.0f, nullptr, link);
-                same = host(words, 2) == std::vector<uint32_t>{link.count, link.count};
-                for (int64_t t = 0; t < rows; ++t) same = same && row_bits(d_h0, a0, t, E) == row_bits(d_h2, a2, t, E);
-                expect(same, "residual_norm_quant: the other card's part, off the link, leaves the bits of their FP16 sum");
+                for (void* const box : {(void*) nullptr, d_meet, d_meet}) {
+                    if (box) ++link.count;
+                    float *d_mine = dev(upd), *d_h2 = dev(h);
+                    DevAct a2(rows, E);
+                    residual_norm_quant(d_h2, d_mine, d_pg, post_eps, d_gn, eps, rows, E, a2.a, nullptr, nullptr, 0.0f, nullptr, link, box);
+                    same = host(words, 2) == std::vector<uint32_t>{link.count, link.count};
+                    for (int64_t t = 0; t < rows; ++t) same = same && row_bits(d_h0, a0, t, E) == row_bits(d_h2, a2, t, E);
+                    expect(same, box ? "residual_norm_quant: the same with its rows dealt to blocks"
+                                     : "residual_norm_quant: the other card's part, off the link, leaves the bits of their FP16 sum");
+                }
             }
         }
     }
@@ -992,6 +997,15 @@ void test_row_calls() {
                    swiglu_quant(d_gate + (size_t) (first * ld), ld, rows, n, act.a, nullptr);
                }),
                "swiglu_quant: a row's bits in a window's call and in a longer one");
+        void* const d_meet = zeros<uint8_t>(meet_bytes());
+        expect(calls_alike(T, n, [&](int64_t first, int64_t rows, float*, DevAct& act) {
+                   gate_quant(d_att + (size_t) (first * n), d_gate + (size_t) (first * ld), ld, rows, n, act.a, nullptr, d_meet);
+               }),
+               "gate_quant: a row's bits dealt to blocks and in a longer call");
+        expect(calls_alike(T, n, [&](int64_t first, int64_t rows, float*, DevAct& act) {
+                   swiglu_quant(d_gate + (size_t) (first * ld), ld, rows, n, act.a, nullptr, d_meet);
+               }),
+               "swiglu_quant: a row's bits dealt to blocks and in a longer call");
     }
 }
 
@@ -1150,6 +1164,13 @@ void bench() {
                     time_us([&] { gate_quant(d_att, d_gu, 2 * hf, T, qd, ao.a, nullptr); }, T > kRows ? 5 : 50));
         std::printf("bench swiglu_quant n=%-5lld T=%-4lld %10.1f us\n", (long long) hf, (long long) T,
                     time_us([&] { swiglu_quant(d_gu, 2 * hf, T, hf, ah.a, nullptr); }, T > kRows ? 5 : 50));
+        void* const d_meet = zeros<uint8_t>(meet_bytes());
+        if (T <= kRows) {
+            std::printf("bench gate_quant   n=%-5lld T=%-4lld %10.1f us dealt to blocks\n", (long long) qd, (long long) T,
+                        time_us([&] { gate_quant(d_att, d_gu, 2 * hf, T, qd, ao.a, nullptr, d_meet); }, 50));
+            std::printf("bench swiglu_quant n=%-5lld T=%-4lld %10.1f us dealt to blocks\n", (long long) hf, (long long) T,
+                        time_us([&] { swiglu_quant(d_gu, 2 * hf, T, hf, ah.a, nullptr, d_meet); }, 50));
+        }
         {
             const int64_t E = 6656;
             float *d_h = dev(rnd((size_t) (T * E), -1, 1, 98)), *d_u = dev(rnd((size_t) (T * E), -1, 1, 99));
@@ -1158,6 +1179,20 @@ void bench() {
             std::printf("bench residual_norm_quant E=%-5lld T=%-4lld %10.1f us\n", (long long) E, (long long) T,
                         time_us([&] { residual_norm_quant(d_h, d_u, d_gain, 1e-5f, d_gain, 1e-5f, T, E, ae.a, nullptr); },
                                 T > kRows ? 5 : 50));
+            // a window's, this card as both
+            uint32_t* const words = zeros<uint32_t>(4);
+            PeerPart link;
+            link.x.sent = link.sent = words;
+            link.x.box = link.x.peer_box = words + 1;
+            link.x.abort = words + 3;
+            link.recv = d_u;
+            for (void* const box : {(void*) nullptr, d_meet})
+                if (T <= kRows)
+                    std::printf("bench residual_norm_quant E=%-5lld T=%-4lld %10.1f us with the link%s\n", (long long) E, (long long) T,
+                                time_us([&] {
+                                    ++link.count;
+                                    residual_norm_quant(d_h, d_u, d_gain, 1e-5f, d_gain, 1e-5f, T, E, ae.a, nullptr, nullptr, 0.0f, nullptr, link, box);
+                                }, 50), box ? ", dealt to blocks" : "");
             for (void* q : {(void*) d_h, (void*) d_u, (void*) d_gain, (void*) ae.a.frag, (void*) ae.a.sum, (void*) ae.a.scale})
                 cudaFree(q);
         }

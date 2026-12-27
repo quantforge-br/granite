@@ -54,7 +54,7 @@ void product(const Weight& w, const Input& a, int64_t T, float* y, int64_t ld, v
 /// from the other card, of a window over the release's weights.
 void residual_input(float* h, const float* upd, const float* post_gain, float post_eps, const float* gain, float eps, int64_t T,
                     int64_t E, const Input& a, void* stream, const uint16_t* map, const float* edit = nullptr, float edit_s = 0,
-                    const float* other = nullptr, const PeerPart& link = {});
+                    const float* other = nullptr, const PeerPart& link = {}, void* meet = nullptr);
 
 /// The embedding: the release's 4-bit rows, or BF16 ones.
 struct Embedding {
