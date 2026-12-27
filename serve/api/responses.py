@@ -21,7 +21,7 @@ import time
 import uuid
 
 from serve.api.logprobs import MAX_TOP as MAX_TOP_LOGPROBS, REQUEST_KEY as LOGPROBS_KEY
-from serve.frontend import IMAGE_PARTS, VIDEO_PARTS, Event, _late_system_to_user, _parts_of, effort_kwargs, stable_tool_order
+from serve.frontend import IMAGE_PARTS, VIDEO_PARTS, Event, _late_system_to_user, _parts_of, call_arguments, effort_kwargs, stable_tool_order
 
 ENCRYPTED_PREFIX = "granite.r1:"                   # our own reasoning replay strings; others' are ignored
 HOSTED_TOOLS = ("web_search", "web_search_preview", "file_search", "computer_use_preview", "computer_use",
@@ -116,18 +116,10 @@ def _reasoning_text(item, param) -> str:
 
 
 def _arguments(raw, param) -> dict:
-    """A function_call's arguments as the mapping the template renders; non-object arguments are kept as text."""
-    if isinstance(raw, dict):
-        return raw
-    if raw is None or (isinstance(raw, str) and not raw.strip()):
-        return {}
-    if not isinstance(raw, str):
+    """A function_call's arguments as the mapping the template renders."""
+    if raw is not None and not isinstance(raw, (str, dict)):
         raise ResponsesError("function_call arguments must be a JSON string", param)
-    try:
-        value = json.loads(raw)
-    except ValueError:
-        return {"arguments": raw}
-    return value if isinstance(value, dict) else {"arguments": value}
+    return call_arguments(raw)
 
 
 def _tool_output(item, param):

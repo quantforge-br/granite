@@ -37,6 +37,13 @@ def rendered(messages):
 
 
 class ChatToolResults(unittest.TestCase):
+    def test_arguments_that_are_no_object_do_not_refuse_the_conversation(self):
+        for raw, kept in (('{"path":"a', {"arguments": '{"path":"a'}), ("[1]", {"arguments": [1]}), ("", {}),
+                          (None, {}), ({"path": "a"}, {"path": "a"})):
+            call = {"id": "call_a", "type": "function", "function": {"name": "read_file", "arguments": raw}}
+            messages = normalized([{"role": "user", "content": "x"}, {"role": "assistant", "tool_calls": [call]}])
+            self.assertEqual(messages[1]["tool_calls"], [{"function": {"name": "read_file", "arguments": kept}}])
+
     def test_reversed_results_of_the_same_function_follow_call_ids(self):
         raw = history()
         before = copy.deepcopy(raw)
