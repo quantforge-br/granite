@@ -64,11 +64,11 @@ const std::vector<bool> kStageWaits{false, false, false, false, false, false, fa
 constexpr int kStamps = 2048, kDecodeEvery = 200, kChunkEvery = 16;
 // A long prompt's rows cross the stages in pieces, the second card's stage a piece ahead of the first's; a prompt
 // shorter than stages_from() rows is sooner read in tensor parallel than through a pipeline it barely fills. Small pieces
-// fill the pipeline sooner, large ones launch less for a row. A processor runs one block of a product at a time: of 192
-// and 384 rows ffn_out's blocks fill nearly every processor to the last wave, of the sizes between they leave a third
-// idle in it or more. A GGUF pack's products have other blocks and gain nothing from small pieces.
+// fill the pipeline sooner, large ones launch less for a row. A piece is a whole number of 128 rows, which is what the
+// products of a chunk and the SwiGLU at their end take (fq4_swiglu). A GGUF pack's products have other blocks and gain
+// nothing from small pieces.
 constexpr int stages_from(bool gguf) { return gguf ? 1024 : 256; }
-constexpr int piece_rows(bool gguf, int total) { return gguf || total >= 3072 ? kPiece : total >= 640 ? 192 : 128; }
+constexpr int piece_rows(bool gguf, int total) { return gguf || total >= 1536 ? kPiece : total >= 640 ? 256 : 128; }
 // The rows of a piece whose MLP of its last layer the second card's stage runs; the first card's runs the other rows',
 // which leaves both stages the same work: the second card has that layer's attention besides.
 constexpr int seam_rows(int n) { return n * 5 / 8 & ~7; }
