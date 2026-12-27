@@ -5,6 +5,7 @@
 // The forward follows Basalt main 27f1d111 (src/models/qwen4exp/decode/dflash2.cpp).
 #include "models/qwen4exp/dflash2.hpp"
 
+#include "granite/core/on_device.hpp"
 #include "granite/kernels/dense_ops.hpp"
 #include "granite/kernels/gqa_attn.hpp"
 #include "granite/kernels/logprobs.hpp"
@@ -130,6 +131,11 @@ void lay(Dflash2Bufs& b, Carve& c, const Dflash2Meta& d, const Dims& m) {
     b.conf = c.take<float>(kDrafts);
     b.picks = c.take<int32_t>(kDrafts);
     b.ids = c.take<int32_t>(kDfBlock);
+}
+
+void lay(Dflash2PeerBufs& b, Carve& c, const Dims& m) {
+    b.head_act = c.take<uint8_t>(qk::w8a8_act_bytes((int) m.N, kDrafts));
+    b.map = c.take<int32_t>((uint64_t) m.V);
 }
 
 wg::Matrix mat(const void* w, int64_t rows, const float* scale, float* y, int64_t ld_y) {
@@ -355,10 +361,16 @@ Dflash2Context dflash2_context(const Dflash2Weights& w, void* at, void* stream) 
     return {{fc, fc_scale, m.N}, {kv, kv_scale, n_kv}};
 }
 
-uint64_t dflash2_session_bytes(const Dflash2Weights& w) {
-    Dflash2Bufs b;
+uint64_t dflash2_session_bytes(const Dflash2Weights& w, int card) {
+    const Dims m = dims_of(w.meta, w.n_embd, w.n_vocab);
     Carve c(nullptr);
-    lay(b, c, w.meta, dims_of(w.meta, w.n_embd, w.n_vocab));
+    if (card == 0) {
+        Dflash2Bufs b;
+        lay(b, c, w.meta, m);
+    } else {
+        Dflash2PeerBufs b;
+        lay(b, c, m);
+    }
     return c.bytes();
 }
 
@@ -368,10 +380,17 @@ Dflash2Hook::~Dflash2Hook() {
     if (side_) cudaStreamSynchronize(side_);
     for (cudaGraphExec_t g : graph_)
         if (g) cudaGraphExecDestroy(g);
-    if (fork_ev_) cudaEventDestroy(fork_ev_);
-    if (join_ev_) cudaEventDestroy(join_ev_);
+    for (cudaEvent_t e : {fork_ev_, join_ev_, sent_ev_})
+        if (e) cudaEventDestroy(e);
     if (side_) cudaStreamDestroy(side_);
     if (arena_) cudaFree(arena_);
+    if (peer_arena_ || peer_ || scored_ev_) {
+        const core::OnDevice on(w_ ? w_->peer : -1);
+        if (peer_) cudaStreamSynchronize(peer_);
+        if (scored_ev_) cudaEventDestroy(scored_ev_);
+        if (peer_) cudaStreamDestroy(peer_);
+        if (peer_arena_) cudaFree(peer_arena_);
+    }
     if (meta_h_) cudaFreeHost(meta_h_);
 }
 
@@ -409,11 +428,26 @@ bool Dflash2Hook::init(const Dflash2Weights* w, std::string& err) {
     if (cudaStreamCreateWithFlags(&side_, cudaStreamNonBlocking) != cudaSuccess ||
         cudaEventCreateWithFlags(&fork_ev_, cudaEventDisableTiming) != cudaSuccess ||
         cudaEventCreateWithFlags(&join_ev_, cudaEventDisableTiming) != cudaSuccess ||
+        cudaEventCreateWithFlags(&sent_ev_, cudaEventDisableTiming) != cudaSuccess ||
         cudaMemsetAsync(arena_, 0, count.bytes(), side_) != cudaSuccess || cudaStreamSynchronize(side_) != cudaSuccess) {
         err = "cannot set up the drafter's session";
         return false;
     }
     w_ = w;
+    if (w->peer >= 0) {
+        const core::OnDevice on(w->peer);
+        Carve need(nullptr);
+        lay(p_, need, m);
+        if (cudaMalloc(&peer_arena_, need.bytes()) != cudaSuccess ||
+            cudaStreamCreateWithFlags(&peer_, cudaStreamNonBlocking) != cudaSuccess ||
+            cudaEventCreateWithFlags(&scored_ev_, cudaEventDisableTiming) != cudaSuccess) {
+            cudaGetLastError();
+            err = "cannot set up the drafter's session on CUDA" + std::to_string(w->peer);
+            return false;
+        }
+        Carve c((uint8_t*) (((uintptr_t) peer_arena_ + 255) & ~(uintptr_t) 255));
+        lay(p_, c, m);
+    }
     return true;
 }
 
@@ -498,6 +532,35 @@ void Dflash2Hook::rewind(int64_t pos) {
     hi_ = pos;
 }
 
+// The shortlist's logits of the drafts' rows, all in the first card's b_.logits: its places [0, n0) hold ids of the head's
+// first part, [n0, width) of the second. The second card stores its rows there itself.
+void Dflash2Hook::score(int n0, int width, cudaStream_t s) {
+    const DraftHead& h = w_->head;
+    const int N = w_->n_embd, low = h.low_rows;
+    const auto check = [](cudaError_t e) {
+        if (e != cudaSuccess) throw std::runtime_error(std::string("the drafter's head: ") + cudaGetErrorString(e));
+    };
+    qk::w8a8_quantize(b_.xn, b_.head_act, N, kDrafts, s);
+    if (h.parts == 2) {
+        check(cudaEventRecord(fork_ev_, s));
+        check(cudaStreamWaitEvent(side_, fork_ev_, 0));
+        check(cudaMemcpyAsync(p_.head_act, b_.head_act, qk::w8a8_act_bytes(N, kDrafts), cudaMemcpyDeviceToDevice, side_));
+        check(cudaEventRecord(sent_ev_, side_));
+        const core::OnDevice on(w_->peer);
+        check(cudaStreamWaitEvent(peer_, sent_ev_, 0));
+        if (h.bits == 4) {
+            qk::w4a8_head_part(h.plane[1], N, h.rows[1], h.rows[1], p_.head_act, kDrafts, b_.logits + h.first[1], width, peer_);
+        } else {
+            if (low) qk::w8a8_head_part(h.low, N, low, 0, low, p_.head_act, kDrafts, b_.logits, width, peer_);
+            qk::w8a8_head_rows(h.plane[1], N, h.rows[1], p_.map, width - n0, p_.head_act, kDrafts, b_.logits + n0, width, peer_);
+        }
+        check(cudaEventRecord(scored_ev_, peer_));
+    }
+    if (h.bits == 4) qk::w4a8_head_part(h.plane[0], N, h.rows[0], h.rows[0], b_.head_act, kDrafts, b_.logits, width, s);
+    else qk::w8a8_head_rows(h.plane[0], N, h.rows[0], b_.map + low, n0 - low, b_.head_act, kDrafts, b_.logits + low, width, s);
+    if (h.parts == 2) check(cudaStreamWaitEvent(s, scored_ev_, 0));
+}
+
 // The block's stage k (0 .. layers): the half after the attention of layer k - 1 and its MLP half (k > 0), then the half
 // before the attention of layer k (k < layers) or the drafts (k = layers). Everything a stage reads of the block's anchor
 // and position is on the device (b_.meta), so a stage is captured once and replayed.
@@ -562,21 +625,16 @@ void Dflash2Hook::stage(int k, cudaStream_t s) {
     }
     // rows 1 .. 7: the target's head over every token, each row's likeliest; the selector's projection; one path
     const float* xd = b_.x + N;
-    bk::rms_norm_rows(xd, w.norm, b_.xn, kDrafts, N, d.eps, s);
-    qk::w8a8_quantize(b_.xn, b_.head_act, (int) N, kDrafts, s);
     // Only proposals use a shortlist. Target verification scores every row of both shards.
     const int n0 = draft_range(w.head, 0).size();
     const int width = w.head.bits == 4 ? (int) m.V : n0 + (w.head.parts == 2 ? draft_range(w.head, 1).size() : 0);
-    for (int p = 0; p < w.head.parts; ++p) {
-        if (w.head.bits == 4) {
-            qk::w4a8_head_part(w.head.plane[p], (int) N, w.head.rows[p], w.head.rows[p], b_.head_act, kDrafts,
-                                b_.logits + w.head.first[p], width, s);
-        } else {
-            const int start = p == 0 ? 0 : n0;
-            qk::w8a8_head_rows(w.head.plane[p], (int) N, w.head.rows[p], b_.map + start, draft_range(w.head, p).size(),
-                                b_.head_act, kDrafts, b_.logits + start, width, s);
-        }
+    if (w.head.parts == 2 && w.head.bits == 8) {   // the second card's part of the map, beside the norm
+        if (cudaEventRecord(fork_ev_, s) != cudaSuccess || cudaStreamWaitEvent(side_, fork_ev_, 0) != cudaSuccess ||
+            cudaMemcpyAsync(p_.map, b_.map + n0, (size_t) (width - n0) * 4, cudaMemcpyDeviceToDevice, side_) != cudaSuccess)
+            throw std::runtime_error("the drafter's row map did not reach the second card");
     }
+    bk::rms_norm_rows(xd, w.norm, b_.xn, kDrafts, N, d.eps, s);
+    score(n0, width, s);
     float* lp_out = b_.lp + bk::row_logprobs_scratch_floats(kDrafts, (int) m.V);
     bk::row_logprobs(b_.logits, kDrafts, width, b_.picks, d.top_k, lp_out, b_.lp, s);
     if (w.head.bits == 8) qk::draft_map_tokens(lp_out, kDrafts, d.top_k, b_.map, n0, w.head.first[1], s);

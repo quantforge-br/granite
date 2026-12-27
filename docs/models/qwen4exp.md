@@ -150,9 +150,9 @@ After every layer's mixer and after every FFN each card rounds its part of the b
 the other, and the next hyper-connection read adds the two rounded parts, so both cards hold the same bits of the
 residual streams; one card rounds the whole output the same way. In a decode window that read is also the kernel that
 sends: its first blocks round and store the part, and the experts' sum is formed there too, so nothing else runs between
-a block's last product and the exchange. Each card scores its half of the vocabulary; the second card's logits are
-copied to the first, which draws. The weights take 10.2 GiB of each card and a 262,144-token context fits, drafter
-included (it holds a copy of the second card's head rows). Two named cards without peer access both ways, or with unlike
+a block's last product and the exchange. Each card scores its half of the vocabulary; the second stores its logits
+straight in the memory of the first, which draws. The weights take 10.2 GiB of each card and a 262,144-token context fits, drafter
+included. Two named cards without peer access both ways, or with unlike
 SM counts or shared memory, stop the start with the reason: the model never runs on one of them alone. At the start each
 direction of the link is timed with copies (64 MiB for its speed, 8 KiB for its latency): the log's `link` line and the
 engine's `p2p_gbps` and `p2p_us` facts in `/metrics`, first card to second, then back. `--diag-tp-check` compares after
@@ -206,7 +206,8 @@ read that stops at the same turn, on one card and on two, whatever the session d
 ## Drafting
 
 On when the pack has its `dflash2` section; `--spec 0` turns it off and `--spec N` caps the window (default 8: the last
-accepted token and seven drafts). The drafter runs on the first card, beside the target, whatever the cards:
+accepted token and seven drafts). The drafter runs on the first card, beside the target, whatever the cards; a second card
+only scores its part of the head. While a block runs, the rows that the last window keeps become the state:
 
 - **Context.** Every forward row leaves the first hyper-connection read of layers 20, 24, 28, 32 and 36 (the five layers
   after the drafter's targets) in a tap; after the last one, on a stream of its own, `fc` over the five, a norm, and
@@ -214,12 +215,12 @@ accepted token and seven drafts). The drafter runs on the first card, beside the
   too: the next block or window at those positions overwrites them. A prompt's rows go in one batch a chunk.
 - **Block.** The anchor's embedding and seven mask rows through five dense layers, each half (attention, MLP) between
   two dynamic two-tap convolutions; causal attention over the ring's last 2,048 positions and the block's own rows.
-- **Drafts.** The first card holds both parts of the head. For proposals the int8 head scores the first 32,768
-  and last 512 tokens plus one per group of 32 elsewhere, chosen by the largest target logit in the preceding
-  window. With no preceding logits the first id wins each group. The int4 head scores every id. The selector
-  takes each row's 16 likeliest candidates and walks one path from the anchor by log probability plus a
-  low-rank pair score. Each draft carries its chance, which the draft policy reads to pick the window
-  (`include/granite/spec/draft_policy.hpp`).
+- **Drafts.** Each card scores the tokens of its half of the head; the second also holds the int8 head's first 14,336
+  rows, so that both end together. For proposals the int8 head scores the first 32,768 and last 512 tokens plus one per
+  group of 32 elsewhere, chosen by the largest target logit in the preceding window. With no preceding logits the first
+  id wins each group. The int4 head scores every id. The selector takes each row's 16 likeliest candidates and walks one
+  path from the anchor by log probability plus a low-rank pair score. Each draft carries its chance, which the draft
+  policy reads to pick the window (`include/granite/spec/draft_policy.hpp`).
 
 The block's products are the pack's Q8_0 (or BF16 rounded to Q8_0) rounded once more to NVFP4 planes at load, the
 context's projections stay Q8_0 (a prompt's rows read them as FP16), and the convolutions, norms, attention and selector run in fp32. The target checks
