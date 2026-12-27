@@ -159,9 +159,9 @@ __device__ __forceinline__ uint32_t half_above(float x) {
     return h + (bk::half_value(h) < x);
 }
 
-// The rows' latents and keys into the cache.
+// The rows' latents and keys into the cache, from its row `first` on.
 __device__ __forceinline__ void latent_block(float (&squares)[kRows][kKeyRow / 32], float (&inv)[kRows], const LatentWeights& l, const float* kv, int pos, int T,
-                                             const SparseCache& c) {
+                                             const LatentRows& c, size_t first) {
     constexpr int kUnits = kLatent / 32;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
 #pragma unroll 1
@@ -180,10 +180,10 @@ __device__ __forceinline__ void latent_block(float (&squares)[kRows][kKeyRow / 3
 #pragma unroll 1
     for (int i = warp; i < T * (kKeyGroups + 1); i += kWarps) {
         const int row = i / (kKeyGroups + 1), group = i % (kKeyGroups + 1);
-        const size_t p = pos + row;
+        const size_t p = first + row;
         const float* const from = kv + (size_t) row * kKeyRow + group * kKeyGroup;
         if (group == kKeyGroups) {
-            const Angle turn(kTurnsSparse, (int) p, lane);
+            const Angle turn(kTurnsSparse, pos + row, lane);
             const float a = from[2 * lane], b = from[2 * lane + 1];
             *reinterpret_cast<uint32_t*>(c.rope + p * kRope + 2 * lane) = bf_bits(turn.first(a, b)) | bf_bits(turn.second(a, b)) << 16;
             continue;
@@ -294,8 +294,25 @@ __global__ void __launch_bounds__(kThreads, 1) open_kernel(const LatentWeights l
     if (block < kHeads) return head_block(S.head, l, w, block, o, pos, T, k);
     if ((block -= kHeads) < kIndexBlocks) return index_block(S.index, l, x, block, o, pos, T, k);
     if ((block -= kIndexBlocks) < kWeightBlocks) return weight_block(S.weights, x, block, b, T, k);
-    if (block == kWeightBlocks) return latent_block(S.latent.squares, S.latent.inv, l, o.kv, pos, T, c);
+    if (block == kWeightBlocks) return latent_block(S.latent.squares, S.latent.inv, l, o.kv, pos, T, {c.latent, c.scale, c.rope}, (size_t) pos);
     pool_block(S.pool, x, o.key, pos, T, c);
+}
+
+// A draft block's: its rows' latents stay among themselves, and its rows all read what the row before them did.
+__global__ void __launch_bounds__(kThreads, 1) draft_open_kernel(const LatentWeights l, const HeadWeights w, const Opened o, const int32_t* __restrict__ picked,
+                                                                 const DraftPlace* at, int T, const LatentRows own, const SparseWork k) {
+    __shared__ union Memory {
+        HeadMemory head;
+        struct {
+            float squares[kRows][kKeyRow / 32], inv[kRows];
+        } latent;
+        __device__ Memory() {}
+    } S;
+    if (blockIdx.x < kHeads) return head_block(S.head, l, w, blockIdx.x, o, at->at.pos, T, k);
+    const int32_t* const from = picked + (size_t) at->row * (kPools + 1);
+#pragma unroll 1
+    for (int i = threadIdx.x; i <= kPools; i += kThreads) k.picked[i] = from[i];
+    latent_block(S.latent.squares, S.latent.inv, l, o.kv, at->at.pos, T, own, 0);
 }
 
 // ---- the choice of pools ----
@@ -470,11 +487,13 @@ __device__ __forceinline__ uint4 fragment(const uint4 (&a)[kPartRows][N], int ro
     return v;
 }
 
+// DRAFT: the rows are a draft block's, which read the first list, up to the row before them.
+template <bool DRAFT>
 __global__ void __launch_bounds__(kThreads, 1) heads_kernel(const Place* at, const SparseCache c, const SparseWork k) {
     PartMemory& S = *reinterpret_cast<PartMemory*>(part_memory);
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, u = lane & 3;
-    const int part = blockIdx.x, row = blockIdx.y, pos = at->pos + row;
-    const int32_t* const picked = k.picked + (size_t) row * (kPools + 1);
+    const int part = blockIdx.x, row = blockIdx.y, pos = DRAFT ? at->pos - 1 : at->pos + row;
+    const int32_t* const picked = k.picked + (DRAFT ? 0 : (size_t) row * (kPools + 1));
     const int pools = min(picked[0] - part * kPartPools, kPartPools);
     float* const parts = k.parts + ((size_t) row * kSparseParts + part) * kHeads * 2;
     if (pools <= 0) {
@@ -599,9 +618,37 @@ __global__ void __launch_bounds__(kThreads, 1) heads_kernel(const Place* at, con
 
 constexpr int kValueUnits = 4, kValueBlocks = kHeads * kHeadDim / (32 * kValueUnits);
 
+/// A draft block's rows for each other: a head's scores of them, a warp's part each, then row e's shares of the rows up to it.
+struct OwnShares {
+    float part[kWarps][kPass][kPass], share[kPass][kPass];
+};
+__device__ __forceinline__ void own_scores(OwnShares& S, const LatentRows& own, const SparseWork& k, int head, int T) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3, group = warp * 32 / kKeyGroup;
+    const auto query = [&](int e) { return (size_t) e * kHeads + head; };
+    static_assert(kLatent == 32 * kWarps && kRope == 16 * 4);
+    int c[4];
+    const uint2 x = g < T ? *reinterpret_cast<const uint2*>(own.latent + g * kLatent + 32 * warp + 8 * t) : make_uint2(0u, 0u);
+    const uint32_t a[4] = {x.x, 0u, x.y, 0u};
+    mma8(c, a, g < T ? *reinterpret_cast<const uint2*>(k.codes + query(g) * kLatent + 32 * warp + 8 * t) : make_uint2(0u, 0u));
+    float turn[2][2] = {};
+    if (warp < 4) {
+        const uint2 y = g < T ? *reinterpret_cast<const uint2*>(own.rope + g * kRope + 16 * warp + 4 * t) : make_uint2(0u, 0u);
+        mma_bf16(turn, make_uint4(y.x, 0u, y.y, 0u), g < T ? *reinterpret_cast<const uint2*>(k.turned + query(g) * kRope + 16 * warp + 4 * t) : make_uint2(0u, 0u));
+    }
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int e = 2 * t + i;
+        S.part[warp][e][g] = e < T && g < T ? __fmaf_rn(whole(c[i]), __fmul_rn(bk::half_value(own.scale[g * kKeyGroups + group]), k.scale[query(e) * kKeyGroups + group]),
+                                                      __fmul_rn(turn[0][i], 1.0f / 16))
+                                            : 0.0f;
+    }
+}
+
 // A block has kValueUnits units of 32 of a head's values, four warps a unit.
-__global__ void __launch_bounds__(kThreads) values_kernel(const HeadWeights w, const float* __restrict__ gate, int T, const SparseWork k, const Act8 out) {
+template <bool DRAFT>
+__global__ void __launch_bounds__(kThreads) values_kernel(const HeadWeights w, const float* __restrict__ gate, int T, const LatentRows own, const SparseWork k, const Act8 out) {
     __shared__ float share[kPass][kSparseParts];
+    __shared__ std::conditional_t<DRAFT, OwnShares, char> block;
     __shared__ uint16_t latent[kPass][kLatent];
     __shared__ Left<4> part[kValueUnits][kWarps / kValueUnits];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, head = blockIdx.x / (kValueBlocks / kHeads), from = blockIdx.x % (kValueBlocks / kHeads) * kValueUnits;
@@ -609,11 +656,25 @@ __global__ void __launch_bounds__(kThreads) values_kernel(const HeadWeights w, c
 #pragma unroll 1
     for (int first = 0; first < T; first += kPass) {
         const int n = min(T - first, kPass);
+        if constexpr (DRAFT) {
+            own_scores(block, own, k, head, T);
+            __syncthreads();
+        }
         if (warp < n) {   // a row's parts: their shares of the probabilities, the sink's gives nothing
             const float* const p = k.parts + (((size_t) (first + warp) * kSparseParts + lane) * kHeads + head) * 2;
             static_assert(kSparseParts == 32);
-            const float top = p[0], most = fmaxf(warp_max(top), sink), s = __fmul_rn(expf(__fsub_rn(top, most)), p[1]);
-            share[warp][lane] = __fdiv_rn(s, __fadd_rn(warp_sum(s), expf(__fsub_rn(sink, most))));
+            float near = -INFINITY;                           // the score of a row of the block
+            if constexpr (DRAFT)
+                if (lane <= warp) {
+                    near = block.part[0][warp][lane];
+#pragma unroll
+                    for (int i = 1; i < kWarps; ++i) near = __fadd_rn(near, block.part[i][warp][lane]);
+                }
+            const float top = p[0], most = fmaxf(warp_max(fmaxf(top, near)), sink), s = __fmul_rn(expf(__fsub_rn(top, most)), p[1]);
+            const float mine = DRAFT ? expf(__fsub_rn(near, most)) : 0.0f, all = __fadd_rn(warp_sum(__fadd_rn(s, mine)), expf(__fsub_rn(sink, most)));
+            share[warp][lane] = __fdiv_rn(s, all);
+            if constexpr (DRAFT)
+                if (lane < kPass) block.share[warp][lane] = __fdiv_rn(mine, all);
         }
         __syncthreads();
 #pragma unroll 1
@@ -628,6 +689,12 @@ __global__ void __launch_bounds__(kThreads) values_kernel(const HeadWeights w, c
                 const uint32_t v = *reinterpret_cast<const uint32_t*>(x + (size_t) p * kHeads * kLatent);
                 a = __fmaf_rn(s, half_low(v), a), b = __fmaf_rn(s, half_high(v), b);
             }
+            if constexpr (DRAFT)
+#pragma unroll 1
+                for (int row = 0; row <= e; ++row) {
+                    const float s = __fmul_rn(block.share[e][row], bk::half_value(own.scale[row * kKeyGroups + c / kKeyGroup]));
+                    a = __fmaf_rn(s, (float) own.latent[row * kLatent + c], a), b = __fmaf_rn(s, (float) own.latent[row * kLatent + c + 1], b);
+                }
             *reinterpret_cast<uint32_t*>(latent[e] + c) = bf_bits(a) | bf_bits(b) << 16;
         }
         __syncthreads();
@@ -650,6 +717,13 @@ __global__ void __launch_bounds__(kThreads) values_kernel(const HeadWeights w, c
 }
 
 bool window_rows(int T) { return T >= 1 && T <= kRows; }
+bool draft_rows(int T) { return T >= 1 && T <= kDrafts; }
+template <bool DRAFT>
+void launch_heads(const Place* at, int T, const SparseCache& c, const SparseWork& k, void* stream) {
+    if (cudaFuncSetAttribute(heads_kernel<DRAFT>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(PartMemory)) != cudaSuccess) check_launch("sparse_heads");
+    heads_kernel<DRAFT><<<dim3(kSparseParts, T), kThreads, sizeof(PartMemory), (cudaStream_t) stream>>>(at, c, k);
+    check_launch("sparse_heads");
+}
 
 }  // namespace
 
@@ -671,14 +745,27 @@ void sparse_pick(const Place* at, int first, int T, const SparseWork& k, void* s
 }
 void sparse_heads(int heads, const Place* at, int T, const SparseCache& c, const SparseWork& k, void* stream) {
     require(window_rows(T) && heads == kHeads, "sparse_heads: rows");
-    if (cudaFuncSetAttribute(heads_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(PartMemory)) != cudaSuccess) check_launch("sparse_heads");
-    heads_kernel<<<dim3(kSparseParts, T), kThreads, sizeof(PartMemory), (cudaStream_t) stream>>>(at, c, k);
-    check_launch("sparse_heads");
+    launch_heads<false>(at, T, c, k, stream);
 }
 void sparse_values(const HeadWeights& w, int heads, const float* gate, int T, const SparseWork& k, const Act8& out, void* stream) {
     require(window_rows(T) && heads == kHeads, "sparse_values: rows");
-    values_kernel<<<kValueBlocks, kThreads, 0, (cudaStream_t) stream>>>(w, gate, T, k, out);
+    values_kernel<false><<<kValueBlocks, kThreads, 0, (cudaStream_t) stream>>>(w, gate, T, {}, k, out);
     check_launch("sparse_values");
+}
+void draft_queries(const LatentWeights& l, const HeadWeights& w, int heads, const Opened& o, const int32_t* picked, const DraftPlace* at, int T, const LatentRows& own,
+                   const SparseWork& s, void* stream) {
+    require(draft_rows(T) && heads == kHeads && w.q_b.type == iq::Q8_0, "draft_queries: rows");
+    draft_open_kernel<<<kHeads + 1, kThreads, 0, (cudaStream_t) stream>>>(l, w, o, picked, at, T, own, s);
+    check_launch("draft_queries");
+}
+void draft_heads(int heads, const DraftPlace* at, int T, const SparseCache& c, const SparseWork& s, void* stream) {
+    require(draft_rows(T) && heads == kHeads, "draft_heads: rows");
+    launch_heads<true>(&at->at, T, c, s, stream);
+}
+void draft_values(const HeadWeights& w, int heads, const float* gate, int T, const LatentRows& own, const SparseWork& s, const Act8& out, void* stream) {
+    require(draft_rows(T) && heads == kHeads, "draft_values: rows");
+    values_kernel<true><<<kValueBlocks, kThreads, 0, (cudaStream_t) stream>>>(w, gate, T, own, s, out);
+    check_launch("draft_values");
 }
 
 }  // namespace granite::models::hy_v4_flash

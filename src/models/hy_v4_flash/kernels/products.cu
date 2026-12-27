@@ -2,7 +2,7 @@
 // latents and the output gate, an attention's output, the first layer's dense block and the head.
 //
 // A block has some rows of a matrix, and its warps split their columns. A warp's sum goes along its columns; the warps' sums are
-// added in their order. The rows of a launch that take the longest come first, one a block.
+// added in their order. The rows of a launch that take the longest come first, one a block. Q8_0 is the drafter's type.
 #include "words.cuh"
 
 namespace granite::models::hy_v4_flash {
@@ -76,14 +76,14 @@ template <int TY>
 __global__ void __launch_bounds__(kThreads) out_kernel(const uint8_t* __restrict__ w, int heads, const Act8 x, int T, const ToBoth to) {
     __shared__ uint32_t grid[iq::Grid<TY>::kWords > 0 ? iq::Grid<TY>::kWords : 1];
     __shared__ Left<2> part[kWarps];
-    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, tile = blockIdx.x, tiles = heads * kHeadDim / kTileCols;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, tile = blockIdx.x, tiles = heads * kHeadDim / kTileCols, from = warp * tiles / kWarps;
     stage_grid<TY>(grid);
 #pragma unroll 1
     for (int first = 0; first < T; first += kPass) {
         const int n = min(T - first, kPass);
         TileSums f;
         run_tiles<TY>(f, w + (size_t) tile * tiles * kTileBytes<TY>, grid, entries(x, heads * kHeadDim, lane, [&](int e) { return e < n ? first + e : -1; }),
-                      warp * (tiles / kWarps), tiles / kWarps);
+                      from, (warp + 1) * tiles / kWarps - from);
         part[warp].put(f);
         __syncthreads();
 #pragma unroll 1
@@ -179,18 +179,18 @@ void attention_open(const LatentWeights& w, const uint8_t* index_key, const Tile
     case iq::TY:                                                                                                                                \
         open_kernel<iq::TY><<<items < kMostBlocks ? items : kMostBlocks, kThreads, 0, (cudaStream_t) stream>>>(w, index_key, gate.w, heads, b, x, T, out); \
         break;
-        GRANITE_HY_GATE_TYPES(GRANITE_HY_CASE)
+        GRANITE_HY_GATE_TYPES(GRANITE_HY_CASE) GRANITE_HY_CASE(Q8_0)
 #undef GRANITE_HY_CASE
         default: throw std::runtime_error("hy_v4_flash attention_open: no kernel for the gate's type");
     }
     check_launch("attention_open");
 }
 void attention_out(const Tiles& w, int heads, const Act8& x, int T, uint16_t* own, const Link& link, void* stream) {
-    require(window_rows(T) && heads % kWarps == 0, "attention_out: rows");
+    require(window_rows(T), "attention_out: rows");
     switch (w.type) {
 #define GRANITE_HY_CASE(TY)                                                                                                      \
     case iq::TY: out_kernel<iq::TY><<<kEmbd / kTileRows, kThreads, 0, (cudaStream_t) stream>>>(w.w, heads, x, T, ToBoth{own, link}); break;
-        GRANITE_HY_GATE_TYPES(GRANITE_HY_CASE)
+        GRANITE_HY_GATE_TYPES(GRANITE_HY_CASE) GRANITE_HY_CASE(Q8_0)
 #undef GRANITE_HY_CASE
         default: throw std::runtime_error("hy_v4_flash attention_out: no kernel for its type");
     }

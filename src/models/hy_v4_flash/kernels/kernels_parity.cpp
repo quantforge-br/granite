@@ -8,9 +8,9 @@ namespace {
 
 // ---- attention_open ----
 void open_section() {
-    for (const int type : {iqt::IQ4_XS, iqt::Q4_K}) {
+    for (const int type : {iqt::IQ4_XS, iqt::Q4_K, iqt::Q8_0}) {
         Rng rng(1);
-        const int heads = g_small ? 2 : type == iqt::Q4_K ? kHeadsSparse / 2 : kHeadsWide / 2, rows = heads * kHeadDim, T = 11;
+        const int heads = g_small ? 2 : type == iqt::IQ4_XS ? kHeadsWide / 2 : kHeadsSparse / 2, rows = heads * kHeadDim, T = 11;
         Units qa(kQueryRank, kEmbd, 0.02, rng), kv(kKeyRow, kEmbd, 0.02, rng), key(kIndexDim, kEmbd, 0.02, rng);
         Matrix gate(type, rows, kEmbd, rng);
         Rows x(T, kEmbd, rng);
@@ -77,8 +77,8 @@ void check_part(const std::string& name, int T, const uint16_t* own, const uint3
 }
 
 void out_section() {
-    for (const int type : {iqt::IQ4_XS, iqt::Q4_K})
-        for (const int heads : {16, 32}) {
+    for (const int type : {iqt::IQ4_XS, iqt::Q4_K, iqt::Q8_0})
+        for (const int heads : {16, type == iqt::Q8_0 ? kDraftFf / 2 / kHeadDim : 32}) {
             if (g_small && (heads == 16) != (type == iqt::Q4_K)) continue;
             Rng rng(2);
             const int cols = heads * kHeadDim, T = 10;

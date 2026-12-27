@@ -1,10 +1,10 @@
 set(_hy src/models/hy_v4_flash)
-add_library(hy_v4_flash_kernels STATIC ${_hy}/kernels/experts.cu ${_hy}/kernels/products.cu ${_hy}/kernels/prompt_experts.cu
+add_library(hy_v4_flash_kernels STATIC ${_hy}/kernels/draft.cu ${_hy}/kernels/experts.cu ${_hy}/kernels/products.cu ${_hy}/kernels/prompt_experts.cu
   ${_hy}/kernels/prompt_index.cu ${_hy}/kernels/prompt_sparse.cu ${_hy}/kernels/prompt_window.cu ${_hy}/kernels/prompts.cu ${_hy}/kernels/sparse.cu ${_hy}/kernels/streams.cu ${_hy}/kernels/window.cu)
 target_include_directories(hy_v4_flash_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(hy_v4_flash_kernels PUBLIC ${_gpu_runtime_target})
 if(BUILD_TESTING)
-  foreach(_test kernels prompts)
+  foreach(_test draft kernels prompts)
     add_executable(hy_v4_flash_${_test}_parity ${_hy}/kernels/${_test}_parity.cpp)
     target_include_directories(hy_v4_flash_${_test}_parity PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/tests)
     target_link_libraries(hy_v4_flash_${_test}_parity PRIVATE hy_v4_flash_kernels ${_gpu_runtime_target})

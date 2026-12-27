@@ -38,6 +38,10 @@ constexpr int kEngramLayers = 4, kNgram = 3, kNgramHeads = 8;
 constexpr int kEngramRows = (kNgram - 1) * kNgramHeads, kEngramWidth = 96;   ///< table rows a token and layer, values a row
 constexpr int kEngramIn = kEngramRows * kEngramWidth;
 
+// the drafter: a block of rows after the last token, which reads what the last row before it read in as many layers of the model
 constexpr int kDraftBlock = 8;                                 ///< a window of drafts: the last token and the seven after it
+constexpr int kDrafts = kDraftBlock - 1, kDraftLayers = 5, kDraftFf = 9216;
+constexpr int kDraftRank = 128;                                ///< of what a draft's token adds to the next one's logits
+constexpr int kFusedRows = 3;                                  ///< the block's first rows, which have the model's last state in them
 
 }  // namespace granite::models::hy_v4_flash

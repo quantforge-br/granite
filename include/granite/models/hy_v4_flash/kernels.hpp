@@ -227,7 +227,7 @@ void sparse_pick(const Place* at, int first, int T, const SparseWork& k, void* s
 void sparse_heads(int heads, const Place* at, int T, const SparseCache& c, const SparseWork& k, void* stream);
 void sparse_values(const HeadWeights& w, int heads, const float* gate, int T, const SparseWork& k, const Act8& out, void* stream);
 
-/// The card's part of an attention's output: FP16 into own [T][kEmbd] and to the other card.
+/// The card's part of an attention's output: FP16 into own [T][kEmbd] and to the other card. The columns are kHeadDim a head.
 void attention_out(const Tiles& w, int heads, const Act8& x, int T, uint16_t* own, const Link& link, void* stream);
 
 /// The first layer's dense block: hidden [T][kDenseFf / 2] BF16, then the card's part of the output.
@@ -372,5 +372,87 @@ void prompt_experts(const Tiles& in, const Tiles& out, int card, int T, const Pr
 void prompt_experts_shared(const ExpertWeights& w, int T, const PromptExperts& k, void* stream);
 /// The card's part of the block's output, once `got` and `back` are here.
 void prompt_experts_close(const ExpertWeights& w, int T, const PromptExperts& k, uint16_t* own, void* stream);
+
+// ---- the drafter: a block of T <= kDrafts rows, from the last token's on ------------------------------------------------------
+//
+// A layer of it is attention_open, draft_queries, draft_heads, draft_values and attention_out, then draft_in and attention_out for its
+// feed-forward block. The rows have the last token and then the mask in them; the token that a row gives enters the next row's logits
+// alone, in draft_correct and draft_pick, a pair of launches a draft.
+
+struct DraftLayer {
+    const float *attn_norm = nullptr, *attn_post_norm = nullptr, *ffn_norm = nullptr;
+    LatentWeights latent;
+    HeadWeights head;
+    Tiles in, out;                                             ///< Q8_0: gate and up [kDraftFf / 2][kEmbd], tile by tile; [kEmbd][kDraftFf / 2]
+};
+struct DraftWeights {
+    Tiles fuse;                                                ///< Q8_0 [kEmbd / 2][2 kEmbd]: the card's half of the rows
+    const float *token_norm = nullptr, *state_norm = nullptr;  ///< [kEmbd]
+    const float* gate[kFusedRows] = {};                        ///< [kEmbd]
+    const uint16_t* mask = nullptr;                            ///< BF16 [kEmbd]: the mask's embedding
+    const float *output_norm = nullptr, *correct_state_norm = nullptr, *correct_token_norm = nullptr;   ///< [kEmbd]
+    Tiles correct_state, correct_token;                        ///< Q8_0: gate and up [kEmbd / 2][kEmbd], tile by tile
+    const uint8_t* down = nullptr;                             ///< BF16 units [kDraftRank][kEmbd / 2]
+    Tiles out;                                                 ///< Q8_0: a tile has 32 tokens by kDraftRank columns, the second 16 where a tile's last half of columns is
+    const float *scale = nullptr, *confidence = nullptr, *bias = nullptr;   ///< [kDrafts], [kEmbd + kDraftRank], [1]
+};
+/// Where a block stands, on the card.
+struct DraftPlace {
+    Place at;            ///< the last token's position
+    int32_t token = 0;   ///< it
+    int32_t row = 0;     ///< the row before it, in the window that was the last
+};
+/// A block's rows between its launches. The words are of the cards' exchanges, as a window's.
+struct DraftWork {
+    float* x = nullptr;             ///< [T][kEmbd]: the residual
+    uint16_t* token = nullptr;      ///< BF16 [kEmbd]: the last token's embedding
+    float* fused = nullptr;         ///< [kEmbd / 2]: the card's half of what the first rows get
+    LatentRows own;                 ///< the rows' own latents, [T]
+    float* lead = nullptr;          ///< [T][2][kEmbd / 2]: the correction's gate and up, of the rows' states alone
+    float* chance = nullptr;        ///< [T]: the confidence, of the states alone
+    float* logits = nullptr;        ///< [T][kVocab / 2]: the head's
+    float* parts = nullptr;         ///< [kEmbd / 2 / kTileRows][kDraftRank]
+    float* delta = nullptr;         ///< [kDraftRank]: the card's part
+    uint64_t* best = nullptr;       ///< [2]: the card's likeliest token (draft_key), and the launch's own, zero before and after
+    uint32_t* count = nullptr;      ///< zero before and after a launch
+    Link token_link, fused_link, delta_link, best_link;        ///< words [kEmbd / 2], [kEmbd / 2], [kDraftRank], [4]
+    uint64_t* found = nullptr;      ///< [kDrafts], the host's memory: the card's likeliest token of each row
+    float* sure = nullptr;          ///< [kDrafts], the host's memory: how likely the model is to take it
+};
+/// A logit and its token as a number: the larger the likelier, the lower token first among equals. Never 0.
+constexpr int32_t draft_token(uint64_t key) { return (int32_t) ~(uint32_t) key; }
+
+/// The card's half of what the first rows get from the token's embedding, which the card that has it sends, and from the state before it:
+/// states [][kEmbd] BF16, by the last window's rows.
+void draft_fuse(const DraftWeights& w, int card, const uint16_t* embd, const DraftPlace* at, const uint16_t* states, const DraftWork& k, uint32_t* abort, void* stream);
+/// What a step adds to the rows: with `own`, a sublayer's output as the cards' parts, times `norm` once it is normed, if there is one; without,
+/// the rows start.
+struct DraftAdd {
+    const uint16_t* own = nullptr;
+    Link link;
+    const float* norm = nullptr;
+};
+/// The rows normed and weighed, in each form that is asked for; after the last layer (`last`) also normed again for the correction: `state`.
+struct DraftRead {
+    const float* norm = nullptr;
+    uint16_t* b = nullptr;
+    Act8 q;
+    bool last = false;
+    Act8 state;
+};
+void draft_step(const DraftWeights& w, int card, const DraftAdd& a, const DraftRead& r, int T, const DraftWork& k, uint32_t* abort, void* stream);
+/// The heads' queries, the rows' latents into k.own, and the list `picked` [][kPools + 1] of the row before the block as the block's.
+void draft_queries(const LatentWeights& l, const HeadWeights& w, int heads, const Opened& o, const int32_t* picked, const DraftPlace* at, int T, const LatentRows& own,
+                   const SparseWork& s, void* stream);
+/// What every row reads of the cache `c`, as sparse_heads has it; then with it what the row reads of the block, up to itself.
+void draft_heads(int heads, const DraftPlace* at, int T, const SparseCache& c, const SparseWork& s, void* stream);
+void draft_values(const HeadWeights& w, int heads, const float* gate, int T, const LatentRows& own, const SparseWork& s, const Act8& out, void* stream);
+/// The feed-forward block's hidden values, int8 [T][kDraftFf / 2]; the same of the correction, of the rows' states x: k.lead.
+void draft_in(const Tiles& w, const Act8& x, int T, const Act8& hidden, void* stream);
+void draft_lead(const Tiles& w, const Act8& x, int T, float* lead, void* stream);
+/// The correction of row j's logits by the token before it, the likelier of what the cards found for row j - 1: the card's part of k.delta.
+void draft_correct(const DraftWeights& w, int card, const uint16_t* embd, int j, const DraftWork& k, uint32_t* abort, void* stream);
+/// Row j's likeliest token, and with `more` its embedding to the other card.
+void draft_pick(const DraftWeights& w, int card, const uint16_t* embd, int j, bool more, const DraftWork& k, uint32_t* abort, void* stream);
 
 }  // namespace granite::models::hy_v4_flash
