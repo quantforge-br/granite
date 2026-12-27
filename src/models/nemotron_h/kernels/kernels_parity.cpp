@@ -663,36 +663,44 @@ void prompt_bench() {
     }
 }
 
-void attention_rows() {
-    constexpr int N = 150;   // positions: more than two tiles
-    const std::vector<float> q = uniform((size_t) N * kQShare, -3, 3, 41);
+// A conversation of n positions, with queries from `first` on.
+struct Talk {
+    int first;
+    std::vector<float> q;
     std::vector<uint16_t> k, v;
-    for (const float f : uniform((size_t) N * kHeadDim, -3, 3, 42)) k.push_back(granite::kernels::f16_from_f32(f));
-    for (const float f : uniform((size_t) N * kHeadDim, -3, 3, 43)) v.push_back(granite::kernels::f16_from_f32(f));
-    const Cells cells{dev(k), dev(v)};
-    const float* const qd = dev(q);
+    Cells cells;
+    const float* on;
+    Talk(int n, int first, uint32_t seed) : first(first), q(uniform((size_t) (n - first) * kQShare, -3, 3, seed)) {
+        for (const float f : uniform((size_t) n * kHeadDim, -3, 3, seed + 1)) k.push_back(granite::kernels::f16_from_f32(f));
+        for (const float f : uniform((size_t) n * kHeadDim, -3, 3, seed + 2)) v.push_back(granite::kernels::f16_from_f32(f));
+        cells = {dev(k), dev(v)}, on = dev(q);
+    }
+};
+
+void attention_rows() {
+    constexpr int N = 150, kLong = 9000, kLast = 72;   // positions: more than two tiles, and several for each of a window's splits
     float* const scratch = alloc<float>(attention_scratch_floats());
     Acts out(N, kQShare);
     out.blank();
-    const auto run = [&](int pos, int T, int64_t end) {
+    const auto run = [&](const Talk& of, int pos, int T, int64_t end) {
         const Place* const at = dev(std::vector<Place>{Place{pos, pos}});
-        attention(qd + (size_t) pos * kQShare, cells, at, T, end, scratch, out.on, nullptr);
+        attention(of.on + (size_t) (pos - of.first) * kQShare, of.cells, at, T, end, scratch, out.on, nullptr);
         out.fetch();
     };
-    const auto error = [&](int pos, int T) {   // over the rounding: half a step, and the FP16 operands' own
+    const auto error = [&](const Talk& of, int pos, int T) {   // over the rounding: half a step, and the FP16 operands' own
         double err = 0;
         for (int t = 0; t < T; t += T > 8 ? 7 : 1)
             for (int h = 0; h < kHeadsShare; ++h) {
-                const float* const row = &q[((size_t) (pos + t) * kHeadsShare + h) * kHeadDim];
+                const float* const row = &of.q[((size_t) (pos - of.first + t) * kHeadsShare + h) * kHeadDim];
                 std::vector<double> p(pos + t + 1), want(kHeadDim, 0.0);
                 double top = -1e300, sum = 0;
                 for (int i = 0; i <= pos + t; ++i) {
-                    for (int d = 0; d < kHeadDim; ++d) p[i] += (double) row[d] * granite::kernels::f32_from_f16(k[(size_t) i * kHeadDim + d]);
+                    for (int d = 0; d < kHeadDim; ++d) p[i] += (double) row[d] * granite::kernels::f32_from_f16(of.k[(size_t) i * kHeadDim + d]);
                     p[i] /= std::sqrt((double) kHeadDim), top = std::max(top, p[i]);
                 }
                 for (double& e : p) e = std::exp(e - top), sum += e;
                 for (int i = 0; i <= pos + t; ++i)
-                    for (int d = 0; d < kHeadDim; ++d) want[d] += p[i] / sum * granite::kernels::f32_from_f16(v[(size_t) i * kHeadDim + d]);
+                    for (int d = 0; d < kHeadDim; ++d) want[d] += p[i] / sum * granite::kernels::f32_from_f16(of.v[(size_t) i * kHeadDim + d]);
                 for (int d = 0; d < kHeadDim; ++d) {
                     const int c = h * kHeadDim + d;
                     err = std::max(err, std::fabs(out.value(t, c, true) - want[d]) / (0.5 * out.s[(size_t) t * (kQShare / kUnit) + c / kUnit] + 6e-3));
@@ -700,29 +708,37 @@ void attention_rows() {
             }
         return err;
     };
-    char line[160];
-    run(0, N, N);
-    std::snprintf(line, sizeof line, "attention: a prompt of %d rows within %.3f of its rounding", N, error(0, N));
-    expect(error(0, N) < 1.0, line);
-    run(131, 16, 147);
-    const std::vector<uint8_t> all = out.q;
-    const std::vector<float> scales = out.s;
-    std::snprintf(line, sizeof line, "attention: a window of 16 rows within %.3f of its rounding", error(131, 16));
-    expect(error(131, 16) < 1.0, line);
-    run(134, 2, 200);
-    expect(same(out.q.data(), all.data() + 3 * kQShare, 2 * kQShare) && same(out.s.data(), scales.data() + 3 * (kQShare / kUnit), 2 * (kQShare / kUnit)),
-           "attention: two rows alone, the same bits");
+    const auto check = [&](const Talk& of, int pos, int T) {
+        run(of, pos, T, pos + T);
+        const double e = error(of, pos, T);
+        char line[160];
+        std::snprintf(line, sizeof line, "attention: %d rows from position %d on within %.3f of their rounding", T, pos, e);
+        expect(e < 1.0, line);
+    };
+    // a window's first rows again, two of them in a longer launch
+    const auto alone = [&](const Talk& of, int pos) {
+        const std::vector<uint8_t> all = out.q;
+        const std::vector<float> scales = out.s;
+        run(of, pos + 3, 2, pos + 69);
+        expect(same(out.q.data(), all.data() + 3 * kQShare, 2 * kQShare) && same(out.s.data(), scales.data() + 3 * (kQShare / kUnit), 2 * (kQShare / kUnit)),
+               "attention: two rows alone, the same bits");
+    };
+    const Talk near(N, 0, 41), far(kLong, kLong - kLast, 51);
+    check(near, 0, N);
+    check(near, 131, 16), alone(near, 131);
+    check(far, kLong - kLast, kLast);
+    check(far, kLong - 16, 16), alone(far, kLong - 16);
     if (g_bench) {
         constexpr int64_t P = 262144;
-        const Cells far{alloc<uint16_t>(P * kHeadDim), alloc<uint16_t>(P * kHeadDim)};
-        must(cudaMemset(far.k, 0, P * kHeadDim * 2)), must(cudaMemset(far.v, 0, P * kHeadDim * 2));
+        const Cells cells{alloc<uint16_t>(P * kHeadDim), alloc<uint16_t>(P * kHeadDim)};
+        must(cudaMemset(cells.k, 0, P * kHeadDim * 2)), must(cudaMemset(cells.v, 0, P * kHeadDim * 2));
         const float* const queries = dev(uniform((size_t) kChunk * kQShare, -3, 3, 44));
         Acts to(kChunk, kQShare);
         to.blank();
         for (const int pos : {1024, 32768, (int) P - kChunk}) {
             const Place* const at = dev(std::vector<Place>{Place{pos, pos}});
             for (const int T : {1, 8, kChunk})
-                std::printf("bench attention, %d rows at %d: %.1f us\n", T, pos, time_us([&] { attention(queries, far, at, T, pos + T, scratch, to.on, nullptr); }, T > kRows ? 5 : 100));
+                std::printf("bench attention, %d rows at %d: %.1f us\n", T, pos, time_us([&] { attention(queries, cells, at, T, pos + T, scratch, to.on, nullptr); }, T > kRows ? 5 : 100));
         }
     }
 }

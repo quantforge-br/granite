@@ -2,10 +2,10 @@
 // head (granite/models/nemotron_h/kernels.hpp), on the FP16 tensor cores: a warp a row, whose heads are a product's sixteen rows.
 //
 // Block (x, y) has rows 8 x .. 8 x + 7 and split y of the positions: of the tiles of kTile positions those whose index is y past a
-// multiple of the splits. A tile's keys and values come to shared memory for all of the block's rows; then, per sixteen
-// positions, a warp takes the scores q K^T, an online softmax a head (the probabilities rounded to FP16, their sum the rounded
-// ones') and P V into the head's 128 sums, in fp32. The splits' partial sums meet in merge_kernel, which also rounds the
-// row for attn_out.
+// multiple of the splits. A tile's keys and values come to shared memory for all of the block's rows, kStage positions at a time
+// and a stage ahead of the ones in use; then, per sixteen positions, a warp takes the scores q K^T, an online softmax a head (the
+// probabilities rounded to FP16, their sum the rounded ones') and P V into the head's 128 sums, in fp32. The splits' partial
+// sums meet in merge_kernel, which also rounds the row for attn_out.
 #include "units.cuh"
 
 #include <algorithm>
@@ -14,8 +14,10 @@ namespace granite::models::nemotron_h {
 namespace {
 
 constexpr int kTile = 64;
+constexpr int kStage = 32;                       // positions a block has at a time, while those after them are on their way
 constexpr int kSplits = 64;                      // of a window's positions
 constexpr int kMostParts = 2 * kRows * kSplits;  // rows times splits the scratch has room for
+static_assert(kTile % kStage == 0 && kStage % 16 == 0);
 constexpr int kChunkBlocks = 164;                // the blocks a chunk's launch aims at over few positions
 constexpr int kProcessors = 82;
 constexpr int64_t kFar = 8192;                   // positions from which on a chunk's tiles outweigh the merge of its splits
@@ -78,7 +80,7 @@ struct Ring {
 template <class Reads>
 __global__ void __launch_bounds__(256, 2) attend_kernel(const float* __restrict__ q, const Cells cells, const Reads reads, int T,
                                                         float* __restrict__ part) {
-    __shared__ __align__(16) uint32_t ks[kTile][kRowLd], vs[kTile][kRowLd];
+    __shared__ __align__(16) uint32_t ks[2][kStage][kRowLd], vs[2][kStage][kRowLd];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, c = lane & 3;
     const int first = blockIdx.x * 8, t = first + warp, split = blockIdx.y, splits = gridDim.y;
     const bool live = t < T;
@@ -105,14 +107,14 @@ __global__ void __launch_bounds__(256, 2) attend_kernel(const float* __restrict_
             }
     }
     float m0 = kNeg, m1 = kNeg, l0 = 0.0f, l1 = 0.0f, acc[kHeadDim / 8][4] = {};
-#pragma unroll 1
-    for (int base = split * kTile; base < end; base += splits * kTile) {
-        // a thread's four positions of the tile, sixteen apart, eight values of each one's key and value
-        const int key = tid >> 4, j = tid & 15;
+    // the split's stages, in order: a tile has kTile / kStage of them
+    const auto base_of = [&](int n) { return (split + n / (kTile / kStage) * splits) * kTile + n % (kTile / kStage) * kStage; };
+    const auto fetch = [&](int n) {   // a thread's two positions of stage n, sixteen apart, eight values of each one's key and value
+        const int key = tid >> 4, j = tid & 15, base = base_of(n);
 #pragma unroll
-        for (int u = 0; u < 4; ++u) {
+        for (int u = 0; u < kStage / 16; ++u) {
             const int i = key + 16 * u, p = base + i;
-            uint4 *const kd = reinterpret_cast<uint4*>(ks[i]) + j, *const vd = reinterpret_cast<uint4*>(vs[i]) + j;
+            uint4 *const kd = reinterpret_cast<uint4*>(ks[n & 1][i]) + j, *const vd = reinterpret_cast<uint4*>(vs[n & 1][i]) + j;
             if (p >= end) {
                 *kd = *vd = make_uint4(0u, 0u, 0u, 0u);
                 continue;
@@ -122,11 +124,19 @@ __global__ void __launch_bounds__(256, 2) attend_kernel(const float* __restrict_
             asm volatile("cp.async.cg.shared.global [%0], [%1], 16;"
                          :: "r"((uint32_t) __cvta_generic_to_shared(vd)), "l"(reinterpret_cast<const uint4*>(cells.v + (size_t) p * kHeadDim) + j) : "memory");
         }
-        asm volatile("cp.async.commit_group;\ncp.async.wait_group 0;" ::: "memory");
-        __syncthreads();
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+    fetch(0);
+#pragma unroll 1
+    for (int n = 0, base = base_of(0); base < end; base = base_of(++n)) {
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
+        __syncthreads();   // the stage is there, and nobody reads the one before it any more
+        if (base_of(n + 1) < end) fetch(n + 1);
+        const auto& kt = ks[n & 1];
+        const auto& vt = vs[n & 1];
         if (live)
 #pragma unroll 1
-            for (int sub = 0; sub < kTile / 16; ++sub) {
+            for (int sub = 0; sub < kStage / 16; ++sub) {
                 const int sb = base + 16 * sub;
                 if (its.past(sb)) break;
                 float s0[4] = {}, s1[4] = {};
@@ -134,8 +144,8 @@ __global__ void __launch_bounds__(256, 2) attend_kernel(const float* __restrict_
                 // next 8 lanes' 8 after them; of vs for the sums: the first 8 and the last by turns of 8 lanes, the later 16
                 // lanes 8 values on
                 const int r = lane & 7, m = lane >> 3;
-                const uint32_t ka = (uint32_t) __cvta_generic_to_shared(ks[16 * sub + r + 8 * (m >> 1)] + 4 * (m & 1));
-                const uint32_t va = (uint32_t) __cvta_generic_to_shared(vs[16 * sub + r + 8 * (m & 1)] + 4 * (m >> 1));
+                const uint32_t ka = (uint32_t) __cvta_generic_to_shared(kt[16 * sub + r + 8 * (m >> 1)] + 4 * (m & 1));
+                const uint32_t va = (uint32_t) __cvta_generic_to_shared(vt[16 * sub + r + 8 * (m & 1)] + 4 * (m >> 1));
 #define GRANITE_SCORES(s)                                                                                      \
     {                                                                                                          \
         uint32_t kb[4];                                                                                        \
@@ -182,7 +192,6 @@ __global__ void __launch_bounds__(256, 2) attend_kernel(const float* __restrict_
                 GRANITE_SUMS(4) GRANITE_SUMS(5) GRANITE_SUMS(6) GRANITE_SUMS(7)
 #undef GRANITE_SUMS
             }
-        __syncthreads();   // the next tile's rows go over this one's
     }
 #pragma unroll
     for (int o = 1; o < 4; o <<= 1) l0 += __shfl_xor_sync(0xffffffffu, l0, o), l1 += __shfl_xor_sync(0xffffffffu, l1, o);
