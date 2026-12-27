@@ -85,10 +85,14 @@ With IQ3_XXS experts, sixteen codes spread over 483k and over 920k tokens of doc
 
 ## Two cards
 
-`--gpu A,B` names the pair, the first the main card. One card, a third card or a second session stops the start. Both
-cards read the residual streams, route and run the indexer whole. Each holds half the DeltaProduct heads, half the
-attention's query heads with the one key and value head, half the rows of every up projection and of the head, and half
-the columns of every projection back to the streams.
+`--gpu A,B` names the pair, the first the main card. One card, a third card or a second session stops the start. Each card
+holds half the DeltaProduct heads, half the attention's query heads with the one key and value head, half the rows of the
+head and half the token embedding, which either reads from the other's memory. Every MLP lies whole on both.
+
+In a window both cards read the residual streams, route and run the indexer whole, and each computes its half of the heads
+and of the MLPs. A prompt's rows go in two waves, one a card: a card alone keeps its wave's streams, routes it and runs its
+MLPs whole. It sends the other card what the heads, the indexer and the experts read of its rows, and both run the indexer
+whole and their halves of the heads and of the experts over both waves.
 
 `--expert-mode` places the routed experts:
 

@@ -26,7 +26,8 @@ keys are 128 E4M3 codes under a power-of-two scale, and a query is rounded per r
 them. Among equal scores the lower position is selected.
 
 On two cards each card computes its part of a row, and the kernel that reads the row adds the two parts, each rounded to
-FP16, on both cards, so both hold the same bits of the streams.
+FP16: in a window on both cards, so both hold the same bits of the streams, and for a prompt's row on the one card that
+keeps its streams. The bits are the same either way.
 
 A row's result does not depend on how many rows share its call or where it sits among them, and each row reduces in
 its own fixed order. A reply cut before the end of its last window is read again from a checkpoint as a prompt, and

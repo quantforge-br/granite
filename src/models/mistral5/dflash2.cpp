@@ -133,7 +133,7 @@ bool load_drafter(Mistral5Model& m, const std::string& path, core::LoadPlan& rea
             Mistral5Model::Card& c = i ? c1 : c0;
             if (!m.mx(c, find(b + "ffn_gate_up"), b + "ffn_gate_up", 2 * FF, E, reads, file, L.gate_up[i], err,
                       {{i * H, H}, {FF + i * H, H}}) ||
-                !m.mx_cols(c, find(b + "ffn_down"), path, b + "ffn_down", E, FF, L.down[i], err))
+                !m.mx_cols(c, i, find(b + "ffn_down"), path, b + "ffn_down", E, FF, L.down[i], err))
                 return false;
         }
     }
