@@ -48,14 +48,18 @@ std::vector<float> randn(size_t n, float s = 1.f, float mean = 0.f) {
     for (auto& x : v) x = d(rng);
     return v;
 }
+// A small copy or a memset on the default stream may still run when the call returns, and a stream made non-blocking does not
+// wait for that one: the helpers wait for the card, so that a kernel finds its input whole.
 template <class T> T* zeros(size_t n) {
     T* p = nullptr;
     cudaMalloc(&p, n * sizeof(T) + 16);
     cudaMemset(p, 0, n * sizeof(T) + 16);
+    cudaDeviceSynchronize();
     return p;
 }
 template <class T> void put(T* d, const std::vector<T>& h, size_t at = 0) {
     cudaMemcpy(d + at, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice);
+    cudaDeviceSynchronize();
 }
 template <class T> std::vector<T> host(const T* d, size_t n) {
     std::vector<T> h(n);
@@ -287,6 +291,7 @@ struct Outs {   // per layer: MT rows of each output
         cudaMemset(y, 0xff, (size_t) L * MT * ZV * 4);
         cudaMemset(gates, 0xff, (size_t) L * 2 * MT * HV * 4);
         cudaMemset(yq, 0xff, (size_t) L * MT * Q8ROW);
+        cudaDeviceSynchronize();
     }
     void release() const {
         for (void* p : {(void*) h, (void*) gate, (void*) beta, (void*) o, (void*) y, (void*) gates, (void*) yq, (void*) done}) cudaFree(p);
@@ -380,7 +385,10 @@ struct Net {   // L layers' constants and window inputs (MT rows each)
         c.n_keep = keep;
         return c;
     }
-    void set_keep(int n) const { cudaMemcpy(keep, &n, 4, cudaMemcpyHostToDevice); }
+    void set_keep(int n) const {
+        cudaMemcpy(keep, &n, 4, cudaMemcpyHostToDevice);
+        cudaDeviceSynchronize();
+    }
     void release() const {
         for (void* p : {(void*) st, (void*) cw, (void*) dt, (void*) sa, (void*) gamma, (void*) qkv, (void*) x, (void*) z,
                         (void*) wa, (void*) wb, (void*) keep})
