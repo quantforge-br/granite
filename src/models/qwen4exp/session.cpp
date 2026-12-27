@@ -502,13 +502,24 @@ public:
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override {
         if (!df_) return {model::Status::NotImplemented, "this start has no drafter"};
         core::OnDevice on(lane_[0].device);
-        return df_->draft_begin(anchor, pos, n, lane_[0].b.logits, head_rows_, lane_[0].s);
+        if (model::Result r = df_->draft_begin(anchor, pos, n, lane_[0].b.logits, head_rows_, lane_[0].s); !r.ok()) return r;
+        // the block follows the rows the last window keeps: they become the state while it runs
+        if (const int64_t k = pos - win_pos_; rows_ > 0 && k > 0 && k <= rows_) {
+            try {
+                commit((int) k, true);
+            } catch (const std::exception& e) {
+                return fail(e.what());
+            }
+        }
+        return {};
     }
     model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed&) override {
         n = 0;
         if (!df_) return {model::Status::NotImplemented, "this start has no drafter"};
         core::OnDevice on(lane_[0].device);
-        return df_->draft_end(ids, conf, max_n, n, lane_[0].s);
+        model::Result r = df_->draft_end(ids, conf, max_n, n, lane_[0].s);
+        after_commit();
+        return r;
     }
     int64_t kv_bytes() const override {
         const int64_t cells = lane_[0].b.kv.basin.map ? lane_[0].b.kv.basin.slots() * 4 : d_.n_qsa * d_.cells;
@@ -534,6 +545,7 @@ public:
         return sizeof prev_ + sizeof rotary_ + core::RunningState::sum(r);
     }
     model::Result running_state(int64_t pos, bool save, core::RunningState& st) override {
+        after_commit();
         st.head.assign(sizeof prev_ + sizeof rotary_, 0);
         if (save) {
             if (model::Result e = settle(pos); !e.ok()) return e;
@@ -790,6 +802,7 @@ private:
 
     /// The call at `pos` keeps the last window's first pos - start rows; position 0 starts a new conversation.
     model::Result settle(int64_t pos) {
+        after_commit();
         if (pos == 0) return reset();
         if (rows_ == 0) {
             if (pos != pos0_)
@@ -841,8 +854,9 @@ private:
     }
 
     /// The last window's first k rows become the state on every card: the GDN replay, the indexer and the n-gram history
-    /// as those rows left them, the n-gram predecessors past them.
-    void commit(int k) {
+    /// as those rows left them, the n-gram predecessors past them. `beside`: the first card runs the drafter's block, so
+    /// its commit goes on the side stream, in few blocks, until after_commit().
+    void commit(int k, bool beside = false) {
         const Geometry& g = g_;
         int i = 0;
         int32_t* h = next_slot(i);
@@ -852,7 +866,8 @@ private:
         for (int c = 0; c < n_; ++c) {
             const Lane& ln = lane_[c];
             const Bufs& b = ln.b;
-            cudaStream_t s = ln.s;
+            const bool side = beside && c == 0;
+            cudaStream_t s = side ? ln.side : ln.s;
             core::OnDevice on(ln.device);
             int32_t* dev = b.stage;
             if (cudaMemcpyAsync(dev + kStKeep, h + kStKeep, (size_t) (kStWords - kStKeep) * 4, cudaMemcpyHostToDevice, s) != cudaSuccess ||
@@ -874,7 +889,7 @@ private:
                 gc.n_layers = d_.n_gdn;
                 gc.n_keep = dev + kStKeep;
                 gc.conv_only = rows_ == 1;   // a one-row window wrote its state (gdn)
-                qk::gdn_commit_layers(gc, s, ln.commit_blocks);
+                qk::gdn_commit_layers(gc, s, side ? ln.commit_blocks / 4 : ln.commit_blocks);
             }
             if (k < rows_) {
                 // the window appended every row: back to the tail it started from, then the kept rows again
@@ -912,6 +927,14 @@ private:
         }
         pos0_ = win_pos_ + k;
         rows_ = 0;
+        beside_ = beside_ || beside;
+    }
+    /// The first card's next work follows a commit that ran beside the drafter.
+    void after_commit() {
+        if (!beside_) return;
+        core::OnDevice on(lane_[0].device);
+        join(lane_[0]);
+        beside_ = false;
     }
 
     // ---- the forward of a window ------------------------------------------------------------------------------------
@@ -1368,6 +1391,7 @@ private:
     int64_t pos0_ = 0;                     // positions kept
     int64_t win_pos_ = 0;                  // the last window's first position, and its rows (0: none waiting)
     int rows_ = 0;
+    bool beside_ = false;                  // the first card's side stream holds a commit its stream does not wait for yet
     int32_t win_tok_[kMaxRows] = {};
     struct {
         int32_t offset = 0;
