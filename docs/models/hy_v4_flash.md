@@ -90,21 +90,28 @@ the model picked for its last row, and a correction that lets each draft depend 
 ## Chat, thinking and tools
 
 The server renders the pack's chat template and reads the reply by its control tokens: reasoning up to `</think>`, the answer, and
-calls as `<tool_calls>` blocks. The release's tags end in a word of its own, `<tool_calls:opensource>`: the server reads it from the template and the
-engine's grammar from the pack's vocabulary. Thinking is on by default. The template knows two levels of effort: `none`, or
-`enable_thinking: false`, turns thinking off, and every other level is `high`. The pack's sampling defaults are temperature 0.9 and
-top-p 1.
+calls as `<tool_calls>` blocks. The release's tags end in a word of its own, `<tool_calls:opensource>`: the server reads it from
+the template and the engine's grammar from the pack's vocabulary. Thinking is on by default. The template knows two levels of
+effort: `none`, or `enable_thinking: false`, turns thinking off, and every other level is `high`. The pack's sampling defaults are
+temperature 0.9 and top-p 1.
 
 ## Memory and speed
 
-The most memory each card held while a server with the drafter read a prompt of nearly the whole context and answered from it:
+The most memory each card held during a request, and the least it had free:
 
-| `--max-context` | Prompt (tokens) | GPU 0, GPU 1 (MiB) | Whole request (s) |
-| ---: | ---: | ---: | ---: |
-| 131,072 | 124,945 | 23,909, 23,849 | 45 |
+| `--max-context` | Drafter | Prompt (tokens) | Used on GPU 0, GPU 1 (MiB) | Free (MiB) |
+| ---: | --- | ---: | ---: | ---: |
+| 65,536 | yes | 3,195 | 23,393, 23,333 | 753, 813 |
+| 131,072 | yes | 124,945 | 23,909, 23,849 | 237, 297 |
+| 196,608 | `--spec 0` | 191,161 | 23,923, 23,887 | 223, 259 |
 
-The weights take 21,899 MiB a card with the drafter, 21,416 without. A position takes 8.1 KiB a card, in the 12 sparse layers alone. A start that does not
-fit says so: lower `--max-context`, or free the drafter's memory with `--spec 0`. The kernels take at most 196,608 of context.
+The caches are whole from the start: a longer prompt takes no more of them. The weights take 21,899 MiB a card with the drafter and
+21,416 without, a position 8.1 KiB a card, in the 12 sparse layers alone. Use 65,536 with the drafter: it leaves room for whatever else
+is on the cards. Do not use 131,072 with the drafter on a card that also draws the desktop: another program's window can take what is
+left. A longer context gains from `--spec 0`, which frees the drafter's memory. A start that does not fit says so. The kernels take at
+most 196,608 of context.
+
+The request with 124,945 tokens took 45 s; the one with 191,161 took 71 s, and the reply had both of the notes that stood a tenth and two thirds into it.
 
 `granite-bench` on two RTX 3090s at 270 W each, seed 7:
 

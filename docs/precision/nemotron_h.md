@@ -57,6 +57,7 @@ The pack of the [LayerFit experts](../models/nemotron_h.md#pack) over 71 windows
 
 Mamba's 11-bit values take nothing measurable: against BF16 ones, on the same rows, the loss moves by +0.0001 [-0.0007, 0.0010].
 
-With BF16 ones, llama.cpp with the same formats, on the same rows, loses 0.0015 [0.0002, 0.0033] more, and against llama.cpp on the pack's
-very weights the engine moves the output by 0.0079 [0.0067, 0.0093]. The likely reason that it is not zero is that a rounding can change which experts a token takes:
-over all the tokens of these texts llama.cpp moves by 0.025 when it only takes four texts a batch, and the engine is 0.028 from it.
+With BF16 ones, llama.cpp with the same formats, on the same rows, loses 0.0015 [0.0002, 0.0033] more, and against llama.cpp on the
+pack's very weights the engine moves the output by 0.0079 [0.0067, 0.0093]. The likely reason that it is not zero is that a rounding can
+change which experts a token takes: over all the tokens of these texts llama.cpp moves by 0.025 when it only takes four texts a batch,
+and the engine is 0.028 from it.
