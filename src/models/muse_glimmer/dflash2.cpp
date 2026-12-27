@@ -196,11 +196,16 @@ void Drafter::commit(int64_t pos0, int rows, cudaStream_t s) {
     const bk::RopeSpec rope = rope_of(d_);
     bk::rms_norm_rows(ctx_, w_.hidden_norm, tmp_, rows, E_, d_.eps, s);
     wide_rows(tmp_, E_, rows, E_, act_c_, s);
+    // a window's keys and values of every layer are one product: one layer's have too few rows to keep the card busy
+    const bool one = rows <= kRows;
+    const int64_t ld = (one ? d_.layers : 1) * 2 * (int64_t) KV_;
+    if (one) fq4_rows(w_.kv, act_c_, rows, kvc_, 0, s);
     for (int l = 0; l < d_.layers; ++l) {
         const DraftLayer& L = w_.layers[(size_t) l];
-        fq4_rows(L.kv, act_c_, rows, kvc_, 0, s);
-        bk::attn_qk_prepare(nullptr, kvc_, kvc_ + KV_, nullptr, L.k_norm, d_.eps, rope, pos_, rows, 0, d_.n_kv, nullptr,
-                            ring(l, 0), ring(l, 1), pos0, s, kHeadDim, false, cap_, nullptr, {}, 2 * (int64_t) KV_);
+        const float* kv = kvc_ + (one ? (size_t) l * 2 * KV_ : 0);
+        if (!one) fq4_rows(L.kv, act_c_, rows, kvc_, 0, s);
+        bk::attn_qk_prepare(nullptr, kv, kv + KV_, nullptr, L.k_norm, d_.eps, rope, pos_, rows, 0, d_.n_kv, nullptr,
+                            ring(l, 0), ring(l, 1), pos0, s, kHeadDim, false, cap_, nullptr, {}, ld);
     }
 }
 

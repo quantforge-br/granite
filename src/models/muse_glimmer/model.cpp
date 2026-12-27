@@ -346,6 +346,7 @@ void MuseModel::drafter(core::LoadPlan& reads, int file) {
         L.q_norm = f32(b + "q_norm", {(uint64_t) kHeadDim});
         L.k_norm = f32(b + "k_norm", {(uint64_t) kHeadDim});
     }
+    w.kv = blank(c, 2 * KV * d.layers, g.n_embd);
     w.hidden_norm = f32("dflash2.hidden_norm", {E});
     w.output_norm = f32("dflash2.output_norm", {E});
     w.selector = reinterpret_cast<const uint32_t*>(bf16("dflash2.selector", {E, R}));
@@ -540,6 +541,12 @@ void MuseModel::settle_drafter() {
         pack(L.ffn_conv, G4);
     }
     pack(w.selector, R);
+    for (size_t l = 0; l < w.layers.size(); ++l) {
+        const Fq4 &from = w.layers[l].kv, to = part(w.kv, (int64_t) l * from.rows, from.rows);
+        const size_t codes = (size_t) (from.rows * from.K / 2);
+        check(cudaMemcpyAsync(const_cast<uint32_t*>(to.w), from.w, codes, cudaMemcpyDeviceToDevice, c.stream));
+        check(cudaMemcpyAsync(const_cast<uint32_t*>(to.s), from.s, codes / (kWGroup / 8), cudaMemcpyDeviceToDevice, c.stream));
+    }
     check(cudaStreamSynchronize(c.stream));
     w.packed = true;
 }

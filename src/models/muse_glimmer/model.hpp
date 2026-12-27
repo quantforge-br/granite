@@ -102,6 +102,7 @@ struct DraftWeights {
     int ff[2] = {};        ///< the MLP's hidden rows of each part
     std::vector<Fq4> fc;   ///< the feature projection's columns, a share per target layer
     std::vector<DraftLayer> layers;
+    Fq4 kv;                ///< the layers' key and value rows again, a layer after the other: a window's context is one product
     const float *hidden_norm = nullptr, *output_norm = nullptr;
     const uint32_t* selector = nullptr;                 ///< BF16 [rank][n_embd], in bf16_rows' order once attached
     const uint16_t *pred = nullptr, *succ = nullptr;    ///< BF16 [n_vocab][rank] each
