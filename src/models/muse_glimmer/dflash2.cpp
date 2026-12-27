@@ -1,6 +1,6 @@
 // src/models/muse_glimmer/dflash2.cpp - Muse Glimmer's DFlash 2 drafter (see dflash2.hpp). The 4-bit products run on
 // fq4_rows over 16-bit rows; bf16_rows takes the small BF16 projections; attn_qk_prepare rotates the heads and
-// writes the rings, gqa_window_attn reads them; dyn_conv2, row_logprobs, candidate_path and candidate_tree are the
+// writes the rings, block_attn reads them; dyn_conv2, row_logprobs, candidate_path and candidate_tree are the
 // shared kernels.
 #include "models/muse_glimmer/dflash2.hpp"
 
