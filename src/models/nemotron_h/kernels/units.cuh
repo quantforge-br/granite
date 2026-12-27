@@ -216,35 +216,49 @@ struct Sums {
     }
 };
 
-constexpr int kAhead = 4;   // units on their way to a lane
+constexpr int kAhead = 4;   // units on their way to a lane, with the activations they meet: a line of the L2's is as far as one of the memory's
+
+/// use(k, ahead[...]) for the units k = 0 .. N - 1 in order, each loaded by load(k, ahead[...]) kAhead units before.
+template <int N, class Held, class Load, class Use>
+__device__ __forceinline__ void along(const Load& load, const Use& use) {
+    static_assert(N >= kAhead);
+    Held ahead[kAhead];
+#pragma unroll
+    for (int j = 0; j < kAhead; ++j) load(j, ahead[j]);
+#pragma unroll 1
+    for (int i = 0; i + kAhead <= N; i += kAhead)
+#pragma unroll
+        for (int j = 0; j < kAhead; ++j) {
+            use(i + j, ahead[j]);
+            if (i + j + kAhead < N) load(i + j + kAhead, ahead[j]);
+        }
+#pragma unroll
+    for (int j = 0; j < N % kAhead; ++j) use(N - N % kAhead + j, ahead[j]);
+}
 
 /// The units of a tile at `w` against a group's entries, units `first` .. first + N - 1 of its columns. `row(e)`: where the
 /// activations of the group's entry e are.
 template <Units U, bool BU, int N, class Row>
 __device__ __forceinline__ void run(Sums& f, const uint8_t* w, const Act8& x, int cols, int first, int entries, int lane, const Row& row) {
-    static_assert(N >= kAhead);
     const int g = lane >> 2, t = lane & 3, steps = cols / kUnit;
     const bool mine = g < entries;
     const uint8_t* q = x.q + (size_t) (mine ? row(g) : 0) * cols + 8 * t;
     const bool has[2] = {2 * t < entries, 2 * t + 1 < entries};
     const size_t r0 = (size_t) (has[0] ? row(2 * t) : 0) * steps, r1 = (size_t) (has[1] ? row(2 * t + 1) : 0) * steps;
-    Unit<U> ahead[kAhead];
-#pragma unroll
-    for (int i = 0; i < kAhead; ++i) ahead[i].load(w + (first + i) * Unit<U>::bytes, lane);
-#pragma unroll 1
-    for (int i = 0; i < N; i += kAhead) {
-#pragma unroll
-        for (int j = 0; j < kAhead; ++j) {
-            const int k = first + i + j;
-            if (i + j >= N) break;
-            const uint2 b = mine ? __ldg(reinterpret_cast<const uint2*>(q + 32 * k)) : make_uint2(0u, 0u);
-            const float2 s = make_float2(has[0] ? __ldg(x.s + r0 + k) : 0.0f, has[1] ? __ldg(x.s + r1 + k) : 0.0f);
-            float2 sum = make_float2(0.0f, 0.0f);
-            if constexpr (Unit<U>::offset) sum = make_float2(has[0] ? __ldg(x.sum + r0 + k) : 0.0f, has[1] ? __ldg(x.sum + r1 + k) : 0.0f);
-            f.add<U, BU>(ahead[j], b, s, sum);
-            if (i + j + kAhead < N) ahead[j].load(w + (k + kAhead) * Unit<U>::bytes, lane);
-        }
-    }
+    struct Held {
+        Unit<U> w;
+        uint2 b;
+        float2 s, sum;
+    };
+    along<N, Held>(
+        [&](int i, Held& to) {
+            const int k = first + i;
+            to.w.load(w + k * Unit<U>::bytes, lane);
+            to.b = mine ? __ldg(reinterpret_cast<const uint2*>(q + 32 * k)) : make_uint2(0u, 0u);
+            to.s = make_float2(has[0] ? __ldg(x.s + r0 + k) : 0.0f, has[1] ? __ldg(x.s + r1 + k) : 0.0f);
+            if constexpr (Unit<U>::offset) to.sum = make_float2(has[0] ? __ldg(x.sum + r0 + k) : 0.0f, has[1] ? __ldg(x.sum + r1 + k) : 0.0f);
+        },
+        [&](int, const Held& now) { f.add<U, BU>(now.w, now.b, now.s, now.sum); });
 }
 
 /// Where lanes left a tile's sums (Sums::v as [r][i][lane]) that of row `r` of the tile and entry `e` is.

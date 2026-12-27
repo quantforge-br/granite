@@ -1,6 +1,7 @@
 // src/models/nemotron_h/kernels/products.cu - a window's dense products (granite/models/nemotron_h/kernels.hpp): the attention's
-// and the head in Q8_0, Mamba's two projections in 11 bits, two small ones of the drafter in BF16. A block has a tile of 32 rows and splits its columns between its
-// warps; a part's sum goes along its columns, and the parts are added in their order.
+// and the head in Q8_0, Mamba's two projections in 11 bits, two small ones of the drafter in BF16. A block has a tile of 32 rows.
+// Its warps split the columns, a part's sum goes along its columns, and the parts are added in their order; of Mamba's a warp has
+// half of the rows and all of their columns.
 #include "units.cuh"
 
 #include "granite/kernels/peer_exchange.cuh"
@@ -150,7 +151,7 @@ template <int COLS, class Sink>
 __global__ void __launch_bounds__(32 * kSmallWarps) small_kernel(const uint8_t* __restrict__ w, const uint16_t* __restrict__ x, int T, const Sink to) {
     __shared__ float sum[kSmallWarps][2][2][32];
     constexpr int kUnits = COLS / Small::cols;
-    static_assert(kSmallWarps * Small::rows == kUnit && COLS % Small::cols == 0 && kUnits >= kAhead);
+    static_assert(kSmallWarps * Small::rows == kUnit && COLS % Small::cols == 0);
     const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3, tile = blockIdx.x;
     const uint8_t* const units = w + (size_t) (tile * kSmallWarps + warp) * kUnits * Small::bytes;
 #pragma unroll 1
@@ -158,24 +159,24 @@ __global__ void __launch_bounds__(32 * kSmallWarps) small_kernel(const uint8_t* 
         const int n = min(T - first, kPass);
         const uint16_t* const row = x + (size_t) (first + (g < n ? g : 0)) * COLS + 4 * t;
         float f[2][2] = {};
-        Small ahead[kAhead];
+        struct Held {
+            Small w;
+            uint2 b[Small::steps];
+        };
+        along<kUnits, Held>(
+            [&](int k, Held& to) {
+                to.w.load(units + (size_t) k * Small::bytes, lane);
 #pragma unroll
-        for (int i = 0; i < kAhead; ++i) ahead[i].load(units + i * Small::bytes, lane);
-#pragma unroll 1
-        for (int i = 0; i < kUnits; i += kAhead)
-#pragma unroll
-            for (int j = 0; j < kAhead; ++j) {
-                const int k = i + j;
-                if (k >= kUnits) break;
+                for (int step = 0; step < Small::steps; ++step) to.b[step] = g < n ? __ldg(reinterpret_cast<const uint2*>(row + Small::cols * k + 16 * step)) : make_uint2(0u, 0u);
+            },
+            [&](int, const Held& now) {
 #pragma unroll
                 for (int step = 0; step < Small::steps; ++step) {
-                    const uint2 b = g < n ? __ldg(reinterpret_cast<const uint2*>(row + Small::cols * k + 16 * step)) : make_uint2(0u, 0u);
                     uint32_t o[4];
-                    ahead[j].operands(o, step);
-                    mma_f16(f, o, b);
+                    now.w.operands(o, step);
+                    mma_f16(f, o, now.b[step]);
                 }
-                if (k + kAhead < kUnits) ahead[j].load(units + (size_t) (k + kAhead) * Small::bytes, lane);
-            }
+            });
 #pragma unroll
         for (int r = 0; r < 2; ++r) sum[warp][r][0][lane] = f[r][0], sum[warp][r][1][lane] = f[r][1];
         __syncthreads();
