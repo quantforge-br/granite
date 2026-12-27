@@ -16,11 +16,12 @@ namespace {
 constexpr int kTile = 64;
 constexpr int kStage = 32;                       // positions a block has at a time, while those after them are on their way
 constexpr int kSplits = 64;                      // of a window's positions
-constexpr int kMostParts = 2 * kRows * kSplits;  // rows times splits the scratch has room for
-static_assert(kTile % kStage == 0 && kStage % 16 == 0);
+constexpr int kMostParts = 8192;                 // rows times splits the scratch has room for
+static_assert(kMostParts >= kChunk && kMostParts >= kRows * kSplits && kTile % kStage == 0 && kStage % 16 == 0);
 constexpr int kChunkBlocks = 164;                // the blocks a chunk's launch aims at over few positions
 constexpr int kProcessors = 82;
 constexpr int64_t kFar = 8192;                   // positions from which on a chunk's tiles outweigh the merge of its splits
+constexpr int64_t kPositionNs = 50, kPartNs = 24;   // of a block's position, and of a row's split in the merge
 constexpr int kPart = kHeadDim + 4;              // a head's partial: the 128 sums, the largest score, the sum
 constexpr int kRowLd = kHeadDim / 2 + 4;         // words between a tile's rows: a read's lanes take 32 banks
 constexpr float kNeg = -1e30f;
@@ -245,15 +246,17 @@ int splits_of(int64_t T, int64_t end) {
     const int64_t rows = (T + 7) / 8, most = kMostParts / T;
     if (end < kFar) return (int) std::max<int64_t>(1, std::min((kChunkBlocks + rows - 1) / rows, most));
     const auto waves = [&](int64_t n) { return (rows * n + kProcessors - 1) / kProcessors; };
+    // nanoseconds: the fullest processor's blocks, then the partial sums out and back in
+    const auto cost = [&](int64_t n) { return waves(n) * end * kPositionNs / n + n * T * kPartNs; };
     int64_t best = 1;
     for (int64_t n = 2; n <= most; ++n)
-        if (waves(n) * best < waves(best) * n) best = n;
+        if (cost(n) < cost(best)) best = n;
     return (int) best;
 }
 
 }  // namespace
 
-size_t attention_scratch_floats() { return (size_t) std::max(kMostParts, 2048) * kHeadsShare * kPart; }
+size_t attention_scratch_floats() { return (size_t) kMostParts * kHeadsShare * kPart; }
 
 void attention(const float* q, const Cells& cells, const Place* at, int T, int64_t end, float* scratch, const Act8& out, void* stream) {
     const int splits = splits_of(T, end);
