@@ -12,8 +12,10 @@ experts read their input as int8, 128 values under one scale: the largest magnit
 bits. Their weights are exact int8 operands: a block of 128 MXFP6 values under the largest of its four scales, an IQ
 block's signed magnitudes. A block's product is then an exact int32 sum, and an output adds its row's blocks in FP32 in
 a fixed order. The pack's BF16 router and latent projections become int8 at load, rounded as activations are, and read
-int8. The DeltaProduct's decay and step inputs and the indexer's keys are BF16 on both sides, in blocks of 64 values
-added the same way; an MXFP8 matrix also reads BF16. The attention's softmax is FP32.
+int8. Over 200,006 rows of 166 conversations that moved the KL against the release by +0.0001 [−0.0001, +0.0003] from the
+BF16 products, and the same top-1 by −0.08 points [−0.14, −0.01]. The DeltaProduct's decay and step inputs and the
+indexer's keys are BF16 on both sides, in blocks of 64 values added the same way; an MXFP8 matrix also reads BF16. The
+attention's softmax is FP32.
 
 A prompt's rows take two shorter ways. The DeltaProduct runs them in blocks of 16: its vectors and a copy of the state
 are BF16 in the products, and the FP32 state is updated once a block. The sparse attention reads its queries and keys as
@@ -87,13 +89,13 @@ alone, in a window and in a chunk:
   sides, its attention also where the rings wrap; and the picks of its screen of the head against the exact products,
   bitwise.
 
-Greedy text across the paths, over 12 turns:
+Text across the paths, 98 prompts of 1 to 1,027 tokens with replies of up to 200, seven of them sampled with a seed:
 
 | Compared | Same text |
 |---|---:|
-| `--spec 0` against the drafter | 12 of 12 |
-| the same pair with `--edit` at strength 0.75 | 12 of 12 |
-| two `--spec 0` runs with `--edit` | 12 of 12 |
+| `--spec 0` against the drafter | 98 of 98 |
+| the same pair with `--edit` at strength `0.75,0,0` | 98 of 98 |
+| the same pair, 400 tokens after 19k, 89k and 213k tokens | 3 of 3 |
 
 A start with `--vision dynamic` and one without it also wrote the same tokens on three chat prompts and after a
 40,512-token prompt.
