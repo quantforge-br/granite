@@ -288,7 +288,7 @@ class Session final : public model::ModelSession {
     // layer it reads their keys and values, a tree's once its kept rows are known. The first card's device is current.
     void tap_rows(int slot, const float* h, int64_t p, int rows) {
         draft->tap(slot, h, rows, a.st);
-        if (slot == draft->slots() - 1 && !tree_rows) draft->commit(p, rows, a.st);
+        if (slot == draft->slots() - 1 && !tree_rows) draft->commit(p, rows);
         mark(a, kContext);
     }
     // The first card's rows h after layer k of `n` at `pos`: those from tap_from on.
@@ -691,11 +691,11 @@ class Session final : public model::ModelSession {
             each([&](Lane& l) {
                 tree_keep(l.ring, 2 * g.window_layers(), cap, l.cells, (int64_t) cell_stride, r.pos, kept, l.st);
             });
-            draft->keep(kept.row, L, st);
+            draft->keep(kept.row, L);
         } else {
             kept.len = 0;   // the rows are in place
         }
-        draft->commit(r.pos, L, st);
+        draft->commit(r.pos, L);
         draft->note(r.pos, L);
         at = r.pos + L;
         heads = L;

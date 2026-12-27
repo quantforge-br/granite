@@ -65,9 +65,10 @@ public:
     int slots() const { return (int) d_.targets.size(); }
     /// `rows` rows of the residual after a slot's layer (n_embd floats apart) into the rows' features. A forward's
     /// slots come in order, each over the same rows; commit() follows the last.
+    /// At most kRows rows are read on a stream of the drafter's own: `s` is then free to go on over h.
     void tap(int slot, const float* h, int rows, cudaStream_t s);
-    /// The tapped rows' keys and values into the rings, the first row at position pos0.
-    void commit(int64_t pos0, int rows, cudaStream_t s);
+    /// The tapped rows' keys and values into the rings, the first row at position pos0. The block that reads them waits.
+    void commit(int64_t pos0, int rows);
     /// The host's record of the same rows.
     void note(int64_t pos0, int rows);
     /// The record ends at `pos`: the session went back there.
@@ -75,7 +76,7 @@ public:
     /// The record starts again at `pos`: the session took another conversation's state, which keeps no rings.
     void forget(int64_t pos);
     /// The tapped rows row[k] (rising, row[k] >= k) to rows k < n: commit() then reads those.
-    void keep(const int32_t* row, int n, cudaStream_t s);
+    void keep(const int32_t* row, int n);
 
     /// How the blocks queued from now on pick each row's draft: its best candidate (temperature 0), or a draw from the
     /// softmax of the row's scores at `temperature`, on the draft stream of `seed` at indices no other block draws at.
@@ -102,6 +103,7 @@ public:
     const kernels::DraftTree* last_tree() const { return tree_pos_ >= 0 ? tree_h_ : nullptr; }
 
 private:
+    void after(cudaStream_t s, cudaStream_t next);   ///< what `next` runs from now on follows what `s` holds
     void stage(int k, int piece, cudaStream_t s);
     void run(int k, int piece, cudaStream_t s);
     void mlp_peer(int l, cudaStream_t s);
@@ -121,6 +123,10 @@ private:
     float *ctx_ = nullptr, *tmp_ = nullptr, *kvc_ = nullptr;   ///< kvc_ [rows][keys | values]
     int32_t* pos_ = nullptr;
     Act act_c_;
+    float* taps_ = nullptr;          ///< a window's rows of each slot, [slots][kRows][n_embd]
+    cudaStream_t context_ = nullptr; ///< the stream the tapped rows are read on: side_ a window's, the caller's a chunk's
+    cudaStream_t side_ = nullptr;    ///< the first card's stream beside the caller's
+    cudaEvent_t read_ = nullptr, turn_ = nullptr;   ///< the context so far is in; after()
     // the block
     int32_t* meta_ = nullptr;     ///< the anchor, the block's first position, its rows' positions [block][3]
     float *x_ = nullptr, *xn_ = nullptr, *u_ = nullptr, *out_ = nullptr, *dyn_ = nullptr, *mask_x_ = nullptr;

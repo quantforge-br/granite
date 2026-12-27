@@ -44,7 +44,7 @@ uint64_t Drafter::session_bytes(const Geometry& g) {
     const uint64_t context = (uint64_t) kChunk * (2 * E + 2 * KV + 3) * 4 + act_bytes(kChunk, (int64_t) E, true);
     const uint64_t rings = (uint64_t) d.layers * 2 * (uint64_t) ring_cells(d) * KV * 2;
     const uint64_t block = B * (6 * E + 4 * (E / (uint64_t) d.conv_group) + 3 * Q + 2 * KV + 2 * F) * 4 + E * 32 +
-                           block_attn_scratch_floats(d.block, d.n_head) * 4 +
+                           block_attn_scratch_floats(d.block, d.n_head) * 4 + d.targets.size() * kRows * E * 4 +
                            act_bytes(d.block, (int64_t) E, true) + act_bytes(d.block, (int64_t) Q, true) +
                            act_bytes(d.block, (int64_t) F, true) + Input::bytes(g.gguf, d.block, (int64_t) E);
     const uint64_t drafts = B * V * 4 + (bk::row_logprobs_scratch_floats(d.block, g.n_vocab) + B * bk::kLogprobStride) * 4 +
@@ -96,6 +96,7 @@ Drafter::Drafter(MuseModel& m, cudaStream_t peer)
     qr_ = floats(B * Q_);
     attn_ = floats(B * Q_);
     att_scr_ = floats(block_attn_scratch_floats(d_.block, d_.n_head));
+    taps_ = floats(d_.targets.size() * kRows * E_);
     gu_ = floats(B * 2 * F0_);
     out_peer_ = c.alloc(window_bytes(d_.block, E_));
     // a layer's input of its products in one piece: the MLP's crosses to the second card whole
@@ -136,7 +137,8 @@ Drafter::Drafter(MuseModel& m, cudaStream_t peer)
     conf_h_ = reinterpret_cast<float*>(ids_h_ + B);
     pos_h_.resize(3 * (size_t) kChunk);
     graph_.assign(3 * ((size_t) d_.layers + 1), nullptr);
-    check(cudaEventCreateWithFlags(&sent_, cudaEventDisableTiming));
+    for (cudaEvent_t* e : {&sent_, &read_, &turn_}) check(cudaEventCreateWithFlags(e, cudaEventDisableTiming));
+    check(cudaStreamCreateWithFlags(&side_, cudaStreamNonBlocking));
     // the second card's half of the head over the drafts' rows
     MuseModel::Card& c1 = m_.cards[1];
     check(cudaSetDevice(c1.id));
@@ -161,7 +163,12 @@ Drafter::~Drafter() {
         cudaEventDestroy(ranked_);
         cudaSetDevice(m_.cards[0].id);
     }
-    if (sent_) cudaEventDestroy(sent_);
+    if (side_) {
+        cudaStreamSynchronize(side_);
+        cudaStreamDestroy(side_);
+    }
+    for (cudaEvent_t e : {sent_, read_, turn_})
+        if (e) cudaEventDestroy(e);
     for (cudaGraphExec_t g : graph_)
         if (g) cudaGraphExecDestroy(g);
     if (meta_h_) cudaFreeHost(meta_h_);
@@ -178,19 +185,37 @@ uint16_t* Drafter::ring(int l, int kv) const {
     return rings_ + (2 * (size_t) l + (size_t) kv) * (size_t) cap_ * (size_t) KV_;
 }
 
+// A window's rows are read beside the layers that follow: `s` only copies them, and side_ does the rest while the model
+// goes on. A chunk's are read where they are, on `s`. Each waits for what the other holds of the rows before.
 void Drafter::tap(int slot, const float* h, int rows, cudaStream_t s) {
-    wide_rows(h, E_, rows, E_, act_c_, s);
-    fq4_rows(w_.fc[(size_t) slot], act_c_, rows, slot == 0 ? ctx_ : tmp_, 0, s);
-    if (slot > 0) bk::add_inplace(ctx_, tmp_, (int64_t) rows * E_, s);
+    if (slot == 0) check(cudaStreamWaitEvent(s, read_));
+    context_ = s;
+    if (rows <= kRows) {
+        float* const own = taps_ + (size_t) slot * kRows * E_;
+        check(cudaMemcpyAsync(own, h, (size_t) rows * E_ * 4, cudaMemcpyDeviceToDevice, s));
+        after(s, side_);
+        h = own;
+        context_ = side_;
+    }
+    wide_rows(h, E_, rows, E_, act_c_, context_);
+    fq4_rows(w_.fc[(size_t) slot], act_c_, rows, slot == 0 ? ctx_ : tmp_, 0, context_);
+    if (slot > 0) bk::add_inplace(ctx_, tmp_, (int64_t) rows * E_, context_);
+    check(cudaEventRecord(read_, context_));
 }
 
-void Drafter::keep(const int32_t* row, int n, cudaStream_t s) {
+void Drafter::after(cudaStream_t s, cudaStream_t next) {
+    check(cudaEventRecord(turn_, s));
+    check(cudaStreamWaitEvent(next, turn_));
+}
+
+void Drafter::keep(const int32_t* row, int n) {
     for (int k = 0; k < n; ++k)
         if (row[k] != k)
-            check(cudaMemcpyAsync(ctx_ + (size_t) k * E_, ctx_ + (size_t) row[k] * E_, (size_t) E_ * 4, cudaMemcpyDeviceToDevice, s));
+            check(cudaMemcpyAsync(ctx_ + (size_t) k * E_, ctx_ + (size_t) row[k] * E_, (size_t) E_ * 4, cudaMemcpyDeviceToDevice, context_));
 }
 
-void Drafter::commit(int64_t pos0, int rows, cudaStream_t s) {
+void Drafter::commit(int64_t pos0, int rows) {
+    const cudaStream_t s = context_;
     for (int t = 0; t < rows; ++t) pos_h_[3 * t] = pos_h_[3 * t + 1] = pos_h_[3 * t + 2] = (int32_t) (pos0 + t);
     check(cudaMemcpyAsync(pos_, pos_h_.data(), (size_t) rows * 12, cudaMemcpyHostToDevice, s));
     const bk::RopeSpec rope = rope_of(d_);
@@ -207,6 +232,7 @@ void Drafter::commit(int64_t pos0, int rows, cudaStream_t s) {
         bk::attn_qk_prepare(nullptr, kv, kv + KV_, nullptr, L.k_norm, d_.eps, rope, pos_, rows, 0, d_.n_kv, nullptr,
                             ring(l, 0), ring(l, 1), pos0, s, kHeadDim, false, cap_, nullptr, {}, ld);
     }
+    check(cudaEventRecord(read_, s));
 }
 
 void Drafter::note(int64_t pos0, int rows) {
@@ -439,6 +465,7 @@ Result Drafter::begin(int32_t anchor, int64_t pos, int n, cudaStream_t s) try {
     const int64_t window = std::min<int64_t>(d_.window, pos - lo_ + 1);
     for (int k = 0; k <= d_.layers; ++k) {
         if (k > 0) {
+            if (k == 1) check(cudaStreamWaitEvent(s, read_));   // the context before the block is in the rings
             block_attn(qr_, {ring(k - 1, 0), ring(k - 1, 1), cap_}, d_.n_head, d_.n_kv, pos, B, window, att_scr_, attn_, s);
             run(k, 0, s);
             mlp_peer(k - 1, s);
