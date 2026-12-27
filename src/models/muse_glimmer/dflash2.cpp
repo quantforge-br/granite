@@ -6,7 +6,6 @@
 
 #include "granite/kernels/dense_ops.hpp"
 #include "granite/kernels/elementwise.hpp"
-#include "granite/kernels/gqa_attn.hpp"
 #include "granite/kernels/logprobs.hpp"
 #include "granite/log.hpp"
 
@@ -45,7 +44,7 @@ uint64_t Drafter::session_bytes(const Geometry& g) {
     const uint64_t context = (uint64_t) kChunk * (2 * E + 2 * KV + 3) * 4 + act_bytes(kChunk, (int64_t) E, true);
     const uint64_t rings = (uint64_t) d.layers * 2 * (uint64_t) ring_cells(d) * KV * 2;
     const uint64_t block = B * (6 * E + 4 * (E / (uint64_t) d.conv_group) + 3 * Q + 2 * KV + 2 * F) * 4 + E * 32 +
-                           bk::gqa_decode_scratch_floats(ring_cells(d), d.block, d.n_head, kHeadDim) * 4 +
+                           block_attn_scratch_floats(d.block, d.n_head) * 4 +
                            act_bytes(d.block, (int64_t) E, true) + act_bytes(d.block, (int64_t) Q, true) +
                            act_bytes(d.block, (int64_t) F, true) + Input::bytes(g.gguf, d.block, (int64_t) E);
     const uint64_t drafts = B * V * 4 + (bk::row_logprobs_scratch_floats(d.block, g.n_vocab) + B * bk::kLogprobStride) * 4 +
@@ -96,7 +95,7 @@ Drafter::Drafter(MuseModel& m, cudaStream_t peer)
     qkv_ = floats(B * (Q_ + 2 * KV_));
     qr_ = floats(B * Q_);
     attn_ = floats(B * Q_);
-    att_scr_ = floats(bk::gqa_decode_scratch_floats(cap_, d_.block, d_.n_head, kHeadDim));
+    att_scr_ = floats(block_attn_scratch_floats(d_.block, d_.n_head));
     gu_ = floats(B * 2 * F0_);
     out_peer_ = c.alloc(window_bytes(d_.block, E_));
     // a layer's input of its products in one piece: the MLP's crosses to the second card whole
@@ -433,12 +432,9 @@ Result Drafter::begin(int32_t anchor, int64_t pos, int n, cudaStream_t s) try {
     // the stages captured as graphs; the attention between them runs directly: its window follows the position, and
     // stops at the first position the rings hold
     const int64_t window = std::min<int64_t>(d_.window, pos - lo_ + 1);
-    const int64_t first = std::max<int64_t>(0, pos - window + 1);
-    const int64_t cells = std::min(cap_, pos + B - first + kRingExtra);
     for (int k = 0; k <= d_.layers; ++k) {
         if (k > 0) {
-            bk::gqa_window_attn(qr_, ring(k - 1, 0), ring(k - 1, 1), d_.n_head, d_.n_kv, kHeadDim, pos, B, pos + B, window, cap_,
-                                att_scr_, cells, attn_, s);
+            block_attn(qr_, {ring(k - 1, 0), ring(k - 1, 1), cap_}, d_.n_head, d_.n_kv, pos, B, window, att_scr_, attn_, s);
             run(k, 0, s);
             mlp_peer(k - 1, s);
             run(k, 1, s);

@@ -229,6 +229,12 @@ void window_attn(const float* q, const WindowCache& c, int n_head, int64_t pos0,
                  float* out, void* stream, const int32_t* tree = nullptr);
 void cell_attn(const float* q, const CellCache& c, int n_head, int64_t pos0, int64_t T, float* scratch, float* out,
                void* stream, const int32_t* tree = nullptr);
+/// The block drafter's: row t at position pos0 + t sees [pos0 + t - window + 1, pos0 + T), so the block's rows see each
+/// other. The ring holds n_kv heads a position ([cap][n_kv][128], keys and values apart) and query head h reads KV head
+/// h / (n_head / n_kv); at most 64 query rows a KV head. Scratch block_attn_scratch_floats floats, 16-byte aligned.
+size_t block_attn_scratch_floats(int64_t T, int n_head);
+void block_attn(const float* q, const WindowCache& c, int n_head, int n_kv, int64_t pos0, int64_t T, int64_t window, float* scratch,
+                float* out, void* stream);
 
 /// A tree window's kept path into place: the key and value of row path[k] (the cell of position pos0 + path[k]) to the
 /// cell of pos0 + k, for k = 1 .. len - 1 in order, in every plane of `ring` (`planes` of [cap][128] FP16: a card's

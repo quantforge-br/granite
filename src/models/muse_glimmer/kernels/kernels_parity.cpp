@@ -8,7 +8,7 @@
 //   2. embed_rows and residual_norm_quant against FP64, the int8 values within half a step of the reference
 //   3. attn_prepare: the heads' norm, scale and rotation against FP64; the ring's FP16 rows; the cells' codes within
 //      half a step of the reference with the scale and offset the recipe gives
-//   4. window_attn and cell_attn against FP64 attention over the rows the caches hold, across the ring's wrap
+//   4. window_attn, cell_attn and block_attn against FP64 attention over the rows the caches hold, across the ring's wrap
 //   5. gate_quant and swiglu_quant against FP64, their int8 rows the host's rounding of the kernel's own values
 //   5a. residual_norm_quant, gate_quant and swiglu_quant: a row holds the same bits in a window's call and in a
 //      longer one, whose kernels and blocks differ, at the model's width and at another
@@ -860,6 +860,49 @@ void test_attention(int n_head, int window, int64_t cap, int64_t positions, cons
     }
 }
 
+// The block drafter's: T rows of n_head heads over n_kv, each row from its own window's first position to the block's last.
+void test_block_attention(int n_head, int n_kv, int T, int window, int64_t cap) {
+    const auto f16 = [](const std::vector<float>& x) {
+        std::vector<uint16_t> h(x.size());
+        std::transform(x.begin(), x.end(), h.begin(), [](float v) { return bk::f16_from_f32(v); });
+        return h;
+    };
+    const size_t width = (size_t) n_kv * kHeadDim;
+    const auto k = f16(rnd((size_t) cap * width, -2, 2, 71)), v = f16(rnd((size_t) cap * width, -2, 2, 72));
+    const auto q = rnd((size_t) (T * n_head * kHeadDim), -2, 2, 73);
+    const WindowCache ring{dev(k), dev(v), cap};
+    float *d_q = dev(q), *d_o = zeros<float>(q.size()), *d_part = zeros<float>(block_attn_scratch_floats(T, n_head));
+    for (const int64_t pos : {(int64_t) 1, (int64_t) 45, (int64_t) window - 3, 3 * cap - 7, 3 * cap + 5}) {
+        block_attn(d_q, ring, n_head, n_kv, pos, T, window, d_part, d_o, nullptr);
+        const auto o = host(d_o, q.size());
+        double err = 0;
+        for (int t = 0; t < T; ++t)
+            for (int h = 0; h < n_head; ++h) {
+                const float* qv = &q[(size_t) (t * n_head + h) * kHeadDim];
+                const int64_t lo = std::max<int64_t>(0, pos + t - window + 1), n = pos + T - lo;
+                std::vector<double> sc((size_t) n), acc(kHeadDim, 0.0);
+                const auto at = [&](int64_t j) { return (size_t) ((lo + j) % cap) * width + (size_t) (h / (n_head / n_kv)) * kHeadDim; };
+                for (int64_t j = 0; j < n; ++j) {
+                    for (int i = 0; i < kHeadDim; ++i) sc[(size_t) j] += (double) qv[i] * h2f(k[at(j) + (size_t) i]);
+                    sc[(size_t) j] /= std::sqrt((double) kHeadDim);
+                }
+                const double top = *std::max_element(sc.begin(), sc.end());
+                double total = 0, big = 0, diff = 0;
+                for (int64_t j = 0; j < n; ++j) {
+                    const double pr = std::exp(sc[(size_t) j] - top);
+                    total += pr;
+                    for (int i = 0; i < kHeadDim; ++i) acc[(size_t) i] += pr * h2f(v[at(j) + (size_t) i]);
+                }
+                for (int i = 0; i < kHeadDim; ++i) {
+                    big = std::max(big, std::fabs(acc[(size_t) i] / total));
+                    diff = std::max(diff, std::fabs(o[(size_t) (t * n_head + h) * kHeadDim + (size_t) i] - acc[(size_t) i] / total));
+                }
+                err = std::max(err, diff / std::max(big, 1e-6));
+            }
+        below(err, 1e-2, "block_attn: against FP64 over the ring's rows, across its wrap");
+    }
+}
+
 // ---- 5. the gate and the SwiGLU ----------------------------------------------------------------------------------------
 void test_glue() {
     const int64_t T = 9, n = 768, ld = 2 * n + 24;
@@ -1315,6 +1358,15 @@ void bench() {
         for (const int64_t T : {(int64_t) 1, (int64_t) kRows, (int64_t) kChunk})
             std::printf("bench cell_attn   T=%-4lld heads=%d positions=%-6lld %10.1f us\n", (long long) T, n_head, (long long) at,
                         time_us([&] { cell_attn(d_q, {d_cells, kKvCell}, n_head, at - T, T, d_part, d_o, nullptr); }, T > kRows ? 3 : 20));
+    {
+        float *d_bq = dev(rnd((size_t) kRows * 32 * kHeadDim, -1, 1, 94)), *d_bo = zeros<float>((size_t) kRows * 32 * kHeadDim);
+        float* d_bp = zeros<float>(block_attn_scratch_floats(kRows, 32));
+        const int64_t bcap = window + 64;
+        const WindowCache ring{zeros<uint16_t>((size_t) bcap * 8 * kHeadDim), zeros<uint16_t>((size_t) bcap * 8 * kHeadDim), bcap};
+        for (const int64_t at : {(int64_t) 700, 3 * bcap})
+            std::printf("bench block_attn  T=%-4d heads=32 over 8, window=%d, position %-5lld %10.1f us\n", kRows, window, (long long) at,
+                        time_us([&] { block_attn(d_bq, ring, 32, 8, at, kRows, window, d_bp, d_bo, nullptr); }, 50));
+    }
     // a tree window: each row after the first follows one of the two rows before it
     std::vector<int32_t> tab((size_t) kRows * kTreeSlots, 0);
     for (int t = 1, depth[kRows] = {0}, up[kRows] = {-1}; t < kRows; ++t) {
@@ -1413,6 +1465,9 @@ int main(int argc, char** argv) {
                 test_attention(16, 300, 2304, 4500, calls, 23, bits);
             }
         }
+        test_block_attention(32, 8, 16, 2048, 2112);
+        test_block_attention(32, 8, 16, 100, 128);
+        test_block_attention(6, 2, 7, 60, 96);
         test_glue();
         test_row_calls();
         test_meetings_beside_a_stream();

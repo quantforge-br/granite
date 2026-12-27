@@ -571,6 +571,189 @@ __global__ void __launch_bounds__(256, 2) attend_kernel(const float* __restrict_
     }
 }
 
+// 2^x by the one instruction, zero where the result has no normal fp32
+__device__ __forceinline__ float exp2_ftz(float x) {
+    float y;
+    asm("ex2.approx.ftz.f32 %0, %1;" : "=f"(y) : "f"(x));
+    return y;
+}
+
+// A warp's 16 query rows of 128 values as a product's operands: row(i) is where row i is, null for none.
+template <class Row>
+__device__ __forceinline__ void query_rows(uint32_t (&qa)[kHeadDim / 16][4], const Row& row) {
+    const int lane = threadIdx.x & 31, g = lane >> 2, c = lane & 3;
+    const float *a = row(g), *b = row(g + 8);
+#pragma unroll
+    for (int s = 0; s < kHeadDim / 16; ++s)
+#pragma unroll
+        for (int e = 0; e < 4; ++e) {
+            const float* r = e & 1 ? b : a;
+            const float2 x = r ? *reinterpret_cast<const float2*>(r + 16 * s + 4 * (e & 2) + 2 * c) : make_float2(0.0f, 0.0f);
+            qa[s][e] = half2_bits(x.x * kScoreLog2, x.y * kScoreLog2);
+        }
+}
+
+// The 16 rows' online softmax over positions taken 16 at a time, as attend_kernel's rows take them: m the largest
+// score so far, l the lane's part of the sum of the probabilities against it, acc the sums of the values; [0], [1] and
+// acc's first half row g, the others row g + 8.
+struct Fold {
+    float m[2], l[2], acc[kHeadDim / 8][4];
+    __device__ __forceinline__ void clear() {
+        m[0] = m[1] = kNeg;
+        l[0] = l[1] = 0.0f;
+#pragma unroll
+        for (int n = 0; n < kHeadDim / 8; ++n) acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.0f;
+    }
+    // Where the lane reads the 16 positions' keys and values, rows of kRowLd words from `keys` and `values` on.
+    static __device__ __forceinline__ uint32_t key_at(const uint32_t* keys) {
+        const int r = threadIdx.x & 7, k = threadIdx.x >> 3 & 3;
+        return (uint32_t) __cvta_generic_to_shared(keys + (r + 8 * (k >> 1)) * kRowLd + 4 * (k & 1));
+    }
+    static __device__ __forceinline__ uint32_t value_at(const uint32_t* values) {
+        const int r = threadIdx.x & 7, k = threadIdx.x >> 3 & 3;
+        return (uint32_t) __cvta_generic_to_shared(values + (r + 8 * (k & 1)) * kRowLd + 4 * (k >> 1));
+    }
+    // Takes the 16 positions in. With `edge` some row does not see all of them: out(hr, i) says that row g + 8 hr does
+    // not see the i-th.
+    template <class Out>
+    __device__ __forceinline__ void take(const uint32_t (&qa)[kHeadDim / 16][4], uint32_t ka, uint32_t va, bool edge, const Out& out) {
+        const int c = threadIdx.x & 3;
+        float s0[4] = {0.0f, 0.0f, 0.0f, 0.0f}, s1[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+#define GRANITE_SCORES(s)                                                                                      \
+    {                                                                                                          \
+        uint32_t kb[4];                                                                                        \
+        GRANITE_ROWS4(kb, ka, 32 * s);                                                                         \
+        mma_f16(s0, qa[s], kb[0], kb[1]);                                                                      \
+        mma_f16(s1, qa[s], kb[2], kb[3]);                                                                      \
+    }
+        GRANITE_SCORES(0) GRANITE_SCORES(1) GRANITE_SCORES(2) GRANITE_SCORES(3)
+        GRANITE_SCORES(4) GRANITE_SCORES(5) GRANITE_SCORES(6) GRANITE_SCORES(7)
+#undef GRANITE_SCORES
+        float x[2][4] = {{s0[0], s0[1], s1[0], s1[1]}, {s0[2], s0[3], s1[2], s1[3]}};
+        if (edge)
+#pragma unroll
+            for (int e = 0; e < 8; ++e)
+                if (out(e >> 2, 2 * c + (e & 1) + 4 * (e & 2))) x[e >> 2][e & 3] = -INFINITY;
+        float top[2];
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            top[h] = fmaxf(fmaxf(x[h][0], x[h][1]), fmaxf(x[h][2], x[h][3]));
+            top[h] = fmaxf(top[h], __shfl_xor_sync(0xffffffffu, top[h], 1));
+            top[h] = fmaxf(m[h], fmaxf(top[h], __shfl_xor_sync(0xffffffffu, top[h], 2)));
+        }
+        if (__any_sync(0xffffffffu, top[0] != m[0] || top[1] != m[1])) {
+#pragma unroll
+            for (int h = 0; h < 2; ++h) {
+                const float f = exp2_ftz(m[h] - top[h]);
+                l[h] *= f;
+#pragma unroll
+                for (int n = 0; n < kHeadDim / 8; ++n) {
+                    acc[n][2 * h] *= f;
+                    acc[n][2 * h + 1] *= f;
+                }
+                m[h] = top[h];
+            }
+        }
+        uint32_t pa[4];
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            const __half2 a = __floats2half2_rn(exp2_ftz(x[h][0] - m[h]), exp2_ftz(x[h][1] - m[h]));
+            const __half2 b = __floats2half2_rn(exp2_ftz(x[h][2] - m[h]), exp2_ftz(x[h][3] - m[h]));
+            const float2 ra = __half22float2(a), rb = __half22float2(b);
+            l[h] += (ra.x + ra.y) + (rb.x + rb.y);
+            pa[h] = *reinterpret_cast<const uint32_t*>(&a);
+            pa[2 + h] = *reinterpret_cast<const uint32_t*>(&b);
+        }
+#define GRANITE_SUMS(i)                                                                                        \
+    {                                                                                                          \
+        uint32_t vb[4];                                                                                        \
+        GRANITE_COLS4(vb, va, 32 * i);                                                                         \
+        mma_f16(acc[2 * i], pa, vb[0], vb[1]);                                                                 \
+        mma_f16(acc[2 * i + 1], pa, vb[2], vb[3]);                                                             \
+    }
+        GRANITE_SUMS(0) GRANITE_SUMS(1) GRANITE_SUMS(2) GRANITE_SUMS(3)
+        GRANITE_SUMS(4) GRANITE_SUMS(5) GRANITE_SUMS(6) GRANITE_SUMS(7)
+#undef GRANITE_SUMS
+    }
+    // The rows' {sums, largest score, sum} for the merge, row i's at to(i), null for none.
+    template <class To>
+    __device__ __forceinline__ void leave(const To& to) {
+        const int lane = threadIdx.x & 31, g = lane >> 2, c = lane & 3;
+#pragma unroll
+        for (int h = 0; h < 2; ++h) {
+            float* o = to(g + 8 * h);
+            float sum = l[h] + __shfl_xor_sync(0xffffffffu, l[h], 1);
+            sum += __shfl_xor_sync(0xffffffffu, sum, 2);
+            if (o && c == 0) {
+                o[kHeadDim] = m[h];
+                o[kHeadDim + 1] = sum;
+            }
+            // a lane and the next hold four sums in a row: the even lane stores them as one word
+#pragma unroll
+            for (int n = 0; n < kHeadDim / 8; ++n) {
+                const float x = acc[n][2 * h], y = acc[n][2 * h + 1];
+                const float px = __shfl_xor_sync(0xffffffffu, x, 1), py = __shfl_xor_sync(0xffffffffu, y, 1);
+                if (o && (c & 1) == 0) *reinterpret_cast<float4*>(o + 8 * n + 2 * c) = make_float4(x, y, px, py);
+            }
+        }
+    }
+};
+
+__device__ __forceinline__ void bring(uint32_t* dst, const void* src) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"((uint32_t) __cvta_generic_to_shared(dst)), "l"(src) : "memory");
+}
+__device__ __forceinline__ void commit_group() { asm volatile("cp.async.commit_group;" ::: "memory"); }
+__device__ __forceinline__ void wait_group() { asm volatile("cp.async.wait_group 0;" ::: "memory"); }
+
+// The block drafter's attention (block_attn). Block (split, KV head): every row's heads of the KV head, 16 a warp in the
+// order (row, head), over the split's tiles of kBlockTile positions, a tile on its way while the one before is multiplied.
+constexpr int kBlockTile = 32, kBlockWarps = 4;
+constexpr int kBlockSplits = 8;   // by the drafter's eight KV heads: a block a processor
+__global__ void __launch_bounds__(32 * kBlockWarps, 2) attend_block_kernel(const float* __restrict__ q, const uint16_t* __restrict__ rk,
+                                                                          const uint16_t* __restrict__ rv, int cap, int n_head, int n_kv,
+                                                                          int pos0, int T, int window, float* __restrict__ part) {
+    __shared__ __align__(16) uint32_t mem[2 * 2 * kBlockTile * kRowLd];
+    const int tid = threadIdx.x, warp = tid >> 5, kvh = (int) blockIdx.y, heads = n_head / n_kv;
+    const int splits = (int) gridDim.x, split = (int) blockIdx.x, hi = pos0 + T;
+    const auto lo_of = [&](int m) { return max(0, pos0 + m / heads - window + 1); };   // the first position query row m sees
+    uint32_t qa[kHeadDim / 16][4];
+    query_rows(qa, [&](int i) {
+        const int m = 16 * warp + i;
+        return m < T * heads ? q + ((size_t) (m / heads) * n_head + kvh * heads + m % heads) * kHeadDim : nullptr;
+    });
+    Fold f;
+    f.clear();
+    const auto ask = [&](int tile, int half) {
+        const int base = tile * kBlockTile;
+#pragma unroll
+        for (int i = 0; i < kBlockTile * 32 / (32 * kBlockWarps); ++i) {
+            const int at = warp + kBlockWarps * i, p = base + at, r = base % cap + at, kv = (tid >> 4) & 1, j = tid & 15;
+            uint32_t* dst = mem + ((2 * kv + half) * kBlockTile + at) * kRowLd + 4 * j;
+            if (p < lo_of(0) || p >= hi) *reinterpret_cast<uint4*>(dst) = make_uint4(0u, 0u, 0u, 0u);
+            else bring(dst, reinterpret_cast<const uint4*>((kv ? rv : rk) + ((size_t) (r < cap ? r : r - cap) * n_kv + kvh) * kHeadDim) + j);
+        }
+        commit_group();
+    };
+    const int end = (hi + kBlockTile - 1) / kBlockTile;
+    int tile = lo_of(0) / kBlockTile + split, half = 0;
+    if (tile < end) ask(tile, 0);
+    for (; tile < end; tile += splits, half ^= 1) {
+        wait_group();
+        __syncthreads();
+        if (tile + splits < end) ask(tile + splits, half ^ 1);
+        for (int sub = 0; sub < kBlockTile / 16; ++sub) {
+            const int sb = tile * kBlockTile + 16 * sub;
+            const int g = (tid & 31) >> 2;
+            f.take(qa, f.key_at(mem + (half * kBlockTile + 16 * sub) * kRowLd), f.value_at(mem + ((2 + half) * kBlockTile + 16 * sub) * kRowLd),
+                   sb < lo_of(T * heads - 1) || sb + 16 > hi, [&](int h, int i) { return sb + i < lo_of(16 * warp + g + 8 * h) || sb + i >= hi; });
+        }
+    }
+    f.leave([&](int i) {
+        const int m = 16 * warp + i;
+        return m < T * heads ? part + (((size_t) (m / heads) * n_head + kvh * heads + m % heads) * splits + split) * kPart : nullptr;
+    });
+}
+
 // Block (head, row), a thread a value: the row's splits as one softmax, in the splits' order. A split that held none
 // of the row's positions adds exact zeros, and so does one that was not launched: the `slots` that were are taken
 // from `start` on and around, which is their splits' order. Eight slots' values are read before the first is added:
@@ -716,6 +899,24 @@ void attn_prepare(const float* proj, int64_t ld, int64_t T, int n_head, int64_t 
     if (cells && cells->bits == 8) launch(attn_prepare_kernel<8>);
     else launch(attn_prepare_kernel<4>);
     check("attn_prepare");
+}
+
+size_t block_attn_scratch_floats(int64_t T, int n_head) { return (size_t) T * n_head * kBlockSplits * kPart; }
+
+void block_attn(const float* q, const WindowCache& c, int n_head, int n_kv, int64_t pos0, int64_t T, int64_t window, float* scratch,
+                float* out, void* stream) {
+    if (T <= 0) return;
+    need(n_kv > 0 && n_head > 0 && n_head % n_kv == 0 && T * (n_head / n_kv) <= 16 * kBlockWarps && pos0 >= 0 && window > 0 &&
+             c.cap >= window + T - 1 && c.cap >= kBlockTile && pos0 + T + kBlockTile < INT32_MAX && c.cap < INT32_MAX && c.k && c.v &&
+             reinterpret_cast<uintptr_t>(scratch) % 16 == 0,
+         "block_attn");
+    const int64_t first = std::max<int64_t>(0, pos0 - window + 1) / kBlockTile, tiles = (pos0 + T - 1) / kBlockTile - first + 1;
+    const int splits = (int) std::min<int64_t>(kBlockSplits, tiles);
+    attend_block_kernel<<<dim3((unsigned) splits, (unsigned) n_kv), 32 * kBlockWarps, 0, (cudaStream_t) stream>>>(
+        q, c.k, c.v, (int) c.cap, n_head, n_kv, (int) pos0, (int) T, (int) window, scratch);
+    check("block_attn");
+    attend_merge_kernel<<<dim3((unsigned) n_head, (unsigned) T), kHeadDim, 0, (cudaStream_t) stream>>>(scratch, n_head, splits, 0, out);
+    check("block_attn");
 }
 
 void window_attn(const float* q, const WindowCache& c, int n_head, int64_t pos0, int64_t T, int64_t window, float* scratch,
