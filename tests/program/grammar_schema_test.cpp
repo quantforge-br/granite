@@ -394,6 +394,27 @@ static void test_multibyte_text_end() {
     CHECK(call_ok(g, head + "a " + bar + " </ </\xef\xbd\x9d" + end));   // a near match and a neighbour character stay text
 }
 
+// A model that writes a newline after its last call too: the turn may end there, and only a form that says so allows it.
+static void test_calls_end() {
+    const std::string call = "<tool_call>\n<function=w>\n<parameter=c>\nParis\n</parameter>\n</function>\n</tool_call>";
+    const ToolForm saved = tool_form();
+    for (const char* end : {"", "\n"})
+        for (const bool several : {false, true}) {
+            ToolForm f = saved;
+            f.calls_end = end;
+            set_tool_form(f);
+            ToolGrammarOptions o;
+            o.multiple_calls = several;
+            std::string err;
+            auto g = Grammar::parse(tool_call_gbnf(R"([{"name":"w","parameters":{"type":"object","properties":{"c":{"type":"string"}},"required":["c"]}}])", o, err), err);
+            CHECK(g);
+            if (!g) continue;
+            CHECK(call_ok(g, call) && call_ok(g, call + "\n") == (*end != 0) && !call_ok(g, call + "\n\n"));
+            CHECK(call_ok(g, call + "\n" + call) == several && call_ok(g, call + "\n" + call + "\n") == (several && *end));
+        }
+    set_tool_form(saved);
+}
+
 // Boolean schemas: `true` is the empty schema (any value), `false` has no valid value.
 static void test_boolean_schemas() {
     std::string err;
@@ -635,6 +656,7 @@ int main() {
     test_union_parameters();
     test_control_escapes();
     test_multibyte_text_end();
+    test_calls_end();
     test_boolean_schemas();
     test_pointers_and_surrogates();
     test_limits();

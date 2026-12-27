@@ -174,11 +174,12 @@ void synthetic() {
         CHECK(!t.load(std::string("{\"a\":0,\"b\":") + id + "}", "", "[]", bad));
 }
 
-// digit runs in threes from their end, or from their start; a run of any length is read once
+// digit runs in threes from their end or from their start, or a digit a piece; a run of any length is read once
 void digit_runs() {
-    const auto pieces = [](const std::string& text, bool right) {
+    const auto pieces = [](const std::string& text, bool right, size_t most = 3) {
         granite::program::tokenizer::CasedSplit how;
         how.right_digits = right;
+        how.max_digits = most;
         std::vector<size_t> ends;
         granite::program::tokenizer::pretok_cased(text.data(), text.size(), ends, how);
         return ends;
@@ -187,15 +188,31 @@ void digit_runs() {
     CHECK((pieces("1", true) == Ends{1}) && (pieces("123", true) == Ends{3}) && (pieces("1234", true) == Ends{1, 4}));
     CHECK((pieces("12345678x1", true) == Ends{2, 5, 8, 9, 10}) && (pieces("12345678x1", false) == Ends{3, 6, 8, 9, 10}));
     CHECK((pieces("1\xd9\xa2" "34", true) == Ends{1, 5}));   // a digit of two bytes
+    CHECK((pieces("123x1", false, 1) == Ends{1, 2, 3, 4, 5}) && (pieces("1\xd9\xa2" "34", false, 1) == Ends{1, 3, 4, 5}));
     const Ends longest = pieces(std::string(1000001, '7'), true);
     CHECK(longest.size() == 333334 && longest[0] == 2 && longest[1] == 5 && longest.back() == 1000001);
+}
+
+// The split a pack's tokenizer.json names, as its model's adapter registers it; Qwen's for the others.
+template <bool Contractions, bool RightDigits, int MaxDigits>
+void cased(const char* text, size_t size, std::vector<size_t>& ends) {
+    granite::program::tokenizer::pretok_cased(text, size, ends, {Contractions, RightDigits, MaxDigits});
+}
+void split_of(const std::string& tokenizer_json, Tokenizer& t) {
+    const auto named = [&](const char* pre) { return tokenizer_json.find(std::string("\"pre\": \"") + pre + '"') != std::string::npos; };
+    PreTok split = nullptr;
+    if (named("inkling2") || named("muse_glimmer")) split = cased<true, false, 3>;
+    else if (named("mistral5")) split = cased<false, true, 3>;
+    else if (named("nemotron_h")) split = cased<false, false, 1>;
+    t.set_pretokenize(split ? split : kQwen35);
+    t.set_ignore_merges(split != nullptr);
 }
 
 int parity(const std::string& dir, const std::string& golden) {
     Tokenizer t;
     std::string err;
     const auto t0 = std::chrono::steady_clock::now();
-    t.set_pretokenize(kQwen35);
+    split_of(read_all(dir + "/tokenizer.json"), t);
     if (!t.load(read_all(dir + "/vocab.json"), read_all(dir + "/merges.txt"), read_all(dir + "/token_type.json"), err)) {
         std::fprintf(stderr, "load: %s\n", err.c_str());
         return 1;

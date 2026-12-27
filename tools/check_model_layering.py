@@ -8,8 +8,8 @@ import sys
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 MODELS = tuple(re.search(r"^set\(GRANITE_BUILTIN_MODELS\s+([^)]*)\)", (ROOT / "cmake/models.cmake").read_text(encoding="utf-8"),
                          re.M).group(1).split())
-NAMES = re.compile(r"qwen4exp|mistral5|muse_glimmer|deepseek41|hy4flash|inkling2|Inkling|Hy4-flash|Flash-Next|DeepSeek|Qwen3\.8"
-                   r"|Mistral 5|NemoChonk|Muse Glimmer|\b(248044|248045|248046|248056|248058|248059|248320)\b")
+NAMES = re.compile(r"qwen4exp|mistral5|muse_glimmer|nemotron_h|deepseek41|hy4flash|inkling2|Inkling|Hy4-flash|Flash-Next|DeepSeek|Qwen3\.8"
+                   r"|Mistral 5|NemoChonk|Muse Glimmer|Nemotron Cascade|\b(248044|248045|248046|248056|248058|248059|248320)\b")
 status = 0
 
 

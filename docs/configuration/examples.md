@@ -30,6 +30,11 @@ Like the first, with the Muse Glimmer pack, no `kv` key (its KV format is fixed)
 `"mmproj"` naming Meta's projector file for pictures ([images](../models/muse_glimmer.md#images)). Two cards and one
 slot only.
 
+## Nemotron Cascade 3 30B A3B
+
+Like the first, with the Nemotron pack, no `kv` and no `vision` key, and `"drafter": "drafter.granite"` naming the converted
+DFlash 2 file ([drafting](../models/nemotron_h.md#drafting)). Two cards and one slot only.
+
 ## Inkling 2 Mini on one card
 
 `inkling2` is outside the maintained scope. On one card every expert sits on the card while the context leaves room; past that

@@ -6,10 +6,10 @@ The build commands are in the [README](../README.md). Requirements: [platforms](
 
 - `src/`, `include/`: the engine (`granite`, `granite-bench`, `granite-vision`).
 - `serve/`: the Python server with the OpenAI and Anthropic API and the stats page.
-- `tools/`: the converters (`tools/convert/convert.py` builds the Inkling 2 Mini and Muse Glimmer packs from their
-  releases; `gsq_pack.py` builds the Qwen4 GSQ-RCO IQ3_S hybrid pack, `gptq_pack.py` makes the W4G32 one from it with an
+- `tools/`: the converters (`tools/convert/convert.py` builds the Inkling 2 Mini, Muse Glimmer and Nemotron Cascade 3 packs from
+  their releases; `gsq_pack.py` builds the Qwen4 GSQ-RCO IQ3_S hybrid pack, `gptq_pack.py` makes the W4G32 one from it with an
   int4 checkpoint's experts, `residual_edit.py` adds a Qwen4 pack's residual edit, `mistral5_dflash2.py` writes
-  NemoChonk Nano's drafter file, `inkling2_dflash2.py` Inkling 2 Mini's DFlash 2 one), the [migrations](../tools/migrations/README.md), the `.granite` reader
+  NemoChonk Nano's drafter file, `inkling2_dflash2.py` Inkling 2 Mini's DFlash 2 one, `nemotron_h_dflash2.py` Nemotron Cascade 3's), the [migrations](../tools/migrations/README.md), the `.granite` reader
   (`model_file.py`; `model_file.py verify FILE` checks every section against its SHA-256), the gate-row report and diff
   (`ppl_gate.py --report`, `--diff`) and the tokenizer.
 - `tests/`: parity and unit tests. `data/`: expert profiles (`data/profiles`) and benchmark fixtures (`data/bench`).
@@ -21,9 +21,9 @@ The build fetches nothing. The ggml and llama.cpp parts granite uses (quantizati
 
 ## Models in the build
 
-granite includes four architectures: Inkling 2 Mini (`inkling2`), Qwen4-35B-A3B (`qwen4exp`), NemoChonk Nano 95B A7B
-(`mistral5`), and Muse Glimmer 1.5 30B (`muse_glimmer`). `-DGRANITE_MODELS` is `maintained` (the default: `qwen4exp`,
-`mistral5` and `muse_glimmer`), `all`, or a semicolon list of architecture ids; Inkling 2 Mini needs `all` or
+granite includes five architectures: Inkling 2 Mini (`inkling2`), Qwen4-35B-A3B (`qwen4exp`), NemoChonk Nano 95B A7B
+(`mistral5`), Muse Glimmer 1.5 30B (`muse_glimmer`), and Nemotron Cascade 3 30B A3B (`nemotron_h`). `-DGRANITE_MODELS` is
+`maintained` (the default: `qwen4exp`, `mistral5`, `muse_glimmer` and `nemotron_h`), `all`, or a semicolon list of architecture ids; Inkling 2 Mini needs `all` or
 `inkling2` in the list. An unknown id or an empty list stops the configure and names the valid ids. A pack of an
 architecture the build left out fails at load: no model adapter is registered for it. The GGUF-format kernels
 (`kernels_legacy_gguf`) and their tests are built only when `inkling2` or `qwen4exp` is in the set, and the IQ expert

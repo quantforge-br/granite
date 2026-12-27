@@ -11,8 +11,8 @@ with default sampling. Flags and expert profiles are not stored in the file.
   the `.granite` from it once, without a download. What changed: [file format changes](granite-file-changelog.md).
 - **Optional architecture sections:** `dense_i8`, `head_i8` or `head_i4`, `hc_fp8`, `dflash2`, and `residual_edit` are
   described in [granite-file-changelog.md](granite-file-changelog.md) and in each model's pack section:
-  [Qwen4-35B-A3B](models/qwen4exp.md#pack), [NemoChonk Nano 95B A7B](models/mistral5.md), and
-  [Muse Glimmer 1.5 30B](models/muse_glimmer.md#pack).
+  [Qwen4-35B-A3B](models/qwen4exp.md#pack), [NemoChonk Nano 95B A7B](models/mistral5.md),
+  [Muse Glimmer 1.5 30B](models/muse_glimmer.md#pack), and [Nemotron Cascade 3 30B A3B](models/nemotron_h.md#pack).
 
 ## `NVFP4_PLANES` (tensor type 45)
 
