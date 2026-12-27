@@ -4,8 +4,10 @@
 
 #include "granite/log.hpp"
 
+#include <charconv>
 #include <cstdlib>
 #include <string>
+#include <string_view>
 
 namespace granite::program {
 struct CommonOptions;
@@ -33,6 +35,18 @@ private:
     char** argv_;
     int& i_;
 };
+
+/// The integer that `text`, the value of flag `what`, is as a whole; the program ends on any other text and on one T cannot hold.
+template <class T>
+T flag_integer(const char* what, std::string_view text) {
+    T n = 0;
+    const auto [end, ec] = std::from_chars(text.data(), text.data() + text.size(), n);
+    if (ec != std::errc{} || end != text.data() + text.size()) {
+        granite::log::error("granite", "%s needs an integer within range, not '%.*s'", what, (int) text.size(), text.data());
+        std::exit(2);
+    }
+    return n;
+}
 
 /// --spec N (the rows a decode window may hold), --drafter FILE and --draft-log FILE (one line per verify window): false
 /// when `a` is none of them.

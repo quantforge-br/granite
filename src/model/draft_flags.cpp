@@ -7,7 +7,7 @@ namespace granite::model {
 
 bool parse_draft_flag(const std::string& a, FlagArgs& args, program::CommonOptions& o) {
     if (a == "--spec") {
-        o.spec = std::atoi(args.next("--spec"));
+        o.spec = flag_integer<int>("--spec", args.next("--spec"));
         o.spec_given = true;
     } else if (a == "--drafter") {
         o.drafter = args.next("--drafter");

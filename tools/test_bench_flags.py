@@ -64,6 +64,14 @@ class BenchFlags(unittest.TestCase):
                 cmd = self.command(flag, "1")
                 self.assertIn(flag, cmd)
 
+    def test_the_engine_reads_a_number_whole(self):
+        for flag, value in (("--max-context", "32k"), ("--max-new", ""), ("--batch", "two"), ("--expert-cache", "1.5"),
+                            ("--vram-reserve-mib", "99999999999"), ("--image-at", "1,2")):
+            with self.subTest(flag=flag):
+                r = subprocess.run([str(ENGINE), flag, value], capture_output=True, text=True)
+                self.assertEqual(r.returncode, 2, r.stderr)
+                self.assertIn(f"{flag} needs an integer within range", r.stderr)
+
     def test_a_flag_replaces_the_built_in(self):
         cmd = self.command("--max-context", "999999", "--kv", "int8")
         self.assertEqual(cmd[cmd.index("--max-context") + 1], "999999")
