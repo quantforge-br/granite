@@ -45,8 +45,8 @@ struct Args {
     const int8_t* act;              // codes [tokens][K]
     const float* a_scale;           // [tokens]
     int64_t K;
-    int nseg, ntok, tok_tiles, k_tiles, epi;
-    int tiles;     // the output tiles; the CTAs loop over them (tile += gridDim.x): the next tile's loads under this one's stores
+    int nseg, ntok, tok_tiles, epi;
+    int tiles;   // the output tiles; the CTAs loop over them (tile += gridDim.x), the next one's loads under this one's stores
 };
 // the stored value of a sum: (float) sum * s_token * s_row
 __device__ __forceinline__ float i8_value(int acc, float sa, float sw) { return __fmul_rn(__fmul_rn((float) acc, sa), sw); }
@@ -67,13 +67,13 @@ __device__ __forceinline__ void i8_store2(void* dst, int64_t ld, int tk, int r, 
 template <int BT_, int BR_, int WT_, int WR_, int ST_>
 struct Cfg {
     static constexpr int BT = BT_, BR = BR_, WT = WT_, WR = WR_, ST = ST_;
-    static constexpr int NT = WT * WR * 32;
+    static constexpr int NT = WT * WR * 32, RS = NT / 8;   // RS: the rows a pass of the threads' 16-byte copies covers
     static constexpr int WTOK = BT / WT, WROW = BR / WR;
     static constexpr int MT = WTOK / 16, MR = WROW / 8;
     static constexpr int ACT = BT * BK, STAGE = (BT + BR) * BK;   // a stage: the activation tile, then the weight tile
     static constexpr int SMEM = ST * STAGE;
     static_assert(WTOK % 16 == 0 && WROW % 16 == 0 && BR <= 256 && BT <= 256 && ST >= 2 && SMEM <= 99 * 1024);
-    static_assert((BT * BK / 16) % NT == 0 && (BR * BK / 16) % NT == 0, "every thread copies the same number of chunks");
+    static_assert(BT % RS == 0 && BR % RS == 0, "every thread copies the same number of chunks");
 };
 using Big = Cfg<128, 256, 2, 4, 2>;     // 128x256x128, warps 2x4
 using Mid = Cfg<128, 128, 4, 2, 3>;     // 128x128x128, warps 4x2
@@ -81,128 +81,150 @@ using Small = Cfg<64, 128, 2, 4, 4>;    // 64x128x128, warps 2x4
 using Tiny = Cfg<32, 128, 1, 4, 4>;     // a few dozen tokens (batch windows)
 
 __device__ __forceinline__ unsigned su(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
-__device__ __forceinline__ void ldsm4(unsigned& r0, unsigned& r1, unsigned& r2, unsigned& r3, unsigned a) {
-    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n" : "=r"(r0), "=r"(r1), "=r"(r2), "=r"(r3) : "r"(a));
+__device__ __forceinline__ void ldsm4(unsigned (&r)[4], unsigned a) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(a));
 }
-__device__ __forceinline__ void mma_s8(int (&c)[4], unsigned a0, unsigned a1, unsigned a2, unsigned a3, unsigned b0, unsigned b1) {
+__device__ __forceinline__ void mma_s8(int (&c)[4], const unsigned (&a)[4], unsigned b0, unsigned b1) {
     asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
                  : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
-                 : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1));
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
 }
-// 16 bytes global -> shared, bypassing L1; zeros when !live (src must still be a valid address)
-__device__ __forceinline__ void cp16(unsigned dst, const void* src, bool live) {
-    asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16, %2;\n" ::"r"(dst), "l"(src), "r"(live ? 16 : 0) : "memory");
+// 16 bytes global -> shared, bypassing L1
+__device__ __forceinline__ void cp16(unsigned dst, const void* src) {
+    asm volatile("cp.async.cg.shared.global.L2::128B [%0], [%1], 16;\n" ::"r"(dst), "l"(src) : "memory");
 }
-__device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n" ::: "memory"); }
-template <int N>
-__device__ __forceinline__ void cp_wait() { asm volatile("cp.async.wait_group %0;\n" ::"n"(N) : "memory"); }
 // the 128-byte swizzle of a [rows][128] tile: 16-byte chunk c of row r at chunk c ^ (r & 7), so the eight rows an
 // ldmatrix matrix reads sit in eight different bank groups
 __device__ __forceinline__ int sw(int row, int byte) { return row * BK + (byte ^ ((row & 7) << 4)); }
 
-// One stage of a CTA's run: the K tile kt of an output tile (segment si's rows from row0, tokens from tok0); first and
-// last open and close the tile's sums.
-struct Step {
-    int si, row0, tok0, kt;
-    bool first, last;
+// An output tile: segment si's rows from row0, tokens from tok0; its codes' first bytes; whether both sides are full.
+struct Tile {
+    int si, row0, tok0;
+    const int8_t *a, *w;
+    bool full;
 };
-// The CTA's stages in order: its tile's, then those of every gridDim.x-th tile after it. Tiles run tokens fastest: the
-// CTAs resident at once read a row tile's weights from L2 for every token tile.
+// Tiles run tokens fastest: the CTAs resident at once read a row tile's weights from L2 for every token tile.
 template <class C>
-__device__ __forceinline__ Step step_at(const Args& p, int n) {
-    const int i = n / p.k_tiles, kt = n - i * p.k_tiles, tile = (int) blockIdx.x + i * (int) gridDim.x;
-    const int row_tile = tile / p.tok_tiles, tok_tile = tile - row_tile * p.tok_tiles;
-    int si = 0;
-    for (int j = 1; j < p.nseg; ++j)
-        if (row_tile >= p.seg[j].tile0) si = j;
-    return Step{si, (row_tile - p.seg[si].tile0) * C::BR, tok_tile * C::BT, kt, kt == 0, kt + 1 == p.k_tiles};
+__device__ __forceinline__ Tile tile_at(const Args& p, int64_t K, int tile) {
+    const int row_tile = tile / p.tok_tiles;
+    Tile t;
+    t.tok0 = (tile - row_tile * p.tok_tiles) * C::BT;
+    t.si = 0;
+    for (int i = 1; i < p.nseg; ++i)
+        if (row_tile >= p.seg[i].tile0) t.si = i;
+    const Seg& s = p.seg[t.si];
+    t.row0 = (row_tile - s.tile0) * C::BR;
+    t.a = p.act + t.tok0 * K;
+    t.w = s.w + t.row0 * K;
+    t.full = t.tok0 + C::BT <= p.ntok && t.row0 + C::BR <= s.rows;
+    return t;
 }
 
-// A stage's tiles into shared memory: each thread copies the same chunks of every stage; rows past the tokens or past the
-// segment's rows read as zeros.
+// A thread's part of stage k of a tile: the 16 bytes from column `at` of every RS-th row from `row`, to their swizzled
+// place in the stage at `dst`. Rows past the tokens or past the segment's rows are not read: nothing stores their sums.
 template <class C>
-__device__ __forceinline__ void load_stage(const Args& p, const Step& s, unsigned char* stage, int tid) {
-    const int64_t k0 = (int64_t) s.kt * BK;
+__device__ __forceinline__ void load_stage(const Args& p, const Tile& t, int64_t K, int k, unsigned dst, int row, int at) {
+    const int64_t off = row * K + k * BK + at;
+    const int8_t *a = t.a + off, *w = t.w + off;
+    dst += sw(row, at);
+    if (t.full) {
 #pragma unroll
-    for (int j = 0; j < C::BT * BK / 16 / C::NT; ++j) {
-        const int i = tid + j * C::NT, row = i >> 3, c = i & 7, tk = s.tok0 + row;
-        const bool live = tk < p.ntok;
-        cp16(su(stage + sw(row, c * 16)), p.act + (int64_t) (live ? tk : 0) * p.K + k0 + c * 16, live);
-    }
-    const int8_t* w = p.seg[s.si].w;
-    const int rows = p.seg[s.si].rows;
+        for (int j = 0; j < C::BT / C::RS; ++j) cp16(dst + j * C::RS * BK, a + j * C::RS * K);
 #pragma unroll
-    for (int j = 0; j < C::BR * BK / 16 / C::NT; ++j) {
-        const int i = tid + j * C::NT, row = i >> 3, c = i & 7, r = s.row0 + row;
-        const bool live = r < rows;
-        cp16(su(stage + C::ACT + sw(row, c * 16)), w + (int64_t) (live ? r : 0) * p.K + k0 + c * 16, live);
+        for (int j = 0; j < C::BR / C::RS; ++j) cp16(dst + C::ACT + j * C::RS * BK, w + j * C::RS * K);
+        return;
     }
+    const int rows = p.seg[t.si].rows;
+#pragma unroll
+    for (int j = 0; j < C::BT / C::RS; ++j)
+        if (t.tok0 + row + j * C::RS < p.ntok) cp16(dst + j * C::RS * BK, a + j * C::RS * K);
+#pragma unroll
+    for (int j = 0; j < C::BR / C::RS; ++j)
+        if (t.row0 + row + j * C::RS < rows) cp16(dst + C::ACT + j * C::RS * BK, w + j * C::RS * K);
 }
 
 template <class C>
 __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ Args p) {
+    static_assert(C::RS % 8 == 0 && C::MR % 2 == 0);
     extern __shared__ __align__(128) unsigned char raw[];
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, wtk = warp / C::WR, wrw = warp % C::WR;
-    const int nsteps = ((p.tiles - 1 - (int) blockIdx.x) / (int) gridDim.x + 1) * p.k_tiles;
-    // the ring: stage n in slot n % ST, ST - 1 stages in flight ahead of the one the warps multiply
+    const int row = tid >> 3, at = (tid & 7) * 16;
+    const int64_t K = p.K;
+    const int stages = (int) (K / BK), step = gridDim.x;
+    const unsigned base = su(raw);
+    // the k32 steps' fragments in a stage: A one m16k32 matrix a ldmatrix.x4, B two 8-row tiles (rows 0-7 then 8-15 of
+    // the pair, bytes 0-15 then 16-31 of the step). The swizzle is of the row alone, so sixteen rows further is an offset
+    const int am = lane >> 3, a_row = wtk * C::WTOK + (lane & 7) + ((am & 1) << 3), a_col = (am >> 1) * 16;
+    const int b_row = wrw * C::WROW + (lane & 7) + ((lane >> 4) << 3), b_col = ((lane >> 3) & 1) * 16;
+    unsigned a_at[BK / 32], b_at[BK / 32];
 #pragma unroll
-    for (int s = 0; s < C::ST - 1; ++s) {
-        if (s < nsteps) load_stage<C>(p, step_at<C>(p, s), raw + s * C::STAGE, tid);
-        cp_commit();
+    for (int ks = 0; ks < BK / 32; ++ks) {
+        a_at[ks] = base + sw(a_row, ks * 32 + a_col);
+        b_at[ks] = base + C::ACT + sw(b_row, ks * 32 + b_col);
     }
-    const int am = lane >> 3, a_row = (lane & 7) + ((am & 1) << 3), a_col = (am >> 1) * 16;
-    // B: two 8-row tiles a ldmatrix.x4 (matrices: rows 0-7 then 8-15 of the pair, bytes 0-15 then 16-31 of the k32 step)
-    const int b_row = (lane & 7) + ((lane >> 4) << 3), b_col = ((lane >> 3) & 1) * 16;
-    static_assert(C::MR % 2 == 0);
-    int acc[C::MT][C::MR][4] = {};
-    for (int n = 0; n < nsteps; ++n) {
-        cp_wait<C::ST - 2>();
-        __syncthreads();   // stage n landed for every thread; slot (n - 1) % ST is free
-        if (const int m = n + C::ST - 1; m < nsteps)
-            load_stage<C>(p, step_at<C>(p, m), raw + (m % C::ST) * C::STAGE, tid);
-        cp_commit();
-        const Step pc = step_at<C>(p, n);
-        if (pc.first) {
-#pragma unroll
-            for (int mt = 0; mt < C::MT; ++mt)
-#pragma unroll
-                for (int mr = 0; mr < C::MR; ++mr)
-#pragma unroll
-                    for (int e = 0; e < 4; ++e) acc[mt][mr][e] = 0;
+    // the ring: ST - 1 stages in flight ahead of the one the warps multiply, the next tile's behind this one's
+    int ahead = blockIdx.x, k_ahead = 0;   // the tile and the stage the next copy brings
+    unsigned slot_ahead = 0;
+    Tile t = tile_at<C>(p, K, ahead);
+    const auto bring = [&] {
+        if (ahead < p.tiles) {
+            load_stage<C>(p, t, K, k_ahead, base + slot_ahead, row, at);
+            if (++k_ahead == stages) {
+                k_ahead = 0;
+                ahead += step;
+                if (ahead < p.tiles) t = tile_at<C>(p, K, ahead);
+            }
         }
-        const unsigned char* as = raw + (n % C::ST) * C::STAGE;
-        const unsigned char* ws = as + C::ACT;
-        unsigned af[2][C::MT][4], bf[2][C::MR][2];
-        auto load = [&](int ks, unsigned (&a)[C::MT][4], unsigned (&b)[C::MR][2]) {
+        slot_ahead = slot_ahead + C::STAGE == C::SMEM ? 0 : slot_ahead + C::STAGE;
+        asm volatile("cp.async.commit_group;\n" ::: "memory");
+    };
 #pragma unroll
-            for (int mt = 0; mt < C::MT; ++mt)
-                ldsm4(a[mt][0], a[mt][1], a[mt][2], a[mt][3], su(as + sw(wtk * C::WTOK + mt * 16 + a_row, ks * 32 + a_col)));
+    for (int s = 0; s < C::ST - 1; ++s) bring();
+    unsigned slot = 0;
+    for (int tile = blockIdx.x; tile < p.tiles; tile += step) {
+        int acc[C::MT][C::MR][4] = {};
+        for (int k = 0; k < stages; ++k) {
+            asm volatile("cp.async.wait_group %0;\n" ::"n"(C::ST - 2) : "memory");
+            __syncthreads();   // this stage landed for every thread; the slot before it is free
+            bring();
+            unsigned af[2][C::MT][4], bf[2][C::MR / 2][4];
+            const auto load = [&](int ks) {
 #pragma unroll
-            for (int mr = 0; mr < C::MR; mr += 2)
-                ldsm4(b[mr][0], b[mr][1], b[mr + 1][0], b[mr + 1][1], su(ws + sw(wrw * C::WROW + mr * 8 + b_row, ks * 32 + b_col)));
-        };
-        load(0, af[0], bf[0]);
+                for (int mt = 0; mt < C::MT; ++mt) ldsm4(af[ks & 1][mt], a_at[ks] + slot + mt * 16 * BK);
 #pragma unroll
-        for (int ks = 0; ks < BK / 32; ++ks) {
-            const int slot = ks & 1;
-            if (ks + 1 < BK / 32) load(ks + 1, af[slot ^ 1], bf[slot ^ 1]);
+                for (int mr = 0; mr < C::MR / 2; ++mr) ldsm4(bf[ks & 1][mr], b_at[ks] + slot + mr * 16 * BK);
+            };
+            load(0);
 #pragma unroll
-            for (int mt = 0; mt < C::MT; ++mt)
+            for (int ks = 0; ks < BK / 32; ++ks) {
+                if (ks + 1 < BK / 32) load(ks + 1);
 #pragma unroll
-                for (int mr = 0; mr < C::MR; ++mr)
-                    mma_s8(acc[mt][mr], af[slot][mt][0], af[slot][mt][1], af[slot][mt][2], af[slot][mt][3], bf[slot][mr][0],
-                           bf[slot][mr][1]);
+                for (int mt = 0; mt < C::MT; ++mt)
+#pragma unroll
+                    for (int mr = 0; mr < C::MR; ++mr) {
+                        const unsigned* b = bf[ks & 1][mr >> 1] + 2 * (mr & 1);
+                        mma_s8(acc[mt][mr], af[ks & 1][mt], b[0], b[1]);
+                    }
+            }
+            slot = slot + C::STAGE == C::SMEM ? 0 : slot + C::STAGE;
         }
-        if (!pc.last) continue;
-        const Seg& sg = p.seg[pc.si];
-        const int g = lane >> 2, c2 = 2 * (lane & 3);
-        const int tk0 = pc.tok0 + wtk * C::WTOK + g, r0 = pc.row0 + wrw * C::WROW + c2;   // + mt * 16 + h * 8, + mr * 8
+        const int row_tile = tile / p.tok_tiles;
+        int si = 0;
+        for (int i = 1; i < p.nseg; ++i)
+            if (row_tile >= p.seg[i].tile0) si = i;
+        const Seg& sg = p.seg[si];
+        // + mt * 16 + h * 8, + mr * 8
+        const int tk0 = (tile - row_tile * p.tok_tiles) * C::BT + wtk * C::WTOK + (lane >> 2);
+        const int r0 = (row_tile - sg.tile0) * C::BR + wrw * C::WROW + 2 * (lane & 3);
         // every scale first: loads issued after a store could not pass it (the output might alias them)
         float2 swv[C::MR];
         float sa[C::MT][2];
 #pragma unroll
         for (int mr = 0; mr < C::MR; ++mr)
-            swv[mr] = r0 + mr * 8 < sg.rows ? __ldg(reinterpret_cast<const float2*>(sg.scale + r0 + mr * 8)) : make_float2(0.0f, 0.0f);
+            swv[mr] = r0 + mr * 8 < sg.rows ? __ldg(reinterpret_cast<const float2*>(sg.scale + r0 + mr * 8))
+                                            : make_float2(0.0f, 0.0f);
 #pragma unroll
         for (int mt = 0; mt < C::MT; ++mt)
 #pragma unroll
@@ -216,16 +238,13 @@ __global__ void __launch_bounds__(C::NT, 1) gemm_kernel(const __grid_constant__ 
             for (int h = 0; h < 2; ++h) {
                 const int tk = tk0 + mt * 16 + h * 8;
                 if (tk >= p.ntok) continue;
-                float2 v[C::MR];
-#pragma unroll
-                for (int mr = 0; mr < C::MR; ++mr)
-                    v[mr] = make_float2(i8_value(acc[mt][mr][2 * h], sa[mt][h], swv[mr].x),
-                                        i8_value(acc[mt][mr][2 * h + 1], sa[mt][h], swv[mr].y));
 #pragma unroll
                 for (int mr = 0; mr < C::MR; ++mr) {
                     const int r = r0 + mr * 8;
                     if (r >= sg.rows) continue;   // the segment's last tile past its rows
-                    i8_store2(sg.dst, sg.ld, tk, r, v[mr], p.epi);
+                    const float2 v = make_float2(i8_value(acc[mt][mr][2 * h], sa[mt][h], swv[mr].x),
+                                                 i8_value(acc[mt][mr][2 * h + 1], sa[mt][h], swv[mr].y));
+                    i8_store2(sg.dst, sg.ld, tk, r, v, p.epi);
                 }
             }
     }
@@ -378,7 +397,6 @@ void launch(const Segment* seg, int nseg, int64_t w_cols, const void* act, int64
     p.nseg = nseg;
     p.ntok = (int) tokens;
     p.tok_tiles = (int) ((tokens + C::BT - 1) / C::BT);
-    p.k_tiles = (int) (w_cols / BK);
     p.epi = (int) epi;
     p.tiles = tiles * p.tok_tiles;
     gemm_kernel<C><<<(unsigned) std::min(p.tiles, sm_count()), C::NT, C::SMEM, stream>>>(p);
