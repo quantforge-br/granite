@@ -160,7 +160,7 @@ void lay(Bufs& b, Carve& c, const Geometry& g, const Dims& d, bool basin) {
     b.inj2 = c.take<float>(R * (uint64_t) g.hc);
     b.head_mixed = c.take<float>(R * N);
     b.xq = c.take<uint8_t>(bk::native_q8_1_bytes((int) std::max(V, (uint64_t) g.n_head * g.head_dim), kMaxRows));
-    b.sh_xq = c.take<uint8_t>(bk::native_q8_1_bytes((int) N, kMaxRows));
+    b.sh_xq = c.take<uint8_t>(bk::native_q8_1_bytes((int) g.n_ff, kMaxRows));
     b.head_act = c.take<uint8_t>(qk::w8a8_act_bytes((int) N, kMaxRows));
     b.hc_scr = c.take<uint8_t>(hc_read_scratch_bytes());
     b.qkv = c.take<float>(ng * R * C);
@@ -1142,8 +1142,7 @@ private:
         nw.down_data = w.sh_down.codes;
         nw.q8_1 = b.sh_xq;
         fork(k);
-        bk::native_quantize_q8_1(b.mixed, nw.q8_1, N, T, k.side);
-        qk::shared_expert_multi_rows(T, nw, b.sh_gate, b.sh_up, b.shared, N, g.n_ff, k.side);
+        qk::shared_expert_multi_rows(T, b.xq, nw, b.sh_gate, b.sh_up, b.shared, N, g.n_ff, k.side);
         bk::bf16_gemv_fp32_mmvf_pair(b.mixed, N, w.router, b.rlog, g.n_expert, g.n_expert, w.sh_gate_inp, b.sh_g, 1, 1, N, T, s);
         qk::ResidentPlanArgs pa;
         pa.res = b.res;

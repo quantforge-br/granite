@@ -498,8 +498,9 @@ void test_shared_expert(cudaStream_t st) {
         float* gbig = dev(ones);
         shared_expert_multi(T, dx, n1, nullptr, sg, su, gbig, out, E, FF, st);
         float* out_rows = zeros<float>((size_t) T * E);
-        bk::native_quantize_q8_1(dx, n1.q8_1, E, T, st);
-        shared_expert_multi_rows(T, n1, sg, su, out_rows, E, FF, st);
+        void* rows = zeros<uint8_t>(bk::native_q8_1_bytes(E, T));
+        bk::native_quantize_q8_1(dx, rows, E, T, st);
+        shared_expert_multi_rows(T, rows, n1, sg, su, out_rows, E, FF, st);
         cudaStreamSynchronize(st);
         const std::vector<float> a = host(out, (size_t) T * E), b = host(out_rows, (size_t) T * E);
         same_bits("  shared_expert_multi_rows vs ungated", a.data(), b.data(), 4 * a.size());
@@ -530,7 +531,7 @@ void test_shared_expert(cudaStream_t st) {
             cudaFree(dp); cudaFree(dw); cudaFree(gated); cudaFree(ref); cudaFree(got); cudaFree(half);
         }
         cudaEventDestroy(ready);
-        cudaFree(drw); cudaFree(logits); cudaFree(g2); cudaFree(gbig); cudaFree(out_rows); cudaFree(n1.q8_1);
+        cudaFree(drw); cudaFree(logits); cudaFree(g2); cudaFree(gbig); cudaFree(out_rows); cudaFree(rows); cudaFree(n1.q8_1);
     }
     std::printf("  shared expert: 1 row %.2f us, 3 rows %.2f us, 8 rows %.2f us\n",
                 time_us([&] { shared_expert_multi(1, dx, nw, dgin, sg, su, g, out, E, FF, st); }),
