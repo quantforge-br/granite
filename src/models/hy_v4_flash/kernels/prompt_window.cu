@@ -19,7 +19,8 @@ __device__ __forceinline__ uint32_t half_above(float x) {
 }
 
 // A warp a row.
-__global__ void __launch_bounds__(256) latents_kernel(const float* __restrict__ norm, bool sparse, const float* __restrict__ kv, const Place* at, int T, const LatentRows to) {
+__global__ void __launch_bounds__(256) latents_kernel(const float* __restrict__ norm, bool sparse, const float* __restrict__ kv, const Place* at, const RopePos* __restrict__ places, int T,
+                                                       const LatentRows to) {
     constexpr int kUnits = kLatent / 32;
     const int lane = threadIdx.x & 31, pos = at->pos, base = sparse ? 0 : run_base(pos);
 #pragma unroll 1
@@ -43,7 +44,7 @@ __global__ void __launch_bounds__(256) latents_kernel(const float* __restrict__ 
             }
             if (lane == 0) to.scale[row * kKeyGroups + group] = (uint16_t) bits;
         }
-        const Angle turn(sparse ? kTurnsSparse : kTurnsWindow, pos + t, lane);
+        const Angle turn(sparse ? kTurnsSparse : kTurnsWindow, places[t], lane);
         const float a = from[kLatent + 2 * lane], b = from[kLatent + 2 * lane + 1];
         *reinterpret_cast<uint32_t*>(to.rope + row * kRope + 2 * lane) = bf_bits(turn.first(a, b)) | bf_bits(turn.second(a, b)) << 16;
     }
@@ -158,9 +159,9 @@ constexpr int kRowBlocks = 82 * 4;
 
 }  // namespace
 
-void prompt_latents(const LatentWeights& w, bool sparse, const float* kv, const Place* at, int T, const LatentRows& to, void* stream) {
+void prompt_latents(const LatentWeights& w, bool sparse, const float* kv, const Place* at, const RopePos* places, int T, const LatentRows& to, void* stream) {
     require(prompt_rows(T), "prompt_latents: rows");
-    latents_kernel<<<std::min((T + 7) / 8, kRowBlocks), 256, 0, (cudaStream_t) stream>>>(w.kv_norm, sparse, kv, at, T, to);
+    latents_kernel<<<std::min((T + 7) / 8, kRowBlocks), 256, 0, (cudaStream_t) stream>>>(w.kv_norm, sparse, kv, at, places, T, to);
     check_launch("prompt_latents");
 }
 void prompt_window_open(const WindowTile* ring, const Place* at, const LatentRows& to, void* stream) {

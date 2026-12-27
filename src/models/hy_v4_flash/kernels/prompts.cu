@@ -81,12 +81,12 @@ struct QueryMemory {
     };
     float top[kPromptWarps][kEntries];
 };
-__global__ void __launch_bounds__(kPromptThreads) queries_kernel(const HeadWeights w, int heads, bool sparse, const Act8 inner, const Place* at, int T,
+__global__ void __launch_bounds__(kPromptThreads) queries_kernel(const HeadWeights w, int heads, bool sparse, const Act8 inner, const RopePos* __restrict__ places, int T,
                                                                  int8_t* __restrict__ codes, float* __restrict__ scale, uint16_t* __restrict__ turned) {
     extern __shared__ __align__(16) char shared[];
     QueryMemory& S = *reinterpret_cast<QueryMemory*>(shared);
     static_assert(kPartRows == kHeadDim && kLatent == 2 * kPartUnits && kKeyGroup == 64);
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3, head = blockIdx.y, pos = at->pos;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3, head = blockIdx.y;
     const Pass rows(blockIdx.x, T);
     const int n = rows.n;
     {
@@ -113,7 +113,7 @@ __global__ void __launch_bounds__(kPromptThreads) queries_kernel(const HeadWeigh
                         const int c = col - kPlain + 8 * r + g;
                         const float mine = f[m][k][2 * r + i], other = __shfl_xor_sync(0xffffffffu, mine, 4);
                         if (e >= n) continue;
-                        const Angle turn(sparse ? kTurnsSparse : kTurnsWindow, pos + rows(e), c / 2);
+                        const Angle turn(sparse ? kTurnsSparse : kTurnsWindow, places[rows(e)], c / 2);
                         const float v = c & 1 ? turn.second(other, mine) : turn.first(mine, other);
                         turned[((size_t) rows(e) * heads + head) * kRope + c] = (uint16_t) bf_bits(v);
                     }
@@ -276,10 +276,10 @@ void prompt_inner(const LatentWeights& w, const float* q, int T, const Act8& out
     inner_kernel<<<std::min((T + 7) / 8, kRowBlocks), 256, 0, (cudaStream_t) stream>>>(q, w.q_norm, T, out, b);
     check_launch("prompt_inner");
 }
-void prompt_queries(const HeadWeights& w, int heads, bool sparse, const Act8& inner, const Place* at, int T, const HeadQueries& out, void* stream) {
+void prompt_queries(const HeadWeights& w, int heads, bool sparse, const Act8& inner, const RopePos* places, int T, const HeadQueries& out, void* stream) {
     require(prompt_rows(T) && w.q_b.type == iq::Q8_0, "prompt_queries: rows");
     allow_shared(queries_kernel, sizeof(QueryMemory), "prompt_queries");
-    queries_kernel<<<dim3(passes(T), heads), kPromptThreads, sizeof(QueryMemory), (cudaStream_t) stream>>>(w, heads, sparse, inner, at, T, out.codes, out.scale, out.turned);
+    queries_kernel<<<dim3(passes(T), heads), kPromptThreads, sizeof(QueryMemory), (cudaStream_t) stream>>>(w, heads, sparse, inner, places, T, out.codes, out.scale, out.turned);
     check_launch("prompt_queries");
 }
 void prompt_attention_out(const Tiles& w, int heads, const Act8& x, int T, uint16_t* own, void* stream) {

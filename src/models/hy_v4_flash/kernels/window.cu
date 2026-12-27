@@ -99,7 +99,7 @@ __global__ void __launch_bounds__(kThreads, 1) heads_kernel(const LatentWeights 
         WindowTile &mine = S.mine[p / kTileRows - own], &stored = ring_tile(p / kTileRows);
         const float* const kv = o.kv + (size_t) row * kKeyRow + group * kKeyGroup;
         if (group == kKeyGroups) {
-            const Angle turn(kTurnsWindow, p, lane);
+            const Angle turn(kTurnsWindow, p + at->shift, lane);
             const float a = kv[2 * lane], b = kv[2 * lane + 1];
             const uint32_t x = bf_bits(turn.first(a, b)), y = bf_bits(turn.second(a, b));
             put_rope(mine, slot, 2 * lane, x), put_rope(mine, slot, 2 * lane + 1, y);
@@ -123,7 +123,7 @@ __global__ void __launch_bounds__(kThreads, 1) heads_kernel(const LatentWeights 
     }
     __syncthreads();
 
-    head_queries(S.q, S.in.q, S.query, S.taken, w, kTurnsWindow, head, pos + first, n);
+    head_queries(S.q, S.in.q, S.query, S.taken, w, kTurnsWindow, head, pos + at->shift + first, n);
 
     // ---- the scores: a warp a tile at a time
     const int oldest = max(pos + first - kWindow + 1, 0) / kTileRows, tiles = (pos + first + n - 1) / kTileRows - oldest + 1;

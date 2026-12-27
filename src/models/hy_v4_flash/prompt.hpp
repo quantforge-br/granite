@@ -8,6 +8,7 @@
 #pragma once
 
 #include "models/hy_v4_flash/model.hpp"
+#include "models/hy_v4_flash/vision.hpp"
 
 #include <functional>
 #include <memory>
@@ -28,6 +29,8 @@ struct PromptRead {
     int n = 0;
     int64_t pos = 0;
     int32_t before[kNgram - 1] = {};           ///< the tokens before the first, the last one first; -1: none
+    const float* picture = nullptr;            ///< the rows are a picture's: [n][kEmbd] in place of the tokens' embeddings
+    const Pictures* pictures = nullptr;        ///< the conversation's
     std::function<void(int)> progress;
     std::function<bool()> stop;
 };

@@ -34,9 +34,9 @@ public:
     /// The last window: `rows` rows from position `pos` on. None: there is nothing to draft from.
     void window(int64_t pos, int rows) { from_ = pos, rows_ = rows; }
 
-    /// Tells the cards where a block after `anchor`, the token at `pos`, stands. The rows to launch, 0 when the last window does not hold
+    /// Tells the cards where a block after `anchor`, the token at `pos`, stands, `shift` ahead in rotary position. The rows to launch, 0 when the last window does not hold
     /// the row before it.
-    int begin(int32_t anchor, int64_t pos, int n);
+    int begin(int32_t anchor, int64_t pos, int32_t shift, int n);
     void launch(int n);
     /// After the launches, then their drafts: how many.
     void launched(int n);

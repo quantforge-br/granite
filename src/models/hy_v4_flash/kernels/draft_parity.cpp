@@ -72,7 +72,7 @@ void attention_section() {
         std::vector<int32_t> picked((size_t) 4 * (kPools + 1), -7);
         picked[(size_t) row * (kPools + 1)] = (int32_t) pools.size();
         std::copy(pools.begin(), pools.end(), picked.begin() + row * (kPools + 1) + 1);
-        const DraftPlace* at = dev(std::vector<DraftPlace>{{{pos}, 0, row}});
+        const DraftPlace* at = dev(std::vector<DraftPlace>{{place_at(pos), 0, row}});
         const int32_t* const on_picked = dev(picked);
         const Opened o{dev(q), dev(kv), dev(gate)};
         const auto run = [&](int n, LatentRows& own) {
@@ -110,7 +110,7 @@ void attention_section() {
             for (int i = 0; i < kRope / 2; ++i) {
                 double a = v[kLatent + 2 * i], b = v[kLatent + 2 * i + 1];
                 const double top = std::hypot(a, b);
-                turn(a, b, pos + t, i, kThetaSparse);
+                turn(a, b, pos + kAhead + t, i, kThetaSparse);
                 const uint16_t* const have = ropes.data() + (size_t) t * kRope + 2 * i;
                 turned = larger(turned, std::max({0.0, std::fabs(bf16_value(have[0]) - a) - std::fabs(a) * 0x1p-8, std::fabs(bf16_value(have[1]) - b) - std::fabs(b) * 0x1p-8}) / top);
             }
@@ -128,7 +128,7 @@ void attention_section() {
             Values query(kHeadDim);
             for (int r = 0; r < kHeadDim; ++r)
                 for (int j = 0; j < kQueryRank; ++j) query[r] += q_rows[h][r][j] * y[j];
-            for (int i = 0; i < kRope / 2; ++i) turn(query[kPlain + 2 * i], query[kPlain + 2 * i + 1], pos + t, i, kThetaSparse);
+            for (int i = 0; i < kRope / 2; ++i) turn(query[kPlain + 2 * i], query[kPlain + 2 * i + 1], pos + kAhead + t, i, kThetaSparse);
             for (double& v : query) v = rounded_bf16(v);
             Values taken(kLatent);
             for (int r = 0; r < kLatent; ++r)
@@ -239,7 +239,7 @@ void rows_section() {
     for (const int token : {702, kTokens + 701}) {
         const int holder = token / kTokens, row = holder ? 1 : 2;
         const std::string name = "rows after a token of card " + std::to_string(holder);
-        const DraftPlace* at = dev(std::vector<DraftPlace>{{{50}, token, row}});
+        const DraftPlace* at = dev(std::vector<DraftPlace>{{place_at(50), token, row}});
         for (int c : {holder, 1 - holder}) draft_fuse(w[c], c, embd, at, states.on_b, block.k[c], g_abort, nullptr);
         // the reference: both halves of what the first rows get
         const uint16_t* const e = table.data() + (size_t) (token % kTokens - 700) * kEmbd;
@@ -323,7 +323,7 @@ void rows_section() {
         expect(block.idle(), name + ": nothing stays in the exchanges");
     }
     if (g_bench) {
-        const DraftPlace* at = dev(std::vector<DraftPlace>{{{50}, 702, 0}});
+        const DraftPlace* at = dev(std::vector<DraftPlace>{{place_at(50), 702, 0}});
         DraftWork k = block.k[0];
         k.token_link.to = k.fused_link.to = nullptr;
         bench("draft fuse", (double) fuse[0].bytes.size(), [&] { draft_fuse(w[0], 0, embd, at, states.on_b, k, g_abort, nullptr); });

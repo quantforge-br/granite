@@ -78,6 +78,7 @@ struct Side {                               // a card
     struct Slot {                           // a wave on the cards
         int32_t *tokens, *valid;
         Place* at;
+        RopePos* places;
         float *h, *post;
         uint16_t *own, *other;              // the cards' parts of the last sublayer's output
         cudaEvent_t ended;
@@ -101,7 +102,7 @@ struct Side {                               // a card
     void deal(Arena& a, int64_t positions) {
         constexpr size_t T = kChunk, kWide = kHeadsWide / kCards, kFew = kHeadsSparse / kCards;
         for (Slot& s : slot) {
-            s.tokens = a.take<int32_t>(T), s.valid = a.take<int32_t>(T), s.at = a.take<Place>(1);
+            s.tokens = a.take<int32_t>(T), s.valid = a.take<int32_t>(T), s.at = a.take<Place>(1), s.places = a.take<RopePos>(T);
             s.h = a.take<float>(T * kStreams * kEmbd), s.post = a.take<float>(T * kStreams);
             s.own = a.take<uint16_t>(T * kEmbd), s.other = a.take<uint16_t>(T * kEmbd);
         }
@@ -165,6 +166,13 @@ class Feed {
                 if (ended) return;
             }
             const auto [first, T] = waves[(size_t) w];
+            if (r.picture) {                // has no n-grams
+                std::fill_n(of_valid(w), T, 0);
+                std::lock_guard held(lock);
+                parts += kEngramLayers;
+                changed.notify_all();
+                continue;
+            }
             wanted.resize((size_t) kEngramLayers * T * kEngramRows);
             for (int e = 0; e < kEngramLayers; ++e)
                 for (int t = 0; t < T; ++t)
@@ -317,14 +325,14 @@ struct PromptPass::Impl {
         each([&](Side& d) { send(d, kKeys, {{other(d).keys[d.c->index], d.keys[d.c->index], (size_t) T * kKeyWidth * 2}}); });
     }
 
-    void attention(int k, int s, int T, int64_t pos) {
+    void attention(const PromptRead& r, int k, int s, int T, int64_t pos) {
         each([&](Side& d) {
             const LayerWeights& w = d.c->layers[(size_t) k];
             Side::Slot& v = d.slot[s];
             Update u;
-            if (k == 0) {
+            if (k == 0 && !r.picture) {     // a picture's streams start in begin()
                 u.tokens = v.tokens, u.embd = d.c->embd, u.embd_other = other(d).c->embd, u.first = d.c->index * kHalf;
-            } else {
+            } else if (k) {
                 arrive(d, s);
                 u.own = v.own, u.other = v.other, u.norm = d.c->layers[(size_t) k - 1].ffn_post_norm;
             }
@@ -343,35 +351,37 @@ struct PromptPass::Impl {
             if (k > 0 && w.engram < 0) see("l_out", k - 1, d, s, T, pos);
             prompt_open(w.latent, w.index.key, w.head.gate, w.heads, d.b, d.q, T, {d.inner_wide, d.kv, nullptr, w.window ? nullptr : d.key}, last ? nullptr : d.sigmoids, d.st);
             mark(d, sOpen);
-            if (w.window) sliding(d, w, v.at, T);
-            else if (last) caches(d, w, v.at, T);
-            else choosing(d, w, v.at, T);
+            if (w.window) sliding(d, w, v, T);
+            else if (last) caches(d, w, v, T);
+            else choosing(d, w, v, T);
             if (last) return;
             prompt_attention_out(w.head.out, w.heads, with_sums(d.heads, w.head.out.type == kTypeQ4K), T, v.own, d.st);
             mark(d, sOut);
         });
         if (k < kLayers - 1) swap_outputs(s, T);
     }
-    void sliding(Side& d, const LayerWeights& w, const Place* at, int T) {
+    void sliding(Side& d, const LayerWeights& w, const Side::Slot& v, int T) {
+        const Place* const at = v.at;
         WindowTile* const ring = (*d.on.rings)[(size_t) w.cache];
         prompt_inner(w.latent, d.inner_wide, T, d.inner, nullptr, d.st);
-        prompt_queries(w.head, w.heads, false, d.inner, at, T, d.queries, d.st);
+        prompt_queries(w.head, w.heads, false, d.inner, v.places, T, d.queries, d.st);
         mark(d, sQueries);
         prompt_window_open(ring, at, d.latents, d.st);
-        prompt_latents(w.latent, false, d.kv, at, T, d.latents, d.st);
+        prompt_latents(w.latent, false, d.kv, at, v.places, T, d.latents, d.st);
         prompt_window_close(d.latents, at, T, ring, d.st);
         mark(d, sLatents);
         prompt_window(w.head, w.heads, d.queries, d.latents, d.sigmoids, at, T, with_sums(d.heads, w.head.out.type == kTypeQ4K), d.st);
         mark(d, sSliding);
     }
-    void choosing(Side& d, const LayerWeights& w, const Place* at, int T) {
+    void choosing(Side& d, const LayerWeights& w, const Side::Slot& v, int T) {
+        const Place* const at = v.at;
         const SparseCache& c = (*d.on.caches)[(size_t) w.cache];
         prompt_inner(w.latent, d.inner_wide, T, d.inner, d.inner_b, d.st);
-        prompt_queries(w.head, w.heads, true, d.inner, at, T, d.queries, d.st);
+        prompt_queries(w.head, w.heads, true, d.inner, v.places, T, d.queries, d.st);
         mark(d, sQueries);
-        prompt_latents(w.latent, true, d.kv, at, T, {c.latent, c.scale, c.rope}, d.st);
+        prompt_latents(w.latent, true, d.kv, at, v.places, T, {c.latent, c.scale, c.rope}, d.st);
         mark(d, sLatents);
-        prompt_index(w.index, d.inner_b, d.b, d.key, at, T, c, d.sparse, d.st);
+        prompt_index(w.index, d.inner_b, d.b, d.key, at, v.places, T, c, d.sparse, d.st);
         mark(d, sIndex);
         prompt_choose(at, T, c, d.sparse, d.st);
         mark(d, sPools);
@@ -380,11 +390,11 @@ struct PromptPass::Impl {
         prompt_values(w.head, w.heads, d.sigmoids, T, d.sparse, with_sums(d.heads, w.head.out.type == kTypeQ4K), d.st);
         mark(d, sValues);
     }
-    void caches(Side& d, const LayerWeights& w, const Place* at, int T) {
+    void caches(Side& d, const LayerWeights& w, const Side::Slot& v, int T) {
         const SparseCache& c = (*d.on.caches)[(size_t) w.cache];
-        prompt_latents(w.latent, true, d.kv, at, T, {c.latent, c.scale, c.rope}, d.st);
+        prompt_latents(w.latent, true, d.kv, v.at, v.places, T, {c.latent, c.scale, c.rope}, d.st);
         mark(d, sLatents);
-        prompt_index(w.index, nullptr, nullptr, d.key, at, T, c, d.sparse, d.st);
+        prompt_index(w.index, nullptr, nullptr, d.key, v.at, v.places, T, c, d.sparse, d.st);
         mark(d, sIndex);
     }
     void feed_forward(int k, int s, int T, int64_t pos) {
@@ -449,12 +459,20 @@ struct PromptPass::Impl {
     void begin(const PromptRead& r, Feed& feed, const std::vector<Wave>& waves, int w) {
         const auto [first, T] = waves[(size_t) w];
         feed.await(w, 0);                   // `valid` is there too
-        const Place place{(int32_t) (r.pos + first), 1};
+        const int64_t pos = r.pos + first;
+        const Place place{(int32_t) pos, 1, 0, r.pictures->at(pos / kPool * kPool)};
+        std::vector<RopePos> places((size_t) T);
+        for (int t = 0; t < T; ++t) places[(size_t) t] = r.pictures->at(pos + t);
         each([&](Side& d) {
             Side::Slot& s = d.slot[w % kWaves];
             check(cudaMemcpyAsync(s.tokens, r.tokens + first, (size_t) T * 4, cudaMemcpyHostToDevice, d.st));
             check(cudaMemcpyAsync(s.valid, feed.of_valid(w), (size_t) T * 4, cudaMemcpyHostToDevice, d.st));
             check(cudaMemcpyAsync(s.at, &place, sizeof place, cudaMemcpyHostToDevice, d.st));
+            check(cudaMemcpyAsync(s.places, places.data(), places.size() * sizeof places[0], cudaMemcpyHostToDevice, d.st));
+            if (!r.picture) return;
+            constexpr size_t kRow = kEmbd * sizeof(float);      // a row starts each of its streams
+            check(cudaMemcpy2DAsync(s.h, kStreams * kRow, r.picture + (size_t) first * kEmbd, kRow, kRow, T, cudaMemcpyHostToDevice, d.st));
+            for (int i = 1; i < kStreams; ++i) check(cudaMemcpy2DAsync(s.h + i * kEmbd, kStreams * kRow, s.h, kStreams * kRow, kRow, T, cudaMemcpyDeviceToDevice, d.st));
         });
     }
     void step(const PromptRead& r, Feed& feed, const std::vector<Wave>& waves, int w, int i) {
@@ -463,7 +481,7 @@ struct PromptPass::Impl {
         const int next = k + 1 < kLayers ? m.geo.engram[k + 1] : -1;
         if (i % 2 == 0) {
             if (next >= 0) bring(feed, waves, w, next);
-            return attention(k, s, T, pos);
+            return attention(r, k, s, T, pos);
         }
         if (next >= 0) keys([](const Side& d, int l) -> const EngramWeights& { return d.c->layers[(size_t) l].ngrams; }, k + 1, s, T);
         feed_forward(k, s, T, pos);

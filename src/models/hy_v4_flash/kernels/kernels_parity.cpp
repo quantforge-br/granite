@@ -258,7 +258,7 @@ void feed_check(Rng& rng) {
     for (size_t i = 0; i < kFeedSlots * kSlot; ++i) rows[i] = (uint16_t) rng();
     for (int i = 0; i < kFeedSlots * kRows; ++i) valid[i] = i;
     for (int i = 0; i < kFeedSlots * 2; ++i) ready[i] = i / 2 == slot ? 5 : 1;
-    const Place* at = dev(std::vector<Place>{{100, 5}});
+    const Place* at = dev(std::vector<Place>{place_at(100, 5)});
     uint16_t* on = alloc<uint16_t>(kSlot);
     int32_t* on_valid = alloc<int32_t>(kRows);
     for (const bool first : {true, false}) {
@@ -408,7 +408,7 @@ void window_section() {
             const Opened o{dev(std::vector<float>(q.begin() + (size_t) first * kQueryRank, q.end())), dev(std::vector<float>(kv.begin() + (size_t) first * kKeyRow, kv.end())),
                            dev(std::vector<float>(gate.begin() + (size_t) first * heads * kHeadDim, gate.end())), nullptr};
             const Act8 out = blank(n, heads * kHeadDim);
-            window_heads(l, w, heads, o, dev(std::vector<Place>{{pos + first}}), n, on, out, nullptr);
+            window_heads(l, w, heads, o, dev(std::vector<Place>{place_at(pos + first)}), n, on, out, nullptr);
             return out;
         };
         WindowTile *on = dev(ring.tiles), *step = dev(ring.tiles);
@@ -437,7 +437,7 @@ void window_section() {
             for (int i = 0; i < kRope / 2; ++i) {
                 double a = x[kLatent + 2 * i], b = x[kLatent + 2 * i + 1];
                 const double top = std::hypot(a, b);
-                turn(a, b, pos + t, i);
+                turn(a, b, pos + kAhead + t, i);
                 const auto beyond = [&](int c, double want) { return std::fabs(bf16_value(ring.rope(pos + t, c)) - want) - std::fabs(want) * 0x1p-8; };
                 turned = larger(turned, std::max({0.0, beyond(2 * i, a), beyond(2 * i + 1, b)}) / top);
             }
@@ -463,7 +463,7 @@ void window_section() {
             Values query(kHeadDim);
             for (int r = 0; r < kHeadDim; ++r)
                 for (int c = 0; c < kQueryRank; ++c) query[r] += q_rows[h][r][c] * x[c];
-            for (int i = 0; i < kRope / 2; ++i) turn(query[kPlain + 2 * i], query[kPlain + 2 * i + 1], pos + t, i);
+            for (int i = 0; i < kRope / 2; ++i) turn(query[kPlain + 2 * i], query[kPlain + 2 * i + 1], pos + kAhead + t, i);
             for (double& v : query) v = rounded_bf16(v);
             Values taken(kLatent);
             for (int r = 0; r < kLatent; ++r)
@@ -525,7 +525,7 @@ void window_section() {
     const std::vector<float> q = floats((size_t) 8 * kQueryRank, 0, 2, rng), kv = floats((size_t) 8 * kKeyRow, 0, 2, rng), gate = floats((size_t) 8 * heads * kHeadDim, 0, 1, rng);
     const Opened o{dev(q), dev(kv), dev(gate), nullptr};
     WindowTile* on = alloc<WindowTile>(kRing / kTileRows);
-    const Place* at = dev(std::vector<Place>{{3000}});
+    const Place* at = dev(std::vector<Place>{place_at(3000)});
     const Act8 out = blank(8, heads * kHeadDim);
     for (int n : {1, 8})
         bench("window " + std::to_string(heads) + " heads T=" + std::to_string(n), (double) (qb.bytes.size() + kb.bytes.size() + vb.bytes.size()),
@@ -598,7 +598,9 @@ void sparse_section() {
         const auto run = [&](int first, int n, const SparseCache& c, const SparseWork& k) {
             const Opened o{dev(std::vector<float>(q.begin() + (size_t) first * kQueryRank, q.end())), dev(std::vector<float>(kv.begin() + (size_t) first * kKeyRow, kv.end())), nullptr,
                            dev(std::vector<float>(key.begin() + (size_t) first * kIndexDim, key.end()))};
-            const Place* at = dev(std::vector<Place>{{pos + first}});
+            Place there = place_at(pos + first);
+            if (pos + first >= (pos + kPool - 1) / kPool * kPool) there.open = text_at((pos + first) / kPool * kPool);   // a row of the window
+            const Place* at = dev(std::vector<Place>{there});
             const Act8 out = blank(n, kHeads * kHeadDim);
             sparse_open(l, w, x, kHeads, o, rows.on_b + (size_t) first * kEmbd, at, n, c, k, nullptr);
             sparse_score(at, n, c, k, nullptr);
@@ -636,7 +638,7 @@ void sparse_section() {
             for (int i = 0; i < kRope / 2; ++i) {
                 double a = v[kLatent + 2 * i], b = v[kLatent + 2 * i + 1];
                 const double top = std::hypot(a, b);
-                turn(a, b, pos + t, i, kThetaSparse);
+                turn(a, b, pos + kAhead + t, i, kThetaSparse);
                 const uint16_t* const have = ropes.data() + (size_t) (pos + t) * kRope + 2 * i;
                 turned = larger(turned, std::max({0.0, beyond(bf16_value(have[0]), a), beyond(bf16_value(have[1]), b)}) / top);
             }
@@ -671,7 +673,7 @@ void sparse_section() {
                 v[r] /= all;
             }
             norm_row(v.data(), kIndexDim, pool_norm.data());
-            for (int i = 0; i < 32; ++i) turn(v[64 + 2 * i], v[65 + 2 * i], n * kPool, i, kThetaSparse);
+            for (int i = 0; i < 32; ++i) turn(v[64 + 2 * i], v[65 + 2 * i], n * kPool < pos ? place_of(n * kPool) : text_at(n * kPool), i, kThetaSparse);
             for (int j = 0; j < kIndexDim; ++j) ek = larger(ek, std::fabs(pool_code(keys, n, j) - v[j]) / keys[(size_t) n / 16].scale[j / 64][n % 16]);
         }
         within(ek, 0.501, name + ": the new pools' keys, in steps");
@@ -689,7 +691,7 @@ void sparse_section() {
                 Values y((size_t) kIndexDim);
                 for (int r = 0; r < kIndexDim; ++r)
                     for (int j = 0; j < kQueryRank; ++j) y[r] += index_query(h * kIndexDim + r, j) * v[j];
-                for (int i = 0; i < 32; ++i) turn(y[64 + 2 * i], y[65 + 2 * i], pos + t, i, kThetaSparse);
+                for (int i = 0; i < 32; ++i) turn(y[64 + 2 * i], y[65 + 2 * i], pos + kAhead + t, i, kThetaSparse);
                 for (int r = 0; r < kIndexDim; ++r) {
                     const double s = is[((size_t) t * kIndexHeads + h) * 4 + r / 32];
                     eq = larger(eq, std::fabs(iq[((size_t) t * kIndexHeads + h) * kIndexDim + r] * s - y[r]) / s);
@@ -732,7 +734,7 @@ void sparse_section() {
             Values query(kHeadDim);
             for (int r = 0; r < kHeadDim; ++r)
                 for (int j = 0; j < kQueryRank; ++j) query[r] += q_rows[h][r][j] * y[j];
-            for (int i = 0; i < kRope / 2; ++i) turn(query[kPlain + 2 * i], query[kPlain + 2 * i + 1], pos + t, i, kThetaSparse);
+            for (int i = 0; i < kRope / 2; ++i) turn(query[kPlain + 2 * i], query[kPlain + 2 * i + 1], pos + kAhead + t, i, kThetaSparse);
             for (double& v : query) v = rounded_bf16(v);
             Values taken(kLatent);
             for (int r = 0; r < kLatent; ++r)
@@ -793,7 +795,7 @@ void sparse_section() {
         if (pos > 9000 && T >= 8)
             for (int n : {1, 8}) {
                 const Opened o{dev(q), dev(kv), nullptr, dev(key)};
-                const Place* at = dev(std::vector<Place>{{pos}});
+                const Place* at = dev(std::vector<Place>{place_at(pos)});
                 const Act8 out = blank(n, kHeads * kHeadDim);
                 const float* g = dev(gate);
                 const std::string end = " at " + std::to_string(pos) + " T=" + std::to_string(n);

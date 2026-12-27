@@ -36,6 +36,8 @@ struct Angle {
         const int32_t part = (int32_t) (((uint64_t) (uint32_t) position * turns[pair]) >> 32);   // of a turn, -1/2 .. 1/2
         sincospif((float) part * 4.6566128730773926e-10f, &s, &c);                              // 2^-31: half turns
     }
+    __device__ __forceinline__ Angle(const uint64_t* turns, const RopePos& p, int pair)
+        : Angle(turns, pair >= 3 * kPairsOfAxis || pair % 3 == 0 ? p.t : pair % 3 == 1 ? p.h : p.w, pair) {}
     /// The pair (a, b) turned.
     __device__ __forceinline__ float first(float a, float b) const { return __fmaf_rn(a, c, -__fmul_rn(b, s)); }
     __device__ __forceinline__ float second(float a, float b) const { return __fmaf_rn(a, s, __fmul_rn(b, c)); }

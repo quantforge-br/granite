@@ -77,10 +77,10 @@ SparseWork Drafter::work(int card, int layer, SparseWork k) const {
     return k;
 }
 
-int Drafter::begin(int32_t anchor, int64_t pos, int n) {
+int Drafter::begin(int32_t anchor, int64_t pos, int32_t shift, int n) {
     made_ = 0;
     if (anchor < 0 || anchor >= kVocab || pos <= from_ || pos > from_ + rows_) return 0;
-    const DraftPlace place{{(int32_t) pos}, anchor, (int32_t) (pos - 1 - from_)};
+    const DraftPlace place{{(int32_t) pos, 0, shift, {}}, anchor, (int32_t) (pos - 1 - from_)};
     each([&](Lane& l) { check(cudaMemcpyAsync(l.at, &place, sizeof place, cudaMemcpyHostToDevice, l.st)); });
     n = std::clamp(n, 1, kDrafts);
     if (clock_.on()) {

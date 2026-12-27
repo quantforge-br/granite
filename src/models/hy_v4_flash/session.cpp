@@ -163,6 +163,7 @@ class Session final : public model::ModelSession {
     cudaEvent_t picked = nullptr;      // a window's picks are in host memory
     int64_t at = 0, top = 0;           // the conversation's position; the one after the last the caches were written at
     std::vector<int32_t> text;         // the token at each position before `at`, from `known` on
+    Pictures pictures;                 // among them
     int64_t known = 0;
     int64_t tail_from = 0, tail_top = 0;   // the tails hold the positions from tail_from on, the last kTail before tail_top
     bk::SamplerParams sampling;
@@ -397,7 +398,7 @@ class Session final : public model::ModelSession {
         if (++turn == 0) ++turn;
         const int slot = (int) (turn % kFeedSlots);
         for (cudaEvent_t e : passed[(size_t) slot]) check(cudaEventSynchronize(e));
-        const Place place{(int32_t) at, turn};
+        const Place place{(int32_t) at, turn, pictures.shift(at), pictures.at(at / kPool * kPool)};
         if (clock.on()) clock.record((int) shape);
         each([&](Lane& l) {
             mark(l, -1);
@@ -501,8 +502,20 @@ class Session final : public model::ModelSession {
         }
         at = p;
         text.resize((size_t) p);
+        pictures.rewind(p);
         check(cudaSetDevice(a.c->id));
         return {};
+    }
+
+    // Rows from `at` on through the prompt's kernels.
+    void read(PromptRead& p) {
+        p.pos = at, p.pictures = &pictures;
+        for (int i = 1; i < kNgram; ++i) p.before[i - 1] = at >= i ? text[(size_t) (at - i)] : -1;
+        if (draft) draft->window(0, 0);
+        const int n = prompts->run(p);
+        given_up();
+        text.insert(text.end(), p.tokens, p.tokens + n);
+        advance(n);
     }
 
     void advance(int n) {
@@ -539,10 +552,11 @@ class Session final : public model::ModelSession {
     }
     size_t ring_bytes() const { return kRing / kTileRows * sizeof(WindowTile); }
     size_t tail_bytes() const { return a.caches.size() * Lane::kTailFloats * 4; }
-    /// What a checkpoint keeps on the host: how far the caches and the tails go, and the two tokens before its position.
+    /// What a checkpoint keeps on the host: how far the caches and the tails go, the two tokens before its position, and the pictures.
     struct Head {
         int64_t top, tail_from, tail_top;
-        int32_t before[kNgram - 1];
+        int32_t before[kNgram - 1], n_pictures;
+        Pictures::Block pictures[Pictures::kMost];
     };
 
 public:
@@ -630,7 +644,7 @@ public:
 
     Result draft_begin(int32_t anchor, int64_t pos, int n) override try {
         if (!draft) return {Status::NotImplemented, "this start has no drafter"};
-        const int rows = draft->begin(anchor, pos, n);
+        const int rows = draft->begin(anchor, pos, pictures.shift(pos), n);
         if (!rows) return {};
         const auto body = [&] { draft->launch(rows); };
         if (const Graphs* of = draft->timed() ? nullptr : graphs_of({1ull << 32 | (uint64_t) rows}, body)) run(*of);
@@ -650,13 +664,8 @@ public:
         if (auto z = begin(r.tokens, r.n_tokens, r.pos); !z.ok()) return z;
         if (r.n_tokens >= PromptPass::kFewest) {
             PromptRead p;
-            p.tokens = r.tokens, p.n = r.n_tokens, p.pos = at, p.progress = r.progress, p.stop = r.stop;
-            for (int i = 1; i < kNgram; ++i) p.before[i - 1] = at >= i ? text[(size_t) (at - i)] : -1;
-            if (draft) draft->window(0, 0);
-            const int n = prompts->run(p);
-            given_up();
-            text.insert(text.end(), r.tokens, r.tokens + n);
-            advance(n);
+            p.tokens = r.tokens, p.n = r.n_tokens, p.progress = r.progress, p.stop = r.stop;
+            read(p);
             return {};
         }
         for (int i = 0, n; i < r.n_tokens; i += n) {
@@ -665,6 +674,26 @@ public:
             if (r.progress) r.progress(i + n);
             if (r.stop && r.stop()) break;
         }
+        return {};
+    } catch (const std::exception& e) { return {Status::Error, e.what()}; }
+
+    // --vision
+    Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>& rows, int& n_rows, model::ImageGrid& grid) override try {
+        std::string err;
+        if (m.images.encode(data, bytes, rows, n_rows, grid, err)) return {};
+        return {Status::Error, err};
+    } catch (const std::exception& e) { return {Status::Error, std::string("a picture: ") + e.what()}; }
+    Result prefill_embeddings(const float* rows, int n, int64_t pos, model::ImageGrid grid) override try {
+        if (m.image_pad < 0) return {Status::Refused, "started without --vision"};
+        if (!rows || n < 1 || grid.nx < 1 || (int64_t) grid.nx * grid.ny != n) return {Status::Refused, "invalid picture rows"};
+        const std::vector<int32_t> pads((size_t) n, m.image_pad);
+        if (auto z = begin(pads.data(), n, pos); !z.ok()) return z;
+        if (pictures.blocks().size() == (size_t) Pictures::kMost)
+            return {Status::Refused, "a conversation has at most " + std::to_string(Pictures::kMost) + " pictures"};
+        pictures.add(pos, n, grid.nx);
+        PromptRead p;
+        p.tokens = pads.data(), p.n = n, p.picture = rows;
+        read(p);
         return {};
     } catch (const std::exception& e) { return {Status::Error, e.what()}; }
 
@@ -753,9 +782,13 @@ public:
         if (p < 0 || p > m.ctx || (save && !goes_back_to(p))) return {Status::Error, "invalid checkpoint position"};
         r.head.resize(sizeof(Head));
         if (save) {
-            Head h{top, tail_from, tail_top, {}};
-            for (int i = 1; i < kNgram; ++i) h.before[i - 1] = p >= i ? text[(size_t) (p - i)] : -1;
-            std::memcpy(r.head.data(), &h, sizeof h);
+            auto h = std::make_unique<Head>(Head{top, tail_from, tail_top, {}, 0, {}});
+            Pictures there = pictures;
+            there.rewind(p);
+            h->n_pictures = (int32_t) there.blocks().size();
+            std::copy(there.blocks().begin(), there.blocks().end(), h->pictures);
+            for (int i = 1; i < kNgram; ++i) h->before[i - 1] = p >= i ? text[(size_t) (p - i)] : -1;
+            std::memcpy(r.head.data(), h.get(), sizeof *h);
         }
         r.regions.clear();
         for (WindowTile* ring : a.rings) r.regions.push_back({ring, ring_bytes()});
@@ -768,8 +801,11 @@ public:
         for (size_t i = 0; i < a.rings.size(); ++i) check(cudaMemcpyPeerAsync(other.rings[i], other.c->id, a.rings[i], a.c->id, ring_bytes(), a.st));
         check(cudaMemcpyPeerAsync(other.tails, other.c->id, a.tails, a.c->id, tail_bytes(), a.st));
         check(cudaStreamSynchronize(a.st));
-        Head h;
+        const auto kept = std::make_unique<Head>();
+        Head& h = *kept;
         std::memcpy(&h, head, sizeof h);
+        if (h.n_pictures < 0 || h.n_pictures > Pictures::kMost) return {Status::Error, "a checkpoint of another kind"};
+        pictures.set(h.pictures, h.n_pictures);
         at = p;
         top = h.top, tail_from = h.tail_from, tail_top = h.tail_top;
         heads = 0;
