@@ -83,7 +83,7 @@ PRE_PATTERNS = {"inkling2": INKLING2_PATTERNS, "mistral5": MISTRAL5_PATTERNS, "m
 PRE_SOURCES = {"inkling2": "GPT4O", "mistral5": "TEKKEN", "muse_glimmer": "GPT4O", "nemotron_h": "TEKKEN"}
 # pre-tokenizers whose checkpoint sets Hugging Face BPE's ignore_merges: a piece that is a vocabulary entry is that token
 # (llama.cpp sets ignore_merges for the same pre-types)
-IGNORE_MERGES = {"inkling2", "mistral5", "muse_glimmer", "nemotron_h", "tekken"}
+IGNORE_MERGES = {"inkling2", "mistral5", "muse_glimmer", "nemotron_h", "qwen4", "tekken"}
 # a GGUF names the split `tekken`: letters and digits as `nemotron_h`
 PRE_PATTERNS["tekken"], PRE_SOURCES["tekken"] = NEMOTRON_H_PATTERNS, "TEKKEN"
 

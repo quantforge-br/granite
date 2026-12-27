@@ -162,7 +162,14 @@ class PreTokenizers(unittest.TestCase):
 
     def test_a_pack_states_the_pattern_it_was_split_with(self):
         self.assertEqual(set(T.PRE_PATTERNS), set(T.PRE_SOURCES))
-        self.assertLessEqual(T.IGNORE_MERGES, set(T.PRE_PATTERNS))
+        self.assertLessEqual(T.IGNORE_MERGES, {"qwen4", *T.PRE_PATTERNS})   # qwen4's split is the default one
+
+    def test_qwen4_takes_a_whole_entry_and_qwen35_merges(self):
+        tokens, merges, types = synthetic(CORPUS)
+        tokens.append("zqzq")       # an entry the merges do not build
+        for pre, whole in (("qwen4", True), ("qwen35", False)):
+            ids = T.Tokenizer(tokens, merges, [*types, 1], pre=pre).encode("zqzq")
+            self.assertEqual(ids == [len(tokens) - 1], whole, pre)
 
 
 class Extract(unittest.TestCase):
