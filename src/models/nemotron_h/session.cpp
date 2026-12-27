@@ -686,7 +686,10 @@ public:
             const int picked_rows = r.row_tokens ? n - skip : last && (r.next_token || r.logits) ? 1 : 0;
             bk::SamplerParams by;
             forward(r.tokens + i, n, picked_rows, !drops, picked_rows && lists_ok(r, by) ? &by : nullptr);
-            if (!heads) continue;
+            if (!heads) {
+                if (draft) feed(n);   // rows nothing is picked from are its context too
+                continue;
+            }
             skipped = n - heads;
             sampling = params(r);
             sampling.counter += i + skipped;
