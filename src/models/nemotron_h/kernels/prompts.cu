@@ -301,7 +301,7 @@ struct Group {
     int expert, at, n, item;
 };
 /// The block's group and which of its `items` it has; n is 0 past the last. Blocks go over the groups of an expert within an item, so
-/// that they read its weights at the same time and memory gives them once.
+/// that they read its weights at the same time, and some of the reads end in the L2.
 __device__ __forceinline__ Group group_of(const ExpertPlan& plan, int items) {
     const int any = blockIdx.x / items;
     if (any >= *plan.groups) return {0, 0, 0, 0};
