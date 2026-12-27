@@ -2456,18 +2456,19 @@ void test_experts() {
                 most = std::max(most, by[(size_t) x].size());
             }
             const std::vector<int32_t> ng{(int32_t) ptr.size()};
+            ptr.resize((size_t) std::min(rows * K, NX)), start.resize(ptr.size() + 1);   // a call's room for its groups
             ExpertRun run;
             run.ptr = dev(ptr), run.start = dev(start), run.n_groups = dev(ng), run.tok = dev(tok), run.dst = dev(dst);
-            run.groups = std::min(rows * K, NX), run.entries = rows * K, run.n_embd = NE, run.n_ff = NF, run.cap = cap;
+            run.groups = (int) ptr.size(), run.entries = rows * K, run.n_embd = NE, run.n_ff = NF, run.cap = cap;
         run.up_type = shape.up, run.down_type = shape.down;
             const I8Rows d_x = i8_room(rows, NE), d_hid = i8_room(rows * K, NF);
             float* d_lat = dev(rnd((size_t) rows * NE, -2, 2, 94));
             float* d_out = zeros<float>((size_t) rows * K * NE);
             i8_rows(d_lat, d_x, rows, NE, nullptr);
             const double us = time_us([&] { expert_rows(run, d_x, d_hid, d_out, nullptr); }, 10);
-            std::printf("bench expert_rows types %d %d %4d rows x %d experts (%zu groups, %zu entries at most): %8.1f us, %6.1f GiB/s of weights, "
+            std::printf("bench expert_rows types %d %d %4d rows x %d experts (%d groups, %zu entries at most): %8.1f us, %6.1f GiB/s of weights, "
                         "%5.2f TFLOP/s\n",
-                        up, down, rows, K, ptr.size(), most, us, (double) ptr.size() * bytes / us * 1e6 / (1 << 30),
+                        up, down, rows, K, ng[0], most, us, (double) ng[0] * bytes / us * 1e6 / (1 << 30),
                         4.0 * rows * K * NF * NE / us * 1e-6);
             for (const void* q : {(const void*) run.ptr, (const void*) run.start, (const void*) run.n_groups, (const void*) run.tok,
                                   (const void*) run.dst, (const void*) d_x.q, (const void*) d_x.s, (const void*) d_hid.q,
