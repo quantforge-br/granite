@@ -410,15 +410,23 @@ Mistral5Model::~Mistral5Model() {
 void Mistral5Model::place(core::LoadPlan& reads, int file, int reserve) {
     constexpr size_t MiB = 1<<20;
     const auto& layers=pack_.experts;
-    size_t budget[2], host=0;
+    size_t budget[2], host=0, missing=0;
+    size_t half=0;   // tp: a card's part of every expert
+    if(tp_) for(const auto& layer:layers) half+=512*(layer.blob_bytes/2);
     for(int i:{1,0}) {
         check(cudaSetDevice(cards[i].id));
         size_t free,total;
         check(cudaMemGetInfo(&free,&total));
         size_t need=std::max(reserve,256)*MiB;
         if(!i) need+=encoder.region_bytes(image_lend_);
-        if(free<=need) throw std::runtime_error("insufficient space for session and KV");
-        budget[i]=free-need;
+        if(free<=need+half) missing=std::max(missing,need+half-free+1);
+        budget[i]=free>need?free-need:0;
+    }
+    if(missing) {
+        const std::string context="--max-context "+std::to_string(ctx_), more=std::to_string((missing+MiB-1)/MiB)+" MiB more on a card";
+        if(!tp_) throw std::runtime_error("mistral5: "+context+" needs "+more+": lower it");
+        throw std::runtime_error("mistral5: "+context+" and half of every expert need "+more+": lower the context"+
+                                 (budget[0]&&budget[1]?", or give --expert-mode peer, which keeps in RAM the experts the cards have no room for":""));
     }
     // Peer assigns whole experts. TP partitions up by row and down by blocks of columns.
     std::vector<unsigned long long> table[2];
@@ -426,11 +434,6 @@ void Mistral5Model::place(core::LoadPlan& reads, int file, int reserve) {
     std::vector<uint8_t> buf,part;
     std::string err;
     if(tp_) {
-        size_t bytes=0;
-        for(const auto& layer:layers) bytes+=512*(layer.blob_bytes/2);
-        if(bytes>std::min(budget[0],budget[1]))
-            throw std::runtime_error("insufficient device memory for tensor-parallel experts: "+std::to_string(bytes/MiB)+
-                                     " MiB a card, "+std::to_string(budget[0]/MiB)+" and "+std::to_string(budget[1]/MiB)+" MiB free");
         log::info("granite mistral5","token embedding: %zu MiB per device",size_t(desc_.n_vocab*desc_.n_embd*2)/MiB);
     }
     for(size_t l=0;l<layers.size();++l) {
