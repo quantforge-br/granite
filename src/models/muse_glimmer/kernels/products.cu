@@ -403,7 +403,10 @@ __global__ void __launch_bounds__(32 * kPieceWarps) fq4_piece_kernel(const uint4
 #pragma unroll
         for (int e = 0; e < 2; ++e) {
             const int64_t tok = (tile0 + wt * kPieceSide + t) * 8 + 2 * tg + e;
-            if (tok >= T) continue;
+            if (tok >= T) {   // and so are the lane's next ones: it leaves, and the warp's shuffles below go on without it
+                asm volatile("exit;");   // a `return` has the compiler push sums into local memory
+                continue;
+            }
             const float a = sa[tok];
             if constexpr (SWIGLU) {
                 float am = 0.0f;
@@ -418,15 +421,15 @@ __global__ void __launch_bounds__(32 * kPieceWarps) fq4_piece_kernel(const uint4
 #pragma unroll
                 for (int o = 4; o < 32; o <<= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
                 if (gid == 0) atomicMax(peak + tok, __float_as_uint(am));
-                continue;
-            }
+            } else {
 #pragma unroll
-            for (int r = 0; r < ROWS; ++r) {
-                const int pass = r >> 1, tile = 8 * pass + rows_of(pass) * wr + (r & 1);
-                if (!held(tile)) continue;
-                float* const to = y + (size_t) tok * ld + (rt0 + tile) * 16 + gid;
-                to[0] = f[r][t][e] * a;
-                to[8] = f[r][t][2 + e] * a;
+                for (int r = 0; r < ROWS; ++r) {
+                    const int pass = r >> 1, tile = 8 * pass + rows_of(pass) * wr + (r & 1);
+                    if (!held(tile)) continue;
+                    float* const to = y + (size_t) tok * ld + (rt0 + tile) * 16 + gid;
+                    to[0] = f[r][t][e] * a;
+                    to[8] = f[r][t][2 + e] * a;
+                }
             }
         }
 }

@@ -236,7 +236,7 @@ void test_long_chunks() {
         m.s = dev(frag_scales(w));
         m.rows = rows;
         m.K = K;
-        for (const int64_t T : {100, 256, 330, 384}) {
+        for (const int64_t T : {100, 101, 256, 257, 330, 384}) {
             const int64_t ld = rows + 16;
             float* d_x = dev(rnd((size_t) (T * K), -3, 3, 40 + (unsigned) T));
             DevAct act(T, K);
