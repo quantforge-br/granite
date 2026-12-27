@@ -157,7 +157,7 @@ int main(int argc, char** argv) {
     int gpu[2] = {0, 1};
     for (int i = 4; i < argc; i += 2) {
         const std::string flag = argv[i], value = argv[i + 1];
-        if (flag == "--kv") kv = value;
+        if (flag == "--kv" && (value == "fp8" || value == "int8" || value == "basinkv")) kv = value;
         else if (flag == "--max-context") context = std::stoll(value);
         else if (flag == "--conversations") list = value;
         else if (flag != "--gpu" || std::sscanf(value.c_str(), "%d,%d", gpu, gpu + 1) != 2) die("unknown argument: " + flag + " " + value);
