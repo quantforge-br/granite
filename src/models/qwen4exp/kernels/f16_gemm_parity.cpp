@@ -53,9 +53,6 @@ template <class T> std::vector<T> host(const T* d, size_t n) {
     cudaMemcpy(h.data(), d, n * sizeof(T), cudaMemcpyDeviceToHost);
     return h;
 }
-template <class T> bool same(const std::vector<T>& a, const std::vector<T>& b) {
-    return a.size() == b.size() && std::memcmp(a.data(), b.data(), a.size() * sizeof(T)) == 0;
-}
 
 /// Two matrices of N columns, as the prompt path pairs them (the second may have no rows).
 struct Shape {

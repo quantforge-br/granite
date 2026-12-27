@@ -170,6 +170,8 @@ void ck(const char* what) {
         throw std::runtime_error(std::string("qwen4exp f16_gemm: ") + what + ": " + cudaGetErrorString(e));
 }
 bool aligned(const void* p) { return p != nullptr && ((uintptr_t) p & 15) == 0; }
+// a count the kernels hold in an int, with room for a tile past it
+bool count(int64_t n) { return n >= 1 && n <= INT32_MAX / 2; }
 
 template <class C>
 void launch(Args a, void* stream) {
@@ -196,8 +198,8 @@ size_t f16_matrix_bytes(int64_t n, int64_t K) {
 }
 
 F16Matrix f16_matrix(const uint16_t* w0, int64_t n0, const uint16_t* w1, int64_t n1, int64_t K, void* at, void* stream) {
-    if (!w0 || n0 < 1 || n1 < 0 || (n1 > 0 && !w1) || K < 4 || K % 4 != 0 || (((uintptr_t) w0 | (uintptr_t) w1) & 7) != 0 ||
-        !aligned(at))
+    if (!w0 || !count(n0) || n1 < 0 || (n1 > 0 && (!w1 || !count(n1))) || !count(K) || K % 4 != 0 ||
+        (((uintptr_t) w0 | (uintptr_t) w1) & 7) != 0 || !aligned(at))
         throw std::invalid_argument("qwen4exp f16_matrix: bad arguments");
     const cudaStream_t s = static_cast<cudaStream_t>(stream);
     uint16_t* w = static_cast<uint16_t*>(at);
@@ -209,7 +211,7 @@ F16Matrix f16_matrix(const uint16_t* w0, int64_t n0, const uint16_t* w1, int64_t
 }
 
 void f16_rows(const float* x, int64_t K, int64_t T, uint16_t* y, float* scale, void* stream) {
-    if (!aligned(x) || !aligned(y) || !scale || T < 1 || K < 4 || K % 4 != 0)
+    if (!aligned(x) || !aligned(y) || !scale || !count(T) || !count(K) || K % 4 != 0)
         throw std::invalid_argument("qwen4exp f16_rows: bad arguments");
     narrow_kernel<float><<<(unsigned) T, 256, 0, static_cast<cudaStream_t>(stream)>>>(x, (int) K, y, scale);
     ck("rows");
@@ -218,7 +220,7 @@ void f16_rows(const float* x, int64_t K, int64_t T, uint16_t* y, float* scale, v
 void f16_gemm(const uint16_t* x, const float* x_scale, const F16Matrix& m, int64_t K, const F16Out& a, const F16Out& b,
               int64_t T, void* stream) {
     if (!aligned(x) || !aligned(m.w) || !m.scale || !a.y || a.n < 1 || b.n < 0 || a.n + b.n != m.n || a.ldy < a.n ||
-        (b.n > 0 && (!b.y || b.ldy < b.n)) || T < 1 || T > INT32_MAX / 2 || K < BK || K % BK != 0)
+        (b.n > 0 && (!b.y || b.ldy < b.n)) || !count(m.n) || !count(T) || !count(K) || K % BK != 0)
         throw std::invalid_argument("qwen4exp f16_gemm: bad arguments");
     Args p{};
     p.x = x;
