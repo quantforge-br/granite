@@ -138,7 +138,7 @@ Drafter::Drafter(MuseModel& m, cudaStream_t peer)
     pos_h_.resize(3 * (size_t) kChunk);
     graph_.assign(3 * ((size_t) d_.layers + 1), nullptr);
     for (cudaEvent_t* e : {&sent_, &read_, &turn_}) check(cudaEventCreateWithFlags(e, cudaEventDisableTiming));
-    check(cudaStreamCreateWithFlags(&side_, cudaStreamNonBlocking));
+    for (cudaStream_t* s : {&side_, &over_}) check(cudaStreamCreateWithFlags(s, cudaStreamNonBlocking));
     // the second card's half of the head over the drafts' rows
     MuseModel::Card& c1 = m_.cards[1];
     check(cudaSetDevice(c1.id));
@@ -163,10 +163,11 @@ Drafter::~Drafter() {
         cudaEventDestroy(ranked_);
         cudaSetDevice(m_.cards[0].id);
     }
-    if (side_) {
-        cudaStreamSynchronize(side_);
-        cudaStreamDestroy(side_);
-    }
+    for (cudaStream_t s : {side_, over_})
+        if (s) {
+            cudaStreamSynchronize(s);
+            cudaStreamDestroy(s);
+        }
     for (cudaEvent_t e : {sent_, read_, turn_})
         if (e) cudaEventDestroy(e);
     for (cudaGraphExec_t g : graph_)
@@ -321,13 +322,15 @@ struct OnCard {
 
 // The second card's part of layer l's MLP, outside the graphs (a graph is one card's): it reads the first card's input
 // of the MLP, rounds its own hidden rows by their own largest, and its output rows cross back from their product, as FP16,
-// for the first card's sum.
+// for the first card's sum. The input crosses on a stream of its own, so the first card's part starts at once: it is the
+// larger one (draft_peer_ff).
 void Drafter::mlp_peer(int l, cudaStream_t s) {
     const MuseModel::Card &c = m_.cards[0], &c1 = m_.cards[1];
     const DraftLayer& L = w_.layers[(size_t) l];
     const int B = d_.block;
-    check(cudaMemcpyPeerAsync(act_e_peer_.frag, c1.id, act_e_.frag, c.id, mlp_bytes_, s));
-    check(cudaEventRecord(sent_, s));
+    after(s, over_);
+    check(cudaMemcpyPeerAsync(act_e_peer_.frag, c1.id, act_e_.frag, c.id, mlp_bytes_, over_));
+    check(cudaEventRecord(sent_, over_));
     const OnCard on(c1.id, c.id);
     check(cudaStreamWaitEvent(peer_, sent_));
     fq4_rows(L.ffn_in[1], act_e_peer_, B, gu1_, 0, peer_);
@@ -348,8 +351,9 @@ void Drafter::head(cudaStream_t s) {
     const int nc = bk::row_logprobs_chunks(V_);
     const int c_low = (int) (half / bk::kLogprobChunk), c_high = (int) ((half + bk::kLogprobChunk - 1) / bk::kLogprobChunk);
     const size_t part = (size_t) bk::kLogprobPart * 4;
-    check(cudaMemcpyPeerAsync(act_peer_.data(), c1.id, act_head_.data(), c.id, head_bytes_, s));
-    check(cudaEventRecord(sent_, s));
+    after(s, over_);
+    check(cudaMemcpyPeerAsync(act_peer_.data(), c1.id, act_head_.data(), c.id, head_bytes_, over_));
+    check(cudaEventRecord(sent_, over_));
     {
         const OnCard on(c1.id, c.id);
         check(cudaStreamWaitEvent(peer_, sent_));

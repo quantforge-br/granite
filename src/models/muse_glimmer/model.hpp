@@ -79,9 +79,9 @@ struct LayerWeights {
     int state = 0;   ///< the layer's index among the window layers, or among the global ones
 };
 
-/// The hidden rows of the drafter's MLP the second card runs, whole groups of them, the first card the rest: half, where a
-/// block of drafts takes the least.
-inline int draft_peer_ff(const DraftGeometry& d) { return d.n_ff / kWGroup / 2 * kWGroup; }
+/// The hidden rows of the drafter's MLP the second card runs, whole groups of them, the first card the rest: fewer than
+/// half, since the second starts once the MLP's input has crossed, so that both parts end together.
+inline int draft_peer_ff(const DraftGeometry& d) { return std::max(d.n_ff / kWGroup / 2 - 3, 1) * kWGroup; }
 
 /// A layer of the pack's drafter: its projections whole (the queries', keys' and values' as one, qkv: q's rows, then k's,
 /// then v's; kv is its keys' and values' rows) but the MLP's, which are two parts of its hidden rows, the first card's

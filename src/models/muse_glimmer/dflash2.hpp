@@ -125,7 +125,8 @@ private:
     Act act_c_;
     float* taps_ = nullptr;          ///< a window's rows of each slot, [slots][kRows][n_embd]
     cudaStream_t context_ = nullptr; ///< the stream the tapped rows are read on: side_ a window's, the caller's a chunk's
-    cudaStream_t side_ = nullptr;    ///< the first card's stream beside the caller's
+    // the first card's streams beside the caller's: the context; the copies to the second card
+    cudaStream_t side_ = nullptr, over_ = nullptr;
     cudaEvent_t read_ = nullptr, turn_ = nullptr;   ///< the context so far is in; after()
     // the block
     int32_t* meta_ = nullptr;     ///< the anchor, the block's first position, its rows' positions [block][3]
