@@ -63,6 +63,7 @@ class HyParser:
         self.first = True               # no argument written yet
         self.key, self.schema, self.text_value, self.raw = "", None, False, ""
         self.calls_seen = False
+        self.block_calls = False        # the open block has held a call
 
     # ------------------------------------------------------------------ helpers
     def _args(self, out: list, piece: str) -> None:
@@ -87,7 +88,7 @@ class HyParser:
         if calls >= 0:                  # the thinking ran straight into the calls
             if calls:
                 out.append(Event("reasoning", self.buf[:calls]))
-            self.buf, self.state = self.buf[calls + len(t.calls):], "call"
+            self.buf, self.state, self.block_calls = self.buf[calls + len(t.calls):], "call", False
             return True
         keep = frontend.hold_back(self.buf, (t.think_end, t.calls))
         if len(self.buf) > keep:
@@ -100,7 +101,7 @@ class HyParser:
         if calls >= 0:
             if calls:
                 out.append(Event("content", self.buf[:calls]))
-            self.buf, self.state = self.buf[calls + len(self.t.calls):], "call"
+            self.buf, self.state, self.block_calls = self.buf[calls + len(self.t.calls):], "call", False
             return True
         keep = frontend.hold_back(self.buf, (self.t.calls,))
         if len(self.buf) > keep:
@@ -118,15 +119,16 @@ class HyParser:
                 self.buf, self.state, self.calls_seen = s[len(t.calls_end):], "content", True
                 return True
             if s.startswith(t.call):
-                self.buf, self.sub, self.calls_seen = s[len(t.call):], "name", True
+                self.buf, self.sub, self.calls_seen, self.block_calls = s[len(t.call):], "name", True, True
                 return True
-            if s and not (t.calls_end.startswith(s) or t.call.startswith(s)):
-                self.buf, self.state, self.calls_seen = t.calls + self.buf, "content", True     # not a call block: text
-                out.append(Event("content", self.buf))
-                self.buf = ""
+            if s and not (t.calls_end.startswith(s) or t.call.startswith(s)):   # text: the block was none, or it ended without its tag
+                if not self.block_calls:
+                    out.append(Event("content", t.calls))
+                self.state, self.calls_seen = "content", True
+                return True
             return False
-        if self.sub == "name":          # the name ends at the first argument or at the close of the call
-            ends = [i for i in (self.buf.find(t.key), self.buf.find(t.call_end)) if i >= 0]
+        if self.sub == "name":          # the name ends at the first argument or at the close of the call or the block
+            ends = [i for i in map(self.buf.find, (t.key, t.call_end, t.calls_end)) if i >= 0]
             if not ends:
                 return False
             end = min(ends)
@@ -145,6 +147,14 @@ class HyParser:
             if s.startswith(t.key):
                 self.buf, self.sub, self.key = s[len(t.key):], "key", ""
                 return True
+            if s.startswith(t.calls_end):       # the block's end closes the call too
+                self.buf, self.sub = s, "between"
+                self._end_call(out)
+                return True
+            if s and not any(tag.startswith(s) for tag in (t.call_end, t.key, t.calls_end)):    # no argument: skipped up to a tag
+                at = s.find("<", 1)
+                self.buf = s[at:] if at >= 0 else ""
+                return at >= 0
             return False                # a tag still arriving
         if self.sub == "key":
             end = self.buf.find(t.key_end)

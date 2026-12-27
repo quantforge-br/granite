@@ -307,6 +307,23 @@ class Parse(unittest.TestCase):
             self.assertEqual(norm(parse(text, True, cuts, [WEATHER])), norm(want), cuts)
         self.assertEqual(norm(parse(text, True, list(range(1, len(text))), [WEATHER])), norm(want))
 
+    def test_a_malformed_block_loses_no_call_and_no_text(self):
+        f = call("f", a="1")
+        cut = f.removesuffix(T.call_end)
+        for text, content, names in (
+                (T.calls + f + "Done.", "Done.", ["f"]),                                    # no end of the block
+                (T.calls + "oops " + calls(f), T.calls + "oops ", ["f"]),                   # a block that is none, then one
+                (T.calls + cut + T.calls_end + "Done.", "Done.", ["f"]),                    # no end of the call
+                (T.calls + T.call + "ping" + T.calls_end, "", ["ping"]),
+                (calls(cut + ", <b" + T.call_end, call("ping")), "", ["f", "ping"]),        # text between arguments
+                (calls(T.call + "f" + T.key + "b" + T.key_end + "x" + T.key + "a" + T.key_end + T.value + "1" + T.value_end + T.call_end), "", ["f"])):
+            _, got, done, streamed = parse(text, False)
+            self.assertEqual((got, [c.name for c in done]), (content, names), text)
+            self.assertEqual([json.loads(a) for a in streamed], [{"a": 1} if n == "f" else {} for n in names], text)
+            for cuts in [list(range(1, len(text)))] + [[i] for i in range(1, len(text))]:
+                again = parse(text, False, cuts)
+                self.assertEqual((again[1], [c.name for c in again[2]], again[3]), (got, names, streamed), (text, cuts))
+
     def test_a_forced_opening_reads_as_the_model_s_own(self):
         d = HyV4Flash()
         p = d.parser(False, [WEATHER])
