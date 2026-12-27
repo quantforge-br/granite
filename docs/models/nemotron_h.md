@@ -53,7 +53,7 @@ heads with one key and value head, half of the hidden rows of every expert, and 
 exchange their parts of a block's output, rounded to FP16, and add them in one order, so both hold the same bits.
 
 - A window (up to 16 rows) exchanges inside its kernels, through words in the other card's memory.
-- A prompt runs up to 4,096 rows at a time, in two waves when it has more than 2,048: a card computes one wave while the
+- A prompt runs up to 4,096 rows at a time, in two waves when it has more than 768: a card computes one wave while the
   other wave's parts cross the link.
 
 ## Conversations

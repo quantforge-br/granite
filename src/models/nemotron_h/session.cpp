@@ -49,6 +49,7 @@ enum Stage { kResidual, kSsmIn, kSsm, kSsmOut, kAttnIn, kAttend, kAttnOut, kRout
 const std::vector<std::string> kStageNames{"residual", "ssm-in", "ssm", "ssm-out", "attn-in", "attend", "attn-out",
                                            "router", "plan", "up", "down", "exchange", "head"};
 const std::vector<bool> kStageWaits{false, false, false, false, false, false, false, false, false, false, false, true, false};
+constexpr int kOneWave = 768;   // the most rows of a prompt without a second wave for the cards' exchange to hide behind
 constexpr int kStamps = 512, kDecodeEvery = 200, kChunkEvery = 16;
 
 // The buffers that only a forward writes and reads: one allocation, carved in order. A pass with no base sizes it.
@@ -363,7 +364,7 @@ class Session final : public model::ModelSession {
     void forward(const int32_t* ids, int total, int head, bool keep, const bk::SamplerParams* lists = nullptr) {
         const bool window = total <= kRows;
         clock = clocks[window ? 0 : 1].on() ? &clocks[window ? 0 : 1] : nullptr;
-        const int waves = total > kChunk ? 2 : 1, cut = waves > 1 ? (total / 2 + 15) / 16 * 16 : total;
+        const int waves = total > kOneWave ? 2 : 1, cut = waves > 1 ? (total / 2 + 15) / 16 * 16 : total;
         const int from[3] = {0, cut, total};
         const int shape = total | head << 13 | (int) keep << 20;
         if (clock) clock->record(shape);
