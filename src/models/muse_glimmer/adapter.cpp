@@ -85,7 +85,11 @@ public:
         }
         Pack p;
         std::string err;
-        const int block = !o.model.empty() && open_pack(o.model, p, err) ? p.geo.draft.block : 0;
+        if (!o.model.empty() && !open_pack(o.model, p, err)) {
+            granite::log::error("granite muse_glimmer", "%s", err.c_str());
+            return 2;
+        }
+        const int block = p.geo.draft.block;
         if (p.geo.gguf) o.community_quant.clear();   // the pack's name has its type, or nothing does
         if (!o.spec_given) o.spec = block;
         if (o.spec >= 2 && block == 0) {
