@@ -16,7 +16,7 @@
 // A block's routed experts run beside its mixer on a stream of their own (Card::routed), from the read that makes both their
 // inputs until the shared expert's rows have been computed; the next read adds what they made.
 //
-// A start with a drafter (dflash2.hpp) runs windows of drafts: the drafter reads the first card's rows of a forward, a
+// A start with a drafter (dflash2.hpp) runs windows of drafts: the drafter reads both cards' rows of a forward, a
 // decode window all of them and a prompt the last ones a block can reach. A window leaves the DeltaProduct states it starts
 // from as they are and keeps each layer's projected rows, so the rows kept of it run again from there without a forward.
 #include "models/mistral5/model.hpp"
@@ -458,13 +458,13 @@ class Session final:public model::ModelSession {
         } else embed_streams(m.embd,l.tokens,n,E,l.streams,l.st);
         mark(l,kEmbed);
     }
-    // The first card's drafter reads the mixers' inputs its slots name, of a wave's rows from `f` on, row `to` of its own.
+    // The drafter reads the mixers' inputs its slots name, of a wave's rows from `f` on, row `to` of its own.
     void tap(Lane& l,int mixer,int wave,int f,int n,int to) {
-        if(!draft||l.own||f>=n) return;
+        if(!draft||f>=n) return;
         const int slot=draft->slot_before(mixer);
         if(slot<0) return;
         const Act& x=l.x[wave];
-        draft->tap(slot,x.b?x.b+(size_t)f*E:nullptr,x.i.from(f,E),n-f,to);
+        draft->tap(l.own,slot,x.b?x.b+(size_t)f*E:nullptr,x.i.from(f,E),n-f,to);
     }
     // The first of a forward's rows that the drafter reads.
     int first_tapped(int n) const{return draft?(int)std::clamp<int64_t>(tap_from-at,0,n):n;}
@@ -549,8 +549,9 @@ class Session final:public model::ModelSession {
                 } else check(cudaStreamWaitEvent(l.st,lanes[1].c->ready));
             }
             mark(l,kHead);
-            if(!head&&!l.own&&first<n) feed(a.hnb,a.hni,first,n-first,0,n-first,at+first);
+            if(!head&&first<n) feed(l,l.hnb,l.hni,first,n-first,0);
         });
+        if(!head&&first<n) commit(at+first,n-first);
         heads=head;
         apart=lists?head:0;
         at+=n;
@@ -692,24 +693,28 @@ class Session final:public model::ModelSession {
             done={k,true,true};
         }
         if(first<total) {   // the drafter's last slot, and the rows' keys and values into its rings
+            const auto read=[&](int wave){return first<from[wave+1];};
             each([&](Lane& l) {
-                if(first>=from[l.own+1]) return;
+                if(!read(l.own)) return;
+                const size_t values=(size_t)count(l.own)*E;
+                const Act& to=lanes[!l.own].x[l.own];   // where the mixers' inputs came: the last mixer has read them
                 ready(l);
                 read_head(l,done,count(l.own));
-                if(!l.own) return;
-                const size_t values=(size_t)count(1)*E;   // where the mixers' inputs came: the last mixer has read them
-                const Act& to=a.x[1];
                 after(l,l.c->link);
                 if(to.b) send(l,to.b,l.hnb,values,l.c->link);
                 send(l,to.i.q,l.hni.q,values/4,l.c->link);
                 send(l,to.i.s,l.hni.s,values/128,l.c->link);
                 check(cudaEventRecord(l.c->inputs,l.c->link));
             });
-            check(cudaSetDevice(a.c->id));
-            if(first<from[1]) feed(a.hnb,a.hni,first,from[1]-first,0,0,0);
-            check(cudaStreamWaitEvent(a.st,lanes[1].c->inputs));
-            const int f=std::max(first-from[1],0);
-            feed(a.x[1].b,a.x[1].i,f,count(1)-f,from[1]+f-first,total-first,at+first);
+            each([&](Lane& l) {
+                for(int w:{0,1}) {
+                    if(!read(w)) continue;
+                    if(w!=l.own) check(cudaStreamWaitEvent(l.st,lanes[w].c->inputs));
+                    const int f=std::max(first-from[w],0);
+                    feed(l,w==l.own?l.hnb:l.x[w].b,w==l.own?l.hni:l.x[w].i,f,count(w)-f,from[w]+f-first);
+                }
+            });
+            commit(at+first,total-first);
         }
         heads=apart=0;
         at+=total;
@@ -721,11 +726,14 @@ class Session final:public model::ModelSession {
         if(n>kRows) chunk(ids,n,image);
         else forward(ids,n,0,image);
     }
-    // The head's input, rows `row` on of b and i, as the drafter's last slot; with the forward's last of them, `total` rows' keys
-    // and values go into its rings, the first at `pos`.
-    void feed(const uint16_t* b,const I8Rows& i,int row,int n,int slot_row,int total,int64_t pos) {
-        draft->tap(draft->slots()-1,b?b+(size_t)row*E:nullptr,i.from(row,E),n,slot_row);
-        if(total) draft->commit(pos,total,{a.xa,a.xln,a.xba,a.proj});
+    // The head's input, rows `row` on of b and i, as the drafter's last slot.
+    void feed(Lane& l,const uint16_t* b,const I8Rows& i,int row,int n,int slot_row) {
+        draft->tap(l.own,draft->slots()-1,b?b+(size_t)row*E:nullptr,i.from(row,E),n,slot_row);
+    }
+    // The keys and values of the rows the drafter has read into its rings, the first at `pos`.
+    void commit(int64_t pos,int rows) {
+        const auto room=[](const Lane& l){return Drafter::Scratch{l.xa,l.xln,l.xba,l.proj};};
+        draft->commit(pos,rows,{room(lanes[0]),room(lanes[1])});
     }
     // Waits for the cards after a forward of n rows; the last `tail` of them were its last wave.
     void finished(int n,int tail) {
@@ -812,7 +820,7 @@ public:
             projw=std::max<int>(projw,std::max(w.gdp.in.rows,w.sdsa.qkv.rows));
             halves_cross=halves_cross||!(w.b.kind==Kind::Gdp?w.gdp.in.six:w.b.kind==Kind::Mlp||w.sdsa.qkv.six);
         }
-        if(m.draft_) halves_cross=halves_cross||!m.draft_->fc.six;
+        if(m.draft_) halves_cross=halves_cross||!m.draft_->sides[0].fc.six;
         const int devices[2]={m.cards[0].id,m.cards[1].id};
         std::string err;
         if(!words.init(devices,err)) throw std::runtime_error(err);
@@ -924,15 +932,15 @@ public:
         logits=a.logits;
         m.image_lend_=a.work.bytes;
         if(m.draft_) {
-            if(projw<2*m.draft_->geo.n_kv*kDraftHeadDim) throw std::runtime_error("the drafter's keys and values pass the session's rows");
-            draft=std::make_unique<Drafter>(m,lanes[0].st,lanes[1].st);
+            draft=std::make_unique<Drafter>(m,lanes[0].st,lanes[1].st,words.of(0).abort,words.of(1).abort);
+            if(projw<draft->kv_cols()) throw std::runtime_error("the drafter's keys and values pass the session's rows");
         }
         auto floats=[&](size_t count){return (float*)a.c->alloc(count*4);};
         bias=floats(g.n_vocab);mask=floats(g.n_vocab);
         lp=floats(bk::row_logprobs_scratch_floats(kRows,g.n_vocab)+kRows*bk::kLogprobStride);
         picks=(int*)a.c->alloc(kRows*4);
         check(cudaEventCreateWithFlags(&picked,cudaEventDisableTiming));
-        graphs=decltype(graphs)(2*(size_t)max_window()+2);   // every size of window by its two states, and a prompt's last rows
+        graphs=decltype(graphs)(2*(size_t)max_window()+3);   // every size of window by its two states, a prompt's last rows, the drafter's block
         if(core::diagnostics().profile)
             for(auto& c:clocks) if(!c.init({devices[0],devices[1]},kStageNames,kStageWaits,kStamps,err)) throw std::runtime_error(err);
     }
@@ -1016,14 +1024,21 @@ public:
     Result draft_begin(int32_t anchor,int64_t pos,int n) override try {
         if(!draft)return {Status::NotImplemented,"this start has no drafter"};
         check(cudaSetDevice(a.c->id));
-        return draft->begin(anchor,pos,n);
+        if(draft->begin(anchor,pos,n)) {
+            replay({},[&]{draft->block();});
+            draft->walk();
+            check(cudaGetLastError());
+        }
+        return {};
     } catch(const std::exception& e){return {Status::Error,e.what()};}
     bool drafts_drawn() const override{return draft&&draft->drawn();}
-    Result draft_end(int32_t* ids,float* conf,int max_n,int& n,const DraftNeed&) override {
+    Result draft_end(int32_t* ids,float* conf,int max_n,int& n,const DraftNeed&) override try {
         n=0;
         if(!draft)return {Status::NotImplemented,"this start has no drafter"};
-        return draft->end(ids,conf,max_n,n);
-    }
+        draft->end(ids,conf,max_n,n);
+        if(words.aborted()) throw std::runtime_error("an exchange between the cards timed out");
+        return {};
+    } catch(const std::exception& e){return {Status::Error,e.what()};}
     Result encode_image(const uint8_t* data,size_t bytes,std::vector<float>& out,int& n,model::ImageGrid& grid) override try {
         if(!m.encoder.staged())return {Status::Refused,"start mistral5 with --vision for images"};
         check(cudaSetDevice(a.c->id));
@@ -1118,7 +1133,10 @@ public:
             if(last&&r.next_token)check(cudaMemcpyAsync(r.next_token,picks+heads-1,4,cudaMemcpyDeviceToHost,st));
             if(last&&r.logits)check(cudaMemcpyAsync(r.logits,logits+(heads-1)*g.n_vocab,g.n_vocab*4,cudaMemcpyDeviceToHost,st));
             check(cudaEventRecord(picked,st));
-            if(draft) feed(a.hnb,a.hni,0,n,0,n,at-n);   // while the host reads the picks
+            if(draft) {   // while the host reads the picks
+                each([&](Lane& l){feed(l,l.hnb,l.hni,0,n,0);});
+                commit(at-n,n);
+            }
             check(cudaEventSynchronize(picked));
             if(words.aborted()) throw std::runtime_error("an exchange between the cards timed out");
             if(clock||m.tp_check_) finished(n,n);

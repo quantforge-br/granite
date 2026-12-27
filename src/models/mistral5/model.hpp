@@ -93,23 +93,26 @@ struct DraftGeometry {
     std::vector<int> windows;       ///< a layer's positions back from a row
     std::vector<int> rope;          ///< whether a layer rotates its heads
 };
-/// A drafter layer: the attention half and the kernel projections on the first card, a half of the MLP's hidden rows
-/// on each.
+/// A card's half of a drafter layer: half the heads, half the MLP's hidden values, and half the values of a row that the
+/// projections back and the kernel projections make.
 struct DraftLayer {
     Mx qkv, kv, out;                ///< kv: qkv's key and value rows, what the context runs
-    Mx gate_up[2], down[2];         ///< by card: its gate rows then its up rows; its columns of down
-    Bf16 attn_conv, ffn_conv;       ///< a half's kernel projection: [2 sides][taps][groups] a row
+    Mx gate_up, down;               ///< gate_up: the gate rows, then the up rows
+    Bf16 attn_conv, ffn_conv;       ///< the kernels of the attention's convolutions, of the MLP's: [2 sides][taps][groups] a row
     const float *attn_norm = nullptr, *ffn_norm = nullptr, *q_norm = nullptr, *k_norm = nullptr;
     const float *attn_base = nullptr, *ffn_base = nullptr;   ///< [2 sides][taps][n_embd]
 };
 struct DraftWeights {
+    struct Side {
+        Mx fc;                      ///< whole, [n_embd][slots * n_embd]
+        const float *hidden_norm = nullptr, *norm = nullptr;
+        std::vector<DraftLayer> layers;
+        void* signs = nullptr;      ///< draft_signs of the card's half of the head; null for one that draft_screen does not take
+    };
     DraftGeometry geo;
-    Mx fc;                          ///< [n_embd][slots * n_embd]
-    const float *hidden_norm = nullptr, *norm = nullptr;
+    Side sides[2];                  ///< by card
     Bf16 selector;                  ///< the second card's, like its tables
     const uint16_t *pred = nullptr, *succ = nullptr;   ///< the selector's tables, BF16 [n_vocab][rank]
-    std::vector<DraftLayer> layers;
-    void* signs[2] = {};            ///< draft_signs of each card's half of the head; null for one that draft_screen does not take
 };
 class Mistral5Model final : public model::LoadedModel {
 public:
@@ -178,9 +181,6 @@ public:
              Mx& m, std::string& err, const Parts& parts = {});
     /// Card `of`'s half of the columns, on card c.
     bool mx_cols(Card& c, int of, const std::string& name, int64_t rows, int64_t K, Mx& m, std::string& err);
-    /// `t` of the file at `path`.
-    bool mx_cols(Card& c, int of, const TensorRef* t, const std::string& path, const std::string& name, int64_t rows, int64_t K,
-                 Mx& m, std::string& err);
     bool bf16(Card& c, const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Bf16& m,
               std::string& err, const Parts& parts = {});
     bool bf16(Card& c, const TensorRef* t, const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file,

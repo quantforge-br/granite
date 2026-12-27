@@ -147,9 +147,10 @@ pack's token embedding and output head.
 
 ### Drafter on two cards
 
-The drafter's layers run on the first card. A layer's MLP is two halves of its hidden rows, a card each: the second card reads
-the MLP's input from the first and sends back its part of the output. The head is the model's, half of the vocabulary on
-each card, and each card screens its half. The selector's tables and its walk are the second card's.
+Both cards run every step of a layer side by side, a half each: half the heads with their rings, half of the MLP's hidden
+values, half of the values of the residual. The kernel that makes a card's half of the rows a product reads swaps it with
+the other card's while it runs. A block's layers replay as one graph a card, like a window. The head is the model's, half of
+the vocabulary on each card, and each card screens its half. The selector's tables and its walk are the second card's.
 
 A window of drafts may be dropped from its first wrong draft. The session holds the recurrent state before such a
 window and keeps each DeltaProduct layer's prepared rows, so the rows it keeps are scanned again from the held state

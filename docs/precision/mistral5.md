@@ -82,8 +82,9 @@ alone, in a window and in a chunk:
   whole matrix, bitwise, and MXFP6 rows against the host's exact sums;
 - the routed experts in every format against the rows ggml dequantizes, and an entry alone against the same entry in its
   group, bitwise;
-- the drafter's attention against the reference where its rings wrap, and the picks of its screen of the head against
-  the exact products, bitwise.
+- the drafter's steps, each half of a row made on a stream of its own: against the reference, with the same bits left on both
+  sides, its attention also where the rings wrap; and the picks of its screen of the head against the exact products,
+  bitwise.
 
 Greedy text across the paths, over 12 turns:
 

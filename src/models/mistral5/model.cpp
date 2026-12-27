@@ -74,11 +74,7 @@ bool Mistral5Model::mx(Card& c, const TensorRef* t, const std::string& name, int
 
 // A half of every row's columns, repacked through host memory: a row's blocks of 128 values are whole in it.
 bool Mistral5Model::mx_cols(Card& c, int of, const std::string& name, int64_t rows, int64_t K, Mx& m, std::string& err) {
-    return mx_cols(c, of, pack_.find(name), path_, name, rows, K, m, err);
-}
-
-bool Mistral5Model::mx_cols(Card& c, int of, const TensorRef* t, const std::string& path, const std::string& name, int64_t rows,
-                            int64_t K, Mx& m, std::string& err) {
+    const TensorRef* const t = pack_.find(name);
     if (!t || t->shape != std::vector<uint64_t>{(uint64_t)K,(uint64_t)rows} || !mx_type(t->type) || K % 256 || rows % 16 || t->bytes != mx_bytes(t->type, rows, K)) {
         err = name + (t ? " is not MXFP8 or MXFP6 [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
         return false;
@@ -86,7 +82,7 @@ bool Mistral5Model::mx_cols(Card& c, int of, const TensorRef* t, const std::stri
     const uint64_t row = mx_bytes(t->type, 1, K), half = row / 2;
     staged_.resize(t->bytes + (uint64_t) rows * half);
     uint8_t* mine = staged_.data() + t->bytes;
-    if (!core::read_range_at(core::FileRange(path, t->offset, t->bytes), 0, staged_.data(), t->bytes, err)) return false;
+    if (!core::read_range_at(core::FileRange(path_, t->offset, t->bytes), 0, staged_.data(), t->bytes, err)) return false;
     for (int64_t r = 0; r < rows; ++r) std::memcpy(mine + r * half, staged_.data() + r * row + of * half, half);
     check(cudaSetDevice(c.id));
     void* p = c.alloc((uint64_t) rows * half);
@@ -351,8 +347,8 @@ model::Result Mistral5Model::attach(const model::LoadRequest&, std::vector<std::
             for (const Bf16& m : {w.sdsa.idx_kw, w.gdp.ab[0], w.gdp.ab[1], w.moe.router, w.moe.lat_down, w.moe.lat_up})
                 if (m.w) rows.push_back(m);
         if (draft_ && c.index) rows.push_back(draft_->selector);
-        if (draft_ && !c.index)
-            for (const DraftLayer& l : draft_->layers) rows.insert(rows.end(), {l.attn_conv, l.ffn_conv});
+        if (draft_)
+            for (const DraftLayer& l : draft_->sides[c.index].layers) rows.insert(rows.end(), {l.attn_conv, l.ffn_conv});
         constexpr int64_t kSlice = 2048;
         size_t room = 0;   // of a matrix's slice of rows
         for (const Mx& m : c.six) room = std::max<size_t>(room, mx_bytes(kTypeMxfp6, std::min(kSlice, m.rows), m.K));
@@ -365,7 +361,7 @@ model::Result Mistral5Model::attach(const model::LoadRequest&, std::vector<std::
         for (const Bf16& m : rows)
             for (int64_t r = 0; r < m.rows; r += kSlice)
                 bf16_order(const_cast<uint16_t*>(m.w) + r * m.K, (int) m.K, std::min(kSlice, m.rows - r), scratch, c.stream);
-        if (draft_ && draft_->signs[c.index]) draft_signs(c.head.w, (int) c.head.rows, draft_->signs[c.index], c.stream);
+        if (draft_ && draft_->sides[c.index].signs) draft_signs(c.head.w, (int) c.head.rows, draft_->sides[c.index].signs, c.stream);
         check(cudaStreamSynchronize(c.stream));
         check(cudaFree(scratch));
     }

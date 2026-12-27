@@ -340,23 +340,35 @@ void sdsa_attend_rows(const float* q, int64_t ld_q, const int32_t* pos, const in
                       float scale, const SdsaCache& c, float* out, void* stream);
 
 // ---- the drafter's steps between its products ----------------------------------------------------------------------------
+// A card makes half of every row's values, from its products' and its own half of the row before. A product reads whole rows: the
+// kernel that makes them leaves its half on both cards and ends once it has taken the other card's.
+
+/// The rows a product takes, [rows][width] on each card: BF16, or int8 without `half`. The width is a multiple of 256, 8192 at most.
+struct DraftRows {
+    uint16_t* half = nullptr;
+    I8Rows ints = {};
+    int width = 0, card = 0;   ///< this card makes the values from card * width / 2 on
+    LlShare share = {};        ///< draft_share_words(width) a row
+};
+constexpr int64_t draft_share_words(int64_t width) { return 16 + width / 4; }
 /// The dynamic convolution of a block's rows, x[-1] = 0: conv(x)[t][c] = sum over o in 0 .. 3 of
-/// (base[o][c] + dyn[t][o * width / group + c / group]) * x[t - o][c]. `ld` is a row of dyn's, group a multiple of 4.
+/// (base[o][c] + dyn[t][o * groups + c / group]) * x[t - o][c]. A card has the dyn of its half's groups. `ld` is a row of dyn's,
+/// group a multiple of 4.
 struct DraftConv {
     const float *base = nullptr, *dyn = nullptr;
     int64_t ld = 0;
     int group = 0;
 };
-/// conv(x) as a product takes it: BF16 into `half`, int8 into `ints`, either may be null. x [rows][width].
-void draft_conv_in(const DraftConv& c, const float* x, uint16_t* half, const I8Rows& ints, int rows, int width, void* stream);
-/// resid += conv(y + y2) (y2 may be null; without y the residual stays), then x = rms(resid) * norm and its BF16 rounding xb.
-void draft_conv_out(const DraftConv& c, const float* y, const float* y2, float* resid, const float* norm, float eps, float* x, uint16_t* xb,
-                    int rows, int width, void* stream);
-/// silu(gu[r][0..width)) * gu[r][width..2 width) as a product takes it, as draft_conv_in's.
-void draft_swiglu(const float* gu, uint16_t* half, const I8Rows& ints, int rows, int width, void* stream);
+/// out = conv(x), x [rows][width] of which the card's half is read.
+void draft_conv_in(const DraftConv& c, const float* x, const DraftRows& out, int rows, void* stream);
+/// resid += conv(y) (without y the residual stays), then out = rms(resid) * norm and the card's half of it in fp32 in x (may be
+/// null). y, resid, x [rows][width], the card's half of each.
+void draft_conv_out(const DraftConv& c, const float* y, float* resid, const float* norm, float eps, float* x, const DraftRows& out, int rows, void* stream);
+/// out = silu(gate) * up of gu [rows][gate, up], each the card's half of the values.
+void draft_swiglu(const float* gu, const DraftRows& out, int rows, void* stream);
 /// The attention of a block's rows over the rings of keys and values, position p in cell p % cells. Row r, at position pos + r,
 /// reads the last `window` positions, from `floor` on, up to its own if causal, else up to the block's last. Both numbers are read
-/// on the card. The rows leave as a product takes them.
+/// on the card. `heads` and `kv_heads` are the card's, with their queries, keys and values.
 constexpr int kDraftCells = 18432;                   ///< a ring's cells at most
 struct DraftAttn {
     const float* q = nullptr;                        ///< [rows][heads][128]
@@ -365,8 +377,7 @@ struct DraftAttn {
     int rows = 0, heads = 0, kv_heads = 0;
     int cells = 0, window = 0;                       ///< cells: a multiple of 64, the window and the block at least
     bool causal = false;
-    uint16_t* half = nullptr;                        ///< BF16 [rows][heads * 128], or int8; either may be null
-    I8Rows ints = {};
+    DraftRows out;                                   ///< of both cards' heads
 };
 size_t draft_attn_scratch_bytes(int rows, int heads, int kv_heads, int cells);
 void draft_attn(const DraftAttn& a, void* scratch, void* stream);

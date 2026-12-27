@@ -1318,6 +1318,75 @@ void test_vision() {
 }
 
 // ---- the drafter's steps between its products ------------------------------------------------------------------------
+/// Both cards' halves of a step on this one card, a stream each, which exchange what they make.
+struct TwoCards {
+    int rows, width;
+    bool ints;
+    cudaStream_t s[2];
+    uint32_t *words[2][2], *abort = zeros<uint32_t>(1);   // by card and turn
+    int turn = 0;
+    DraftRows out[2];
+    TwoCards(int rows, int width, bool ints) : rows(rows), width(width), ints(ints) {
+        for (int c : {0, 1}) {
+            cudaStreamCreate(&s[c]);
+            for (uint32_t*& w : words[c]) w = zeros<uint32_t>((size_t) rows * draft_share_words(width));
+            out[c].width = width, out[c].card = c;
+            if (ints) out[c].ints = i8_room(rows, width);
+            else out[c].half = zeros<uint16_t>((size_t) rows * width);
+        }
+    }
+    ~TwoCards() {
+        for (int c : {0, 1}) {
+            cudaStreamDestroy(s[c]);
+            for (void* p : {(void*) words[c][0], (void*) words[c][1], (void*) out[c].half, (void*) out[c].ints.q, (void*) out[c].ints.s}) cudaFree(p);
+        }
+        cudaFree(abort);
+    }
+    template <class Fn>
+    void run(Fn&& step) {
+        for (int c : {0, 1}) out[c].share = {words[1 - c][turn], words[c][turn], abort};
+        for (int c : {1, 0}) step(c, out[c], s[c]);
+        turn ^= 1;
+    }
+    void wait() {
+        for (int c : {0, 1}) cudaStreamSynchronize(s[c]);
+    }
+    template <class Fn>
+    double time(Fn&& step) {
+        const auto from = std::chrono::steady_clock::now();
+        for (int n = 0; n < 200; ++n) run(step);
+        wait();
+        return std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - from).count() / 200;
+    }
+    /// step(card, its rows, its stream) on both; the largest error of the rows both cards hold against `ref`: of BF16 values over
+    /// their size, of int8 ones in steps of their group.
+    template <class Fn>
+    double error(const std::vector<double>& ref, double least, Fn&& step) {
+        run(step);
+        wait();
+        bool empty = host(abort, 1)[0] == 0;
+        for (int c : {0, 1})
+            for (const uint32_t* const at : words[c])
+                for (const uint32_t w : host(at, (size_t) rows * draft_share_words(width))) empty = empty && w == 0;
+        expect(empty, "a drafter step takes every word and leaves it empty");
+        double e = 0;
+        if (!ints) {
+            const auto h = host(out[0].half, ref.size());
+            expect(h == host(out[1].half, ref.size()), "both cards hold a drafter step's rows");
+            for (size_t i = 0; i < ref.size(); ++i) e = std::max(e, std::fabs(bf16(h[i]) - ref[i]) / (std::fabs(ref[i]) + least));
+            return e;
+        }
+        const auto w = host(out[0].ints.q, ref.size() / 4);
+        const auto sc = host(out[0].ints.s, ref.size() / 128);
+        expect(w == host(out[1].ints.q, w.size()) && sc == host(out[1].ints.s, sc.size()), "both cards hold a drafter step's rows");
+        for (size_t i = 0; i < ref.size(); ++i) {
+            const int l = i % 128 / 4;
+            const uint32_t word = w[i / 128 * 32 + (l & 16) + 4 * (l & 3) + 2 * ((l >> 3) & 1) + ((l >> 2) & 1)];
+            e = std::max(e, std::fabs((int8_t) (word >> (8 * (i % 4))) - ref[i] / sc[i / 128]));
+        }
+        return e;
+    }
+};
 void test_draft_attn() {
     const int H = 16, KV = 2, D = 128;
     struct Case {
@@ -1357,98 +1426,98 @@ void test_draft_attn() {
                 for (int d = 0; d < D; ++d) o[d] /= sum;
             }
         }
-        DraftAttn a;
-        a.q = dev(q);
-        a.k = dev(k);
-        a.v = dev(v);
-        a.pos = dev(std::vector<int32_t>{c.pos});
-        a.floor = dev(std::vector<int32_t>{c.floor});
-        a.rows = c.rows, a.heads = H, a.kv_heads = KV, a.cells = c.cells, a.window = c.window, a.causal = c.causal;
-        a.half = zeros<uint16_t>(ref.size());
-        a.ints = i8_room(c.rows, H * D);
-        void* const scratch = zeros<uint8_t>(draft_attn_scratch_bytes(c.rows, H, KV, c.cells));
-        draft_attn(a, scratch, nullptr);
-        const auto got = host(a.half, ref.size());
-        const auto w = host(a.ints.q, ref.size() / 4);
-        const auto sc = host(a.ints.s, ref.size() / 128);
-        double worst = 0, peak = 0, steps = 0;
-        for (size_t i = 0; i < ref.size(); ++i) {
-            const int l = i % 128 / 4;
-            const uint32_t word = w[i / 128 * 32 + (l & 16) + 4 * (l & 3) + 2 * ((l >> 3) & 1) + ((l >> 2) & 1)];
-            worst = std::max(worst, std::fabs(bf16(got[i]) - ref[i])), peak = std::max(peak, std::fabs(ref[i]));
-            steps = std::max(steps, std::fabs((int8_t) (word >> (8 * (i % 4))) - ref[i] / sc[i / 128]));
+        const auto heads = [&](const auto& x, size_t rows, int n, int card) {   // a card's of n heads a row
+            std::decay_t<decltype(x)> o;
+            for (size_t row = 0; row < rows; ++row) o.insert(o.end(), x.begin() + (2 * row + card) * n / 2 * D, x.begin() + (2 * row + card + 1) * n / 2 * D);
+            return o;
+        };
+        DraftAttn a[2];
+        void* scratch[2];
+        for (int card : {0, 1}) {
+            DraftAttn& x = a[card];
+            x.q = dev(heads(q, c.rows, H, card));
+            x.k = dev(heads(k, c.cells, KV, card));
+            x.v = dev(heads(v, c.cells, KV, card));
+            x.pos = dev(std::vector<int32_t>{c.pos});
+            x.floor = dev(std::vector<int32_t>{c.floor});
+            x.rows = c.rows, x.heads = H / 2, x.kv_heads = KV / 2, x.cells = c.cells, x.window = c.window, x.causal = c.causal;
+            scratch[card] = zeros<uint8_t>(draft_attn_scratch_bytes(c.rows, H / 2, KV / 2, c.cells));
         }
-        std::printf("draft_attn %2d rows, %5d cells, position %5d: BF16 %.2g of the peak, int8 %.2f steps\n", c.rows, c.cells, c.pos, worst / peak, steps);
-        expect(worst < 5e-3 * peak && steps < 0.6, "draft_attn against the host");
-        if (c.rows == 8 && c.pos > 10000)
-            std::printf("bench draft_attn 8 rows x 16 heads over 2,048 positions: %.1f us\n", time_us([&] { draft_attn(a, scratch, nullptr); }, 200));
-        for (const void* x : {(const void*) a.q, (const void*) a.k, (const void*) a.v, (const void*) a.pos, (const void*) a.floor, (const void*) a.half,
-                              (const void*) a.ints.q, (const void*) a.ints.s, (const void*) scratch})
-            cudaFree(const_cast<void*>(x));
+        const auto step = [&](int card, const DraftRows& out, cudaStream_t s) {
+            a[card].out = out;
+            draft_attn(a[card], scratch[card], s);
+        };
+        double peak = 0;
+        for (const double x : ref) peak = std::max(peak, std::fabs(x));
+        TwoCards halves_of(c.rows, H * D, false), ints_of(c.rows, H * D, true);
+        const double worst = halves_of.error(ref, peak, step), steps = ints_of.error(ref, 0, step);
+        std::printf("draft_attn %2d rows, %5d cells, position %5d: BF16 %.2g of the peak, int8 %.2f steps\n", c.rows, c.cells, c.pos, worst, steps);
+        expect(worst < 5e-3 && steps < 0.6, "draft_attn against the host");
+        for (int card : {0, 1})
+            for (const void* x : {(const void*) a[card].q, (const void*) a[card].k, (const void*) a[card].v, (const void*) a[card].pos,
+                                  (const void*) a[card].floor, (const void*) scratch[card]})
+                cudaFree(const_cast<void*>(x));
     }
 }
 
 void test_draft() {
-    const int T = 8, W = 3072, G = 16, C = 2 * 4 * (W / G);
+    const int T = 8, W = 3072, G = 16, groups = W / G, C = 2 * 4 * groups;
     const double eps = 1e-6;
-    const auto x = rnd((size_t) T * W, -2, 2, 70), x2 = rnd((size_t) T * W, -1, 1, 71), dyn = rnd((size_t) T * C, -0.5f, 0.5f, 72),
-               base = rnd((size_t) 4 * W, -1, 1, 73), norm = rnd(W, 0.5f, 1.5f, 74), res = rnd((size_t) T * W, -3, 3, 75);
-    float *d_x = dev(x), *d_x2 = dev(x2), *d_dyn = dev(dyn), *d_base = dev(base), *d_norm = dev(norm), *d_res = dev(res);
-    float *d_y = zeros<float>(x.size());
-    uint16_t *d_h = zeros<uint16_t>(x.size()), *d_href = zeros<uint16_t>(x.size());
-    const I8Rows q = i8_room(T, W);
-    const DraftConv c{d_base, d_dyn, C, G};
-    const auto conv = [&](bool both) {
-        std::vector<double> o(x.size());
+    const auto x = rnd((size_t) T * W, -2, 2, 70), dyn = rnd((size_t) T * C, -0.5f, 0.5f, 72), base = rnd((size_t) 4 * W, -1, 1, 73),
+               norm = rnd(W, 0.5f, 1.5f, 74), res = rnd((size_t) T * W, -3, 3, 75);
+    float *d_x = dev(x), *d_base = dev(base), *d_norm = dev(norm), *d_res = dev(res), *d_y = zeros<float>(x.size());
+    float* d_dyn[2];
+    for (int card : {0, 1}) {   // a side's rows of its half's groups
+        std::vector<float> half((size_t) T * C / 2);
         for (int t = 0; t < T; ++t)
-            for (int i = 0; i < W; ++i)
-                for (int k = 0; k < 4 && k <= t; ++k)
-                    o[(size_t) t * W + i] += ((double) base[(size_t) k * W + i] + dyn[(size_t) t * C + k * (W / G) + i / G]) *
-                                             ((double) x[(size_t) (t - k) * W + i] + (both ? x2[(size_t) (t - k) * W + i] : 0.f));
-        return o;
-    };
-    const auto halves = [&](const std::vector<double>& ref) {   // the largest error of BF16 values
-        const auto h = host(d_h, ref.size());
-        double e = 0;
-        for (size_t i = 0; i < ref.size(); ++i) e = std::max(e, std::fabs(bf16(h[i]) - ref[i]) / (std::fabs(ref[i]) + 1e-2));
-        return e;
-    };
-    const auto ints = [&](const std::vector<double>& ref, int rows, int width) {   // the largest error of int8 values, in steps of their group
-        const auto w = host(q.q, (size_t) rows * width / 4);
-        const auto sc = host(q.s, (size_t) rows * width / 128);
-        double e = 0;
-        for (int g = 0; g < rows * width / 128; ++g)
-            for (int l = 0; l < 32; ++l) {
-                const uint32_t v = w[(size_t) g * 32 + (l & 16) + 4 * (l & 3) + 2 * ((l >> 3) & 1) + ((l >> 2) & 1)];
-                for (int k = 0; k < 4; ++k) e = std::max(e, std::fabs((int8_t) (v >> (8 * k)) - ref[(size_t) g * 128 + 4 * l + k] / sc[g]));
-            }
-        return e;
-    };
-    const auto in = conv(false);
-    draft_conv_in(c, d_x, d_h, q, T, W, nullptr);
-    expect(halves(in) < 5e-3 && ints(in, T, W) < 0.501, "draft_conv_in");
+            for (int k = 0; k < 8; ++k)
+                std::copy_n(&dyn[(size_t) t * C + k * groups + card * groups / 2], groups / 2, &half[(size_t) t * C / 2 + k * groups / 2]);
+        d_dyn[card] = dev(half);
+    }
+    const auto conv = [&](int card) { return DraftConv{d_base, d_dyn[card], C / 2, G}; };
+    std::vector<double> in(x.size());
+    for (int t = 0; t < T; ++t)
+        for (int i = 0; i < W; ++i)
+            for (int k = 0; k < 4 && k <= t; ++k)
+                in[(size_t) t * W + i] += ((double) base[(size_t) k * W + i] + dyn[(size_t) t * C + k * groups + i / G]) * x[(size_t) (t - k) * W + i];
+    TwoCards halves(T, W, false), ints(T, W, true);
+    const auto conv_in = [&](int card, const DraftRows& out, cudaStream_t s) { draft_conv_in(conv(card), d_x, out, T, s); };
+    expect(halves.error(in, 1e-2, conv_in) < 5e-3 && ints.error(in, 0, conv_in) < 0.501, "draft_conv_in");
 
-    auto sum = conv(true), out = sum;
+    auto sum = in, out = in;
     for (int t = 0; t < T; ++t) {
         double ss = 0;
         for (int i = 0; i < W; ++i) sum[(size_t) t * W + i] += res[(size_t) t * W + i], ss += sum[(size_t) t * W + i] * sum[(size_t) t * W + i];
         for (int i = 0; i < W; ++i) out[(size_t) t * W + i] = sum[(size_t) t * W + i] / std::sqrt(ss / W + eps) * norm[i];
     }
-    draft_conv_out(c, d_x, d_x2, d_res, d_norm, (float) eps, d_y, d_h, T, W, nullptr);
+    // the cards' halves of the residual and of the normed rows lie side by side
+    expect(halves.error(out, 1e-2, [&](int card, const DraftRows& to, cudaStream_t s) { draft_conv_out(conv(card), d_x, d_res, d_norm, (float) eps, d_y, to, T, s); }) < 5e-3,
+           "draft_conv_out: the rows");
     expect(rel_err(host(d_res, sum.size()), sum, 1e-1) < 1e-5, "draft_conv_out: the residual");
     expect(rel_err(host(d_y, out.size()), out, 1e-1) < 1e-5, "draft_conv_out: the normed rows");
+    uint16_t* const d_href = zeros<uint16_t>(x.size());
     bf16_rows(d_y, d_href, (int64_t) out.size(), nullptr);
-    expect(host(d_h, out.size()) == host(d_href, out.size()), "draft_conv_out: the BF16 rounding is bf16_rows' bits");
-    draft_conv_out({}, nullptr, nullptr, d_res, d_norm, (float) eps, d_y, d_h, T, W, nullptr);
-    expect(rel_err(host(d_y, out.size()), out, 1e-1) < 1e-5, "draft_conv_out: the norm alone");
+    expect(host(halves.out[0].half, out.size()) == host(d_href, out.size()), "draft_conv_out: the BF16 rounding is bf16_rows' bits");
+    expect(ints.error(out, 0, [&](int, const DraftRows& to, cudaStream_t s) { draft_conv_out({}, nullptr, d_res, d_norm, (float) eps, nullptr, to, T, s); }) < 0.501,
+           "draft_conv_out: the norm alone");
 
-    const int F = W / 2;
-    std::vector<double> act((size_t) T * F);
+    std::vector<double> act((size_t) T * W);   // each card [gates, ups] of its half
+    std::vector<float> gu[2];
+    for (int card : {0, 1}) gu[card] = rnd((size_t) T * W, -2, 2, 76 + card);
     for (int t = 0; t < T; ++t)
-        for (int i = 0; i < F; ++i) act[(size_t) t * F + i] = x[(size_t) t * W + i] * sig(x[(size_t) t * W + i]) * x[(size_t) t * W + F + i];
-    draft_swiglu(d_x, d_h, q, T, F, nullptr);
-    expect(halves(act) < 5e-3 && ints(act, T, F) < 0.501, "draft_swiglu");
-    for (void* p : {(void*) d_x, (void*) d_x2, (void*) d_dyn, (void*) d_base, (void*) d_norm, (void*) d_res, (void*) d_y, (void*) d_h, (void*) d_href, (void*) q.q, (void*) q.s})
+        for (int i = 0; i < W; ++i) {
+            const float* const own = &gu[i / (W / 2)][(size_t) t * W + i % (W / 2)];
+            act[(size_t) t * W + i] = own[0] * sig(own[0]) * own[W / 2];
+        }
+    float* const d_gu[2] = {dev(gu[0]), dev(gu[1])};
+    const auto swiglu = [&](int card, const DraftRows& to, cudaStream_t s) { draft_swiglu(d_gu[card], to, T, s); };
+    expect(halves.error(act, 1e-2, swiglu) < 5e-3 && ints.error(act, 0, swiglu) < 0.501, "draft_swiglu");
+    std::printf("bench a drafter's steps, both halves on this card: conv_in %.1f us, conv_out %.1f, swiglu %.1f\n",
+                ints.time(conv_in), halves.time([&](int card, const DraftRows& to, cudaStream_t s) { draft_conv_out(conv(card), d_x, d_res, d_norm, (float) eps, d_y, to, T, s); }),
+                ints.time(swiglu));
+    for (int n = 0; n < 4000; ++n) ints.run(conv_in), halves.run([&](int, const DraftRows& to, cudaStream_t s) { draft_conv_out({}, nullptr, d_res, d_norm, (float) eps, nullptr, to, T, s); });
+    expect(ints.error(in, 0, conv_in) < 0.501, "draft_conv_in after 4,000 exchanges without a wait");
+    for (void* p : {(void*) d_x, (void*) d_dyn[0], (void*) d_dyn[1], (void*) d_base, (void*) d_norm, (void*) d_res, (void*) d_y, (void*) d_href, (void*) d_gu[0], (void*) d_gu[1]})
         cudaFree(p);
 }
 

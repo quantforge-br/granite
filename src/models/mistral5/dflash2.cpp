@@ -15,8 +15,6 @@ namespace granite::models::mistral5 {
 namespace {
 
 namespace bk = granite::kernels;
-using model::Result;
-using model::Status;
 
 // A ring's cells: a layer's window and a block, to whole 128.
 int64_t ring_cells(const DraftGeometry& d, int l) { return ((int64_t) d.windows[(size_t) l] + d.block + 127) / 128 * 128; }
@@ -28,6 +26,9 @@ bk::RopeSpec rope_of(const DraftGeometry& d, int l) {
     r.scaling.freq_base = d.theta;
     return r;
 }
+
+// Rows [first, first + n) of w, whole blocks of 16.
+Mx rows_of(const Mx& w, int64_t first, int64_t n) { return {w.w + (uint64_t) first * (uint64_t) (w.K / 128) * (w.six ? 100 : 132), n, w.K, w.six}; }
 
 // The device `id` current until the end of the scope, then `back`.
 struct OnCard {
@@ -82,9 +83,9 @@ bool load_drafter(Mistral5Model& m, const std::string& path, core::LoadPlan& rea
     bool ok = (int64_t) num("n_embd") == E && (int64_t) num("n_vocab") == V && (int) num("head_dim") == kDraftHeadDim &&
               (int) num("conv_taps") == kDraftTaps && (int) num("target_layers") == mixers && d.block == kRows &&
               d.layers >= 1 && d.layers <= 16 && (int) d.windows.size() == d.layers && (int) d.rope.size() == d.layers &&
-              d.n_kv >= 1 && d.n_head >= d.n_kv && d.n_head % d.n_kv == 0 && d.n_head / d.n_kv <= 8 && d.n_head <= 64 &&
-              d.n_ff > 0 && d.n_ff % 512 == 0 && d.n_ff <= 65536 && d.conv_group >= 4 && d.conv_group % 4 == 0 && E % d.conv_group == 0 &&
-              (2 * kDraftTaps * (E / d.conv_group)) % 16 == 0 && d.rank >= 32 && d.rank % 32 == 0 && d.rank <= 1024 &&
+              d.n_kv >= 2 && d.n_kv % 2 == 0 && d.n_head % d.n_kv == 0 && d.n_head / d.n_kv <= 8 && d.n_head <= 64 &&
+              d.n_ff > 0 && d.n_ff % 512 == 0 && d.n_ff <= 8192 && d.conv_group >= 4 && d.conv_group % 4 == 0 && E % (2 * d.conv_group) == 0 &&
+              (kDraftTaps * (E / d.conv_group)) % 16 == 0 && d.rank >= 32 && d.rank % 32 == 0 && d.rank <= 1024 &&
               d.top_k >= 1 && d.mask_id >= 0 && d.mask_id < V && d.eps > 0 && d.theta > 0 && !d.targets.empty() &&
               d.targets.size() <= 8 && d.targets.front() >= 0 && d.targets.back() == mixers - 1;
     for (size_t k = 1; ok && k < d.targets.size(); ++k) ok = d.targets[k] > d.targets[k - 1];
@@ -94,138 +95,136 @@ bool load_drafter(Mistral5Model& m, const std::string& path, core::LoadPlan& rea
         return false;
     }
     const int file = reads.file(path);
-    Mistral5Model::Card &c0 = m.cards[0], &c1 = m.cards[1];
+    Mistral5Model::Card& c1 = m.cards[1];
     auto find = [&](const std::string& n) -> const TensorRef* {
         auto it = tensors.find(n);
         return it == tensors.end() ? nullptr : &it->second;
     };
-    auto F32 = [&](const std::string& n, uint64_t floats) { return m.small(c0, find(n), n, floats, reads, file, err); };
-    auto B16 = [&](Mistral5Model::Card& c, const std::string& n, int64_t rows, int64_t K, Bf16& x) {
-        return m.bf16(c, find(n), n, rows, K, reads, file, x, err);
+    using Parts = Mistral5Model::Parts;
+    auto B16 = [&](Mistral5Model::Card& c, const std::string& n, int64_t rows, int64_t K, Bf16& x, const Parts& parts = {}) {
+        return m.bf16(c, find(n), n, rows, K, reads, file, x, err, parts);
     };
-    const int64_t Q = (int64_t) d.n_head * kDraftHeadDim, KV = (int64_t) d.n_kv * kDraftHeadDim, FF = d.n_ff, H = FF / 2;
-    const int64_t C = 2 * kDraftTaps * (E / d.conv_group), S = (int64_t) d.targets.size();
+    const int64_t Q = (int64_t) d.n_head * kDraftHeadDim, KV = (int64_t) d.n_kv * kDraftHeadDim, FF = d.n_ff;
+    const int64_t G = E / d.conv_group, S = (int64_t) d.targets.size();
     Bf16 pred, succ;
-    if (!m.mx(c0, find("fc"), "fc", E, S * E, reads, file, w->fc, err) || !(w->hidden_norm = F32("hidden_norm", (uint64_t) E)) ||
-        !(w->norm = F32("norm", (uint64_t) E)) || !B16(c1, "selector", d.rank, E, w->selector) ||
-        !B16(c1, "selector_pred", V, d.rank, pred) || !B16(c1, "selector_succ", V, d.rank, succ))
+    if (!B16(c1, "selector", d.rank, E, w->selector) || !B16(c1, "selector_pred", V, d.rank, pred) || !B16(c1, "selector_succ", V, d.rank, succ))
         return false;
     w->pred = pred.w;
     w->succ = succ.w;
-    w->layers.resize((size_t) d.layers);
-    for (int l = 0; l < d.layers; ++l) {
-        DraftLayer& L = w->layers[(size_t) l];
-        const std::string b = "blk." + std::to_string(l) + ".";
-        if (!(L.attn_norm = F32(b + "attn_norm", (uint64_t) E)) || !(L.ffn_norm = F32(b + "ffn_norm", (uint64_t) E)) ||
-            !(L.q_norm = F32(b + "q_norm", kDraftHeadDim)) || !(L.k_norm = F32(b + "k_norm", kDraftHeadDim)) ||
-            !(L.attn_base = F32(b + "attn_base", (uint64_t) (2 * kDraftTaps * E))) ||
-            !(L.ffn_base = F32(b + "ffn_base", (uint64_t) (2 * kDraftTaps * E))) ||
-            !m.mx(c0, find(b + "attn_qkv"), b + "attn_qkv", Q + 2 * KV, E, reads, file, L.qkv, err) ||
-            !m.mx(c0, find(b + "attn_out"), b + "attn_out", E, Q, reads, file, L.out, err) ||
-            !B16(c0, b + "attn_conv", C, E, L.attn_conv) || !B16(c0, b + "ffn_conv", C, E, L.ffn_conv))
+    for (Mistral5Model::Card& c : m.cards) {
+        const int i = c.index;
+        const auto half = [&](int64_t first, int64_t n) { return std::pair<int64_t, int64_t>{first + i * n / 2, n / 2}; };   // the card's of n rows
+        auto F32 = [&](const std::string& n, uint64_t floats) { return m.small(c, find(n), n, floats, reads, file, err); };
+        auto MX = [&](const std::string& n, int64_t rows, int64_t K, Mx& x, const Parts& parts) {
+            return m.mx(c, find(n), n, rows, K, reads, file, x, err, parts);
+        };
+        Parts kernels;   // of each side and tap, the groups of the card's half
+        for (int k = 0; k < 2 * kDraftTaps; ++k) kernels.push_back(half(k * G, G));
+        DraftWeights::Side& own = w->sides[i];
+        if (!MX("fc", E, S * E, own.fc, {}) || !(own.hidden_norm = F32("hidden_norm", (uint64_t) E)) || !(own.norm = F32("norm", (uint64_t) E)))
             return false;
-        if (Q % 16) {
-            err = path + ": the drafter's query rows are not whole blocks";
-            return false;
-        }
-        L.kv = {L.qkv.w + (uint64_t) Q * (uint64_t) (E / 128) * (L.qkv.six ? 100 : 132), 2 * KV, E, L.qkv.six};
-        for (int i : {0, 1}) {
-            Mistral5Model::Card& c = i ? c1 : c0;
-            if (!m.mx(c, find(b + "ffn_gate_up"), b + "ffn_gate_up", 2 * FF, E, reads, file, L.gate_up[i], err,
-                      {{i * H, H}, {FF + i * H, H}}) ||
-                !m.mx_cols(c, i, find(b + "ffn_down"), path, b + "ffn_down", E, FF, L.down[i], err))
+        own.layers.resize((size_t) d.layers);
+        for (int l = 0; l < d.layers; ++l) {
+            DraftLayer& L = own.layers[(size_t) l];
+            const std::string b = "blk." + std::to_string(l) + ".";
+            if (!(L.attn_norm = F32(b + "attn_norm", (uint64_t) E)) || !(L.ffn_norm = F32(b + "ffn_norm", (uint64_t) E)) ||
+                !(L.q_norm = F32(b + "q_norm", kDraftHeadDim)) || !(L.k_norm = F32(b + "k_norm", kDraftHeadDim)) ||
+                !(L.attn_base = F32(b + "attn_base", (uint64_t) (2 * kDraftTaps * E))) ||
+                !(L.ffn_base = F32(b + "ffn_base", (uint64_t) (2 * kDraftTaps * E))) ||
+                !MX(b + "attn_qkv", Q + 2 * KV, E, L.qkv, {half(0, Q), half(Q, KV), half(Q + KV, KV)}) || !MX(b + "attn_out", E, Q, L.out, {half(0, E)}) ||
+                !MX(b + "ffn_gate_up", 2 * FF, E, L.gate_up, {half(0, FF), half(FF, FF)}) || !MX(b + "ffn_down", E, FF, L.down, {half(0, E)}) ||
+                !B16(c, b + "attn_conv", 2 * kDraftTaps * G, E, L.attn_conv, kernels) || !B16(c, b + "ffn_conv", 2 * kDraftTaps * G, E, L.ffn_conv, kernels))
                 return false;
+            L.kv = rows_of(L.qkv, Q / 2, KV);
+            if (L.kv.six != own.layers[0].kv.six) {
+                err = path + ": the drafter's keys and values are not in one format";
+                return false;
+            }
         }
+        check(cudaSetDevice(c.id));
+        if (c.head.six && draft_screen_takes(c.head.rows, c.head.K)) own.signs = c.alloc(draft_signs_bytes((int) c.head.rows));
     }
-    for (Mistral5Model::Card* c : {&c1, &c0}) {
-        check(cudaSetDevice(c->id));
-        if (c->head.six && draft_screen_takes(c->head.rows, c->head.K)) w->signs[c->index] = c->alloc(draft_signs_bytes((int) c->head.rows));
-    }
+    check(cudaSetDevice(m.cards[0].id));
     m.draft_ = std::move(w);
     return true;
 }
 
-Drafter::Drafter(Mistral5Model& m, cudaStream_t s0, cudaStream_t s1)
-    : m_(m), d_(m.draft_->geo), w_(*m.draft_), E_(m.pack_.geo.n_embd), Q_(d_.n_head * kDraftHeadDim),
-      KV_(d_.n_kv * kDraftHeadDim), F_(d_.n_ff / 2), C_(2 * kDraftTaps * (E_ / d_.conv_group)), V_(m.pack_.geo.n_vocab),
-      S_((int) d_.targets.size()), s0_(s0), s1_(s1) {
-    Mistral5Model::Card &c = m_.cards[0], &c1 = m_.cards[1];
+Drafter::Drafter(Mistral5Model& m, cudaStream_t s0, cudaStream_t s1, uint32_t* abort0, uint32_t* abort1)
+    : m_(m), d_(m.draft_->geo), w_(*m.draft_), E_(m.pack_.geo.n_embd), Q_(d_.n_head * kDraftHeadDim), KV_(d_.n_kv * kDraftHeadDim),
+      F_(d_.n_ff), C_(2 * kDraftTaps * (E_ / d_.conv_group)), V_(m.pack_.geo.n_vocab), S_((int) d_.targets.size()) {
     const size_t B = (size_t) d_.block;
     n_ = std::clamp(m_.spec_ - 1, 1, d_.block - 1);
     rows_ = d_.causal ? n_ + 1 : d_.block;
-    screens_ = w_.signs[0] && w_.signs[1];
+    screens_ = w_.sides[0].signs && w_.sides[1].signs;
     top_ = std::min(d_.top_k, screens_ ? kDraftPicks : bk::kLogprobMaxTop);
     stride_ = screens_ ? 2 + 2 * top_ : bk::kLogprobStride;   // the screen's rows, or the log probabilities'
-    const size_t D = (size_t) n_;
+    const size_t D = (size_t) n_, wide = (size_t) std::max({E_, Q_, F_}), meta = 4 * B + (size_t) d_.layers, taps = (size_t) kChunk * S_ * E_;
     auto floats = [&](Mistral5Model::Card& card, size_t n) { return static_cast<float*>(card.alloc(n * 4)); };
     auto halves = [&](Mistral5Model::Card& card, size_t n) { return static_cast<uint16_t*>(card.alloc(n * 2)); };
-    auto ints = [&](size_t n) { return static_cast<int32_t*>(c.alloc(n * 4)); };
+    auto ints = [&](Mistral5Model::Card& card, size_t n) { return static_cast<int32_t*>(card.alloc(n * 4)); };
     int64_t cap_max = 0;
     for (int l = 0; l < d_.layers; ++l) {
         cap_.push_back(ring_cells(d_, l));
         cap_max = std::max(cap_max, cap_.back());
         reach_ = std::max<int64_t>(reach_, d_.windows[(size_t) l]);
-        for (int kv = 0; kv < 2; ++kv) {
-            const size_t bytes = (size_t) cap_.back() * (size_t) KV_ * 2;
-            rings_.push_back(static_cast<uint16_t*>(c.alloc(bytes)));
-            check(cudaMemsetAsync(rings_.back(), 0, bytes, s0_));
+    }
+    sides_[0].s = s0, sides_[0].abort = abort0, sides_[1].s = s1, sides_[1].abort = abort1;
+    each([&](Side& d) {
+        d.own = &d - sides_;
+        d.c = &m_.cards[d.own];
+        d.w = &w_.sides[d.own];
+        const auto zeros = [&](size_t bytes) {
+            void* const p = d.c->alloc(bytes);
+            check(cudaMemsetAsync(p, 0, bytes, d.s));
+            return p;
+        };
+        for (int l = 0; l < d_.layers; ++l)
+            for (int kv = 0; kv < 2; ++kv) d.rings.push_back(static_cast<uint16_t*>(zeros((size_t) cap_[(size_t) l] * (size_t) KV_)));
+        for (uint32_t*& w : d.words) w = static_cast<uint32_t*>(zeros(B * (size_t) draft_share_words((int64_t) wide) * 4));
+        d.taps = Act(halves(*d.c, d.w->fc.six ? (taps + taps / 32 + 1) / 2 : taps), kChunk, S_ * E_).of(d.w->fc);
+        d.pos = ints(*d.c, (size_t) kChunk * 3);
+        d.meta = ints(*d.c, meta);
+        d.resid = floats(*d.c, B * E_);
+        d.x = floats(*d.c, B * E_);
+        d.y = floats(*d.c, B * E_);
+        d.dyn = floats(*d.c, B * C_ / 2);
+        d.qkv = floats(*d.c, B * (Q_ / 2 + KV_));
+        d.q = floats(*d.c, B * Q_ / 2);
+        d.gu = floats(*d.c, B * F_);
+        d.attn = d.c->alloc(draft_attn_scratch_bytes(d_.block, d_.n_head / 2, d_.n_kv / 2, (int) cap_max));
+        d.in = halves(*d.c, B * wide);
+        d.head = halves(*d.c, B * E_);
+        if (screens_) {
+            d.passed = static_cast<DraftPick*>(d.c->alloc(D * kDraftPassed * sizeof(DraftPick)));
+            d.screen = d.c->alloc(draft_screen_scratch_bytes((int) d.c->head.rows));
+        } else {
+            d.logits = floats(*d.c, D * (size_t) (d.own ? V_ - V_ / 2 : V_));
+            d.lp = floats(*d.c, bk::row_logprobs_scratch_floats((int) D, V_) + (d.own ? 0 : D * bk::kLogprobStride));
         }
+        check(cudaStreamSynchronize(d.s));   // the other card writes the words on its own stream
+    });
+    Mistral5Model::Card &c = m_.cards[0], &c1 = m_.cards[1];
+    if (!screens_) {
+        picks_ = ints(c, B);
+        check(cudaMemsetAsync(picks_, 0, B * 4, s0));
     }
-    const size_t taps = (size_t) kChunk * S_ * E_, wide = (size_t) std::max({E_, Q_, F_});
-    taps_ = Act(static_cast<uint16_t*>(c.alloc(w_.fc.six ? taps + taps / 32 : taps * 2)), kChunk, S_ * E_).of(w_.fc);
-    pos_ = ints((size_t) kChunk * 3);
-    meta_ = ints(4 * B + (size_t) d_.layers);
-    resid_ = floats(c, B * E_);
-    x_ = floats(c, B * E_);
-    dyn_ = floats(c, B * C_);
-    qkv_ = floats(c, B * (Q_ + 2 * KV_));
-    q_ = floats(c, B * Q_);
-    y_ = floats(c, B * E_);
-    y_peer_ = floats(c, B * E_);
-    gu_ = floats(c, B * 2 * F_);
-    att_scr_ = c.alloc(draft_attn_scratch_bytes(d_.block, d_.n_head, d_.n_kv, (int) cap_max));
-    xb_ = halves(c, B * wide);
-    in_ = Act(xb_, (int64_t) B, (int) wide);
-    hb_ = halves(c, B * E_);
-    if (screens_) {
-        passed_ = static_cast<DraftPick*>(c.alloc(D * kDraftPassed * sizeof(DraftPick)));
-        screen_scr_ = c.alloc(draft_screen_scratch_bytes((int) c.head.rows));
-    } else {
-        logits_ = floats(c, D * V_);
-        lp_ = floats(c, bk::row_logprobs_scratch_floats((int) D, V_) + D * bk::kLogprobStride);
-        picks_ = ints(B);
-        check(cudaMemsetAsync(picks_, 0, B * 4, s0_));
-    }
-    ids0_ = ints(D);
-    q_ids_ = ints(D * (size_t) top_);
+    ids0_ = ints(c, D);
+    q_ids_ = ints(c, D * (size_t) top_);
     q_p_ = floats(c, D * (size_t) top_);
     check(cudaEventCreateWithFlags(&sent_, cudaEventDisableTiming));
     // pinned: the block's tokens, positions and floors, the drafts and their chances
-    const size_t meta = 4 * B + (size_t) d_.layers;
     check(cudaMallocHost(reinterpret_cast<void**>(&meta_h_), (meta + 2 * B) * 4));
     ids_h_ = meta_h_ + meta;
     conf_h_ = reinterpret_cast<float*>(ids_h_ + B);
     pos_h_.resize(3 * (size_t) kChunk);
     const OnCard on(c1.id, c.id);
-    in1_ = Act(halves(c1, B * wide), (int64_t) B, (int) wide);
-    hb1_ = halves(c1, D * E_);
-    gu1_ = floats(c1, B * 2 * F_);
-    y1_ = floats(c1, B * E_);
-    if (screens_) {
-        passed1_ = static_cast<DraftPick*>(c1.alloc(D * kDraftPassed * sizeof(DraftPick)));
-        others1_ = static_cast<DraftPick*>(c1.alloc(D * kDraftPicks * sizeof(DraftPick)));
-        screen_scr1_ = c1.alloc(draft_screen_scratch_bytes((int) c1.head.rows));
-    } else {
-        logits1_ = floats(c1, D * (size_t) (V_ - V_ / 2));
-        lp1_ = floats(c1, bk::row_logprobs_scratch_floats((int) D, V_));
-    }
+    if (screens_) others1_ = static_cast<DraftPick*>(c1.alloc(D * kDraftPicks * sizeof(DraftPick)));
     rows1_ = floats(c1, D * (size_t) stride_);
     selh_ = floats(c1, D * (size_t) d_.rank);
     conf_ = floats(c1, B);
-    q_ids1_ = static_cast<int32_t*>(c1.alloc(D * (size_t) top_ * 4));
+    q_ids1_ = ints(c1, D * (size_t) top_);
     q_p1_ = floats(c1, D * (size_t) top_);
-    ids_ = static_cast<int32_t*>(c1.alloc(B * 4));
-    anchor1_ = static_cast<int32_t*>(c1.alloc(4));
+    ids_ = ints(c1, B);
     check(cudaEventCreateWithFlags(&back_, cudaEventDisableTiming));
 }
 
@@ -245,37 +244,48 @@ int Drafter::slot_before(int mixer) const {
     return -1;
 }
 
-void Drafter::mx(const Mx& w, uint16_t* x, const Act& room, int rows, float* y, cudaStream_t s, int64_t ld) {
-    Act a = room;
-    if (w.six) i8_from_bf16(x, a.i, rows, (int) w.K, s);
-    else a.b = x;
-    product(w, a, rows, y, s, ld);
+DraftRows Drafter::rows_to(Side& d, const Act& to, int width) {
+    const int turn = d.turn++ & 1;
+    return {to.b, to.i, width, d.own, {sides_[!d.own].words[turn], d.words[turn], d.abort}};
 }
 
-void Drafter::tap(int slot, const uint16_t* x, const I8Rows& xi, int rows, int at) {
+void Drafter::tap(int card, int slot, const uint16_t* x, const I8Rows& xi, int rows, int at) {
+    const Side& d = sides_[card];
     const int64_t to = (int64_t) at * S_ + slot;   // in rows of n_embd values
     const auto copy = [&](void* dst, const void* src, size_t row) {
-        check(cudaMemcpy2DAsync(dst, S_ * row, src, row, row, (size_t) rows, cudaMemcpyDeviceToDevice, s0_));
+        check(cudaMemcpy2DAsync(dst, S_ * row, src, row, row, (size_t) rows, cudaMemcpyDeviceToDevice, d.s));
     };
-    if (taps_.b) return copy(taps_.b + to * E_, x, (size_t) E_ * 2);
-    const I8Rows dst = taps_.i.from(to, E_);
+    if (d.taps.b) return copy(d.taps.b + to * E_, x, (size_t) E_ * 2);
+    const I8Rows dst = d.taps.i.from(to, E_);
     copy(dst.q, xi.q, (size_t) E_);
     copy(dst.s, xi.s, (size_t) E_ / 32);
 }
 
-void Drafter::commit(int64_t pos0, int rows, const Scratch& x) {
+void Drafter::commit(int64_t pos0, int rows, const Scratch (&room)[2]) {
     for (int t = 0; t < rows; ++t) pos_h_[3 * t] = pos_h_[3 * t + 1] = pos_h_[3 * t + 2] = (int32_t) (pos0 + t);
-    check(cudaMemcpyAsync(pos_, pos_h_.data(), (size_t) rows * 12, cudaMemcpyHostToDevice, s0_));
-    product(w_.fc, taps_, rows, x.wide, s0_);
-    bk::rms_norm_rows(x.wide, w_.hidden_norm, rows, E_, d_.eps, x.normed, s0_);
-    for (int l = 0; l < d_.layers; ++l) {
-        const DraftLayer& L = w_.layers[(size_t) l];
-        if (l == 0 || L.kv.six != w_.layers[(size_t) l - 1].kv.six) round_rows(L.kv, x.normed, x.in, rows, s0_);
-        product(L.kv, x.in, rows, x.kv, s0_);
-        bk::attn_qk_prepare(nullptr, x.kv, x.kv + KV_, nullptr, L.k_norm, d_.eps, rope_of(d_, l), pos_, rows, 0, d_.n_kv, nullptr,
-                            ring(l, 0), ring(l, 1), pos0, s0_, kDraftHeadDim, false, cap_[(size_t) l], nullptr, {},
-                            2 * (int64_t) KV_);
-    }
+    each([&](Side& d) {
+        const Scratch& x = room[d.own];
+        const Mx& kv = d.w->layers[0].kv;
+        check(cudaMemcpyAsync(d.pos, pos_h_.data(), (size_t) rows * 12, cudaMemcpyHostToDevice, d.s));
+        if (rows <= d_.block) {   // half of the rows' values on each card
+            d.turn = 1;   // begin() starts at 0
+            product(rows_of(d.w->fc, d.own * E_ / 2, E_ / 2), d.taps, rows, x.wide + d.own * E_ / 2, d.s, E_);
+            draft_conv_out({}, nullptr, x.wide, d.w->hidden_norm, d_.eps, nullptr, rows_to(d, x.in.of(kv), E_), rows, d.s);
+        } else {
+            product(d.w->fc, d.taps, rows, x.wide, d.s);
+            bk::rms_norm_rows(x.wide, d.w->hidden_norm, rows, E_, d_.eps, x.normed, d.s);
+            round_rows(kv, x.normed, x.in, rows, d.s);
+        }
+    });
+    each([&](Side& d) {
+        const Scratch& x = room[d.own];
+        for (int l = 0; l < d_.layers; ++l) {
+            const DraftLayer& L = d.w->layers[(size_t) l];
+            product(L.kv, x.in.of(L.kv), rows, x.kv, d.s);
+            bk::attn_qk_prepare(nullptr, x.kv, x.kv + KV_ / 2, nullptr, L.k_norm, d_.eps, rope_of(d_, l), d.pos, rows, 0, d_.n_kv / 2, nullptr,
+                                d.ring(l, 0), d.ring(l, 1), pos0, d.s, kDraftHeadDim, false, cap_[(size_t) l], nullptr, {}, KV_);
+        }
+    });
 }
 
 void Drafter::note(int64_t pos0, int rows) {
@@ -305,138 +315,153 @@ void Drafter::forget(int64_t pos) {
     pending_ = 0;
 }
 
-// Layer l's attention half over the block: x_ and xb_ hold the rows normed for it; it leaves them normed for the MLP half.
+// Layer l's attention half over the block: x and in hold the rows normed for it; it leaves them normed for the MLP half.
 void Drafter::attention(int l) {
-    const DraftLayer& L = w_.layers[(size_t) l];
     const int B = rows_;
-    bf16_mmv(L.attn_conv.w, xb_, dyn_, E_, C_, B, s0_);
-    const Act in = room(in_, E_).of(L.qkv);
-    draft_conv_in({L.attn_base, dyn_, C_, d_.conv_group}, x_, in.b, in.i, B, E_, s0_);
-    product(L.qkv, in, B, qkv_, s0_);
-    bk::attn_qk_prepare(qkv_, qkv_ + Q_, qkv_ + Q_ + KV_, L.q_norm, L.k_norm, d_.eps, rope_of(d_, l), meta_ + B, B, d_.n_head,
-                        d_.n_kv, q_, ring(l, 0), ring(l, 1), 0, s0_, kDraftHeadDim, false, cap_[(size_t) l], meta_ + B, {},
-                        (int64_t) Q_ + 2 * KV_);
-    const Act heads = room(in_, Q_).of(L.out);
-    DraftAttn a;   // a row reads its window back, stopped at the first position the ring holds
-    a.q = q_;
-    a.k = ring(l, 0);
-    a.v = ring(l, 1);
-    a.pos = meta_ + B;
-    a.floor = meta_ + 4 * B + l;
-    a.rows = B;
-    a.heads = d_.n_head;
-    a.kv_heads = d_.n_kv;
-    a.cells = (int) cap_[(size_t) l];
-    a.window = d_.windows[(size_t) l];
-    a.causal = d_.causal;
-    a.half = heads.b;
-    a.ints = heads.i;
-    draft_attn(a, att_scr_, s0_);
-    product(L.out, heads, B, y_, s0_);
-    draft_conv_out({L.attn_base + (size_t) kDraftTaps * E_, dyn_ + C_ / 2, C_, d_.conv_group}, y_, nullptr, resid_, L.ffn_norm, d_.eps, x_, xb_, B, E_, s0_);
+    const auto layer = [&](const Side& d) -> const DraftLayer& { return d.w->layers[(size_t) l]; };
+    each([&](Side& d) {
+        const DraftLayer& L = layer(d);
+        bf16_mmv(L.attn_conv.w, d.in, d.dyn, E_, C_ / 2, B, d.s);
+        draft_conv_in({L.attn_base, d.dyn, C_ / 2, d_.conv_group}, d.x, rows_to(d, block_rows(d, E_).of(L.qkv), E_), B, d.s);
+    });
+    each([&](Side& d) {
+        const DraftLayer& L = layer(d);
+        const int Q = Q_ / 2, KV = KV_ / 2;
+        product(L.qkv, block_rows(d, E_).of(L.qkv), B, d.qkv, d.s);
+        bk::attn_qk_prepare(d.qkv, d.qkv + Q, d.qkv + Q + KV, L.q_norm, L.k_norm, d_.eps, rope_of(d_, l), d.meta + B, B, d_.n_head / 2, d_.n_kv / 2, d.q,
+                            d.ring(l, 0), d.ring(l, 1), 0, d.s, kDraftHeadDim, false, cap_[(size_t) l], d.meta + B, {}, (int64_t) Q + KV_);
+        DraftAttn a;   // a row reads its window back, stopped at the first position the ring holds
+        a.q = d.q;
+        a.k = d.ring(l, 0);
+        a.v = d.ring(l, 1);
+        a.pos = d.meta + B;
+        a.floor = d.meta + 4 * B + l;
+        a.rows = B;
+        a.heads = d_.n_head / 2;
+        a.kv_heads = d_.n_kv / 2;
+        a.cells = (int) cap_[(size_t) l];
+        a.window = d_.windows[(size_t) l];
+        a.causal = d_.causal;
+        a.out = rows_to(d, block_rows(d, Q_).of(L.out), Q_);
+        draft_attn(a, d.attn, d.s);
+    });
+    each([&](Side& d) {
+        const DraftLayer& L = layer(d);
+        add_half(d, L.out, block_rows(d, Q_), L.attn_base, L.ffn_norm, d.in);
+    });
 }
 
-// Layer l's MLP half: each card its hidden rows of down(silu(gate u) * up u), the second card's output rows added to
-// the first's. It leaves x_ and xb_ normed for the next layer, or for the head.
+// Layer l's MLP half; it leaves the rows normed for the next layer, or for the head.
 void Drafter::mlp(int l) {
-    const DraftLayer& L = w_.layers[(size_t) l];
-    const Mistral5Model::Card &c = m_.cards[0], &c1 = m_.cards[1];
     const int B = rows_;
-    bf16_mmv(L.ffn_conv.w, xb_, dyn_, E_, C_, B, s0_);
-    const Act in = room(in_, E_).of(L.gate_up[0]), in1 = room(in1_, E_).of(L.gate_up[0]), hidden = room(in_, F_).of(L.down[0]),
-              hidden1 = room(in1_, F_).of(L.down[0]);
-    draft_conv_in({L.ffn_base, dyn_, C_, d_.conv_group}, x_, in.b, in.i, B, E_, s0_);
-    if (in.b) check(cudaMemcpyPeerAsync(in1.b, c1.id, in.b, c.id, (size_t) B * E_ * 2, s0_));
-    else check(cudaMemcpyPeerAsync(in1.i.q, c1.id, in.i.q, c.id, (size_t) B * (E_ + E_ / 32), s0_));   // the scales follow the rows
-    check(cudaEventRecord(sent_, s0_));
-    {
-        const OnCard on(c1.id, c.id);
-        check(cudaStreamWaitEvent(s1_, sent_));
-        product(L.gate_up[1], in1, B, gu1_, s1_);
-        draft_swiglu(gu1_, hidden1.b, hidden1.i, B, F_, s1_);
-        product(L.down[1], hidden1, B, y1_, s1_);
-        check(cudaMemcpyPeerAsync(y_peer_, c.id, y1_, c1.id, (size_t) B * E_ * 4, s1_));
-        check(cudaEventRecord(back_, s1_));
-    }
-    product(L.gate_up[0], in, B, gu_, s0_);
-    draft_swiglu(gu_, hidden.b, hidden.i, B, F_, s0_);
-    product(L.down[0], hidden, B, y_, s0_);
-    check(cudaStreamWaitEvent(s0_, back_));
-    const bool last = l + 1 == d_.layers;
-    draft_conv_out({L.ffn_base + (size_t) kDraftTaps * E_, dyn_ + C_ / 2, C_, d_.conv_group}, y_, y_peer_, resid_,
-                   last ? w_.norm : w_.layers[(size_t) l + 1].attn_norm, d_.eps, x_, last ? hb_ : xb_, B, E_, s0_);
+    const auto layer = [&](const Side& d) -> const DraftLayer& { return d.w->layers[(size_t) l]; };
+    each([&](Side& d) {
+        const DraftLayer& L = layer(d);
+        bf16_mmv(L.ffn_conv.w, d.in, d.dyn, E_, C_ / 2, B, d.s);
+        draft_conv_in({L.ffn_base, d.dyn, C_ / 2, d_.conv_group}, d.x, rows_to(d, block_rows(d, E_).of(L.gate_up), E_), B, d.s);
+    });
+    each([&](Side& d) {
+        const DraftLayer& L = layer(d);
+        product(L.gate_up, block_rows(d, E_).of(L.gate_up), B, d.gu, d.s);
+        draft_swiglu(d.gu, rows_to(d, block_rows(d, F_).of(L.down), F_), B, d.s);
+    });
+    each([&](Side& d) {
+        const DraftLayer& L = layer(d);
+        const bool last = l + 1 == d_.layers;
+        add_half(d, L.down, block_rows(d, F_), L.ffn_base, last ? d.w->norm : d.w->layers[(size_t) l + 1].attn_norm, last ? d.head : d.in);
+    });
 }
 
-// Each draft's likeliest tokens, on the second card, by a screen of the head (draft_screen): each card takes its half of the
-// vocabulary, the first leaves its best at the second, which picks among them and its own.
-void Drafter::screen() {
-    const Mistral5Model::Card &c = m_.cards[0], &c1 = m_.cards[1];
-    const int D = n_;
-    const uint16_t* const rows0 = hb_ + E_;   // the drafts'
-    check(cudaMemcpyPeerAsync(hb1_, c1.id, rows0, c.id, (size_t) D * E_ * 2, s0_));
-    check(cudaEventRecord(sent_, s0_));
-    {
-        const OnCard on(c1.id, c.id);
-        check(cudaStreamWaitEvent(s1_, sent_));
-        bf16_mmv(w_.selector.w, hb1_, selh_, E_, d_.rank, D, s1_);
-        i8_from_bf16(hb1_, in1_.i, D, E_, s1_);
-        draft_screen({w_.signs[1], c1.head.w, (int) c1.head.rows, V_ / 2}, in1_.i, D, passed1_, screen_scr1_, s1_);
+// A half's way back: w's product of `from` convolved into the residual, whose rows leave normed as BF16 in `to`.
+void Drafter::add_half(Side& d, const Mx& w, const Act& from, const float* base, const float* norm, uint16_t* to) {
+    product(w, from.of(w), rows_, d.y + d.own * E_ / 2, d.s, E_);
+    Act half;
+    half.b = to;
+    draft_conv_out({base + (size_t) kDraftTaps * E_, d.dyn + C_ / 4, C_ / 2, d_.conv_group}, d.y, d.resid, norm, d_.eps, d.x, rows_to(d, half, E_), rows_, d.s);
+}
+
+void Drafter::block() {
+    each([&](Side& d) {
+        d.turn = 0;
+        embed_rows(m_.embd, d.meta, rows_, E_, d.resid, d.s);
+        Act half;
+        half.b = d.in;
+        draft_conv_out({}, nullptr, d.resid, d.w->layers[0].attn_norm, d_.eps, d.x, rows_to(d, half, E_), rows_, d.s);
+    });
+    for (int l = 0; l < d_.layers; ++l) {
+        attention(l);
+        mlp(l);
     }
-    i8_from_bf16(rows0, in_.i, D, E_, s0_);
-    draft_screen({w_.signs[0], c.head.w, (int) c.head.rows, 0}, in_.i, D, passed_, screen_scr_, s0_);
-    draft_pick(passed_, nullptr, D, kDraftPicks, others1_, kDraftPicks, s0_);
-    check(cudaEventRecord(sent_, s0_));
-    const OnCard on(c1.id, c.id);
-    check(cudaStreamWaitEvent(s1_, sent_));
-    draft_pick(passed1_, others1_, D, top_, reinterpret_cast<DraftPick*>(rows1_ + 2), stride_ / 2, s1_);
+    each([&](Side& d) {
+        const uint16_t* const rows = d.head + E_;   // the drafts'
+        if (d.own) bf16_mmv(w_.selector.w, rows, selh_, E_, d_.rank, n_, d.s);
+        if (!screens_) return;
+        const Act in = block_rows(d, E_);
+        i8_from_bf16(rows, in.i, n_, E_, d.s);
+        draft_screen({d.w->signs, d.c->head.w, (int) d.c->head.rows, d.own * (V_ / 2)}, in.i, n_, d.passed, d.screen, d.s);
+    });
+}
+
+// Each draft's likeliest tokens, on the second card: each card has screened its half of the vocabulary, the first leaves its best
+// at the second, which picks among them and its own.
+void Drafter::pick() {
+    const Side &d = sides_[0], &d1 = sides_[1];
+    draft_pick(d.passed, nullptr, n_, kDraftPicks, others1_, kDraftPicks, d.s);
+    check(cudaEventRecord(sent_, d.s));
+    const OnCard on(d1.c->id, d.c->id);
+    check(cudaStreamWaitEvent(d1.s, sent_));
+    draft_pick(d1.passed, others1_, n_, top_, reinterpret_cast<DraftPick*>(rows1_ + 2), stride_ / 2, d1.s);
 }
 
 // The same from the head's whole product, for one that no screen takes: each card runs its half of the vocabulary: the second
 // reads the first's input of the head and ranks the chunks of its half (row_logprobs' chunks are the whole row's), then sends
 // their scratch and its tokens of the chunk the halves meet in, which the first card ranks with its own before it merges.
 void Drafter::rank() {
-    const Mistral5Model::Card &c = m_.cards[0], &c1 = m_.cards[1];
+    const Side &d = sides_[0], &d1 = sides_[1];
     const int D = n_;
     const int64_t half = V_ / 2, rest = V_ - half;
     const int nc = bk::row_logprobs_chunks(V_);
     const int c_low = (int) (half / bk::kLogprobChunk), c_high = (int) ((half + bk::kLogprobChunk - 1) / bk::kLogprobChunk);
     const size_t part = (size_t) bk::kLogprobPart * 4;
-    uint16_t* const rows0 = hb_ + E_;   // the drafts'
-    check(cudaMemcpyPeerAsync(hb1_, c1.id, rows0, c.id, (size_t) D * E_ * 2, s0_));
-    check(cudaEventRecord(sent_, s0_));
+    const auto logits = [&](const Side& of, int64_t ld) {
+        const Mx& w = of.c->head;
+        Act in = block_rows(of, E_).of(w);
+        if (w.six) i8_from_bf16(of.head + E_, in.i, D, E_, of.s);
+        else in.b = of.head + E_;
+        product(w, in, D, of.logits, of.s, ld);
+    };
     {
-        const OnCard on(c1.id, c.id);
-        check(cudaStreamWaitEvent(s1_, sent_));
-        bf16_mmv(w_.selector.w, hb1_, selh_, E_, d_.rank, D, s1_);
-        mx(c1.head, hb1_, in1_, D, logits1_, s1_, rest);
-        bk::row_logprobs_chunks_at(logits1_, (size_t) rest, (int) half, D, V_, c_high, nc, top_, lp1_, s1_);
+        const OnCard on(d1.c->id, d.c->id);
+        logits(d1, rest);
+        bk::row_logprobs_chunks_at(d1.logits, (size_t) rest, (int) half, D, V_, c_high, nc, top_, d1.lp, d1.s);
         if (c_high < nc)
-            check(cudaMemcpy2DAsync(lp_ + (size_t) c_high * bk::kLogprobPart, (size_t) nc * part,
-                                    lp1_ + (size_t) c_high * bk::kLogprobPart, (size_t) nc * part, (size_t) (nc - c_high) * part,
-                                    (size_t) D, cudaMemcpyDefault, s1_));
+            check(cudaMemcpy2DAsync(d.lp + (size_t) c_high * bk::kLogprobPart, (size_t) nc * part,
+                                    d1.lp + (size_t) c_high * bk::kLogprobPart, (size_t) nc * part, (size_t) (nc - c_high) * part,
+                                    (size_t) D, cudaMemcpyDefault, d1.s));
         if (c_low < c_high)
-            check(cudaMemcpy2DAsync(logits_ + half, (size_t) V_ * 4, logits1_, (size_t) rest * 4,
+            check(cudaMemcpy2DAsync(d.logits + half, (size_t) V_ * 4, d1.logits, (size_t) rest * 4,
                                     (size_t) (std::min<int64_t>((int64_t) c_high * bk::kLogprobChunk, V_) - half) * 4, (size_t) D,
-                                    cudaMemcpyDefault, s1_));
-        check(cudaEventRecord(back_, s1_));
+                                    cudaMemcpyDefault, d1.s));
+        check(cudaEventRecord(back_, d1.s));
     }
-    mx(c.head, rows0, in_, D, logits_, s0_, V_);
-    bk::row_logprobs_chunks_at(logits_, (size_t) V_, 0, D, V_, 0, c_low, top_, lp_, s0_);
-    check(cudaStreamWaitEvent(s0_, back_));
-    bk::row_logprobs_chunks_at(logits_, (size_t) V_, 0, D, V_, c_low, c_high, top_, lp_, s0_);
-    const float* rows = lp_ + bk::row_logprobs_scratch_floats(D, V_);
-    bk::row_logprobs_merge(logits_, D, V_, picks_, top_, lp_ + bk::row_logprobs_scratch_floats(D, V_), lp_, s0_);
-    check(cudaMemcpyPeerAsync(rows1_, c1.id, rows, c.id, (size_t) D * bk::kLogprobStride * 4, s0_));
-    check(cudaEventRecord(sent_, s0_));
-    const OnCard on(c1.id, c.id);
-    check(cudaStreamWaitEvent(s1_, sent_));
+    logits(d, V_);
+    bk::row_logprobs_chunks_at(d.logits, (size_t) V_, 0, D, V_, 0, c_low, top_, d.lp, d.s);
+    check(cudaStreamWaitEvent(d.s, back_));
+    bk::row_logprobs_chunks_at(d.logits, (size_t) V_, 0, D, V_, c_low, c_high, top_, d.lp, d.s);
+    float* const rows = d.lp + bk::row_logprobs_scratch_floats(D, V_);
+    bk::row_logprobs_merge(d.logits, D, V_, picks_, top_, rows, d.lp, d.s);
+    check(cudaMemcpyPeerAsync(rows1_, d1.c->id, rows, d.c->id, (size_t) D * bk::kLogprobStride * 4, d.s));
+    check(cudaEventRecord(sent_, d.s));
+    const OnCard on(d1.c->id, d.c->id);
+    check(cudaStreamWaitEvent(d1.s, sent_));
 }
 
 // The drafts' likeliest tokens, then one path through them, which the second card walks: it holds the selector.
-void Drafter::head() {
+void Drafter::walk() {
     const Mistral5Model::Card &c = m_.cards[0], &c1 = m_.cards[1];
+    const cudaStream_t s = sides_[1].s;
     const int D = n_;
-    screens_ ? screen() : rank();
+    screens_ ? pick() : rank();
     const OnCard on(c1.id, c.id);
     // a draw follows the request; each block draws at its own indices of the draft stream
     bk::CandidateDraw draw;
@@ -449,67 +474,46 @@ void Drafter::head() {
         draw.q_ids = q_ids1_;
         draw.q_p = q_p1_;
     }
-    bk::candidate_path(rows1_, stride_, top_, selh_, w_.pred, w_.succ, d_.rank, anchor1_, D, ids_, conf_, draw, s1_);
+    bk::candidate_path(rows1_, stride_, top_, selh_, w_.pred, w_.succ, d_.rank, sides_[1].meta, D, ids_, conf_, draw, s);
     if (drawn_) {
         const size_t q = (size_t) D * (size_t) top_ * 4;
-        check(cudaMemcpyPeerAsync(ids0_, c.id, ids_, c1.id, (size_t) D * 4, s1_));
-        check(cudaMemcpyPeerAsync(q_ids_, c.id, q_ids1_, c1.id, q, s1_));
-        check(cudaMemcpyPeerAsync(q_p_, c.id, q_p1_, c1.id, q, s1_));
+        check(cudaMemcpyPeerAsync(ids0_, c.id, ids_, c1.id, (size_t) D * 4, s));
+        check(cudaMemcpyPeerAsync(q_ids_, c.id, q_ids1_, c1.id, q, s));
+        check(cudaMemcpyPeerAsync(q_p_, c.id, q_p1_, c1.id, q, s));
     }
-    check(cudaMemcpyAsync(ids_h_, ids_, (size_t) D * 4, cudaMemcpyDeviceToHost, s1_));
-    check(cudaMemcpyAsync(conf_h_, conf_, (size_t) D * 4, cudaMemcpyDeviceToHost, s1_));
+    check(cudaMemcpyAsync(ids_h_, ids_, (size_t) D * 4, cudaMemcpyDeviceToHost, s));
+    check(cudaMemcpyAsync(conf_h_, conf_, (size_t) D * 4, cudaMemcpyDeviceToHost, s));
 }
 
-Result Drafter::begin(int32_t anchor, int64_t pos, int n) try {
+bool Drafter::begin(int32_t anchor, int64_t pos, int n) {
     pending_ = 0;
     const int B = rows_;
     // the block reads the context before it: the rings must hold the position before the anchor's
-    if (n < 1 || pos < 1 || pos > hi_ || pos - 1 < lo_ || pos + B > INT32_MAX || anchor < 0 || anchor >= V_) return {};
+    if (n < 1 || pos < 1 || pos > hi_ || pos - 1 < lo_ || pos + B > INT32_MAX || anchor < 0 || anchor >= V_) return false;
     peak_ = std::max(peak_, pos + B);   // the block's own keys and values take the cells from its anchor on
     for (int l = 0; l < d_.layers; ++l) {
-        if (floor_of(l) >= pos) return {};
+        if (floor_of(l) >= pos) return false;
         meta_h_[4 * B + l] = (int32_t) floor_of(l);
     }
     for (int t = 0; t < B; ++t) {
         meta_h_[t] = t ? d_.mask_id : anchor;
         meta_h_[B + 3 * t] = meta_h_[B + 3 * t + 1] = meta_h_[B + 3 * t + 2] = (int32_t) (pos + t);
     }
-    check(cudaMemcpyAsync(meta_, meta_h_, (size_t) (4 * B + d_.layers) * 4, cudaMemcpyHostToDevice, s0_));
-    {
-        const OnCard on(m_.cards[1].id, m_.cards[0].id);
-        check(cudaMemcpyAsync(anchor1_, meta_h_, 4, cudaMemcpyHostToDevice, s1_));
-    }
-    embed_rows(m_.embd, meta_, B, E_, resid_, s0_);
-    draft_conv_out({}, nullptr, nullptr, resid_, w_.layers[0].attn_norm, d_.eps, x_, xb_, B, E_, s0_);
-    for (int l = 0; l < d_.layers; ++l) {
-        attention(l);
-        mlp(l);
-    }
-    head();
-    check(cudaGetLastError());
+    each([&](Side& d) { check(cudaMemcpyAsync(d.meta, meta_h_, (size_t) (4 * B + d_.layers) * 4, cudaMemcpyHostToDevice, d.s)); });
     pending_ = std::min(n, n_);
-    return {};
-} catch (const std::exception& e) {
-    return {Status::Error, std::string("mistral5: the drafter: ") + e.what()};
+    return true;
 }
 
-Result Drafter::end(int32_t* ids, float* conf, int max_n, int& n) {
+void Drafter::end(int32_t* ids, float* conf, int max_n, int& n) {
     n = 0;
-    if (pending_ == 0) return {};
-    cudaError_t e = cudaStreamSynchronize(s0_);
-    if (e == cudaSuccess) {   // the path ends on the second card
-        cudaSetDevice(m_.cards[1].id);
-        e = cudaStreamSynchronize(s1_);
-        cudaSetDevice(m_.cards[0].id);
-    }
-    if (e != cudaSuccess) return {Status::Error, std::string("mistral5: the drafter: ") + cudaGetErrorString(e)};
+    if (pending_ == 0) return;
+    each([&](Side& d) { check(cudaStreamSynchronize(d.s)); });
     n = std::min(pending_, max_n);
     for (int i = 0; i < n; ++i) {
         ids[i] = ids_h_[i];
         conf[i] = conf_h_[i];
     }
     pending_ = 0;
-    return {};
 }
 
 }  // namespace granite::models::mistral5
