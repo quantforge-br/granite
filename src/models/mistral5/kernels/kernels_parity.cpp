@@ -2077,6 +2077,36 @@ void test_mx6_int8(int K) {
     for (void* v : {(void*) w, (void*) scratch, (void*) d_x, (void*) q.q, (void*) q.s, (void*) y, (void*) half, (void*) back, (void*) p.q, (void*) p.s}) cudaFree(v);
 }
 
+// mx6_relu2 against the product and the squared ReLU one after another, bitwise, with a column of zeros.
+void test_mx6_relu2() {
+    constexpr int C = 200;
+    constexpr float cap = 6.f;
+    for (const auto& [R, K] : {std::pair{128, 768}, {2048, 3072}, {6144, 3072}}) {
+        const auto w6 = mx6_matrix(R, K, 75);
+        auto x = rnd((size_t) C * K, -3, 3, 76);
+        std::fill_n(x.begin() + 3 * K, K, 0.f);
+        uint8_t *w = dev(w6), *scratch = zeros<uint8_t>(w6.size());
+        float *d_x = dev(x), *y = zeros<float>((size_t) C * R), *few = zeros<float>((size_t) 16 * R);
+        const I8Rows q = i8_room(C, K);
+        mx6_order(w, K, R, scratch, nullptr);
+        i8_rows(d_x, q, C, K, nullptr);
+        bool same = true, kept = true;
+        for (int cols : {1, 16, 17, 41, 160, 191, 193, C}) {
+            const I8Rows a = i8_room(C, R), b = i8_room(C, R);
+            for (const I8Rows& r : {a, b}) cudaMemset(r.q, 0x5a, (size_t) C * R), cudaMemset(r.s, 0x5a, (size_t) C * R / 32);
+            mx6_mmvq(w, q, y, K, R, cols, nullptr);
+            relu2(y, nullptr, nullptr, a, (int64_t) cols * R, cap, nullptr);
+            mx6_relu2(w, q, b, K, R, cols, cap, few, nullptr);
+            cudaDeviceSynchronize();
+            same &= same_i8(a, b, cols, R), kept &= same_i8(a, b, C, R);
+            for (void* p : {(void*) a.q, (void*) a.s, (void*) b.q, (void*) b.s}) cudaFree(p);
+        }
+        expect(same, "mx6_relu2: the bits of the kernels one after another");
+        expect(kept, "mx6_relu2: nothing past its columns");
+        for (void* p : {(void*) w, (void*) scratch, (void*) d_x, (void*) y, (void*) few, (void*) q.q, (void*) q.s}) cudaFree(p);
+    }
+}
+
 // A card's MXFP6 projections at a window's rows and a prompt chunk's.
 void bench_mx6() {
     struct Shape {
@@ -2095,6 +2125,13 @@ void bench_mx6() {
             const double us = time_us([&] { mx6_mmvq(d_w, q, d_y, s.k, s.rows, cols, nullptr); }, 10);
             std::printf("bench mx6_mmvq %-18s [%4d][%4d] x %4d columns: %8.1f us, %6.1f GiB/s of weights, %6.2f TFLOP/s\n", s.what, s.rows, s.k,
                         cols, us, w.size() / us * 1e6 / (1 << 30), 2.0 * s.rows * s.k * cols / us * 1e-6);
+            if (cols > 16 && s.rows == 2048) {
+                const I8Rows h = i8_room(cols, s.rows);
+                const double fused = time_us([&] { mx6_relu2(d_w, q, h, s.k, s.rows, cols, 6.f, d_y, nullptr); }, 10);
+                const double after = time_us([&] { relu2(d_y, nullptr, nullptr, h, (int64_t) cols * s.rows, 6.f, nullptr); }, 10);
+                std::printf("bench mx6_relu2 [%4d][%4d] x %4d columns: %8.1f us, the product and relu2 %.1f\n", s.rows, s.k, cols, fused, us + after);
+                for (void* p : {(void*) h.q, (void*) h.s}) cudaFree(p);
+            }
             for (void* p : {(void*) d_x, (void*) d_y, (void*) q.q, (void*) q.s}) cudaFree(p);
         }
         cudaFree(d_w);
@@ -2506,6 +2543,7 @@ int main(int argc, char** argv) {
         test_products(2048);
         test_products(3072);
         for (int k : {768, 1024, 2048, 3072}) test_mx6_int8(k);
+        test_mx6_relu2();
         test_draft_screen();
         if (benchmarks) bench_mx6();
         test_router();

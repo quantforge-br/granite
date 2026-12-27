@@ -438,9 +438,12 @@ class Session final:public model::ModelSession {
         mark(l,kCombine);
     }
     void mlp(Lane& l,const Mx& up,const Mx& down,int n,RowsOut out) {
-        product(up,l.xf,n,l.ff,l.st);
         const Act hidden=l.ffa.of(down);
-        relu2(l.ff,nullptr,hidden.b,hidden.i,(int64_t)n*up.rows,g.clamp,l.st);
+        if(up.six&&down.six) mx6_relu2(up.w,l.xf.i,hidden.i,up.K,up.rows,n,g.clamp,l.ff,l.st);
+        else {
+            product(up,l.xf,n,l.ff,l.st);
+            relu2(l.ff,nullptr,hidden.b,hidden.i,(int64_t)n*up.rows,g.clamp,l.st);
+        }
         mark(l,kMlpUp);
         product(down,hidden,n,out,l.st);
         mark(l,kMlpDown);

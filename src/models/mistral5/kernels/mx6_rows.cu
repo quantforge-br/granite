@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace granite::models::mistral5 {
 namespace {
@@ -98,20 +99,35 @@ __global__ void __launch_bounds__(512) order_kernel(const uint8_t* __restrict__ 
     }
 }
 
+/// Of four lanes that hold four bytes each, lane q's: the bytes q of the four, in their order.
+__device__ __forceinline__ uint32_t transposed(uint32_t w, int q) {
+    const uint32_t a = __shfl_xor_sync(0xffffffffu, w, 4);   // the lanes are four apart
+    w = q & 1 ? (w & 0xff00ff00u) | (a >> 8 & 0x00ff00ffu) : (w & 0x00ff00ffu) | (a & 0x00ff00ffu) << 8;
+    const uint32_t b = __shfl_xor_sync(0xffffffffu, w, 8);
+    return q & 2 ? (w & 0xffff0000u) | b >> 16 : (w & 0x0000ffffu) | b << 16;
+}
+
 // ---- the products -------------------------------------------------------------------------------------------------------
 
 struct Product {
     const uint8_t* w;
     I8Rows x;
+    int blocks, tiles, cols;   // a row's blocks of 128 values, the matrix's tiles of 16 rows, the columns
+};
+struct Rows {
     RowsOut y;
     int64_t ld;
-    int blocks, tiles, cols;   // a row's blocks of 128 values, the matrix's tiles of 16 rows, the columns
+};
+/// The outputs' squared ReLU as int8, for tiles in eights.
+struct Hidden {
+    I8Rows y;
+    SquaredRelu relu2;
 };
 
 /// A few columns, 8 CT at most: the warps take a tile's blocks in turn, the next ones on their way while one computes.
 constexpr int kFewBlocks = 82;
 template <int CT, int W>
-__global__ void __launch_bounds__(32 * W) few_kernel(const Product a) {
+__global__ void __launch_bounds__(32 * W) few_kernel(const Product a, const Rows to) {
     constexpr int T = 32 * W;
     static_assert(T >= 128 * CT, "a thread an output");
     __shared__ float s_part[2][128 * CT][W];
@@ -178,7 +194,7 @@ __global__ void __launch_bounds__(32 * W) few_kernel(const Product a) {
                 for (int j = 0; j < W; ++j)
                     if (b0 + j < nb) out = __fadd_rn(out, s_part[turn][tid][j]);
         }
-        if (tid < 128 * CT && (tid >> 4) < a.cols) put_row(a.y, (tid >> 4) * a.ld + 16 * tile + (tid & 15), out);
+        if (tid < 128 * CT && (tid >> 4) < a.cols) put_row(to.y, (tid >> 4) * to.ld + 16 * tile + (tid & 15), out);
     }
 }
 
@@ -193,9 +209,59 @@ struct ManySmem {
     alignas(16) uint4 x[2][4 * NT][2][8][4];
     alignas(16) uint32_t r[2][kRows128];
     alignas(16) float2 s[2][16 * NT];
+    float largest[2][32 * NT];   // of a column's outputs in half of the rows
 };
-template <int NT>
-__global__ void __launch_bounds__(kManyThreads) many_kernel(const Product a, bool columns_first) {
+/// A warp's outputs, 64 rows (m, then i >> 1, then the lane's g) by 8 NT columns, as `to` holds them, the first column at `col`
+/// and the first row at `row`, a multiple of 128 for the first four warps; the block's other rows of the same columns are the
+/// warp four apart.
+template <int NT, int MT>
+__device__ __forceinline__ void put_hidden(float (&v)[MT][NT][4], const Hidden& to, float (&largest)[2][32 * NT], int col, int row, int cols, int rows) {
+    static_assert(MT == 4);
+    const int lane = threadIdx.x & 31, half = threadIdx.x >> 7, g = lane >> 2, t = lane & 3, at = (threadIdx.x >> 5) % 4 * 8 * NT + 2 * t;
+    float inv[NT][2], scale[NT][2];
+#pragma unroll
+    for (int n = 0; n < NT; ++n)
+#pragma unroll
+        for (int c = 0; c < 2; ++c) {
+            float top = 0.f;
+#pragma unroll
+            for (int m = 0; m < MT; ++m)
+#pragma unroll
+                for (int i = c; i < 4; i += 2) v[m][n][i] = to.relu2(v[m][n][i]), top = fmaxf(top, v[m][n][i]);
+#pragma unroll
+            for (int o = 16; o > 2; o >>= 1) top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, o));
+            scale[n][c] = top;
+            if (g == 0) largest[half][at + 8 * n + c] = top;
+        }
+    __syncthreads();
+#pragma unroll
+    for (int n = 0; n < NT; ++n)
+#pragma unroll
+        for (int c = 0; c < 2; ++c) {
+            const float top = fmaxf(scale[n][c], largest[half ^ 1][at + 8 * n + c]);
+            scale[n][c] = i8_scale(top), inv[n][c] = top > 0.f ? 1.0f / scale[n][c] : 0.f;
+            const int column = col + 8 * n + 2 * t + c;
+            if (g == 0 && half == 0 && column < cols) to.y.s[(size_t) column * (rows / 128) + row / 128] = scale[n][c];
+        }
+    // a word holds the outputs of four lanes, and four words of the tiles lie together
+    const int q = g & 3;
+#pragma unroll
+    for (int n = 0; n < NT; ++n) {
+        uint32_t w[4];
+#pragma unroll
+        for (int m = 0; m < MT; ++m) {
+            uint32_t b = 0;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) b |= (uint32_t) (__float2int_rn(v[m][n][i] * inv[n][i & 1]) & 255) << (8 * i);
+            w[m] = transposed(b, q);
+        }
+        const int column = col + 8 * n + 2 * t + (q & 1);
+        if (column < cols)
+            reinterpret_cast<uint4*>(to.y.q + ((size_t) column * (rows / 128) + row / 128) * 32)[4 * half + (q & 2) + (g >> 2)] = make_uint4(w[0], w[1], w[2], w[3]);
+    }
+}
+template <int NT, class Out>
+__global__ void __launch_bounds__(kManyThreads) many_kernel(const Product a, const Out to, bool columns_first) {
     constexpr int kCols = 32 * NT, TR = kRows128 / 16, MT = TR / 2;
     constexpr int kTurns = kCols * 8 / kManyThreads, kApart = kManyThreads / 8;   // a thread's pieces of the activations, the columns between them
     static_assert(kCols <= kManyThreads && kApart % 8 == 0);
@@ -215,7 +281,7 @@ __global__ void __launch_bounds__(kManyThreads) many_kernel(const Product a, boo
     const size_t apart = (size_t) kApart * nb * 32;
     // its places in shared memory, a buffer's apart
     constexpr int kX = sizeof S.x[0] / 16, kGroup = sizeof S.x[0][0] / 16;
-    uint4* const to = &S.x[0][tid >> 6][(tid >> 2) & 1][(tid >> 3) & 7][tid & 3];
+    uint4* const place = &S.x[0][tid >> 6][(tid >> 2) & 1][(tid >> 3) & 7][tid & 3];
     const uint4* const from = &S.x[0][wc / 8][0][g][t];
     uint4 raw[3];
     const auto fetch = [&](int buf) {
@@ -226,7 +292,7 @@ __global__ void __launch_bounds__(kManyThreads) many_kernel(const Product a, boo
         if (scales) cp4(reinterpret_cast<float*>(S.s[buf]) + tid, sp);
 #pragma unroll
         for (int j = 0; j < kTurns; ++j)
-            if (j < turns) cp16(to + buf * kX + j * (kApart / 8 * kGroup), xp + j * apart);
+            if (j < turns) cp16(place + buf * kX + j * (kApart / 8 * kGroup), xp + j * apart);
         cp_commit();
         wp += kTile, rp += kTile, xp += 32, sp += 1;
     };
@@ -278,29 +344,36 @@ __global__ void __launch_bounds__(kManyThreads) many_kernel(const Product a, boo
                 for (int i = 0; i < 4; ++i) acc[m][n][i] = __fmaf_rn(part_of(c[n][i], i & 1 ? s[n].y : s[n].x), i & 2 ? wb : wa, acc[m][n][i]);
         }
     }
-    if (!active) return;
+    if constexpr (std::is_same_v<Out, Hidden>) put_hidden(acc, to, S.largest, col0 + wc, 16 * tile0, a.cols, 16 * a.tiles);
+    else if (active)
 #pragma unroll
-    for (int m = 0; m < MT; ++m) {
-        if (tile0 + wm + m >= a.tiles) break;
+        for (int m = 0; m < MT; ++m) {
+            if (tile0 + wm + m >= a.tiles) break;
 #pragma unroll
-        for (int n = 0; n < NT; ++n)
+            for (int n = 0; n < NT; ++n)
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                const int c = col0 + wc + 8 * n + 2 * t + (i & 1);
-                if (c < a.cols) put_row(a.y, c * a.ld + 16 * (tile0 + wm + m) + 8 * (i >> 1) + g, acc[m][n][i]);
-            }
-    }
+                for (int i = 0; i < 4; ++i) {
+                    const int c = col0 + wc + 8 * n + 2 * t + (i & 1);
+                    if (c < a.cols) put_row(to.y, c * to.ld + 16 * (tile0 + wm + m) + 8 * (i >> 1) + g, acc[m][n][i]);
+                }
+        }
 }
 // Many columns' launch. Its blocks are 192 columns wide, or 160 where the card runs those in fewer turns for their size; and a
 // matrix that the L2 does not hold is read by all the columns' blocks at once, a few of its tiles at a time.
-template <int NT>
-void launch_many(const Product& a, cudaStream_t st) {
-    constexpr auto kernel = many_kernel<NT>;
+template <int NT, class Out>
+void launch_blocks(const Product& a, const Out& to, cudaStream_t st) {
+    constexpr auto kernel = many_kernel<NT, Out>;
     constexpr int bytes = sizeof(ManySmem<NT>);
     const unsigned rows = (unsigned) (a.tiles + 7) / 8, cols = (unsigned) (a.cols + 32 * NT - 1) / (32 * NT);
     const bool columns_first = (size_t) a.tiles * a.blocks * kTile > ((size_t) 6 << 20);
     cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
-    kernel<<<columns_first ? dim3(cols, rows) : dim3(rows, cols), kManyThreads, bytes, st>>>(a, columns_first);
+    kernel<<<columns_first ? dim3(cols, rows) : dim3(rows, cols), kManyThreads, bytes, st>>>(a, to, columns_first);
+}
+template <class Out>
+void launch_many(const Product& a, const Out& to, cudaStream_t st) {
+    const auto turns = [&](int width) { return ((a.tiles + 7) / 8 * ((a.cols + width - 1) / width) + 81) / 82 * width; };
+    if (turns(160) < turns(192)) launch_blocks<5>(a, to, st);
+    else launch_blocks<6>(a, to, st);
 }
 
 /// A row's groups of 128 values, a warp each: x rounded to int8 under the group's largest magnitude.
@@ -346,22 +419,30 @@ void i8_rows(const float* x, const I8Rows& y, int rows, int width, void* stream)
 
 void mx6_mmvq(const void* w, const I8Rows& x, RowsOut y, int k, int n, int cols, void* stream, int64_t ld) {
     if (k <= 0 || k % 128 || n <= 0 || n % 16 || cols <= 0 || (ld != 0 && ld < n)) throw std::invalid_argument("mx6_mmvq geometry");
-    const Product a{static_cast<const uint8_t*>(w), x, y, ld ? ld : (int64_t) n, k / 128, n / 16, cols};
+    const Product a{static_cast<const uint8_t*>(w), x, k / 128, n / 16, cols};
+    const Rows to{y, ld ? ld : (int64_t) n};
     const auto st = (cudaStream_t) stream;
     const auto few = [&]<int CT>() {
         const unsigned grid = (unsigned) std::min(a.tiles, kFewBlocks);
-        if (a.blocks % 12 == 0) few_kernel<CT, 12><<<grid, 384, 0, st>>>(a);
-        else if (CT > 1 || a.blocks % 8 == 0) few_kernel<CT, 8><<<grid, 256, 0, st>>>(a);
-        else if constexpr (CT == 1) few_kernel<CT, 6><<<grid, 192, 0, st>>>(a);
+        if (a.blocks % 12 == 0) few_kernel<CT, 12><<<grid, 384, 0, st>>>(a, to);
+        else if (CT > 1 || a.blocks % 8 == 0) few_kernel<CT, 8><<<grid, 256, 0, st>>>(a, to);
+        else if constexpr (CT == 1) few_kernel<CT, 6><<<grid, 192, 0, st>>>(a, to);
     };
     if (cols <= 8) few.template operator()<1>();
     else if (cols <= 16) few.template operator()<2>();
-    else {
-        const auto turns = [&](int width) { return ((a.tiles + 7) / 8 * ((cols + width - 1) / width) + 81) / 82 * width; };
-        if (turns(160) < turns(192)) launch_many<5>(a, st);
-        else launch_many<6>(a, st);
-    }
+    else launch_many(a, to, st);
     check("mx6_mmvq");
+}
+
+void mx6_relu2(const void* w, const I8Rows& x, const I8Rows& y, int k, int n, int cols, float cap, float* scratch, void* stream) {
+    if (n % 128) throw std::invalid_argument("mx6_relu2 geometry");
+    if (cols <= 16) {
+        mx6_mmvq(w, x, scratch, k, n, cols, stream);
+        return relu2(scratch, nullptr, nullptr, y, (int64_t) n * cols, cap, stream);
+    }
+    if (k <= 0 || k % 128 || n <= 0) throw std::invalid_argument("mx6_relu2 geometry");
+    launch_many(Product{static_cast<const uint8_t*>(w), x, k / 128, n / 16, cols}, Hidden{y, SquaredRelu(cap)}, (cudaStream_t) stream);
+    check("mx6_relu2");
 }
 
 }  // namespace granite::models::mistral5

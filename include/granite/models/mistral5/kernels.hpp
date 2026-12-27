@@ -124,6 +124,8 @@ void mx6_order(void* w, int k, int64_t n, void* scratch, void* stream);
 /// y[c][r] = W[r] . x[c] against `n` MXFP6 rows of `k` values in mx6_order's order (a range of them starts at a multiple of 16), with
 /// exact sums a block of 128 values. A column's bits do not depend on the other columns nor on how many there are.
 void mx6_mmvq(const void* w, const I8Rows& x, RowsOut y, int k, int n, int cols, void* stream, int64_t ld = 0);
+/// relu2 of mx6_mmvq's product as int8, to the same bits; `n` a multiple of 128, `scratch` [cols][n] for up to 16 columns.
+void mx6_relu2(const void* w, const I8Rows& x, const I8Rows& y, int k, int n, int cols, float cap, float* scratch, void* stream);
 /// Puts `n` BF16 rows (a multiple of 16) of `k` values (of 64) in the order bf16_mmv reads, in place; `scratch` holds as many bytes.
 void bf16_order(uint16_t* w, int k, int64_t n, void* scratch, void* stream);
 /// y[c][r] = W[r] . x[c] against `n` BF16 rows of `k` values, up to 3072, in bf16_order's order (a range of them starts at a multiple
