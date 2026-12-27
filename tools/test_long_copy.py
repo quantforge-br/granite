@@ -19,9 +19,11 @@ from model_file import ModelWriter  # noqa: E402
 
 BYTES = [T.BYTE_TO_UNICODE[b] for b in range(256)]
 TEXT = " ".join(f"word{i}" for i in range(4000))
+TEMPLATE = ("{% for m in messages %}{% if m.role == 'user' %}<user>{{ m.content }}</user>{% else %}"
+            "{{ '<think>' if enable_thinking else '<think></think>' }}{{ m.content }}<end>{% endif %}{% endfor %}")
 
-# An engine that speaks the serve protocol over a byte vocabulary: it finds the header the prompt ends with earlier in the
-# prompt and writes what follows it there. SLIP names the passage it gets wrong at token 10, FAIL the one it fails on.
+# An engine that speaks the serve protocol over a byte vocabulary: it finds the header of the file the prompt asks for and
+# writes what follows it there. SLIP names the passage it gets wrong at token 10, FAIL the one it fails on.
 ENGINE = '''#!{python}
 import sys
 SLIP, FAIL = {slip}, {fail}
@@ -33,9 +35,11 @@ for line in sys.stdin:
     _, n, *keys, ids = line.split()
     assert keys == ["temperature=0", "logprobs=0"], keys
     text = bytes(map(int, ids.split(",")))
-    head = text[text.rindex(b"\\n\\n### file: "):]
-    at = text.index(head) + len(head)
-    reply = bytearray(text[at:at + int(n)] if at < len(text) else b"x")
+    _, asks, rest = text.rpartition(b"Write the file ")
+    head = b"\\n\\n### file: " + rest.split(b" again, ")[0] + b"\\n"
+    at = text.index(head) + len(head) if asks else 0
+    assert text.startswith(b"<user>") and (not asks or text.endswith(b"</user><think></think>```python\\n")), text[-60:]
+    reply = bytearray(text[at:at + int(n)])
     if asked == FAIL:
         print("ERR out of memory", flush=True)
         continue
@@ -67,8 +71,8 @@ class Prompts(unittest.TestCase):
             self.assertEqual(len(q["want"]), 200)
             self.assertEqual(ids[q["depth"]:q["depth"] + 200], q["want"])
             self.assertEqual(text.count(bytes(q["want"])), 1)
-            question = bytes(q["question"])
-            head = question[question.rindex(b"\n\n### file: "):]
+            name = bytes(q["question"]).split(b"Write the file ")[1].split(b" again, ")[0]
+            head = b"\n\n### file: " + name + b"\n"
             self.assertEqual(text.count(head), 1)
             self.assertTrue(text[:q["depth"]].endswith(head))
 
@@ -160,8 +164,10 @@ class Runs(unittest.TestCase):
         w = ModelWriter(str(self.pack))
         pair = BYTES[1], BYTES[2]   # a merge the text never uses: every token stays a byte
         for name, data in T.metadata_files({"tokenizer.ggml.model": "gpt2", "tokenizer.ggml.tokens": [*BYTES, "".join(pair)],
-                                            "tokenizer.ggml.merges": [" ".join(pair)]}).items():
+                                            "tokenizer.ggml.merges": [" ".join(pair)],
+                                            "tokenizer.chat_template": TEMPLATE}).items():
             w.add_bytes(f"tokenizer/{name}", data)
+        w.add_bytes("meta", json.dumps({"gguf_kv": {"general.architecture": "nemotron_h"}}).encode())
         w.close()
         (self.dir / "text.txt").write_text(TEXT)
 

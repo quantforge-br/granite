@@ -71,8 +71,8 @@ Gate rows of two builds: run `granite-bench --quality --logs DIR` with each, the
 
 The gate puts the right token before every row, and its windows are short: it does not see a copy that leaves its source,
 nor what a cache format costs far back. `tools/long_copy.py` lets the model write. Made-up code files stand in a long text,
-and a greedy request asks for each again, word for word. Half of them stand there in two revisions that differ in single
-digits.
+and a greedy request in the model's chat template asks for each again, word for word. Half of them stand there in two
+revisions that differ in single digits.
 
 ```sh
 python3 tools/long_copy.py --model MODEL.granite --text CORPUS.txt --out DIR --context 32768,131072 -- --gpu 0,1 --spec 8
