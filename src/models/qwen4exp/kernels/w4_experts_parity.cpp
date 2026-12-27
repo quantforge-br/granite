@@ -1,6 +1,6 @@
 // src/models/qwen4exp/kernels/w4_experts_parity.cpp - the int4 experts (w4_experts.hpp) against a CPU reference in double
-// over ggml's dequantizer, at both widths: the tiles, a window's h and output, a chunk's, the activation rows and the sum
-// of a row's parts. Then bit for bit: a window's outputs for every entry count, beside other groups, past the window's
+// over ggml's dequantizer, at both widths: the tiles, a window's h and output, a chunk's with its weights folded to int8 as
+// the kernels say they are, the activation rows and the sum of a row's parts. Then bit for bit: a window's outputs for every entry count, beside other groups, past the window's
 // groups and from a replayed graph; a chunk's whatever entries stand beside them. Scales of both signs, a row without
 // values, one of equal values and one past what an fp16 scale holds. Exit 77 without a GPU.
 //   w4_experts_parity            the checks
@@ -9,6 +9,7 @@
 #include "granite/kernels/native_mmvq.hpp"
 #include "granite/models/qwen4exp/kernels/gsq_moe.hpp"
 #include "granite/models/qwen4exp/kernels/gsq_prompt.hpp"
+#include "granite/models/qwen4exp/kernels/i8_gemm.hpp"
 #include "granite/models/qwen4exp/kernels/native_moe.hpp"
 #include "granite/models/qwen4exp/kernels/w4_experts.hpp"
 
@@ -30,6 +31,7 @@ namespace bk = granite::kernels;
 namespace qk = granite::models::qwen4exp::kernels;
 namespace gp = granite::models::qwen4exp::kernels::gsq_prompt;
 namespace w4 = granite::models::qwen4exp::kernels::w4;
+namespace i8 = granite::models::qwen4exp::kernels::i8;
 
 namespace {
 
@@ -325,7 +327,7 @@ void test_window(const Experts& s) {
 struct Prompt {
     w4::Chunk c;
     std::vector<int32_t> bounds{0}, tok, dst;
-    Prompt(const Experts& s, const void* xq, const std::vector<std::vector<int>>& rows) {
+    Prompt(const Experts& s, const uint16_t* tops, const int8_t* xq, const float* xs, const std::vector<std::vector<int>>& rows) {
         for (const std::vector<int>& r : rows) {
             tok.insert(tok.end(), r.begin(), r.end());
             bounds.push_back((int32_t) tok.size());
@@ -341,7 +343,9 @@ struct Prompt {
         c.tok = dev(tok);
         c.dst = dev(dst);
         c.xq = xq;
-        c.h = zeros<uint8_t>(w4::row_bytes(pairs, s.ff));
+        c.xs = xs;
+        c.tops = tops;
+        c.h = zeros<uint16_t>((size_t) pairs * s.ff);
         c.map = zeros<int32_t>(w4::map_entries(pairs, c.n_expert));
         c.parts = zeros<uint16_t>((size_t) pairs * N);
     }
@@ -350,17 +354,89 @@ struct Prompt {
     ~Prompt() { release({(void*) c.bounds, (void*) c.tok, (void*) c.dst, c.h, c.map, c.parts}); }
 };
 
+// An expert's weights as a chunk multiplies them: int8 under one scale a row, gate rows, up rows, down rows.
+struct Folded {
+    std::vector<std::vector<int8_t>> w;
+    std::vector<double> scale;
+    std::vector<uint16_t> tops;   // each row's largest group scale, without sign
+    Folded(const Experts& s, int e) {
+        const auto matrix = [&](size_t at, int rows, int cols) {
+            for (int r = 0; r < rows; ++r) {
+                const uint8_t* row = &s.raw[(size_t) e * s.L.bytes + at + (size_t) r * (cols / 32) * kBlock];
+                uint16_t top = 0;
+                for (int j = 0; j < cols / 32; ++j) {
+                    uint16_t d;
+                    std::memcpy(&d, row + j * kBlock, 2);
+                    top = std::max<uint16_t>(top, d & 0x7fff);
+                }
+                const float in = top ? 254.0f / ggml_fp16_to_fp32(top) : 0.0f;
+                std::vector<int8_t> f((size_t) cols);
+                for (int j = 0; j < cols; ++j) {
+                    const uint8_t* block = row + j / 32 * kBlock;
+                    const int k = j % 32, q = (k < 16 ? block[2 + k] & 15 : block[2 + k - 16] >> 4) - 8;
+                    f[(size_t) j] = (int8_t) std::floor(q * std::nearbyint((double) half_at(block) * in) / 16 + 0.5);
+                }
+                w.push_back(std::move(f));
+                scale.push_back((double) ggml_fp16_to_fp32(top) * 16 / 254);
+                tops.push_back(top);
+            }
+        };
+        matrix(0, s.ff, N);
+        matrix(s.L.up_off, s.ff, N);
+        matrix(s.L.down_off, N, s.ff);
+    }
+    double dot(int row, const int8_t* x, double sx) const {
+        const std::vector<int8_t>& f = w[(size_t) row];
+        int64_t sum = 0;
+        for (size_t j = 0; j < f.size(); ++j) sum += (int64_t) f[j] * x[j];
+        return (double) sum * scale[(size_t) row] * sx;
+    }
+};
+
+// Entry `at` of h and its output against expert f's on row x of codes under scale sx, in units of what rounding may lose.
+void compare_chunk(const Folded& f, int ff, const int8_t* x, double sx, const uint16_t* h, const uint16_t* out, Error& err) {
+    std::vector<double> v((size_t) ff);
+    double top = 0;
+    for (int r = 0; r < ff; ++r) {
+        const double g = f.dot(r, x, sx), u = f.dot(ff + r, x, sx), want = g / (1.0 + std::exp(-g)) * u;
+        const double got = v[(size_t) r] = ggml_fp16_to_fp32(h[r]);
+        top = std::max(top, std::abs(got));
+        err.h = std::max(err.h, std::abs(got - want) / ((0x1p-11 + 2e-6 * (1 + std::abs(g))) * std::abs(want) + kHalfStep));
+    }
+    std::vector<int8_t> q((size_t) ff);
+    for (int r = 0; r < ff && top > 0; ++r) q[(size_t) r] = (int8_t) std::nearbyint(v[(size_t) r] * (double) (127.0f / (float) top));   // rounded once
+    for (int r = 0; r < N; ++r) {
+        const double want = f.dot(2 * ff + r, q.data(), top / 127);
+        err.out = std::max(err.out, std::abs(ggml_fp16_to_fp32(out[r]) - want) / ((0x1p-11 + 2e-6) * std::abs(want) + kHalfStep));
+    }
+}
+
 void test_chunk(const Experts& s) {
     const std::string name = "chunk " + std::to_string(s.ff);
     constexpr int R = 150;
     std::vector<float> x = random_rows(R);
     uint16_t* half = dev(to_half(x));
-    float* dx = dev(x);
-    uint8_t *xq = zeros<uint8_t>(w4::row_bytes(R, N)), *q8 = zeros<uint8_t>((size_t) R * (N / 32) * kQ8);
-    w4::quantize(half, xq, R, work);
-    bk::native_quantize_q8_1(dx, q8, N, R, work);
-    const Rows xr{host(xq, w4::row_bytes(R, N)), N};
-    verdict("activation rows, a window's codes and scales", xr.b == rows_of(host(q8, (size_t) R * (N / 32) * kQ8), R).b);
+    int8_t *xq = zeros<int8_t>((size_t) R * N), *plane = zeros<int8_t>(i8::plane_bytes(R, N)), *ref = zeros<int8_t>(i8::plane_bytes(R, N));
+    float* xs = i8::plane_scales(plane, R, N);
+    w4::quantize(half, xq, plane, xs, R, work);
+    i8::quantize(half, i8::In::F16, R, N, N, ref, work);
+    const std::vector<int8_t> codes = host(plane, i8::plane_bytes(R, N)), turned = host(xq, (size_t) R * N);
+    const std::vector<float> scales = host(xs, R);
+    bool order = true;   // of a step's 32 columns: 8 t + j at 4 t + j, 8 t + 4 + j at 16 + 4 t + j
+    for (size_t i = 0; i < turned.size(); ++i) order = order && turned[i / 32 * 32 + i % 32 / 8 * 4 + i % 8 / 4 * 16 + i % 4] == codes[i];
+    verdict("activation rows, i8_gemm's codes and scales", codes == host(ref, i8::plane_bytes(R, N)));
+    verdict("activation rows, the products' order", order);
+
+    uint16_t* tops = zeros<uint16_t>(w4::tops_count(s.L, s.n));
+    w4::row_tops(s.L, s.tiles, s.n, tops, work);
+    const std::vector<uint16_t> all = host(tops, w4::tops_count(s.L, s.n));
+    std::vector<Folded> folded;
+    bool same_tops = true;
+    for (int e = 0; e < s.n; ++e) {
+        folded.emplace_back(s, e);
+        same_tops = same_tops && std::equal(folded.back().tops.begin(), folded.back().tops.end(), all.begin() + (std::ptrdiff_t) (all.size() / s.n * e));
+    }
+    verdict("rows' largest scales " + std::to_string(s.ff), same_tops);
 
     // experts without entries, with one, a block of them, one more, and tails of a tile, two and three
     std::vector<std::vector<int>> rows(s.n);
@@ -372,10 +448,10 @@ void test_chunk(const Experts& s) {
         rows[e].assign(r.begin(), r.begin() + counts[e % 8]);
     }
     rows[2][0] = kHugeRow;
-    const Prompt p(s, xq, rows);
+    const Prompt p(s, tops, xq, xs, rows);
     w4::chunk(s.L, p.c, work);
     const std::vector<uint16_t> parts = host(p.c.parts, (size_t) p.c.pairs * N);
-    const Rows h{host(static_cast<uint8_t*>(p.c.h), w4::row_bytes(p.c.pairs, s.ff)), s.ff};
+    const std::vector<uint16_t> h = host(p.c.h, (size_t) p.c.pairs * s.ff);
     Error err;
     bool finite = true;
     for (int e = 0; e < s.n; ++e)
@@ -384,7 +460,7 @@ void test_chunk(const Experts& s) {
             for (int r = 0; r < N; ++r) finite = finite && std::isfinite(ggml_fp16_to_fp32(y[r]));
             const int k = i - p.bounds[e];
             if (p.tok[i] != kHugeRow && (k % 8 == 0 || p.bounds[e + 1] - i < 8 || (k > 60 && k < 70)))
-                compare(s, e, xr, p.tok[i], h, i, [&](int r) { return (double) ggml_fp16_to_fp32(y[r]); }, 0x1p-11, err);
+                compare_chunk(folded[(size_t) e], s.ff, &codes[(size_t) p.tok[i] * N], scales[(size_t) p.tok[i]], &h[(size_t) i * s.ff], y, err);
         }
     verdict(name, err.ok() && finite, err.text());
 
@@ -394,7 +470,7 @@ void test_chunk(const Experts& s) {
         std::reverse(r.begin(), r.end());
         if (r.size() > 5) r.resize(r.size() - 5);
     }
-    const Prompt q(s, xq, less);
+    const Prompt q(s, tops, xq, xs, less);
     w4::chunk(s.L, q.c, work);
     const std::vector<uint16_t> other = host(q.c.parts, (size_t) q.c.pairs * N);
     bool same = true;
@@ -402,7 +478,7 @@ void test_chunk(const Experts& s) {
         for (size_t i = 0; i < less[e].size(); ++i)
             same = same && !std::memcmp(&other[(size_t) q.dst[q.bounds[e] + i] * N], &parts[(size_t) p.dst[p.bounds[e] + rows[e].size() - 1 - i] * N], N * 2);
     verdict(name + ", any entries beside", same);
-    release({half, dx, xq, q8});
+    release({half, xq, plane, ref, tops});
 }
 
 void test_combine() {
@@ -520,10 +596,14 @@ void bench(int ff) {
         gp::sort(di, rows, K, NE, scratch, bounds, tok, dst, exp, work);
         gp::iota(ident, pairs, work);
         w4::Chunk c;
-        c.experts = blobs[kInt4], c.n_expert = NE, c.pairs = pairs, c.bounds = bounds, c.tok = tok, c.dst = dst, c.xq = xt, c.h = h, c.map = map;
+        int8_t *codes = zeros<int8_t>((size_t) rows * N), *plane = zeros<int8_t>(i8::plane_bytes(rows, N));
+        uint16_t* tops = zeros<uint16_t>(w4::tops_count(L, NE));
+        w4::row_tops(L, blobs[kInt4], NE, tops, work);
+        c.experts = blobs[kInt4], c.n_expert = NE, c.pairs = pairs, c.bounds = bounds, c.tok = tok, c.dst = dst, c.xq = codes, c.map = map;
+        c.xs = i8::plane_scales(plane, rows, N), c.tops = tops, c.h = reinterpret_cast<uint16_t*>(h);
         c.parts = reinterpret_cast<uint16_t*>(parts);
         const double int4 = time_us([&](int) {
-            w4::quantize(dx, xt, rows, work);
+            w4::quantize(dx, codes, plane, i8::plane_scales(plane, rows, N), rows, work);
             w4::chunk(L, c, work);
             w4::combine(c.parts, weights, shared, gate, sum, rows, work);
         }, 8);
@@ -544,7 +624,7 @@ void bench(int ff) {
             qk::native_moe_combine_multi(parts, weights, shared, sum, N, K, rows, work, more);
         }, 8);
         std::printf("chunk of %-13d%10.0f%10.0f\n", rows, int4, iq3);
-        release({dx, weights, shared, gate, sum, di, bounds, tok, dst, exp, ident, map, scratch, xt, xq, parts, h});
+        release({dx, weights, shared, gate, sum, di, bounds, tok, dst, exp, ident, map, scratch, xt, xq, parts, h, codes, plane, tops});
     }
     release({blobs[0], blobs[1]});
 }

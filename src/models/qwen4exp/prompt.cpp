@@ -98,8 +98,8 @@ struct Bufs {
     float *sgu = nullptr, *hsh = nullptr, *shared = nullptr;
     int32_t *ids = nullptr, *bounds = nullptr, *tok = nullptr, *dst = nullptr, *exp = nullptr, *ident = nullptr, *map = nullptr;
     void *sort = nullptr, *xq = nullptr, *xt = nullptr;
-    void* rows4 = nullptr;       // int4 experts: h as activation rows, and the parts in fp16
-    uint16_t* parts4 = nullptr;
+    int8_t* xq4 = nullptr;       // int4 experts: the activations' codes, h and the parts in fp16
+    uint16_t *h4 = nullptr, *parts4 = nullptr;
 };
 
 /// The sizes the buffers follow from.
@@ -192,8 +192,8 @@ void lay(Bufs& b, uint8_t* base, const Shape& sh, uint64_t& total) {
         b.sort = w.take<uint8_t>(gp::sort_scratch((int) pairs, (int) E));
         if (sh.int4) {
             b.map = w.take<int32_t>(qk::w4::map_entries((int64_t) pairs, (int) E));
-            b.xt = w.take<uint8_t>(qk::w4::row_bytes((int64_t) R, (int64_t) N));
-            b.rows4 = w.take<uint8_t>(qk::w4::row_bytes((int64_t) pairs, (int64_t) F));
+            b.xq4 = w.take<int8_t>(R * N);
+            b.h4 = w.take<uint16_t>(pairs * F);
             b.parts4 = w.take<uint16_t>(pairs * N);
         } else {
             b.map = w.take<int32_t>(gp::map_entries((int64_t) pairs, (int) E));
@@ -211,18 +211,23 @@ void lay(Bufs& b, uint8_t* base, const Shape& sh, uint64_t& total) {
     total = at + work;
 }
 
-/// A layer's BF16 matrices as f16_gemm reads them.
-struct LayerF16 {
+/// Bytes of a layer's experts' row scales, whole 16-byte words.
+uint64_t tops_bytes(const Geometry& g) { return (qk::w4::tops_count(qk::w4::layout(g.n_ff), g.n_expert) * 2 + 15) & ~uint64_t(15); }
+
+/// What the prompt's products read of a layer beside the pack's planes: its BF16 matrices as f16_gemm takes them, and the
+/// int4 experts' row scales.
+struct LayerExtra {
     qk::F16Matrix mixer;    ///< the GDN's alpha and beta rows, or the indexer's query and key rows
     qk::F16Matrix router;   ///< the router's rows, then the shared expert's gate
+    const uint16_t* tops = nullptr;
 };
 /// Bytes those of every layer and the n-gram embedding's take.
-uint64_t f16_bytes(const Geometry& g) {
+uint64_t extra_bytes(const Geometry& g, bool int4) {
     const int64_t N = g.n_embd;
     uint64_t bytes = qk::f16_matrix_bytes((int64_t) g.hc * N + N, N);
     for (int l = 0; l < g.n_layers; ++l)
         bytes += qk::f16_matrix_bytes(g.is_qsa(l) ? (int64_t) (g.idx_heads + 1) * g.idx_dim : (int64_t) g.ssm_v_heads * 2, N) +
-                 qk::f16_matrix_bytes((int64_t) g.n_expert + 1, N);
+                 qk::f16_matrix_bytes((int64_t) g.n_expert + 1, N) + (int4 ? tops_bytes(g) : 0);
     return bytes;
 }
 
@@ -307,9 +312,9 @@ public:
                 return false;
             }
             lay(k.b, (uint8_t*) (((uintptr_t) k.arena + 255) & ~(uintptr_t) 255), k.shape, bytes);
-            if (cudaMalloc(&k.weights, f16_bytes(g)) != cudaSuccess) {
+            if (cudaMalloc(&k.weights, extra_bytes(g, int4)) != cudaSuccess) {
                 cudaGetLastError();
-                err = "out of device memory for the prompt path's matrices (" + std::to_string(f16_bytes(g) >> 20) + " MiB)" + at;
+                err = "out of device memory for the prompt path's matrices (" + std::to_string(extra_bytes(g, int4) >> 20) + " MiB)" + at;
                 return false;
             }
             if (cudaStreamCreateWithFlags(&k.copy, cudaStreamNonBlocking) != cudaSuccess ||
@@ -349,14 +354,20 @@ public:
                 at += qk::f16_matrix_bytes(n0 + n1, N);
                 return m;
             };
-            k.f16.clear();
+            k.extra.clear();
             for (int l = 0; l < g.n_layers; ++l) {
                 const LayerWeights& w = m_.layer(l, c);
-                LayerF16 f;
+                LayerExtra f;
                 f.mixer = g.is_qsa(l) ? matrix(w.idx_q, (int64_t) g.idx_heads * g.idx_dim, w.idx_k, g.idx_dim)
                                       : matrix(w.alpha, g.ssm_v_heads, w.beta, g.ssm_v_heads);
                 f.router = matrix(w.router, g.n_expert, w.sh_gate_inp, 1);
-                k.f16.push_back(f);
+                if (m_.pack().int4) {
+                    auto* tops = reinterpret_cast<uint16_t*>(at);
+                    qk::w4::row_tops(w.layout, w.experts, g.n_expert, tops, nullptr);
+                    f.tops = tops;
+                    at += tops_bytes(g);
+                }
+                k.extra.push_back(f);
             }
             k.ple = matrix(m_.ple(c).key_bf16, g.hc * N, m_.ple(c).value_bf16, N);
             if (cudaDeviceSynchronize() != cudaSuccess) {
@@ -443,8 +454,8 @@ private:
     struct Card {
         int device = 0;
         void* arena = nullptr;
-        void* weights = nullptr;           // the BF16 matrices as f16_gemm reads them
-        std::vector<LayerF16> f16;         // [layers]
+        void* weights = nullptr;           // what `extra` and `ple` point into
+        std::vector<LayerExtra> extra;     // [layers]
         qk::F16Matrix ple;                 // the n-gram embedding's key rows, then its value rows
         Shape shape;
         Bufs b;
@@ -689,7 +700,7 @@ private:
         i8::quantize(mixed, i8::In::F16, T, N, N, b.plane, s);
         const i8::Segment proj[2] = {{w.qkv.codes, C, b.qkv, C, w.qkv.scales}, {w.z.codes, V, b.z, V, w.z.scales}};
         i8::gemm_segmented(proj, 2, N, b.plane, T, i8::Epilogue::StoreBF16, s);
-        qk::f16_gemm(mixed, nullptr, card_[c].f16[(size_t) l].mixer, N, {b.ab, 2 * HV, 2 * HV}, {}, T, s);
+        qk::f16_gemm(mixed, nullptr, card_[c].extra[(size_t) l].mixer, N, {b.ab, 2 * HV, 2 * HV}, {}, T, s);
         qk::gdn_gates(b.ab, w.dt_bias, w.ssm_a, b.gate, b.beta, T, HV, s);
         qk::GdnPromptArgs a;
         a.state = st(c).gdn + (size_t) of_[(size_t) l] * d_.gdn_floats;
@@ -729,7 +740,7 @@ private:
                                      {w.k.codes, KVW, b.kcur, KVW, w.k.scales},
                                      {w.v.codes, KVW, b.vcur, KVW, w.v.scales}};
         i8::gemm_segmented(proj, 3, N, b.plane, T, i8::Epilogue::Store, s);
-        qk::f16_gemm(mixed, nullptr, card_[c].f16[(size_t) l].mixer, N, {b.qidx, IQ, IQ}, {b.raw, ID, ID}, T, s);
+        qk::f16_gemm(mixed, nullptr, card_[c].extra[(size_t) l].mixer, N, {b.qidx, IQ, IQ}, {b.raw, ID, ID}, T, s);
         // the slice's keys and values into their cells, its indexer keys appended: every query below reads them
         qk::QsaDecKvPost kp;
         const int32_t* grid = t_->image || t_->offset ? b.stage + S.grid + 3 * r.off : nullptr;
@@ -806,11 +817,12 @@ private:
         const int N = g.n_embd, F = g.n_ff, E = g.n_expert, K = g.n_used, T = r.n, pairs = T * K;
         const uint16_t* mixed = b.mixed + (size_t) r.off * N;
         core::OnDevice on(k.device);
-        qk::f16_gemm(mixed, nullptr, k.f16[(size_t) l].router, N, {b.rlog, E, E}, {b.shg, 1, 1}, T, s);
+        qk::f16_gemm(mixed, nullptr, k.extra[(size_t) l].router, N, {b.rlog, E, E}, {b.shg, 1, 1}, T, s);
         qk::native_router_multi(b.rlog, b.ids, b.w, T, E, K, s, true);
         gp::sort(b.ids, T, K, E, b.sort, b.bounds, b.tok, b.dst, b.exp, s);
         if (m_.pack().int4) {
-            qk::w4::quantize(mixed, b.xt, T, s);
+            // the codes the shared expert's product reads, and the same in the routed ones' order
+            qk::w4::quantize(mixed, b.xq4, static_cast<int8_t*>(b.plane), i8::plane_scales(b.plane, T, N), T, s);
             qk::w4::Chunk e;
             e.experts = w.experts;
             e.n_expert = E;
@@ -818,16 +830,18 @@ private:
             e.bounds = b.bounds;
             e.tok = b.tok;
             e.dst = b.dst;
-            e.xq = b.xt;
-            e.h = b.rows4;
+            e.xq = b.xq4;
+            e.xs = i8::plane_scales(b.plane, T, N);
+            e.tops = k.extra[(size_t) l].tops;
+            e.h = b.h4;
             e.map = b.map;
             e.parts = b.parts4;
             qk::w4::chunk(w.layout, e, s);
         } else {
             routed_iq(b, w, mixed, T, s);
+            i8::quantize(mixed, i8::In::F16, T, N, N, b.plane, s);
         }
         // the shared expert on the int8 tensor cores; its gate is applied in the combine
-        i8::quantize(mixed, i8::In::F16, T, N, N, b.plane, s);
         const i8::Segment gu[2] = {{w.sh_gate.codes, F, b.sgu, 2 * F, w.sh_gate.scales}, {w.sh_up.codes, F, b.sgu + F, 2 * F, w.sh_up.scales}};
         i8::gemm_segmented(gu, 2, N, b.plane, T, i8::Epilogue::Store, s);
         gp::swiglu(b.sgu, b.hsh, T, F, s);
@@ -921,7 +935,7 @@ uint64_t prompt_bytes(const QwenModel& m, int card, int64_t context) {
     Bufs b;
     uint64_t bytes = 0;
     lay(b, nullptr, shape_of(m, card, context), bytes);
-    return bytes + 256 + f16_bytes(m.card_geo());
+    return bytes + 256 + extra_bytes(m.card_geo(), m.pack().int4);
 }
 
 }  // namespace granite::models::qwen4exp

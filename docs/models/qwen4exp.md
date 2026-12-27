@@ -80,8 +80,8 @@ GPTQ's own packing and AutoRound's `auto_round:auto_gptq`, without act-order. A 
 At load each card arranges its rows in place in tiles of 16 rows by 64 inputs, 576 bytes, scales beside codes. The
 kernels (`src/models/qwen4exp/kernels/w4_experts*.cu`) take int8 products of those tiles on the tensor cores. A decode
 window makes two launches: gate and up with the activation between them, then down. A prompt chunk sorts its (row,
-expert) pairs by expert, runs the same two products over blocks of them and adds each row's parts in one order, so a
-row's bits do not depend on its neighbours. Quality and speed against the GSQ-RCO pack:
+expert) pairs by expert and runs the two products over blocks of them, the weights' group scales folded into int8 codes
+under one scale a row, then adds each row's parts in one order, so a row's bits do not depend on its neighbours. Quality and speed against the GSQ-RCO pack:
 [precision](../precision/qwen4exp.md#int4-experts-in-groups-of-32) and [speed](#speed).
 
 ### Residual edits
@@ -178,8 +178,8 @@ hyper-connection reads keep the decode arithmetic (the encode bit for bit, the l
 from the exact E4M3 values); the dense int8-row matrices run on the int8 tensor cores against int8 activations a row,
 the BF16 matrices (router, indexer, the Gated DeltaNet's gates, n-gram value and key) as FP16 rows made at load; the Gated DeltaNet
 takes its 16-row chunks on the tensor cores; the routed experts run on the model's int8 tensor-core products
-(`gsq_prompt`, `w4_experts_prompt`) over the chunk's (row, expert) pairs sorted by expert, each row rounded once to q8_1 blocks that its
-pairs copy, on a grid of only the tiles that hold pairs; the indexer's block scores run on the BF16 tensor cores
+(`gsq_prompt`, `w4_experts_prompt`) over the chunk's (row, expert) pairs sorted by expert, each row rounded once (to q8_1
+blocks for the IQ experts, to int8 under one scale for the int4 ones) and copied by its pairs, on a grid of only the tiles that hold pairs; the indexer's block scores run on the BF16 tensor cores
 (queries and keys rounded to BF16, so a near-tie can select differently); the top-k and the indexer append are the
 decode kernels over the chunk's queries; the attention takes eight adjacent rows a block over the union of their
 selected 4-cell blocks, each block's keys and values staged once for the eight and each row multiplying its own cells, its

@@ -1,12 +1,14 @@
 // src/models/qwen4exp/kernels/w4_experts_prompt.cu - a prompt chunk's int4 experts (w4_experts.hpp).
 //
 // A block takes up to 128 entries of one expert against 256 of its rows, a tile a warp: 128 gate rows and the same rows
-// of up, or 256 down rows. Entries go to the tensor cores in tiles of 8, whose products are independent of each other,
-// so a warp starts four of them before it scales the first one's sums. The activations come 256 columns at a time as
-// asynchronous copies, the next ones on their way while these are multiplied. SwiGLU, h's codes and the sums' fp16 leave
-// through shared memory in runs of 16 bytes.
+// of up, or 256 down rows. A warp folds each group's scale into its codes, int8 weights with one scale a row, and an
+// activation row has one scale too, so a sum stays an integer over all its columns and is scaled once. Entries go to the
+// tensor cores in tiles of 8, whose products are independent of each other. The activations come 256 columns at a time as
+// asynchronous copies, the next ones on their way while these are multiplied. h and the sums leave as fp16 through shared
+// memory in runs of 16 bytes.
 #include "w4_experts.cuh"
 #include "granite/kernels/half_bits.cuh"
+#include "granite/models/qwen4exp/kernels/i8_rows.cuh"
 
 #include <type_traits>
 
@@ -17,7 +19,6 @@ constexpr int kNT = 16, kEntries = kNT * kEntryTile;
 constexpr int kSide = 8;                           // gate tiles a block takes, and up tiles
 constexpr int kWarps = 2 * kSide, kThreads = 32 * kWarps;
 constexpr int kSideRows = kSide * kTileRows, kRows = kWarps * kTileRows;
-constexpr int kRecSteps = 256 / 32, kRecUnits = 256 / kUnitCols;
 
 // One block: the blocks of kEntries entries that each expert's take, experts in order, as expert << 16 | number; -1 after.
 __global__ void __launch_bounds__(256) items_kernel(const int32_t* __restrict__ bounds, int n_expert, int capacity, int32_t* __restrict__ map) {
@@ -51,140 +52,138 @@ __device__ __forceinline__ Item item_of(const Chunk& c, int y) {
     return {e, first, n, (n + kEntryTile - 1) / kEntryTile};
 }
 
-// A Rec of every entry as the products take it: step, entry tile, lane.
-struct Stage {
-    uint2 x[kRecSteps][kNT][32];
-    uint32_t d[kRecSteps][kNT][4];
-    uint16_t came[kEntries][8];   // the scales as the Recs hold them
-};
-static_assert(sizeof(Stage) == 36864);
-
-// A thread brings four of the sixteen words of one entry's codes, and one thread of four its scales.
-struct Feed {
-    int entry, part;
-    const Rec* row;   // the entry's, null for a place without one
-    __device__ __forceinline__ explicit Feed(const Rec* r) : entry(threadIdx.x % kEntries), part(threadIdx.x / kEntries), row(r) {}
-    __device__ __forceinline__ uint4* word(Stage& s, int q) const {
-        return reinterpret_cast<uint4*>(&s.x[q >> 1][entry >> 3][4 * (entry & 7) + 2 * (q & 1)]);
-    }
-    __device__ __forceinline__ void clear(Stage& s) const {   // what no copy will fill
-        if (row) return;
-        for (int q = part; q < 16; q += 4) *word(s, q) = make_uint4(0, 0, 0, 0);
-        if (part == 0) *reinterpret_cast<uint4*>(s.came[entry]) = make_uint4(0, 0, 0, 0);
-    }
-    __device__ __forceinline__ static void copy(void* to, const void* from) {
-        asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"((uint32_t) __cvta_generic_to_shared(to)), "l"(from) : "memory");
-    }
-    __device__ __forceinline__ void bring(Stage& s, int rec) const {
-        if (row) {
+// The activations of a block, kPlane bytes 128 columns of every entry: an entry's 16-byte words turned by its number, so
+// that the eight rows of a matrix ldmatrix reads lie in different banks.
+constexpr int kPlane = kEntries * 128;
+__device__ __forceinline__ int word_at(int entry, int word) { return (word >> 3) * kPlane + entry * 128 + (((word & 7) ^ (entry & 7)) << 4); }
+__device__ __forceinline__ unsigned shared_at(const void* p) { return (unsigned) __cvta_generic_to_shared(p); }
+// Where a lane reads the first 16 entries of a plane's four steps.
+struct Place {
+    unsigned at[4];
+    __device__ __forceinline__ explicit Place(const uint8_t* plane) {
+        const int lane = threadIdx.x & 31, entry = (lane & 7) + ((lane >> 4) << 3), half = (lane >> 3) & 1;
 #pragma unroll
-            for (int q = 0; q < 16; q += 4) copy(word(s, part + q), row[rec].q + 16 * (part + q));
-            if (part == 0) copy(s.came[entry], row[rec].d);
-        }
-        asm volatile("cp.async.commit_group;" ::: "memory");
-    }
-    // Every copy asked for has landed, and every warp is done with what it read before.
-    __device__ __forceinline__ static void land() {
-        asm volatile("cp.async.wait_group 0;" ::: "memory");
-        __syncthreads();
-    }
-    // The scales of entries 2 t and 2 t + 1 side by side; a word a thread. The caller synchronizes.
-    __device__ __forceinline__ static void arrange(Stage& s) {
-        static_assert(kRecSteps * kNT * 4 == kThreads);
-        const int k = threadIdx.x / (kNT * 4), i = threadIdx.x / 4 % kNT, t = threadIdx.x % 4, e = 8 * i + 2 * t;
-        s.d[k][i][t] = s.came[e][k] | (uint32_t) s.came[e + 1][k] << 16;
+        for (int k = 0; k < 4; ++k) at[k] = shared_at(plane) + word_at(entry, 2 * k + half);
     }
 };
+__device__ __forceinline__ void load_matrix(uint32_t (&r)[4], unsigned at) {
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];" : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(at));
+}
+/// c += a b, c as in `product`.
+__device__ __forceinline__ void add_product(int (&c)[4], const uint32_t (&a)[4], uint32_t b0, uint32_t b1) {
+    asm("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+        : "+r"(c[0]), "+r"(c[1]), "+r"(c[2]), "+r"(c[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
 
-using Sums = float[kNT][4];
+// A row's weights as int8 under one scale. A group's codes q and scale d become floor(q m / 16 + 1/2), m = rint(d 254 / top)
+// and top the row's largest |d|: a weight is that times 16 top / 254. The scales' divisions are the correctly rounded ones,
+// whatever the file's flags: a product half way between two codes goes where i8_gemm's goes.
+struct Row {
+    float in, out;
+    __device__ __forceinline__ explicit Row(uint16_t top) {
+        const float d = __half2float(__ushort_as_half(top));
+        in = top ? __fdiv_rn(254.0f, d) : 0.0f;
+        out = d * (16.0f / 254.0f);
+    }
+};
+// The eight codes of a word: the high nibbles, then the low ones. Each lands in the high byte of 16 bits that never go
+// below zero, 128 up, so no borrow reaches the neighbour.
+__device__ __forceinline__ void fold(uint32_t codes, float d, float in, uint32_t& high, uint32_t& low) {
+    const uint32_t m = __float_as_uint(__fmaf_rn(d, in, kBias)) - (uint32_t) kBiasBits, m16 = m << 4;
+    const uint32_t up = 0x80808080u - m16 * 0x00080008u, q = codes ^ 0x88888888u, odd = q >> 8;
+    high = __byte_perm((q & 0x00f000f0u) * m + up, (odd & 0x00f000f0u) * m + up, 0x7351) ^ 0x80808080u;
+    low = __byte_perm((q & 0x000f000fu) * m16 + up, (odd & 0x000f000fu) * m16 + up, 0x7351) ^ 0x80808080u;
+}
+template <int S>
+__device__ __forceinline__ void folded(const Unit& u, const Row& r, const Row& r8, uint32_t (&a)[4]) {   // rows g and g + 8
+    const float2 d = halves(S ? u.d.y : u.d.x);
+    fold(S ? u.q.z : u.q.x, d.x, r.in, a[0], a[2]);
+    fold(S ? u.q.w : u.q.y, d.y, r8.in, a[1], a[3]);
+}
 
+using Sums = int[kNT][4];
+// Entry tiles I .. I + G - 1 of a step; I is even, a matrix has two tiles.
 template <int I, int G>
-__device__ __forceinline__ void add_tiles(const uint32_t (&a)[4], float2 dw, const Stage& s, int k, int lane, Sums& f) {
-    uint2 x[G];
-    uint32_t d[G];
-    int c[G][4];
+__device__ __forceinline__ void add_tiles(const uint32_t (&a)[4], unsigned at, Sums& s) {
+    constexpr int kPairs = (G + 1) / 2;
+    uint32_t x[kPairs][4];
 #pragma unroll
-    for (int j = 0; j < G; ++j) x[j] = s.x[k][I + j][lane], d[j] = s.d[k][I + j][lane & 3];
+    for (int j = 0; j < kPairs; ++j) load_matrix(x[j], at + (I / 2 + j) * 2 * kEntryTile * 128);
 #pragma unroll
-    for (int j = 0; j < G; ++j) product(c[j], a, x[j]);
-#pragma unroll
-    for (int j = 0; j < G; ++j) add(f[I + j], c[j], d[j], dw);
+    for (int j = 0; j < G; ++j) add_product(s[I + j], a, x[j >> 1][2 * (j & 1)], x[j >> 1][2 * (j & 1) + 1]);
 }
 // Entry tiles I .. tiles - 1: by four while there are four, then what is left.
-template <int I>
-__device__ __forceinline__ void add_from(const uint32_t (&a)[4], float2 dw, const Stage& s, int k, int lane, int tiles, Sums& f) {
+template <int I = 0>
+__device__ __forceinline__ void add_from(const uint32_t (&a)[4], unsigned at, int tiles, Sums& s) {
     const int left = tiles - I;
     if (left >= 4) {
-        add_tiles<I, 4>(a, dw, s, k, lane, f);
-        if constexpr (I + 4 < kNT) add_from<I + 4>(a, dw, s, k, lane, tiles, f);
+        add_tiles<I, 4>(a, at, s);
+        if constexpr (I + 4 < kNT) add_from<I + 4>(a, at, tiles, s);
         return;
     }
-    if (left >= 2) add_tiles<I, 2>(a, dw, s, k, lane, f);
-    if (left == 3) add_tiles<I + 2, 1>(a, dw, s, k, lane, f);
-    if (left == 1) add_tiles<I, 1>(a, dw, s, k, lane, f);
+    if (left >= 2) add_tiles<I, 2>(a, at, s);
+    if (left == 3) add_tiles<I + 2, 1>(a, at, s);
+    if (left == 1) add_tiles<I, 1>(a, at, s);
 }
-
-// A unit's two steps, steps k and k + 1 of the stage.
-__device__ __forceinline__ void add_unit(const Unit& u, const Stage& s, int k, int lane, int tiles, Sums& f) {
+// Unit i of 64 columns from the column its plane starts at.
+__device__ __forceinline__ void add_unit(const Unit& u, const Row& r, const Row& r8, const Place& p, int i, unsigned planes, int tiles, Sums& s) {
     uint32_t a[4];
-    float2 dw = u.step<0>(a);
-    add_from<0>(a, dw, s, k, lane, tiles, f);
-    dw = u.step<1>(a);
-    add_from<0>(a, dw, s, k + 1, lane, tiles, f);
+    const unsigned plane = planes + (i >> 1) * kPlane;
+    folded<0>(u, r, r8, a);
+    add_from(a, p.at[2 * (i & 1)] + plane, tiles, s);
+    folded<1>(u, r, r8, a);
+    add_from(a, p.at[2 * (i & 1) + 1] + plane, tiles, s);
 }
 
-// What the gate and up warps leave of a block: the sums they trade, then h's codes and scales in the same place.
-struct Trade {
-    float v[kWarps][kNT / 2 * 4][32];
-};
-struct Codes {
-    int8_t q[kEntries][kSideRows];
-    uint16_t d[kEntries][kSideRows / 32];
-};
-struct GuMemory {
-    union {
-        Stage stage[2];
-        struct {
-            union {
-                Trade trade;
-                Codes codes;
-            };
-            float peak[kWarps][kNT / 2][8];   // the largest |h| of an entry in the warp's 16 rows
-        };
-    };
+constexpr int kRecs = kEmbd / 256, kRecUnits = 256 / kUnitCols;
+// What the gate and up warps leave of a block: the sums they trade, then h, in the activations' place.
+union GuMemory {
+    uint8_t x[2][2 * kPlane];   // 256 columns each
+    float trade[kWarps][kNT / 2 * 4][32];
+    uint16_t h[kEntries][kSideRows];
 };
 
 // Block (x, y): rows kSideRows x .. of h for item y. Warps 0 .. 7 take their gate rows, 8 .. 15 their up rows.
 __global__ void __launch_bounds__(kThreads, 1) gate_up_chunk_kernel(const ExpertBlob L, const Chunk c) {
     const Item it = item_of(c, blockIdx.y);
     if (it.expert < 0) return;
-    extern __shared__ __align__(16) uint8_t memory[];
+    extern __shared__ __align__(128) uint8_t memory[];
     GuMemory& m = *reinterpret_cast<GuMemory*>(memory);
-    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, t = lane & 3, side = warp % kSide;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3, side = warp % kSide;
     const bool is_up = warp >= kSide;
-    const uint8_t* w = c.experts + (size_t) it.expert * L.bytes + (is_up ? L.up_off : 0) + (size_t) (blockIdx.x * kSide + side) * kGuTile;
+    const int row0 = (blockIdx.x * kSide + side) * kTileRows;
+    const uint8_t* w = c.experts + (size_t) it.expert * L.bytes + (is_up ? L.up_off : 0) + (size_t) (row0 / kTileRows) * kGuTile;
+    const uint16_t* tops = c.tops + it.expert * (2 * L.n_ff + kEmbd) + (is_up ? L.n_ff : 0) + row0 + g;
     Unit next;
     next.load(w, lane);
-    const int e = threadIdx.x % kEntries;
-    const Feed feed(e < it.n ? static_cast<const Rec*>(c.xq) + (size_t) c.tok[it.first + e] * (kEmbd / 256) : nullptr);
-    feed.clear(m.stage[0]);
-    feed.clear(m.stage[1]);
-    feed.bring(m.stage[0], 0);
-    Sums f;
+    const Row r(tops[0]), r8(tops[8]);
+    const Place place(m.x[0]);
+    // a thread brings four of the sixteen words of one entry
+    const int e = threadIdx.x % kEntries, part = threadIdx.x / kEntries;
+    const int8_t* x = e < it.n ? c.xq + (size_t) c.tok[it.first + e] * kEmbd : nullptr;
+    const auto bring = [&](int rec) {
+        if (x)
 #pragma unroll
-    for (int i = 0; i < kNT; ++i) f[i][0] = f[i][1] = f[i][2] = f[i][3] = 0.0f;
-    constexpr int kRecs = kEmbd / 256, kUnits = kEmbd / kUnitCols;
-    for (int r = 0; r < kRecs; ++r) {
-        Stage& s = m.stage[r & 1];
-        Feed::land();
-        if (r + 1 < kRecs) feed.bring(m.stage[r + 1 & 1], r + 1);
-        Feed::arrange(s);
+            for (int q = part; q < 16; q += 4)
+                asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" ::"r"(shared_at(m.x[rec & 1]) + word_at(e, q)), "l"(x + rec * 256 + q * 16) : "memory");
+        asm volatile("cp.async.commit_group;" ::: "memory");
+    };
+    bring(0);
+    Sums s;
+#pragma unroll
+    for (int i = 0; i < kNT; ++i) s[i][0] = s[i][1] = s[i][2] = s[i][3] = 0;
+#pragma unroll 1
+    for (int rec = 0; rec < kRecs; ++rec) {
+        asm volatile("cp.async.wait_group 0;" ::: "memory");
         __syncthreads();
+        if (rec + 1 < kRecs) bring(rec + 1);
+#pragma unroll
         for (int i = 0; i < kRecUnits; ++i) {
             const Unit u = next;
-            const int after = r * kRecUnits + i + 1;
-            if (after < kUnits) next.load(w + (size_t) after * kUnitBytes, lane);
-            add_unit(u, s, 2 * i, lane, it.tiles, f);
+            const int after = rec * kRecUnits + i + 1;
+            if (after < kRecs * kRecUnits) next.load(w + (size_t) after * kUnitBytes, lane);
+            add_unit(u, r, r8, place, i, (rec & 1) * 2 * kPlane, it.tiles, s);
         }
     }
     __syncthreads();
@@ -193,101 +192,133 @@ __global__ void __launch_bounds__(kThreads, 1) gate_up_chunk_kernel(const Expert
     float v[kValues];
 #pragma unroll
     for (int i = 0; i < kValues; ++i) {
-        const float low = f[i >> 2][i & 3], high = f[kKeep + (i >> 2)][i & 3];
+        const float out = i & 2 ? r8.out : r.out;
+        const float low = __fmul_rn((float) s[i >> 2][i & 3], out), high = __fmul_rn((float) s[kKeep + (i >> 2)][i & 3], out);
         v[i] = is_up ? high : low;
-        m.trade.v[warp][i][lane] = is_up ? low : high;
+        m.trade[warp][i][lane] = is_up ? low : high;
     }
     __syncthreads();
+    const auto entry_of = [&](int i) { return ((is_up ? kKeep : 0) + (i >> 2)) * kEntryTile + 2 * t + (i & 1); };
 #pragma unroll
     for (int i = 0; i < kValues; ++i) {
-        const float mine = __fmul_rn(v[i], kCodeScale), other = __fmul_rn(m.trade.v[warp ^ kSide][i][lane], kCodeScale);
+        const int at = entry_of(i);
+        const float dx = at < it.n ? c.xs[c.tok[it.first + at]] : 0.0f;
+        const float mine = __fmul_rn(v[i], dx), other = __fmul_rn(m.trade[warp ^ kSide][i][lane], dx);
         v[i] = silu_mul(is_up ? other : mine, is_up ? mine : other);
     }
-    // a scale is 32 rows': this warp's and its neighbour's
-#pragma unroll
-    for (int i = 0; i < kKeep * 2; ++i) {
-        float p = fmaxf(fabsf(v[(i >> 1) * 4 + (i & 1)]), fabsf(v[(i >> 1) * 4 + 2 + (i & 1)]));
-#pragma unroll
-        for (int o = 4; o < 32; o <<= 1) p = fmaxf(p, __shfl_xor_sync(0xffffffffu, p, o));
-        if (lane < 4) m.peak[warp][i >> 1][2 * t + (i & 1)] = p;
-    }
     __syncthreads();
 #pragma unroll
-    for (int i = 0; i < kKeep * 2; ++i) {
-        const int entry = ((is_up ? kKeep : 0) + (i >> 1)) * kEntryTile + 2 * t + (i & 1), row = side * kTileRows + (lane >> 2);
-        const Scale s(fmaxf(m.peak[warp][i >> 1][2 * t + (i & 1)], m.peak[warp ^ 1][i >> 1][2 * t + (i & 1)]));
-        m.codes.q[entry][row] = (int8_t) s.code(v[(i >> 1) * 4 + (i & 1)]);
-        m.codes.q[entry][row + 8] = (int8_t) s.code(v[(i >> 1) * 4 + 2 + (i & 1)]);
-        if (lane < 4 && (warp & 1) == 0) m.codes.d[entry][side >> 1] = s.bits();
-    }
+    for (int i = 0; i < kValues; ++i)
+        m.h[entry_of(i)][side * kTileRows + g + 4 * (i & 2)] = __half_as_ushort(__float2half_rn(q8_1_finite(v[i])));
     __syncthreads();
-    const int recs = (int) L.n_ff / 256, row0 = blockIdx.x * kSideRows, at = row0 & 255;
-    Rec* h = static_cast<Rec*>(c.h) + (size_t) it.first * recs + (row0 >> 8);
-    for (int i = threadIdx.x; i < it.n * (kSideRows / 16); i += kThreads) {
-        const int j = i / (kSideRows / 16), q = i % (kSideRows / 16);
-        reinterpret_cast<uint4*>(h[j * recs].q + at)[q] = reinterpret_cast<const uint4*>(m.codes.q[j])[q];
-    }
-    for (int i = threadIdx.x; i < it.n * (kSideRows / 32); i += kThreads) {
-        const int j = i / (kSideRows / 32), q = i % (kSideRows / 32);
-        h[j * recs].d[at / 32 + q] = m.codes.d[j][q];
-    }
+    constexpr int kWords = kSideRows / 8;   // 16-byte words of an entry's rows
+    for (int i = threadIdx.x; i < it.n * kWords; i += kThreads)
+        reinterpret_cast<uint4*>(c.h + (size_t) (it.first + i / kWords) * L.n_ff + blockIdx.x * kSideRows)[i % kWords] =
+            reinterpret_cast<const uint4*>(m.h[i / kWords])[i % kWords];
 }
-static_assert(sizeof(Trade) + sizeof(float[kWarps][kNT / 2][8]) <= sizeof(Stage[2]));
 
 template <int FF>
 struct DownMemory {
-    static constexpr int kPart = FF == 256 ? 8 : 4;   // entry tiles whose sums go out together
-    Stage stage[FF / 256];
-    uint16_t sums[kPart * kEntryTile][kRows];
+    static constexpr int kPart = FF == 256 ? kNT : kNT / 2;   // entry tiles whose sums go out together
+    uint8_t x[FF / 128 * kPlane];
+    float scale[kEntries];
+    union {
+        uint16_t sums[kPart * kEntryTile][kRows];
+        float peak[kThreads];
+    };
 };
 constexpr int kDownTiles = kEmbd / kRows;   // row tiles of a down matrix, a warp a tile of 16 rows
 constexpr int kDownRun = 4;                 // those a block goes through with the activations it has
+
+// The block's entries of h as int8 rows, one scale an entry: four threads an entry.
+template <int FF>
+__device__ __forceinline__ void round_entries(const Chunk& c, const Item& it, DownMemory<FF>& m) {
+    constexpr int kWords = FF / 32;   // a thread's words of eight values
+    const int e = threadIdx.x % kEntries, part = threadIdx.x / kEntries;
+    const uint4* row = reinterpret_cast<const uint4*>(c.h + (size_t) (it.first + e) * FF) + part * kWords;
+    uint4 v[kWords];
+    float top = 0.0f;
+#pragma unroll
+    for (int i = 0; i < kWords; ++i) {
+        v[i] = e < it.n ? row[i] : make_uint4(0, 0, 0, 0);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float2 p = halves(j == 0 ? v[i].x : j == 1 ? v[i].y : j == 2 ? v[i].z : v[i].w);
+            top = fmaxf(top, fmaxf(fabsf(p.x), fabsf(p.y)));
+        }
+    }
+    m.peak[threadIdx.x] = top;
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < 4; ++i) top = fmaxf(top, m.peak[e + i * kEntries]);
+    if (part == 0) m.scale[e] = i8::row_scale(top);
+    const float inv = i8::row_inv(top);
+    const auto code = [&](float x) { return __float_as_uint(__fmaf_rn(x, inv, kBias)); };   // in the low byte
+    // a step's 32 values are two words, the first columns 8 t .. 8 t + 3 of its lanes, the second their next four
+#pragma unroll
+    for (int k = 0; k < kWords / 4; ++k) {
+        uint32_t o[2][4];
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const uint4& s = v[4 * k + (j >> 1)];
+            const float2 a = halves(j & 1 ? s.z : s.x), b = halves(j & 1 ? s.w : s.y);
+            o[j & 1][j >> 1] = __byte_perm(__byte_perm(code(a.x), code(a.y), 0x0040), __byte_perm(code(b.x), code(b.y), 0x0040), 0x5410);
+        }
+#pragma unroll
+        for (int h = 0; h < 2; ++h)
+            *reinterpret_cast<uint4*>(m.x + word_at(e, part * (kWords / 2) + 2 * k + h)) = make_uint4(o[h][0], o[h][1], o[h][2], o[h][3]);
+    }
+    __syncthreads();
+}
 
 // Block (x, y): row tiles kDownRun x .. of item y.
 template <int FF>
 __global__ void __launch_bounds__(kThreads, 1) down_chunk_kernel(const ExpertBlob L, const Chunk c) {
     const Item it = item_of(c, blockIdx.y);
     if (it.expert < 0) return;
-    extern __shared__ __align__(16) uint8_t memory[];
+    extern __shared__ __align__(128) uint8_t memory[];
     using M = DownMemory<FF>;
     M& m = *reinterpret_cast<M*>(memory);
-    constexpr int kRecs = FF / 256, kUnits = FF / kUnitCols;
-    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, t = lane & 3;
-    const uint8_t* w = c.experts + (size_t) it.expert * L.bytes + L.down_off + (size_t) (blockIdx.x * kDownRun * kWarps + warp) * kUnits * kUnitBytes;
+    constexpr int kUnits = FF / kUnitCols;
+    constexpr bool kInMantissa = FF * 127 * 127 < 1 << 22;   // a sum added to 1.5 2^23 is a float's bits
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
+    const int tile = blockIdx.x * kDownRun * kWarps + warp;
+    const uint8_t* w = c.experts + (size_t) it.expert * L.bytes + L.down_off + (size_t) tile * kUnits * kUnitBytes;
+    const uint16_t* tops = c.tops + it.expert * (2 * L.n_ff + kEmbd) + 2 * L.n_ff + tile * kTileRows + g;
     Unit next;
     next.load(w, lane);
-    const int e = threadIdx.x % kEntries;
-    const Feed feed(e < it.n ? static_cast<const Rec*>(c.h) + (size_t) (it.first + e) * kRecs : nullptr);
-#pragma unroll
-    for (int r = 0; r < kRecs; ++r) feed.clear(m.stage[r]), feed.bring(m.stage[r], r);
-    Feed::land();
-#pragma unroll
-    for (int r = 0; r < kRecs; ++r) Feed::arrange(m.stage[r]);
-    __syncthreads();
+    round_entries<FF>(c, it, m);
+    const Place place(m.x);
     for (int run = 0; run < kDownRun; ++run) {
-        Sums f;
+        const Row r(tops[run * kRows]), r8(tops[run * kRows + 8]);
+        Sums s;
 #pragma unroll
-        for (int i = 0; i < kNT; ++i) f[i][0] = f[i][1] = f[i][2] = f[i][3] = 0.0f;
+        for (int i = 0; i < kNT; ++i) s[i][0] = s[i][1] = s[i][2] = s[i][3] = kInMantissa ? kBiasBits : 0;
+#pragma unroll
         for (int i = 0; i < kUnits; ++i) {
             const Unit u = next;
             if (i + 1 < kUnits) next.load(w + (size_t) (i + 1) * kUnitBytes, lane);
             else if (run + 1 < kDownRun) next.load(w += (size_t) kWarps * kUnits * kUnitBytes, lane);
-            add_unit(u, m.stage[i / kRecUnits], 2 * (i % kRecUnits), lane, it.tiles, f);
+            add_unit(u, r, r8, place, i, 0, it.tiles, s);
         }
         const size_t row0 = (size_t) (blockIdx.x * kDownRun + run) * kRows;
 #pragma unroll
         for (int part = 0; part < kNT / M::kPart; ++part) {
-            const int left = it.n - part * M::kPart * kEntryTile;
+            const int first = part * M::kPart, left = it.n - first * kEntryTile;
             if (left <= 0) break;
 #pragma unroll
-            for (int i = 0; i < M::kPart * 4; ++i)
-                m.sums[(i >> 2) * kEntryTile + 2 * t + (i & 1)][warp * kTileRows + (lane >> 2) + 4 * (i & 2)] =
-                    __half_as_ushort(__float2half_rn(q8_1_finite(__fmul_rn(f[part * M::kPart + (i >> 2)][i & 3], kCodeScale))));
+            for (int i = 0; i < M::kPart * 4; ++i) {
+                if (first + (i >> 2) >= it.tiles) break;
+                const int sum = s[first + (i >> 2)][i & 3], e = (i >> 2) * kEntryTile + 2 * t + (i & 1);
+                const float f = kInMantissa ? __int_as_float(sum) - kBias : (float) sum;
+                m.sums[e][warp * kTileRows + g + 4 * (i & 2)] = __half_as_ushort(
+                    __float2half_rn(q8_1_finite(__fmul_rn(__fmul_rn(f, m.scale[first * kEntryTile + e]), i & 2 ? r8.out : r.out))));
+            }
             __syncthreads();
             constexpr int kWords = kRows / 8;   // 16-byte words of an entry's rows
             for (int i = threadIdx.x; i < min(left, M::kPart * kEntryTile) * kWords; i += kThreads) {
                 const int j = i / kWords, q = i % kWords;
-                reinterpret_cast<uint4*>(c.parts + (size_t) c.dst[it.first + part * M::kPart * kEntryTile + j] * kEmbd + row0)[q] =
+                reinterpret_cast<uint4*>(c.parts + (size_t) c.dst[it.first + first * kEntryTile + j] * kEmbd + row0)[q] =
                     reinterpret_cast<const uint4*>(m.sums[j])[q];
             }
             __syncthreads();
@@ -295,18 +326,40 @@ __global__ void __launch_bounds__(kThreads, 1) down_chunk_kernel(const ExpertBlo
     }
 }
 
-// Block (x, y): 1024 values of row y, four a lane; eight lanes share a scale.
-__global__ void __launch_bounds__(256) quantize_kernel(const uint16_t* __restrict__ x, Rec* __restrict__ out) {
-    const int i = blockIdx.x * 256 + threadIdx.x;
-    const float4 v = granite::kernels::half_values(reinterpret_cast<const uint2*>(x)[(size_t) blockIdx.y * (kEmbd / 4) + i]);
-    float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+// Block (x, y): the largest |scale| of rows 16 x .. of blob y, of a matrix of `units` units a tile.
+__global__ void __launch_bounds__(kTileRows) tops_kernel(const uint8_t* __restrict__ experts, size_t stride, int units, int blob_rows, uint16_t* __restrict__ tops) {
+    const int g = threadIdx.x & 7, lower = threadIdx.x >> 3;
+    const uint8_t* tile = experts + blockIdx.y * stride + (size_t) blockIdx.x * units * kUnitBytes;
+    uint32_t top = 0;   // an fp16's bits without the sign are in the order of its size
+    for (int step = 0; step < 2 * units; ++step) {
+        const uint16_t d = reinterpret_cast<const uint16_t*>(tile + (size_t) (step >> 1) * kUnitBytes + 512)[g * 4 + (step & 1) * 2 + lower];
+        top = max(top, (uint32_t) d & 0x7fffu);
+    }
+    tops[(size_t) blockIdx.y * blob_rows + blockIdx.x * kTileRows + threadIdx.x] = (uint16_t) top;
+}
+
+// Row y as an i8_gemm plane's, and its codes in the order the experts' products read them: of a step's 32 columns, the
+// first four of each lane's eight, then the others.
+__global__ void __launch_bounds__(256) quantize_kernel(const uint16_t* __restrict__ x, int8_t* __restrict__ xq, int8_t* __restrict__ codes, float* __restrict__ scales) {
+    __shared__ float red[8];
+    const int i = threadIdx.x;
+    const size_t row = (size_t) blockIdx.x * kEmbd;
+    const uint4 h = reinterpret_cast<const uint4*>(x + row)[i];
+    const float2 v[4] = {halves(h.x), halves(h.y), halves(h.z), halves(h.w)};
+    float top = 0.0f;
 #pragma unroll
-    for (int o = 1; o < 8; o <<= 1) amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
-    const float d = q8_1_finite(amax / 127.0f);   // the codes a window's q8_1 rows have
-    Rec& to = out[(size_t) blockIdx.y * (kEmbd / 256) + i / 64];
-    reinterpret_cast<char4*>(to.q)[i % 64] =
-        make_char4(q8_1_quant(v.x, d, amax), q8_1_quant(v.y, d, amax), q8_1_quant(v.z, d, amax), q8_1_quant(v.w, d, amax));
-    if (i % 8 == 0) to.d[i % 64 / 8] = __half_as_ushort(__float2half_rn(d));
+    for (int k = 0; k < 4; ++k) top = fmaxf(top, fmaxf(fabsf(v[k].x), fabsf(v[k].y)));
+    top = i8::block_amax<256>(top, red);
+    const float inv = i8::row_inv(top);
+    const char4 a{i8::code(v[0].x, inv), i8::code(v[0].y, inv), i8::code(v[1].x, inv), i8::code(v[1].y, inv)};
+    const char4 b{i8::code(v[2].x, inv), i8::code(v[2].y, inv), i8::code(v[3].x, inv), i8::code(v[3].y, inv)};
+    char4* plain = reinterpret_cast<char4*>(codes + row) + 2 * i;
+    plain[0] = a;
+    plain[1] = b;
+    char4* step = reinterpret_cast<char4*>(xq + row + i / 4 * 32) + i % 4;
+    step[0] = a;
+    step[4] = b;
+    if (i == 0) scales[blockIdx.x] = i8::row_scale(top);
 }
 
 // Block (x, y): 512 columns of row y, eight a thread; every part on its way before the sum.
@@ -357,10 +410,24 @@ bool warm() {
 
 size_t row_bytes(int64_t rows, int64_t cols) { return (size_t) rows * (size_t) (cols / 256) * sizeof(Rec); }
 
-void quantize(const uint16_t* x, void* xq, int64_t rows, void* stream) {
+void quantize(const uint16_t* x, int8_t* xq, int8_t* codes, float* scales, int64_t rows, void* stream) {
     if (rows <= 0) return;
-    quantize_kernel<<<dim3(kEmbd / 1024, (unsigned) rows), 256, 0, (cudaStream_t) stream>>>(x, static_cast<Rec*>(xq));
+    quantize_kernel<<<(unsigned) rows, 256, 0, (cudaStream_t) stream>>>(x, xq, codes, scales);
     check("a chunk's activations");
+}
+
+size_t tops_count(const ExpertBlob& L, int n) { return (size_t) n * (size_t) (2 * L.n_ff + kEmbd); }
+
+void row_tops(const ExpertBlob& L, const uint8_t* experts, int n, uint16_t* tops, void* stream) {
+    const cudaStream_t s = (cudaStream_t) stream;
+    const int rows = (int) (2 * L.n_ff + kEmbd);
+    const auto matrix = [&](size_t at, int64_t count, int64_t cols, int64_t first) {
+        tops_kernel<<<dim3((unsigned) (count / kTileRows), (unsigned) n), kTileRows, 0, s>>>(experts + at, L.bytes, (int) (cols / kUnitCols), rows, tops + first);
+    };
+    matrix(0, L.n_ff, kEmbd, 0);
+    matrix(L.up_off, L.n_ff, kEmbd, L.n_ff);
+    matrix(L.down_off, kEmbd, L.n_ff, 2 * L.n_ff);
+    check("the experts' row scales");
 }
 
 size_t map_entries(int64_t pairs, int n_expert) { return (size_t) (pairs / kEntries) + (size_t) n_expert; }
