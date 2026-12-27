@@ -345,6 +345,11 @@ public:
         auto out = build_node(node, "#");
         for (auto& entry : refs_) doc_.refs[entry.first] = std::move(entry.second);
         for (auto* ref : pending_) ref->target = doc_.refs.at(ref->ref).get();
+        for (const auto* ref : pending_) {
+            const SchemaNode* to = ref->target;
+            for (size_t left = doc_.refs.size(); to->kind == SchemaNode::Ref; to = to->target)
+                if (left-- == 0) fail("#", "$ref " + ref->ref + " leads only to itself");
+        }
         return out;
     }
 };

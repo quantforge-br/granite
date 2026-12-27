@@ -128,6 +128,14 @@ static void test_ref() {
     std::string err;
     CHECK(json_schema_to_gbnf(R"({"$ref":"#/nope"})", err).empty() && !err.empty());
     CHECK(json_schema_to_gbnf("{", err).empty());
+    // references that lead only to one another
+    for (const char* loop : {R"({"$defs":{"a":{"$ref":"#/$defs/a"}},"allOf":[{"$ref":"#/$defs/a"}]})",
+                             R"({"$defs":{"a":{"$ref":"#/$defs/b"},"b":{"$ref":"#/$defs/a"}},"allOf":[{"type":"object"},{"$ref":"#/$defs/a"}]})",
+                             R"({"$ref":"#/$defs/a","$defs":{"a":{"$ref":"#/$defs/a"}}})"}) {
+        CHECK(json_schema_to_gbnf(loop, err).empty() && err.find("leads only to itself") != std::string::npos);
+    }
+    auto chain = build(R"({"$defs":{"a":{"$ref":"#/$defs/b"},"b":{"type":"integer"}},"$ref":"#/$defs/a"})");
+    CHECK(chain && ok(chain, "7"));
 }
 
 static const char* kTools = R"([
