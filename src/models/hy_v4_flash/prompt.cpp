@@ -5,6 +5,7 @@
 #include "granite/core/stage_clock.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 #include <mutex>
 #include <thread>
@@ -244,15 +245,21 @@ struct PromptPass::Impl {
         if (core::diagnostics().profile && !clock.init({sides[0].c->id, sides[1].c->id}, kStageNames, waits, kStampsAWave * kProfiled, err)) throw std::runtime_error(err);
     }
     ~Impl() {
+        drain();
+        for (Side& d : sides)
+            if (d.feed) cudaSetDevice(d.c->id), cudaStreamDestroy(d.feed);
+        cudaSetDevice(sides[0].c->id);
+        for (void* p : {(void*) feed_rows, (void*) feed_valid})
+            if (p) cudaFreeHost(p);
+    }
+
+    void drain() {
         for (Side& d : sides) {
             if (!d.feed) continue;
             cudaSetDevice(d.c->id);
             for (cudaStream_t s : {d.st, d.link, d.feed}) cudaStreamSynchronize(s);
-            cudaStreamDestroy(d.feed);
         }
         cudaSetDevice(sides[0].c->id);
-        for (void* p : {(void*) feed_rows, (void*) feed_valid})
-            if (p) cudaFreeHost(p);
     }
 
     // Each card in turn, its device current; the first card's is current after.
@@ -475,7 +482,15 @@ struct PromptPass::Impl {
         if (at != seen[0].end()) throw std::runtime_error("tensor parallelism: the cards' streams differ at byte " + std::to_string(at - seen[0].begin()) + " of a prompt's wave");
     }
 
-    int run(const PromptRead& r) {
+    // A pass that fails leaves the caches half written: no wait goes on, nothing runs after it, and the session takes no more rows.
+    int run(const PromptRead& r) try {
+        return read(r);
+    } catch (...) {
+        std::atomic_ref<uint32_t>(*abort).store(1, std::memory_order_release);
+        drain();
+        throw;
+    }
+    int read(const PromptRead& r) {
         const std::vector<Wave> waves = cut(r.pos, r.n);
         int count = (int) waves.size(), over = 0;   // the waves to run, those that have ended
         const auto over_to = [&](int w) {
