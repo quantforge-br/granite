@@ -46,6 +46,7 @@
 #include "granite/platform/memory.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 
 namespace granite::models::muse_glimmer {
@@ -155,6 +156,7 @@ class Session final : public model::ModelSession {
     std::unique_ptr<Drafter> draft;   // a start that drafts
     std::vector<int> stops;           // a window's layers go in runs up to these: the drafter reads the residual there
     bool graphs = true;   // a run of them is a graph of its card
+    double once = 0;      // ms of the last decode_window that went into making graphs
     int64_t tap_from = 0;             // the drafter reads a forward's rows from this position on
     bool far_ahead = false;           // the layer's cells of the other head are on their way (basin_prompt_ahead)
     bool tree_rows = false;           // the forward's rows are a tree's nodes: the lanes' tables say how
@@ -307,6 +309,7 @@ class Session final : public model::ModelSession {
         cudaGraphExec_t& exec = l.graphs[((tree_rows ? kRows : 0) + (size_t) n - 1) * stops.size() + s];
         const unsigned exchanges = l.exchanges;
         if (!exec) {
+            const auto from = std::chrono::steady_clock::now();
             cudaGraph_t graph = nullptr;
             cudaError_t made = cudaStreamBeginCapture(l.st, cudaStreamCaptureModeRelaxed);
             if (made == cudaSuccess) {
@@ -320,6 +323,7 @@ class Session final : public model::ModelSession {
                 if (made == cudaSuccess) made = ended == cudaSuccess ? cudaGraphInstantiateWithFlags(&exec, graph, 0) : ended;
                 if (graph) cudaGraphDestroy(graph);
             }
+            once += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count();
             if (made != cudaSuccess) {
                 (void) cudaGetLastError();
                 exec = nullptr;
@@ -973,6 +977,7 @@ public:
     // the drafter's block capped by --spec; without one, the windows the prompt-lookup drafts fill
     int max_window() const override { return draft ? std::clamp(m.spec_, 1, kRows) : kRows; }
     bool copy_drafts() const override { return true; }
+    double once_ms() const override { return once; }
     Result draft_begin(int32_t anchor, int64_t pos, int n) override try {
         if (!draft) return {Status::NotImplemented, "this start has no drafter"};
         check(cudaSetDevice(a.c->id));
@@ -1044,6 +1049,7 @@ public:
     }
 
     Result decode_window(const model::DecodeRequest& r) override try {
+        once = 0;
         if (r.ahead && r.n_tokens > kRows) return {Status::Refused, "more rows read ahead than a window holds"};
         if (Result z = begin(r.tokens, r.n_tokens, r.pos); !z.ok()) return z;
         tap_from = 0;
