@@ -26,7 +26,7 @@ struct BlockWeights {
     int index = 0;                       ///< among the blocks of its kind: its state's or its cache's
     const float* norm = nullptr;
     // Mamba
-    const uint8_t *in = nullptr, *out = nullptr;   ///< BF16 units; an attention's: Q8_0 units
+    const uint8_t *in = nullptr, *out = nullptr;   ///< 11-bit units; an attention's: Q8_0
     SsmWeights ssm;
     // experts
     const float *router = nullptr, *router_bias = nullptr;
@@ -61,7 +61,7 @@ class NemotronModel final : public model::LoadedModel {
 public:
     ~NemotronModel() override;
     model::Result plan(const model::LoadRequest& req, core::LoadPlan& reads, std::vector<std::unique_ptr<model::ModelSession>>& sessions) override;
-    model::Result attach(const model::LoadRequest&, std::vector<std::unique_ptr<model::ModelSession>>&) override { return {}; }
+    model::Result attach(const model::LoadRequest& req, std::vector<std::unique_ptr<model::ModelSession>>& sessions) override;
     const model::ModelDesc& desc() const override { return desc_; }
     int64_t context() const override { return ctx; }
 
@@ -79,6 +79,12 @@ public:
         const float* output_norm = nullptr;
         const uint8_t* head = nullptr;    ///< half of the vocabulary's rows, Q8_0 units
         std::vector<BlockWeights> blocks;
+        struct Staged {
+            void* from;                   ///< of its own: freed when `to` is made
+            uint8_t* to;
+            int rows, cols;
+        };
+        std::vector<Staged> staged;       ///< Mamba's projections as they are in the pack
         void* alloc(size_t bytes);
         template <class T>
         T* take(size_t n) { return static_cast<T*>(alloc(n * sizeof(T))); }

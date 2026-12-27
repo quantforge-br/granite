@@ -21,6 +21,7 @@ NemotronModel::~NemotronModel() {
         for (cudaStream_t s : {c.stream, c.link})
             if (s) cudaStreamSynchronize(s);
         for (void* p : c.memory) cudaFree(p);
+        for (const Card::Staged& s : c.staged) cudaFree(s.from);
         for (cudaEvent_t e : {c.ready, c.arrived[0], c.arrived[1], c.taken[0], c.taken[1]})
             if (e) cudaEventDestroy(e);
         for (cudaStream_t s : {c.stream, c.link})
@@ -34,7 +35,8 @@ struct NemotronModel::Reader {
     core::LoadPlan& reads;
     int file;
 
-    const void* take(const std::string& name, int type, uint64_t bytes) const {
+    /// Into `to`, or into memory of the card's.
+    const void* take(const std::string& name, int type, uint64_t bytes, void* to = nullptr) const {
         const TensorRef* t = from.get(name);
         if (!t) throw std::runtime_error(name + " is missing");
         if (t->type != type || t->bytes != bytes)
@@ -44,16 +46,26 @@ struct NemotronModel::Reader {
         it.file = file;
         it.off = t->offset;
         it.bytes = bytes;
-        it.dev = c.alloc(bytes);
+        it.dev = to ? to : c.alloc(bytes);
         it.device = c.id;
         reads.add(it);
-        c.weights += bytes;
+        if (!to) c.weights += bytes;
         return it.dev;
     }
     const float* floats(const std::string& name, uint64_t n) const { return static_cast<const float*>(take(name, kTypeF32, n * 4)); }
     const uint16_t* table(const std::string& name, uint64_t n) const { return static_cast<const uint16_t*>(take(name, kTypeBf16, n * 2)); }
     const uint8_t* units(const std::string& name, Units u, int64_t rows, int64_t cols) const {
         return static_cast<const uint8_t*>(take(name, kTypeUnits + (int) u, units_bytes(u, rows, cols)));
+    }
+    /// BF16 units that attach() makes 11-bit ones of.
+    const uint8_t* small(const std::string& name, int rows, int cols) const {
+        const uint64_t bytes = (uint64_t) rows * cols * 2;
+        Card::Staged s{nullptr, static_cast<uint8_t*>(c.alloc(small_bytes(rows, cols))), rows, cols};
+        check(cudaMalloc(&s.from, bytes));
+        c.staged.push_back(s);
+        take(name, kTypeUnits + kTypeBf16, bytes, s.from);
+        c.weights += small_bytes(rows, cols);
+        return s.to;
     }
     const uint8_t* bf16(const std::string& name, int64_t rows, int64_t cols) const {
         return static_cast<const uint8_t*>(take(name, kTypeUnits + kTypeBf16, (uint64_t) (rows * cols * 2)));
@@ -65,7 +77,7 @@ void NemotronModel::load(const Reader& r) {
     const std::string mine = "." + std::to_string(c.index);
     const auto floats = [&](const std::string& name, uint64_t n) { return r.floats(name, n); };
     const auto units = [&](const std::string& name, Units u, int64_t rows, int64_t cols) { return r.units(name + mine, u, rows, cols); };
-    const auto bf16 = [&](const std::string& name, int64_t rows, int64_t cols) { return r.bf16(name + mine, rows, cols); };
+    const auto small = [&](const std::string& name, int rows, int cols) { return r.small(name + mine, rows, cols); };
     c.embd = r.table("token_embd", (uint64_t) kVocab * kEmbd);
     c.output_norm = floats("output_norm", kEmbd);
     c.head = units("output", Units::Q8_0, kVocab / kCards, kEmbd);
@@ -77,8 +89,8 @@ void NemotronModel::load(const Reader& r) {
         w.index = seen[(int) w.kind]++;
         w.norm = floats(b + "norm", kEmbd);
         if (w.kind == Block::Mamba) {
-            w.in = bf16(b + "ssm_in", kSsmInRows, kEmbd);
-            w.out = bf16(b + "ssm_out", kEmbd, kInnerShare);
+            w.in = small(b + "ssm_in", kSsmInRows, kEmbd);
+            w.out = small(b + "ssm_out", kEmbd, kInnerShare);
             w.ssm.conv = floats(b + "ssm_conv" + mine, (uint64_t) kConvShare * kTaps);
             w.ssm.conv_bias = floats(b + "ssm_conv_bias" + mine, kConvShare);
             w.ssm.a = floats(b + "ssm_a" + mine, kSsmHeadsShare);
@@ -210,9 +222,27 @@ model::Result NemotronModel::plan(const model::LoadRequest& req, core::LoadPlan&
     for (int i : {1, 0}) {
         check(cudaSetDevice(cards[i].id));
         check(cudaMemGetInfo(&free, &total));
+        for (const Card::Staged& s : cards[i].staged) free += (size_t) s.rows * s.cols * 2;
         if (free < ((size_t) std::max(req.vram_reserve_mib, 0) << 20)) return fail("the weights and the context leave less than --vram-reserve on card " + std::to_string(cards[i].id));
     }
     log::info("granite nemotron_h", "%llu MiB of weights a card", (unsigned long long) (cards[0].weights >> 20));
+    return {};
+} catch (const std::exception& e) { return {model::Status::Error, std::string("nemotron_h: ") + e.what()}; }
+
+model::Result NemotronModel::attach(const model::LoadRequest&, std::vector<std::unique_ptr<model::ModelSession>>&) try {
+    for (int i : {1, 0}) {   // the first card stays the current one
+        Card& c = cards[i];
+        check(cudaSetDevice(c.id));
+        uint32_t* const beyond = c.take<uint32_t>(1);
+        check(cudaMemsetAsync(beyond, 0, sizeof(uint32_t), c.stream));
+        for (const Card::Staged& s : c.staged) small_units(static_cast<const uint8_t*>(s.from), s.rows, s.cols, s.to, beyond, c.stream);
+        uint32_t units = 0;
+        check(cudaMemcpyAsync(&units, beyond, sizeof units, cudaMemcpyDeviceToHost, c.stream));
+        check(cudaStreamSynchronize(c.stream));
+        for (const Card::Staged& s : c.staged) check(cudaFree(s.from));
+        c.staged.clear();
+        if (units) return {model::Status::Error, "nemotron_h: a projection of Mamba's has values that are not below 2 in size"};
+    }
     return {};
 } catch (const std::exception& e) { return {model::Status::Error, std::string("nemotron_h: ") + e.what()}; }
 

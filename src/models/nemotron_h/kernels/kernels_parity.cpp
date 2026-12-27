@@ -1,9 +1,10 @@
 // src/models/nemotron_h/kernels/kernels_parity.cpp - GPU parity of Nemotron Cascade 3's kernels (granite/models/nemotron_h/
 // kernels.hpp) against FP64 host references, the row-independence they promise (a row's bits the same alone, anywhere in a
 // window and in a prompt), and a microbench line for each kernel a window or a prompt spends its time in.
-//   kernels_parity [--no-bench] [SECTION...]     sections: experts ssm products attention residual draft
+//   kernels_parity [--no-bench] [SECTION...]     sections: load experts router ssm products attention residual draft
 #include "granite/models/nemotron_h/kernels.hpp"
 #include "granite/kernels/f16_bits.hpp"
+#include "granite/kernels/router.hpp"
 #include "granite/kernels/sampler.hpp"
 
 #include <cuda_runtime.h>
@@ -222,7 +223,7 @@ void experts(Units down_type) {
     Acts x(N, kEmbd);
     x.random(5, true);
     const size_t row_values = (size_t) kSlots * kEmbd;
-    for (const int T : {N, 16, 1, 3}) {   // a prompt, then windows of its rows from `first` on
+    for (const int T : {N, 33, 16, 1, 3}) {   // a prompt, then a shorter one and windows of its rows from `first` on
         const int first = T == N ? 0 : 5;
         const int32_t* const id = dev(std::vector<int32_t>(ids.begin() + first * kUsed, ids.begin() + (first + T) * kUsed));
         const float* const wt = dev(std::vector<float>(weights.begin() + first * kUsed, weights.begin() + (first + T) * kUsed));
@@ -326,11 +327,103 @@ std::vector<float> uniform(size_t n, float lo, float hi, unsigned seed) {
     for (float& x : v) x = d(rng);
     return v;
 }
+double half(double x) { return granite::kernels::f32_from_f16(granite::kernels::f16_from_f32((float) x)); }
+std::vector<uint16_t> halves(const std::vector<float>& x) {
+    std::vector<uint16_t> h(x.size());
+    std::transform(x.begin(), x.end(), h.begin(), granite::kernels::f16_from_f32);
+    return h;
+}
+
+// One of Mamba's projections as values and as the pack's units: of the sizes the weights have, of the largest and of the least.
+struct SmallMatrix {
+    int rows, cols;
+    std::vector<double> value;   // [rows][cols]
+    std::vector<uint32_t> units;
+    SmallMatrix(int rows, int cols, unsigned seed) : SmallMatrix(rows, cols, [rng = std::mt19937(seed), size = std::normal_distribution<float>(0, 0.02f)](int, int) mutable {
+        const unsigned odd = rng() % 64;
+        return odd == 0 ? 1.9921875f : odd == 1 ? -1.9921875f : odd == 2 ? 0x1p-13f : odd == 3 ? 0.0f : size(rng);
+    }) {}
+    template <class F>
+    SmallMatrix(int rows, int cols, F&& of) : rows(rows), cols(cols), value((size_t) rows * cols), units(small_bytes(rows, cols) / 4) {
+        std::vector<uint32_t> operand((size_t) rows * cols / 2);   // [unit][lane][16 words]
+        for (int r = 0; r < rows; ++r)
+            for (int c = 0; c < cols; ++c) {
+                const float x = of(r, c), size = std::fabs(x);
+                const int e = std::max(-6, size > 0 ? std::ilogb(size) : -6);
+                const uint32_t code = (uint32_t) ((e + 6) * 128 + (int) std::nearbyint(std::ldexp(size, 7 - e)));   // three bits of exponent, seven of mantissa
+                value[(size_t) r * cols + c] = std::copysign(granite::kernels::f32_from_f16((uint16_t) (code << 3)) * 256.0, x);
+                const int lane = 4 * (r % 8) + c % 16 / 4, word = c % 64 / 16 * 4 + 2 * (c % 4 / 2) + r / 8 % 2;
+                operand[(((size_t) (r / 16) * (cols / 64) + c / 64) * 32 + lane) * 16 + word] |= (code << 3 | (std::signbit(x) ? 0x8000u : 0u)) << 16 * (c % 2);
+            }
+        for (size_t u = 0; u < units.size() / 352; ++u)
+            for (int lane = 0; lane < 32; ++lane) {
+                const uint32_t* const o = &operand[(u * 32 + lane) * 16];
+                uint32_t w[11];
+                std::copy(o, o + 11, w);
+                constexpr int kSign[5] = {1, 2, 13, 14, 15};
+                for (int n = 0; n < 5; ++n) {
+                    const uint32_t v = o[11 + n];
+                    w[2 * n] |= (v << 2 & 0x60006000u) | (v >> 8 & 0x00070007u), w[2 * n + 1] |= (v << 7 & 0x60006000u) | (v >> 3 & 0x00070007u);
+                    w[10] |= (v & 0x80008000u) >> kSign[n];
+                }
+                uint32_t* const to = &units[u * 352];
+                std::copy(w, w + 4, to + 4 * lane), std::copy(w + 4, w + 8, to + 128 + 4 * lane), std::copy(w + 8, w + 10, to + 256 + 2 * lane), to[320 + lane] = w[10];
+            }
+    }
+};
+const uint8_t* dev_units(const SmallMatrix& m) { return reinterpret_cast<const uint8_t*>(dev(m.units)); }
+
 float bf16_value(uint16_t b) {
     const uint32_t u = (uint32_t) b << 16;
     float f;
     std::memcpy(&f, &u, 4);
     return f;
+}
+uint16_t bf16_bits(float x) {
+    uint32_t u;
+    std::memcpy(&u, &x, 4);
+    return (uint16_t) ((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
+}
+
+// A BF16 projection as values and as the pack's units.
+struct Bf16Matrix {
+    int rows, cols;
+    std::vector<uint16_t> bits, units;
+    uint16_t& at(int r, int c) { return bits[(size_t) r * cols + c]; }
+    Bf16Matrix(int rows, int cols, unsigned seed) : rows(rows), cols(cols), bits((size_t) rows * cols), units(bits.size()) {
+        std::mt19937 rng(seed);
+        std::normal_distribution<float> n(0, 0.02f);
+        for (uint16_t& b : bits) b = bf16_bits(n(rng));
+        pack();
+    }
+    void pack() {
+        for (int r = 0; r < rows; ++r)
+            for (int c = 0; c < cols; ++c) {
+                const int in = r % 32, lane = 4 * (in % 8) + c % 16 / 4, word = 2 * (c % 4 / 2) + in / 8 % 2;
+                units[((size_t) (r / 32) * (cols / 16) + c / 16) * 512 + in / 16 * 256 + lane * 8 + word * 2 + c % 2] = bits[(size_t) r * cols + c];
+            }
+    }
+};
+
+void load() {
+    constexpr int R = 96, C = 192;
+    Bf16Matrix m(R, C, 31);
+    const std::vector<uint16_t> odd{0x0000, 0x8000, 0x3fff, 0xbfff, 0x3f80, 0x3c80, 0x3c7f, 0x3900, 0x3880, 0x3881, 0x3800, 0x0001, 0x3f81};   // 0, about 2, 1, 2^-6, 2^-13 and halves of steps
+    const SmallMatrix want(R, C, [&](int r, int c) { return bf16_value(m.at(r, c) = r * C + c < 3 * (int) odd.size() ? odd[(size_t) (r * C + c) % odd.size()] : m.at(r, c)); });
+    m.pack();
+    uint8_t* const to = alloc<uint8_t>(small_bytes(R, C));
+    uint32_t* const beyond = dev(std::vector<uint32_t>{0});
+    const auto run = [&] {
+        small_units(reinterpret_cast<const uint8_t*>(dev(m.units)), R, C, to, beyond, nullptr);
+        return host(beyond, 1)[0];
+    };
+    const uint32_t none = run();
+    const std::vector<uint32_t> got = host(reinterpret_cast<const uint32_t*>(to), small_bytes(R, C) / 4);
+    expect(none == 0 && same(got.data(), want.units.data(), got.size()), "small_units: the units of the values rounded on the host");
+    m.at(40, 130) = 0x7fc0;
+    m.at(80, 3) = 0xc000;
+    m.pack();
+    expect(run() == 2, "small_units: the units with a value that is not below 2");
 }
 
 void ssm() {
@@ -419,7 +512,7 @@ void ssm() {
             const double inv = 1 / std::sqrt(ss / kGroupWidth + kNormEps);
             for (int i = g * kGroupWidth; i < (g + 1) * kGroupWidth; ++i) {
                 const double want = ref[i] * inv * norm[i];
-                out_err = std::max(out_err, std::fabs(bf16_value(whole[(size_t) t * kInnerShare + i]) - want) / (std::fabs(want) * 0x1p-8 + 1e-5));
+                out_err = std::max(out_err, std::fabs(granite::kernels::f32_from_f16(whole[(size_t) t * kInnerShare + i]) - want) / (std::fabs(want) * 0x1p-11 + 1e-5));
             }
         }
     }
@@ -427,7 +520,7 @@ void ssm() {
     for (const double s : S) most = std::max(most, std::fabs(s));
     for (size_t i = 0; i < S.size(); ++i) state_err = std::max(state_err, std::fabs(whole_state[i] - S[i]) / most);
     char line[160];
-    std::snprintf(line, sizeof line, "ssm: %d rows, y %.1e of the products' sizes, out within %.3f of BF16's rounding, state %.1e", N, y_err, out_err, state_err);
+    std::snprintf(line, sizeof line, "ssm: %d rows, y %.1e of the products' sizes, out within %.3f of FP16's rounding, state %.1e", N, y_err, out_err, state_err);
     expect(y_err < 3e-6 && out_err < 1.01 && state_err < 1e-6, line);
 
     // the same text in pieces: prompts, windows that lose rows, one that keeps none past its first, a state brought up to date
@@ -438,6 +531,7 @@ void ssm() {
     window(1, 1);
     window(1, 1, true);
     window(16, 16);
+    window(9, 0);
     window(8, 1);
     prompt(3);
     window(8, 5);
@@ -473,29 +567,6 @@ void ssm() {
         std::printf("bench ssm, a prompt of %d rows: %.0f us, %.1f ns a row\n", P, us, us * 1e3 / P);
     }
 }
-
-uint16_t bf16_bits(float x) {
-    uint32_t u;
-    std::memcpy(&u, &x, 4);
-    return (uint16_t) ((u + 0x7FFFu + ((u >> 16) & 1u)) >> 16);
-}
-double half(double x) { return granite::kernels::f32_from_f16(granite::kernels::f16_from_f32((float) x)); }
-
-// A BF16 projection as values and as the pack's units.
-struct Bf16Matrix {
-    int rows, cols;
-    std::vector<uint16_t> bits, units;
-    Bf16Matrix(int rows, int cols, unsigned seed) : rows(rows), cols(cols), bits((size_t) rows * cols), units(bits.size()) {
-        std::mt19937 rng(seed);
-        std::normal_distribution<float> n(0, 0.02f);
-        for (uint16_t& b : bits) b = bf16_bits(n(rng));
-        for (int r = 0; r < rows; ++r)
-            for (int c = 0; c < cols; ++c) {
-                const int in = r % 32, lane = 4 * (in % 8) + c % 16 / 4, word = 2 * (c % 4 / 2) + in / 8 % 2;
-                units[((size_t) (r / 32) * (cols / 16) + c / 16) * 512 + in / 16 * 256 + lane * 8 + word * 2 + c % 2] = bits[(size_t) r * cols + c];
-            }
-    }
-};
 
 // The largest error of rows of a product against the sizes of its terms.
 template <class W, class X, class Y>
@@ -593,15 +664,15 @@ void products() {
             for (const int n : {1, 8}) std::printf("bench attn_out, %d rows: %.1f us\n", n, time_us([&] { attn_out(units, x.on, n, own, link, nullptr); }));
     }
     const auto acts = [](int cols, unsigned seed) {
-        std::vector<uint16_t> x((size_t) N * cols);
+        std::vector<float> x((size_t) N * cols);
         std::mt19937 rng(seed);
         std::normal_distribution<float> n(0, 1);
-        for (uint16_t& b : x) b = bf16_bits(n(rng));
-        return x;
+        for (float& v : x) v = n(rng);
+        return halves(x);
     };
     {
-        const Bf16Matrix w(kSsmInRows, kEmbd, 25);
-        const uint8_t* const units = reinterpret_cast<const uint8_t*>(dev(w.units));
+        const SmallMatrix w(kSsmInRows, kEmbd, 25u);
+        const uint8_t* const units = dev_units(w);
         const std::vector<uint16_t> x = acts(kEmbd, 26);
         const uint16_t* const xd = dev(x);
         float* const ring = alloc<float>((size_t) kRing * kSsmInRows);
@@ -609,9 +680,9 @@ void products() {
         const Place* const at = dev(std::vector<Place>{place});
         ssm_in(units, xd, T, at, ring, nullptr);
         const std::vector<float> got = host(ring, (size_t) kRing * kSsmInRows);
-        report("ssm_in", product_error(kSsmInRows, kEmbd, T, [&](int r, int c) { return (double) bf16_value(w.bits[(size_t) r * kEmbd + c]); },
-                                       [&](int t, int c) { return (double) bf16_value(x[(size_t) t * kEmbd + c]); },
-                                       [&](int t, int r) { return got[(size_t) ((place.pos + t) % kRing) * kSsmInRows + r]; }), 5e-7);
+        report("ssm_in", product_error(kSsmInRows, kEmbd, T, [&](int r, int c) { return w.value[(size_t) r * kEmbd + c]; },
+                                       [&](int t, int c) { return (double) granite::kernels::f32_from_f16(x[(size_t) t * kEmbd + c]); },
+                                       [&](int t, int r) { return got[(size_t) ((place.pos + t) % kRing) * kSsmInRows + r]; }), 3e-6);   // the tensor cores truncate, a step after the other
         float* const rows = alloc<float>((size_t) N * kSsmInRows);
         ssm_in_prompt(units, xd, N, rows, nullptr);
         const std::vector<float> many = host(rows, (size_t) T * kSsmInRows);
@@ -622,8 +693,8 @@ void products() {
             for (const int n : {1, 8}) std::printf("bench ssm_in, %d rows: %.1f us\n", n, time_us([&] { ssm_in(units, xd, n, at, ring, nullptr); }));
     }
     {
-        const Bf16Matrix w(kEmbd, kInnerShare, 27);
-        const uint8_t* const units = reinterpret_cast<const uint8_t*>(dev(w.units));
+        const SmallMatrix w(kEmbd, kInnerShare, 27u);
+        const uint8_t* const units = dev_units(w);
         const std::vector<uint16_t> x = acts(kInnerShare, 28);
         const uint16_t* const xd = dev(x);
         const auto got = alone("ssm_out", [&](int first, int n) { ssm_out(units, xd + (size_t) first * kInnerShare, n, own, link, nullptr); }, own, kEmbd);
@@ -631,8 +702,8 @@ void products() {
         sent_too("ssm_out", got);
         ssm_out_prompt(units, xd, N, all, nullptr);
         expect(same(host(all, got.size()).data(), got.data(), got.size()), "ssm_out of a prompt: the window's bits");
-        report("ssm_out", product_error(kEmbd, kInnerShare, T, [&](int r, int c) { return (double) bf16_value(w.bits[(size_t) r * kInnerShare + c]); },
-                                        [&](int t, int c) { return (double) bf16_value(x[(size_t) t * kInnerShare + c]); },
+        report("ssm_out", product_error(kEmbd, kInnerShare, T, [&](int r, int c) { return w.value[(size_t) r * kInnerShare + c]; },
+                                        [&](int t, int c) { return (double) granite::kernels::f32_from_f16(x[(size_t) t * kInnerShare + c]); },
                                         [&](int t, int r) { return granite::kernels::f32_from_f16(got[(size_t) t * kEmbd + r]); }, true), 5.2e-7);
         if (g_bench)
             for (const int n : {1, 8}) std::printf("bench ssm_out, %d rows: %.1f us\n", n, time_us([&] { ssm_out(units, xd, n, own, link, nullptr); }));
@@ -760,7 +831,7 @@ void residual_rows() {
     for (size_t i = 0; i < embd.size(); ++i) embd[i] = bf16_bits(std::sin((float) i));
     const std::vector<int32_t> tokens = {5, 0, 63, 17, 5};
     Read r;
-    r.norm = dev(norm), r.x = alloc<float>((size_t) T * kEmbd), r.b = alloc<uint16_t>((size_t) T * kEmbd);
+    r.norm = dev(norm), r.x = alloc<float>((size_t) T * kEmbd), r.half = alloc<uint16_t>((size_t) T * kEmbd);
     Acts q(T, kEmbd);
     q.blank();
     r.q = q.on;
@@ -779,7 +850,7 @@ void residual_rows() {
         if (kind == 3) u.own = dev(part), u.other = u.own;
         residual(h, u, r, T, nullptr);
         const std::vector<float> hd = host(h, h0.size()), x = host(r.x, h0.size());
-        const std::vector<uint16_t> b = host(r.b, h0.size());
+        const std::vector<uint16_t> h16 = host(r.half, h0.size());
         q.q = host(r.q.q, q.q.size()), q.s = host(r.q.s, q.s.size());
         double h_err = 0, x_err = 0, q_err = 0;
         bool bits = true;
@@ -799,7 +870,7 @@ void residual_rows() {
             for (int c = 0; c < kEmbd; ++c) {
                 const size_t i = (size_t) t * kEmbd + c;
                 x_err = std::max(x_err, std::fabs(x[i] - v[c] * inv * norm[c]) / (std::fabs(v[c] * inv * norm[c]) + 1e-3));
-                bits = bits && b[i] == bf16_bits(x[i]);
+                bits = bits && h16[i] == granite::kernels::f16_from_f32(x[i]);
                 q_err = std::max(q_err, std::fabs(q.value(t, c, true) - x[i]) / q.s[i / kUnit]);
             }
         }
@@ -1068,6 +1139,30 @@ void draft_reads() {
     }
 }
 
+// A prompt's logits against the window's router.
+void router_rows() {
+    const granite::kernels::RouterArgs by{kExperts, kEmbd, kUsed, kExpertScale, granite::kernels::RouterGate::Sigmoid};
+    const float *const x = dev(uniform((size_t) kChunk * kEmbd, -4, 4, 61)), *const gate = dev(uniform((size_t) kExperts * kEmbd, -0.1f, 0.1f, 62)),
+                *const bias = dev(uniform(kExperts, -0.1f, 0.1f, 63));
+    float *const logits = alloc<float>((size_t) kChunk * kExperts), *const weights = alloc<float>((size_t) kChunk * kUsed);
+    int32_t* const ids = alloc<int32_t>((size_t) kChunk * kUsed);
+    granite::kernels::router(x, gate, bias, kChunk, by, logits, ids, weights, nullptr);
+    const std::vector<float> want = host(logits, (size_t) kChunk * kExperts);
+    float* const parts = alloc<float>((size_t) kRouterParts * kChunk * kExperts);
+    for (const int T : {1, 17, 170, 1001, kChunk}) {
+        must(cudaMemset(logits, 0xFF, (size_t) kChunk * kExperts * 4));
+        router_logits_prompt(x, gate, T, parts, logits, nullptr);
+        const std::vector<float> got = host(logits, (size_t) kChunk * kExperts);
+        uint32_t past = 0xFFFFFFFFu;
+        if (T < kChunk) std::memcpy(&past, &got[(size_t) T * kExperts], 4);
+        expect(same(got.data(), want.data(), (size_t) T * kExperts) && past == 0xFFFFFFFFu, "router: the logits of " + std::to_string(T) + " rows of a prompt, a window's bits");
+    }
+    if (g_bench) {
+        std::printf("bench router, %d rows: %.1f us, a window's kernel %.1f us\n", kChunk, time_us([&] { router_logits_prompt(x, gate, kChunk, parts, logits, nullptr); }),
+                    time_us([&] { granite::kernels::router(x, gate, bias, kChunk, by, logits, ids, weights, nullptr); }));
+    }
+}
+
 void draft_picks() {
     constexpr int kSide = kVocab / 2;
     // each half of the vocabulary's lists by the sampler, then a row's likeliest: ties go to the lower id
@@ -1110,8 +1205,10 @@ int main(int argc, char** argv) {
         run();
         release();
     };
+    section("load", load);
     section("experts", [] { experts(Units::Q5_1); });
     section("experts", [] { experts(Units::Q5_0); });
+    section("router", router_rows);
     section("ssm", ssm);
     section("products", products);
     if (g_bench) section("products", prompt_bench);

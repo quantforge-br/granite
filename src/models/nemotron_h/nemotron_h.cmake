@@ -1,6 +1,6 @@
 set(_nh src/models/nemotron_h)
-add_library(nemotron_h_kernels STATIC ${_nh}/kernels/attention.cu ${_nh}/kernels/draft.cu ${_nh}/kernels/experts.cu ${_nh}/kernels/products.cu
-  ${_nh}/kernels/prompts.cu ${_nh}/kernels/residual.cu ${_nh}/kernels/ssm.cu)
+add_library(nemotron_h_kernels STATIC ${_nh}/kernels/attention.cu ${_nh}/kernels/draft.cu ${_nh}/kernels/experts.cu ${_nh}/kernels/load.cu
+  ${_nh}/kernels/products.cu ${_nh}/kernels/prompts.cu ${_nh}/kernels/residual.cu ${_nh}/kernels/router.cu ${_nh}/kernels/ssm.cu)
 target_include_directories(nemotron_h_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(nemotron_h_kernels PUBLIC ${_gpu_runtime_target})
 if(BUILD_TESTING)

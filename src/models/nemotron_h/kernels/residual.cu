@@ -5,8 +5,6 @@
 
 #include "granite/kernels/peer_exchange.cuh"
 
-#include <cuda_bf16.h>
-
 namespace granite::models::nemotron_h {
 namespace {
 
@@ -28,8 +26,14 @@ __device__ __forceinline__ uint2 slots_words(const uint16_t* row, int col) {
     return bk::half_words(d);
 }
 
-__global__ void __launch_bounds__(kThreads) residual_kernel(float* __restrict__ h, const Update u, const Read r) {
+// A row a block; the blocks past `rows` ask for a line of `ahead` a thread, the first lines of all its runs first.
+__global__ void __launch_bounds__(kThreads) residual_kernel(float* __restrict__ h, const Update u, const Read r, int rows, const Ahead ahead) {
     __shared__ float part[kWarps], inv;
+    if ((int) blockIdx.x >= rows) {
+        const int i = (blockIdx.x - rows) * kThreads + threadIdx.x;
+        if (i < ahead.runs * ahead.lines) asm volatile("prefetch.global.L2 [%0];" :: "l"(ahead.w + i % ahead.runs * ahead.run + (size_t) (i / ahead.runs) * 128));
+        return;
+    }
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, t = blockIdx.x, col = 4 * tid;
     const size_t at = (size_t) t * kEmbd + col;
     float4 v;
@@ -93,10 +97,7 @@ __global__ void __launch_bounds__(kThreads) residual_kernel(float* __restrict__ 
     const float4 g = __ldg(reinterpret_cast<const float4*>(r.norm + col));
     const float x[4] = {v.x * inv * g.x, v.y * inv * g.y, v.z * inv * g.z, v.w * inv * g.w};
     if (r.x != nullptr) *reinterpret_cast<float4*>(r.x + at) = make_float4(x[0], x[1], x[2], x[3]);
-    if (r.b != nullptr) {
-        const __nv_bfloat162 p = __floats2bfloat162_rn(x[0], x[1]), q = __floats2bfloat162_rn(x[2], x[3]);
-        *reinterpret_cast<uint2*>(r.b + at) = make_uint2(*reinterpret_cast<const uint32_t*>(&p), *reinterpret_cast<const uint32_t*>(&q));
-    }
+    if (r.half != nullptr) *reinterpret_cast<uint2*>(r.half + at) = bk::half_words(make_float4(x[0], x[1], x[2], x[3]));
     if (r.q.q != nullptr) put8(x, r.q, at);
 }
 
@@ -111,8 +112,9 @@ void slots_sum(const uint16_t* slots, int T, uint16_t* own, void* stream) {
     slots_kernel<<<T, kThreads, 0, (cudaStream_t) stream>>>(slots, own);
     check_launch("slots");
 }
-void residual(float* h, const Update& u, const Read& r, int T, void* stream) {
-    residual_kernel<<<T, kThreads, 0, (cudaStream_t) stream>>>(h, u, r);
+void residual(float* h, const Update& u, const Read& r, int T, void* stream, const Ahead& ahead) {
+    const int blocks = T + (ahead.runs * ahead.lines + kThreads - 1) / kThreads;
+    residual_kernel<<<blocks, kThreads, 0, (cudaStream_t) stream>>>(h, u, r, T, ahead);
     check_launch("residual");
 }
 
