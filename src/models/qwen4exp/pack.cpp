@@ -97,7 +97,7 @@ bool read_dflash2(const core::ModelFile& f, const Geometry& g, Dflash2Meta& d, s
     d.eps = (float) eps->num();
     d.causal = causal->b;
     for (const Json& x : t->items) {
-        if (x.type != Json::Type::Int || x.neg || x.u + 1 >= (uint64_t) g.n_layers) {
+        if (x.type != Json::Type::Int || x.neg || x.u >= (uint64_t) g.n_layers - 1) {
             err = "meta.dflash2 names a target layer outside the model";
             return false;
         }
