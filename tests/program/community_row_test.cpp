@@ -168,6 +168,8 @@ int main(int argc, char** argv) {
     check(pack_quant_label("Inkling 2 Mini") == "unknown" && pack_quant_label("Hy4-flash NVFP4") == "NVFP4" &&
               pack_quant_label("Foo Q8_0") == "Q8_0" && pack_quant_label("Foo BF16") == "BF16" && pack_quant_label("Foo UD-Mini") == "unknown",
           "pack_quant_label: a last word without a digit is no quant label");
+    check(pack_quant_label("Foo Preview MXFP4", "GSQ-RCO IQ3_S") == "GSQ-RCO-IQ3_S" && pack_quant_label("Foo Preview MXFP4", "") == "MXFP4",
+          "pack_quant_label: experts from another file name the quantization, in one word");
     check(gguf_quant_label("/m/Inkling-2-Mini-UD-Q4_K_XL.gguf", "Inkling-2-Mini") == "Q4_K_XL" &&
               gguf_quant_label("models/gsq/Inkling-2-Mini-GSQ-RCO-IQ3_XS.gguf", "Inkling-2-Mini") == "GSQ-RCO-IQ3_XS" &&
               gguf_quant_label("Inkling-2-Mini-BF16.gguf", "Inkling-2-Mini") == "BF16",

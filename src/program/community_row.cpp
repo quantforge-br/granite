@@ -80,7 +80,12 @@ std::string cpu_label(const std::string& raw_name, int physical_cores) {
     return out;
 }
 
-std::string pack_quant_label(const std::string& name) {
+std::string pack_quant_label(const std::string& name, const std::string& experts) {
+    if (!experts.empty()) {
+        std::string q = experts;
+        std::replace(q.begin(), q.end(), ' ', '-');
+        return q;
+    }
     size_t b = 0, e = name.size();
     while (b < e && std::isspace((unsigned char) name[b])) ++b;
     while (e > b && std::isspace((unsigned char) name[e - 1])) --e;

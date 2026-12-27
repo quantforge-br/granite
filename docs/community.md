@@ -19,8 +19,9 @@ The row records `model` (the name the model's adapter reports for the pack's arc
 its file name), `quant` and `kv`, the KV cache format the run used: the preset passes `--kv int8` where the model takes
 it, else the format the model's adapter names for community rows, else the model's default (`fp16` for Nemotron Cascade,
 the pack's own `int4` or `int8` for Muse Glimmer). Rows of different models are not comparable. `quant` is the format
-word at the end of the pack's name, or the adapter's when the name has none (`NVFP4` for the Inkling pack). For a GGUF
-it is the part of the file name after its `general.basename` (`Inkling-2-Mini-UD-Q4_K_XL.gguf` records `Q4_K_XL`,
+word at the end of the pack's name, or the adapter's when the name has none (`NVFP4` for the Inkling pack). A pack whose
+routed experts came from another file names their quantization itself, and the row records that. For a GGUF it is the
+part of the file name after its `general.basename` (`Inkling-2-Mini-UD-Q4_K_XL.gguf` records `Q4_K_XL`,
 `Inkling-2-Mini-GSQ-RCO-IQ3_XS.gguf` records `GSQ-RCO-IQ3_XS`), since a GGUF's metadata does not name its mix; otherwise
 `unknown`.
 
