@@ -185,8 +185,8 @@ decode kernels over the chunk's queries; the attention takes eight adjacent rows
 selected 4-cell blocks, each block's keys and values staged once for the eight and each row multiplying its own cells, its
 scores int8 products of the cache's codes, so a row's softmax runs over its neighbours' stages and its bits depend on
 their selections. What each rounding costs is [measured](../precision/qwen4exp.md#the-prompt-paths-roundings). With two
-cards each card reads the hyper-connections of half the rows, from the n-gram embedding's layer on (the reads before it
-and the embedding take every row on both): a half's inputs cross to the other card before its mixer or FFN, and each
+cards each card embeds the n-grams and reads the hyper-connections of half the rows, from the embedding's layer on (the
+reads before it take every row on both): a half's inputs cross to the other card before its mixer or FFN, and each
 card sends the other the parts of the other's rows and adds the other's parts of its own. Inputs and parts are FP16, as
 in a decode window: a read's output is rounded to FP16 before the block takes it. With two cards, chunks of 1,024 rows
 or more run each half as two slices in row order, every slice read before any is mixed, so the copies run on a copy

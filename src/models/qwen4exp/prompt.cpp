@@ -48,6 +48,7 @@ constexpr uint64_t kScoreBytes = 64ull << 20;   // the block scores of one batch
 /// On two cards a chunk of at least this many rows runs as two slices, so one slice's parts cross while the other's
 /// are computed.
 constexpr int kSplitRows = 1024;
+constexpr int kSplitPle = 512;   // rows of a slice from which each card runs the n-gram embedding on its own rows
 
 /// A slice of the chunk: rows [off, off + n).
 struct Rows {
@@ -415,9 +416,9 @@ public:
         const Rows slice[2] = {{0, r0}, {r0, T_ - r0}};
         // With two cards each card reads the hyper-connections of its own rows of a slice, from the n-gram embedding's
         // layer on: the rows' inputs cross to the other card before the mixer or the feed-forward, and each card adds
-        // only its own rows' parts. The reads before that layer, and the embedding, take every row on both cards (the
-        // embedding's convolution reaches rows back across the cards' rows). A half whose reads are split reads every
-        // slice before any slice's mixer, so a slice's inputs cross while the other slice is read or mixed.
+        // only its own rows' parts. The reads before that layer take every row on both cards (the embedding's convolution
+        // reaches rows back across the cards' rows). A half whose reads are split reads every slice before any slice's
+        // mixer, so a slice's inputs cross while the other slice is read or mixed.
         const int pl = g.ple_layer;
         bool pending = false;
         for (int l = 0; l < g.n_layers; ++l) {
@@ -430,7 +431,7 @@ public:
                     if (fold) receive(s);
                     bool apply = fold;
                     if (h == 0 && l == pl) {
-                        for (int c = 0; c < n_; ++c) ple(c, r, apply);
+                        ple(r, apply);
                         apply = false;
                     }
                     for (int c = 0; c < n_; ++c) read_hc(c, l, h, whole ? r : own(c, r), apply);
@@ -550,7 +551,24 @@ private:
         }
     }
 
-    /// The n-gram embedding of layer ple_layer for rows r, after the pending write of the layer before.
+    /// The n-gram embedding of layer ple_layer for slice r. A card embeds its own rows and those that its convolution and
+    /// the history it leaves reach: the second card starts NG_HIST rows early (what it adds to those is never read), the
+    /// first ends with the slice's last NG_HIST rows.
+    void ple(const Rows& r, bool pending) {
+        for (int c = 0; c < n_; ++c) {
+            if (n_ < 2 || r.n < kSplitPle) {
+                ple(c, r, pending);
+                continue;
+            }
+            const Rows o = own(c, r);
+            const int lead = c == 0 ? 0 : NG_HIST;
+            ple(c, {o.off - lead, o.n + lead}, pending);
+            if (c == 0) ple(c, {r.off + r.n - NG_HIST, NG_HIST}, pending);
+        }
+    }
+
+    /// The same on card c for rows r, after the pending write of the layer before. Rows whose predecessors the call does
+    /// not hold take them from the history, which the call leaves at its last row.
     void ple(int c, const Rows& r, bool pending) {
         const Bufs& b = card_[c].b;
         const PleWeights& w = m_.ple(c);
@@ -636,8 +654,8 @@ private:
 
     /// Each card's own rows of slice r (mixed) to the other card, on the card's copy stream once they are read. A card
     /// next writes these rows after it has added the other card's parts of the next half, which the other card sends
-    /// after its mixer or feed-forward has read them. `after_ple`: the other card's n-gram embedding read all its rows of
-    /// the slice, these too, so they land once it has.
+    /// after its mixer or feed-forward has read them. `after_ple`: the other card's n-gram embedding read some of these
+    /// rows too, so they land once it has.
     void share(int s, const Rows& r, bool after_ple) {
         if (n_ < 2) return;
         for (int c = 0; c < n_; ++c) {
