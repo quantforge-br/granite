@@ -40,6 +40,13 @@ inline std::string context_overflow_line(long long prompt, long long max_new, lo
     return l + std::to_string(context) + ")\n";
 }
 
+/// An ERR of a message that may quote the request: a line break or another control character in it is a space.
+inline std::string error_line(std::string message) {
+    for (char& c : message)
+        if ((unsigned char) c < 0x20 || c == 0x7f) c = ' ';
+    return "ERR " + message + "\n";
+}
+
 /// `ERR context_no_room prompt=N context=C: <message>`: the prompt leaves no room to answer.
 inline std::string context_no_room_line(long long prompt, long long context) {
     return "ERR context_no_room prompt=" + std::to_string(prompt) + " context=" + std::to_string(context) +

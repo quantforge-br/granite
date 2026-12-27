@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 import unittest
 
-from serve.frontend import ChatTemplate, openai_to_messages
+from serve.frontend import ChatTemplate, anthropic_to_messages, openai_to_messages
 from serve.engine.mock import MockEngine
 from serve.handler import serve
 from serve.service import Service
@@ -37,6 +37,25 @@ def rendered(messages):
 
 
 class ChatToolResults(unittest.TestCase):
+    def test_arguments_that_are_no_object_do_not_refuse_the_conversation(self):
+        for raw, kept in (('{"path":"a', {"arguments": '{"path":"a'}), ("[1]", {"arguments": [1]}), ("", {}),
+                          (None, {}), ({"path": "a"}, {"path": "a"})):
+            call = {"id": "call_a", "type": "function", "function": {"name": "read_file", "arguments": raw}}
+            messages = normalized([{"role": "user", "content": "x"}, {"role": "assistant", "tool_calls": [call]}])
+            self.assertEqual(messages[1]["tool_calls"], [{"function": {"name": "read_file", "arguments": kept}}])
+
+    def test_the_anthropic_api_orders_results_by_their_ids(self):
+        def use(name):
+            return {"type": "tool_use", "id": name, "name": "read_file", "input": {"path": name}}
+        def result(name):
+            return {"type": "tool_result", "tool_use_id": name, "content": "RESULT_" + name}
+        messages, _, _ = anthropic_to_messages({"messages": [
+            {"role": "user", "content": "x"}, {"role": "assistant", "content": [use("a"), use("b")]},
+            {"role": "user", "content": [result("b"), result("a"), {"type": "text", "text": "go on"}]}]})
+        self.assertEqual([m["content"] for m in messages[2:]], ["RESULT_a", "RESULT_b", "go on"])
+        self.assertTrue(all(set(m) == {"role", "content"} for m in messages[2:]))
+        self.assertTrue(all(set(c) == {"function"} for c in messages[1]["tool_calls"]))
+
     def test_reversed_results_of_the_same_function_follow_call_ids(self):
         raw = history()
         before = copy.deepcopy(raw)

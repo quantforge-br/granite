@@ -218,7 +218,7 @@ bool json_unquote(const std::string& lit, std::string& out) {
                     v = 0x10000 + ((v - 0xD800) << 10) + (lo - 0xDC00);
                     i += 6;
                 }
-                append_utf8(out, v);
+                append_utf8(out, v >= 0xD800 && v < 0xE000 ? 0xFFFD : v);   // a lone surrogate is no character
                 break;
             }
             default: return false;

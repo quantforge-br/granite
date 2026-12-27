@@ -33,6 +33,7 @@ from serve.config import (  # noqa: E402
     sampling_defaults_from_config,
     sampling_items,
     start_items,
+    tcp_port,
     model_line,
     server_options,
     split_engine_extras,
@@ -182,6 +183,16 @@ class ConfigFile(unittest.TestCase):
                              "^--model and --alias are not supported when using a config file$")):
             with self.assertRaisesRegex(ValueError, text):
                 model_settings(build_parser(), ["--config", p, *extra])
+
+    def test_a_context_that_is_no_number_is_named(self):
+        with self.assertRaisesRegex(ValueError, "--max-context: expected a whole number, not '32k'"):
+            parse(["--parallel", "2", "--max-context", "32k"])
+
+    def test_a_port_out_of_range_is_refused(self):
+        self.assertEqual(tcp_port("65535"), 65535)
+        for text in ("65536", "-1", "http", ""):
+            with self.assertRaises(argparse.ArgumentTypeError):
+                tcp_port(text)
 
     def test_the_command_line_applies_to_every_model(self):
         p = conf({"models": [{"model": "a.granite", "parallel": 2, "max-context": 8192}, {"model": "b.granite"}]})
@@ -514,7 +525,7 @@ class EveryOption(unittest.TestCase):
             return True
         if act.choices:
             return [c for c in act.choices][-1]
-        if act.type is int or act.type is parallel_count or act.type is budget_count:
+        if act.type is int or act.type in (parallel_count, budget_count, tcp_port):
             return 7
         if act.dest == "answer_room":
             return 7

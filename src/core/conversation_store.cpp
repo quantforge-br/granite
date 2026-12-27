@@ -86,6 +86,11 @@ struct Section {
 };
 static_assert(sizeof(Section) == 96, "a fixed section record");
 
+// whether a layer's cells or a cell's bytes, as a section states them, are counts whose product 64 bits hold
+bool counts(const int64_t* v, int n) {
+    return std::all_of(v, v + n, [](int64_t x) { return x >= 0 && x <= int64_t{1} << 31; });
+}
+
 uint64_t align_up(uint64_t v, uint64_t a) { return (v + a - 1) / a * a; }
 uint64_t blocks_of(uint64_t bytes) { return (bytes + kBlock - 1) / kBlock; }
 
@@ -740,7 +745,7 @@ uint64_t ConversationStore::load_bytes(const Match& m) const {
     uint64_t n = (uint64_t) m.tokens * 4 * 3, state = 0;
     for (const Section& s : e.table) {
         if (s.kind >= kGdn && s.kind <= kBlockPos && s.index == kLive) state += s.bytes;
-        if (s.kind == kKvRate) {   // the cells up to the match, at most the stored ones
+        if (s.kind == kKvRate && counts(s.meta, 6)) {   // the cells up to the match, at most the stored ones
             const int64_t cells = std::min<int64_t>(m.tokens + 4, s.meta[5]);
             n += (s.meta[0] + s.meta[1] + s.meta[2] + s.meta[3]) * (uint64_t) cells +
                  (uint64_t) s.meta[4] * (uint64_t) (cells + 1);
@@ -944,29 +949,33 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
             default: return c.state_e;
         }
     };
-    auto read_state = [&](size_t file, uint32_t index, ConversationCheckpoint& c) {
+    auto read_state = [&](size_t file, uint32_t index, ConversationCheckpoint& c) -> bool {
+        uint32_t seen = 0;
         for (const Section& s : opened[file].tab) {
             if (s.kind < kGdn || s.kind > kBlockPos || s.index != index) continue;
+            if (seen & 1u << (s.kind - kGdn)) return false;   // its buffer would change size under the first one's part
+            seen |= 1u << (s.kind - kGdn);
             CheckpointBytes& d = state_field(c, s.kind);
             d.resize(s.bytes);
             parts.push_back({file, &s, s.bytes, [&d](uint64_t o, const uint8_t* p, uint64_t n) { std::memcpy(d.data() + o, p, n); }});
         }
+        return true;
     };
     if (cut.live < 0) {
         bool live = false;
         for (const Section& s : opened[0].tab) live = live || (s.kind >= kGdn && s.kind <= kBlockPos && s.index == kLive);
         if (!live) return fail("no state at the match", SIZE_MAX);
-        read_state(0, kLive, img.live);
+        if (!read_state(0, kLive, img.live)) return fail("a state stored twice", SIZE_MAX);
     }
     else {
         if (!open_part('s', check_keys[(size_t) cut.live], checks[(size_t) cut.live], checks[(size_t) cut.live]))
             return fail(error, opened.size() - 1);
-        read_state(opened.size() - 1, 0, img.live);
+        if (!read_state(opened.size() - 1, 0, img.live)) return fail("a state stored twice", opened.size() - 1);
     }
     if (cut.root >= 0) {
         if (!open_part('s', check_keys[(size_t) cut.root], checks[(size_t) cut.root], checks[(size_t) cut.root]))
             return fail(error, opened.size() - 1);
-        read_state(opened.size() - 1, 0, root);
+        if (!read_state(opened.size() - 1, 0, root)) return fail("a state stored twice", opened.size() - 1);
     }
     // the K/V: each layer's shapes and rates, then its bytes from the blocks below the tail and from the tail
     img.kv.resize((size_t) h.n_kv);
@@ -982,15 +991,14 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
             k.heads = s.meta[2]; k.head_dim = s.meta[3]; k.page_size = s.meta[4]; k.idx_dim = s.meta[6];
             kv_cells[s.index] = s.meta[1];
             kv_rows[s.index] = s.meta[5];
-            if (k.page_size <= 0 || s.meta[1] < tail_from || s.meta[5] < 0 || k.idx_dim < 0) return fail("bad K/V extents", SIZE_MAX);
+            if (!counts(s.meta + 1, 6) || k.page_size == 0 || s.meta[1] < tail_from) return fail("bad K/V extents", SIZE_MAX);
             k.cells = (P + k.page_size - 1) / k.page_size * k.page_size;
             k.pooled_rows = s.meta[5] > 0 ? P + 1 : 0;
             if (k.cells > s.meta[1] || k.pooled_rows > s.meta[5]) return fail("K/V shorter than the match", SIZE_MAX);
         } else if (s.kind == kKvRate) {
             if (s.index >= (uint32_t) h.n_kv) return fail("a K/V layer out of range", SIZE_MAX);
             Rate& r = rates[s.index];
-            for (int b = 0; b < 5; ++b)
-                if (s.meta[b] < 0) return fail("bad K/V rates", SIZE_MAX);
+            if (!counts(s.meta, 5)) return fail("bad K/V rates", SIZE_MAX);
             for (int b = 0; b < 4; ++b) r.cell[b] = (uint64_t) s.meta[b];
             r.row = (uint64_t) s.meta[4];
             rated[s.index] = 1;

@@ -34,7 +34,7 @@ struct SamplerParams {
     bool greedy = false;
     const float* logit_bias = nullptr;   // optional device array [n_vocab] added to the logits first; -inf bans
     int* top_ids = nullptr;      // optional device array [n_tokens][n_top]: the sampled path's kept list, best first,
-    int n_top = 0;               // -1 after it (0..32 ids per row; the greedy path leaves it unwritten)
+    int n_top = 0;               // -1 after it (0..32 ids per row; the greedy and the wide path leave it unwritten)
     // Drawn drafts (speculative sampling), device arrays: rows t < n_drawn carry the draft drafts[t] (the token after
     // row t), drawn from the proposal q_p[t][j] over the ids q_ids[t][j], j < q_n.  Such a row keeps its draft with
     // probability min(1, p(d) / q(d)) and otherwise draws from max(p - q, 0) renormalized: its token has the row's

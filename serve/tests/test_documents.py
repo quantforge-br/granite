@@ -270,6 +270,13 @@ class DataUrls(unittest.TestCase):
         for url in ("data:text/plain,hi%20there", "data:text/plain;note=base64_x,hi there"):
             self.assertEqual(self.read(url), want, url)
 
+    def test_line_wrapped_base64_is_read(self):
+        block = anthropic_doc(PAPER, "paper.pdf")
+        whole = documents.expand_documents([block])
+        data = block["source"]["data"]
+        block["source"]["data"] = "\r\n".join(data[i:i + 76] for i in range(0, len(data), 76))
+        self.assertEqual(documents.expand_documents([block]), whole)
+
     def test_the_size_limit_holds_in_any_encoding(self):
         with mock.patch.object(documents, "MAX_DOCUMENT_BYTES", 8):
             self.assertIn("8 bytes!", self.read("data:text/plain,8 bytes!"))
@@ -321,6 +328,11 @@ def office(parts: dict) -> bytes:
     return out.getvalue()
 
 
+def zipped(data: bytes) -> dict:
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        return {name: z.read(name).decode() for name in z.namelist()}
+
+
 DOCX = office({"word/document.xml": f'<w:document {W}><w:body>'
                '<w:p><w:r><w:t>Spec</w:t></w:r></w:p>'
                '<w:p><w:r><w:t xml:space="preserve">Port </w:t></w:r><w:r><w:t>9473</w:t><w:tab/><w:t>fixed</w:t></w:r></w:p>'
@@ -359,6 +371,14 @@ class OfficeFiles(unittest.TestCase):
         media = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
         self.assertEqual(self.read(XLSX, media, "q3.xlsx"), '<document name="q3.xlsx" sheets="1">\n[sheet Sales]\n'
                          'Region | Units\nSouth | 52 | TRUE | top\n</document>')
+
+    def test_a_link_out_of_the_file_is_no_slide_and_a_path_may_climb(self):
+        parts = zipped(PPTX)
+        rels = "ppt/_rels/presentation.xml.rels"
+        parts[rels] = parts[rels].replace('Target="slides/slide1.xml"', 'Target="https://x.test/a" TargetMode="External"')
+        parts[rels] = parts[rels].replace('Target="slides/slide2.xml"', 'Target="../ppt/./slides/slide2.xml"')
+        self.assertEqual(self.read(office(parts), name="deck.pptx"),
+                         '<document name="deck.pptx" slides="1">\n[slide 1]\nRoadmap\nShip documents\n</document>')
 
     def test_every_api_reads_them(self):
         data_url = "data:application/vnd.openxmlformats-officedocument.wordprocessingml.document;base64," + b64(DOCX)
@@ -427,6 +447,10 @@ class Refusals(unittest.TestCase):
         with mock.patch.object(documents, "MAX_PAGES", 1):
             documents._cache.clear()
             self.refused(anthropic_doc(PAPER), "2 pages; at most 1 are read")
+        for want, count in ((None, 2000000), ("1-2000000", 2000000), ("1-600,599-601,9", 601), ("1-400,1000-1400", 801)):
+            with self.subTest(want=want), self.assertRaisesRegex(ValueError, f" {count} pages; at most 600 are read"):
+                documents._page_list(want, 2000000, "big.pdf")   # refused before the pages are listed
+        self.assertEqual(documents._page_list("1-600,2-3", 2000000, "big.pdf"), (list(range(600)), "1-600"))
 
 
 class ByUrlOrPath(unittest.TestCase):

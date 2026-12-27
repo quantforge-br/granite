@@ -265,12 +265,13 @@ def make_handler(target: Service | Router):
             read is EOF (the request is fully read, so data is not a hang-up)."""
             done = self.watch_done = threading.Event()
             sock = self.connection
+            poll = select.poll()
+            poll.register(sock, select.POLLIN)
 
             def watch():
                 while not done.wait(0.5) and not cancel.is_set():
                     try:
-                        readable, _, _ = select.select([sock], [], [], 0)
-                        gone = bool(readable) and sock.recv(1, socket.MSG_PEEK) == b""
+                        gone = bool(poll.poll(0)) and sock.recv(1, socket.MSG_PEEK) == b""
                     except (ConnectionError, TimeoutError):
                         gone = True
                     except (OSError, ValueError):            # socket closed: the request has ended
@@ -607,7 +608,7 @@ def make_handler(target: Service | Router):
             try:
                 if not router.multi:
                     svc.wait_load()                          # a load in progress is waited for, not refused
-            except (GpuBusy, EngineDied) as e:
+            except (GpuBusy, EngineDied, EngineStuck) as e:
                 self._json(503, {"error": {"type": "server_error", "message": str(e)}})
                 return
             if not svc.loaded() and not getattr(svc.engine, "unloaded", False):

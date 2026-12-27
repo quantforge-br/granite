@@ -468,7 +468,7 @@ def main() -> int:
         else:
             svc.start_load()                            # the page and the API are up; requests wait for the load
     if a.open:
-        open_when_ready(svc, f"http://{'127.0.0.1' if a.host in ('0.0.0.0', '') else a.host}:{a.port}/",
+        open_when_ready(svc, f"http://{here}:{a.port}/",
                         now=bool(a.mock_engine or a.lazy))
     # SIGTERM takes Ctrl+C's path (QUIT to the engine) so a container stop does not orphan it
     def on_sigterm(signum, frame):

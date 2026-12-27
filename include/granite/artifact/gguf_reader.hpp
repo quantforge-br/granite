@@ -508,9 +508,14 @@ private:
         alignment_ = align;
         data_start_ = (c.pos() + align - 1) / align * align;
         if (data_start_ > size_) throw std::runtime_error("GGUF: data section starts past EOF");
-        for (const TensorInfo& t : tensors_)
-            if (t.offset > size_ - data_start_ || tensor_payload_bytes(t) > size_ - data_start_ - t.offset)
+        for (const TensorInfo& t : tensors_) {
+            const uint64_t bytes = tensor_payload_bytes(t);
+            int be = 0, bb = 0;
+            if (bytes == 0 && block_geometry(t.type, be, bb) && std::find(t.shape.begin(), t.shape.end(), 0u) == t.shape.end())
+                throw std::runtime_error("GGUF: tensor '" + t.name + "' has a shape no " + t.type_name() + " tensor has");
+            if (t.offset > size_ - data_start_ || bytes > size_ - data_start_ - t.offset)
                 throw std::runtime_error("GGUF: tensor '" + t.name + "' runs past the end of the file " + path_);
+        }
     }
 
     std::string path_;

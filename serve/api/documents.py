@@ -11,6 +11,7 @@ import contextlib
 import hashlib
 import io
 import logging
+import posixpath
 import re
 import threading
 import time
@@ -19,7 +20,7 @@ import zipfile
 from collections import OrderedDict
 from xml.etree import ElementTree
 
-from serve.engine.image_source import IMAGE_MAX_PIXELS, ImageRefused, ImageSources, load_image
+from serve.engine.image_source import BASE64_SPACE, IMAGE_MAX_PIXELS, ImageRefused, ImageSources, load_image
 
 DOCUMENT_PARTS = ("document", "file", "input_file")
 MAX_DOCUMENT_BYTES = 64 << 20       # one document's bytes after base64
@@ -186,6 +187,7 @@ def _data_url(value, kind: str) -> tuple[str, bytes]:
 def _b64(value, what: str) -> bytes:
     if not isinstance(value, str):
         raise ValueError(f"{what} must be a base64 string")
+    value = value.translate(BASE64_SPACE)
     if len(value) > MAX_DOCUMENT_BYTES * 4 // 3 + 4:
         raise ValueError(f"{what}: a document is limited to {MAX_DOCUMENT_BYTES >> 20} MiB")
     try:
@@ -256,9 +258,6 @@ def _read_pdf(data: bytes, name: str, want) -> tuple[int, str | None, tuple]:
     except Exception as e:  # noqa: BLE001  pypdf raises many kinds on a damaged file
         raise ValueError(f"document {name!r} could not be read as a PDF: {e}") from None
     chosen, read = _page_list(want, n, name)
-    if len(chosen) > MAX_PAGES:
-        raise ValueError(f"document {name!r}: {len(chosen)} pages; at most {MAX_PAGES} are read per document "
-                         "(name the ones to read with \"pages\")")
     items, text, scans, chars, image_bytes = [], [], 0, 0, 0
     for k in chosen:
         try:
@@ -292,15 +291,20 @@ def _read_pdf(data: bytes, name: str, want) -> tuple[int, str | None, tuple]:
 
 def _page_list(want, n: int, name: str) -> tuple[list[int], str | None]:
     """The 0-based pages `want` names ("3", "1-5", "1-5,8", or a number), in order without repeats, and the 1-based
-    ranges as text; None names every page."""
+    ranges as text; None names every page. ValueError for more than MAX_PAGES, before they are listed."""
+    def at_most(count: int) -> None:
+        if count > MAX_PAGES:
+            raise ValueError(f"document {name!r}: {count} pages; at most {MAX_PAGES} are read per document "
+                             "(name the ones to read with \"pages\")")
     if want is None:
+        at_most(n)
         return list(range(n)), None
     if isinstance(want, int) and not isinstance(want, bool):
         want = str(want)
     usage = f"document {name!r}: pages must name pages and ranges such as \"1-5,8\", not {want!r}"
     if not isinstance(want, str) or not want.strip():
         raise ValueError(usage)
-    chosen = set()
+    spans = []
     for piece in want.split(","):
         m = re.fullmatch(r"\s*(\d+)\s*(?:-\s*(\d+)\s*)?", piece)
         if not m:
@@ -310,14 +314,16 @@ def _page_list(want, n: int, name: str) -> tuple[list[int], str | None]:
             raise ValueError(usage)
         if last > n:
             raise ValueError(f"document {name!r}: page {last} is past its end ({n} pages)")
-        chosen.update(range(first - 1, last))
-    pages = sorted(chosen)
-    runs, start = [], pages[0]
-    for a, b in zip(pages, pages[1:] + [None]):
-        if b != a + 1:
-            runs.append(f"{start + 1}" if start == a else f"{start + 1}-{a + 1}")
-            start = b
-    return pages, ",".join(runs)
+        spans.append((first, last))
+    runs = []
+    for first, last in sorted(spans):
+        if runs and first <= runs[-1][1] + 1:
+            runs[-1][1] = max(runs[-1][1], last)
+        else:
+            runs.append([first, last])
+    at_most(sum(last - first + 1 for first, last in runs))
+    return ([k for first, last in runs for k in range(first - 1, last)],
+            ",".join(f"{first}" if first == last else f"{first}-{last}" for first, last in runs))
 
 
 def _stated_pixels(img) -> int:
@@ -428,12 +434,12 @@ def _xml(z: zipfile.ZipFile, path: str, left: list[int]):
 
 def _targets(part, main: str, rels: str, base: str, rel_tag: str, list_tag: str) -> list[tuple[str, str]]:
     """(name, part path) of the slides or sheets `main` lists, in its order, through its relationships."""
-    links = {r.get("Id"): r.get("Target", "") for r in part(rels).iter(rel_tag)}
+    links = {r.get("Id"): r.get("Target", "") for r in part(rels).iter(rel_tag) if r.get("TargetMode") != "External"}
     out = []
     for node in next((n for n in part(main).iter() if n.tag.endswith("}" + list_tag)), ElementTree.Element("x")):
         target = links.get(node.get(f"{_R}id"), "")
         if target:
-            out.append((node.get("name") or "", target.lstrip("/") if target.startswith("/") else base + target))
+            out.append((node.get("name") or "", posixpath.normpath(posixpath.join("/", base, target)).lstrip("/")))
     return out
 
 

@@ -210,6 +210,10 @@ int adapter_generate(granite::model::ModelSession* sess, const std::vector<int64
         blocks[i].at = image_at[i];
         std::ifstream f(images[i], std::ios::binary);
         const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        if (bytes.empty()) {
+            granite::log::error("granite generate", "cannot read the image %s", images[i].c_str());
+            return 1;
+        }
         const auto te = Clock::now();
         const granite::model::Result er = sess->encode_image(bytes.data(), bytes.size(), blocks[i].rows, blocks[i].n_rows, blocks[i].grid);
         if (!er.ok()) {

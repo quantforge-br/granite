@@ -60,6 +60,77 @@ bool left_recursive(const std::vector<Rule>& rules, size_t idx, std::vector<bool
     return false;
 }
 
+// The rules that can match nothing, through any chain of references.
+std::vector<bool> empty_rules(const std::vector<Rule>& rules) {
+    struct Alternate { size_t rule, open; };   // `open`: its references not known to match nothing
+    std::vector<Alternate> alts;
+    std::vector<std::vector<size_t>> uses(rules.size());   // the alternates of references only that name a rule
+    std::vector<bool> empty(rules.size());
+    std::vector<size_t> todo;
+    const auto close = [&](size_t rule) {
+        if (!empty[rule]) todo.push_back(rule);
+        empty[rule] = true;
+    };
+    for (size_t r = 0; r < rules.size(); ++r) {
+        for (size_t b = 0, e = 0; e < rules[r].size(); b = ++e) {
+            bool refs = true;
+            for (; !end_of_seq(rules[r][e]); ++e) refs = refs && rules[r][e].type == ElemType::RuleRef;
+            if (!refs) continue;
+            for (size_t i = b; i < e; ++i) uses[rules[r][i].value].push_back(alts.size());
+            alts.push_back({r, e - b});
+            if (b == e) close(r);
+        }
+    }
+    while (!todo.empty()) {
+        const size_t r = todo.back();
+        todo.pop_back();
+        for (size_t a : uses[r])
+            if (--alts[a].open == 0) close(alts[a].rule);
+    }
+    return empty;
+}
+
+// A rule from which the closure would never end: a cycle of references, each reached with no character read, one of them
+// with something after it, which every turn of the cycle leaves on the stack. A cycle of last references leaves nothing
+// and comes back to the same stack. The rules' count when there is none.
+size_t endless_rule(const std::vector<Rule>& rules) {
+    struct Edge { size_t to; bool leaves; };
+    const std::vector<bool> empty = empty_rules(rules);
+    std::vector<std::vector<Edge>> edges(rules.size());
+    for (size_t r = 0; r < rules.size(); ++r) {
+        bool at_start = true;
+        for (size_t i = 0; i < rules[r].size(); ++i) {
+            const Element& e = rules[r][i];
+            const bool ref = e.type == ElemType::RuleRef;
+            if (ref && at_start) edges[r].push_back({e.value, !end_of_seq(rules[r][i + 1])});
+            at_start = end_of_seq(e) || (at_start && ref && empty[e.value]);
+        }
+    }
+    // Tarjan's components: rules of one component reach one another
+    size_t count = 0, found = rules.size();
+    std::vector<size_t> order(rules.size()), low(rules.size()), part(rules.size(), rules.size()), open;
+    std::function<void(size_t)> visit = [&](size_t r) {
+        order[r] = low[r] = ++count;
+        open.push_back(r);
+        for (const Edge& e : edges[r]) {
+            if (!order[e.to]) visit(e.to);
+            if (part[e.to] == rules.size()) low[r] = std::min(low[r], low[e.to]);
+        }
+        if (low[r] != order[r]) return;
+        for (size_t m = rules.size(); m != r;) {
+            m = open.back();
+            open.pop_back();
+            part[m] = r;
+        }
+    };
+    for (size_t r = 0; r < rules.size(); ++r)
+        if (!order[r]) visit(r);
+    for (size_t r = 0; r < rules.size() && found == rules.size(); ++r)
+        for (const Edge& e : edges[r])
+            if (e.leaves && part[e.to] == part[r]) found = r;
+    return found;
+}
+
 // Throws if a rule refers to a rule that is not defined or if any rule is left-recursive.
 void check_rules(const std::vector<Rule>& rules, const std::function<std::string(uint32_t)>& name_of) {
     for (const Rule& r : rules) {
@@ -76,6 +147,8 @@ void check_rules(const std::vector<Rule>& rules, const std::function<std::string
         if (left_recursive(rules, i, visited, in_progress, may_be_empty))
             throw std::runtime_error("left recursion in rule '" + name_of((uint32_t) i) + "'");
     }
+    if (const size_t r = endless_rule(rules); r < rules.size())
+        throw std::runtime_error("left recursion in rule '" + name_of((uint32_t) r) + "'");
 }
 
 }  // namespace

@@ -141,6 +141,10 @@ int main() {
             CHECK(std::fabs(std::atof(c[3].c_str()) - lse) < 1e-5);
             CHECK(c[4].rfind("2:", 0) == 0 && c[5].rfind("3:", 0) == 0);   // the tie at 3.0 goes to the lower id first
         }
+        // a stream of another vocabulary leaves the base's as it is
+        CHECK(s.begin_stream(ids.data(), (int64_t) ids.size(), 2, 2, kVocab + 1, err));
+        CHECK(!s.begin(1, prompt.data(), (int64_t) prompt.size(), kVocab + 1, err));
+        CHECK(s.begin(1, prompt.data(), (int64_t) prompt.size(), kVocab, err));
     }
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);

@@ -128,6 +128,14 @@ static void test_ref() {
     std::string err;
     CHECK(json_schema_to_gbnf(R"({"$ref":"#/nope"})", err).empty() && !err.empty());
     CHECK(json_schema_to_gbnf("{", err).empty());
+    // references that lead only to one another
+    for (const char* loop : {R"({"$defs":{"a":{"$ref":"#/$defs/a"}},"allOf":[{"$ref":"#/$defs/a"}]})",
+                             R"({"$defs":{"a":{"$ref":"#/$defs/b"},"b":{"$ref":"#/$defs/a"}},"allOf":[{"type":"object"},{"$ref":"#/$defs/a"}]})",
+                             R"({"$ref":"#/$defs/a","$defs":{"a":{"$ref":"#/$defs/a"}}})"}) {
+        CHECK(json_schema_to_gbnf(loop, err).empty() && err.find("leads only to itself") != std::string::npos);
+    }
+    auto chain = build(R"({"$defs":{"a":{"$ref":"#/$defs/b"},"b":{"type":"integer"}},"$ref":"#/$defs/a"})");
+    CHECK(chain && ok(chain, "7"));
 }
 
 static const char* kTools = R"([
@@ -547,6 +555,17 @@ static void test_limits() {
     CHECK(draft4 && !ok(draft4, "5") && ok(draft4, "6"));
     auto large = build(R"({"const":1e999})");
     CHECK(large && ok(large, "1e999"));
+    auto widest = build(R"({"const":18446744073709551615})");
+    CHECK(widest && ok(widest, "18446744073709551615"));
+    for (const char* number : {"-", "01", "-01", "1.", ".5", "1.e2", "1e", "1e+", "1-2", "1.2.3", "+1"}) {
+        CHECK(json_schema_to_gbnf("{\"const\":" + std::string(number) + "}", err).empty() && err.find("json") != std::string::npos);
+    }
+    for (const char* number : {"0", "-7", "10", "12345678901234567890"}) {
+        auto g = build("{\"const\":" + std::string(number) + "}");
+        CHECK(g && ok(g, number));
+    }
+    auto fraction = build(R"({"enum":[0.5,-0.25,1.5e+3,2E-1]})");
+    CHECK(fraction && ok(fraction, "0.5") && ok(fraction, "-0.25") && ok(fraction, "1500.0") && ok(fraction, "0.2"));
 
     // a $ref's index past any array: the parameter has no schema of its own, and the engine goes on
     const std::string tools = R"([{"name":"w","parameters":{"type":"object","properties":{"a":{"$ref":"#/list/99999999999999999999999"}},"list":[{"type":"integer"}]}}])";

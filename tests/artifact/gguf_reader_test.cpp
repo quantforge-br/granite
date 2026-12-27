@@ -113,6 +113,8 @@ int main() {
         check(refused(24, ~uint64_t{0} - 31), "  and one that wraps it back into the file");
         // the 19 letters of the name at 32, then n_dims, the dimension at 55, the type and the offset at 67
         check(refused(55, 1 << 20), "a tensor longer than the file: refused");
+        check(refused(55, uint64_t{1} << 62), "  and one whose bytes 64 bits do not count");
+        check(refused(63, 8), "a row that is no whole number of its type's blocks: refused");
         check(refused(67, 64), "a tensor that starts past the end: refused");
         check(refused(67, ~uint64_t{0} - 31), "  and one whose end wraps back into the file");
     }

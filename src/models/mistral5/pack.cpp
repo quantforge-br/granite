@@ -227,11 +227,11 @@ bool image_tokens(Pack& p, std::string& err) {
             err = std::string("the tokenizer has no ") + name + " token";
             return false;
         }
+        if (v->u64() >= (uint64_t) g.n_vocab) {
+            err = std::string("the tokenizer's ") + name + " token is outside the vocabulary";
+            return false;
+        }
         *id = (int) v->u64();
-    }
-    if (!image_tokens_ok(g)) {
-        err = "image token ids outside the vocabulary";
-        return false;
     }
     return true;
 }

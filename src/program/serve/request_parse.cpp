@@ -3,6 +3,8 @@
 #include "../cli/tokens.hpp"
 #include "logprobs.hpp"
 
+#include "granite/protocol.hpp"
+
 namespace granite::program::serve {
 
 Flow Request::parse() {
@@ -31,7 +33,6 @@ Flow Request::parse() {
     req_penalty_last_n = 0;
     req_bias_present = false;
     req_gprompt = -1;       // gprompt=N: the first N ids are the prompt, the rest tokens the request has already generated
-    req_cvec = 1;   // cvec=0|1: a loaded control vector for this request (on when absent)
     req_relax = 0.0f;   // relax=P: this request's --relaxed-drafting (0 = exact)
     // ppl=K [ppl_t=T]: quality gate (granite/program/ppl_gate.hpp) - chunk K of --ppl-base, the rest of
     // the chunk teacher-forced through verify windows of T tokens, every token committed
@@ -59,7 +60,6 @@ Flow Request::parse() {
             if (key == "logit_bias") { req_bias_text = tok.substr(eq + 1); req_bias_present = true; }
             else if (key == "grammar") req_grammar_text = tok.substr(eq + 1);
             else if (key == "gprompt") req_gprompt = std::atoll(tok.c_str() + eq + 1);
-            else if (key == "cvec") req_cvec = std::atoi(tok.c_str() + eq + 1);
             else if (key == "temperature") req_temperature = fv;
             else if (key == "top_p") req_top_p = fv;
             else if (key == "top_k") req_top_k = std::atoi(tok.c_str() + eq + 1);
@@ -147,12 +147,18 @@ Flow Request::parse() {
             } else {
                 ids.assign(it->second.ids.begin(), it->second.ids.end());
                 std::vector<int64_t> more;
-                ids_ok = *after != '+' || cli::parse_i64_list(after + 1, more, pe);
+                if (*after == '+') ids_ok = cli::parse_i64_list(after + 1, more, pe);
+                else if (*after == '\0' || *after == ' ') ids_ok = true;
+                else pe = "after a held prompt: +<id,id,...>";
                 ids.insert(ids.end(), more.begin(), more.end());
             }
         } else {
             ids_ok = cli::parse_i64_list(endp, ids, pe);
         }
+    }
+    if (ids_ok && ids.empty()) {
+        ids_ok = false;
+        pe = "the prompt is empty";
     }
     if (max_new < 1 || endp == nullptr || (geni && emb_path.empty()) || !ids_ok) {
         std::printf("ERR bad request: %s\n", pe.empty() ? "max_new" : pe.c_str());
@@ -178,7 +184,7 @@ Flow Request::parse() {
             }
         }
         else if (!gguard->on()) gguard.reset();
-        if (!gerr.empty()) { std::printf("ERR grammar: %s\n", gerr.c_str()); return Flow::next; }
+        if (!gerr.empty()) { std::fputs(granite::protocol::error_line("grammar: " + gerr).c_str(), stdout); return Flow::next; }
     } else if (!req_grammar_text.empty()) {
         granite::log::warn("granite grammar", "the request has a grammar but this engine runs with --grammar off; ignored");
     }

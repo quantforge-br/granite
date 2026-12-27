@@ -204,7 +204,8 @@ bool host_available_memory(HostMemory& m, const std::string& meminfo_arg, const 
         const std::string sub = rel.substr(rel.rfind('/', 0) == 0 ? 1 : 0);
         if (sub.empty()) return top;
         auto path = (top / sub).lexically_normal();
-        if (path.string().rfind(top.string(), 0) != 0 || !std::filesystem::is_directory(path)) return top;
+        std::error_code ec;   // a group this process may not look into counts as one that is not visible
+        if (*path.lexically_relative(top).begin() == ".." || !std::filesystem::is_directory(path, ec)) return top;
         return path;
     };
     if (!v1_path.empty()) {
