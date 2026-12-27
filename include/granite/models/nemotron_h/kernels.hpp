@@ -95,7 +95,17 @@ struct Read {
     Act8 tap;
     int tap_first = 0, tap_ld = 0;
 };
-void residual(float* h, const Update& u, const Read& r, int T, void* stream);
+/// What the next product of a window reads first: the first `lines` times 128 bytes of `runs` runs of weights, `run` bytes apart.
+struct Ahead {
+    const uint8_t* w = nullptr;
+    int runs = 0, lines = 0;
+    size_t run = 0;
+};
+/// Those of the window's products of these weights.
+Ahead ssm_in_ahead(const uint8_t* w);
+Ahead q8_ahead(const uint8_t* w, int rows, int cols);
+/// `ahead`: asked for into the L2 while the residual waits for the other card and is normed.
+void residual(float* h, const Update& u, const Read& r, int T, void* stream, const Ahead& ahead = {});
 
 // ---- the experts --------------------------------------------------------------------------------------------------------
 

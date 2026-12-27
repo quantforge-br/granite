@@ -1,7 +1,6 @@
 // src/models/nemotron_h/kernels/products.cu - a window's dense products (granite/models/nemotron_h/kernels.hpp): the attention's
-// and the head in Q8_0, Mamba's two projections in 11 bits, two small ones of the drafter in BF16. A block has a tile of 32 rows.
-// Its warps split the columns, a part's sum goes along its columns, and the parts are added in their order; of Mamba's a warp has
-// half of the rows and all of their columns.
+// and the head in Q8_0, Mamba's two projections in 11 bits, two small ones of the drafter in BF16. A block has a tile of 32 rows and splits its columns between its
+// warps; a part's sum goes along its columns, and the parts are added in their order.
 #include "units.cuh"
 
 #include "granite/kernels/peer_exchange.cuh"
@@ -187,6 +186,12 @@ __global__ void __launch_bounds__(32 * kSmallWarps) small_kernel(const uint8_t* 
 
 constexpr int kMostBlocks = 82 * 6;
 
+/// As much of the runs that a kernel's warps start with as the memory gives while a residual is made.
+Ahead ahead_of(const uint8_t* w, int runs, size_t run) {
+    constexpr size_t kBytes = 5 << 19;
+    return {w, runs, (int) (std::min(kBytes / runs, run) / 128), run};
+}
+
 }  // namespace
 
 void q8_rows(const uint8_t* w, int rows, const Act8& x, int T, float* y, int64_t ld, void* stream) {
@@ -207,6 +212,12 @@ void ssm_in(const uint8_t* w, const uint16_t* x, int T, const Place* at, float* 
     static_assert(kSsmInRows % kUnit == 0);
     small_kernel<kEmbd><<<kSsmInRows / kUnit, 32 * kSmallWarps, 0, (cudaStream_t) stream>>>(w, x, T, ToRing{ring, at});
     check_launch("ssm_in");
+}
+Ahead ssm_in_ahead(const uint8_t* w) {
+    return ahead_of(w, kSsmInRows / Small::rows, small_bytes(Small::rows, kEmbd));
+}
+Ahead q8_ahead(const uint8_t* w, int rows, int cols) {
+    return ahead_of(w, std::min(rows / kUnit, kMostBlocks) * kQ8Parts, units_bytes(Units::Q8_0, kUnit, cols) / kQ8Parts);
 }
 void draft_rows(const uint8_t* w, int rows, int cols, const Act8& x, int T, float* y, int64_t ld, void* stream) {
     if (T > kRows) return draft_rows_prompt(w, rows, cols, x, T, y, ld, stream);

@@ -326,9 +326,17 @@ class Session final : public model::ModelSession {
             else r.q = l.q;
             if (b.kind == Block::Moe) r.x = l.x;
         }
-        residual(v.h, u, r, n, l.st);
+        residual(v.h, u, r, n, l.st, window ? ahead_of(*l.c, k) : Ahead{});
         if (k && !window) check(cudaEventRecord(l.c->taken[w], l.st));
         mark(l, kResidual);
+    }
+    // The weights that a window reads after the residual for block k.
+    static Ahead ahead_of(const Card& c, int k) {
+        if (k == kLayers) return q8_ahead(c.head, kHalf, kEmbd);
+        const BlockWeights& b = c.blocks[k];
+        if (b.kind == Block::Mamba) return ssm_in_ahead(b.in);
+        if (b.kind == Block::Attention) return q8_ahead(b.in, kAttnRows, kEmbd);
+        return q8_ahead(b.experts.shared_up, kSharedShare, kEmbd);
     }
     void mamba(Lane& l, int w, int n, const BlockWeights& b, bool window, bool keep, bool state_only) {
         const Lane::Wave& v = l.waves[w];
