@@ -1,10 +1,10 @@
-// src/models/mistral5/kernels/mx6_rows.cu - dense MXFP6 rows against int8 activations on the integer tensor cores (see
-// include/granite/models/mistral5/kernels.hpp).
+// src/models/mistral5/kernels/mx6_rows.cu - dense MXFP6 and int8 rows against int8 activations on the integer tensor cores
+// (see include/granite/models/mistral5/kernels.hpp).
 //
-// The arithmetic: a block of 128 weights is int8 under one power of two (mx6_order), a row's 128 activations int8 under
-// one scale (i8_rows), so a block's product is an exact int32 sum. An output adds its row's blocks in order, each as its
-// sum times the activations' scale, rounded once to fp32. Both kernels keep that order, so an output's bits depend
-// neither on the other columns nor on how many there are.
+// The arithmetic: a block of 128 weights is int8 under one scale, a power of two for MXFP6 (mx6_order, w8_order), a row's 128
+// activations int8 under another (i8_rows), so a block's product is an exact int32 sum. An output adds its row's blocks in order,
+// each as its sum times the activations' scale, rounded to fp32, and that times the weights' scale, rounded again if it is no power
+// of two. Both kernels keep that order, so an output's bits depend neither on the other columns nor on how many there are.
 #include "granite/models/mistral5/kernels.hpp"
 #include "i8_group.cuh"
 #include "mx6.cuh"
@@ -48,6 +48,29 @@ __host__ __device__ constexpr uint32_t reader_code(int v) {
             if (((((int) (kE >> (8 * i)) & (int) (kM >> (8 * p))) | (int) (kB >> (8 * p))) & 255) == (v & 255)) return (uint32_t) (i | p << 4);
     return 0;
 }
+
+// ---- the weights' forms -------------------------------------------------------------------------------------------------
+/// What a lane reads of a tile's block of 128 values, 16-byte pieces 512 bytes apart and then a scale a row; a group's operands
+/// of it; and a sum and a block's part times its row's scale. MXFP6 as mx6_order leaves it, whose products with a scale are exact:
+struct Six {
+    static constexpr int pieces = 3;
+    __device__ __forceinline__ static void of(const uint4 (&w)[pieces], int k, uint32_t ra, uint32_t rb, uint32_t (&a)[4]) {
+        const uint32_t v[12] = {w[0].x, w[0].y, w[0].z, w[0].w, w[1].x, w[1].y, w[1].z, w[1].w, w[2].x, w[2].y, w[2].z, w[2].w};
+        operands(v + 3 * k, k, ra, rb, a);
+    }
+    __device__ __forceinline__ static float add(float sum, float part, float scale) { return __fmaf_rn(part, scale, sum); }
+};
+/// int8 as w8_order leaves it, a group's operands a piece:
+struct Eight {
+    static constexpr int pieces = 4;
+    __device__ __forceinline__ static void of(const uint4 (&w)[pieces], int k, uint32_t, uint32_t, uint32_t (&a)[4]) {
+        a[0] = w[k].x, a[1] = w[k].y, a[2] = w[k].z, a[3] = w[k].w;
+    }
+    __device__ __forceinline__ static float add(float sum, float part, float scale) { return __fadd_rn(sum, __fmul_rn(part, scale)); }
+};
+template <class F>
+constexpr int tile_bytes = 512 * F::pieces + 64;
+static_assert(tile_bytes<Six> == kTile);
 
 // ---- the readers' layout ------------------------------------------------------------------------------------------------
 /// The code nearest to code c's value over 2^d.
@@ -99,6 +122,29 @@ __global__ void __launch_bounds__(512) order_kernel(const uint8_t* __restrict__ 
     }
 }
 
+/// BF16 rows as int8 ones, rounded as activations are: a warp a block of 128 values of sixteen rows.
+__global__ void __launch_bounds__(256) w8_order_kernel(const uint16_t* __restrict__ in, uint8_t* __restrict__ out, int nb) {
+    __shared__ uint32_t s_words[8][16][32];
+    const uint16_t* const W = in + (size_t) blockIdx.x * 16 * nb * 128;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3;
+    for (int b = warp; b < nb; b += blockDim.x / 32) {
+        uint8_t* const to = out + ((size_t) blockIdx.x * nb + b) * tile_bytes<Eight>;
+        for (int r = 0; r < 16; ++r) {
+            const ushort4 f = reinterpret_cast<const ushort4*>(W + ((size_t) r * nb + b) * 128)[lane];
+            const float v[4] = {__uint_as_float((uint32_t) f.x << 16), __uint_as_float((uint32_t) f.y << 16),
+                                __uint_as_float((uint32_t) f.z << 16), __uint_as_float((uint32_t) f.w << 16)};
+            float scale;
+            s_words[warp][r][lane] = i8_word(v, scale);
+            if (lane == 0) reinterpret_cast<float*>(to + 512 * Eight::pieces)[r] = scale;
+        }
+        __syncwarp();
+        for (int k = 0; k < 4; ++k)
+            reinterpret_cast<uint4*>(to + 512 * k)[lane] = make_uint4(s_words[warp][g][8 * k + t], s_words[warp][g + 8][8 * k + t],
+                                                                    s_words[warp][g][8 * k + 4 + t], s_words[warp][g + 8][8 * k + 4 + t]);
+        __syncwarp();
+    }
+}
+
 /// Of four lanes that hold four bytes each, lane q's: the bytes q of the four, in their order.
 __device__ __forceinline__ uint32_t transposed(uint32_t w, int q) {
     const uint32_t a = __shfl_xor_sync(0xffffffffu, w, 4);   // the lanes are four apart
@@ -126,24 +172,24 @@ struct Hidden {
 
 /// A few columns, 8 CT at most: the warps take a tile's blocks in turn, the next ones on their way while one computes.
 constexpr int kFewBlocks = 82;
-template <int CT, int W>
+template <class F, int CT, int W>
 __global__ void __launch_bounds__(32 * W) few_kernel(const Product a, const Rows to) {
     constexpr int T = 32 * W;
     static_assert(T >= 128 * CT, "a thread an output");
     __shared__ float s_part[2][128 * CT][W];
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, g = lane >> 2, t = lane & 3, nb = a.blocks;
     struct Turn {
-        uint4 w[3], x[CT][2];
+        uint4 w[F::pieces], x[CT][2];
         uint2 r;
         float2 s[CT];
     };
     const auto fetch = [&](Turn& n, int tile, int b) {
         if (b >= nb) return;
-        const uint8_t* p = a.w + ((size_t) tile * nb + b) * kTile;
+        const uint8_t* p = a.w + ((size_t) tile * nb + b) * tile_bytes<F>;
 #pragma unroll
-        for (int j = 0; j < 3; ++j) n.w[j] = __ldg(reinterpret_cast<const uint4*>(p + 512 * j) + lane);
-        n.r.x = __ldg(reinterpret_cast<const uint32_t*>(p + 1536) + g);
-        n.r.y = __ldg(reinterpret_cast<const uint32_t*>(p + 1536) + g + 8);
+        for (int j = 0; j < F::pieces; ++j) n.w[j] = __ldg(reinterpret_cast<const uint4*>(p + 512 * j) + lane);
+        n.r.x = __ldg(reinterpret_cast<const uint32_t*>(p + 512 * F::pieces) + g);
+        n.r.y = __ldg(reinterpret_cast<const uint32_t*>(p + 512 * F::pieces) + g + 8);
 #pragma unroll
         for (int ct = 0; ct < CT; ++ct) {
             const int c = 8 * ct + g, e = 8 * ct + 2 * t;
@@ -168,13 +214,11 @@ __global__ void __launch_bounds__(32 * W) few_kernel(const Product a, const Rows
             const bool more = b0 + W < nb;
             if (more || tile + (int) gridDim.x < a.tiles) fetch(next, more ? tile : tile + gridDim.x, more ? b0 + W + warp : warp);
             if (b0 + warp < nb) {
-                const uint32_t w[12] = {now.w[0].x, now.w[0].y, now.w[0].z, now.w[0].w, now.w[1].x, now.w[1].y,
-                                        now.w[1].z, now.w[1].w, now.w[2].x, now.w[2].y, now.w[2].z, now.w[2].w};
                 int32_t c[CT][4];
 #pragma unroll
                 for (int k = 0; k < 4; ++k) {
                     uint32_t op[4];
-                    operands(w + 3 * k, k, now.r.x, now.r.y, op);
+                    F::of(now.w, k, now.r.x, now.r.y, op);
 #pragma unroll
                     for (int ct = 0; ct < CT; ++ct) {
                         const uint4 x = now.x[ct][k >> 1];
@@ -186,7 +230,7 @@ __global__ void __launch_bounds__(32 * W) few_kernel(const Product a, const Rows
 #pragma unroll
                     for (int i = 0; i < 4; ++i)
                         s_part[turn][(8 * ct + 2 * t + (i & 1)) * 16 + 8 * (i >> 1) + g][warp] =
-                            part_of(c[ct][i], i & 1 ? now.s[ct].y : now.s[ct].x) * scale_of(i & 2 ? now.r.y : now.r.x);
+                            __fmul_rn(part_of(c[ct][i], i & 1 ? now.s[ct].y : now.s[ct].x), scale_of(i & 2 ? now.r.y : now.r.x));
             }
             __syncthreads();
             if (tid < 128 * CT)
@@ -260,7 +304,7 @@ __device__ __forceinline__ void put_hidden(float (&v)[MT][NT][4], const Hidden& 
             reinterpret_cast<uint4*>(to.y.q + ((size_t) column * (rows / 128) + row / 128) * 32)[4 * half + (q & 2) + (g >> 2)] = make_uint4(w[0], w[1], w[2], w[3]);
     }
 }
-template <int NT, class Out>
+template <class F, int NT, class Out>
 __global__ void __launch_bounds__(kManyThreads) many_kernel(const Product a, const Out to, bool columns_first) {
     constexpr int kCols = 32 * NT, TR = kRows128 / 16, MT = TR / 2;
     constexpr int kTurns = kCols * 8 / kManyThreads, kApart = kManyThreads / 8;   // a thread's pieces of the activations, the columns between them
@@ -273,9 +317,9 @@ __global__ void __launch_bounds__(kManyThreads) many_kernel(const Product a, con
     const bool active = col0 + wc < a.cols;
     const bool codes = tile0 + warp < a.tiles, rows = tid < 4 * TR && tile0 + (tid >> 2) < a.tiles, scales = tid < kCols && col0 + tid < a.cols;
     const int turns = min(kTurns, (a.cols - col0 - (tid >> 3) + kApart - 1) / kApart);
-    const uint8_t* const tiles = a.w + (size_t) tile0 * nb * kTile;
-    const uint8_t* wp = tiles + (size_t) warp * nb * kTile + 16 * lane;
-    const uint8_t* rp = tiles + (size_t) (tid >> 2) * nb * kTile + 1536 + 16 * (tid & 3);
+    const uint8_t* const tiles = a.w + (size_t) tile0 * nb * tile_bytes<F>;
+    const uint8_t* wp = tiles + (size_t) warp * nb * tile_bytes<F> + 16 * lane;
+    const uint8_t* rp = tiles + (size_t) (tid >> 2) * nb * tile_bytes<F> + 512 * F::pieces + 16 * (tid & 3);
     const uint32_t* xp = a.x.q + (size_t) (col0 + (tid >> 3)) * nb * 32 + 4 * (tid & 7);
     const float* sp = a.x.s + (size_t) (col0 + tid) * nb;
     const size_t apart = (size_t) kApart * nb * 32;
@@ -283,18 +327,18 @@ __global__ void __launch_bounds__(kManyThreads) many_kernel(const Product a, con
     constexpr int kX = sizeof S.x[0] / 16, kGroup = sizeof S.x[0][0] / 16;
     uint4* const place = &S.x[0][tid >> 6][(tid >> 2) & 1][(tid >> 3) & 7][tid & 3];
     const uint4* const from = &S.x[0][wc / 8][0][g][t];
-    uint4 raw[3];
+    uint4 raw[F::pieces];
     const auto fetch = [&](int buf) {
         if (codes)
 #pragma unroll
-            for (int j = 0; j < 3; ++j) raw[j] = __ldg(reinterpret_cast<const uint4*>(wp + 512 * j));
+            for (int j = 0; j < F::pieces; ++j) raw[j] = __ldg(reinterpret_cast<const uint4*>(wp + 512 * j));
         if (rows) cp16(&S.r[buf][4 * tid], rp);
         if (scales) cp4(reinterpret_cast<float*>(S.s[buf]) + tid, sp);
 #pragma unroll
         for (int j = 0; j < kTurns; ++j)
             if (j < turns) cp16(place + buf * kX + j * (kApart / 8 * kGroup), xp + j * apart);
         cp_commit();
-        wp += kTile, rp += kTile, xp += 32, sp += 1;
+        wp += tile_bytes<F>, rp += tile_bytes<F>, xp += 32, sp += 1;
     };
     int32_t zero[4] = {kBias, kBias, kBias, kBias};
     float acc[MT][NT][4] = {};
@@ -305,12 +349,11 @@ __global__ void __launch_bounds__(kManyThreads) many_kernel(const Product a, con
         cp_wait();
         __syncthreads();   // the step before is done with the weights
         if (codes) {
-            const uint32_t w[12] = {raw[0].x, raw[0].y, raw[0].z, raw[0].w, raw[1].x, raw[1].y, raw[1].z, raw[1].w, raw[2].x, raw[2].y, raw[2].z, raw[2].w};
             const uint32_t ra = S.r[buf][warp * 16 + g], rb = S.r[buf][warp * 16 + 8 + g];
 #pragma unroll
             for (int k = 0; k < 4; ++k) {
                 uint32_t op[4];
-                operands(w + 3 * k, k, ra, rb, op);
+                F::of(raw, k, ra, rb, op);
                 S.w[warp][k][lane] = make_uint4(op[0], op[1], op[2], op[3]);
             }
         }
@@ -341,7 +384,7 @@ __global__ void __launch_bounds__(kManyThreads) many_kernel(const Product a, con
 #pragma unroll
             for (int n = 0; n < NT; ++n)
 #pragma unroll
-                for (int i = 0; i < 4; ++i) acc[m][n][i] = __fmaf_rn(part_of(c[n][i], i & 1 ? s[n].y : s[n].x), i & 2 ? wb : wa, acc[m][n][i]);
+                for (int i = 0; i < 4; ++i) acc[m][n][i] = F::add(acc[m][n][i], part_of(c[n][i], i & 1 ? s[n].y : s[n].x), i & 2 ? wb : wa);
         }
     }
     if constexpr (std::is_same_v<Out, Hidden>) put_hidden(acc, to, S.largest, col0 + wc, 16 * tile0, a.cols, 16 * a.tiles);
@@ -360,20 +403,33 @@ __global__ void __launch_bounds__(kManyThreads) many_kernel(const Product a, con
 }
 // Many columns' launch. Its blocks are 192 columns wide, or 160 where the card runs those in fewer turns for their size; and a
 // matrix that the L2 does not hold is read by all the columns' blocks at once, a few of its tiles at a time.
-template <int NT, class Out>
+template <class F, int NT, class Out>
 void launch_blocks(const Product& a, const Out& to, cudaStream_t st) {
-    constexpr auto kernel = many_kernel<NT, Out>;
+    constexpr auto kernel = many_kernel<F, NT, Out>;
     constexpr int bytes = sizeof(ManySmem<NT>);
     const unsigned rows = (unsigned) (a.tiles + 7) / 8, cols = (unsigned) (a.cols + 32 * NT - 1) / (32 * NT);
-    const bool columns_first = (size_t) a.tiles * a.blocks * kTile > ((size_t) 6 << 20);
+    const bool columns_first = (size_t) a.tiles * a.blocks * tile_bytes<F> > ((size_t) 6 << 20);
     cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
     kernel<<<columns_first ? dim3(cols, rows) : dim3(rows, cols), kManyThreads, bytes, st>>>(a, to, columns_first);
 }
-template <class Out>
+template <class F, class Out>
 void launch_many(const Product& a, const Out& to, cudaStream_t st) {
     const auto turns = [&](int width) { return ((a.tiles + 7) / 8 * ((a.cols + width - 1) / width) + 81) / 82 * width; };
-    if (turns(160) < turns(192)) launch_blocks<5>(a, to, st);
-    else launch_blocks<6>(a, to, st);
+    if (turns(160) < turns(192)) launch_blocks<F, 5>(a, to, st);
+    else launch_blocks<F, 6>(a, to, st);
+}
+
+template <class F>
+void products(const Product& a, const Rows& to, cudaStream_t st) {
+    const auto few = [&]<int CT>() {
+        const unsigned grid = (unsigned) std::min(a.tiles, kFewBlocks);
+        if (a.blocks % 12 == 0) few_kernel<F, CT, 12><<<grid, 384, 0, st>>>(a, to);
+        else if (CT > 1 || a.blocks % 8 == 0) few_kernel<F, CT, 8><<<grid, 256, 0, st>>>(a, to);
+        else if constexpr (CT == 1) few_kernel<F, CT, 6><<<grid, 192, 0, st>>>(a, to);
+    };
+    if (a.cols <= 8) few.template operator()<1>();
+    else if (a.cols <= 16) few.template operator()<2>();
+    else launch_many<F>(a, to, st);
 }
 
 /// A row's groups of 128 values, a warp each: x rounded to int8 under the group's largest magnitude.
@@ -419,19 +475,28 @@ void i8_rows(const float* x, const I8Rows& y, int rows, int width, void* stream)
 
 void mx6_mmvq(const void* w, const I8Rows& x, RowsOut y, int k, int n, int cols, void* stream, int64_t ld) {
     if (k <= 0 || k % 128 || n <= 0 || n % 16 || cols <= 0 || (ld != 0 && ld < n)) throw std::invalid_argument("mx6_mmvq geometry");
-    const Product a{static_cast<const uint8_t*>(w), x, k / 128, n / 16, cols};
-    const Rows to{y, ld ? ld : (int64_t) n};
-    const auto st = (cudaStream_t) stream;
-    const auto few = [&]<int CT>() {
-        const unsigned grid = (unsigned) std::min(a.tiles, kFewBlocks);
-        if (a.blocks % 12 == 0) few_kernel<CT, 12><<<grid, 384, 0, st>>>(a, to);
-        else if (CT > 1 || a.blocks % 8 == 0) few_kernel<CT, 8><<<grid, 256, 0, st>>>(a, to);
-        else if constexpr (CT == 1) few_kernel<CT, 6><<<grid, 192, 0, st>>>(a, to);
-    };
-    if (cols <= 8) few.template operator()<1>();
-    else if (cols <= 16) few.template operator()<2>();
-    else launch_many(a, to, st);
+    products<Six>({static_cast<const uint8_t*>(w), x, k / 128, n / 16, cols}, {y, ld ? ld : (int64_t) n}, (cudaStream_t) stream);
     check("mx6_mmvq");
+}
+
+size_t w8_bytes(int k, int64_t n) { return (size_t) (n / 16) * (k / 128) * tile_bytes<Eight>; }
+// The products' code comes with their weights: loaded at a prompt's first launch of them, it leaves every later pause between two
+// kernels of the card longer.
+template <class... Kernel>
+void load_code(Kernel... kernel) {
+    cudaFuncAttributes at;
+    if (!((cudaFuncGetAttributes(&at, kernel) == cudaSuccess) && ...)) throw std::runtime_error("mistral5 w8_order: the products' code");
+}
+void w8_order(const uint16_t* w, void* out, int k, int64_t n, void* stream) {
+    if (n <= 0 || n % 16 || k <= 0 || k % 128) throw std::invalid_argument("mistral5 w8_order: the matrix's shape");
+    load_code(few_kernel<Eight, 1, 6>, few_kernel<Eight, 1, 12>, few_kernel<Eight, 2, 8>, many_kernel<Eight, 5, Rows>, many_kernel<Eight, 6, Rows>);
+    w8_order_kernel<<<(unsigned) (n / 16), 256, 0, (cudaStream_t) stream>>>(w, static_cast<uint8_t*>(out), k / 128);
+    check("w8_order");
+}
+void w8_mmvq(const void* w, const I8Rows& x, RowsOut y, int k, int n, int cols, void* stream) {
+    if (k <= 0 || k % 128 || n <= 0 || n % 16 || cols <= 0) throw std::invalid_argument("w8_mmvq geometry");
+    products<Eight>({static_cast<const uint8_t*>(w), x, k / 128, n / 16, cols}, {y, n}, (cudaStream_t) stream);
+    check("w8_mmvq");
 }
 
 void mx6_relu2(const void* w, const I8Rows& x, const I8Rows& y, int k, int n, int cols, float cap, float* scratch, void* stream) {
@@ -441,7 +506,7 @@ void mx6_relu2(const void* w, const I8Rows& x, const I8Rows& y, int k, int n, in
         return relu2(scratch, nullptr, nullptr, y, (int64_t) n * cols, cap, stream);
     }
     if (k <= 0 || k % 128 || n <= 0) throw std::invalid_argument("mx6_relu2 geometry");
-    launch_many(Product{static_cast<const uint8_t*>(w), x, k / 128, n / 16, cols}, Hidden{y, SquaredRelu(cap)}, (cudaStream_t) stream);
+    launch_many<Six>(Product{static_cast<const uint8_t*>(w), x, k / 128, n / 16, cols}, Hidden{y, SquaredRelu(cap)}, (cudaStream_t) stream);
     check("mx6_relu2");
 }
 

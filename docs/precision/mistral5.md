@@ -9,10 +9,11 @@ Preview. The MTP layer's experts stay MXFP4 and nothing reads them. The token em
 
 Activations are FP32 rows, as are the three residual streams and the DeltaProduct state. MXFP6 products and the routed
 experts read their input as int8, 128 values under one scale: the largest magnitude over 127, kept to 16 significant
-bits. Their weights are exact int8 operands: a block of 128 MXFP6 values under the largest of its four scales, an IQ block's
-signed magnitudes. A block's product is then an exact int32 sum, and an output adds its row's blocks in FP32 in a fixed
-order. The router, the latent projections, the DeltaProduct's decay and step inputs and the indexer's keys are BF16 on
-both sides, in blocks of 64 values added the same way; an MXFP8 matrix also reads BF16. The attention's softmax is FP32.
+bits. Their weights are exact int8 operands: a block of 128 MXFP6 values under the largest of its four scales, an IQ
+block's signed magnitudes. A block's product is then an exact int32 sum, and an output adds its row's blocks in FP32 in
+a fixed order. The pack's BF16 router and latent projections become int8 at load, rounded as activations are, and read
+int8. The DeltaProduct's decay and step inputs and the indexer's keys are BF16 on both sides, in blocks of 64 values
+added the same way; an MXFP8 matrix also reads BF16. The attention's softmax is FP32.
 
 A prompt's rows take two shorter ways. The DeltaProduct runs them in blocks of 16: its vectors and a copy of the state
 are BF16 in the products, and the FP32 state is updated once a block. The sparse attention reads its queries and keys as
@@ -78,8 +79,8 @@ alone, in a window and in a chunk:
   three, bitwise, and a prompt's blocks of 16 rows against the reference over 16k rows of slow decay;
 - the two forms of an exchange, words inside the kernel and FP16 parts, against a sum made before it, bitwise;
 - the cache rows in FP8 and int8 and the attention over them, the indexer's scores and its top-k;
-- the MXFP8, MXFP6 and BF16 products: a column alone against the same column among others and a row range against the
-  whole matrix, bitwise, and MXFP6 rows against the host's exact sums;
+- the MXFP8, MXFP6, int8 and BF16 products: a column alone against the same column among others and a row range against the
+  whole matrix, bitwise, MXFP6 and int8 rows against the host's exact sums, and the int8 rounding against the host's;
 - the routed experts in every format against the rows ggml dequantizes, and an entry alone against the same entry in its
   group, bitwise;
 - the drafter's steps, each half of a row made on a stream of its own: against the reference, with the same bits left on both

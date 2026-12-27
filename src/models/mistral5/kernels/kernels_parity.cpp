@@ -14,7 +14,7 @@
 //      stride
 //   6. the routed experts: their choice (router_select) against the host, a row of NaN scores among the others; their plan
 //      (moe_plan) of a window and of a chunk against the host; a window's router_select, i8_rows and moe_plan in one launch
-//      (route_window) against the three, bitwise; expert_rows against the rows ggml dequantizes, in every
+//      (route_rows) against the three, bitwise; expert_rows against the rows ggml dequantizes, in every
 //      format, an entry alone against the same entry in its group (bitwise)
 #include "granite/models/mistral5/kernels.hpp"
 #include "granite/kernels/f16_bits.hpp"
@@ -436,7 +436,7 @@ void test_residual() {
         const auto other = rnd((size_t) R * L, -1, 1, 47), ln = rnd(L, 0.5f, 1.5f, 48);
         float *d_other = dev(other), *d_ln = dev(ln);
         uint32_t *in = dev(ll_words(other)), *sent = zeros<uint32_t>((size_t) R * L / 2);
-        uint16_t *a = zeros<uint16_t>((size_t) R * L), *b = zeros<uint16_t>((size_t) R * L);
+        const I8Rows a = i8_room(R, L), b = i8_room(R, L);
         latent_norm_window(d_e, d_wr, R, K, L, {sent, in, nullptr}, d_ln, eps, a, nullptr);
         expect(host(sent, (size_t) R * L / 2) == ll_words(host(d_lc, lc.size())), "latent_norm_window: the share it sends");
         granite::kernels::pair_sum_half_local(d_lc, d_other, (int64_t) R * L, nullptr);
@@ -444,20 +444,24 @@ void test_residual() {
         latent_sum(d_e, d_wr, R, K, L, h_own, nullptr);
         latent_norm({h_own, h_other}, d_ln, eps, R, L, b, nullptr);
         cudaFree(h_own), cudaFree(h_other);
-        expect(host(a, lc.size()) == host(b, lc.size()), "latent_norm_window: the bits of the kernels one after another");
+        expect(same_i8(a, b, R, L), "latent_norm_window: the bits of the kernels one after another");
         const auto both = host(d_lc, lc.size());
-        const auto got = host(b, lc.size());
-        double worst = 0;
+        const auto words = host(b.q, lc.size() / 4);
+        const auto steps = host(b.s, lc.size() / 128);
+        double worst = 0;   // in steps of the int8
         for (int r = 0; r < R; ++r) {
             double ss = 0;
             for (int i = 0; i < L; ++i) ss += (double) both[(size_t) r * L + i] * both[(size_t) r * L + i];
             for (int i = 0; i < L; ++i) {
                 const double want = both[(size_t) r * L + i] / std::sqrt(ss / L + eps) * ln[i];
-                worst = std::max(worst, std::fabs(bf16(got[(size_t) r * L + i]) - want) / std::max(std::fabs(want), 1e-2));
+                const size_t group = ((size_t) r * L + i) / 128;
+                const int lane = i % 128 / 4, place = (lane & 16) + 4 * (lane & 3) + 2 * (lane >> 3 & 1) + (lane >> 2 & 1);
+                const int got = (int8_t) (words[group * 32 + place] >> 8 * (i % 4));
+                worst = std::max(worst, std::fabs(got - want / steps[group]));
             }
         }
-        expect(worst < 4e-3, "latent_norm");   // half a BF16 step
-        for (void* p : {(void*) d_other, (void*) d_ln, (void*) in, (void*) sent, (void*) a, (void*) b}) cudaFree(p);
+        expect(worst < 0.501, "latent_norm");
+        for (void* p : {(void*) d_other, (void*) d_ln, (void*) in, (void*) sent, (void*) a.q, (void*) a.s, (void*) b.q, (void*) b.s}) cudaFree(p);
     }
 
     // mtp_concat
@@ -1778,7 +1782,7 @@ void test_products(int K) {
            "bf16_mmv: a column alone and a few have their bits among the others");
     for (int cols : {1, 5, 8, 12, 16, 17, C - 1}) {   // several matrices in one launch, one of them empty
         float *y0 = zeros<float>((size_t) cols * R), *y1 = zeros<float>((size_t) cols * 48), *ref = zeros<float>((size_t) cols * 48);
-        bf16_mmv_parts({{d_wb, d_q, y0, R}, {}, {d_wb + 16 * (size_t) K, d_q + K, y1, 48}}, K, cols, st);
+        bf16_mmv_parts({{d_wb, d_q, y0, R}, {d_wb + 16 * (size_t) K, d_q + K, y1, 48}}, K, cols, st);
         bf16_mmv(d_wb + 16 * (size_t) K, d_q + K, ref, K, 48, cols, st);
         const auto wide = host(d_wide, (size_t) cols * R);
         expect(host(y0, wide.size()) == wide && host(y1, (size_t) cols * 48) == host(ref, (size_t) cols * 48),
@@ -2077,6 +2081,82 @@ void test_mx6_int8(int K) {
     for (void* v : {(void*) w, (void*) scratch, (void*) d_x, (void*) q.q, (void*) q.s, (void*) y, (void*) half, (void*) back, (void*) p.q, (void*) p.s}) cudaFree(v);
 }
 
+// w8_order against the host's rounding, and w8_mmvq against FP64 on the rounded values.
+void test_w8(int R, int K) {
+    constexpr int C = 200;
+    const int B = K / 128;
+    std::mt19937 gen(77);
+    std::normal_distribution<float> draw(0.f, 0.02f);
+    std::vector<uint16_t> w16((size_t) R * K);
+    std::vector<float> w(w16.size());
+    for (size_t i = 0; i < w.size(); ++i) {
+        const size_t block = i / 128;
+        float v = block % 97 == 5 ? 0.f : draw(gen) * (block % 13 == 3 ? 1e-6f : 1.f);
+        if (i % 641 == 0) v *= 9.f;
+        uint32_t u;
+        std::memcpy(&u, &v, 4);
+        w16[i] = (uint16_t) (u >> 16), w[i] = bf16(w16[i]);
+    }
+    auto x = rnd((size_t) C * K, -3, 3, 78);
+    std::fill_n(x.begin() + 5 * K, 256, 0.f);
+    uint16_t* d_in = dev(w16);
+    uint8_t* d_w = zeros<uint8_t>(w8_bytes(K, R));
+    float *d_x = dev(x), *y = zeros<float>((size_t) C * R);
+    const I8Rows q = i8_room(C, K);
+    w8_order(d_in, d_w, K, R, nullptr);
+    i8_rows(d_x, q, C, K, nullptr);
+    w8_mmvq(d_w, q, y, K, R, C, nullptr);
+    cudaDeviceSynchronize();
+    const auto tiles = host(d_w, w8_bytes(K, R));
+    const size_t tile = tiles.size() / (R / 16) / B;
+    std::vector<int> v, hx;
+    std::vector<double> scale, hxs;
+    i8_values(w, &v, &scale);
+    double noise = 0, power = 0;
+    bool rounded = true;
+    for (int row = 0; row < R; ++row)
+        for (int b = 0; b < B; ++b) {
+            const uint8_t* const at = tiles.data() + ((size_t) row / 16 * B + b) * tile;
+            const size_t block = (size_t) row * B + b;
+            float s;
+            std::memcpy(&s, at + 2048 + 4 * (row % 16), 4);
+            rounded = rounded && s == (float) scale[block];
+            for (int i = 0; i < 128; ++i) {   // value i: group i / 32, then a half, a lane's four, one of them
+                const int place = 512 * (i / 32) + 16 * (4 * (row % 8) + i % 16 / 4) + 4 * (2 * (i % 32 / 16) + row % 16 / 8) + i % 4;
+                rounded = rounded && (int8_t) at[place] == v[block * 128 + i];
+                const double from = w[block * 128 + i], d = v[block * 128 + i] * scale[block] - from;
+                noise += d * d, power += from * from;
+            }
+        }
+    std::printf("w8_order K=%d: relative RMS error %.3g\n", K, std::sqrt(noise / power));
+    expect(rounded, "w8_order: the host's rounding, each value in its place");
+    i8_values(x, &hx, &hxs);
+    const auto all = host(y, (size_t) C * R);
+    double worst = 0, peak = 0;
+    for (int c = 0; c < C; ++c)
+        for (int row = 0; row < R; ++row) {
+            double acc = 0;
+            for (int b = 0; b < B; ++b) {
+                int64_t n = 0;
+                for (int i = 0; i < 128; ++i) n += (int64_t) v[((size_t) row * B + b) * 128 + i] * hx[((size_t) c * B + b) * 128 + i];
+                acc += (double) n * scale[(size_t) row * B + b] * hxs[(size_t) c * B + b];
+            }
+            worst = std::max(worst, std::fabs(all[(size_t) c * R + row] - acc)), peak = std::max(peak, std::fabs(acc));
+        }
+    std::printf("w8_mmvq K=%d vs FP64 on the rounded values (relative to peak): %.3g\n", K, worst / peak);
+    expect(worst < 1e-6 * peak, "w8_mmvq against the host");
+    bool same = true;
+    for (int cols : {1, 5, 8, 9, 16, 17, 160, 191, 193}) {
+        const int first = C - cols;
+        w8_mmvq(d_w, {q.q + (size_t) first * K / 4, q.s + (size_t) first * K / 128}, y, K, R, cols, nullptr);
+        cudaDeviceSynchronize();
+        const auto part = host(y, (size_t) cols * R);
+        same &= std::memcmp(part.data(), all.data() + (size_t) first * R, part.size() * 4) == 0;
+    }
+    expect(same, "w8_mmvq: a column's bits depend on neither its place nor its company");
+    for (void* p : {(void*) d_in, (void*) d_w, (void*) d_x, (void*) y, (void*) q.q, (void*) q.s}) cudaFree(p);
+}
+
 // mx6_relu2 against the product and the squared ReLU one after another, bitwise, with a column of zeros.
 void test_mx6_relu2() {
     constexpr int C = 200;
@@ -2136,6 +2216,19 @@ void bench_mx6() {
         }
         cudaFree(d_w);
         cudaFree(scratch);
+    }
+    for (const auto& [rows, k] : {std::pair{1280, 3072}, {3072, 768}}) {   // the router with the projection into the latent, and the one back
+        uint16_t* d_in = dev(std::vector<uint16_t>((size_t) rows * k, 0x3c12));
+        uint8_t* d_w = zeros<uint8_t>(w8_bytes(k, rows));
+        w8_order(d_in, d_w, k, rows, nullptr);
+        for (int cols : {1, 9, 16, 2048}) {
+            float *d_x = dev(rnd((size_t) cols * k, -3, 3, 27)), *d_y = zeros<float>((size_t) cols * rows);
+            const I8Rows q = i8_room(cols, k);
+            i8_rows(d_x, q, cols, k, nullptr);
+            std::printf("bench w8_mmvq [%4d][%4d] x %4d columns: %8.1f us\n", rows, k, cols, time_us([&] { w8_mmvq(d_w, q, d_y, k, rows, cols, nullptr); }, 10));
+            for (void* p : {(void*) d_x, (void*) d_y, (void*) q.q, (void*) q.s}) cudaFree(p);
+        }
+        cudaFree(d_in), cudaFree(d_w);
     }
     {   // a card's half of the model's head, for a drafter's rows
         constexpr int R = 131072, K = 3072, C = 7;
@@ -2297,9 +2390,9 @@ void test_plan() {
     cudaFree(d_blobs);
 }
 
-// route_window against the three kernels of a prompt that do the same, bitwise: rows of ties, of NaN scores, that all choose the
-// same experts and that choose ones the card does not hold, in windows of every size, one after another without a wait.
-void test_route_window() {
+// route_rows against router_select, i8_rows and moe_plan, bitwise: rows of ties, of NaN scores, that all choose the same experts and
+// that choose ones the card does not hold, in windows of every size, one after another without a wait; and a chunk's rows.
+void test_route_rows() {
     namespace bk = granite::kernels;
     const int NE = 512, K = 10, L = 768;
     const bk::RouterArgs ra{NE, 3072, K, 1.5f, bk::RouterGate::Sigmoid};
@@ -2321,12 +2414,20 @@ void test_route_window() {
         unsigned long long* ptr = zeros<unsigned long long>(kRows * 10);
         I8Rows x = i8_room(kRows, 768);
     } a, b;
-    float *d_l = dev(logits), *d_b = dev(bias), *d_lat = dev(lat);
+    const auto beside = [&](const std::vector<float>& l, const std::vector<float>& x) {   // a row's scores, then its latent
+        std::vector<float> all;
+        for (size_t t = 0; t < l.size() / NE; ++t) {
+            all.insert(all.end(), l.begin() + t * NE, l.begin() + (t + 1) * NE);
+            all.insert(all.end(), x.begin() + t * L, x.begin() + (t + 1) * L);
+        }
+        return all;
+    };
+    float *d_l = dev(logits), *d_b = dev(bias), *d_lat = dev(lat), *d_rows = dev(beside(logits, lat));
     unsigned long long* const d_blobs = dev(blobs);
     uint32_t* const done = zeros<uint32_t>(1);
     const auto args = [&](int from) {
         RouteArgs r;
-        r.logits = d_l + (size_t) from * NE, r.bias = d_b, r.latent = d_lat + (size_t) from * L, r.blobs = d_blobs, r.k = K, r.width = L, r.scale = ra.weight_scale;
+        r.rows = d_rows + (size_t) from * (NE + L), r.bias = d_b, r.blobs = d_blobs, r.k = K, r.width = L, r.scale = ra.weight_scale;
         r.ids = b.ids, r.weights = b.w, r.x = b.x, r.ptr = b.ptr, r.start = b.start, r.n_groups = b.ng, r.dst = b.dst, r.tok = b.tok, r.done = done;
         return r;
     };
@@ -2337,7 +2438,7 @@ void test_route_window() {
             bk::router_select(d_l + (size_t) from * NE, d_b, rows, ra, a.ids, a.w, nullptr);
             i8_rows(d_lat + (size_t) from * L, a.x, rows, L, nullptr);
             moe_plan(a.ids, rows, K, NE, d_blobs, a.ptr, a.start, a.ng, a.dst, a.tok, nullptr);
-            route_window(args(from), rows, nullptr);
+            route_rows(args(from), rows, nullptr);
             const auto wa = host(a.w, n), wb = host(b.w, n);
             choice = choice && host(a.ids, n) == host(b.ids, n) && !std::memcmp(wa.data(), wb.data(), (size_t) n * 4);
             latents = latents && same_i8(a.x, b.x, rows, L);
@@ -2350,27 +2451,43 @@ void test_route_window() {
             pairs = pairs && got == to;
             for (size_t i = 0; i < got.size(); ++i) pairs = pairs && tok[i] == got[i] / K;
         }
-    expect(choice, "route_window: router_select's experts and weights, bitwise");
-    expect(latents, "route_window: i8_rows' latents, bitwise");
-    expect(groups && pairs, "route_window: moe_plan's groups");
+    expect(choice, "route_rows: router_select's experts and weights, bitwise");
+    expect(latents, "route_rows: i8_rows' latents, bitwise");
+    expect(groups && pairs, "route_rows: moe_plan's groups");
     const auto last = [&] { return host(b.dst, host(b.start, host(b.ng, 1)[0] + 1).back()); };
     const auto pairs_of = last();   // of the widest window
-    for (int n = 0; n < 2000; ++n) route_window(args(n % 5), 1 + n % 11, nullptr);
-    route_window(args(0), kRows, nullptr);
-    expect(last() == pairs_of && host(done, 1)[0] == 0, "route_window: the same after 2,000 windows without a wait");
+    for (int n = 0; n < 2000; ++n) route_rows(args(n % 5), 1 + n % 11, nullptr);
+    route_rows(args(0), kRows, nullptr);
+    expect(last() == pairs_of && host(done, 1)[0] == 0, "route_rows: the same after 2,000 windows without a wait");
+    {
+        const int n = 700;
+        const auto cl = rnd((size_t) n * NE, -8, 8, 104), cx = rnd((size_t) n * L, -3, 3, 105);
+        float *d_cl = dev(cl), *d_cx = dev(cx), *d_c = dev(beside(cl, cx)), *wa = zeros<float>((size_t) n * K), *wb = zeros<float>((size_t) n * K);
+        int32_t *ia = zeros<int32_t>((size_t) n * K), *ib = zeros<int32_t>((size_t) n * K);
+        const I8Rows xa = i8_room(n, L), xb = i8_room(n, L);
+        bk::router_select(d_cl, d_b, n, ra, ia, wa, nullptr);
+        i8_rows(d_cx, xa, n, L, nullptr);
+        RouteArgs r = args(0);
+        r.rows = d_c, r.ids = ib, r.weights = wb, r.x = xb, r.done = nullptr;
+        route_rows(r, n, nullptr);
+        expect(host(ia, (size_t) n * K) == host(ib, (size_t) n * K) && host(wa, (size_t) n * K) == host(wb, (size_t) n * K) && same_i8(xa, xb, n, L),
+               "route_rows: a chunk's rows, bitwise");
+        for (void* p : {(void*) d_cl, (void*) d_cx, (void*) d_c, (void*) wa, (void*) wb, (void*) ia, (void*) ib, (void*) xa.q, (void*) xa.s, (void*) xb.q, (void*) xb.s})
+            cudaFree(p);
+    }
     cudaStream_t stream;   // router_select waits on the null one
     cudaStreamCreate(&stream);
     if (benchmarks)
         for (const int rows : {1, 3, 9})
-            std::printf("bench %d rows: router_select %.2f us, i8_rows %.2f, moe_plan %.2f; route_window %.2f\n", rows,
+            std::printf("bench %d rows: router_select %.2f us, i8_rows %.2f, moe_plan %.2f; route_rows %.2f\n", rows,
                         time_us([&] { bk::router_select(d_l, d_b, rows, ra, a.ids, a.w, stream); }, 500),
                         time_us([&] { i8_rows(d_lat, a.x, rows, L, nullptr); }, 500),
                         time_us([&] { moe_plan(a.ids, rows, K, NE, d_blobs, a.ptr, a.start, a.ng, a.dst, a.tok, nullptr); }, 500),
-                        time_us([&] { route_window(args(0), rows, nullptr); }, 500));
+                        time_us([&] { route_rows(args(0), rows, nullptr); }, 500));
     cudaStreamDestroy(stream);
     for (const Out* o : {&a, &b})
         for (void* p : {(void*) o->ids, (void*) o->start, (void*) o->ng, (void*) o->dst, (void*) o->tok, (void*) o->w, (void*) o->ptr, (void*) o->x.q, (void*) o->x.s}) cudaFree(p);
-    for (void* p : {(void*) d_l, (void*) d_b, (void*) d_lat, (void*) d_blobs, (void*) done}) cudaFree(p);
+    for (void* p : {(void*) d_l, (void*) d_b, (void*) d_lat, (void*) d_rows, (void*) d_blobs, (void*) done}) cudaFree(p);
 }
 
 void test_experts() {
@@ -2545,11 +2662,12 @@ int main(int argc, char** argv) {
         test_products(3072);
         for (int k : {768, 1024, 2048, 3072}) test_mx6_int8(k);
         test_mx6_relu2();
+        for (const auto& [rows, k] : {std::pair{1280, 3072}, {3072, 768}}) test_w8(rows, k);
         test_draft_screen();
         if (benchmarks) bench_mx6();
         test_router();
         test_plan();
-        test_route_window();
+        test_route_rows();
         test_experts();
     } catch (const std::exception& e) {
         std::printf("FAIL %s\n", e.what());

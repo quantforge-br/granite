@@ -153,7 +153,7 @@ __global__ void __launch_bounds__(kThreads) latent_sum_kernel(const float* __res
 template <bool WINDOW>
 __global__ void __launch_bounds__(kThreads) latent_norm_kernel(const float* __restrict__ x, const float* __restrict__ w, int k, int width,
                                                                 const LlShare share, const HalfShare halves, const float* __restrict__ norm, float eps,
-                                                                uint16_t* __restrict__ out) {
+                                                                const I8Rows out) {
     __shared__ float part[kThreads / 32];
     const int r = blockIdx.x, i = 4 * threadIdx.x;
     const size_t at = (size_t) r * width + i;
@@ -171,7 +171,8 @@ __global__ void __launch_bounds__(kThreads) latent_norm_kernel(const float* __re
     for (int g = 0; g < width / 128; ++g) t += part[g];
     const float inv = rsqrtf(t / (float) width + eps);
 #pragma unroll
-    for (int c = 0; c < 4; ++c) out[at + c] = __bfloat16_as_ushort(__float2bfloat16_rn(v[c] * inv * norm[i + c]));
+    for (int c = 0; c < 4; ++c) v[c] = v[c] * inv * norm[i + c];
+    i8_group(v, threadIdx.x & 31, out.q + at / 128 * 32, out.s + at / 128);
 }
 
 __global__ void __launch_bounds__(kThreads) mtp_concat_kernel(const float* __restrict__ e, const float* __restrict__ h,
@@ -497,7 +498,7 @@ void latent_sum(const float* e, const float* w, int rows, int k, int width, Rows
     check("latent_sum");
 }
 
-void latent_norm(const HalfShare& x, const float* norm, float eps, int rows, int width, uint16_t* out, void* stream) {
+void latent_norm(const HalfShare& x, const float* norm, float eps, int rows, int width, const I8Rows& out, void* stream) {
     if (rows <= 0) return;
     if (width % 128 || width > 4 * kThreads) throw std::runtime_error("mistral5 latent_norm: the rows' width");
     bk::launch_pdl(latent_norm_kernel<false>, dim3(rows), dim3(width / 4), 0, (cudaStream_t) stream, nullptr, nullptr, 0, width,
@@ -506,7 +507,7 @@ void latent_norm(const HalfShare& x, const float* norm, float eps, int rows, int
 }
 
 void latent_norm_window(const float* e, const float* w, int rows, int k, int width, const LlShare& share, const float* norm,
-                        float eps, uint16_t* out, void* stream) {
+                        float eps, const I8Rows& out, void* stream) {
     if (rows <= 0) return;
     if (k > kMaxSlots || rows > kRows || width % 128 || width > 4 * kThreads)
         throw std::runtime_error("mistral5 latent_norm_window: the rows, their slots or their width");

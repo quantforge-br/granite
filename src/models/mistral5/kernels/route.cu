@@ -1,6 +1,5 @@
-// src/models/mistral5/kernels/route.cu - what stands between a window's router and its experts, in one launch (route_window in
-// include/granite/models/mistral5/kernels.hpp): the rows' choice of experts, their latents as int8, and the experts' plan. The
-// kernels that do this for a prompt are router_select, i8_rows and moe_plan, and the bits are theirs.
+// src/models/mistral5/kernels/route.cu - what stands between the router and the experts, in one launch (route_rows in
+// include/granite/models/mistral5/kernels.hpp): the rows' choice of experts, their latents as int8, and a window's plan.
 #include "granite/models/mistral5/kernels.hpp"
 #include "i8_group.cuh"
 
@@ -124,17 +123,19 @@ __device__ __forceinline__ void plan(const RouteArgs& a, int rows) {
     }
 }
 
-// A block a row; the one that is done last plans.
+// A block a row; the one of a window's that is done last plans.
 __global__ void __launch_bounds__(kExperts) route_kernel(const RouteArgs a, int rows) {
     __shared__ bool s_last;
     const int row = blockIdx.x, tid = threadIdx.x, lane = tid & 31, group = tid >> 5;
-    const float logit = a.logits[row * kExperts + tid], bias = a.bias[tid];
+    const float* const from = a.rows + (size_t) row * (kExperts + a.width);
+    const float logit = from[tid], bias = a.bias[tid];
     if (group < a.width / 128) {
         float v[4];
-        load4(v, a.latent + row * a.width + 4 * tid);
+        load4(v, from + kExperts + 4 * tid);
         i8_group(v, lane, a.x.q + (row * (a.width / 128) + group) * 32, a.x.s + row * (a.width / 128) + group);
     }
     pick(a, row, logit, bias);
+    if (!a.done) return;
     __syncthreads();   // the row's experts are written before it counts as done
     if (tid == 0) {
         uint32_t before;
@@ -148,11 +149,11 @@ __global__ void __launch_bounds__(kExperts) route_kernel(const RouteArgs a, int 
 
 }  // namespace
 
-void route_window(const RouteArgs& a, int rows, void* stream) {
-    if (rows < 1 || rows > kRows || a.k < 1 || a.k > kMostPicks || a.width < 128 || a.width % 128 || a.width > 4 * kExperts)
-        throw std::invalid_argument("mistral5 route_window: the rows' shape");
+void route_rows(const RouteArgs& a, int rows, void* stream) {
+    if (rows < 1 || (a.done && rows > kRows) || a.k < 1 || a.k > kMostPicks || a.width < 128 || a.width % 128 || a.width > 4 * kExperts)
+        throw std::invalid_argument("mistral5 route_rows: the rows' shape");
     route_kernel<<<rows, kExperts, 0, (cudaStream_t) stream>>>(a, rows);
-    check("route_window");
+    check("route_rows");
 }
 
 }  // namespace granite::models::mistral5

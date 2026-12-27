@@ -32,7 +32,6 @@
 #include "granite/core/stage_clock.hpp"
 #include "granite/kernels/logprobs.hpp"
 #include "granite/kernels/pair_sum.hpp"
-#include "granite/kernels/router.hpp"
 #include "granite/kernels/row_norm.hpp"
 #include "granite/kernels/sampler.hpp"
 #include "granite/log.hpp"
@@ -77,13 +76,11 @@ I8Rows i8(Work& w,size_t rows,int width) {
 }
 
 struct Experts {
-    float *lat,*out;
+    float* out;
     I8Rows x8,h8;
     unsigned long long* ptr;
     int *ids,*start,*ng,*dst,*tok;
-    // A call's buffers: `lat` a wave's rows, the others all of a forward's.
     void carve(Work& w,bool tp) {
-        lat=(float*)w.take(kChunk*L*4);
         out=(float*)w.take(P*L*4);
         x8=i8(w,kMost,L);
         h8=i8(w,P,tp?F/2:F);
@@ -119,7 +116,7 @@ struct Lane {
     Work work;   // the forward's buffers: the experts' and the lane's rows, halves and scratch
     float *streams,*xa,*upd,*routed,*ff,*proj,*go;
     void* blocks;   // gdp_prompt's
-    uint16_t *xrb,*hnb;   // activations their producers leave as BF16
+    uint16_t* hnb;        // what the head reads, as its producer leaves it
     I8Rows hni;           // hnb's rows as int8
     Act x[2];             // the mixers' inputs: the own rows in both forms, the other card's in those that are read of them
     float *ab[2],*ab_out;       // the card's decays and betas of the rows; the other card's of the own ones
@@ -128,15 +125,17 @@ struct Lane {
     Act xf,ffa,gna,xba;         // a product's activations, in the form its matrix takes
     float *states[2],*hist[2];   // the DeltaProduct's states and convolution histories: Session::now names the present ones
     float *win,*wab;             // the last window's rows of every DeltaProduct layer: as projected, their decay and step inputs
-    float *xln,*qf,*qw,*scores,*att,*rw,*rlog,*logits;
+    I8Rows xr;            // what the router reads
+    float* route;         // its scores of a row, then the row's latent
+    float *xln,*qf,*qw,*scores,*att,*rw,*logits;
     uint16_t *part[2],*other;   // a wave's update and routed sums as FP16: the card's part, and the other card's of the own rows
     // A window's exchanges, on low-latency words: the sublayers' updates and the routed experts' sums, by the parity of
     // each kind's count.
     enum Kind { kUpdate, kRouted };
     uint32_t* words[2][2];
     unsigned shares[2]={};
-    uint32_t* routes_done;   // route_window's, on the stream of a window's experts
-    uint16_t* lb;     // the routed sums, normed
+    uint32_t* routes_done;   // route_rows', on the stream of a window's experts
+    I8Rows lat;       // the routed sums, normed
     int32_t* lists;   // a window's candidates by span of the vocabulary (sample_part): the first card's hold every list of a row
     int* sel;
     std::vector<SdsaCache> caches;
@@ -277,26 +276,20 @@ class Session final:public model::ModelSession {
         x.heads=gs.heads;
         return x;
     }
-    // A window's products with a block's BF16 matrices: the mixer's (its decay and step inputs or the indexer's keys), and the
-    // router's and the projection into the latent, which begin route(): all in one launch, or these beside the mixer, whose own
-    // is launched first so that it does not wait for a card they fill.
+    // A window's first products of a block: the mixer's with its BF16 matrix (its decay and step inputs or the indexer's keys), and
+    // the router's, which begins route(). Beside the mixer it is launched second, so that the mixer's does not wait for a card
+    // it fills.
     void first_products(Lane& l,const BlockWeights& w,int n) {
         const uint16_t* const x=l.x[l.own].b;
-        const Bf16 &ab=w.gdp.ab[l.own],&kw=w.sdsa.idx_kw;
-        const Bf16Part own=w.b.kind==Kind::Gdp?Bf16Part{ab.w,x,l.wab+(size_t)w.state*kRows*abw,abw}:Bf16Part{kw.w,x,l.kw[l.own],kw.rows};
-        if(w.b.moe<0||!beside) {
-            const Bf16Part parts[kBf16Parts]={own,w.b.moe<0?Bf16Part{}:router(l,w.moe),w.b.moe<0?Bf16Part{}:lat_down(l,w.moe)};
-            bf16_mmv_parts(parts,E,n,l.st);
-        } else {
-            after(l,l.c->routed);
-            bf16_mmv(own.w,own.x,own.y,E,own.rows,n,l.st);
-            const Bf16Part parts[kBf16Parts]={router(l,w.moe),lat_down(l,w.moe)};
-            bf16_mmv_parts(parts,E,n,l.c->routed);
-        }
+        const cudaStream_t stream=beside?l.c->routed:l.st;
+        if(w.b.moe>=0) after(l,stream);
+        if(w.b.kind==Kind::Gdp) bf(l.st,w.gdp.ab[l.own],x,n,l.wab+(size_t)w.state*kRows*abw);
+        else bf(l.st,w.sdsa.idx_kw,x,n,l.kw[l.own]);
+        if(w.b.moe>=0) scores(l,w.moe,n,stream);
         mark(l,kRouter);
     }
-    static Bf16Part router(const Lane& l,const MoeWeights& w){return {w.router.w,l.xrb,l.rlog,w.router.rows};}
-    static Bf16Part lat_down(const Lane& l,const MoeWeights& w){return {w.lat_down.w,l.xrb,l.ex.lat,w.lat_down.rows};}
+    // The router's scores and the latents of `n` rows.
+    static void scores(Lane& l,const MoeWeights& w,int n,cudaStream_t stream){w8_mmvq(w.route.w,l.xr,l.route,E,NE+L,n,stream);}
     void gdp(Lane& l,const BlockWeights& w,int wave,int n) {
         const auto& d=w.gdp;
         const int cc=gs.conv_cols(),ld=d.in.rows;
@@ -399,25 +392,24 @@ class Session final:public model::ModelSession {
         mx(l,w.out,l.att,n,update(l,wave));
         mark(l,kMixOut);
     }
-    // `n` rows' choice of experts and their int8 latents, at the forward's row r0 on.
-    void choose(Lane& l,const MoeWeights& w,int r0,int n,cudaStream_t stream) {
-        const bk::RouterArgs ra{NE,E,K,g.routed_scale,bk::RouterGate::Sigmoid};
-        bk::router_select(l.rlog,w.bias,n,ra,l.ex.ids+(size_t)r0*K,l.rw+(size_t)r0*K,stream);
-        i8_rows(l.ex.lat,l.ex.x8.from(r0,L),n,L,stream);
-        mark(l,kRouter);
+    // The choice of experts and the int8 latents of the rows that scores() took, the forward's from r0 on.
+    RouteArgs choice(Lane& l,const MoeWeights& w,int r0) const {
+        RouteArgs r;
+        r.rows=l.route;r.bias=w.bias;r.k=K;r.width=L;r.scale=g.routed_scale;
+        r.ids=l.ex.ids+(size_t)r0*K;r.weights=l.rw+(size_t)r0*K;r.x=l.ex.x8.from(r0,L);
+        return r;
     }
     void experts(Lane& l,const MoeWeights& w,int total,cudaStream_t stream) {
         l.ex.plan(*l.c,w.layer,total,stream);
         l.ex.run(m.pack_.experts[w.layer],total,g.clamp,m.tp_,stream);
         mark(l,kExperts);
     }
-    // Both for a window's rows, their choice in one launch with the experts' plan.
+    // A window's rows through the experts, their choice in one launch with the plan.
     void route(Lane& l,const MoeWeights& w,int n,cudaStream_t stream) {
         Experts& x=l.ex;
-        RouteArgs r;
-        r.logits=l.rlog;r.bias=w.bias;r.latent=x.lat;r.blobs=x.blobs(*l.c,w.layer);r.k=K;r.width=L;r.scale=g.routed_scale;
-        r.ids=x.ids;r.weights=l.rw;r.x=x.x8;r.ptr=x.ptr;r.start=x.start;r.n_groups=x.ng;r.dst=x.dst;r.tok=x.tok;r.done=l.routes_done;
-        route_window(r,n,stream);
+        RouteArgs r=choice(l,w,0);
+        r.blobs=x.blobs(*l.c,w.layer);r.ptr=x.ptr;r.start=x.start;r.n_groups=x.ng;r.dst=x.dst;r.tok=x.tok;r.done=l.routes_done;
+        route_rows(r,n,stream);
         mark(l,kRouter);
         x.run(m.pack_.experts[w.layer],n,g.clamp,m.tp_,stream);
         mark(l,kExperts);
@@ -425,16 +417,16 @@ class Session final:public model::ModelSession {
     // A window's routed sum: its kernel waits on the card for the other card's experts, so it is launched once both cards'
     // are. The first launch of a kernel can wait until the card is idle, and between the two it never would be.
     void finish_window(Lane& l,const MoeWeights& w,int n,cudaStream_t stream) {
-        latent_norm_window(l.ex.out,l.rw,n,K,L,share(l,Lane::kRouted),w.lat_norm,g.rms_eps,l.lb,stream);
-        bf(stream,w.lat_up,l.lb,n,l.routed);
+        latent_norm_window(l.ex.out,l.rw,n,K,L,share(l,Lane::kRouted),w.lat_norm,g.rms_eps,l.lat,stream);
+        w8_mmvq(w.lat_up.w,l.lat,l.routed,L,E,n,stream);
         mark(l,kCombine);
         if(beside) check(cudaEventRecord(l.c->routed_sums,stream));
     }
     // The routed sum of the card's own wave, once both cards' parts of it are in.
     void finish(Lane& l,const MoeWeights& w,int n) {
         for(const Card& c:m.cards) check(cudaStreamWaitEvent(l.st,c.routed_sums));
-        latent_norm(both(l,(size_t)n*E),w.lat_norm,g.rms_eps,n,L,l.lb,l.st);
-        bf(l.st,w.lat_up,l.lb,n,l.routed);
+        latent_norm(both(l,(size_t)n*E),w.lat_norm,g.rms_eps,n,L,l.lat,l.st);
+        w8_mmvq(w.lat_up.w,l.lat,l.routed,L,E,n,l.st);
         mark(l,kCombine);
     }
     void mlp(Lane& l,const Mx& up,const Mx& down,int n,RowsOut out) {
@@ -468,7 +460,7 @@ class Session final:public model::ModelSession {
         const Act& x=l.x[l.own];
         // the sparse attention's indexer also normalizes the read itself
         const StreamRead mixer{w.attn.read,w.attn_norm,w.b.kind==Kind::Gdp?nullptr:l.xa,x.b,x.i};
-        if(w.b.moe>=0) step(l,done,n,{w.moe.read,w.moe.norm,nullptr,l.xrb},mixer);
+        if(w.b.moe>=0) step(l,done,n,{w.moe.read,w.moe.norm,nullptr,nullptr,l.xr},mixer);
         else step(l,done,n,mixer);
     }
     void read_mlp(Lane& l,const Write& done,const BlockWeights& w,int n) {
@@ -627,9 +619,9 @@ class Session final:public model::ModelSession {
         const Experts &from=l.ex,&to=lanes[!l.own].ex;
         const size_t at=(size_t)r0*K,pairs=(size_t)n*K;
         after(l,stream);
-        const Bf16Part parts[kBf16Parts]={router(l,w),lat_down(l,w)};
-        bf16_mmv_parts(parts,E,n,stream);
-        choose(l,w,r0,n,stream);
+        scores(l,w,n,stream);
+        route_rows(choice(l,w,r0),n,stream);
+        mark(l,kRouter);
         const I8Rows x=from.x8.from(r0,L),y=to.x8.from(r0,L);
         send(l,to.ids+at,from.ids+at,pairs,stream);
         send(l,lanes[!l.own].rw+at,l.rw+at,pairs,stream);
@@ -874,11 +866,13 @@ public:
             l.other=l.halves(E+L);
             l.xa=l.rows(E);l.routed=l.rows(E);l.upd=(float*)l.work.take(kRows*E*4);
             l.proj=l.rows(projw);l.xln=l.rows(E);
-            l.xrb=l.halves(E);l.hnb=l.halves(E);
+            l.hnb=l.halves(E);
+            l.xr=i8(l.work,kChunk,E);
             l.hni=i8(l.work,kChunk,E);
             l.xf={l.halves(E),kChunk,E};
-            l.rw=(float*)l.work.take(P*4);l.rlog=l.rows(NE);
-            l.lb=l.halves(L);
+            l.rw=(float*)l.work.take(P*4);
+            l.route=l.rows(NE+L);
+            l.lat=i8(l.work,kChunk,L);
             // What only a DeltaProduct, only a sparse attention or only an MLP reads and writes, each within itself and on the
             // lane's stream: one place for the three.
             const size_t from=l.work.bytes;

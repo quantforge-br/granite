@@ -22,6 +22,11 @@ struct Mx {
     int64_t rows = 0, K = 0;
     bool six = false;
 };
+/// A BF16 matrix [rows][K] of the pack, or several one below another, as int8 on the card (w8_order).
+struct Int8 {
+    const uint8_t* w = nullptr;
+    int64_t rows = 0, K = 0;
+};
 /// A BF16 matrix [rows][K] on the card.
 struct Bf16 {
     const uint16_t* w = nullptr;
@@ -45,7 +50,7 @@ struct GdpWeights {
 struct MoeWeights {
     int layer = -1;   ///< the experts' layer (the tier's index)
     const float *read = nullptr, *norm = nullptr, *bias = nullptr, *lat_norm = nullptr;
-    Bf16 router, lat_down, lat_up;
+    Int8 route, lat_up;   ///< route: the router's rows, then those of the projection into the latent
     Mx sh_up[2], sh_down[2];
 };
 struct BlockWeights {
@@ -129,6 +134,12 @@ public:
         int layer, n;
         uint8_t* first;
     };
+    /// BF16 rows of the pack that attach() rounds to int8 at `w`.
+    struct Rounded {
+        const TensorRef* from;
+        uint8_t* w;
+        int64_t rows, K;
+    };
     /// A card of the pair and its share of the model. Both hold what reads the residual streams, routes, indexes and the
     /// MLPs whole; each has half the DeltaProduct heads, half the attention's query heads (with the one key and value head),
     /// half the rows of the head and of every expert's up projection, and half the columns of the mixers' and the experts'
@@ -148,6 +159,7 @@ public:
         cudaEvent_t part = nullptr;         ///< its part of the mixer's update of the other card's wave
         std::vector<void*> allocations;
         std::vector<Mx> six;     ///< its MXFP6 matrices, which attach() puts in the kernels' order
+        std::vector<Rounded> rounded;
         float* edit = nullptr;
         unsigned long long* table = nullptr;
         uint64_t bytes = 0;

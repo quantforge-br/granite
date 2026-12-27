@@ -138,12 +138,26 @@ bool Mistral5Model::moe(Card& c, const std::string& b, int layer, core::LoadPlan
     const TensorRef* up = pack_.find(b + "shexp_up");
     const int64_t sf = up && up->shape.size() == 2 ? (int64_t) up->shape[1] : 0;
     if (sf <= 0 || sf > 32768 || sf % 256) { err = "invalid shared expert width"; return false; }
+    const auto int8 = [&](std::initializer_list<std::pair<const char*, int64_t>> parts, int64_t K, Int8& m) {
+        int64_t rows = 0;
+        for (const auto& [name, n] : parts) rows += n;
+        auto* w = (uint8_t*) c.alloc(w8_bytes((int) K, rows));
+        m = {w, rows, K};
+        for (const auto& [name, n] : parts) {
+            const TensorRef* const t = pack_.find(b + name);
+            if (!t || t->type != kTypeBF16 || t->shape != std::vector<uint64_t>{(uint64_t) K, (uint64_t) n} || K % 128 || n % 16) {
+                err = b + name + (t ? " is not BF16 [" + std::to_string(n) + "][" + std::to_string(K) + "]" : " is missing");
+                return false;
+            }
+            c.rounded.push_back({t, w, n, K});
+            w += w8_bytes((int) K, n);
+        }
+        return true;
+    };
     return (w.norm = small(c, b + "moe_norm", (uint64_t) E, reads, file, err)) &&
            (w.bias = small(c, b + "moe_router_bias", (uint64_t) g.n_expert, reads, file, err)) &&
            (w.lat_norm = small(c, b + "moe_lat_norm", (uint64_t) LT, reads, file, err)) &&
-           bf16(c, b + "moe_router", g.n_expert, E, reads, file, w.router, err) &&
-           bf16(c, b + "moe_lat_down", LT, E, reads, file, w.lat_down, err) &&
-           bf16(c, b + "moe_lat_up", E, LT, reads, file, w.lat_up, err) &&
+           int8({{"moe_router", g.n_expert}, {"moe_lat_down", LT}}, E, w.route) && int8({{"moe_lat_up", E}}, LT, w.lat_up) &&
            mlp(c, b + "shexp_up", b + "shexp_down", sf, reads, file, w.sh_up, w.sh_down, err);
 }
 
@@ -344,7 +358,7 @@ model::Result Mistral5Model::attach(const model::LoadRequest&, std::vector<std::
         check(cudaSetDevice(c.id));
         std::vector<Bf16> rows;
         for (const BlockWeights& w : c.blocks)
-            for (const Bf16& m : {w.sdsa.idx_kw, w.gdp.ab[0], w.gdp.ab[1], w.moe.router, w.moe.lat_down, w.moe.lat_up})
+            for (const Bf16& m : {w.sdsa.idx_kw, w.gdp.ab[0], w.gdp.ab[1]})
                 if (m.w) rows.push_back(m);
         if (draft_ && c.index) rows.push_back(draft_->selector);
         if (draft_)
@@ -353,6 +367,7 @@ model::Result Mistral5Model::attach(const model::LoadRequest&, std::vector<std::
         size_t room = 0;   // of a matrix's slice of rows
         for (const Mx& m : c.six) room = std::max<size_t>(room, mx_bytes(kTypeMxfp6, std::min(kSlice, m.rows), m.K));
         for (const Bf16& m : rows) room = std::max<size_t>(room, std::min(kSlice, m.rows) * m.K * 2);
+        for (const Rounded& m : c.rounded) room = std::max<size_t>(room, m.from->bytes);
         void* scratch = nullptr;
         check(cudaMalloc(&scratch, room));
         for (const Mx& m : c.six)
@@ -361,8 +376,18 @@ model::Result Mistral5Model::attach(const model::LoadRequest&, std::vector<std::
         for (const Bf16& m : rows)
             for (int64_t r = 0; r < m.rows; r += kSlice)
                 bf16_order(const_cast<uint16_t*>(m.w) + r * m.K, (int) m.K, std::min(kSlice, m.rows - r), scratch, c.stream);
+        for (const Rounded& m : c.rounded) {
+            std::string err;
+            check(cudaStreamSynchronize(c.stream));   // the copy before is done with the buffer
+            staged_.resize(m.from->bytes);
+            if (!core::read_range_at(core::FileRange(path_, m.from->offset, m.from->bytes), 0, staged_.data(), staged_.size(), err))
+                return {model::Status::Error, err};
+            check(cudaMemcpyAsync(scratch, staged_.data(), staged_.size(), cudaMemcpyHostToDevice, c.stream));
+            w8_order(static_cast<const uint16_t*>(scratch), m.w, (int) m.K, m.rows, c.stream);
+        }
         if (draft_ && draft_->sides[c.index].signs) draft_signs(c.head.w, (int) c.head.rows, draft_->sides[c.index].signs, c.stream);
         check(cudaStreamSynchronize(c.stream));
+        staged_ = {};
         check(cudaFree(scratch));
     }
     check(cudaSetDevice(cards[0].id));

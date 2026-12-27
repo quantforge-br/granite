@@ -89,11 +89,11 @@ void stream_step(float* streams, const float* update, const float* update2, cons
 void relu2(const float* x, float* y, uint16_t* yb, const I8Rows& yi, int64_t n, float cap, void* stream);
 /// out[r] = sum_j w[r][j] e[r * k + j] (j in slot order): a card's part of the routed experts' weighted latent sum.
 void latent_sum(const float* e, const float* w, int rows, int k, int width, RowsOut out, void* stream);
-/// out[r] = bf16(rms(x[r]) * norm) of both cards' latent sums x; latent_norm_window makes the card's sum itself (latent_sum's
+/// out[r] = rms(x[r]) * norm of both cards' latent sums x, as int8; latent_norm_window makes the card's sum itself (latent_sum's
 /// arguments) and adds the other card's through `share`, to the same bits. Rows of up to 1,024 values, a multiple of 128.
-void latent_norm(const HalfShare& x, const float* norm, float eps, int rows, int width, uint16_t* out, void* stream);
+void latent_norm(const HalfShare& x, const float* norm, float eps, int rows, int width, const I8Rows& out, void* stream);
 void latent_norm_window(const float* e, const float* w, int rows, int k, int width, const LlShare& share, const float* norm,
-                        float eps, uint16_t* out, void* stream);
+                        float eps, const I8Rows& out, void* stream);
 /// y = a + b over n values.
 void add(const float* a, const float* b, float* y, int64_t n, void* stream);
 /// lo[i] = bf16(x[i] - hi[i]) in place over hi[i] = bf16(x[i]): x's BF16 split hi + lo (about 16 significant bits), for
@@ -126,6 +126,10 @@ void mx6_order(void* w, int k, int64_t n, void* scratch, void* stream);
 void mx6_mmvq(const void* w, const I8Rows& x, RowsOut y, int k, int n, int cols, void* stream, int64_t ld = 0);
 /// relu2 of mx6_mmvq's product as int8, to the same bits; `n` a multiple of 128, `scratch` [cols][n] for up to 16 columns.
 void mx6_relu2(const void* w, const I8Rows& x, const I8Rows& y, int k, int n, int cols, float cap, float* scratch, void* stream);
+/// The same with `n` rows of int8 weights that w8_order made of BF16 ones, a row's blocks of 128 values rounded as i8_rows does.
+void w8_mmvq(const void* w, const I8Rows& x, RowsOut y, int k, int n, int cols, void* stream);
+size_t w8_bytes(int k, int64_t n);
+void w8_order(const uint16_t* w, void* out, int k, int64_t n, void* stream);
 /// Puts `n` BF16 rows (a multiple of 16) of `k` values (of 64) in the order bf16_mmv reads, in place; `scratch` holds as many bytes.
 void bf16_order(uint16_t* w, int k, int64_t n, void* scratch, void* stream);
 /// y[c][r] = W[r] . x[c] against `n` BF16 rows of `k` values, up to 3072, in bf16_order's order (a range of them starts at a multiple
@@ -138,7 +142,7 @@ struct Bf16Part {
     float* y = nullptr;
     int64_t rows = 0;
 };
-constexpr int kBf16Parts = 3;
+constexpr int kBf16Parts = 2;
 void bf16_mmv_parts(const Bf16Part (&parts)[kBf16Parts], int k, int cols, void* stream);
 
 // ---- the routed experts -------------------------------------------------------------------------------------------------
@@ -161,11 +165,11 @@ constexpr int kPlanAhead = 8;   ///< the groups of a call moe_plan records (rec_
 void moe_plan(const int32_t* ids, int rows, int k, int n_expert, const unsigned long long* blobs, unsigned long long* ptr,
               int32_t* start, int32_t* n_groups, int32_t* dst, int32_t* tok, void* stream, uint32_t* tally = nullptr,
               unsigned long long* rec_blobs = nullptr, int32_t* rec_n = nullptr);
-/// A window's rows from their router scores to the experts' plan in one launch, the bits of router_select (sigmoid gates, 512
-/// experts), i8_rows and moe_plan; a group's pairs are in the rows' order.
+/// What stands between the router and the experts, in one launch: the rows' choice of experts and their latents as int8, the bits of
+/// router_select (sigmoid gates, 512 experts) and i8_rows; and with `done`, for a window's rows, moe_plan's groups of them, a
+/// group's pairs in the rows' order.
 struct RouteArgs {
-    const float *logits = nullptr, *bias = nullptr;   ///< [rows][512], [512]
-    const float* latent = nullptr;                    ///< [rows][width]
+    const float *rows = nullptr, *bias = nullptr;     ///< [rows][512 + width], a row's router scores, then its latent; [512]
     const unsigned long long* blobs = nullptr;        ///< moe_plan's
     int k = 0, width = 0;                             ///< a row's experts, 16 at most; at most 2,048 values, a multiple of 128
     float scale = 1;                                  ///< multiplies the normed weights
@@ -176,7 +180,7 @@ struct RouteArgs {
     int32_t *start = nullptr, *n_groups = nullptr, *dst = nullptr, *tok = nullptr;
     uint32_t* done = nullptr;                         ///< [1], 0 before a call and after it: a stream's own
 };
-void route_window(const RouteArgs& a, int rows, void* stream);
+void route_rows(const RouteArgs& a, int rows, void* stream);
 /// A moe_plan of (row, slot) pairs over a layer's experts: group g is the blob at ptr[g] (the card's n_ff up rows of n_embd
 /// values, then n_embd down rows of n_ff values, their blocks in expert_order's order) with entries start[g] .. start[g + 1); entry e
 /// reads row tok[e] and writes output row dst[e]. `groups` bounds the plan's group count (n_groups, on the card).
