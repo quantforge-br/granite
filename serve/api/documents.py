@@ -11,6 +11,7 @@ import contextlib
 import hashlib
 import io
 import logging
+import posixpath
 import re
 import threading
 import time
@@ -428,12 +429,12 @@ def _xml(z: zipfile.ZipFile, path: str, left: list[int]):
 
 def _targets(part, main: str, rels: str, base: str, rel_tag: str, list_tag: str) -> list[tuple[str, str]]:
     """(name, part path) of the slides or sheets `main` lists, in its order, through its relationships."""
-    links = {r.get("Id"): r.get("Target", "") for r in part(rels).iter(rel_tag)}
+    links = {r.get("Id"): r.get("Target", "") for r in part(rels).iter(rel_tag) if r.get("TargetMode") != "External"}
     out = []
     for node in next((n for n in part(main).iter() if n.tag.endswith("}" + list_tag)), ElementTree.Element("x")):
         target = links.get(node.get(f"{_R}id"), "")
         if target:
-            out.append((node.get("name") or "", target.lstrip("/") if target.startswith("/") else base + target))
+            out.append((node.get("name") or "", posixpath.normpath(posixpath.join("/", base, target)).lstrip("/")))
     return out
 
 

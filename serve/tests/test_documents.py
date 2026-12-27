@@ -321,6 +321,11 @@ def office(parts: dict) -> bytes:
     return out.getvalue()
 
 
+def zipped(data: bytes) -> dict:
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        return {name: z.read(name).decode() for name in z.namelist()}
+
+
 DOCX = office({"word/document.xml": f'<w:document {W}><w:body>'
                '<w:p><w:r><w:t>Spec</w:t></w:r></w:p>'
                '<w:p><w:r><w:t xml:space="preserve">Port </w:t></w:r><w:r><w:t>9473</w:t><w:tab/><w:t>fixed</w:t></w:r></w:p>'
@@ -359,6 +364,14 @@ class OfficeFiles(unittest.TestCase):
         media = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
         self.assertEqual(self.read(XLSX, media, "q3.xlsx"), '<document name="q3.xlsx" sheets="1">\n[sheet Sales]\n'
                          'Region | Units\nSouth | 52 | TRUE | top\n</document>')
+
+    def test_a_link_out_of_the_file_is_no_slide_and_a_path_may_climb(self):
+        parts = zipped(PPTX)
+        rels = "ppt/_rels/presentation.xml.rels"
+        parts[rels] = parts[rels].replace('Target="slides/slide1.xml"', 'Target="https://x.test/a" TargetMode="External"')
+        parts[rels] = parts[rels].replace('Target="slides/slide2.xml"', 'Target="../ppt/./slides/slide2.xml"')
+        self.assertEqual(self.read(office(parts), name="deck.pptx"),
+                         '<document name="deck.pptx" slides="1">\n[slide 1]\nRoadmap\nShip documents\n</document>')
 
     def test_every_api_reads_them(self):
         data_url = "data:application/vnd.openxmlformats-officedocument.wordprocessingml.document;base64," + b64(DOCX)
