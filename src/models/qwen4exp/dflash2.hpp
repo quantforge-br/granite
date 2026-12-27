@@ -28,6 +28,7 @@
 #include "granite/core/loader.hpp"
 #include "granite/kernels/window_gemm.hpp"
 #include "granite/model/adapter.hpp"
+#include "granite/models/qwen4exp/kernels/f16_gemm.hpp"
 #include "models/qwen4exp/pack.hpp"
 
 #include <cuda_runtime.h>
@@ -90,6 +91,17 @@ private:
 /// drafter or one this engine does not run.
 model::Result dflash2_plan(const Pack& pack, core::LoadPlan& reads, int file, int device, std::unique_ptr<Dflash2Weights>& out);
 
+/// The context's projections as a prompt's rows read them, many at once: the Q8_0 matrices' values in FP16.
+struct Dflash2Context {
+    kernels::F16Matrix fc;               ///< [n_embd][targets * n_embd]
+    kernels::F16Matrix kv;               ///< each layer's key rows, then its value rows, of n_embd values
+};
+/// The bytes they take; made at `at` (16-byte aligned) once the weights are on the current device. Throws on failure.
+uint64_t dflash2_context_bytes(const Dflash2Weights& w);
+Dflash2Context dflash2_context(const Dflash2Weights& w, void* at, void* stream);
+/// The scratch commit_prompt takes for `rows` rows.
+uint64_t dflash2_context_work(const Dflash2Weights& w, int64_t rows);
+
 /// A session's device buffers for the drafter, in one allocation.
 struct Dflash2Bufs {
     int32_t* meta = nullptr;             ///< the block's anchor, its first position, its positions [block][3]
@@ -129,6 +141,9 @@ public:
     /// Only fixed addresses: a captured forward holds both.
     void commit(const int32_t* pos3_d, int rows, void* stream);
     void join(void* stream);
+    /// commit() of a prompt's rows on `stream` itself, up to the drafter's window of them at once: tap FP16
+    /// [rows][targets][n_embd], work dflash2_context_work(rows) bytes, 16-byte aligned.
+    void commit_prompt(const Dflash2Context& m, const uint16_t* tap, const int32_t* pos3_d, int rows, void* work, void* stream);
     /// The host's record of the same rows (positions pos0 .. pos0 + rows).
     void note(int64_t pos0, int rows);
     /// The record ends at `pos` (a checkpoint restored there): the positions the rows past it overwrote in the rings

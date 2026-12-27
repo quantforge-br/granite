@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <initializer_list>
+#include <numeric>
 #include <stdexcept>
 
 namespace granite::models::qwen4exp {
@@ -287,6 +288,73 @@ model::Result Dflash2Weights::finish(const DraftHead& h, const void* emb, void* 
     return r;
 }
 
+namespace {
+
+/// commit_prompt's scratch.
+struct ContextWork {
+    float *ctx = nullptr, *ctxn = nullptr, *kv = nullptr, *scale = nullptr;
+    uint16_t* x = nullptr;
+};
+void lay(ContextWork& b, Carve& c, const Dflash2Meta& d, const Dims& m, uint64_t rows) {
+    b.ctx = c.take<float>(rows * (uint64_t) m.N);
+    b.ctxn = c.take<float>(rows * (uint64_t) m.N);
+    b.x = c.take<uint16_t>(rows * (uint64_t) m.N);
+    b.scale = c.take<float>(rows);
+    b.kv = c.take<float>(rows * (uint64_t) d.layers * 2 * (uint64_t) m.KV);
+}
+
+}  // namespace
+
+uint64_t dflash2_context_work(const Dflash2Weights& w, int64_t rows) {
+    ContextWork b;
+    Carve c(nullptr);
+    lay(b, c, w.meta, dims_of(w.meta, w.n_embd, w.n_vocab), (uint64_t) rows);
+    return c.bytes();
+}
+
+uint64_t dflash2_context_bytes(const Dflash2Weights& w) {
+    const Dims m = dims_of(w.meta, w.n_embd, w.n_vocab);
+    return qk::f16_matrix_bytes(m.N, m.K_ctx) + qk::f16_matrix_bytes((int64_t) w.meta.layers * 2 * m.KV, m.N);
+}
+
+Dflash2Context dflash2_context(const Dflash2Weights& w, void* at, void* stream) {
+    const Dims m = dims_of(w.meta, w.n_embd, w.n_vocab);
+    const cudaStream_t s = (cudaStream_t) stream;
+    constexpr int kRows = 128;   // expanded at a time
+    void* tmp = nullptr;
+    if (cudaMalloc(&tmp, (size_t) kRows * (size_t) m.K_ctx * 4 + kRows * 4) != cudaSuccess) {
+        cudaGetLastError();
+        throw std::runtime_error("the drafter: out of device memory for its context projections");
+    }
+    const auto drop = [](void* p) { cudaFree(p); };
+    const std::unique_ptr<void, decltype(drop)> held(tmp, drop);   // a launch may throw
+    float* x = static_cast<float*>(tmp);
+    int32_t* ids = reinterpret_cast<int32_t*>(x + (int64_t) kRows * m.K_ctx);
+    int32_t order[kRows];
+    std::iota(order, order + kRows, 0);
+    cudaMemcpyAsync(ids, order, sizeof order, cudaMemcpyHostToDevice, s);
+    const auto expand = [&](const void* q8, int64_t rows, int64_t K, uint16_t* y, float* scale) {
+        for (int64_t r = 0; r < rows; r += kRows) {
+            const int n = (int) std::min<int64_t>(kRows, rows - r);
+            embed_rows(static_cast<const uint8_t*>(q8) + q8_bytes((uint64_t) r, (uint64_t) K), ids, n, K, x, s);
+            qk::f16_rows(x, K, n, y + r * K, scale + r, s);
+        }
+    };
+    const int64_t n_kv = (int64_t) w.meta.layers * 2 * m.KV;
+    uint16_t* fc = static_cast<uint16_t*>(at);
+    uint16_t* kv = reinterpret_cast<uint16_t*>(static_cast<uint8_t*>(at) + qk::f16_matrix_bytes(m.N, m.K_ctx));
+    float *fc_scale = reinterpret_cast<float*>(fc + m.N * m.K_ctx), *kv_scale = reinterpret_cast<float*>(kv + n_kv * m.N);
+    expand(w.fc, m.N, m.K_ctx, fc, fc_scale);
+    for (size_t l = 0; l < w.layer.size(); ++l) {
+        const int64_t k = (int64_t) l * 2 * m.KV, v = k + m.KV;
+        expand(w.layer[l].k_ctx, m.KV, m.N, kv + k * m.N, kv_scale + k);
+        expand(w.layer[l].v_ctx, m.KV, m.N, kv + v * m.N, kv_scale + v);
+    }
+    if (const cudaError_t e = cudaStreamSynchronize(s); e != cudaSuccess)
+        throw std::runtime_error(std::string("the drafter's context projections: ") + cudaGetErrorString(e));
+    return {{fc, fc_scale, m.N}, {kv, kv_scale, n_kv}};
+}
+
 uint64_t dflash2_session_bytes(const Dflash2Weights& w) {
     Dflash2Bufs b;
     Carve c(nullptr);
@@ -392,6 +460,27 @@ void Dflash2Hook::commit_rows(const int32_t* pos3_d, int rows, cudaStream_t s) {
         bk::native_q8_0_mmvq(L.v_ctx, b_.xq_ctx, b_.vc, (int) m.N, (int) m.KV, rows, s);
         bk::attn_qk_prepare(nullptr, b_.kc, b_.vc, nullptr, L.k_norm, d.eps, rope, pos3_d, rows, 0, d.n_kv, nullptr, ring(l, 0),
                             ring(l, 1), 0, s, d.head_dim, false, cap_, pos3_d);
+    }
+}
+
+void Dflash2Hook::commit_prompt(const Dflash2Context& p, const uint16_t* tap, const int32_t* pos3_d, int rows, void* work,
+                                void* stream) {
+    const Dflash2Weights& w = *w_;
+    const Dflash2Meta& d = w.meta;
+    const Dims m = dims_of(d, w.n_embd, w.n_vocab);
+    const cudaStream_t s = (cudaStream_t) stream;
+    const bk::RopeSpec rope = rope_of(d);
+    ContextWork b;
+    Carve c(static_cast<uint8_t*>(work));
+    lay(b, c, d, m, (uint64_t) rows);
+    qk::f16_gemm(tap, nullptr, p.fc, m.K_ctx, {b.ctx, m.N, m.N}, {}, rows, s);
+    bk::rms_norm_rows(b.ctx, w.hidden_norm, b.ctxn, rows, m.N, d.eps, s);
+    qk::f16_rows(b.ctxn, m.N, rows, b.x, b.scale, s);
+    qk::f16_gemm(b.x, b.scale, p.kv, m.N, {b.kv, p.kv.n, p.kv.n}, {}, rows, s);
+    for (int l = 0; l < d.layers; ++l) {
+        const float* k = b.kv + (int64_t) l * 2 * m.KV;
+        bk::attn_qk_prepare(nullptr, k, k + m.KV, nullptr, w.layer[(size_t) l].k_norm, d.eps, rope, pos3_d, rows, 0, d.n_kv, nullptr,
+                            ring(l, 0), ring(l, 1), 0, s, d.head_dim, false, cap_, pos3_d, {}, p.kv.n);
     }
 }
 

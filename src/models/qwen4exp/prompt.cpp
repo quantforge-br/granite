@@ -80,6 +80,7 @@ struct Bufs {
     uint16_t *mixed = nullptr, *bo = nullptr;   // FP16: what the cards exchange
     void *hc = nullptr, *plane = nullptr;
     uint16_t* tap = nullptr;   // the drafter's rows of the chunk (the first card's, with a drafter), FP16 as mixed's
+    uint8_t* tap_work = nullptr;   // its commit's scratch
     // the n-gram embedding (the embedding rows before the first layer)
     float *emb = nullptr, *ple_rows = nullptr, *ple_val = nullptr, *ple_key = nullptr, *ple_qn = nullptr, *ple_gate = nullptr;
     uint16_t* ple_x = nullptr;   // ple_rows as FP16 rows, and their scales
@@ -110,6 +111,7 @@ struct Shape {
     int64_t batch = 0;      // queries a score batch takes
     int64_t tap_rows = 0;   // the drafter's rows of a chunk (0: no drafter on this card)
     int64_t tap_ld = 0;
+    uint64_t tap_work = 0;  // the scratch of the drafter's commit
     bool int4 = false;      // the experts' format (Pack::int4)
 };
 
@@ -147,6 +149,9 @@ void lay(Bufs& b, uint8_t* base, const Shape& sh, uint64_t& total) {
     });
     phase([&](Carve& w) {
         b.emb = w.take<float>(P * N);
+    });
+    phase([&](Carve& w) {
+        b.tap_work = w.take<uint8_t>(sh.tap_work);
     });
     phase([&](Carve& w) {
         b.ple_rows = w.take<float>(R * N);
@@ -221,13 +226,19 @@ struct LayerExtra {
     qk::F16Matrix router;   ///< the router's rows, then the shared expert's gate
     const uint16_t* tops = nullptr;
 };
-/// Bytes those of every layer and the n-gram embedding's take.
-uint64_t extra_bytes(const Geometry& g, bool int4) {
+/// The drafter that reads card's rows, or null.
+const Dflash2Weights* drafter_of(const QwenModel& m, int card) { return card == 0 ? m.drafter() : nullptr; }
+
+/// Bytes those of every layer, the n-gram embedding's and the drafter's take on a card.
+uint64_t extra_bytes(const QwenModel& m, int card) {
+    const Geometry& g = m.card_geo();
+    const bool int4 = m.pack().int4;
     const int64_t N = g.n_embd;
     uint64_t bytes = qk::f16_matrix_bytes((int64_t) g.hc * N + N, N);
     for (int l = 0; l < g.n_layers; ++l)
         bytes += qk::f16_matrix_bytes(g.is_qsa(l) ? (int64_t) (g.idx_heads + 1) * g.idx_dim : (int64_t) g.ssm_v_heads * 2, N) +
                  qk::f16_matrix_bytes((int64_t) g.n_expert + 1, N) + (int4 ? tops_bytes(g) : 0);
+    if (const Dflash2Weights* w = drafter_of(m, card)) bytes += dflash2_context_bytes(*w);
     return bytes;
 }
 
@@ -253,10 +264,10 @@ Shape shape_of(const QwenModel& m, int card, int64_t context) {
     sh.chunk = prompt_capacity(m.cards());
     sh.slice = m.cards() == 2 ? sh.chunk / 2 : sh.chunk;
     sh.batch = std::clamp<int64_t>((int64_t) (kScoreBytes / ((uint64_t) sh.d.max_blocks * 4)), 1, sh.slice);
-    if (card == 0 && m.drafter()) {
-        const Dflash2Weights& w = *m.drafter();
-        sh.tap_rows = std::min<int64_t>(sh.chunk, w.meta.window);
-        sh.tap_ld = (int64_t) w.meta.targets.size() * w.n_embd;
+    if (const Dflash2Weights* w = drafter_of(m, card)) {
+        sh.tap_rows = std::min<int64_t>(sh.chunk, w->meta.window);
+        sh.tap_ld = (int64_t) w->meta.targets.size() * w->n_embd;
+        sh.tap_work = dflash2_context_work(*w, sh.tap_rows);
     }
     return sh;
 }
@@ -312,9 +323,9 @@ public:
                 return false;
             }
             lay(k.b, (uint8_t*) (((uintptr_t) k.arena + 255) & ~(uintptr_t) 255), k.shape, bytes);
-            if (cudaMalloc(&k.weights, extra_bytes(g, int4)) != cudaSuccess) {
+            if (cudaMalloc(&k.weights, extra_bytes(m_, c)) != cudaSuccess) {
                 cudaGetLastError();
-                err = "out of device memory for the prompt path's matrices (" + std::to_string(extra_bytes(g, int4) >> 20) + " MiB)" + at;
+                err = "out of device memory for the prompt path's matrices (" + std::to_string(extra_bytes(m_, c) >> 20) + " MiB)" + at;
                 return false;
             }
             if (cudaStreamCreateWithFlags(&k.copy, cudaStreamNonBlocking) != cudaSuccess ||
@@ -370,6 +381,14 @@ public:
                 k.extra.push_back(f);
             }
             k.ple = matrix(m_.ple(c).key_bf16, g.hc * N, m_.ple(c).value_bf16, N);
+            if (const Dflash2Weights* w = drafter_of(m_, c)) {
+                try {
+                    k.drafter = dflash2_context(*w, at, nullptr);
+                } catch (const std::exception& e) {
+                    err = e.what();
+                    return false;
+                }
+            }
             if (cudaDeviceSynchronize() != cudaSuccess) {
                 err = "the prompt path's matrices failed on CUDA" + std::to_string(k.device);
                 return false;
@@ -457,6 +476,7 @@ private:
         void* weights = nullptr;           // what `extra` and `ple` point into
         std::vector<LayerExtra> extra;     // [layers]
         qk::F16Matrix ple;                 // the n-gram embedding's key rows, then its value rows
+        Dflash2Context drafter;            // the drafter's context projections
         Shape shape;
         Bufs b;
         cudaStream_t copy = nullptr;       // the card's parts to the other card
@@ -603,22 +623,15 @@ private:
             throw std::runtime_error("the drafter's tap failed");
     }
 
-    /// The tapped rows into the drafter's context, a window's rows at a time.
+    /// The tapped rows into the drafter's context.
     void commit_drafter() {
         Dflash2Hook* df = t_->drafter;
-        if (!df) return;
-        const Card& k = card_[0];
-        const Stage S = stage_of(g_);
         const int first = draft_first(), rows = T_ - first;
-        const cudaStream_t s = strm(0);
+        if (!df || rows < 1) return;
+        const Card& k = card_[0];
         core::OnDevice on(k.device);
-        for (int i = 0; i < rows; i += kDfTapRows) {
-            const int n = std::min(kDfTapRows, rows - i);
-            bk::f16_to_f32_bulk(k.b.tap + (size_t) i * k.shape.tap_ld, df->tap(), (int64_t) n * k.shape.tap_ld, s);
-            df->commit(k.b.stage + S.pos3 + 3 * (first + i), n, s);
-            df->join(s);
-            df->note(pos_ + first + i, n);
-        }
+        df->commit_prompt(k.drafter, k.b.tap, k.b.stage + stage_of(g_).pos3 + 3 * first, rows, k.b.tap_work, strm(0));
+        df->note(pos_ + first, rows);
     }
 
     /// Each card's own rows of slice r (mixed) to the other card, on the card's copy stream once they are read. A card
@@ -935,7 +948,7 @@ uint64_t prompt_bytes(const QwenModel& m, int card, int64_t context) {
     Bufs b;
     uint64_t bytes = 0;
     lay(b, nullptr, shape_of(m, card, context), bytes);
-    return bytes + 256 + extra_bytes(m.card_geo(), m.pack().int4);
+    return bytes + 256 + extra_bytes(m, card);
 }
 
 }  // namespace granite::models::qwen4exp
