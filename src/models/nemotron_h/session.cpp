@@ -143,6 +143,7 @@ struct Lane {
             plan.groups = work.take<int32_t>(1);
             plan.expert = work.take<int32_t>(entries);
             plan.start = work.take<int32_t>(entries + 1);
+            plan.kin = work.take<int32_t>(entries);
             plan.row = work.take<int32_t>(entries);
             plan.slot = work.take<int32_t>(entries);
             plan.weight = work.take<float>(entries);

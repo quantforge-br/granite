@@ -42,7 +42,7 @@ __global__ void __launch_bounds__(kExperts) plan_kernel(const int32_t* __restric
     const int shared = (T + pass - 1) / pass;   // the groups of each half of the shared expert, which come first
     entry += 2 * T - count, group += 2 * shared - groups;
     for (int w = 0; w < warp; ++w) entry += sums[w][0], group += sums[w][1];
-    for (int g = 0; g < groups; ++g) plan.expert[group + g] = tid, plan.start[group + g] = entry + g * step;
+    for (int g = 0; g < groups; ++g) plan.expert[group + g] = tid, plan.start[group + g] = entry + g * step, plan.kin[group + g] = group | groups << 16;
     if (tid == kExperts - 1) plan.start[group + groups] = entry + count, *plan.groups = group + groups;
     next[tid] = entry;
     __syncthreads();
@@ -53,7 +53,10 @@ __global__ void __launch_bounds__(kExperts) plan_kernel(const int32_t* __restric
     }
     for (int i = tid; i < 2 * T; i += kExperts) {
         const int half = i / T, r = i % T;
-        if (r % pass == 0) plan.expert[half * shared + r / pass] = kExperts + half, plan.start[half * shared + r / pass] = i;
+        if (r % pass == 0) {
+            const int g = half * shared + r / pass;
+            plan.expert[g] = kExperts + half, plan.start[g] = i, plan.kin[g] = half * shared | shared << 16;
+        }
         plan.row[i] = r, plan.slot[i] = kUsed + half, plan.weight[i] = 1.0f;
     }
 }

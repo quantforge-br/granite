@@ -100,6 +100,7 @@ struct ExpertPlan {
     int32_t* groups = nullptr;    ///< [1]: how many
     int32_t* expert = nullptr;    ///< [groups]
     int32_t* start = nullptr;     ///< [groups + 1]: a group's entries are start[g] .. start[g + 1] - 1
+    int32_t* kin = nullptr;       ///< [groups]: the first group of the same expert, and from bit 16 on how many it has
     int32_t* row = nullptr;       ///< [entries]
     int32_t* slot = nullptr;      ///< [entries]: which of the row's kSlots parts
     float* weight = nullptr;      ///< [entries]

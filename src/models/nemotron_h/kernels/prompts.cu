@@ -298,14 +298,16 @@ void dense(const uint8_t* w, const typename F::X& x, int rows, int T, const To& 
 // ---- the experts: a block has one item, four tiles of 32 rows of a group's matrix ----
 
 struct Group {
-    int expert, at, n;
+    int expert, at, n, item;
 };
-/// The block's group, of `items` blocks each; n is 0 past the last.
+/// The block's group and which of its `items` it has; n is 0 past the last. Blocks go over the groups of an expert within an item, so
+/// that they read its weights at the same time and memory gives them once.
 __device__ __forceinline__ Group group_of(const ExpertPlan& plan, int items) {
-    const int group = blockIdx.x / items;
-    if (group >= *plan.groups) return {0, 0, 0};
+    const int any = blockIdx.x / items;
+    if (any >= *plan.groups) return {0, 0, 0, 0};
+    const int kin = plan.kin[any], first = kin & 0xffff, many = kin >> 16, in = blockIdx.x - first * items, group = first + in % many;
     const int at = plan.start[group];
-    return {plan.expert[group], at, plan.start[group + 1] - at};
+    return {plan.expert[group], at, plan.start[group + 1] - at, in / many};
 }
 
 constexpr int kUpItems = (kHiddenUnits + kWarps - 1) / kWarps, kDownTiles = 3, kDownItems = kEmbdUnits / kWarps / kDownTiles;   // a block has kDownTiles times four tiles of `down`
@@ -313,8 +315,9 @@ constexpr int kUpItems = (kHiddenUnits + kWarps - 1) / kWarps, kDownTiles = 3, k
 __global__ void __launch_bounds__(kThreads) up_prompt_kernel(const ExpertWeights W, const ExpertPlan plan, const Act8 x, const Act8 h) {
     __shared__ Room<true> room;
     __shared__ int32_t rows[kChunkPass];
-    const int tid = threadIdx.x, lane = tid & 31, tile = blockIdx.x % kUpItems * kWarps + (tid >> 5);
+    const int tid = threadIdx.x, lane = tid & 31;
     const Group G = group_of(plan, kUpItems);
+    const int tile = G.item * kWarps + (tid >> 5);
     if (G.n == 0) return;
     if (tid < G.n) rows[tid] = plan.row[G.at + tid];
     __syncthreads();
@@ -365,8 +368,9 @@ __global__ void __launch_bounds__(kThreads) down_prompt_kernel(const ExpertWeigh
         float weight[kChunkPass];
     } to;
     static_assert(kEmbdUnits % (kWarps * kDownTiles) == 0);
-    const int tid = threadIdx.x, first = blockIdx.x % kDownItems * kDownTiles * kWarps + (tid >> 5);
+    const int tid = threadIdx.x;
     const Group G = group_of(plan, kDownItems);
+    const int first = G.item * kDownTiles * kWarps + (tid >> 5);
     if (G.n == 0) return;
     if (tid < G.n) to.at[tid] = plan.row[G.at + tid] * kSlots + plan.slot[G.at + tid], to.weight[tid] = plan.weight[G.at + tid];
     const auto row = [&](int e) { return G.at + e; };

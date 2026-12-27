@@ -177,7 +177,7 @@ struct PlanMemory {
     ExpertPlan on;
     explicit PlanMemory(int rows) {
         const int groups = plan_groups(rows, kChunkPass) + plan_groups(kRows, kPass), n = plan_entries(rows);
-        on = {alloc<int32_t>(1), alloc<int32_t>(groups), alloc<int32_t>(groups + 1), alloc<int32_t>(n), alloc<int32_t>(n), alloc<float>(n)};
+        on = {alloc<int32_t>(1), alloc<int32_t>(groups), alloc<int32_t>(groups + 1), alloc<int32_t>(groups), alloc<int32_t>(n), alloc<int32_t>(n), alloc<float>(n)};
     }
     struct Host {
         int groups;
