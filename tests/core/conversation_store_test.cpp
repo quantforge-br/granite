@@ -38,7 +38,10 @@ constexpr int64_t kBlockCells = 4096;   // the store's cells a block file
 constexpr int64_t kCellBytes = 64;
 constexpr uint64_t kNoCap = ~0ull;
 // where a file's header holds its counts, and the header's own size (its hash comes last)
-constexpr size_t kImagesAt = 224, kBlockCellsAt = 248, kHeaderBytes = 336;
+constexpr size_t kImagesAt = 224, kBlockCellsAt = 248, kSectionsAt = 272, kTableHashAt = 312, kHeaderBytes = 336;
+// the section table, a record's size, and where a record holds its numbers
+constexpr size_t kTableAt = 4096, kSectionBytes = 96, kMetaAt = 32;
+constexpr uint32_t kStateA = 10, kStateB = 11, kKvShape = 20, kKvRates = 26;   // kinds of sections
 
 std::vector<int32_t> tokens(int seed, int64_t n) {
     std::vector<int32_t> v((size_t) n);
@@ -236,6 +239,50 @@ void damaged(const char* what, F change) {
     ConversationStore store;
     check(store.open(dir.path.string(), 42, kNoCap, err) && store.stats().files == 0 && store.stats().dropped == 1, what);
 }
+
+// `change(record)` applied to the conversation's section of `kind`, the hashes over it made to fit: a match is still
+// found, its size is no nonsense, and its load is refused.
+template <class F>
+void damaged_section(const char* what, uint32_t kind, F change) {
+    TempDir dir;
+    std::string err;
+    const SavedConversation a = image(1, 2 * kBlockCells + 10);
+    {
+        ConversationStore store;
+        store.open(dir.path.string(), 42, kNoCap, err);
+        store.put(image(1, 2 * kBlockCells + 10), kNoCap);
+        store.flush();
+    }
+    int changed = 0;
+    {
+        std::fstream f(conversation_file(dir.path), std::ios::in | std::ios::out | std::ios::binary);
+        std::vector<uint8_t> h(kHeaderBytes);
+        f.read((char*) h.data(), (std::streamsize) h.size());
+        uint32_t sections = 0;
+        std::memcpy(&sections, h.data() + kSectionsAt, 4);
+        std::vector<uint8_t> table(sections * kSectionBytes);
+        f.seekg(kTableAt);
+        f.read((char*) table.data(), (std::streamsize) table.size());
+        for (size_t at = 0; at < table.size(); at += kSectionBytes) {
+            uint32_t k = 0;
+            std::memcpy(&k, table.data() + at, 4);
+            if (k == kind) change(table, at), ++changed;
+        }
+        patch(h, kTableHashAt, conversation_store_hash(table.data(), table.size(), 11));
+        patch(h, kHeaderBytes - 8, (uint64_t) 0);
+        patch(h, kHeaderBytes - 8, conversation_store_hash(h.data(), h.size(), 7));
+        f.seekp(0);
+        f.write((const char*) h.data(), (std::streamsize) h.size());
+        f.seekp(kTableAt);
+        f.write((const char*) table.data(), (std::streamsize) table.size());
+    }
+    ConversationStore store;
+    SavedConversation out;
+    const bool open = store.open(dir.path.string(), 42, kNoCap, err) && store.stats().files == 1;
+    const ConversationStore::Match m = match(store, prompt_after(a));
+    check(changed > 0 && open && store.load_bytes(m) < (uint64_t) 1 << 30 && !store.load(m, out, err), what);
+    if (!err.empty()) std::printf("    (%s)\n", err.c_str());
+}
 }  // namespace
 
 int main() {
@@ -249,6 +296,14 @@ int main() {
             [](auto& h) { patch(h, kBlockCellsAt, (int64_t) 1 << 62); });
     damaged("more pictures than the file has bytes for: the file is dropped",
             [](auto& h) { patch(h, kImagesAt, (int64_t) 1 << 60); });
+    damaged_section("a state stored twice: the load is refused", kStateB,
+                    [](auto& t, size_t at) { patch(t, at, kStateA); });
+    damaged_section("a layer whose cells and bytes multiply past 64 bits: the load is refused", kKvRates,
+                    [](auto& t, size_t at) { patch(t, at + kMetaAt, (int64_t) 1 << 62); });
+    damaged_section("a negative rate: the load is refused", kKvRates,
+                    [](auto& t, size_t at) { patch(t, at + kMetaAt, (int64_t) -1); });
+    damaged_section("a page of more cells than 64 bits count: the load is refused", kKvShape,
+                    [](auto& t, size_t at) { patch(t, at + kMetaAt + 4 * 8, ~(uint64_t) 0 >> 1); });
     std::printf("%s\n", g_fail ? "FAILED" : "all ok");
     return g_fail ? 1 : 0;
 }
