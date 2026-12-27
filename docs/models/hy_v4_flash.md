@@ -95,6 +95,18 @@ the template and the engine's grammar from the pack's vocabulary. Thinking is on
 effort: `none`, or `enable_thinking: false`, turns thinking off, and every other level is `high`. The pack's sampling defaults are
 temperature 0.9 and top-p 1.
 
+## Pictures
+
+Enable them with `--vision dynamic` (config: `"vision": "dynamic"`) and send an OpenAI `image_url` content part. The encoder is the
+pack's own (`vision/mmproj`), and it runs on the CPU in FP32: it takes no VRAM and leaves the context in place, but a large picture
+waits for it. On 16 cores a picture of 640 by 320 pixels takes 1.0 s, one of 800 by 640 2.6 s and one of 2048 by 1536 37 s. A
+picture is scaled to a grid of 32-pixel cells, 4 to 4,096 of them, and one more than 200 times longer than wide is refused.
+
+Its rows replace the pad tokens that the server writes between `<image_start>` and `<image_end>`, one a cell and one more at the end
+of each line. They have positions on three axes, and the text goes on after the largest of them; they have no n-grams of their own.
+The model reads a picture through the prompt's kernels, in waves of its own. A conversation has at most 1,024 pictures. Videos are
+not read, and there is no sidecar: `--vision cpu` stops the start.
+
 ## Memory and speed
 
 The most memory each card held during a request, and the least it had free:
@@ -125,6 +137,6 @@ The request with 124,945 tokens took 45 s.
 
 ## Limits
 
-- Text only: the pack carries the image encoder, but the engine does not run it, and a start with `--vision` is refused.
+- The image encoder runs on the CPU alone.
 - One session; no idle sleep and no lent VRAM.
 - No other build of the model: the kernels are compiled for these sizes and these formats.
