@@ -72,6 +72,21 @@ static void test_shared_rules() {
     CHECK(!Grammar::parse(text + "r200 ::= r0 \"a\" | \"b\"\n", err) && err.find("left recursion") != std::string::npos);
 }
 
+// Rules that match nothing through other rules: a cycle past them is left recursion where something follows it, and only
+// a repetition where nothing does.
+static void test_empty_rules() {
+    std::string err;
+    for (const char* text : {"root ::= c\nc ::= a c \"x\" | \"y\"\na ::= b\nb ::=\n",
+                             "root ::= c\nc ::= a d\nd ::= a c \"x\" | \"y\"\na ::= b b\nb ::= \"z\" |\n"}) {
+        err.clear();
+        CHECK(!Grammar::parse(text, err) && err.find("left recursion") != std::string::npos);
+    }
+    auto g = parse("root ::= ((\"a\"?))* \"b\"");
+    CHECK(g && full(g, "b") && full(g, "aaab") && !prefix(g, "c"));
+    auto r = parse("root ::= c \"!\"\nc ::= a c | \"y\"\na ::= b\nb ::= \"z\" |\n");
+    CHECK(r && full(r, "y!") && full(r, "zzy!") && !full(r, "zz!"));
+}
+
 static void test_basic() {
     auto g = parse("root ::= \"ab\" [0-9]+ (\"x\" | \"yz\")? \"!\"");
     CHECK(g);
@@ -493,6 +508,7 @@ int main() {
     set_test_tool_form();
     test_parse();
     test_shared_rules();
+    test_empty_rules();
     test_basic();
     test_json();
     test_utf8_tokens();
