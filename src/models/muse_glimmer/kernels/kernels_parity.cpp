@@ -252,6 +252,7 @@ void test_long_chunks() {
                 float* d_p = zeros<float>((size_t) (n * ld));
                 fq4_rows(m, part.a, n, d_p, ld, nullptr);
                 const auto p = host(d_p, (size_t) (n * ld));
+                cudaFree(d_p);
                 same = same && std::equal(p.begin(), p.end(), y.begin() + at * ld);
             }
             expect(same, "fq4_rows: a long chunk's rows are those of its tokens in short calls, bitwise");
