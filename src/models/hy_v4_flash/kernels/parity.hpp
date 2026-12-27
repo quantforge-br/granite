@@ -306,6 +306,17 @@ struct Pool {
     double value(int i, int cols, int r, int c) const { return iqt::value(type, bytes[(size_t) i].data() + ((size_t) (r / 16) * (cols / 256) + c / 256) * iqt::tile_size(type), r % 16, c % 256); }
 };
 
+/// A sliding layer's ring on the host.
+struct Ring {
+    std::vector<WindowTile> tiles;
+    Ring() : tiles(kRing / kTileRows) {}
+    WindowTile& tile(int p) { return tiles[(size_t) (p % kRing / kTileRows)]; }
+    int8_t& code(int p, int c) { return tile(p).keys[c / 32][4 * (p % 8) + c % 32 / 8][c % 8 / 4 * 8 + p % 16 / 8 * 4 + c % 4]; }
+    uint8_t& turned(int p, int c) { return tile(p).columns[c / 16][4 * (c % 8) + p % 16 / 4][c % 16 / 8 * 4 + p % 4]; }
+    uint16_t& rope(int p, int c) { return tile(p).rope[c / 16][4 * (p % 8) + c % 16 / 4][c % 4 / 2 * 4 + p % 16 / 8 * 2 + c % 2]; }
+    float& scale(int p, int c) { return tile(p).scale[c / kKeyGroup][p % 16]; }
+};
+
 /// The sections that the arguments name, or all: [--no-bench] [--small] [SECTION...].
 inline int run_sections(int argc, char** argv, const std::vector<std::pair<const char*, void (*)()>>& sections) {
     std::setvbuf(stdout, nullptr, _IOLBF, 0);

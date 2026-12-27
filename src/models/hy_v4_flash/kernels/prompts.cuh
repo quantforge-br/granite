@@ -242,6 +242,35 @@ __device__ __forceinline__ void unit_product(float (&f)[kEights][8], UnitRoom<UN
     __syncthreads();
 }
 
+/// The same of columns that the block has: x(n, unit), the lane's eight bytes of unit `unit` of entry 8 n + g.
+template <int N, class X>
+__device__ __forceinline__ void block_units(float (&f)[N][8], const uint8_t* w, int units, int ne, const X& x) {
+    constexpr int kReady = 2;
+    w += 16 * (threadIdx.x & 31);
+#pragma unroll
+    for (int n = 0; n < N; ++n)
+#pragma unroll
+        for (int i = 0; i < 8; ++i) f[n][i] = 0.0f;
+    uint4 a[kReady][2];
+#pragma unroll
+    for (int i = 0; i < kReady; ++i) a[i][0] = iq::ld4(w + kUnitBytes * i), a[i][1] = iq::ld4(w + kUnitBytes * i + 512);
+#pragma unroll 1
+    for (int first = 0; first < units; first += kReady)
+#pragma unroll
+        for (int i = 0; i < kReady; ++i) {
+            const uint4 now[2] = {a[i][0], a[i][1]};
+            const int u = first + i, ahead = u + kReady;
+            if (ahead < units) a[i][0] = iq::ld4(w + (size_t) ahead * kUnitBytes), a[i][1] = iq::ld4(w + (size_t) ahead * kUnitBytes + 512);
+#pragma unroll
+            for (int n = 0; n < N; ++n) {
+                if (8 * n >= ne) break;
+                const uint2 b = x(n, u);
+                mma_bf16(*reinterpret_cast<float(*)[2][2]>(f[n]), now[0], b);
+                mma_bf16(*reinterpret_cast<float(*)[2][2]>(f[n] + 4), now[1], b);
+            }
+        }
+}
+
 /// put(entry, row, value) for each of a lane's values, `row` among the warp's; R: how many rows of a tile or unit are eight apart.
 template <int R, class Put>
 __device__ __forceinline__ void each_value(const float (&f)[kEights][2 * R], int ne, const Put& put) {
@@ -286,6 +315,34 @@ __device__ __forceinline__ void round_pairs(const float (&f)[kEights][4], int ne
             if (g == 0 && (warp & 1) == 0) out.s[row * (cols / kUnit) + col / kUnit] = s.s;
         }
     __syncthreads();
+}
+
+/// A lane's values of a warp's 32 rows, of the eight entries n, as int8 under one scale: entry e's into row to(e) of `out`, from column `col`
+/// on; below 0: nowhere.
+template <class To>
+__device__ __forceinline__ void round_unit(const float (&f)[8], int n, const Act8& out, int cols, int col, const To& to) {
+    const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int e = 8 * n + 2 * t + i;
+        float most = fmaxf(fmaxf(fabsf(f[i]), fabsf(f[2 + i])), fmaxf(fabsf(f[4 + i]), fabsf(f[6 + i])));
+#pragma unroll
+        for (int o = 4; o < 32; o <<= 1) most = fmaxf(most, __shfl_xor_sync(0xffffffffu, most, o));
+        const Scale s(most);
+        int code[4], all = 0;
+#pragma unroll
+        for (int r = 0; r < 4; ++r) all += code[r] = s.code(f[2 * r + i]);
+        if (out.sum != nullptr)
+#pragma unroll
+            for (int o = 4; o < 32; o <<= 1) all += __shfl_xor_sync(0xffffffffu, all, o);
+        const long row = to(e);
+        if (row < 0) continue;
+#pragma unroll
+        for (int r = 0; r < 4; ++r) out.q[row * cols + col + 8 * r + g] = (int8_t) code[r];
+        if (g != 0) continue;
+        out.s[row * (cols / kUnit) + col / kUnit] = s.s;
+        if (out.sum != nullptr) out.sum[row * (cols / kUnit) + col / kUnit] = __fmul_rn(s.s, (float) all);
+    }
 }
 
 /// Which rows of a prompt a block has: the blocks of a part of a matrix go one after the other over them.

@@ -379,15 +379,6 @@ void engram_section() {
 
 // ---- a sliding layer's heads ----
 
-struct Ring {   // on the host, by the same description
-    std::vector<WindowTile> tiles;
-    Ring() : tiles(kRing / kTileRows) {}
-    WindowTile& tile(int p) { return tiles[(size_t) (p % kRing / kTileRows)]; }
-    int8_t& code(int p, int c) { return tile(p).keys[c / 32][4 * (p % 8) + c % 32 / 8][c % 8 / 4 * 8 + p % 16 / 8 * 4 + c % 4]; }
-    uint8_t& turned(int p, int c) { return tile(p).columns[c / 16][4 * (c % 8) + p % 16 / 4][c % 16 / 8 * 4 + p % 4]; }
-    uint16_t& rope(int p, int c) { return tile(p).rope[c / 16][4 * (p % 8) + c % 16 / 4][c % 4 / 2 * 4 + p % 16 / 8 * 2 + c % 2]; }
-    float& scale(int p, int c) { return tile(p).scale[c / kKeyGroup][p % 16]; }
-};
 void window_section() {
     const int heads = g_small ? 2 : 32;
     Rng rng(6);

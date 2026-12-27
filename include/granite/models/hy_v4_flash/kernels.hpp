@@ -286,6 +286,24 @@ struct HeadQueries {
     uint16_t* turned = nullptr;
 };
 void prompt_queries(const HeadWeights& w, int heads, bool sparse, const Act8& inner, const Place* at, int T, const HeadQueries& out, void* stream);
+/// Cached rows one after the other, as SparseCache has them.
+struct LatentRows {
+    int8_t* latent = nullptr;       ///< [rows][kLatent]
+    uint16_t* scale = nullptr;      ///< FP16 [rows][kKeyGroups]
+    uint16_t* rope = nullptr;       ///< BF16 [rows][kRope]
+};
+/// Where a sliding layer has its rows for a run: position p's is row p - window_base(pos), from kWindow before the run on.
+constexpr int kSpan = 64;            ///< rows of a run that see the same cells
+constexpr int kWindowRows = kWindow + kSpan + kChunk;
+constexpr int window_base(int pos) { return pos / kSpan * kSpan - kWindow; }
+/// The latents of the rows kv [T][kKeyRow]: a sparse layer's into its cache, a sliding layer's into its rows for the run.
+void prompt_latents(const LatentWeights& w, bool sparse, const float* kv, const Place* at, int T, const LatentRows& to, void* stream);
+/// What a run reads of the ring, and what it leaves there.
+void prompt_window_open(const WindowTile* ring, const Place* at, const LatentRows& to, void* stream);
+void prompt_window_close(const LatentRows& from, const Place* at, int T, WindowTile* ring, void* stream);
+/// A sliding layer's heads: their values times the sigmoids, out [T][heads kHeadDim] int8.
+void prompt_window(const HeadWeights& w, int heads, const HeadQueries& q, const LatentRows& rows, const uint16_t* sigmoids, const Place* at, int T, const Act8& out,
+                   void* stream);
 /// The card's part of an attention's output, FP16 [T][kEmbd].
 void prompt_attention_out(const Tiles& w, int heads, const Act8& x, int T, uint16_t* own, void* stream);
 /// The first layer's dense block; hidden BF16 [T][kDenseFf / 2].

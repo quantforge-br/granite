@@ -1,7 +1,7 @@
 // src/models/hy_v4_flash/kernels/prompts_parity.cpp - GPU parity of the kernels of a prompt's rows (granite/models/hy_v4_flash/kernels.hpp):
 // against FP64 host references that round where the kernels round, or against the window kernels where both have the same bits; a row's
 // bits the same alone and among others; and a microbench line for each kernel at a full run.
-//   prompts_parity [--no-bench] [--small] [SECTION...]     sections: open out dense streams engram experts
+//   prompts_parity [--no-bench] [--small] [SECTION...]     sections: open out window dense streams engram experts
 #include "parity.hpp"
 
 namespace {
@@ -134,6 +134,178 @@ void open_section() {
         }
         release();
     }
+}
+
+// ---- the attention ----
+
+/// Queries of any codes, as prompt_queries leaves them.
+struct AnyQueries {
+    int heads;
+    std::vector<int8_t> codes;
+    std::vector<float> scale;
+    std::vector<uint16_t> turned;
+    HeadQueries on;
+    AnyQueries(int T, int heads, float size, Rng& rng) : heads(heads), codes((size_t) T * heads * kLatent), scale((size_t) T * heads * kKeyGroups), turned((size_t) T * heads * kRope) {
+        std::uniform_real_distribution<float> s(0.5f * size, size);
+        std::normal_distribution<double> d(0, 1);
+        for (int8_t& c : codes) c = (int8_t) ((int) (rng() % 255) - 127);
+        for (float& x : scale) x = s(rng);
+        for (uint16_t& x : turned) x = bf16_bits(d(rng));
+        on = {dev(codes), dev(scale), dev(turned)};
+    }
+    HeadQueries from(int t) const { return {on.codes + (size_t) t * heads * kLatent, on.scale + (size_t) t * heads * kKeyGroups, on.turned + (size_t) t * heads * kRope}; }
+};
+struct RowsOnHost {   // cached rows, as values
+    std::vector<int8_t> latent;
+    std::vector<uint16_t> scale, rope;
+    RowsOnHost(const LatentRows& r, size_t first, size_t n) : latent(host(r.latent + first * kLatent, n * kLatent)), scale(host(r.scale + first * kKeyGroups, n * kKeyGroups)), rope(host(r.rope + first * kRope, n * kRope)) {}
+    double value(size_t row, int c) const { return fp16((double) latent[row * kLatent + c] * f32_from_f16(scale[row * kKeyGroups + c / kKeyGroup])); }
+    double turned(size_t row, int c) const { return bf16_value(rope[row * kRope + c]); }
+};
+/// Rounded values against what they are of, in steps. What rounds before them (an FP16 probability, a BF16 mean that is as good as a tie) moves a value by a small part
+/// of a step at random, so the largest distance may pass a half; the mean square stays a uniform rounding's, 1/12.
+struct Steps {
+    double worst = 0, square = 0;
+    size_t n = 0;
+    void add(double got, double want, float step) {
+        const double e = std::fabs(got - want) / std::max(step, 1e-30f);
+        worst = larger(worst, e), square += e * e, ++n;
+    }
+    void check(const std::string& name) const { within(worst, 0.75, name + ", in steps"), within(std::sqrt(square / (double) n), 0.295, name + ", their mean distance"); }
+};
+LatentRows blank_rows(size_t n) { return {alloc<int8_t>(n * kLatent), alloc<uint16_t>(n * kKeyGroups), alloc<uint16_t>(n * kRope)}; }
+/// The rows that prompt_latents makes of kv, the first at position pos.
+void check_latents(const std::string& name, const RowsOnHost& got, const std::vector<float>& kv, const std::vector<float>& norm, int pos, double theta) {
+    double worst = 0, turned = 0;
+    for (size_t t = 0; t < kv.size() / kKeyRow; t += 3) {
+        Values x(kv.begin() + t * kKeyRow, kv.begin() + (t + 1) * kKeyRow);
+        norm_row(x.data(), kLatent, norm.data());
+        for (int c = 0; c < kLatent; ++c) worst = larger(worst, std::fabs(got.latent[t * kLatent + c] - x[c] / f32_from_f16(got.scale[t * kKeyGroups + c / kKeyGroup])));
+        for (int i = 0; i < kRope / 2; ++i) {
+            double &a = x[kLatent + 2 * i], &b = x[kLatent + 2 * i + 1];
+            const double top = std::hypot(a, b);
+            turn(a, b, pos + (int) t, i, theta);
+            const auto off = [&](int c, double want) { return std::fabs(got.turned(t, c) - want) - std::fabs(want) * 0x1p-8; };
+            turned = larger(turned, std::max({0.0, off(2 * i, a), off(2 * i + 1, b)}) / top);
+        }
+    }
+    within(worst, 0.501, name + ": latents, in steps"), within(turned, 3e-6, name + ": and their turned values");
+}
+/// The mean of the latents of the cells that a query sees, by its probabilities, and the sink's; BF16.
+Values mean_of(const AnyQueries& q, size_t at, const RowsOnHost& rows, const std::vector<size_t>& cells, float sink) {
+    Values score;
+    double top = sink, all = 0;
+    for (const size_t p : cells) {
+        double s = 0;
+        for (int c = 0; c < kLatent; ++c)
+            s += (double) q.codes[at * kLatent + c] * q.scale[at * kKeyGroups + c / kKeyGroup] * rows.latent[p * kLatent + c] * f32_from_f16(rows.scale[p * kKeyGroups + c / kKeyGroup]);
+        double r = 0;
+        for (int c = 0; c < kRope; ++c) r += bf16_value(q.turned[at * kRope + c]) * rows.turned(p, c);
+        score.push_back(s + r / 16), top = std::max(top, score.back());
+    }
+    Values mean(kLatent);
+    for (double& s : score) s = std::exp(s - top), all += s;
+    all += std::exp(sink - top);
+    for (size_t i = 0; i < cells.size(); ++i)
+        for (int c = 0; c < kLatent; ++c) mean[c] += score[i] / all * rows.value(cells[i], c);
+    for (double& v : mean) v = bf16(v);
+    return mean;
+}
+
+void window_section() {
+    Rng rng(16);
+    const int heads = g_small ? 2 : kHeadsWide / kCards, cols = heads * kHeadDim, kAll = g_small ? 700 : 2600;
+    Units vb(heads * kHeadDim, kLatent, 0.05, rng);
+    const std::vector<float> kv_norm = floats(kLatent, 1, 0.2, rng), sinks = floats(heads, 1, 1, rng);
+    LatentWeights l;
+    l.kv_norm = dev(kv_norm);
+    HeadWeights w;
+    w.v_b = vb.on, w.sinks = dev(sinks);
+    const std::vector<float> kv = floats((size_t) kAll * kKeyRow, 0, 2, rng);
+    const AnyQueries q(kAll, heads, 2e-4f, rng);
+    std::vector<uint16_t> open((size_t) kAll * cols);
+    for (uint16_t& g : open) g = f16_from_f32((float) (rng() % 1000) / 999);
+    const float* on_kv = dev(kv);
+    const uint16_t* on_open = dev(open);
+    const LatentRows rows = blank_rows(kWindowRows);
+    // the same rows in runs of different lengths
+    const auto run = [&](const std::vector<int>& lengths, WindowTile* ring, const Act8& out) {
+        int pos = 0;
+        for (const int n : lengths) {
+            const Place* at = dev(std::vector<Place>{{pos, 1}});
+            must(cudaMemsetAsync(rows.scale, 0x7f, (size_t) kWindowRows * kKeyGroups * 2));   // NaN: a scale nobody wrote must not be read
+            prompt_window_open(ring, at, rows, nullptr);
+            prompt_latents(l, false, on_kv + (size_t) pos * kKeyRow, at, n, rows, nullptr);
+            prompt_window(w, heads, q.from(pos), rows, on_open + (size_t) pos * cols, at, n, {out.q + (size_t) pos * cols, out.s + (size_t) pos * cols / kUnit, out.sum + (size_t) pos * cols / kUnit}, nullptr);
+            prompt_window_close(rows, at, n, ring, nullptr);
+            pos += n;
+        }
+    };
+    WindowTile *ring = alloc<WindowTile>(kRing / kTileRows), *ring1 = alloc<WindowTile>(kRing / kTileRows);
+    const Act8 out = blank(kAll, cols), out1 = blank(kAll, cols);
+    run(g_small ? std::vector<int>{333, 1, 38, 328} : std::vector<int>{2048, 552}, ring, out);
+    run(g_small ? std::vector<int>{kAll} : std::vector<int>{333, 1, 38, 1300, 7, 921}, ring1, out1);
+    const Fetched y(out, kAll, cols), y1(out1, kAll, cols);
+    expect(y.q == y1.q && y.s == y1.s && host(out.sum, (size_t) kAll * cols / kUnit) == host(out1.sum, (size_t) kAll * cols / kUnit), "window: a row has the same bits in any run");
+    // where the rows are now
+    const RowsOnHost all = [&] {
+        const LatentRows r = blank_rows(kAll);
+        for (int p = 0; p < kAll; p += kChunk) prompt_latents(l, true, on_kv + (size_t) p * kKeyRow, dev(std::vector<Place>{{p, 1}}), std::min(kAll - p, kChunk), r, nullptr);
+        return RowsOnHost(r, 0, kAll);
+    }();
+    check_latents("window", all, kv, kv_norm, 0, kThetaSparse);
+    Ring kept, kept1;
+    kept.tiles = host(ring, kRing / kTileRows), kept1.tiles = host(ring1, kRing / kTileRows);
+    bool ok = true, turns = true;
+    for (int p = std::max(0, kAll - kWindow); p < kAll; ++p) {
+        Values a(kRope);
+        for (int c = 0; c < kLatent; ++c)
+            ok = ok && kept.code(p, c) == all.latent[(size_t) p * kLatent + c] && kept.turned(p, c) == kept.code(p, c) + 128 && kept1.code(p, c) == kept.code(p, c) && kept1.turned(p, c) == kept.turned(p, c) &&
+                 kept.scale(p, c) == f32_from_f16(all.scale[(size_t) p * kKeyGroups + c / kKeyGroup]) && kept1.scale(p, c) == kept.scale(p, c);
+        for (int i = 0; i < kRope / 2; ++i) {
+            const float* const x = kv.data() + (size_t) p * kKeyRow + kLatent + 2 * i;
+            double u = x[0], v = x[1];
+            turn(u, v, p, i, kThetaWindow);
+            turns = turns && std::fabs(bf16_value(kept.rope(p, 2 * i)) - u) <= std::fabs(u) * 0x1p-8 + 3e-6 * std::hypot(u, v) && std::fabs(bf16_value(kept.rope(p, 2 * i + 1)) - v) <= std::fabs(v) * 0x1p-8 + 3e-6 * std::hypot(u, v) &&
+                    kept1.rope(p, 2 * i) == kept.rope(p, 2 * i) && kept1.rope(p, 2 * i + 1) == kept.rope(p, 2 * i + 1);
+            a[2 * i] = u;
+        }
+    }
+    expect(ok, "window: the ring has the last rows"), expect(turns, "window: and their turned values");
+    // the values
+    Steps values;
+    RowsOnHost turned = all;
+    for (int p = 0; p < kAll; ++p)
+        for (int i = 0; i < kRope / 2; ++i) {
+            const float* const x = kv.data() + (size_t) p * kKeyRow + kLatent + 2 * i;
+            double u = x[0], v = x[1];
+            turn(u, v, p, i, kThetaWindow);
+            turned.rope[(size_t) p * kRope + 2 * i] = bf16_bits(u), turned.rope[(size_t) p * kRope + 2 * i + 1] = bf16_bits(v);
+        }
+    for (int t = 0; t < kAll; t += g_small ? 77 : 53) {
+        const int h = t % heads;
+        std::vector<size_t> cells;
+        for (int p = std::max(0, t - kWindow + 1); p <= t; ++p) cells.push_back((size_t) p);
+        const Values mean = mean_of(q, (size_t) t * heads + h, turned, cells, sinks[h]);
+        for (int r = 0; r < kHeadDim; ++r) {
+            double v = 0;
+            for (int c = 0; c < kLatent; ++c) v += vb(h * kHeadDim + r, c) * mean[c];
+            v *= f32_from_f16(open[(size_t) t * cols + h * kHeadDim + r]);
+            const size_t col = (size_t) h * kHeadDim + r;
+            values.add(y(t, (int) col), v, y.s[((size_t) t * cols + col) / kUnit]);
+        }
+    }
+    values.check("window: values");
+    const auto [least, most] = std::minmax_element(y.q.begin(), y.q.end());
+    expect(*least < -100 && *most > 100, "window: there is something to compare");
+    if (g_bench) {
+        const Place* at = dev(std::vector<Place>{{4096, 1}});
+        const Act8 to = blank(kChunk, cols);
+        bench("window latents T=2048", 0, [&] { prompt_latents(l, false, on_kv, at, kChunk, rows, nullptr); }, 40);
+        bench("window ring T=2048", 0, [&] { prompt_window_open(ring, at, rows, nullptr), prompt_window_close(rows, at, kChunk, ring, nullptr); }, 40);
+        bench("window T=2048", (double) vb.bytes.size(), [&] { prompt_window(w, heads, q.on, rows, on_open, at, kChunk, to, nullptr); }, 40);
+    }
+    release();
 }
 
 /// Checks an output of [T][kEmbd] FP16 values, and one row's bits against its launch alone.
@@ -597,6 +769,6 @@ void experts_section() {
 }  // namespace
 
 int main(int argc, char** argv) {
-    return run_sections(argc, argv, {{"open", open_section}, {"out", out_section}, {"dense", dense_section}, {"streams", streams_section}, {"engram", engram_section},
+    return run_sections(argc, argv, {{"open", open_section}, {"out", out_section}, {"window", window_section}, {"dense", dense_section}, {"streams", streams_section}, {"engram", engram_section},
                                      {"experts", experts_section}});
 }

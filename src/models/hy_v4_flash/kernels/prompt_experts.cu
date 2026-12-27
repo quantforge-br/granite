@@ -31,7 +31,7 @@ static_assert(kUnits % kPromptWarps == 0);
 
 __global__ void __launch_bounds__(kPromptThreads) open_kernel(const ExpertWeights w, int card, const uint16_t* __restrict__ b, const Act8 x, int T, const PromptExperts k) {
     extern __shared__ __align__(16) char shared[];
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+    const int warp = threadIdx.x >> 5;
     const Pass rows(blockIdx.x, T);
     if ((int) blockIdx.y < kSharedParts) {
         auto& S = *reinterpret_cast<Memory<iq::Q8_0>*>(shared);
@@ -54,22 +54,12 @@ __global__ void __launch_bounds__(kPromptThreads) open_kernel(const ExpertWeight
         each_value<4>(f, rows.n, [&](int e, int r, float v) { k.scores[(size_t) rows(e) * kExperts + 32 * unit + r] = v; });
         return;
     }
-    const Act8& to = k.input[card];
+    const Act8 to{k.input[card].q, k.input[card].s, nullptr};
 #pragma unroll
-    for (int n = 0; n < kEights; ++n)
-#pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            const int e = 8 * n + 2 * t + i;
-            if (8 * n >= rows.n) break;
-            float most = fmaxf(fmaxf(fabsf(f[n][i]), fabsf(f[n][2 + i])), fmaxf(fabsf(f[n][4 + i]), fabsf(f[n][6 + i])));
-#pragma unroll
-            for (int o = 4; o < 32; o <<= 1) most = fmaxf(most, __shfl_xor_sync(0xffffffffu, most, o));
-            if (e >= rows.n) continue;
-            const Scale s(most);
-#pragma unroll
-            for (int r = 0; r < 4; ++r) to.q[(size_t) rows(e) * kHalfLatent + 32 * down + 8 * r + g] = (int8_t) s.code(f[n][2 * r + i]);
-            if (g == 0) to.s[(size_t) rows(e) * (kHalfLatent / kUnit) + down] = s.s;
-        }
+    for (int n = 0; n < kEights; ++n) {
+        if (8 * n >= rows.n) break;
+        round_unit(f[n], n, to, kHalfLatent, 32 * down, [&](int e) { return e < rows.n ? (long) rows(e) : -1l; });
+    }
 }
 
 // ---- the choice ----

@@ -124,23 +124,9 @@ __global__ void __launch_bounds__(kPromptThreads) queries_kernel(const HeadWeigh
 #pragma unroll 1
     for (int half = 0; half < 2; ++half) {
         const int unit = half * kPromptWarps + warp, group = unit / 2;
-        const uint8_t* const k_b = w.k_b + ((size_t) head * (kLatent / 32) + unit) * kUnits * kUnitBytes + 16 * lane;
-        float f[kEights][8] = {};
-        uint4 a[2][2];
-#pragma unroll
-        for (int i = 0; i < 2; ++i) a[i][0] = iq::ld4(k_b + kUnitBytes * i), a[i][1] = iq::ld4(k_b + kUnitBytes * i + 512);
-#pragma unroll
-        for (int u = 0; u < kUnits; ++u) {
-            const uint4 now[2] = {a[u & 1][0], a[u & 1][1]};
-            if (u + 2 < kUnits) a[u & 1][0] = iq::ld4(k_b + kUnitBytes * (u + 2)), a[u & 1][1] = iq::ld4(k_b + kUnitBytes * (u + 2) + 512);
-#pragma unroll
-            for (int k = 0; k < kEights; ++k) {
-                if (8 * k >= n) break;
-                const uint2 b = *reinterpret_cast<const uint2*>(S.plain[8 * k + g] + 16 * u + 4 * t);
-                mma_bf16(*reinterpret_cast<float(*)[2][2]>(f[k]), now[0], b);
-                mma_bf16(*reinterpret_cast<float(*)[2][2]>(f[k] + 4), now[1], b);
-            }
-        }
+        float f[kEights][8];
+        block_units(f, w.k_b + ((size_t) head * (kLatent / 32) + unit) * kUnits * kUnitBytes, kUnits, n,
+                    [&](int k, int u) { return *reinterpret_cast<const uint2*>(S.plain[8 * k + g] + 16 * u + 4 * t); });
         // a scale for 64 of them: two warps'
 #pragma unroll
         for (int k = 0; k < kEights; ++k)
