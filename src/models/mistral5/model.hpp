@@ -146,7 +146,6 @@ public:
         uint64_t bytes = 0;
         std::vector<ExpertRange> experts;
         std::vector<BlockWeights> blocks;
-        const uint16_t* embd = nullptr;
         Mx head;                 ///< the card's half of the vocabulary's rows
         float *readout = nullptr, *output_norm = nullptr;
         void* alloc(size_t n);
@@ -155,6 +154,7 @@ public:
     /// Parts of a tensor's leading dimension (first, count), in order.
     using Parts = std::vector<std::pair<int64_t, int64_t>>;
     Card cards[2];
+    TokenTable embd;          ///< half the vocabulary's rows on each card, or whole in host memory
     bool tp_;
     EditOptions edit_options_;
     Edit edit_;

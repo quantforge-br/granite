@@ -27,10 +27,16 @@ constexpr int kGdpMaxN = 4;          ///< its Householder steps a token at most
 
 // ---- the wide residual ------------------------------------------------------------------------------------------------
 
-/// streams[r][s] = bf16 table[tokens[r]] widened, for every stream s (the table may be mapped host memory).
-void embed_streams(const uint16_t* table, const int32_t* tokens, int rows, int width, float* streams, void* stream);
-/// out[r] = bf16 table[tokens[r]] widened.
-void embed_rows(const uint16_t* table, const int32_t* tokens, int rows, int width, float* out, void* stream);
+/// The tokens' BF16 rows in two places, those from `split` on in the second. A kernel may read either from another card's memory
+/// or the host's.
+struct TokenTable {
+    const uint16_t* part[2] = {};
+    int split = 0;
+};
+/// streams[r][s] = table[tokens[r]] widened, for every stream s.
+void embed_streams(const TokenTable& table, const int32_t* tokens, int rows, int width, float* streams, void* stream);
+/// out[r] = table[tokens[r]] widened.
+void embed_rows(const TokenTable& table, const int32_t* tokens, int rows, int width, float* out, void* stream);
 /// streams[r][s] = x[r] for every stream s.
 void replicate_streams(const float* x, int rows, int width, float* streams, void* stream);
 /// Activations as int8: a row's groups of 128 values each under one scale, the largest magnitude over 127 with 16

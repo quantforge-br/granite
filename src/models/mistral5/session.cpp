@@ -474,7 +474,7 @@ class Session final:public model::ModelSession {
             if(image) {
                 check(cudaMemcpyAsync(l.xa,image+(size_t)r0*E,(size_t)n*E*4,cudaMemcpyHostToDevice,l.st));
                 replicate_streams(l.xa,n,E,l.streams,l.st);
-            } else embed_streams(l.c->embd,l.tokens,n,E,l.streams,l.st);
+            } else embed_streams(m.embd,l.tokens,n,E,l.streams,l.st);
             mark(l,kEmbed);
         });
         beside=m.tp_&&!clock;
@@ -888,7 +888,8 @@ public:
         std::vector<float> brk(E),end(E);
         std::vector<uint16_t> row(E);
         auto read=[&](int token,float* dst){
-            check(cudaMemcpy(row.data(),a.c->embd+(size_t)token*E,E*2,cudaMemcpyDefault));
+            const bool second=token>=m.embd.split;
+            check(cudaMemcpy(row.data(),m.embd.part[second]+(size_t)(token-second*m.embd.split)*E,E*2,cudaMemcpyDefault));
             for(int i=0;i<E;++i)dst[i]=std::bit_cast<float>(uint32_t(row[i])<<16);
         };
         read(g.img_break,brk.data());

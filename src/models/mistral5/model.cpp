@@ -277,15 +277,16 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     if (!embd || embd->type != kTypeBF16 || embd->bytes != (uint64_t) V * E * 2)
         return fail("token_embd is not BF16 [n_vocab][n_embd]");
     if (tp_) {
-        for (auto& c : cards)
-            c.embd = static_cast<const uint16_t*>(part(c, *embd, E * 2, {}, reads, file));
+        this->embd.split = (int) (V / 2);
+        for (Card& c : cards)
+            this->embd.part[c.index] = static_cast<const uint16_t*>(part(c, *embd, E * 2, {{c.index * V / 2, V / 2}}, reads, file));
     } else {
         core::LoadItem it;
         it.file = file;
         it.off = embd->offset;
         it.bytes = embd->bytes;
         it.host = static_cast<uint8_t*>(pin(it.bytes));
-        for (auto& c : cards) c.embd = reinterpret_cast<const uint16_t*>(it.host);
+        this->embd = {{reinterpret_cast<const uint16_t*>(it.host)}, (int) V};
         reads.add(it);
     }
     for (Card& c : cards)
@@ -431,7 +432,7 @@ void Mistral5Model::place(core::LoadPlan& reads, int file, int reserve) {
         if(bytes>std::min(budget[0],budget[1]))
             throw std::runtime_error("insufficient device memory for tensor-parallel experts: "+std::to_string(bytes/MiB)+
                                      " MiB a card, "+std::to_string(budget[0]/MiB)+" and "+std::to_string(budget[1]/MiB)+" MiB free");
-        log::info("granite mistral5","token embedding: %zu MiB per device",size_t(desc_.n_vocab*desc_.n_embd*2)/MiB);
+        log::info("granite mistral5","token embedding: %zu MiB per device",size_t(desc_.n_vocab*desc_.n_embd)/MiB);
     }
     for(size_t l=0;l<layers.size();++l) {
         const auto& layer=layers[l];

@@ -479,7 +479,7 @@ Result Drafter::begin(int32_t anchor, int64_t pos, int n) try {
         const OnCard on(m_.cards[1].id, m_.cards[0].id);
         check(cudaMemcpyAsync(anchor1_, meta_h_, 4, cudaMemcpyHostToDevice, s1_));
     }
-    embed_rows(m_.cards[0].embd, meta_, B, E_, resid_, s0_);
+    embed_rows(m_.embd, meta_, B, E_, resid_, s0_);
     draft_conv_out({}, nullptr, nullptr, resid_, w_.layers[0].attn_norm, d_.eps, x_, xb_, B, E_, s0_);
     for (int l = 0; l < d_.layers; ++l) {
         attention(l);
