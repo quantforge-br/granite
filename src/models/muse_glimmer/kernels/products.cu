@@ -60,8 +60,9 @@ __device__ __forceinline__ unsigned half_bits(float x) {
 // of each token tile.
 //
 // With `peer` a block also writes its sums, as FP16, to the other card: its 32 threads fill one run of bytes, so the
-// link carries whole packets and a window's part is on its way before the norm that adds it starts. A thread's words
-// are (row tile, t, g), a uint2 for each token tile: the two tokens of row g, then of row g + 8.
+// link carries whole packets and a window's part is on its way before the norm that adds it starts. The words are
+// (row tile, token tile, t, g), a uint2 each: the two tokens of row g, then of row g + 8. The pairs of tokens past the
+// window's last do not cross.
 template <int NT, bool WIDE>
 __global__ void __launch_bounds__(32) fq4_rows_kernel(const uint4* __restrict__ wfrag, const uint2* __restrict__ sfrag,
                                                        const uint4* __restrict__ afrag, const uint4* __restrict__ lfrag,
@@ -131,10 +132,11 @@ __global__ void __launch_bounds__(32) fq4_rows_kernel(const uint4* __restrict__ 
         }
     }
     if constexpr (NT <= 2) {
-        if (!peer || 2 * tg >= T) return;
-        uint2* const to = peer + ((size_t) rt * 32 + 8 * tg + gid) * NT;
-        if constexpr (NT == 2) *reinterpret_cast<uint4*>(to) = make_uint4(part[0].x, part[0].y, part[1].x, part[1].y);
-        else *to = part[0];
+        if (!peer) return;
+        uint2* const to = peer + (size_t) rt * NT * 32 + 8 * tg + gid;
+#pragma unroll
+        for (int t = 0; t < NT; ++t)
+            if (8 * t + 2 * tg < T) to[32 * t] = part[t];
     }
 }
 
@@ -143,13 +145,13 @@ template <int NT>
 __global__ void __launch_bounds__(256) add_part_kernel(float* __restrict__ y, int64_t rows, int T, const uint2* __restrict__ part,
                                                        int words) {
     for (int i = (int) (blockIdx.x * 256 + threadIdx.x); i < words; i += (int) gridDim.x * 256) {
-        const int at = i / NT, g = at & 7, tg = (at >> 3) & 3, token = 8 * (i % NT) + 2 * tg;
+        const int at = i >> 5, g = i & 7, tg = (i >> 3) & 3, token = 8 * (at % NT) + 2 * tg;
         if (token >= T) continue;
         const uint2 w = __ldcg(part + i);   // written over the link: read past L1
 #pragma unroll
         for (int e = 0; e < 2; ++e) {
             if (token + e >= T) continue;
-            float* const p = y + (size_t) (token + e) * rows + (size_t) (at >> 5) * 16 + g;
+            float* const p = y + (size_t) (token + e) * rows + (size_t) (at / NT) * 16 + g;
             p[0] += h2f((w.x >> (16 * e)) & 0xffffu);
             p[8] += h2f((w.y >> (16 * e)) & 0xffffu);
         }

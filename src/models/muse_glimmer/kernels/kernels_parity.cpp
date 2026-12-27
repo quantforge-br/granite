@@ -216,12 +216,12 @@ void quant(const float* d_x, int64_t T, int64_t K, const Act& a) {
     cudaFree(d_gate);
 }
 
-// A value of a window's part as it crosses the link, and its place among the FP16 values fq4_rows sends: row tile, pair of
-// tokens in a token tile, row of the tile's half, token tile, half, token of the pair.
+// A value of a window's part as it crosses the link, and its place among the FP16 values fq4_rows sends: row tile, token
+// tile, pair of tokens in it, row of the row tile's half, half, token of the pair.
 uint16_t half_of(float v) { return bk::f16_from_f32(std::min(std::max(v, -65504.0f), 65504.0f)); }
 size_t sent_at(int64_t t, int64_t r, int64_t T) {
     const int64_t tiles = act_tokens(T) / 8;
-    return (size_t) (4 * ((32 * (r / 16) + 8 * (t % 8 / 2) + r % 8) * tiles + t / 8) + 2 * (r / 8 % 2) + t % 2);
+    return (size_t) (4 * (32 * (tiles * (r / 16) + t / 8) + 8 * (t % 8 / 2) + r % 8) + 2 * (r / 8 % 2) + t % 2);
 }
 
 // ---- 1. the int8 rounding and the products ---------------------------------------------------------------------------
@@ -383,6 +383,7 @@ void test_products() {
         if (T <= kRows) {
             uint16_t* d_sent = zeros<uint16_t>(window_bytes(T, rows) / 2);
             float* d_same = zeros<float>((size_t) (T * ld));
+            cudaMemset(d_sent, 0xff, window_bytes(T, rows));
             fq4_rows(m, act.a, T, d_same, ld, nullptr, 1.0f, 0.0f, d_sent);
             expect(host(d_same, (size_t) (T * ld)) == y, "fq4_rows: a call that sends keeps the bits of one that does not");
             const auto sent = host(d_sent, window_bytes(T, rows) / 2);
@@ -390,6 +391,10 @@ void test_products() {
             for (int64_t t = 0; t < T; ++t)
                 for (int64_t r = 0; r < rows; ++r) sent_ok = sent_ok && sent[sent_at(t, r, T)] == half_of(y[(size_t) (t * ld + r)]);
             expect(sent_ok, "fq4_rows: the part it sends, each value as FP16, bitwise");
+            bool kept = true;
+            for (int64_t t = (T + 1) / 2 * 2; t < act_tokens(T); ++t)
+                for (int64_t r = 0; r < rows; ++r) kept = kept && sent[sent_at(t, r, T)] == 0xffffu;
+            expect(kept, "fq4_rows: the pairs of tokens past the window's last do not cross");
             const std::vector<float> own = rnd((size_t) (kRows * rows), -40, 40, 60 + (unsigned) T);
             float* d_own = dev(own);
             add_part(d_own, rows, T, d_sent, nullptr);

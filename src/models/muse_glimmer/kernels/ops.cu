@@ -260,14 +260,14 @@ __global__ void __launch_bounds__(kThreads) residual_norm_quant_own_kernel(float
         if constexpr (LINK) {
             if (tid == 0) bk::exchange_wait(link.x, link.count);
             __syncthreads();
-            // the token's words in the order fq4_rows sent them: (row tile, tokens' pair, row), a uint2 for each token tile
+            // the token's words in the order fq4_rows sent them: (row tile, token tile, tokens' pair, row), a uint2 each
             const uint32_t* const words = static_cast<const uint32_t*>(link.recv);
-            const int tiles = (int) (gridDim.x >> 3), first = 16 * (((int) t & 7) >> 1) * tiles + 2 * (int) (t >> 3);
+            const int step = 64 * (int) (gridDim.x >> 3), first = 64 * (int) (t >> 3) + 16 * (((int) t & 7) >> 1);
             uint32_t w[kOwn];
 #pragma unroll
             for (int k = 0; k < kOwn; ++k) {
                 const int row = tid + k * kThreads;
-                w[k] = __ldcg(words + first + (64 * (row >> 4) + 2 * (row & 7)) * tiles + ((row >> 3) & 1));   // past L1
+                w[k] = __ldcg(words + first + step * (row >> 4) + 2 * (row & 7) + ((row >> 3) & 1));   // past L1
             }
 #pragma unroll
             for (int k = 0; k < kOwn; ++k)
@@ -634,10 +634,10 @@ __global__ void __launch_bounds__(1024 / PARTS) norm_quant_split_kernel(float* _
     __syncthreads();
     if (own) {   // the other card's part, in the order fq4_rows sent it (residual_norm_quant_own_kernel)
         const uint32_t* const words = static_cast<const uint32_t*>(link.recv);
-        const int tiles = T > 8 ? 2 : 1, first = 16 * (((int) t & 7) >> 1) * tiles + 2 * (int) (t >> 3);
+        const int first = 64 * ((T > 8 ? 2 : 1) * (c >> 4) + (int) (t >> 3)) + 16 * (((int) t & 7) >> 1) + ((c >> 3) & 1);
         uint32_t w[8];
 #pragma unroll
-        for (int i = 0; i < 8; ++i) w[i] = __ldcg(words + first + (64 * (c >> 4) + 2 * i) * tiles + ((c >> 3) & 1));
+        for (int i = 0; i < 8; ++i) w[i] = __ldcg(words + first + 2 * i);
 #pragma unroll
         for (int i = 0; i < 8; ++i)
             u[i] = half_part(u[i]) + __half2float(__ushort_as_half((unsigned short) (w[i] >> (16 * ((int) t & 1)))));
