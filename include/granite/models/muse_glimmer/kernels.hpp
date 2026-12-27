@@ -146,7 +146,7 @@ struct PeerPart {
 /// swiglu_quant take as `meet`, where a row's blocks meet: meet_bytes() of the card's memory, zeroed once and then theirs.
 /// The bits are those of a call without it, which a card that cannot hold a call's blocks at once makes instead. The blocks
 /// of a call wait for each other, so no two streams of a card may run such calls at the same time.
-constexpr size_t meet_bytes() { return (size_t) kRows * 256; }
+constexpr size_t meet_bytes() { return (size_t) kRows * 512; }
 
 /// The step between two sublayers, a block a token: h[t] += rms_norm(upd[t], post_eps) * post_gain (upd null: h stays),
 /// then the next product's input rms_norm(h[t], eps) * gain rounded to int8 into `act`.

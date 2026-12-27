@@ -1026,6 +1026,50 @@ void test_row_calls() {
     }
 }
 
+// A row's blocks meet several times a call, each at its own pace: with another stream's reads in the way, one may still
+// look for a meeting that its neighbours have left for the next.
+void test_meetings_beside_a_stream() {
+    const int64_t E = 6656, rows = 16384;
+    const float eps = 1e-5f, post_eps = 1e-6f;
+    float *d_pg = dev(rnd((size_t) E, 0.5f, 1.5f, 97)), *d_gn = dev(rnd((size_t) E, 0.5f, 1.5f, 98));
+    const Fq4 w{zeros<uint32_t>((size_t) (rows * E / 8)), zeros<uint32_t>((size_t) (rows * E / kWGroup)), rows, E};
+    float* const d_y = zeros<float>((size_t) (kRows * rows));
+    void* const d_meet = zeros<uint8_t>(meet_bytes());
+    uint32_t* const words = zeros<uint32_t>(4);
+    cudaStream_t side = nullptr;
+    cudaStreamCreateWithFlags(&side, cudaStreamNonBlocking);
+    PeerPart link;
+    link.x.sent = link.sent = words;
+    link.x.box = link.x.peer_box = words + 1;
+    link.x.abort = words + 3;
+    for (const int64_t T : {(int64_t) 8, (int64_t) kRows}) {
+        const std::vector<float> h = rnd((size_t) (T * E), -3, 3, 99);
+        const float* d_upd = dev(rnd((size_t) (T * E), -2, 2, 100));
+        link.recv = zeros<uint16_t>(window_bytes(T, E) / 2);
+        DevAct one(T, E), many(T, E), a(T, E);
+        float *d_h1 = dev(h), *d_h2 = dev(h);
+        const auto norm = [&](float* to, const DevAct& act, void* meet) {
+            ++link.count;
+            residual_norm_quant(to, d_upd, d_pg, post_eps, d_gn, eps, T, E, act.a, nullptr, nullptr, 0.0f, nullptr, link, meet);
+        };
+        const int calls = 8000;
+        for (int i = 0; i < calls; ++i) norm(d_h1, one, nullptr);
+        cudaDeviceSynchronize();
+        for (int i = 0; i < calls; ++i) {
+            if (i % 8 == 0) fq4_rows(w, a.a, T, d_y, 0, side);
+            norm(d_h2, many, d_meet);
+        }
+        cudaDeviceSynchronize();
+        const auto bits = [&](const float* x, const DevAct& act) {
+            return std::tuple(host(x, (size_t) (T * E)), host(act.a.frag, act_frag_bytes(T, E) / 4), host(act.a.sum, act_sum_bytes(T, E) / 4),
+                              host(act.a.scale, (size_t) T));
+        };
+        expect(cudaGetLastError() == cudaSuccess && bits(d_h1, one) == bits(d_h2, many),
+               "residual_norm_quant: rows dealt to blocks beside another stream's products");
+    }
+    cudaStreamDestroy(side);
+}
+
 // ---- 6. a range of cells from one cache into another ------------------------------------------------------------------
 void test_cells_copy() {
     const int64_t n = 1000, from = 37, width = 3 * kKvCell, src_stride = 3 * kKvCell, dst_stride = 7 * kKvCell, at = 2 * kKvCell;
@@ -1371,6 +1415,7 @@ int main(int argc, char** argv) {
         }
         test_glue();
         test_row_calls();
+        test_meetings_beside_a_stream();
         test_cells_copy();
         for (const int bits : {4, 8}) {
             test_tree(4, 24, 64, 60, 0, 1, bits);       // the window's rows wrap the ring and straddle two tiles

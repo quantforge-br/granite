@@ -418,12 +418,15 @@ __global__ void __launch_bounds__(ITEMS == 1 ? kWide : kThreads) swiglu_quant_ke
 // meet where the row needs one value of them all.
 //
 // A meeting goes over the card's memory: a slot of 16 bytes a block, {round, two values}, stored and loaded whole, so a
-// block that reads this round's number has its values. A row's first word holds the rounds it has met so far, which the
-// first block moves on as it ends. The blocks spin for each other, so they have to be on the card together: a launch is
+// block that reads this round's number has its values. A block has two slots and takes them by turns: one that has met
+// may be at the next meeting before a slower one has read its slot of this one, and never at the meeting after, which
+// waits for the slower one too. A row's first word holds the rounds it has met so far, which the first block moves on as
+// it ends. The blocks spin for each other, so they have to be on the card together: a launch is
 // kMeetBlocks at most, on a card that holds as many (together()), and one stream alone makes such launches (kernels.hpp
 // meet_bytes). What other streams run beside them ends by itself. A launch that asks the driver for the same promise
 // (cudaLaunchAttributeCooperative) starts later by more than half of what the blocks save.
-constexpr int kMeetSlots = 16;    // uint4 of a row: its count, then a slot a block
+constexpr int kMeetParts = 8;     // the most blocks of a row
+constexpr int kMeetSlots = 32;    // uint4 of a row: its count, then from kMeetParts on a slot a block, twice
 constexpr int kMeetBlocks = 80;
 constexpr unsigned kMeetPolls = 1u << 26;   // a block that has waited this long is alone: it stops the program, not the card
 static_assert(kRows * kMeetSlots * 16 == meet_bytes());
@@ -441,14 +444,15 @@ __device__ __forceinline__ Meet meet_row(uint4* box, int64_t t, int part, int pa
 __device__ __forceinline__ float2 meet(Meet& m, float a, float b) {
     const int tid = (int) threadIdx.x;
     ++m.round;
+    const uint4* const slots = m.row + kMeetParts * (1 + (m.round & 1u));
     if (tid == 0)
-        asm volatile("st.volatile.global.v4.u32 [%0], {%1,%2,%3,%4};" ::"l"(m.row + 1 + m.part), "r"(m.round),
+        asm volatile("st.volatile.global.v4.u32 [%0], {%1,%2,%3,%4};" ::"l"(slots + m.part), "r"(m.round),
                      "r"(__float_as_uint(a)), "r"(__float_as_uint(b)), "r"(0u) : "memory");
     uint4 v = make_uint4(0u, 0u, 0u, 0u);
     if (tid < m.parts)
         for (unsigned polls = 0;; ++polls) {
             asm volatile("ld.volatile.global.v4.u32 {%0,%1,%2,%3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w)
-                         : "l"(m.row + 1 + tid) : "memory");
+                         : "l"(slots + tid) : "memory");
             if (v.x == m.round) break;
             if (polls == kMeetPolls) __trap();
         }
@@ -768,7 +772,7 @@ void swiglu_wide(const float* gu, int64_t ld, int64_t T, int64_t n, const Act& a
 bool value_quant_split(bool swiglu, const float* att, const float* gu, int64_t ld, int64_t T, int64_t n, const Act& act, void* stream,
                        void* meet) {
     static std::atomic<signed char> known[kCards];
-    const int groups = (int) (n / kWGroup), parts = std::min({kMeetBlocks / (int) act_tokens(T), 8, groups});
+    const int groups = (int) (n / kWGroup), parts = std::min({kMeetBlocks / (int) act_tokens(T), kMeetParts, groups});
     const int threads = (groups + parts - 1) / parts * 32;
     if (!meet || T > kRows || threads > kWide ||
         !together(known, value_quant_split_kernel<true>, kWide, value_quant_split_kernel<false>, kWide))
