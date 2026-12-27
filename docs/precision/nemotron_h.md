@@ -48,13 +48,15 @@ The pack of the [LayerFit experts](../models/nemotron_h.md#pack) over 71 windows
 
 | Text | Rows | KL(BF16 \|\| pack) | Perplexity, BF16 → pack | Same top-1 |
 |---|---:|---:|---:|---:|
-| All | 29,821 | 0.0185 [0.0153, 0.0222] | 4.369 → 4.391 | 95.0% |
-| Assistant | 5,293 | 0.0103 [0.0085, 0.0123] | 3.718 → 3.732 | 96.0% |
-| English | 6,132 | 0.0325 [0.0229, 0.0442] | 6.814 → 6.782 | 92.7% |
-| Portuguese | 6,132 | 0.0244 [0.0192, 0.0299] | 6.518 → 6.538 | 93.7% |
-| Go | 6,132 | 0.0093 [0.0074, 0.0114] | 2.653 → 2.684 | 97.4% |
-| Python | 6,132 | 0.0149 [0.0109, 0.0193] | 3.553 → 3.594 | 95.5% |
+| All | 29,821 | 0.0186 [0.0155, 0.0220] | 4.369 → 4.392 | 95.2% |
+| Assistant | 5,293 | 0.0096 [0.0083, 0.0111] | 3.718 → 3.740 | 96.4% |
+| English | 6,132 | 0.0339 [0.0254, 0.0439] | 6.814 → 6.800 | 92.9% |
+| Portuguese | 6,132 | 0.0239 [0.0193, 0.0284] | 6.518 → 6.541 | 93.6% |
+| Go | 6,132 | 0.0100 [0.0074, 0.0131] | 2.653 → 2.681 | 97.2% |
+| Python | 6,132 | 0.0144 [0.0107, 0.0184] | 3.553 → 3.585 | 95.9% |
 
-llama.cpp with the same formats, on the same rows, loses 0.0015 [0.0002, 0.0033] more. Against llama.cpp on the pack's very weights the
-engine moves the output by 0.0079 [0.0067, 0.0093]. The likely reason that it is not zero is that a rounding can change which experts a token takes:
+Mamba's 11-bit values take nothing measurable: against BF16 ones, on the same rows, the loss moves by +0.0001 [-0.0007, 0.0010].
+
+With BF16 ones, llama.cpp with the same formats, on the same rows, loses 0.0015 [0.0002, 0.0033] more, and against llama.cpp on the pack's
+very weights the engine moves the output by 0.0079 [0.0067, 0.0093]. The likely reason that it is not zero is that a rounding can change which experts a token takes:
 over all the tokens of these texts llama.cpp moves by 0.025 when it only takes four texts a batch, and the engine is 0.028 from it.
