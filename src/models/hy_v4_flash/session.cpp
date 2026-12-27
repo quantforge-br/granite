@@ -19,6 +19,7 @@
 #include "granite/kernels/sampler.hpp"
 #include "granite/log.hpp"
 #include "granite/model/batch_window.hpp"
+#include "granite/program/expert_spill.hpp"
 #include "models/hy_v4_flash/drafter.hpp"
 #include "models/hy_v4_flash/model.hpp"
 #include "models/hy_v4_flash/prompt.hpp"
@@ -808,6 +809,9 @@ public:
         });
         return {};
     } catch (const std::exception& e) { return {Status::Error, std::string("a parked cache: ") + e.what()}; }
+    std::string info_words() const override {   // the cards hold every expert
+        return "kv=int8 " + program::spill_words({0, (int64_t) (kLayers - 1) * kExperts, 0});
+    }
     int64_t kv_bytes() const override { return (int64_t) (cells_bytes(positions) + a.rings.size() * ring_bytes() + tail_bytes()); }
 };
 

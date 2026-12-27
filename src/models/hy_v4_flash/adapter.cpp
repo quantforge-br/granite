@@ -30,7 +30,6 @@ public:
     }
     PreTokenizer pretokenizer() const override { return {"hy_v4", pretok, false}; }
     int max_expert_cards() const override { return 1; }   // the second card of tensor parallelism
-    ImageInput image_input() const override { return {true, true, false}; }
     const char* model_name() const override { return "Hy4.1-flash"; }
     // the tokens' names end in a word of the release
     model::TokenNames token_names() const override {
