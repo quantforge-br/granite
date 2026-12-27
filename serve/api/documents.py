@@ -304,7 +304,7 @@ def _page_list(want, n: int, name: str) -> tuple[list[int], str | None]:
     usage = f"document {name!r}: pages must name pages and ranges such as \"1-5,8\", not {want!r}"
     if not isinstance(want, str) or not want.strip():
         raise ValueError(usage)
-    chosen = set()
+    spans = []
     for piece in want.split(","):
         m = re.fullmatch(r"\s*(\d+)\s*(?:-\s*(\d+)\s*)?", piece)
         if not m:
@@ -314,16 +314,16 @@ def _page_list(want, n: int, name: str) -> tuple[list[int], str | None]:
             raise ValueError(usage)
         if last > n:
             raise ValueError(f"document {name!r}: page {last} is past its end ({n} pages)")
-        at_most(last - first + 1)
-        chosen.update(range(first - 1, last))
-        at_most(len(chosen))
-    pages = sorted(chosen)
-    runs, start = [], pages[0]
-    for a, b in zip(pages, pages[1:] + [None]):
-        if b != a + 1:
-            runs.append(f"{start + 1}" if start == a else f"{start + 1}-{a + 1}")
-            start = b
-    return pages, ",".join(runs)
+        spans.append((first, last))
+    runs = []
+    for first, last in sorted(spans):
+        if runs and first <= runs[-1][1] + 1:
+            runs[-1][1] = max(runs[-1][1], last)
+        else:
+            runs.append([first, last])
+    at_most(sum(last - first + 1 for first, last in runs))
+    return ([k for first, last in runs for k in range(first - 1, last)],
+            ",".join(f"{first}" if first == last else f"{first}-{last}" for first, last in runs))
 
 
 def _stated_pixels(img) -> int:
