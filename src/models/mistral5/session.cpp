@@ -324,13 +324,12 @@ class Session final:public model::ModelSession {
         mark(l,kMixOut);
     }
     // The attention of `n` rows of which some lie past the resident positions: the rows their selection reads come to
-    // the card, for as many rows at a time as have room whatever they select.
+    // the card, for as many rows at a time as have room whatever they select. A prompt's rows wait here for select()'s counts.
     void attend_paged(Lane& l,int layer,int64_t ld,const int* pos,int n,int keys) {
         SdsaCache c=l.caches[layer];
         c.kv=l.basin.rows;
         c.cs=(int64_t)kv_row_bytes(c.fmt);
         c.far=nullptr;
-        basin_written(l.basin,layer,pos,n,l.st);
         if(window) {
             basin_gather(l.basin,layer,l.sel,n,l.placed,l.st);
             sdsa_attend(l.proj,ld,pos,l.placed,n,nh,g.top_k,1.f/16,c,keys,l.att_scr,l.att,l.st);
@@ -339,7 +338,6 @@ class Session final:public model::ModelSession {
         const bool whole=l.basin.holds(keys);
         if(!whole) {
             batch.resize(n);
-            basin_count(l.basin,l.sel,n,l.counts,l.st);
             check(cudaMemcpyAsync(batch.data(),l.counts,n*sizeof(BasinCount),cudaMemcpyDeviceToHost,l.st));
             check(cudaStreamSynchronize(l.st));
         }
@@ -363,7 +361,9 @@ class Session final:public model::ModelSession {
         bk::layernorm_rows(l.xa,w.q_norm,w.q_norm_b,n,E,g.idx_eps,l.xln,l.st);
         mx(l,w.idx_q,l.xln,n,l.iq[l.own]);
     }
-    void sdsa(Lane& l,const SdsaWeights& w,int layer,int wave,int n,int keys) {
+    static bool paged(const Lane& l,int keys){return l.basin.host&&l.basin.paged(keys);}
+    // A sparse attention's keys and values and what each row selects of them.
+    void select(Lane& l,const SdsaWeights& w,int layer,int wave,int n,int keys) {
         const SdsaCache& c=l.caches[layer];
         const int qd=nh*g.head_dim,ld=w.qkv.rows;
         const int* const pos=l.pos[wave];
@@ -381,8 +381,18 @@ class Session final:public model::ModelSession {
             idx_scores(l.qf+(size_t)r*qd_idx,l.qw+(size_t)r*g.idx_heads,pos+r,rows,g.idx_heads,g.top_k,c,keys,l.scores,row,l.st);
             idx_topk(l.scores,row,pos+r,rows,g.top_k,keys,l.sel+(size_t)r*g.top_k,l.top_scr,l.st);
         }
+        if(paged(l,keys)) {
+            basin_written(l.basin,layer,pos,n,l.st);
+            if(!window&&!l.basin.holds(keys)) basin_count(l.basin,l.sel,n,l.counts,l.st);
+        }
         mark(l,kIdx);
-        if(l.basin.host&&l.basin.paged(keys)) attend_paged(l,layer,ld,pos,n,keys);
+    }
+    // The attention over what select() chose, and its projection back.
+    void attend(Lane& l,const SdsaWeights& w,int layer,int wave,int n,int keys) {
+        const SdsaCache& c=l.caches[layer];
+        const int ld=w.qkv.rows;
+        const int* const pos=l.pos[wave];
+        if(paged(l,keys)) attend_paged(l,layer,ld,pos,n,keys);
         else if(window) sdsa_attend(l.proj,ld,pos,l.sel,n,nh,g.top_k,1.f/16,c,keys,l.att_scr,l.att,l.st);
         else sdsa_attend_rows(l.proj,ld,pos,l.sel,n,nh,g.top_k,1.f/16,c,l.att,l.st);
         mark(l,kAttend);
@@ -521,7 +531,7 @@ class Session final:public model::ModelSession {
                     if(b.moe>=0) route(l,w.moe,n,routed);
                     tap(l,mixer,l.own,first,n,0);
                     if(b.kind==Kind::Gdp) gdp(l,w,l.own,n);
-                    else sdsa(l,w.sdsa,w.state,l.own,n,keys);
+                    else select(l,w.sdsa,w.state,l.own,n,keys),attend(l,w.sdsa,w.state,l.own,n,keys);
                 });
                 ++mixer;
                 done={k,false,false};
@@ -572,7 +582,7 @@ class Session final:public model::ModelSession {
         at+=n;
         now^=1;
         if(first<n) draft->note(at-n+first,n-first);
-        if(!head) finished(n,n);
+        if(!head) finished(n);
     }
     // The other card gets the mixer's input of the card's own wave, in the forms its mixers and the drafter read.
     void give(Lane& l,int n) {
@@ -671,31 +681,36 @@ class Session final:public model::ModelSession {
                 if(b.moe>=0) give_routes(l,w.moe,from[l.own],n,beside?l.c->routed:l.st);
                 give_sides(l,w,n);
             });
-            each([&](Lane& l) {
-                const auto& w=l.c->blocks[k];
-                if(b.moe>=0) {
-                    const cudaStream_t stream=beside?l.c->routed:l.st;
-                    check(cudaStreamWaitEvent(stream,lanes[!l.own].c->routes));
-                    experts(l,w.moe,total,stream);
-                    for(int v:{0,1}) {   // the weighted sums, behind the rows' updates
-                        const size_t n=count(v),at=(size_t)from[v]*K;
-                        latent_sum(l.ex.out+at*L,l.rw+at,(int)n,K,L,l.part[v]+n*E,stream);
-                        if(v!=l.own) send(l,lanes[v].other+n*E,l.part[v]+n*E,n*L,stream);
-                    }
-                    check(cudaEventRecord(l.c->routed_sums,stream));
+            if(b.moe>=0) each([&](Lane& l) {
+                const auto& w=l.c->blocks[k].moe;
+                const cudaStream_t stream=beside?l.c->routed:l.st;
+                check(cudaStreamWaitEvent(stream,lanes[!l.own].c->routes));
+                experts(l,w,total,stream);
+                for(int v:{0,1}) {   // the weighted sums, behind the rows' updates
+                    const size_t n=count(v),at=(size_t)from[v]*K;
+                    latent_sum(l.ex.out+at*L,l.rw+at,(int)n,K,L,l.part[v]+n*E,stream);
+                    if(v!=l.own) send(l,lanes[v].other+n*E,l.part[v]+n*E,n*L,stream);
                 }
-                for(int v:{0,1}) {
-                    const int n=count(v);
+                check(cudaEventRecord(l.c->routed_sums,stream));
+            });
+            for(int v:{0,1}) {
+                const int n=count(v), keys=at+from[v+1];
+                each([&](Lane& l) {
+                    const auto& w=l.c->blocks[k];
                     if(v!=l.own) check(cudaStreamWaitEvent(l.st,lanes[v].c->inputs));
                     tap(l,mixer,v,std::max(first-from[v],0),n,std::max(from[v]-first,0));
                     if(b.kind==Kind::Gdp) gdp(l,w,v,n);
-                    else sdsa(l,w.sdsa,w.state,v,n,at+from[v+1]);
-                    if(v==l.own) continue;
+                    else select(l,w.sdsa,w.state,v,n,keys);
+                });
+                each([&](Lane& l) {   // the attention may wait for its card, by when the other has work
+                    const auto& w=l.c->blocks[k];
+                    if(b.kind!=Kind::Gdp) attend(l,w.sdsa,w.state,v,n,keys);
+                    if(v==l.own) return;
                     after(l,l.c->link);
                     send(l,lanes[v].other,l.part[v],(size_t)n*E,l.c->link);
                     check(cudaEventRecord(l.c->part,l.c->link));
-                }
-            });
+                });
+            }
             ++mixer;
             done={k,false,false};
             if(b.moe<0) continue;
@@ -734,7 +749,7 @@ class Session final:public model::ModelSession {
         heads=apart=0;
         at+=total;
         if(first<total) draft->note(at-total+first,total-first);
-        finished(total,count(1));
+        finished(total);
     }
     // Rows of which none is drawn from.
     void prompt(const int* ids,int n,const float* image=nullptr) {
@@ -750,12 +765,12 @@ class Session final:public model::ModelSession {
         const auto room=[](const Lane& l){return Drafter::Scratch{l.xa,l.xln,l.xba,l.proj};};
         draft->commit(pos,rows,{room(lanes[0]),room(lanes[1])});
     }
-    // Waits for the cards after a forward of n rows; the last `tail` of them were its last wave.
-    void finished(int n,int tail) {
+    // Waits for the cards after a forward of n rows.
+    void finished(int n) {
         each([&](Lane& l){for(cudaStream_t s:{l.st,l.c->routed,l.c->link}) check(cudaStreamSynchronize(s));});
         if(words.aborted()) throw std::runtime_error("an exchange between the cards timed out");
         if(clock) clock->collect(n,n,"granite mistral5",n>kRows?kChunkEvery:kDecodeEvery);
-        if(m.tp_check_) cards_agree(tail);
+        if(m.tp_check_) cards_agree(n);
     }
     // Whether a window's picks can come from the cards' lists (sampler.hpp, sample_part): a greedy request or a narrow list, with
     // no bias and no penalty, whose caller reads no row of logits with the picks. `sp` is then what the lists are made by.
@@ -1156,7 +1171,7 @@ public:
             }
             check(cudaEventSynchronize(picked));
             if(words.aborted()) throw std::runtime_error("an exchange between the cards timed out");
-            if(clock||m.tp_check_) finished(n,n);
+            if(clock||m.tp_check_) finished(n);
         }
         return {};
     }catch(const std::exception& e){return {Status::Error,e.what()};}
