@@ -1,11 +1,12 @@
 // src/models/nemotron_h/kernels/attention.cu - the causal attention of a card's sixteen query heads over its one key and value
 // head (granite/models/nemotron_h/kernels.hpp), on the FP16 tensor cores: a warp a row, whose heads are a product's sixteen rows.
 //
-// Block (x, y) has rows 8 x .. 8 x + 7 and split y of the positions: of the tiles of kTile positions those whose index is y past a
-// multiple of the splits. A tile's keys and values come to shared memory for all of the block's rows, kStage positions at a time
-// and a stage ahead of the ones in use; then, per sixteen positions, a warp takes the scores q K^T, an online softmax a head (the
-// probabilities rounded to FP16, their sum the rounded ones') and P V into the head's 128 sums, in fp32. The splits' partial
-// sums meet in merge_kernel, which also rounds the row for attn_out.
+// Block (x, y) has ROWS rows and split y of the positions: of the tiles of kTile positions those whose index is y past a multiple
+// of the splits. A tile's keys and values come to shared memory for all of the block's rows, kStage positions at a time and a
+// stage ahead of the ones in use; a chunk's block has a processor to itself, so that each reads them once for all of its warps.
+// Then, per sixteen positions, a warp takes the scores q K^T, an online softmax a head (the probabilities rounded to FP16, their
+// sum the rounded ones') and P V into the head's 128 sums, in fp32. The splits' partial sums meet in merge_kernel, which also
+// rounds the row for attn_out.
 #include "units.cuh"
 
 #include <algorithm>
@@ -14,14 +15,13 @@ namespace granite::models::nemotron_h {
 namespace {
 
 constexpr int kTile = 64;
+constexpr int kFewRows = 8, kManyRows = 16;      // of a block: a window's or a drafter's, a chunk's
 constexpr int kStage = 32;                       // positions a block has at a time, while those after them are on their way
 constexpr int kSplits = 64;                      // of a window's positions
 constexpr int kMostParts = 8192;                 // rows times splits the scratch has room for
-static_assert(kMostParts >= kChunk && kMostParts >= kRows * kSplits && kTile % kStage == 0 && kStage % 16 == 0);
-constexpr int kChunkBlocks = 164;                // the blocks a chunk's launch aims at over few positions
+static_assert(kMostParts >= kChunk && kMostParts >= kRows * kSplits && kTile % kStage == 0 && kStage % (2 * kManyRows) == 0);
 constexpr int kProcessors = 82;
-constexpr int64_t kFar = 8192;                   // positions from which on a chunk's tiles outweigh the merge of its splits
-constexpr int64_t kPositionNs = 50, kPartNs = 24;   // of a block's position, and of a row's split in the merge
+constexpr int64_t kPositionNs = 100, kPartNs = 24;   // of a block's position, and of a row's split in the merge
 constexpr int kPart = kHeadDim + 4;              // a head's partial: the 128 sums, the largest score, the sum
 constexpr int kRowLd = kHeadDim / 2 + 4;         // words between a tile's rows: a read's lanes take 32 banks
 constexpr float kNeg = -1e30f;
@@ -55,7 +55,8 @@ struct Causal {
         __device__ __forceinline__ bool reads(int cell) const { return cell < hi; }
     };
     const Place* at;
-    __device__ __forceinline__ Row row(int t, int first, int T) const { return {at->pos + min(first + 8, T), at->pos + t + 1}; }
+    /// Of row t of a block whose last is `last`.
+    __device__ __forceinline__ Row row(int t, int last, int) const { return {at->pos + last + 1, at->pos + t + 1}; }
 };
 /// Those of a drafter's ring: a cell holds the last position up to the block's last that falls on it.
 struct Ring {
@@ -78,14 +79,14 @@ struct Ring {
     }
 };
 
-template <class Reads>
-__global__ void __launch_bounds__(256, 2) attend_kernel(const float* __restrict__ q, const Cells cells, const Reads reads, int T,
-                                                        float* __restrict__ part) {
+template <int ROWS, class Reads>
+__global__ void __launch_bounds__(32 * ROWS, kManyRows / ROWS) attend_kernel(const float* __restrict__ q, const Cells cells, const Reads reads, int T,
+                                                                             float* __restrict__ part) {
     __shared__ __align__(16) uint32_t ks[2][kStage][kRowLd], vs[2][kStage][kRowLd];
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, c = lane & 3;
-    const int first = blockIdx.x * 8, t = first + warp, split = blockIdx.y, splits = gridDim.y;
+    const int first = blockIdx.x * ROWS, t = first + warp, split = blockIdx.y, splits = gridDim.y;
     const bool live = t < T;
-    const typename Reads::Row its = reads.row(t, first, T);
+    const typename Reads::Row its = reads.row(t, min(first + ROWS, T) - 1, T);
     const int end = its.end;   // of what the block's rows read
     if (split * kTile >= end) {   // a short conversation: the split has nothing
         if (live && c == 0)
@@ -110,11 +111,11 @@ __global__ void __launch_bounds__(256, 2) attend_kernel(const float* __restrict_
     float m0 = kNeg, m1 = kNeg, l0 = 0.0f, l1 = 0.0f, acc[kHeadDim / 8][4] = {};
     // the split's stages, in order: a tile has kTile / kStage of them
     const auto base_of = [&](int n) { return (split + n / (kTile / kStage) * splits) * kTile + n % (kTile / kStage) * kStage; };
-    const auto fetch = [&](int n) {   // a thread's two positions of stage n, sixteen apart, eight values of each one's key and value
+    const auto fetch = [&](int n) {   // of a thread's positions of stage n eight values of the key and of the value
         const int key = tid >> 4, j = tid & 15, base = base_of(n);
 #pragma unroll
-        for (int u = 0; u < kStage / 16; ++u) {
-            const int i = key + 16 * u, p = base + i;
+        for (int i = key; i < kStage; i += 2 * ROWS) {
+            const int p = base + i;
             uint4 *const kd = reinterpret_cast<uint4*>(ks[n & 1][i]) + j, *const vd = reinterpret_cast<uint4*>(vs[n & 1][i]) + j;
             if (p >= end) {
                 *kd = *vd = make_uint4(0u, 0u, 0u, 0u);
@@ -206,28 +207,62 @@ __global__ void __launch_bounds__(256, 2) attend_kernel(const float* __restrict_
     }
 }
 
-// Block (head, row), a thread a value: the row's splits as one softmax, in the splits' order; a split with nothing adds exact
-// zeros. Then the head's 128 values as four groups of int8.
+// Block (head, row), a thread a value: the row's splits as one softmax, in the splits' order. A split with nothing has sums nobody
+// wrote, and they are not read. Then the head's 128 values as four groups of int8.
+constexpr int kFew = 8;                          // splits whose partials a thread has registers for: all of them at once
+constexpr int kMostSplits = 512;
+static_assert(kSplits <= kMostSplits && kMostParts / (kRows + 1) <= kMostSplits && kDraftCells / kTile <= kMostSplits);
+
 __global__ void __launch_bounds__(kHeadDim) merge_kernel(const float* __restrict__ part, int splits, const Act8 out) {
+    __shared__ float weight[kMostSplits], sum[kMostSplits], most[kHeadDim / 32];
     const int tid = threadIdx.x, lane = tid & 31;
     const size_t head = (size_t) blockIdx.y * kHeadsShare + blockIdx.x;
     const float* const p = part + head * splits * kPart;
     float m = kNeg, l = 0.0f, a = 0.0f;
-#pragma unroll 1
-    for (int i = 0; i < splits; ++i) m = fmaxf(m, p[(size_t) i * kPart + kHeadDim]);
-#pragma unroll 1
-    for (int i = 0; i < splits; i += 8) {
-        float pm[8], pl[8], pa[8];
+    if (splits <= kFew) {
+        float pm[kFew], pl[kFew], pa[kFew];
 #pragma unroll
-        for (int e = 0; e < 8; ++e) {
-            const float* const pb = p + (size_t) (i + e < splits ? i + e : 0) * kPart;
-            pm[e] = i + e < splits ? pb[kHeadDim] : kNeg, pl[e] = pb[kHeadDim + 1], pa[e] = pb[tid];
+        for (int i = 0; i < kFew; ++i) {
+            const float* const pb = p + (size_t) (i < splits ? i : 0) * kPart;
+            pm[i] = i < splits ? pb[kHeadDim] : kNeg, pl[i] = pb[kHeadDim + 1], pa[i] = pb[tid];
         }
 #pragma unroll
-        for (int e = 0; e < 8; ++e) {
-            if (pm[e] == kNeg) continue;   // the split's sums were not written
-            const float w = exp2f(pm[e] - m);
-            l = __fmaf_rn(pl[e], w, l), a = __fmaf_rn(pa[e], w, a);
+        for (int i = 0; i < kFew; ++i) m = fmaxf(m, pm[i]);
+#pragma unroll
+        for (int i = 0; i < kFew; ++i) {
+            if (pm[i] == kNeg) continue;
+            const float w = exp2f(pm[i] - m);
+            l = __fmaf_rn(pl[i], w, l), a = __fmaf_rn(pa[i], w, a);
+        }
+    } else {
+        // a thread a split: its largest score, then its weight; below zero: the split has nothing
+#pragma unroll 1
+        for (int i = tid; i < splits; i += kHeadDim) {
+            const float* const pb = p + (size_t) i * kPart + kHeadDim;
+            weight[i] = pb[0], sum[i] = pb[1];
+            m = fmaxf(m, pb[0]);
+        }
+#pragma unroll
+        for (int o = 16; o; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+        if (lane == 0) most[tid >> 5] = m;
+        __syncthreads();
+#pragma unroll
+        for (int w = 0; w < kHeadDim / 32; ++w) m = fmaxf(m, most[w]);
+#pragma unroll 1
+        for (int i = tid; i < splits; i += kHeadDim) weight[i] = weight[i] == kNeg ? -1.0f : exp2f(weight[i] - m);
+        __syncthreads();
+        constexpr int kReads = 16;
+#pragma unroll 1
+        for (int i = 0; i < splits; i += kReads) {
+            float w[kReads], pa[kReads];
+#pragma unroll
+            for (int e = 0; e < kReads; ++e) {
+                w[e] = i + e < splits ? weight[i + e] : -1.0f;
+                if (!(w[e] < 0.0f)) pa[e] = p[(size_t) (i + e) * kPart + tid];
+            }
+#pragma unroll
+            for (int e = 0; e < kReads; ++e)
+                if (!(w[e] < 0.0f)) l = __fmaf_rn(sum[i + e], w[e], l), a = __fmaf_rn(pa[e], w[e], a);
         }
     }
     const float v = __fdividef(a, l);
@@ -239,15 +274,14 @@ __global__ void __launch_bounds__(kHeadDim) merge_kernel(const float* __restrict
     if (lane == 0) out.s[(head * kHeadDim + tid) / kUnit] = s.s;
 }
 
-/// The splits of a call's positions. A window's are always the same, so a row's bits are those of any width; a chunk's fill its
-/// launch, or over many positions take the least time in waves of blocks.
+/// The splits of a call's positions. A window's are always the same, so a row's bits are those of any width; a chunk's take the
+/// least time in waves of blocks, one a processor.
 int splits_of(int64_t T, int64_t end) {
     if (T <= kRows) return kSplits;
-    const int64_t rows = (T + 7) / 8, most = kMostParts / T;
-    if (end < kFar) return (int) std::max<int64_t>(1, std::min((kChunkBlocks + rows - 1) / rows, most));
+    const int64_t rows = (T + kManyRows - 1) / kManyRows, most = kMostParts / T, tiles = (end + kTile - 1) / kTile;
     const auto waves = [&](int64_t n) { return (rows * n + kProcessors - 1) / kProcessors; };
     // nanoseconds: the fullest processor's blocks, then the partial sums out and back in
-    const auto cost = [&](int64_t n) { return waves(n) * end * kPositionNs / n + n * T * kPartNs; };
+    const auto cost = [&](int64_t n) { return waves(n) * ((tiles + n - 1) / n) * kTile * kPositionNs + n * T * kPartNs; };
     int64_t best = 1;
     for (int64_t n = 2; n <= most; ++n)
         if (cost(n) < cost(best)) best = n;
@@ -260,7 +294,12 @@ size_t attention_scratch_floats() { return (size_t) kMostParts * kHeadsShare * k
 
 void attention(const float* q, const Cells& cells, const Place* at, int T, int64_t end, float* scratch, const Act8& out, void* stream) {
     const int splits = splits_of(T, end);
-    attend_kernel<<<dim3((T + 7) / 8, splits), 256, 0, (cudaStream_t) stream>>>(q, cells, Causal{at}, T, scratch);
+    const auto launch = [&](auto rows) {
+        constexpr int R = decltype(rows)::value;
+        attend_kernel<R><<<dim3((T + R - 1) / R, splits), 32 * R, 0, (cudaStream_t) stream>>>(q, cells, Causal{at}, T, scratch);
+    };
+    if (T <= kRows) launch(std::integral_constant<int, kFewRows>{});
+    else launch(std::integral_constant<int, kManyRows>{});
     check_launch("attention");
     merge_kernel<<<dim3(kHeadsShare, T), kHeadDim, 0, (cudaStream_t) stream>>>(scratch, splits, out);
     check_launch("attention's merge");
@@ -269,7 +308,8 @@ void draft_attention(const float* q, const Cells& ring, int cells, const Place* 
                      float* scratch, const Act8& out, void* stream) {
     const int splits = cells / kTile;
     if (T < 1 || T > kBlock || cells % kTile || cells > kDraftCells || window < 1 || window + T > cells) throw std::runtime_error("nemotron_h draft_attention: the ring");
-    attend_kernel<<<dim3(1, splits), 256, 0, (cudaStream_t) stream>>>(q, ring, Ring{at, floor, cells, window, causal}, T, scratch);
+    static_assert(kBlock <= kFewRows);
+    attend_kernel<kFewRows><<<dim3(1, splits), 32 * kFewRows, 0, (cudaStream_t) stream>>>(q, ring, Ring{at, floor, cells, window, causal}, T, scratch);
     check_launch("draft_attention");
     merge_kernel<<<dim3(kHeadsShare, T), kHeadDim, 0, (cudaStream_t) stream>>>(scratch, splits, out);
     check_launch("draft_attention's merge");

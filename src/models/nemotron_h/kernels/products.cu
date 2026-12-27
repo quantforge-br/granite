@@ -1,6 +1,7 @@
 // src/models/nemotron_h/kernels/products.cu - a window's dense products (granite/models/nemotron_h/kernels.hpp): the attention's
-// and the head in Q8_0, Mamba's two projections in BF16. A block has a tile of 32 rows and splits its columns between its
-// warps; a part's sum goes along its columns, and the parts are added in their order.
+// and the head in Q8_0, Mamba's two projections in 11 bits, two small ones of the drafter in BF16. A block has a tile of 32 rows.
+// Its warps split the columns, a part's sum goes along its columns, and the parts are added in their order; of Mamba's a warp has
+// half of the rows and all of their columns.
 #include "units.cuh"
 
 #include "granite/kernels/peer_exchange.cuh"
@@ -81,7 +82,7 @@ struct ToBoth {
     }
 };
 
-constexpr int kQ8Parts = 4, kBfParts = 2;
+constexpr int kQ8Parts = 4, kBfParts = 2, kSmallWarps = 2;
 
 template <int STEPS, class Sink>
 __global__ void __launch_bounds__(32 * kQ8Parts) q8_kernel(const uint8_t* __restrict__ w, const Act8 x, int tiles, int T, const Sink to) {
@@ -145,7 +146,52 @@ __global__ void __launch_bounds__(32 * kBfParts) bf16_kernel(const uint8_t* __re
         }
 }
 
+/// Eleven-bit values against FP16 rows: a warp has 16 rows of the tile, all of their columns in one chain.
+template <int COLS, class Sink>
+__global__ void __launch_bounds__(32 * kSmallWarps) small_kernel(const uint8_t* __restrict__ w, const uint16_t* __restrict__ x, int T, const Sink to) {
+    __shared__ float sum[kSmallWarps][2][2][32];
+    constexpr int kUnits = COLS / Small::cols;
+    static_assert(kSmallWarps * Small::rows == kUnit && COLS % Small::cols == 0);
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, g = lane >> 2, t = lane & 3, tile = blockIdx.x;
+    const uint8_t* const units = w + (size_t) (tile * kSmallWarps + warp) * kUnits * Small::bytes;
+#pragma unroll 1
+    for (int first = 0; first < T; first += kPass) {
+        const int n = min(T - first, kPass);
+        const uint16_t* const row = x + (size_t) (first + (g < n ? g : 0)) * COLS + 4 * t;
+        float f[2][2] = {};
+        struct Held {
+            Small w;
+            uint2 b[Small::steps];
+        };
+        along<kUnits, Held>(
+            [&](int k, Held& to) {
+                to.w.load(units + (size_t) k * Small::bytes, lane);
+#pragma unroll
+                for (int step = 0; step < Small::steps; ++step) to.b[step] = g < n ? __ldg(reinterpret_cast<const uint2*>(row + Small::cols * k + 16 * step)) : make_uint2(0u, 0u);
+            },
+            [&](int, const Held& now) {
+#pragma unroll
+                for (int step = 0; step < Small::steps; ++step) {
+                    uint32_t o[4];
+                    now.w.operands(o, step);
+                    mma_f16(f, o, now.b[step]);
+                }
+            });
+#pragma unroll
+        for (int r = 0; r < 2; ++r) sum[warp][r][0][lane] = f[r][0], sum[warp][r][1][lane] = f[r][1];
+        __syncthreads();
+        to.put([&](int r, int e) { return __fmul_rn(sum[r >> 4][r >> 3 & 1][e & 1][4 * (r & 7) + (e >> 1)], kSmallScale); }, tile, first, n);
+        __syncthreads();
+    }
+}
+
 constexpr int kMostBlocks = 82 * 6;
+
+/// As much of the runs that a kernel's warps start with as the memory gives while a residual is made.
+Ahead ahead_of(const uint8_t* w, int runs, size_t run) {
+    constexpr size_t kBytes = 5 << 19;
+    return {w, runs, (int) (std::min(kBytes / runs, run) / 128), run};
+}
 
 }  // namespace
 
@@ -165,8 +211,14 @@ void attn_out(const uint8_t* w, const Act8& x, int T, uint16_t* own, const Link&
 }
 void ssm_in(const uint8_t* w, const uint16_t* x, int T, const Place* at, float* ring, void* stream) {
     static_assert(kSsmInRows % kUnit == 0);
-    bf16_kernel<kEmbd><<<kSsmInRows / kUnit, 32 * kBfParts, 0, (cudaStream_t) stream>>>(w, x, kSsmInRows / kUnit, T, ToRing{ring, at});
+    small_kernel<kEmbd><<<kSsmInRows / kUnit, 32 * kSmallWarps, 0, (cudaStream_t) stream>>>(w, x, T, ToRing{ring, at});
     check_launch("ssm_in");
+}
+Ahead ssm_in_ahead(const uint8_t* w) {
+    return ahead_of(w, kSsmInRows / Small::rows, small_bytes(Small::rows, kEmbd));
+}
+Ahead q8_ahead(const uint8_t* w, int rows, int cols) {
+    return ahead_of(w, std::min(rows / kUnit, kMostBlocks) * kQ8Parts, units_bytes(Units::Q8_0, kUnit, cols) / kQ8Parts);
 }
 void draft_rows(const uint8_t* w, int rows, int cols, const Act8& x, int T, float* y, int64_t ld, void* stream) {
     if (T > kRows) return draft_rows_prompt(w, rows, cols, x, T, y, ld, stream);
@@ -194,7 +246,7 @@ void draft_bf16(const uint8_t* w, int rows, const uint16_t* x, int T, float* y, 
     check_launch("draft_bf16");
 }
 void ssm_out(const uint8_t* w, const uint16_t* x, int T, uint16_t* own, const Link& link, void* stream) {
-    bf16_kernel<kInnerShare><<<kEmbd / kUnit, 32 * kBfParts, 0, (cudaStream_t) stream>>>(w, x, kEmbd / kUnit, T, ToBoth{own, link});
+    small_kernel<kInnerShare><<<kEmbd / kUnit, 32 * kSmallWarps, 0, (cudaStream_t) stream>>>(w, x, T, ToBoth{own, link});
     check_launch("ssm_out");
 }
 

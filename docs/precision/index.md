@@ -8,7 +8,7 @@ Each model documents what it computes in and what each rounding costs. The gate 
   against the release, kernel parity and greedy identity across the paths, and residual edit smoke runs.
 - [Muse Glimmer 1.5 30B](muse_glimmer.md): release 4-bit weights, per-token int8 activations, 4-bit global KV cells,
   what two cards round, and teacher-forced comparison against exact reference arithmetic.
-- [Nemotron Cascade 3 30B A3B](nemotron_h.md): 5-bit experts, BF16 Mamba, int8 activations in groups of 32, and the loss
+- [Nemotron Cascade 3 30B A3B](nemotron_h.md): 5-bit experts, 11-bit Mamba, int8 activations in groups of 32, and the loss
   against BF16.
 - [Hy4.1-flash](hy_v4_flash.md): the GSQ-RCO IQ2_XXS blocks, int8 latents, FP16 exchanges, and the loss against the same weights in FP32
   and against BF16.

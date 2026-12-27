@@ -26,7 +26,8 @@ python3 tools/model_file.py verify model.granite
 
 `--sums` names a list by `sha256sum`: a source file that does not match its line stops the conversion. A GGUF whose experts are
 Q5_0 in both roles converts too. The file holds each projection as the two cards' shares, in the order the kernels read
-(`tools/convert/units32.py`), so a start copies them as they are.
+(`tools/convert/units32.py`), so a start copies them as they are. Mamba's projections alone change on the card: a start makes
+[11-bit values](../precision/nemotron_h.md#arithmetic) of them, which take 31% less memory and are read that much faster.
 
 ## Architecture
 
@@ -43,8 +44,9 @@ bin/granite serve --model model.granite --drafter drafter.granite --gpu 0,1 --ma
 
 The path takes exactly two alike cards with peer access and one session. There is no `--kv` choice.
 
-A window's kernels replay from captured graphs, one a card for each shape of window: a shape's first window runs from the
-stream, its second is captured.
+A window's kernels replay from captured graphs, on each card four for a shape of window: a shape's first window runs from the
+stream, its second is captured. A card starts a graph when all of it has been submitted, so the first ones are short: the card
+works on them while the rest is on its way.
 
 ## Two cards
 
