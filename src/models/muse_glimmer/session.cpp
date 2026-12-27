@@ -607,7 +607,7 @@ class Session final : public model::ModelSession {
             mark(l, kEmbed);
         });
         // the exchanges' buffers go by turns: a graph holds those of a window that starts at the first
-        const bool window = head && n <= kRows && !g.gguf && !clock && !((a.exchanges | lanes[1].exchanges) & 1);
+        const bool window = head && n <= kRows && !clock && !((a.exchanges | lanes[1].exchanges) & 1);
         for (size_t s = 0; window && s < stops.size(); ++s) {
             each([&](Lane& l) {
                 if (graphs && (graphs = run_graph(l, s, n))) return;
