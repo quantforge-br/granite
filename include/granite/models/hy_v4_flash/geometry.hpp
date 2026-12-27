@@ -38,4 +38,6 @@ constexpr int kEngramLayers = 4, kNgram = 3, kNgramHeads = 8;
 constexpr int kEngramRows = (kNgram - 1) * kNgramHeads, kEngramWidth = 96;   ///< table rows a token and layer, values a row
 constexpr int kEngramIn = kEngramRows * kEngramWidth;
 
+constexpr int kDraftBlock = 8;                                 ///< a window of drafts: the last token and the seven after it
+
 }  // namespace granite::models::hy_v4_flash

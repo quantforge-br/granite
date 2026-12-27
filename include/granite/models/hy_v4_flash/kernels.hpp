@@ -1,0 +1,208 @@
+// include/granite/models/hy_v4_flash/kernels.hpp - Hy4.1-flash's kernels, on one card's share of the model (geometry.hpp).
+// Every pointer is device memory unless it says otherwise; a call queues on `stream`.
+//
+// Arithmetic. A product's input is rounded once: int8 under one fp32 scale a 32 columns for a matrix in GGUF's blocks, BF16
+// for a BF16 matrix. The sum of 32 integer products is exact; it enters the row's fp32 sum times the scales, step after step
+// in the columns' order, and the parts that warps make are added in a fixed order. A row's bits therefore depend on what the
+// row reads, and not on its place in a window or on the rows beside it.
+//
+// The cards. What crosses between them in a window does so inside the kernels, on low-latency words
+// (granite/kernels/peer_exchange.hpp): a word that is zero has not arrived yet. Who reads words last empties them, before the
+// card sends what the other needs to write them again.
+#pragma once
+
+#include "granite/models/hy_v4_flash/geometry.hpp"
+
+#include <cstddef>
+#include <cstdint>
+
+namespace granite::models::hy_v4_flash {
+
+constexpr int kRows = 16;            ///< the most rows of a decode window
+constexpr int kPass = 8;             ///< the rows a pass over a matrix takes
+constexpr int kChunk = 2048;         ///< the most rows of a prompt's run
+constexpr int kUnit = 32;            ///< columns under one scale of a rounded row
+constexpr int kTileRows = 16, kTileCols = 256;
+
+/// A matrix in GGUF's blocks, in tiles of 16 rows by 256 columns (tools/convert/iq_frag.py); `type` is ggml's.
+struct Tiles {
+    const uint8_t* w = nullptr;
+    int type = 0;
+};
+/// A tile's bytes; 0 for a type no kernel here takes.
+constexpr size_t tile_bytes(int type) {
+    switch (type) {
+        case 8: return 16 * 272;     // Q8_0
+        case 12: return 16 * 144;    // Q4_K
+        case 16: return 16 * 66;     // IQ2_XXS
+        case 17: return 16 * 74;     // IQ2_XS
+        case 18: return 16 * 98;     // IQ3_XXS
+        case 21: return 16 * 110;    // IQ3_S
+        case 22: return 16 * 82;     // IQ2_S
+        case 23: return 16 * 136;    // IQ4_XS
+        case 41: return 16 * 36;     // Q1_0
+    }
+    return 0;
+}
+
+/// Rounded rows: q[row][cols]; per 32 columns s[row][cols / 32] the scale and sum[row][cols / 32] the scale times the sum of
+/// the codes, which only a matrix with offsets (Q4_K) reads. A scale's last two bits are zero.
+struct Act8 {
+    int8_t* q = nullptr;
+    float *s = nullptr, *sum = nullptr;
+};
+
+/// The cards' words for one thing they exchange: the other card's memory, this card's.
+struct Link {
+    uint32_t *to = nullptr, *from = nullptr;
+};
+
+// ---- the weights ----------------------------------------------------------------------------------------------------------
+
+/// A hyper-connection: from the four streams, normed as one row of 4 kEmbd, to `mixes` numbers (kMixes: what the sublayer reads of
+/// each stream and what each takes of its output; kStreams for the head, which has no output).
+struct Mix {
+    const float* fn = nullptr;      ///< [mixes][kStreams][kEmbd]
+    const float* base = nullptr;    ///< [mixes]
+    const float* scale = nullptr;   ///< a group of kStreams mixes has one
+};
+struct LatentWeights {
+    const uint8_t *q_a = nullptr, *kv_a = nullptr;             ///< BF16 units [kQueryRank][kEmbd], [kKeyRow][kEmbd]
+    const float *q_norm = nullptr, *kv_norm = nullptr;         ///< [kQueryRank], [kLatent]
+};
+/// The heads of a card, head after head.
+struct HeadWeights {
+    Tiles q_b;                                                 ///< Q8_0 [heads kHeadDim][kQueryRank]
+    const uint8_t *k_b = nullptr, *v_b = nullptr;              ///< BF16 units [heads][kLatent][kPlain], [heads][kHeadDim][kLatent]
+    const float* sinks = nullptr;                              ///< [heads]
+    Tiles gate, out;                                           ///< [heads kHeadDim][kEmbd]; the card's columns [kEmbd][heads kHeadDim]
+};
+struct IndexWeights {
+    const uint8_t *key = nullptr, *query = nullptr;            ///< BF16 units [kIndexDim][kEmbd], [kIndexHeads kIndexDim][kQueryRank]
+    const uint8_t *value = nullptr, *gate = nullptr;           ///< BF16 units [kIndexDim][kIndexDim]
+    const float *key_norm = nullptr, *norm = nullptr;          ///< [kIndexDim]
+    const float* weight = nullptr;                             ///< [kIndexHeads][kEmbd]
+    const float* place = nullptr;                              ///< [kPool][kIndexDim]
+};
+struct EngramWeights {
+    const uint8_t* kv = nullptr;                               ///< BF16 units: the card's half of each of the kStreams + 1 vectors of [kEmbd], [kEngramIn]
+    const float* kv_bias = nullptr;                            ///< [kStreams + 1][kEmbd]
+    const float* row_norm = nullptr;                           ///< [kEngramRows][kEngramWidth]
+    const float *gate = nullptr, *scale = nullptr;             ///< [kStreams][kEmbd]
+    const float* gain = nullptr;                               ///< [kEmbd]
+};
+struct DenseWeights {
+    const uint8_t *gate = nullptr, *up = nullptr, *down = nullptr;   ///< BF16 units [kDenseFf / 2][kEmbd] twice, [kEmbd][kDenseFf / 2]
+};
+struct ExpertWeights {
+    const uint8_t* router = nullptr;                           ///< BF16 units [kExperts][kEmbd]
+    const float* bias = nullptr;                               ///< [kExperts]
+    const uint8_t *down = nullptr, *up = nullptr;              ///< BF16 units: rows of [kExpertWidth][kEmbd], columns of [kEmbd][kExpertWidth]
+    Tiles shared_in, shared_out;                               ///< Q8_0: gate and up [kFfShare][kEmbd], tile by tile; [kEmbd][kFfShare]
+    Tiles in, out;                                             ///< expert after expert: gate and up [kFfShare][kExpertWidth]; [kExpertWidth][kFfShare]
+};
+
+// ---- a window's rows, T <= kRows ------------------------------------------------------------------------------------------
+
+/// Where a conversation is, on the card: a captured window reads it there.
+struct Place {
+    int32_t pos = 0;     ///< the window's first row
+};
+
+/// What the last sublayer adds to the streams, one of the three; none: nothing.
+struct Update {
+    const int32_t* tokens = nullptr;   ///< the streams start as these tokens' embeddings: a card has those of kVocab / 2 from
+    const uint16_t* embd = nullptr;    ///< `first` on, BF16, and sends them to the other over `link`
+    int first = 0;
+    const uint16_t* own = nullptr;     ///< the card's part [T][kEmbd] of the sublayer's output, FP16; the other card's: over `link`
+    Link link;
+    const float* norm = nullptr;       ///< the output's [kEmbd]
+    uint32_t* done = nullptr;          ///< words [T][kExpertWidth / 4] that nobody reads any more: emptied
+};
+/// The rows a sublayer reads: the streams' mix normed to a mean square of 1, times the gain, in each form that is asked for.
+struct Read {
+    Mix mix;
+    int mixes = 0;                     ///< kMixes, or kStreams before the head
+    const float* norm = nullptr;       ///< [kEmbd]
+    uint16_t* b = nullptr;             ///< BF16 [T][kEmbd]
+    Act8 q;                            ///< with `sum` when it has a place
+};
+/// h [T][kStreams][kEmbd] += the update, to each stream by its number in `post` [T][kStreams] normed to a mean square of 1; then
+/// the next sublayer's rows, and its numbers into `post`. `sums` [kRows][kStreamSums] and `arrived` [2 kRows] are the launch's
+/// own; `arrived` is zero before and after.
+void streams(float* h, float* post, const Update& u, const Read& r, int T, float* sums, uint32_t* arrived, uint32_t* abort, void* stream);
+constexpr int kStreamParts = 16, kStreamSums = kStreamParts * 64;
+
+/// A key a stream and a value, FP16 words [T][kStreams + 1][kEmbd / 2], of an n-gram layer from its table rows [T][kEngramIn], BF16: the
+/// card's half of each, into its own words (kv.from) and the other card's. valid[T]: 0 for a token without n-grams, whose rows
+/// count as zero.
+void engram_open(const EngramWeights& w, int card, const uint16_t* rows, const int32_t* valid, int T, const Link& kv, void* stream);
+/// h += what the n-grams give each stream, after `u` as `streams` adds it; empties the words of engram_open. post, sums and
+/// arrived: as for `streams`.
+void engram_add(const EngramWeights& w, float* h, const float* post, const Update& u, const Link& kv, const int32_t* valid, int T, float* sums,
+                uint32_t* arrived, uint32_t* abort, void* stream);
+
+/// An attention's products of the residual: q_a x [T][kQueryRank], kv_a x [T][kKeyRow] and gate x [T][heads kHeadDim]; a sparse
+/// layer's indexer key x [T][kIndexDim] too (`key` null: none).
+struct Opened {
+    float *q = nullptr, *kv = nullptr, *gate = nullptr, *key = nullptr;
+};
+void attention_open(const LatentWeights& w, const uint8_t* index_key, const Tiles& gate, int heads, const uint16_t* b, const Act8& x, int T,
+                    const Opened& out, void* stream);
+
+/// A sliding layer's cache: a ring of kRing positions, position p's at p % kRing, in tiles of 16, twice: as the lanes take the
+/// keys' columns, and as they take a column's keys.
+constexpr int kRing = 1024;
+constexpr int kKeyGroup = 64, kKeyGroups = kLatent / kKeyGroup;     ///< a cached row's latent is int8 under a scale a 64 values
+struct WindowTile {
+    int8_t keys[kLatent / 32][32][16];      ///< [32 columns][lane 4 g + t]: rows g and g + 8, columns 8 t .. 8 t + 7
+    uint16_t rope[kRope / 16][32][8];       ///< BF16 [16 columns][lane]: rows g and g + 8, columns 4 t .. 4 t + 3
+    uint8_t columns[kLatent / 16][32][8];   ///< the codes plus 128 [16 columns][lane]: columns g and g + 8, rows 4 t .. 4 t + 3
+    float scale[kKeyGroups][kTileRows];
+};
+/// The attention of a sliding layer's heads, a block a head: queries from o.q, the scores of the last kWindow rows, their
+/// values, times the sigmoid of o.gate: out [T][heads kHeadDim] int8. The rows' own latents enter the ring.
+void window_heads(const LatentWeights& l, const HeadWeights& w, int heads, const Opened& o, const Place* at, int T, WindowTile* ring,
+                  const Act8& out, void* stream);
+/// The card's part of an attention's output: FP16 into own [T][kEmbd] and to the other card.
+void attention_out(const Tiles& w, int heads, const Act8& x, int T, uint16_t* own, const Link& link, void* stream);
+
+/// The first layer's dense block: hidden [T][kDenseFf / 2] BF16, then the card's part of the output.
+void dense_in(const DenseWeights& w, const uint16_t* x, int T, uint16_t* hidden, void* stream);
+void dense_out(const DenseWeights& w, const uint16_t* hidden, int T, uint16_t* own, const Link& link, void* stream);
+
+/// The experts that a window's rows chose. A group is up to kPass rows of one expert, in the order of the experts.
+struct Plan {
+    int32_t groups = 0;
+    int32_t expert[kRows * kUsed];
+    int8_t row[kRows * kUsed][kPass];       ///< below 0: none
+    int8_t entry[kRows * kUsed][kRows];     ///< a window's row's place in `row`, below 0: none
+    float weight[kRows * kUsed][kPass];
+};
+/// A row in the experts' width as two cards make it, half a card: words of four int8 values, then of a group's scale.
+constexpr int kLatentWords = kExpertWidth / 4 / kCards + kExpertWidth / kUnit / kCards;
+struct ExpertWork {
+    float* scores = nullptr;            ///< [T][kExperts]
+    uint32_t* input = nullptr;          ///< words [T][kCards][kLatentWords]: this card's own copy of its half, and
+    Link input_link;                    ///< the other half, over its words: `from` is `input` itself, `to` the other card's
+    Act8 shared;                        ///< [T][kFfShare], the shared expert's hidden values
+    Plan* plan = nullptr;
+    Act8 hidden;                        ///< [kRows kUsed][kPass][kFfShare]
+    float* sum = nullptr;               ///< [T][kExpertWidth / 2]: the card's half of its experts' sum
+    Link sum_link;                      ///< FP16 words [T][kExpertWidth / 4]: the other card's part of that half
+};
+/// The router's scores, the experts' input and the shared expert's hidden values of a window's rows.
+void experts_open(const ExpertWeights& w, int card, const uint16_t* b, const Act8& x, int T, const ExpertWork& k, void* stream);
+/// The kUsed likeliest of a row's sigmoid(score) + bias (the lower number wins a tie), weighed by their shares of the sigmoids.
+void experts_choose(const float* bias, int T, const ExpertWork& k, void* stream);
+/// hidden = min(silu(gate y), 10) clip(up y, 10) of every row and expert.
+void experts_in(const Tiles& w, int T, const ExpertWork& k, uint32_t* abort, void* stream);
+/// The experts' weighted sums, a row's in the order of the experts' numbers.
+void experts_out(const Tiles& w, int card, int T, const ExpertWork& k, void* stream);
+/// The card's part of the block's output, routed and shared: FP16 into own [T][kEmbd] and to the other card.
+void experts_close(const ExpertWeights& w, int T, const ExpertWork& k, uint16_t* own, const Link& link, uint32_t* abort, void* stream);
+
+/// logits[t][r] of the card's half of the vocabulary.
+void head_rows(const Tiles& w, const Act8& x, int T, float* logits, int64_t ld, void* stream);
+
+}  // namespace granite::models::hy_v4_flash
