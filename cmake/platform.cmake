@@ -22,7 +22,8 @@ add_library(platform STATIC
   ${GRANITE_CMAKE_ROOT}/src/platform/file.cpp ${GRANITE_CMAKE_ROOT}/src/platform/memory.cpp
   ${GRANITE_CMAKE_ROOT}/src/platform/process.cpp
   ${GRANITE_CMAKE_ROOT}/src/platform/mapped_file.cpp ${GRANITE_CMAKE_ROOT}/src/platform/cpu.cpp
-  ${GRANITE_CMAKE_ROOT}/src/platform/system.cpp ${GRANITE_CMAKE_ROOT}/src/platform/dynlib.cpp)
+  ${GRANITE_CMAKE_ROOT}/src/platform/system.cpp ${GRANITE_CMAKE_ROOT}/src/platform/dynlib.cpp
+  ${GRANITE_CMAKE_ROOT}/src/platform/read_ring.cpp)
 target_include_directories(platform PUBLIC ${GRANITE_CMAKE_ROOT}/include)
 # dlopen (DynLib) lives in libdl before glibc 2.34
 target_link_libraries(platform PUBLIC warnings ${CMAKE_DL_LIBS})
