@@ -31,16 +31,17 @@ __device__ __forceinline__ float warp_sum(float v) {
 }
 
 // Row t of a window sees positions [lo_t, hi_t): hi_t = pos0 + t + 1 (causal) or `hi`, lo_t = pos0 + t - window + 1
-// (pos0 - window + 1 for every row of a block's shared window); position p sits in cache cell p % cap.  Cells are split
-// in CHUNK-position chunks from chunk `base`; block b of a row takes chunks b, b + gx, ... (gx from the capacity alone)
-// and folds them in order, so a row's sums depend on its own range only, never on the window's rows.
+// (pos0 - window + 1 for every row of a block's shared window), and no lo_t lies before `from`, the first position the
+// cache holds; position p sits in cache cell p % cap.  Cells are split in CHUNK-position chunks from chunk `base`; block
+// b of a row takes chunks b, b + gx, ... (gx from the capacity alone) and folds them in order, so a row's sums depend on
+// its own range only, never on the window's rows.
 struct Range {
-    int64_t pos0 = 0, hi = 0, window = 0, cap = 0;
+    int64_t pos0 = 0, hi = 0, window = 0, cap = 0, from = 0;
     int causal = 0, base = 0, block = 0;
 };
 __device__ __forceinline__ int64_t row_hi(const Range& r, int t) { return r.causal ? r.pos0 + t + 1 : r.hi; }
 __device__ __forceinline__ int64_t row_lo(const Range& r, int t) {
-    return max((int64_t) 0, r.pos0 + (r.block ? 0 : t) - r.window + 1);
+    return max(r.from, r.pos0 + (r.block ? 0 : t) - r.window + 1);
 }
 
 // Block (query head, row t), one thread per dim: the row's splits merged in order.  Splits past the row's last chunk
@@ -355,9 +356,9 @@ size_t gqa_decode_scratch_floats(int64_t max_cells, int T, int n_head, int head_
 
 void gqa_window_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv, int head_dim,
                      int64_t pos0, int T, int64_t hi, int64_t window, int64_t cap, float* scratch, int64_t scratch_cells,
-                     float* out, void* stream, bool block, KvInt8 q8, bool causal) {
+                     float* out, void* stream, bool block, KvInt8 q8, bool causal, int64_t from) {
     if (T < 1 || T > kGqaMaxWindow || n_kv < 1 || n_head % n_kv || n_head / n_kv > GMAX || window <= 0 ||
-        (head_dim != 128 && head_dim != 256) || pos0 < 0 || hi < pos0 + T || cap < CHUNK) {   // a chunk wraps once
+        (head_dim != 128 && head_dim != 256) || from < 0 || pos0 < from || hi < pos0 + T || cap < CHUNK) {   // a chunk wraps once
         granite::log::error("granite", "gqa_window_attn: invalid arguments");
         std::exit(1);
     }
@@ -366,9 +367,10 @@ void gqa_window_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_
     r.hi = hi;
     r.window = window;
     r.cap = cap;
+    r.from = from;
     r.causal = causal ? 1 : 0;
     r.block = block && !causal ? 1 : 0;
-    const int64_t lo = std::max<int64_t>(0, pos0 - window + 1);
+    const int64_t lo = std::max(from, pos0 - window + 1);
     r.base = (int) (lo / CHUNK);
     const int used = (int) ((hi + CHUNK - 1) / CHUNK) - r.base;
     const int n_chunks = (int) ((scratch_cells + CHUNK - 1) / CHUNK) + 1;

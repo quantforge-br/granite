@@ -27,9 +27,10 @@ size_t gqa_decode_scratch_floats(int64_t max_cells, int T, int n_head, int head_
 /// Attention of a block drafter's rows: head width 128 or 256, row t at position pos0 + t sees positions
 /// [pos0 + t - window + 1, hi) (not causal), position p in cache cell p % cap. `block`: every row sees the first row's
 /// window, [pos0 - window + 1, hi) (a drafter whose block shares its anchor's window). `causal`: row t sees
-/// [pos0 + t - window + 1, pos0 + t + 1) instead (a causal drafter's block; `block` then has no effect).
+/// [pos0 + t - window + 1, pos0 + t + 1) instead (a causal drafter's block; `block` then has no effect). No row sees a
+/// position before `from`, the first the cache holds.
 void gqa_window_attn(const float* q, const uint16_t* k_cache, const uint16_t* v_cache, int n_head, int n_kv, int head_dim,
                      int64_t pos0, int T, int64_t hi, int64_t window, int64_t cap, float* scratch, int64_t scratch_cells,
-                     float* out, void* stream, bool block = false, KvInt8 q8 = {}, bool causal = false);
+                     float* out, void* stream, bool block = false, KvInt8 q8 = {}, bool causal = false, int64_t from = 0);
 
 }  // namespace granite::kernels
