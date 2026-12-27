@@ -43,8 +43,9 @@ bin/granite serve --model model.granite --drafter drafter.granite --gpu 0,1 --ma
 
 The path takes exactly two alike cards with peer access and one session. There is no `--kv` choice.
 
-A window's kernels replay from captured graphs, one a card for each shape of window: a shape's first window runs from the
-stream, its second is captured.
+A window's kernels replay from captured graphs, on each card four for a shape of window: a shape's first window runs from the
+stream, its second is captured. A card starts a graph when all of it has been submitted, so the first ones are short: the card
+works on them while the rest is on its way.
 
 ## Two cards
 

@@ -180,9 +180,13 @@ class Session final : public model::ModelSession {
     std::vector<uint8_t> seen[kCards];   // --diag-tp-check: a card's bytes read back
     core::StageClock clocks[2];          // decode windows, prompts
     core::StageClock* clock = nullptr;
-    // A window's launches by its shape, a graph a card, which the driver keeps memory for. `direct`: the shapes seen.
+    // A window's launches by its shape, as graphs, which the driver keeps memory for. `direct`: the shapes seen. A card starts a graph
+    // when all of it has been submitted, so a window is several, each longer than the one before: a card works on the first while
+    // the rest is on its way.
     using Shape = std::vector<uint64_t>;
-    model::GraphLru<std::array<core::CapturedGraph, kCards>> graphs{6 * kRows};
+    using Parts = std::vector<std::array<core::CapturedGraph, kCards>>;
+    model::GraphLru<Parts> graphs{6 * kRows};
+    Parts* recording = nullptr;
     std::set<Shape> direct;
     bool room = true;                    // for more graphs
     std::FILE* dumped = nullptr;         // --diag-dump
@@ -221,23 +225,38 @@ class Session final : public model::ModelSession {
         }
         if (!of) return body();
         std::string err;
-        each([&](Lane& l) {
-            if (!(*of)[l.c->index].launch(l.st, err)) throw std::runtime_error("a window's graph: " + err);
-        });
+        for (const auto& part : *of)
+            each([&](Lane& l) { captured(part[l.c->index].launch(l.st, err), err); });
+    }
+    static void captured(bool ok, const std::string& err) {
+        if (!ok) throw std::runtime_error("a window's graph: " + err);
+    }
+    void begin_part() {
+        std::string err;
+        recording->emplace_back();
+        each([&](Lane& l) { captured(recording->back()[l.c->index].begin(l.st, err), err); });
+    }
+    void end_part() {
+        std::string err;
+        each([&](Lane& l) { captured(recording->back()[l.c->index].close(l.st, err), err); });
+    }
+    // Between two blocks of a window that is being recorded: what follows is another graph.
+    void cut_after(int block) {
+        if (!recording || (block != 0 && block != 3 && block != 11)) return;
+        end_part();
+        begin_part();
     }
     // Both cards' graphs of `body` at once; none, and none after them, when the driver has no memory for them.
     template <class Fn>
-    std::array<core::CapturedGraph, kCards>* capture(const Shape& shape, Fn&& body) {
-        std::array<core::CapturedGraph, kCards> made;
-        std::string err;
-        const auto on = [&](bool ok) {
-            if (!ok) throw std::runtime_error("a window's graph: " + err);
-        };
+    Parts* capture(const Shape& shape, Fn&& body) {
+        Parts made;
+        recording = &made;
         try {
-            each([&](Lane& l) { on(made[l.c->index].begin(l.st, err)); });
+            begin_part();
             body();
-            each([&](Lane& l) { on(made[l.c->index].close(l.st, err)); });
+            end_part();
         } catch (...) {
+            recording = nullptr;
             each([&](Lane& l) {   // of a stream that records nothing: an error, and no graph
                 cudaGraph_t dropped = nullptr;
                 cudaStreamEndCapture(l.st, &dropped);
@@ -245,7 +264,9 @@ class Session final : public model::ModelSession {
             });
             throw;
         }
-        each([&](Lane& l) { room = room && made[l.c->index].build(err); });
+        recording = nullptr;
+        std::string err;
+        for (auto& part : made) each([&](Lane& l) { room = room && part[l.c->index].build(err); });
         if (room) return &graphs.insert(shape, std::move(made));
         log::warn(kTag, "%s: windows of new shapes run without graphs", err.c_str());
         return nullptr;
@@ -408,6 +429,7 @@ class Session final : public model::ModelSession {
                         else experts(l, w, n, b, window);
                         if (!window && !state_only) send(l, w, n);
                     });
+                    if (window) cut_after(k);
                 }
             if (!window) return;
             each([&](Lane& l) { residual_for(l, 0, total, kLayers, true, false); });
