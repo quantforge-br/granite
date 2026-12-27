@@ -55,6 +55,7 @@ class Fixture:
                    A + "expert_count": X, A + "expert_feed_forward_length": FX, A + "expert_latent_length": M, A + "hyper_connection.count": 4,
                    A + "attention.indexer.head_count": IH, A + "attention.indexer.key_length": ID, A + "attention.indexer.kpool": POOL,
                    A + "ple.layers": [ENGRAM], A + "ple.ngram_size": ORDER, A + "ple.heads_per_ngram": GRAMS, A + "embedding_length_per_layer_input": T,
+                   A + "engram.token_map": [-1 if i % 9 == 0 else 7 * i for i in range(V)],
                    "tokenizer.ggml.model": "gpt2", "tokenizer.ggml.pre": "hy_v4", "tokenizer.ggml.tokens": self.tokens,
                    "tokenizer.ggml.token_type": [1] * V, "tokenizer.ggml.merges": ["! !"], "tokenizer.chat_template": TEMPLATE}
         self.t: dict[str, tuple[int, list[int], np.ndarray]] = {}
@@ -217,8 +218,13 @@ class ConvertTest(unittest.TestCase):
             ty, shape, x = self.fx.t[name]
             self.assertEqual(self.held(to, ty, *shape).tobytes(), x.tobytes())
 
+    def test_the_token_map_is_a_tensor(self):
+        ids = self.held("engram_tokens", H.I32, V).view("<i4")
+        self.assertEqual(ids.tolist(), self.fx.kv[H.TOKEN_MAP])
+        self.assertNotIn(H.TOKEN_MAP, self.meta["gguf_kv"])
+
     def test_every_bit_of_the_file_has_one_place(self):
-        weights = sum(x.nbytes for _, _, x in self.fx.t.values()) - 2 * sum(self.source(f"blk.{l}.ffn_gate_inp.weight").size for l in (1, 2))
+        weights = 4 * V + sum(x.nbytes for _, _, x in self.fx.t.values()) - 2 * sum(self.source(f"blk.{l}.ffn_gate_inp.weight").size for l in (1, 2))
         self.assertEqual(sum(t["bytes"] for t in self.meta["tensors"].values()), weights)
 
     def test_the_settings_and_the_sources(self):

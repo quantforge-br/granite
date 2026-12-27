@@ -49,7 +49,7 @@ def gguf_value(v):
     if isinstance(v, bool):
         return 7, struct.pack("<B", v)
     if isinstance(v, int):
-        return 4, struct.pack("<I", v)
+        return (4, struct.pack("<I", v)) if v >= 0 else (5, struct.pack("<i", v))
     if isinstance(v, float):
         return 6, struct.pack("<f", v)
     if isinstance(v, str):

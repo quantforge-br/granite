@@ -22,6 +22,7 @@ and the experts, have a part a card, `.0` and `.1`:
   blk.L.engram_kv.C                             a card's half of the columns of the four keys and of the value
   blk.L.index_*                                 what the sparse layers choose positions with
   output                                        the head, whole
+  engram_tokens                                 a token's id among the n-gram table's (the metadata's engram.token_map)
 
 The n-gram table stays a GGUF of its own, which the engine opens beside the pack. --mmproj FILE carries the vision projector,
 as it is. --sums FILE is sha256sum's list of the source files: each file read has to match its line. Needs numpy.
@@ -43,11 +44,12 @@ import units32 as U
 from model_file import TENSOR_ALIGN, ModelWriter
 
 ARCH = "hy_v4_flash"
-F32, BF16 = N.F32, N.BF16                                  # ggml's types
+F32, BF16, I32 = N.F32, N.BF16, 26                         # ggml's types
 TILES = 1100                                               # plus the ggml type a tile holds (iq_frag.py)
 UNITS = N.UNITS + BF16                                     # BF16 in units (units32.py)
 WIDE, TILE = 256, 16                                       # a tile's columns and rows
 CARDS = 2
+TOKEN_MAP = ARCH + ".engram.token_map"
 KEYS = 4                                                   # an Engram layer's keys, one a stream; its value follows them
 
 
@@ -120,6 +122,7 @@ class Plan:
         self._streams("output_hc", g["S"])
         self._copy("output_norm", F32, [E])
         self._tiles("output", "output", V, E)
+        self._token_map()
         left = sorted(set(w.at) - self.used)
         if left:
             raise S.ConvertError(f"{w.path}: {left[0]} has no place in the pack ({len(left)} tensors)")
@@ -146,6 +149,12 @@ class Plan:
         if type_id == F32 and not np.all(np.isfinite(self.w.raw(name).view("<f4"))):
             raise S.ConvertError(f"{name}: a value that is not finite")
         self.tensors[to] = N.Tensor(type_id, shape, size, lambda: (path, at, size))
+
+    def _token_map(self) -> None:
+        ids, V = np.asarray(self.w.metadata.get(TOKEN_MAP, []), np.int64), self.g["V"]
+        if ids.shape != (V,) or ids.min() < -1 or ids.max() >= 1 << 31:
+            raise S.ConvertError(f"{self.w.path}: {TOKEN_MAP} is not an id a token")
+        self.tensors["engram_tokens"] = N.Tensor(I32, [V], 4 * V, lambda: ids.astype("<i4"))
 
     def _streams(self, name: str, mixes: int) -> None:
         """What a hyper-connection mixes the streams with: `mixes` rows over all of them, an offset a row, a scale a group."""
@@ -238,7 +247,7 @@ class Plan:
 def model_kv(w: N.Weights, name: str) -> dict:
     """The GGUF's own keys for the model, the tokenizer and the sampling defaults."""
     keep = (ARCH + ".", "tokenizer.", "general.architecture", "general.type", "general.license", "general.sampling.")
-    kv = {k: v for k, v in w.metadata.items() if k.startswith(keep)}
+    kv = {k: v for k, v in w.metadata.items() if k.startswith(keep) and k != TOKEN_MAP}
     kv["general.name"] = name
     kv["general.quantization_version"] = 2
     return kv
@@ -331,4 +340,4 @@ def build(a, Job, die) -> None:
 
 
 def type_name(type_id: int) -> str:
-    return N.TYPE_NAME.get(type_id) or F.NAME[type_id - TILES] + "_TILES"
+    return N.TYPE_NAME.get(type_id) or ("I32" if type_id == I32 else "") or F.NAME[type_id - TILES] + "_TILES"
