@@ -125,9 +125,9 @@ private:
     Act act_c_;
     float* taps_ = nullptr;          ///< a window's rows of each slot, [slots][kRows][n_embd]
     cudaStream_t context_ = nullptr; ///< the stream the tapped rows are read on: side_ a window's, the caller's a chunk's
-    // the first card's streams beside the caller's: the context; the copies to the second card
+    // the first card's streams beside the caller's: the context and the tree; the copies to the second card
     cudaStream_t side_ = nullptr, over_ = nullptr;
-    cudaEvent_t read_ = nullptr, turn_ = nullptr;   ///< the context so far is in; after()
+    cudaEvent_t read_ = nullptr, turn_ = nullptr, grown_ = nullptr;   ///< the context so far is in; after(); the tree is made
     // the block
     int32_t* meta_ = nullptr;     ///< the anchor, the block's first position, its rows' positions [block][3]
     float *x_ = nullptr, *xn_ = nullptr, *u_ = nullptr, *out_ = nullptr, *dyn_ = nullptr, *mask_x_ = nullptr;

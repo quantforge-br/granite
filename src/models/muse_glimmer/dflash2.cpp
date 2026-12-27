@@ -137,7 +137,7 @@ Drafter::Drafter(MuseModel& m, cudaStream_t peer)
     conf_h_ = reinterpret_cast<float*>(ids_h_ + B);
     pos_h_.resize(3 * (size_t) kChunk);
     graph_.assign(3 * ((size_t) d_.layers + 1), nullptr);
-    for (cudaEvent_t* e : {&sent_, &read_, &turn_}) check(cudaEventCreateWithFlags(e, cudaEventDisableTiming));
+    for (cudaEvent_t* e : {&sent_, &read_, &turn_, &grown_}) check(cudaEventCreateWithFlags(e, cudaEventDisableTiming));
     for (cudaStream_t* s : {&side_, &over_}) check(cudaStreamCreateWithFlags(s, cudaStreamNonBlocking));
     // the second card's half of the head over the drafts' rows
     MuseModel::Card& c1 = m_.cards[1];
@@ -168,7 +168,7 @@ Drafter::~Drafter() {
             cudaStreamSynchronize(s);
             cudaStreamDestroy(s);
         }
-    for (cudaEvent_t e : {sent_, read_, turn_})
+    for (cudaEvent_t e : {sent_, read_, turn_, grown_})
         if (e) cudaEventDestroy(e);
     for (cudaGraphExec_t g : graph_)
         if (g) cudaGraphExecDestroy(g);
@@ -392,18 +392,23 @@ void Drafter::path(cudaStream_t s) {
         draw.q_p = q_p_;
     }
     const float* rows = lp_ + bk::row_logprobs_scratch_floats(D, V_);
-    bk::candidate_path(rows, bk::kLogprobStride, d_.top_k, selh_, w_.pred, w_.succ, d_.rank, meta_, D, ids_, conf_, draw, s);
-    check(cudaMemcpyAsync(ids_h_, ids_, (size_t) D * 4, cudaMemcpyDeviceToHost, s));
-    check(cudaMemcpyAsync(conf_h_, conf_, (size_t) D * 4, cudaMemcpyDeviceToHost, s));
-    // the same candidates as a tree of best guesses, for a window that tests more than one continuation. A block that
-    // draws its path leaves it too: no draw moves it, so it is what a round may be chosen by
-    if (tree_nodes_ > 2) {
+    const bool grows = tree_nodes_ > 2;
+    if (grows) {
+        // the same candidates as a tree of best guesses, for a window that tests more than one continuation. A block that
+        // draws its path leaves it too: no draw moves it, so it is what a round may be chosen by. The path and the tree are
+        // a block each: they run side by side
+        after(s, side_);
         bk::candidate_tree(rows, bk::kLogprobStride, d_.top_k, selh_, w_.pred, w_.succ, d_.rank, meta_, D, tree_nodes_, tree_scale_,
-                           tree_, s);
-        check(cudaMemcpyAsync(tree_h_, tree_, sizeof(bk::DraftTree), cudaMemcpyDeviceToHost, s));
+                           tree_, side_);
+        check(cudaMemcpyAsync(tree_h_, tree_, sizeof(bk::DraftTree), cudaMemcpyDeviceToHost, side_));
+        check(cudaEventRecord(grown_, side_));
         tree_pos_ = meta_h_[1];
         tree_anchor_ = meta_h_[0];
     }
+    bk::candidate_path(rows, bk::kLogprobStride, d_.top_k, selh_, w_.pred, w_.succ, d_.rank, meta_, D, ids_, conf_, draw, s);
+    check(cudaMemcpyAsync(ids_h_, ids_, (size_t) D * 4, cudaMemcpyDeviceToHost, s));
+    check(cudaMemcpyAsync(conf_h_, conf_, (size_t) D * 4, cudaMemcpyDeviceToHost, s));
+    if (grows) check(cudaStreamWaitEvent(s, grown_));
 }
 
 const bk::DraftTree* Drafter::tree(int32_t anchor, int64_t pos) const {
