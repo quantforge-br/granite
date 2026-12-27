@@ -94,11 +94,13 @@ struct Experts {
         dst=(int*)w.take(P*4);
         tok=(int*)w.take(P*4);
     }
-    // The card's part of every chosen expert: a row a (row, slot) pair, zero where the card holds none of the expert.
-    void run(Card& c,const ExpertLayer& formats,int layer,int rows,float cap,bool tp,cudaStream_t st) {
+    static const unsigned long long* blobs(const Card& c,int layer){return c.table+layer*NE;}
+    void plan(const Card& c,int layer,int rows,cudaStream_t st){moe_plan(ids,rows,K,NE,blobs(c,layer),ptr,start,ng,dst,tok,st);}
+    // The card's part of every chosen expert, once they are planned: a row a (row, slot) pair, zero where the card holds none of
+    // the expert.
+    void run(const ExpertLayer& formats,int rows,float cap,bool tp,cudaStream_t st) {
         const int pairs=rows*K;
         if(!tp) check(cudaMemsetAsync(out,0,pairs*L*4,st));
-        moe_plan(ids,rows,K,NE,c.table+layer*NE,ptr,start,ng,dst,tok,st);
         ExpertRun r;
         r.ptr=ptr;r.start=start;r.n_groups=ng;r.tok=tok;r.dst=dst;
         r.groups=std::min(pairs,NE);r.entries=pairs;r.n_embd=L;r.n_ff=tp?F/2:F;r.cap=cap;
@@ -133,6 +135,7 @@ struct Lane {
     enum Kind { kUpdate, kRouted };
     uint32_t* words[2][2];
     unsigned shares[2]={};
+    uint32_t* routes_done;   // route_window's, on the stream of a window's experts
     uint16_t* lb;     // the routed sums, normed
     int32_t* lists;   // a window's candidates by span of the vocabulary (sample_part): the first card's hold every list of a row
     int* sel;
@@ -394,7 +397,19 @@ class Session final:public model::ModelSession {
         mark(l,kRouter);
     }
     void experts(Lane& l,const MoeWeights& w,int total,cudaStream_t stream) {
-        l.ex.run(*l.c,m.pack_.experts[w.layer],w.layer,total,g.clamp,m.tp_,stream);
+        l.ex.plan(*l.c,w.layer,total,stream);
+        l.ex.run(m.pack_.experts[w.layer],total,g.clamp,m.tp_,stream);
+        mark(l,kExperts);
+    }
+    // Both for a window's rows, their choice in one launch with the experts' plan.
+    void route(Lane& l,const MoeWeights& w,int n,cudaStream_t stream) {
+        Experts& x=l.ex;
+        RouteArgs r;
+        r.logits=l.rlog;r.bias=w.bias;r.latent=x.lat;r.blobs=x.blobs(*l.c,w.layer);r.k=K;r.width=L;r.scale=g.routed_scale;
+        r.ids=x.ids;r.weights=l.rw;r.x=x.x8;r.ptr=x.ptr;r.start=x.start;r.n_groups=x.ng;r.dst=x.dst;r.tok=x.tok;r.done=l.routes_done;
+        route_window(r,n,stream);
+        mark(l,kRouter);
+        x.run(m.pack_.experts[w.layer],n,g.clamp,m.tp_,stream);
         mark(l,kExperts);
     }
     // A window's routed sum: its kernel waits on the card for the other card's experts, so it is launched once both cards'
@@ -503,7 +518,7 @@ class Session final:public model::ModelSession {
                     const auto& w=weights(l);
                     const cudaStream_t routed=beside?l.c->routed:l.st;
                     first_products(l,w,n);
-                    if(b.moe>=0) choose(l,w.moe,0,n,routed),experts(l,w.moe,n,routed);
+                    if(b.moe>=0) route(l,w.moe,n,routed);
                     tap(l,mixer,l.own,first,n,0);
                     if(b.kind==Kind::Gdp) gdp(l,w,l.own,n);
                     else sdsa(l,w.sdsa,w.state,l.own,n,keys);
@@ -886,7 +901,9 @@ public:
                 w=(uint32_t*)c.alloc(bytes);
                 check(cudaMemsetAsync(w,0,bytes,l.st));
             }
-            check(cudaStreamSynchronize(l.st));   // the other card writes them on its own stream
+            l.routes_done=(uint32_t*)c.alloc(4);
+            check(cudaMemsetAsync(l.routes_done,0,4,l.st));
+            check(cudaStreamSynchronize(l.st));   // the other card writes the words on its own stream
             for(int k:{0,1}) {
                 l.states[k]=(float*)c.alloc(state_bytes);
                 l.hist[k]=(float*)c.alloc(conv_bytes);

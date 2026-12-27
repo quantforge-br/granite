@@ -159,6 +159,22 @@ constexpr int kPlanAhead = 8;   ///< the groups of a call moe_plan records (rec_
 void moe_plan(const int32_t* ids, int rows, int k, int n_expert, const unsigned long long* blobs, unsigned long long* ptr,
               int32_t* start, int32_t* n_groups, int32_t* dst, int32_t* tok, void* stream, uint32_t* tally = nullptr,
               unsigned long long* rec_blobs = nullptr, int32_t* rec_n = nullptr);
+/// A window's rows from their router scores to the experts' plan in one launch, the bits of router_select (sigmoid gates, 512
+/// experts), i8_rows and moe_plan; a group's pairs are in the rows' order.
+struct RouteArgs {
+    const float *logits = nullptr, *bias = nullptr;   ///< [rows][512], [512]
+    const float* latent = nullptr;                    ///< [rows][width]
+    const unsigned long long* blobs = nullptr;        ///< moe_plan's
+    int k = 0, width = 0;                             ///< a row's experts, 16 at most; at most 2,048 values, a multiple of 128
+    float scale = 1;                                  ///< multiplies the normed weights
+    int32_t* ids = nullptr;                           ///< [rows][k]
+    float* weights = nullptr;                         ///< [rows][k]
+    I8Rows x;                                         ///< the latents
+    unsigned long long* ptr = nullptr;                ///< the plan: moe_plan's
+    int32_t *start = nullptr, *n_groups = nullptr, *dst = nullptr, *tok = nullptr;
+    uint32_t* done = nullptr;                         ///< [1], 0 before a call and after it: a stream's own
+};
+void route_window(const RouteArgs& a, int rows, void* stream);
 /// A moe_plan of (row, slot) pairs over a layer's experts: group g is the blob at ptr[g] (the card's n_ff up rows of n_embd
 /// values, then n_embd down rows of n_ff values, their blocks in expert_order's order) with entries start[g] .. start[g + 1); entry e
 /// reads row tok[e] and writes output row dst[e]. `groups` bounds the plan's group count (n_groups, on the card).

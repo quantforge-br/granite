@@ -13,7 +13,8 @@
 //      a column alone against the same column among others and a row range against the whole matrix (bitwise), the output
 //      stride
 //   6. the routed experts: their choice (router_select) against the host, a row of NaN scores among the others; their plan
-//      (moe_plan) of a window and of a chunk against the host; expert_rows against the rows ggml dequantizes, in every
+//      (moe_plan) of a window and of a chunk against the host; a window's router_select, i8_rows and moe_plan in one launch
+//      (route_window) against the three, bitwise; expert_rows against the rows ggml dequantizes, in every
 //      format, an entry alone against the same entry in its group (bitwise)
 #include "granite/models/mistral5/kernels.hpp"
 #include "granite/kernels/f16_bits.hpp"
@@ -2259,6 +2260,82 @@ void test_plan() {
     cudaFree(d_blobs);
 }
 
+// route_window against the three kernels of a prompt that do the same, bitwise: rows of ties, of NaN scores, that all choose the
+// same experts and that choose ones the card does not hold, in windows of every size, one after another without a wait.
+void test_route_window() {
+    namespace bk = granite::kernels;
+    const int NE = 512, K = 10, L = 768;
+    const bk::RouterArgs ra{NE, 3072, K, 1.5f, bk::RouterGate::Sigmoid};
+    std::vector<float> logits = rnd((size_t) kRows * NE, -8, 8, 101), bias = rnd(NE, -0.2f, 0.2f, 102), lat = rnd((size_t) kRows * L, -3, 3, 103);
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const auto row = [&](int t) { return logits.data() + (size_t) t * NE; };
+    bias[7] = bias[300];
+    row(0)[7] = row(0)[300] = 9;
+    std::fill_n(row(2), NE, 1.f);
+    std::fill_n(row(3), NE, nan);
+    for (int e = 0; e < NE; ++e) if (e % 128 != 100) row(5)[e] = nan;
+    for (int e = 0; e < 32; ++e) row(6)[64 + e] = 7.f + e * 0.01f;   // all of a warp's
+    std::copy_n(row(6), NE, row(7));
+    std::vector<unsigned long long> blobs(NE);
+    for (int e = 0; e < NE; ++e) blobs[e] = e % 37 == 5 ? 0ull : 0x100000ull + 4096ull * e;
+    struct Out {
+        int32_t *ids = zeros<int32_t>(kRows * 10), *start = zeros<int32_t>(kRows * 10 + 2), *ng = zeros<int32_t>(1), *dst = zeros<int32_t>(kRows * 10), *tok = zeros<int32_t>(kRows * 10);
+        float* w = zeros<float>(kRows * 10);
+        unsigned long long* ptr = zeros<unsigned long long>(kRows * 10);
+        I8Rows x = i8_room(kRows, 768);
+    } a, b;
+    float *d_l = dev(logits), *d_b = dev(bias), *d_lat = dev(lat);
+    unsigned long long* const d_blobs = dev(blobs);
+    uint32_t* const done = zeros<uint32_t>(1);
+    const auto args = [&](int from) {
+        RouteArgs r;
+        r.logits = d_l + (size_t) from * NE, r.bias = d_b, r.latent = d_lat + (size_t) from * L, r.blobs = d_blobs, r.k = K, r.width = L, r.scale = ra.weight_scale;
+        r.ids = b.ids, r.weights = b.w, r.x = b.x, r.ptr = b.ptr, r.start = b.start, r.n_groups = b.ng, r.dst = b.dst, r.tok = b.tok, r.done = done;
+        return r;
+    };
+    bool choice = true, latents = true, groups = true, pairs = true;
+    for (int rows = 1; rows <= kRows; ++rows)
+        for (int from = 0; from + rows <= kRows; ++from) {
+            const int n = rows * K;
+            bk::router_select(d_l + (size_t) from * NE, d_b, rows, ra, a.ids, a.w, nullptr);
+            i8_rows(d_lat + (size_t) from * L, a.x, rows, L, nullptr);
+            moe_plan(a.ids, rows, K, NE, d_blobs, a.ptr, a.start, a.ng, a.dst, a.tok, nullptr);
+            route_window(args(from), rows, nullptr);
+            const auto wa = host(a.w, n), wb = host(b.w, n);
+            choice = choice && host(a.ids, n) == host(b.ids, n) && !std::memcmp(wa.data(), wb.data(), (size_t) n * 4);
+            latents = latents && same_i8(a.x, b.x, rows, L);
+            const int ng = host(a.ng, 1)[0];
+            const auto start = host(a.start, ng + 2);
+            groups = groups && host(b.ng, 1)[0] == ng && host(a.ptr, ng) == host(b.ptr, ng) && start == host(b.start, ng + 2);
+            auto to = host(a.dst, start[ng]);
+            for (int g = 0; g < ng; ++g) std::sort(to.begin() + start[g], to.begin() + start[g + 1]);
+            const auto got = host(b.dst, start[ng]), tok = host(b.tok, start[ng]);
+            pairs = pairs && got == to;
+            for (size_t i = 0; i < got.size(); ++i) pairs = pairs && tok[i] == got[i] / K;
+        }
+    expect(choice, "route_window: router_select's experts and weights, bitwise");
+    expect(latents, "route_window: i8_rows' latents, bitwise");
+    expect(groups && pairs, "route_window: moe_plan's groups");
+    const auto last = [&] { return host(b.dst, host(b.start, host(b.ng, 1)[0] + 1).back()); };
+    const auto pairs_of = last();   // of the widest window
+    for (int n = 0; n < 2000; ++n) route_window(args(n % 5), 1 + n % 11, nullptr);
+    route_window(args(0), kRows, nullptr);
+    expect(last() == pairs_of && host(done, 1)[0] == 0, "route_window: the same after 2,000 windows without a wait");
+    cudaStream_t stream;   // router_select waits on the null one
+    cudaStreamCreate(&stream);
+    if (benchmarks)
+        for (const int rows : {1, 3, 9})
+            std::printf("bench %d rows: router_select %.2f us, i8_rows %.2f, moe_plan %.2f; route_window %.2f\n", rows,
+                        time_us([&] { bk::router_select(d_l, d_b, rows, ra, a.ids, a.w, stream); }, 500),
+                        time_us([&] { i8_rows(d_lat, a.x, rows, L, nullptr); }, 500),
+                        time_us([&] { moe_plan(a.ids, rows, K, NE, d_blobs, a.ptr, a.start, a.ng, a.dst, a.tok, nullptr); }, 500),
+                        time_us([&] { route_window(args(0), rows, nullptr); }, 500));
+    cudaStreamDestroy(stream);
+    for (const Out* o : {&a, &b})
+        for (void* p : {(void*) o->ids, (void*) o->start, (void*) o->ng, (void*) o->dst, (void*) o->tok, (void*) o->w, (void*) o->ptr, (void*) o->x.q, (void*) o->x.s}) cudaFree(p);
+    for (void* p : {(void*) d_l, (void*) d_b, (void*) d_lat, (void*) d_blobs, (void*) done}) cudaFree(p);
+}
+
 void test_experts() {
     const int NE = 768, T = 40;   // the latent, rows
     const float cap = 6.f;
@@ -2432,6 +2509,7 @@ int main(int argc, char** argv) {
         if (benchmarks) bench_mx6();
         test_router();
         test_plan();
+        test_route_window();
         test_experts();
     } catch (const std::exception& e) {
         std::printf("FAIL %s\n", e.what());
