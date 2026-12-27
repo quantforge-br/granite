@@ -1,7 +1,6 @@
 // include/granite/kernels/dense_ops.hpp - the element-wise steps of a dense layer between its products.
 //
-// Rows are tokens, row-major, fp32 unless said otherwise. `scale` arguments are device pointers to one fp32 value
-// (an NVFP4 matrix's tensor scale) or null for 1.
+// Rows are tokens, row-major, fp32 unless said otherwise.
 #pragma once
 
 #include "granite/kernels/gqa_attn.hpp"
@@ -15,19 +14,11 @@ namespace granite::kernels {
 /// `ld_out` floats apart (0: cols).
 void rms_norm_rows(const float* x, const float* w, float* out, int64_t rows, int64_t cols, float eps, void* stream,
                    int64_t ld_out = 0);
-/// x[i] += y[i] * scale  (n values).
-void add_scaled(float* x, const float* y, const float* scale, int64_t n, void* stream);
-/// The BF16 residual stream: x += y * (*scale) (scale null: 1) in fp32, rounded once; and conversions to and from FP32.
-void add_scaled(uint16_t* x, const float* y, const float* scale, int64_t n, void* stream);
+/// FP32 values to BF16, and back.
 void to_bf16(const float* x, uint16_t* y, int64_t n, void* stream);
 void to_f32(const uint16_t* x, float* y, int64_t n, void* stream);
 /// rms_norm_rows of BF16 rows (FP32 math and output).
 void rms_norm_rows(const uint16_t* x, const float* w, float* out, int64_t rows, int64_t cols, float eps, void* stream);
-/// y[i] *= scale  (n values).
-void scale_values(float* y, const float* scale, int64_t n, void* stream);
-/// h[i] = silu(g[i] * sg) * (u[i] * su)  (n values; g, u and h may each have their own row stride: rows x width).
-void swiglu_scaled(const float* g, const float* u, const float* sg, const float* su, float* h, int64_t rows,
-                   int64_t width, int64_t ld_gu, void* stream);
 /// y[t][n] = x[t] . w[n]  for BF16 rows w [N][K]: the small BF16 projections of a prompt chunk. Few outputs over a long K
 /// run as 8-output tiles a warp (the same bits); `tiles` false keeps the one-warp form (the parity's reference).
 void bf16_rows_dot(const float* x, const uint16_t* w, float* y, int64_t T, int64_t N, int64_t K, void* stream, bool tiles = true);
@@ -61,12 +52,6 @@ void attn_qk_prepare(const float* q_full, const float* k, const float* v, const 
                      int64_t in_ld = 0);
 /// out[t][h][d] = attn[t][h][d] * sigmoid(q_full[t][h][hd + d])  (hd = 256).
 void attn_gate(const float* attn, const float* q_full, float* out, int64_t T, int n_head, void* stream);
-/// attn_gate's rows rounded to BF16 (out [T][n_head * 256]) and each token's largest |value| as stored (rowmax[T], for
-/// prefill::fp4_dense::quantize_amax).
-void attn_gate_bf16(const uint16_t* attn, const uint16_t* q_full, int64_t T, int n_head, uint16_t* out, float* rowmax,
-                    void* stream);
-void attn_gate_bf16(const float* attn, const uint16_t* q_full, int64_t T, int n_head, uint16_t* out, float* rowmax,
-                    void* stream);
 
 /// A block drafter's two-tap grouped dynamic convolution along a block's rows (DFlash 2):
 /// out[t][c] = sum over o in {0, 1} of (base[o][c] + dyn[t][o * groups + c / group]) * x[t - o][c], x[-1] = 0.
