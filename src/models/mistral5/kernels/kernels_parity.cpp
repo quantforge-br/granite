@@ -2379,7 +2379,7 @@ void test_experts() {
     for (const ExpertShape shape : {ExpertShape{18, 18, 2048}, {21, 21, 2048}, {16, 22, 2048}, {18, 18, 4096}, {21, 21, 4096},
                                     {16, 22, 4096}})
         for (const std::vector<int>& sizes : {std::vector<int>{1, 2, 9, 33, 40}, {1, 80, 9, 171, 65},
-                                              {1, 80, 9, 171, 220}}) {   // a window's entries, a short prompt's, a chunk's
+                                              {1, 80, 9, 171, 221}}) {   // a window's entries, a short prompt's, a chunk's
             const int NF = shape.n_ff;
             std::vector<std::vector<uint8_t>> blob;
             std::vector<unsigned long long> ptr;
@@ -2394,7 +2394,7 @@ void test_experts() {
                 start.push_back((int32_t) tok.size());
             }
             const int entries = (int) tok.size();
-            for (int e = 0; e < entries; ++e) dst.push_back((e * 37) % entries);
+            for (int e = 0; e < entries; ++e) dst.push_back((e * 37) % entries);   // a row each: no plan has a multiple of 37
             const auto lat = rnd((size_t) T * NE, -2, 2, 92);
             float* d_lat = dev(lat);
             const I8Rows d_x = i8_room(T, NE), d_hid = i8_room(entries, NF);
