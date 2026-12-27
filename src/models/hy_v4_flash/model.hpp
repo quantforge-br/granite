@@ -54,6 +54,8 @@ public:
         cudaStream_t stream = nullptr;
         cudaStream_t link = nullptr;           ///< a prompt's parts on their way to the other card
         std::vector<void*> memory;
+        uint8_t* block = nullptr;              ///< what is left of the allocation that small ones share
+        size_t left = 0;
         std::vector<cudaEvent_t> events;
         uint64_t weights = 0;                  ///< bytes
         const uint16_t* embd = nullptr;        ///< the embeddings of the card's half of the vocabulary, BF16
@@ -63,7 +65,8 @@ public:
         std::vector<LayerWeights> layers;
         DraftWeights draft;                    ///< with `spec` above 1: the drafter's
         std::vector<DraftLayer> draft_layers;
-        void* alloc(size_t bytes);
+        void* alloc(size_t bytes);             ///< the small ones share allocations, which the driver rounds up to pages of 2 MiB
+        void* whole(size_t bytes);             ///< an allocation of its own
         template <class T>
         T* take(size_t n) { return static_cast<T*>(alloc(n * sizeof(T))); }
         cudaEvent_t event();

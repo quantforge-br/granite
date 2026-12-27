@@ -5,12 +5,28 @@
 #include "granite/log.hpp"
 
 #include <algorithm>
+#include <utility>
 
 namespace granite::models::hy_v4_flash {
 
+namespace {
+constexpr size_t kAlign = 512, kBlock = (size_t) 32 << 20;   // of what shares an allocation
+size_t aligned(size_t bytes) { return (bytes + kAlign - 1) / kAlign * kAlign; }
+}  // namespace
+
 void* HyModel::Card::alloc(size_t bytes) {
+    bytes = aligned(std::max<size_t>(bytes, 1));
+    if (bytes > kBlock / 4) return whole(bytes);
+    if (bytes > left) block = static_cast<uint8_t*>(whole(kBlock)), left = kBlock;
+    left -= bytes;
+    return std::exchange(block, block + bytes);
+}
+void* HyModel::Card::whole(size_t bytes) {
     void* p = nullptr;
-    check(cudaMalloc(&p, std::max<size_t>(bytes, 16)));
+    const cudaError_t e = cudaMalloc(&p, bytes);
+    if (e == cudaErrorMemoryAllocation)
+        throw std::runtime_error("the weights and the context do not fit on card " + std::to_string(id) + ": lower --max-context, or free the drafter's memory with --spec 0");
+    check(e);
     memory.push_back(p);
     return p;
 }
@@ -33,11 +49,14 @@ HyModel::~HyModel() {
     }
 }
 
+// Places the weights of a card one after the other in one allocation: one for each tensor would round a thousand of them up to the
+// driver's pages of 2 MiB. Without `room`, only counts what they take (Card::weights).
 struct HyModel::Reader {
     Card& c;
     const Tensors& from;
     core::LoadPlan& reads;
     int file;
+    uint8_t* room;
 
     const TensorRef& find(const std::string& name) const {
         const TensorRef* t = from.get(name);
@@ -50,14 +69,16 @@ struct HyModel::Reader {
         if (t.type != type || t.bytes != bytes || bytes % parts)
             throw std::runtime_error(name + " has type " + std::to_string(t.type) + " and " + std::to_string(t.bytes) + " bytes, not " +
                                      std::to_string(type) + " and " + std::to_string(bytes));
+        const size_t at = c.weights;
+        c.weights = at + aligned(bytes / parts);
+        if (!room) return nullptr;
         core::LoadItem it;
         it.file = file;
         it.off = t.offset + bytes / parts * part;
         it.bytes = bytes / parts;
-        it.dev = c.alloc(it.bytes);
+        it.dev = room + at;
         it.device = c.id;
         reads.add(it);
-        c.weights += it.bytes;
         return it.dev;
     }
     const float* floats(const std::string& name, uint64_t n) const { return static_cast<const float*>(take(name, kTypeF32, n * 4)); }
@@ -221,9 +242,16 @@ model::Result HyModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
         check(cudaSetDevice(c.id));
         check(cudaStreamCreateWithFlags(&c.stream, cudaStreamNonBlocking));
         check(cudaStreamCreateWithFlags(&c.link, cudaStreamNonBlocking));
-        const Reader r{c, pack_.tensors, reads, file};
-        load(r);
-        if (spec) load_drafter(r);
+        for (uint8_t* room = nullptr;;) {
+            c.weights = 0;
+            c.layers.clear();
+            c.draft_layers.clear();
+            const Reader r{c, pack_.tensors, reads, file, room};
+            load(r);
+            if (spec) load_drafter(r);
+            if (room) break;
+            room = static_cast<uint8_t*>(c.whole(c.weights));
+        }
     }
     sessions.push_back(make_session(*this));
     size_t free = 0, total = 0;
