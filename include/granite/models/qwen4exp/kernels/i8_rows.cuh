@@ -19,8 +19,8 @@ namespace granite::models::qwen4exp::kernels::i8 {
 __device__ __forceinline__ float round_f16(float v) { return __half2float(__float2half_rn(v)); }
 
 /// The row's scale and the factor its values are multiplied by before rounding.
-__device__ __forceinline__ float row_scale(float amax) { return amax / 127.0f; }
-__device__ __forceinline__ float row_inv(float amax) { return amax > 0.0f ? 127.0f / amax : 0.0f; }
+__device__ __forceinline__ float row_scale(float amax) { return __fdiv_rn(amax, 127.0f); }
+__device__ __forceinline__ float row_inv(float amax) { return amax > 0.0f ? __fdiv_rn(127.0f, amax) : 0.0f; }
 __device__ __forceinline__ signed char code(float v, float inv) {
     return (signed char) max(-127, min(127, __float2int_rn(v * inv)));
 }

@@ -8,7 +8,6 @@
 // row, eight tokens a launch; each group's dot is exact and the groups add in the row's order, so a token's logits
 // are the same bits at any width.
 #include "granite/models/qwen4exp/kernels/dense_w8a8.hpp"
-#include "granite/kernels/logprobs.hpp"
 #include "granite/kernels/pdl.hpp"
 
 #include <cuda_fp16.h>
@@ -87,43 +86,50 @@ __device__ __forceinline__ int64_t head_row(const HeadArgs& p, int row) {
 }
 
 // The few-token form: one warp a head row, the row read once for every token, the exact int32 dot product and the
-// epilogue's arithmetic
-constexpr int GV_WARPS = 8;
+// epilogue's arithmetic. A block takes 32 rows, four a warp, and stores a token's 32 logits with one instruction: a whole
+// 128-byte line where `y` and ld allow it, which is what makes the stores cheap when `y` is on the other card.
+constexpr int GV_WARPS = 8, GV_ROWS = 32;
 template <int T>
 __global__ void __launch_bounds__(GV_WARPS * 32) head_gemv_kernel(const __grid_constant__ HeadArgs p) {
+    __shared__ float out[T][GV_ROWS];
     pdl_wait();
-    const int lane = threadIdx.x & 31;
-    const int row = (int) blockIdx.x * GV_WARPS + (int) (threadIdx.x >> 5);
-    if (row >= p.n_rows) return;
-    const int64_t wrow = head_row(p, row);
-    const int8_t* wr = p.w + wrow * p.K;
-    int sum[T];
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, row0 = (int) blockIdx.x * GV_ROWS;
+    for (int i = warp * (GV_ROWS / GV_WARPS); i < (warp + 1) * (GV_ROWS / GV_WARPS); ++i) {
+        const int row = row0 + i;
+        if (row >= p.n_rows) break;
+        const int64_t wrow = head_row(p, row);
+        const int8_t* wr = p.w + wrow * p.K;
+        int sum[T];
 #pragma unroll
-    for (int t = 0; t < T; ++t) sum[t] = 0;
-    for (int off = lane * 16; off < p.K; off += 512) {
-        const int4 wv = __ldg(reinterpret_cast<const int4*>(wr + off));
+        for (int t = 0; t < T; ++t) sum[t] = 0;
+        for (int off = lane * 16; off < p.K; off += 512) {
+            const int4 wv = __ldg(reinterpret_cast<const int4*>(wr + off));
+#pragma unroll
+            for (int t = 0; t < T; ++t)
+                if (t < p.ntok) {
+                    const int4 av = __ldg(reinterpret_cast<const int4*>(p.act + (int64_t) t * p.K + off));
+                    sum[t] = __dp4a(wv.x, av.x, sum[t]);
+                    sum[t] = __dp4a(wv.y, av.y, sum[t]);
+                    sum[t] = __dp4a(wv.z, av.z, sum[t]);
+                    sum[t] = __dp4a(wv.w, av.w, sum[t]);
+                }
+        }
 #pragma unroll
         for (int t = 0; t < T; ++t)
-            if (t < p.ntok) {
-                const int4 av = __ldg(reinterpret_cast<const int4*>(p.act + (int64_t) t * p.K + off));
-                sum[t] = __dp4a(wv.x, av.x, sum[t]);
-                sum[t] = __dp4a(wv.y, av.y, sum[t]);
-                sum[t] = __dp4a(wv.z, av.z, sum[t]);
-                sum[t] = __dp4a(wv.w, av.w, sum[t]);
-            }
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) sum[t] += __shfl_xor_sync(0xffffffffu, sum[t], o);
+        if (lane < T && lane < p.ntok) {
+            int s = sum[0];
+#pragma unroll
+            for (int t = 1; t < T; ++t)
+                if (lane == t) s = sum[t];
+            out[lane][i] = i8_value(s, p.a_scale[lane], p.w_scale[wrow]);
+        }
     }
-#pragma unroll
-    for (int t = 0; t < T; ++t)
-#pragma unroll
-        for (int o = 16; o > 0; o >>= 1) sum[t] += __shfl_xor_sync(0xffffffffu, sum[t], o);
-    if (lane < T && lane < p.ntok) {
-        int s = sum[0];
-#pragma unroll
-        for (int t = 1; t < T; ++t)
-            if (lane == t) s = sum[t];
-        p.y[(int64_t) lane * p.ld + row] = i8_value(s, p.a_scale[lane], p.w_scale[wrow]);
-    }
+    __syncthreads();
+    if (warp < T && warp < p.ntok && row0 + lane < p.n_rows) p.y[(int64_t) warp * p.ld + row0 + lane] = out[warp][lane];
 }
+static_assert(kGemvMaxT <= GV_WARPS, "a warp stores a token's logits");
 
 // The wide form: a block a tile of 64 head rows x 64 tokens, K in stages of 64 bytes (16-byte cp.async into padded
 // rows, ldmatrix, s8 m16n8k32), four warps of 32 rows x 32 tokens
@@ -315,7 +321,7 @@ void run_head(const void* plane, int n_in, int n_out, const int32_t* ids, int fi
                      static_cast<const int8_t*>(act), plane_scales(act, ncols, n_in), ncols, n_in, y, ld};
     const auto s = (cudaStream_t) stream;
     if (ncols <= kGemvMaxT) {
-        const dim3 grid((unsigned) ((n_rows + GV_WARPS - 1) / GV_WARPS));
+        const dim3 grid((unsigned) ((n_rows + GV_ROWS - 1) / GV_ROWS));
         switch (ncols) {
         case 1: launch_pdl(head_gemv_kernel<1>, grid, dim3(GV_WARPS * 32), 0, s, p); break;
         case 2: launch_pdl(head_gemv_kernel<2>, grid, dim3(GV_WARPS * 32), 0, s, p); break;
@@ -413,16 +419,6 @@ __global__ void draft_row_map_kernel(const float* logits, int vocab, int nt, Dra
     map_group((int) (blockIdx.x * blockDim.x + threadIdx.x), logits, vocab, nt, r, ids);
 }
 
-__device__ __forceinline__ void map_token(float& token, const int32_t* ids, int boundary, int offset) {
-    const int k = __float_as_int(token);
-    if (k >= 0) token = __int_as_float(ids[k] + (k >= boundary ? offset : 0));
-}
-
-__global__ void draft_map_tokens_kernel(float* lp, int top, const int32_t* ids, int boundary, int offset) {
-    if (threadIdx.x < top)
-        map_token(lp[blockIdx.x * granite::kernels::kLogprobStride + 2 + 2 * threadIdx.x], ids, boundary, offset);
-}
-
 }  // namespace
 
 void draft_row_map(const float* logits, int vocab, int nt, DraftRange r, int32_t* ids, void* stream) {
@@ -432,13 +428,6 @@ void draft_row_map(const float* logits, int vocab, int nt, DraftRange r, int32_t
     const int work = std::max({r.prefix, r.suffix, r.rows - r.prefix - r.suffix});
     draft_row_map_kernel<<<(work + 255) / 256, 256, 0, (cudaStream_t) stream>>>(logits, vocab, nt, r, ids);
     check("draft_row_map");
-}
-
-void draft_map_tokens(float* lp, int n, int top, const int32_t* ids, int boundary, int offset, void* stream) {
-    if (!stream || !lp || !ids || n < 1 || top < 1 || top > granite::kernels::kLogprobMaxTop || boundary < 1 || offset < 0)
-        throw std::invalid_argument("draft_map_tokens: invalid row map or candidates");
-    draft_map_tokens_kernel<<<n, 32, 0, (cudaStream_t) stream>>>(lp, top, ids, boundary, offset);
-    check("draft_map_tokens");
 }
 
 std::size_t w4a8_plane_bytes(long long n_out, int n_in) { return (size_t) n_out * n_in / 2 + (size_t) n_out * (n_in / 32) * 2; }

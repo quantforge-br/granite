@@ -6,7 +6,6 @@
 // without a GPU.
 #include "granite/kernels/bf16_gemv.hpp"
 #include "granite/kernels/f16_bits.hpp"
-#include "granite/kernels/logprobs.hpp"
 #include "granite/kernels/native_mmvq.hpp"
 #include "granite/models/qwen4exp/kernels/dense_i8row.hpp"
 #include "granite/models/qwen4exp/kernels/dense_w8a8.hpp"
@@ -499,8 +498,9 @@ void test_shared_expert(cudaStream_t st) {
         float* gbig = dev(ones);
         shared_expert_multi(T, dx, n1, nullptr, sg, su, gbig, out, E, FF, st);
         float* out_rows = zeros<float>((size_t) T * E);
-        bk::native_quantize_q8_1(dx, n1.q8_1, E, T, st);
-        shared_expert_multi_rows(T, n1, sg, su, out_rows, E, FF, st);
+        void* rows = zeros<uint8_t>(bk::native_q8_1_bytes(E, T));
+        bk::native_quantize_q8_1(dx, rows, E, T, st);
+        shared_expert_multi_rows(T, rows, n1, sg, su, out_rows, E, FF, st);
         cudaStreamSynchronize(st);
         const std::vector<float> a = host(out, (size_t) T * E), b = host(out_rows, (size_t) T * E);
         same_bits("  shared_expert_multi_rows vs ungated", a.data(), b.data(), 4 * a.size());
@@ -531,7 +531,7 @@ void test_shared_expert(cudaStream_t st) {
             cudaFree(dp); cudaFree(dw); cudaFree(gated); cudaFree(ref); cudaFree(got); cudaFree(half);
         }
         cudaEventDestroy(ready);
-        cudaFree(drw); cudaFree(logits); cudaFree(g2); cudaFree(gbig); cudaFree(out_rows); cudaFree(n1.q8_1);
+        cudaFree(drw); cudaFree(logits); cudaFree(g2); cudaFree(gbig); cudaFree(out_rows); cudaFree(rows); cudaFree(n1.q8_1);
     }
     std::printf("  shared expert: 1 row %.2f us, 3 rows %.2f us, 8 rows %.2f us\n",
                 time_us([&] { shared_expert_multi(1, dx, nw, dgin, sg, su, g, out, E, FF, st); }),
@@ -616,21 +616,6 @@ void test_draft_rows(cudaStream_t st) {
         }
         cudaStreamSynchronize(st);
         same_bits("draft rows vs CPU, including ties and tails", host(ids, ref.size()).data(), ref.data(), ref.size() * 4);
-        const int boundary = DraftRange{0, split, 32768, 0}.size();
-        std::vector<float> lp(7 * bk::kLogprobStride, -1.f), expected = lp;
-        for (int t = 0; t < 7; ++t)
-            for (int j = 0; j < 16; ++j) {
-                const int i = t * bk::kLogprobStride + 2 + 2 * j;
-                const int k = j == 0 ? -1 : j <= 2 ? boundary + j - 2 : (int) (rng() % ref.size());
-                const int token = k < 0 ? k : ref[k] + (k < boundary ? 0 : split);
-                std::memcpy(&lp[i], &k, 4);
-                std::memcpy(&expected[i], &token, 4);
-            }
-        float* dl = dev(lp);
-        draft_map_tokens(dl, 7, 16, ids, boundary, split, st);
-        cudaStreamSynchronize(st);
-        same_bits("draft ids in both shards vs CPU", host(dl, lp.size()).data(), expected.data(), lp.size() * 4);
-        cudaFree(dl);
     }
     cudaFree(logits); cudaFree(ids);
 }

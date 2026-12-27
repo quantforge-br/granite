@@ -995,15 +995,15 @@ struct HostPools {
 };
 // one row: attn [NH][HD] and attn * sigmoid(gate) in double, over the selected cells the cache holds
 void ref_attn(const HostPools& P, const float* q, const float* qfull, const int32_t* ids, int width,
-              std::vector<double>& out, std::vector<double>& gated) {
-    out.assign((size_t) NH * HD, 0.0);
-    gated.assign((size_t) NH * HD, 0.0);
+              std::vector<double>& out, std::vector<double>& gated, int kv = NKV) {
+    out.assign((size_t) kv * G * HD, 0.0);
+    gated.assign((size_t) kv * G * HD, 0.0);
     std::vector<double> K, V, w;
-    for (int kvh = 0; kvh < NKV; ++kvh) {
+    for (int kvh = 0; kvh < kv; ++kvh) {
         std::vector<size_t> rows;
         for (int e = 0; e < width; ++e) {
             const int page = P.table[ids[e] / PS];
-            if (page >= 0) rows.push_back(((size_t) page * NKV + kvh) * PS + ids[e] % PS);
+            if (page >= 0) rows.push_back(((size_t) page * kv + kvh) * PS + ids[e] % PS);
         }
         const size_t n = rows.size();
         K.resize(n * HD);
@@ -1189,11 +1189,13 @@ void pick_ordered(int pos, const std::vector<int>& order, int32_t* step, int32_t
     std::copy(cells.begin(), cells.end(), out);
 }
 
-void test_prompt_attn() {
+/// The prompt's attention on `shapes` (the model's, or a card's half) against the CPU reference with the queries' rounding.
+void test_prompt_attn(const QsaShapes& shapes) {
     cudaStream_t st;
     ck(cudaStreamCreate(&st), "stream");
-    const int MAXC = 20544, PAGES = MAXC / PS, NQMAX = 1312;
-    const size_t ROWS = (size_t) PAGES * NKV * PS;
+    const int KV = (int) shapes.n_head_kv, H = (int) shapes.n_head;
+    const int MAXC = 20544, PAGES = MAXC / PS, NQMAX = 1360;
+    const size_t ROWS = (size_t) PAGES * KV * PS, W = (size_t) H * HD;
     HostPools P;
     P.kq.resize(ROWS * HD);
     P.vq.resize(ROWS * HD);
@@ -1211,9 +1213,9 @@ void test_prompt_attn() {
     QsaAttnPools pools;
     pools.k_q = dev(P.kq); pools.v_q = dev(P.vq); pools.k_scale = dev(P.ks); pools.v_scale = dev(P.vs);
     pools.page_table = dev(P.table);
-    float* scr = alloc<float>(qsa_prompt_attn_scratch_floats(NQMAX, CAP, S));
-    float *dq = alloc<float>((size_t) NQMAX * NH * HD), *dqf = alloc<float>((size_t) NQMAX * NH * 2 * HD);
-    float* dg = alloc<float>((size_t) NQMAX * NH * HD);
+    float* scr = alloc<float>(qsa_prompt_attn_scratch_floats(NQMAX, CAP, shapes));
+    float *dq = alloc<float>(NQMAX * W), *dqf = alloc<float>(NQMAX * W * 2), *dscale = alloc<float>(NQMAX);
+    int8_t* dcodes = alloc<int8_t>(NQMAX * W);
     int32_t *dsteps = alloc<int32_t>((size_t) NQMAX * kStepCount), *dids = alloc<int32_t>((size_t) NQMAX * CAP);
     std::vector<int> order(MAXC / R);
     std::iota(order.begin(), order.end(), 0);
@@ -1222,9 +1224,11 @@ void test_prompt_attn() {
         int p0, nq, every;
         bool ordered;
     };
-    // independent random selections (the widest unions), nearly shared ones, and a call wide enough for one part
-    for (const Case c : {Case{92, 70, 1, false}, Case{2992, 70, 1, false}, Case{19992, 70, 1, false},
-                         Case{19992, 70, 1, true}, Case{8000, NQMAX, 41, true}}) {
+    // independent random selections (the widest unions), nearly shared ones, one tile, a few rows over the last tile's
+    // edge, and a call wide enough for whole walks
+    for (const Case c : {Case{92, 70, 1, false}, Case{2992, 70, 1, false}, Case{19992, 70, 1, false}, Case{19992, 70, 1, true},
+                         Case{0, 3, 1, true}, Case{20000, 8, 1, false}, Case{5000, 333, 11, true}, Case{0, NQMAX, 41, true},
+                         Case{8000, NQMAX - 5, 41, true}}) {
         std::vector<int32_t> steps((size_t) c.nq * kStepCount), ids((size_t) c.nq * CAP);
         for (int t = 0; t < c.nq; ++t) {
             int32_t* sp = &steps[(size_t) t * kStepCount];
@@ -1232,40 +1236,44 @@ void test_prompt_attn() {
             if (c.ordered) pick_ordered(c.p0 + t, order, sp, ip);
             else pick_cells(c.p0 + t, sp, ip);
         }
-        const auto q = randn((size_t) c.nq * NH * HD, 1.5f), qf = randn((size_t) c.nq * NH * 2 * HD, 1.5f);
+        auto q = randn(c.nq * W, 1.5f);
+        const auto qf = randn(c.nq * W * 2, 1.5f);
+        std::fill_n(q.begin(), HD, 0.f);   // a head of zeros: every cell weighs the same
         up(dsteps, steps);
         up(dids, ids);
         up(dq, q);
         up(dqf, qf);
-        qsa_prompt_attn(dq, dqf, pools, dids, dsteps, CAP, S, scr, dg, c.nq, st);
+        qsa_prompt_attn(dq, dqf, pools, dids, dsteps, CAP, shapes, scr, dcodes, dscale, c.nq, st);
         sync("prompt attention");
-        const auto hg = host(dg, (size_t) c.nq * NH * HD);
-        std::vector<double> rg, o, og;
-        std::vector<float> got;
+        const auto codes = host(dcodes, c.nq * W);
+        const auto scale = host(dscale, c.nq);
+        // what the kernel multiplies: each head's groups of 64 values rounded to int8
+        for (size_t g = 0; g < q.size(); g += 64) {
+            float top = 0.f;
+            for (int d = 0; d < 64; ++d) top = std::max(top, std::fabs(q[g + d]));
+            for (int d = 0; d < 64 && top > 0.f; ++d) q[g + d] = std::nearbyint(q[g + d] * (127.f / top)) * (top / 127.f);
+        }
+        // past the rounding of the output rows, half a step of the row's scale
+        double worst = 0, max_ref = 0, max_abs = 0, scales = 0;
+        bool finite = true;
+        std::vector<double> o, og;
         for (int t = 0; t < c.nq; t += c.every) {
-            ref_attn(P, &q[(size_t) t * NH * HD], &qf[(size_t) t * NH * 2 * HD], &ids[(size_t) t * CAP],
-                     steps[(size_t) t * kStepCount + kStepWidth], o, og);
-            rg.insert(rg.end(), og.begin(), og.end());
-            got.insert(got.end(), hg.begin() + (std::ptrdiff_t) ((size_t) t * NH * HD),
-                       hg.begin() + (std::ptrdiff_t) ((size_t) (t + 1) * NH * HD));
+            ref_attn(P, &q[t * W], &qf[t * W * 2], &ids[(size_t) t * CAP], steps[(size_t) t * kStepCount + kStepWidth], o, og, KV);
+            double top = 0;
+            for (size_t d = 0; d < W; ++d) {
+                const double e = std::fabs(codes[t * W + d] * (double) scale[t] - og[d]);
+                finite = finite && std::isfinite(og[d]) && std::isfinite(scale[t]);
+                max_abs = std::max(max_abs, e);
+                worst = std::max(worst, e - 0.5 * scale[t]);
+                top = std::max(top, std::fabs(og[d]));
+            }
+            max_ref = std::max(max_ref, top);
+            scales = std::max(scales, std::fabs(scale[t] * 127.0 - top) / top);
         }
-        report("prompt attention, " + std::to_string(c.nq) + " rows from cell " + std::to_string(c.p0 + 1) +
-                   (c.ordered ? ", shared order" : ", independent"),
-               got, rg, 2e-3);
-        if (c.nq == NQMAX) {
-            cudaEvent_t e0, e1;
-            ck(cudaEventCreate(&e0), "event");
-            ck(cudaEventCreate(&e1), "event");
-            ck(cudaEventRecord(e0, st), "record");
-            for (int i = 0; i < 10; ++i) qsa_prompt_attn(dq, dqf, pools, dids, dsteps, CAP, S, scr, dg, c.nq, st);
-            ck(cudaEventRecord(e1, st), "record");
-            sync("prompt attention timing");
-            float ms = 0.f;
-            ck(cudaEventElapsedTime(&ms, e0, e1), "elapsed");
-            std::printf("  %d rows: %.1f us a call\n", c.nq, 100.f * ms);
-            ck(cudaEventDestroy(e0), "event");
-            ck(cudaEventDestroy(e1), "event");
-        }
+        const std::string what = "prompt attention, " + std::to_string(KV) + " KV, " + std::to_string(c.nq) + " rows from cell " +
+                                 std::to_string(c.p0 + 1) + (c.ordered ? ", shared order" : ", independent");
+        line(what, max_abs, std::max(worst, 0.0) / max_ref, 2e-3, finite);
+        verdict("  the rows' scales", scales < 2e-3, "relative error " + std::to_string(scales));
     }
     ck(cudaStreamDestroy(st), "stream");
     release();
@@ -1550,7 +1558,8 @@ int main() {
     test_select();
     test_select_bf16();
     test_attention();
-    test_prompt_attn();
+    test_prompt_attn(S);
+    test_prompt_attn(qsa_shapes(2));
     test_card_share();
     std::printf("qwen4exp_qsa_parity: %d failures\n", failures);
     return failures ? 1 : 0;

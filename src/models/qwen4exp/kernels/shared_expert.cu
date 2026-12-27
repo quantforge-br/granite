@@ -49,10 +49,11 @@ void swiglu_down(const NativeSharedWeights& nw, const float* gate, const float* 
     i8row_mmvq(nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
 }
 
-// gate and up of the q8_1 rows in nw.q8_1
-void gate_up(const NativeSharedWeights& nw, float* gate, float* up, int64_t n_embd, int64_t n_ff, int n_tok, void* stream) {
+// gate and up of the q8_1 rows xq
+void gate_up(const NativeSharedWeights& nw, const void* xq, float* gate, float* up, int64_t n_embd, int64_t n_ff,
+             int n_tok, void* stream) {
     const I8RowMat m[2] = {{nw.gate_data, gate, (int) n_ff}, {nw.up_data, up, (int) n_ff}};
-    i8row_mmvq_multi(m, 2, nw.q8_1, (int) n_embd, n_tok, stream);
+    i8row_mmvq_multi(m, 2, xq, (int) n_embd, n_tok, stream);
 }
 
 NativeSharedWeights rows_from(const NativeSharedWeights& nw, int t0, int64_t n_embd) {
@@ -78,7 +79,7 @@ void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
         throw std::invalid_argument("shared_expert_multi: needs tokens, weights, scratch and a stream");
     const cudaStream_t cs = (cudaStream_t) stream;
     gk::native_quantize_q8_1(x, nw.q8_1, (int) n_embd, n_tok, stream);
-    gate_up(nw, gate, up, n_embd, n_ff, n_tok, stream);
+    gate_up(nw, nw.q8_1, gate, up, n_embd, n_ff, n_tok, stream);
     swiglu_down(nw, gate, up, out, n_ff, n_embd, n_tok, stream);
     if (gate_inp_bf16 == nullptr && g_ready != nullptr) cudaStreamWaitEvent(cs, (cudaEvent_t) g_ready, 0);
     const dim3 grid((unsigned) ((n_embd + THREADS - 1) / THREADS), (unsigned) n_tok);
@@ -96,18 +97,20 @@ void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
     if (e != cudaSuccess) throw std::runtime_error(std::string("shared_expert_multi: ") + cudaGetErrorString(e));
 }
 
-void shared_expert_multi_rows(int n_tok, const NativeSharedWeights& nw, float* gate, float* up, float* out,
+void shared_expert_multi_rows(int n_tok, const void* xq, const NativeSharedWeights& nw, float* gate, float* up, float* out,
                               int64_t n_embd, int64_t n_ff, void* stream) {
-    if (n_tok > kSharedMultiRows) {   // by calls of kSharedMultiRows rows, each chunk's rows of nw.q8_1 its own
+    if (n_tok > kSharedMultiRows) {   // by calls of kSharedMultiRows rows, each chunk's rows its own
         for (int t0 = 0; t0 < n_tok; t0 += kSharedMultiRows)
-            shared_expert_multi_rows(std::min(kSharedMultiRows, n_tok - t0), rows_from(nw, t0, n_embd),
-                                     gate + (size_t) t0 * n_ff, up + (size_t) t0 * n_ff, out + (size_t) t0 * n_embd, n_embd,
-                                     n_ff, stream);
+            shared_expert_multi_rows(std::min(kSharedMultiRows, n_tok - t0),
+                                     static_cast<const uint8_t*>(xq) + gk::native_q8_1_bytes((int) n_embd, 1) * (size_t) t0,
+                                     rows_from(nw, t0, n_embd), gate + (size_t) t0 * n_ff, up + (size_t) t0 * n_ff,
+                                     out + (size_t) t0 * n_embd, n_embd, n_ff, stream);
         return;
     }
-    if (n_tok < 1 || n_ff > n_embd || !nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data || !stream)
-        throw std::invalid_argument("shared_expert_multi_rows: needs tokens, weights, rows and a stream");
-    gate_up(nw, gate, up, n_embd, n_ff, n_tok, stream);
+    if (n_tok < 1 || n_ff > n_embd || !xq || !nw.q8_1 || xq == nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data ||
+        !stream)
+        throw std::invalid_argument("shared_expert_multi_rows: needs tokens, weights, rows, scratch of its own and a stream");
+    gate_up(nw, xq, gate, up, n_embd, n_ff, n_tok, stream);
     swiglu_down(nw, gate, up, out, n_ff, n_embd, n_tok, stream);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("shared_expert_multi_rows: ") + cudaGetErrorString(e));

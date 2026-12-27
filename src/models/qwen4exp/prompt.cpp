@@ -9,7 +9,7 @@
 #include "granite/kernels/elementwise.hpp"
 #include "granite/models/qwen4exp/kernels/gdn_prompt.hpp"
 #include "granite/kernels/rope_scaling.hpp"
-#include "granite/models/qwen4exp/kernels/bf16_gemm.hpp"
+#include "granite/models/qwen4exp/kernels/f16_gemm.hpp"
 #include "granite/models/qwen4exp/kernels/gr.hpp"
 #include "granite/models/qwen4exp/kernels/gsq_prompt.hpp"
 #include "granite/models/qwen4exp/kernels/hc_prompt.hpp"
@@ -48,6 +48,7 @@ constexpr uint64_t kScoreBytes = 64ull << 20;   // the block scores of one batch
 /// On two cards a chunk of at least this many rows runs as two slices, so one slice's parts cross while the other's
 /// are computed.
 constexpr int kSplitRows = 1024;
+constexpr int kSplitPle = 512;   // rows of a slice from which each card runs the n-gram embedding on its own rows
 
 /// A slice of the chunk: rows [off, off + n).
 struct Rows {
@@ -80,8 +81,11 @@ struct Bufs {
     uint16_t *mixed = nullptr, *bo = nullptr;   // FP16: what the cards exchange
     void *hc = nullptr, *plane = nullptr;
     uint16_t* tap = nullptr;   // the drafter's rows of the chunk (the first card's, with a drafter), FP16 as mixed's
+    uint8_t* tap_work = nullptr;   // its commit's scratch
     // the n-gram embedding (the embedding rows before the first layer)
     float *emb = nullptr, *ple_rows = nullptr, *ple_val = nullptr, *ple_key = nullptr, *ple_qn = nullptr, *ple_gate = nullptr;
+    uint16_t* ple_x = nullptr;   // ple_rows as FP16 rows, and their scales
+    float* ple_xs = nullptr;
     // Gated DeltaNet
     uint16_t *qkv = nullptr, *z = nullptr;
     float *ab = nullptr, *gate = nullptr, *beta = nullptr;
@@ -89,15 +93,16 @@ struct Bufs {
     // sparse attention
     float *qfull = nullptr, *qcur = nullptr, *kcur = nullptr, *vcur = nullptr, *qidx = nullptr, *raw = nullptr;
     void* topk_scratch = nullptr;
-    float *attn32 = nullptr, *scores = nullptr, *attn_scr = nullptr;
+    float *scores = nullptr, *attn_scr = nullptr;
     int32_t* sel = nullptr;
     // feed-forward
     float *rlog = nullptr, *shg = nullptr, *w = nullptr, *gu = nullptr, *h = nullptr, *parts = nullptr;
     float *sgu = nullptr, *hsh = nullptr, *shared = nullptr;
     int32_t *ids = nullptr, *bounds = nullptr, *tok = nullptr, *dst = nullptr, *exp = nullptr, *ident = nullptr, *map = nullptr;
     void *sort = nullptr, *xq = nullptr, *xt = nullptr;
-    void* rows4 = nullptr;       // int4 experts: h as activation rows, and the parts in fp16
-    uint16_t* parts4 = nullptr;
+    int8_t* xq4 = nullptr;       // int4 experts: the activations' codes; h and the shared expert's rows in fp16; the parts
+    uint16_t *h4 = nullptr, *shared4 = nullptr;
+    qk::w4::Parts parts4;
 };
 
 /// The sizes the buffers follow from.
@@ -108,6 +113,7 @@ struct Shape {
     int64_t batch = 0;      // queries a score batch takes
     int64_t tap_rows = 0;   // the drafter's rows of a chunk (0: no drafter on this card)
     int64_t tap_ld = 0;
+    uint64_t tap_work = 0;  // the scratch of the drafter's commit
     bool int4 = false;      // the experts' format (Pack::int4)
 };
 
@@ -147,7 +153,12 @@ void lay(Bufs& b, uint8_t* base, const Shape& sh, uint64_t& total) {
         b.emb = w.take<float>(P * N);
     });
     phase([&](Carve& w) {
+        b.tap_work = w.take<uint8_t>(sh.tap_work);
+    });
+    phase([&](Carve& w) {
         b.ple_rows = w.take<float>(R * N);
+        b.ple_x = w.take<uint16_t>(R * N);
+        b.ple_xs = w.take<float>(R);
         b.ple_val = w.take<float>(R * N);
         b.ple_key = w.take<float>(R * HN);
         b.ple_qn = w.take<float>(R * HN);
@@ -168,7 +179,6 @@ void lay(Bufs& b, uint8_t* base, const Shape& sh, uint64_t& total) {
         b.vcur = w.take<float>(R * KVW);
         b.qidx = w.take<float>(R * IQ);
         b.raw = w.take<float>(R * (uint64_t) g.idx_dim);
-        b.attn32 = w.take<float>(R * HD);
         b.topk_scratch = w.take<uint8_t>(qk::qsa_topk_scratch_bytes(R));
         b.scores = w.take<float>(nb * (uint64_t) d.max_blocks);
         b.sel = w.take<int32_t>(R * (uint64_t) d.cap);
@@ -189,9 +199,10 @@ void lay(Bufs& b, uint8_t* base, const Shape& sh, uint64_t& total) {
         b.sort = w.take<uint8_t>(gp::sort_scratch((int) pairs, (int) E));
         if (sh.int4) {
             b.map = w.take<int32_t>(qk::w4::map_entries((int64_t) pairs, (int) E));
-            b.xt = w.take<uint8_t>(qk::w4::row_bytes((int64_t) R, (int64_t) N));
-            b.rows4 = w.take<uint8_t>(qk::w4::row_bytes((int64_t) pairs, (int64_t) F));
-            b.parts4 = w.take<uint16_t>(pairs * N);
+            b.xq4 = w.take<int8_t>(R * N);
+            b.h4 = w.take<uint16_t>(pairs * F);
+            b.parts4 = {w.take<int8_t>(pairs * N), w.take<uint16_t>(pairs * N / qk::w4::kPartRun)};
+            b.shared4 = w.take<uint16_t>(R * N);
         } else {
             b.map = w.take<int32_t>(gp::map_entries((int64_t) pairs, (int) E));
             b.xq = w.take<uint8_t>(gp::q8_bytes((int64_t) pairs, (int64_t) std::max(N, F)));
@@ -200,12 +211,38 @@ void lay(Bufs& b, uint8_t* base, const Shape& sh, uint64_t& total) {
             // its activation have both been consumed by the quantizer.
             b.parts = b.gu = w.take<float>(pairs * std::max(3 * F, N));
             b.h = b.gu ? b.gu + pairs * 2 * F : nullptr;
+            b.shared = w.take<float>(R * N);
         }
         b.sgu = w.take<float>(R * 2 * F);
         b.hsh = w.take<float>(R * F);
-        b.shared = w.take<float>(R * N);
     });
     total = at + work;
+}
+
+/// Bytes of a layer's experts' row scales, whole 16-byte words.
+uint64_t tops_bytes(const Geometry& g) { return (qk::w4::tops_count(qk::w4::layout(g.n_ff), g.n_expert) * 2 + 15) & ~uint64_t(15); }
+
+/// What the prompt's products read of a layer beside the pack's planes: its BF16 matrices as f16_gemm takes them, and the
+/// int4 experts' row scales.
+struct LayerExtra {
+    qk::F16Matrix mixer;    ///< the GDN's alpha and beta rows, or the indexer's query and key rows
+    qk::F16Matrix router;   ///< the router's rows, then the shared expert's gate
+    const uint16_t* tops = nullptr;
+};
+/// The drafter that reads card's rows, or null.
+const Dflash2Weights* drafter_of(const QwenModel& m, int card) { return card == 0 ? m.drafter() : nullptr; }
+
+/// Bytes those of every layer, the n-gram embedding's and the drafter's take on a card.
+uint64_t extra_bytes(const QwenModel& m, int card) {
+    const Geometry& g = m.card_geo();
+    const bool int4 = m.pack().int4;
+    const int64_t N = g.n_embd;
+    uint64_t bytes = qk::f16_matrix_bytes((int64_t) g.hc * N + N, N);
+    for (int l = 0; l < g.n_layers; ++l)
+        bytes += qk::f16_matrix_bytes(g.is_qsa(l) ? (int64_t) (g.idx_heads + 1) * g.idx_dim : (int64_t) g.ssm_v_heads * 2, N) +
+                 qk::f16_matrix_bytes((int64_t) g.n_expert + 1, N) + (int4 ? tops_bytes(g) : 0);
+    if (const Dflash2Weights* w = drafter_of(m, card)) bytes += dflash2_context_bytes(*w);
+    return bytes;
 }
 
 /// Whether the prompt path takes m's layers; why not in `err`.
@@ -230,10 +267,10 @@ Shape shape_of(const QwenModel& m, int card, int64_t context) {
     sh.chunk = prompt_capacity(m.cards());
     sh.slice = m.cards() == 2 ? sh.chunk / 2 : sh.chunk;
     sh.batch = std::clamp<int64_t>((int64_t) (kScoreBytes / ((uint64_t) sh.d.max_blocks * 4)), 1, sh.slice);
-    if (card == 0 && m.drafter()) {
-        const Dflash2Weights& w = *m.drafter();
-        sh.tap_rows = std::min<int64_t>(sh.chunk, w.meta.window);
-        sh.tap_ld = (int64_t) w.meta.targets.size() * w.n_embd;
+    if (const Dflash2Weights* w = drafter_of(m, card)) {
+        sh.tap_rows = std::min<int64_t>(sh.chunk, w->meta.window);
+        sh.tap_ld = (int64_t) w->meta.targets.size() * w->n_embd;
+        sh.tap_work = dflash2_context_work(*w, sh.tap_rows);
     }
     return sh;
 }
@@ -250,6 +287,7 @@ public:
                 if (e) cudaEventDestroy(e);
             if (k.copy) cudaStreamDestroy(k.copy);
             if (k.arena) cudaFree(k.arena);
+            if (k.weights) cudaFree(k.weights);
         }
         if (host_) cudaFreeHost(host_);
     }
@@ -288,6 +326,11 @@ public:
                 return false;
             }
             lay(k.b, (uint8_t*) (((uintptr_t) k.arena + 255) & ~(uintptr_t) 255), k.shape, bytes);
+            if (cudaMalloc(&k.weights, extra_bytes(m_, c)) != cudaSuccess) {
+                cudaGetLastError();
+                err = "out of device memory for the prompt path's matrices (" + std::to_string(extra_bytes(m_, c) >> 20) + " MiB)" + at;
+                return false;
+            }
             if (cudaStreamCreateWithFlags(&k.copy, cudaStreamNonBlocking) != cudaSuccess ||
                 cudaEventCreateWithFlags(&k.ready, cudaEventDisableTiming) != cudaSuccess ||
                 cudaEventCreateWithFlags(&k.sent[0], cudaEventDisableTiming) != cudaSuccess ||
@@ -313,6 +356,50 @@ public:
         return true;
     }
 
+    bool weights(std::string& err) override {
+        const Geometry& g = g_;
+        const int64_t N = g.n_embd;
+        for (int c = 0; c < n_; ++c) {
+            Card& k = card_[c];
+            core::OnDevice on(k.device);
+            uint8_t* at = static_cast<uint8_t*>(k.weights);
+            const auto matrix = [&](const uint16_t* w0, int64_t n0, const uint16_t* w1, int64_t n1) {
+                const qk::F16Matrix m = qk::f16_matrix(w0, n0, w1, n1, N, at, nullptr);
+                at += qk::f16_matrix_bytes(n0 + n1, N);
+                return m;
+            };
+            k.extra.clear();
+            for (int l = 0; l < g.n_layers; ++l) {
+                const LayerWeights& w = m_.layer(l, c);
+                LayerExtra f;
+                f.mixer = g.is_qsa(l) ? matrix(w.idx_q, (int64_t) g.idx_heads * g.idx_dim, w.idx_k, g.idx_dim)
+                                      : matrix(w.alpha, g.ssm_v_heads, w.beta, g.ssm_v_heads);
+                f.router = matrix(w.router, g.n_expert, w.sh_gate_inp, 1);
+                if (m_.pack().int4) {
+                    auto* tops = reinterpret_cast<uint16_t*>(at);
+                    qk::w4::row_tops(w.layout, w.experts, g.n_expert, tops, nullptr);
+                    f.tops = tops;
+                    at += tops_bytes(g);
+                }
+                k.extra.push_back(f);
+            }
+            k.ple = matrix(m_.ple(c).key_bf16, g.hc * N, m_.ple(c).value_bf16, N);
+            if (const Dflash2Weights* w = drafter_of(m_, c)) {
+                try {
+                    k.drafter = dflash2_context(*w, at, nullptr);
+                } catch (const std::exception& e) {
+                    err = e.what();
+                    return false;
+                }
+            }
+            if (cudaDeviceSynchronize() != cudaSuccess) {
+                err = "the prompt path's matrices failed on CUDA" + std::to_string(k.device);
+                return false;
+            }
+        }
+        return true;
+    }
+
     void read(const PromptTarget& t, const int32_t* tokens, int rows, int64_t pos, const int32_t prev[2]) override {
         std::lock_guard<std::mutex> lock(mu_);
         if (rows < 1 || (rows > kPromptChunk && rows != prompt_capacity(n_)) || !tokens)
@@ -331,9 +418,9 @@ public:
         const Rows slice[2] = {{0, r0}, {r0, T_ - r0}};
         // With two cards each card reads the hyper-connections of its own rows of a slice, from the n-gram embedding's
         // layer on: the rows' inputs cross to the other card before the mixer or the feed-forward, and each card adds
-        // only its own rows' parts. The reads before that layer, and the embedding, take every row on both cards (the
-        // embedding's convolution reaches rows back across the cards' rows). A half whose reads are split reads every
-        // slice before any slice's mixer, so a slice's inputs cross while the other slice is read or mixed.
+        // only its own rows' parts. The reads before that layer take every row on both cards (the embedding's convolution
+        // reaches rows back across the cards' rows). A half whose reads are split reads every slice before any slice's
+        // mixer, so a slice's inputs cross while the other slice is read or mixed.
         const int pl = g.ple_layer;
         bool pending = false;
         for (int l = 0; l < g.n_layers; ++l) {
@@ -346,7 +433,7 @@ public:
                     if (fold) receive(s);
                     bool apply = fold;
                     if (h == 0 && l == pl) {
-                        for (int c = 0; c < n_; ++c) ple(c, r, apply);
+                        ple(r, apply);
                         apply = false;
                     }
                     for (int c = 0; c < n_; ++c) read_hc(c, l, h, whole ? r : own(c, r), apply);
@@ -389,6 +476,10 @@ private:
     struct Card {
         int device = 0;
         void* arena = nullptr;
+        void* weights = nullptr;           // what `extra` and `ple` point into
+        std::vector<LayerExtra> extra;     // [layers]
+        qk::F16Matrix ple;                 // the n-gram embedding's key rows, then its value rows
+        Dflash2Context drafter;            // the drafter's context projections
         Shape shape;
         Bufs b;
         cudaStream_t copy = nullptr;       // the card's parts to the other card
@@ -462,7 +553,24 @@ private:
         }
     }
 
-    /// The n-gram embedding of layer ple_layer for rows r, after the pending write of the layer before.
+    /// The n-gram embedding of layer ple_layer for slice r. A card embeds its own rows and those that its convolution and
+    /// the history it leaves reach: the second card starts NG_HIST rows early (what it adds to those is never read), the
+    /// first ends with the slice's last NG_HIST rows.
+    void ple(const Rows& r, bool pending) {
+        for (int c = 0; c < n_; ++c) {
+            if (n_ < 2 || r.n < kSplitPle) {
+                ple(c, r, pending);
+                continue;
+            }
+            const Rows o = own(c, r);
+            const int lead = c == 0 ? 0 : NG_HIST;
+            ple(c, {o.off - lead, o.n + lead}, pending);
+            if (c == 0) ple(c, {r.off + r.n - NG_HIST, NG_HIST}, pending);
+        }
+    }
+
+    /// The same on card c for rows r, after the pending write of the layer before. Rows whose predecessors the call does
+    /// not hold take them from the history, which the call leaves at its last row.
     void ple(int c, const Rows& r, bool pending) {
         const Bufs& b = card_[c].b;
         const PleWeights& w = m_.ple(c);
@@ -476,8 +584,8 @@ private:
         const size_t at = (size_t) r.off * N;
         if (pending) gr_write(R, b.bo + at, n_ > 1 ? b.mixed + at : nullptr, b.inj2 + (size_t) r.off * g_.hc, T, R, s);
         ple_dev_gather(m_.ple_dev(), b.stage + S.tok + r.off, prev, T, b.ple_rows, s);
-        qk::bf16_gemm(b.ple_rows, N, w.value_bf16, N, N, b.ple_val, N, T, s);
-        qk::bf16_gemm(b.ple_rows, N, w.key_bf16, HN, N, b.ple_key, HN, T, s);
+        qk::f16_rows(b.ple_rows, N, T, b.ple_x, b.ple_xs, s);
+        qk::f16_gemm(b.ple_x, b.ple_xs, card_[c].ple, N, {b.ple_key, HN, HN}, {b.ple_val, N, N}, T, s);
         native_ple_postops_batch(b.ple_key, R, b.ple_val, st(c).ple_hist, w, b.ple_qn, b.ple_gate, T, s);
     }
 
@@ -535,28 +643,21 @@ private:
             throw std::runtime_error("the drafter's tap failed");
     }
 
-    /// The tapped rows into the drafter's context, a window's rows at a time.
+    /// The tapped rows into the drafter's context.
     void commit_drafter() {
         Dflash2Hook* df = t_->drafter;
-        if (!df) return;
-        const Card& k = card_[0];
-        const Stage S = stage_of(g_);
         const int first = draft_first(), rows = T_ - first;
-        const cudaStream_t s = strm(0);
+        if (!df || rows < 1) return;
+        const Card& k = card_[0];
         core::OnDevice on(k.device);
-        for (int i = 0; i < rows; i += kDfTapRows) {
-            const int n = std::min(kDfTapRows, rows - i);
-            bk::f16_to_f32_bulk(k.b.tap + (size_t) i * k.shape.tap_ld, df->tap(), (int64_t) n * k.shape.tap_ld, s);
-            df->commit(k.b.stage + S.pos3 + 3 * (first + i), n, s);
-            df->join(s);
-            df->note(pos_ + first + i, n);
-        }
+        df->commit_prompt(k.drafter, k.b.tap, k.b.stage + stage_of(g_).pos3 + 3 * first, rows, k.b.tap_work, strm(0));
+        df->note(pos_ + first, rows);
     }
 
     /// Each card's own rows of slice r (mixed) to the other card, on the card's copy stream once they are read. A card
     /// next writes these rows after it has added the other card's parts of the next half, which the other card sends
-    /// after its mixer or feed-forward has read them. `after_ple`: the other card's n-gram embedding read all its rows of
-    /// the slice, these too, so they land once it has.
+    /// after its mixer or feed-forward has read them. `after_ple`: the other card's n-gram embedding read some of these
+    /// rows too, so they land once it has.
     void share(int s, const Rows& r, bool after_ple) {
         if (n_ < 2) return;
         for (int c = 0; c < n_; ++c) {
@@ -632,7 +733,7 @@ private:
         i8::quantize(mixed, i8::In::F16, T, N, N, b.plane, s);
         const i8::Segment proj[2] = {{w.qkv.codes, C, b.qkv, C, w.qkv.scales}, {w.z.codes, V, b.z, V, w.z.scales}};
         i8::gemm_segmented(proj, 2, N, b.plane, T, i8::Epilogue::StoreBF16, s);
-        qk::bf16_gemm_pair(mixed, N, w.alpha, HV, b.ab, 2 * HV, w.beta, HV, b.ab + HV, 2 * HV, N, T, s);
+        qk::f16_gemm(mixed, nullptr, card_[c].extra[(size_t) l].mixer, N, {b.ab, 2 * HV, 2 * HV}, {}, T, s);
         qk::gdn_gates(b.ab, w.dt_bias, w.ssm_a, b.gate, b.beta, T, HV, s);
         qk::GdnPromptArgs a;
         a.state = st(c).gdn + (size_t) of_[(size_t) l] * d_.gdn_floats;
@@ -672,7 +773,7 @@ private:
                                      {w.k.codes, KVW, b.kcur, KVW, w.k.scales},
                                      {w.v.codes, KVW, b.vcur, KVW, w.v.scales}};
         i8::gemm_segmented(proj, 3, N, b.plane, T, i8::Epilogue::Store, s);
-        qk::bf16_gemm_pair(mixed, N, w.idx_q, IQ, b.qidx, IQ, w.idx_k, ID, b.raw, ID, N, T, s);
+        qk::f16_gemm(mixed, nullptr, card_[c].extra[(size_t) l].mixer, N, {b.qidx, IQ, IQ}, {b.raw, ID, ID}, T, s);
         // the slice's keys and values into their cells, its indexer keys appended: every query below reads them
         qk::QsaDecKvPost kp;
         const int32_t* grid = t_->image || t_->offset ? b.stage + S.grid + 3 * r.off : nullptr;
@@ -723,18 +824,19 @@ private:
                 qk::qsa_block_scores_bf16(packed, x.dead, b.qidx + t0 * IQ, st0, n, stride, shapes, b.scores, s, active);
             qk::qsa_block_topk(b.scores, st0, n, stride, d_.cap, shapes, b.sel + t0 * d_.cap, s, active, b.topk_scratch);
         }
-        // the slice's rows at once, eight neighbours over the union of their selections
+        // the slice's rows at once, eight neighbours over the union of their selections, into the output product's rows
         const int prefix = slice_last[qk::kStepNKv];
+        auto* codes = static_cast<int8_t*>(b.plane);
+        float* scales = i8::plane_scales(b.plane, T, HD);
         for (int off = 0; off < T;) {
             const int rows = paged ? qk::basin_batch(T - off, prefix) : T;
             const int32_t* selection = b.sel + off * d_.cap;
             const int32_t* batch = steps + off * qk::kStepCount;
             const auto view = paged ? qk::basin_gather(sc.kv.basin, qi, pools, selection, batch, (int) d_.cap, rows, s, prefix) : pools;
             qk::qsa_prompt_attn(b.qcur + off * HD, b.qfull + off * Q, view, selection, batch, d_.cap, shapes,
-                                b.attn_scr, b.attn32 + off * HD, rows, s, T_ > kPromptChunk ? kPromptChunk / 2 : T);
+                                b.attn_scr, codes + (size_t) off * HD, scales + off, rows, s, T);
             off += rows;
         }
-        i8::quantize(b.attn32, i8::In::F32, T, HD, HD, b.plane, s);
         const i8::Segment out{w.o.codes, N, b.bo + (size_t) r.off * N, N, w.o.scales};
         i8::gemm_segmented(&out, 1, HD, b.plane, T, i8::Epilogue::StoreF16, s);
     }
@@ -748,11 +850,12 @@ private:
         const int N = g.n_embd, F = g.n_ff, E = g.n_expert, K = g.n_used, T = r.n, pairs = T * K;
         const uint16_t* mixed = b.mixed + (size_t) r.off * N;
         core::OnDevice on(k.device);
-        qk::bf16_gemm_pair(mixed, N, w.router, E, b.rlog, E, w.sh_gate_inp, 1, b.shg, 1, N, T, s);
+        qk::f16_gemm(mixed, nullptr, k.extra[(size_t) l].router, N, {b.rlog, E, E}, {b.shg, 1, 1}, T, s);
         qk::native_router_multi(b.rlog, b.ids, b.w, T, E, K, s, true);
         gp::sort(b.ids, T, K, E, b.sort, b.bounds, b.tok, b.dst, b.exp, s);
         if (m_.pack().int4) {
-            qk::w4::quantize(mixed, b.xt, T, s);
+            // the codes the shared expert's product reads, and the same in the routed ones' order
+            qk::w4::quantize(mixed, b.xq4, static_cast<int8_t*>(b.plane), i8::plane_scales(b.plane, T, N), T, s);
             qk::w4::Chunk e;
             e.experts = w.experts;
             e.n_expert = E;
@@ -760,25 +863,28 @@ private:
             e.bounds = b.bounds;
             e.tok = b.tok;
             e.dst = b.dst;
-            e.xq = b.xt;
-            e.h = b.rows4;
+            e.xq = b.xq4;
+            e.xs = i8::plane_scales(b.plane, T, N);
+            e.tops = k.extra[(size_t) l].tops;
+            e.h = b.h4;
             e.map = b.map;
             e.parts = b.parts4;
             qk::w4::chunk(w.layout, e, s);
         } else {
             routed_iq(b, w, mixed, T, s);
+            i8::quantize(mixed, i8::In::F16, T, N, N, b.plane, s);
         }
         // the shared expert on the int8 tensor cores; its gate is applied in the combine
-        i8::quantize(mixed, i8::In::F16, T, N, N, b.plane, s);
         const i8::Segment gu[2] = {{w.sh_gate.codes, F, b.sgu, 2 * F, w.sh_gate.scales}, {w.sh_up.codes, F, b.sgu + F, 2 * F, w.sh_up.scales}};
         i8::gemm_segmented(gu, 2, N, b.plane, T, i8::Epilogue::Store, s);
         gp::swiglu(b.sgu, b.hsh, T, F, s);
         i8::quantize(b.hsh, i8::In::F32, T, F, F, b.plane, s);
-        const i8::Segment down{w.sh_down.codes, N, b.shared, N, w.sh_down.scales};
-        i8::gemm_segmented(&down, 1, F, b.plane, T, i8::Epilogue::Store, s);
+        const bool int4 = m_.pack().int4;
+        const i8::Segment down{w.sh_down.codes, N, int4 ? static_cast<void*>(b.shared4) : b.shared, N, w.sh_down.scales};
+        i8::gemm_segmented(&down, 1, F, b.plane, T, int4 ? i8::Epilogue::StoreF16 : i8::Epilogue::Store, s);
         uint16_t* bo = b.bo + (size_t) r.off * N;
-        if (m_.pack().int4) {
-            qk::w4::combine(b.parts4, b.w, b.shared, b.shg, bo, T, s);
+        if (int4) {
+            qk::w4::combine(b.parts4, b.w, b.shared4, b.shg, bo, T, s);
             return;
         }
         qk::CombineMore more;
@@ -863,7 +969,7 @@ uint64_t prompt_bytes(const QwenModel& m, int card, int64_t context) {
     Bufs b;
     uint64_t bytes = 0;
     lay(b, nullptr, shape_of(m, card, context), bytes);
-    return bytes + 256;
+    return bytes + 256 + extra_bytes(m, card);
 }
 
 }  // namespace granite::models::qwen4exp

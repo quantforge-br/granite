@@ -103,8 +103,10 @@ void test(int cards) {
     auto* steps = arena.make<int32_t>(kStepCount * max_rows);
     auto* q = arena.make<float>(max_rows * width);
     auto* qf = arena.make<float>(max_rows * width * 2);
-    auto* ref = arena.make<float>(max_rows * width);
-    auto* got = arena.make<float>(max_rows * width);
+    auto* ref = arena.make<int8_t>(max_rows * width);
+    auto* got = arena.make<int8_t>(max_rows * width);
+    auto *ref_s = arena.make<float>(max_rows), *got_s = arena.make<float>(max_rows);
+    auto *window_ref = arena.make<float>(8 * width), *window = arena.make<float>(8 * width);
     auto* scratch = arena.make<float>(std::max(qsa_prompt_attn_scratch_floats(max_rows, cap, s),
                                                8 * qsa_decode_attn_scratch_floats(cap, s)));
     std::vector<float> input(max_rows * width * 2);
@@ -129,19 +131,30 @@ void test(int cards) {
         check(cudaMemcpyAsync(ids, selection.data(), n * cap * 4, cudaMemcpyHostToDevice, st));
     };
     auto compare = [&](int n) {
+        std::vector<int8_t> a(n * width), z(n * width);
+        std::vector<float> as(n), zs(n);
+        check(cudaStreamSynchronize(st));
+        check(cudaMemcpy(a.data(), ref, a.size(), cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(z.data(), got, z.size(), cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(as.data(), ref_s, n * sizeof(float), cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(zs.data(), got_s, n * sizeof(float), cudaMemcpyDeviceToHost));
+        require(a == z && std::memcmp(as.data(), zs.data(), n * sizeof(float)) == 0, "attention differs from resident INT8");
+        require(std::all_of(zs.begin(), zs.end(), [](float x) { return std::isfinite(x) && x > 0.f; }), "nonfinite output");
+    };
+    auto compare_window = [&](int n) {
         std::vector<float> a(n * width), z(n * width);
         check(cudaStreamSynchronize(st));
-        check(cudaMemcpy(a.data(), ref, a.size() * 4, cudaMemcpyDeviceToHost));
-        check(cudaMemcpy(z.data(), got, z.size() * 4, cudaMemcpyDeviceToHost));
-        require(std::memcmp(a.data(), z.data(), a.size() * 4) == 0, "attention differs from resident INT8");
+        check(cudaMemcpy(a.data(), window_ref, a.size() * 4, cudaMemcpyDeviceToHost));
+        check(cudaMemcpy(z.data(), window, z.size() * 4, cudaMemcpyDeviceToHost));
+        require(std::memcmp(a.data(), z.data(), a.size() * 4) == 0, "a window's attention differs from resident INT8");
         require(std::all_of(z.begin(), z.end(), [](float x) { return std::isfinite(x); }), "nonfinite output");
     };
     auto prompt = [&](int layer, int n, int end, bool one_bank = false) {
         prepare(n, end - n, 0, one_bank);
         const int reduction = n == max_rows ? 1024 : n;
-        qsa_prompt_attn(q, qf, full, ids, steps, cap, s, scratch, ref, n, st, reduction);
+        qsa_prompt_attn(q, qf, full, ids, steps, cap, s, scratch, ref, ref_s, n, st, reduction);
         const auto view = basin_gather(b, layer, suffix, ids, steps, cap, n, st, one_bank ? 0 : end);
-        qsa_prompt_attn(q, qf, view, ids, steps, cap, s, scratch, got, n, st, reduction);
+        qsa_prompt_attn(q, qf, view, ids, steps, cap, s, scratch, got, got_s, n, st, reduction);
         compare(n);
     };
     // The first 256 disjoint ranges fill every nonresident page of one layer.
@@ -228,7 +241,7 @@ void test(int cards) {
             basin_written(b, 0, steps, n, st);
             view = basin_gather(b, 0, view, ids, steps, cap, n, st);
         }
-        qsa_dec_attn(q, view, ids, steps, cap, s, scratch, got, n, st);
+        qsa_dec_attn(q, view, ids, steps, cap, s, scratch, window, n, st);
         check(cudaStreamEndCapture(st, &graph));
         check(cudaGraphInstantiate(&exec, graph, 0));
         std::vector<int32_t> rotary(n * heads);
@@ -246,9 +259,9 @@ void test(int cards) {
                 check(cudaMemcpyAsync(dst, q + nk * j, nk * 4, cudaMemcpyDeviceToDevice, st));
             check(cudaMemcpyAsync(qf, q + nk * (j + 1), nk * 4, cudaMemcpyDeviceToDevice, st));
             post(plain, key_ref, false, n);
-            qsa_dec_attn(q, full, ids, steps, cap, s, scratch, ref, n, st);
+            qsa_dec_attn(q, full, ids, steps, cap, s, scratch, window_ref, n, st);
             check(cudaGraphLaunch(exec, st));
-            compare(n);
+            compare_window(n);
             for (int page = start / 4; page <= (start + n - 1) / 4; ++page) check_page(page);
         }
         cudaEvent_t begin, end;
@@ -262,7 +275,7 @@ void test(int cards) {
         check(cudaEventElapsedTime(&ms, begin, end));
         std::printf("TP%d %d rows, %s replay with append and attention %.2f us, cache %.2f MiB vs %.2f MiB/card\n",
                     cards, n, paged ? "paged" : "resident", ms * 10, count.bytes() / 1048576., layers * bytes / 1048576.);
-        compare(n);
+        compare_window(n);
         for (int page = positions[0] / 4; page <= (positions[0] + n - 1) / 4; ++page) check_page(page);
         check(cudaEventDestroy(begin));
         check(cudaEventDestroy(end));
