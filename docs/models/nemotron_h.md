@@ -92,6 +92,33 @@ The server renders the release's chat template and reads the reply by the ids of
 levels of effort: `none`, or `enable_thinking: false`, turns it off, and every other level leaves it on. The pack's sampling defaults
 are the model card's, temperature 1 and top-p 0.95.
 
+## Memory and speed
+
+The most memory each card held while a server with leventct's drafter read a prompt of nearly the whole context and answered from it:
+
+| `--max-context` | Prompt (tokens) | GPU 0, GPU 1 (MiB) | Whole request (s) |
+| ---: | ---: | ---: | ---: |
+| 262,144 | 218,933 | 14,211, 14,021 | 31 |
+| 524,288 | 474,261 | 14,979, 14,789 | 116 |
+| 1,048,576 | 959,582 | 16,515, 16,325 | 423 |
+
+A layer of attention compares each position with every one before it, so the longest prompts read more slowly.
+
+`granite-bench` on two RTX 3090s at 270 W each, seed 7, two or three repetitions:
+
+| | No drafter | latencylabs | leventct |
+| --- | ---: | ---: | ---: |
+| 512-token prompt (tok/s) | 12,020 | | |
+| 2k prompt (tok/s) | 15,385 | 14,283 | 15,068 |
+| 16k prompt (tok/s) | 15,485 | 15,111 | 15,470 |
+| 64k prompt (tok/s) | 11,888 | | |
+| Decode: conversation, structured, prose (tok/s) | 298, 299, 298 | 347, 804, 299 | 388, 822, 319 |
+| Window: conversation, structured, prose (ms) | 3.35 | 5.33, 6.79, 5.10 | 5.24, 6.85, 5.01 |
+| Tokens a window: conversation, structured, prose | 1 | 1.85, 5.46, 1.52 | 2.03, 5.63, 1.60 |
+
+leventct's drafter is ahead in all three texts. Both cards stay at their power limit through a long prompt, so its kernels run at
+about 1.3 GHz instead of 1.9.
+
 ## Limits
 
 - Text only; one session; no idle sleep and no lent VRAM.
