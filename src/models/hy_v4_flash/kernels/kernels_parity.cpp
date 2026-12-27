@@ -509,8 +509,42 @@ void streams_section() {
     release();
 }
 
+// The rows of a window from the host's memory: those of its slot, of its rows, each part once its word has the window's turn
+void feed_check(Rng& rng) {
+    constexpr size_t kLayer = (size_t) kRows * kEngramIn, kSlot = kEngramLayers * kLayer;
+    const int T = 3, slot = 5 % kFeedSlots;
+    uint16_t* rows = nullptr;
+    int32_t* valid = nullptr;
+    uint32_t* ready = nullptr;
+    must(cudaHostAlloc(&rows, kFeedSlots * kSlot * 2, cudaHostAllocMapped));
+    must(cudaHostAlloc(&valid, kFeedSlots * kRows * 4, cudaHostAllocMapped));
+    must(cudaHostAlloc(&ready, kFeedSlots * 2 * 4, cudaHostAllocMapped));
+    for (size_t i = 0; i < kFeedSlots * kSlot; ++i) rows[i] = (uint16_t) rng();
+    for (int i = 0; i < kFeedSlots * kRows; ++i) valid[i] = i;
+    for (int i = 0; i < kFeedSlots * 2; ++i) ready[i] = i / 2 == slot ? 5 : 1;
+    const Place* at = dev(std::vector<Place>{{100, 5}});
+    uint16_t* on = alloc<uint16_t>(kSlot);
+    int32_t* on_valid = alloc<int32_t>(kRows);
+    for (const bool first : {true, false}) {
+        engram_fetch({rows, valid, ready}, at, first, T, on, on_valid, g_abort, nullptr);
+        const auto got = host(on, kSlot);
+        const auto flags = host(on_valid, kRows);
+        bool same = true;
+        for (int e = 0; e < kEngramLayers; ++e)
+            for (int t = 0; t < kRows; ++t)
+                for (int c = 0; c < kEngramIn; ++c) {
+                    const size_t i = e * kLayer + (size_t) t * kEngramIn + c;
+                    same = same && got[i] == (t < T && (e == 0 || !first) ? rows[slot * kSlot + (size_t) (e * T + t) * kEngramIn + c] : 0);
+                }
+        for (int t = 0; t < kRows; ++t) same = same && flags[t] == (t < T ? slot * kRows + t : 0);
+        expect(same, first ? "engram fetch: the first layer's rows" : "engram fetch: the others'");
+    }
+    for (void* p : {(void*) rows, (void*) valid, (void*) ready}) must(cudaFreeHost(p));
+}
+
 void engram_section() {
     Rng rng(5);
+    feed_check(rng);
     const int T = 10, picked = 9;
     constexpr int kVectors = kStreams + 1, kHalf = kEmbd / kCards;
     std::vector<uint16_t> rows((size_t) T * kEngramIn);

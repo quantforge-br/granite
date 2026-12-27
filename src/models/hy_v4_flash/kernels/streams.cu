@@ -201,6 +201,24 @@ constexpr int kVectors = kStreams + 1, kHalf = kEmbd / kCards;
 constexpr float kRowEps = 1.1920928955078125e-7f;
 constexpr int kOpenWarps = 4;
 
+// A layer's rows for one token, from the host's memory
+constexpr int kFetchThreads = kEngramIn / 8;
+__global__ void __launch_bounds__(kFetchThreads) engram_fetch_kernel(const EngramFeed from, const Place* at, int layer, int T, uint16_t* __restrict__ rows,
+                                                                     int32_t* __restrict__ valid, uint32_t* abort) {
+    const int tid = threadIdx.x, t = blockIdx.x, e = layer + blockIdx.y;
+    const uint32_t turn = at->turn, slot = turn % kFeedSlots;
+    if (tid == 0) {
+        volatile const uint32_t* const ready = from.ready + 2 * slot + (layer > 0);
+        for (Patience wait(abort); *ready != turn && wait.more();) {}
+        __threadfence_system();
+    }
+    __syncthreads();
+    // volatile: what an earlier window left of this slot in a cache is not this window's
+    const uint4 v = peek(reinterpret_cast<const uint32_t*>(from.rows + ((size_t) slot * kEngramLayers * kRows + e * T + t) * kEngramIn) + 4 * tid);
+    reinterpret_cast<uint4*>(rows + ((size_t) e * kRows + t) * kEngramIn)[tid] = v;
+    if (layer == 0 && tid == 0) valid[t] = *const_cast<volatile const int32_t*>(from.valid + slot * kRows + t);
+}
+
 // 32 of the card's columns of a key or of the value: the rows normed and weighed, then their product with the warps' columns
 __global__ void __launch_bounds__(32 * kOpenWarps) engram_open_kernel(const EngramWeights w, int card, const uint16_t* __restrict__ rows,
                                                                       const int32_t* __restrict__ valid, int T, const Link kv) {
@@ -305,6 +323,11 @@ void streams(float* h, float* post, const Update& u, const Read& r, int T, float
     require(T >= 1 && T <= kRows && (r.mixes == kMixes || r.mixes == kStreams), "streams: rows");
     streams_kernel<<<dim3(kStreamParts, T), kCols, 0, (cudaStream_t) stream>>>(h, post, u, r, sums, arrived, abort);
     check_launch("streams");
+}
+void engram_fetch(const EngramFeed& from, const Place* at, bool first, int T, uint16_t* rows, int32_t* valid, uint32_t* abort, void* stream) {
+    require(T >= 1 && T <= kRows, "engram_fetch: rows");
+    engram_fetch_kernel<<<dim3(T, first ? 1 : kEngramLayers - 1), kFetchThreads, 0, (cudaStream_t) stream>>>(from, at, first ? 0 : 1, T, rows, valid, abort);
+    check_launch("engram_fetch");
 }
 void engram_open(const EngramWeights& w, int card, const uint16_t* rows, const int32_t* valid, int T, const Link& kv, void* stream) {
     require(T >= 1 && T <= kRows, "engram_open: rows");

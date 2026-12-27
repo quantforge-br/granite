@@ -107,6 +107,7 @@ struct ExpertWeights {
 /// Where a conversation is, on the card: a captured window reads it there.
 struct Place {
     int32_t pos = 0;     ///< the window's first row
+    uint32_t turn = 0;   ///< the window's number, never 0: what the host has read for it is in slot turn % kFeedSlots (EngramFeed)
 };
 
 /// What the last sublayer adds to the streams, one of the three; none: nothing.
@@ -133,6 +134,16 @@ struct Read {
 void streams(float* h, float* post, const Update& u, const Read& r, int T, float* sums, uint32_t* arrived, uint32_t* abort, void* stream);
 constexpr int kStreamParts = 16, kStreamSums = kStreamParts * 64;
 
+/// What the host reads from the n-gram table for a window, in memory of its own that both cards see: the first n-gram layer's rows are
+/// there once ready[slot][0] is the window's turn, the others' once ready[slot][1] is.
+constexpr int kFeedSlots = 4;
+struct EngramFeed {
+    const uint16_t* rows = nullptr;      ///< BF16 [kFeedSlots], each with room for a full window's: [kEngramLayers][T][kEngramIn]
+    const int32_t* valid = nullptr;      ///< [kFeedSlots][kRows]
+    const uint32_t* ready = nullptr;     ///< [kFeedSlots][2]
+};
+/// The rows of the first n-gram layer, with `valid` [T], or those of the others, once they are there: rows [kEngramLayers][kRows][kEngramIn].
+void engram_fetch(const EngramFeed& from, const Place* at, bool first, int T, uint16_t* rows, int32_t* valid, uint32_t* abort, void* stream);
 /// A key a stream and a value, FP16 words [T][kStreams + 1][kEmbd / 2], of an n-gram layer from its table rows [T][kEngramIn], BF16: the
 /// card's half of each, into its own words (kv.from) and the other card's. valid[T]: 0 for a token without n-grams, whose rows
 /// count as zero.
@@ -194,6 +205,7 @@ struct SparseWork {
     float* parts = nullptr;         ///< [T][kSparseParts][heads][2]: the part's top score, and its sum of exp(score - top)
 };
 constexpr int kSparseParts = 32;    ///< of the rows that a row reads, 16 pools each
+constexpr int kMostPools = 49152;   ///< of a cache: what sparse_pick chooses from
 
 /// The queries of the heads and of the indexer; the rows' own latents and pools enter the cache.
 void sparse_open(const LatentWeights& l, const HeadWeights& w, const IndexWeights& x, int heads, const Opened& o, const uint16_t* b, const Place* at, int T,

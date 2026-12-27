@@ -357,7 +357,7 @@ __global__ void __launch_bounds__(32 * kScoreWarps) score_kernel(const Place* at
 
 // The best kBest of a row's scores: a block a row. Three rounds find the last score that is in, 11, 11 and 10 bits of its order at a time; the threads keep
 // the scores in registers.
-constexpr int kPickThreads = 512, kKeys = 96, kBest = kPools - 1, kBins = 2048, kCopies = 4;
+constexpr int kPickThreads = 512, kKeys = kMostPools / kPickThreads, kBest = kPools - 1, kBins = 2048, kCopies = 4;
 
 /// Bits in the order of the values.
 __device__ __forceinline__ uint32_t order(float x) {
@@ -693,7 +693,7 @@ void sparse_score(const Place* at, int T, const SparseCache& c, const SparseWork
     check_launch("sparse_score");
 }
 void sparse_pick(const Place* at, int T, const SparseWork& k, void* stream) {
-    require(window_rows(T) && k.pools <= kPickThreads * kKeys, "sparse_pick: rows");
+    require(window_rows(T) && k.pools <= kMostPools, "sparse_pick: rows");
     pick_kernel<<<T, kPickThreads, 0, (cudaStream_t) stream>>>(at, k);
     check_launch("sparse_pick");
 }
