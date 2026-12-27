@@ -46,9 +46,9 @@ struct Room {
 
 /// The formats: what a lane keeps of 32 rows of a unit, and its products with eight entries. A step is a product's 32 bytes of columns,
 /// a unit `span` of them; `reach`: the steps whose weights are on their way.
-template <Units U, bool BU>
+template <Units U, bool BU, class BLOCK = Few>
 struct Integers {
-    using Block = Few;
+    using Block = BLOCK;
     static constexpr int bytes = Unit<U>::bytes, span = 1, reach = 2;
     static constexpr bool scaled = true, offset = Unit<U>::offset;
     using X = Act8;
@@ -325,29 +325,34 @@ void dense(const uint8_t* w, const typename F::X& x, int rows, int T, const To& 
     check_launch(what);
 }
 
-// ---- the experts: a block has one item, four tiles of 32 rows of a group's matrix ----
+// ---- the experts: a block has one item, a tile a warp, of a group's matrix ----
 
 struct Group {
     int expert, at, n, item;
 };
-/// The block's group and which of its `items` it has; n is 0 past the last. Blocks go over the groups of an expert within an item, so
-/// that they read its weights at the same time, and some of the reads end in the L2.
+/// The block's group, of up to PASS entries, and which of its `items` it has; n is 0 past the last. Blocks go over the groups of an
+/// expert within an item, so that they read its weights at the same time, and some of the reads end in the L2.
+template <int PASS>
 __device__ __forceinline__ Group group_of(const ExpertPlan& plan, int items) {
     const int any = blockIdx.x / items;
     if (any >= *plan.groups) return {0, 0, 0, 0};
-    const int kin = plan.kin[any], first = kin & 0xffff, many = kin >> 16, in = blockIdx.x - first * items, group = first + in % many;
-    const int at = plan.start[group];
-    return {plan.expert[group], at, plan.start[group + 1] - at, in / many};
+    const int kin = plan.kin[any], first = kin & 0xffff, in = blockIdx.x - first * items, at = plan.start[first], n = plan.start[first + (kin >> 16)] - at;
+    // the expert's entries again, in as few groups as PASS allows: like sizes, in the quarters that product_of has a loop for
+    const int many = (n + PASS - 1) / PASS, step = ((n + many - 1) / many + PASS / 4 - 1) / (PASS / 4) * (PASS / 4), group = in % many, item = in / many;
+    if (item >= items) return {0, 0, 0, 0};
+    return {plan.expert[first], at + group * step, min(step, n - group * step), item};
 }
 
-constexpr int kWarps = Few::warps, kThreads = Few::threads, kEights = Few::eights;
-constexpr int kUpItems = (kHiddenUnits + kWarps - 1) / kWarps, kDownTiles = 3, kDownItems = kEmbdUnits / kWarps / kDownTiles;   // a block has kDownTiles times four tiles of `down`
+using UpBlock = Tiles<8, kChunkPass>;        // a chain a quarter of the columns: twice the sums of `down`
+using DownBlock = Tiles<4, kChunkPass * 3 / 2>;
+constexpr int kUpItems = (kHiddenUnits + UpBlock::warps - 1) / UpBlock::warps, kDownTiles = 3, kDownItems = kEmbdUnits / DownBlock::warps / kDownTiles;   // a warp of `down` has kDownTiles tiles
 
-__global__ void __launch_bounds__(kThreads) up_prompt_kernel(const ExpertWeights W, const ExpertPlan plan, const Act8 x, const Act8 h) {
-    __shared__ Room<true, kChunkPass> room;
-    __shared__ int32_t rows[kChunkPass];
+__global__ void __launch_bounds__(UpBlock::threads) up_prompt_kernel(const ExpertWeights W, const ExpertPlan plan, const Act8 x, const Act8 h) {
+    constexpr int kWarps = UpBlock::warps, kEights = UpBlock::eights;
+    __shared__ Room<true, UpBlock::pass> room;
+    __shared__ int32_t rows[UpBlock::pass];
     const int tid = threadIdx.x, lane = tid & 31;
-    const Group G = group_of(plan, kUpItems);
+    const Group G = group_of<UpBlock::pass>(plan, kUpItems);
     const int tile = G.item * kWarps + (tid >> 5);
     if (G.n == 0) return;
     if (tid < G.n) rows[tid] = plan.row[G.at + tid];
@@ -356,8 +361,8 @@ __global__ void __launch_bounds__(kThreads) up_prompt_kernel(const ExpertWeights
     Sums f[kEights];
     const auto of = [&](const uint8_t* w, int e, int bytes) { return [=](int) { return tile < kHiddenUnits ? w + ((size_t) e * kHiddenUnits + tile) * kEmbdUnits * bytes : nullptr; }; };
     const auto leave = [](int) {};
-    if (G.expert < kExperts) product_of<Integers<Units::Q5_0, false>, kEmbdUnits, kEmbdUnits / 4, 1>(f, room, of(W.up, G.expert, Unit<Units::Q5_0>::bytes), x, G.n, row, leave);
-    else product_of<Integers<Units::Q8_0, false>, kEmbdUnits, kEmbdUnits / 4, 1>(f, room, of(W.shared_up, G.expert - kExperts, Unit<Units::Q8_0>::bytes), x, G.n, row, leave);
+    if (G.expert < kExperts) product_of<Integers<Units::Q5_0, false, UpBlock>, kEmbdUnits, kEmbdUnits / 4, 1>(f, room, of(W.up, G.expert, Unit<Units::Q5_0>::bytes), x, G.n, row, leave);
+    else product_of<Integers<Units::Q8_0, false, UpBlock>, kEmbdUnits, kEmbdUnits / 4, 1>(f, room, of(W.shared_up, G.expert - kExperts, Unit<Units::Q8_0>::bytes), x, G.n, row, leave);
     if (tile >= kHiddenUnits) return;
     // an entry's 32 values are in the eight lanes of a column: their squares under one scale
     const int g = lane >> 2, t = lane & 3;
@@ -392,15 +397,16 @@ __global__ void __launch_bounds__(kThreads) up_prompt_kernel(const ExpertWeights
 }
 
 template <Units DOWN>
-__global__ void __launch_bounds__(kThreads) down_prompt_kernel(const ExpertWeights W, const ExpertPlan plan, const Act8 h, uint16_t* __restrict__ out) {
-    __shared__ Room<true, kChunkPass> room;
+__global__ void __launch_bounds__(DownBlock::threads) down_prompt_kernel(const ExpertWeights W, const ExpertPlan plan, const Act8 h, uint16_t* __restrict__ out) {
+    constexpr int kWarps = DownBlock::warps, kEights = DownBlock::eights;
+    __shared__ Room<true, DownBlock::pass> room;
     __shared__ struct {
-        uint32_t at[kChunkPass];   // the part of `out` that an entry writes
-        float weight[kChunkPass];
+        uint32_t at[DownBlock::pass];   // the part of `out` that an entry writes
+        float weight[DownBlock::pass];
     } to;
     static_assert(kEmbdUnits % (kWarps * kDownTiles) == 0);
     const int tid = threadIdx.x;
-    const Group G = group_of(plan, kDownItems);
+    const Group G = group_of<DownBlock::pass>(plan, kDownItems);
     const int first = G.item * kDownTiles * kWarps + (tid >> 5);
     if (G.n == 0) return;
     if (tid < G.n) to.at[tid] = plan.row[G.at + tid] * kSlots + plan.slot[G.at + tid], to.weight[tid] = plan.weight[G.at + tid];
@@ -413,23 +419,23 @@ __global__ void __launch_bounds__(kThreads) down_prompt_kernel(const ExpertWeigh
     };
     if (G.expert < kExperts) {
         const uint8_t* const w = W.down + ((size_t) G.expert * kEmbdUnits + first) * kHiddenUnits * Unit<DOWN>::bytes;
-        product_of<Integers<DOWN, true>, kHiddenUnits, kHiddenUnits, kDownTiles>(f, room, [&](int i) { return w + i * kWarps * kHiddenUnits * Unit<DOWN>::bytes; }, h, G.n, row, done);
+        product_of<Integers<DOWN, true, DownBlock>, kHiddenUnits, kHiddenUnits, kDownTiles>(f, room, [&](int i) { return w + i * kWarps * kHiddenUnits * Unit<DOWN>::bytes; }, h, G.n, row, done);
     } else {   // a tile of the shared one has both halves' columns
         const uint8_t* const w = W.shared_down + ((size_t) first * 2 + (G.expert - kExperts)) * kHiddenUnits * Unit<Units::Q8_0>::bytes;
-        product_of<Integers<Units::Q8_0, true>, kHiddenUnits, kHiddenUnits, kDownTiles>(f, room, [&](int i) { return w + 2 * i * kWarps * kHiddenUnits * Unit<Units::Q8_0>::bytes; }, h, G.n, row, done);
+        product_of<Integers<Units::Q8_0, true, DownBlock>, kHiddenUnits, kHiddenUnits, kDownTiles>(f, room, [&](int i) { return w + 2 * i * kWarps * kHiddenUnits * Unit<Units::Q8_0>::bytes; }, h, G.n, row, done);
     }
 }
 
 }  // namespace
 
 void experts_up_prompt(const ExpertWeights& w, const ExpertPlan& plan, int T, const Act8& x, const Act8& hidden, void* stream) {
-    up_prompt_kernel<<<plan_groups(T, kChunkPass) * kUpItems, kThreads, 0, (cudaStream_t) stream>>>(w, plan, x, hidden);
+    up_prompt_kernel<<<plan_groups(T, kChunkPass) * kUpItems, UpBlock::threads, 0, (cudaStream_t) stream>>>(w, plan, x, hidden);
     check_launch("up of a prompt");
 }
 void experts_down_prompt(const ExpertWeights& w, const ExpertPlan& plan, int T, const Act8& hidden, uint16_t* out, void* stream) {
     const int blocks = plan_groups(T, kChunkPass) * kDownItems;
-    if (w.down_type == Units::Q5_1) down_prompt_kernel<Units::Q5_1><<<blocks, kThreads, 0, (cudaStream_t) stream>>>(w, plan, hidden, out);
-    else down_prompt_kernel<Units::Q5_0><<<blocks, kThreads, 0, (cudaStream_t) stream>>>(w, plan, hidden, out);
+    if (w.down_type == Units::Q5_1) down_prompt_kernel<Units::Q5_1><<<blocks, DownBlock::threads, 0, (cudaStream_t) stream>>>(w, plan, hidden, out);
+    else down_prompt_kernel<Units::Q5_0><<<blocks, DownBlock::threads, 0, (cudaStream_t) stream>>>(w, plan, hidden, out);
     check_launch("down of a prompt");
 }
 
