@@ -256,7 +256,23 @@ void test_long_chunks() {
                 same = same && std::equal(p.begin(), p.end(), y.begin() + at * ld);
             }
             expect(same, "fq4_rows: a long chunk's rows are those of its tokens in short calls, bitwise");
-            cudaFree(d_x), cudaFree(d_y);
+            uint32_t* const d_peak = zeros<uint32_t>((size_t) T);
+            float* const d_v = zeros<float>((size_t) (T * rows / 2));
+            if (rows % 512 == 0) {   // the SwiGLU in the product's last step
+                DevAct two(T, rows / 2), one(T, rows / 2);
+                swiglu_quant(d_y, ld, T, rows / 2, two.a, nullptr);
+                expect(fq4_swiglu(m, act.a, T, d_v, d_peak, nullptr), "fq4_swiglu: the call has its kernel");
+                peak_quant(d_v, T, rows / 2, d_peak, one.a, nullptr);
+                const auto bits = [&](const DevAct& x) {
+                    return std::tuple(host(x.a.frag, act_frag_bytes(T, rows / 2) / 4), host(x.a.sum, act_sum_bytes(T, rows / 2) / 4),
+                                      host(x.a.scale, (size_t) act_tokens(T)));
+                };
+                expect(bits(one) == bits(two), "fq4_swiglu and peak_quant: the bits of the product, then swiglu_quant");
+                expect(host(d_peak, (size_t) T) == std::vector<uint32_t>((size_t) T, 0u), "peak_quant: the peaks are zeros again");
+            } else {
+                expect(!fq4_swiglu(m, act.a, T, d_v, d_peak, nullptr), "fq4_swiglu: a share whose halves are not whole groups is left");
+            }
+            for (void* p : {(void*) d_x, (void*) d_y, (void*) d_v, (void*) d_peak}) cudaFree(p);
         }
     }
 }

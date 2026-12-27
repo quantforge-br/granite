@@ -284,19 +284,26 @@ constexpr int kPieceSmem = (kAtScales + 2 * 32) * 16;
 //
 // With four rows a warp the registers are all in use. The addresses are worked out where they are used: kept across the
 // loop they push sums into local memory, which costs the product more than the arithmetic does.
-template <int ROWS>
+//
+// SWIGLU (fq4_swiglu): the product's rows are a gate's and then as many of the values it gates, and a block's second pass
+// has the values of its first pass's gates. A thread then ends with both, writes silu(gate) * value alone, `ld` apart, and
+// takes its tokens' largest magnitudes to `peak`.
+template <int ROWS, bool SWIGLU>
 __global__ void __launch_bounds__(32 * kPieceWarps) fq4_piece_kernel(const uint4* __restrict__ wfrag,
                                                                       const uint2* __restrict__ sfrag,
                                                                       const uint4* __restrict__ afrag,
                                                                       const float2* __restrict__ asum,
                                                                       const float* __restrict__ sa, float* __restrict__ y,
-                                                                      int64_t ld, int K, int64_t T, int tiles, int ny) {
+                                                                      int64_t ld, int K, int64_t T, int tiles, int ny,
+                                                                      uint32_t* __restrict__ peak) {
     constexpr int kPasses = (ROWS + 1) / 2;
+    static_assert(!SWIGLU || ROWS == 4);
     extern __shared__ __align__(16) uint4 sm[];
     const int lane = threadIdx.x & 31, gid = lane >> 2, tg = lane & 3, warp = threadIdx.x >> 5;
     const int wr = warp & 3, wt = warp >> 2;   // the warp's place over the rows and over the tokens
     const int G = K / kWGroup, KS = K / 64;
-    const int rt0 = (int) (blockIdx.x / ny) * 4 * ROWS, tile0 = (int) (blockIdx.x % ny) * 2 * kPieceSide;
+    const int rt0 = (int) (blockIdx.x / ny) * (SWIGLU ? kPieceSide : 4 * ROWS), tile0 = (int) (blockIdx.x % ny) * 2 * kPieceSide;
+    const int apart = SWIGLU ? tiles / 2 : kPieceSide;   // row tiles from a pass's to the next one's
     // A thread copies its lane of step (warp & 3) of the tiles (warp >> 2) + 2 i. The pointers walk a group at a time.
     const uint32_t base = (uint32_t) __cvta_generic_to_shared(sm) + lane * 16;
     const size_t two = (size_t) 2 * KS * 32 * 16;
@@ -321,9 +328,10 @@ __global__ void __launch_bounds__(32 * kPieceWarps) fq4_piece_kernel(const uint4
 #pragma unroll
         for (int i = 0; i < 2 * rows_of(pass); ++i)
             if (held(8 * pass + (warp >> 2) + 2 * i))
-                bring(kAtWeights + buf * kPieceWeights + (((warp >> 2) + 2 * i) * 4 + (warp & 3)) * 32, pw + (4 * pass + i) * two);
+                bring(kAtWeights + buf * kPieceWeights + (((warp >> 2) + 2 * i) * 4 + (warp & 3)) * 32,
+                      pw + (size_t) (pass * apart / 2 + i) * two);
         if (warp == 1 && lane < 16 * rows_of(pass) && held(8 * pass + (lane >> 2)))
-            bring(kAtScales + buf * 32, po + (size_t) pass * 8 * G * 8 * sizeof(uint2));
+            bring(kAtScales + buf * 32, po + (size_t) pass * apart * G * 8 * sizeof(uint2));
         if (pass + 1 == kPasses) {
             pw += kStep * 16;
             po += 8 * sizeof(uint2);
@@ -395,6 +403,21 @@ __global__ void __launch_bounds__(32 * kPieceWarps) fq4_piece_kernel(const uint4
             const int64_t tok = (tile0 + wt * kPieceSide + t) * 8 + 2 * tg + e;
             if (tok >= T) continue;
             const float a = sa[tok];
+            if constexpr (SWIGLU) {
+                float am = 0.0f;
+                float* const to = y + (size_t) tok * ld + (rt0 + 2 * wr) * 16 + gid;
+#pragma unroll
+                for (int r = 0; r < 4; ++r) {   // row tile r >> 1, its row gid + 8 (r & 1)
+                    const float x = f[r >> 1][t][e + 2 * (r & 1)] * a, up = f[2 + (r >> 1)][t][e + 2 * (r & 1)] * a;
+                    const float v = x * (1.0f / (1.0f + expf(-x))) * up;
+                    to[8 * r] = v;
+                    am = fmaxf(am, fabsf(v));
+                }
+#pragma unroll
+                for (int o = 4; o < 32; o <<= 1) am = fmaxf(am, __shfl_xor_sync(0xffffffffu, am, o));
+                if (gid == 0) atomicMax(peak + tok, __float_as_uint(am));
+                continue;
+            }
 #pragma unroll
             for (int r = 0; r < ROWS; ++r) {
                 const int pass = r >> 1, tile = 8 * pass + rows_of(pass) * wr + (r & 1);
@@ -549,12 +572,12 @@ void fq4_rows(const Fq4& w, const Act& a, int64_t T, float* y, int64_t ld, void*
         const auto piece = [&](auto kernel, int rows) {
             cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kPieceSmem);
             kernel<<<(unsigned) ((tiles + 4 * rows - 1) / (4 * rows) * ny), 32 * kPieceWarps, kPieceSmem, st>>>(
-                wf, sf, af, as, a.scale, y, stride, (int) w.K, T, tiles, ny);
+                wf, sf, af, as, a.scale, y, stride, (int) w.K, T, tiles, ny, nullptr);
         };
         switch (piece_rows_of(tiles, ny)) {
-            case 2: piece(fq4_piece_kernel<2>, 2); break;
-            case 3: piece(fq4_piece_kernel<3>, 3); break;
-            default: piece(fq4_piece_kernel<4>, 4); break;
+            case 2: piece(fq4_piece_kernel<2, false>, 2); break;
+            case 3: piece(fq4_piece_kernel<3, false>, 3); break;
+            default: piece(fq4_piece_kernel<4, false>, 4); break;
         }
         check("fq4_rows");
         return;
@@ -583,6 +606,20 @@ void fq4_rows(const Fq4& w, const Act& a, int64_t T, float* y, int64_t ld, void*
         }
     }
     check("fq4_rows");
+}
+
+bool fq4_swiglu(const Fq4& w, const Act& a, int64_t T, float* y, uint32_t* peak, void* stream) {
+    const int64_t pad = act_tokens(T);
+    const int tiles = (int) (w.rows / 16), ny = (int) (pad / 128);
+    if (T <= 0 || pad % 128 || a.low || !peak || w.rows % (2 * kWGroup) || w.K <= 0 || w.K % kWGroup) return false;
+    static_assert(2 * kWGroup % (32 * kPieceSide) == 0, "whole blocks");
+    const auto kernel = fq4_piece_kernel<4, true>;
+    cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kPieceSmem);
+    kernel<<<(unsigned) (tiles / (2 * kPieceSide) * ny), 32 * kPieceWarps, kPieceSmem, (cudaStream_t) stream>>>(
+        reinterpret_cast<const uint4*>(w.w), reinterpret_cast<const uint2*>(w.s), reinterpret_cast<const uint4*>(a.frag),
+        reinterpret_cast<const float2*>(a.sum), a.scale, y, w.rows / 2, (int) w.K, T, tiles, ny, peak);
+    check("fq4_swiglu");
+    return true;
 }
 
 void add_part(float* y, int64_t rows, int64_t T, const void* part, void* stream) {

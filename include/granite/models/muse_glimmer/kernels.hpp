@@ -168,6 +168,12 @@ void swiglu_wide(const float* gu, int64_t ld, int64_t T, int64_t n, const Act& a
 /// card's memory there, rounded to FP16, for its PeerPart or add_part: window_bytes(T, w.rows).
 void fq4_rows(const Fq4& w, const Act& a, int64_t T, float* y, int64_t ld, void* stream, float mult = 1.0f, float cap = 0.0f,
               void* peer = nullptr);
+/// The two steps of a chunk's MLP input, fq4_rows then swiglu_quant, with nothing in memory between them but the values:
+/// y[t] = silu(g) * v of w's rows, the first half of them g and the second v, w.rows / 2 floats a token, and each token's
+/// largest magnitude in peak[t] (T zeros before the call). peak_quant then rounds y into `act` and leaves peak zero again.
+/// The bits are the two steps'. False, and nothing done, for a call or a share it has no kernel for.
+bool fq4_swiglu(const Fq4& w, const Act& a, int64_t T, float* y, uint32_t* peak, void* stream);
+void peak_quant(const float* x, int64_t T, int64_t n, uint32_t* peak, const Act& act, void* stream);
 inline size_t window_bytes(int64_t T, int64_t rows) { return (size_t) act_tokens(T) * (size_t) rows * 2; }
 /// y [T][rows] += a window's part (T <= kRows) that fq4_rows on the other card sent here; the caller waited for it.
 void add_part(float* y, int64_t rows, int64_t T, const void* part, void* stream);

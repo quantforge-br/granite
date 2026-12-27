@@ -92,6 +92,7 @@ struct Lane {
     int32_t* tree = nullptr;     // a tree window's rows: [kRows][kTreeSlots], then their depths [kRows]
     int32_t* lists = nullptr;    // a window's candidates by span of the vocabulary (sample_part): the first card's hold
                                  // every list of a row, the second card's its own
+    uint32_t* peak = nullptr;    // a chunk's tokens' largest hidden value, between its two steps (fq4_swiglu)
     void* meet = nullptr;        // where the blocks of a window's row meet (meet_bytes)
     std::vector<float*> early;   // the rows the drafter reads of the second card's stage, a layer each
     unsigned exchanges = 0;
@@ -240,9 +241,13 @@ class Session final : public model::ModelSession {
     }
     // A share's hidden rows of a layer's MLP over l.act_e, and their part of the update, to `out` and to `peer`.
     void hidden(Lane& l, const LayerWeights& w, int n, float* out, float* peer = nullptr) {
-        product(w.ffn_in, l.act_e, n, l.gu, 0, l.st);
-        if (g.gguf) iq_swiglu(l.gu, w.ffn_in.rows, n, hf, l.act_d.iq, l.st);
-        else swiglu_quant(l.gu, w.ffn_in.rows, n, hf, l.act_d.act, l.st, l.meet);
+        if (!g.gguf && n > kRows && fq4_swiglu(w.ffn_in.fq4, l.act_e.act, n, l.gu, l.peak, l.st)) {
+            peak_quant(l.gu, n, hf, l.peak, l.act_d.act, l.st);
+        } else {
+            product(w.ffn_in, l.act_e, n, l.gu, 0, l.st);
+            if (g.gguf) iq_swiglu(l.gu, w.ffn_in.rows, n, hf, l.act_d.iq, l.st);
+            else swiglu_quant(l.gu, w.ffn_in.rows, n, hf, l.act_d.act, l.st, l.meet);
+        }
         mark(l, kFfnIn);
         product(w.ffn_out, l.act_d, n, out, 0, l.st, 1.0f, 0.0f, peer);
         mark(l, kFfnOut);
@@ -800,6 +805,8 @@ public:
             l.tree = static_cast<int32_t*>(c.alloc((size_t) kRows * (kTreeSlots + 1) * 4));
             l.lists = static_cast<int32_t*>(
                 c.alloc((size_t) kRows * (size_t) (c.index ? bk::sampler_part_lists(V - V / 2) : row_lists) * bk::kSamplerNarrowMax * 8));
+            l.peak = static_cast<uint32_t*>(c.alloc((size_t) (kChunk + kPiece) * 4));   // a second stream's after them
+            check(cudaMemset(l.peak, 0, (size_t) (kChunk + kPiece) * 4));
             l.meet = c.alloc(meet_bytes());
             check(cudaMemset(l.meet, 0, meet_bytes()));
             l.logits = static_cast<float*>(c.alloc((size_t) kRows * (size_t) (c.index ? V / 2 : V) * 4));
@@ -810,6 +817,7 @@ public:
             t.lane.q += (size_t) kPiece * qd;
             t.lane.att += (size_t) kPiece * qd;
             t.lane.gu += (size_t) kPiece * 2 * hf;
+            t.lane.peak += kChunk;
             auto piece = [&](int64_t K) { return Input::at(g.gguf, c.alloc(Input::bytes(g.gguf, kPiece, K)), kPiece, K); };
             t.lane.act_o = piece(qd);
             t.lane.act_d = piece(hf);

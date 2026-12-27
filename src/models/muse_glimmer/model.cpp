@@ -377,7 +377,7 @@ uint64_t MuseModel::session_bytes(const Card& c) const {
     return rows * kChunk + beside + (uint64_t) (g.window_layers() + c.windows) * ring +
            (uint64_t) (g.global_layers() + (far_copy_ ? 0 : c.globals)) * (uint64_t) kv_cell(g.kv_bits) * (uint64_t) ctx_ +
            (far_copy_ ? BasinStage::bytes(g.kv_bits) : 0) +
-           (uint64_t) kRows * (uint64_t) g.n_vocab * 4 * 2 + meet_bytes() +
+           (uint64_t) kRows * (uint64_t) g.n_vocab * 4 * 2 + meet_bytes() + (uint64_t) (kChunk + kPiece) * 4 +
            (uint64_t) kRows * 64 * 64 * 8;   // a window's candidate lists: at most 64 a row of 64 entries
 }
 

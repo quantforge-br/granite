@@ -555,6 +555,35 @@ __global__ void __launch_bounds__(kWide) value_quant_split_kernel(const float* _
     meet_end(m, t, scale, scales);
 }
 
+// Token t's values x[t] rounded by their largest magnitude, which peak[t] holds and is given back as zero: a block a token,
+// a warp a group of columns at a time.
+constexpr int kPeakThreads = 512;
+__global__ void __launch_bounds__(kPeakThreads) peak_quant_kernel(const float* __restrict__ x, int64_t T, int n,
+                                                                   uint32_t* __restrict__ peak, uint32_t* __restrict__ frag,
+                                                                   float* __restrict__ sum, float* __restrict__ scales) {
+    const int64_t t = blockIdx.x;
+    if (t >= T) {
+        pad_token(n, t, frag, sum, scales);
+        return;
+    }
+    const int lane = threadIdx.x & 31, G = n / kWGroup;
+    const float scale = act_scale(__uint_as_float(peak[t]));
+    for (int g = threadIdx.x >> 5; g < G; g += kPeakThreads / 32) {
+        const int c = g * kWGroup + 8 * lane;
+        float v[8];
+        load8(x + (size_t) t * n + c, v);
+        int s = round8(v, scale, words_of(frag, t, n / 64, c));
+#pragma unroll
+        for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
+        if (lane == 0) sum[((size_t) (t >> 3) * G + g) * 8 + (t & 7)] = (float) s;
+    }
+    __syncthreads();   // every thread has the peak
+    if (threadIdx.x == 0) {
+        scales[t] = scale;
+        peak[t] = 0u;
+    }
+}
+
 // residual_norm_quant_own_kernel<true> of a window. The sums keep that kernel's order: its 8 warps' columns are 32 of
 // every 256 each, and a block here has those of 8 / PARTS of them, eight columns a thread. A group's int8 sum is then of
 // all the blocks, whole numbers added over the zeros that the first block left there before its first meeting.
@@ -757,6 +786,14 @@ void gate_quant(const float* att, const float* gate, int64_t ld, int64_t T, int6
             att, gate, ld, T, (int) n, act.frag, act.sum, act.scale);
     });
     check("gate_quant");
+}
+
+void peak_quant(const float* x, int64_t T, int64_t n, uint32_t* peak, const Act& act, void* stream) {
+    if (T <= 0) return;
+    need(n > 0 && n % kWGroup == 0 && peak && !act.low, "peak_quant");
+    peak_quant_kernel<<<(unsigned) act_tokens(T), kPeakThreads, 0, (cudaStream_t) stream>>>(x, T, (int) n, peak, act.frag, act.sum,
+                                                                                           act.scale);
+    check("peak_quant");
 }
 
 void swiglu_quant(const float* gu, int64_t ld, int64_t T, int64_t n, const Act& act, void* stream, void* meet) {
