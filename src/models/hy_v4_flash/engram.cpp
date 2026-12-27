@@ -51,12 +51,14 @@ struct EngramTable::Ring {
     std::vector<Want> want;                      // by row, so that equal ones are one read
     std::vector<uint32_t> free;                  // slots
     uint32_t first[kDepth] = {};                 // the want a slot's read answers first
-    size_t next = 0, busy = 0;
+    size_t next = 0, busy = 0;                   // the first want not asked for; the reads the kernel has
+    uint32_t queued = 0;                         // the reads it has not taken yet
+    bool broken = false;                         // the ring itself fails: no read can be asked for any more
     uint16_t* out = nullptr;
 
     ~Ring() {
         std::string ignored;
-        while (busy != 0 && collect(ignored, true)) {}
+        while (busy != 0 && !broken) collect(ignored, true);
         if (fd >= 0) close(fd);
         if (file >= 0) platform::close_fd(file);
     }
@@ -77,9 +79,15 @@ struct EngramTable::Ring {
         for (uint32_t i = 0; i < kDepth; ++i) free.push_back(i);
         return true;
     }
+    bool fail(std::string& err) {
+        err = std::string("the n-gram table: ") + std::strerror(errno);
+        broken = true;
+        return false;
+    }
+    bool left() const { return next < want.size() || queued != 0; }
     /// Hands the kernel as many of the reads left as there are slots.
     bool submit(std::string& err) {
-        uint32_t tail = *sq_tail, n = 0;
+        uint32_t tail = *sq_tail;
         while (next < want.size() && !free.empty()) {
             const uint32_t slot = free.back();
             free.pop_back();
@@ -94,18 +102,21 @@ struct EngramTable::Ring {
             e.len = (uint32_t) ((from + kRowBytes - start + kBlock - 1) / kBlock * kBlock);
             e.user_data = slot;
             sq_array[tail & sq_mask] = tail & sq_mask;
-            ++tail, ++n;
+            ++tail, ++queued;
             for (const uint32_t row = want[next].row; next < want.size() && want[next].row == row;) ++next;
         }
         store(sq_tail, tail);
-        busy += n;
-        while (n != 0) {
-            const long took = syscall(__NR_io_uring_enter, fd, n, 0, 0, nullptr, 0);
-            if (took < 0 && errno != EINTR && errno != EAGAIN && errno != EBUSY) {
-                err = std::string("the n-gram table: ") + std::strerror(errno);
-                return false;
+        while (queued != 0) {
+            const long took = syscall(__NR_io_uring_enter, fd, queued, 0, 0, nullptr, 0);
+            if (took > 0) {
+                queued -= (uint32_t) took, busy += (size_t) took;
+            } else if (took == 0 || errno == EAGAIN || errno == EBUSY) {   // no room now: the rest goes once a read is done
+                if (busy != 0) return true;
+                if (took == 0) errno = EIO;
+                return fail(err);
+            } else if (errno != EINTR) {
+                return fail(err);
             }
-            if (took > 0) n -= (uint32_t) took;
         }
         return true;
     }
@@ -113,10 +124,7 @@ struct EngramTable::Ring {
     bool collect(std::string& err, bool block) {
         uint32_t head = *cq_head;
         while (block && head == load(cq_tail))
-            if (syscall(__NR_io_uring_enter, fd, 0, 1, IORING_ENTER_GETEVENTS, nullptr, 0) < 0 && errno != EINTR) {
-                err = std::string("the n-gram table: ") + std::strerror(errno);
-                return false;
-            }
+            if (syscall(__NR_io_uring_enter, fd, 0, 1, IORING_ENTER_GETEVENTS, nullptr, 0) < 0 && errno != EINTR) return fail(err);
         bool ok = true;
         for (const uint32_t tail = load(cq_tail); head != tail; ++head) {
             const io_uring_cqe& c = cqes[head & cq_mask];
@@ -166,7 +174,11 @@ bool EngramTable::open(const std::string& path, uint64_t rows, std::string& err)
 
 bool EngramTable::start(const uint32_t* rows, size_t n, uint16_t* out, std::string& err) {
     Ring& r = *ring_;
-    if (r.busy != 0 && !wait(err)) return false;
+    if (r.broken) {
+        err = "the n-gram table: its reads have failed";
+        return false;
+    }
+    if ((r.busy != 0 || r.left()) && !wait(err)) return false;
     r.want.resize(n);
     for (size_t i = 0; i < n; ++i) {
         if (rows[i] >= r.rows) {
@@ -183,14 +195,13 @@ bool EngramTable::start(const uint32_t* rows, size_t n, uint16_t* out, std::stri
 
 bool EngramTable::wait(std::string& err) {
     Ring& r = *ring_;
-    bool ok = true;
-    while (r.busy != 0 || (ok && r.next < r.want.size())) {
-        const size_t before = r.busy;
-        if (before != 0 && !r.collect(err, true)) ok = false;
-        if (!ok && r.busy == before) break;   // the ring itself fails
-        if (ok && !r.submit(err)) ok = false;
+    bool ok = !r.broken;
+    // after a failed read the others still end, those the kernel has not taken among them: their slots are theirs until then
+    while (!r.broken && (r.busy != 0 || r.left())) {
+        if (r.busy != 0 && !r.collect(err, true)) ok = false, r.next = r.want.size();
+        if (!r.broken && r.left() && !r.submit(err)) ok = false;
     }
-    return ok;
+    return ok && !r.broken;
 }
 
 }  // namespace granite::models::hy_v4_flash

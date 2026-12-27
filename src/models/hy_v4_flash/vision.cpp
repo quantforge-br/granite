@@ -1,6 +1,8 @@
 // src/models/hy_v4_flash/vision.cpp - see vision.hpp.
 #include "models/hy_v4_flash/vision.hpp"
 
+#include "granite/models/hy_v4_flash/geometry.hpp"
+
 #include <algorithm>
 
 namespace granite::models::hy_v4_flash {
@@ -33,8 +35,8 @@ bool read_vision_tokens(const core::Json& meta, VisionTokens& t, std::string& er
     if (!c || !c->is_object()) { err = "the pack's meta has no hf_config"; return false; }
     auto id = [&](const char* k, int32_t& out) {
         const core::Json* j = c->get(k);
-        if (!j || !j->is_number()) { err = std::string("hf_config has no ") + k; return false; }
-        out = (int32_t) j->num();
+        if (!j || j->u64() >= (uint64_t) kVocab) { err = std::string("hf_config has no ") + k; return false; }
+        out = (int32_t) j->u64();
         return true;
     };
     return id("image_start_token_id", t.image_start) && id("image_token_id", t.image_pad) &&

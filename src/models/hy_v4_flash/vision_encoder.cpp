@@ -18,8 +18,13 @@ bool ImageEncoder::stage(const core::FileRange& section, int n_embd, std::string
     if (section.empty() || section.bytes == 0) { err = "--vision needs a vision projector: the model file has none (vision/mmproj); --mmproj FILE gives one"; return false; }
     vision::Mmproj mp;
     auto e = std::make_unique<vision::CudaEncoder>();
-    if (!mp.open(section, err, kProjector) || !e->stage(mp, true, err) || !e->create(err)) return false;
+    if (!mp.open(section, err, kProjector)) return false;
     if (mp.hp().proj != n_embd) { err = "the vision projector's width differs from the model's"; return false; }
+    if (mp.hp().patch != vision_geometry().patch || mp.hp().merge != vision_geometry().merge) {
+        err = "the vision projector's patches differ from the preprocessor's";
+        return false;
+    }
+    if (!e->stage(mp, true, err) || !e->create(err)) return false;
     mp.release();
     enc_ = std::move(e);
     // the warm-up: a gray picture at the largest size, in a region freed before the context is sized

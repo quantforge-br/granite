@@ -20,6 +20,7 @@ struct EngramHash {
     int32_t pad = 0;                                             ///< the token before the first
     uint64_t mult[kEngramLayers][kNgram] = {};
     uint64_t size[kEngramLayers][kEngramRows] = {}, first[kEngramLayers][kEngramRows] = {};
+    uint64_t table = 0;                                          ///< the rows of the table
 
     /// The table's rows of n-gram layer `e` for `token`, which follows `prev1`, which follows `prev2`; below 0: before the
     /// text's first token, or a place without a token. False for a token without n-grams, whose rows are the pad's.

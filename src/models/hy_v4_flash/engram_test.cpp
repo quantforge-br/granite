@@ -86,6 +86,13 @@ void test_reads() {
             check(!t.read(&past, 1, one, err), "a row past the end is refused");
             const uint32_t last = kRows - 1;
             check(t.read(&last, 1, one, err) && std::memcmp(one, &table[(size_t) last * kEngramWidth], sizeof one) == 0, "and the next read goes on");
+            std::filesystem::resize_file(path, head.size() + kRows / 2 * kEngramWidth * 2);
+            std::vector<uint32_t> rows(3000);
+            std::vector<uint16_t> got(rows.size() * kEngramWidth);
+            for (uint32_t& r : rows) r = (uint32_t) (rng() % kRows);
+            check(!t.read(rows.data(), rows.size(), got.data(), err), "a table cut short is an error");
+            const uint32_t early = 7;
+            check(t.read(&early, 1, one, err) && std::memcmp(one, &table[(size_t) early * kEngramWidth], sizeof one) == 0, "after which reads go on");
         }
     }
     std::filesystem::remove(path);

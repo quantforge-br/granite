@@ -3,6 +3,7 @@
 
 #include "granite/platform/file.hpp"
 
+#include <algorithm>
 #include <cmath>
 
 namespace granite::models::hy_v4_flash {
@@ -91,13 +92,19 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     if (!layers || !mult || !first || !size) return refuse("ple.layers");
     if (!pad || !pad->is_number() || pad->num() < 0 || pad->num() >= kVocab) return refuse("engram.pad_token_id");
     for (int e = 0; e < kEngramLayers; ++e) {
-        const int l = (int) (*layers)[e].num();
-        if (l < 0 || l >= kLayers || p.geo.engram[l] >= 0) return refuse("ple.layers");
+        const uint64_t l = (*layers)[e].u64();
+        if (l >= (uint64_t) kLayers || p.geo.engram[l] >= 0) return refuse("ple.layers");
         p.geo.engram[l] = e;
-        for (int i = 0; i < kNgram; ++i) p.hash.mult[e][i] = (*mult)[e * kNgram + i].u64();
+        for (int i = 0; i < kNgram; ++i) {
+            const Json& m = (*mult)[e * kNgram + i];
+            if (m.type != Json::Type::Int || m.neg) return refuse("ple.layer_multipliers");
+            p.hash.mult[e][i] = m.u64();
+        }
         for (int i = 0; i < kEngramRows; ++i) {
-            p.hash.first[e][i] = (*first)[e * kEngramRows + i].u64(), p.hash.size[e][i] = (*size)[e * kEngramRows + i].u64();
-            if (p.hash.size[e][i] == 0) return refuse("ple.head_vocab_sizes");
+            const uint64_t from = (*first)[e * kEngramRows + i].u64(), rows = (*size)[e * kEngramRows + i].u64();
+            if (rows == 0 || rows > UINT32_MAX || from > UINT32_MAX - rows) return refuse("ple.head_vocab_sizes");   // a row's number is 32 bits
+            p.hash.first[e][i] = from, p.hash.size[e][i] = rows;
+            p.hash.table = std::max(p.hash.table, from + rows);
         }
     }
     if (!read_tensors(p.file, "gguf", p.tensors, err)) return false;
@@ -105,7 +112,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     p.hash.token_map.resize(kVocab);
     p.hash.pad = (int32_t) pad->num();
     const int fd = platform::open_fd_utf8(path);
-    const bool read = map && map->type == kTypeI32 && map->bytes == kVocab * sizeof(int32_t) && fd >= 0 &&
+    const bool read = map && map->type == kTypeI32 && map->shape == std::vector<uint64_t>{(uint64_t) kVocab} && map->bytes == kVocab * sizeof(int32_t) && fd >= 0 &&
                       platform::pread_all(fd, p.hash.token_map.data(), map->bytes, map->offset);
     if (fd >= 0) platform::close_fd(fd);
     if (!read || p.hash.token_map[(size_t) p.hash.pad] < 0) {
