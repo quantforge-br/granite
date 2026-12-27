@@ -23,8 +23,11 @@ constexpr int kChunkPass = 64;       ///< the entries a prompt's pass takes
 
 enum class Units : int { Q5_0 = 6, Q5_1 = 7, Q8_0 = 8 };   ///< ggml's types, in units (tools/convert/units32.py)
 constexpr size_t unit_bytes(Units u) { return u == Units::Q5_0 ? 704 : u == Units::Q5_1 ? 768 : 1088; }
+constexpr size_t kSmallUnit = 1408;     ///< a unit of Mamba's projections: 16 rows by 64 columns of 11 bits (units.cuh)
+constexpr float kSmallScale = 256.0f;   ///< a value over its FP16 operand
 /// The bytes of a projection of `rows` by `cols`.
 constexpr size_t units_bytes(Units u, int64_t rows, int64_t cols) { return (size_t) (rows / kUnit) * (size_t) (cols / kUnit) * unit_bytes(u); }
+constexpr size_t small_bytes(int64_t rows, int64_t cols) { return (size_t) (rows / 16) * (size_t) (cols / 64) * kSmallUnit; }
 
 /// Rows rounded for integer products: q[row][cols], and per 32 columns s[row][cols / 32] the scale and, for weights with
 /// offsets (Q5_1), sum[row][cols / 32] the scale times the sum of the codes. A scale's last two bits are zero, so
@@ -62,9 +65,12 @@ void attn_in(const uint8_t* w, const Act8& x, int T, float* q, const Cells& cell
 /// The card's part of an attention's output, w [kEmbd][kQShare] Q8_0: FP16 into own [T][kEmbd] and to the other card.
 void attn_out(const uint8_t* w, const Act8& x, int T, uint16_t* own, const Link& link, void* stream);
 
-/// ssm_in [kSsmInRows][kEmbd] BF16 against BF16 rows, into the ring's rows from at->pos on.
+/// Mamba's projections as the products read them, from the pack's BF16 units (rows and cols whole units of both): the values as
+/// they are, and those below 2^-6 to the nearest of steps of 2^-13. All have to be below 2 in size; the units that hold others count in `beyond`.
+void small_units(const uint8_t* bf16, int rows, int cols, uint8_t* to, uint32_t* beyond, void* stream);
+/// ssm_in [kSsmInRows][kEmbd] of 11-bit values against FP16 rows, into the ring's rows from at->pos on.
 void ssm_in(const uint8_t* w, const uint16_t* x, int T, const Place* at, float* ring, void* stream);
-/// ssm_out [kEmbd][kInnerShare] BF16: as attn_out.
+/// ssm_out [kEmbd][kInnerShare] of 11-bit values against FP16 rows: as attn_out.
 void ssm_out(const uint8_t* w, const uint16_t* x, int T, uint16_t* own, const Link& link, void* stream);
 
 // ---- the residual between the blocks ------------------------------------------------------------------------------------
@@ -83,7 +89,7 @@ struct Read {
     const float* norm = nullptr;   ///< [kEmbd]
     float eps = kNormEps;
     float* x = nullptr;            ///< [T][kEmbd]
-    uint16_t* b = nullptr;         ///< BF16
+    uint16_t* half = nullptr;      ///< FP16
     Act8 q;                        ///< int8; without `sum`
     /// h itself as int8, for a drafter: the rows from `tap_first` on, `tap_ld` values apart (their scales tap_ld / 32).
     Act8 tap;
@@ -179,7 +185,7 @@ struct SsmRun {
     /// Whether the state goes on to the run's end. Else it goes to at->pos, and the run's rows may still be dropped.
     bool keep = false;
     float* y = nullptr;             ///< [T][kInnerShare], before the norm
-    uint16_t* out = nullptr;        ///< [T][kInnerShare] BF16
+    uint16_t* out = nullptr;        ///< [T][kInnerShare] FP16
     uint32_t* arrived = nullptr;    ///< [kGroupsShare], zero between runs: a window's blocks of a group that are done
     float* inputs = nullptr;        ///< a prompt's: [T + kRing][kSsmInputs], what the channels of a group and of a head share
 };

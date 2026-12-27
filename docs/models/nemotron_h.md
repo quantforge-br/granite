@@ -26,7 +26,8 @@ python3 tools/model_file.py verify model.granite
 
 `--sums` names a list by `sha256sum`: a source file that does not match its line stops the conversion. A GGUF whose experts are
 Q5_0 in both roles converts too. The file holds each projection as the two cards' shares, in the order the kernels read
-(`tools/convert/units32.py`), so a start copies them as they are.
+(`tools/convert/units32.py`), so a start copies them as they are. Mamba's projections alone change on the card: a start makes
+[11-bit values](../precision/nemotron_h.md#arithmetic) of them, which take 31% less memory and are read that much faster.
 
 ## Architecture
 

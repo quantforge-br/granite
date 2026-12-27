@@ -8,6 +8,9 @@
 //
 // A product adds onto 1.5 2^23 instead of zero. Its sum c, below 2^22 in size, then has the bits of the float
 // 1.5 2^23 + c, and one fused multiply-add takes that to c times the activations' scale, rounded once: no conversion.
+//
+// Mamba's projections are FP16 operands of `mma m16n8k16` in 11 bits, a sign, three bits of the exponent and seven of the
+// mantissa: 1 / kSmallScale of the values, all below 2 in size. Those under 2^-6 are subnormal, which the products take as they are.
 #pragma once
 
 #include "granite/models/nemotron_h/kernels.hpp"
@@ -108,7 +111,60 @@ __device__ __forceinline__ void mma_bf16(float (&c)[2][2], const uint4& a, uint2
                  : "+f"(c[0][0]), "+f"(c[0][1]), "+f"(c[1][0]), "+f"(c[1][1])
                  : "r"(a.x), "r"(a.y), "r"(a.z), "r"(a.w), "r"(b.x), "r"(b.y));
 }
+/// The same, FP16.
+__device__ __forceinline__ void mma_f16(float (&c)[2][2], const uint32_t* a, uint2 b) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                 : "+f"(c[0][0]), "+f"(c[0][1]), "+f"(c[1][0]), "+f"(c[1][1])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b.x), "r"(b.y));
+}
 constexpr int kBfUnit = 1024;   // bytes of a BF16 unit: 32 rows by 16 columns, rows 16 .. 31 in its second half
+
+/// What a lane reads of a unit of Mamba's, 16 rows by 64 columns: the operand words of four steps, in eleven. Those hold their two
+/// values' sign in bit 15 and the rest in bits 12 .. 3 of each half, and in bits 14, 13 and 2 .. 0 the other five words: 11 + i has
+/// bits 9 .. 5 of its values in word 2 i, bits 4 .. 0 in word 2 i + 1 and the signs in word 10.
+struct Small {
+    static constexpr int bytes = kSmallUnit, rows = 16, cols = 64, steps = 4;
+    uint4 a, b;
+    uint2 c;
+    uint32_t d;
+    __device__ __forceinline__ void load(const uint8_t* unit, int lane) {
+        a = weights4(unit + 16 * lane), b = weights4(unit + 512 + 16 * lane);
+        c = weights2(unit + 1024 + 8 * lane), d = weights1(unit + 1280 + 4 * lane);
+    }
+    /// The places that word 11 + n has its signs in word 10 below their own.
+    static __device__ __forceinline__ constexpr int sign_place(int n) { return n < 2 ? 1 + n : 11 + n; }
+    /// The first operands of a step.
+    __device__ __forceinline__ void operands(uint32_t* o, int step) const {
+        const uint32_t w[11] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w, c.x, c.y, d};
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int k = 4 * step + i;
+            if (k < 11) {
+                o[i] = w[k] & 0x9ff89ff8u;
+            } else {
+                const int n = k - 11;
+                const uint32_t high = w[2 * n], low = w[2 * n + 1];
+                o[i] = (high >> 2 & 0x18001800u) | (high << 8 & 0x07000700u) | (low >> 7 & 0x00c000c0u) | (low << 3 & 0x00380038u) | (d << sign_place(n) & 0x80008000u);
+            }
+        }
+    }
+    /// The lane's part of a unit from its sixteen words of operands.
+    static __device__ __forceinline__ void store(uint8_t* unit, int lane, const uint32_t (&o)[16]) {
+        uint32_t w[11];
+#pragma unroll
+        for (int i = 0; i < 11; ++i) w[i] = o[i];
+#pragma unroll
+        for (int n = 0; n < 5; ++n) {
+            const uint32_t v = o[11 + n];
+            w[2 * n] |= (v << 2 & 0x60006000u) | (v >> 8 & 0x00070007u), w[2 * n + 1] |= (v << 7 & 0x60006000u) | (v >> 3 & 0x00070007u);
+            w[10] |= (v & 0x80008000u) >> sign_place(n);
+        }
+        *reinterpret_cast<uint4*>(unit + 16 * lane) = make_uint4(w[0], w[1], w[2], w[3]);
+        *reinterpret_cast<uint4*>(unit + 512 + 16 * lane) = make_uint4(w[4], w[5], w[6], w[7]);
+        *reinterpret_cast<uint2*>(unit + 1024 + 8 * lane) = make_uint2(w[8], w[9]);
+        *reinterpret_cast<uint32_t*>(unit + 1280 + 4 * lane) = w[10];
+    }
+};
 
 /// A lane's fp32 sums of 32 rows by eight entries: v[r][i] of row 8 r + g and entry 2 t + i.
 struct Sums {
@@ -125,6 +181,11 @@ struct Sums {
     __device__ __forceinline__ void add(const uint4 (&a)[2], uint2 b) {
         mma_bf16(*reinterpret_cast<float(*)[2][2]>(v), a[0], b);
         mma_bf16(*reinterpret_cast<float(*)[2][2]>(v + 2), a[1], b);
+    }
+    /// Adds the products of FP16 operands of 16 columns.
+    __device__ __forceinline__ void add(const uint32_t (&o)[8], uint2 b) {
+        mma_f16(*reinterpret_cast<float(*)[2][2]>(v), o, b);
+        mma_f16(*reinterpret_cast<float(*)[2][2]>(v + 2), o + 4, b);
     }
     template <Units U, bool BU>
     __device__ __forceinline__ void add(const uint32_t (&o)[8], uint2 dw, uint2 mw, uint2 b, float2 s, float2 sum) {

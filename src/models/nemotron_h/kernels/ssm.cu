@@ -11,7 +11,7 @@
 // not wait for the one before it.
 #include "units.cuh"
 
-#include <cuda_bf16.h>
+#include "granite/kernels/half_bits.cuh"
 
 namespace granite::models::nemotron_h {
 namespace {
@@ -48,8 +48,8 @@ __device__ __forceinline__ void norm_row(const SsmRun& a, int t, int group) {
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         const float4 g = *reinterpret_cast<const float4*>(a.w.norm + group * kGroupWidth + 4 * lane + 128 * i);
-        const __nv_bfloat162 p = __floats2bfloat162_rn(v[i].x * inv * g.x, v[i].y * inv * g.y), q = __floats2bfloat162_rn(v[i].z * inv * g.z, v[i].w * inv * g.w);
-        *reinterpret_cast<uint2*>(a.out + from + 128 * i) = make_uint2(*reinterpret_cast<const uint32_t*>(&p), *reinterpret_cast<const uint32_t*>(&q));
+        *reinterpret_cast<uint2*>(a.out + from + 128 * i) =
+            granite::kernels::half_words(make_float4(v[i].x * inv * g.x, v[i].y * inv * g.y, v[i].z * inv * g.z, v[i].w * inv * g.w));
     }
 }
 

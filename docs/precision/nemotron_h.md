@@ -10,8 +10,10 @@ are FP32.
 - **Integer products** (experts, attention, head, the drafter's layers). A row is rounded once, in groups of 32 values under one
   FP32 scale: int8, or uint8 for an expert's down projection, whose input is a square. The sum of a unit's 32 products is an exact
   int32; times the two scales it enters the row's FP32 sum, unit after unit in the columns' order.
-- **Mamba-2's projections** multiply BF16 rows by BF16 weights, two columns at a time in FP32. The convolution, the scan and its
-  states are FP32. The step sizes, the decays and the group norms are computed in FP32.
+- **Mamba-2's projections** are 11-bit values, which the cards make from the pack's BF16 at every start: the sign, three bits of the
+  exponent and BF16's seven of the mantissa. A value of 2^-6 or more stays what it is, a smaller one is rounded to a multiple of 2^-13, and
+  a projection with a value of 2 or more stops the start. Their rows are rounded to FP16, and two columns at a time enter an FP32 sum.
+- **Mamba-2's recurrence**, its convolution, step sizes, decays, states and group norms, is computed in FP32.
 - **Attention** keeps keys and values in FP16 and computes scores, softmax and sums in FP32.
 - **The residual** is FP32 on both cards. A block's output is the sum of the two cards' parts, each rounded to FP16, added in one
   order on both.
@@ -23,9 +25,10 @@ exception: the order in which it adds a prompt's positions depends on how many r
 ## Kernel checks
 
 `nemotron_h_kernels_parity` compares each kernel with an FP64 reference on the host, within the error its own rounding allows, and
-checks bitwise that a row alone, in a window and in a prompt is the same: the products of the three unit formats and BF16, the
-residual's updates and reads, the router's scores, the experts' plan and passes, the scan with rows left over from a window, the attention at the edges
-of its tiles, and the drafter's kernels.
+checks bitwise that a row alone, in a window and in a prompt is the same: the products of the three unit formats, of
+Mamba's 11-bit values and of BF16, the residual's updates and reads, the router's scores, the experts' plan and passes, the scan with rows
+left over from a window, the attention at the edges of its tiles, and the drafter's kernels. The 11-bit values themselves are compared with
+ones that the host rounds.
 
 ## Against BF16
 

@@ -5,8 +5,6 @@
 
 #include "granite/kernels/peer_exchange.cuh"
 
-#include <cuda_bf16.h>
-
 namespace granite::models::nemotron_h {
 namespace {
 
@@ -93,10 +91,7 @@ __global__ void __launch_bounds__(kThreads) residual_kernel(float* __restrict__ 
     const float4 g = __ldg(reinterpret_cast<const float4*>(r.norm + col));
     const float x[4] = {v.x * inv * g.x, v.y * inv * g.y, v.z * inv * g.z, v.w * inv * g.w};
     if (r.x != nullptr) *reinterpret_cast<float4*>(r.x + at) = make_float4(x[0], x[1], x[2], x[3]);
-    if (r.b != nullptr) {
-        const __nv_bfloat162 p = __floats2bfloat162_rn(x[0], x[1]), q = __floats2bfloat162_rn(x[2], x[3]);
-        *reinterpret_cast<uint2*>(r.b + at) = make_uint2(*reinterpret_cast<const uint32_t*>(&p), *reinterpret_cast<const uint32_t*>(&q));
-    }
+    if (r.half != nullptr) *reinterpret_cast<uint2*>(r.half + at) = bk::half_words(make_float4(x[0], x[1], x[2], x[3]));
     if (r.q.q != nullptr) put8(x, r.q, at);
 }
 

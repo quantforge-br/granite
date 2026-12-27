@@ -84,7 +84,7 @@ struct Lane {
         uint16_t *own, *other;   ///< the cards' parts of the last block's output
     } waves[2];
     float* x;                    ///< the residual normed, in the forms a block reads
-    uint16_t* b;
+    uint16_t* half;
     Act8 q;
     float *rows, *inputs, *y;    ///< Mamba's
     uint16_t* mixed;
@@ -114,7 +114,7 @@ struct Lane {
             w.other = work.take<uint16_t>((size_t) kChunk * kEmbd);
         }
         x = work.take<float>((size_t) kChunk * kEmbd);
-        b = work.take<uint16_t>((size_t) kChunk * kEmbd);
+        half = work.take<uint16_t>((size_t) kChunk * kEmbd);
         q = work.act8(kChunk, kEmbd, false);
         // one place for what lives inside a block of each kind
         const size_t from = work.bytes;
@@ -322,7 +322,7 @@ class Session final : public model::ModelSession {
         } else {
             const BlockWeights& b = l.c->blocks[k];
             r.norm = b.norm;
-            if (b.kind == Block::Mamba) r.b = l.b;
+            if (b.kind == Block::Mamba) r.half = l.half;
             else r.q = l.q;
             if (b.kind == Block::Moe) r.x = l.x;
         }
@@ -333,8 +333,8 @@ class Session final : public model::ModelSession {
     void mamba(Lane& l, int w, int n, const BlockWeights& b, bool window, bool keep, bool state_only) {
         const Lane::Wave& v = l.waves[w];
         float* const ring = l.rings + b.index * kRingFloats;
-        if (window) ssm_in(b.in, l.b, n, v.at, ring, l.st);
-        else ssm_in_prompt(b.in, l.b, n, l.rows, l.st);
+        if (window) ssm_in(b.in, l.half, n, v.at, ring, l.st);
+        else ssm_in_prompt(b.in, l.half, n, l.rows, l.st);
         mark(l, kSsmIn);
         SsmRun r;
         r.w = b.ssm;
