@@ -6,7 +6,7 @@ model writes on its own: made-up code files stand in a long text, and the model 
 Nothing in a file can be guessed, so every token has to come out of the cache. Half of the files (`twin`) stand in the
 text in two revisions that differ in a digit or so every fourth line, and only the header says which one is asked for.
 The text and the question are a user's turn in the model's own chat template, with thinking off (or at its least), and the
-reply is opened up to the file's first line.
+reply is opened up to the file's header.
 
   python3 tools/long_copy.py --model FILE.granite --text FILE [FILE ...] --out DIR [--context 32768,131072]
                              [--passages 24] [--length 256] [--seed 0] [--engine-bin BIN] [-- ENGINE ARGS...]
@@ -47,7 +47,6 @@ from tokenizer import Tokenizer  # noqa: E402
 
 ENGINE_BIN = HERE.parent / "bin" / "granite"
 DRAWS = 2000
-OPENING = "```python\n"         # the reply's first line, given to the model
 WORDS = ("amber anchor basin birch canyon cedar cobalt copper delta ember falcon fjord garnet harbor hollow indigo juniper "
          "lantern larch marble meadow mosaic onyx orchard pebble prairie quartz raven ridge saffron thistle tundra violet "
          "walnut willow zephyr").split()
@@ -79,12 +78,12 @@ def edited(line: str, rng: random.Random) -> str:
 
 
 def header(name: str) -> str:
-    return f"\n\n### file: {name}\n"
+    return f"### file: {name}\n"
 
 
 def build(tok: Tokenizer, text: list[int], context: int, passages: int, length: int, seed: int) -> tuple[list[int], list[dict]]:
-    """The ids of a context of `context` tokens, and per passage its kind, its depth, the ids asked for and the ids of the
-    question that follows the context in the same turn."""
+    """The ids of a context of `context` tokens, and per passage its kind, its depth, the ids asked for, the ids of the
+    question that follows the context in the same turn and those the reply is opened with."""
     rng = random.Random(f"{seed} {context}")
     blocks, asked = [], []
     for i in range(passages):
@@ -103,11 +102,12 @@ def build(tok: Tokenizer, text: list[int], context: int, passages: int, length: 
             blocks.append((None, f"{path}, revision {revisions[1]}", tok.encode("\n".join(other) + "\n")))
         blocks.append((i, name, want))
         asked.append({"passage": i, "kind": kind, "want": want[:length],
-                      "question": tok.encode(f"\n\nWrite the file {name} again, copied exactly, in one code block.")})
+                      "question": tok.encode(f"\n\nWrite the file {name} again, copied exactly, in one code block."),
+                      "opening": tok.encode("```python\n" + header(name))})
     rng.shuffle(blocks)
 
     end = tok.encode("### end of file\n\n")
-    blocks = [(i, tok.encode(header(name)), body) for i, name, body in blocks]
+    blocks = [(i, tok.encode("\n\n" + header(name)), body) for i, name, body in blocks]
     room = context - sum(len(head) + len(body) + len(end) for _, head, body in blocks)
     if room < context // 2:
         raise ValueError(f"a context of {context} tokens is too short: the files would take {context - room} of them")
@@ -128,8 +128,8 @@ def load_tokenizer(files: dict[str, bytes]) -> Tokenizer:
 
 
 def turn(inputs: modelfile.ModelInputs, tok: Tokenizer) -> tuple[list[int], list[int]]:
-    """The ids before a user's text, and those from its end to the reply's first line. They are cut out of a finished turn,
-    where the template itself writes what stands between a question and an answer without thinking."""
+    """The ids before a user's text and those between it and the reply, cut out of a finished turn: there the template itself
+    writes what stands between a question and an answer without thinking."""
     dialect = dialect_for(inputs.meta["gguf_kv"]["general.architecture"])
     template = dialect.template(inputs.tokenizer.get("chat_template.jinja", b"").decode("utf-8"))
     asked, reply = "@asked@", "@reply@"
@@ -138,7 +138,7 @@ def turn(inputs: modelfile.ModelInputs, tok: Tokenizer) -> tuple[list[int], list
                            **dialect.template_kwargs({"enable_thinking": False}))
     before, rest = done.split(asked)
     between, _ = rest.split(reply)
-    return tok.encode(before, parse_special=True), tok.encode(between + OPENING, parse_special=True)
+    return tok.encode(before, parse_special=True), tok.encode(between, parse_special=True)
 
 
 # ------------------------------------------------------------------ the engine
@@ -174,7 +174,7 @@ def run(a: argparse.Namespace, extra: list[str]) -> int:
     text = tok.encode(source[:8 * contexts[-1]])
     prompts = [(c, *build(tok, text, c, a.passages, a.length, a.seed)) for c in contexts]
 
-    longest = max(len(before + ids + q["question"] + after) for _, ids, asked in prompts for q in asked) + a.length
+    longest = max(len(before + ids + q["question"] + after + q["opening"]) for _, ids, asked in prompts for q in asked) + a.length
     args = set_args(["--model", str(Path(a.model).resolve()), "--max-context", str((longest // 1024 + 1) * 1024)], extra)
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -194,7 +194,7 @@ def run(a: argparse.Namespace, extra: list[str]) -> int:
                 key = hashlib.sha256(",".join(map(str, before + ids + after)).encode()).hexdigest()[:16]
                 for q in asked:
                     t = time.time()
-                    got, lps = generate(proc, before + ids + q["question"] + after, a.length)
+                    got, lps = generate(proc, before + ids + q["question"] + after + q["opening"], a.length)
                     f.write(json.dumps({"context": context, "text": key, **{k: q[k] for k in ("passage", "kind", "depth", "want")},
                                         "got": got, "lp": lps}) + "\n")
                     f.flush()

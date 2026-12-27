@@ -36,9 +36,9 @@ for line in sys.stdin:
     assert keys == ["temperature=0", "logprobs=0"], keys
     text = bytes(map(int, ids.split(",")))
     _, asks, rest = text.rpartition(b"Write the file ")
-    head = b"\\n\\n### file: " + rest.split(b" again, ")[0] + b"\\n"
-    at = text.index(head) + len(head) if asks else 0
-    assert text.startswith(b"<user>") and (not asks or text.endswith(b"</user><think></think>```python\\n")), text[-60:]
+    head = b"### file: " + rest.split(b" again, ")[0] + b"\\n"
+    at = text.index(b"\\n\\n" + head) + 2 + len(head) if asks else 0
+    assert text.startswith(b"<user>") and (not asks or text.endswith(b"</user><think></think>```python\\n" + head)), text[-90:]
     reply = bytearray(text[at:at + int(n)])
     if asked == FAIL:
         print("ERR out of memory", flush=True)
@@ -73,6 +73,7 @@ class Prompts(unittest.TestCase):
             self.assertEqual(text.count(bytes(q["want"])), 1)
             name = bytes(q["question"]).split(b"Write the file ")[1].split(b" again, ")[0]
             head = b"\n\n### file: " + name + b"\n"
+            self.assertEqual(bytes(q["opening"]), b"```python" + head[1:])
             self.assertEqual(text.count(head), 1)
             self.assertTrue(text[:q["depth"]].endswith(head))
 
