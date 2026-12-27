@@ -834,7 +834,7 @@ private:
             const int32_t* batch = steps + off * qk::kStepCount;
             const auto view = paged ? qk::basin_gather(sc.kv.basin, qi, pools, selection, batch, (int) d_.cap, rows, s, prefix) : pools;
             qk::qsa_prompt_attn(b.qcur + off * HD, b.qfull + off * Q, view, selection, batch, d_.cap, shapes,
-                                b.attn_scr, codes + (size_t) off * HD, scales + off, rows, s, T_ > kPromptChunk ? kPromptChunk / 2 : T);
+                                b.attn_scr, codes + (size_t) off * HD, scales + off, rows, s, T);
             off += rows;
         }
         const i8::Segment out{w.o.codes, N, b.bo + (size_t) r.off * N, N, w.o.scales};
