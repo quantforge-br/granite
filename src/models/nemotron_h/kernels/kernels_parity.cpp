@@ -346,7 +346,7 @@ void ssm() {
     Place* const at = alloc<Place>(1);
     float* const rows = dev(in);
     must(cudaMemset(arrived, 0, kGroupsShare * 4));
-    run.ring = ring, run.state = state, run.at = at, run.arrived = arrived;
+    run.ring = ring, run.state = state, run.at = at, run.arrived = arrived, run.inputs = alloc<float>((size_t) (kChunk + kRing) * kSsmInputs);
     Place now;
     std::vector<uint16_t> got((size_t) N * kInnerShare);
     const auto reset = [&] {

@@ -85,7 +85,7 @@ struct Lane {
     float* x;                    ///< the residual normed, in the forms a block reads
     uint16_t* b;
     Act8 q;
-    float *rows, *y;             ///< Mamba's
+    float *rows, *inputs, *y;    ///< Mamba's
     uint16_t* mixed;
     float *query, *scratch;      ///< an attention's
     Act8 heads;
@@ -125,6 +125,7 @@ struct Lane {
         };
         inside([&] {
             rows = work.take<float>((size_t) kChunk * kSsmInRows);
+            inputs = work.take<float>((size_t) (kChunk + kRing) * kSsmInputs);
             y = work.take<float>((size_t) kChunk * kInnerShare);
             mixed = work.take<uint16_t>((size_t) kChunk * kInnerShare);
         });
@@ -322,6 +323,7 @@ class Session final : public model::ModelSession {
         r.y = l.y;
         r.out = l.mixed;
         r.arrived = l.arrived;
+        r.inputs = window ? nullptr : l.inputs;
         ssm_run(r, l.st);
         if (!window) ssm_ring(l.rows, n, v.at, ring, l.st);
         mark(l, kSsm);

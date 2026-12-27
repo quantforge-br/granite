@@ -176,7 +176,9 @@ struct SsmRun {
     float* y = nullptr;             ///< [T][kInnerShare], before the norm
     uint16_t* out = nullptr;        ///< [T][kInnerShare] BF16
     uint32_t* arrived = nullptr;    ///< [kGroupsShare], zero between runs: a window's blocks of a group that are done
+    float* inputs = nullptr;        ///< a prompt's: [T + kRing][kSsmInputs], what the channels of a group and of a head share
 };
+constexpr int kSsmInputs = 2 * kBcShare + 2 * kSsmHeadsShare;   ///< B*, C*, d and exp(d a)
 void ssm_run(const SsmRun& r, void* stream);
 /// The last rows of a run's [T] into the ring, for the runs after it.
 void ssm_ring(const float* rows, int T, const Place* at, float* ring, void* stream);
