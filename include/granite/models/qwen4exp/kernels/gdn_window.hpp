@@ -1,8 +1,8 @@
 // include/granite/models/qwen4exp/kernels/gdn_window.hpp - the gated delta-net (GDN) block of a decode window, and its commit.
 //
-//   dec_gdn_rec_split  conv1d + SiLU + q/k L2 norm, the alpha/beta gates and the delta-rule recurrence over the window
-//                      from the untouched state; writes the raw (pre-norm) output
-//   dec_gdn_rec_norm   the gated RMS norm of that output, y = rms_norm(o) * gamma * sigmoid(z), and the q8_1 of y
+//   dec_gdn_rec        conv1d + SiLU + q/k L2 norm, the alpha/beta gates and the delta-rule recurrence over the window
+//                      from the untouched state, then the gated RMS norm of its output, y = rms_norm(o) * gamma *
+//                      sigmoid(z), and the q8_1 of y
 //   dec_gdn_gates      the alpha/beta gates of a window's rows alone, the values the recurrence computes
 //   gdn_commit_layers  once acceptance is known: the first n_keep rows replayed into the state and conv history
 //
@@ -41,9 +41,10 @@ struct DecRecArgs {
     float* o = nullptr;              // the raw (pre-norm) output, token t at o + t * h_v * S
     float* y = nullptr;              // optional fp32 output of the norm, laid out as o
     void* yq = nullptr;              // q8_1 of the norm's output, token t at block t * h_v * S / 32
+    uint32_t* done = nullptr;        // [h_v] scratch: zero before the first launch, and left zero
     int C = 0, n_embd = 0, h_k = 0, h_v = 0;
     float eps = 0.0f;
-    // a window of one row whose row is kept writes the state after it back where it read it (dec_gdn_rec_split; wider
+    // a window of one row whose row is kept writes the state after it back where it read it (dec_gdn_rec; wider
     // windows ignore it): the commit of that row, bitwise, then GdnCommitLayers::conv_only
     bool single_in_place = false;
 };
@@ -55,14 +56,13 @@ bool dec_gdn_rec_supported(int n_embd);
 void dec_gdn_gates(const DecRecArgs& a, int n_tok, float* gates, void* stream);
 /// The recurrence of tokens [0, n_tok) from the untouched state (n_tok <= kDecMaxT); four blocks per value head, each a
 /// quarter of the state's columns.  Writes a.h, a.gate, a.beta (the commit's inputs) and a.o, and with a.single_in_place
-/// and one row the state after it; never reads z, so the z projection can run beside it.
-void dec_gdn_rec_split(const DecRecArgs& a, int n_tok, void* stream);
-/// The gated RMS norm of a.o with a.z and a.gamma: writes a.yq (and a.y when set).  a.o may alias a.y.
-void dec_gdn_rec_norm(const DecRecArgs& a, int n_tok, void* stream);
+/// and one row the state after it; then the gated RMS norm of a.o with a.z and a.gamma: a.yq (and a.y when set, which
+/// a.o may alias).
+void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream);
 
 /// n_layers consecutive GDN layers' commits (layer l's state at state + l * state_stride, its conv history right after
 /// the S x h_v x S state; h / qkv at l * h_stride, gate / beta at l * gb_stride): the conv history and the state replayed
-/// over the first *n_keep rows (at most kDecMaxT), from the rows dec_gdn_rec_split stored and the raw qkv rows.
+/// over the first *n_keep rows (at most kDecMaxT), from the rows dec_gdn_rec stored and the raw qkv rows.
 struct GdnCommitLayers {
     float* state = nullptr;
     const float *h = nullptr, *qkv = nullptr, *gate = nullptr, *beta = nullptr;

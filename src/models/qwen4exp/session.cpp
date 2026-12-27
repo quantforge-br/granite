@@ -115,6 +115,7 @@ struct Bufs {
     void* hc_scr = nullptr;
     // GDN: what a commit replays (per layer), the window's own rows
     float *qkv = nullptr, *h = nullptr, *gate = nullptr, *beta = nullptr, *z = nullptr, *o = nullptr;
+    uint32_t* gdn_done = nullptr;   // the recurrence's scratch, zero between its launches
     // sparse attention
     float *qfull = nullptr, *qcur = nullptr, *kcur = nullptr, *vcur = nullptr, *idx_raw = nullptr, *qidx = nullptr;
     void* topk_scratch = nullptr;
@@ -168,6 +169,7 @@ void lay(Bufs& b, Carve& c, const Geometry& g, const Dims& d, bool basin) {
     b.beta = c.take<float>(ng * R * HV);
     b.z = c.take<float>(R * V);
     b.o = c.take<float>(R * V);
+    b.gdn_done = c.take<uint32_t>(HV);
     b.qfull = c.take<float>(R * (uint64_t) g.n_head * g.head_dim * 2);
     b.qcur = c.take<float>(R * (uint64_t) g.n_head * g.head_dim);
     b.kcur = c.take<float>(R * KVW);
@@ -1054,14 +1056,14 @@ private:
         a.beta = b.beta + (size_t) gi * kMaxRows * HV;
         a.o = b.o;
         a.yq = b.xq;
+        a.done = b.gdn_done;
         a.C = C;
         a.n_embd = N;
         a.h_k = g.ssm_k_heads;
         a.h_v = HV;
         a.eps = g.eps;
         a.single_in_place = T == 1;   // the row of a one-row window is kept (settle refuses to drop it)
-        qk::dec_gdn_rec_split(a, T, s);
-        qk::dec_gdn_rec_norm(a, T, s);
+        qk::dec_gdn_rec(a, T, s);
         qk::i8row_mmvq(w.ssm_out.codes, b.xq, b.bo, V, N, T, s);
     }
 

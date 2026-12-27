@@ -2,7 +2,7 @@
 // 32 value heads (one card) and 8 / 16 (a tensor-parallel card's half), from a random state and conv history:
 //
 //   - T rows (1, 15, 16, 17, 100, 2048, and 2048 in two calls on and off the 16-token grid) through gdn_recurrence_bf16
-//     against (a) the decode path it replaces (dec_gdn_rec_split + dec_gdn_rec_norm over windows of up to kDecMaxT rows,
+//     against (a) the decode path it replaces (dec_gdn_rec over windows of up to kDecMaxT rows,
 //     each window's rows folded into the state by gdn_commit_layers) and (b) a double-precision CPU reference, on the same
 //     BF16-rounded qkv and z and the same gates: the state after the rows (RMS relative error, max abs / max |ref|), the
 //     conv history (bitwise the decode path's) and the normed rows (RMS relative error, the worst row's, max abs / max
@@ -193,7 +193,7 @@ struct Net {
             cudaFree(p);
     }
     // the decode window's arguments over rows [t0, ...) from `state`, its outputs into the scratch
-    qk::DecRecArgs dec_args(float* state, int t0, float* h, float* gt, float* bt, float* o, float* y, void* yq) const {
+    qk::DecRecArgs dec_args(float* state, int t0, float* h, float* gt, float* bt, float* o, float* y, void* yq, uint32_t* done) const {
         qk::DecRecArgs a;
         a.state = state;
         a.qkv = d_qkv + (size_t) t0 * g.C();
@@ -211,6 +211,7 @@ struct Net {
         a.o = o;
         a.y = y;
         a.yq = yq;
+        a.done = done;
         a.C = g.C();
         a.n_embd = N;
         a.h_k = g.hk;
@@ -224,7 +225,7 @@ struct Net {
         float* tmp = zeros<float>((size_t) 2 * qk::kDecBatchRows * HV);
         for (int t0 = 0; t0 < TMAX; t0 += qk::kDecBatchRows) {
             const int n = std::min(qk::kDecBatchRows, TMAX - t0);
-            qk::dec_gdn_gates(dec_args(nullptr, t0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr), n, tmp, nullptr);
+            qk::dec_gdn_gates(dec_args(nullptr, t0, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr), n, tmp, nullptr);
             cudaMemcpy(d_gate + (size_t) t0 * HV, tmp, (size_t) n * HV * 4, cudaMemcpyDeviceToDevice);
             cudaMemcpy(d_beta + (size_t) t0 * HV, tmp + (size_t) n * HV, (size_t) n * HV * 4, cudaMemcpyDeviceToDevice);
         }
@@ -318,20 +319,20 @@ struct DecBufs {
     float *state, *h, *gt, *bt, *o, *y;
     uint8_t* yq;
     int32_t* keep;
+    uint32_t* done;
     explicit DecBufs(const Geo& g)
         : state(zeros<float>(g.SST())), h(zeros<float>((size_t) MT * g.C())), gt(zeros<float>((size_t) MT * g.hv)),
           bt(zeros<float>((size_t) MT * g.hv)), o(zeros<float>((size_t) MT * g.V())), y(zeros<float>((size_t) TMAX * g.V())),
-          yq(zeros<uint8_t>((size_t) MT * g.V() / 32 * 36)), keep(zeros<int32_t>(1)) {}
+          yq(zeros<uint8_t>((size_t) MT * g.V() / 32 * 36)), keep(zeros<int32_t>(1)), done(zeros<uint32_t>(g.hv)) {}
     ~DecBufs() {
-        for (void* p : {(void*) state, (void*) h, (void*) gt, (void*) bt, (void*) o, (void*) y, (void*) yq, (void*) keep})
+        for (void* p : {(void*) state, (void*) h, (void*) gt, (void*) bt, (void*) o, (void*) y, (void*) yq, (void*) keep, (void*) done})
             cudaFree(p);
     }
 };
 // one window of n rows at t0 and its commit
 void dec_window(const Net& net, const DecBufs& b, int t0, int n, cudaStream_t s) {
-    const qk::DecRecArgs a = net.dec_args(b.state, t0, b.h, b.gt, b.bt, b.o, b.y + (size_t) t0 * net.g.V(), b.yq);
-    qk::dec_gdn_rec_split(a, n, s);
-    qk::dec_gdn_rec_norm(a, n, s);
+    const qk::DecRecArgs a = net.dec_args(b.state, t0, b.h, b.gt, b.bt, b.o, b.y + (size_t) t0 * net.g.V(), b.yq, b.done);
+    qk::dec_gdn_rec(a, n, s);
     qk::GdnCommitLayers c;
     c.state = b.state;
     c.h = b.h;

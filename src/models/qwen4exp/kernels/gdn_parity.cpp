@@ -273,11 +273,12 @@ Out ref_window(const Consts& k, std::vector<double>& st, const Rows& in, int T, 
 struct Outs {   // per layer: MT rows of each output
     float *h, *gate, *beta, *o, *y, *gates;
     uint8_t* yq;
+    uint32_t* done;   // never poisoned: a launch finds zeros and leaves them
     explicit Outs(int L)
         : h(zeros<float>((size_t) L * MT * C)), gate(zeros<float>((size_t) L * MT * HV)),
           beta(zeros<float>((size_t) L * MT * HV)), o(zeros<float>((size_t) L * MT * ZV)),
           y(zeros<float>((size_t) L * MT * ZV)), gates(zeros<float>((size_t) L * 2 * MT * HV)),
-          yq(zeros<uint8_t>((size_t) L * MT * Q8ROW)) {}
+          yq(zeros<uint8_t>((size_t) L * MT * Q8ROW)), done(zeros<uint32_t>(HV)) {}
     void poison(int L) const {   // NaN everywhere, so a row a kernel did not write fails
         cudaMemset(h, 0xff, (size_t) L * MT * C * 4);
         cudaMemset(gate, 0xff, (size_t) L * MT * HV * 4);
@@ -288,7 +289,7 @@ struct Outs {   // per layer: MT rows of each output
         cudaMemset(yq, 0xff, (size_t) L * MT * Q8ROW);
     }
     void release() const {
-        for (void* p : {(void*) h, (void*) gate, (void*) beta, (void*) o, (void*) y, (void*) gates, (void*) yq}) cudaFree(p);
+        for (void* p : {(void*) h, (void*) gate, (void*) beta, (void*) o, (void*) y, (void*) gates, (void*) yq, (void*) done}) cudaFree(p);
     }
 };
 struct HostOuts {   // the first T rows of every layer, downloaded
@@ -346,6 +347,7 @@ struct Net {   // L layers' constants and window inputs (MT rows each)
         a.o = out.o + (size_t) l * MT * ZV;
         a.y = out.y + (size_t) l * MT * ZV;
         a.yq = out.yq + (size_t) l * MT * Q8ROW;
+        a.done = out.done;
         a.C = C;
         a.n_embd = N;
         a.h_k = HK;
@@ -356,8 +358,7 @@ struct Net {   // L layers' constants and window inputs (MT rows each)
     void window(const Outs& out, int T, cudaStream_t s, int row0 = 0, const float* state = nullptr) const {
         for (int l = 0; l < L; ++l) {
             const qk::DecRecArgs a = args(l, out, row0, state);
-            qk::dec_gdn_rec_split(a, T, s);
-            qk::dec_gdn_rec_norm(a, T, s);
+            qk::dec_gdn_rec(a, T, s);
             qk::dec_gdn_gates(a, T, out.gates + (size_t) l * 2 * MT * HV, s);
         }
     }
@@ -592,8 +593,7 @@ void test_single_in_place() {
         for (int l = 0; l < L; ++l) {
             qk::DecRecArgs a = net.args(l, own_out, 0, own);
             a.single_in_place = true;
-            qk::dec_gdn_rec_split(a, 1, nullptr);
-            qk::dec_gdn_rec_norm(a, 1, nullptr);
+            qk::dec_gdn_rec(a, 1, nullptr);
         }
         qk::GdnCommitLayers c = net.commit(own_out, own);
         c.conv_only = 1;
@@ -651,17 +651,15 @@ void bench() {
     const double fixed = (double) SST * 4 + (double) C * 16 + 2.0 * HV * N * 2;
     std::printf("gdn timing (%d layers cycled):\n", L);
     for (const int T : {1, 4, 8}) {
-        const double split = time_us(s, n, [&](int i) { qk::dec_gdn_rec_split(net.args(i % L, out), T, s); });
-        const double norm = time_us(s, n, [&](int i) { qk::dec_gdn_rec_norm(net.args(i % L, out), T, s); });
-        std::printf("  T=%d  dec_gdn_rec_split %6.2f us (%4.0f GB/s of state and weights)  dec_gdn_rec_norm %5.2f us\n", T,
-                    split, fixed / split * 1e-3, norm);
+        const double rec = time_us(s, n, [&](int i) { qk::dec_gdn_rec(net.args(i % L, out), T, s); });
+        std::printf("  T=%d  dec_gdn_rec %6.2f us (%4.0f GB/s of state and weights)\n", T, rec, fixed / rec * 1e-3);
     }
     const double own = time_us(s, n, [&](int i) {
         qk::DecRecArgs a = net.args(i % L, out);
         a.single_in_place = true;
-        qk::dec_gdn_rec_split(a, 1, s);
+        qk::dec_gdn_rec(a, 1, s);
     });
-    std::printf("  T=1  dec_gdn_rec_split in place %6.2f us (%4.0f GB/s of state and weights, the state written back too)\n", own,
+    std::printf("  T=1  dec_gdn_rec in place %6.2f us (%4.0f GB/s of state and weights, the state written back too)\n", own,
                 (fixed + (double) SS * 4) / own * 1e-3);
     const double gates = time_us(s, n, [&](int i) {
         qk::dec_gdn_gates(net.args(i % L, out), MT, out.gates + (size_t) (i % L) * 2 * MT * HV, s);
