@@ -164,6 +164,7 @@ class Session final : public model::ModelSession {
     int64_t at = 0, top = 0;           // the conversation's position; the one after the last the caches were written at
     std::vector<int32_t> text;         // the token at each position before `at`, from `known` on
     int64_t known = 0;
+    int64_t tail_from = 0, tail_top = 0;   // the tails hold the positions from tail_from on, the last kTail before tail_top
     bk::SamplerParams sampling;
     bool biased = false;
     // the host's memory that the n-gram layers' rows come through (EngramFeed)
@@ -418,8 +419,7 @@ class Session final : public model::ModelSession {
         apart = lists ? head : 0;
         text.insert(text.end(), ids, ids + T);
         if (draft) draft->window(at, T);
-        at += T;
-        top = std::max(top, at);
+        advance(T);
         if (!head && (clock.on() || m.tp_check)) finished(shape, T);
     }
     // The second card's half of the logits, or its lists of candidates, into the first card's.
@@ -491,17 +491,26 @@ class Session final : public model::ModelSession {
     Result begin(const int32_t* ids, int n, int64_t p) {
         if (!ids || p < 0 || n <= 0 || p > m.ctx - n) return {Status::Refused, "invalid token range or context exhausted"};
         if (std::any_of(ids, ids + n, [](int32_t t) { return t < 0 || t >= kVocab; })) return {Status::Refused, "invalid token id"};
-        if (words.aborted()) return {Status::Error, "a wait of the cards timed out"};   // the caches are not to be trusted
+        if (words.aborted()) return {Status::Error, "a pass has failed"};   // the caches are not to be trusted
         if (p && !goes_back_to(p)) return {Status::Refused, "restore the caches before changing position"};
         if (!p) {
-            top = known = 0;
+            top = known = tail_from = tail_top = 0;
             if (draft) draft->window(0, 0);
+        } else if (p < at && !tail_holds(p)) {   // p starts a pool, and what the tails held is not before it
+            tail_from = tail_top = p;
         }
         at = p;
         text.resize((size_t) p);
         check(cudaSetDevice(a.c->id));
         return {};
     }
+
+    void advance(int n) {
+        at += n;
+        top = std::max(top, at);
+        tail_top = std::max(tail_top, at);
+    }
+    bool tail_holds(int64_t p) const { return p / kPool * kPool >= std::max(tail_from, tail_top - kTail); }
 
     // A parked cache is the first card's, the second's being the same; a layer's pool keys go by whole tiles.
     struct Part {
@@ -530,9 +539,9 @@ class Session final : public model::ModelSession {
     }
     size_t ring_bytes() const { return kRing / kTileRows * sizeof(WindowTile); }
     size_t tail_bytes() const { return a.caches.size() * Lane::kTailFloats * 4; }
-    /// What a checkpoint keeps on the host: `top`, and the two tokens before its position.
+    /// What a checkpoint keeps on the host: how far the caches and the tails go, and the two tokens before its position.
     struct Head {
-        int64_t top;
+        int64_t top, tail_from, tail_top;
         int32_t before[kNgram - 1];
     };
 
@@ -610,7 +619,7 @@ public:
 
     // Back from `top`, the rings still hold what a row reads, and `tail` the start of the pool that the row at p is in.
     bool goes_back_to(int64_t p) const override {
-        return p == at || (p < at && p >= top - kGoBack && p >= known + kNgram - 1 && (p % kPool == 0 || p / kPool * kPool >= top - kTail));
+        return p == at || (p < at && p >= top - kGoBack && (!known || p >= known + kNgram - 1) && (p % kPool == 0 || tail_holds(p)));
     }
     bool reads_ahead() const override { return true; }
     bool takes_guess() const override { return true; }
@@ -647,8 +656,7 @@ public:
             const int n = prompts->run(p);
             given_up();
             text.insert(text.end(), r.tokens, r.tokens + n);
-            at += n;
-            top = std::max(top, at);
+            advance(n);
             return {};
         }
         for (int i = 0, n; i < r.n_tokens; i += n) {
@@ -661,7 +669,7 @@ public:
     } catch (const std::exception& e) { return {Status::Error, e.what()}; }
 
     Result decode_window(const model::DecodeRequest& r) override try {
-        if (r.ahead && r.n_tokens > kRows) return {Status::Refused, "more rows read ahead than a window holds"};
+        if (r.n_tokens > kRows && (r.ahead || r.row_tokens)) return {Status::Refused, "more rows than a window holds"};   // only the last one's pick
         if (auto z = begin(r.tokens, r.n_tokens, r.pos); !z.ok()) return z;
         once = 0;
         for (int i = 0; i < r.n_tokens; i += kRows) {
@@ -745,7 +753,7 @@ public:
         if (p < 0 || p > m.ctx || (save && !goes_back_to(p))) return {Status::Error, "invalid checkpoint position"};
         r.head.resize(sizeof(Head));
         if (save) {
-            Head h{top, {}};
+            Head h{top, tail_from, tail_top, {}};
             for (int i = 1; i < kNgram; ++i) h.before[i - 1] = p >= i ? text[(size_t) (p - i)] : -1;
             std::memcpy(r.head.data(), &h, sizeof h);
         }
@@ -763,7 +771,7 @@ public:
         Head h;
         std::memcpy(&h, head, sizeof h);
         at = p;
-        top = h.top;
+        top = h.top, tail_from = h.tail_from, tail_top = h.tail_top;
         heads = 0;
         if (draft) draft->window(0, 0);
         text.resize((size_t) p);
@@ -794,6 +802,7 @@ public:
         }
         check(cudaSetDevice(a.c->id));
         copy_cells(a, kv, cells, [](auto* host, uint8_t* cell, size_t n, cudaStream_t s) { return cudaMemcpyAsync(host, cell, n, cudaMemcpyDeviceToHost, s); });
+        given_up();
         return {};
     } catch (const std::exception& e) { return {Status::Error, std::string("a parked cache: ") + e.what()}; }
     Result restore_cells(const std::vector<core::ConversationKv>& kv, int64_t p) override try {
