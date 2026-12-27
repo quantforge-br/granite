@@ -9,7 +9,7 @@
 #include "granite/kernels/elementwise.hpp"
 #include "granite/models/qwen4exp/kernels/gdn_prompt.hpp"
 #include "granite/kernels/rope_scaling.hpp"
-#include "granite/models/qwen4exp/kernels/bf16_gemm.hpp"
+#include "granite/models/qwen4exp/kernels/f16_gemm.hpp"
 #include "granite/models/qwen4exp/kernels/gr.hpp"
 #include "granite/models/qwen4exp/kernels/gsq_prompt.hpp"
 #include "granite/models/qwen4exp/kernels/hc_prompt.hpp"
@@ -82,6 +82,8 @@ struct Bufs {
     uint16_t* tap = nullptr;   // the drafter's rows of the chunk (the first card's, with a drafter), FP16 as mixed's
     // the n-gram embedding (the embedding rows before the first layer)
     float *emb = nullptr, *ple_rows = nullptr, *ple_val = nullptr, *ple_key = nullptr, *ple_qn = nullptr, *ple_gate = nullptr;
+    uint16_t* ple_x = nullptr;   // ple_rows as FP16 rows, and their scales
+    float* ple_xs = nullptr;
     // Gated DeltaNet
     uint16_t *qkv = nullptr, *z = nullptr;
     float *ab = nullptr, *gate = nullptr, *beta = nullptr;
@@ -148,6 +150,8 @@ void lay(Bufs& b, uint8_t* base, const Shape& sh, uint64_t& total) {
     });
     phase([&](Carve& w) {
         b.ple_rows = w.take<float>(R * N);
+        b.ple_x = w.take<uint16_t>(R * N);
+        b.ple_xs = w.take<float>(R);
         b.ple_val = w.take<float>(R * N);
         b.ple_key = w.take<float>(R * HN);
         b.ple_qn = w.take<float>(R * HN);
@@ -208,6 +212,21 @@ void lay(Bufs& b, uint8_t* base, const Shape& sh, uint64_t& total) {
     total = at + work;
 }
 
+/// A layer's BF16 matrices as f16_gemm reads them.
+struct LayerF16 {
+    qk::F16Matrix mixer;    ///< the GDN's alpha and beta rows, or the indexer's query and key rows
+    qk::F16Matrix router;   ///< the router's rows, then the shared expert's gate
+};
+/// Bytes those of every layer and the n-gram embedding's take.
+uint64_t f16_bytes(const Geometry& g) {
+    const int64_t N = g.n_embd;
+    uint64_t bytes = qk::f16_matrix_bytes((int64_t) g.hc * N + N, N);
+    for (int l = 0; l < g.n_layers; ++l)
+        bytes += qk::f16_matrix_bytes(g.is_qsa(l) ? (int64_t) (g.idx_heads + 1) * g.idx_dim : (int64_t) g.ssm_v_heads * 2, N) +
+                 qk::f16_matrix_bytes((int64_t) g.n_expert + 1, N);
+    return bytes;
+}
+
 /// Whether the prompt path takes m's layers; why not in `err`.
 bool supported(const QwenModel& m, std::string& err) {
     const Geometry& g = m.card_geo();
@@ -250,6 +269,7 @@ public:
                 if (e) cudaEventDestroy(e);
             if (k.copy) cudaStreamDestroy(k.copy);
             if (k.arena) cudaFree(k.arena);
+            if (k.weights) cudaFree(k.weights);
         }
         if (host_) cudaFreeHost(host_);
     }
@@ -288,6 +308,11 @@ public:
                 return false;
             }
             lay(k.b, (uint8_t*) (((uintptr_t) k.arena + 255) & ~(uintptr_t) 255), k.shape, bytes);
+            if (cudaMalloc(&k.weights, f16_bytes(g)) != cudaSuccess) {
+                cudaGetLastError();
+                err = "out of device memory for the prompt path's matrices (" + std::to_string(f16_bytes(g) >> 20) + " MiB)" + at;
+                return false;
+            }
             if (cudaStreamCreateWithFlags(&k.copy, cudaStreamNonBlocking) != cudaSuccess ||
                 cudaEventCreateWithFlags(&k.ready, cudaEventDisableTiming) != cudaSuccess ||
                 cudaEventCreateWithFlags(&k.sent[0], cudaEventDisableTiming) != cudaSuccess ||
@@ -310,6 +335,36 @@ public:
         }
         rope_.freq_base = g.rope_base;
         for (int l = 0, gi = 0, qi = 0; l < g.n_layers; ++l) of_.push_back(g.is_qsa(l) ? qi++ : gi++);
+        return true;
+    }
+
+    bool weights(std::string& err) override {
+        const Geometry& g = g_;
+        const int64_t N = g.n_embd;
+        for (int c = 0; c < n_; ++c) {
+            Card& k = card_[c];
+            core::OnDevice on(k.device);
+            uint8_t* at = static_cast<uint8_t*>(k.weights);
+            const auto matrix = [&](const uint16_t* w0, int64_t n0, const uint16_t* w1, int64_t n1) {
+                const qk::F16Matrix m = qk::f16_matrix(w0, n0, w1, n1, N, at, nullptr);
+                at += qk::f16_matrix_bytes(n0 + n1, N);
+                return m;
+            };
+            k.f16.clear();
+            for (int l = 0; l < g.n_layers; ++l) {
+                const LayerWeights& w = m_.layer(l, c);
+                LayerF16 f;
+                f.mixer = g.is_qsa(l) ? matrix(w.idx_q, (int64_t) g.idx_heads * g.idx_dim, w.idx_k, g.idx_dim)
+                                      : matrix(w.alpha, g.ssm_v_heads, w.beta, g.ssm_v_heads);
+                f.router = matrix(w.router, g.n_expert, w.sh_gate_inp, 1);
+                k.f16.push_back(f);
+            }
+            k.ple = matrix(m_.ple(c).key_bf16, g.hc * N, m_.ple(c).value_bf16, N);
+            if (cudaDeviceSynchronize() != cudaSuccess) {
+                err = "the prompt path's matrices failed on CUDA" + std::to_string(k.device);
+                return false;
+            }
+        }
         return true;
     }
 
@@ -389,6 +444,9 @@ private:
     struct Card {
         int device = 0;
         void* arena = nullptr;
+        void* weights = nullptr;           // the BF16 matrices as f16_gemm reads them
+        std::vector<LayerF16> f16;         // [layers]
+        qk::F16Matrix ple;                 // the n-gram embedding's key rows, then its value rows
         Shape shape;
         Bufs b;
         cudaStream_t copy = nullptr;       // the card's parts to the other card
@@ -476,8 +534,8 @@ private:
         const size_t at = (size_t) r.off * N;
         if (pending) gr_write(R, b.bo + at, n_ > 1 ? b.mixed + at : nullptr, b.inj2 + (size_t) r.off * g_.hc, T, R, s);
         ple_dev_gather(m_.ple_dev(), b.stage + S.tok + r.off, prev, T, b.ple_rows, s);
-        qk::bf16_gemm(b.ple_rows, N, w.value_bf16, N, N, b.ple_val, N, T, s);
-        qk::bf16_gemm(b.ple_rows, N, w.key_bf16, HN, N, b.ple_key, HN, T, s);
+        qk::f16_rows(b.ple_rows, N, T, b.ple_x, b.ple_xs, s);
+        qk::f16_gemm(b.ple_x, b.ple_xs, card_[c].ple, N, {b.ple_key, HN, HN}, {b.ple_val, N, N}, T, s);
         native_ple_postops_batch(b.ple_key, R, b.ple_val, st(c).ple_hist, w, b.ple_qn, b.ple_gate, T, s);
     }
 
@@ -632,7 +690,7 @@ private:
         i8::quantize(mixed, i8::In::F16, T, N, N, b.plane, s);
         const i8::Segment proj[2] = {{w.qkv.codes, C, b.qkv, C, w.qkv.scales}, {w.z.codes, V, b.z, V, w.z.scales}};
         i8::gemm_segmented(proj, 2, N, b.plane, T, i8::Epilogue::StoreBF16, s);
-        qk::bf16_gemm_pair(mixed, N, w.alpha, HV, b.ab, 2 * HV, w.beta, HV, b.ab + HV, 2 * HV, N, T, s);
+        qk::f16_gemm(mixed, nullptr, card_[c].f16[(size_t) l].mixer, N, {b.ab, 2 * HV, 2 * HV}, {}, T, s);
         qk::gdn_gates(b.ab, w.dt_bias, w.ssm_a, b.gate, b.beta, T, HV, s);
         qk::GdnPromptArgs a;
         a.state = st(c).gdn + (size_t) of_[(size_t) l] * d_.gdn_floats;
@@ -672,7 +730,7 @@ private:
                                      {w.k.codes, KVW, b.kcur, KVW, w.k.scales},
                                      {w.v.codes, KVW, b.vcur, KVW, w.v.scales}};
         i8::gemm_segmented(proj, 3, N, b.plane, T, i8::Epilogue::Store, s);
-        qk::bf16_gemm_pair(mixed, N, w.idx_q, IQ, b.qidx, IQ, w.idx_k, ID, b.raw, ID, N, T, s);
+        qk::f16_gemm(mixed, nullptr, card_[c].f16[(size_t) l].mixer, N, {b.qidx, IQ, IQ}, {b.raw, ID, ID}, T, s);
         // the slice's keys and values into their cells, its indexer keys appended: every query below reads them
         qk::QsaDecKvPost kp;
         const int32_t* grid = t_->image || t_->offset ? b.stage + S.grid + 3 * r.off : nullptr;
@@ -748,7 +806,7 @@ private:
         const int N = g.n_embd, F = g.n_ff, E = g.n_expert, K = g.n_used, T = r.n, pairs = T * K;
         const uint16_t* mixed = b.mixed + (size_t) r.off * N;
         core::OnDevice on(k.device);
-        qk::bf16_gemm_pair(mixed, N, w.router, E, b.rlog, E, w.sh_gate_inp, 1, b.shg, 1, N, T, s);
+        qk::f16_gemm(mixed, nullptr, k.f16[(size_t) l].router, N, {b.rlog, E, E}, {b.shg, 1, 1}, T, s);
         qk::native_router_multi(b.rlog, b.ids, b.w, T, E, K, s, true);
         gp::sort(b.ids, T, K, E, b.sort, b.bounds, b.tok, b.dst, b.exp, s);
         if (m_.pack().int4) {
@@ -863,7 +921,7 @@ uint64_t prompt_bytes(const QwenModel& m, int card, int64_t context) {
     Bufs b;
     uint64_t bytes = 0;
     lay(b, nullptr, shape_of(m, card, context), bytes);
-    return bytes + 256;
+    return bytes + 256 + f16_bytes(m.card_geo());
 }
 
 }  // namespace granite::models::qwen4exp

@@ -785,6 +785,7 @@ model::Result QwenModel::attach(const model::LoadRequest&, std::vector<std::uniq
     // The loader has filled both card ranges and pinned any rows left in host memory.
     std::string err;
     if (!run_gathers(err)) return fail(err);
+    if (prompt_ && !prompt_->weights(err)) return fail(err);
     PleHostView v;
     std::string why;
     if (ple_table_.rows()) {

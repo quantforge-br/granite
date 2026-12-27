@@ -176,7 +176,7 @@ stream order. Each keeps the original eight-query tiles and the reduction split 
 slice. Both devices finish reading the inputs before the exchange reuses that space. The
 hyper-connection reads keep the decode arithmetic (the encode bit for bit, the low-rank products on the f16 tensor cores
 from the exact E4M3 values); the dense int8-row matrices run on the int8 tensor cores against int8 activations a row,
-the BF16 matrices (router, indexer, n-gram value and key) as two BF16 terms of each FP32 activation; the Gated DeltaNet
+the BF16 matrices (router, indexer, the Gated DeltaNet's gates, n-gram value and key) as FP16 rows made at load; the Gated DeltaNet
 takes its 16-row chunks on the tensor cores; the routed experts run on the model's int8 tensor-core products
 (`gsq_prompt`, `w4_experts_prompt`) over the chunk's (row, expert) pairs sorted by expert, each row rounded once to q8_1 blocks that its
 pairs copy, on a grid of only the tiles that hold pairs; the indexer's block scores run on the BF16 tensor cores
