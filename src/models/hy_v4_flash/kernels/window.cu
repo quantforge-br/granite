@@ -10,13 +10,13 @@
 //
 // The latents' sum has FP16 products: a code x, as a byte x + 128, is the low half of the FP16 value 1152 + x, so that a mask makes
 // two of them, and 1152 times the weights' sum comes off in the end.
-#include "rope.cuh"
+#include "query.cuh"
 #include "words.cuh"
 
 namespace granite::models::hy_v4_flash {
 namespace {
 
-constexpr int kWarps = 16, kThreads = 32 * kWarps;
+constexpr int kWarps = kQueryWarps, kThreads = 32 * kWarps;
 constexpr int kTiles = kWindow / kTileRows + 2;            // the most tiles that a pass's rows see
 constexpr int kOwnTiles = 2;                               // that a launch's rows fall in
 constexpr float kLift = 64.0f;                             // of the probabilities, over FP16's subnormal range
@@ -26,8 +26,8 @@ struct Shared {
     WindowTile mine[kOwnTiles];
     union {
         struct {
-            int8_t q[kPass][kQueryRank];
-            float s[kPass][kQueryRank / kUnit], squares[kPass + kRows][kQueryRank / kUnit], inv[kPass + kRows];
+            QueryRows q;
+            float squares[kPass + kRows][kQueryRank / kUnit], inv[kPass + kRows];
         } in;
         struct {
             float p[kPass][kTiles * kTileRows];            // the scores, then the probabilities
@@ -42,9 +42,7 @@ struct Shared {
             Left<4> part[kWarps];
         } out;
     };
-    int8_t codes[kPass][kLatent];                          // the query in the latents' space
-    float scale[kPass][kKeyGroups];
-    uint16_t turned[kPass][kRope];
+    Query q;
     float weights[kWarps][kPass][4];
 };
 static_assert(sizeof(Shared) <= 99 * 1024);
@@ -58,23 +56,6 @@ __device__ __forceinline__ void put_code(WindowTile& tile, int row, int col, int
 __device__ __forceinline__ void put_rope(WindowTile& tile, int row, int col, uint32_t bits) {
     tile.rope[col / 16][4 * (row & 7) + col % 16 / 4][col % 4 / 2 * 4 + (row >> 3) * 2 + col % 2] = (uint16_t) bits;
 }
-
-/// run_tiles' entries in shared memory.
-struct Queries {
-    const Shared& S;
-    int n, lane;
-    __device__ __forceinline__ uint2 codes(int column) const {
-        const int e = lane >> 2;
-        return e < n ? *reinterpret_cast<const uint2*>(S.in.q[e] + column + 8 * (lane & 3)) : make_uint2(0u, 0u);
-    }
-    __device__ __forceinline__ void scales(int unit, float (&s)[2]) const {
-#pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            const int e = 2 * (lane & 3) + i;
-            s[i] = e < n ? S.in.s[e][unit] : 0.0f;
-        }
-    }
-};
 
 __global__ void __launch_bounds__(kThreads, 1) heads_kernel(const LatentWeights l, const HeadWeights w, int heads, const Opened o, const Place* at, int T,
                                                             WindowTile* ring, const Act8 out) {
@@ -111,14 +92,7 @@ __global__ void __launch_bounds__(kThreads, 1) heads_kernel(const LatentWeights 
         }
     }
     __syncthreads();
-#pragma unroll 1
-    for (int i = warp; i < n * kQ; i += kWarps) {
-        const int row = i / kQ, unit = i % kQ;
-        const float v = o.q[(size_t) (first + row) * kQueryRank + 32 * unit + lane] * S.in.inv[row] * __ldg(l.q_norm + 32 * unit + lane);
-        const Scale s(warp_max(fabsf(v)));
-        S.in.q[row][32 * unit + lane] = (int8_t) s.code(v);
-        if (lane == 0) S.in.s[row][unit] = s.s;
-    }
+    round_queries(S.in.q, o.q + (size_t) first * kQueryRank, S.in.inv, l.q_norm, n);
 #pragma unroll 1
     for (int i = warp; i < T * (kKeyGroups + 1); i += kWarps) {
         const int row = i / (kKeyGroups + 1), group = i % (kKeyGroups + 1), p = pos + row, slot = p % kTileRows;
@@ -149,49 +123,7 @@ __global__ void __launch_bounds__(kThreads, 1) heads_kernel(const LatentWeights 
     }
     __syncthreads();
 
-    // ---- the query: q_b, a warp a tile of 16 rows
-    {
-        constexpr int kCols = kQueryRank / kTileCols;
-        TileSums f;
-        run_tiles<iq::Q8_0>(f, w.q_b.w + ((size_t) head * kWarps + warp) * kCols * kTileBytes<iq::Q8_0>, nullptr, Queries{S, n, lane}, 0, kCols);
-        __syncthreads();   // the codes are read: their place is the query's no more
-#pragma unroll
-        for (int r = 0; r < 2; ++r)
-#pragma unroll
-            for (int i = 0; i < 2; ++i) S.query[2 * c + i][16 * warp + g + 8 * r] = f.v[r][i];
-    }
-    __syncthreads();
-#pragma unroll 1
-    for (int e = warp; e < n; e += kWarps) {
-        const Angle turn(kTurnsWindow, pos + first + e, lane);
-        const float a = S.query[e][kPlain + 2 * lane], b = S.query[e][kPlain + 2 * lane + 1];
-        S.turned[e][2 * lane] = (uint16_t) bf_bits(turn.first(a, b)), S.turned[e][2 * lane + 1] = (uint16_t) bf_bits(turn.second(a, b));
-    }
-    // ---- its plain values in the latents' space: k_b, a warp a unit of 32 rows
-    {
-        constexpr int kUnits = kPlain / 16;
-        UnitSums f;
-        run_units(f, w.k_b + ((size_t) head * kWarps + warp) * kUnits * kUnitBytes, 0, kUnits, [&](int unit) {
-            if (g >= n) return make_uint2(0u, 0u);
-            const float4 v = *reinterpret_cast<const float4*>(S.query[g] + 16 * unit + 4 * c);
-            return make_uint2(bf_bits(v.x) | bf_bits(v.y) << 16, bf_bits(v.z) | bf_bits(v.w) << 16);
-        });
-        __syncthreads();
-#pragma unroll
-        for (int r = 0; r < 4; ++r)
-#pragma unroll
-            for (int i = 0; i < 2; ++i) S.taken[2 * c + i][32 * warp + g + 8 * r] = f.v[r][i];
-    }
-    __syncthreads();
-#pragma unroll 1
-    for (int i = warp; i < n * kKeyGroups; i += kWarps) {
-        const int e = i / kKeyGroups, group = i % kKeyGroups;
-        const float a = S.taken[e][group * kKeyGroup + lane], b = S.taken[e][group * kKeyGroup + 32 + lane];
-        const Scale s(warp_max(fmaxf(fabsf(a), fabsf(b))));
-        S.codes[e][group * kKeyGroup + lane] = (int8_t) s.code(a), S.codes[e][group * kKeyGroup + 32 + lane] = (int8_t) s.code(b);
-        if (lane == 0) S.scale[e][group] = __fmul_rn(s.s, 1.0f / 16);
-    }
-    __syncthreads();
+    head_queries(S.q, S.in.q, S.query, S.taken, w, kTurnsWindow, head, pos + first, n);
 
     // ---- the scores: a warp a tile at a time
     const int oldest = max(pos + first - kWindow + 1, 0) / kTileRows, tiles = (pos + first + n - 1) / kTileRows - oldest + 1;
@@ -200,13 +132,13 @@ __global__ void __launch_bounds__(kThreads, 1) heads_kernel(const LatentWeights 
         uint2 q[kLatent / 32], turned[kRope / 16];
         float scale[kKeyGroups][2];
 #pragma unroll
-        for (int k = 0; k < kLatent / 32; ++k) q[k] = g < n ? *reinterpret_cast<const uint2*>(S.codes[g] + 32 * k + 8 * c) : make_uint2(0u, 0u);
+        for (int k = 0; k < kLatent / 32; ++k) q[k] = g < n ? *reinterpret_cast<const uint2*>(S.q.codes[g] + 32 * k + 8 * c) : make_uint2(0u, 0u);
 #pragma unroll
-        for (int k = 0; k < kRope / 16; ++k) turned[k] = g < n ? *reinterpret_cast<const uint2*>(S.turned[g] + 16 * k + 4 * c) : make_uint2(0u, 0u);
+        for (int k = 0; k < kRope / 16; ++k) turned[k] = g < n ? *reinterpret_cast<const uint2*>(S.q.turned[g] + 16 * k + 4 * c) : make_uint2(0u, 0u);
 #pragma unroll
         for (int k = 0; k < kKeyGroups; ++k)
 #pragma unroll
-            for (int i = 0; i < 2; ++i) scale[k][i] = 2 * c + i < n ? S.scale[2 * c + i][k] : 0.0f;
+            for (int i = 0; i < 2; ++i) scale[k][i] = 2 * c + i < n ? S.q.scale[2 * c + i][k] : 0.0f;
 #pragma unroll 1
         for (int k = warp; k < tiles; k += kWarps) {
             const WindowTile& tile = tile_at(k);

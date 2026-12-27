@@ -164,6 +164,49 @@ struct WindowTile {
 /// values, times the sigmoid of o.gate: out [T][heads kHeadDim] int8. The rows' own latents enter the ring.
 void window_heads(const LatentWeights& l, const HeadWeights& w, int heads, const Opened& o, const Place* at, int T, WindowTile* ring,
                   const Act8& out, void* stream);
+/// A sparse layer's cache, a row a position: int8 latents under a scale a kKeyGroup values, and the rope part turned by its position.
+/// Then what the layer chooses rows by: a key for every kPool positions, int8 under a scale a half of it, in tiles of 16; and what the
+/// last kTail positions, at p % kTail, give the key of their pool.
+constexpr int kTail = 32;
+struct PoolTile {
+    int8_t keys[kIndexDim / 32][32][16];    ///< as WindowTile's
+    float scale[2][kTileRows];
+};
+struct SparseCache {
+    int8_t* latent = nullptr;       ///< [positions][kLatent]
+    uint16_t* scale = nullptr;      ///< FP16 [positions][kKeyGroups]
+    uint16_t* rope = nullptr;       ///< BF16 [positions][kRope]
+    PoolTile* pools = nullptr;      ///< [positions / (kPool kTileRows)]
+    float* tail = nullptr;          ///< [kTail][2][kIndexDim]: a position's value and gate
+};
+/// A window's rows in a sparse layer.
+struct SparseWork {
+    int8_t* codes = nullptr;        ///< [T][heads][kLatent]: the heads' queries in the latents' space
+    float* scale = nullptr;         ///< [T][heads][kKeyGroups]
+    uint16_t* turned = nullptr;     ///< BF16 [T][heads][kRope]
+    int8_t* index = nullptr;        ///< [T][kIndexHeads][kIndexDim]: the indexer's queries
+    float* index_scale = nullptr;   ///< [T][kIndexHeads][kIndexDim / 32]
+    float* index_weight = nullptr;  ///< [T][kIndexHeads]
+    float* scores = nullptr;        ///< [T][pools]
+    int64_t pools = 0;              ///< of the cache, a multiple of 16
+    int32_t* picked = nullptr;      ///< [T][kPools + 1]: how many, then the pools, ascending, the row's own last
+    uint16_t* means = nullptr;      ///< FP16 [T][kSparseParts][heads][kLatent]: of a part's rows, by their probabilities
+    float* parts = nullptr;         ///< [T][kSparseParts][heads][2]: the part's top score, and its sum of exp(score - top)
+};
+constexpr int kSparseParts = 32;    ///< of the rows that a row reads, 16 pools each
+
+/// The queries of the heads and of the indexer; the rows' own latents and pools enter the cache.
+void sparse_open(const LatentWeights& l, const HeadWeights& w, const IndexWeights& x, int heads, const Opened& o, const uint16_t* b, const Place* at, int T,
+                 const SparseCache& c, const SparseWork& k, void* stream);
+/// The scores of the pools before each row's own, the sum over the indexer's heads of weight max(0, query key), and the kPools - 1 best
+/// of them (the lower number wins a tie).
+void sparse_score(const Place* at, int T, const SparseCache& c, const SparseWork& k, void* stream);
+void sparse_pick(const Place* at, int T, const SparseWork& k, void* stream);
+/// What the heads read of the picked rows, a part of them a block; then the parts as one, the values times the sigmoid of `gate`:
+/// out [T][heads kHeadDim] int8.
+void sparse_heads(int heads, const Place* at, int T, const SparseCache& c, const SparseWork& k, void* stream);
+void sparse_values(const HeadWeights& w, int heads, const float* gate, int T, const SparseWork& k, const Act8& out, void* stream);
+
 /// The card's part of an attention's output: FP16 into own [T][kEmbd] and to the other card.
 void attention_out(const Tiles& w, int heads, const Act8& x, int T, uint16_t* own, const Link& link, void* stream);
 

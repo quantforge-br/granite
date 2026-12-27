@@ -1,7 +1,7 @@
 // src/models/hy_v4_flash/kernels/kernels_parity.cpp - GPU parity of Hy4.1-flash's window kernels (granite/models/hy_v4_flash/kernels.hpp)
 // against FP64 host references that round where the kernels say they round, the row-independence they promise (a row's bits the same
 // alone and anywhere in a window), and a microbench line for each kernel.
-//   kernels_parity [--no-bench] [--small] [SECTION...]     sections: open out dense streams engram window experts head
+//   kernels_parity [--no-bench] [--small] [SECTION...]     sections: open out dense streams engram window sparse experts head
 #include "kernels/iq_tiles.hpp"
 
 #include "granite/kernels/f16_bits.hpp"
@@ -618,8 +618,8 @@ struct Ring {   // on the host, by the same description
     uint16_t& rope(int p, int c) { return tile(p).rope[c / 16][4 * (p % 8) + c % 16 / 4][c % 4 / 2 * 4 + p % 16 / 8 * 2 + c % 2]; }
     float& scale(int p, int c) { return tile(p).scale[c / kKeyGroup][p % 16]; }
 };
-void turn(double& a, double& b, int p, int i) {
-    const double angle = p * std::pow((double) kThetaWindow, -i / 32.0), c = std::cos(angle), s = std::sin(angle), x = a;
+void turn(double& a, double& b, int p, int i, double theta = kThetaWindow) {
+    const double angle = p * std::pow(theta, -i / 32.0), c = std::cos(angle), s = std::sin(angle), x = a;
     a = x * c - b * s, b = x * s + b * c;
 }
 
@@ -767,6 +767,289 @@ void window_section() {
     for (int n : {1, 8})
         bench("window " + std::to_string(heads) + " heads T=" + std::to_string(n), (double) (qb.bytes.size() + kb.bytes.size() + vb.bytes.size()),
               [&] { window_heads(l, w, heads, o, at, n, on, out, nullptr); });
+    release();
+}
+
+// ---- a sparse layer ----
+
+/// x = the rows' values over their root mean square, by `norm`.
+void norm_row(double* x, int n, const float* norm) {
+    double ss = 0;
+    for (int c = 0; c < n; ++c) ss += x[c] * x[c];
+    ss = 1 / std::sqrt(ss / n + (double) kNormEps);
+    for (int c = 0; c < n; ++c) x[c] *= ss * norm[c];
+}
+
+void sparse_section() {
+    constexpr int kHeads = kHeadsSparse / 2;
+    Rng rng(9);
+    Matrix qb(iqt::Q8_0, kHeads * kHeadDim, kQueryRank, rng);
+    Units kb(kHeads * kLatent, kPlain, 0.06, rng), vb(kHeads * kHeadDim, kLatent, 0.05, rng), index_query(kIndexHeads * kIndexDim, kQueryRank, 0.03, rng);
+    Units pool_value(kIndexDim, kIndexDim, 0.08, rng), pool_gate(kIndexDim, kIndexDim, 0.08, rng);
+    const std::vector<float> q_norm = floats(kQueryRank, 1, 0.2, rng), kv_norm = floats(kLatent, 1, 0.2, rng), sinks = floats(kHeads, 1, 1, rng), key_norm = floats(kIndexDim, 1, 0.2, rng),
+                             pool_norm = floats(kIndexDim, 1, 0.2, rng), proj = floats((size_t) kIndexHeads * kEmbd, 0.01, 0.03, rng), place = floats((size_t) kPool * kIndexDim, 0, 0.5, rng);
+    LatentWeights l;
+    l.q_norm = dev(q_norm), l.kv_norm = dev(kv_norm);
+    HeadWeights w;
+    w.q_b = qb.on, w.k_b = kb.on, w.v_b = vb.on, w.sinks = dev(sinks);
+    IndexWeights x;
+    x.query = index_query.on, x.value = pool_value.on, x.gate = pool_gate.on, x.key_norm = dev(key_norm), x.norm = dev(pool_norm), x.weight = dev(proj), x.place = dev(place);
+    std::vector<std::vector<Values>> q_rows((size_t) kHeads);
+    for (int h = 0; h < kHeads; h += 5)
+        for (int r = 0; r < kHeadDim; ++r) q_rows[h].push_back(qb.row(h * kHeadDim + r));
+    const int kPositions = g_small ? 4096 : 40960, kTiles = kPositions / (kPool * 16);
+    const auto cache = [&] {
+        SparseCache c;
+        c.latent = alloc<int8_t>((size_t) kPositions * kLatent), c.scale = alloc<uint16_t>((size_t) kPositions * kKeyGroups), c.rope = alloc<uint16_t>((size_t) kPositions * kRope);
+        c.pools = alloc<PoolTile>(kTiles), c.tail = alloc<float>((size_t) kTail * 2 * kIndexDim);
+        return c;
+    };
+    const auto work = [&](int T) {
+        SparseWork k;
+        k.codes = alloc<int8_t>((size_t) T * kHeads * kLatent), k.scale = alloc<float>((size_t) T * kHeads * kKeyGroups), k.turned = alloc<uint16_t>((size_t) T * kHeads * kRope);
+        k.index = alloc<int8_t>((size_t) T * kIndexHeads * kIndexDim), k.index_scale = alloc<float>((size_t) T * kIndexHeads * kIndexDim / 32), k.index_weight = alloc<float>((size_t) T * kIndexHeads);
+        k.pools = kPositions / kPool, k.scores = alloc<float>((size_t) T * k.pools), k.picked = alloc<int32_t>((size_t) T * (kPools + 1));
+        k.means = alloc<uint16_t>((size_t) T * kSparseParts * kHeads * kLatent), k.parts = alloc<float>((size_t) T * kSparseParts * kHeads * 2);
+        return k;
+    };
+    const auto pool_code = [](const std::vector<PoolTile>& t, int n, int c) { return (double) t[(size_t) n / 16].keys[c / 32][4 * (n % 8) + c % 32 / 8][c % 8 / 4 * 8 + n % 16 / 8 * 4 + c % 4] * t[(size_t) n / 16].scale[c / 64][n % 16]; };
+    // rows of any codes before the window, the same for every case
+    std::vector<int8_t> latent((size_t) kPositions * kLatent);
+    std::vector<uint16_t> scale((size_t) kPositions * kKeyGroups), rope((size_t) kPositions * kRope);
+    std::vector<PoolTile> pools((size_t) kTiles);
+    std::uniform_real_distribution<float> size(0.01f, 0.03f);
+    std::normal_distribution<double> d(0, 1);
+    for (int8_t& v : latent) v = (int8_t) ((int) (rng() % 255) - 127);
+    for (uint16_t& v : scale) v = f16_from_f32(size(rng));
+    for (uint16_t& v : rope) v = bf16_bits(d(rng));
+    for (PoolTile& t : pools) {
+        for (auto& a : t.keys) for (auto& b : a) for (int8_t& v : b) v = (int8_t) ((int) (rng() % 255) - 127);
+        for (auto& a : t.scale) for (float& v : a) v = size(rng);
+    }
+    const std::vector<std::pair<int, int>> cases = g_small ? std::vector<std::pair<int, int>>{{0, 3}, {70, 11}, {2045, 9}, {3500, 5}}
+                                                           : std::vector<std::pair<int, int>>{{0, 3}, {13, 16}, {2045, 9}, {2100, 5}, {9001, 8}, {40000, 16}, {33333, 1}};
+    for (const auto& [pos, T] : cases) {
+        const std::string name = "sparse at " + std::to_string(pos) + ", T=" + std::to_string(T);
+        const std::vector<float> q = floats((size_t) T * kQueryRank, 0, 2, rng), kv = floats((size_t) T * kKeyRow, 0, 2, rng), gate = floats((size_t) T * kHeads * kHeadDim, 0, 1, rng),
+                                 key = floats((size_t) T * kIndexDim, 0, 2, rng), tail = floats((size_t) kTail * 2 * kIndexDim, 0, 1, rng);
+        const Rows rows(T, kEmbd, rng);
+        const auto start = [&] {
+            const SparseCache c = cache();
+            must(cudaMemcpy(c.latent, latent.data(), latent.size(), cudaMemcpyHostToDevice)), must(cudaMemcpy(c.scale, scale.data(), scale.size() * 2, cudaMemcpyHostToDevice));
+            must(cudaMemcpy(c.rope, rope.data(), rope.size() * 2, cudaMemcpyHostToDevice)), must(cudaMemcpy(c.pools, pools.data(), pools.size() * sizeof(PoolTile), cudaMemcpyHostToDevice));
+            must(cudaMemcpy(c.tail, tail.data(), tail.size() * 4, cudaMemcpyHostToDevice));
+            return c;
+        };
+        const auto run = [&](int first, int n, const SparseCache& c, const SparseWork& k) {
+            const Opened o{dev(std::vector<float>(q.begin() + (size_t) first * kQueryRank, q.end())), dev(std::vector<float>(kv.begin() + (size_t) first * kKeyRow, kv.end())), nullptr,
+                           dev(std::vector<float>(key.begin() + (size_t) first * kIndexDim, key.end()))};
+            const Place* at = dev(std::vector<Place>{{pos + first}});
+            const Act8 out = blank(n, kHeads * kHeadDim);
+            sparse_open(l, w, x, kHeads, o, rows.on_b + (size_t) first * kEmbd, at, n, c, k, nullptr);
+            sparse_score(at, n, c, k, nullptr);
+            sparse_pick(at, n, k, nullptr);
+            sparse_heads(kHeads, at, n, c, k, nullptr);
+            sparse_values(w, kHeads, dev(std::vector<float>(gate.begin() + (size_t) first * kHeads * kHeadDim, gate.end())), n, k, out, nullptr);
+            return out;
+        };
+        const size_t kept = g_memory.size();
+        const SparseCache c = start(), one = start();
+        const SparseWork k = work(T), k1 = work(1);
+        const Fetched got(run(0, T, c, k), T, kHeads * kHeadDim);
+        bool alone = true;
+        for (int t = 0; t < T; ++t) alone = got.same_row(t, Fetched(run(t, 1, one, k1), 1, kHeads * kHeadDim), 0) && alone;
+        expect(alone, name + ": the rows one by one have the same bits");
+        const auto latents = host(c.latent, latent.size());
+        const auto scales = host(c.scale, scale.size()), ropes = host(c.rope, rope.size());
+        const auto keys = host(c.pools, pools.size());
+        const auto tails = host(c.tail, tail.size());
+        expect(latents == host(one.latent, latent.size()) && scales == host(one.scale, scale.size()) && ropes == host(one.rope, rope.size()) && tails == host(one.tail, tail.size()) &&
+                   std::memcmp(keys.data(), host(one.pools, pools.size()).data(), keys.size() * sizeof(PoolTile)) == 0,
+               name + ": and leave the same cache");
+        // the cache's new rows, and that the others stay
+        bool same_rows = std::memcmp(latents.data(), latent.data(), (size_t) pos * kLatent) == 0 && same(latents, (size_t) (pos + T) * kLatent, latent, (size_t) (pos + T) * kLatent, latent.size() - (size_t) (pos + T) * kLatent) &&
+                         same(scales, 0, scale, 0, (size_t) pos * kKeyGroups) && same(ropes, 0, rope, 0, (size_t) pos * kRope);
+        double worst = 0, turned = 0;
+        const auto beyond = [](double have, double want) { return std::fabs(have - want) - std::fabs(want) * 0x1p-8; };
+        for (int t = 0; t < T; ++t) {
+            Values v(kv.begin() + (size_t) t * kKeyRow, kv.begin() + (size_t) (t + 1) * kKeyRow);
+            norm_row(v.data(), kLatent, kv_norm.data());
+            for (int j = 0; j < kLatent; ++j) {
+                const double s = f32_from_f16(scales[(size_t) (pos + t) * kKeyGroups + j / kKeyGroup]);
+                worst = larger(worst, std::fabs(latents[(size_t) (pos + t) * kLatent + j] * s - v[j]) / s);
+            }
+            for (int i = 0; i < kRope / 2; ++i) {
+                double a = v[kLatent + 2 * i], b = v[kLatent + 2 * i + 1];
+                const double top = std::hypot(a, b);
+                turn(a, b, pos + t, i, kThetaSparse);
+                const uint16_t* const have = ropes.data() + (size_t) (pos + t) * kRope + 2 * i;
+                turned = larger(turned, std::max({0.0, beyond(bf16_value(have[0]), a), beyond(bf16_value(have[1]), b)}) / top);
+            }
+        }
+        expect(same_rows, name + ": the cache's other rows stay");
+        within(worst, 0.501, name + ": the cache's new rows, in steps"), within(turned, 1e-6, name + ": and their turned values");
+        // values and gates of the rows, then the pools they complete
+        std::vector<Values> own((size_t) T, Values(2 * kIndexDim));
+        worst = 0;
+        for (int t = 0; t < T; ++t) {
+            Values v(key.begin() + (size_t) t * kIndexDim, key.begin() + (size_t) (t + 1) * kIndexDim);
+            norm_row(v.data(), kIndexDim, key_norm.data());
+            for (double& y : v) y = bf16(y);
+            for (int r = 0; r < kIndexDim; ++r) {
+                own[t][kIndexDim + r] = place[(size_t) ((pos + t) % kPool) * kIndexDim + r];
+                for (int j = 0; j < kIndexDim; ++j) own[t][r] += pool_value(r, j) * v[j], own[t][kIndexDim + r] += pool_gate(r, j) * v[j];
+            }
+            if (t >= T - kTail)
+                for (int r = 0; r < 2 * kIndexDim; ++r) worst = larger(worst, std::fabs(tails[(size_t) ((pos + t) % kTail) * 2 * kIndexDim + r] - own[t][r]));
+        }
+        within(worst, 1e-5, name + ": the rows' values and gates");
+        double ek = 0;
+        for (int n = pos / kPool; n < (pos + T) / kPool; ++n) {
+            Values v((size_t) kIndexDim);
+            for (int r = 0; r < kIndexDim; ++r) {
+                double all = 0;
+                for (int j = 0; j < kPool; ++j) {
+                    const int p = n * kPool + j;
+                    const auto of = [&](int half) { return p >= pos ? own[p - pos][half * kIndexDim + r] : (double) tail[(size_t) (p % kTail) * 2 * kIndexDim + half * kIndexDim + r]; };
+                    all += std::exp(of(1)), v[r] += std::exp(of(1)) * of(0);
+                }
+                v[r] /= all;
+            }
+            norm_row(v.data(), kIndexDim, pool_norm.data());
+            for (int i = 0; i < 32; ++i) turn(v[64 + 2 * i], v[65 + 2 * i], n * kPool, i, kThetaSparse);
+            for (int j = 0; j < kIndexDim; ++j) ek = larger(ek, std::fabs(pool_code(keys, n, j) - v[j]) / keys[(size_t) n / 16].scale[j / 64][n % 16]);
+        }
+        within(ek, 0.501, name + ": the new pools' keys, in steps");
+        // the indexer's queries, scores and picks
+        const auto iq = host(k.index, (size_t) T * kIndexHeads * kIndexDim);
+        const auto is = host(k.index_scale, (size_t) T * kIndexHeads * kIndexDim / 32), iw = host(k.index_weight, (size_t) T * kIndexHeads), scores = host(k.scores, (size_t) T * k.pools);
+        const auto picked = host(k.picked, (size_t) T * (kPools + 1));
+        double eq = 0, ew = 0, es = 0;
+        bool picks = true;
+        for (int t = 0; t < T; ++t) {
+            Values v(q.begin() + (size_t) t * kQueryRank, q.begin() + (size_t) (t + 1) * kQueryRank);
+            norm_row(v.data(), kQueryRank, q_norm.data());
+            for (double& y : v) y = bf16(y);
+            for (int h = 0; h < kIndexHeads; h += t % 5 ? 7 : 1) {
+                Values y((size_t) kIndexDim);
+                for (int r = 0; r < kIndexDim; ++r)
+                    for (int j = 0; j < kQueryRank; ++j) y[r] += index_query(h * kIndexDim + r, j) * v[j];
+                for (int i = 0; i < 32; ++i) turn(y[64 + 2 * i], y[65 + 2 * i], pos + t, i, kThetaSparse);
+                for (int r = 0; r < kIndexDim; ++r) {
+                    const double s = is[((size_t) t * kIndexHeads + h) * 4 + r / 32];
+                    eq = larger(eq, std::fabs(iq[((size_t) t * kIndexHeads + h) * kIndexDim + r] * s - y[r]) / s);
+                }
+                Sum s;
+                for (int j = 0; j < kEmbd; ++j) s.add(proj[(size_t) h * kEmbd + j] / std::sqrt(2048.0), rows.wide(t, j));
+                ew = larger(ew, s.error(iw[(size_t) t * kIndexHeads + h]));
+            }
+            const int before = (pos + t) / kPool;
+            for (int n = 0; n < before; n += g_small || before < 600 ? 1 : 37) {
+                Sum s;
+                for (int h = 0; h < kIndexHeads; ++h) {
+                    Sum dot;
+                    for (int j = 0; j < kIndexDim; ++j) dot.add(pool_code(keys, n, j), iq[((size_t) t * kIndexHeads + h) * kIndexDim + j] * (double) is[((size_t) t * kIndexHeads + h) * 4 + j / 32]);
+                    const double weight = iw[(size_t) t * kIndexHeads + h];
+                    s.v += weight * std::max(dot.v, 0.0), s.size += std::fabs(weight) * dot.size;
+                }
+                es = larger(es, s.error(scores[(size_t) t * k.pools + n]));
+            }
+            std::vector<int> order((size_t) before);
+            for (int n = 0; n < before; ++n) order[n] = n;
+            std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return scores[(size_t) t * k.pools + a] > scores[(size_t) t * k.pools + b]; });
+            order.resize((size_t) std::min(before, kPools - 1));
+            std::sort(order.begin(), order.end());
+            order.push_back(before);
+            const int32_t* const have = picked.data() + (size_t) t * (kPools + 1);
+            picks = picks && have[0] == (int) order.size() && std::equal(order.begin(), order.end(), have + 1);
+        }
+        within(eq, 0.51, name + ": the indexer's queries, in steps"), within(ew, 1e-6, name + ": its weights"), within(es, 1e-6, name + ": the pools' scores");
+        expect(picks, name + ": the best pools, ascending, and the row's own");
+        // the values
+        worst = 0;
+        double squares = 0, all_squares = 0;
+        int ties = 0, compared = 0;
+        const auto head_error = [&](int t, int h) {
+            g_ties.start();
+            Values y(q.begin() + (size_t) t * kQueryRank, q.begin() + (size_t) (t + 1) * kQueryRank);
+            norm_row(y.data(), kQueryRank, q_norm.data());
+            for (int j = 0; j < kQueryRank; j += 32) round8(y.data() + j, 32);
+            Values query(kHeadDim);
+            for (int r = 0; r < kHeadDim; ++r)
+                for (int j = 0; j < kQueryRank; ++j) query[r] += q_rows[h][r][j] * y[j];
+            for (int i = 0; i < kRope / 2; ++i) turn(query[kPlain + 2 * i], query[kPlain + 2 * i + 1], pos + t, i, kThetaSparse);
+            for (double& v : query) v = rounded_bf16(v);
+            Values taken(kLatent);
+            for (int r = 0; r < kLatent; ++r)
+                for (int j = 0; j < kPlain; ++j) taken[r] += kb(h * kLatent + r, j) * query[j];
+            for (int j = 0; j < kLatent; j += kKeyGroup) round8(taken.data() + j, kKeyGroup);
+            const int32_t* const have = picked.data() + (size_t) t * (kPools + 1);
+            std::vector<int> at;
+            std::vector<double> score;
+            double top = sinks[h], all = 0;
+            for (int n = 0; n < have[0] * kPool; ++n) {
+                const int p = have[1 + n / kPool] * kPool + n % kPool;
+                if (p > pos + t) continue;
+                double s = 0;
+                for (int j = 0; j < kLatent; ++j) s += taken[j] * latents[(size_t) p * kLatent + j] * f32_from_f16(scales[(size_t) p * kKeyGroups + j / kKeyGroup]);
+                for (int j = 0; j < kRope; ++j) s += query[kPlain + j] * bf16_value(ropes[(size_t) p * kRope + j]);
+                at.push_back(p), score.push_back(s / 16), top = std::max(top, s / 16);
+            }
+            for (double& s : score) s = std::exp(s - top), all += s;
+            all += std::exp(sinks[h] - top);
+            Values mean(kLatent);
+            for (size_t i = 0; i < at.size(); ++i)
+                for (int j = 0; j < kLatent; ++j) mean[j] += score[i] / all * latents[(size_t) at[i] * kLatent + j] * f32_from_f16(scales[(size_t) at[i] * kKeyGroups + j / kKeyGroup]);
+            for (double& v : mean) v = bf16(v);
+            double error = 0;
+            squares = 0;
+            for (int r = 0; r < kHeadDim; ++r) {
+                double v = 0;
+                for (int j = 0; j < kLatent; ++j) v += vb(h * kHeadDim + r, j) * mean[j];
+                const size_t col = (size_t) h * kHeadDim + r;
+                v *= sigmoid(gate[(size_t) t * kHeads * kHeadDim + col]);
+                const double e = std::fabs(got(t, (int) col) - v) / std::max(got.s[((size_t) t * kHeads * kHeadDim + col) / kUnit], 1e-30f);
+                error = larger(error, e), squares += e * e;
+            }
+            return error;
+        };
+        // A part's means are FP16 and their sum BF16: some values fall on the other side of a BF16 tie, which adds a tenth of a step
+        constexpr double kBound = 0.9;
+        for (int t = 0; t < T; t += 4)
+            for (int h = 0; h < kHeads; h += g_small ? 10 : 5) {
+                g_ties.other.clear();
+                double e = head_error(t, h);
+                auto close = g_ties.close;
+                std::sort(close.begin(), close.end());
+                for (size_t i = 0; i < close.size() && i < 8 && e > kBound; ++i) {
+                    g_ties.other.insert(close[i].second);
+                    const double old = squares, f = head_error(t, h);
+                    if (f < e) e = f, ++ties;
+                    else squares = old;
+                    if (f > e) g_ties.other.erase(close[i].second);
+                }
+                g_ties.other.clear();
+                worst = larger(worst, e), all_squares += squares, compared += kHeadDim;
+            }
+        within(worst, kBound, name + ": values, in steps of their rounding, " + std::to_string(ties) + " ties taken the other way");
+        within(std::sqrt(all_squares / compared), 0.31, name + ": their root mean square, 0.289 at the best");
+        const auto [least, most] = std::minmax_element(got.q.begin(), got.q.end());
+        expect(*least < -100 && *most > 100, name + ": there is something to compare");
+        if (pos > 9000 && T >= 8)
+            for (int n : {1, 8}) {
+                const Opened o{dev(q), dev(kv), nullptr, dev(key)};
+                const Place* at = dev(std::vector<Place>{{pos}});
+                const Act8 out = blank(n, kHeads * kHeadDim);
+                const float* g = dev(gate);
+                const std::string end = " at " + std::to_string(pos) + " T=" + std::to_string(n);
+                bench("sparse open" + end, (double) (qb.bytes.size() + kb.bytes.size() + index_query.bytes.size()), [&] { sparse_open(l, w, x, kHeads, o, rows.on_b, at, n, c, k, nullptr); });
+                bench("sparse score" + end, pos / kPool * 136.0, [&] { sparse_score(at, n, c, k, nullptr); });
+                bench("sparse pick" + end, 0, [&] { sparse_pick(at, n, k, nullptr); });
+                bench("sparse heads" + end, (double) n * kPicked * (kLatent + 2 * kKeyGroups + 2 * kRope), [&] { sparse_heads(kHeads, at, n, c, k, nullptr); });
+                bench("sparse values" + end, (double) vb.bytes.size(), [&] { sparse_values(w, kHeads, g, n, k, out, nullptr); });
+            }
+        while (g_memory.size() > kept) must(cudaFree(g_memory.back())), g_memory.pop_back();
+    }
     release();
 }
 
@@ -1059,7 +1342,7 @@ int main(int argc, char** argv) {
     must(cudaHostAlloc(&g_abort, 4, cudaHostAllocMapped));
     *g_abort = 0;
     const std::pair<const char*, void (*)()> sections[] = {{"open", open_section}, {"out", out_section}, {"dense", dense_section}, {"streams", streams_section},
-                                                           {"engram", engram_section}, {"window", window_section}, {"experts", experts_section}, {"head", head_section}};
+                                                           {"engram", engram_section}, {"window", window_section}, {"sparse", sparse_section}, {"experts", experts_section}, {"head", head_section}};
     for (const auto& [name, run] : sections)
         if (only.empty() || only.count(name)) run();
     expect(*g_abort == 0, "no wait was given up");
