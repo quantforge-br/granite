@@ -16,7 +16,7 @@ namespace {
 constexpr const char* kTag = "granite hy_v4_flash prompt";
 constexpr int kWaves = 2;                   // on the cards at a time
 constexpr int kFeeds = 2 * kWaves;          // whose table rows have room in host memory: a pair's are read while the pair before it runs
-constexpr int kPairRows = 256;              // from here on a prompt goes in two waves at least
+constexpr int kLoneRows = 768;              // up to here a prompt goes in one wave: two of half the rows leave more processors idle
 constexpr int kSteps = 2 * kLayers - 1;     // a wave's: the attention and the feed-forward block of each layer, but the last block
 constexpr int kLag = 3;                     // the turns between the first steps of a pair's waves
 constexpr int kHalf = kVocab / kCards, kHalfWidth = kExpertWidth / kCards, kKeyWidth = (kStreams + 1) * kEmbd / kCards;
@@ -40,7 +40,7 @@ std::vector<Wave> cut(int64_t pos, int n) {
     const auto farthest = [&](int64_t p) { return std::min(end, (p + kChunk) / kSpan * kSpan); };
     int left = 0;
     for (int64_t p = pos; p < end; p = farthest(p)) ++left;
-    if (n >= kPairRows) left = std::max(left, kWaves);
+    if (n > kLoneRows) left = std::max(left, kWaves);
     std::vector<Wave> waves;
     for (int64_t p = pos; p < end; --left) {
         const int64_t to = left > 1 ? std::min(farthest(p), (p + (end - p + left - 1) / left + kSpan - 1) / kSpan * kSpan) : end;
