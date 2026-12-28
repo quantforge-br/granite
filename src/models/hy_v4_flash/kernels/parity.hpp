@@ -276,6 +276,22 @@ inline void turn(double& a, double& b, int p, int i, double theta = kThetaWindow
     const double angle = p * std::pow(theta, -i / 32.0), c = std::cos(angle), s = std::sin(angle), x = a;
     a = x * c - b * s, b = x * s + b * c;
 }
+/// The release's interleaved sections, 12, 10 and 10 of the 32 pairs: h has 1, 4 .. 28, w has 2, 5 .. 29.
+inline void turn(double& a, double& b, const RopePos& p, int i, double theta) {
+    int of = p.t;
+    for (int k = 0; k < 10; ++k) of = i == 1 + 3 * k ? p.h : i == 2 + 3 * k ? p.w : of;
+    turn(a, b, of, i, theta);
+}
+/// The tests' positions: a window's rows stand kAhead after their cells, a prompt's and what is before a window apart on the axes.
+constexpr int kAhead = 5;
+inline RopePos place_of(int cell) { return {cell + kAhead, cell + kAhead + cell % 7, cell + kAhead + cell % 5 * 3}; }
+inline RopePos text_at(int cell) { return {cell + kAhead, cell + kAhead, cell + kAhead}; }
+inline Place place_at(int pos, uint32_t turn = 1) { return {pos, turn, kAhead, place_of(pos / kPool * kPool)}; }
+inline const RopePos* places_from(int pos, int n) {
+    std::vector<RopePos> v;
+    for (int p = pos; p < pos + n; ++p) v.push_back(place_of(p));
+    return dev(v);
+}
 
 
 /// x = the rows' values over their root mean square, by `norm`.

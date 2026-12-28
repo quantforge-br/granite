@@ -95,6 +95,19 @@ the template and the engine's grammar from the pack's vocabulary. Thinking is on
 effort: `none`, or `enable_thinking: false`, turns thinking off, and every other level is `high`. The pack's sampling defaults are
 temperature 0.9 and top-p 1.
 
+## Pictures
+
+Enable them with `--vision dynamic` (config: `"vision": "dynamic"`) and send an OpenAI `image_url` content part. The encoder is the
+pack's own (`vision/mmproj`), and it runs on the CPU in FP32: it takes no VRAM and leaves the context in place, but a large picture
+waits for it. On 16 cores a picture of 640 by 320 pixels takes 1.0 s, one of 800 by 640 2.6 s and one of 2048 by 1536 37 s: scale
+pictures down to about 1000 pixels a side unless small print matters. A picture is scaled to a grid of 32-pixel cells, 4 to 4,096
+of them, and one more than 200 times longer than wide is refused.
+
+Its rows replace the pad tokens that the server writes between `<image_start>` and `<image_end>`, one a cell and one more at the end
+of each line. They have positions on three axes, and the text goes on after the largest of them; they have no n-grams of their own.
+The model reads a picture through the prompt's kernels, in waves of its own. A conversation has at most 1,024 pictures. Videos are
+not read, and there is no sidecar: `--vision cpu` stops the start.
+
 ## Memory and speed
 
 The most memory each card held during a request, and the least it had free:
@@ -111,21 +124,22 @@ is on the cards. Do not use 131,072 with the drafter on a card that also draws t
 left. A longer context gains from `--spec 0`, which frees the drafter's memory. A start that does not fit says so. The kernels take at
 most 196,608 of context.
 
-The request with 124,945 tokens took 45 s; the one with 191,161 took 71 s, and the reply had both of the notes that stood a tenth and two thirds into it.
+The request with 124,945 tokens took 41 s, the one with 191,161 took 64 s, and both replies had the two notes that stood a tenth and
+two thirds into the text. Pictures take 20 MiB a card more.
 
 `granite-bench` on two RTX 3090s at 270 W each, seed 7:
 
 | | No drafter | Drafter |
 | --- | ---: | ---: |
-| 512-token prompt (tok/s) | 1,925 | 1,923 |
-| 2k prompt (tok/s) | 2,965 | 2,892 |
-| 16k prompt (tok/s) | 3,122 | 3,114 |
-| 64k prompt (tok/s) | 3,023 | 3,035 |
-| Decode: conversation, structured, prose (tok/s) | 109, 107, 108 | 184, 404, 144 |
-| Tokens a window: conversation, structured, prose | 1 | 2.50, 7.87, 1.76 |
+| 512-token prompt (tok/s) | 2,018 | 2,024 |
+| 2k prompt (tok/s) | 3,175 | 3,204 |
+| 16k prompt (tok/s) | 3,442 | 3,469 |
+| 64k prompt (tok/s) | 3,338 | 3,360 |
+| Decode: conversation, structured, prose (tok/s) | 114, 113, 113 | 197, 439, 151 |
+| Tokens a window: conversation, structured, prose | 1 | 2.47, 7.88, 1.76 |
 
 ## Limits
 
-- Text only: the pack carries the image encoder, but the engine does not run it, and a start with `--vision` is refused.
+- The image encoder runs on the CPU alone.
 - One session; no idle sleep and no lent VRAM.
 - No other build of the model: the kernels are compiled for these sizes and these formats.

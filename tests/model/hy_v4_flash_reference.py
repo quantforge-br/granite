@@ -2,14 +2,17 @@
 
 Every weight is dequantized and every product, norm and softmax is in FP32: no activation is rounded, no cache row is
 stored in a narrower type and no order of summation follows the engine's. The graph is that of llama.cpp's
-src/models/hy-v4-flash.cpp for a sequence of text; there is no cache, the whole sequence is one batch.
+src/models/hy-v4-flash.cpp for a sequence of text; there is no cache, the whole sequence is one batch. A picture's rows have
+the positions of the release's get_rope_index, and a sliding layer sees the last rows before a row, as in the release.
 
     python tests/model/hy_v4_flash_reference.py MODEL.gguf ENGRAM.gguf IDS OUT [--rows N] [--threads N] [--keep REGEX]
+        [--picture ROWS AT COLUMNS]...
 
 IDS is a file of int32 token ids. OUT.npz gets `ids`, `logits` (FP32, a row a token) and the states whose names match
 --keep: `streams.L` [rows][4][width] after layer L, `attn.L` and `ffn.L` its two sublayers' outputs after their norm,
 `picks.L` the pools a sparse layer's rows chose, `experts.L` and `weights.L` its routed experts, `hidden` the head's input.
-Needs numpy, and memory for a layer's 512 experts at a time only as they are used.
+--picture: a file of FP32 rows in place of the embeddings of the tokens from AT on, in lines of COLUMNS rows, the newline's
+among them. Needs numpy, and memory for a layer's 512 experts at a time only as they are used.
 """
 from __future__ import annotations
 
@@ -79,13 +82,28 @@ def silu(x: np.ndarray) -> np.ndarray:
 
 
 def rope(x: np.ndarray, pos: np.ndarray, base: float) -> np.ndarray:
-    """x [rows][...][64], its pairs (2 i, 2 i + 1) turned by the row's position"""
+    """x [rows][...][64], its pairs (2 i, 2 i + 1) turned by the row's position [rows][3]: of pairs 0 .. 29 by time, line and
+    column in turn, of the others by time"""
     half = x.shape[-1] // 2
-    angle = pos.astype(np.float64)[:, None] * base ** (-np.arange(half) / half)
+    pair = np.arange(half)
+    angle = pos.astype(np.float64)[:, np.where(pair < 30, pair % 3, 0)] * base ** (-pair / half)
     shape = (len(pos),) + (1,) * (x.ndim - 2) + (half,)
     cos, sin = np.cos(angle).astype(F).reshape(shape), np.sin(angle).astype(F).reshape(shape)
     a, b = x[..., 0::2], x[..., 1::2]
     return np.stack([a * cos - b * sin, a * sin + b * cos], -1).reshape(x.shape)
+
+
+def positions(n: int, pictures) -> np.ndarray:
+    """[n][3] of a sequence with pictures (at, columns, rows): time, line and column"""
+    pos, at, next_ = np.empty((n, 3), np.int64), 0, 0
+    for first, columns, rows in sorted(pictures, key=lambda p: p[0]):
+        pos[at:first] = (next_ + np.arange(first - at))[:, None]
+        next_ += first - at
+        j = np.arange(len(rows))
+        pos[first:first + len(rows)] = next_ + np.stack([0 * j, j // columns, j % columns], 1)
+        at, next_ = first + len(rows), next_ + max(len(rows) // columns, columns)
+    pos[at:] = (next_ + np.arange(n - at))[:, None]
+    return pos
 
 
 class Reference:
@@ -256,11 +274,14 @@ class Reference:
         return self.mul(p + "routed_up.weight", parts.sum(1)) + self.feed(p, x, "_shexp")
 
     # ---- the model -------------------------------------------------------------------------------------------------
-    def run(self, ids: np.ndarray, keep=lambda name, value: None, layers: int | None = None) -> np.ndarray:
-        """logits [rows][vocabulary]; keep(name, make) is offered every state. With `layers`, the streams after them."""
+    def run(self, ids: np.ndarray, keep=lambda name, value: None, layers: int | None = None, pictures=()) -> np.ndarray:
+        """logits [rows][vocabulary]; keep(name, make) is offered every state. With `layers`, the streams after them. A picture:
+        (at, columns, rows [][width])."""
         ids = np.asarray(ids, np.int64)
-        pos = np.arange(len(ids))
+        pos = positions(len(ids), pictures)
         embedding = np.stack([self.w.rows("token_embd.weight", int(i), 1)[0] for i in ids])
+        for at, _, rows in pictures:
+            embedding[at:at + len(rows)] = rows
         streams = np.repeat(embedding[:, None], 4, 1)
         for il in range(self.layers if layers is None else layers):
             p = f"blk.{il}."
@@ -292,6 +313,7 @@ def main() -> None:
     ap.add_argument("out", type=pathlib.Path)
     ap.add_argument("--rows", type=int, help="only the first rows of IDS")
     ap.add_argument("--threads", type=int, default=8)
+    ap.add_argument("--picture", nargs=3, action="append", default=[], metavar=("ROWS", "AT", "COLUMNS"))
     ap.add_argument("--keep", default="^$", help="states to write, a regular expression over their names")
     a = ap.parse_args()
     ids, kept = np.fromfile(a.ids, "<i4")[:a.rows], {}
@@ -301,7 +323,9 @@ def main() -> None:
             kept[name] = np.array(make())
         if name.startswith("streams."):
             print(name, flush=True)
-    logits = Reference(a.model, a.engram, a.threads).run(ids, keep)
+    reference = Reference(a.model, a.engram, a.threads)
+    pictures = [(int(at), int(columns), np.fromfile(rows, "<f4").reshape(-1, reference.width)) for rows, at, columns in a.picture]
+    logits = reference.run(ids, keep, pictures=pictures)
     np.savez(a.out.with_suffix(".npz"), ids=ids.astype(np.int32), logits=logits, **kept)
 
 

@@ -44,7 +44,7 @@ void open_section() {
             r.q = {alloc<int8_t>((size_t) n * heads * kLatent), alloc<float>((size_t) n * heads * kKeyGroups), alloc<uint16_t>((size_t) n * heads * kRope)};
             prompt_open(l, sparse ? key.on : nullptr, gate.on, heads, x.on_b + (size_t) first * kEmbd, x.from(first), n, r.o, r.sigmoids, nullptr);
             prompt_inner(l, r.o.q, n, r.inner, r.b, nullptr);
-            prompt_queries(w, heads, sparse, r.inner, dev(std::vector<Place>{{pos + first, 1}}), n, r.q, nullptr);
+            prompt_queries(w, heads, sparse, r.inner, places_from(pos + first, n), n, r.q, nullptr);
             return r;
         };
         const Out all = run(0, T), one = run(kAlone, 1);
@@ -112,7 +112,7 @@ void open_section() {
                 for (int i = 0; i < kRope / 2; ++i) {
                     double &a = v[kPlain + 2 * i], &b = v[kPlain + 2 * i + 1];
                     const double top = std::hypot(a, b);
-                    turn(a, b, pos + t, i, sparse ? kThetaSparse : kThetaWindow);
+                    turn(a, b, place_of(pos + t), i, sparse ? kThetaSparse : kThetaWindow);
                     const auto off = [&](int c, double want) { return std::fabs(bf16_value(turned[t * rope + (size_t) h * kRope + c]) - want) - std::fabs(want) * 0x1p-8; };
                     far = larger(far, std::max({0.0, off(2 * i, a), off(2 * i + 1, b)}) / top);
                 }
@@ -130,7 +130,7 @@ void open_section() {
         if (g_bench) {
             const int n = kChunk;
             Rows many(n, kEmbd, rng);
-            const Place* at = dev(std::vector<Place>{{pos, 1}});
+            const RopePos* places = places_from(pos, kChunk);
             const Opened o{alloc<float>((size_t) n * kQueryRank), alloc<float>((size_t) n * kKeyRow), nullptr, sparse ? alloc<float>((size_t) n * kIndexDim) : nullptr};
             uint16_t *sig = alloc<uint16_t>((size_t) n * cols), *b = sparse ? alloc<uint16_t>((size_t) n * kQueryRank) : nullptr;
             const Act8 in = blank(n, kQueryRank);
@@ -138,7 +138,7 @@ void open_section() {
             bench(name + " T=2048", (double) (qa.bytes.size() + kv.bytes.size() + gate.bytes.size()),
                   [&] { prompt_open(l, sparse ? key.on : nullptr, gate.on, heads, many.on_b, many.on, n, o, sig, nullptr); }, 40);
             bench(name + " inner T=2048", 0, [&] { prompt_inner(l, o.q, n, in, b, nullptr); }, 40);
-            bench(name + " queries T=2048", (double) (qb.bytes.size() + kb.bytes.size()), [&] { prompt_queries(w, heads, sparse, in, at, n, hq, nullptr); }, 40);
+            bench(name + " queries T=2048", (double) (qb.bytes.size() + kb.bytes.size()), [&] { prompt_queries(w, heads, sparse, in, places, n, hq, nullptr); }, 40);
         }
         release();
     }
@@ -192,7 +192,7 @@ void check_latents(const std::string& name, const RowsOnHost& got, const std::ve
         for (int i = 0; i < kRope / 2; ++i) {
             double &a = x[kLatent + 2 * i], &b = x[kLatent + 2 * i + 1];
             const double top = std::hypot(a, b);
-            turn(a, b, pos + (int) t, i, theta);
+            turn(a, b, place_of(pos + (int) t), i, theta);
             const auto off = [&](int c, double want) { return std::fabs(got.turned(t, c) - want) - std::fabs(want) * 0x1p-8; };
             turned = larger(turned, std::max({0.0, off(2 * i, a), off(2 * i + 1, b)}) / top);
         }
@@ -240,10 +240,10 @@ void window_section() {
     const auto run = [&](const std::vector<int>& lengths, WindowTile* ring, const Act8& out) {
         int pos = 0;
         for (const int n : lengths) {
-            const Place* at = dev(std::vector<Place>{{pos, 1}});
+            const Place* at = dev(std::vector<Place>{place_at(pos)});
             must(cudaMemsetAsync(rows.scale, 0x7f, (size_t) kWindowRows * kKeyGroups * 2));   // NaN: a scale nobody wrote must not be read
             prompt_window_open(ring, at, rows, nullptr);
-            prompt_latents(l, false, on_kv + (size_t) pos * kKeyRow, at, n, rows, nullptr);
+            prompt_latents(l, false, on_kv + (size_t) pos * kKeyRow, at, places_from(pos, n), n, rows, nullptr);
             prompt_window(w, heads, q.from(pos), rows, on_open + (size_t) pos * cols, at, n, {out.q + (size_t) pos * cols, out.s + (size_t) pos * cols / kUnit, out.sum + (size_t) pos * cols / kUnit}, nullptr);
             prompt_window_close(rows, at, n, ring, nullptr);
             pos += n;
@@ -258,7 +258,7 @@ void window_section() {
     // where the rows are now
     const RowsOnHost all = [&] {
         const LatentRows r = blank_rows(kAll);
-        for (int p = 0; p < kAll; p += kChunk) prompt_latents(l, true, on_kv + (size_t) p * kKeyRow, dev(std::vector<Place>{{p, 1}}), std::min(kAll - p, kChunk), r, nullptr);
+        for (int p = 0; p < kAll; p += kChunk) prompt_latents(l, true, on_kv + (size_t) p * kKeyRow, dev(std::vector<Place>{place_at(p)}), places_from(p, std::min(kAll - p, kChunk)), std::min(kAll - p, kChunk), r, nullptr);
         return RowsOnHost(r, 0, kAll);
     }();
     check_latents("window", all, kv, kv_norm, 0, kThetaSparse);
@@ -273,7 +273,7 @@ void window_section() {
         for (int i = 0; i < kRope / 2; ++i) {
             const float* const x = kv.data() + (size_t) p * kKeyRow + kLatent + 2 * i;
             double u = x[0], v = x[1];
-            turn(u, v, p, i, kThetaWindow);
+            turn(u, v, place_of(p), i, kThetaWindow);
             turns = turns && std::fabs(bf16_value(kept.rope(p, 2 * i)) - u) <= std::fabs(u) * 0x1p-8 + 3e-6 * std::hypot(u, v) && std::fabs(bf16_value(kept.rope(p, 2 * i + 1)) - v) <= std::fabs(v) * 0x1p-8 + 3e-6 * std::hypot(u, v) &&
                     kept1.rope(p, 2 * i) == kept.rope(p, 2 * i) && kept1.rope(p, 2 * i + 1) == kept.rope(p, 2 * i + 1);
             a[2 * i] = u;
@@ -287,7 +287,7 @@ void window_section() {
         for (int i = 0; i < kRope / 2; ++i) {
             const float* const x = kv.data() + (size_t) p * kKeyRow + kLatent + 2 * i;
             double u = x[0], v = x[1];
-            turn(u, v, p, i, kThetaWindow);
+            turn(u, v, place_of(p), i, kThetaWindow);
             turned.rope[(size_t) p * kRope + 2 * i] = bf16_bits(u), turned.rope[(size_t) p * kRope + 2 * i + 1] = bf16_bits(v);
         }
     for (int t = 0; t < kAll; t += g_small ? 77 : 53) {
@@ -307,9 +307,10 @@ void window_section() {
     const auto [least, most] = std::minmax_element(y.q.begin(), y.q.end());
     expect(*least < -100 && *most > 100, "window: there is something to compare");
     if (g_bench) {
-        const Place* at = dev(std::vector<Place>{{4096, 1}});
+        const Place* at = dev(std::vector<Place>{place_at(4096)});
+        const RopePos* places = places_from(4096, kChunk);
         const Act8 to = blank(kChunk, cols);
-        bench("window latents T=2048", 0, [&] { prompt_latents(l, false, on_kv, at, kChunk, rows, nullptr); }, 40);
+        bench("window latents T=2048", 0, [&] { prompt_latents(l, false, on_kv, at, places, kChunk, rows, nullptr); }, 40);
         bench("window ring T=2048", 0, [&] { prompt_window_open(ring, at, rows, nullptr), prompt_window_close(rows, at, kChunk, ring, nullptr); }, 40);
         bench("window T=2048", (double) vb.bytes.size(), [&] { prompt_window(w, heads, q.on, rows, on_open, at, kChunk, to, nullptr); }, 40);
     }
@@ -376,9 +377,10 @@ void sparse_section() {
         const SparseCache c = on_card(tail), c1 = on_card(tail);
         const PromptSparse k = work(T), k1 = work(T);
         const auto run = [&](int first, int n, const SparseCache& c, const PromptSparse& k, const Act8& out) {
-            const Place* at = dev(std::vector<Place>{{pos + first, 1}});
-            prompt_latents(l, true, on_kv + (size_t) first * kKeyRow, at, n, {c.latent, c.scale, c.rope}, nullptr);
-            prompt_index(x, inner.on_b + (size_t) first * kQueryRank, rows.on_b + (size_t) first * kEmbd, on_key + (size_t) first * kIndexDim, at, n, c, k, nullptr);
+            const Place* at = dev(std::vector<Place>{place_at(pos + first)});
+            const RopePos* places = places_from(pos + first, n);
+            prompt_latents(l, true, on_kv + (size_t) first * kKeyRow, at, places, n, {c.latent, c.scale, c.rope}, nullptr);
+            prompt_index(x, inner.on_b + (size_t) first * kQueryRank, rows.on_b + (size_t) first * kEmbd, on_key + (size_t) first * kIndexDim, at, places, n, c, k, nullptr);
             prompt_choose(at, n, c, k, nullptr);
             prompt_sparse(w, heads, q.from(first), c, at, n, k, nullptr);
             prompt_values(w, heads, on_open + (size_t) first * cols, n, k, {out.q + (size_t) first * cols, out.s + (size_t) first * cols / kUnit, out.sum + (size_t) first * cols / kUnit}, nullptr);
@@ -388,7 +390,7 @@ void sparse_section() {
         for (int at = 0, i = 0; i < (int) now.runs.size(); at += now.runs[i++]) run(at, now.runs[i], c1, k1, out1);
         {
             const SparseCache c2 = on_card(tail);
-            prompt_index(x, nullptr, nullptr, on_key, dev(std::vector<Place>{{pos, 1}}), T, c2, k1, nullptr);
+            prompt_index(x, nullptr, nullptr, on_key, dev(std::vector<Place>{place_at(pos)}), places_from(pos, T), T, c2, k1, nullptr);
             expect(host(c2.tail, tail.size()) == host(c.tail, tail.size()) && std::memcmp(host(c2.pools, pools.size()).data(), host(c.pools, pools.size()).data(), pools.size() * sizeof(PoolTile)) == 0,
                    name + ": the pools without the queries");
         }
@@ -445,7 +447,7 @@ void sparse_section() {
                 v[r] /= all;
             }
             norm_row(v.data(), kIndexDim, pool_norm.data());
-            for (int i = 0; i < 32; ++i) turn(v[64 + 2 * i], v[65 + 2 * i], n * kPool, i, kThetaSparse);
+            for (int i = 0; i < 32; ++i) turn(v[64 + 2 * i], v[65 + 2 * i], place_of(n * kPool), i, kThetaSparse);
             for (int j = 0; j < kIndexDim; ++j) ek = larger(ek, std::fabs(pool_code(keys, n, j) - v[j]) / keys[(size_t) n / 16].scale[j / 64][n % 16]);
         }
         within(ek, 0.501, name + ": the new pools' keys, in steps"), expect(others, name + ": the other pools stay");
@@ -462,7 +464,7 @@ void sparse_section() {
                     Values v((size_t) kIndexDim);
                     for (int r = 0; r < kIndexDim; ++r)
                         for (int j = 0; j < kQueryRank; ++j) v[r] += query(h * kIndexDim + r, j) * inner.wide(t, j);
-                    for (int i = 0; i < 32; ++i) turn(v[64 + 2 * i], v[65 + 2 * i], pos + t, i, kThetaSparse);
+                    for (int i = 0; i < 32; ++i) turn(v[64 + 2 * i], v[65 + 2 * i], place_of(pos + t), i, kThetaSparse);
                     for (int r = 0; r < kIndexDim; ++r) {
                         const double s = is[((size_t) t * kIndexHeads + h) * 4 + r / 32];
                         eq = larger(eq, std::fabs(iq[((size_t) t * kIndexHeads + h) * kIndexDim + r] * s - v[r]) / s);
@@ -547,9 +549,10 @@ void sparse_section() {
         const auto [least, most] = std::minmax_element(y.q.begin(), y.q.end());
         expect(*least < -100 && *most > 100, name + ": there is something to compare");
         if (g_bench && T >= 2000) {
-            const Place* at = dev(std::vector<Place>{{pos, 1}});
+            const Place* at = dev(std::vector<Place>{place_at(pos)});
+            const RopePos* places = places_from(pos, T);
             const std::string end = " at " + std::to_string(pos) + " T=" + std::to_string(T);
-            bench("prompt index" + end, 0, [&] { prompt_index(x, inner.on_b, rows.on_b, on_key, at, T, c, k, nullptr); }, 40);
+            bench("prompt index" + end, 0, [&] { prompt_index(x, inner.on_b, rows.on_b, on_key, at, places, T, c, k, nullptr); }, 40);
             bench("prompt choose" + end, 0, [&] { prompt_choose(at, T, c, k, nullptr); }, 40);
             bench("prompt sparse" + end, 0, [&] { prompt_sparse(w, heads, q.on, c, at, T, k, nullptr); }, 40);
             bench("prompt values" + end, 0, [&] { prompt_values(w, heads, on_open, T, k, out, nullptr); }, 40);
@@ -639,8 +642,8 @@ std::vector<uint32_t> words_of(const uint16_t* v, size_t n) {
     return w;
 }
 struct Launch {   // what the stream kernels need of their own
-    float* sums = alloc<float>((size_t) 2 * kRows * kStreamSums);
-    uint32_t* arrived = alloc<uint32_t>(2 * kRows);
+    float* sums = alloc<float>((size_t) kStreamPlaces * kStreamSums);
+    uint32_t* arrived = alloc<uint32_t>(kStreamCounts);
 };
 
 /// The rows of a prompt have the bits that a window gives them.
@@ -681,7 +684,7 @@ void streams_section() {
                  same(b, (size_t) t * kEmbd, host(one.b, kEmbd), 0, kEmbd) && q.same_row(t, Fetched(one.q, 1, kEmbd), 0);
         }
         expect(ok, name + ": a window's bits");
-        expect(all_zero(host(own.arrived, 2 * kRows)) && *g_abort == 0, name + ": the counts are empty again");
+        expect(all_zero(host(own.arrived, kStreamCounts)) && *g_abort == 0, name + ": the counts are empty again");
         double size = 0;
         for (float v : y) size += std::fabs(v);
         expect(size > 0, name + ": there is something to compare");
@@ -799,7 +802,7 @@ void engram_section() {
         ok = ok && same(y, t * kRow, host(h1, kRow), 0, kRow);
     }
     expect(ok, "engram add: a window's bits");
-    expect(all_zero(host(own.arrived, 2 * kRows)) && *g_abort == 0, "engram add: the counts are empty again");
+    expect(all_zero(host(own.arrived, kStreamCounts)) && *g_abort == 0, "engram add: the counts are empty again");
     if (g_bench) {
         const size_t n = kChunk;
         EngramKeys k;

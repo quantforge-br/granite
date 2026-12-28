@@ -13,12 +13,12 @@ constexpr int kStageUnits = 8, kIndexUnits = kIndexDim / 32;
 // ---- the queries ----
 
 constexpr int kQueryUnits = kIndexHeads * kIndexUnits;
-__global__ void __launch_bounds__(kPromptThreads) queries_kernel(const uint8_t* __restrict__ w, const uint16_t* __restrict__ b, const Place* at, int T, const Act8 out) {
+__global__ void __launch_bounds__(kPromptThreads) queries_kernel(const uint8_t* __restrict__ w, const uint16_t* __restrict__ b, const RopePos* __restrict__ places, int T,
+                                                                 const Act8 out) {
     extern __shared__ __align__(16) char shared[];
     constexpr int kUnits = kQueryRank / 16;
     const int unit = blockIdx.y * kPromptWarps + (threadIdx.x >> 5), lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3, part = unit % kIndexUnits - kIndexUnits / 2;
     const Pass rows(blockIdx.x, T);
-    const int pos = at->pos;
     float f[kEights][8];
     unit_product(f, *reinterpret_cast<UnitRoom<kStageUnits>*>(shared), w + (size_t) unit * kUnits * kUnitBytes, kUnits, b, rows.n, rows);
 #pragma unroll 1
@@ -30,7 +30,7 @@ __global__ void __launch_bounds__(kPromptThreads) queries_kernel(const uint8_t* 
 #pragma unroll
                 for (int r = 0; r < 4; ++r) {
                     const float mine = f[n][2 * r + i], other = __shfl_xor_sync(0xffffffffu, mine, 4);
-                    const Angle turn(kTurnsSparse, pos + rows(8 * n + 2 * t + i), (32 * part + 8 * r + g) / 2);
+                    const Angle turn(kTurnsSparse, places[rows(min(8 * n + 2 * t + i, rows.n - 1))], (32 * part + 8 * r + g) / 2);
                     f[n][2 * r + i] = g & 1 ? turn.second(other, mine) : turn.first(mine, other);
                 }
         round_unit(f[n], n, out, kIndexHeads * kIndexDim, 32 * unit, [&](int e) { return e < rows.n ? (long) rows(e) : -1l; });
@@ -110,8 +110,10 @@ __global__ void __launch_bounds__(kPromptThreads) own_kernel(const IndexWeights 
         own[((size_t) rows(e) * 2 + gate) * kIndexDim + col] = gate ? __fadd_rn(v, __ldg(w.place + (pos + rows(e)) % kPool * kIndexDim + col)) : v;
     });
 }
-// The pools whose last row is one of them, a warp a pool: a mean of the four rows' values by the softmax of their gates.
-__global__ void __launch_bounds__(256) pools_kernel(const float* __restrict__ norm, const float* __restrict__ own, const Place* at, int T, const SparseCache c) {
+// The pools whose last row is one of them, a warp a pool: a mean of the four rows' values by the softmax of their gates, turned by the first
+// one's position.
+__global__ void __launch_bounds__(256) pools_kernel(const float* __restrict__ norm, const float* __restrict__ own, const Place* at, const RopePos* __restrict__ places, int T,
+                                                    const SparseCache c) {
     const int lane = threadIdx.x & 31, pos = at->pos, end = (pos + T) / kPool;
 #pragma unroll 1
     for (int pool = pos / kPool + blockIdx.x * (blockDim.x / 32) + (threadIdx.x >> 5); pool < end; pool += gridDim.x * (blockDim.x / 32)) {
@@ -145,7 +147,7 @@ __global__ void __launch_bounds__(256) pools_kernel(const float* __restrict__ no
                 const int col = 64 * half + 32 * k + lane;
                 y[k] = v[2 * half + k] * inv * __ldg(norm + col);
                 if (half) {
-                    const Angle turn(kTurnsSparse, pool * kPool, (32 * k + lane) / 2);
+                    const Angle turn(kTurnsSparse, pool * kPool < pos ? at->open : places[pool * kPool - pos], (32 * k + lane) / 2);
                     const float other = __shfl_xor_sync(0xffffffffu, y[k], 1);
                     y[k] = lane & 1 ? turn.second(other, y[k]) : turn.first(y[k], other);
                 }
@@ -280,20 +282,20 @@ constexpr int kRowBlocks = 82 * 4;
 
 }  // namespace
 
-void prompt_index(const IndexWeights& w, const uint16_t* b, const uint16_t* x, const float* key, const Place* at, int T, const SparseCache& c, const PromptSparse& k,
-                  void* stream) {
+void prompt_index(const IndexWeights& w, const uint16_t* b, const uint16_t* x, const float* key, const Place* at, const RopePos* places, int T, const SparseCache& c,
+                  const PromptSparse& k, void* stream) {
     require(prompt_rows(T), "prompt_index: rows");
     static_assert(kQueryUnits % kPromptWarps == 0 && kIndexHeads == 2 * kWeightHeads);
     const cudaStream_t st = (cudaStream_t) stream;
     constexpr size_t kBytes = sizeof(UnitRoom<kStageUnits>);
     allow_shared(queries_kernel, kBytes, "prompt_index"), allow_shared(own_kernel, kBytes, "prompt_index");
     if (b != nullptr) {
-        queries_kernel<<<dim3(passes(T), kQueryUnits / kPromptWarps), kPromptThreads, kBytes, st>>>(w.query, b, at, T, {k.k.index, k.k.index_scale, nullptr});
+        queries_kernel<<<dim3(passes(T), kQueryUnits / kPromptWarps), kPromptThreads, kBytes, st>>>(w.query, b, places, T, {k.k.index, k.k.index_scale, nullptr});
         weights_kernel<<<dim3(kIndexHeads / kWeightHeads, (T + kWeightRows - 1) / kWeightRows), kPromptThreads, 0, st>>>(w.weight, x, T, k.k.index_weight);
     }
     keys_kernel<<<std::min((T + 7) / 8, kRowBlocks), 256, 0, st>>>(key, w.key_norm, T, k.key);
     own_kernel<<<passes(T), kPromptThreads, kBytes, st>>>(w, k.key, at, T, k.own);
-    pools_kernel<<<std::min(T / (8 * kPool) + 1, kRowBlocks), 256, 0, st>>>(w.norm, k.own, at, T, c);
+    pools_kernel<<<std::min(T / (8 * kPool) + 1, kRowBlocks), 256, 0, st>>>(w.norm, k.own, at, places, T, c);
     tail_kernel<<<32, 256, 0, st>>>(k.own, at, T, c.tail);
     check_launch("prompt_index");
 }

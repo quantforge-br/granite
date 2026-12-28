@@ -8,6 +8,7 @@
 #pragma once
 
 #include "models/hy_v4_flash/model.hpp"
+#include "models/hy_v4_flash/vision.hpp"
 
 #include <functional>
 #include <memory>
@@ -28,19 +29,21 @@ struct PromptRead {
     int n = 0;
     int64_t pos = 0;
     int32_t before[kNgram - 1] = {};           ///< the tokens before the first, the last one first; -1: none
+    const float* picture = nullptr;            ///< the rows are a picture's: [n][kEmbd] in place of the tokens' embeddings
+    const Pictures* pictures = nullptr;        ///< the conversation's
     std::function<void(int)> progress;
     std::function<bool()> stop;
 };
 
 class PromptPass {
 public:
-    /// The fewest rows that are worth a pass.
+    /// The fewest rows of text that are worth a pass: a window's kernels read fewer sooner. A picture's come here however few.
     static constexpr int kFewest = 2 * kRows;
     /// `positions`: of the sparse layers' caches. `dump`: null, or what takes the first card's streams of n rows at `pos` by name and layer.
     using Dump = std::function<void(const char* name, int layer, const float* h, int n, int64_t pos)>;
     PromptPass(HyModel& m, const PromptSide (&sides)[kCards], int64_t positions, uint32_t* abort, Dump dump);
     ~PromptPass();
-    /// Reads the rows, at least kFewest; returns how many: fewer when `stop` ended it.
+    /// Reads the rows; returns how many: fewer when `stop` ended it.
     int run(const PromptRead& r);
     /// --profile: the stages' times so far.
     void report();

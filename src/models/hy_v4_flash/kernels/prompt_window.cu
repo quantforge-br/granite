@@ -19,7 +19,8 @@ __device__ __forceinline__ uint32_t half_above(float x) {
 }
 
 // A warp a row.
-__global__ void __launch_bounds__(256) latents_kernel(const float* __restrict__ norm, bool sparse, const float* __restrict__ kv, const Place* at, int T, const LatentRows to) {
+__global__ void __launch_bounds__(256) latents_kernel(const float* __restrict__ norm, bool sparse, const float* __restrict__ kv, const Place* at, const RopePos* __restrict__ places, int T,
+                                                       const LatentRows to) {
     constexpr int kUnits = kLatent / 32;
     const int lane = threadIdx.x & 31, pos = at->pos, base = sparse ? 0 : run_base(pos);
 #pragma unroll 1
@@ -43,7 +44,7 @@ __global__ void __launch_bounds__(256) latents_kernel(const float* __restrict__ 
             }
             if (lane == 0) to.scale[row * kKeyGroups + group] = (uint16_t) bits;
         }
-        const Angle turn(sparse ? kTurnsSparse : kTurnsWindow, pos + t, lane);
+        const Angle turn(sparse ? kTurnsSparse : kTurnsWindow, places[t], lane);
         const float a = from[kLatent + 2 * lane], b = from[kLatent + 2 * lane + 1];
         *reinterpret_cast<uint32_t*>(to.rope + row * kRope + 2 * lane) = bf_bits(turn.first(a, b)) | bf_bits(turn.second(a, b)) << 16;
     }
@@ -110,18 +111,15 @@ struct WindowCells {
         const int p = at(chunk, cell);
         return p >= max(pos - kWindow, 0) && p < end ? p - run_base(pos) : -1;
     }
+    static constexpr bool kSkips = false;                      // all but a few at the ends see each other
     __device__ __forceinline__ void bring(int, uint32_t*) const {}
-    __device__ __forceinline__ bool any(const uint32_t*, int chunk, int tile, int group) const {
-        const int key = at(chunk, 16 * tile), low = max(first + 8 * group, pos), high = min(first + 8 * group + 8, end);
-        return low < high && key < high && key + 15 > low - kWindow;
-    }
     __device__ __forceinline__ bool sees(const uint32_t*, int chunk, int cell, int query) const {
         const int p = at(chunk, cell), row = first + query;
         return row >= pos && row < end && p <= row && p > row - kWindow;
     }
 };
 
-__global__ void __launch_bounds__(kPromptThreads) window_kernel(const HeadWeights w, int heads, const HeadQueries q, const LatentRows rows, const uint16_t* __restrict__ sigmoids,
+__global__ void __launch_bounds__(kHeadThreads) window_kernel(const HeadWeights w, int heads, const HeadQueries q, const LatentRows rows, const uint16_t* __restrict__ sigmoids,
                                                                 const Place* at, int T, const Act8 out) {
     extern __shared__ __align__(16) char shared[];
     HeadsMemory& S = *reinterpret_cast<HeadsMemory*>(shared);
@@ -131,25 +129,26 @@ __global__ void __launch_bounds__(kPromptThreads) window_kernel(const HeadWeight
     bring_queries(S, q, [&](int e) { return first + e >= pos && first + e < pos + T ? (long) (first + e - pos) * heads + head : -1l; });
     const float sink = __ldg(w.sinks + head);
     latent_means(S, rows, WindowCells(first, pos, T), [&](int) { return sink; });
-    // the values: a warp 32 of them
-    constexpr int kUnits = kLatent / 16;
-    float f[kSpanUnits][8];
-    block_units(f, w.v_b + ((size_t) head * kPromptWarps + warp) * kUnits * kUnitBytes, kUnits, kSpan, [&](int n, int unit) {
-        return *reinterpret_cast<const uint2*>(S.means[8 * n + g] + 16 * unit + 4 * t);
-    });
-    const int cols = heads * kHeadDim, col = head * kHeadDim + 32 * warp;
+    // the values: a warp 32 of them, of half of the rows
+    constexpr int kUnits = kLatent / 16, kHalves = kHeadWarps / kPromptWarps, kMine = kSpanUnits / kHalves;
+    const int unit = warp / kHalves, from = warp % kHalves * kMine;
+    float f[kMine][8];
+    block_units(f, w.v_b + ((size_t) head * kPromptWarps + unit) * kUnits * kUnitBytes, kUnits, 8 * kMine,
+                [&](int n, int at) { return *reinterpret_cast<const uint2*>(S.means[8 * (from + n) + g] + 16 * at + 4 * t); });
+    const int cols = heads * kHeadDim, col = head * kHeadDim + 32 * unit;
 #pragma unroll
-    for (int n = 0; n < kSpanUnits; ++n) {
+    for (int n = 0; n < kMine; ++n) {
+        const int rows = first + 8 * (from + n);               // of the eight's first
         const auto mine = [&](int e) { return first + e >= pos && first + e < pos + T; };
-        if (max(first + 8 * n, pos) >= min(first + 8 * n + 8, pos + T)) continue;
+        if (max(rows, pos) >= min(rows + 8, pos + T)) continue;
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
-            const int e = 8 * n + 2 * t + i;
+            const int e = 8 * (from + n) + 2 * t + i;
             const uint16_t* const open = sigmoids + (size_t) (mine(e) ? first + e - pos : 0) * cols + col + g;
 #pragma unroll
             for (int r = 0; r < 4; ++r) f[n][2 * r + i] = mine(e) ? __fmul_rn(f[n][2 * r + i], bk::half_value(open[8 * r])) : 0.0f;
         }
-        round_unit(f[n], n, out, cols, col, [&](int e) { return mine(e) ? (long) (first + e - pos) : -1l; });
+        round_unit(f[n], from + n, out, cols, col, [&](int e) { return mine(e) ? (long) (first + e - pos) : -1l; });
     }
 }
 
@@ -158,9 +157,9 @@ constexpr int kRowBlocks = 82 * 4;
 
 }  // namespace
 
-void prompt_latents(const LatentWeights& w, bool sparse, const float* kv, const Place* at, int T, const LatentRows& to, void* stream) {
+void prompt_latents(const LatentWeights& w, bool sparse, const float* kv, const Place* at, const RopePos* places, int T, const LatentRows& to, void* stream) {
     require(prompt_rows(T), "prompt_latents: rows");
-    latents_kernel<<<std::min((T + 7) / 8, kRowBlocks), 256, 0, (cudaStream_t) stream>>>(w.kv_norm, sparse, kv, at, T, to);
+    latents_kernel<<<std::min((T + 7) / 8, kRowBlocks), 256, 0, (cudaStream_t) stream>>>(w.kv_norm, sparse, kv, at, places, T, to);
     check_launch("prompt_latents");
 }
 void prompt_window_open(const WindowTile* ring, const Place* at, const LatentRows& to, void* stream) {
@@ -176,7 +175,7 @@ void prompt_window(const HeadWeights& w, int heads, const HeadQueries& q, const 
                    void* stream) {
     require(prompt_rows(T), "prompt_window: rows");
     allow_shared(window_kernel, sizeof(HeadsMemory), "prompt_window");
-    window_kernel<<<dim3((T + kSpan - 1) / kSpan + 1, heads), kPromptThreads, sizeof(HeadsMemory), (cudaStream_t) stream>>>(w, heads, q, rows, sigmoids, at, T, out);
+    window_kernel<<<dim3((T + kSpan - 1) / kSpan + 1, heads), kHeadThreads, sizeof(HeadsMemory), (cudaStream_t) stream>>>(w, heads, q, rows, sigmoids, at, T, out);
     check_launch("prompt_window");
 }
 

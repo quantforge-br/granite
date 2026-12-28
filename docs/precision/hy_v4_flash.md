@@ -16,6 +16,9 @@ what it loses against the release is most of what this page measures.
 - **The streams** are FP32 on both cards. A block's output is the sum of the two cards' parts, each rounded to FP16, added in one
   order on both. The router's scores are FP32; a tie goes to the expert of the lowest number.
 
+- **Pictures.** The encoder takes the projector's weights as the pack has them and computes in FP32 on the CPU. Its rows enter the
+  streams in FP32, and from there on a picture's row is rounded as a text's.
+
 A window's kernel gives a row bits that depend on its own input alone: not on its place in the window, on the rows beside it, or on how many
 wrong drafts came before it. A prompt's kernels compute the same with sums in another order, and there a sparse layer's row
 depends on the group of eight that it is in.
@@ -25,6 +28,9 @@ depends on the group of eight that it is in.
 Three tests compare each kernel with an FP64 reference on the host, within the error its own rounding allows, and check bitwise that a row
 alone and in a window is the same: `hy_v4_flash_kernels_parity` (a window's), `hy_v4_flash_prompts_parity` (a prompt's) and
 `hy_v4_flash_draft_parity` (the drafter's). `--small` cuts the sizes for a run under `compute-sanitizer`.
+
+`hy_v4_flash_vision_test` compares the size a picture is scaled to and the positions of a text with pictures with what the release's
+processor gives for the same sizes and tokens.
 
 ## Against the same weights in FP32
 
@@ -66,9 +72,9 @@ Over 100 texts of WikiText-2 (25,500 rows, 512 tokens a text, no chat template):
 
 | | BF16 | Pack |
 | --- | ---: | ---: |
-| Perplexity | 31.74 | 39.46 |
-| KL(BF16 \|\| pack), nats: mean, median | | 0.849 ± 0.065, 0.177 |
-| Same top token | | 71.95% |
+| Perplexity | 31.74 | 39.44 |
+| KL(BF16 \|\| pack), nats: mean, median | | 0.844 ± 0.062, 0.176 |
+| Same top token | | 72.04% |
 
 This is what the weights lose, not the engine: on the first 8 texts (2,040 rows) the same weights in FP32 are at 0.941 and 72.99%,
-and the engine at 0.894 and 72.84%, -0.048 ± 0.074 apart in pairs. The mean is far above the median because a few rows move a lot.
+and the engine at 0.894 and 72.60%, -0.048 ± 0.074 apart in pairs. The mean is far above the median because a few rows move a lot.
