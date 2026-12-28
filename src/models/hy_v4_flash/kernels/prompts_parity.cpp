@@ -180,7 +180,8 @@ struct RowsOnHost {   // cached rows, as values
     double turned(size_t row, int c) const { return bf16_value(rope[row * kRope + c]); }
 };
 /// Rounded values against what they are of, in steps. What rounds before them (an FP16 probability, a BF16 mean that is as good as a tie) moves a value by a small part
-/// of a step at random, so the largest distance may pass a half; the mean square stays a uniform rounding's, 1/12.
+/// of a step at random, so the largest distance may pass a half; the mean square stays a uniform rounding's, 1/12. The root of n values' mean square
+/// strays from the root of 1/12 by 0.129 / sqrt(n): four times that is allowed.
 struct Steps {
     double worst = 0, square = 0;
     size_t n = 0;
@@ -188,7 +189,7 @@ struct Steps {
         const double e = std::fabs(got - want) / std::max(step, 1e-30f);
         worst = larger(worst, e), square += e * e, ++n;
     }
-    void check(const std::string& name) const { within(worst, 0.75, name + ", in steps"), within(std::sqrt(square / (double) n), 0.295, name + ", their mean distance"); }
+    void check(const std::string& name) const { within(worst, 0.75, name + ", in steps"), within(std::sqrt(square / (double) n), std::sqrt(1.0 / 12) + 4 * 0.129 / std::sqrt((double) n), name + ", their mean distance"); }
 };
 LatentRows blank_rows(size_t n) { return {alloc<int8_t>(n * kLatent), alloc<uint16_t>(n * kKeyGroups), alloc<uint16_t>(n * kRope)}; }
 /// The rows that prompt_latents makes of kv, the first at position pos.
