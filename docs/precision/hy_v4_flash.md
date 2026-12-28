@@ -32,6 +32,8 @@ alone and in a window is the same: `hy_v4_flash_kernels_parity` (a window's), `h
 `hy_v4_flash_vision_test` compares the size a picture is scaled to and the positions of a text with pictures with what the release's
 processor gives for the same sizes and tokens.
 
+The encoder's rows are 0.3% to 0.9% (relative RMS) from llama.cpp's on five pictures from 8 to 3,120 rows.
+
 ## Against the same weights in FP32
 
 `tests/model/hy_v4_flash_reference.py` computes the model from the GGUF with numpy in FP32. It is slow and stays a test:
@@ -56,6 +58,12 @@ reference against itself ends the last layer 5% off, at a KL divergence of 0.020
 streams end 8% off, this engine's 9%. So logits do not tell a wrong kernel from a rounded one here: the sublayers do, and the loss
 against BF16.
 
+**After a picture**, the logits miss the limits that were set before the port: a mean KL divergence of 0.024 against 0.010 at most, and
+95.4% of equal top tokens against 97% at least. That is one picture of 800 by 640 pixels and the 65 rows of the reply to it, too few
+to settle it. Text misses the same limits by more (0.087 and 92.2% over 2,040 rows, for this engine's arithmetic simulated against exact
+weights), the picture's 20 letters are read alike by both, and a text without pictures keeps its bits: pictures are on for these reasons,
+not because the check passed.
+
 ## Against BF16
 
 `hy_v4_flash_quality` runs the texts of a base that llama.cpp's `llama-perplexity --kl-divergence-base` wrote, through the same prompts and
@@ -72,9 +80,12 @@ Over 100 texts of WikiText-2 (25,500 rows, 512 tokens a text, no chat template):
 
 | | BF16 | Pack |
 | --- | ---: | ---: |
-| Perplexity | 31.74 | 39.44 |
+| Perplexity | 32.71 ± 0.92 | 39.44 |
 | KL(BF16 \|\| pack), nats: mean, median | | 0.844 ± 0.062, 0.176 |
 | Same top token | | 72.04% |
+
+BF16's perplexity is the one that llama.cpp measured while it wrote the base, as the page of the dataset (`jabbatheduck/basalt-kld`) gives
+it. The file itself gives 31.74: it keeps no log-probability more than 16 below a row's largest logit, and 366 of the rows are there.
 
 This is what the weights lose, not the engine: on the first 8 texts (2,040 rows) the same weights in FP32 are at 0.941 and 72.99%,
 and the engine at 0.894 and 72.60%, -0.048 ± 0.074 apart in pairs. The mean is far above the median because a few rows move a lot.
