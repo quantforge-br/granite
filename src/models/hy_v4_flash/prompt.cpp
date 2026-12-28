@@ -15,7 +15,7 @@ namespace {
 
 constexpr const char* kTag = "granite hy_v4_flash prompt";
 constexpr int kWaves = 2;                   // on the cards at a time
-constexpr int kFeeds = kWaves + 1;          // whose table rows have room in host memory
+constexpr int kFeeds = 2 * kWaves;          // whose table rows have room in host memory: a pair's are read while the pair before it runs
 constexpr int kPairRows = 256;              // from here on a prompt goes in two waves at least
 constexpr int kSteps = 2 * kLayers - 1;     // a wave's: the attention and the feed-forward block of each layer, but the last block
 constexpr int kLag = 3;                     // the turns between the first steps of a pair's waves
@@ -49,6 +49,9 @@ std::vector<Wave> cut(int64_t pos, int n) {
     }
     return waves;
 }
+
+/// The turn in which step i of wave w goes to the cards: read()'s loop, the other way round.
+constexpr int turn_of(int w, int i) { return kWaves * (w / kWaves * kSteps + i) + w % kWaves * kLag; }
 
 // A card's memory, dealt out: once without memory, for its size, and once with it.
 struct Arena {
@@ -143,7 +146,7 @@ struct Side {                               // a card
     }
 };
 
-// The table rows of a prompt's waves, read by a thread of their own as far ahead of the cards as there is room.
+// The table rows of a prompt's waves, read by a thread of their own in the order in which the cards take them, as far ahead as there is room.
 class Feed {
     HyModel& m;
     const PromptRead& r;
@@ -152,7 +155,8 @@ class Feed {
     int32_t* const valid;                   // [kFeeds][kChunk]
     std::mutex lock;
     std::condition_variable changed;
-    int parts = 0;                          // that are there: kEngramLayers a wave
+    int known = 0;                          // the waves whose `valid` is there
+    std::vector<char> there;                // [waves][kEngramLayers]: the rows are
     int over = 0;                           // the waves whose rows nobody reads any more
     bool ended = false;
     std::string failed;
@@ -160,43 +164,46 @@ class Feed {
 
     int32_t token(int at) const { return at >= 0 ? r.tokens[at] : r.before[-1 - at]; }
     void read() {
+        struct Part {
+            int turn, w, e;                 // sent to the cards in this turn: rows of a wave for an n-gram layer
+        };
+        std::vector<Part> order;
+        for (int w = 0; w < (int) waves.size(); ++w)
+            for (int k = 1; k < kLayers; ++k)
+                if (const int e = m.geo.engram[k]; e >= 0) order.push_back({turn_of(w, 2 * (k - 1)), w, e});
+        std::sort(order.begin(), order.end(), [](const Part& a, const Part& b) { return a.turn < b.turn; });
         std::vector<uint32_t> wanted;
-        for (int w = 0; w < (int) waves.size(); ++w) {
+        for (const Part& p : order) {
             {
                 std::unique_lock held(lock);
-                changed.wait(held, [&] { return ended || w < over + kFeeds; });
+                changed.wait(held, [&] { return ended || p.w < over + kFeeds; });
                 if (ended) return;
             }
-            const auto [first, T] = waves[(size_t) w];
-            if (r.picture) {                // has no n-grams
-                std::fill_n(of_valid(w), T, 0);
-                std::lock_guard held(lock);
-                parts += kEngramLayers;
-                changed.notify_all();
-                continue;
+            const auto [first, T] = waves[(size_t) p.w];
+            wanted.resize((size_t) T * kEngramRows);
+            const bool opens = p.e == 0;    // the wave's first
+            for (int t = 0; t < T; ++t) {
+                // a picture has no n-grams
+                const bool has = !r.picture && m.hash.rows(p.e, token(first + t), token(first + t - 1), token(first + t - 2), wanted.data() + (size_t) t * kEngramRows);
+                if (opens) of_valid(p.w)[t] = has;
             }
-            wanted.resize((size_t) kEngramLayers * T * kEngramRows);
-            for (int e = 0; e < kEngramLayers; ++e)
-                for (int t = 0; t < T; ++t)
-                    of_valid(w)[t] = m.hash.rows(e, token(first + t), token(first + t - 1), token(first + t - 2), wanted.data() + ((size_t) e * T + t) * kEngramRows);
+            if (opens) {
+                std::lock_guard held(lock);
+                known = p.w + 1;
+                changed.notify_all();
+            }
             std::string err;
-            bool ok = m.table.start(wanted.data(), wanted.size(), (size_t) T * kEngramRows, of_layer(w, 0), err);
-            for (int e = 0; ok && e < kEngramLayers; ++e)
-                if (ok = m.table.wait_part((size_t) e, err); ok) {
-                    std::lock_guard held(lock);
-                    ++parts;
-                    changed.notify_all();
-                }
-            if (ok && m.table.wait(err)) continue;
+            const bool ok = r.picture || m.table.read(wanted.data(), wanted.size(), of_layer(p.w, p.e), err);
             std::lock_guard held(lock);
-            failed = err.empty() ? "the n-gram table cannot be read" : err;
+            if (ok) there[(size_t) p.w * kEngramLayers + p.e] = 1;
+            else failed = err.empty() ? "the n-gram table cannot be read" : err;
             changed.notify_all();
-            return;
+            if (!ok) return;
         }
     }
 
 public:
-    Feed(HyModel& m, const PromptRead& r, const std::vector<Wave>& waves, uint16_t* rows, int32_t* valid) : m(m), r(r), waves(waves), rows(rows), valid(valid), reader([this] { read(); }) {}
+    Feed(HyModel& m, const PromptRead& r, const std::vector<Wave>& waves, uint16_t* rows, int32_t* valid) : m(m), r(r), waves(waves), rows(rows), valid(valid), there(waves.size() * kEngramLayers), reader([this] { read(); }) {}
     ~Feed() {
         {
             std::lock_guard held(lock);
@@ -207,11 +214,17 @@ public:
     }
     int32_t* of_valid(int w) const { return valid + (size_t) (w % kFeeds) * kChunk; }
     uint16_t* of_layer(int w, int e) const { return rows + ((size_t) (w % kFeeds) * kEngramLayers * kChunk + (size_t) e * waves[(size_t) w].n) * kEngramIn; }
-    /// Until a wave's rows of n-gram layer e are there.
-    void await(int w, int e) {
+    /// Until a wave's `valid` is there; until its rows of n-gram layer e are.
+    void await_valid(int w) {
         std::unique_lock held(lock);
-        changed.wait(held, [&] { return parts > w * kEngramLayers + e || !failed.empty(); });
-        if (parts <= w * kEngramLayers + e) throw std::runtime_error(failed);
+        changed.wait(held, [&] { return known > w || !failed.empty(); });
+        if (known <= w) throw std::runtime_error(failed);
+    }
+    void await(int w, int e) {
+        const size_t at = (size_t) w * kEngramLayers + e;
+        std::unique_lock held(lock);
+        changed.wait(held, [&] { return there[at] || !failed.empty(); });
+        if (!there[at]) throw std::runtime_error(failed);
     }
     /// Nobody reads the rows of the waves before w any more.
     void release(int w) {
@@ -460,7 +473,7 @@ struct PromptPass::Impl {
 
     void begin(const PromptRead& r, Feed& feed, const std::vector<Wave>& waves, int w) {
         const auto [first, T] = waves[(size_t) w];
-        feed.await(w, 0);                   // `valid` is there too
+        feed.await_valid(w);
         const int64_t pos = r.pos + first;
         const Place place{(int32_t) pos, 1, 0, r.pictures->at(pos / kPool * kPool)};
         std::vector<RopePos> places((size_t) T);
@@ -483,8 +496,9 @@ struct PromptPass::Impl {
         const int64_t pos = r.pos + waves[(size_t) w].first;
         const int next = k + 1 < kLayers ? m.geo.engram[k + 1] : -1;
         if (i % 2 == 0) {
+            attention(r, k, s, T, pos);     // first: the rows may still be on their way from the drive
             if (next >= 0) bring(feed, waves, w, next);
-            return attention(r, k, s, T, pos);
+            return;
         }
         if (next >= 0) keys([](const Side& d, int l) -> const EngramWeights& { return d.c->layers[(size_t) l].ngrams; }, k + 1, s, T);
         feed_forward(k, s, T, pos);
