@@ -77,7 +77,7 @@ __global__ void __launch_bounds__(256) inner_kernel(const float* __restrict__ q,
 struct QueryMemory {
     union {
         TileRoom<iq::Q8_0> room;
-        uint16_t plain[kEntries][kPlain];
+        uint16_t plain[kEntries][kPlain + 16];               // a row is a piece longer than its values, as a stage's are
     };
     float top[kPromptWarps][kEntries];
 };
@@ -85,7 +85,7 @@ __global__ void __launch_bounds__(kPromptThreads) queries_kernel(const HeadWeigh
                                                                  int8_t* __restrict__ codes, float* __restrict__ scale, uint16_t* __restrict__ turned) {
     extern __shared__ __align__(16) char shared[];
     QueryMemory& S = *reinterpret_cast<QueryMemory*>(shared);
-    static_assert(kPartRows == kHeadDim && kLatent == 2 * kPartUnits && kKeyGroup == 64);
+    static_assert(kPartRows == kHeadDim && kLatent == 2 * kPartUnits && kKeyGroup == 64 && kPlain % 64 == 0);
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3, head = blockIdx.y, pos = at->pos;
     const Pass rows(blockIdx.x, T);
     const int n = rows.n;
