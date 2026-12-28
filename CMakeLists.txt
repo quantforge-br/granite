@@ -192,13 +192,13 @@ if(GRANITE_MODEL_QWEN4EXP)
 set(_q4k src/models/qwen4exp/kernels)
 add_library(qwen4exp_kernels STATIC
   ${_q4k}/basinkv.cu
-  ${_q4k}/hc_read.cu ${_q4k}/hc_prompt.cu ${_q4k}/bf16_gemm.cu ${_q4k}/gr.cu ${_q4k}/window_inputs.cu
+  ${_q4k}/hc_read.cu ${_q4k}/hc_prompt.cu ${_q4k}/f16_gemm.cu ${_q4k}/gr.cu ${_q4k}/window_inputs.cu
   ${_q4k}/gdn_window.cu ${_q4k}/gdn_prompt.cu ${_q4k}/gdn_commit.cu ${_q4k}/i8_gemm.cu
   ${_q4k}/native_qsa.cu ${_q4k}/native_rope.cu ${_q4k}/native_qsa_indexer.cu ${_q4k}/qsa_dec_fused.cu
   ${_q4k}/qsa_select.cu ${_q4k}/qsa_dec_attn.cu ${_q4k}/qsa_prompt_attn.cu ${_q4k}/kv_q8.cu
   ${_q4k}/native_router.cu ${_q4k}/resident_plan.cu ${_q4k}/shared_expert.cu ${_q4k}/native_moe.cu ${_q4k}/dense_w8a8.cu
   ${_q4k}/dense_i8row.cu ${_q4k}/gsq_moe_gu.cu ${_q4k}/gsq_moe_down.cu ${_q4k}/gsq_prompt.cu ${_q4k}/gsq_prompt_tiles.cu
-  ${_q4k}/w4_experts.cu ${_q4k}/w4_experts_prompt.cu
+  ${_q4k}/w4_experts.cu ${_q4k}/w4_experts_prompt.cu ${_q4k}/draft_attn.cu ${_q4k}/draft_rows.cu ${_q4k}/draft_pick.cu
   ${_q4k}/ple.cpp ${_q4k}/ple_dev.cu ${_q4k}/native_ple_postops.cu)
 target_include_directories(qwen4exp_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include PRIVATE ${_gpu_include_directories})
 target_link_libraries(qwen4exp_kernels PUBLIC kernels_legacy_gguf kernels_infra core ${_gpu_runtime_target})
@@ -216,7 +216,7 @@ target_link_libraries(model_qwen4exp PUBLIC model tokenizer engine_session qwen4
 if(BUILD_TESTING)
   # (i8row: the int8-row matrices against a CPU dot, and every column count, the multi-matrix and the segment launches
   # bitwise their own calls)
-  foreach(_t hc hc_prompt bf16_gemm qsa ffn gdn basinkv i8row)
+  foreach(_t hc hc_prompt f16_gemm qsa ffn gdn basinkv i8row draft_block)
     add_executable(qwen4exp_${_t}_parity ${_q4k}/${_t}_parity.cpp)
     target_include_directories(qwen4exp_${_t}_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src ${_gpu_include_directories})
     target_link_libraries(qwen4exp_${_t}_parity PRIVATE qwen4exp_kernels ${_gpu_runtime_target})
@@ -230,8 +230,7 @@ if(BUILD_TESTING)
   target_link_libraries(qwen4exp_gdn_prompt_parity PRIVATE qwen4exp_kernels ${_gpu_runtime_target})
   granite_gpu_test(NAME qwen4exp_gdn_prompt_parity COMMAND qwen4exp_gdn_prompt_parity)
   set_tests_properties(qwen4exp_gdn_prompt_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
-  # the int8 prompt GEMM: every route (gemv, the tile shapes, split-K, stream-K) bitwise against a CPU reference and
-  # across token counts
+  # the int8 prompt GEMM: every route (gemv, the tile shapes) bitwise against a CPU reference and across token counts
   add_executable(qwen4exp_i8_gemm_test ${_q4k}/i8_gemm_test.cu)
   target_link_libraries(qwen4exp_i8_gemm_test PRIVATE qwen4exp_kernels ${_gpu_runtime_target})
   granite_gpu_test(NAME qwen4exp_i8_gemm_test COMMAND qwen4exp_i8_gemm_test)

@@ -79,10 +79,13 @@ std::vector<float> randn(size_t n, float s = 1.f, float mean = 0.f) {
     for (auto& x : v) x = d(rng);
     return v;
 }
+// The default stream still runs a small copy's DMA and a memset when the call returns, and `st` does not wait for that stream: the helpers
+// wait for the card, so that a kernel on `st` finds its input whole.
 template <class T> T* dev(const std::vector<T>& h) {
     T* p = nullptr;
     cudaMalloc(&p, h.size() * sizeof(T) + 16);
     cudaMemcpy(p, h.data(), h.size() * sizeof(T), cudaMemcpyHostToDevice);
+    cudaDeviceSynchronize();
     return p;
 }
 template <class T> std::vector<T> host(const T* d, size_t n) {
@@ -94,6 +97,7 @@ template <class T> T* zeros(size_t n) {
     T* p = nullptr;
     cudaMalloc(&p, n * sizeof(T) + 16);
     cudaMemset(p, 0, n * sizeof(T) + 16);
+    cudaDeviceSynchronize();
     return p;
 }
 
@@ -843,6 +847,7 @@ void test_window() {
         std::copy(in.history.begin(), in.history.end(), slots.begin());
         std::copy(histB.begin(), histB.end(), slots.begin() + (size_t) 3 * HIST * D);
         cudaMemcpy(s.history, slots.data(), slots.size() * sizeof(float), cudaMemcpyHostToDevice);
+        cudaDeviceSynchronize();
         PleWindowArgs sa = s.args(0, T, s.history);
         sa.segs.n = 2;
         sa.segs.row0[0] = 0;

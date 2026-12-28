@@ -116,6 +116,7 @@ struct Bufs {
     void* hc_scr = nullptr;
     // GDN: what a commit replays (per layer), the window's own rows
     float *qkv = nullptr, *h = nullptr, *gate = nullptr, *beta = nullptr, *z = nullptr, *o = nullptr;
+    uint32_t* gdn_done = nullptr;   // the recurrence's scratch, zero between its launches
     // sparse attention
     float *qfull = nullptr, *qcur = nullptr, *kcur = nullptr, *vcur = nullptr, *idx_raw = nullptr, *qidx = nullptr;
     void* topk_scratch = nullptr;
@@ -160,7 +161,7 @@ void lay(Bufs& b, Carve& c, const Geometry& g, const Dims& d, bool basin) {
     b.inj2 = c.take<float>(R * (uint64_t) g.hc);
     b.head_mixed = c.take<float>(R * N);
     b.xq = c.take<uint8_t>(bk::native_q8_1_bytes((int) std::max(V, (uint64_t) g.n_head * g.head_dim), kMaxRows));
-    b.sh_xq = c.take<uint8_t>(bk::native_q8_1_bytes((int) N, kMaxRows));
+    b.sh_xq = c.take<uint8_t>(bk::native_q8_1_bytes((int) g.n_ff, kMaxRows));
     b.head_act = c.take<uint8_t>(qk::w8a8_act_bytes((int) N, kMaxRows));
     b.hc_scr = c.take<uint8_t>(hc_read_scratch_bytes());
     b.qkv = c.take<float>(ng * R * C);
@@ -169,6 +170,7 @@ void lay(Bufs& b, Carve& c, const Geometry& g, const Dims& d, bool basin) {
     b.beta = c.take<float>(ng * R * HV);
     b.z = c.take<float>(R * V);
     b.o = c.take<float>(R * V);
+    b.gdn_done = c.take<uint32_t>(HV);
     b.qfull = c.take<float>(R * (uint64_t) g.n_head * g.head_dim * 2);
     b.qcur = c.take<float>(R * (uint64_t) g.n_head * g.head_dim);
     b.kcur = c.take<float>(R * KVW);
@@ -236,6 +238,7 @@ public:
         for (int c = 0; c < n_; ++c) {
             core::OnDevice on(lane_[c].device);
             if (lane_[c].s) cudaStreamSynchronize(lane_[c].s);
+            if (lane_[c].side) cudaStreamSynchronize(lane_[c].side);   // a commit whose draft nobody asked for
         }
         graphs_.clear();
         if (df_) {
@@ -503,13 +506,24 @@ public:
     model::Result draft_begin(int32_t anchor, int64_t pos, int n) override {
         if (!df_) return {model::Status::NotImplemented, "this start has no drafter"};
         core::OnDevice on(lane_[0].device);
-        return df_->draft_begin(anchor, pos, n, lane_[0].b.logits, head_rows_, lane_[0].s);
+        if (model::Result r = df_->draft_begin(anchor, pos, n, lane_[0].b.logits, head_rows_, lane_[0].s); !r.ok()) return r;
+        // the block follows the rows the last window keeps: they become the state while it runs
+        if (const int64_t k = pos - win_pos_; rows_ > 0 && k > 0 && k <= rows_) {
+            try {
+                commit((int) k, true);
+            } catch (const std::exception& e) {
+                return fail(e.what());
+            }
+        }
+        return {};
     }
     model::Result draft_end(int32_t* ids, float* conf, int max_n, int& n, const DraftNeed&) override {
         n = 0;
         if (!df_) return {model::Status::NotImplemented, "this start has no drafter"};
         core::OnDevice on(lane_[0].device);
-        return df_->draft_end(ids, conf, max_n, n, lane_[0].s);
+        model::Result r = df_->draft_end(ids, conf, max_n, n, lane_[0].s);
+        after_commit();
+        return r;
     }
     int64_t kv_bytes() const override {
         const int64_t cells = lane_[0].b.kv.basin.map ? lane_[0].b.kv.basin.slots() * 4 : d_.n_qsa * d_.cells;
@@ -535,6 +549,7 @@ public:
         return sizeof prev_ + sizeof rotary_ + core::RunningState::sum(r);
     }
     model::Result running_state(int64_t pos, bool save, core::RunningState& st) override {
+        after_commit();
         st.head.assign(sizeof prev_ + sizeof rotary_, 0);
         if (save) {
             if (model::Result e = settle(pos); !e.ok()) return e;
@@ -792,6 +807,7 @@ private:
 
     /// The call at `pos` keeps the last window's first pos - start rows; position 0 starts a new conversation.
     model::Result settle(int64_t pos) {
+        after_commit();
         if (pos == 0) return reset();
         if (rows_ == 0) {
             if (pos != pos0_)
@@ -843,8 +859,9 @@ private:
     }
 
     /// The last window's first k rows become the state on every card: the GDN replay, the indexer and the n-gram history
-    /// as those rows left them, the n-gram predecessors past them.
-    void commit(int k) {
+    /// as those rows left them, the n-gram predecessors past them. `beside`: the first card runs the drafter's block, so
+    /// its commit goes on the side stream, in few blocks, until after_commit().
+    void commit(int k, bool beside = false) {
         const Geometry& g = g_;
         int i = 0;
         int32_t* h = next_slot(i);
@@ -854,7 +871,8 @@ private:
         for (int c = 0; c < n_; ++c) {
             const Lane& ln = lane_[c];
             const Bufs& b = ln.b;
-            cudaStream_t s = ln.s;
+            const bool side = beside && c == 0;
+            cudaStream_t s = side ? ln.side : ln.s;
             core::OnDevice on(ln.device);
             int32_t* dev = b.stage;
             if (cudaMemcpyAsync(dev + kStKeep, h + kStKeep, (size_t) (kStWords - kStKeep) * 4, cudaMemcpyHostToDevice, s) != cudaSuccess ||
@@ -876,7 +894,7 @@ private:
                 gc.n_layers = d_.n_gdn;
                 gc.n_keep = dev + kStKeep;
                 gc.conv_only = rows_ == 1;   // a one-row window wrote its state (gdn)
-                qk::gdn_commit_layers(gc, s, ln.commit_blocks);
+                qk::gdn_commit_layers(gc, s, side ? ln.commit_blocks / 4 : ln.commit_blocks);
             }
             if (k < rows_) {
                 // the window appended every row: back to the tail it started from, then the kept rows again
@@ -914,6 +932,14 @@ private:
         }
         pos0_ = win_pos_ + k;
         rows_ = 0;
+        beside_ = beside_ || beside;
+    }
+    /// The first card's next work follows a commit that ran beside the drafter.
+    void after_commit() {
+        if (!beside_) return;
+        core::OnDevice on(lane_[0].device);
+        join(lane_[0]);
+        beside_ = false;
     }
 
     // ---- the forward of a window ------------------------------------------------------------------------------------
@@ -1033,14 +1059,14 @@ private:
         a.beta = b.beta + (size_t) gi * kMaxRows * HV;
         a.o = b.o;
         a.yq = b.xq;
+        a.done = b.gdn_done;
         a.C = C;
         a.n_embd = N;
         a.h_k = g.ssm_k_heads;
         a.h_v = HV;
         a.eps = g.eps;
         a.single_in_place = T == 1;   // the row of a one-row window is kept (settle refuses to drop it)
-        qk::dec_gdn_rec_split(a, T, s);
-        qk::dec_gdn_rec_norm(a, T, s);
+        qk::dec_gdn_rec(a, T, s);
         qk::i8row_mmvq(w.ssm_out.codes, b.xq, b.bo, V, N, T, s);
     }
 
@@ -1053,13 +1079,9 @@ private:
         const int qi = of_[(size_t) l], N = g.n_embd, ID = g.idx_dim, IQ = g.idx_heads * ID;
         const int Q = g.n_head * g.head_dim * 2, KVW = g.n_head_kv * g.head_dim;
         const int32_t* steps = k.b.stage + kStStep;
-        // the indexer's projections run beside q, k and v
+        // the selection needs nothing of q, k and v: the indexer's projections, its append, the scores and the top-k run
+        // beside their product and the cache's append
         float* raw = b.idx_raw + (size_t) qi * kMaxRows * ID;
-        fork(k);
-        bk::bf16_gemv_fp32_mmvf_pair(b.mixed, N, w.idx_q, b.qidx, IQ, IQ, w.idx_k, raw, ID, ID, N, T, k.side);
-        const qk::I8RowMat mats[3] = {{w.q.codes, b.qfull, Q}, {w.k.codes, b.kcur, KVW}, {w.v.codes, b.vcur, KVW}};
-        qk::i8row_mmvq_multi(mats, 3, b.xq, N, T, s);
-        join(k);
         qk::QsaDecQPost qp;
         qp.q_full = b.qfull;
         qp.qcur = b.qcur;
@@ -1069,7 +1091,6 @@ private:
         qp.pos_i = k.b.stage + kStPosI;
         qp.idx_q_norm = w.idx_q_norm;
         qp.eps = g.eps;
-        qk::qsa_dec_q_post(qp, T, shapes_, rope_, s);
         const qk::QsaIndexerBuffers x = indexer_of(b, qi);
         qk::QsaDecKvPost kp;
         kp.kcur = b.kcur;
@@ -1088,10 +1109,20 @@ private:
         kp.pooled_stride = ID;
         kp.eps = g.eps;
         auto pools = b.kv.bind(kp, qi, paged);
-        qk::qsa_dec_kv_post(kp, T, shapes_, rope_, s);
+        fork(k);
+        qp.part = kp.part = 2;   // the indexer's
+        bk::bf16_gemv_fp32_mmvf_pair(b.mixed, N, w.idx_q, b.qidx, IQ, IQ, w.idx_k, raw, ID, ID, N, T, k.side);
+        qk::qsa_dec_q_post(qp, T, shapes_, rope_, k.side);
+        qk::qsa_dec_kv_post(kp, T, shapes_, rope_, k.side);
         // no active count: a replayed window's context grows past its capture's
-        qk::qsa_block_scores(x.pooled, ID, x.dead, b.qidx, steps, T, d_.max_blocks, shapes_, b.scores, s, -1, true);
-        qk::qsa_block_topk(b.scores, steps, T, d_.max_blocks, d_.cap, shapes_, b.sel, s, bound, b.topk_scratch);
+        qk::qsa_block_scores(x.pooled, ID, x.dead, b.qidx, steps, T, d_.max_blocks, shapes_, b.scores, k.side, -1, true);
+        qk::qsa_block_topk(b.scores, steps, T, d_.max_blocks, d_.cap, shapes_, b.sel, k.side, bound, b.topk_scratch);
+        qp.part = kp.part = 1;   // the attention's
+        const qk::I8RowMat mats[3] = {{w.q.codes, b.qfull, Q}, {w.k.codes, b.kcur, KVW}, {w.v.codes, b.vcur, KVW}};
+        qk::i8row_mmvq_multi(mats, 3, b.xq, N, T, s);
+        qk::qsa_dec_q_post(qp, T, shapes_, rope_, s);
+        qk::qsa_dec_kv_post(kp, T, shapes_, rope_, s);
+        join(k);
         if (paged) {
             qk::basin_written(b.kv.basin, qi, steps, T, s);
             pools = qk::basin_gather(b.kv.basin, qi, pools, b.sel, steps, (int) d_.cap, T, s);
@@ -1114,8 +1145,7 @@ private:
         nw.down_data = w.sh_down.codes;
         nw.q8_1 = b.sh_xq;
         fork(k);
-        bk::native_quantize_q8_1(b.mixed, nw.q8_1, N, T, k.side);
-        qk::shared_expert_multi_rows(T, nw, b.sh_gate, b.sh_up, b.shared, N, g.n_ff, k.side);
+        qk::shared_expert_multi_rows(T, b.xq, nw, b.sh_gate, b.sh_up, b.shared, N, g.n_ff, k.side);
         bk::bf16_gemv_fp32_mmvf_pair(b.mixed, N, w.router, b.rlog, g.n_expert, g.n_expert, w.sh_gate_inp, b.sh_g, 1, 1, N, T, s);
         qk::ResidentPlanArgs pa;
         pa.res = b.res;
@@ -1254,8 +1284,7 @@ private:
             join_drafter();
             return;
         }
-        // Each card scores its rows of the vocabulary. On the second card start copying each part of the int8
-        // head's logits as soon as it is ready, while the main stream scores the next part.
+        // Each card scores its rows of the vocabulary into the first card's logits.
         for (int c = 0; c < n_; ++c) {
             const Lane& k = lane_[c];
             core::OnDevice on(k.device);
@@ -1269,24 +1298,10 @@ private:
             core::OnDevice on(k.device);
             qk::w8a8_quantize(k.b.head_mixed, k.b.head_act, N, T, k.s);
             const HeadDev& h = m_.head(c);
-            const int first = m_.head_first(c);
-            const int chunk = c > 0 && h.bits == 8 ? (T > 6 ? 32768 : 49152) : h.out;
-            const size_t row = (size_t) g.n_vocab * sizeof(float);
-            for (int i = 0; i < h.out; i += chunk) {
-                const int count = std::min(chunk, h.out - i);
-                float* y = k.b.logits + first + i;
-                if (h.bits == 4)
-                    qk::w4a8_head_part(h.plane, N, h.out, h.out, k.b.head_act, T, y, g.n_vocab, k.s);
-                else
-                    qk::w8a8_head_part(h.plane, N, h.out, i, count, k.b.head_act, T, y, g.n_vocab, k.s);
-                if (c == 0) continue;
-                if (chunk < h.out) fork(k);
-                if (cudaMemcpy2DAsync(lane_[0].b.logits + first + i, row, y, row, (size_t) count * sizeof(float), (size_t) T,
-                                      cudaMemcpyDefault, chunk < h.out ? k.side : k.s) != cudaSuccess)
-                    throw std::runtime_error("the head's copy to the first card failed");
-            }
+            float* y = lane_[0].b.logits + m_.head_first(c);
+            if (h.bits == 4) qk::w4a8_head_part(h.plane, N, h.out, h.out, k.b.head_act, T, y, g.n_vocab, k.s);
+            else qk::w8a8_head_part(h.plane, N, h.out, 0, h.out, k.b.head_act, T, y, g.n_vocab, k.s);
             if (c > 0) {
-                if (chunk < h.out) join(k);
                 if (cudaEventRecord(k.head_ev, k.s) != cudaSuccess) throw std::runtime_error("the head's event failed");
             } else if (n_ > 1 && cudaStreamWaitEvent(k.s, lane_[1].head_ev, 0) != cudaSuccess) {
                 throw std::runtime_error("the head's wait on the second card failed");
@@ -1385,6 +1400,7 @@ private:
     int64_t pos0_ = 0;                     // positions kept
     int64_t win_pos_ = 0;                  // the last window's first position, and its rows (0: none waiting)
     int rows_ = 0;
+    bool beside_ = false;                  // the first card's side stream holds a commit its stream does not wait for yet
     int32_t win_tok_[kMaxRows] = {};
     struct {
         int32_t offset = 0;

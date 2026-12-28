@@ -193,13 +193,18 @@ model::Result QwenModel::plan(const model::LoadRequest& req, core::LoadPlan& rea
     if (model::Result r = place_i8(file, reads, on_card); !r.ok()) return r;
     if (model::Result r = place_experts(file, reads, on_card); !r.ok()) return r;
     cudaSetDevice(device_);
-    // the drafter on the first card, with the head's rows the second card scores
+    // the drafter on the first card; its int8 head's first rows on the second too (DraftHead)
     if (req.spec >= 2) {
         if (model::Result r = dflash2_plan(pack_, reads, file, device_, drafter_); !r.ok()) return r;
         on_card[0] += drafter_->bytes();
         if (cards_ == 2) {
-            const int V = pack_.head.out, split = head_split();
-            if (model::Result r = place_head(device_, file, reads, split, V - split, draft_head_, on_card[0]); !r.ok()) return r;
+            drafter_->peer = card_dev_[1];
+            if (pack_.head.bits == 8 && head_split() >= 2 * kDraftLowRows) {
+                cudaSetDevice(card_dev_[1]);
+                const model::Result r = place_head(card_dev_[1], file, reads, 0, kDraftLowRows, draft_head_, on_card[1]);
+                cudaSetDevice(device_);
+                if (!r.ok()) return r;
+            }
         }
     }
 
@@ -236,7 +241,7 @@ model::Result QwenModel::plan(const model::LoadRequest& req, core::LoadPlan& rea
         return fail("--max-context " + std::to_string(want) + " is outside 1,024 .. " + std::to_string(g.context_length));
     const uint64_t n_sess = (uint64_t) std::max(req.sessions, 1);
     for (int c = 0; c < cards_; ++c) {
-        const uint64_t drafter = c == 0 && drafter_ ? dflash2_session_bytes(*drafter_) : 0;
+        const uint64_t drafter = drafter_ ? dflash2_session_bytes(*drafter_, c) : 0;
         const uint64_t pictures = c == 0 ? vis_.region_bytes() : 0;
         const uint64_t need = (session_bytes(card_geo_, want, req.kv == "basinkv") + drafter) * n_sess + prompt_bytes(*this, c, want) +
                               kCardSpare + pictures;
@@ -785,6 +790,7 @@ model::Result QwenModel::attach(const model::LoadRequest&, std::vector<std::uniq
     // The loader has filled both card ranges and pinned any rows left in host memory.
     std::string err;
     if (!run_gathers(err)) return fail(err);
+    if (prompt_ && !prompt_->weights(err)) return fail(err);
     PleHostView v;
     std::string why;
     if (ple_table_.rows()) {
@@ -797,16 +803,18 @@ model::Result QwenModel::attach(const model::LoadRequest&, std::vector<std::uniq
     ple_dev_.per_card = ple_rows_per_card_;
     ple_dev_.n_rows = pack_.ple_table.shape[1];
     for (int c = 0; c < 2; ++c) ple_dev_.card[c] = ple_cards_[c];
-    if (drafter_) {   // the drafter reads the target's head (both halves on the first card) and embedding
+    if (drafter_) {   // the drafter reads the target's head (each card its part) and embedding
         DraftHead h;
         h.bits = head_[0].bits;
         h.plane[0] = head_[0].plane;
         h.rows[0] = head_[0].out;
         h.parts = 1;
         if (cards_ == 2) {
-            h.plane[1] = draft_head_.plane;
+            h.plane[1] = head_[1].plane;
             h.first[1] = head_split();
-            h.rows[1] = draft_head_.out;
+            h.rows[1] = head_[1].out;
+            h.low = draft_head_.plane;
+            h.low_rows = draft_head_.out;
             h.parts = 2;
         }
         const core::OnDevice on(device_);
