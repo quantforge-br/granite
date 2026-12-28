@@ -39,5 +39,13 @@ Follow [CONTRIBUTING.md](CONTRIBUTING.md) within the scope above. Its rules cove
 - **Read before answering.** Check the code, docs and existing results before stating a fact about granite.
 - **No amends, no force-pushes.** Always make new commits.
 - **Don't wait for GitHub CI.** Before a merge, run the steps of both jobs of `.github/workflows/ci.yml` on this machine, from a clean clone of the commit, and merge when they pass. Don't start a GitHub run by hand, and don't watch or poll one: GitHub checks `main` by itself after a push.
-- **Don't push or publish anywhere** (GitHub, HF, any remote) without the user's approval.
+- **Don't push or publish anywhere** (GitHub, HF, any remote) without the user's approval. The packs of the next rule have it.
+- **Keep the latest version of every pack on Hugging Face.** Each `.granite` file that an installed profile loads, drafters included, is in
+  the public repository `quant-mind/<name of the pack's folder>`. When a profile starts to use a new pack, or a pack's bytes change, upload
+  it in the same piece of work:
+  - Upload the pack, a model card (`README.md`: sources with their revisions, the command that serves it, the measured loss, the file's
+    SHA-256) and the licenses of its sources. Leave out `PROVENANCE.md` and anything else with local paths or personal data.
+  - The upload is done when the SHA-256 that the hub gives for the file is the local file's.
+  - Pause it while a session measures with a quiet CPU.
+  - Ask the user before deleting a repository or rewriting its history. An old version stays in the history and counts as storage.
 - **Don't write tools nobody asked for.**
