@@ -288,14 +288,20 @@ void prompt_open(const LatentWeights& w, const uint8_t* index_key, const Tiles& 
                  uint16_t* sigmoids, void* stream);
 /// The rows q [T][kQueryRank] normed: int8, and BF16 into b unless it is null.
 void prompt_inner(const LatentWeights& w, const float* q, int T, const Act8& out, uint16_t* b, void* stream);
+/// The cosine and the sine by which a head's pairs turn in rows at the rotary positions `places` [T], each [T][kRope / 2][2]: for the sliding
+/// layers and for those that choose rows. Once a run: every head of every layer reads them.
+struct RowAngles {
+    float *window = nullptr, *sparse = nullptr;
+};
+void prompt_angles(const RopePos* places, int T, const RowAngles& out, void* stream);
 /// The heads' queries as an attention takes them: in the latents' space int8 [T][heads][kLatent] under scales [T][heads][kKeyGroups], and
-/// the rope part turned, BF16 [T][heads][kRope]. `places`, here and below: the rows' rotary positions [T].
+/// the rope part turned, BF16 [T][heads][kRope]. `angles`: RowAngles' of the layer's kind.
 struct HeadQueries {
     int8_t* codes = nullptr;
     float* scale = nullptr;
     uint16_t* turned = nullptr;
 };
-void prompt_queries(const HeadWeights& w, int heads, bool sparse, const Act8& inner, const RopePos* places, int T, const HeadQueries& out, void* stream);
+void prompt_queries(const HeadWeights& w, int heads, const Act8& inner, const float* angles, int T, const HeadQueries& out, void* stream);
 /// Cached rows one after the other, as SparseCache has them.
 struct LatentRows {
     int8_t* latent = nullptr;       ///< [rows][kLatent]
@@ -306,7 +312,8 @@ struct LatentRows {
 constexpr int kSpan = 64;            ///< rows of a run that see the same cells
 constexpr int kWindowRows = kWindow + kSpan + kChunk;
 constexpr int window_base(int pos) { return pos / kSpan * kSpan - kWindow; }
-/// The latents of the rows kv [T][kKeyRow]: a sparse layer's into its cache, a sliding layer's into its rows for the run.
+/// The latents of the rows kv [T][kKeyRow]: a sparse layer's into its cache, a sliding layer's into its rows for the run. `places`, here and
+/// below: the rows' rotary positions [T].
 void prompt_latents(const LatentWeights& w, bool sparse, const float* kv, const Place* at, const RopePos* places, int T, const LatentRows& to, void* stream);
 /// What a run reads of the ring, and what it leaves there.
 void prompt_window_open(const WindowTile* ring, const Place* at, const LatentRows& to, void* stream);
@@ -329,9 +336,9 @@ struct PromptSparse {
     uint16_t* means = nullptr;      ///< BF16 [T][heads][kLatent]
 };
 /// The indexer's queries and weights from the inner queries b, BF16, and the residual x, BF16; the pools that the rows complete, and the cache's
-/// tail, from key [T][kIndexDim]. b null: the pools and the tail alone.
-void prompt_index(const IndexWeights& w, const uint16_t* b, const uint16_t* x, const float* key, const Place* at, const RopePos* places, int T, const SparseCache& c,
-                  const PromptSparse& k, void* stream);
+/// tail, from key [T][kIndexDim]. `angles`: RowAngles::sparse. b null: the pools and the tail alone.
+void prompt_index(const IndexWeights& w, const uint16_t* b, const uint16_t* x, const float* key, const Place* at, const RopePos* places, const float* angles, int T,
+                  const SparseCache& c, const PromptSparse& k, void* stream);
 void prompt_choose(const Place* at, int T, const SparseCache& c, const PromptSparse& k, void* stream);
 /// What the heads read, k.means; then the values times the sigmoids, out [T][heads kHeadDim] int8.
 void prompt_sparse(const HeadWeights& w, int heads, const HeadQueries& q, const SparseCache& c, const Place* at, int T, const PromptSparse& k, void* stream);

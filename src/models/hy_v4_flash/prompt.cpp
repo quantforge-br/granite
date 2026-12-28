@@ -79,6 +79,7 @@ struct Side {                               // a card
         int32_t *tokens, *valid;
         Place* at;
         RopePos* places;
+        RowAngles angles;
         float *h, *post;
         uint16_t *own, *other;              // the cards' parts of the last sublayer's output
         cudaEvent_t ended;
@@ -103,6 +104,7 @@ struct Side {                               // a card
         constexpr size_t T = kChunk, kWide = kHeadsWide / kCards, kFew = kHeadsSparse / kCards;
         for (Slot& s : slot) {
             s.tokens = a.take<int32_t>(T), s.valid = a.take<int32_t>(T), s.at = a.take<Place>(1), s.places = a.take<RopePos>(T);
+            s.angles = {a.take<float>(T * kRope), a.take<float>(T * kRope)};
             s.h = a.take<float>(T * kStreams * kEmbd), s.post = a.take<float>(T * kStreams);
             s.own = a.take<uint16_t>(T * kEmbd), s.other = a.take<uint16_t>(T * kEmbd);
         }
@@ -364,7 +366,7 @@ struct PromptPass::Impl {
         const Place* const at = v.at;
         WindowTile* const ring = (*d.on.rings)[(size_t) w.cache];
         prompt_inner(w.latent, d.inner_wide, T, d.inner, nullptr, d.st);
-        prompt_queries(w.head, w.heads, false, d.inner, v.places, T, d.queries, d.st);
+        prompt_queries(w.head, w.heads, d.inner, v.angles.window, T, d.queries, d.st);
         mark(d, sQueries);
         prompt_window_open(ring, at, d.latents, d.st);
         prompt_latents(w.latent, false, d.kv, at, v.places, T, d.latents, d.st);
@@ -377,11 +379,11 @@ struct PromptPass::Impl {
         const Place* const at = v.at;
         const SparseCache& c = (*d.on.caches)[(size_t) w.cache];
         prompt_inner(w.latent, d.inner_wide, T, d.inner, d.inner_b, d.st);
-        prompt_queries(w.head, w.heads, true, d.inner, v.places, T, d.queries, d.st);
+        prompt_queries(w.head, w.heads, d.inner, v.angles.sparse, T, d.queries, d.st);
         mark(d, sQueries);
         prompt_latents(w.latent, true, d.kv, at, v.places, T, {c.latent, c.scale, c.rope}, d.st);
         mark(d, sLatents);
-        prompt_index(w.index, d.inner_b, d.b, d.key, at, v.places, T, c, d.sparse, d.st);
+        prompt_index(w.index, d.inner_b, d.b, d.key, at, v.places, v.angles.sparse, T, c, d.sparse, d.st);
         mark(d, sIndex);
         prompt_choose(at, T, c, d.sparse, d.st);
         mark(d, sPools);
@@ -394,7 +396,7 @@ struct PromptPass::Impl {
         const SparseCache& c = (*d.on.caches)[(size_t) w.cache];
         prompt_latents(w.latent, true, d.kv, v.at, v.places, T, {c.latent, c.scale, c.rope}, d.st);
         mark(d, sLatents);
-        prompt_index(w.index, nullptr, nullptr, d.key, v.at, v.places, T, c, d.sparse, d.st);
+        prompt_index(w.index, nullptr, nullptr, d.key, v.at, v.places, nullptr, T, c, d.sparse, d.st);
         mark(d, sIndex);
     }
     void feed_forward(int k, int s, int T, int64_t pos) {
@@ -469,6 +471,7 @@ struct PromptPass::Impl {
             check(cudaMemcpyAsync(s.valid, feed.of_valid(w), (size_t) T * 4, cudaMemcpyHostToDevice, d.st));
             check(cudaMemcpyAsync(s.at, &place, sizeof place, cudaMemcpyHostToDevice, d.st));
             check(cudaMemcpyAsync(s.places, places.data(), places.size() * sizeof places[0], cudaMemcpyHostToDevice, d.st));
+            prompt_angles(s.places, T, s.angles, d.st);
             if (!r.picture) return;
             constexpr size_t kRow = kEmbd * sizeof(float);      // a row starts each of its streams
             check(cudaMemcpy2DAsync(s.h, kStreams * kRow, r.picture + (size_t) first * kEmbd, kRow, kRow, T, cudaMemcpyHostToDevice, d.st));

@@ -73,6 +73,25 @@ __global__ void __launch_bounds__(256) inner_kernel(const float* __restrict__ q,
     }
 }
 
+__global__ void __launch_bounds__(256) angles_kernel(const RopePos* __restrict__ places, int T, float2* __restrict__ window, float2* __restrict__ sparse) {
+#pragma unroll 1
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < T * (kRope / 2); i += gridDim.x * blockDim.x) {
+        const RopePos at = places[i / (kRope / 2)];
+        const int pair = i % (kRope / 2);
+        const Angle a(kTurnsWindow, at, pair), b(kTurnsSparse, at, pair);
+        window[i] = make_float2(a.c, a.s), sparse[i] = make_float2(b.c, b.s);
+    }
+}
+
+/// Lanes 4 m + t (m = 0 .. 3) of eight groups of four have a column m of four bytes each, a byte a row: lane m's row m of them.
+__device__ __forceinline__ uint32_t across(uint32_t mine, int m) {
+    const bool low = !(m & 2), even = !(m & 1);
+    const uint32_t far = __shfl_xor_sync(0xffffffffu, mine, 8);
+    const uint32_t half = __byte_perm(low ? mine : far, low ? far : mine, low ? 0x5410 : 0x7632);     // two rows of columns m % 2 and m % 2 + 2
+    const uint32_t near = __shfl_xor_sync(0xffffffffu, half, 4);
+    return __byte_perm(even ? half : near, even ? near : half, even ? 0x6240 : 0x7351);
+}
+
 // A head's queries: q_b, then the plain part into the latents' space, the rest turned by the rows' positions.
 struct QueryMemory {
     union {
@@ -81,7 +100,7 @@ struct QueryMemory {
     };
     float top[kPromptWarps][kEntries];
 };
-__global__ void __launch_bounds__(kPromptThreads) queries_kernel(const HeadWeights w, int heads, bool sparse, const Act8 inner, const RopePos* __restrict__ places, int T,
+__global__ void __launch_bounds__(kPromptThreads) queries_kernel(const HeadWeights w, int heads, const Act8 inner, const float2* __restrict__ angles, int T,
                                                                  int8_t* __restrict__ codes, float* __restrict__ scale, uint16_t* __restrict__ turned) {
     extern __shared__ __align__(16) char shared[];
     QueryMemory& S = *reinterpret_cast<QueryMemory*>(shared);
@@ -101,22 +120,19 @@ __global__ void __launch_bounds__(kPromptThreads) queries_kernel(const HeadWeigh
                 each_value<2>(f[m], n, [&](int e, int r, float v) { S.plain[e][col + r] = (uint16_t) bf_bits(v); });
                 continue;
             }
-            // lanes 4 g + t of an even and the next odd g have a pair
+            // lanes 4 g + t of an even and the next odd g have the halves of two pairs, 8 columns apart: the even one turns the first, the other the second
+            const int odd = g & 1, c = col - kPlain + 8 * odd + g - odd;
 #pragma unroll
             for (int k = 0; k < kEights; ++k)
 #pragma unroll
                 for (int i = 0; i < 2; ++i) {
                     const int e = 8 * k + 2 * t + i;
                     if (8 * k >= n) break;
-#pragma unroll
-                    for (int r = 0; r < 2; ++r) {
-                        const int c = col - kPlain + 8 * r + g;
-                        const float mine = f[m][k][2 * r + i], other = __shfl_xor_sync(0xffffffffu, mine, 4);
-                        if (e >= n) continue;
-                        const Angle turn(sparse ? kTurnsSparse : kTurnsWindow, places[rows(e)], c / 2);
-                        const float v = c & 1 ? turn.second(other, mine) : turn.first(mine, other);
-                        turned[((size_t) rows(e) * heads + head) * kRope + c] = (uint16_t) bf_bits(v);
-                    }
+                    const float low = f[m][k][i], high = f[m][k][2 + i], mine = odd ? high : low, other = __shfl_xor_sync(0xffffffffu, odd ? low : high, 4);
+                    if (e >= n) continue;
+                    const Angle turn(__ldg(angles + (size_t) rows(e) * (kRope / 2) + c / 2));
+                    const float a = odd ? other : mine, b = odd ? mine : other;
+                    *reinterpret_cast<uint32_t*>(turned + ((size_t) rows(e) * heads + head) * kRope + c) = bf_bits(turn.first(a, b)) | bf_bits(turn.second(a, b)) << 16;
                 }
         }
     }
@@ -145,11 +161,15 @@ __global__ void __launch_bounds__(kPromptThreads) queries_kernel(const HeadWeigh
 #pragma unroll
             for (int i = 0; i < 2; ++i) {
                 const int e = 8 * k + 2 * t + i;
-                if (e >= n) continue;
-                const Scale s(fmaxf(S.top[warp][e], S.top[warp ^ 1][e]));
-                const size_t to = (size_t) rows(e) * heads + head;
+                if (8 * k >= n) break;
+                const Scale s(fmaxf(S.top[warp][min(e, n - 1)], S.top[warp ^ 1][min(e, n - 1)]));
+                uint32_t four = 0;
 #pragma unroll
-                for (int r = 0; r < 4; ++r) codes[to * kLatent + 32 * unit + 8 * r + g] = (int8_t) s.code(f[k][2 * r + i]);
+                for (int r = 0; r < 4; ++r) four |= (uint32_t) (uint8_t) s.code(f[k][2 * r + i]) << (8 * r);
+                four = across(four, g & 3);
+                if (e >= n) continue;
+                const size_t to = (size_t) rows(e) * heads + head;
+                *reinterpret_cast<uint32_t*>(codes + to * kLatent + 32 * unit + 8 * (g & 3) + (g & 4)) = four;
                 if (g == 0 && (warp & 1) == 0) scale[to * kKeyGroups + group] = __fmul_rn(s.s, 1.0f / 16);
             }
         __syncthreads();
@@ -276,10 +296,17 @@ void prompt_inner(const LatentWeights& w, const float* q, int T, const Act8& out
     inner_kernel<<<std::min((T + 7) / 8, kRowBlocks), 256, 0, (cudaStream_t) stream>>>(q, w.q_norm, T, out, b);
     check_launch("prompt_inner");
 }
-void prompt_queries(const HeadWeights& w, int heads, bool sparse, const Act8& inner, const RopePos* places, int T, const HeadQueries& out, void* stream) {
+void prompt_angles(const RopePos* places, int T, const RowAngles& out, void* stream) {
+    require(prompt_rows(T), "prompt_angles: rows");
+    angles_kernel<<<std::min((T * (kRope / 2) + 255) / 256, kRowBlocks), 256, 0, (cudaStream_t) stream>>>(places, T, reinterpret_cast<float2*>(out.window),
+                                                                                                         reinterpret_cast<float2*>(out.sparse));
+    check_launch("prompt_angles");
+}
+void prompt_queries(const HeadWeights& w, int heads, const Act8& inner, const float* angles, int T, const HeadQueries& out, void* stream) {
     require(prompt_rows(T) && w.q_b.type == iq::Q8_0, "prompt_queries: rows");
     allow_shared(queries_kernel, sizeof(QueryMemory), "prompt_queries");
-    queries_kernel<<<dim3(passes(T), heads), kPromptThreads, sizeof(QueryMemory), (cudaStream_t) stream>>>(w, heads, sparse, inner, places, T, out.codes, out.scale, out.turned);
+    queries_kernel<<<dim3(passes(T), heads), kPromptThreads, sizeof(QueryMemory), (cudaStream_t) stream>>>(w, heads, inner, reinterpret_cast<const float2*>(angles), T, out.codes, out.scale,
+                                                                                                                         out.turned);
     check_launch("prompt_queries");
 }
 void prompt_attention_out(const Tiles& w, int heads, const Act8& x, int T, uint16_t* own, void* stream) {

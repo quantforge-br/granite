@@ -16,6 +16,13 @@ constexpr int kAlone = 129;                       // the row that is also run al
 /// How far an FP16 value is from `want`, but for its own rounding.
 double beyond16(double got, double want) { return std::max(0.0, std::fabs(got - want) - std::fabs(want) * 0x1p-11 - 0x1p-25); }
 
+/// The angles of the rows from `pos` on, for one kind of layer.
+const float* angles_from(int pos, int n, bool sparse) {
+    const RowAngles a{alloc<float>((size_t) n * kRope), alloc<float>((size_t) n * kRope)};
+    prompt_angles(places_from(pos, n), n, a, nullptr);
+    return sparse ? a.sparse : a.window;
+}
+
 void open_section() {
     for (const int type : {iqt::IQ4_XS, iqt::Q4_K}) {
         Rng rng(11);
@@ -44,7 +51,7 @@ void open_section() {
             r.q = {alloc<int8_t>((size_t) n * heads * kLatent), alloc<float>((size_t) n * heads * kKeyGroups), alloc<uint16_t>((size_t) n * heads * kRope)};
             prompt_open(l, sparse ? key.on : nullptr, gate.on, heads, x.on_b + (size_t) first * kEmbd, x.from(first), n, r.o, r.sigmoids, nullptr);
             prompt_inner(l, r.o.q, n, r.inner, r.b, nullptr);
-            prompt_queries(w, heads, sparse, r.inner, places_from(pos + first, n), n, r.q, nullptr);
+            prompt_queries(w, heads, r.inner, angles_from(pos + first, n, sparse), n, r.q, nullptr);
             return r;
         };
         const Out all = run(0, T), one = run(kAlone, 1);
@@ -131,14 +138,16 @@ void open_section() {
             const int n = kChunk;
             Rows many(n, kEmbd, rng);
             const RopePos* places = places_from(pos, kChunk);
+            const RowAngles angles{alloc<float>((size_t) n * kRope), alloc<float>((size_t) n * kRope)};
             const Opened o{alloc<float>((size_t) n * kQueryRank), alloc<float>((size_t) n * kKeyRow), nullptr, sparse ? alloc<float>((size_t) n * kIndexDim) : nullptr};
             uint16_t *sig = alloc<uint16_t>((size_t) n * cols), *b = sparse ? alloc<uint16_t>((size_t) n * kQueryRank) : nullptr;
             const Act8 in = blank(n, kQueryRank);
             const HeadQueries hq{alloc<int8_t>((size_t) n * lat), alloc<float>((size_t) n * groups), alloc<uint16_t>((size_t) n * rope)};
             bench(name + " T=2048", (double) (qa.bytes.size() + kv.bytes.size() + gate.bytes.size()),
                   [&] { prompt_open(l, sparse ? key.on : nullptr, gate.on, heads, many.on_b, many.on, n, o, sig, nullptr); }, 40);
+            bench(name + " angles T=2048", 0, [&] { prompt_angles(places, n, angles, nullptr); }, 40);
             bench(name + " inner T=2048", 0, [&] { prompt_inner(l, o.q, n, in, b, nullptr); }, 40);
-            bench(name + " queries T=2048", (double) (qb.bytes.size() + kb.bytes.size()), [&] { prompt_queries(w, heads, sparse, in, places, n, hq, nullptr); }, 40);
+            bench(name + " queries T=2048", (double) (qb.bytes.size() + kb.bytes.size()), [&] { prompt_queries(w, heads, in, sparse ? angles.sparse : angles.window, n, hq, nullptr); }, 40);
         }
         release();
     }
@@ -380,7 +389,7 @@ void sparse_section() {
             const Place* at = dev(std::vector<Place>{place_at(pos + first)});
             const RopePos* places = places_from(pos + first, n);
             prompt_latents(l, true, on_kv + (size_t) first * kKeyRow, at, places, n, {c.latent, c.scale, c.rope}, nullptr);
-            prompt_index(x, inner.on_b + (size_t) first * kQueryRank, rows.on_b + (size_t) first * kEmbd, on_key + (size_t) first * kIndexDim, at, places, n, c, k, nullptr);
+            prompt_index(x, inner.on_b + (size_t) first * kQueryRank, rows.on_b + (size_t) first * kEmbd, on_key + (size_t) first * kIndexDim, at, places, angles_from(pos + first, n, true), n, c, k, nullptr);
             prompt_choose(at, n, c, k, nullptr);
             prompt_sparse(w, heads, q.from(first), c, at, n, k, nullptr);
             prompt_values(w, heads, on_open + (size_t) first * cols, n, k, {out.q + (size_t) first * cols, out.s + (size_t) first * cols / kUnit, out.sum + (size_t) first * cols / kUnit}, nullptr);
@@ -390,7 +399,7 @@ void sparse_section() {
         for (int at = 0, i = 0; i < (int) now.runs.size(); at += now.runs[i++]) run(at, now.runs[i], c1, k1, out1);
         {
             const SparseCache c2 = on_card(tail);
-            prompt_index(x, nullptr, nullptr, on_key, dev(std::vector<Place>{place_at(pos)}), places_from(pos, T), T, c2, k1, nullptr);
+            prompt_index(x, nullptr, nullptr, on_key, dev(std::vector<Place>{place_at(pos)}), places_from(pos, T), nullptr, T, c2, k1, nullptr);
             expect(host(c2.tail, tail.size()) == host(c.tail, tail.size()) && std::memcmp(host(c2.pools, pools.size()).data(), host(c.pools, pools.size()).data(), pools.size() * sizeof(PoolTile)) == 0,
                    name + ": the pools without the queries");
         }
@@ -551,8 +560,9 @@ void sparse_section() {
         if (g_bench && T >= 2000) {
             const Place* at = dev(std::vector<Place>{place_at(pos)});
             const RopePos* places = places_from(pos, T);
+            const float* angles = angles_from(pos, T, true);
             const std::string end = " at " + std::to_string(pos) + " T=" + std::to_string(T);
-            bench("prompt index" + end, 0, [&] { prompt_index(x, inner.on_b, rows.on_b, on_key, at, places, T, c, k, nullptr); }, 40);
+            bench("prompt index" + end, 0, [&] { prompt_index(x, inner.on_b, rows.on_b, on_key, at, places, angles, T, c, k, nullptr); }, 40);
             bench("prompt choose" + end, 0, [&] { prompt_choose(at, T, c, k, nullptr); }, 40);
             bench("prompt sparse" + end, 0, [&] { prompt_sparse(w, heads, q.on, c, at, T, k, nullptr); }, 40);
             bench("prompt values" + end, 0, [&] { prompt_values(w, heads, on_open, T, k, out, nullptr); }, 40);
