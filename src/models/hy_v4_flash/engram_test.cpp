@@ -32,7 +32,8 @@ void test_hash() {
     const struct { int32_t t, p1, p2; uint64_t a, b, c; bool valid; } cases[] = {
         {0, 2, 0, 5, 9, 5, true}, {0, -1, -1, 5, 2, 2, true},      // before the first token: the pad's id
         {2, 1, 0, 9, 2, 5, true}, {1, 0, 2, 2, 5, 9, false},       // a token outside the table
-        {-1, 0, 2, 2, 5, 9, false}, {4, 0, 2, 2, 5, 9, false}};
+        {-1, 0, 2, 2, 5, 9, false}, {4, 0, 2, 2, 5, 9, false},
+        {3, 0, 2, 2, 5, 9, false}};                                // the pad
     for (const auto& c : cases)
         for (int e = 0; e < kEngramLayers; ++e) {
             uint32_t got[kEngramRows];
