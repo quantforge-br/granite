@@ -22,18 +22,18 @@ The model always runs on [two cards](../models/muse_glimmer.md#two-cards). What 
   part rounded to FP16 as it crosses the link.
 - A card holds half of such a projection's input row and rounds its half to int8 by that half's own largest magnitude,
   a step no coarser than the whole row's.
-- A prompt of 256 rows or more crosses the layers in two stages with nothing on the link inside a layer. The two
-  shares' parts are rounded to FP16 and added as the link would have added them, so a staged prompt leaves the bits
-  tensor parallelism leaves over the same pieces.
+- A piece of a longer prompt runs whole layers on one card, with no sum on the link. The two shares' parts are rounded to
+  FP16 and added as the link would have added them, so it leaves the bits tensor parallelism leaves over the same pieces.
 
 Both cards end every layer with the same bits of the residual, which `--diag-tp-check` compares. The picks drawn from
 each card's list of its half of the vocabulary are the picks a whole row gives, bit for bit, and so are the entries of
 the drafter's block that the second card sends back.
 
 A window's row holds the same bits at any width of the window, and a tree window's row those of the same row in a window
-whose rows are its path. A prompt's rows depend on where the prompt was cut into pieces or turns: the attention adds its
-positions in another order, which moves a sum's last bit, and the int8 rounding widens that
-([its size](#validation)).
+whose rows are its path. A prompt's rows depend on its length and on where a conversation cut it into turns: the
+attention then adds its positions in another order, which moves a sum's last bit, and the int8 rounding widens that
+([its size](#validation)). They do not depend on which of the [two ways](../models/muse_glimmer.md#two-cards) the cards
+read it.
 
 ## Validation
 

@@ -100,15 +100,20 @@ The drafter's block goes through the head the same way. The first card rounds th
 (108 KB), each card runs its half of the head and ranks its chunks of each row's log probabilities, and the second
 card sends back its chunks' entries (212 KB): the entries a whole row gives, bit for bit.
 
-A prompt of 256 rows or more crosses the layers in two stages instead, a card each. The second card runs the first 26
-layers on a piece of the rows and sends the piece's residual to the first card, which runs the other 26 while the
-second card is on the next piece. A piece is 128 rows, 256 from a prompt of 640 on and 384 from 1,536 on. The first
-card also runs the MLP of layer 25 for three rows in eight, so that both stages take the same time. A stage runs both
-cards' shares of a projection side by side, on two streams, whose products write their parts in FP16, and adds them as
-the link would have: a staged prompt leaves the bits tensor parallelism leaves over the same pieces. A stage writes
-both heads of its layers' keys and values, and the cards trade the rows of the other card's head before and after the
-prompt. A shorter prompt is read in tensor parallel. Rows read with no logits stop at the last layer's keys and values,
-which is all a later row reads of it.
+A prompt of 48 rows or more is cut in pieces of up to 1,024 rows that the cards take in turn. A card runs its piece
+through every layer alone, with both shares of the weights, and sends each layer's keys and values to the other card
+once they are made: 1 KB a row, which that card's piece, the next one, reads in the same layer a little later. Up to 32
+rows beyond whole tiles of 128 on both cards are read in tensor parallel after them, as a shorter prompt is. Both shares
+of a projection run side by side, on two streams, their products write their parts in FP16, and the card adds them as
+the link would have. Rows read with no logits stop at the last layer's keys and values, which is all a later row reads
+of it.
+
+Where whole layers on both cards would leave less than 1.75 GiB free on one, a start says so in its log and a prompt of
+256 rows or more crosses the layers in two stages instead, for the same bits. IQ3_S always has stages, from 1,024 rows
+on. The second card runs the first 26 layers on a piece and sends its residual to the first card, which runs the other
+26 while the second card is on the next piece. A piece is 128 rows, 256 from a prompt of 640 on and 384 from 1,536 on
+and for IQ3_S. The first card also runs the MLP of layer 25 for three rows in eight, so that both stages take the same
+time, and the cards trade the rows of the other card's head before and after the prompt.
 
 A long chunk's products run 256 rows by 128 tokens a block: what the block reads of a group stands in its shared memory,
 and each value read from there feeds as many tensor core products as the registers can hold sums for. A long prompt runs
@@ -137,42 +142,40 @@ display first. One card is refused.
 
 ## Memory
 
-A card's own shares take 7.2 GiB and the other card's shares of its stage's layers 3.0 GiB more, copied from that
-card when the pack is read. The drafter takes 1.2 GiB of the first card and 0.5 GiB of the second: its head is the
-model's, a half on each card, and the second card holds a part of each layer's MLP. The windows' graphs grow to about
+A card's own shares take 7.2 GiB and the other card's shares, copied from that card when the pack is read, 5.9 GiB more,
+or 3.0 GiB where a prompt has stages. The drafter takes 1.2 GiB of the first card and 0.5 GiB of the second: its head is
+the model's, a half on each card, and the second card holds a part of each layer's MLP. The windows' graphs grow to about
 120 MiB a card as windows of new sizes come.
 
 `--max-context` defaults to 8,192 and goes up to the model's 1,048,576:
 
 | `--max-context` | MiB a card beside the weights |
 | ---: | ---: |
-| 32,768 | 854 |
-| 262,144 | 1,554 |
-| 524,288 | 2,354 |
-| 1,048,576 | 3,954 |
+| 32,768 | 929 |
+| 262,144 | 1,839 |
+| 524,288 | 2,879 |
+| 1,048,576 | 4,959 |
 
 A global layer keeps a position's keys and values as 4-bit cells; a sliding layer keeps a ring of its last positions in
-FP16, which a checkpoint carries. A card keeps its own head of every layer and the other card's head of its stage's
-layers.
+FP16, which a checkpoint carries. A card keeps its own head of every layer and the other card's head of the layers it
+runs whole.
 
 ## KV in RAM
 
-`--kv basinkv` moves cells of the global layers to pinned RAM: a stage's copy of the other card's head, which only a
-prompt of 256 rows or more reads. The stage takes it from RAM in segments of 65,536 positions and carries each row's
-sums from one to the next, so every reply is the one the cards alone give, bit for bit. A decode window does nothing new,
-and the rings of the sliding layers stay on the cards.
+`--kv basinkv` gives a long prompt stages and moves cells of the global layers to pinned RAM: a stage's copy of the
+other card's head, which only a prompt of 256 rows or more reads. The stage takes it from RAM in segments of 65,536
+positions and carries each row's sums from one to the next, so every reply is the one the cards alone give, bit for bit.
+A decode window does nothing new, and the rings of the sliding layers stay on the cards.
 
-At `--max-context 1048576` with the drafter, two RTX 3090 at 270 W:
+At `--max-context 1048576` with the drafter:
 
 | | on the cards | `basinkv` |
 | --- | ---: | ---: |
-| VRAM, first and second card | 16,289 and 15,137 MiB | 15,221 and 14,229 MiB |
+| VRAM, first and second card | 20,447 and 19,469 MiB | 15,311 and 14,291 MiB |
 | pinned RAM, both cards | none | 2,080 MiB |
-| prompt of 131k tokens | 3,637 tok/s | 3,582 tok/s |
-| prompt of 475k tokens | 2,047 tok/s | 1,985 tok/s |
-| 520 tokens after 475k | 96 tok/s | 100 tok/s |
 
-The model fits the cards at its longest context without it, so it only frees VRAM for something else.
+With it a prompt of 131k tokens is read at 3,582 tok/s and one of 475k at 1,985 tok/s, after which 520 tokens come at
+100 tok/s. The model fits the cards at its longest context without it, so it only frees VRAM for something else.
 
 ## Drafting
 
@@ -227,17 +230,17 @@ A short comparison of strengths: [precision](../precision/muse_glimmer.md#residu
 ## Measured
 
 Two RTX 3090 at a power limit of 270 W each,
-`granite-bench --gpu 1,0 -p 512,1024,2048,8192,32768,131072,262144 -t conv,struct,prose --seed 7`:
+`granite-bench --gpu 1,0 -p 48,512,1024,2048,8192,32768,131072 -t conv,struct,prose --seed 7`:
 
 | Test | tok/s | Tokens a window | Rows a window |
 | --- | ---: | ---: | ---: |
-| prompt of 0.6k tokens | 3,878 | | |
-| prompt of 1.1k tokens | 4,350 | | |
-| prompt of 2.0k tokens | 4,804 | | |
-| prompt of 7.4k tokens | 5,263 | | |
-| prompt of 29k tokens | 5,107 | | |
-| prompt of 116k tokens | 3,960 | | |
-| prompt of 232k tokens | 3,065 | | |
+| prompt of 0.2k tokens | 4,229 | | |
+| prompt of 0.6k tokens | 4,794 | | |
+| prompt of 1.1k tokens | 4,952 | | |
+| prompt of 2.0k tokens | 5,598 | | |
+| prompt of 7.4k tokens | 5,537 | | |
+| prompt of 29k tokens | 5,241 | | |
+| prompt of 116k tokens | 4,037 | | |
 | conversation | 263 | 3.8 | 11.1 |
 | structured output | 1,023 | 15.9 | 15.9 |
 | prose | 184 | 2.6 | 9.6 |
@@ -245,10 +248,9 @@ Two RTX 3090 at a power limit of 270 W each,
 A window of one row takes 10.5 ms and one of 16 rows 12.5 to 13.1 ms; a whole round, with its block of drafts, 14.1 to
 15.5 ms. Reading the weights alone takes 7 ms of any window: 7.2 GiB on each card.
 
-A prompt in tensor parallel spends 35 to 40% of its time on the link: each sum moves the chunk's rows both ways. A
-staged prompt spends none there, and both cards then draw their power limit from the first piece to the last: two
-thirds of a stage are in the products and a quarter in the attention. Past 100k positions the global layers' attention
-over every earlier position takes a growing part.
+A prompt in tensor parallel spends 35 to 40% of its time on the link: each sum moves the chunk's rows both ways. Pieces
+taken in turn spend none waiting there, and both cards draw their power limit from the first piece to the last. Past
+100k positions the global layers' attention over every earlier position takes a growing part.
 
 Quality against the checkpoint in exact arithmetic: [precision](../precision/muse_glimmer.md#validation).
 
@@ -258,19 +260,19 @@ The same tests beside the INT4 pack, the mean of two runs or more:
 
 | Test | IQ3_S | INT4 |
 | --- | ---: | ---: |
-| prompt of 2.0k tokens | 2,801 | 4,804 |
-| prompt of 7.4k tokens | 3,158 | 5,263 |
-| prompt of 29k tokens | 3,158 | 5,107 |
+| prompt of 2.0k tokens | 2,801 | 5,598 |
+| prompt of 7.4k tokens | 3,158 | 5,537 |
+| prompt of 29k tokens | 3,158 | 5,241 |
 | conversation | 233 | 263 |
 | structured output | 860 | 1,023 |
 | prose | 161 | 184 |
 
 A block of these types takes more work to decode than 4-bit codes, and a prompt has no memory traffic to hide it
-behind: both cards run at their power limit. At `--max-context 1048576` the caches and buffers take 6,517 and
-6,231 MiB beside the 11,644 and 10,851 of weights, and 4.7 GiB of the fuller card stay free before the windows' graphs.
+behind: both cards run at their power limit. At `--max-context 1048576` the caches and buffers take 6,523 and
+6,237 MiB beside the 11,715 and 10,857 of weights, and 4.5 GiB of the fuller card stay free before the windows' graphs.
 
-`--kv basinkv` moves 3,744 MiB of int8 cells to pinned RAM, which leaves 4,565 and 4,567 MiB beside the weights and
-6.6 GiB free. A prompt of 100,000 tokens reads at 2,758 tok/s against 2,790, and a greedy reply of 586 tokens after it is
+`--kv basinkv` moves 3,744 MiB of int8 cells to pinned RAM, which leaves about 4.5 GiB beside the weights and
+6.5 GiB free. A prompt of 100,000 tokens reads at 2,758 tok/s against 2,790, and a greedy reply of 586 tokens after it is
 the same bits.
 
 An earlier build read a prompt of 950,346 tokens in 19 minutes, 842 tok/s, with the reply after it at 129 tok/s, both
