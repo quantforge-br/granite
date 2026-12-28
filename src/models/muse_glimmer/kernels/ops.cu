@@ -217,10 +217,11 @@ __global__ void __launch_bounds__(kThreads) residual_norm_quant_kernel(float* __
 
 // The same step for a row of the model's width (kOwn x kThreads values): a thread reads its own elements of every array
 // at the start, all at once, and the sums above go on over registers in the same order. The values to round wait in
-// shared memory. With `other` the update is the two cards' parts of it, each rounded to FP16. LINK: the other card's part
+// shared memory. With `other` the update is the two cards' parts of it, each rounded to FP16 (HALVES: `upd` and `other` hold
+// FP16 already). LINK: the other card's part
 // comes over the link (PeerPart), and the block's reads of its own card run while it waits for it. This card's part left
 // with its product, so the first block tells the other card before any block waits.
-template <bool LINK>
+template <bool LINK, bool HALVES = false>
 __global__ void __launch_bounds__(kThreads) residual_norm_quant_own_kernel(float* __restrict__ h, const float* __restrict__ upd,
                                                                             const float* __restrict__ other,
                                                                             const float* __restrict__ post_gain, float post_eps,
@@ -253,9 +254,14 @@ __global__ void __launch_bounds__(kThreads) residual_norm_quant_own_kernel(float
     float ss = 0.0f;
     if (upd) {
         const float* ur = upd + (size_t) t * E;
+        const uint16_t* const part = reinterpret_cast<const uint16_t*>(upd) + (size_t) t * E;
         float u[kOwn], pg[kOwn];
+        unsigned short mine[kOwn];
 #pragma unroll
-        for (int k = 0; k < kOwn; ++k) u[k] = ur[tid + k * kThreads];
+        for (int k = 0; k < kOwn; ++k) {
+            if constexpr (HALVES) mine[k] = part[tid + k * kThreads];
+            else u[k] = ur[tid + k * kThreads];
+        }
 #pragma unroll
         for (int k = 0; k < kOwn; ++k) pg[k] = post_gain[tid + k * kThreads];
         if constexpr (LINK) {
@@ -273,6 +279,13 @@ __global__ void __launch_bounds__(kThreads) residual_norm_quant_own_kernel(float
 #pragma unroll
             for (int k = 0; k < kOwn; ++k)
                 u[k] = half_part(u[k]) + __half2float(__ushort_as_half((unsigned short) (w[k] >> (16 * ((int) t & 1)))));
+        } else if constexpr (HALVES) {
+            const uint16_t* const o = reinterpret_cast<const uint16_t*>(other) + (size_t) t * E;
+            unsigned short its[kOwn];
+#pragma unroll
+            for (int k = 0; k < kOwn; ++k) its[k] = o[tid + k * kThreads];
+#pragma unroll
+            for (int k = 0; k < kOwn; ++k) u[k] = __half2float(__ushort_as_half(mine[k])) + __half2float(__ushort_as_half(its[k]));
         } else if (other) {
             const float* o = other + (size_t) t * E;
             float v[kOwn];
@@ -732,6 +745,16 @@ void embed_rows(const uint8_t* codes, const uint16_t* scale, const uint16_t* off
     need(E > 0 && E % kWGroup == 0, "embed_rows");
     embed_rows_kernel<<<(unsigned) T, kThreads, 0, (cudaStream_t) stream>>>(codes, scale, offset, tokens, (int) E, eps, norm, h);
     check("embed_rows");
+}
+
+void residual_sum_quant(float* h, const uint16_t* part, const uint16_t* other, const float* post_gain, float post_eps,
+                        const float* gain, float eps, int64_t T, int64_t E, const Act& act, void* stream, const float* edit, float edit_s) {
+    if (T <= 0) return;
+    need(E == kOwn * kThreads && part && other && post_gain, "residual_sum_quant");
+    residual_norm_quant_own_kernel<false, true><<<(unsigned) act_tokens(T), kThreads, 0, (cudaStream_t) stream>>>(
+        h, reinterpret_cast<const float*>(part), reinterpret_cast<const float*>(other), post_gain, post_eps, gain, eps, T, act.frag, act.sum,
+        act.scale, edit, edit_s, PeerPart{});
+    check("residual_sum_quant");
 }
 
 void residual_norm_quant(float* h, const float* upd, const float* post_gain, float post_eps, const float* gain, float eps,

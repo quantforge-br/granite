@@ -290,7 +290,10 @@ constexpr int kPieceSmem = (kAtScales + 2 * 32) * 16;
 // SWIGLU (fq4_swiglu): the product's rows are a gate's and then as many of the values it gates, and a block's second pass
 // has the values of its first pass's gates. A thread then ends with both, writes silu(gate) * value alone, `ld` apart, and
 // takes its tokens' largest magnitudes to `peak`.
-template <int ROWS, bool SWIGLU>
+//
+// HALVES (fq4_halves): `y` holds FP16. A row tile's 16 values of a token are then one write of 32 bytes: of each two
+// lanes with neighboring rows, one takes the lower rows' pair and the other the pair eight on.
+template <int ROWS, bool SWIGLU, bool HALVES = false>
 __global__ void __launch_bounds__(32 * kPieceWarps) fq4_piece_kernel(const uint4* __restrict__ wfrag,
                                                                       const uint2* __restrict__ sfrag,
                                                                       const uint4* __restrict__ afrag,
@@ -426,9 +429,17 @@ __global__ void __launch_bounds__(32 * kPieceWarps) fq4_piece_kernel(const uint4
                 for (int r = 0; r < ROWS; ++r) {
                     const int pass = r >> 1, tile = 8 * pass + rows_of(pass) * wr + (r & 1);
                     if (!held(tile)) continue;
-                    float* const to = y + (size_t) tok * ld + (rt0 + tile) * 16 + gid;
-                    to[0] = f[r][t][e] * a;
-                    to[8] = f[r][t][2 + e] * a;
+                    const size_t at = (size_t) tok * ld + (rt0 + tile) * 16;
+                    const float v0 = f[r][t][e] * a, v1 = f[r][t][2 + e] * a;
+                    if constexpr (HALVES) {
+                        const bool odd = gid & 1;
+                        const unsigned its = __shfl_xor_sync(0xffffffffu, half_bits(odd ? v0 : v1), 4);
+                        reinterpret_cast<uint32_t*>(reinterpret_cast<uint16_t*>(y) + at)[(odd ? 4 : 0) + (gid >> 1)] =
+                            odd ? its | half_bits(v1) << 16 : half_bits(v0) | its << 16;
+                        continue;
+                    }
+                    y[at + gid] = v0;
+                    y[at + gid + 8] = v1;
                 }
             }
         }
@@ -611,6 +622,24 @@ void fq4_rows(const Fq4& w, const Act& a, int64_t T, float* y, int64_t ld, void*
         }
     }
     check("fq4_rows");
+}
+
+void fq4_halves(const Fq4& w, const Act& a, int64_t T, uint16_t* y, void* stream) {
+    if (!halves_rows(T) || a.low || !w.w || !w.s || w.rows <= 0 || w.rows % 16 || w.K <= 0 || w.K % kWGroup)
+        throw std::runtime_error("muse_glimmer fq4_halves: invalid arguments");
+    const int tiles = (int) (w.rows / 16), ny = (int) (act_tokens(T) / 128);
+    const auto piece = [&](auto kernel, int rows) {
+        cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, kPieceSmem);
+        kernel<<<(unsigned) ((tiles + 4 * rows - 1) / (4 * rows) * ny), 32 * kPieceWarps, kPieceSmem, (cudaStream_t) stream>>>(
+            reinterpret_cast<const uint4*>(w.w), reinterpret_cast<const uint2*>(w.s), reinterpret_cast<const uint4*>(a.frag),
+            reinterpret_cast<const float2*>(a.sum), a.scale, reinterpret_cast<float*>(y), w.rows, (int) w.K, T, tiles, ny, nullptr);
+    };
+    switch (piece_rows_of(tiles, ny)) {
+        case 2: piece(fq4_piece_kernel<2, false, true>, 2); break;
+        case 3: piece(fq4_piece_kernel<3, false, true>, 3); break;
+        default: piece(fq4_piece_kernel<4, false, true>, 4); break;
+    }
+    check("fq4_halves");
 }
 
 bool fq4_swiglu(const Fq4& w, const Act& a, int64_t T, float* y, uint32_t* peak, void* stream) {

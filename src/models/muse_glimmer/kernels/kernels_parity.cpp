@@ -260,6 +260,17 @@ void test_long_chunks() {
                 same = same && std::equal(p.begin(), p.end(), y.begin() + at * ld);
             }
             expect(same, "fq4_rows: a long chunk's rows are those of its tokens in short calls, bitwise");
+            if (halves_rows(T)) {   // the product as a part of a sum
+                uint16_t* const d_part = zeros<uint16_t>((size_t) (T * rows) + 16);
+                fq4_halves(m, act.a, T, d_part, nullptr);
+                const auto part = host(d_part, (size_t) (T * rows) + 16);
+                bool alike = true;
+                for (int64_t t = 0; t < T; ++t)
+                    for (int64_t i = 0; i < rows; ++i) alike = alike && part[(size_t) (t * rows + i)] == half_of(y[(size_t) (t * ld + i)]);
+                for (int i = 0; i < 16; ++i) alike = alike && part[(size_t) (T * rows) + i] == 0;
+                expect(alike, "fq4_halves: fq4_rows' values as FP16, and nothing past them");
+                cudaFree(d_part);
+            }
             uint32_t* const d_peak = zeros<uint32_t>((size_t) T);
             float* const d_v = zeros<float>((size_t) (T * rows / 2));
             expect(!fq4_swiglu(Fq4{m.w, m.s, 0, m.K}, act.a, T, d_v, d_peak, nullptr), "fq4_swiglu: no rows are left");
@@ -1043,6 +1054,18 @@ void test_row_calls() {
             bool same = true;
             for (int64_t t = 0; t < T; ++t) same = same && row_bits(d_h0, a0, t, E) == row_bits(d_h1, a1, t, E);
             expect(same, "residual_norm_quant: an update in two parts leaves the bits of their FP16 sum");
+            for (const bool edit : {false, true}) {   // the parts as FP16
+                std::vector<uint16_t> one((size_t) (T * E)), two((size_t) (T * E));
+                for (size_t i = 0; i < one.size(); ++i) one[i] = half_of(upd[i]), two[i] = half_of(other[i]);
+                const float* const d_edit = edit ? dev(rnd((size_t) E, -0.02f, 0.02f, 98)) : nullptr;
+                float *d_h2 = dev(h), *d_h3 = dev(h);
+                DevAct a2(T, E), a3(T, E);
+                residual_norm_quant(d_h2, dev(upd), d_pg, post_eps, d_gn, eps, T, E, a2.a, nullptr, d_edit, 0.75f, d_other);
+                residual_sum_quant(d_h3, dev(one), dev(two), d_pg, post_eps, d_gn, eps, T, E, a3.a, nullptr, d_edit, 0.75f);
+                bool alike = true;
+                for (int64_t t = 0; t < T; ++t) alike = alike && row_bits(d_h2, a2, t, E) == row_bits(d_h3, a3, t, E);
+                expect(alike, edit ? "residual_sum_quant: residual_norm_quant's bits, with an edit" : "residual_sum_quant: residual_norm_quant's bits");
+            }
             // the same of a part that came over the link: this card plays both, its box the one it tells
             uint32_t* words = zeros<uint32_t>(4);
             void* const d_meet = zeros<uint8_t>(meet_bytes());

@@ -228,7 +228,7 @@ class Session final : public model::ModelSession {
     // cells, which take the rows' own first), and their part of the residual's update goes to `out`, and to `peer`. With
     // `now` the kernels read the position there.
     void attend(Lane& l, const LayerWeights& w, const WindowCache* r, const CellCache* c, int n, int64_t pos, float* out,
-                float* peer = nullptr, const int32_t* now = nullptr) {
+                float* peer = nullptr, const int32_t* now = nullptr, bool fp16 = false) {
         const int64_t ld = w.attn_in.rows;
         product(w.attn_in, l.act_e, n, l.proj, 0, l.st);
         mark(l, kAttnIn);
@@ -240,7 +240,8 @@ class Session final : public model::ModelSession {
         mark(l, kAttend);
         if (g.gguf) iq_gate(l.att, l.proj + qd, ld, n, qd, l.act_o.iq, l.st, w.attn_out.map);
         else gate_quant(l.att, l.proj + qd, ld, n, qd, l.act_o.act, l.st, l.meet);
-        product(w.attn_out, l.act_o, n, out, 0, l.st, 1.0f, 0.0f, peer);
+        if (fp16) fq4_halves(w.attn_out.fq4, l.act_o.act, n, reinterpret_cast<uint16_t*>(out), l.st);
+        else product(w.attn_out, l.act_o, n, out, 0, l.st, 1.0f, 0.0f, peer);
         mark(l, kAttnOut);
     }
     // A share's keys and values of a layer alone, into its ring or its cells: all that rows read with no logits need of
@@ -252,7 +253,7 @@ class Session final : public model::ModelSession {
         mark(l, kAttend);
     }
     // A share's hidden rows of a layer's MLP over l.act_e, and their part of the update, to `out` and to `peer`.
-    void hidden(Lane& l, const LayerWeights& w, int n, float* out, float* peer = nullptr) {
+    void hidden(Lane& l, const LayerWeights& w, int n, float* out, float* peer = nullptr, bool fp16 = false) {
         if (!g.gguf && n > kRows && fq4_swiglu(w.ffn_in.fq4, l.act_e.act, n, l.gu, l.peak, l.st)) {
             peak_quant(l.gu, n, hf, l.peak, l.act_d.act, l.st);
         } else {
@@ -261,7 +262,8 @@ class Session final : public model::ModelSession {
             else swiglu_quant(l.gu, w.ffn_in.rows, n, hf, l.act_d.act, l.st, l.meet);
         }
         mark(l, kFfnIn);
-        product(w.ffn_out, l.act_d, n, out, 0, l.st, 1.0f, 0.0f, peer);
+        if (fp16) fq4_halves(w.ffn_out.fq4, l.act_d.act, n, reinterpret_cast<uint16_t*>(out), l.st);
+        else product(w.ffn_out, l.act_d, n, out, 0, l.st, 1.0f, 0.0f, peer);
         mark(l, kFfnOut);
     }
     // The norm a layer's MLP ends on: the next layer's read of the residual, or the head's.
@@ -367,6 +369,16 @@ class Session final : public model::ModelSession {
         check(cudaEventRecord(t.join, t.lane.st));
         check(cudaStreamWaitEvent(l.st, t.join));
     }
+    // Both cards' parts of a layer's rows on one card, in Lane::upd and recv[0], are FP16 where the products write it.
+    bool halves(int n) const { return !g.gguf && halves_rows(n); }
+    void both_parts(Lane& l, float* h, const float* post_gain, const float* gain, int n, const uint16_t* map, const float* edit,
+                    float edit_s) {
+        if (halves(n))
+            residual_sum_quant(h, reinterpret_cast<const uint16_t*>(l.upd), reinterpret_cast<const uint16_t*>(l.recv[0]), post_gain,
+                               g.post_eps, gain, g.rms_eps, n, E, l.act_e.act, l.st, edit, edit_s);
+        else
+            residual_input(h, l.upd, post_gain, g.post_eps, gain, g.rms_eps, n, E, l.act_e, l.st, map, edit, edit_s, l.recv[0]);
+    }
     // Layer k whole on one card over the residual's rows at h, its MLP over the first `rows` of them: both cards' shares
     // of each projection side by side, each over the head's own keys and values, and the sum of their parts as the two
     // cards hold it in tensor parallel.
@@ -381,8 +393,8 @@ class Session final : public model::ModelSession {
                 keys(b, o, &r2, nullptr, n, pos);
                 return rejoin(l);
             }
-            attend(l, w, &r, nullptr, n, pos, l.upd);
-            attend(b, o, &r2, nullptr, n, pos, l.recv[0]);
+            attend(l, w, &r, nullptr, n, pos, l.upd, nullptr, nullptr, halves(n));
+            attend(b, o, &r2, nullptr, n, pos, l.recv[0], nullptr, nullptr, halves(n));
         } else {
             const CellCache c = cells(l, w.state), c2 = cells2(l, w.state);
             if (m.keys_only(k)) {
@@ -392,13 +404,12 @@ class Session final : public model::ModelSession {
             }
             // the other head's first segment crosses the link while the card runs its own head
             far_ahead = l.far2 && basin_prompt_ahead(l.stage, c2.cells, pos);
-            attend(l, w, nullptr, &c, n, pos, l.upd);
-            attend(b, o, nullptr, &c2, n, pos, l.recv[0]);
+            attend(l, w, nullptr, &c, n, pos, l.upd, nullptr, nullptr, halves(n));
+            attend(b, o, nullptr, &c2, n, pos, l.recv[0], nullptr, nullptr, halves(n));
             far_ahead = false;
         }
         rejoin(l);
-        residual_input(h, l.upd, w.attn_post_norm, g.post_eps, w.ffn_norm, g.rms_eps, n, E, l.act_e, l.st,
-                       w.ffn_in.map, w.edit_attn, w.edit_attn_s, l.recv[0]);
+        both_parts(l, h, w.attn_post_norm, w.ffn_norm, n, w.ffn_in.map, w.edit_attn, w.edit_attn_s);
         mark(l, kNorm);
         whole_mlp(l, k, o, h, rows);
     }
@@ -407,11 +418,10 @@ class Session final : public model::ModelSession {
         if (n <= 0) return;
         const LayerWeights& w = l.c->layers[(size_t) k];
         Lane& b = beside(l);
-        hidden(l, w, n, l.upd);
-        hidden(b, o, n, l.recv[0]);
+        hidden(l, w, n, l.upd, nullptr, halves(n));
+        hidden(b, o, n, l.recv[0], nullptr, halves(n));
         rejoin(l);
-        residual_input(h, l.upd, w.ffn_post_norm, g.post_eps, next_norm(l, k), g.rms_eps, n, E, l.act_e, l.st,
-                       next_map(l, k), w.edit_mlp, w.edit_mlp_s, l.recv[0]);
+        both_parts(l, h, w.ffn_post_norm, next_norm(l, k), n, next_map(l, k), w.edit_mlp, w.edit_mlp_s);
         mark(l, kNorm);
     }
     // The rows of the piece of parity `turn` in a buffer of a chunk's.

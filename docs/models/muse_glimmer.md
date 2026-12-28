@@ -102,13 +102,13 @@ card sends back its chunks' entries (212 KB): the entries a whole row gives, bit
 
 A prompt of 256 rows or more crosses the layers in two stages instead, a card each. The second card runs the first 26
 layers on a piece of the rows and sends the piece's residual to the first card, which runs the other 26 while the
-second card is on the next piece. A piece is 128 rows, 256 from a prompt of 640 on and 384 from 1,536 on. The first card
-also runs the MLP of layer 25 for three rows in eight, so that both stages take the same time. A stage runs both cards'
-shares of a projection side by side, on two streams, and rounds and adds their parts as the link would have: a staged
-prompt leaves the bits tensor parallelism leaves over the same pieces. A stage writes both heads of its layers' keys
-and values, and the cards trade the rows of the other card's head before and after the prompt. A shorter prompt is read
-in tensor parallel. Rows read with no logits stop at the last layer's keys and values, which is all a later row reads of
-it.
+second card is on the next piece. A piece is 128 rows, 256 from a prompt of 640 on and 384 from 1,536 on. The first
+card also runs the MLP of layer 25 for three rows in eight, so that both stages take the same time. A stage runs both
+cards' shares of a projection side by side, on two streams, whose products write their parts in FP16, and adds them as
+the link would have: a staged prompt leaves the bits tensor parallelism leaves over the same pieces. A stage writes
+both heads of its layers' keys and values, and the cards trade the rows of the other card's head before and after the
+prompt. A shorter prompt is read in tensor parallel. Rows read with no logits stop at the last layer's keys and values,
+which is all a later row reads of it.
 
 A long chunk's products run 256 rows by 128 tokens a block: what the block reads of a group stands in its shared memory,
 and each value read from there feeds as many tensor core products as the registers can hold sums for. A long prompt runs

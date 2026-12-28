@@ -176,6 +176,14 @@ void fq4_rows(const Fq4& w, const Act& a, int64_t T, float* y, int64_t ld, void*
 /// The bits are the two steps'. False, and nothing done, for a call or a share it has no kernel for.
 bool fq4_swiglu(const Fq4& w, const Act& a, int64_t T, float* y, uint32_t* peak, void* stream);
 void peak_quant(const float* x, int64_t T, int64_t n, uint32_t* peak, const Act& act, void* stream);
+/// fq4_rows of a chunk as a card's part of a sum of two: y [T][w.rows] FP16, the rounding of a part that crosses the link.
+/// residual_sum_quant takes two such parts where residual_norm_quant takes the update, one card's own and `other`; its
+/// bits are residual_norm_quant's over the two products' floats. Only for a chunk that halves_rows says yes to.
+inline bool halves_rows(int64_t T) { return T > 0 && act_tokens(T) % 128 == 0; }
+void fq4_halves(const Fq4& w, const Act& a, int64_t T, uint16_t* y, void* stream);
+void residual_sum_quant(float* h, const uint16_t* part, const uint16_t* other, const float* post_gain, float post_eps,
+                        const float* gain, float eps, int64_t T, int64_t E, const Act& act, void* stream,
+                        const float* edit = nullptr, float edit_s = 0);
 inline size_t window_bytes(int64_t T, int64_t rows) { return (size_t) act_tokens(T) * (size_t) rows * 2; }
 /// y [T][rows] += a window's part (T <= kRows) that fq4_rows on the other card sent here; the caller waited for it.
 void add_part(float* y, int64_t rows, int64_t T, const void* part, void* stream);
