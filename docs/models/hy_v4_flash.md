@@ -68,7 +68,7 @@ block's output, rounded to FP16, and add them in one order.
 
 - **A window** (up to 16 rows) exchanges inside its kernels, through words in the other card's memory. Its first kernels start
   while the drive still reads its n-gram rows, and those that need the rows wait for the host's word that they are there.
-- **A prompt** runs up to 2,048 rows at a time. From 256 rows on two waves share the cards: a card computes one while the other's
+- **A prompt** runs up to 2,048 rows at a time. From 769 rows on two waves share the cards: a card computes one while the other's
   parts cross the link. A thread reads the n-gram rows a wave ahead. Prompts of fewer than 32 rows run as windows.
 
 ## Conversations
@@ -131,7 +131,7 @@ more.
 
 | | No drafter | Drafter |
 | --- | ---: | ---: |
-| 512-token prompt (tok/s) | 2,514 | 2,477 |
+| 512-token prompt (tok/s) | 3,170 | 3,150 |
 | 2k prompt (tok/s) | 3,913 | 3,863 |
 | 16k prompt (tok/s) | 4,189 | 4,135 |
 | 64k prompt (tok/s) | 4,047 | 4,003 |
