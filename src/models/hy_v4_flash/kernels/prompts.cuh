@@ -94,6 +94,11 @@ struct Copies {
     }
 };
 
+/// `p`, in an address that needs `words`, one of each load before: 0 is added, but the compiler cannot know that a grid has one layer. What
+/// is read there is then asked for once those words are in the lane's registers. Without it the compiler moves the new loads up to them and
+/// may count both under one of the six numbers that instructions wait for: the first use of the old words waits for the new ones too.
+__device__ __forceinline__ const uint8_t* behind(uint32_t words, const uint8_t* p) { return p + (words & (blockDim.z >> 1)); }
+
 // ---- tiles of GGUF's blocks -------------------------------------------------------------------------------------------------
 
 constexpr int kTileUnits = kTileCols / kUnit;
@@ -117,11 +122,12 @@ __device__ __forceinline__ void mma8_half(int (&c)[4], uint32_t a0, uint32_t a1,
 template <int TY>
 struct Walk : iq::Iq<TY> {
     using W = iq::Iq<TY>;
-    static constexpr int kSteps = kTileUnits;
+    static constexpr int kSteps = kTileUnits, kLoaded = kSteps;   // the steps whose words a load() has
     static __device__ __forceinline__ void shift(uint32_t& lo, uint32_t& hi, int bits) { lo = __funnelshift_r(lo, hi, bits), hi >>= bits; }
     static __device__ __forceinline__ void shift(uint4& v, int bits) {
         v.x = __funnelshift_r(v.x, v.y, bits), v.y = __funnelshift_r(v.y, v.z, bits), v.z = __funnelshift_r(v.z, v.w, bits), v.w >>= bits;
     }
+    __device__ __forceinline__ void load(const uint8_t* p, int lane, int) { W::load(p, lane); }
     __device__ __forceinline__ void begin(int lane) {
         W::open(lane);
         if constexpr (W::kFlush < kSteps) W::open_part(0);
@@ -156,26 +162,34 @@ struct Walk : iq::Iq<TY> {
             if (S % W::kFlush == 0) W::open_part(S / W::kFlush);
     }
     __device__ __forceinline__ void values(const uint32_t* grid, uint32_t (&a)[4]) const { W::template step<0>(grid, a); }
+    /// A word of each of load()'s, for behind().
+    __device__ __forceinline__ uint32_t words() const {
+        if constexpr (TY == iq::Q1_0) return W::q.x | W::dw.x;
+        else if constexpr (TY == iq::IQ4_XS) return W::q0.x | W::q1.x | W::q2.x | W::q3.x | W::sc.x;
+        else if constexpr (TY == iq::Q4_K) return W::q0.x | W::q1.x | W::q2.x | W::q3.x | W::s0.x | W::s1.x;
+        else if constexpr (TY == iq::IQ2_XXS) return W::q0.x | W::q1.x | W::dw;
+        else if constexpr (TY == iq::IQ3_XXS) return W::q0.x | W::q1.x | W::sg.x | W::dw;
+        else if constexpr (TY == iq::IQ2_XS) return W::q0.x | W::q1.x | W::sc.x | W::dw;
+        else if constexpr (TY == iq::IQ2_S) return W::q0.x | W::q1.x | W::hi | W::sc.x | W::dw;
+    }
 };
-/// Its values are the words themselves.
+/// Its values are the words themselves, 34 a lane: too many for the registers with the next tile's, so they come kLoaded steps at a time.
 template <>
 struct Walk<iq::Q8_0> {
-    static constexpr int kHalves = 1, kSteps = kTileUnits;
+    static constexpr int kHalves = 1, kSteps = kTileUnits, kLoaded = 2;
     static constexpr bool kMins = false;
-    uint4 q[kSteps], s0, s1;
+    uint4 q0, q1;
+    uint32_t s0, s1;                                     // the two steps' scales of rows g and g + 8
     float d[2];
-    int at;
-    __device__ __forceinline__ void load(const uint8_t* p, int lane) {
-#pragma unroll
-        for (int i = 0; i < kSteps; ++i) q[i] = iq::ld4(p + 512 * i + lane * 16);
-        s0 = iq::ld4(p + 4096 + (lane >> 2) * 16), s1 = iq::ld4(p + 4224 + (lane >> 2) * 16);
+    __device__ __forceinline__ void load(const uint8_t* p, int lane, int S) {
+        q0 = iq::ld4(p + 512 * S + lane * 16), q1 = iq::ld4(p + 512 * (S + 1) + lane * 16);
+        const uint8_t* const scale = p + 4096 + (lane >> 2) * 16 + S / kLoaded * 4;
+        s0 = iq::ld1(scale), s1 = iq::ld1(scale + 128);
     }
-    __device__ __forceinline__ void begin(int) { at = 0, scales(); }
-    __device__ __forceinline__ void scales() {
-        d[0] = iq::h2f(((&s0.x)[at >> 1] >> (16 * (at & 1))) & 0xffffu), d[1] = iq::h2f(((&s1.x)[at >> 1] >> (16 * (at & 1))) & 0xffffu);
-    }
-    __device__ __forceinline__ void forward(int S) { at = S, scales(); }
-    __device__ __forceinline__ void values(const uint32_t*, uint32_t (&a)[4]) const { a[0] = q[at].x, a[2] = q[at].y, a[1] = q[at].z, a[3] = q[at].w; }
+    __device__ __forceinline__ void begin(int) { d[0] = iq::h2f(s0 & 0xffffu), d[1] = iq::h2f(s1 & 0xffffu); }
+    __device__ __forceinline__ void forward(int) { q0 = q1, d[0] = iq::h2f(s0 >> 16), d[1] = iq::h2f(s1 >> 16); }
+    __device__ __forceinline__ void values(const uint32_t*, uint32_t (&a)[4]) const { a[0] = q0.x, a[2] = q0.y, a[1] = q0.z, a[3] = q0.w; }
+    __device__ __forceinline__ uint32_t words() const { return q0.x | q1.x | s0 | s1; }
 };
 
 /// What a lane multiplies in a step: 32 columns of a tile. With a scale for every 16 of them the step is two products of 16, and a lane has
@@ -314,10 +328,9 @@ struct Halves {
     __device__ __forceinline__ int from(int tile) const { return tile % (cols / kTileCols) * kTileCols; }
 };
 
-/// How many steps a turn of a tile's loop has. Their products overlap; all eight's instructions are more than the card keeps near, but for
-/// the type whose values need no arithmetic.
+/// How many steps a turn of a tile's loop has. Their products overlap; all eight's instructions are more than the card keeps near.
 template <int TY>
-constexpr int kStepsAtOnce = TY == iq::Q8_0 ? kTileUnits : TY == iq::IQ4_XS || TY == iq::Q4_K ? 2 : 4;
+constexpr int kStepsAtOnce = TY == iq::Q8_0 || TY == iq::IQ4_XS || TY == iq::Q4_K ? 2 : 4;
 
 /// f[m][n] = the sums of a warp's M rows of tiles, the first at w, each of `tiles` tiles, by entries 8 n .. 8 n + 7 of `ne`. Row e of the
 /// entries is row(e) of x.
@@ -335,9 +348,8 @@ __device__ __forceinline__ void tile_product(float (&f)[M][kEights][4], TileRoom
     for (int m = 0; m < M; ++m)
 #pragma unroll
         for (int n = 0; n < kEights; ++n) f[m][n][0] = f[m][n][1] = f[m][n][2] = f[m][n][3] = 0.0f;
-    constexpr bool kAhead = TY != iq::Q8_0;   // its tile is 34 words a lane, too many to have two of
     W next;
-    if (kAhead) next.load(w, lane);
+    next.load(w, lane, 0);
     fetch(0);
 #pragma unroll 1
     for (int k = 0; k < tiles; ++k) {
@@ -348,16 +360,24 @@ __device__ __forceinline__ void tile_product(float (&f)[M][kEights][4], TileRoom
 #pragma unroll
         for (int m = 0; m < M; ++m) {
             W now;
-            if (kAhead) now = next;
-            else now.load(w + (size_t) (m * tiles + k) * kBytes, lane);
-            const bool wraps = m + 1 == M;
-            if (kAhead && (!wraps || k + 1 < tiles)) next.load(w + (size_t) (wraps ? k + 1 : (m + 1) * tiles + k) * kBytes, lane);
-            now.begin(lane);
+            const auto take = [&](int S) {   // the words from step S on; those after them, of this tile or the next, are asked for
+                now = next;
+                const bool ends = S + W::kLoaded == kTileUnits, wraps = ends && m + 1 == M;
+                const int tile = !ends ? m * tiles + k : wraps ? k + 1 : (m + 1) * tiles + k;
+                if (!wraps || k + 1 < tiles) next.load(behind(now.words(), w) + (size_t) tile * kBytes, lane, ends ? 0 : S + W::kLoaded);
+                now.begin(lane);
+            };
+            if constexpr (W::kLoaded == kTileUnits) take(0);
             const uint32_t* b = reinterpret_cast<const uint32_t*>(&at.x[g][0]) + Step<TY>::column() / 4;
             const float2 *s = &at.s[0][t], *sum = &at.sum[0][kOffsets<TY> ? t : 0];
             constexpr int D = kStepsAtOnce<TY>, kScales = kEntries / 2, kSums = kOffsets<TY> ? kScales : 0;
+            static_assert(W::kLoaded % D == 0);
 #pragma unroll 1
             for (int S = 0; S < kTileUnits; S += D, b += D * (kUnit / 4), s += D * kScales, sum += D * kSums) {
+                if constexpr (W::kLoaded < kTileUnits) {
+                    static_assert(W::kLoaded == D);
+                    take(S);
+                }
                 if constexpr (X::kOneScale) {
                     static_assert(D * kUnit == kWide);
                     WideStep<TY> step[D];
@@ -380,7 +400,7 @@ __device__ __forceinline__ void tile_product(float (&f)[M][kEights][4], TileRoom
                 Step<TY> step[D];
 #pragma unroll
                 for (int j = 0; j < D; ++j) {
-                    if (S + j > 0) now.forward(S + j);
+                    if (j > 0 || (W::kLoaded == kTileUnits && S > 0)) now.forward(S + j);
                     step[j].open(now, room.grid);
                 }
                 parts<PARTS, kEights>(ne, [&](int n) {
@@ -428,7 +448,8 @@ __device__ __forceinline__ void unit_product(float (&f)[kEights][8], UnitRoom<UN
             for (int i = 0; i < kReady; ++i) {
                 const uint4 now[2] = {a[i][0], a[i][1]};
                 const int u = first + i, ahead = k * UNITS + u + kReady;
-                if (ahead < units) a[i][0] = iq::ld4(w + (size_t) ahead * kUnitBytes), a[i][1] = iq::ld4(w + (size_t) ahead * kUnitBytes + 512);
+                const uint8_t* const next = behind(now[0].x | now[1].x, w) + (size_t) ahead * kUnitBytes;
+                if (ahead < units) a[i][0] = iq::ld4(next), a[i][1] = iq::ld4(next + 512);
                 const uint2* const from = reinterpret_cast<const uint2*>(&at.x[g][2 * u]) + t;
                 parts<kFull, kEights>(ne, [&](int n) {
                     const uint2 b = from[n * (8 * 2 * at.kLong)];
@@ -458,7 +479,8 @@ __device__ __forceinline__ void block_units(float (&f)[N][8], const uint8_t* w, 
         for (int i = 0; i < kReady; ++i) {
             const uint4 now[2] = {a[i][0], a[i][1]};
             const int u = first + i, ahead = u + kReady;
-            if (ahead < units) a[i][0] = iq::ld4(w + (size_t) ahead * kUnitBytes), a[i][1] = iq::ld4(w + (size_t) ahead * kUnitBytes + 512);
+            const uint8_t* const next = behind(now[0].x | now[1].x, w) + (size_t) ahead * kUnitBytes;
+            if (ahead < units) a[i][0] = iq::ld4(next), a[i][1] = iq::ld4(next + 512);
             const auto one = [&](int n) {
                 const uint2 b = x(n, u);
                 mma_bf16(*reinterpret_cast<float(*)[2][2]>(f[n]), now[0], b);

@@ -40,9 +40,11 @@ __global__ void __launch_bounds__(kPromptThreads) open_kernel(const ExpertWeight
         float f[2][kEights][4];
         tile_product<iq::Q8_0>(f, S.room, w.shared_in.w + (size_t) tile * 2 * kTiles * kTileBytes<iq::Q8_0>, kTiles, Whole{x, kEmbd}, rows.n, rows);
 #pragma unroll
-        for (int n = 0; n < kEights; ++n)
+        for (int n = 0; n < kEights; ++n) {
+            if (8 * n >= rows.n) break;
 #pragma unroll
             for (int i = 0; i < 4; ++i) f[0][n][i] = __fmul_rn(silu(f[0][n][i]), f[1][n][i]);
+        }
         round_rows<kUnit / kTileRows, 2>(f[0], rows.n, k.shared, kFfShare, tile * kTileRows, S.top, [&](int e) { return (size_t) rows(e); });
         return;
     }
@@ -172,9 +174,11 @@ __global__ void __launch_bounds__(kPromptThreads) in_kernel(const uint8_t* __res
     tile_product<TY, kAny>(f, S.room, w + ((size_t) G.expert * (kFfShare / kTileRows) + tile) * 2 * kInTiles * kTileBytes<TY>, kInTiles, Halves{k.input, kHalfLatent}, G.n,
                      [&](int e) { return S.entry[e]; });
 #pragma unroll
-    for (int n = 0; n < kEights; ++n)
+    for (int n = 0; n < kEights; ++n) {
+        if (8 * n >= G.n) break;
 #pragma unroll
         for (int i = 0; i < 4; ++i) f[0][n][i] = __fmul_rn(fminf(silu(f[0][n][i]), kExpertClamp), fmaxf(fminf(f[1][n][i], kExpertClamp), -kExpertClamp));
+    }
     round_rows<kWide / kTileRows, 2>(f[0], G.n, k.hidden, kFfShare, tile * kTileRows, S.top, [&](int e) { return (size_t) (G.first + e); });
 }
 
