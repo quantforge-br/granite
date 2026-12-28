@@ -11,19 +11,24 @@
 // which a checkpoint carries (running_state); a global layer's are 4-bit cells by position (save_cells). The rings hold
 // more positions than a window reads, so the rows of the last windows can be dropped and read again.
 //
-// A long prompt crosses the layers in two stages instead, a card each (stages()): the second card runs the first half
-// of the layers on a piece of rows, both cards' shares of each projection side by side on two streams and their parts
-// summed as the link would have left them, so the residual holds the bits tensor parallelism gives it and nothing
-// crosses the link inside a layer. The piece's residual goes to the first card, which runs the rest while the second
-// card is on the next piece. The MLP of the layer between them is divided by rows (seam_rows). A stage writes both heads
-// of its layers' keys and values, the other card's into a copy that card's head is read from, and the cards trade those
-// when the prompt ends.
+// A long prompt is read in pieces, each through whole layers on one card: both cards' shares of each projection side by
+// side on two streams and their parts summed as the link would have left them, so the residual holds the bits tensor
+// parallelism gives it and nothing crosses the link inside a layer. A card then writes both heads' keys and values, the
+// other card's into a copy that card's head is read from. Which layers a piece finds on a card depends on the memory and
+// the pack (MuseModel::turns_), and the bits do not (Deal):
+// - All of them on both cards, which take the pieces in turn (in_turns()). A piece attends to the rows of the one before,
+//   which the other card is working on a step ahead, so the keys and values of each layer cross the link once they are
+//   made: a kilobyte a row, and nothing else but the drafter's features.
+// - Half of them on each (stages()). The second card runs the first half on a piece, whose residual goes to the first
+//   card, which runs the rest while the second card is on the next piece. The MLP of the layer between them is divided by
+//   rows (seam_rows). The cards trade the other head's keys and values when the prompt ends.
 //
 // Rows read with no logits stop at the last layer's keys and values (MuseModel::keys_only): nothing reads what that layer
 // adds to their residual.
 //
-// With --kv basinkv a stage's cells of the other card's head lie in pinned host memory and cross the link in segments as
-// the stage reads them (basinkv.hpp). Nothing else changes: a decode window reads the card's own head alone.
+// With a GGUF pack or --kv basinkv the cards have stages. With basinkv a stage's cells of the other card's head lie in
+// pinned host memory and cross the link in segments as the stage reads them (basinkv.hpp). Nothing else changes: a decode
+// window reads the card's own head alone.
 //
 // A start that drafts keeps the pack's drafter on the first card (dflash2.hpp): a forward leaves it the residual's rows
 // after the layers it reads, a decode window all of its rows and a prompt the last ones a drafter's window reaches.
@@ -70,10 +75,41 @@ constexpr int kStamps = 2048, kDecodeEvery = 200, kChunkEvery = 16;
 // products of a chunk and the SwiGLU at their end take (fq4_swiglu). A GGUF pack's products have other blocks and gain
 // nothing from small pieces.
 constexpr int stages_from(bool gguf) { return gguf ? 1024 : 256; }
-constexpr int piece_rows(bool gguf, int total) { return gguf || total >= 1536 ? kPiece : total >= 640 ? 256 : 128; }
+constexpr int piece_rows(bool gguf, int total) { return gguf || total >= 1536 ? 384 : total >= 640 ? 256 : 128; }
 // The rows of a piece whose MLP of its last layer the second card's stage runs; the first card's runs the other rows',
 // which leaves both stages the same work: the second card has that layer's attention besides.
 constexpr int seam_rows(int n) { return n * 5 / 8 & ~7; }
+// The cards take a prompt's pieces in turn from this many rows on: tensor parallelism reads fewer of them faster.
+constexpr int kTurnsFrom = 48;
+// A row's attention sums the positions in an order that hangs on how many rows it is launched with (attn_splits). Rows
+// that the cards take in turn keep the order that they have where the cards have stages, or tensor parallelism in a
+// prompt too short for those and in a picture: they are dealt in pieces of `piece` from position `from` on, whatever pieces
+// the cards take, and every row holds the same bits either way.
+struct Deal {
+    int64_t from = 0;
+    int total = 0, piece = 0;   // no rows: a launch's own
+    int64_t end(int64_t p) const { return std::min(from + total, from + ((p - from) / piece + 1) * piece); }
+    int splits(int64_t p, bool cells) const {
+        const int64_t last = end(p);
+        return attn_splits(last - (from + (p - from) / piece * piece), cells ? last : 0);
+    }
+};
+// The rows of those pieces, by pair: the first card's, then the second's. A product takes its time by tiles of 128 rows, so
+// up to 32 rows beyond whole tiles on both cards are nobody's: tensor parallelism reads them in less time than a tile more
+// on each card takes. A window's width of them or fewer runs as a window, whose splits are its own: only where the rows
+// are a piece of the deal, `piece` rows each, by themselves.
+using TurnPair = std::pair<int, int>;
+std::vector<TurnPair> turn_pairs(int total, int piece) {
+    constexpr int kTiles = 2 * 128, kMost = 2 * kPiece;
+    int rest = total < kTiles || total % kTiles > 32 ? 0 : total % kTiles;
+    if (rest <= kRows && total % piece != rest) rest = 0;
+    std::vector<TurnPair> pairs;
+    for (int left = total - rest, n; left > 0; left -= n) {
+        n = left <= kMost ? left : left < kMost + kTiles ? kMost - kTiles : kMost;
+        pairs.emplace_back((n + 1) / 2, n / 2);
+    }
+    return pairs;
+}
 constexpr int kCellFormat = 560;   // a parked conversation's cells: a card's cell a global layer, by position
 
 // A card's side of the conversation: its buffers and its head of the attention's state.
@@ -108,6 +144,9 @@ struct Lane {
     // [its global layers][far_ctx][cell].
     uint8_t* far2 = nullptr;
     BasinStage stage;            // what a prompt's segments of them go through
+    // While the cards take a prompt's pieces in turn: the stream has put the piece's keys and values of a layer in place,
+    // which it records, and those of the piece before, the other card's, are there too, which it waits for.
+    cudaEvent_t stored = nullptr, due = nullptr;
 };
 
 // A second stream of a card in a prompt's stage: the other card's share of a projection runs on it beside the card's
@@ -126,6 +165,16 @@ struct Handoff {
     cudaEvent_t made[2] = {}, landed[2] = {};   // the second card's stage of the piece is done; its rows are over
 };
 
+// What the cards wait for when each has every layer whole and they take a prompt's pieces in turn, by card.
+struct Turns {
+    cudaStream_t over[2] = {};            // a card's rows on their way to the other one
+    cudaEvent_t stored[2][2] = {};        // a share's keys and values of the piece's layer are on its card
+    std::vector<cudaEvent_t> passed[2];   // by layer: both shares' of the card's last piece are on the other card
+    cudaEvent_t ended[2][2] = {};         // the card's piece of a pair is done, by the pair's parity
+    // the drafter's features of the second card's piece: made; on the first card, by the pair's parity; read there
+    cudaEvent_t made = nullptr, landed[2] = {}, taken[2] = {};
+};
+
 class Session final : public model::ModelSession {
     MuseModel& m;
     const Geometry& g;
@@ -133,6 +182,7 @@ class Session final : public model::ModelSession {
     Lane& a;   // the first card's: the logits and the draws
     Twin twins[2];
     Handoff handoff;
+    Turns turns;
     cudaStream_t st;
     core::PairWords words;
     const int E, nh, qd, hf, V;
@@ -169,6 +219,7 @@ class Session final : public model::ModelSession {
     int row_lists = 0, list_len = 0;  // the lists a row has over both halves; the entries of the last window's
     std::vector<uint8_t> seen[2];   // --diag-tp-check: a card's bytes read back
     core::StageClock clocks[2];     // decode windows, prompt chunks
+    Deal deal;                      // of the prompt that the cards take in turn
     core::StageClock* clock = nullptr;
 
     // Each card in turn, its device current; the first card's is current after.
@@ -234,9 +285,24 @@ class Session final : public model::ModelSession {
         mark(l, kAttnIn);
         const int32_t* tree = tree_rows ? l.tree : nullptr;
         attn_prepare(l.proj, ld, n, nh, pos, g.rms_eps, g.qk_scale, r ? l.inv_freq : nullptr, l.q, r, c, l.st, tree, now);
-        if (r) window_attn(l.q, *r, nh, pos, n, g.window, l.part, l.att, l.st, tree, now);
-        else if (c->host) basin_prompt_attn(l.stage, c->cells, l.q, nh, pos, n, l.part, l.att, l.st, far_ahead);
-        else cell_attn(l.q, *c, nh, pos, n, l.part, l.att, l.st, tree, now);
+        if (l.due) {
+            check(cudaEventRecord(l.stored, l.st));
+            mark(l, kAttend);
+            check(cudaStreamWaitEvent(l.st, l.due));
+            mark(l, kExchange);
+        }
+        if (c && c->host) basin_prompt_attn(l.stage, c->cells, l.q, nh, pos, n, l.part, l.att, l.st, far_ahead);
+        else
+            for (int i = 0, m = n; i < n; i += m, m = n - i) {   // a launch for the rows of the same splits
+                const int splits = deal.total ? deal.splits(pos + i, c) : 0;
+                if (splits)
+                    for (m = 0; m < n - i && deal.splits(pos + i + m, c) == splits;)
+                        m = (int) std::min<int64_t>(deal.end(pos + i + m) - (pos + i), n - i);
+                const float* const q = l.q + (size_t) i * qd;
+                float* const out = l.att + (size_t) i * qd;
+                if (r) window_attn(q, *r, nh, pos + i, m, g.window, l.part, out, l.st, tree, now, splits);
+                else cell_attn(q, *c, nh, pos + i, m, l.part, out, l.st, tree, now, splits);
+            }
         mark(l, kAttend);
         if (g.gguf) iq_gate(l.att, l.proj + qd, ld, n, qd, l.act_o.iq, l.st, w.attn_out.map);
         else gate_quant(l.att, l.proj + qd, ld, n, qd, l.act_o.act, l.st, l.meet);
@@ -250,6 +316,7 @@ class Session final : public model::ModelSession {
         product(w.attn_kv, l.act_e, n, l.proj, 0, l.st);
         mark(l, kAttnIn);
         attn_prepare(l.proj, w.attn_kv.rows, n, 0, pos, g.rms_eps, g.qk_scale, r ? l.inv_freq : nullptr, nullptr, r, c, l.st);
+        if (l.due) check(cudaEventRecord(l.stored, l.st));
         mark(l, kAttend);
     }
     // A share's hidden rows of a layer's MLP over l.act_e, and their part of the update, to `out` and to `peer`.
@@ -361,7 +428,7 @@ class Session final : public model::ModelSession {
         tap_rows(slot, h + (size_t) first * E, pos + first, n - first);
     }
 
-    // ---- a long prompt: pieces of its rows through two stages of the layers, a card each ---------------------------------
+    // ---- a long prompt: pieces of its rows, each through whole layers on one card ------------------------------------------
     // The lane of the other card's share, from here to rejoin(). --profile runs the shares one after the other, on one
     // stream, whose stamps say what each stage took.
     Lane& beside(Lane& l) {
@@ -597,6 +664,153 @@ class Session final : public model::ModelSession {
         at = copied = p0 + done;
         hw = std::max(hw, p0 + queued);
         copied_from = std::max(copied_from, p0 + queued - cap);
+    }
+
+    // The events of `turns` that card i records.
+    template <class Fn>
+    void turn_events(int i, Fn&& f) {
+        for (cudaEvent_t& e : turns.stored[i]) f(e);
+        for (cudaEvent_t& e : turns.passed[i]) f(e);
+        for (auto& pair : turns.ended) f(pair[i]);
+        if (i) f(turns.made);
+        for (cudaEvent_t& e : i ? turns.landed : turns.taken) f(e);
+    }
+    // Layer k of a card's piece while the cards take the pieces in turn: its rows on the card, then their keys and values,
+    // both shares', on the other one, whose next piece attends to them. A ring has the room: what the rows of a piece and of
+    // the next take there, at most 2 * kPiece, no row of either reads. The drafter reads the layer where the piece is, and
+    // its sum over the second card's follows.
+    void turn_layer(Lane& l, int k, int n, int64_t pos, int parity) {
+        const int i = l.c->index;
+        const Lane& o = lanes[1 - i];
+        const cudaStream_t over = turns.over[i];
+        check(cudaSetDevice(l.c->id));
+        l.due = twins[i].lane.due = turns.passed[1 - i][(size_t) k];
+        whole_layer(l, k, l.h, n, pos, n);
+        for (const cudaEvent_t e : turns.stored[i]) check(cudaStreamWaitEvent(over, e));
+        const LayerWeights& w = l.c->layers[(size_t) k];
+        if (w.sliding) {
+            const size_t state = (size_t) w.state * 2 * (size_t) cap * kHeadDim;
+            ring_rows(l.ring + state, o.ring2 + state, 1, pos, pos + n, over);
+            ring_rows(l.ring2 + state, o.ring + state, 1, pos, pos + n, over);
+        } else {
+            const size_t row = (size_t) pos * cell_stride + (size_t) w.state * cell;
+            const int64_t stride = (int64_t) cell_stride;
+            cells_copy(l.cells + row, stride, o.cells2 + row, stride, (int64_t) cell, n, over);
+            cells_copy(l.cells2 + row, stride, o.cells + row, stride, (int64_t) cell, n, over);
+        }
+        check(cudaEventRecord(turns.passed[i][(size_t) k], over));
+        if (!draft) return;
+        if (!i) return tap(k, l.h, n, pos);
+        const int slot = draft->slot_of(k), first = (int) std::clamp<int64_t>(tap_from - pos, 0, n);
+        if (slot < 0 || first == n) return;
+        draft->tap_early(slot, l.h + (size_t) first * E, n - first, half_of(l.early, parity), l.st);
+        mark(l, kContext);
+        if (slot + 1 < draft->slots()) return;
+        check(cudaEventRecord(turns.made, l.st));
+        check(cudaStreamWaitEvent(over, turns.made));
+        check(cudaStreamWaitEvent(over, turns.taken[parity]));   // the pair two before
+        check(cudaMemcpyPeerAsync(half_of(a.early, parity), a.c->id, half_of(l.early, parity), l.c->id, (size_t) (n - first) * E * 4, over));
+        check(cudaEventRecord(turns.landed[parity], over));
+    }
+    // A pair of pieces from position `pos` on: the first `n[0]` rows on the first card, the `n[1]` after them on the second.
+    void turn_pair(const int32_t* ids, const float* image, const int (&n)[2], int64_t pos, int parity) {
+        for (int i : {0, 1}) {
+            Lane& l = lanes[i];
+            const Card& c = *l.c;
+            const size_t from = i ? (size_t) n[0] : 0;
+            check(cudaSetDevice(c.id));
+            mark(l, -1);
+            if (image) {
+                check(cudaMemcpyAsync(l.h, image + from * E, (size_t) n[i] * E * 4, cudaMemcpyHostToDevice, l.st));
+            } else {
+                check(cudaMemcpyAsync(l.tokens, ids + from, (size_t) n[i] * 4, cudaMemcpyHostToDevice, l.st));
+                c.embd.rows(l.tokens, n[i], E, g.rms_eps, l.h, l.st);
+            }
+            residual_input(l.h, nullptr, nullptr, 0.f, c.layers[0].attn_norm, g.rms_eps, n[i], E, l.act_e, l.st, c.layers[0].attn_in.map);
+            mark(l, kEmbed);
+        }
+        for (int k = 0; k < g.n_layers; ++k)
+            for (int i : {0, 1}) turn_layer(lanes[i], k, n[i], i ? pos + n[0] : pos, parity);
+        // the first card's stream holds the drafter's context, whose rows go in order
+        const int64_t from = std::max(tap_from, pos + n[0]), to = pos + n[0] + n[1];
+        check(cudaSetDevice(a.c->id));
+        if (draft && from < to) {
+            check(cudaStreamWaitEvent(a.st, turns.landed[parity]));
+            draft->take_early(half_of(a.early, parity), (int) (to - from), a.st);
+            draft->commit(from, (int) (to - from));
+            check(cudaEventRecord(turns.taken[parity], a.st));
+            mark(a, kContext);
+        }
+        for (int i : {0, 1}) {
+            check(cudaSetDevice(lanes[i].c->id));
+            check(cudaEventRecord(turns.ended[parity][i], lanes[i].st));
+        }
+        check(cudaSetDevice(a.c->id));
+    }
+    // A prompt's rows from the session's position, or a picture's (`image`, as forward() takes them), in pieces that the
+    // cards take in turn, a pair ahead of the one that is waited for; --profile runs them pair by pair.
+    void in_turns(const model::PrefillRequest& r, const float* image = nullptr) {
+        struct Order {   // the lanes' events, for these rows alone
+            Session& s;
+            explicit Order(Session& session) : s(session) {
+                for (int i : {0, 1}) s.lanes[i].stored = s.turns.stored[i][0], s.twins[i].lane.stored = s.turns.stored[i][1];
+            }
+            ~Order() {
+                for (int i : {0, 1})
+                    for (Lane* l : {&s.lanes[i], &s.twins[i].lane}) l->stored = l->due = nullptr;
+            }
+        };
+        const int64_t p0 = at;
+        copies(p0);
+        clock = clocks[1].on() ? &clocks[1] : nullptr;
+        const int total = r.n_tokens;
+        const struct Dealt {
+            Deal& deal;
+            ~Dealt() { deal = {}; }
+        } dealt{deal};
+        deal = {p0, total, image || total < stages_from(false) ? kChunk : piece_rows(false, total)};
+        const std::vector<TurnPair> pairs = turn_pairs(total, deal.piece);
+        const auto note = [&](int64_t pos, int n) {
+            if (const int64_t from = std::max(tap_from, pos); draft && from < pos + n) draft->note(from, (int) (pos + n - from));
+        };
+        int queued = 0, done = 0;
+        bool stopped = false;
+        {
+            const Order order(*this);
+            const size_t ahead = clock ? 0 : 1;
+            for (size_t p = 0; done < queued || p < pairs.size(); ++p) {
+                if (p < pairs.size()) {
+                    const int n[2] = {pairs[p].first, pairs[p].second};
+                    if (clock) clock->record(n[0] + n[1]);
+                    turn_pair(r.tokens + queued, image ? image + (size_t) queued * E : nullptr, n, p0 + queued, (int) (p & 1));
+                    queued += n[0] + n[1];
+                }
+                if (p < ahead) continue;
+                const TurnPair& q = pairs[p - ahead];
+                const int n = q.first + q.second;
+                for (const cudaEvent_t e : turns.ended[(p - ahead) & 1]) check(cudaEventSynchronize(e));
+                if (clock) {
+                    each([&](Lane& l) { check(cudaStreamSynchronize(l.st)); });
+                    clock->collect(n, n, "granite muse_glimmer", kChunkEvery);
+                }
+                note(p0 + done, n);
+                done += n;
+                if (r.progress) r.progress(done);
+                if ((stopped = r.stop && r.stop())) break;
+            }
+        }
+        each([&](Lane& l) { check(cudaStreamSynchronize(l.st)); });
+        for (const cudaStream_t s : turns.over) check(cudaStreamSynchronize(s));
+        at = copied = p0 + done;
+        hw = std::max(hw, p0 + queued);
+        copied_from = std::max(copied_from, p0 + queued - cap);
+        if (draft && done < queued) {   // the pair ahead of a stop is in the drafter's context too
+            note(p0 + done, queued - done);
+            draft->rewind(p0 + done);
+        }
+        if (stopped || done == r.n_tokens) return;
+        forward(r.tokens + done, r.n_tokens - done, false, nullptr, image ? image + (size_t) done * E : nullptr);
+        if (r.progress) r.progress(r.n_tokens);
     }
 
     // `n` rows at the session's position; with `head`, the logits of every row of the window (n <= kRows). With `lists`,
@@ -911,6 +1125,11 @@ public:
             t.lane.part = static_cast<float*>(c.alloc(attn_scratch_floats() * 4));
             check(cudaStreamCreateWithFlags(&t.lane.st, cudaStreamNonBlocking));
             for (cudaEvent_t* e : {&t.fork, &t.join}) check(cudaEventCreateWithFlags(e, cudaEventDisableTiming));
+            if (m.turns_) {
+                turns.passed[c.index].resize((size_t) g.n_layers);
+                turn_events(c.index, [&](cudaEvent_t& e) { check(cudaEventCreateWithFlags(&e, cudaEventDisableTiming)); });
+                check(cudaStreamCreateWithFlags(&turns.over[c.index], cudaStreamNonBlocking));
+            }
             if (!c.index) return;
             check(cudaStreamCreateWithFlags(&handoff.st, cudaStreamNonBlocking));
             for (int i : {0, 1})
@@ -947,6 +1166,13 @@ public:
             if (l.stage.copies) cudaStreamDestroy(static_cast<cudaStream_t>(l.stage.copies));
             for (cudaEvent_t e : {t.fork, t.join})
                 if (e) cudaEventDestroy(e);
+            if (const cudaStream_t over = turns.over[l.c->index]) {
+                cudaStreamSynchronize(over);
+                cudaStreamDestroy(over);
+            }
+            turn_events(l.c->index, [](cudaEvent_t& e) {
+                if (e) cudaEventDestroy(e);
+            });
             if (l.c->index) {
                 if (handoff.st) cudaStreamSynchronize(handoff.st);
                 for (cudaEvent_t e : {handoff.made[0], handoff.made[1], handoff.landed[0], handoff.landed[1]})
@@ -1027,7 +1253,11 @@ public:
     Result prefill_chunk(const model::PrefillRequest& r) override try {
         if (Result z = begin(r.tokens, r.n_tokens, r.pos); !z.ok()) return z;
         tap_from = r.pos + r.n_tokens - g.draft.window;   // the positions a block after the prompt can reach
-        if (r.n_tokens >= stages_from(g.gguf)) {
+        if (m.turns_ && r.n_tokens >= kTurnsFrom) {
+            in_turns(r);
+            return {};
+        }
+        if (!m.turns_ && r.n_tokens >= stages_from(g.gguf)) {
             stages(r);
             return {};
         }
@@ -1060,6 +1290,14 @@ public:
         const std::vector<int32_t> pads((size_t) n, g.image_token);
         if (Result z = begin(pads.data(), n, pos); !z.ok()) return z;
         tap_from = pos + n - g.draft.window;
+        if (m.turns_ && n >= kTurnsFrom) {
+            model::PrefillRequest r;
+            r.tokens = pads.data();
+            r.n_tokens = n;
+            r.pos = pos;
+            in_turns(r, rows);
+            return {};
+        }
         for (int i = 0; i < n; i += kChunk) forward(pads.data() + i, std::min(kChunk, n - i), false, nullptr, rows + (size_t) i * E);
         return {};
     } catch (const std::exception& e) {

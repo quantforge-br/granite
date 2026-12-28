@@ -230,7 +230,45 @@ void MuseModel::trunk(Card& c, core::LoadPlan& reads, int file) {
     c.head = weight(c, "", "output", {{"output", g.n_vocab / 2}}, g.n_embd, reads, file);
 }
 
-// The other card's shares of the layers card `c` runs whole, copied from that card once the pack's reads placed them.
+// The layers each card runs whole in a long prompt: all of them, or the second card the first half and the first card,
+// the drafter's, the rest.
+void MuseModel::split(bool turns) {
+    const Geometry& g = pack_.geo;
+    turns_ = turns;
+    cards[0].first = turns ? 0 : g.n_layers / 2;
+    cards[1].last = turns ? g.n_layers : g.n_layers / 2;
+    cards[0].last = g.n_layers;
+    for (Card& c : cards) {
+        c.window_first = c.windows = c.global_first = c.globals = 0;
+        for (int l = 0; l < c.last; ++l) {
+            const bool sliding = g.sliding[(size_t) l];
+            if (l < c.first) (sliding ? c.window_first : c.global_first)++;
+            else (sliding ? c.windows : c.globals)++;
+        }
+    }
+}
+
+// What stage() places on card `c`.
+uint64_t MuseModel::stage_bytes(const Card& c, const Card& other) const {
+    const auto share = [](const Weight& w) {
+        if (!w.parts) return (uint64_t) w.fq4.rows * (uint64_t) (w.fq4.K / 2 + w.fq4.K / kWGroup * 4);
+        uint64_t n = w.columns ? (uint64_t) w.part[0].K / 8 * 2 : 0;
+        for (int i = 0; i < w.parts; ++i)
+            n += iq_bytes(w.part[i].type, w.part[i].rows, w.part[i].K) + (w.columns ? iq_apart_bytes(w.part[i].rows) : 0);
+        return n;
+    };
+    const auto mlp = [&](const LayerWeights& o) { return share(o.ffn_in) + share(o.ffn_out); };
+    uint64_t n = c.first > 0 ? mlp(other.layers[(size_t) c.first - 1]) : 0;
+    for (int l = c.first; l < c.last; ++l) {
+        const LayerWeights& o = other.layers[(size_t) l];
+        n += keys_only(l) ? share(key_rows(o.attn_in)) : share(o.attn_in) + share(o.attn_out) + mlp(o);
+    }
+    const uint64_t E = (uint64_t) pack_.geo.n_embd;
+    return n + (c.index ? (uint64_t) early_taps() * E * (E / 2 + E / kWGroup * 4) : 0);
+}
+
+// The other card's shares of the layers card `c` runs whole, copied from that card once the pack's reads placed them, and
+// on the second card the drafter's projections of those layers.
 void MuseModel::stage(Card& c, const Card& other, core::LoadPlan& reads) {
     check(cudaSetDevice(c.id));
     auto copy = [&](const void* from, uint64_t bytes) {
@@ -245,15 +283,17 @@ void MuseModel::stage(Card& c, const Card& other, core::LoadPlan& reads) {
         c.bytes += bytes;
         return p;
     };
+    auto codes = [&](Fq4 m) {
+        m.w = static_cast<const uint32_t*>(copy(m.w, (uint64_t) m.rows * (uint64_t) m.K / 2));
+        m.s = static_cast<const uint32_t*>(copy(m.s, (uint64_t) m.rows * (uint64_t) (m.K / kWGroup) * 4));
+        return m;
+    };
     auto share = [&](const Weight& w) {
         Weight x = w;
         for (int i = 0; i < w.parts; ++i)
             x.part[i].w = static_cast<const uint8_t*>(copy(w.part[i].w, iq_bytes(w.part[i].type, w.part[i].rows, w.part[i].K)));
         if (w.columns) blank_apart(c, x);
-        if (w.parts) return x;
-        const Fq4& m = w.fq4;
-        x.fq4.w = static_cast<const uint32_t*>(copy(m.w, (uint64_t) m.rows * (uint64_t) m.K / 2));
-        x.fq4.s = static_cast<const uint32_t*>(copy(m.s, (uint64_t) m.rows * (uint64_t) (m.K / kWGroup) * 4));
+        if (!w.parts) x.fq4 = codes(w.fq4);
         return x;
     };
     c.whole.assign((size_t) (c.last - c.first), LayerWeights{});
@@ -274,6 +314,7 @@ void MuseModel::stage(Card& c, const Card& other, core::LoadPlan& reads) {
         c.seam.ffn_in = share(o.ffn_in);
         c.seam.ffn_out = share(o.ffn_out);
     }
+    for (int k = 0; c.index && k < early_taps(); ++k) draft_->early.push_back(codes(draft_->fc[(size_t) k]));
 }
 
 // The pack's drafter on the first card, and on the second its part of each layer's MLP.
@@ -317,7 +358,6 @@ void MuseModel::drafter(core::LoadPlan& reads, int file) {
     for (size_t k = 0; k < d.targets.size(); ++k) {
         const std::string name = "dflash2.fc." + std::to_string(k);
         w.fc.push_back(share(c, name, g.n_embd, g.n_embd, reads, file));
-        if ((int) k < early_taps()) w.early.push_back(share(cards[1], name, g.n_embd, g.n_embd, reads, file));
     }
     w.layers.assign((size_t) d.layers, DraftLayer{});
     for (int l = 0; l < d.layers; ++l) {
@@ -360,7 +400,7 @@ void MuseModel::drafter(core::LoadPlan& reads, int file) {
 int MuseModel::early_taps() const {
     int n = 0;
     if (spec_)
-        for (const int l : pack_.geo.draft.targets) n += l + 1 < cards[1].last;
+        for (const int l : pack_.geo.draft.targets) n += turns_ || l + 1 < cards[1].last;
     return n;
 }
 
@@ -426,15 +466,9 @@ model::Result MuseModel::plan(const model::LoadRequest& req, core::LoadPlan& rea
     const int file = reads.file(path);
     constexpr uint64_t MiB = 1 << 20;
     const uint64_t reserve = (uint64_t) std::max(req.vram_reserve_mib, 256) * MiB;
-    // a long prompt's stages: the second card runs the first half of the layers, the first card, the drafter's, the rest
-    cards[1].last = cards[0].first = g.n_layers / 2;
-    cards[0].last = g.n_layers;
-    for (Card& c : cards)
-        for (int l = 0; l < c.last; ++l) {
-            const bool sliding = g.sliding[(size_t) l];
-            if (l < c.first) (sliding ? c.window_first : c.global_first)++;
-            else (sliding ? c.windows : c.globals)++;
-        }
+    // what must stay free on a card for every layer to be whole on both: the graphs of a session's windows and what the
+    // runtime allocates itself come out of it later
+    constexpr uint64_t kTurnsFree = 1792 * MiB;
     for (int i : {1, 0}) trunk(cards[i], reads, file);
     // A card's own copy of the edit: a layer's two vectors, each at a multiple of its width, so the kernels that read
     // several values at a time find them aligned.
@@ -456,6 +490,39 @@ model::Result MuseModel::plan(const model::LoadRequest& req, core::LoadPlan& rea
             for (int layer = 0; layer < g.n_layers; ++layer) edit_of(c, layer, c.layers[(size_t) layer]);
         }
     }
+    const uint64_t before[2] = {cards[0].bytes, cards[1].bytes};
+    if (spec_) drafter(reads, file);
+    const uint64_t drafter_bytes[2] = {cards[0].bytes - before[0], cards[1].bytes - before[1]};
+    if (req.vision_encoder) {
+        check(cudaSetDevice(cards[0].id));
+        if (!encoder.stage(projector, g.n_embd, g.rms_eps, req.diag_dump, err))
+            return {model::Status::Error, "muse_glimmer: --vision: " + (req.mmproj.empty() ? path : req.mmproj) + ": " + err};
+    }
+    // what each card has free, and what goes there beside the copies of the other card's shares
+    uint64_t room[2] = {};
+    for (int i : {1, 0}) {
+        size_t free_b = 0, total_b = 0;
+        check(cudaSetDevice(cards[i].id));
+        check(cudaMemGetInfo(&free_b, &total_b));
+        room[i] = free_b;
+    }
+    const auto beside = [&](int i) {
+        return session_bytes(cards[i]) + (spec_ ? (i == 0 ? Drafter::session_bytes(g) : Drafter::peer_bytes(g)) : 0) +
+               (i == 0 ? encoder.region_bytes() : 0);
+    };
+    split(true);
+    int64_t left = INT64_MAX;
+    for (int i : {1, 0})
+        left = std::min(left, (int64_t) room[i] - (int64_t) (stage_bytes(cards[i], cards[1 - i]) + beside(i)));
+    if (far_copy_ || g.gguf || left < (int64_t) std::max(reserve, kTurnsFree)) split(false);
+    if (turns_)
+        log::info("granite muse_glimmer", "long prompts: every layer whole on both cards, which take the pieces in turn; %lld MiB stay free",
+                  (long long) left / (int64_t) MiB);
+    else if (far_copy_ || g.gguf)
+        log::info("granite muse_glimmer", "long prompts: a stage of the layers on each card (%s)", far_copy_ ? "--kv basinkv" : "a GGUF pack");
+    else
+        log::info("granite muse_glimmer", "long prompts: a stage of the layers on each card; every layer on both would leave %lld MiB "
+                  "free, where %llu are kept", (long long) left / (int64_t) MiB, (unsigned long long) (std::max(reserve, kTurnsFree) / MiB));
     for (int i : {1, 0}) stage(cards[i], cards[1 - i], reads);
     // `stage` copies the projection weights from the peer card, including the
     // LayerWeights metadata by value.  Residual-edit pointers must instead
@@ -464,13 +531,8 @@ model::Result MuseModel::plan(const model::LoadRequest& req, core::LoadPlan& rea
     if (!edit_.data.empty())
         for (Card& c : cards)
             for (int layer = c.first; layer < c.last; ++layer) edit_of(c, layer, c.whole[(size_t) (layer - c.first)]);
-    const uint64_t before[2] = {cards[0].bytes, cards[1].bytes};
-    if (spec_) drafter(reads, file);
     if (req.vision_encoder) {
-        check(cudaSetDevice(cards[0].id));
-        if (!encoder.stage(projector, g.n_embd, g.rms_eps, req.diag_dump, err))
-            return {model::Status::Error, "muse_glimmer: --vision: " + (req.mmproj.empty() ? path : req.mmproj) + ": " + err};
-        // what the region costs the context: the first card's cells of a position, its global layers' and its stage's
+        // what the region costs the context: the first card's cells of a position, both heads' where it holds them
         const uint64_t cell = (uint64_t) (g.global_layers() + cards[0].globals) * (uint64_t) kv_cell(g.kv_bits);
         log::info("granite muse_glimmer", "image encoder: %llu MiB staged in page-locked RAM, %llu MiB of the first card kept "
                   "for a picture (the cells of %llu positions)", (unsigned long long) (encoder.weights_bytes() / MiB),
@@ -478,8 +540,7 @@ model::Result MuseModel::plan(const model::LoadRequest& req, core::LoadPlan& rea
     }
     for (int i : {1, 0}) {
         Card& c = cards[i];
-        const uint64_t session = session_bytes(c) + (spec_ ? (i == 0 ? Drafter::session_bytes(g) : Drafter::peer_bytes(g)) : 0) +
-                                 (i == 0 ? encoder.region_bytes() : 0) + reserve;
+        const uint64_t session = beside(i) + reserve;
         check(cudaSetDevice(c.id));
         size_t free_b = 0, total_b = 0;
         check(cudaMemGetInfo(&free_b, &total_b));
@@ -491,8 +552,7 @@ model::Result MuseModel::plan(const model::LoadRequest& req, core::LoadPlan& rea
             log::info("granite muse_glimmer", "drafter: DFlash 2, %d layers over blocks of %d rows reading the model's layers "
                       "%d .. %d, %llu MiB on the first card and %llu on the second",
                       g.draft.layers, g.draft.block, g.draft.targets.front(), g.draft.targets.back(),
-                      (unsigned long long) ((cards[0].bytes - before[0]) / MiB),
-                      (unsigned long long) ((cards[1].bytes - before[1]) / MiB));
+                      (unsigned long long) (drafter_bytes[0] / MiB), (unsigned long long) (drafter_bytes[1] / MiB));
     }
     log::info("granite muse_glimmer", "tensor parallel: %llu + %llu MiB of weights, %llu + %llu MiB for %lld positions",
               (unsigned long long) (cards[0].bytes / MiB), (unsigned long long) (cards[1].bytes / MiB),

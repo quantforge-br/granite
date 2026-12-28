@@ -23,7 +23,7 @@ namespace granite::models::muse_glimmer {
 /// The positions a window layer's ring holds: a window and a prompt chunk's rows, which are stored before any of them
 /// attends.
 constexpr int64_t ring_cap(int window) { return window + kChunk; }
-constexpr int kPiece = 384;   ///< the most rows of a long prompt that a stage of the layers takes at a time
+constexpr int kPiece = 1024;   ///< the most rows of a long prompt that a card takes through its layers at a time
 
 /// A projection's share on a card: the INT4 release's codes, or up to four of a GGUF's tensors over the same input, their
 /// rows one after the other, each of its own type.
@@ -101,7 +101,7 @@ struct DraftLayer {
 struct DraftWeights {
     int ff[2] = {};        ///< the MLP's hidden rows of each part
     std::vector<Fq4> fc;   ///< the feature projection's columns, a share per target layer
-    std::vector<Fq4> early;   ///< on the second card, the first of them again: of the layers of its stage of a prompt
+    std::vector<Fq4> early;   ///< on the second card, the first of them again: of the layers it runs whole
     std::vector<DraftLayer> layers;
     Fq4 kv;                ///< the layers' key and value rows again, a layer after the other: a window's context is one product
     const float *hidden_norm = nullptr, *output_norm = nullptr;
@@ -129,9 +129,9 @@ public:
         uint64_t bytes = 0;
         Embedding embd;
         std::vector<LayerWeights> layers;
-        /// The card's stage of a long prompt: the layers [first, last) it runs whole, with the other card's shares of
-        /// their projections (`whole`, by layer - first). Of those layers, the window layers' first state and their
-        /// count, and the global layers' the same.
+        /// The layers [first, last) the card runs whole in a long prompt, all of them (MuseModel::turns_) or its stage's,
+        /// with the other card's shares of their projections (`whole`, by layer - first). Of those layers, the window
+        /// layers' first state and their count, and the global layers' the same.
         int first = 0, last = 0;
         std::vector<LayerWeights> whole;
         /// The first card's: the other card's share of the MLP the stages divide, the second card's last layer's.
@@ -149,6 +149,10 @@ public:
     model::ModelDesc desc_;
     bool tp_check_ = false;
     bool far_copy_ = false;                 ///< --kv basinkv: a stage's cells of the other card's head in pinned RAM
+    /// Every layer is whole on both cards, which then take the pieces of a long prompt in turn: the release's weights alone,
+    /// where the memory is there. Otherwise each card has a stage of the layers, half of them, and a piece goes through one
+    /// and then the other.
+    bool turns_ = false;
     int64_t ctx_ = 0;
     std::unique_ptr<DraftWeights> draft_;   ///< a start that drafts
     /// The drafter's ffn_out of each layer as the pack holds it, codes and words, until settle_drafter() splits its
@@ -165,8 +169,8 @@ public:
     }
     /// What a session allocates on card `c`.
     uint64_t session_bytes(const Card& c) const;
-    /// The layers of the second card's stage the drafter reads, the stage's last layer aside: their rows of a prompt's
-    /// piece cross to the first card with the residual.
+    /// How many of the layers the drafter reads the second card runs whole, its stage's last layer aside: their rows of a
+    /// prompt's piece cross to the first card as one sum.
     int early_taps() const;
 
 private:
@@ -180,6 +184,8 @@ private:
     Weight weight(Card& c, const std::string& prefix, const char* whole, std::initializer_list<std::pair<const char*, int64_t>> parts,
                   int64_t K, core::LoadPlan& reads, int file, const std::string& columns = {});
     void trunk(Card& c, core::LoadPlan& reads, int file);
+    void split(bool turns);
+    uint64_t stage_bytes(const Card& c, const Card& other) const;
     void stage(Card& c, const Card& other, core::LoadPlan& reads);
     void drafter(core::LoadPlan& reads, int file);
     void settle_drafter();
