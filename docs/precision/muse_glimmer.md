@@ -37,9 +37,8 @@ positions in another order, which moves a sum's last bit, and the int8 rounding 
 
 ## Validation
 
-The original model is public in BF16 (`meta-models/Muse-Glimmer-1.5-30B`), but no reference has been made from it here,
-so the loss against BF16 is not measured. The reference below is the 4-bit checkpoint run in exact arithmetic, scored
-teacher-forced:
+What the pack loses against the original model in BF16 is measured [below](#against-bf16). The reference here is the
+4-bit checkpoint run in exact arithmetic, scored teacher-forced:
 
 | Rows | Same likeliest token | Mean KL divergence |
 |---|---:|---:|
@@ -64,6 +63,51 @@ a window and in a chunk:
   long cache;
 - a tree window's rows against a window of their path, and the caches a kept path leaves.
 
+## Against BF16
+
+`muse_glimmer_quality` runs the texts of a base that llama.cpp's `llama-perplexity --kl-divergence-base` wrote, through the
+same prompts and windows the engine serves, and gives KL(base || pack), the perplexity and the share of equal top tokens:
+
+```sh
+cmake -B build -DGRANITE_MODELS=muse_glimmer -DBUILD_TESTING=ON && cmake --build build --target muse_glimmer_quality
+build/muse_glimmer_quality model.granite base.kld rows.f32 --gpu 0,1
+```
+
+`--window` and `--wrong` cut the decoded half another way; the rows have to be the same bits. `--prompt` cuts the first
+half, and there the rows move ([validation](#validation)).
+
+Both packs against the [BF16 base](quality.md#the-bf16-reference) of `meta-models/Muse-Glimmer-1.5-30B`: 120 windows of
+1,024 tokens, the first 512 a prompt, then 511 scored in windows of 16, without the drafter. The loss is the negative log
+probability of the text's own token, pack minus BF16, in nats a token. Intervals (95%) resample whole windows within each
+text. `Agent` holds the assistant's tokens of 24 conversations in the chat template, not the turns around them: 10,855 of
+the 12,264 rows scored there.
+
+| Text | Rows | Perplexity, BF16 | INT4 | IQ3_S | Loss, INT4 | Loss, IQ3_S |
+|---|---:|---:|---:|---:|---:|---:|
+| English | 8,176 | 5.342 | 5.546 | 5.738 | 0.037 [0.022, 0.054] | 0.071 [0.042, 0.105] |
+| Portuguese | 8,176 | 5.148 | 5.319 | 5.517 | 0.033 [0.023, 0.043] | 0.069 [0.052, 0.087] |
+| Go | 8,176 | 2.110 | 2.177 | 2.222 | 0.031 [0.020, 0.045] | 0.052 [0.034, 0.074] |
+| Python | 24,528 | 2.545 | 2.755 | 2.969 | 0.079 [0.063, 0.096] | 0.154 [0.129, 0.179] |
+| Agent | 10,855 | 2.701 | 2.760 | 2.793 | 0.021 [0.013, 0.030] | 0.033 [0.026, 0.041] |
+| Mean of the five texts | 59,911 | | | | 0.040 [0.035, 0.047] | 0.076 [0.066, 0.086] |
+
+| Text | KL(BF16 \|\| INT4) | KL(BF16 \|\| IQ3_S) | Same top-1, INT4 | IQ3_S |
+|---|---:|---:|---:|---:|
+| English | 0.072 [0.059, 0.089] | 0.098 [0.075, 0.124] | 90.8% | 89.9% |
+| Portuguese | 0.070 [0.062, 0.077] | 0.086 [0.075, 0.097] | 89.9% | 88.9% |
+| Go | 0.053 [0.040, 0.067] | 0.063 [0.045, 0.084] | 94.2% | 94.1% |
+| Python | 0.125 [0.109, 0.142] | 0.170 [0.148, 0.193] | 90.5% | 89.3% |
+| Agent | 0.047 [0.037, 0.058] | 0.046 [0.038, 0.055] | 92.6% | 92.5% |
+| Mean of the five texts | 0.073 [0.068, 0.079] | 0.093 [0.085, 0.101] | 91.6% | 90.9% |
+
+- **The INT4 pack** was trained for its 4 bits, so its KL is a distance from BF16 and not only a loss. The text's own
+  tokens say that it does lose, in every text.
+- **IQ3_S loses more than INT4** in every text, by 0.045 [0.038, 0.052] a token over all the rows. The KL alone does not
+  tell the two apart in Go and in the agent's replies.
+- **The measure's own variation.** The cards in the other order give the same bits, and so do other decode windows, over
+  12 texts. Prompts cut every 200 rows move a text's mean loss by up to 0.004, less than any difference between the packs.
+- **Not covered:** the rows stand at positions 512 to 1,022, so nothing here speaks of long contexts.
+
 ## GSQ-RCO IQ3_S
 
 The [pack](../models/muse_glimmer.md#gsq-rco-iq3_s) holds the GGUF's blocks bit for bit, and its products use the exact
@@ -83,7 +127,8 @@ A prompt's form, 64 columns in FP16 and the others int8 with a scale every 128, 
 included, on 3,195 rows of seven documents against the same weights in exact arithmetic: 0.00046 ± 0.00005 and 99.3%
 with every row read that way, 0.00066 ± 0.00004 and 99.1% with every row in two levels.
 
-The replies are the INT4 release's, so their loss measures the two quantizations' distance and not the GGUF's quality.
+The replies are the INT4 release's, so their loss measures the two quantizations' distance and not the GGUF's quality,
+which is measured [against BF16](#against-bf16).
 In FP32 the GGUF's weights give them a loss of 0.2799 a token and agree on 91.2% of the tokens; the engine gives 0.2793
 and 91.3%. With the 4-bit cache it gave 0.2836 and 90.8%.
 
