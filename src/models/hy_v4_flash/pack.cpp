@@ -94,7 +94,8 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
     if (!pad || !pad->is_number() || pad->num() < 0 || pad->num() >= kVocab) return refuse("engram.pad_token_id");
     for (int e = 0; e < kEngramLayers; ++e) {
         const uint64_t l = (*layers)[e].u64();
-        if (l >= (uint64_t) kLayers || l <= (e ? (*layers)[e - 1].u64() : 0)) return refuse("ple.layers");   // in order, none at layer 0
+        // in order, none at layer 0, no two side by side: a prompt's two waves take turns with one n-gram layer's rows on a card
+        if (l >= (uint64_t) kLayers || l <= (e ? (*layers)[e - 1].u64() + 1 : 0)) return refuse("ple.layers");
         p.geo.engram[l] = e;
         for (int i = 0; i < kNgram; ++i) {
             const Json& m = (*mult)[e * kNgram + i];

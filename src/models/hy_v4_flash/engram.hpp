@@ -17,7 +17,7 @@ namespace granite::models::hy_v4_flash {
 /// How tokens name rows: the numbers of the pack's metadata.
 struct EngramHash {
     std::vector<int32_t> token_map;                              ///< a token's id among the table's; below 0: no n-gram
-    int32_t pad = 0;                                             ///< the token before the first
+    int32_t pad = 0;                                             ///< the token before the first; itself without n-grams
     uint64_t mult[kEngramLayers][kNgram] = {};
     uint64_t size[kEngramLayers][kEngramRows] = {}, first[kEngramLayers][kEngramRows] = {};
     uint64_t table = 0;                                          ///< the rows of the table
@@ -33,7 +33,7 @@ struct EngramHash {
             h ^= (before[o - 1] < 0 ? none : (uint64_t) before[o - 1]) * mult[e][o];
             for (int k = (o - 1) * kNgramHeads; k < o * kNgramHeads; ++k) out[k] = (uint32_t) (h % size[e][k] + first[e][k]);
         }
-        return own >= 0;
+        return own >= 0 && token != pad;
     }
 };
 

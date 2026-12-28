@@ -13,7 +13,7 @@ constexpr int kStageUnits = 8, kIndexUnits = kIndexDim / 32;
 // ---- the queries ----
 
 constexpr int kQueryUnits = kIndexHeads * kIndexUnits;
-__global__ void __launch_bounds__(kPromptThreads) queries_kernel(const uint8_t* __restrict__ w, const uint16_t* __restrict__ b, const RopePos* __restrict__ places, int T,
+__global__ void __launch_bounds__(kPromptThreads) queries_kernel(const uint8_t* __restrict__ w, const uint16_t* __restrict__ b, const float2* __restrict__ angles, int T,
                                                                  const Act8 out) {
     extern __shared__ __align__(16) char shared[];
     constexpr int kUnits = kQueryRank / 16;
@@ -30,7 +30,7 @@ __global__ void __launch_bounds__(kPromptThreads) queries_kernel(const uint8_t* 
 #pragma unroll
                 for (int r = 0; r < 4; ++r) {
                     const float mine = f[n][2 * r + i], other = __shfl_xor_sync(0xffffffffu, mine, 4);
-                    const Angle turn(kTurnsSparse, places[rows(min(8 * n + 2 * t + i, rows.n - 1))], (32 * part + 8 * r + g) / 2);
+                    const Angle turn(__ldg(angles + (size_t) rows(min(8 * n + 2 * t + i, rows.n - 1)) * (kRope / 2) + (32 * part + 8 * r + g) / 2));
                     f[n][2 * r + i] = g & 1 ? turn.second(other, mine) : turn.first(mine, other);
                 }
         round_unit(f[n], n, out, kIndexHeads * kIndexDim, 32 * unit, [&](int e) { return e < rows.n ? (long) rows(e) : -1l; });
@@ -282,15 +282,16 @@ constexpr int kRowBlocks = 82 * 4;
 
 }  // namespace
 
-void prompt_index(const IndexWeights& w, const uint16_t* b, const uint16_t* x, const float* key, const Place* at, const RopePos* places, int T, const SparseCache& c,
-                  const PromptSparse& k, void* stream) {
+void prompt_index(const IndexWeights& w, const uint16_t* b, const uint16_t* x, const float* key, const Place* at, const RopePos* places, const float* angles, int T,
+                  const SparseCache& c, const PromptSparse& k, void* stream) {
     require(prompt_rows(T), "prompt_index: rows");
+    static_assert(kIndexDim / 2 == kRope);
     static_assert(kQueryUnits % kPromptWarps == 0 && kIndexHeads == 2 * kWeightHeads);
     const cudaStream_t st = (cudaStream_t) stream;
     constexpr size_t kBytes = sizeof(UnitRoom<kStageUnits>);
     allow_shared(queries_kernel, kBytes, "prompt_index"), allow_shared(own_kernel, kBytes, "prompt_index");
     if (b != nullptr) {
-        queries_kernel<<<dim3(passes(T), kQueryUnits / kPromptWarps), kPromptThreads, kBytes, st>>>(w.query, b, places, T, {k.k.index, k.k.index_scale, nullptr});
+        queries_kernel<<<dim3(passes(T), kQueryUnits / kPromptWarps), kPromptThreads, kBytes, st>>>(w.query, b, reinterpret_cast<const float2*>(angles), T, {k.k.index, k.k.index_scale, nullptr});
         weights_kernel<<<dim3(kIndexHeads / kWeightHeads, (T + kWeightRows - 1) / kWeightRows), kPromptThreads, 0, st>>>(w.weight, x, T, k.k.index_weight);
     }
     keys_kernel<<<std::min((T + 7) / 8, kRowBlocks), 256, 0, st>>>(key, w.key_norm, T, k.key);
