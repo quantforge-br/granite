@@ -141,6 +141,22 @@ Com cada modelo dono do seu hot path, abrir frentes independentes de ultra-otimi
   - **Comunicação P2P (`pair_sum_half`, 1,0 ms em 1 linha / 2,8 ms em 16 linhas):** investigar sobreposição da escrita P2P no final do `fq4_rows` (epílogo fundido com `peer_exchange.cuh`) para esconder parte dos 7 us por troca no barramento PCIe (~12 GB/s medidos).
   - **Drafter DFlash 2 (2,9 ms/bloco):** perfilar `gqa_window_attn` e `dyn_conv2` compartilhados em `dflash2.cpp`; internalizar apenas se o microbenchmark comprovar ganho líquido acima do ruído.
 
+#### 3.4. Item a levar junto na próxima mudança destes kernels: a espera pelas palavras do ladrilho seguinte
+
+O ptxas pode emitir as cargas do próximo ladrilho antes do primeiro uso das palavras do atual e contar as duas no mesmo
+scoreboard: o warp espera a DRAM por um valor que ainda não vai ler. `behind()`, em `hy_v4_flash/kernels/prompts.cuh`, evita isso
+fazendo o endereço da próxima carga depender das palavras do ladrilho anterior; os bits não mudam.
+
+| Modelo | Kernel | Teto no prompt inteiro |
+| --- | --- | ---: |
+| `qwen4exp` | `gate_up_chunk_kernel` | 1,6% |
+| `qwen4exp` | `down_chunk_kernel` | 0,7% |
+| `nemotron_h` | `down_prompt_kernel` | 1,2 a 1,7% |
+
+É projeção: fatia do kernel no prompt vezes as amostras nessa espera, sem a correção testada. No `hy_v4_flash` a mesma mudança
+rendeu cerca de metade do teto. Não paga uma rodada própria. No `muse_glimmer`, `fq4_piece_kernel` e `iq_chunk_kernel` têm a mesma
+forma no código de máquina, sem custo medido.
+
 ---
 
 ## 5. Protocolo de Validação e Critérios de Promoção
