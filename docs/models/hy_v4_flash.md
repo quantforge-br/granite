@@ -131,11 +131,11 @@ more.
 
 | | No drafter | Drafter |
 | --- | ---: | ---: |
-| 512-token prompt (tok/s) | 2,261 | 2,264 |
-| 2k prompt (tok/s) | 3,657 | 3,692 |
-| 16k prompt (tok/s) | 3,986 | 4,015 |
-| 64k prompt (tok/s) | 3,877 | 3,899 |
-| Decode: conversation, structured, prose (tok/s) | 113, 111, 111 | 190, 434, 150 |
+| 512-token prompt (tok/s) | 2,514 | 2,477 |
+| 2k prompt (tok/s) | 3,913 | 3,863 |
+| 16k prompt (tok/s) | 4,189 | 4,135 |
+| 64k prompt (tok/s) | 4,047 | 4,003 |
+| Decode: conversation, structured, prose (tok/s) | 113, 111, 111 | 189, 433, 149 |
 | Tokens a window: conversation, structured, prose | 1 | 2.41, 7.86, 1.77 |
 
 ## Limits
