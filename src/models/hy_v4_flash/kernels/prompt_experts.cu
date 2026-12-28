@@ -173,7 +173,7 @@ __global__ void __launch_bounds__(kPromptThreads) in_kernel(const uint8_t* __res
     __syncthreads();
     const int tile = item * kPromptWarps + (threadIdx.x >> 5);
     float f[2][kEights][4];
-    tile_product<TY>(f, S.room, w + ((size_t) G.expert * (kFfShare / kTileRows) + tile) * 2 * kInTiles * kTileBytes<TY>, kInTiles, Halves{k.input, kHalfLatent}, G.n,
+    tile_product<TY, kAny>(f, S.room, w + ((size_t) G.expert * (kFfShare / kTileRows) + tile) * 2 * kInTiles * kTileBytes<TY>, kInTiles, Halves{k.input, kHalfLatent}, G.n,
                      [&](int e) { return S.entry[e]; });
 #pragma unroll
     for (int n = 0; n < kEights; ++n)
@@ -197,7 +197,7 @@ __global__ void __launch_bounds__(kPromptThreads) out_kernel(const uint8_t* __re
     __syncthreads();
     const int tile = (item * kPromptWarps + (threadIdx.x >> 5)) * 2;
     float f[2][kEights][4];
-    tile_product<TY>(f, S.room, w + ((size_t) G.expert * (kExpertWidth / kTileRows) + tile) * kOutTiles * kTileBytes<TY>, kOutTiles, Whole{k.hidden, kFfShare}, G.n,
+    tile_product<TY, kAny>(f, S.room, w + ((size_t) G.expert * (kExpertWidth / kTileRows) + tile) * kOutTiles * kTileBytes<TY>, kOutTiles, Whole{k.hidden, kFfShare}, G.n,
                      [&](int e) { return G.first + e; });
 #pragma unroll
     for (int m = 0; m < 2; ++m)

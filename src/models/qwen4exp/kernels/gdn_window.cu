@@ -72,6 +72,7 @@ struct RecSmem {
     float part[2][kDecMaxT][RG];   // the q/k L2 partials
     float g[kDecMaxT], b[kDecMaxT];
     uint4 wab[2][32 * NJ];         // the head's alpha and beta rows
+    bool last;                     // the head's other blocks have left their output
 };
 
 // alpha and beta of value head `head` for token t: two sums side by side over one read of the token's activations,
@@ -132,9 +133,28 @@ __device__ __forceinline__ float sq32(float v) {
     return q;
 }
 
-// One block of value head `head`: columns [32 rank, 32 rank + 32) of its state.  The head's raw output goes to a.o.
+// A head's output of row t by one warp: its four 32-value sums of squares in column-group order, then norm_q8 per group.
+// The other blocks of the head wrote it: past the L1.
+__device__ __forceinline__ void norm_row(const DecRecArgs& a, int t, int head, int lane) {
+    const size_t base = (size_t) t * S * a.h_v + head * S + lane;
+    float oc[4], q[4], z[4], gamma[4];
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        oc[r] = *(const volatile float*) (a.o + base + 32 * r);
+        z[r] = a.z[base + 32 * r];
+        gamma[r] = a.gamma[32 * r + lane];
+    }
+#pragma unroll
+    for (int r = 0; r < 4; ++r) q[r] = sq32(oc[r]);
+    const float ss = q[0] + q[1] + q[2] + q[3];
+#pragma unroll
+    for (int r = 0; r < 4; ++r) norm_q8(a, t, head, r, lane, oc[r], ss, gamma[r], z[r]);
+}
+
+// One block of value head `head`: columns [32 rank, 32 rank + 32) of its state.  The head's raw output goes to a.o, and
+// the last of its four blocks to write there normalizes the whole of it: no block waits for another.
 template<int MAXT, int NJ>
-__device__ __forceinline__ void rec_split_block(const DecRecArgs& a, int T, int head, int rank, RecSmem<NJ>& sm) {
+__device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, int rank, RecSmem<NJ>& sm) {
     const int rg = threadIdx.x / 32, lane = threadIdx.x % 32, tid = threadIdx.x;
     const int col = rank * 32 + lane;
     const int qh = head % a.h_k;
@@ -245,6 +265,18 @@ __device__ __forceinline__ void rec_split_block(const DecRecArgs& a, int T, int 
             a.o[(size_t) t * value_dim + head * S + col] =
                 (sm.red_o[0][lane] + sm.red_o[1][lane] + sm.red_o[2][lane] + sm.red_o[3][lane]) * rsqrtf((float) S);
     }
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) {
+        sm.last = atomicAdd(a.done + head, 1u) == 3u;
+        if (sm.last) {
+            a.done[head] = 0u;
+            __threadfence();   // the other blocks' columns are read below
+        }
+    }
+    __syncthreads();
+    if (sm.last)
+        for (int t = rg; t < T; t += RG) norm_row(a, t, head, lane);
     if (a.single_in_place && T == 1) {   // this block's slice of the state after the row, where it was read
         float* sb = const_cast<float*>(base);
 #pragma unroll
@@ -253,9 +285,9 @@ __device__ __forceinline__ void rec_split_block(const DecRecArgs& a, int T, int 
 }
 
 template<int MAXT, int NJ>
-__global__ void __launch_bounds__(S) rec_split_kernel(const DecRecArgs a, int T) {
+__global__ void __launch_bounds__(S) rec_kernel(const DecRecArgs a, int T) {
     __shared__ RecSmem<NJ> sm;
-    rec_split_block<MAXT, NJ>(a, T, blockIdx.x / 4, blockIdx.x % 4, sm);
+    rec_block<MAXT, NJ>(a, T, blockIdx.x / 4, blockIdx.x % 4, sm);
 }
 
 // alpha and beta of every (row, value head) of a window, ab_pair's sums: a block a head, a warp a row
@@ -274,25 +306,6 @@ __global__ void __launch_bounds__(128) gates_kernel(const DecRecArgs a, int n_to
     float al, be;
     ab_pair<NJ>(a, wab, t, lane, dt, sa, al, be);
     if (lane == 0) { gates[(size_t) t * a.h_v + gh] = al; gates[((size_t) n_tok + t) * a.h_v + gh] = be; }
-}
-
-// one warp per (token, value head): the head's four 32-value sums of squares in column-group order, then norm_q8 per
-// group
-__global__ void __launch_bounds__(128) rec_norm_kernel(const DecRecArgs a, int T) {
-    pdl_launch_dependents();
-    pdl_wait();
-    const int w = blockIdx.x * 4 + threadIdx.x / 32, lane = threadIdx.x % 32;
-    if (w >= T * a.h_v) return;
-    const int t = w / a.h_v, head = w % a.h_v;
-    const size_t base = (size_t) t * S * a.h_v + head * S + lane;
-    float oc[4], q[4];
-#pragma unroll
-    for (int r = 0; r < 4; ++r) oc[r] = a.o[base + 32 * r];
-#pragma unroll
-    for (int r = 0; r < 4; ++r) q[r] = sq32(oc[r]);
-    const float ss = q[0] + q[1] + q[2] + q[3];
-#pragma unroll
-    for (int r = 0; r < 4; ++r) norm_q8(a, t, head, r, lane, oc[r], ss, a.gamma[32 * r + lane], a.z[base + 32 * r]);
 }
 
 // The one block width built: NJ = n_embd / 256.
@@ -317,29 +330,19 @@ void dec_gdn_gates(const DecRecArgs& a, int n_tok, float* gates, void* stream) {
     if (e != cudaSuccess) { granite::log::error("granite", "dec_gdn_gates: %s", cudaGetErrorString(e)); std::exit(1); }
 }
 
-void dec_gdn_rec_split(const DecRecArgs& a, int n_tok, void* stream) {
-    if (n_tok < 1 || n_tok > kDecMaxT || !dec_gdn_rec_supported(a.n_embd) || !valid_heads(a) || !a.o) {
-        granite::log::error("granite", "dec_gdn_rec_split: invalid arguments");
+void dec_gdn_rec(const DecRecArgs& a, int n_tok, void* stream) {
+    if (n_tok < 1 || n_tok > kDecMaxT || !dec_gdn_rec_supported(a.n_embd) || !valid_heads(a) || !a.o || !a.z ||
+        !a.gamma || !a.yq || !a.done) {
+        granite::log::error("granite", "dec_gdn_rec: invalid arguments");
         std::exit(1);
     }
     const dim3 grid((unsigned) (a.h_v * 4)), block(S);
     const cudaStream_t s = (cudaStream_t) stream;
-    if (n_tok <= 2) launch_pdl(rec_split_kernel<2, kNj>, grid, block, 0, s, a, n_tok);
-    else if (n_tok <= 4) launch_pdl(rec_split_kernel<4, kNj>, grid, block, 0, s, a, n_tok);
-    else launch_pdl(rec_split_kernel<8, kNj>, grid, block, 0, s, a, n_tok);
+    if (n_tok <= 2) launch_pdl(rec_kernel<2, kNj>, grid, block, 0, s, a, n_tok);
+    else if (n_tok <= 4) launch_pdl(rec_kernel<4, kNj>, grid, block, 0, s, a, n_tok);
+    else launch_pdl(rec_kernel<8, kNj>, grid, block, 0, s, a, n_tok);
     const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) { granite::log::error("granite", "dec_gdn_rec_split: %s", cudaGetErrorString(e)); std::exit(1); }
-}
-
-void dec_gdn_rec_norm(const DecRecArgs& a, int n_tok, void* stream) {
-    if (n_tok < 1 || n_tok > kDecBatchRows || a.h_v < 1 || !a.o || !a.z || !a.gamma || !a.yq) {
-        granite::log::error("granite", "dec_gdn_rec_norm: invalid arguments");
-        std::exit(1);
-    }
-    const unsigned blocks = (unsigned) ((n_tok * a.h_v + 3) / 4);
-    launch_pdl(rec_norm_kernel, dim3(blocks), dim3(128), 0, (cudaStream_t) stream, a, n_tok);
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) { granite::log::error("granite", "dec_gdn_rec_norm: %s", cudaGetErrorString(e)); std::exit(1); }
+    if (e != cudaSuccess) { granite::log::error("granite", "dec_gdn_rec: %s", cudaGetErrorString(e)); std::exit(1); }
 }
 
 }  // namespace granite::models::qwen4exp::kernels

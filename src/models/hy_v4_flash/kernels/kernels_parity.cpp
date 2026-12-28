@@ -144,9 +144,9 @@ void streams_section() {
     const int T = 5;
     MixOnBoth mix(kMixes, rng), last(kStreams, rng);
     const std::vector<float> norm = floats(kEmbd, 1, 0.2, rng), post_norm = floats(kEmbd, 0.5, 0.2, rng);
-    float *sums = alloc<float>((size_t) 2 * kRows * kStreamSums), *h = alloc<float>((size_t) T * kStreams * kEmbd), *post = alloc<float>((size_t) T * kStreams);
+    float *sums = alloc<float>((size_t) kStreamPlaces * kStreamSums), *h = alloc<float>((size_t) T * kStreams * kEmbd), *post = alloc<float>((size_t) T * kStreams);
     float *h1 = alloc<float>((size_t) kStreams * kEmbd), *post1 = alloc<float>(kStreams);
-    uint32_t* arrived = alloc<uint32_t>(2 * kRows);
+    uint32_t* arrived = alloc<uint32_t>(kStreamCounts);
     // the first: embeddings, two of them the other card's
     constexpr int kTokens = 8;
     std::vector<uint16_t> embd((size_t) kTokens * kEmbd);
@@ -195,7 +195,7 @@ void streams_section() {
         }
         posts = p;
         within(eh, 1e-6, name + ": streams"), within(eb, 1e-5, name + ": BF16 rows"), within(eq, 0.501, name + ": int8 rows, in steps"), within(ep, 1e-5, name + ": takes");
-        expect(all_zero(host(arrived, 2 * kRows)) && *g_abort == 0, name + ": the counts are empty again");
+        expect(all_zero(host(arrived, kStreamCounts)) && *g_abort == 0, name + ": the counts are empty again");
     };
     const Read r0 = reads(mix.on, kMixes, T);
     streams(h, post, u, r0, T, sums, arrived, g_abort, nullptr);
@@ -338,8 +338,8 @@ void engram_section() {
     const std::vector<uint32_t> ninth(both.begin() + (size_t) picked * kVectors * kEmbd / 2, both.end());
     const std::vector<float> start = floats((size_t) T * kStreams * kEmbd, 0, 1, rng), post = floats((size_t) T * kStreams, 1, 0.3, rng);
     const std::vector<float> start1(start.begin() + (size_t) picked * kStreams * kEmbd, start.end()), post1(post.begin() + picked * kStreams, post.end());
-    float *h = dev(start), *h1 = dev(start1), *sums = alloc<float>((size_t) 2 * kRows * kStreamSums);
-    uint32_t* arrived = alloc<uint32_t>(2 * kRows);
+    float *h = dev(start), *h1 = dev(start1), *sums = alloc<float>((size_t) kStreamPlaces * kStreamSums);
+    uint32_t* arrived = alloc<uint32_t>(kStreamCounts);
     const Output out(T, rng);
     Update u;
     u.own = dev(out.own), u.link = {nullptr, dev(out.words)}, u.norm = dev(post_norm);
@@ -373,7 +373,7 @@ void engram_section() {
     }
     within(worst, 3e-6, "engram add");
     expect(same(y, (size_t) picked * kStreams * kEmbd, y1, 0, y1.size()), "engram add: a row alone has the same bits");
-    expect(all_zero(host(kv, both.size())) && all_zero(host(arrived, 2 * kRows)) && *g_abort == 0, "engram add: the words are empty again");
+    expect(all_zero(host(kv, both.size())) && all_zero(host(arrived, kStreamCounts)) && *g_abort == 0, "engram add: the words are empty again");
     release();
 }
 
@@ -389,6 +389,7 @@ void window_section() {
     l.q_norm = dev(q_norm), l.kv_norm = dev(kv_norm);
     HeadWeights w;
     w.q_b = qb.on, w.k_b = kb.on, w.v_b = vb.on, w.sinks = dev(sinks);
+    uint32_t* const told = alloc<uint32_t>((size_t) 2 * kRows * heads * kToldWords);
     std::vector<std::vector<Values>> q_rows((size_t) heads);
     for (int h = 0; h < heads; h += heads > 2 ? 13 : 1)
         for (int r = 0; r < kHeadDim; ++r) q_rows[h].push_back(qb.row(h * kHeadDim + r));
@@ -408,7 +409,7 @@ void window_section() {
             const Opened o{dev(std::vector<float>(q.begin() + (size_t) first * kQueryRank, q.end())), dev(std::vector<float>(kv.begin() + (size_t) first * kKeyRow, kv.end())),
                            dev(std::vector<float>(gate.begin() + (size_t) first * heads * kHeadDim, gate.end())), nullptr};
             const Act8 out = blank(n, heads * kHeadDim);
-            window_heads(l, w, heads, o, dev(std::vector<Place>{place_at(pos + first)}), n, on, out, nullptr);
+            window_heads(l, w, heads, o, dev(std::vector<Place>{place_at(pos + first)}), n, on, out, told, g_abort, nullptr);
             return out;
         };
         WindowTile *on = dev(ring.tiles), *step = dev(ring.tiles);
@@ -421,6 +422,7 @@ void window_section() {
         ring.tiles = host(on, ring.tiles.size());
         const auto stepped = host(step, ring.tiles.size());
         expect(std::memcmp(ring.tiles.data(), stepped.data(), stepped.size() * sizeof(WindowTile)) == 0, name + ": and leave the same ring");
+        expect(all_zero(host(told, (size_t) 2 * kRows * heads * kToldWords)) && *g_abort == 0, name + ": the words are empty again");
         // the rows that entered the ring
         double worst = 0, turned = 0;
         bool kept = true;
@@ -529,7 +531,7 @@ void window_section() {
     const Act8 out = blank(8, heads * kHeadDim);
     for (int n : {1, 8})
         bench("window " + std::to_string(heads) + " heads T=" + std::to_string(n), (double) (qb.bytes.size() + kb.bytes.size() + vb.bytes.size()),
-              [&] { window_heads(l, w, heads, o, at, n, on, out, nullptr); });
+              [&] { window_heads(l, w, heads, o, at, n, on, out, told, g_abort, nullptr); });
     release();
 }
 
@@ -822,6 +824,8 @@ struct Expert {   // work memory for T rows
         k.shared = blank(T, kFfShare);
         k.plan = alloc<Plan>(1);
         k.hidden = blank(kRows * kUsed * kPass, kFfShare);
+        k.parts = alloc<float>((size_t) T * kUsed * kExpertWidth);
+        k.made = alloc<uint32_t>(kOutParts);
         k.sum = alloc<float>((size_t) T * kExpertWidth / 2);
         k.sum_link = {alloc<uint32_t>((size_t) T * kExpertWidth / 4), alloc<uint32_t>((size_t) T * kExpertWidth / 4)};
     }
@@ -897,8 +901,8 @@ void experts_section() {
         std::vector<std::set<int>> got((size_t) rows);
         for (int g = 0; g < plan.groups && ok; ++g) {
             ok = ok && (g == 0 || plan.expert[g] >= plan.expert[g - 1]) && plan.row[g][0] >= 0;
-            for (int i = 0; i < kPass; ++i)
-                if (const int t = plan.row[g][i]; t >= 0) ok = ok && t < rows && plan.entry[g][t] == i && got[t].insert(plan.expert[g]).second;
+            for (int i = 0; i < kPass; ++i)   // the groups come in the order of the experts, so a row's rank counts its groups so far
+                if (const int t = plan.row[g][i]; t >= 0) ok = ok && t < rows && plan.row[g][std::max(i - 1, 0)] >= 0 && plan.rank[g][i] == (int) got[t].size() && got[t].insert(plan.expert[g]).second;
         }
         for (int t = 0; t < rows && ok; ++t) {
             std::vector<int> order((size_t) kExperts);
@@ -908,8 +912,8 @@ void experts_section() {
             double sum = 0;
             for (int i = 0; i < kUsed; ++i) ok = ok && got[t].count(order[i]), sum += p(order[i]);
             ok = ok && got[t].size() == kUsed;
-            for (int g = 0; g < plan.groups; ++g)
-                if (const int i = plan.entry[g][t]; i >= 0) worst = larger(worst, std::fabs(plan.weight[g][i] - p(plan.expert[g]) / sum * kExpertScale));
+            int rank = 0;
+            for (const int e : got[t]) worst = larger(worst, std::fabs(plan.weight[t][rank++] - p(e) / sum * kExpertScale));
         }
         expect(ok, name + ": the likeliest, in order, each row once");
         within(worst, 1e-5, name + ": weights");
@@ -979,9 +983,9 @@ void experts_section() {
             for (int r = 0; r < kExpertWidth; r += g_small ? 211 : 41) {
                 Sum s;
                 for (int g = 0; g < plan.groups; ++g) {
-                    const int i = plan.entry[g][t], e = (int) (std::find(pool.begin(), pool.end(), plan.expert[g]) - pool.begin());
-                    if (i < 0) continue;
-                    for (int c = 0; c < kFfShare; ++c) s.add(out.value(e, kFfShare, r, c) * plan.weight[g][i], hidden(g * kPass + i, c));
+                    const int i = (int) (std::find(plan.row[g], plan.row[g] + kPass, t) - plan.row[g]), e = (int) (std::find(pool.begin(), pool.end(), plan.expert[g]) - pool.begin());
+                    if (i == kPass) continue;
+                    for (int c = 0; c < kFfShare; ++c) s.add(out.value(e, kFfShare, r, c) * plan.weight[t][plan.rank[g][i]], hidden(g * kPass + i, c));
                 }
                 const int at = r % kHalf;
                 const double got = r / kHalf == card ? sum[(size_t) t * kHalf + at] : f32_from_f16((uint16_t) (~sent[((size_t) t * kHalf + at) / 2] >> (16 * (at & 1))));
@@ -994,11 +998,18 @@ void experts_section() {
         for (int t = 0; t < T; ++t)
             for (int i = 0; i < kLatentWords; ++i) empty = empty && after[(size_t) t * row_words + (1 - card) * kLatentWords + i] == 0;
         expect(empty, name + " out: the other card's words are empty again");
+        expect(all_zero(host(all.k.made, kOutParts)) && all_zero(host(one.k.made, kOutParts)), name + " out: nothing is counted any more");
         ExpertWork free = one.k;   // nothing emptied, nothing sent
         free.input_link = free.sum_link = {};
         must(cudaMemcpy(one.k.input, input.data() + picked * row_words, row_words * 4, cudaMemcpyHostToDevice));
         bench(name + " in T=1", (double) in.one * kUsed, [&] { experts_in(in.on, 1, free, g_abort, nullptr); });
         bench(name + " out T=1", (double) out.one * kUsed, [&] { experts_out(out.on, card, 1, free, nullptr); });
+        ExpertWork many = all.k;
+        many.input_link = many.sum_link = {};
+        must(cudaMemcpy(all.k.input, input.data(), input.size() * 4, cudaMemcpyHostToDevice));
+        const std::string rows = " T=" + std::to_string(T);
+        bench(name + " in" + rows, 0, [&] { experts_in(in.on, T, many, g_abort, nullptr); });
+        bench(name + " out" + rows, 0, [&] { experts_out(out.on, card, T, many, nullptr); });
         for (void* p : {(void*) in.on.w, (void*) out.on.w}) must(cudaFree(p)), g_memory.erase(std::find(g_memory.begin(), g_memory.end(), p));
     }
     // the way back, with the other card's part of the half

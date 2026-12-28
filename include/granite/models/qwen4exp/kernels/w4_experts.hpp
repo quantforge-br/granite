@@ -2,9 +2,10 @@
 //
 // The pack holds an expert as [gate rows | up rows | down rows] of Q4_0 blocks. `tile` gives each run of 16 rows the
 // order in which the tensor cores' lanes read it, in place, and every other call here takes those tiles. A step of 32
-// columns is one int8 tensor core product, an exact integer, taken to fp32 with the group's scale and the activation's:
-// a decode window and a prompt chunk round x and h to the same codes and add the same terms, a chunk in column order, a
-// window in four runs of columns that are added in order. An output depends on its own row and expert only.
+// columns is one int8 tensor core product, an exact integer. A decode window takes each to fp32 with the group's scale and
+// the activation's, the terms added in four runs of columns in order. A prompt chunk multiplies int8 weights under one
+// scale a row, the codes and group scales folded together, by activation rows of one scale: its sums are exact integers
+// over all the columns. An output depends on its own row and expert only.
 #pragma once
 
 #include "granite/models/qwen4exp/kernels/expert_blob.hpp"
@@ -36,26 +37,39 @@ size_t row_bytes(int64_t rows, int64_t cols);
 /// the device; `cap` is the entries it is for, whose groups it fills. scratch: row_bytes(the most entries, n_ff).
 void window(const ExpertBlob& L, const ExpertPlan& p, int cap, const void* x_q8_1, void* scratch, float* out, void* stream);
 
-/// Rounds `rows` rows of 2048 FP16 values into activation rows (row_bytes).
-void quantize(const uint16_t* x, void* xq, int64_t rows, void* stream);
+/// Rounds `rows` rows of 2048 FP16 values to int8 under one scale a row, as i8::quantize does: the codes and the scales of
+/// an i8_gemm plane, and in xq ([rows][2048]) the same codes in the order `chunk` reads.
+void quantize(const uint16_t* x, int8_t* xq, int8_t* codes, float* scales, int64_t rows, void* stream);
+/// The largest group scale of each row of `n` blobs of tiles, fp16 without sign: [n][gate, up and down rows], tops_count values.
+size_t tops_count(const ExpertBlob& L, int n);
+void row_tops(const ExpertBlob& L, const uint8_t* experts, int n, uint16_t* tops, void* stream);
 /// Entries of `chunk`'s item map for `pairs` pairs over `n_expert` experts.
 size_t map_entries(int64_t pairs, int n_expert);
+/// The experts' outputs as `combine` reads them: int8 codes, each run of kPartRun columns under one scale, its largest
+/// magnitude being 127.
+constexpr int kPartRun = 16;
+struct Parts {
+    int8_t* codes = nullptr;     ///< [pairs][2048]
+    uint16_t* tops = nullptr;    ///< [pairs][2048 / kPartRun]: a run's largest magnitude, fp16
+};
 /// A prompt chunk's experts: `pairs` entries sorted by expert, expert e's at [bounds[e], bounds[e + 1]), entry i reading
-/// row tok[i] of `xq` (quantize) and writing row dst[i] of `parts` (fp16 [pairs][2048]). Scratch: h, row_bytes(pairs,
-/// n_ff), and map, map_entries(pairs, n_expert).
+/// row tok[i] of `xq` and `xs` (quantize's scales) and writing row dst[i] of `parts`. `tops`: the
+/// experts' (row_tops). Scratch: h, fp16 [pairs][n_ff], and map, map_entries(pairs, n_expert).
 struct Chunk {
     const uint8_t* experts = nullptr;
     int n_expert = 0, pairs = 0;
     const int32_t *bounds = nullptr, *tok = nullptr, *dst = nullptr;
-    const void* xq = nullptr;
-    void* h = nullptr;
+    const int8_t* xq = nullptr;
+    const float* xs = nullptr;
+    const uint16_t* tops = nullptr;
+    uint16_t* h = nullptr;
     int32_t* map = nullptr;
-    uint16_t* parts = nullptr;
+    Parts parts;
 };
 void chunk(const ExpertBlob& L, const Chunk& c, void* stream);
 /// out[r] = the sum over r's eight parts times their weights, then sigmoid(gate[r]) * shared[r]: native_moe_combine_multi's
-/// arithmetic on fp16 parts, the sum in fp16 (half_bits.cuh). Rows of 2048.
-void combine(const uint16_t* parts, const float* weights, const float* shared, const float* gate, uint16_t* out, int rows,
+/// arithmetic on the parts' values, `shared` and the sum in fp16 (half_bits.cuh). Rows of 2048.
+void combine(const Parts& parts, const float* weights, const uint16_t* shared, const float* gate, uint16_t* out, int rows,
              void* stream);
 
 }  // namespace granite::models::qwen4exp::kernels::w4

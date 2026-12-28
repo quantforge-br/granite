@@ -15,9 +15,8 @@
 //             d[2g : 4g], base[1]), dconv(z, e, b)[t] = (b0 + e0[t]) z[t] + (b1 + e1[t]) z[t - 1] by channel group (z[-1] = 0).
 //             The attention: q, k and v, q and k normed per head and rotated (NeoX, theta from the meta); the block's keys
 //             and values go to the ring; row t attends [p + t - window + 1, p + t]. The MLP: down(silu(gate) * up).
-//   drafts    rows 1 .. 7: h = rms(x) * norm; the target's head over every token, each row's 16 likeliest with their log
-//             probabilities; s = sel h (rank 256); candidate_path walks one token a row from the anchor, each candidate
-//             scored by its log probability plus pred[prev] . s[row] * succ[cand].
+//   drafts    rows 1 .. 7: h = rms(x) * norm; the target's head, each row's 16 likeliest tokens; s = sel h (rank 256); one
+//             token a row from the anchor on, each candidate scored by its logit plus pred[prev] . s[row] * succ[cand].
 //
 // Numerics: the block's products (q, k, v, o, gate, up, down, both convolutions' kernel projections, the selector's) are
 // the pack's Q8_0 or BF16 rounded to Q8_0 as they load, then to NVFP4 planes, run on the window gemm over bf16 rows; the
@@ -28,6 +27,8 @@
 #include "granite/core/loader.hpp"
 #include "granite/kernels/window_gemm.hpp"
 #include "granite/model/adapter.hpp"
+#include "granite/models/qwen4exp/kernels/draft_block.hpp"
+#include "granite/models/qwen4exp/kernels/f16_gemm.hpp"
 #include "models/qwen4exp/pack.hpp"
 
 #include <cuda_runtime.h>
@@ -51,12 +52,17 @@ struct Dflash2Layer {
     float *base_a = nullptr, *base_f = nullptr;   ///< [2][2][n_embd]: each convolution's two taps
 };
 
-/// The target's head as the drafter reads it on the main card: up to two planes, each rows [first, first + rows).
+/// The target's head as the drafts read it: a plane a card (`parts` of them), each on its own card and of the vocabulary
+/// rows [first, first + rows). The int8 head's first rows lie on the first card and a block scores more of them than of the
+/// rest, so on two cards the second scores the first `low_rows` from a copy.
 struct DraftHead {
     const void* plane[2] = {};
     int first[2] = {}, rows[2] = {};
+    const void* low = nullptr;
+    int low_rows = 0;
     int parts = 0, bits = 4;
 };
+constexpr int kDraftLowRows = 14336;   ///< with these the two cards end the int8 head together
 
 /// The drafter's weights on the main card, and what it reads of the target's.
 class Dflash2Weights {
@@ -75,6 +81,7 @@ public:
     float* sel_scale = nullptr;
     uint16_t *pred = nullptr, *succ = nullptr;   ///< BF16 [n_vocab][rank]
     DraftHead head;
+    int peer = -1;                       ///< the second card's device, or -1
     uint64_t bytes() const { return bytes_; }
     const void* embedding = nullptr;     ///< the target's Q8_0 embedding rows
 
@@ -90,28 +97,45 @@ private:
 /// drafter or one this engine does not run.
 model::Result dflash2_plan(const Pack& pack, core::LoadPlan& reads, int file, int device, std::unique_ptr<Dflash2Weights>& out);
 
+/// The context's projections as a prompt's rows read them, many at once: the Q8_0 matrices' values in FP16.
+struct Dflash2Context {
+    kernels::F16Matrix fc;               ///< [n_embd][targets * n_embd]
+    kernels::F16Matrix kv;               ///< each layer's key rows, then its value rows, of n_embd values
+};
+/// The bytes they take; made at `at` (16-byte aligned) once the weights are on the current device. Throws on failure.
+uint64_t dflash2_context_bytes(const Dflash2Weights& w);
+Dflash2Context dflash2_context(const Dflash2Weights& w, void* at, void* stream);
+/// The scratch commit_prompt takes for `rows` rows.
+uint64_t dflash2_context_work(const Dflash2Weights& w, int64_t rows);
+
 /// A session's device buffers for the drafter, in one allocation.
 struct Dflash2Bufs {
-    int32_t* meta = nullptr;             ///< the block's anchor, its first position, its positions [block][3]
+    int32_t* meta = nullptr;             ///< the block's anchor, its first position, its positions [block][3], the first one the rings hold
     // the tap and the context
     float* tap = nullptr;                ///< [kDfTapRows][targets][n_embd]
     void *xq_tap = nullptr, *xq_ctx = nullptr;   ///< q8_1 rows of the tap and of the normed context
     float *ctx = nullptr, *ctxn = nullptr, *kc = nullptr, *vc = nullptr;
     uint16_t* rings = nullptr;           ///< fp16 [layers][k, v][cells][kv heads][head width]
     // the block
-    float *x = nullptr, *xn = nullptr, *u = nullptr, *tmp = nullptr, *dyn = nullptr, *mask_x = nullptr;
-    float *q = nullptr, *qr = nullptr, *kb = nullptr, *vb = nullptr, *attn = nullptr, *att_scr = nullptr;
-    void *act_a = nullptr, *act_h = nullptr;   ///< the window gemm's bf16 rows: a product's input, SwiGLU's output
+    float *x = nullptr, *xn = nullptr, *tmp = nullptr, *dyn = nullptr, *mask_x = nullptr;
+    float *q = nullptr, *qr = nullptr, *kb = nullptr, *vb = nullptr;
+    void *att_scr = nullptr, *act_a = nullptr, *act_h = nullptr;   ///< the window gemm's bf16 rows: a product's input, SwiGLU's output
     float* ws_partial = nullptr;
     int32_t* ws_tickets = nullptr;
     // the drafts
     void* head_act = nullptr;            ///< the head's input rows in int8
-    float *logits = nullptr, *lp = nullptr, *selh = nullptr, *conf = nullptr;
-    int32_t *map = nullptr, *picks = nullptr, *ids = nullptr;
+    float *logits = nullptr, *selh = nullptr;
+    void* pick_scr = nullptr;
+    int32_t *map = nullptr, *ids = nullptr;
+};
+/// The second card's copies of what its rows of the head read.
+struct Dflash2PeerBufs {
+    void* head_act = nullptr;
+    int32_t* map = nullptr;
 };
 
 /// What a session holds of the drafter: the tap the target fills, the rings of the context's keys and values, the
-/// block's scratch. Everything runs on the main card.
+/// block's scratch. Everything runs on the main card but the second card's rows of the head.
 class Dflash2Hook {
 public:
     ~Dflash2Hook();
@@ -129,6 +153,9 @@ public:
     /// Only fixed addresses: a captured forward holds both.
     void commit(const int32_t* pos3_d, int rows, void* stream);
     void join(void* stream);
+    /// commit() of a prompt's rows on `stream` itself, up to the drafter's window of them at once: tap FP16
+    /// [rows][targets][n_embd], work dflash2_context_work(rows) bytes, 16-byte aligned.
+    void commit_prompt(const Dflash2Context& m, const uint16_t* tap, const int32_t* pos3_d, int rows, void* work, void* stream);
     /// The host's record of the same rows (positions pos0 .. pos0 + rows).
     void note(int64_t pos0, int rows);
     /// The record ends at `pos` (a checkpoint restored there): the positions the rows past it overwrote in the rings
@@ -143,24 +170,26 @@ public:
 private:
     void commit_rows(const int32_t* pos3_d, int rows, cudaStream_t s);
     void stage(int k, cudaStream_t s);
-    bool stage_graph(int k, cudaStream_t s);
+    void score(int n0, int width, cudaStream_t s);
+    void part(int p, cudaStream_t s);
+    bool part_graph(int p, cudaStream_t s);
     uint16_t* ring(int l, int kv) const;
     const Dflash2Weights* w_ = nullptr;
-    void* arena_ = nullptr;
+    void *arena_ = nullptr, *peer_arena_ = nullptr;
     Dflash2Bufs b_;
+    Dflash2PeerBufs p_;
     granite::kernels::wgemm::Workspace ws_;
-    int32_t *meta_h_ = nullptr, *ids_h_ = nullptr;   ///< pinned: meta's words, the drafts
-    float* conf_h_ = nullptr;
-    int64_t cap_ = 0;
-    cudaStream_t side_ = nullptr;
-    cudaEvent_t fork_ev_ = nullptr, join_ev_ = nullptr;
-    std::vector<cudaGraphExec_t> graph_;
+    kernels::DraftChoice* choice_h_ = nullptr;       ///< pinned: the drafts' choices, written by the card
+    int32_t *meta_h_ = nullptr, *ids_h_ = nullptr;   ///< after them: meta's words, the mask's ids
+    cudaStream_t side_ = nullptr, peer_ = nullptr;     ///< the drafter's own on each card
+    cudaEvent_t fork_ev_ = nullptr, join_ev_ = nullptr, sent_ev_ = nullptr, scored_ev_ = nullptr;
+    cudaGraphExec_t graph_[2] = {};
     bool graphs_ = true, mask_set_ = false;
     int64_t lo_ = 0, hi_ = 0;            ///< positions [lo_, hi_) have their context in the rings
     int pending_ = 0;                    ///< drafts of the block in flight
 };
 
-/// The device bytes a session's drafter takes.
-uint64_t dflash2_session_bytes(const Dflash2Weights& w);
+/// The device bytes a session's drafter takes on card `card`.
+uint64_t dflash2_session_bytes(const Dflash2Weights& w, int card);
 
 }  // namespace granite::models::qwen4exp

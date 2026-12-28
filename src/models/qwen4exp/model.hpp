@@ -181,7 +181,7 @@ private:
     std::vector<LayerWeights> layers_[2];
     HcWeights head_hc_[2];
     HeadDev head_[2];
-    HeadDev draft_head_;                ///< with a drafter on two cards: the second card's head rows, on the first
+    HeadDev draft_head_;                ///< with a drafter on two cards: the head's first kDraftLowRows rows, on the second
     std::unique_ptr<Dflash2Weights> drafter_;
     PleWeights ple_[2];
     std::unique_ptr<PromptPath> prompt_;

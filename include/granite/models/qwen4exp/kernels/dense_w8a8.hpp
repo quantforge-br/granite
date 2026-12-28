@@ -30,7 +30,7 @@ void w8a8_head_rows(const void* plane, int n_in, int n_out, const int32_t* ids, 
                     float* y, int64_t ld, void* stream);
 
 /// A draft's frequent prefix, reserved suffix and the strongest recent prediction per remaining group. Row ids
-/// refer to the local vocabulary shard until draft_map_tokens maps the selector's list to vocabulary ids.
+/// refer to the local vocabulary shard until draft_pick maps the candidates to vocabulary ids.
 struct DraftRange {
     int first, rows, prefix, suffix;
     static constexpr int group = 32;
@@ -38,9 +38,6 @@ struct DraftRange {
 };
 /// With no preceding scores (nt == 0), take the first id of each group. All maps are in vocabulary order.
 void draft_row_map(const float* logits, int vocab, int nt, DraftRange range, int32_t* ids, void* stream);
-/// Map the top ids in the row_logprobs output through the two concatenated row maps. The second begins at
-/// boundary and its local row zero is vocabulary id offset. With a single part boundary is the whole map's length.
-void draft_map_tokens(float* lp, int n, int top, const int32_t* ids, int boundary, int offset, void* stream);
 
 /// The bytes of an int4 plane of n_out rows of n_in (both multiples of 32): the codes with the rows in blocks of 32,
 /// [n_out / 32][n_in / 32][32 rows][16 bytes] (byte k of a row's group holds value k in its low nibble and value k + 16

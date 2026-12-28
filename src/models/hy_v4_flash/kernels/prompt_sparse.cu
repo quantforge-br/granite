@@ -1,6 +1,6 @@
 // src/models/hy_v4_flash/kernels/prompt_sparse.cu - what a sparse layer's heads read for a prompt's rows (granite/models/hy_v4_flash/kernels.hpp).
 //
-// A block has kTogether rows side by side for eight heads, a warp a row, and goes over the pools that one of the rows chose. The cells come
+// A block has kTogether rows side by side for eight heads and goes over the pools that one of the rows chose. The cells come
 // from memory once for the eight rows; a row's product with sixteen that it did not choose is left out.
 #include "prompt_heads.cuh"
 
@@ -8,7 +8,7 @@ namespace granite::models::hy_v4_flash {
 namespace {
 
 constexpr int kBlockHeads = kQueries / kTogether;
-static_assert(kTogether == kPromptWarps && kBlockHeads == 8);
+static_assert(kTogether == kQueries / 8 && kBlockHeads == 8);   // a group of queries is a row
 
 struct ReadCells {
     const uint32_t* read;                                      // 256 times a pool plus a bit a row
@@ -22,6 +22,7 @@ struct ReadCells {
     __device__ __forceinline__ void bring(int chunk, uint32_t* note) const {
         if (threadIdx.x < kCells / kPool) note[threadIdx.x] = entry(chunk * (kCells / kPool) + threadIdx.x);
     }
+    static constexpr bool kSkips = true;
     __device__ __forceinline__ bool any(const uint32_t* note, int, int tile, int group) const {
         static_assert(kPool == 4);
         const uint4 v = *reinterpret_cast<const uint4*>(note + 4 * tile);
@@ -34,7 +35,7 @@ struct ReadCells {
     }
 };
 
-__global__ void __launch_bounds__(kPromptThreads) sparse_kernel(const float* __restrict__ sinks, int heads, const HeadQueries q, const LatentRows rows, const Place* at, int T,
+__global__ void __launch_bounds__(kHeadThreads) sparse_kernel(const float* __restrict__ sinks, int heads, const HeadQueries q, const LatentRows rows, const Place* at, int T,
                                                                 const PromptSparse k) {
     extern __shared__ __align__(16) char shared[];
     HeadsMemory& S = *reinterpret_cast<HeadsMemory*>(shared);
@@ -48,7 +49,7 @@ __global__ void __launch_bounds__(kPromptThreads) sparse_kernel(const float* __r
     const ReadCells cells{k.read + (size_t) blockIdx.y * kMostTogether, first, pos + T, many, (many * kPool + kCells - 1) / kCells};
     latent_means(S, rows, cells, [&](int e) { return __ldg(sinks + from + e % kBlockHeads); });
 #pragma unroll 1
-    for (int i = threadIdx.x; i < kQueries * kLatent / 8; i += kPromptThreads) {
+    for (int i = threadIdx.x; i < kQueries * kLatent / 8; i += kHeadThreads) {
         const int e = i / (kLatent / 8), piece = i % (kLatent / 8);
         if (const long to = place(e); to >= 0) reinterpret_cast<uint4*>(k.means + to * kLatent)[piece] = reinterpret_cast<const uint4*>(S.means[e])[piece];
     }
@@ -87,7 +88,7 @@ bool prompt_rows(int T) { return T >= 1 && T <= kChunk; }
 void prompt_sparse(const HeadWeights& w, int heads, const HeadQueries& q, const SparseCache& c, const Place* at, int T, const PromptSparse& k, void* stream) {
     require(prompt_rows(T) && heads % kBlockHeads == 0, "prompt_sparse: rows");
     allow_shared(sparse_kernel, sizeof(HeadsMemory), "prompt_sparse");
-    sparse_kernel<<<dim3(heads / kBlockHeads, prompt_eights(T)), kPromptThreads, sizeof(HeadsMemory), (cudaStream_t) stream>>>(w.sinks, heads, q, {c.latent, c.scale, c.rope}, at, T, k);
+    sparse_kernel<<<dim3(heads / kBlockHeads, prompt_eights(T)), kHeadThreads, sizeof(HeadsMemory), (cudaStream_t) stream>>>(w.sinks, heads, q, {c.latent, c.scale, c.rope}, at, T, k);
     check_launch("prompt_sparse");
 }
 void prompt_values(const HeadWeights& w, int heads, const uint16_t* sigmoids, int T, const PromptSparse& k, const Act8& out, void* stream) {

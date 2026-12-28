@@ -10,7 +10,7 @@
 // as two slices in row order, so one slice's copies cross while the other slice is read or computed.
 // The routed experts run as int8 tensor-core products over the chunk's (row, expert) pairs sorted by expert
 // (kernels/gsq_prompt.hpp); the dense matrices on
-// the int8 tensor cores (i8_gemm.hpp), the BF16 ones on the BF16 tensor cores (bf16_gemm.hpp). The drafter takes the
+// the int8 tensor cores (i8_gemm.hpp), the BF16 ones on the FP16 tensor cores (f16_gemm.hpp). The drafter takes the
 // chunk's last rows (as many as its window reads), committed a window's rows at a time.
 #pragma once
 
@@ -55,6 +55,9 @@ struct PromptTarget {
 class PromptPath {
 public:
     virtual ~PromptPath() = default;
+    /// Takes the BF16 matrices into the form its products read, once the pack's weights are on the cards. False with `err`
+    /// set when a card failed.
+    virtual bool weights(std::string& err) = 0;
     /// Reads 1 .. kPromptChunk tokens or a complete TP2 group at pos into t's state on its streams. prev: the two tokens
     /// before pos, oldest first. One read at a time; it has synced when it returns. Throws std::runtime_error.
     virtual void read(const PromptTarget& t, const int32_t* tokens, int rows, int64_t pos, const int32_t prev[2]) = 0;

@@ -30,10 +30,10 @@ void shared_expert_multi(int n_tok, const float* x, const NativeSharedWeights& n
                          float* gate, float* up, float* g, float* out, int64_t n_embd, int64_t n_ff, void* stream,
                          void* g_ready = nullptr);
 
-/// shared_expert_multi's projections alone, for a caller that has x's q8_1 rows (native_quantize_q8_1's) in `nw.q8_1`
-/// and applies the per-token gate itself: `out` = down(swiglu(gate, up)), bitwise shared_expert_multi's before its
-/// gate.
-void shared_expert_multi_rows(int n_tok, const NativeSharedWeights& nw, float* gate, float* up, float* out,
+/// shared_expert_multi's projections alone, for a caller that has x's q8_1 rows `xq` (native_quantize_q8_1's, only
+/// read) and applies the per-token gate itself: `out` = down(swiglu(gate, up)), bitwise shared_expert_multi's before
+/// its gate. `nw.q8_1` is scratch for the SwiGLU's rows.
+void shared_expert_multi_rows(int n_tok, const void* xq, const NativeSharedWeights& nw, float* gate, float* up, float* out,
                               int64_t n_embd, int64_t n_ff, void* stream);
 
 }  // namespace granite::models::qwen4exp::kernels

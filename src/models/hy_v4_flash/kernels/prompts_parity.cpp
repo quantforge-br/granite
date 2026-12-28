@@ -642,8 +642,8 @@ std::vector<uint32_t> words_of(const uint16_t* v, size_t n) {
     return w;
 }
 struct Launch {   // what the stream kernels need of their own
-    float* sums = alloc<float>((size_t) 2 * kRows * kStreamSums);
-    uint32_t* arrived = alloc<uint32_t>(2 * kRows);
+    float* sums = alloc<float>((size_t) kStreamPlaces * kStreamSums);
+    uint32_t* arrived = alloc<uint32_t>(kStreamCounts);
 };
 
 /// The rows of a prompt have the bits that a window gives them.
@@ -684,7 +684,7 @@ void streams_section() {
                  same(b, (size_t) t * kEmbd, host(one.b, kEmbd), 0, kEmbd) && q.same_row(t, Fetched(one.q, 1, kEmbd), 0);
         }
         expect(ok, name + ": a window's bits");
-        expect(all_zero(host(own.arrived, 2 * kRows)) && *g_abort == 0, name + ": the counts are empty again");
+        expect(all_zero(host(own.arrived, kStreamCounts)) && *g_abort == 0, name + ": the counts are empty again");
         double size = 0;
         for (float v : y) size += std::fabs(v);
         expect(size > 0, name + ": there is something to compare");
@@ -802,7 +802,7 @@ void engram_section() {
         ok = ok && same(y, t * kRow, host(h1, kRow), 0, kRow);
     }
     expect(ok, "engram add: a window's bits");
-    expect(all_zero(host(own.arrived, 2 * kRows)) && *g_abort == 0, "engram add: the counts are empty again");
+    expect(all_zero(host(own.arrived, kStreamCounts)) && *g_abort == 0, "engram add: the counts are empty again");
     if (g_bench) {
         const size_t n = kChunk;
         EngramKeys k;

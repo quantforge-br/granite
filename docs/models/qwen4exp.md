@@ -80,8 +80,9 @@ GPTQ's own packing and AutoRound's `auto_round:auto_gptq`, without act-order. A 
 At load each card arranges its rows in place in tiles of 16 rows by 64 inputs, 576 bytes, scales beside codes. The
 kernels (`src/models/qwen4exp/kernels/w4_experts*.cu`) take int8 products of those tiles on the tensor cores. A decode
 window makes two launches: gate and up with the activation between them, then down. A prompt chunk sorts its (row,
-expert) pairs by expert, runs the same two products over blocks of them and adds each row's parts in one order, so a
-row's bits do not depend on its neighbours. Quality and speed against the GSQ-RCO pack:
+expert) pairs by expert and runs the two products over blocks of them, the weights' group scales folded into int8 codes
+under one scale a row, leaves each pair's output as int8 codes with an fp16 scale every 16 columns, then adds each row's
+parts in one order, so a row's bits do not depend on its neighbours. Quality and speed against the GSQ-RCO pack:
 [precision](../precision/qwen4exp.md#int4-experts-in-groups-of-32) and [speed](#speed).
 
 ### Residual edits
@@ -109,7 +110,7 @@ shared expert; vocabulary 248,320.
 ## Memory
 
 With AutoRound W4G32 the weights take 20.1 GiB of a single card, drafter included, and the whole n-gram table stays in
-RAM (20.3 GiB, page-locked), read by the card through its mapping, 16 rows a token. On two cards they take 11.0 and
+RAM (20.3 GiB, page-locked), read by the card through its mapping, 16 rows a token. On two cards they take 10.8 and
 10.3 GiB. There a 524,288-token context leaves room for 6.0 GiB of the table on each card and 8.3 GiB stay in RAM; the
 GSQ-RCO pack, 2.3 GiB smaller a card, places 8.5 GiB on each and 3.3 GiB in RAM. `--max-context` defaults to 8,192. The
 drafter takes 0.5 GiB of weights and its session's rings and scratch on the first card. The loader sizes the
@@ -150,9 +151,9 @@ After every layer's mixer and after every FFN each card rounds its part of the b
 the other, and the next hyper-connection read adds the two rounded parts, so both cards hold the same bits of the
 residual streams; one card rounds the whole output the same way. In a decode window that read is also the kernel that
 sends: its first blocks round and store the part, and the experts' sum is formed there too, so nothing else runs between
-a block's last product and the exchange. Each card scores its half of the vocabulary; the second card's logits are
-copied to the first, which draws. The weights take 10.2 GiB of each card and a 262,144-token context fits, drafter
-included (it holds a copy of the second card's head rows). Two named cards without peer access both ways, or with unlike
+a block's last product and the exchange. Each card scores its half of the vocabulary; the second stores its logits
+straight in the memory of the first, which draws. The weights take 10.2 GiB of each card and a 262,144-token context fits, drafter
+included. Two named cards without peer access both ways, or with unlike
 SM counts or shared memory, stop the start with the reason: the model never runs on one of them alone. At the start each
 direction of the link is timed with copies (64 MiB for its speed, 8 KiB for its latency): the log's `link` line and the
 engine's `p2p_gbps` and `p2p_us` facts in `/metrics`, first card to second, then back. `--diag-tp-check` compares after
@@ -176,16 +177,17 @@ stream order. Each keeps the original eight-query tiles and the reduction split 
 slice. Both devices finish reading the inputs before the exchange reuses that space. The
 hyper-connection reads keep the decode arithmetic (the encode bit for bit, the low-rank products on the f16 tensor cores
 from the exact E4M3 values); the dense int8-row matrices run on the int8 tensor cores against int8 activations a row,
-the BF16 matrices (router, indexer, n-gram value and key) as two BF16 terms of each FP32 activation; the Gated DeltaNet
+the BF16 matrices (router, indexer, the Gated DeltaNet's gates, n-gram value and key) as FP16 rows made at load; the Gated DeltaNet
 takes its 16-row chunks on the tensor cores; the routed experts run on the model's int8 tensor-core products
-(`gsq_prompt`, `w4_experts_prompt`) over the chunk's (row, expert) pairs sorted by expert, each row rounded once to q8_1 blocks that its
-pairs copy, on a grid of only the tiles that hold pairs; the indexer's block scores run on the BF16 tensor cores
+(`gsq_prompt`, `w4_experts_prompt`) over the chunk's (row, expert) pairs sorted by expert, each row rounded once (to q8_1
+blocks for the IQ experts, to int8 under one scale for the int4 ones) and copied by its pairs, on a grid of only the tiles that hold pairs; the indexer's block scores run on the BF16 tensor cores
 (queries and keys rounded to BF16, so a near-tie can select differently); the top-k and the indexer append are the
 decode kernels over the chunk's queries; the attention takes eight adjacent rows a block over the union of their
-selected 4-cell blocks, each block's keys and values expanded once for the eight and a cell masked for the rows that did
-not select it, so a row's softmax runs over its neighbours' stages and its bits depend on their selections. With two
-cards each card reads the hyper-connections of half the rows, from the n-gram embedding's layer on (the reads before it
-and the embedding take every row on both): a half's inputs cross to the other card before its mixer or FFN, and each
+selected 4-cell blocks, each block's keys and values staged once for the eight and each row multiplying its own cells, its
+scores int8 products of the cache's codes, so a row's softmax runs over its neighbours' stages and its bits depend on
+their selections. What each rounding costs is [measured](../precision/qwen4exp.md#the-engines-own-roundings). With two
+cards each card embeds the n-grams and reads the hyper-connections of half the rows, from the embedding's layer on (the
+reads before it take every row on both): a half's inputs cross to the other card before its mixer or FFN, and each
 card sends the other the parts of the other's rows and adds the other's parts of its own. Inputs and parts are FP16, as
 in a decode window: a read's output is rounded to FP16 before the block takes it. With two cards, chunks of 1,024 rows
 or more run each half as two slices in row order, every slice read before any is mixed, so the copies run on a copy
@@ -205,23 +207,25 @@ read that stops at the same turn, on one card and on two, whatever the session d
 ## Drafting
 
 On when the pack has its `dflash2` section; `--spec 0` turns it off and `--spec N` caps the window (default 8: the last
-accepted token and seven drafts). The drafter runs on the first card, beside the target, whatever the cards:
+accepted token and seven drafts). The drafter runs on the first card, beside the target, whatever the cards; a second card
+only scores its part of the head. While a block runs, the rows that the last window keeps become the state:
 
 - **Context.** Every forward row leaves the first hyper-connection read of layers 20, 24, 28, 32 and 36 (the five layers
   after the drafter's targets) in a tap; after the last one, on a stream of its own, `fc` over the five, a norm, and
   each draft layer's keys (normed per head, rotated) and values go to its ring of 2,112 cells. Rejected rows are written
-  too: the next block or window at those positions overwrites them.
+  too: the next block or window at those positions overwrites them. A prompt's rows go in one batch a chunk.
 - **Block.** The anchor's embedding and seven mask rows through five dense layers, each half (attention, MLP) between
   two dynamic two-tap convolutions; causal attention over the ring's last 2,048 positions and the block's own rows.
-- **Drafts.** The first card holds both parts of the head. For proposals the int8 head scores the first 32,768
-  and last 512 tokens plus one per group of 32 elsewhere, chosen by the largest target logit in the preceding
-  window. With no preceding logits the first id wins each group. The int4 head scores every id. The selector
-  takes each row's 16 likeliest candidates and walks one path from the anchor by log probability plus a
-  low-rank pair score. Each draft carries its chance, which the draft policy reads to pick the window
+- **Drafts.** Each card scores the tokens of its half of the head; the second also holds the int8 head's first 14,336
+  rows, so that both end together. For proposals the int8 head scores the first 32,768 and last 512 tokens plus one per
+  group of 32 elsewhere, chosen by the largest target logit in the preceding window. With no preceding logits the first
+  id wins each group. The int4 head scores every id. The card picks each row's 16 likeliest candidates and scores every
+  pair of neighbouring rows' candidates, and the host walks one path from the anchor by logit plus that low-rank pair
+  score. Each draft carries its chance, which the draft policy reads to pick the window
   (`include/granite/spec/draft_policy.hpp`).
 
 The block's products are the pack's Q8_0 (or BF16 rounded to Q8_0) rounded once more to NVFP4 planes at load, the
-context's projections stay Q8_0, and the convolutions, norms, attention and selector run in fp32. The target checks
+context's projections stay Q8_0 (a prompt's rows read them as FP16), and the convolutions, norms, attention and selector run in fp32. The target checks
 every draft with the full vocabulary. Greedy output matches plain decoding bit for bit. `--draft-log FILE` writes one line
 a window.
 
@@ -287,5 +291,9 @@ and FP16 shares and the window's plan became records:
 | Prompt (tok/s) | 10,720 → 11,978 | 12,260 → 13,905 |
 | Tokens a window, mean paired change (95% interval) | +0.0% (−1.4% to +1.4%) | +1.6% (−0.04% to +3.3%) |
 
-A cold prompt of 500,000 tokens reads at 12,000 tok/s with W4G32 and 10,700 tok/s with IQ3_S, with
+W4G32 before and after the prompt's FP16 and int8 products, the drafter's own block kernels and the launches beside a
+window's: a window at `--spec 8` takes 5.73 → 5.47 ms in conversation and 7.28 → 6.88 ms in structured text, and a prompt
+of 33,323 tokens reads at 15,270 → 18,826 tok/s at `--spec 0`. The tables above are older than these changes.
+
+A cold prompt of 500,000 tokens read at 12,000 tok/s with W4G32 and 10,700 tok/s with IQ3_S before them, with
 `--max-context 524288`.
