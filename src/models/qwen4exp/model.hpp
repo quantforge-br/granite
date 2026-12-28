@@ -16,6 +16,7 @@
 #include "granite/models/qwen4exp/kernels/expert_blob.hpp"
 #include "granite/models/qwen4exp/kernels/ple_dev.hpp"
 #include "models/qwen4exp/dflash2.hpp"
+#include "models/qwen4exp/edit.hpp"
 #include "models/qwen4exp/ngram.hpp"
 #include "models/qwen4exp/pack.hpp"
 #include "models/qwen4exp/vision_encoder.hpp"
@@ -24,6 +25,7 @@
 #include <memory>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace granite::models::qwen4exp {
@@ -91,7 +93,7 @@ class PromptPath;
 
 class QwenModel final : public model::LoadedModel {
 public:
-    QwenModel();
+    explicit QwenModel(EditOptions edit = {});
     ~QwenModel() override;
     model::Result plan(const model::LoadRequest& req, core::LoadPlan& reads,
                        std::vector<std::unique_ptr<model::ModelSession>>& sessions) override;
@@ -157,6 +159,8 @@ private:
     bool run_gathers(std::string& err);
 
     Pack pack_;
+    EditOptions edit_options_;
+    Edit edit_;                         ///< the runtime residual edit (--edit), placed on each card like a section
     Geometry card_geo_;
     model::ModelDesc desc_;
     model::LoadRequest flags_;
@@ -169,6 +173,8 @@ private:
     core::WeightTable pool_[2];         ///< the dense pool's rows, on each card
     uint8_t* fp8_base_[2] = {};         ///< the hc_fp8 section, on each card
     uint8_t* edit_base_[2] = {};        ///< the residual_edit section (when the pack has one), on each card
+    /// The active residual edits: the runtime file's, else the pack's section, each by layer ascending.
+    const std::vector<ResidualEdit>& edits() const { return edit_.layers.empty() ? pack_.edits : edit_.layers; }
     uint8_t* embd_[2] = {};
     std::vector<std::unique_ptr<uint8_t[]>> stage_;   ///< matrices whose card rows are cut from RAM (gathers_)
     std::vector<Gather> gathers_;

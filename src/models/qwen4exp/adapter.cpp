@@ -18,7 +18,7 @@ public:
     const char* arch() const override { return kArch; }
     std::string validate(const GgufFile& g) const override { return validate_meta(g); }
     model::ModelDesc describe(const GgufFile& g) const override { return describe_meta(g); }
-    std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<QwenModel>(); }
+    std::unique_ptr<model::LoadedModel> make_model() const override { return std::make_unique<QwenModel>(edit_); }
     program::grammar::ToolForm tool_form() const override { return program::qwen_tool_form(); }
     // the pack's tokenizer is tiktoken-encoded: Qwen3.5's split, and a piece that is a vocabulary entry is that token
     PreTokenizer pretokenizer() const override { return {"qwen4", program::tokenizer::pretok_qwen35, true}; }
@@ -29,8 +29,17 @@ public:
     const char* community_kv() const override { return "int8"; }
     model::TokenNames token_names() const override { return program::qwen_token_names(); }
 
-    // --kv: INT8 on device or backed by pinned RAM; --spec, --draft-log: the drafter's
+    // --kv: INT8 on device or backed by pinned RAM; --spec, --draft-log: the drafter's; --edit, --edit-strength: the
+    // runtime residual edit of an OpenUncensored safetensors file
     bool parse_flag(const std::string& a, model::FlagArgs& args, program::CommonOptions& o, int&) const override {
+        if (a == "--edit") {
+            edit_.path = args.next("--edit");
+            return true;
+        }
+        if (a == "--edit-strength") {
+            edit_.strength = args.next("--edit-strength");
+            return true;
+        }
         if (a == "--kv") {
             o.kv = args.next("--kv");
             return true;
@@ -55,6 +64,7 @@ public:
         }
         return std::nullopt;
     }
+    mutable EditOptions edit_;
 };
 
 }  // namespace

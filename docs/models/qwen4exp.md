@@ -87,14 +87,36 @@ parts in one order, so a row's bits do not depend on its neighbours. Quality and
 
 ### Residual edits
 
-`tools/convert/residual_edit.py --pack IN.granite --edit EDIT.safetensors --out OUT.granite` adds a residual edit: a
-weight edit `W' = W - s B B^T W` on the output side of a layer's writers (OpenUncensored's `edit.safetensors`), its
-mixer's output projection and both down projections sharing one basis B (2048 x 2) and one scale s. Section
-`residual_edit` holds each listed layer's B and `meta.residual_edit` its scale. The engine applies the edit where the
-write enters the streams: the hyper-connection read that folds a listed layer's mixer or FFN output first maps it to
-`y - s (y B) B^T`, after both cards' parts are added, in FP32, on the decode and the prompt paths alike. That is the
-edited weights' output without rounding them again, the same bits on every card. The converter refuses writers of one
-layer with different edits; the loader refuses an edit of layer 0, whose FFN output the n-gram embedding's step folds.
+A residual edit is a weight edit `W' = W - s B B^T W` on the output side of a layer's writers (OpenUncensored's
+`edit.safetensors`), its mixer's output projection and both down projections sharing one basis B (2048 x 2) and one
+scale s. The engine applies the edit where the write enters the streams: the hyper-connection read that folds a listed
+layer's mixer or FFN output first maps it to `y - s (y B) B^T`, after both cards' parts are added, in FP32, on the decode
+and the prompt paths alike. That is the edited weights' output without rounding them again, the same bits on every
+card.
+
+The optional `--edit FILE` flag loads that safetensors file at start, over either pack (the GSQ-RCO IQ3_S pack carries no
+residual edit; the AutoRound W4G32 pack carries none either), without rewriting the `.granite` file or its weights. The
+file is the OpenUncensored one: F32 `<weight>.B` of shape [2048, 2] and `<weight>.s` of shape [1] for each writer of a
+layer, the basis row-interleaved by feature and the mixer named for the layer's kind (`linear_attn.out_proj.weight` on
+a Gated DeltaNet layer, `self_attn.o_proj.weight` on a QSA layer). The bases are copied to both cards into the same
+16-byte aligned layout as a section. `--edit-strength S` replaces every layer's scale with S, a number in `[0, 2]`; S = 0
+disables the edit (no edit pointers, the unedited baseline); without the flag the file's own scale applies. A file whose
+writers disagree, whose basis is not orthonormal or not finite, or that edits another weight or an out-of-range layer
+stops the start with a message. A pack that carries its own `residual_edit` section applies it, and `--edit` or
+`--edit-strength` beside it is refused: the two entries never combine.
+
+```sh
+bin/granite --serve \
+  --model /models/Qwen4-35B-A3B-AutoRound-W4G32-Q8PLE.granite \
+  --edit /models/OpenUncensored/Qwen4-35B-A3B-Uncensored/edit.safetensors \
+  --edit-strength 1.0 --gpu 1,0 --kv int8 --spec 8 --max-context 524288
+```
+
+Alternatively, `tools/convert/residual_edit.py --pack IN.granite --edit EDIT.safetensors --out OUT.granite` writes a pack
+that carries the edit as section `residual_edit` (each listed layer's B) and `meta.residual_edit` (its scale), with the
+same bytes and the same validation, so both entries give the same output. The converter and the runtime loader refuse
+writers of one layer with different edits; both refuse an edit of layer 0, whose FFN output the n-gram embedding's step
+folds.
 
 The engine does not hash a pack when it loads it. `python3 tools/model_file.py verify FILE.granite` reads every section
 and checks it against the SHA-256 in the file's table.

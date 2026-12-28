@@ -130,30 +130,25 @@ bool read_residual_edit(const core::ModelFile& f, const Geometry& g, std::vector
     const core::ModelFile::Section* sec = f.find("residual_edit");
     const Json* layers = m->is_object() ? m->get("layers") : nullptr;
     int rank = 0;
-    if (sec == nullptr || !int_of(*m, "rank", rank) || rank != kEditRank || layers == nullptr || !layers->is_array() ||
+    if (sec == nullptr || !int_of(*m, "rank", rank) || layers == nullptr || !layers->is_array() ||
         layers->count != layers->items.size()) {
         err = "meta.residual_edit is not a rank " + std::to_string(kEditRank) + " edit with its layers and its section";
         return false;
     }
-    const uint64_t bytes = (uint64_t) g.n_embd * kEditRank * 4;
+    std::vector<EditEntry> entries;
     for (const Json& x : layers->items) {
-        ResidualEdit e;
+        EditEntry e;
         const Json *scale = x.get("scale"), *off = x.get("offset");
-        if (!int_of(x, "layer", e.layer) || e.layer >= g.n_layers || (!out.empty() && e.layer <= out.back().layer) ||
-            scale == nullptr || !scale->is_number() || !std::isfinite(scale->num()) || off == nullptr ||
-            off->type != Json::Type::Int || off->u64() % 16 != 0 || !within(off->u64(), bytes, sec->bytes)) {
+        if (!int_of(x, "layer", e.layer) || scale == nullptr || !scale->is_number() || !std::isfinite(scale->num()) ||
+            off == nullptr || off->type != Json::Type::Int) {
             err = "meta.residual_edit has an entry that is not a layer in order, a scale and a basis in its section";
             return false;
         }
-        if (e.layer + 1 == g.ple_layer) {
-            err = "meta.residual_edit edits layer " + std::to_string(e.layer) + ", whose feed-forward write the n-gram embedding folds";
-            return false;
-        }
         e.scale = (float) scale->num();
-        e.basis = sec->offset + off->u64();
-        out.push_back(e);
+        e.offset = off->u64();
+        entries.push_back(e);
     }
-    return true;
+    return check_edit_entries(entries, rank, g, sec->offset, sec->bytes, out, err, "meta.residual_edit");
 }
 
 // The experts are the GSQ allocation's, a pair of formats a layer, or int4 in every layer: `int4`.
@@ -213,6 +208,28 @@ bool read_experts(const core::ModelFile& f, const Geometry& g, std::vector<Exper
 }
 
 }  // namespace
+
+bool check_edit_entries(const std::vector<EditEntry>& entries, int rank, const Geometry& g, uint64_t base, uint64_t size,
+                        std::vector<ResidualEdit>& out, std::string& err, const std::string& what) {
+    if (rank != kEditRank) {
+        err = what + " is not a rank " + std::to_string(kEditRank) + " edit";
+        return false;
+    }
+    const uint64_t bytes = (uint64_t) g.n_embd * kEditRank * 4;
+    for (const EditEntry& x : entries) {
+        if (x.layer < 0 || x.layer >= g.n_layers || (!out.empty() && x.layer <= out.back().layer) || !std::isfinite(x.scale) ||
+            x.offset % 16 != 0 || !within(x.offset, bytes, size)) {
+            err = what + " has an entry that is not a layer in order, a scale and a basis inside its bytes";
+            return false;
+        }
+        if (x.layer + 1 == g.ple_layer) {
+            err = what + " edits layer " + std::to_string(x.layer) + ", whose feed-forward write the n-gram embedding folds";
+            return false;
+        }
+        out.push_back({x.layer, x.scale, base + x.offset});
+    }
+    return true;
+}
 
 std::string read_geometry(const Json& kv, Geometry& g) {
     std::string bad;

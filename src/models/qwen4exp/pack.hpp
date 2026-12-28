@@ -103,6 +103,20 @@ struct ResidualEdit {
     uint64_t basis = 0;
 };
 
+/// One layer of a residual edit before it is placed: the layer, its scale and the offset of its F32 [n_embd][kEditRank]
+/// basis inside the edit's bytes (a pack section or a runtime file).
+struct EditEntry {
+    int layer = 0;
+    float scale = 0.f;
+    uint64_t offset = 0;
+};
+
+/// Validates an edit's entries against the geometry and its `size` bytes starting at `base`: rank kEditRank, layers
+/// ascending inside the model, none whose feed-forward write the n-gram embedding folds, finite scales, 16-byte aligned
+/// bases; fills `out` with basis = base + offset. `what` names the source in errors.
+bool check_edit_entries(const std::vector<EditEntry>& entries, int rank, const Geometry& g, uint64_t base, uint64_t size,
+                        std::vector<ResidualEdit>& out, std::string& err, const std::string& what);
+
 struct Pack {
     core::ModelFile file;
     core::ModelSources src;

@@ -208,8 +208,8 @@ set_source_files_properties(${_q4k}/native_qsa.cu ${_q4k}/native_rope.cu ${_q4k}
   ${_q4k}/native_router.cu ${_q4k}/native_moe.cu ${_q4k}/native_ple_postops.cu ${_q4k}/dense_i8row.cu
   ${_q4k}/gsq_prompt.cu ${_q4k}/gsq_prompt_tiles.cu ${_q4k}/w4_experts.cu ${_q4k}/w4_experts_prompt.cu
   PROPERTIES COMPILE_OPTIONS "--use_fast_math")
-add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwen4exp/pack.cpp src/models/qwen4exp/model.cpp
-  src/models/qwen4exp/session.cpp src/models/qwen4exp/ngram.cpp src/models/qwen4exp/dflash2.cpp
+add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwen4exp/pack.cpp src/models/qwen4exp/edit.cpp
+  src/models/qwen4exp/model.cpp src/models/qwen4exp/session.cpp src/models/qwen4exp/ngram.cpp src/models/qwen4exp/dflash2.cpp
   src/models/qwen4exp/prompt.cpp src/models/qwen4exp/vision_encoder.cpp)
 target_include_directories(model_qwen4exp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
 target_link_libraries(model_qwen4exp PUBLIC model tokenizer engine_session qwen4exp_kernels window_gemm core vision_cuda ${_gpu_runtime_target})
@@ -264,6 +264,11 @@ if(BUILD_TESTING)
   target_link_libraries(qwen4exp_pack_test PRIVATE core ${_gpu_runtime_target})
   granite_cpu_test(NAME qwen4exp_pack_test COMMAND qwen4exp_pack_test ${CMAKE_CURRENT_SOURCE_DIR}/models/Qwen4-35B-A3B-GSQ-RCO-IQ3_S.granite)
   set_tests_properties(qwen4exp_pack_test PROPERTIES SKIP_RETURN_CODE 77)
+  # the runtime residual edit's reader: the safetensors file against the geometry, and its refusals
+  add_executable(qwen4exp_edit_test src/models/qwen4exp/edit_test.cpp src/models/qwen4exp/edit.cpp src/models/qwen4exp/pack.cpp)
+  target_include_directories(qwen4exp_edit_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+  target_link_libraries(qwen4exp_edit_test PRIVATE core ${_gpu_runtime_target})
+  granite_cpu_test(NAME qwen4exp_edit_test COMMAND qwen4exp_edit_test)
 endif()
 endif()
 

@@ -114,8 +114,8 @@ Output is exactly plain decoding's (greedy) or matches the target distribution (
 
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
-| `edit` | engine (`mistral5`, `muse_glimmer`) | path | none | An OpenUncensored safetensors residual refusal edit, loaded at start without rewriting the `.granite` pack ([`mistral5`](../models/mistral5.md#residual-refusal-edit), [`muse_glimmer`](../models/muse_glimmer.md#residual-refusal-edit)). A `mistral5` pack may carry its own `residual_edit` section, read without the flag; `--edit` beside it stops the start. `qwen4exp` has no flag and applies the edits packed in its `residual_edit` section. |
-| `edit-strength` | engine (`mistral5`, `muse_glimmer`) | number in `[0, 2]`; for `mistral5` also three comma-separated values, one per basis vector | the edit's own gains | Replaces the edit's gains. `0` applies no edit: the unedited baseline. `mistral5` refuses it without an edit. |
+| `edit` | engine (`mistral5`, `muse_glimmer`, `qwen4exp`) | path | none | An OpenUncensored safetensors residual refusal edit, loaded at start without rewriting the `.granite` pack ([`mistral5`](../models/mistral5.md#residual-refusal-edit), [`muse_glimmer`](../models/muse_glimmer.md#residual-refusal-edit), [`qwen4exp`](../models/qwen4exp.md#residual-edits)). A `mistral5` or `qwen4exp` pack may carry its own `residual_edit` section, read without the flag; `--edit` beside it stops the start. |
+| `edit-strength` | engine (`mistral5`, `muse_glimmer`, `qwen4exp`) | number in `[0, 2]`; for `mistral5` also three comma-separated values, one per basis vector | the edit's own gains | Replaces the edit's gains. `0` applies no edit: the unedited baseline. Refused without an edit. |
 
 ## Parallel slots
 

@@ -106,7 +106,7 @@ Ranges share(int64_t count, int card, int n) {
 
 }  // namespace
 
-QwenModel::QwenModel() = default;
+QwenModel::QwenModel(EditOptions edit) : edit_options_(std::move(edit)) {}
 
 QwenModel::~QwenModel() {
     prompt_.reset();
@@ -156,6 +156,7 @@ model::Result QwenModel::plan(const model::LoadRequest& req, core::LoadPlan& rea
     std::string err;
     const std::string& path = req.paths.front();
     if (!open_pack(path, pack_, err)) return fail(err);
+    if (!read_edit(pack_, edit_options_, edit_, err)) return fail(err);
     if (!req.kv.empty() && req.kv != "int8" && req.kv != "basinkv")
         return fail("--kv " + req.kv + ": expected int8 or basinkv");
     flags_ = req;
@@ -259,9 +260,9 @@ model::Result QwenModel::plan(const model::LoadRequest& req, core::LoadPlan& rea
     ctx_ = want;
     for (int c = 0; c < cards_; ++c)
         granite::log::info("granite qwen4exp", "weights on CUDA%d: %.2f GiB", card_dev_[c], (double) on_card[c] / (double) kGiB);
-    if (!pack_.edits.empty())
-        granite::log::info("granite qwen4exp", "the residual edit of layers %d .. %d (%zu layers)", pack_.edits.front().layer,
-                           pack_.edits.back().layer, pack_.edits.size());
+    if (!edits().empty())
+        granite::log::info("granite qwen4exp", "the residual edit of layers %d .. %d (%zu layers)", edits().front().layer,
+                           edits().back().layer, edits().size());
     prompt_ = make_prompt(*this, err);
     if (!prompt_) granite::log::warn("granite qwen4exp", "prompts read a window at a time: %s", err.c_str());
     else
@@ -368,7 +369,17 @@ model::Result QwenModel::place_card(int c, int file, core::LoadPlan& reads, cons
         return {};
     };
     if (model::Result r = section("hc_fp8", fp8_base_[c]); !r.ok()) return r;
-    if (!pack_.edits.empty())
+    if (!edit_.bytes.empty()) {
+        // the runtime edit's bases, copied from host memory: one allocation per card, the same layout as the section
+        if (!(edit_base_[c] = device_buf(edit_.bytes.size()))) return fail("out of device memory for the residual edit" + on);
+        core::LoadItem it;
+        it.from = edit_.bytes.data();
+        it.bytes = edit_.bytes.size();
+        it.dev = edit_base_[c];
+        it.device = dev;
+        reads.add(it);
+        on_card += edit_.bytes.size();
+    } else if (!pack_.edits.empty())
         if (model::Result r = section("residual_edit", edit_base_[c]); !r.ok()) return r;
 
     // the head: each card scores half the vocabulary from a plane of its rows
@@ -741,12 +752,15 @@ bool QwenModel::resolve(int card, std::string& err) {
             at += row * (uint64_t) count;
         }
     }
-    if (const core::ModelFile::Section* es = pack_.file.find("residual_edit"); es && !pack_.edits.empty())
-        for (const ResidualEdit& e : pack_.edits) {
+    if (!edits().empty()) {
+        // a runtime edit's bases are relative to its copied bytes; a section's are absolute in the file
+        const uint64_t base = edit_.bytes.empty() ? pack_.file.find("residual_edit")->offset : 0;
+        for (const ResidualEdit& e : edits()) {
             LayerWeights& w = layers_[card][(size_t) e.layer];
-            w.edit = (const float*) (edit_base_[card] + (e.basis - es->offset));
+            w.edit = (const float*) (edit_base_[card] + (e.basis - base));
             w.edit_scale = e.scale;
         }
+    }
     head_hc_[card].norm = f32("output_hc_norm.weight", (uint64_t) HN);
     head_hc_[card].down = fp8("output_hc_down.weight", LR, HN);
     head_hc_[card].up = fp8("output_hc_up.weight", HN, LR);
