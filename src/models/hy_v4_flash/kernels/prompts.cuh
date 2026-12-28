@@ -94,6 +94,11 @@ struct Copies {
     }
 };
 
+/// `p`, in an address that needs `words`, one of each load before: 0 is added, but the compiler cannot know that a grid has one layer. What
+/// is read there is then asked for once those words are in the lane's registers. Without it the compiler moves the new loads up to them and
+/// may count both under one of the six numbers that instructions wait for: the first use of the old words waits for the new ones too.
+__device__ __forceinline__ const uint8_t* behind(uint32_t words, const uint8_t* p) { return p + (words & (blockDim.z >> 1)); }
+
 // ---- tiles of GGUF's blocks -------------------------------------------------------------------------------------------------
 
 constexpr int kTileUnits = kTileCols / kUnit;
@@ -156,6 +161,16 @@ struct Walk : iq::Iq<TY> {
             if (S % W::kFlush == 0) W::open_part(S / W::kFlush);
     }
     __device__ __forceinline__ void values(const uint32_t* grid, uint32_t (&a)[4]) const { W::template step<0>(grid, a); }
+    /// A word of each of load()'s, for behind().
+    __device__ __forceinline__ uint32_t words() const {
+        if constexpr (TY == iq::Q1_0) return W::q.x | W::dw.x;
+        else if constexpr (TY == iq::IQ4_XS) return W::q0.x | W::q1.x | W::q2.x | W::q3.x | W::sc.x;
+        else if constexpr (TY == iq::Q4_K) return W::q0.x | W::q1.x | W::q2.x | W::q3.x | W::s0.x | W::s1.x;
+        else if constexpr (TY == iq::IQ2_XXS) return W::q0.x | W::q1.x | W::dw;
+        else if constexpr (TY == iq::IQ3_XXS) return W::q0.x | W::q1.x | W::sg.x | W::dw;
+        else if constexpr (TY == iq::IQ2_XS) return W::q0.x | W::q1.x | W::sc.x | W::dw;
+        else if constexpr (TY == iq::IQ2_S) return W::q0.x | W::q1.x | W::hi | W::sc.x | W::dw;
+    }
 };
 /// Its values are the words themselves.
 template <>
@@ -348,10 +363,13 @@ __device__ __forceinline__ void tile_product(float (&f)[M][kEights][4], TileRoom
 #pragma unroll
         for (int m = 0; m < M; ++m) {
             W now;
-            if (kAhead) now = next;
-            else now.load(w + (size_t) (m * tiles + k) * kBytes, lane);
             const bool wraps = m + 1 == M;
-            if (kAhead && (!wraps || k + 1 < tiles)) next.load(w + (size_t) (wraps ? k + 1 : (m + 1) * tiles + k) * kBytes, lane);
+            if constexpr (kAhead) {
+                now = next;
+                if (!wraps || k + 1 < tiles) next.load(behind(now.words(), w) + (size_t) (wraps ? k + 1 : (m + 1) * tiles + k) * kBytes, lane);
+            } else {
+                now.load(w + (size_t) (m * tiles + k) * kBytes, lane);
+            }
             now.begin(lane);
             const uint32_t* b = reinterpret_cast<const uint32_t*>(&at.x[g][0]) + Step<TY>::column() / 4;
             const float2 *s = &at.s[0][t], *sum = &at.sum[0][kOffsets<TY> ? t : 0];
@@ -428,7 +446,8 @@ __device__ __forceinline__ void unit_product(float (&f)[kEights][8], UnitRoom<UN
             for (int i = 0; i < kReady; ++i) {
                 const uint4 now[2] = {a[i][0], a[i][1]};
                 const int u = first + i, ahead = k * UNITS + u + kReady;
-                if (ahead < units) a[i][0] = iq::ld4(w + (size_t) ahead * kUnitBytes), a[i][1] = iq::ld4(w + (size_t) ahead * kUnitBytes + 512);
+                const uint8_t* const next = behind(now[0].x | now[1].x, w) + (size_t) ahead * kUnitBytes;
+                if (ahead < units) a[i][0] = iq::ld4(next), a[i][1] = iq::ld4(next + 512);
                 const uint2* const from = reinterpret_cast<const uint2*>(&at.x[g][2 * u]) + t;
                 parts<kFull, kEights>(ne, [&](int n) {
                     const uint2 b = from[n * (8 * 2 * at.kLong)];
@@ -458,7 +477,8 @@ __device__ __forceinline__ void block_units(float (&f)[N][8], const uint8_t* w, 
         for (int i = 0; i < kReady; ++i) {
             const uint4 now[2] = {a[i][0], a[i][1]};
             const int u = first + i, ahead = u + kReady;
-            if (ahead < units) a[i][0] = iq::ld4(w + (size_t) ahead * kUnitBytes), a[i][1] = iq::ld4(w + (size_t) ahead * kUnitBytes + 512);
+            const uint8_t* const next = behind(now[0].x | now[1].x, w) + (size_t) ahead * kUnitBytes;
+            if (ahead < units) a[i][0] = iq::ld4(next), a[i][1] = iq::ld4(next + 512);
             const auto one = [&](int n) {
                 const uint2 b = x(n, u);
                 mma_bf16(*reinterpret_cast<float(*)[2][2]>(f[n]), now[0], b);
