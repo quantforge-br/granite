@@ -99,8 +99,9 @@ temperature 0.9 and top-p 1.
 
 Enable them with `--vision dynamic` (config: `"vision": "dynamic"`) and send an OpenAI `image_url` content part. The encoder is the
 pack's own (`vision/mmproj`), and it runs on the CPU in FP32: it takes no VRAM and leaves the context in place, but a large picture
-waits for it. On 16 cores a picture of 640 by 320 pixels takes 1.0 s, one of 800 by 640 2.6 s and one of 2048 by 1536 37 s. A
-picture is scaled to a grid of 32-pixel cells, 4 to 4,096 of them, and one more than 200 times longer than wide is refused.
+waits for it. On 16 cores a picture of 640 by 320 pixels takes 1.0 s, one of 800 by 640 2.6 s and one of 2048 by 1536 37 s: scale
+pictures down to about 1000 pixels a side unless small print matters. A picture is scaled to a grid of 32-pixel cells, 4 to 4,096
+of them, and one more than 200 times longer than wide is refused.
 
 Its rows replace the pad tokens that the server writes between `<image_start>` and `<image_end>`, one a cell and one more at the end
 of each line. They have positions on three axes, and the text goes on after the largest of them; they have no n-grams of their own.
@@ -123,7 +124,8 @@ is on the cards. Do not use 131,072 with the drafter on a card that also draws t
 left. A longer context gains from `--spec 0`, which frees the drafter's memory. A start that does not fit says so. The kernels take at
 most 196,608 of context.
 
-The request with 124,945 tokens took 45 s; the one with 191,161 took 71 s, and the reply had both of the notes that stood a tenth and two thirds into it.
+The request with 124,945 tokens took 41 s, the one with 191,161 took 64 s, and both replies had the two notes that stood a tenth and
+two thirds into the text. Pictures take 20 MiB a card more.
 
 `granite-bench` on two RTX 3090s at 270 W each, seed 7:
 
