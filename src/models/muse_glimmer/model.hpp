@@ -101,6 +101,7 @@ struct DraftLayer {
 struct DraftWeights {
     int ff[2] = {};        ///< the MLP's hidden rows of each part
     std::vector<Fq4> fc;   ///< the feature projection's columns, a share per target layer
+    std::vector<Fq4> early;   ///< on the second card, the first of them again: of the layers of its stage of a prompt
     std::vector<DraftLayer> layers;
     Fq4 kv;                ///< the layers' key and value rows again, a layer after the other: a window's context is one product
     const float *hidden_norm = nullptr, *output_norm = nullptr;

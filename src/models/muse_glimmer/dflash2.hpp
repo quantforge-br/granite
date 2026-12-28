@@ -67,6 +67,10 @@ public:
     /// slots come in order, each over the same rows; commit() follows the last.
     /// At most kRows rows are read on a stream of the drafter's own: `s` is then free to go on over h.
     void tap(int slot, const float* h, int rows, cudaStream_t s);
+    /// The same of a prompt's piece of at most kPiece rows whose first layers the second card runs: with that card current,
+    /// a slot of its layers into `sum`, the features so far; then, on the first card, whose copy of them the later taps go on from.
+    void tap_early(int slot, const float* h, int rows, float* sum, cudaStream_t s);
+    void take_early(const float* sum, int rows, cudaStream_t s);
     /// The tapped rows' keys and values into the rings, the first row at position pos0. The block that reads them waits.
     void commit(int64_t pos0, int rows);
     /// The host's record of the same rows.
@@ -122,7 +126,8 @@ private:
     // the context of a forward's rows
     float *ctx_ = nullptr, *tmp_ = nullptr, *kvc_ = nullptr;   ///< kvc_ [rows][keys | values]
     int32_t* pos_ = nullptr;
-    Act act_c_;
+    Act act_c_, act_early_;          ///< act_early_, tmp_early_: the second card's, of a prompt's piece
+    float* tmp_early_ = nullptr;
     float* taps_ = nullptr;          ///< a window's rows of each slot, [slots][kRows][n_embd]
     cudaStream_t context_ = nullptr; ///< the stream the tapped rows are read on: side_ a window's, the caller's a chunk's
     // the first card's streams beside the caller's: the context and the tree; the copies to the second card

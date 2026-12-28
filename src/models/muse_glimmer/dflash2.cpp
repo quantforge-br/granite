@@ -57,8 +57,9 @@ uint64_t Drafter::peer_bytes(const Geometry& g) {
     const uint64_t B = (uint64_t) d.block, D = B - 1, V = (uint64_t) g.n_vocab, E = (uint64_t) g.n_embd;
     const uint64_t F = (uint64_t) draft_peer_ff(d);
     const uint64_t mlp = act_bytes(d.block, (int64_t) E, true) + act_bytes(d.block, (int64_t) F, true) + B * (2 * F + E) * 4;
+    const uint64_t early = act_bytes(kPiece, (int64_t) E, true) + (uint64_t) kPiece * E * 4;
     return Input::bytes(g.gguf, d.block, (int64_t) g.n_embd) + D * (V - V / 2) * 4 +
-           bk::row_logprobs_scratch_floats(d.block, g.n_vocab) * 4 + mlp + (1u << 20);
+           bk::row_logprobs_scratch_floats(d.block, g.n_vocab) * 4 + mlp + early + (1u << 20);
 }
 
 Drafter::Drafter(MuseModel& m, cudaStream_t peer)
@@ -145,6 +146,13 @@ Drafter::Drafter(MuseModel& m, cudaStream_t peer)
     act_peer_ = head_act(c1);
     logits_peer_ = static_cast<float*>(c1.alloc(D * (size_t) (V_ - V_ / 2) * 4));
     lp_peer_ = static_cast<float*>(c1.alloc(bk::row_logprobs_scratch_floats((int) D, V_) * 4));
+    if (!w_.early.empty()) {
+        act_early_.frag = static_cast<uint32_t*>(c1.alloc(act_frag_bytes(kPiece, E_)));
+        act_early_.low = static_cast<uint32_t*>(c1.alloc(act_frag_bytes(kPiece, E_)));
+        act_early_.sum = static_cast<float*>(c1.alloc(act_sum_bytes(kPiece, E_)));
+        act_early_.scale = static_cast<float*>(c1.alloc((size_t) act_tokens(kPiece) * 4));
+        tmp_early_ = static_cast<float*>(c1.alloc((size_t) kPiece * (size_t) E_ * 4));
+    }
     // and its part of a layer's MLP over the block
     act_e_peer_ = mlp_act(c1);
     act_h1_.frag = static_cast<uint32_t*>(c1.alloc(act_frag_bytes(d_.block, F1_)));
@@ -204,6 +212,20 @@ void Drafter::tap(int slot, const float* h, int rows, cudaStream_t s) {
     check(cudaEventRecord(read_, context_));
 }
 
+// The features are the slots' products added in the slots' order, so the first of them can be another card's sum.
+void Drafter::tap_early(int slot, const float* h, int rows, float* sum, cudaStream_t s) {
+    wide_rows(h, E_, rows, E_, act_early_, s);
+    fq4_rows(w_.early[(size_t) slot], act_early_, rows, slot == 0 ? sum : tmp_early_, 0, s);
+    if (slot > 0) bk::add_inplace(sum, tmp_early_, (int64_t) rows * E_, s);
+}
+
+void Drafter::take_early(const float* sum, int rows, cudaStream_t s) {
+    check(cudaStreamWaitEvent(s, read_));
+    context_ = s;
+    check(cudaMemcpyAsync(ctx_, sum, (size_t) rows * E_ * 4, cudaMemcpyDeviceToDevice, s));
+    check(cudaEventRecord(read_, s));
+}
+
 void Drafter::after(cudaStream_t s, cudaStream_t next) {
     check(cudaEventRecord(turn_, s));
     check(cudaStreamWaitEvent(next, turn_));
@@ -223,8 +245,9 @@ void Drafter::commit(int64_t pos0, int rows) {
     const bk::RopeSpec rope = rope_of(d_);
     bk::rms_norm_rows(ctx_, w_.hidden_norm, tmp_, rows, E_, d_.eps, s);
     wide_rows(tmp_, E_, rows, E_, act_c_, s);
-    // a window's keys and values of every layer are one product: one layer's have too few rows to keep the card busy
-    const bool one = rows <= kRows;
+    // the keys and values of every layer are one product where their buffer holds them: one layer's have too few rows to keep
+    // the card busy
+    const bool one = (int64_t) rows * d_.layers <= kChunk;
     const int64_t ld = (one ? d_.layers : 1) * 2 * (int64_t) KV_;
     if (one) fq4_rows(w_.kv, act_c_, rows, kvc_, 0, s);
     for (int l = 0; l < d_.layers; ++l) {

@@ -314,8 +314,11 @@ void MuseModel::drafter(core::LoadPlan& reads, int file) {
               (uint64_t) rows * groups * 4, const_cast<uint32_t*>(dst.s), nullptr, reads, file);
     };
     draft_host_.assign(2 * (size_t) d.layers, {});
-    for (size_t k = 0; k < d.targets.size(); ++k)
-        w.fc.push_back(share(c, "dflash2.fc." + std::to_string(k), g.n_embd, g.n_embd, reads, file));
+    for (size_t k = 0; k < d.targets.size(); ++k) {
+        const std::string name = "dflash2.fc." + std::to_string(k);
+        w.fc.push_back(share(c, name, g.n_embd, g.n_embd, reads, file));
+        if ((int) k < early_taps()) w.early.push_back(share(cards[1], name, g.n_embd, g.n_embd, reads, file));
+    }
     w.layers.assign((size_t) d.layers, DraftLayer{});
     for (int l = 0; l < d.layers; ++l) {
         DraftLayer& L = w.layers[(size_t) l];
@@ -365,14 +368,13 @@ uint64_t MuseModel::session_bytes(const Card& c) const {
     const Geometry& g = pack_.geo;
     const uint64_t E = (uint64_t) g.n_embd, qd = (uint64_t) g.n_head / 2 * kHeadDim, hf = (uint64_t) g.n_ff / 2;
     const uint64_t proj = 2 * qd + 2 * kHeadDim;
-    // a chunk's rows: the residual, the update and both receive buffers, the projections, the heads, the activations, the
-    // rows the drafter reads of the second card's stage
+    // a chunk's rows: the residual, the update and both receive buffers, the projections, the heads, the activations
     const uint64_t rows = (4 * E + proj + 2 * qd + 2 * hf) * 4 + (E + qd + hf) * (g.gguf ? 19 : 18) / 16 +
-                          (g.gguf ? 3 * iq_apart_bytes(1) : 0) + (uint64_t) early_taps() * E * 4;
-    // what the second stream of a prompt's stage writes: a piece's activations; and each stream's partial sums of the
-    // attention
+                          (g.gguf ? 3 * iq_apart_bytes(1) : 0);
+    // what the second stream of a prompt's stage writes: a piece's activations; each stream's partial sums of the
+    // attention; and two pieces of the second card's part of the drafter's features
     const uint64_t beside = (uint64_t) kPiece * ((qd + hf) * (g.gguf ? 19 : 18) / 16 + (g.gguf ? 2 * iq_apart_bytes(1) : 0)) +
-                            2 * attn_scratch_floats() * 4;
+                            2 * attn_scratch_floats() * 4 + (early_taps() ? 2 * (uint64_t) kPiece * E * 4 : 0);
     // the card's head of every layer, and the other card's of its stage's layers
     const uint64_t ring = 2 * (uint64_t) ring_cap(g.window) * kHeadDim * 2;
     return rows * kChunk + beside + (uint64_t) (g.window_layers() + c.windows) * ring +

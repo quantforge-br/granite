@@ -102,7 +102,7 @@ struct Lane {
                                  // every list of a row, the second card's its own
     uint32_t* peak = nullptr;    // a chunk's tokens' largest hidden value, between its two steps (fq4_swiglu)
     void* meet = nullptr;        // where the blocks of a window's row meet (meet_bytes)
-    std::vector<float*> early;   // the rows the drafter reads of the second card's stage, a layer each
+    float* early = nullptr;      // the drafter's features of a prompt's rows as far as the second card's stage makes them
     unsigned exchanges = 0;
     // --kv basinkv: `cells2` is not there; the other head's cells of the stage's layers are here, mapped host memory,
     // [its global layers][far_ctx][cell].
@@ -416,9 +416,9 @@ class Session final : public model::ModelSession {
     }
     // The rows of the piece of parity `turn` in a buffer of a chunk's.
     float* half_of(float* rows, int turn) const { return rows + (size_t) turn * kPiece * (size_t) g.n_embd; }
-    // The second card's stage of a piece: its layers, then the residual's rows on their way to the first card, with the
-    // rows the drafter reads of this stage's layers. The first card is done with the piece two before, whose place these
-    // rows take there.
+    // The second card's stage of a piece: its layers, then the residual's rows on their way to the first card, with what
+    // the drafter makes of this stage's layers. The first card is done with the piece two before, whose place these rows
+    // take there.
     void lower(const int32_t* ids, int n, int64_t pos, int turn) {
         Lane& l = lanes[1];
         const Card& c = *l.c;
@@ -432,17 +432,17 @@ class Session final : public model::ModelSession {
         c.embd.rows(l.tokens, n, E, g.rms_eps, h, l.st);
         residual_input(h, nullptr, nullptr, 0.f, c.layers[0].attn_norm, g.rms_eps, n, E, l.act_e, l.st, c.layers[0].attn_in.map);
         mark(l, kEmbed);
-        size_t kept = 0;
         for (int k = c.first; k < c.last; ++k) {
             whole_layer(l, k, h, n, pos, k + 1 < c.last ? n : seam_rows(n));
-            if (tapped && k + 1 < c.last && draft->slot_of(k) >= 0)
-                check(cudaMemcpyAsync(half_of(l.early[kept++], turn), h + (size_t) first * E, tapped, cudaMemcpyDeviceToDevice, l.st));
+            if (tapped && k + 1 < c.last && draft->slot_of(k) >= 0) {
+                draft->tap_early(draft->slot_of(k), h + (size_t) first * E, n - first, half_of(l.early, turn), l.st);
+                mark(l, kContext);
+            }
         }
         check(cudaEventRecord(handoff.made[turn], l.st));
         const cudaStream_t over = handoff.st;
         check(cudaStreamWaitEvent(over, handoff.made[turn]));
-        for (size_t j = 0; j < kept; ++j)
-            check(cudaMemcpyPeerAsync(half_of(a.early[j], turn), a.c->id, half_of(l.early[j], turn), c.id, tapped, over));
+        if (tapped && l.early) check(cudaMemcpyPeerAsync(half_of(a.early, turn), a.c->id, half_of(l.early, turn), c.id, tapped, over));
         check(cudaMemcpyPeerAsync(half_of(a.recv[1], turn), a.c->id, h, c.id, (size_t) n * E * 4, over));
         check(cudaEventRecord(handoff.landed[turn], over));
         mark(l, kExchange);
@@ -458,10 +458,9 @@ class Session final : public model::ModelSession {
         mark(l, -1);
         check(cudaStreamWaitEvent(l.st, handoff.landed[turn]));
         mark(l, kExchange);
-        if (draft && first < n) {
-            size_t kept = 0;
-            for (int k = 0; k + 1 < c.first; ++k)
-                if (const int slot = draft->slot_of(k); slot >= 0) tap_rows(slot, half_of(l.early[kept++], turn), pos + first, n - first);
+        if (draft && first < n && l.early) {
+            draft->take_early(half_of(l.early, turn), n - first, l.st);
+            mark(l, kContext);
         }
         // the rows whose MLP of the second card's last layer it left to this one
         const LayerWeights& s = c.layers[(size_t) c.first - 1];
@@ -869,7 +868,7 @@ public:
             l.cells = static_cast<uint8_t*>(c.alloc(cell_stride * (size_t) m.ctx_));
             if (m.far_copy_) make_far(l);
             else l.cells2 = static_cast<uint8_t*>(c.alloc((size_t) c.globals * cell * (size_t) m.ctx_));
-            for (int j = 0; j < m.early_taps(); ++j) l.early.push_back(rows(E));
+            if (m.early_taps()) l.early = static_cast<float*>(c.alloc((size_t) 2 * kPiece * (size_t) E * 4));
             l.inv_freq = static_cast<float*>(c.alloc(sizeof inv));
             check(cudaMemcpy(l.inv_freq, inv, sizeof inv, cudaMemcpyHostToDevice));
             l.tree = static_cast<int32_t*>(c.alloc((size_t) kRows * (kTreeSlots + 1) * 4));
