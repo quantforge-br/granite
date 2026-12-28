@@ -1,12 +1,11 @@
 // src/models/muse_glimmer/dflash2.cpp - Muse Glimmer's DFlash 2 drafter (see dflash2.hpp). The 4-bit products run on
 // fq4_rows over 16-bit rows; bf16_rows takes the small BF16 projections; attn_qk_prepare rotates the heads and
-// writes the rings, block_attn reads them; dyn_conv2, row_logprobs, candidate_path and candidate_tree are the
-// shared kernels.
+// writes the rings, block_attn reads them; dyn_conv2 and sample_part are the shared kernels.
 #include "models/muse_glimmer/dflash2.hpp"
 
 #include "granite/kernels/dense_ops.hpp"
 #include "granite/kernels/elementwise.hpp"
-#include "granite/kernels/logprobs.hpp"
+#include "granite/kernels/sampler.hpp"
 #include "granite/log.hpp"
 
 #include <algorithm>
@@ -31,6 +30,16 @@ bk::RopeSpec rope_of(const DraftGeometry& d) {
     return r;
 }
 
+// The lists of a row's likeliest tokens that a part of `span` tokens leaves, and how sample_part makes them.
+int lists_of(int span) { return bk::sampler_part_lists(span); }
+size_t list_bytes(const DraftGeometry& d) { return (size_t) d.top_k * 2 * sizeof(int32_t); }
+bk::SamplerParams likeliest(const DraftGeometry& d) {
+    bk::SamplerParams p;
+    p.temperature = 1.0f;
+    p.top_k = d.top_k;
+    return p;
+}
+
 size_t act_bytes(int64_t T, int64_t K, bool wide) {
     return act_frag_bytes(T, K) * (wide ? 2 : 1) + act_sum_bytes(T, K) + (size_t) act_tokens(T) * 4;
 }
@@ -47,8 +56,9 @@ uint64_t Drafter::session_bytes(const Geometry& g) {
                            block_attn_scratch_floats(d.block, d.n_head) * 4 + d.targets.size() * kRows * E * 4 +
                            act_bytes(d.block, (int64_t) E, true) + act_bytes(d.block, (int64_t) Q, true) +
                            act_bytes(d.block, (int64_t) F, true) + Input::bytes(g.gguf, d.block, (int64_t) E);
-    const uint64_t drafts = B * V * 4 + (bk::row_logprobs_scratch_floats(d.block, g.n_vocab) + B * bk::kLogprobStride) * 4 +
-                            B * (uint64_t) d.rank * 4 + B * (uint64_t) d.top_k * 8;
+    const int half = g.n_vocab / 2;
+    const uint64_t drafts = B * V * 4 + B * (uint64_t) (lists_of(half) + lists_of(g.n_vocab - half)) * list_bytes(d) + B * sizeof(DraftRow) +
+                            sizeof(DraftPicks) + B * (uint64_t) d.rank * 4 + B * (uint64_t) d.top_k * 8;
     return context + rings + block + drafts + (1u << 20);
 }
 
@@ -59,7 +69,7 @@ uint64_t Drafter::peer_bytes(const Geometry& g) {
     const uint64_t mlp = act_bytes(d.block, (int64_t) E, true) + act_bytes(d.block, (int64_t) F, true) + B * (2 * F + E) * 4;
     const uint64_t early = act_bytes(kPiece, (int64_t) E, true) + (uint64_t) kPiece * E * 4;
     return Input::bytes(g.gguf, d.block, (int64_t) g.n_embd) + D * (V - V / 2) * 4 +
-           bk::row_logprobs_scratch_floats(d.block, g.n_vocab) * 4 + mlp + early + (1u << 20);
+           D * (uint64_t) lists_of(g.n_vocab - g.n_vocab / 2) * list_bytes(d) + mlp + early + (1u << 20);
 }
 
 Drafter::Drafter(MuseModel& m, cudaStream_t peer)
@@ -120,32 +130,26 @@ Drafter::Drafter(MuseModel& m, cudaStream_t peer)
     auto head_act = [&](MuseModel::Card& card) { return Input::at(g_.gguf, card.alloc(head_bytes_), d_.block, E_); };
     act_head_ = head_act(c);
     logits_ = floats(D * V_);
-    lp_ = floats(bk::row_logprobs_scratch_floats((int) D, V_) + D * bk::kLogprobStride);
+    lists_ = static_cast<int32_t*>(c.alloc(D * (size_t) (lists_of(V_ / 2) + lists_of(V_ - V_ / 2)) * list_bytes(d_)));
+    rows_ = static_cast<DraftRow*>(c.alloc(D * sizeof(DraftRow)));
     selh_ = floats(D * (size_t) d_.rank);
-    conf_ = floats(B);
-    picks_ = ints(B);
-    ids_ = ints(B);
     q_ids_ = ints(D * (size_t) d_.top_k);
     q_p_ = floats(D * (size_t) d_.top_k);
-    check(cudaMemsetAsync(picks_, 0, B * 4, c.stream));
-    tree_ = static_cast<bk::DraftTree*>(c.alloc(sizeof(bk::DraftTree)));
+    picks_ = static_cast<DraftPicks*>(c.alloc(sizeof(DraftPicks)));
     tree_nodes_ = std::min({d_.block, kRows, m_.spec_, bk::kDraftTreeNodes});
-    check(cudaMallocHost(reinterpret_cast<void**>(&tree_h_), sizeof(bk::DraftTree)));
-    // pinned: the block's words, the drafts and their chances
-    const size_t words = 2 + 3 * B;
-    check(cudaMallocHost(reinterpret_cast<void**>(&meta_h_), (words + 2 * B) * 4));
-    ids_h_ = meta_h_ + words;
-    conf_h_ = reinterpret_cast<float*>(ids_h_ + B);
+    // pinned: the block's words, the drafts
+    check(cudaMallocHost(reinterpret_cast<void**>(&meta_h_), (2 + 3 * B) * 4));
+    check(cudaMallocHost(reinterpret_cast<void**>(&picks_h_), sizeof(DraftPicks)));
     pos_h_.resize(3 * (size_t) kChunk);
     graph_.assign(3 * ((size_t) d_.layers + 1), nullptr);
-    for (cudaEvent_t* e : {&sent_, &read_, &turn_, &grown_}) check(cudaEventCreateWithFlags(e, cudaEventDisableTiming));
+    for (cudaEvent_t* e : {&sent_, &read_, &turn_}) check(cudaEventCreateWithFlags(e, cudaEventDisableTiming));
     for (cudaStream_t* s : {&side_, &over_}) check(cudaStreamCreateWithFlags(s, cudaStreamNonBlocking));
     // the second card's half of the head over the drafts' rows
     MuseModel::Card& c1 = m_.cards[1];
     check(cudaSetDevice(c1.id));
     act_peer_ = head_act(c1);
     logits_peer_ = static_cast<float*>(c1.alloc(D * (size_t) (V_ - V_ / 2) * 4));
-    lp_peer_ = static_cast<float*>(c1.alloc(bk::row_logprobs_scratch_floats((int) D, V_) * 4));
+    lists_peer_ = static_cast<int32_t*>(c1.alloc(D * (size_t) lists_of(V_ - V_ / 2) * list_bytes(d_)));
     if (!w_.early.empty()) {
         act_early_.frag = static_cast<uint32_t*>(c1.alloc(act_frag_bytes(kPiece, E_)));
         act_early_.low = static_cast<uint32_t*>(c1.alloc(act_frag_bytes(kPiece, E_)));
@@ -176,12 +180,12 @@ Drafter::~Drafter() {
             cudaStreamSynchronize(s);
             cudaStreamDestroy(s);
         }
-    for (cudaEvent_t e : {sent_, read_, turn_, grown_})
+    for (cudaEvent_t e : {sent_, read_, turn_})
         if (e) cudaEventDestroy(e);
     for (cudaGraphExec_t g : graph_)
         if (g) cudaGraphExecDestroy(g);
     if (meta_h_) cudaFreeHost(meta_h_);
-    if (tree_h_) cudaFreeHost(tree_h_);
+    if (picks_h_) cudaFreeHost(picks_h_);
 }
 
 int Drafter::slot_of(int l) const {
@@ -280,8 +284,7 @@ void Drafter::forget(int64_t pos) {
 }
 
 // The block's stage k (0 .. layers): the half after the attention of layer k - 1 and its MLP half (k > 0), then the half
-// before the attention of layer k (k < layers) or the drafts' rows (k = layers): the head's input and the selector's
-// projection. A stage after the first is three pieces, each the first card's alone: up to the MLP's input (0), which
+// before the attention of layer k (k < layers) or the drafts' rows (k = layers), the head's input. A stage after the first is three pieces, each the first card's alone: up to the MLP's input (0), which
 // then crosses to the second card (mlp_peer); this card's part of the MLP (1), run while the second card runs its own;
 // and the rest (2), from the sum of the two parts' output on. Everything a piece reads of the block's anchor and
 // position is on the device (meta_), so a piece is captured once and replayed.
@@ -328,11 +331,8 @@ void Drafter::stage(int k, int piece, cudaStream_t s) {
                             (int64_t) Q_ + 2 * KV_);
         return;
     }
-    // the rows after the anchor: the input of the model's head, which head() runs; the selector's projection
-    float* xd = x_ + E_;
-    bk::rms_norm_rows(xd, w_.output_norm, xn_, D, E_, d_.eps, s);
-    residual_input(xd, nullptr, nullptr, 0.0f, w_.output_norm, d_.eps, D, E_, act_head_, s, nullptr);
-    bf16_rows(xn_, E_, D, E_, w_.selector, d_.rank, selh_, d_.rank, bf_, s);
+    // the rows after the anchor: the input of the model's head, which head() runs
+    residual_input(x_ + E_, nullptr, nullptr, 0.0f, w_.output_norm, d_.eps, D, E_, act_head_, s, nullptr);
 }
 
 namespace {
@@ -363,18 +363,13 @@ void Drafter::mlp_peer(int l, cudaStream_t s) {
     check(cudaEventRecord(ranked_, peer_));
 }
 
-// The drafts' rows through the model's head over every token, then each row's likeliest. Each card runs its half of
-// the vocabulary: the second reads the first's input of the head and ranks the chunks of its half (row_logprobs'
-// chunks are the whole row's), then sends their scratch and its tokens of the chunk the halves meet in, which the first
-// card ranks with its own before it merges. The values are one card's over the whole rows, bit for bit. Outside the
-// graphs: a graph is one card's.
+// The drafts' rows through the model's head over every token, then each row's likeliest. Each card runs its half of the
+// vocabulary: the second reads the first's input of the head and sends its lists of candidates, while the first makes the
+// selector's rows. Outside the graphs: a graph is one card's.
 void Drafter::head(cudaStream_t s) {
     const MuseModel::Card &c = m_.cards[0], &c1 = m_.cards[1];
-    const int D = d_.block - 1, top = d_.top_k;
-    const int64_t half = V_ / 2, rest = V_ - half;
-    const int nc = bk::row_logprobs_chunks(V_);
-    const int c_low = (int) (half / bk::kLogprobChunk), c_high = (int) ((half + bk::kLogprobChunk - 1) / bk::kLogprobChunk);
-    const size_t part = (size_t) bk::kLogprobPart * 4;
+    const int D = d_.block - 1, half = V_ / 2, rest = V_ - half, own = lists_of(half), other = lists_of(rest);
+    const bk::SamplerParams top = likeliest(d_);
     after(s, over_);
     check(cudaMemcpyPeerAsync(act_peer_.data(), c1.id, act_head_.data(), c.id, head_bytes_, over_));
     check(cudaEventRecord(sent_, over_));
@@ -382,27 +377,25 @@ void Drafter::head(cudaStream_t s) {
         const OnCard on(c1.id, c.id);
         check(cudaStreamWaitEvent(peer_, sent_));
         product(c1.head, act_peer_, D, logits_peer_, rest, peer_);
-        bk::row_logprobs_chunks_at(logits_peer_, (size_t) rest, (int) half, D, V_, c_high, nc, top, lp_peer_, peer_);
-        if (c_high < nc)
-            check(cudaMemcpy2DAsync(lp_ + (size_t) c_high * bk::kLogprobPart, (size_t) nc * part,
-                                    lp_peer_ + (size_t) c_high * bk::kLogprobPart, (size_t) nc * part, (size_t) (nc - c_high) * part,
-                                    (size_t) D, cudaMemcpyDefault, peer_));
-        if (c_low < c_high)
-            check(cudaMemcpy2DAsync(logits_ + half, (size_t) V_ * 4, logits_peer_, (size_t) rest * 4,
-                                    (size_t) (std::min<int64_t>((int64_t) c_high * bk::kLogprobChunk, V_) - half) * 4, (size_t) D,
-                                    cudaMemcpyDefault, peer_));
+        bk::sample_part(logits_peer_, (size_t) rest, D, rest, half, V_, top, lists_peer_, other, 0, peer_);
+        const size_t row = (size_t) other * list_bytes(d_);
+        check(cudaMemcpy2DAsync(lists_ + (size_t) own * d_.top_k * 2, (size_t) (own + other) * list_bytes(d_), lists_peer_, row, row,
+                                (size_t) D, cudaMemcpyDefault, peer_));
         check(cudaEventRecord(ranked_, peer_));
     }
     product(c.head, act_head_, D, logits_, V_, s);
-    bk::row_logprobs_chunks_at(logits_, (size_t) V_, 0, D, V_, 0, c_low, top, lp_, s);
+    bk::sample_part(logits_, (size_t) V_, D, half, 0, V_, top, lists_, own + other, 0, s);
+    bk::rms_norm_rows(x_ + E_, w_.output_norm, xn_, D, E_, d_.eps, s);
+    bf16_rows(xn_, E_, D, E_, w_.selector, d_.rank, selh_, d_.rank, bf_, s);
     check(cudaStreamWaitEvent(s, ranked_));
-    bk::row_logprobs_chunks_at(logits_, (size_t) V_, 0, D, V_, c_low, c_high, top, lp_, s);
-    bk::row_logprobs_merge(logits_, D, V_, picks_, top, lp_ + bk::row_logprobs_scratch_floats(D, V_), lp_, s);
+    draft_rows(lists_, own + other, d_.top_k, V_, selh_, w_.pred, w_.succ, d_.rank, meta_, D, tree_scale_, rows_, s);
 }
 
 // One path through the rows' candidates, outside the graphs: a draw follows the request. Each block draws at its own
 // indices of the draft stream: the window policy sizes a window by every draft of its block, the ones it leaves out
-// too, so a draw made again for the same position would not be independent of where the next block starts.
+// too, so a draw made again for the same position would not be independent of where the next block starts. Beside it the
+// same candidates as a tree of best guesses, for a window that tests more than one continuation. A block that draws its
+// path leaves it too: no draw moves it, so it is what a round may be chosen by.
 void Drafter::path(cudaStream_t s) {
     const int D = d_.block - 1;
     bk::CandidateDraw draw;
@@ -415,28 +408,17 @@ void Drafter::path(cudaStream_t s) {
         draw.q_ids = q_ids_;
         draw.q_p = q_p_;
     }
-    const float* rows = lp_ + bk::row_logprobs_scratch_floats(D, V_);
     const bool grows = tree_nodes_ > 2;
     if (grows) {
-        // the same candidates as a tree of best guesses, for a window that tests more than one continuation. A block that
-        // draws its path leaves it too: no draw moves it, so it is what a round may be chosen by. The path and the tree are
-        // a block each: they run side by side
-        after(s, side_);
-        bk::candidate_tree(rows, bk::kLogprobStride, d_.top_k, selh_, w_.pred, w_.succ, d_.rank, meta_, D, tree_nodes_, tree_scale_,
-                           tree_, side_);
-        check(cudaMemcpyAsync(tree_h_, tree_, sizeof(bk::DraftTree), cudaMemcpyDeviceToHost, side_));
-        check(cudaEventRecord(grown_, side_));
         tree_pos_ = meta_h_[1];
         tree_anchor_ = meta_h_[0];
     }
-    bk::candidate_path(rows, bk::kLogprobStride, d_.top_k, selh_, w_.pred, w_.succ, d_.rank, meta_, D, ids_, conf_, draw, s);
-    check(cudaMemcpyAsync(ids_h_, ids_, (size_t) D * 4, cudaMemcpyDeviceToHost, s));
-    check(cudaMemcpyAsync(conf_h_, conf_, (size_t) D * 4, cudaMemcpyDeviceToHost, s));
-    if (grows) check(cudaStreamWaitEvent(s, grown_));
+    draft_walk(rows_, D, d_.top_k, grows ? tree_nodes_ : 0, tree_scale_, draw, meta_, picks_, s);
+    check(cudaMemcpyAsync(picks_h_, picks_, sizeof(DraftPicks), cudaMemcpyDeviceToHost, s));
 }
 
 const bk::DraftTree* Drafter::tree(int32_t anchor, int64_t pos) const {
-    return tree_pos_ >= 0 && tree_pos_ == pos && tree_anchor_ == anchor ? tree_h_ : nullptr;
+    return tree_pos_ >= 0 && tree_pos_ == pos && tree_anchor_ == anchor ? &picks_h_->tree : nullptr;
 }
 
 // A piece of stage k as a graph: captured the first time, then launched. False when the stream cannot capture (the
@@ -483,9 +465,9 @@ Result Drafter::begin(int32_t anchor, int64_t pos, int n, cudaStream_t s) try {
     if (n < 1 || pos < 1 || pos > hi_ || pos - 1 < lo_ || pos + B > INT32_MAX || anchor < 0 || anchor >= V_) return {};
     const MuseModel::Card& c = m_.cards[0];
     if (!mask_set_) {   // the mask's rows once
-        for (int t = 0; t < D; ++t) ids_h_[t] = d_.mask_id;
-        check(cudaMemcpyAsync(ids_, ids_h_, (size_t) D * 4, cudaMemcpyHostToDevice, s));
-        c.embd.rows(ids_, D, E_, d_.eps, mask_x_, s, false);
+        for (int t = 0; t < D; ++t) picks_h_->ids[t] = d_.mask_id;
+        check(cudaMemcpyAsync(picks_->ids, picks_h_->ids, (size_t) D * 4, cudaMemcpyHostToDevice, s));
+        c.embd.rows(picks_->ids, D, E_, d_.eps, mask_x_, s, false);
         check(cudaStreamSynchronize(s));
         mask_set_ = true;
     }
@@ -524,8 +506,8 @@ Result Drafter::end(int32_t* ids, float* conf, int max_n, int& n, cudaStream_t s
         return {Status::Error, std::string("muse_glimmer: the drafter: ") + cudaGetErrorString(cudaGetLastError())};
     n = std::min(pending_, max_n);
     for (int i = 0; i < n; ++i) {
-        ids[i] = ids_h_[i];
-        conf[i] = conf_h_[i];
+        ids[i] = picks_h_->ids[i];
+        conf[i] = picks_h_->conf[i];
     }
     pending_ = 0;
     return {};

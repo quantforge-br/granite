@@ -12,6 +12,7 @@
 // a chunk (window_attn) and a chunk's products over a GGUF's blocks (iq_rows). `stream` may be null.
 #pragma once
 
+#include "granite/kernels/dense_ops.hpp"
 #include "granite/kernels/peer_exchange.hpp"
 
 #include <cstddef>
@@ -262,5 +263,29 @@ void cells_copy(const uint8_t* src, int64_t src_stride, uint8_t* dst, int64_t ds
 void gate_quant(const float* att, const float* gate, int64_t ld, int64_t T, int64_t n, const Act& act, void* stream, void* meet = nullptr);
 /// A card's hidden rows of the MLP: silu(gu[t][i]) * gu[t][n + i] for i < n (gu's rows `ld` apart), rounded as gate_quant's.
 void swiglu_quant(const float* gu, int64_t ld, int64_t T, int64_t n, const Act& act, void* stream, void* meet = nullptr);
+
+/// The end of a block of drafts (dense_ops.hpp, candidate_path and candidate_tree: the scores, the draw and the tree are theirs).
+/// A row's candidates: its `top` likeliest tokens (-1: none), best first, and after each token `j` of the row before (after the
+/// anchor, j = 0, for the first row) the scores less the best one's, which candidate that is, the sum of their exponentials and
+/// the logarithm of the same sum with the scores scaled as the tree has them.
+constexpr int kDraftTop = 20;
+struct alignas(16) DraftRow {
+    int32_t id[kDraftTop];
+    float below[kDraftTop][kDraftTop];
+    float sum[kDraftTop], log_scaled[kDraftTop];
+    int32_t best[kDraftTop];
+};
+struct DraftPicks {
+    int32_t ids[kRows];         ///< the path
+    float conf[kRows];          ///< each pick's row: its best score's share
+    kernels::DraftTree tree;
+};
+/// Rows [0, D) from each row's `per_row` lists of its likeliest tokens (sampler.hpp, sample_part, `top` entries each), whose values
+/// stand for the log probabilities: every score is a difference. h [D][rank]; pred and succ BF16 [n_vocab][rank]; rank <= 256.
+void draft_rows(const int32_t* lists, int per_row, int top, int n_vocab, const float* h, const uint16_t* pred, const uint16_t* succ,
+                int rank, const int32_t* anchor, int D, float scale, DraftRow* rows, void* stream);
+/// The path over them, and beside it the tree of `n_nodes` nodes (0: none), whose `scale` is draft_rows'.
+void draft_walk(const DraftRow* rows, int D, int top, int n_nodes, float scale, const kernels::CandidateDraw& draw, const int32_t* anchor,
+                DraftPicks* out, void* stream);
 
 }  // namespace granite::models::muse_glimmer

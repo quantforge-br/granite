@@ -19,12 +19,13 @@
 //             dconv(z, e, b)[t] = (b0 + e0[t]) z[t] + (b1 + e1[t]) z[t - 1] by channel group (z[-1] = 0). The attention:
 //             q, k and v, q and k normed per head and rotated; the block's keys and values go to the ring; row t attends
 //             positions [p + t - window + 1, p + block): the context and the whole block. The MLP: down(silu(gate) * up).
-//   drafts    the rows after the anchor: h = rms(x) * norm; the model's head over every token, each row's likeliest
-//             with their log probabilities; s = selector h; candidate_path walks one token a row from the anchor, each
-//             candidate scored by its log probability plus pred[prev] . s[row] * succ[cand]. A row's draft is its best
+//   drafts    the rows after the anchor: h = rms(x) * norm; the model's head over every token, each row's likeliest;
+//             s = selector h; draft_walk picks one token a row from the anchor on, each candidate scored by its logit
+//             (as good as its log probability: only differences count) plus pred[prev] . s[row] * succ[cand], which
+//             draft_rows makes for every candidate after every candidate of the row before. A row's draft is its best
 //             candidate, or for a sampled request a draw from the softmax of the row's scores at the request's
 //             temperature: the window then keeps each draft by that proposal (speculative sampling, sampler.hpp).
-//   tree      beside a path of best candidates, candidate_tree grows the block's likeliest nodes over the same rows and
+//   tree      beside a path of best candidates, draft_walk grows the block's likeliest nodes over the same rows and
 //             scores: a window of them tests several continuations of a token at once (session.cpp).
 //
 // Numerics: the drafter's 4-bit projections were trained over floating point rows, so their inputs are rounded to 16
@@ -37,10 +38,6 @@
 
 #include <cstdint>
 #include <vector>
-
-namespace granite::kernels {
-struct DraftTree;
-}
 
 namespace granite::models::muse_glimmer {
 
@@ -91,7 +88,7 @@ public:
     /// Whether the last block's drafts were drawn; then, on the device: its drafts in order, and each one's row of
     /// candidates ([block - 1][candidates()]) with the distribution the draft was drawn from.
     bool drawn() const { return drawn_; }
-    const int32_t* drafts() const { return ids_; }
+    const int32_t* drafts() const { return picks_->ids; }
     const int32_t* proposal_ids() const { return q_ids_; }
     const float* proposal() const { return q_p_; }
     int candidates() const { return d_.top_k; }
@@ -104,7 +101,7 @@ public:
     /// the block that followed `anchor` at `pos`, whether its path was drawn or not. Null otherwise.
     const kernels::DraftTree* tree(int32_t anchor, int64_t pos) const;
     /// The same tree, of whichever block came last.
-    const kernels::DraftTree* last_tree() const { return tree_pos_ >= 0 ? tree_h_ : nullptr; }
+    const kernels::DraftTree* last_tree() const { return tree_pos_ >= 0 ? &picks_h_->tree : nullptr; }
 
 private:
     void after(cudaStream_t s, cudaStream_t next);   ///< what `next` runs from now on follows what `s` holds
@@ -130,9 +127,9 @@ private:
     float* tmp_early_ = nullptr;
     float* taps_ = nullptr;          ///< a window's rows of each slot, [slots][kRows][n_embd]
     cudaStream_t context_ = nullptr; ///< the stream the tapped rows are read on: side_ a window's, the caller's a chunk's
-    // the first card's streams beside the caller's: the context and the tree; the copies to the second card
+    // the first card's streams beside the caller's: the context; the copies to the second card
     cudaStream_t side_ = nullptr, over_ = nullptr;
-    cudaEvent_t read_ = nullptr, turn_ = nullptr, grown_ = nullptr;   ///< the context so far is in; after(); the tree is made
+    cudaEvent_t read_ = nullptr, turn_ = nullptr;   ///< the context so far is in; after()
     // the block
     int32_t* meta_ = nullptr;     ///< the anchor, the block's first position, its rows' positions [block][3]
     float *x_ = nullptr, *xn_ = nullptr, *u_ = nullptr, *out_ = nullptr, *dyn_ = nullptr, *mask_x_ = nullptr;
@@ -143,7 +140,10 @@ private:
     Act act_e_, act_o_, act_h_;   ///< act_e_ in one piece (mlp_bytes_): it crosses to the second card
     Input act_head_;              ///< the model's head reads it
     // the drafts
-    float *logits_ = nullptr, *lp_ = nullptr, *selh_ = nullptr, *conf_ = nullptr;
+    float *logits_ = nullptr, *selh_ = nullptr;
+    int32_t* lists_ = nullptr;    ///< each row's likeliest tokens by span of the vocabulary, both cards'
+    DraftRow* rows_ = nullptr;    ///< the drafts' rows: their candidates and the scores
+    DraftPicks *picks_ = nullptr, *picks_h_ = nullptr;   ///< the last block's path and tree: device, pinned
     // the second card's half of the head: the first's input of it (head_bytes_ in one piece on both), its logits
     // [block - 1][its half] and its chunks' scratch; what the cards wait for of each other
     cudaStream_t peer_ = nullptr;
@@ -152,26 +152,25 @@ private:
     // the second card's part of an MLP: its input, the part's gate and up rows, their product's rows and its output
     Act act_e_peer_, act_h1_;
     float *gu1_ = nullptr, *out1_ = nullptr;
-    float *logits_peer_ = nullptr, *lp_peer_ = nullptr;
+    float* logits_peer_ = nullptr;
+    int32_t* lists_peer_ = nullptr;
     cudaEvent_t sent_ = nullptr, ranked_ = nullptr;
-    int32_t *picks_ = nullptr, *ids_ = nullptr, *q_ids_ = nullptr;
+    int32_t* q_ids_ = nullptr;
     float* q_p_ = nullptr;        ///< with q_ids_: [block - 1][top_k], the proposal a drawn block's drafts came from
     float draw_temp_ = 0.0f;
     uint64_t draw_seed_ = 0;
     uint64_t draw_at_ = 0;        ///< the draft stream's next index
     bool drawn_ = false;
-    int32_t *meta_h_ = nullptr, *ids_h_ = nullptr;   ///< pinned
+    int32_t* meta_h_ = nullptr;    ///< pinned
     std::vector<int32_t> pos_h_;   ///< a forward's positions, pageable: a copy has read them when it returns
-    float* conf_h_ = nullptr;
     std::vector<cudaGraphExec_t> graph_;
     bool graphs_ = true, mask_set_ = false;
     int64_t lo_ = 0, hi_ = 0;     ///< positions [lo_, hi_) have their context in the rings
     int64_t end_ = 0;             ///< the end of the rows whose context went to the rings last
     int pending_ = 0;             ///< drafts of the block in flight
-    kernels::DraftTree *tree_ = nullptr, *tree_h_ = nullptr;   ///< the last block's tree: device, pinned
     int tree_nodes_ = 0;          ///< the nodes a tree holds; under 3 no tree is made
     float tree_scale_ = 0.6f;     ///< the tree's scale of the candidates' scores: under 1 it grows wider than deep
-    int64_t tree_pos_ = -1;       ///< the block tree_h_ is of: its anchor's position (-1: none) and its anchor
+    int64_t tree_pos_ = -1;       ///< the block the tree is of: its anchor's position (-1: none) and its anchor
     int32_t tree_anchor_ = -1;
 };
 

@@ -1,5 +1,5 @@
 set(_mg src/models/muse_glimmer)
-add_library(muse_glimmer_kernels STATIC ${_mg}/kernels/attn.cu ${_mg}/kernels/ops.cu ${_mg}/kernels/products.cu
+add_library(muse_glimmer_kernels STATIC ${_mg}/kernels/attn.cu ${_mg}/kernels/ops.cu ${_mg}/kernels/products.cu ${_mg}/kernels/draft.cu
   ${_mg}/kernels/iq_products.cu ${_mg}/kernels/iq_ops.cu ${_mg}/kernels/iq_apart.cu
   ${_mg}/kernels/vision.cu)
 target_include_directories(muse_glimmer_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)

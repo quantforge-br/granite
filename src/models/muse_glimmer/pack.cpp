@@ -1,7 +1,6 @@
 // src/models/muse_glimmer/pack.cpp - reads the Muse Glimmer pack's meta section.
 #include "models/muse_glimmer/pack.hpp"
 
-#include "granite/kernels/logprobs.hpp"
 #include "granite/models/muse_glimmer/kernels.hpp"
 
 #include <cmath>
@@ -113,7 +112,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             d.block < 2 || d.block > kRows || d.n_kv < 1 || d.n_head < d.n_kv || d.n_head % d.n_kv || d.n_head / d.n_kv > 8 ||
             (d.n_head * kHeadDim) % kWGroup || (d.n_kv * kHeadDim) % 64 || d.n_ff < 2 * kWGroup || d.n_ff % kWGroup || d.n_ff > 32768 ||
             d.window < 1 || d.window > 8192 || !positive(d.eps) || !positive(d.theta - 1) || d.mask_id < 0 || d.mask_id >= g.n_vocab ||
-            d.conv_group < 1 || g.n_embd % d.conv_group || (g.n_embd / d.conv_group) % 4 || d.rank < 1 || d.rank % 16 || d.top_k < 1 || d.top_k > kernels::kLogprobMaxTop) {
+            d.conv_group < 1 || g.n_embd % d.conv_group || (g.n_embd / d.conv_group) % 4 || d.rank < 32 || d.rank % 32 || d.rank > 256 || d.top_k < 1 || d.top_k > kDraftTop) {
             err = path + ": a DFlash 2 drafter this engine does not run" + (missing.empty() ? "" : " (meta.gguf_kv lacks " + missing + ")");
             return false;
         }

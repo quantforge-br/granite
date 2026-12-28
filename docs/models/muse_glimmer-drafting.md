@@ -45,9 +45,10 @@ block, so the card reads the window's keys and values once for all sixteen rows.
 The rows a window tests also feed the next block: the model's stream copies the residual after the drafter's five
 layers, and another stream of the first card makes keys and values of the copies while the model goes on. A window's
 keys and values of all five drafter layers are one product, so the drafter's rows of them stand on the card twice, 34
-MB more. The next block's first attention waits for them. The path and the tree of a block's candidates are picked side
-by side. Of a prompt's last 2,048 rows the second card runs the drafter's product after layers 1 and 13 itself and
-sends one sum in place of two residuals.
+MB more. The next block's first attention waits for them. The scores of a block's candidates, each after each candidate
+of the row before, are made in one launch, and the path and the tree are read from them side by side. Of a prompt's
+last 2,048 rows the second card runs the drafter's product after layers 1 and 13 itself and sends one sum in place of
+two residuals.
 
 ## Measured
 

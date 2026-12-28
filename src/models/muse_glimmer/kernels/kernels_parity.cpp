@@ -15,10 +15,12 @@
 //   6. cells_copy between caches of different strides
 //   7. a tree window's rows (kTreeSlots) hold the bits of their rows in a window of their path, and tree_keep leaves the
 //      caches as that window does
+//   8. draft_rows and draft_walk against candidate_path and candidate_tree over the same candidates (bitwise)
 #include "granite/models/muse_glimmer/kernels.hpp"
 
 #include "granite/kernels/bf16_bits.hpp"
 #include "granite/kernels/f16_bits.hpp"
+#include "granite/kernels/logprobs.hpp"
 #include "granite/kernels/pair_sum.hpp"
 
 #include <cuda_runtime.h>
@@ -33,6 +35,8 @@
 #include <limits>
 #include <random>
 #include <stdexcept>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -1463,6 +1467,91 @@ void sustained(double seconds, int64_t T) {
                 (long long) T, ne ? ops / (early / ne) * 1e-12 : 0.0, nl ? ops / (late / nl) * 1e-12 : 0.0, seconds / 2);
 }
 
+// draft_rows and draft_walk against candidate_path and candidate_tree over the same candidates (bitwise): the path, a drawn
+// path with its proposal, the tree. The lists' heads repeat values, and rows of few tokens run out of them.
+void test_drafts() {
+    constexpr int V = 3000, R = 256, D = 15, L = 50, kTops[2] = {20, 7};
+    std::mt19937 g(31);
+    const auto half = [&](size_t n, unsigned seed) {
+        std::vector<uint16_t> v(n);
+        const std::vector<float> f = rnd(n, -0.4f, 0.4f, seed);
+        for (size_t i = 0; i < n; ++i) v[i] = bk::bf16_from_f32(f[i]);
+        return v;
+    };
+    const std::vector<int32_t> first{1234};
+    float* const h = dev(rnd((size_t) D * R, -1.0f, 1.0f, 5));
+    uint16_t *const pred = dev(half((size_t) V * R, 6)), *const succ = dev(half((size_t) V * R, 7));
+    int32_t* const anchor = dev(first);
+    for (const int top : kTops)
+        for (int round = 0; round < 6; ++round) {
+            // a row's tokens dealt to its lists, each in the lists' order: the larger value, then the lower token
+            std::vector<int32_t> lists((size_t) D * L * top * 2);
+            std::vector<float> rows((size_t) D * bk::kLogprobStride, 0.0f);
+            const int each = round == 5 ? 0 : top;   // the last round: rows of one list of 3 tokens
+            for (int p = 0; p < D; ++p) {
+                std::vector<int32_t> ids(V);
+                for (int i = 0; i < V; ++i) ids[(size_t) i] = i;
+                std::shuffle(ids.begin(), ids.end(), g);
+                std::vector<std::pair<float, int32_t>> all;
+                for (int l = 0; l < L; ++l) {
+                    std::vector<std::pair<float, int32_t>> list;
+                    for (int i = 0; i < (each ? each : l ? 0 : 3); ++i)
+                        list.push_back({-(float) (g() % 64) * (round & 1 ? 0.25f : 0.1f), ids[(size_t) (l * top + i)]});
+                    const auto order = [](const auto& x, const auto& y) { return x.first > y.first || (x.first == y.first && x.second < y.second); };
+                    std::sort(list.begin(), list.end(), order);
+                    all.insert(all.end(), list.begin(), list.end());
+                    std::sort(all.begin(), all.end(), order);
+                    for (int i = 0; i < top; ++i) {
+                        const float v = i < (int) list.size() ? list[(size_t) i].first : -INFINITY;
+                        int32_t* const at = &lists[(((size_t) p * L + l) * top + i) * 2];
+                        at[0] = i < (int) list.size() ? list[(size_t) i].second : V;
+                        std::memcpy(at + 1, &v, 4);
+                    }
+                }
+                for (int i = 0; i < top; ++i) {
+                    const int32_t id = i < (int) all.size() ? all[(size_t) i].second : -1;
+                    std::memcpy(&rows[(size_t) p * bk::kLogprobStride + 2 + 2 * i], &id, 4);
+                    rows[(size_t) p * bk::kLogprobStride + 3 + 2 * i] = id < 0 ? -INFINITY : all[(size_t) i].first;
+                }
+            }
+            int32_t* const dl = dev(lists);
+            float* const dr = dev(rows);
+            DraftRow* const scored = zeros<DraftRow>(D);
+            DraftPicks* const picks = zeros<DraftPicks>(1);
+            int32_t *const ids = zeros<int32_t>(D), *const q0 = zeros<int32_t>((size_t) D * top), *const q1 = zeros<int32_t>((size_t) D * top);
+            float *const conf = zeros<float>(D), *const p0 = zeros<float>((size_t) D * top), *const p1 = zeros<float>((size_t) D * top);
+            bk::DraftTree* const tree = zeros<bk::DraftTree>(1);
+            for (const int nodes : {16, 32, 0})
+                for (const float temperature : {0.0f, 0.8f}) {
+                    bk::CandidateDraw draw;
+                    draw.temperature = temperature;
+                    draw.seed = 77;
+                    draw.pos0 = 1000 + 15 * round;
+                    draw.q_ids = q0, draw.q_p = p0;
+                    bk::candidate_path(dr, bk::kLogprobStride, top, h, pred, succ, R, anchor, D, ids, conf, draw, nullptr);
+                    if (nodes) bk::candidate_tree(dr, bk::kLogprobStride, top, h, pred, succ, R, anchor, D, nodes, 0.6f, tree, nullptr);
+                    draw.q_ids = q1, draw.q_p = p1;
+                    draft_rows(dl, L, top, V, h, pred, succ, R, anchor, D, 0.6f, scored, nullptr);
+                    draft_walk(scored, D, top, nodes, 0.6f, draw, anchor, picks, nullptr);
+                    const DraftPicks got = host(picks, 1)[0];
+                    const bk::DraftTree want = host(tree, 1)[0];
+                    const std::string what = " of " + std::to_string(top) + " candidates, round " + std::to_string(round) + ", " + std::to_string(nodes) +
+                                             " nodes, temperature " + std::to_string(temperature);
+                    expect(std::memcmp(host(ids, D).data(), got.ids, D * 4) == 0, ("draft_walk: the path" + what).c_str());
+                    expect(std::memcmp(host(conf, D).data(), got.conf, D * 4) == 0, ("draft_walk: the chances" + what).c_str());
+                    expect(host(q0, (size_t) D * top) == host(q1, (size_t) D * top), ("draft_walk: the candidates" + what).c_str());
+                    const std::vector<float> x = host(p0, (size_t) D * top), y = host(p1, (size_t) D * top);
+                    expect(std::memcmp(x.data(), y.data(), x.size() * 4) == 0, ("draft_walk: the proposal" + what).c_str());
+                    if (nodes) expect(std::memcmp(&want, &got.tree, sizeof want) == 0, ("draft_walk: the tree" + what).c_str());
+                }
+            for (void* x : {(void*) dl, (void*) dr, (void*) scored, (void*) picks, (void*) ids, (void*) q0, (void*) q1, (void*) conf, (void*) p0, (void*) p1,
+                            (void*) tree})
+                cudaFree(x);
+        }
+    for (void* x : {(void*) h, (void*) pred, (void*) succ, (void*) anchor}) cudaFree(x);
+    std::printf("drafts: the path, the draw and the tree of draft_walk against candidate_path and candidate_tree\n");
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -1499,6 +1588,7 @@ int main(int argc, char** argv) {
         test_row_calls();
         test_meetings_beside_a_stream();
         test_cells_copy();
+        test_drafts();
         for (const int bits : {4, 8}) {
             test_tree(4, 24, 64, 60, 0, 1, bits);       // the window's rows wrap the ring and straddle two tiles
             test_tree(4, 24, 64, 126, 2, 2, bits);
