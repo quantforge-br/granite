@@ -138,7 +138,7 @@ display first. One card is refused.
 ## Memory
 
 A card's own shares take 7.2 GiB and the other card's shares of its stage's layers 3.0 GiB more, copied from that
-card when the pack is read. The drafter takes 1.2 GiB of the first card and 0.4 GiB of the second: its head is the
+card when the pack is read. The drafter takes 1.2 GiB of the first card and 0.5 GiB of the second: its head is the
 model's, a half on each card, and the second card holds a part of each layer's MLP. The windows' graphs grow to about
 120 MiB a card as windows of new sizes come.
 
@@ -231,19 +231,19 @@ Two RTX 3090 at a power limit of 270 W each,
 
 | Test | tok/s | Tokens a window | Rows a window |
 | --- | ---: | ---: | ---: |
-| prompt of 0.6k tokens | 3,857 | | |
-| prompt of 1.1k tokens | 4,268 | | |
-| prompt of 2.0k tokens | 4,710 | | |
-| prompt of 7.4k tokens | 5,177 | | |
-| prompt of 29k tokens | 5,050 | | |
+| prompt of 0.6k tokens | 3,878 | | |
+| prompt of 1.1k tokens | 4,350 | | |
+| prompt of 2.0k tokens | 4,804 | | |
+| prompt of 7.4k tokens | 5,263 | | |
+| prompt of 29k tokens | 5,107 | | |
 | prompt of 116k tokens | 3,960 | | |
 | prompt of 232k tokens | 3,065 | | |
-| conversation | 259 | 3.9 | 14.0 |
-| structured output | 1,000 | 15.9 | 15.9 |
-| prose | 178 | 2.5 | 8.9 |
+| conversation | 263 | 3.8 | 11.1 |
+| structured output | 1,023 | 15.9 | 15.9 |
+| prose | 184 | 2.6 | 9.6 |
 
-A window of one row takes 10.5 ms and one of 16 rows 12.7 to 13.3 ms; a whole round, with its block of drafts, 14.3 to
-15.9 ms. Reading the weights alone takes 7 ms of any window: 7.2 GiB on each card.
+A window of one row takes 10.5 ms and one of 16 rows 12.5 to 13.1 ms; a whole round, with its block of drafts, 14.1 to
+15.5 ms. Reading the weights alone takes 7 ms of any window: 7.2 GiB on each card.
 
 A prompt in tensor parallel spends 35 to 40% of its time on the link: each sum moves the chunk's rows both ways. A
 staged prompt spends none there, and both cards then draw their power limit from the first piece to the last: two
@@ -258,12 +258,12 @@ The same tests beside the INT4 pack, the mean of two runs or more:
 
 | Test | IQ3_S | INT4 |
 | --- | ---: | ---: |
-| prompt of 2.0k tokens | 2,801 | 4,710 |
-| prompt of 7.4k tokens | 3,158 | 5,177 |
-| prompt of 29k tokens | 3,158 | 5,050 |
-| conversation | 233 | 259 |
-| structured output | 860 | 1,000 |
-| prose | 161 | 178 |
+| prompt of 2.0k tokens | 2,801 | 4,804 |
+| prompt of 7.4k tokens | 3,158 | 5,263 |
+| prompt of 29k tokens | 3,158 | 5,107 |
+| conversation | 233 | 263 |
+| structured output | 860 | 1,023 |
+| prose | 161 | 184 |
 
 A block of these types takes more work to decode than 4-bit codes, and a prompt has no memory traffic to hide it
 behind: both cards run at their power limit. At `--max-context 1048576` the caches and buffers take 6,517 and
