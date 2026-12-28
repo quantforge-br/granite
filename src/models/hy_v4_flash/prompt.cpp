@@ -552,7 +552,7 @@ PromptPass::PromptPass(HyModel& m, const PromptSide (&sides)[kCards], int64_t po
     : impl_(std::make_unique<Impl>(m, sides, positions, abort, std::move(dump))) {}
 PromptPass::~PromptPass() = default;
 int PromptPass::run(const PromptRead& r) {
-    if (r.n < kFewest) throw std::runtime_error("a prompt's pass: too few rows");
+    if (r.n < 1) throw std::runtime_error("a prompt's pass: no rows");
     if (!impl_->clock.on()) return impl_->run(r);
     // a clock has room for so many waves
     int read = 0;
@@ -561,6 +561,7 @@ int PromptPass::run(const PromptRead& r) {
         const int most = (kProfiled - 1) * kChunk, left = r.n - read;
         part.tokens += read, part.pos += read, part.n = left <= most ? left : most - kChunk;
         for (int i = 0; read && i < kNgram - 1; ++i) part.before[i] = r.tokens[read - 1 - i];
+        if (r.picture) part.picture += (size_t) read * kEmbd;
         if (r.progress) part.progress = [&, from = read](int n) { r.progress(from + n); };
         const int n = impl_->run(part);
         read += n;
