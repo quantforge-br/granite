@@ -64,5 +64,9 @@ int main() {
     expect("hy_v4_flash", false);
 #endif
     check(model::adapter_names().size() == built, "registering twice keeps one adapter per name");
+    for (const std::string& name : model::adapter_names()) {
+        const model::ModelAdapter::ImageInput in = model::find_adapter(name)->image_input();
+        check(in.rows || !(in.encoder || in.projector_file), "a model that encodes pictures reads their rows");
+    }
     return failures ? 1 : 0;
 }
