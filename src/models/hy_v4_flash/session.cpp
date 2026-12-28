@@ -100,7 +100,7 @@ struct Lane {
         at = c->take<Place>(1);
         h = c->take<float>((size_t) kRows * kStreams * kEmbd);
         post = c->take<float>((size_t) kRows * kStreams);
-        sums = c->take<float>((size_t) kStreamPlaces * kStreamSums);
+        sums = c->take<float>(kStreamFloats);
         arrived = words(kStreamCounts);
         rows = c->take<uint16_t>((size_t) kEngramLayers * kRows * kEngramIn);
         valid = c->take<int32_t>(kRows);

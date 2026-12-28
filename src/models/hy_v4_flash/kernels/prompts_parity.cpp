@@ -652,14 +652,14 @@ std::vector<uint32_t> words_of(const uint16_t* v, size_t n) {
     return w;
 }
 struct Launch {   // what the stream kernels need of their own
-    float* sums = alloc<float>((size_t) kStreamPlaces * kStreamSums);
+    float* sums = alloc<float>(kStreamFloats);
     uint32_t* arrived = alloc<uint32_t>(kStreamCounts);
 };
 
-/// The rows of a prompt have the bits that a window gives them.
+/// The rows of a prompt against FP64, within a window's bounds, and with the same bits wherever they are in it.
 void streams_section() {
     Rng rng(14);
-    const int T = 3 * kStreamGroups + 2;
+    const int T = 2 * kStreamChains + 5, kFrom = 7;    // the second prompt has the first one's rows from kFrom on
     const size_t kRow = (size_t) kStreams * kEmbd;
     MixOnBoth mix(kMixes, rng);
     const std::vector<float> norm = floats(kEmbd, 1, 0.2, rng), post_norm = floats(kEmbd, 0.5, 0.2, rng);
@@ -676,24 +676,47 @@ void streams_section() {
     std::vector<int32_t> tokens((size_t) T);
     for (int32_t& t : tokens) t = (int32_t) (rng() % kTokens) + (rng() & 1 ? kFirst : 0);
     float *h = alloc<float>(T * kRow), *post = alloc<float>((size_t) T * kStreams);
-    float *h1 = alloc<float>(kRow), *post1 = alloc<float>(kStreams);
-    const std::vector<int> looked = g_small ? std::vector<int>{0, kStreamGroups, T - 1} : [&] {
+    float *h2 = alloc<float>(T * kRow), *post2 = alloc<float>((size_t) T * kStreams);
+    const std::vector<int> looked = g_small ? std::vector<int>{0, kStreamChains, T - 1} : [&] {
         std::vector<int> v((size_t) T);
         for (int t = 0; t < T; ++t) v[t] = t;
         return v;
     }();
-    const Read all = reads(T), one = reads(1);
-    const auto check = [&](const std::string& name, const std::function<void(int)>& alone) {
-        const auto y = host(h, T * kRow), p = host(post, (size_t) T * kStreams);
+    const Read all = reads(T), rest = reads(T);
+    const auto check = [&](const std::string& name, const std::function<void(int, Values&)>& streams_of, const std::function<void()>& again) {
+        const auto y = host(h, T * kRow), p = host(post, (size_t) T * kStreams), sum = host(all.q.sum, (size_t) T * kEmbd / kUnit);
         const auto b = host(all.b, (size_t) T * kEmbd);
         const Fetched q(all.q, T, kEmbd);
-        bool ok = true;
+        double ey = 0, ep = 0, eb = 0, eq = 0, es = 0;
         for (int t : looked) {
-            alone(t);
-            ok = ok && same(y, t * kRow, host(h1, kRow), 0, kRow) && same(p, (size_t) t * kStreams, host(post1, kStreams), 0, kStreams) &&
-                 same(b, (size_t) t * kEmbd, host(one.b, kEmbd), 0, kEmbd) && q.same_row(t, Fetched(one.q, 1, kEmbd), 0);
+            Values want(kRow), x;
+            double take[kStreams];
+            streams_of(t, want), mix.read(want, norm, x, take);
+            const double top = spread(want), wide = spread(x);
+            for (size_t i = 0; i < kRow; ++i) ey = larger(ey, std::fabs(y[t * kRow + i] - want[i]) / top);
+            for (int i = 0; i < kStreams; ++i) ep = larger(ep, std::fabs(p[(size_t) t * kStreams + i] - take[i]));
+            for (int c = 0; c < kEmbd; ++c) {
+                eb = larger(eb, std::max(0.0, std::fabs(bf16_value(b[(size_t) t * kEmbd + c]) - x[c]) - std::fabs(x[c]) * 0x1p-8) / wide);
+                eq = larger(eq, std::fabs(q(t, c) - x[c]) / std::max(q.s[((size_t) t * kEmbd + c) / kUnit], 1e-30f));
+            }
+            for (int i = 0; i < kEmbd / kUnit; ++i) {
+                int codes = 0;
+                for (int c = 0; c < kUnit; ++c) codes += q.q[(size_t) t * kEmbd + i * kUnit + c];
+                es = larger(es, std::fabs(sum[(size_t) t * kEmbd / kUnit + i] - codes * q.s[(size_t) t * kEmbd / kUnit + i]) / std::max(q.s[(size_t) t * kEmbd / kUnit + i], 1e-30f));
+            }
         }
-        expect(ok, name + ": a window's bits");
+        within(ey, 1e-6, name + ": the streams"), within(eb, 1e-5, name + ": BF16 rows"), within(eq, 0.501, name + ": int8 rows, in steps");
+        within(ep, 1e-5, name + ": takes"), within(es, 1e-3, name + ": the codes' sums, in steps");
+        expect(all_zero(host(own.arrived, kStreamCounts)) && *g_abort == 0, name + ": the counts are empty again");
+        again();
+        const auto y2 = host(h2, T * kRow), p2 = host(post2, (size_t) T * kStreams), sum2 = host(rest.q.sum, (size_t) T * kEmbd / kUnit);
+        const auto b2 = host(rest.b, (size_t) T * kEmbd);
+        const Fetched q2(rest.q, T, kEmbd);
+        const size_t n = T - kFrom;
+        expect(same(y, kFrom * kRow, y2, 0, n * kRow) && same(p, (size_t) kFrom * kStreams, p2, 0, n * kStreams) && same(b, (size_t) kFrom * kEmbd, b2, 0, n * kEmbd) &&
+                   same(q.q, (size_t) kFrom * kEmbd, q2.q, 0, n * kEmbd) && same(q.s, (size_t) kFrom * kEmbd / kUnit, q2.s, 0, n * kEmbd / kUnit) &&
+                   same(sum, (size_t) kFrom * kEmbd / kUnit, sum2, 0, n * kEmbd / kUnit),
+               name + ": the same bits at other places");
         expect(all_zero(host(own.arrived, kStreamCounts)) && *g_abort == 0, name + ": the counts are empty again");
         double size = 0;
         for (float v : y) size += std::fabs(v);
@@ -702,13 +725,13 @@ void streams_section() {
     Update u;
     u.tokens = dev(tokens), u.first = kFirst, u.embd = dev(std::vector<uint16_t>(embd.begin() + kTokens * kEmbd, embd.end())), u.embd_other = dev(embd);
     streams(h, post, u, all, T, own.sums, own.arrived, g_abort, nullptr);
-    check("streams from tokens", [&](int t) {
+    check("streams from tokens", [&](int t, Values& want) {
+        const uint16_t* const from = embd.data() + (size_t) (tokens[t] < kFirst ? tokens[t] : tokens[t] - kFirst + kTokens) * kEmbd;
+        for (size_t i = 0; i < kRow; ++i) want[i] = bf16_value(from[i % kEmbd]);
+    }, [&] {
         Update v = u;
-        v.tokens = u.tokens + t, v.embd_other = nullptr;
-        std::vector<uint32_t> words((size_t) kEmbd / 2, 0u);
-        if (tokens[t] < kFirst) words = words_of(embd.data() + (size_t) tokens[t] * kEmbd, kEmbd);
-        v.link = {alloc<uint32_t>(kEmbd / 2), dev(words)};
-        streams(h1, post1, v, one, 1, own.sums, own.arrived, g_abort, nullptr);
+        v.tokens = u.tokens + kFrom;
+        streams(h2, post2, v, rest, T - kFrom, own.sums, own.arrived, g_abort, nullptr);
     });
     const Output out(T, rng);
     std::vector<uint16_t> other((size_t) T * kEmbd);
@@ -717,12 +740,15 @@ void streams_section() {
     Update v;
     v.own = dev(out.own), v.other = dev(other), v.norm = dev(post_norm);
     streams(h, post, v, all, T, own.sums, own.arrived, g_abort, nullptr);
-    check("streams and an output", [&](int t) {
-        must(cudaMemcpy(h1, before.data() + t * kRow, kRow * 4, cudaMemcpyHostToDevice));
-        must(cudaMemcpy(post1, posts.data() + (size_t) t * kStreams, kStreams * 4, cudaMemcpyHostToDevice));
+    check("streams and an output", [&](int t, Values& want) {
+        std::copy_n(before.begin() + t * kRow, kRow, want.begin());
+        add_output(want, out.sum[t], post_norm, posts.data() + (size_t) t * kStreams);
+    }, [&] {
+        must(cudaMemcpy(h2, before.data() + kFrom * kRow, (T - kFrom) * kRow * 4, cudaMemcpyHostToDevice));
+        must(cudaMemcpy(post2, posts.data() + (size_t) kFrom * kStreams, (size_t) (T - kFrom) * kStreams * 4, cudaMemcpyHostToDevice));
         Update a = v;
-        a.own = v.own + (size_t) t * kEmbd, a.other = nullptr, a.link = {nullptr, dev(words_of(other.data() + (size_t) t * kEmbd, kEmbd))};
-        streams(h1, post1, a, one, 1, own.sums, own.arrived, g_abort, nullptr);
+        a.own = v.own + (size_t) kFrom * kEmbd, a.other = v.other + (size_t) kFrom * kEmbd;
+        streams(h2, post2, a, rest, T - kFrom, own.sums, own.arrived, g_abort, nullptr);
     });
     if (g_bench) {
         const size_t n = kChunk;
