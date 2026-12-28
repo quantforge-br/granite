@@ -49,11 +49,15 @@ rows of a text, beside what the formats above cause when the reference itself ro
 
 | | Engine | Its formats, simulated |
 | --- | ---: | ---: |
-| Attention, 42 layers | 0.55% to 1.78% | 0.55% to 1.78% |
-| Dense block and experts, 38 layers | 0.72% to 1.10% | 0.71% to 1.10% |
+| Attention, 42 layers | 0.56% to 1.76% | 0.55% to 1.77% |
+| Experts, 37 layers | 0.78% to 1.42% | 0.78% to 1.42% |
+| Experts of the last layer, which has a window's rows alone | 0.82% | 0.84% |
+
+With one scale for 32 values in a prompt too, the experts would be at 0.72% to 1.10%. The wider one moves the loss against BF16 by less
+than its measurement resolves.
 
 In 2% of the rows of a layer the engine takes another expert than the reference for the last of the 16 places. The two are then
-less than 0.001 apart in the router's score, and the block's output moves by 5% to 17%.
+less than 0.001 apart in the router's score, and the block's output moves by 7% (median; 24% at most).
 
 The model carries small errors far, and not in the same rows for two engines. With the embeddings moved by 0.1% of their RMS, the
 reference against itself ends the last layer 5% off, at a KL divergence of 0.020 and 95.7% of equal top tokens; llama.cpp's
@@ -89,7 +93,7 @@ build/hy_v4_flash_quality model.granite base.kld rows.f32 --engram Hy4.1-flash-E
 
 Over 100 texts of WikiText-2 (25,500 rows, 512 tokens a text, no chat template):
 
-| | BF16 | Pack |
+| | BF16 | This engine and pack |
 | --- | ---: | ---: |
 | Perplexity | 32.71 ± 0.92 | 39.49 |
 | KL(BF16 \|\| pack), nats: mean, median | | 0.848 ± 0.064, 0.176 |
