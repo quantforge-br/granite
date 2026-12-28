@@ -60,6 +60,9 @@ reference against itself ends the last layer 5% off, at a KL divergence of 0.020
 streams end 8% off, this engine's 9%. So logits do not tell a wrong kernel from a rounded one here: the sublayers do, and the loss
 against BF16.
 
+**In conversations** (English, Portuguese and code, 2,044 rows of replies) the engine's logits are at a mean KL of 0.0030 from the
+reference's, with 98.14% of equal top tokens.
+
 **After a picture**, the logits are as near the reference as after text. Greedy replies to seven pictures, 48 by 40 to 2048 by 1536
 pixels, against the replies to the same questions with the picture's content as text:
 
@@ -88,12 +91,13 @@ Over 100 texts of WikiText-2 (25,500 rows, 512 tokens a text, no chat template):
 
 | | BF16 | Pack |
 | --- | ---: | ---: |
-| Perplexity | 32.71 ± 0.92 | 39.44 |
-| KL(BF16 \|\| pack), nats: mean, median | | 0.844 ± 0.062, 0.176 |
-| Same top token | | 72.04% |
+| Perplexity | 32.71 ± 0.92 | 39.49 |
+| KL(BF16 \|\| pack), nats: mean, median | | 0.848 ± 0.064, 0.176 |
+| Same top token | | 72.08% |
 
 BF16's perplexity is the one that llama.cpp measured while it wrote the base, as the page of the dataset (`jabbatheduck/basalt-kld`) gives
 it. The file itself gives 31.74: it keeps no log-probability more than 16 below a row's largest logit, and 366 of the rows are there.
 
 This is what the weights lose, not the engine: on the first 8 texts (2,040 rows) the same weights in FP32 are at 0.941 and 72.99%,
-and the engine at 0.894 and 72.60%, -0.048 ± 0.074 apart in pairs. The mean is far above the median because a few rows move a lot.
+and the engine at 0.880 and 72.89%, -0.061 ± 0.055 apart in pairs (95% over the texts). The mean is far above the median because a
+few rows move a lot.

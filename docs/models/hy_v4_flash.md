@@ -114,7 +114,7 @@ The most memory each card held during a request, and the least it had free:
 
 | `--max-context` | Drafter | Prompt (tokens) | Used on GPU 0, GPU 1 (MiB) | Free (MiB) |
 | ---: | --- | ---: | ---: | ---: |
-| 65,536 | yes | 3,195 | 23,393, 23,333 | 753, 813 |
+| 65,536 | yes | 64,000 | 23,367, 23,331 | 779, 815 |
 | 131,072 | yes | 124,945 | 23,909, 23,849 | 237, 297 |
 | 196,608 | `--spec 0` | 191,161 | 23,923, 23,887 | 223, 259 |
 
@@ -124,19 +124,19 @@ is on the cards. Do not use 131,072 with the drafter on a card that also draws t
 left. A longer context gains from `--spec 0`, which frees the drafter's memory. A start that does not fit says so. The kernels take at
 most 196,608 of context.
 
-The request with 124,945 tokens took 41 s, the one with 191,161 took 64 s, and both replies had the two notes that stood a tenth and
-two thirds into the text. Pictures take 20 MiB a card more.
+The replies to the two longest prompts had both notes that stood a tenth and two thirds into the text. Pictures take 20 MiB a card
+more.
 
 `granite-bench` on two RTX 3090s at 270 W each, seed 7:
 
 | | No drafter | Drafter |
 | --- | ---: | ---: |
-| 512-token prompt (tok/s) | 2,018 | 2,024 |
-| 2k prompt (tok/s) | 3,175 | 3,204 |
-| 16k prompt (tok/s) | 3,442 | 3,469 |
-| 64k prompt (tok/s) | 3,338 | 3,360 |
-| Decode: conversation, structured, prose (tok/s) | 114, 113, 113 | 197, 439, 151 |
-| Tokens a window: conversation, structured, prose | 1 | 2.47, 7.88, 1.76 |
+| 512-token prompt (tok/s) | 2,261 | 2,264 |
+| 2k prompt (tok/s) | 3,657 | 3,692 |
+| 16k prompt (tok/s) | 3,986 | 4,015 |
+| 64k prompt (tok/s) | 3,877 | 3,899 |
+| Decode: conversation, structured, prose (tok/s) | 113, 111, 111 | 190, 434, 150 |
+| Tokens a window: conversation, structured, prose | 1 | 2.41, 7.86, 1.77 |
 
 ## Limits
 
