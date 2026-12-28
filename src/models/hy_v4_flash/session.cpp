@@ -686,10 +686,10 @@ public:
     Result prefill_embeddings(const float* rows, int n, int64_t pos, model::ImageGrid grid) override try {
         if (m.image_pad < 0) return {Status::Refused, "started without --vision"};
         if (!rows || n < 1 || grid.nx < 1 || (int64_t) grid.nx * grid.ny != n) return {Status::Refused, "invalid picture rows"};
+        if (pictures.count(pos) >= Pictures::kMost)
+            return {Status::Refused, "a conversation has at most " + std::to_string(Pictures::kMost) + " pictures"};
         const std::vector<int32_t> pads((size_t) n, m.image_pad);
         if (auto z = begin(pads.data(), n, pos); !z.ok()) return z;
-        if (pictures.blocks().size() == (size_t) Pictures::kMost)
-            return {Status::Refused, "a conversation has at most " + std::to_string(Pictures::kMost) + " pictures"};
         pictures.add(pos, n, grid.nx);
         PromptRead p;
         p.tokens = pads.data(), p.n = n, p.picture = rows;

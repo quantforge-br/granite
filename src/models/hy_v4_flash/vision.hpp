@@ -75,6 +75,8 @@ public:
     bool holds(int64_t cell) const;
     /// A picture from `cell` on, after everything there is.
     void add(int64_t cell, int rows, int columns) { blocks_.push_back({cell, rows, columns, at(cell).t}); }
+    /// How many pictures start before the cell.
+    int count(int64_t cell) const;
     /// Forgets the cells from `cell` on.
     void rewind(int64_t cell);
     const std::vector<Block>& blocks() const { return blocks_; }

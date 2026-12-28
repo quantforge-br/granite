@@ -35,6 +35,9 @@ const Pictures::Block* Pictures::before(int64_t cell) const {
     const auto after = std::upper_bound(blocks_.begin(), blocks_.end(), cell, [](int64_t c, const Block& b) { return c < b.cell; });
     return after == blocks_.begin() ? nullptr : &after[-1];
 }
+int Pictures::count(int64_t cell) const {
+    return (int) (std::partition_point(blocks_.begin(), blocks_.end(), [&](const Block& b) { return b.cell < cell; }) - blocks_.begin());
+}
 bool Pictures::holds(int64_t cell) const {
     const Block* const b = before(cell);
     return b && cell < b->end();

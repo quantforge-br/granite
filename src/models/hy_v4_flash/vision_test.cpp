@@ -93,6 +93,7 @@ int main() {
         p.add(3, 8, 4);
         check(p.at(11).t == 7 && p.shift(11) == -4 && p.shift(40) == -4 && p.shift(2) == 0, "positions: the text after a 2x3 picture");
         check(p.holds(3) && p.holds(10) && !p.holds(2) && !p.holds(11), "positions: a picture's own cells");
+        check(p.count(3) == 0 && p.count(4) == 1 && p.count(40) == 1, "positions: the pictures before a cell");
         hy4::Pictures inside = p;
         inside.rewind(8);
         check(inside.holds(7) && !inside.holds(8) && inside.at(7).h == 4 && inside.at(8).t == 5, "positions: back into a picture");
