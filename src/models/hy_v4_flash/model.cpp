@@ -220,6 +220,12 @@ model::Result HyModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     ctx = req.max_context > 0 ? req.max_context : 32768;
     if (ctx > (int64_t) kMostPools * kPool) return fail("--max-context is at most " + std::to_string((int64_t) kMostPools * kPool));
     if (ctx > geo.context_length) return fail("--max-context passes the model's " + std::to_string(geo.context_length));
+    if (req.vision) {
+        if (!pack_.file.load_meta(err)) return fail(err);
+        image_pad = hy_v4_flash::image_pad(pack_.file.meta());
+        if (image_pad < 0) return fail("--vision: the pack does not name the token of a picture's rows");
+        if (!images.open(pack_.file.range("vision/mmproj"), kEmbd, err)) return fail("--vision: " + err);
+    }
     if (req.spec > 1 && !geo.draft.present) return fail("--spec above 1: the pack has no drafter");
     spec = req.spec > 1 ? std::min(req.spec, kRows) : 0;
     tp_check = req.diag_tp_check;

@@ -203,8 +203,10 @@ __device__ __forceinline__ void latent_block(float (&squares)[kRows][kKeyRow / 3
     }
 }
 
-// The rows' index keys, and the pools whose last row is one of them: a mean of the four rows' values by the softmax of their gates.
-__device__ __forceinline__ void pool_block(PoolMemory& S, const IndexWeights& x, const float* key, int pos, int T, const SparseCache& c) {
+// The rows' index keys, and the pools whose last row is one of them: a mean of the four rows' values by the softmax of their gates. A pool
+// turns by its first row's position.
+__device__ __forceinline__ void pool_block(PoolMemory& S, const IndexWeights& x, const float* key, const Place& at, int T, const SparseCache& c) {
+    const int pos = at.pos;
     constexpr int kUnits = kIndexDim / 16, kTiles = kIndexDim / 32;
     static_assert(kWarps == 2 * kTiles * (kRows / kPass) && kTail >= kRows + kPool);
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2;
@@ -263,7 +265,8 @@ __device__ __forceinline__ void pool_block(PoolMemory& S, const IndexWeights& x,
         const float* const norm = x.norm + 64 * half + 2 * lane;
         float a = from[0] * S.inv[pool] * __ldg(norm), b = from[1] * S.inv[pool] * __ldg(norm + 1);
         if (half) {
-            const Angle turn(kTurnsSparse, number * kPool, lane);
+            const int row = number * kPool + at.shift;
+            const Angle turn(kTurnsSparse, number * kPool < pos ? at.open : RopePos{row, row, row}, lane);
             const float y = turn.second(a, b);
             a = turn.first(a, b), b = y;
         }
@@ -289,13 +292,13 @@ __global__ void __launch_bounds__(kThreads, 1) open_kernel(const LatentWeights l
         PoolMemory pool;
         __device__ Memory() {}
     } S;
-    const int pos = at->pos;
+    const int turned = at->pos + at->shift;                // the first row's rotary position
     int block = blockIdx.x;
-    if (block < kHeads) return head_block(S.head, l, w, block, o, pos, T, k);
-    if ((block -= kHeads) < kIndexBlocks) return index_block(S.index, l, x, block, o, pos, T, k);
+    if (block < kHeads) return head_block(S.head, l, w, block, o, turned, T, k);
+    if ((block -= kHeads) < kIndexBlocks) return index_block(S.index, l, x, block, o, turned, T, k);
     if ((block -= kIndexBlocks) < kWeightBlocks) return weight_block(S.weights, x, block, b, T, k);
-    if (block == kWeightBlocks) return latent_block(S.latent.squares, S.latent.inv, l, o.kv, pos, T, {c.latent, c.scale, c.rope}, (size_t) pos);
-    pool_block(S.pool, x, o.key, pos, T, c);
+    if (block == kWeightBlocks) return latent_block(S.latent.squares, S.latent.inv, l, o.kv, turned, T, {c.latent, c.scale, c.rope}, (size_t) at->pos);
+    pool_block(S.pool, x, o.key, *at, T, c);
 }
 
 // A draft block's: its rows' latents stay among themselves, and its rows all read what the row before them did.
@@ -308,11 +311,11 @@ __global__ void __launch_bounds__(kThreads, 1) draft_open_kernel(const LatentWei
         } latent;
         __device__ Memory() {}
     } S;
-    if (blockIdx.x < kHeads) return head_block(S.head, l, w, blockIdx.x, o, at->at.pos, T, k);
+    if (blockIdx.x < kHeads) return head_block(S.head, l, w, blockIdx.x, o, at->at.pos + at->at.shift, T, k);
     const int32_t* const from = picked + (size_t) at->row * (kPools + 1);
 #pragma unroll 1
     for (int i = threadIdx.x; i <= kPools; i += kThreads) k.picked[i] = from[i];
-    latent_block(S.latent.squares, S.latent.inv, l, o.kv, at->at.pos, T, own, 0);
+    latent_block(S.latent.squares, S.latent.inv, l, o.kv, at->at.pos + at->at.shift, T, own, 0);
 }
 
 // ---- the choice of pools ----

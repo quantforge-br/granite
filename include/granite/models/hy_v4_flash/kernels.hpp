@@ -108,6 +108,8 @@ struct ExpertWeights {
 struct Place {
     int32_t pos = 0;     ///< the window's first row
     uint32_t turn = 0;   ///< the window's number, never 0: what the host has read for it is in slot turn % kFeedSlots (EngramFeed)
+    int32_t shift = 0;   ///< a window's rows are text: row t's rotary position is pos + shift + t
+    RopePos open;        ///< the rotary position of cell pos / kPool kPool, whose pool a window may finish: it may be a picture's
 };
 
 /// What the last sublayer adds to the streams, one of the three; none: nothing.
@@ -131,11 +133,14 @@ struct Read {
     Act8 q;                            ///< with `sum` when it has a place
 };
 /// h [T][kStreams][kEmbd] += the update, to each stream by its number in `post` [T][kStreams] normed to a mean square of 1; then
-/// the next sublayer's rows, and its numbers into `post`. `sums` [2 kRows][kStreamSums] and `arrived` [2 kRows] are the launch's
+/// the next sublayer's rows, and its numbers into `post`. `sums` [kStreamPlaces][kStreamSums] and `arrived` [kStreamCounts] are the launch's
 /// own; `arrived` is zero before and after. T <= kChunk; past kRows nothing comes over `link`.
 void streams(float* h, float* post, const Update& u, const Read& r, int T, float* sums, uint32_t* arrived, uint32_t* abort, void* stream);
 constexpr int kStreamParts = 16, kStreamSums = kStreamParts * 64;
 constexpr int kStreamGroups = 15;    ///< of blocks over a prompt's rows
+constexpr int kStreamTurns = 6;      ///< of a group, whose sums have a place each
+constexpr int kStreamPlaces = kStreamGroups * kStreamTurns, kStreamCounts = kStreamGroups * (kStreamTurns + 1);
+static_assert(kStreamPlaces >= 2 * kRows && kStreamCounts >= 3 * kRows);   // a window's rows are a group each, with two places
 
 /// What the host reads from the n-gram table for a window, in memory of its own that both cards see: the first n-gram layer's rows are
 /// there once ready[slot][0] is the window's turn, the others' once ready[slot][1] is.
@@ -179,10 +184,12 @@ struct WindowTile {
     uint8_t columns[kLatent / 16][32][8];   ///< the codes plus 128 [16 columns][lane]: columns g and g + 8, rows 4 t .. 4 t + 3
     float scale[kKeyGroups][kTileRows];
 };
-/// The attention of a sliding layer's heads, a block a head: queries from o.q, the scores of the last kWindow rows, their
-/// values, times the sigmoid of o.gate: out [T][heads kHeadDim] int8. The rows' own latents enter the ring.
+/// The attention of a sliding layer's heads: queries from o.q, the scores of the last kWindow rows, their values, times the sigmoid of
+/// o.gate: out [T][heads kHeadDim] int8. The rows' own latents enter the ring. `told` [2 kRows][heads][kToldWords] are the words that a
+/// head's two blocks tell each other, zero before and after.
+constexpr int kToldWords = kHeadDim / 4 + kWindow + 2 * kTileRows + kHeadDim / 2;   ///< of a block and row: query, scores, value
 void window_heads(const LatentWeights& l, const HeadWeights& w, int heads, const Opened& o, const Place* at, int T, WindowTile* ring,
-                  const Act8& out, void* stream);
+                  const Act8& out, uint32_t* told, uint32_t* abort, void* stream);
 /// A sparse layer's cache, a row a position: int8 latents under a scale a kKeyGroup values, and the rope part turned by its position.
 /// Then what the layer chooses rows by: a key for every kPool positions, int8 under a scale a half of it, in tiles of 16; and what the
 /// last kTail positions, at p % kTail, give the key of their pool.
@@ -238,12 +245,13 @@ void dense_out(const DenseWeights& w, const uint16_t* hidden, int T, uint16_t* o
 struct Plan {
     int32_t groups = 0;
     int32_t expert[kRows * kUsed];
-    int8_t row[kRows * kUsed][kPass];       ///< below 0: none
-    int8_t entry[kRows * kUsed][kRows];     ///< a window's row's place in `row`, below 0: none
-    float weight[kRows * kUsed][kPass];
+    alignas(8) int8_t row[kRows * kUsed][kPass];    ///< a group's rows first, then below 0; the card reads a group's as one word
+    int8_t rank[kRows * kUsed][kPass];      ///< the expert's place among that row's own
+    float weight[kRows][kUsed];             ///< of a row's own experts, in the order of their numbers
 };
 /// A row in the experts' width as two cards make it, half a card: words of four int8 values, then of a group's scale.
 constexpr int kLatentWords = kExpertWidth / 4 / kCards + kExpertWidth / kUnit / kCards;
+constexpr int kOutParts = kExpertWidth / 64;   ///< of the experts' width: a block of experts_out has one of a group's
 struct ExpertWork {
     float* scores = nullptr;            ///< [T][kExperts]
     uint32_t* input = nullptr;          ///< words [T][kCards][kLatentWords]: this card's own copy of its half, and
@@ -251,6 +259,8 @@ struct ExpertWork {
     Act8 shared;                        ///< [T][kFfShare], the shared expert's hidden values
     Plan* plan = nullptr;
     Act8 hidden;                        ///< [kRows kUsed][kPass][kFfShare]
+    float* parts = nullptr;             ///< [T][kUsed][kExpertWidth]: what each of a row's own experts makes of it
+    uint32_t* made = nullptr;           ///< [kOutParts]: how many groups have left their part there; zero before and after
     float* sum = nullptr;               ///< [T][kExpertWidth / 2]: the card's half of its experts' sum
     Link sum_link;                      ///< FP16 words [T][kExpertWidth / 4]: the other card's part of that half
 };
@@ -279,13 +289,13 @@ void prompt_open(const LatentWeights& w, const uint8_t* index_key, const Tiles& 
 /// The rows q [T][kQueryRank] normed: int8, and BF16 into b unless it is null.
 void prompt_inner(const LatentWeights& w, const float* q, int T, const Act8& out, uint16_t* b, void* stream);
 /// The heads' queries as an attention takes them: in the latents' space int8 [T][heads][kLatent] under scales [T][heads][kKeyGroups], and
-/// the rope part turned, BF16 [T][heads][kRope].
+/// the rope part turned, BF16 [T][heads][kRope]. `places`, here and below: the rows' rotary positions [T].
 struct HeadQueries {
     int8_t* codes = nullptr;
     float* scale = nullptr;
     uint16_t* turned = nullptr;
 };
-void prompt_queries(const HeadWeights& w, int heads, bool sparse, const Act8& inner, const Place* at, int T, const HeadQueries& out, void* stream);
+void prompt_queries(const HeadWeights& w, int heads, bool sparse, const Act8& inner, const RopePos* places, int T, const HeadQueries& out, void* stream);
 /// Cached rows one after the other, as SparseCache has them.
 struct LatentRows {
     int8_t* latent = nullptr;       ///< [rows][kLatent]
@@ -297,7 +307,7 @@ constexpr int kSpan = 64;            ///< rows of a run that see the same cells
 constexpr int kWindowRows = kWindow + kSpan + kChunk;
 constexpr int window_base(int pos) { return pos / kSpan * kSpan - kWindow; }
 /// The latents of the rows kv [T][kKeyRow]: a sparse layer's into its cache, a sliding layer's into its rows for the run.
-void prompt_latents(const LatentWeights& w, bool sparse, const float* kv, const Place* at, int T, const LatentRows& to, void* stream);
+void prompt_latents(const LatentWeights& w, bool sparse, const float* kv, const Place* at, const RopePos* places, int T, const LatentRows& to, void* stream);
 /// What a run reads of the ring, and what it leaves there.
 void prompt_window_open(const WindowTile* ring, const Place* at, const LatentRows& to, void* stream);
 void prompt_window_close(const LatentRows& from, const Place* at, int T, WindowTile* ring, void* stream);
@@ -320,8 +330,8 @@ struct PromptSparse {
 };
 /// The indexer's queries and weights from the inner queries b, BF16, and the residual x, BF16; the pools that the rows complete, and the cache's
 /// tail, from key [T][kIndexDim]. b null: the pools and the tail alone.
-void prompt_index(const IndexWeights& w, const uint16_t* b, const uint16_t* x, const float* key, const Place* at, int T, const SparseCache& c, const PromptSparse& k,
-                  void* stream);
+void prompt_index(const IndexWeights& w, const uint16_t* b, const uint16_t* x, const float* key, const Place* at, const RopePos* places, int T, const SparseCache& c,
+                  const PromptSparse& k, void* stream);
 void prompt_choose(const Place* at, int T, const SparseCache& c, const PromptSparse& k, void* stream);
 /// What the heads read, k.means; then the values times the sigmoids, out [T][heads kHeadDim] int8.
 void prompt_sparse(const HeadWeights& w, int heads, const HeadQueries& q, const SparseCache& c, const Place* at, int T, const PromptSparse& k, void* stream);

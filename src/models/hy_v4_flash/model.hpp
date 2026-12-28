@@ -10,6 +10,7 @@
 #include "granite/model/adapter.hpp"
 #include "granite/models/hy_v4_flash/kernels.hpp"
 #include "models/hy_v4_flash/pack.hpp"
+#include "models/hy_v4_flash/vision.hpp"
 
 #include <cuda_runtime.h>
 
@@ -75,6 +76,8 @@ public:
     Geometry geo;
     EngramHash hash;
     EngramTable table;
+    ImageEncoder images;                       ///< --vision
+    int32_t image_pad = -1;                    ///< the token that a picture's rows have in the text
     int64_t ctx = 0;
     int spec = 0;                              ///< the most rows of a window of drafts, 0: there is no drafter
     bool tp_check = false;
