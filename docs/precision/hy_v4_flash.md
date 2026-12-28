@@ -23,7 +23,7 @@ what it loses against the release is most of what this page measures.
 
 A window's kernel gives a row bits that depend on its own input alone: not on its place in the window, on the rows beside it, or on how many
 wrong drafts came before it. A prompt's kernels compute the same with sums in another order, and there a sparse layer's row
-depends on the group of eight that it is in.
+depends on the group of four that it is in.
 
 ## Kernel checks
 

@@ -321,18 +321,18 @@ void prompt_window_close(const LatentRows& from, const Place* at, int T, WindowT
 /// A sliding layer's heads: their values times the sigmoids, out [T][heads kHeadDim] int8.
 void prompt_window(const HeadWeights& w, int heads, const HeadQueries& q, const LatentRows& rows, const uint16_t* sigmoids, const Place* at, int T, const Act8& out,
                    void* stream);
-/// A sparse layer's choice for a run. Eight rows side by side, from a multiple of eight on, read together the pools that one of them chose: a
-/// row's values depend on these eight.
+/// A sparse layer's choice for a run. kTogether rows side by side, from a multiple of that on, read together the pools that one of them
+/// chose: a row's values depend on these. The fewer rows, the fewer pools that most of them did not choose.
 constexpr int kScoreRows = 160;      ///< whose scores are there at a time
-constexpr int kTogether = 8;
+constexpr int kTogether = 4;
 constexpr int kMostTogether = kTogether * kPools;
-constexpr int prompt_eights(int T) { return (T + kTogether - 1) / kTogether + 1; }   ///< at most
+constexpr int prompt_unions(int T) { return (T + kTogether - 1) / kTogether + 1; }   ///< at most
 struct PromptSparse {
     uint16_t* key = nullptr;        ///< BF16 [T][kIndexDim]: the rows' keys for the indexer, normed
     float* own = nullptr;           ///< [T][2][kIndexDim]: their values and gates
     SparseWork k;                   ///< index, index_scale, index_weight and picked of T rows, scores [kScoreRows][pools]
-    uint32_t* read = nullptr;       ///< [prompt_eights(T)][kMostTogether]: 256 times a pool plus a bit for each row that reads it, ascending
-    int32_t* many = nullptr;        ///< [prompt_eights(T)]
+    uint32_t* read = nullptr;       ///< [prompt_unions(T)][kMostTogether]: 256 times a pool plus a bit for each row that reads it, ascending
+    int32_t* many = nullptr;        ///< [prompt_unions(T)]
     uint16_t* means = nullptr;      ///< BF16 [T][heads][kLatent]
 };
 /// The indexer's queries and weights from the inner queries b, BF16, and the residual x, BF16; the pools that the rows complete, and the cache's

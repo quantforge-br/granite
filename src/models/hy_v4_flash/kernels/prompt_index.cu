@@ -234,7 +234,7 @@ __global__ void __launch_bounds__(kPromptThreads) score_kernel(const Place* at, 
     }
 }
 
-// ---- what eight rows read ----
+// ---- what rows read together ----
 
 constexpr int kReadThreads = 512;
 struct ReadMemory {
@@ -310,7 +310,7 @@ void prompt_choose(const Place* at, int T, const SparseCache& c, const PromptSpa
         score_kernel<<<dim3(kSegments, (n + kScoreBlock - 1) / kScoreBlock), kPromptThreads, sizeof(ScoreMemory), st>>>(at, first, n, c.pools, k.k);
         sparse_pick(at, first, n, k.k, stream);
     }
-    read_kernel<<<prompt_eights(T), kReadThreads, sizeof(ReadMemory), st>>>(at, T, k);
+    read_kernel<<<prompt_unions(T), kReadThreads, sizeof(ReadMemory), st>>>(at, T, k);
     check_launch("prompt_choose");
 }
 

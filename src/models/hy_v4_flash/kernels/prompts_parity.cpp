@@ -334,7 +334,7 @@ double pool_code(const std::vector<PoolTile>& t, int n, int c) {
 
 void sparse_section() {
     Rng rng(17);
-    const int heads = g_small ? 8 : kHeadsSparse / kCards, cols = heads * kHeadDim, kPositions = g_small ? 4096 : 40960;
+    const int heads = kHeadsSparse / kCards, cols = heads * kHeadDim, kPositions = g_small ? 4096 : 40960;
     Units vb(heads * kHeadDim, kLatent, 0.05, rng), query(kIndexHeads * kIndexDim, kQueryRank, 0.03, rng), pool_value(kIndexDim, kIndexDim, 0.08, rng), pool_gate(kIndexDim, kIndexDim, 0.08, rng);
     const std::vector<float> kv_norm = floats(kLatent, 1, 0.2, rng), sinks = floats(heads, 1, 1, rng), key_norm = floats(kIndexDim, 1, 0.2, rng), pool_norm = floats(kIndexDim, 1, 0.2, rng),
                              proj = floats((size_t) kIndexHeads * kEmbd, 0.01, 0.03, rng), place = floats((size_t) kPool * kIndexDim, 0, 0.5, rng);
@@ -367,7 +367,7 @@ void sparse_section() {
         k.key = alloc<uint16_t>((size_t) T * kIndexDim), k.own = alloc<float>((size_t) T * 2 * kIndexDim);
         k.k.index = alloc<int8_t>((size_t) T * kIndexHeads * kIndexDim), k.k.index_scale = alloc<float>((size_t) T * kIndexHeads * kIndexDim / 32), k.k.index_weight = alloc<float>((size_t) T * kIndexHeads);
         k.k.pools = kPositions / kPool, k.k.scores = alloc<float>((size_t) kScoreRows * k.k.pools), k.k.picked = alloc<int32_t>((size_t) T * (kPools + 1));
-        k.read = alloc<uint32_t>((size_t) prompt_eights(T) * kMostTogether), k.many = alloc<int32_t>(prompt_eights(T)), k.means = alloc<uint16_t>((size_t) T * heads * kLatent);
+        k.read = alloc<uint32_t>((size_t) prompt_unions(T) * kMostTogether), k.many = alloc<int32_t>(prompt_unions(T)), k.means = alloc<uint16_t>((size_t) T * heads * kLatent);
         return k;
     };
     struct Case { int pos; std::vector<int> runs; };
@@ -522,11 +522,11 @@ void sparse_section() {
         }
         within(eq, 0.51, name + ": the indexer's queries, in steps"), within(ew, 1e-6, name + ": its weights"), within(es, 1e-6, name + ": the pools' scores");
         expect(picks && chosen == (pos + T > kPools * kPool + kPool), name + ": the best pools, ascending, and the row's own");
-        // what eight rows read
-        const auto many = host(k.many, prompt_eights(T));
-        const auto read = host(k.read, (size_t) prompt_eights(T) * kMostTogether);
+        // what rows read together
+        const auto many = host(k.many, prompt_unions(T));
+        const auto read = host(k.read, (size_t) prompt_unions(T) * kMostTogether);
         bool together = true;
-        for (int g = 0; g < prompt_eights(T); ++g) {
+        for (int g = 0; g < prompt_unions(T); ++g) {
             const int first = (pos / kTogether + g) * kTogether;
             std::map<int, uint32_t> all;
             for (int row = std::max(first, pos); row < std::min(first + kTogether, pos + T); ++row) {
@@ -537,7 +537,7 @@ void sparse_section() {
             size_t i = (size_t) g * kMostTogether;
             for (const auto& [pool, who] : all) together = together && read[i++] == ((uint32_t) pool << 8 | who);
         }
-        expect(together, name + ": the pools that eight rows read");
+        expect(together, name + ": the pools that rows read together");
         // the values
         const RowsOnHost all({c.latent, c.scale, c.rope}, 0, (size_t) (pos + T));
         Steps values;

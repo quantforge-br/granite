@@ -127,7 +127,7 @@ struct Side {                               // a card
         sparse.k.index = a.take<int8_t>(T * kIndexHeads * kIndexDim), sparse.k.index_scale = a.take<float>(T * kIndexHeads * (kIndexDim / 32));
         sparse.k.index_weight = a.take<float>(T * kIndexHeads);
         sparse.k.pools = positions / kPool, sparse.k.scores = a.take<float>((size_t) kScoreRows * sparse.k.pools), sparse.k.picked = a.take<int32_t>(T * (kPools + 1));
-        sparse.read = a.take<uint32_t>((size_t) prompt_eights(kChunk) * kMostTogether), sparse.many = a.take<int32_t>(prompt_eights(kChunk));
+        sparse.read = a.take<uint32_t>((size_t) prompt_unions(kChunk) * kMostTogether), sparse.many = a.take<int32_t>(prompt_unions(kChunk));
         sparse.means = a.take<uint16_t>(T * kFew * kLatent);
         a.at = from;
         grams = a.take<uint16_t>(T * kEngramIn);
