@@ -166,13 +166,16 @@ class Reference:
                     out[n, c] = rolling % sizes[c] + offsets[c]
         return out
 
-    def engram(self, il: int, ids: np.ndarray, streams: np.ndarray) -> np.ndarray:
+    def engram(self, il: int, ids: np.ndarray, streams: np.ndarray, pictures=()) -> np.ndarray:
+        """the streams with the n-grams added: to every row but a picture's and the padding's"""
         p, n = f"blk.{il}.engram_", len(ids)
         at = self.engram_rows(ids, self.engram_layers.index(il))
         name = self.table.file.tensors[0].name
         rows = np.stack([self.table.rows(name, int(r), 1)[0] for r in at.ravel()]).reshape(at.shape + (-1,))
         rows = rms_norm(rows, ENGRAM_EPS) * self.w(p + "lookup_norm.weight")
-        valid = np.array(self.meta("engram.token_map"), np.int64)[ids] >= 0
+        valid = (np.array(self.meta("engram.token_map"), np.int64)[ids] >= 0) & (ids != self.meta("engram.pad_token_id"))
+        for first, _, seen in pictures:
+            valid[first:first + len(seen)] = False
         rows *= valid[:, None, None]
         kv = self.mul(p + "kv.weight", rows.reshape(n, -1)).reshape(n, 5, self.width) + self.w(p + "kv_b.weight")
         dot = rms_norm(streams, ENGRAM_EPS) * rms_norm(kv[:, :4], ENGRAM_EPS) * self.w(p + "gate.weight")
@@ -286,7 +289,7 @@ class Reference:
         for il in range(self.layers if layers is None else layers):
             p = f"blk.{il}."
             if il in self.engram_layers:
-                streams = self.engram(il, ids, streams)
+                streams = self.engram(il, ids, streams, pictures)
             cur, post = self.hyper(p + "hc_attn", streams)
             cur = self.attention(il, rms_norm(cur, self.eps) * self.w(p + "attn_norm.weight"), pos, keep)
             keep(f"attn.{il}", lambda: cur)
