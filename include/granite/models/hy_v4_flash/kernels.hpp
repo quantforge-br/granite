@@ -243,12 +243,13 @@ void dense_out(const DenseWeights& w, const uint16_t* hidden, int T, uint16_t* o
 struct Plan {
     int32_t groups = 0;
     int32_t expert[kRows * kUsed];
-    int8_t row[kRows * kUsed][kPass];       ///< below 0: none
-    int8_t entry[kRows * kUsed][kRows];     ///< a window's row's place in `row`, below 0: none
-    float weight[kRows * kUsed][kPass];
+    alignas(8) int8_t row[kRows * kUsed][kPass];    ///< a group's rows first, then below 0; the card reads a group's as one word
+    int8_t rank[kRows * kUsed][kPass];      ///< the expert's place among that row's own
+    float weight[kRows][kUsed];             ///< of a row's own experts, in the order of their numbers
 };
 /// A row in the experts' width as two cards make it, half a card: words of four int8 values, then of a group's scale.
 constexpr int kLatentWords = kExpertWidth / 4 / kCards + kExpertWidth / kUnit / kCards;
+constexpr int kOutParts = kExpertWidth / 64;   ///< of the experts' width: a block of experts_out has one of a group's
 struct ExpertWork {
     float* scores = nullptr;            ///< [T][kExperts]
     uint32_t* input = nullptr;          ///< words [T][kCards][kLatentWords]: this card's own copy of its half, and
@@ -256,6 +257,8 @@ struct ExpertWork {
     Act8 shared;                        ///< [T][kFfShare], the shared expert's hidden values
     Plan* plan = nullptr;
     Act8 hidden;                        ///< [kRows kUsed][kPass][kFfShare]
+    float* parts = nullptr;             ///< [T][kUsed][kExpertWidth]: what each of a row's own experts makes of it
+    uint32_t* made = nullptr;           ///< [kOutParts]: how many groups have left their part there; zero before and after
     float* sum = nullptr;               ///< [T][kExpertWidth / 2]: the card's half of its experts' sum
     Link sum_link;                      ///< FP16 words [T][kExpertWidth / 4]: the other card's part of that half
 };

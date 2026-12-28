@@ -822,6 +822,8 @@ struct Expert {   // work memory for T rows
         k.shared = blank(T, kFfShare);
         k.plan = alloc<Plan>(1);
         k.hidden = blank(kRows * kUsed * kPass, kFfShare);
+        k.parts = alloc<float>((size_t) T * kUsed * kExpertWidth);
+        k.made = alloc<uint32_t>(kOutParts);
         k.sum = alloc<float>((size_t) T * kExpertWidth / 2);
         k.sum_link = {alloc<uint32_t>((size_t) T * kExpertWidth / 4), alloc<uint32_t>((size_t) T * kExpertWidth / 4)};
     }
@@ -897,8 +899,8 @@ void experts_section() {
         std::vector<std::set<int>> got((size_t) rows);
         for (int g = 0; g < plan.groups && ok; ++g) {
             ok = ok && (g == 0 || plan.expert[g] >= plan.expert[g - 1]) && plan.row[g][0] >= 0;
-            for (int i = 0; i < kPass; ++i)
-                if (const int t = plan.row[g][i]; t >= 0) ok = ok && t < rows && plan.entry[g][t] == i && got[t].insert(plan.expert[g]).second;
+            for (int i = 0; i < kPass; ++i)   // the groups come in the order of the experts, so a row's rank counts its groups so far
+                if (const int t = plan.row[g][i]; t >= 0) ok = ok && t < rows && plan.row[g][std::max(i - 1, 0)] >= 0 && plan.rank[g][i] == (int) got[t].size() && got[t].insert(plan.expert[g]).second;
         }
         for (int t = 0; t < rows && ok; ++t) {
             std::vector<int> order((size_t) kExperts);
@@ -908,8 +910,8 @@ void experts_section() {
             double sum = 0;
             for (int i = 0; i < kUsed; ++i) ok = ok && got[t].count(order[i]), sum += p(order[i]);
             ok = ok && got[t].size() == kUsed;
-            for (int g = 0; g < plan.groups; ++g)
-                if (const int i = plan.entry[g][t]; i >= 0) worst = larger(worst, std::fabs(plan.weight[g][i] - p(plan.expert[g]) / sum * kExpertScale));
+            int rank = 0;
+            for (const int e : got[t]) worst = larger(worst, std::fabs(plan.weight[t][rank++] - p(e) / sum * kExpertScale));
         }
         expect(ok, name + ": the likeliest, in order, each row once");
         within(worst, 1e-5, name + ": weights");
@@ -979,9 +981,9 @@ void experts_section() {
             for (int r = 0; r < kExpertWidth; r += g_small ? 211 : 41) {
                 Sum s;
                 for (int g = 0; g < plan.groups; ++g) {
-                    const int i = plan.entry[g][t], e = (int) (std::find(pool.begin(), pool.end(), plan.expert[g]) - pool.begin());
-                    if (i < 0) continue;
-                    for (int c = 0; c < kFfShare; ++c) s.add(out.value(e, kFfShare, r, c) * plan.weight[g][i], hidden(g * kPass + i, c));
+                    const int i = (int) (std::find(plan.row[g], plan.row[g] + kPass, t) - plan.row[g]), e = (int) (std::find(pool.begin(), pool.end(), plan.expert[g]) - pool.begin());
+                    if (i == kPass) continue;
+                    for (int c = 0; c < kFfShare; ++c) s.add(out.value(e, kFfShare, r, c) * plan.weight[t][plan.rank[g][i]], hidden(g * kPass + i, c));
                 }
                 const int at = r % kHalf;
                 const double got = r / kHalf == card ? sum[(size_t) t * kHalf + at] : f32_from_f16((uint16_t) (~sent[((size_t) t * kHalf + at) / 2] >> (16 * (at & 1))));
@@ -994,11 +996,18 @@ void experts_section() {
         for (int t = 0; t < T; ++t)
             for (int i = 0; i < kLatentWords; ++i) empty = empty && after[(size_t) t * row_words + (1 - card) * kLatentWords + i] == 0;
         expect(empty, name + " out: the other card's words are empty again");
+        expect(all_zero(host(all.k.made, kOutParts)) && all_zero(host(one.k.made, kOutParts)), name + " out: nothing is counted any more");
         ExpertWork free = one.k;   // nothing emptied, nothing sent
         free.input_link = free.sum_link = {};
         must(cudaMemcpy(one.k.input, input.data() + picked * row_words, row_words * 4, cudaMemcpyHostToDevice));
         bench(name + " in T=1", (double) in.one * kUsed, [&] { experts_in(in.on, 1, free, g_abort, nullptr); });
         bench(name + " out T=1", (double) out.one * kUsed, [&] { experts_out(out.on, card, 1, free, nullptr); });
+        ExpertWork many = all.k;
+        many.input_link = many.sum_link = {};
+        must(cudaMemcpy(all.k.input, input.data(), input.size() * 4, cudaMemcpyHostToDevice));
+        const std::string rows = " T=" + std::to_string(T);
+        bench(name + " in" + rows, 0, [&] { experts_in(in.on, T, many, g_abort, nullptr); });
+        bench(name + " out" + rows, 0, [&] { experts_out(out.on, card, T, many, nullptr); });
         for (void* p : {(void*) in.on.w, (void*) out.on.w}) must(cudaFree(p)), g_memory.erase(std::find(g_memory.begin(), g_memory.end(), p));
     }
     // the way back, with the other card's part of the half

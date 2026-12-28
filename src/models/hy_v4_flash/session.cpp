@@ -127,6 +127,8 @@ struct Lane {
         experts.shared = act8(kRows, kFfShare);
         experts.plan = c->take<Plan>(1);
         experts.hidden = act8((size_t) kRows * kUsed * kPass, kFfShare);
+        experts.parts = c->take<float>((size_t) kRows * kUsed * kExpertWidth);
+        experts.made = words(kOutParts);
         experts.sum = c->take<float>((size_t) kRows * (kExpertWidth / 2));
         sum_words = words((size_t) kRows * (kExpertWidth / 4));
         for (uint32_t** w : {&embd_words, &attn_words, &ffn_words}) *w = words((size_t) kRows * kEmbd / 2);
