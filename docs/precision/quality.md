@@ -28,14 +28,18 @@ A gate score is against the original model in BF16:
 | --- | --- | --- |
 | Inkling 2 Mini | the official release with its experts dequantized to BF16 (no BF16 checkpoint exists; the release ships NVFP4 and MXFP8 experts): a BF16 GGUF from `convert_hf_to_gguf --outtype bf16` (llama.cpp 29b52d398), through `llama-perplexity`, wikitext-2, 100 chunks of 512, `-b 8192 -ub 8192`; `inkling2-bf16-base.kld`. Not comparable with a true BF16 base | 7.0714 (upstream's) |
 | Qwen4-35B-A3B | the official release (`Qwen/Qwen4-35B-A3B`, revision `849378c8`): a BF16 GGUF from `convert_hf_to_gguf --outtype bf16 --no-nextn` (llama.cpp 18e1bd7e5), through `llama-perplexity`, a base a corpus: 24 windows of 1,024 tokens each of English, Brazilian Portuguese, Go and Python, `-c 1024 -b 1024 -ub 1024` ([results](qwen4exp.md#against-the-bf16-release)) | 2.4228, 4.5638, 1.7826, 2.0292 |
+| Muse Glimmer 1.5 30B | the official release (`meta-models/Muse-Glimmer-1.5-30B`, revision `4bc2b405`): a BF16 GGUF from `convert_hf_to_gguf --outtype bf16` (llama.cpp 18e1bd7e5), through `llama-perplexity` on the CPU, one base of windows of 1,024 tokens: 16 each of English, Brazilian Portuguese and Go, 48 of Python and 24 agent conversations, `-c 1024 -b 6144 -ub 6144` ([results](muse_glimmer.md#against-bf16)) | 5.342, 5.148, 2.110, 2.545; 2.701 over the assistant's tokens |
+| Nemotron Cascade 3 30B A3B | the BF16 GGUF of the release (bartowski's), through the same `llama-perplexity` on the CPU: 12 windows of 1,024 tokens each of English, Brazilian Portuguese, Go and Python, and 24 agent conversations, `-c 1024 -b 12288 -ub 12288` ([results](nemotron_h.md#against-bf16)) | 6.816, 6.524, 2.681, 3.566; at least 3.721 over the assistant's tokens |
+| Hy4.1-flash | a public base, `hy41flash-bf16-base.kld` of the [basalt-kld](https://huggingface.co/datasets/jabbatheduck/basalt-kld) dataset: WikiText-2, 100 chunks of 512 ([results](hy_v4_flash.md#against-bf16)) | 31.74, read from the file |
 
-The other maintained models have no BF16 base here. Muse Glimmer 1.5 30B is checked against its checkpoint in exact
-arithmetic ([precision](muse_glimmer.md#validation)), and NemoChonk Nano 95B A7B against stored log probabilities of
-its release, with a tool of its own ([precision](mistral5.md#against-the-release)).
+NemoChonk Nano 95B A7B has no BF16 base here: it is checked against stored log probabilities of its release, with a tool
+of its own ([precision](mistral5.md#against-the-release)). Muse Glimmer 1.5 30B is also checked against its 4-bit
+checkpoint in exact arithmetic ([precision](muse_glimmer.md#validation)).
 
 A base file stores no log probability more than 16 nats under the largest logit, so the base PPL granite reads from it is
-a little under llama.cpp's own when a target token falls below that. Take the base PPL from llama.cpp's log. The KLD is
-not affected.
+a little under llama.cpp's own when a target token falls below that, and a pack's loss over it a little too large. Take the
+base PPL from llama.cpp's log: its running perplexity gives every window's own, and what a window misses belongs to its rows
+whose token stands at the floor. The KLD and the difference between two packs are not affected.
 
 The upstream bases are published as the [basalt-kld-bases](https://huggingface.co/datasets/jesdga/basalt-kld-bases) dataset on
 Hugging Face, with checksums: pass one to `granite-bench --quality --kld-base FILE` to score a build or a self-converted pack.
