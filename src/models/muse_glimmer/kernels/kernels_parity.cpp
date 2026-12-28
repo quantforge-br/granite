@@ -879,6 +879,21 @@ void test_attention(int n_head, int window, int64_t cap, int64_t positions, cons
             expect(same(d_qg, d_q2) && same(d_og, d_o2), "cell_attn: the position read on the card");
         }
 
+        // rows hold their chunk's bits in calls of any size that take its splits
+        if (T > kRows) {
+            const size_t row = (size_t) n_head * kHeadDim, n = (size_t) T * row;
+            float *d_o2 = zeros<float>(n), *d_og2 = zeros<float>(n);
+            for (int64_t t = 0, m; t < T; t += m) {
+                m = std::min<int64_t>(t ? T : T / 3 + 5, T - t);
+                window_attn(d_q + (size_t) t * row, ring, n_head, pos + t, m, window, d_part, d_o2 + (size_t) t * row, nullptr, nullptr, nullptr,
+                            attn_splits(T, 0));
+                cell_attn(d_qg + (size_t) t * row, cells, n_head, pos + t, m, d_part, d_og2 + (size_t) t * row, nullptr, nullptr, nullptr,
+                          attn_splits(T, pos + T));
+            }
+            expect(host(d_o2, n) == o, "window_attn: a chunk's rows in two calls with its splits hold its bits");
+            expect(host(d_og2, n) == og, "cell_attn: a chunk's rows in two calls with its splits hold its bits");
+        }
+
         // a row alone holds the bits it has in its window
         if (T > 1 && T <= kRows) {
             const int64_t t = T - 1;
@@ -1643,7 +1658,7 @@ int main(int argc, char** argv) {
         for (const int bits : {4, 8}) {
             test_attention(4, 24, 64, 256, {7, 16, 16, 16, 9, 16, 16, 16, 16, 5, 40, 33}, 1, bits);
             test_attention(16, 300, 1024, 1300, {700, 500, 16, 3}, 23, bits);
-            test_attention(2, 300, 2560, 9216, {2048, 2048, 2048, 2030, 384, 192, 128, 100, 16, 1}, 131, bits);   // a prompt's pieces over a far cache
+            test_attention(2, 300, 2560, 10240, {2048, 2048, 2048, 2030, 1024, 384, 192, 128, 100, 16, 1}, 131, bits);   // a prompt's pieces over a far cache
             {
                 // windows of 16 rows whose tiles pass the turn of the splits' count (tile 64): the launched splits wrap
                 std::vector<int> calls{2000, 2000};

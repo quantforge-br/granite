@@ -133,7 +133,7 @@ constexpr int kSplits = 64;                  // the blocks a window's rows deal 
 constexpr int kChunkBlocks = 164;            // the blocks a chunk's launch aims at
 constexpr int kProcessors = 82;              // the blocks that run at a time and share nothing
 constexpr int64_t kFar = 8192;               // positions from which on a chunk's tiles outweigh the merge of its splits
-constexpr int kPartials = 2 * kRows * kSplits;   // the rows times splits that the scratch has room for
+constexpr int kPartials = 5 * 1024;          // the rows times splits that the scratch has room for
 constexpr int kPart = kHeadDim + 4;          // a block's partial of a head: the 128 sums, the largest score, the sum; 16-byte words
 constexpr int kRowLd = kHeadDim / 2 + 4;     // words between a tile's rows of keys or values: a read's lanes take 32 banks
 constexpr float kNeg = -1e30f;
@@ -855,6 +855,8 @@ void need(bool ok, const char* what) {
 }
 
 
+}  // namespace
+
 // The splits of a call's tiles: a window's from nothing but the kernel, so a row's bits are the same at any width. A
 // chunk's give its launch kChunkBlocks blocks. Over kFar positions or more a block's time is its share of the tiles, and
 // the splits are those whose waves of blocks take the least time in all.
@@ -865,21 +867,24 @@ int attn_splits(int64_t T, int64_t positions) {
     if (positions < kFar) return (int) std::min((kChunkBlocks + tiles - 1) / tiles, fit(kRows * kSplits));
     const auto waves = [&](int64_t n) { return (tiles * n + kProcessors - 1) / kProcessors; };
     int64_t best = 1;
-    for (int64_t n = 2; n <= fit(kPartials); ++n)
+    for (int64_t n = 2; n <= fit(2 * kRows * kSplits); ++n)
         if (waves(n) * best < waves(best) * n) best = n;
     return (int) best;
 }
 
+namespace {
+
 template <int BITS, bool SEGMENT = false>
 void attend(const float* q, const WindowCache* ring, const CellCache* cells, int n_head, int64_t pos0, int64_t T,
             int64_t window, float* scratch, float* out, cudaStream_t s, const char* what, const int32_t* tree,
-            const int32_t* now = nullptr, const Segment& seg = {}) {
-    const int splits = attn_splits(T, cells ? pos0 + T : 0);
+            const int32_t* now = nullptr, const Segment& seg = {}, int asked = 0) {
+    const int splits = asked ? asked : attn_splits(T, cells ? pos0 + T : 0);
+    need(splits > 0 && splits <= kSplits && (splits == 1 || T * splits <= kPartials) && (T > kRows || !now || splits == kSplits), what);
     need(pos0 + T + kTile < INT32_MAX && window < INT32_MAX && (!ring || ring->cap < INT32_MAX) && (!cells || cells->stride < INT32_MAX),
          what);
     float* part = splits > 1 ? scratch : nullptr;
     need(!part || (reinterpret_cast<uintptr_t>(part) & 15) == 0, what);
-    const Turn turn = T <= kRows ? turn_of(pos0, (int) T, (int) window, splits) : Turn{splits, 0, 0};
+    const Turn turn = T <= kRows && splits == kSplits ? turn_of(pos0, (int) T, (int) window, splits) : Turn{splits, 0, 0};
     // a position the kernels read when they run: the blocks of the most tiles any window reaches, the rest return
     const int most = now && window > 0 ? (int) std::min<int64_t>(splits, (window + T + kTile - 3) / kTile + 1) : splits;
     const dim3 grid((unsigned) ((T + 7) / 8), (unsigned) (now ? most : turn.slots));
@@ -942,22 +947,22 @@ void block_attn(const float* q, const WindowCache& c, int n_head, int n_kv, int6
 }
 
 void window_attn(const float* q, const WindowCache& c, int n_head, int64_t pos0, int64_t T, int64_t window, float* scratch,
-                 float* out, void* stream, const int32_t* tree, const int32_t* now) {
+                 float* out, void* stream, const int32_t* tree, const int32_t* now, int splits) {
     if (T <= 0) return;
     need(n_head > 0 && n_head <= 16 && pos0 >= 0 && window > 0 && c.cap >= window + T - 1 && c.k && c.v && scratch &&
              ((!tree && !now) || T <= kRows),
          "window_attn");
-    attend<0>(q, &c, nullptr, n_head, pos0, T, window, scratch, out, (cudaStream_t) stream, "window_attn", tree, now);
+    attend<0>(q, &c, nullptr, n_head, pos0, T, window, scratch, out, (cudaStream_t) stream, "window_attn", tree, now, {}, splits);
 }
 
 void cell_attn(const float* q, const CellCache& c, int n_head, int64_t pos0, int64_t T, float* scratch, float* out,
-               void* stream, const int32_t* tree, const int32_t* now) {
+               void* stream, const int32_t* tree, const int32_t* now, int splits) {
     if (T <= 0) return;
     need(n_head > 0 && n_head <= 16 && pos0 >= 0 && c.cells && c.stride >= kv_cell(c.bits) && c.stride % 16 == 0 && (c.bits == 4 || c.bits == 8) &&
              (uintptr_t) c.cells % 16 == 0 && scratch && ((!tree && !now) || T <= kRows),
          "cell_attn");
-    if (c.bits == 8) attend<8>(q, nullptr, &c, n_head, pos0, T, 0, scratch, out, (cudaStream_t) stream, "cell_attn", tree, now);
-    else attend<4>(q, nullptr, &c, n_head, pos0, T, 0, scratch, out, (cudaStream_t) stream, "cell_attn", tree, now);
+    if (c.bits == 8) attend<8>(q, nullptr, &c, n_head, pos0, T, 0, scratch, out, (cudaStream_t) stream, "cell_attn", tree, now, {}, splits);
+    else attend<4>(q, nullptr, &c, n_head, pos0, T, 0, scratch, out, (cudaStream_t) stream, "cell_attn", tree, now, {}, splits);
 }
 
 // A call's rows by its splits are at most a chunk's rows and one split more of each block's eight.
