@@ -44,16 +44,18 @@ build/nemotron_h_quality model.granite base.kld rows.f32 --gpu 0,1
 rows may move by a rounding: the attention adds a prompt's positions in an order that depends on how many rows the prompt has.
 
 The pack of the [LayerFit experts](../models/nemotron_h.md#pack) over 71 windows of 1,024 tokens, whose second halves are scored. Intervals
-(95%) resample whole windows. `Assistant` holds the replies of agent conversations, not the turns around them.
+(95%) resample whole windows. `Assistant` holds the replies of agent conversations, not the turns around them. BF16's perplexity is
+llama.cpp's own, since the [base stops 16 nats under the largest logit](quality.md#the-bf16-reference); in the conversations that also
+cuts tokens which do not count, and only a lower limit is known.
 
 | Text | Rows | KL(BF16 \|\| pack) | Perplexity, BF16 → pack | Same top-1 |
 |---|---:|---:|---:|---:|
-| All | 29,821 | 0.0186 [0.0155, 0.0220] | 4.369 → 4.392 | 95.2% |
-| Assistant | 5,293 | 0.0096 [0.0083, 0.0111] | 3.718 → 3.740 | 96.4% |
-| English | 6,132 | 0.0339 [0.0254, 0.0439] | 6.814 → 6.800 | 92.9% |
-| Portuguese | 6,132 | 0.0239 [0.0193, 0.0284] | 6.518 → 6.541 | 93.6% |
-| Go | 6,132 | 0.0100 [0.0074, 0.0131] | 2.653 → 2.681 | 97.2% |
-| Python | 6,132 | 0.0144 [0.0107, 0.0184] | 3.553 → 3.585 | 95.9% |
+| All | 29,821 | 0.0186 [0.0155, 0.0220] | at least 4.383 → 4.392 | 95.2% |
+| Assistant | 5,293 | 0.0096 [0.0083, 0.0111] | at least 3.721 → 3.740 | 96.4% |
+| English | 6,132 | 0.0339 [0.0254, 0.0439] | 6.816 → 6.800 | 92.9% |
+| Portuguese | 6,132 | 0.0239 [0.0193, 0.0284] | 6.524 → 6.541 | 93.6% |
+| Go | 6,132 | 0.0100 [0.0074, 0.0131] | 2.681 → 2.681 | 97.2% |
+| Python | 6,132 | 0.0144 [0.0107, 0.0184] | 3.566 → 3.585 | 95.9% |
 
 Mamba's 11-bit values take nothing measurable: against BF16 ones, on the same rows, the loss moves by +0.0001 [-0.0007, 0.0010].
 
