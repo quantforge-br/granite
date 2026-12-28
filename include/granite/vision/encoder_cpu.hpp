@@ -18,6 +18,12 @@ namespace granite::vision {
 /// class-token tower gives "pre_ln" (its sequence after the pre-norm) instead of "post_ln", its rows the class token first.
 using TapFn = std::function<void(const std::string& name, const float* data, size_t n)>;
 
+/// Position i of a grid's axis of `size` patches in projector hy_v4_flash's table of `table` positions a side: (1 - d) of i0 and d of i1. The
+/// release resamples by the factor (size + 0.1) / table, also along an axis as long as the table; only a grid with both of its sides (`kept`)
+/// has the table as it is.
+struct TableTap { int i0, i1; float d; };
+TableTap table_tap(int size, int table, bool kept, int i);
+
 class CpuEncoder {
 public:
     /// `mp` must outlive the encoder.  threads <= 0: all cores.

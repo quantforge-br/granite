@@ -185,6 +185,14 @@ bool CpuEncoder::init(const Mmproj& mp, int threads, bool round_bf16, bool f16_q
     return true;
 }
 
+TableTap table_tap(int size, int table, bool kept, int i) {
+    if (kept) return {i, i, 0.0f};
+    const float inv = (float) (1.0 / (((double) size + 0.1) / table));
+    const float v = std::max(inv * ((float) i + 0.5f) - 0.5f, 0.0f);
+    const int a = std::min((int) floorf(v), table - 1);
+    return {a, std::min(a + 1, table - 1), std::max(0.0f, std::min(v - (float) a, 1.0f))};
+}
+
 bool CpuEncoder::encode(const std::vector<float>& patches, Size canvas, std::vector<float>& out, const TapFn& tap) {
     const Hparams& hp = mp_->hp();
     const int E = hp.embd, F = hp.ffn, H = hp.heads, D = E / H, gx = canvas.w / 16, gy = canvas.h / 16;
@@ -204,14 +212,9 @@ bool CpuEncoder::encode(const std::vector<float>& patches, Size canvas, std::vec
     {
         const int S = hy4_ ? edge_ : 48;
         auto src = [&](int axis_out, int axis_in, int i, int& i0, int& i1, float& d) {
-            if (hy4_) {   // the reference's scale factor (size + 0.1) / S, align_corners false (torch's upsample_bilinear2d)
-                if (axis_out == axis_in) { i0 = i1 = i; d = 0.0f; return; }   // torch copies an axis whose size is unchanged
-                const float inv = (float) (1.0 / (((double) axis_out + 0.1) / axis_in));
-                const float v = std::max(inv * ((float) i + 0.5f) - 0.5f, 0.0f);
-                const int a = std::min((int) floorf(v), axis_in - 1);
-                i0 = a;
-                i1 = a + (a < axis_in - 1 ? 1 : 0);
-                d = std::max(0.0f, std::min(v - (float) a, 1.0f));
+            if (hy4_) {
+                const TableTap at = table_tap(axis_out, axis_in, gx == S && gy == S, i);
+                i0 = at.i0, i1 = at.i1, d = at.d;
                 return;
             }
             float sf = (float) axis_out / axis_in;

@@ -3,6 +3,9 @@
 // sizes and token runs (900 is a picture's pad, 5 text).
 #include "models/hy_v4_flash/vision.hpp"
 
+#include "granite/vision/encoder_cpu.hpp"
+
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 
@@ -59,6 +62,17 @@ int main() {
         failures += !same;
     }
     std::printf("%-44s %s\n", "canvas grid against smart_resize", failures ? "FAIL" : "ok");
+
+    // the position table under a grid: torch's upsample_bilinear2d by (size + 0.1) / 128 on a card
+    {
+        const auto tap = [&](int size, bool kept, int i, int i0, int i1, float d) {
+            const vision::TableTap t = vision::table_tap(size, 128, kept, i);
+            return t.i0 == i0 && t.i1 == i1 && std::fabs(t.d - d) < 2e-5f;
+        };
+        check(tap(128, true, 127, 127, 127, 0.0f), "position table: a grid of its size");
+        check(tap(128, false, 0, 0, 1, 0.0f) && tap(128, false, 64, 63, 64, 0.94965f) && tap(128, false, 127, 126, 127, 0.90047f), "position table: one side of its size");
+        check(tap(40, false, 0, 1, 2, 0.09601f) && tap(40, false, 39, 125, 126, 0.58479f), "position table: a smaller side");
+    }
 
     // the positions of a session's cells, one at a time
     const std::vector<RopeCase> ropes = {
