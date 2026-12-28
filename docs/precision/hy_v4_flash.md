@@ -56,6 +56,9 @@ rows of a text, beside what the formats above cause when the reference itself ro
 With one scale for 32 values in a prompt too, the experts would be at 0.72% to 1.10%. The wider one moves the loss against BF16 by less
 than its measurement resolves.
 
+The port set itself a limit of 1% a sublayer, and the int8 formats do not meet it: the attention is over it in 22 of 42 layers, the
+experts in 27 of 38 (in 5 with one scale for 32 values). What decides about a format here is the loss against BF16.
+
 In 2% of the rows of a layer the engine takes another expert than the reference for the last of the 16 places. The two are then
 less than 0.001 apart in the router's score, and the block's output moves by 7% (median; 24% at most).
 
