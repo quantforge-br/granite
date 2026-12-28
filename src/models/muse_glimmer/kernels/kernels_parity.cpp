@@ -1314,7 +1314,8 @@ void bench() {
             link.x.sent = link.sent = words;
             link.x.box = link.x.peer_box = words + 1;
             link.x.abort = words + 3;
-            link.recv = d_u;
+            uint16_t* const other = T <= kRows ? zeros<uint16_t>(window_bytes(T, E) / 2) : nullptr;   // whole tiles of 8 tokens
+            link.recv = other;
             for (void* const box : {(void*) nullptr, d_meet})
                 if (T <= kRows)
                     std::printf("bench residual_norm_quant E=%-5lld T=%-4lld %10.1f us with the link%s\n", (long long) E, (long long) T,
@@ -1322,7 +1323,8 @@ void bench() {
                                     ++link.count;
                                     residual_norm_quant(d_h, d_u, d_gain, 1e-5f, d_gain, 1e-5f, T, E, ae.a, nullptr, nullptr, 0.0f, nullptr, link, box);
                                 }, 50), box ? ", dealt to blocks" : "");
-            for (void* q : {(void*) d_h, (void*) d_u, (void*) d_gain, (void*) ae.a.frag, (void*) ae.a.sum, (void*) ae.a.scale})
+            for (void* q : {(void*) d_h, (void*) d_u, (void*) other, (void*) d_gain, (void*) ae.a.frag, (void*) ae.a.sum,
+                            (void*) ae.a.scale})
                 cudaFree(q);
         }
         for (void* q : {(void*) d_att, (void*) d_gu, (void*) ao.a.frag, (void*) ao.a.sum,
