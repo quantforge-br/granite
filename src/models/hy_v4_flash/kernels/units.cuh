@@ -65,7 +65,7 @@ __device__ __forceinline__ uint32_t bf_bits(float x) {
     const uint32_t v = __float_as_uint(x);
     return (v + 0x7fffu + ((v >> 16) & 1u)) >> 16;
 }
-__device__ __forceinline__ float sigmoid(float x) { return __fdiv_rn(1.0f, 1.0f + expf(-x)); }
+__device__ __forceinline__ float sigmoid(float x) { return __frcp_rn(1.0f + expf(-x)); }
 __device__ __forceinline__ float silu(float x) { return __fmul_rn(x, sigmoid(x)); }
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
@@ -106,7 +106,7 @@ struct Scale {
     float s, inv;
     __device__ __forceinline__ explicit Scale(float amax) {
         s = __int_as_float(__float_as_int(__fmul_rn(amax, 1.0f / 127.0f)) + 3 & ~3);   // amax / 127, or a rounding over it
-        inv = amax < 1e-30f ? 0.0f : __fdiv_rn(1.0f, s);
+        inv = amax < 1e-30f ? 0.0f : __frcp_rn(s);
         if (amax < 1e-30f) s = 0.0f;
     }
     __device__ __forceinline__ int code(float x) const {
