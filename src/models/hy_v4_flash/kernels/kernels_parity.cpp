@@ -144,9 +144,9 @@ void streams_section() {
     const int T = 5;
     MixOnBoth mix(kMixes, rng), last(kStreams, rng);
     const std::vector<float> norm = floats(kEmbd, 1, 0.2, rng), post_norm = floats(kEmbd, 0.5, 0.2, rng);
-    float *sums = alloc<float>((size_t) 2 * kRows * kStreamSums), *h = alloc<float>((size_t) T * kStreams * kEmbd), *post = alloc<float>((size_t) T * kStreams);
+    float *sums = alloc<float>((size_t) kStreamPlaces * kStreamSums), *h = alloc<float>((size_t) T * kStreams * kEmbd), *post = alloc<float>((size_t) T * kStreams);
     float *h1 = alloc<float>((size_t) kStreams * kEmbd), *post1 = alloc<float>(kStreams);
-    uint32_t* arrived = alloc<uint32_t>(2 * kRows);
+    uint32_t* arrived = alloc<uint32_t>(kStreamCounts);
     // the first: embeddings, two of them the other card's
     constexpr int kTokens = 8;
     std::vector<uint16_t> embd((size_t) kTokens * kEmbd);
@@ -195,7 +195,7 @@ void streams_section() {
         }
         posts = p;
         within(eh, 1e-6, name + ": streams"), within(eb, 1e-5, name + ": BF16 rows"), within(eq, 0.501, name + ": int8 rows, in steps"), within(ep, 1e-5, name + ": takes");
-        expect(all_zero(host(arrived, 2 * kRows)) && *g_abort == 0, name + ": the counts are empty again");
+        expect(all_zero(host(arrived, kStreamCounts)) && *g_abort == 0, name + ": the counts are empty again");
     };
     const Read r0 = reads(mix.on, kMixes, T);
     streams(h, post, u, r0, T, sums, arrived, g_abort, nullptr);
@@ -338,8 +338,8 @@ void engram_section() {
     const std::vector<uint32_t> ninth(both.begin() + (size_t) picked * kVectors * kEmbd / 2, both.end());
     const std::vector<float> start = floats((size_t) T * kStreams * kEmbd, 0, 1, rng), post = floats((size_t) T * kStreams, 1, 0.3, rng);
     const std::vector<float> start1(start.begin() + (size_t) picked * kStreams * kEmbd, start.end()), post1(post.begin() + picked * kStreams, post.end());
-    float *h = dev(start), *h1 = dev(start1), *sums = alloc<float>((size_t) 2 * kRows * kStreamSums);
-    uint32_t* arrived = alloc<uint32_t>(2 * kRows);
+    float *h = dev(start), *h1 = dev(start1), *sums = alloc<float>((size_t) kStreamPlaces * kStreamSums);
+    uint32_t* arrived = alloc<uint32_t>(kStreamCounts);
     const Output out(T, rng);
     Update u;
     u.own = dev(out.own), u.link = {nullptr, dev(out.words)}, u.norm = dev(post_norm);
@@ -373,7 +373,7 @@ void engram_section() {
     }
     within(worst, 3e-6, "engram add");
     expect(same(y, (size_t) picked * kStreams * kEmbd, y1, 0, y1.size()), "engram add: a row alone has the same bits");
-    expect(all_zero(host(kv, both.size())) && all_zero(host(arrived, 2 * kRows)) && *g_abort == 0, "engram add: the words are empty again");
+    expect(all_zero(host(kv, both.size())) && all_zero(host(arrived, kStreamCounts)) && *g_abort == 0, "engram add: the words are empty again");
     release();
 }
 

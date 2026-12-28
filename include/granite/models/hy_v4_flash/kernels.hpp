@@ -131,11 +131,14 @@ struct Read {
     Act8 q;                            ///< with `sum` when it has a place
 };
 /// h [T][kStreams][kEmbd] += the update, to each stream by its number in `post` [T][kStreams] normed to a mean square of 1; then
-/// the next sublayer's rows, and its numbers into `post`. `sums` [2 kRows][kStreamSums] and `arrived` [2 kRows] are the launch's
+/// the next sublayer's rows, and its numbers into `post`. `sums` [kStreamPlaces][kStreamSums] and `arrived` [kStreamCounts] are the launch's
 /// own; `arrived` is zero before and after. T <= kChunk; past kRows nothing comes over `link`.
 void streams(float* h, float* post, const Update& u, const Read& r, int T, float* sums, uint32_t* arrived, uint32_t* abort, void* stream);
 constexpr int kStreamParts = 16, kStreamSums = kStreamParts * 64;
 constexpr int kStreamGroups = 15;    ///< of blocks over a prompt's rows
+constexpr int kStreamTurns = 6;      ///< of a group, whose sums have a place each
+constexpr int kStreamPlaces = kStreamGroups * kStreamTurns, kStreamCounts = kStreamGroups * (kStreamTurns + 1);
+static_assert(kStreamPlaces >= 2 * kRows && kStreamCounts >= 3 * kRows);   // a window's rows are a group each, with two places
 
 /// What the host reads from the n-gram table for a window, in memory of its own that both cards see: the first n-gram layer's rows are
 /// there once ready[slot][0] is the window's turn, the others' once ready[slot][1] is.
