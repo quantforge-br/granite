@@ -58,18 +58,17 @@ reference against itself ends the last layer 5% off, at a KL divergence of 0.020
 streams end 8% off, this engine's 9%. So logits do not tell a wrong kernel from a rounded one here: the sublayers do, and the loss
 against BF16.
 
-**After a picture**, the logits are further from the reference than after text, and more than what was allowed. Greedy replies to seven
-pictures, 48 by 40 to 2048 by 1536 pixels, against the replies to the same questions with the picture's content as text:
+**After a picture**, the logits are as near the reference as after text. Greedy replies to seven pictures, 48 by 40 to 2048 by 1536
+pixels, against the replies to the same questions with the picture's content as text:
 
 | | Rows | Mean KL | Same top token |
 | --- | ---: | ---: | ---: |
-| Pictures | 1,199 | 0.0157 | 97.83% |
+| Pictures | 1,199 | 0.0020 | 99.42% |
 | The content as text | 890 | 0.0025 | 99.10% |
-| Pictures, the reference with a text's positions | 979 | 0.1322 | 96.83% |
+| Pictures, the reference with a text's positions | 979 | 0.0872 | 97.55% |
 
-The limits set before the port were 0.010 and 97%. The 95% interval of the difference between pictures and text is 0.0040 to 0.0233, and
-that it excludes zero is what fails the check. The last row is its control: the positions of the engine are right. All the print in the
-pictures was read right. A dozen rows hold half of the pictures' KL.
+The 95% interval of the difference between pictures and text is -0.0040 to 0.0020. The last row is the control: a wrong position would
+show. A picture's rows get no n-grams, in the engine and in the reference, as in the release.
 
 ## Against BF16
 
