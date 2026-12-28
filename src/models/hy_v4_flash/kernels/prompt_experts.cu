@@ -43,7 +43,7 @@ __global__ void __launch_bounds__(kPromptThreads) open_kernel(const ExpertWeight
         for (int n = 0; n < kEights; ++n)
 #pragma unroll
             for (int i = 0; i < 4; ++i) f[0][n][i] = __fmul_rn(silu(f[0][n][i]), f[1][n][i]);
-        round_pairs(f[0], rows.n, k.shared, kFfShare, tile / 2 * 32, S.top, [&](int e) { return (size_t) rows(e); });
+        round_rows<kUnit / kTileRows, 2>(f[0], rows.n, k.shared, kFfShare, tile * kTileRows, S.top, [&](int e) { return (size_t) rows(e); });
         return;
     }
     const int unit = (blockIdx.y - kSharedParts) * kPromptWarps + warp, down = unit - kExperts / 32;
@@ -54,12 +54,8 @@ __global__ void __launch_bounds__(kPromptThreads) open_kernel(const ExpertWeight
         each_value<4>(f, rows.n, [&](int e, int r, float v) { k.scores[(size_t) rows(e) * kExperts + 32 * unit + r] = v; });
         return;
     }
-    const Act8 to{k.input[card].q, k.input[card].s, nullptr};
-#pragma unroll
-    for (int n = 0; n < kEights; ++n) {
-        if (8 * n >= rows.n) break;
-        round_unit(f[n], n, to, kHalfLatent, 32 * down, [&](int e) { return e < rows.n ? (long) rows(e) : -1l; });
-    }
+    round_rows<kWide / kUnit, 4>(f, rows.n, k.input[card], kHalfLatent, 32 * down, *reinterpret_cast<float(*)[kPromptWarps][kEntries]>(shared),   // the stages are read
+                                 [&](int e) { return (size_t) rows(e); });
 }
 
 // ---- the choice ----
@@ -179,7 +175,7 @@ __global__ void __launch_bounds__(kPromptThreads) in_kernel(const uint8_t* __res
     for (int n = 0; n < kEights; ++n)
 #pragma unroll
         for (int i = 0; i < 4; ++i) f[0][n][i] = __fmul_rn(fminf(silu(f[0][n][i]), kExpertClamp), fmaxf(fminf(f[1][n][i], kExpertClamp), -kExpertClamp));
-    round_pairs(f[0], G.n, k.hidden, kFfShare, tile / 2 * 32, S.top, [&](int e) { return (size_t) (G.first + e); });
+    round_rows<kWide / kTileRows, 2>(f[0], G.n, k.hidden, kFfShare, tile * kTileRows, S.top, [&](int e) { return (size_t) (G.first + e); });
 }
 
 template <int TY>
@@ -197,7 +193,7 @@ __global__ void __launch_bounds__(kPromptThreads) out_kernel(const uint8_t* __re
     __syncthreads();
     const int tile = (item * kPromptWarps + (threadIdx.x >> 5)) * 2;
     float f[2][kEights][4];
-    tile_product<TY, kAny>(f, S.room, w + ((size_t) G.expert * (kExpertWidth / kTileRows) + tile) * kOutTiles * kTileBytes<TY>, kOutTiles, Whole{k.hidden, kFfShare}, G.n,
+    tile_product<TY, kAny>(f, S.room, w + ((size_t) G.expert * (kExpertWidth / kTileRows) + tile) * kOutTiles * kTileBytes<TY>, kOutTiles, WideWhole{{k.hidden, kFfShare}}, G.n,
                      [&](int e) { return G.first + e; });
 #pragma unroll
     for (int m = 0; m < 2; ++m)

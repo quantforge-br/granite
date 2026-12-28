@@ -8,6 +8,8 @@ what it loses against the release is most of what this page measures.
 
 - **Integer products** (experts, attention's gate, query and output, shared expert, head). A row is rounded once, in groups of 32
   values under one FP32 scale. A unit's 32 products are an exact int32; times the two scales they enter the row's FP32 sum.
+  The experts' rows of a prompt have one scale for 128 values: four units' products, each times its block's own small integer,
+  add up exactly before they become a float.
 - **BF16 matrices** multiply BF16 rows in FP32 sums.
 - **The caches** hold a position's 512 latent values as int8 under eight FP16 scales, and its 64 turned values in BF16. A head's
   query is rounded the same way in the latents' space. Scores and softmax are FP32; the weighted sum of the latents has FP16

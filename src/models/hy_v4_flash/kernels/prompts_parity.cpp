@@ -919,7 +919,7 @@ void experts_section() {
     const int T = kSome, card = 1;
     Units router(kExperts, kEmbd, 0.02, rng), down(kHalf, kEmbd, 0.02, rng), up(kEmbd, kHalf, 0.02, rng);
     Matrix shared_in(iqt::Q8_0, 2 * kFfShare, kEmbd, rng), shared_out(iqt::Q8_0, kEmbd, kFfShare, rng);
-    Rows x(T, kEmbd, rng), half(T, kHalf, rng);
+    Rows x(T, kEmbd, rng), half(T, kHalf, rng, 128);           // the other card's, rounded as this one rounds its own
     ExpertWeights w;
     w.router = router.on, w.down = down.on, w.up = up.on, w.shared_in = shared_in.on, w.shared_out = shared_out.on;
     Experts all(T), one(1);

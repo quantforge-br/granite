@@ -164,19 +164,31 @@ struct Rows {
     std::vector<uint16_t> b;
     Act8 on;
     const uint16_t* on_b = nullptr;
-    Rows(int rows, int cols, Rng& rng) : rows(rows), cols(cols), q((size_t) rows * cols), s((size_t) rows * cols / kUnit), sum(s.size()), b(q.size()) {
+    /// `together` columns have one scale.
+    Rows(int rows, int cols, Rng& rng, int together = kUnit) : rows(rows), cols(cols), q((size_t) rows * cols), s((size_t) rows * cols / kUnit), sum(s.size()), b(q.size()) {
         std::normal_distribution<double> n(0, 1);
-        for (size_t g = 0; g < s.size(); ++g) {
-            double v[kUnit], top = 0;
-            for (double& x : v) x = n(rng), top = std::max(top, std::fabs(x));
-            if (g % 97 == 5) std::fill(v, v + kUnit, 0.0), top = 0;
-            s[g] = scale_of(top);
-            int all = 0;
-            for (int i = 0; i < kUnit; ++i) {
-                const int code = s[g] == 0 ? 0 : (int) std::nearbyint(v[i] / s[g]);
-                q[g * kUnit + i] = (int8_t) code, b[g * kUnit + i] = bf16_bits(v[i]), all += code;
+        const size_t units = (size_t) together / kUnit;
+        std::vector<double> v((size_t) together);
+        for (size_t from = 0; from < s.size(); from += units) {
+            double top = 0;
+            for (size_t u = 0; u < units; ++u)
+                for (int i = 0; i < kUnit; ++i) {
+                    double& x = v[u * kUnit + i];
+                    x = n(rng);
+                    if ((from + u) % 97 == 5) x = 0;
+                    top = std::max(top, std::fabs(x));
+                }
+            for (size_t u = 0; u < units; ++u) {
+                const size_t g = from + u;
+                s[g] = scale_of(top);
+                int all = 0;
+                for (int i = 0; i < kUnit; ++i) {
+                    const double x = v[u * kUnit + i];
+                    const int code = s[g] == 0 ? 0 : (int) std::nearbyint(x / s[g]);
+                    q[g * kUnit + i] = (int8_t) code, b[g * kUnit + i] = bf16_bits(x), all += code;
+                }
+                sum[g] = s[g] * (float) all;
             }
-            sum[g] = s[g] * (float) all;
         }
         on = {dev(q), dev(s), dev(sum)}, on_b = dev(b);
     }

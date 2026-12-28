@@ -97,6 +97,8 @@ struct Copies {
 // ---- tiles of GGUF's blocks -------------------------------------------------------------------------------------------------
 
 constexpr int kTileUnits = kTileCols / kUnit;
+/// How many columns of an expert's rounded rows have one scale: the block that makes a row's piece has that many of them.
+constexpr int kWide = 128;
 template <int TY> constexpr bool kOffsets = iq::Iq<TY>::kMins;
 template <int TY>
 struct TileRoom {
@@ -104,9 +106,8 @@ struct TileRoom {
     uint32_t grid[iq::Grid<TY>::kWords > 0 ? iq::Grid<TY>::kWords : 1];
 };
 
-/// c = bias + a b of 16 columns: c[0], c[1] row g by entries 2 t and 2 t + 1, c[2], c[3] row g + 8.
-__device__ __forceinline__ void mma8_half(int (&c)[4], uint32_t a0, uint32_t a1, uint32_t b) {
-    constexpr int z = kBiasBits;
+/// c = z + a b of 16 columns: c[0], c[1] row g by entries 2 t and 2 t + 1, c[2], c[3] row g + 8.
+__device__ __forceinline__ void mma8_half(int (&c)[4], uint32_t a0, uint32_t a1, uint32_t b, int z = kBiasBits) {
     asm("mma.sync.aligned.m16n8k16.row.col.s32.s8.s8.s32 {%0,%1,%2,%3}, {%4,%5}, {%6}, {%7,%7,%7,%7};\n"
         : "=r"(c[0]), "=r"(c[1]), "=r"(c[2]), "=r"(c[3]) : "r"(a0), "r"(a1), "r"(b), "r"(z));
 }
@@ -240,15 +241,72 @@ struct Step {
     }
 };
 
-/// Where the 256 columns of a tile are: whole rows, or a card's half of each apart from the other's.
+/// The same where kWide columns of the entries have one scale: the turn's products add up as integers, each times its block's own small one, and
+/// become a float once. Q1_0's have none of their own: they add up in the product itself.
+template <int TY>
+struct WideStep {
+    using W = Walk<TY>;
+    static constexpr bool kTwo = W::kHalves == 2, kBare = TY == iq::Q1_0;
+    static_assert(!W::kMins && TY != iq::Q8_0 && kWide == 4 * kUnit);
+    // Q1_0: 127 kWide is below 2^22, so the sums stay floats' bits; the others': 62 127 31 kWide is below 2^31
+    static constexpr int kStart = kBare ? kBiasBits : 0;
+    uint32_t a[4];
+    int of[2][2];                                        // rows g and g + 8, of the first 16 columns and of the second
+    __device__ __forceinline__ void open(const W& w, const uint32_t* grid) {
+        w.values(grid, a);
+        const bool second = threadIdx.x & 2;
+#pragma unroll
+        for (int r = 0; r < 2; ++r) {
+            if constexpr (kTwo) {
+                const uint32_t got = __shfl_xor_sync(0xffffffffu, second ? a[r] : a[r + 2], 2);
+                if (second) a[r] = got;
+                else a[r + 2] = got;
+                of[r][1] = w.scale(1, r);
+            }
+            if constexpr (!kBare) of[r][0] = w.scale(0, r);
+        }
+    }
+    __device__ __forceinline__ void add(int (&c)[4], const uint32_t* b) const {
+        if constexpr (kBare) {
+            mma8_more(c, a, *reinterpret_cast<const uint2*>(b));
+        } else if constexpr (kTwo) {
+            int e[4], d[4];
+            mma8_half(e, a[0], a[1], b[0], 0), mma8_half(d, a[2], a[3], b[4], 0);
+#pragma unroll
+            for (int i = 0; i < 4; ++i) c[i] += e[i] * of[i >> 1][0] + d[i] * of[i >> 1][1];
+        } else {
+            int e[4] = {};
+            mma8_more(e, a, *reinterpret_cast<const uint2*>(b));
+#pragma unroll
+            for (int i = 0; i < 4; ++i) c[i] += e[i] * of[i >> 1][0];
+        }
+    }
+    /// f[2 r + i] += the sums times the blocks' scales d[r] and the entries' at `s`.
+    static __device__ __forceinline__ void close(float (&f)[4], const int (&c)[4], const float (&d)[2], const float2* s) {
+        const float2 both = *s;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const float k = i & 1 ? both.y : both.x;
+            const float v = kBare ? __fmaf_rn(__int_as_float(c[i]), k, __fmul_rn(k, -kBias)) : __fmul_rn((float) c[i], k);
+            f[i] = __fmaf_rn(v, d[i >> 1], f[i]);
+        }
+    }
+};
+
+/// Where the 256 columns of a tile are: whole rows, or a card's half of each apart from the other's. kOneScale: for kWide columns.
 struct Whole {
+    static constexpr bool kOneScale = false;
     const Act8& x;
     int cols;
     __device__ __forceinline__ const Act8& of(int) const { return x; }
     __device__ __forceinline__ int width() const { return cols; }
     __device__ __forceinline__ int from(int tile) const { return tile * kTileCols; }
 };
+struct WideWhole : Whole {
+    static constexpr bool kOneScale = true;
+};
 struct Halves {
+    static constexpr bool kOneScale = true;
     const Act8 (&x)[kCards];
     int cols;                  // of a half
     __device__ __forceinline__ const Act8& of(int tile) const { return x[tile / (cols / kTileCols)]; }
@@ -300,6 +358,25 @@ __device__ __forceinline__ void tile_product(float (&f)[M][kEights][4], TileRoom
             constexpr int D = kStepsAtOnce<TY>, kScales = kEntries / 2, kSums = kOffsets<TY> ? kScales : 0;
 #pragma unroll 1
             for (int S = 0; S < kTileUnits; S += D, b += D * (kUnit / 4), s += D * kScales, sum += D * kSums) {
+                if constexpr (X::kOneScale) {
+                    static_assert(D * kUnit == kWide);
+                    WideStep<TY> step[D];
+                    float d[2];
+#pragma unroll
+                    for (int j = 0; j < D; ++j) {
+                        if (S + j > 0) now.forward(S + j);
+                        if (j == 0) d[0] = now.d[0], d[1] = now.d[1];       // a block's scale holds for as many columns or more
+                        step[j].open(now, room.grid);
+                    }
+                    parts<PARTS, kEights>(ne, [&](int n) {
+                        constexpr int z = WideStep<TY>::kStart;
+                        int c[4] = {z, z, z, z};
+#pragma unroll
+                        for (int j = 0; j < D; ++j) step[j].add(c, b + j * (kUnit / 4) + n * (8 * 4 * at.kLong));
+                        WideStep<TY>::close(f[m][n], c, d, s + 4 * n);
+                    });
+                    continue;
+                }
                 Step<TY> step[D];
 #pragma unroll
                 for (int j = 0; j < D; ++j) {
@@ -411,17 +488,21 @@ __device__ __forceinline__ void each_value(const float (&f)[kEights][2 * R], int
         }
 }
 
-/// A lane's values of a warp's 16 rows, and its neighbour's of the next 16, as int8 under one scale: entry e's into row to(e) of `out`, from
-/// column `col` on, the first of the 32. `top` is the block's, free between two barriers.
-template <class To>
-__device__ __forceinline__ void round_pairs(const float (&f)[kEights][4], int ne, const Act8& out, int cols, int col, float (&top)[kPromptWarps][kEntries], const To& to) {
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+/// A lane's values of a warp's 8 R rows as int8, WARPS warps' under one scale: entry e's into row to(e) of `out`, the warp's first at column
+/// `col`. Every unit of the row gets the scale. `top` is the block's, free between two barriers.
+template <int WARPS, int R, class To>
+__device__ __forceinline__ void round_rows(const float (&f)[kEights][2 * R], int ne, const Act8& out, int cols, int col, float (&top)[kPromptWarps][kEntries],
+                                           const To& to) {
+    static_assert(kPromptWarps % WARPS == 0 && WARPS * 8 * R % kUnit == 0);
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3, mates = warp / WARPS * WARPS;
 #pragma unroll
     for (int n = 0; n < kEights; ++n)
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
             if (8 * n >= ne) break;
-            float most = fmaxf(fabsf(f[n][i]), fabsf(f[n][2 + i]));
+            float most = fabsf(f[n][i]);
+#pragma unroll
+            for (int r = 1; r < R; ++r) most = fmaxf(most, fabsf(f[n][2 * r + i]));
 #pragma unroll
             for (int o = 4; o < 32; o <<= 1) most = fmaxf(most, __shfl_xor_sync(0xffffffffu, most, o));
             if (g == 0) top[warp][8 * n + 2 * t + i] = most;
@@ -433,11 +514,14 @@ __device__ __forceinline__ void round_pairs(const float (&f)[kEights][4], int ne
         for (int i = 0; i < 2; ++i) {
             const int e = 8 * n + 2 * t + i;
             if (e >= ne) continue;
-            const Scale s(fmaxf(top[warp][e], top[warp ^ 1][e]));
+            float most = top[mates][e];
+#pragma unroll
+            for (int w = 1; w < WARPS; ++w) most = fmaxf(most, top[mates + w][e]);
+            const Scale s(most);
             const size_t row = to(e);
 #pragma unroll
-            for (int r = 0; r < 2; ++r) out.q[row * cols + col + 16 * (warp & 1) + 8 * r + g] = (int8_t) s.code(f[n][2 * r + i]);
-            if (g == 0 && (warp & 1) == 0) out.s[row * (cols / kUnit) + col / kUnit] = s.s;
+            for (int r = 0; r < R; ++r) out.q[row * cols + col + 8 * r + g] = (int8_t) s.code(f[n][2 * r + i]);
+            if (g == 0 && col % kUnit == 0) out.s[row * (cols / kUnit) + col / kUnit] = s.s;
         }
     __syncthreads();
 }
