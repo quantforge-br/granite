@@ -32,6 +32,8 @@ alone and in a window is the same: `hy_v4_flash_kernels_parity` (a window's), `h
 `hy_v4_flash_vision_test` compares the size a picture is scaled to and the positions of a text with pictures with what the release's
 processor gives for the same sizes and tokens.
 
+The encoder's rows are 0.3% to 0.9% (relative RMS) from llama.cpp's on five pictures from 8 to 3,120 rows.
+
 ## Against the same weights in FP32
 
 `tests/model/hy_v4_flash_reference.py` computes the model from the GGUF with numpy in FP32. It is slow and stays a test:
@@ -55,6 +57,12 @@ The model carries small errors far, and not in the same rows for two engines. Wi
 reference against itself ends the last layer 5% off, at a KL divergence of 0.020 and 95.7% of equal top tokens; llama.cpp's
 streams end 8% off, this engine's 9%. So logits do not tell a wrong kernel from a rounded one here: the sublayers do, and the loss
 against BF16.
+
+**After a picture**, the logits miss the limits that were set before the port: a mean KL divergence of 0.024 against 0.010 at most, and
+95.4% of equal top tokens against 97% at least. That is one picture of 800 by 640 pixels and the 65 rows of the reply to it, too few
+to settle it. Text misses the same limits by more (0.087 and 92.2% over 2,040 rows, for this engine's arithmetic simulated against exact
+weights), the picture's 20 letters are read alike by both, and a text without pictures keeps its bits: pictures are on for these reasons,
+not because the check passed.
 
 ## Against BF16
 
