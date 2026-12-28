@@ -129,12 +129,12 @@ The request with 124,945 tokens took 45 s; the one with 191,161 took 71 s, and t
 
 | | No drafter | Drafter |
 | --- | ---: | ---: |
-| 512-token prompt (tok/s) | 1,925 | 1,923 |
-| 2k prompt (tok/s) | 2,965 | 2,892 |
-| 16k prompt (tok/s) | 3,122 | 3,114 |
-| 64k prompt (tok/s) | 3,023 | 3,035 |
-| Decode: conversation, structured, prose (tok/s) | 109, 107, 108 | 184, 404, 144 |
-| Tokens a window: conversation, structured, prose | 1 | 2.50, 7.87, 1.76 |
+| 512-token prompt (tok/s) | 2,018 | 2,024 |
+| 2k prompt (tok/s) | 3,175 | 3,204 |
+| 16k prompt (tok/s) | 3,442 | 3,469 |
+| 64k prompt (tok/s) | 3,338 | 3,360 |
+| Decode: conversation, structured, prose (tok/s) | 114, 113, 113 | 197, 439, 151 |
+| Tokens a window: conversation, structured, prose | 1 | 2.47, 7.88, 1.76 |
 
 ## Limits
 

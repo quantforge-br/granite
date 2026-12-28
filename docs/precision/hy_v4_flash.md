@@ -72,9 +72,9 @@ Over 100 texts of WikiText-2 (25,500 rows, 512 tokens a text, no chat template):
 
 | | BF16 | Pack |
 | --- | ---: | ---: |
-| Perplexity | 31.74 | 39.46 |
-| KL(BF16 \|\| pack), nats: mean, median | | 0.849 ± 0.065, 0.177 |
-| Same top token | | 71.95% |
+| Perplexity | 31.74 | 39.44 |
+| KL(BF16 \|\| pack), nats: mean, median | | 0.844 ± 0.062, 0.176 |
+| Same top token | | 72.04% |
 
 This is what the weights lose, not the engine: on the first 8 texts (2,040 rows) the same weights in FP32 are at 0.941 and 72.99%,
-and the engine at 0.894 and 72.84%, -0.048 ± 0.074 apart in pairs. The mean is far above the median because a few rows move a lot.
+and the engine at 0.894 and 72.60%, -0.048 ± 0.074 apart in pairs. The mean is far above the median because a few rows move a lot.
