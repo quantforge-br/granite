@@ -11,7 +11,8 @@
 //   4. window_attn, cell_attn and block_attn against FP64 attention over the rows the caches hold, across the ring's wrap
 //   5. gate_quant and swiglu_quant against FP64, their int8 rows the host's rounding of the kernel's own values
 //   5a. residual_norm_quant, gate_quant and swiglu_quant: a row holds the same bits in a window's call and in a
-//      longer one, whose kernels and blocks differ, at the model's width and at another
+//      longer one, whose kernels and blocks differ, at the model's width and at another; norm_rows leaves the bits of
+//      residual_norm_quant and fq4_rows
 //   6. cells_copy between caches of different strides
 //   7. a tree window's rows (kTreeSlots) hold the bits of their rows in a window of their path, and tree_keep leaves the
 //      caches as that window does
@@ -1076,6 +1077,12 @@ void test_row_calls() {
             link.x.sent = words;
             link.x.box = link.x.peer_box = words + 1;
             link.x.abort = words + 3;
+            // norm_rows' products: a card's two shares, and both of its kinds with row tiles that do not fill the last block
+            std::vector<Fq4> shares;
+            for (const int64_t share : {4352, 2064, 19968, 8208}) {
+                const Weights w = random_weights(share, E, 96 + (unsigned) share);
+                shares.push_back({dev(frag_codes(w)), dev(frag_scales(w)), share, E});
+            }
             for (const int64_t rows : {(int64_t) 1, (int64_t) 7, (int64_t) 8, (int64_t) 11, (int64_t) kRows}) {
                 std::vector<uint16_t> part(window_bytes(rows, E) / 2);
                 for (int64_t t = 0; t < rows; ++t)
@@ -1093,8 +1100,27 @@ void test_row_calls() {
                     for (int64_t t = 0; t < rows; ++t) same = same && row_bits(d_h0, a0, t, E) == row_bits(d_h2, a2, t, E);
                     expect(same, box ? "residual_norm_quant: the same with its rows dealt to blocks"
                                      : "residual_norm_quant: the other card's part, off the link, leaves the bits of their FP16 sum");
+                    if (!box) continue;
+                    for (const Fq4& w : shares) {
+                        float *d_h3 = dev(h), *d_y = zeros<float>((size_t) (rows * w.rows)), *d_y3 = zeros<float>((size_t) (rows * w.rows));
+                        DevAct a3(rows, E);
+                        ++link.count, ++call.count;
+                        const bool ran = norm_rows(d_h3, d_mine, d_pg, post_eps, d_gn, eps, rows, E, a3.a, call, box, w, d_y3, nullptr);
+                        fq4_rows(w, a2.a, rows, d_y, 0, nullptr);
+                        same = ran && host(words, 2) == std::vector<uint32_t>{link.count, link.count} &&
+                               host(d_y, (size_t) (rows * w.rows)) == host(d_y3, (size_t) (rows * w.rows)) &&
+                               host(a2.a.frag, act_frag_bytes(rows, E) / 4) == host(a3.a.frag, act_frag_bytes(rows, E) / 4) &&
+                               host(a2.a.sum, act_sum_bytes(rows, E) / 4) == host(a3.a.sum, act_sum_bytes(rows, E) / 4);
+                        for (int64_t t = 0; t < rows; ++t) same = same && row_bits(d_h2, a2, t, E) == row_bits(d_h3, a3, t, E);
+                        expect(same, "norm_rows: the bits of residual_norm_quant and of fq4_rows");
+                        for (void* q : {(void*) d_h3, (void*) d_y, (void*) d_y3, (void*) a3.a.frag, (void*) a3.a.sum, (void*) a3.a.scale}) cudaFree(q);
+                    }
+                    const Fq4 few{shares[0].w, shares[0].s, 1024, E};   // fewer blocks than the norm's
+                    expect(!norm_rows(d_h2, d_mine, d_pg, post_eps, d_gn, eps, rows, E, a2.a, call, box, few, d_mine, nullptr),
+                           "norm_rows: a share of few rows is left to the two calls");
                 }
             }
+            for (const Fq4& w : shares) cudaFree(const_cast<uint32_t*>(w.w)), cudaFree(const_cast<uint32_t*>(w.s));
         }
     }
     for (const int64_t n : {(int64_t) 2048, (int64_t) 9984, (int64_t) 12032}) {
@@ -1161,6 +1187,27 @@ void test_meetings_beside_a_stream() {
         };
         expect(cudaGetLastError() == cudaSuccess && bits(d_h1, one) == bits(d_h2, many),
                "residual_norm_quant: rows dealt to blocks beside another stream's products");
+        for (const int64_t share : {4352, 16384}) {   // the norm and the product of one launch, the same way
+            const Weights sw = random_weights(share, E, 101);
+            const Fq4 mine{dev(frag_codes(sw)), dev(frag_scales(sw)), share, E};
+            float *d_h3 = dev(h), *d_h4 = dev(h), *d_y3 = zeros<float>((size_t) (T * share)), *d_y4 = zeros<float>((size_t) (T * share));
+            DevAct three(T, E), four(T, E);
+            bool ran = true;
+            for (int i = 0; i < calls / 4; ++i) {
+                norm(d_h3, three, nullptr);
+                fq4_rows(mine, three.a, T, d_y3, 0, nullptr);
+            }
+            cudaDeviceSynchronize();
+            for (int i = 0; i < calls / 4; ++i) {
+                if (i % 8 == 0) fq4_rows(w, a.a, T, d_y, 0, side);
+                ++link.count;
+                ran = ran && norm_rows(d_h4, d_upd, d_pg, post_eps, d_gn, eps, T, E, four.a, link, d_meet, mine, d_y4, nullptr);
+            }
+            cudaDeviceSynchronize();
+            expect(ran && cudaGetLastError() == cudaSuccess && bits(d_h3, three) == bits(d_h4, four) &&
+                       host(d_y3, (size_t) (T * share)) == host(d_y4, (size_t) (T * share)),
+                   "norm_rows: its launches beside another stream's products");
+        }
     }
     cudaStreamDestroy(side);
 }

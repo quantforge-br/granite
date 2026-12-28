@@ -226,11 +226,11 @@ class Session final : public model::ModelSession {
     }
     // A share's heads of a layer's attention at `pos`: they read l.act_e and the head's keys and values (a ring or
     // cells, which take the rows' own first), and their part of the residual's update goes to `out`, and to `peer`. With
-    // `now` the kernels read the position there.
+    // `now` the kernels read the position there. `made`: the heads are in l.proj already (step), here and in hidden().
     void attend(Lane& l, const LayerWeights& w, const WindowCache* r, const CellCache* c, int n, int64_t pos, float* out,
-                float* peer = nullptr, const int32_t* now = nullptr, bool fp16 = false) {
+                float* peer = nullptr, const int32_t* now = nullptr, bool fp16 = false, bool made = false) {
         const int64_t ld = w.attn_in.rows;
-        product(w.attn_in, l.act_e, n, l.proj, 0, l.st);
+        if (!made) product(w.attn_in, l.act_e, n, l.proj, 0, l.st);
         mark(l, kAttnIn);
         const int32_t* tree = tree_rows ? l.tree : nullptr;
         attn_prepare(l.proj, ld, n, nh, pos, g.rms_eps, g.qk_scale, r ? l.inv_freq : nullptr, l.q, r, c, l.st, tree, now);
@@ -253,11 +253,11 @@ class Session final : public model::ModelSession {
         mark(l, kAttend);
     }
     // A share's hidden rows of a layer's MLP over l.act_e, and their part of the update, to `out` and to `peer`.
-    void hidden(Lane& l, const LayerWeights& w, int n, float* out, float* peer = nullptr, bool fp16 = false) {
+    void hidden(Lane& l, const LayerWeights& w, int n, float* out, float* peer = nullptr, bool fp16 = false, bool made = false) {
         if (!g.gguf && n > kRows && fq4_swiglu(w.ffn_in.fq4, l.act_e.act, n, l.gu, l.peak, l.st)) {
             peak_quant(l.gu, n, hf, l.peak, l.act_d.act, l.st);
         } else {
-            product(w.ffn_in, l.act_e, n, l.gu, 0, l.st);
+            if (!made) product(w.ffn_in, l.act_e, n, l.gu, 0, l.st);
             if (g.gguf) iq_swiglu(l.gu, w.ffn_in.rows, n, hf, l.act_d.iq, l.st);
             else swiglu_quant(l.gu, w.ffn_in.rows, n, hf, l.act_d.act, l.st, l.meet);
         }
@@ -274,36 +274,44 @@ class Session final : public model::ModelSession {
     const uint16_t* next_map(const Lane& l, int k) const {
         return k + 1 < g.n_layers ? l.c->layers[(size_t) k + 1].attn_in.map : nullptr;
     }
-    // The attention of layer k: the card's heads read l.act_e, and the residual takes the cards' sum.
-    void attention(Lane& l, int k, int n) {
+    // The residual takes the cards' sum of l.upd, and l.act_e the read of them by the product `next`. In a window's
+    // run of layers (y not null) the two are one launch where the card has it, true, and the product's rows are at y.
+    bool step(Lane& l, const float* post_gain, const float* gain, int n, const uint16_t* map, const float* edit, float edit_s,
+              const Weight& next, float* y) {
+        const PeerPart part = exchange(l, l.upd, n);
+        const bool made = y && !g.gguf && !edit && norm_rows(l.h, l.upd, post_gain, g.post_eps, gain, g.rms_eps, n, E, l.act_e.act, part,
+                                                           l.meet, next.fq4, y, l.st);
+        if (!made) residual_input(l.h, l.upd, post_gain, g.post_eps, gain, g.rms_eps, n, E, l.act_e, l.st, map, edit, edit_s, nullptr, part, l.meet);
+        mark(l, kNorm);
+        return made;
+    }
+    // The attention of layer k: the card's heads read l.act_e, and the residual takes the cards' sum. `made`: what the step
+    // before it says. With `run` its own step may make the MLP's first product, and says so.
+    bool attention(Lane& l, int k, int n, bool made = false, bool run = false) {
         const LayerWeights& w = l.c->layers[(size_t) k];
         const int32_t* now = n <= kRows ? l.turn : nullptr;
         if (w.sliding) {
             const WindowCache r = ring(l, w.state);
-            attend(l, w, &r, nullptr, n, at, l.upd, there(l, n), now);
+            attend(l, w, &r, nullptr, n, at, l.upd, there(l, n), now, false, made);
         } else {
             const CellCache c = cells(l, w.state);
-            attend(l, w, nullptr, &c, n, at, l.upd, there(l, n), now);
+            attend(l, w, nullptr, &c, n, at, l.upd, there(l, n), now, false, made);
         }
-        const PeerPart part = exchange(l, l.upd, n);
-        residual_input(l.h, l.upd, w.attn_post_norm, g.post_eps, w.ffn_norm, g.rms_eps, n, E, l.act_e, l.st,
-                       w.ffn_in.map, w.edit_attn, w.edit_attn_s, nullptr, part, l.meet);
-        mark(l, kNorm);
+        return step(l, w.attn_post_norm, w.ffn_norm, n, w.ffn_in.map, w.edit_attn, w.edit_attn_s, w.ffn_in, run ? l.gu : nullptr);
     }
-    // The MLP of layer k, and the read of the residual that follows it.
-    void mlp(Lane& l, int k, int n) {
+    // The MLP of layer k, and the read of the residual that follows it; `run`: by the next layer, whose first product it may make.
+    bool mlp(Lane& l, int k, int n, bool made = false, bool run = false) {
         const LayerWeights& w = l.c->layers[(size_t) k];
-        hidden(l, w, n, l.upd, there(l, n));
-        const PeerPart part = exchange(l, l.upd, n);
-        residual_input(l.h, l.upd, w.ffn_post_norm, g.post_eps, next_norm(l, k), g.rms_eps, n, E, l.act_e, l.st,
-                       next_map(l, k), w.edit_mlp, w.edit_mlp_s, nullptr, part, l.meet);
-        mark(l, kNorm);
+        hidden(l, w, n, l.upd, there(l, n), false, made);
+        return step(l, w.ffn_post_norm, next_norm(l, k), n, next_map(l, k), w.edit_mlp, w.edit_mlp_s,
+                    run ? l.c->layers[(size_t) k + 1].attn_in : w.ffn_in, run ? l.proj : nullptr);
     }
     // The window's layers up to stop s, from the one before it.
     void run(Lane& l, size_t s, int n) {
+        bool made = false;
         for (int k = s ? stops[s - 1] : 0; k < stops[s]; ++k) {
-            attention(l, k, n);
-            mlp(l, k, n);
+            made = attention(l, k, n, made, true);
+            made = mlp(l, k, n, made, k + 1 < stops[s]);
         }
     }
     // The same as a graph of the card, captured the first time. False when the card makes none: every window's layers are

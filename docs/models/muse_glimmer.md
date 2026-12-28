@@ -124,9 +124,9 @@ cells arrives while a tile is computed.
 
 Between the products a chunk's row is one block, which holds its values in registers from the first read to the
 rounding. A window has too few rows to fill a card that way, so each of its rows is dealt to four to eight blocks,
-which meet in the card's memory for the row's norm and its largest value. A window's residual norm tells the other
-card that this card's part has crossed, reads its own arrays while it waits for the other's, and adds that part
-itself.
+which meet in the card's memory for the row's norm and its largest value. A window's residual norm tells the other card
+that this card's part has crossed, reads its own arrays while it waits for the other's, and adds that part itself. The
+next product is the same launch: its blocks ask for their first weights while a few of them run the norm.
 
 A window's layers are graphs, captured on each card the first time the window's number of rows is seen, once for a path
 and once for a tree, and cut at the layers the drafter reads. The kernels read the window's position from the card's

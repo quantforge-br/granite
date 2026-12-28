@@ -148,7 +148,7 @@ struct PeerPart {
 /// swiglu_quant take as `meet`, where a row's blocks meet: meet_bytes() of the card's memory, zeroed once and then theirs.
 /// The bits are those of a call without it, which a card that cannot hold a call's blocks at once makes instead. The blocks
 /// of a call wait for each other, so no two streams of a card may run such calls at the same time.
-constexpr size_t meet_bytes() { return (size_t) kRows * 512; }
+constexpr size_t meet_bytes() { return (size_t) kRows * 512 + 16; }
 
 /// The step between two sublayers, a block a token: h[t] += rms_norm(upd[t], post_eps) * post_gain (upd null: h stays),
 /// then the next product's input rms_norm(h[t], eps) * gain rounded to int8 into `act`.
@@ -184,6 +184,11 @@ void fq4_halves(const Fq4& w, const Act& a, int64_t T, uint16_t* y, void* stream
 void residual_sum_quant(float* h, const uint16_t* part, const uint16_t* other, const float* post_gain, float post_eps,
                         const float* gain, float eps, int64_t T, int64_t E, const Act& act, void* stream,
                         const float* edit = nullptr, float edit_s = 0);
+/// residual_norm_quant of a window (with `link` and `meet`, which it needs, and no `edit`) and fq4_rows of `w` over the `act` it
+/// leaves, y's rows w.rows apart, in one launch: the bits are theirs. The blocks of the call wait for each other, as `meet` says.
+/// False, and nothing done: a call it has no kernel for, or a card that cannot hold its blocks at once.
+bool norm_rows(float* h, const float* upd, const float* post_gain, float post_eps, const float* gain, float eps, int64_t T, int64_t E,
+               const Act& act, const PeerPart& link, void* meet, const Fq4& w, float* y, void* stream);
 inline size_t window_bytes(int64_t T, int64_t rows) { return (size_t) act_tokens(T) * (size_t) rows * 2; }
 /// y [T][rows] += a window's part (T <= kRows) that fq4_rows on the other card sent here; the caller waited for it.
 void add_part(float* y, int64_t rows, int64_t T, const void* part, void* stream);
