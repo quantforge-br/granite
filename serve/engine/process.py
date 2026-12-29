@@ -201,6 +201,7 @@ PENALTY_LAST_N_DEFAULT = 64  # the penalty window of a request that sets a penal
 OPENING_KEY = "_opening"     # in a pass's sampling: the id of the token the reply most likely starts with
 AHEAD_KEY = "_ahead"         # in a reply's last pass: the ids of the tokens a next prompt most likely goes on with
 REPLY_AT_KEY = "_reply_at"   # in a pass that goes on where the last one stopped: how many of its ids come before the reply
+EDIT_KEY = "_edit"           # in a request: its edit_gate.Gate; in a pass's sampling: that Gate's EditAt
 
 
 def _number(v) -> bool:
@@ -896,6 +897,13 @@ class ProcessEngine:
         reads the rest as what it already allowed."""
         at = sampling.get(REPLY_AT_KEY)
         return f" gprompt={int(at)}" if at and sampling.get(GRAMMAR_KEY) else ""
+
+    @staticmethod
+    def edit_key(sampling: dict) -> str:
+        """The GEN line's ` turn=N edit=E` (serve/edit_gate.py): where the exchange starts and what is read with the
+        model's residual edit; without them the engine edits every token."""
+        at = sampling.get(EDIT_KEY)
+        return at.key() if at is not None else ""
 
     def _send(self, text: str):
         self._check_up()
@@ -1642,7 +1650,7 @@ class ProcessEngine:
         self._reset_read()
         self.prefill_tok_s_mean = None
         keys = self.sampling_keys(sampling or {}) + self.reply_at_key(sampling or {}) + self.opening_key(sampling or {}) \
-            + self.ahead_key(sampling or {})
+            + self.ahead_key(sampling or {}) + self.edit_key(sampling or {})
         head = f"GENI {int(max_new)}{keys} {embeddings}" if embeddings else f"GEN {int(max_new)}{keys}"
         if text is not None:
             body, spans = text.encoded()

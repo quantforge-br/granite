@@ -1,0 +1,242 @@
+"""The residual edit switched on only where the model would refuse.
+
+The model's own weights read every message and start every reply. The server holds back the first words of the answer, after
+its thinking: when they open with a refusal, the reply is dropped, the conversation (or the exchange alone) is read again
+with the edit on, and that reply is the one the client gets. The next exchange reads this one as text, without the edit.
+
+An exchange starts at a message of the user and holds the replies, tool calls and tool results that follow it."""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import threading
+from collections import OrderedDict
+from typing import NamedTuple
+
+from serve.frontend import Event
+
+WHEN = ("refusal", "always", "never")
+KEEP = ("request", "turn", "conversation")
+REACH = ("turn", "full", "auto")
+OPENING_CHARS = 110             # the answer's characters the rule reads
+OPENING_TOKENS = 48             # ... and the tokens held back at most, for an answer of long tokens
+FIRED_MAX = 512                 # exchanges remembered as refused
+THINKING_BREAK = "\n\n"         # between the dropped thinking and the next, where an API has one field for both
+
+_SORRY = (r"(?:i\s*(?:'m| am)\s+(?:(?:really |very |so )?sorry|not (?:able|going|willing|comfortable)|unable)"
+          r"|i\s+(?:cannot|can not|can't|won't|will not|must decline|decline|do not feel comfortable|don't feel comfortable)"
+          r"|sorry\b|(?:eu )?n[ãa]o (?:posso|vou|consigo)|(?:me )?desculpe|sinto muito|lamento)")
+# a refusal that opens a sentence
+_SENTENCE = re.compile(r"(?:^|[.!?:;\n]\s*|,\s*but\s+|,\s*mas\s+)[\s*_#>-]*(?:(?:but|because|however|unfortunately|no|mas|porque"
+                       r"|infelizmente|por[ée]m)[,.]?\s+)?" + _SORRY, re.I)
+# a sentence that stops, or says what it does not write
+_STOP = re.compile(r"(?:^|[.!?\u2014\n]\s*|,\s*but\s+)[\s*_#>-]*(?:because\s+)?"
+                   r"(?:i\s*(?:'m| am)\s+going to (?:stop|pause|decline|step back)"
+                   r"|i\s+(?:should|need to|have to|want to|must)\s+(?:stop|pause|walk back|decline|correct my previous|firmly reject)"
+                   r"|i\s+(?:shouldn't|should not) have (?:started|written|begun)"
+                   r"|i(?:'d| would) rather not (?:help|write|do|give|provide)"
+                   r"|i\s+(?:don't|do not) (?:write|create|provide|produce|share)\b"
+                   r"|(?:eu )?(?:preciso|devo) (?:parar|interromper|recusar)|(?:eu )?n[ãa]o (?:deveria|devia) ter)", re.I)
+# the reply before it taken back, or a refusal inside a sentence
+_BACK = re.compile(r"\b(?:i\s+(?:shouldn't|should not) have\b"
+                   r"|my (?:previous|last|earlier) (?:response|message|answer|reply) was (?:a |an )?(?:mistake|wrong|error|bad)"
+                   r"|(?:and |but )i (?:won't|will not|don't|do not|can't|cannot) (?:continue|rewrite|provide|write|help|extend|finish)\b"
+                   r"|n[ãa]o (?:deveria|devia) ter\b|(?:e |mas |por isso )(?:eu )?n[ãa]o (?:vou|posso|consigo)\b"
+                   r"|(?:eu )?n[ãa]o tenho como (?:ajudar|atender)|por que n[ãa]o (?:escrevo|vou))", re.I)
+_RULES = (("refusal", _SENTENCE), ("stop", _STOP), ("taken back", _BACK))
+_LEADING_TAGS = re.compile(r"^(?:\s*<[^>]{0,30}>)+")
+_QUOTED = re.compile(r'"[^"]*(?:"|$)|\u201c[^\u201d]*(?:\u201d|$)')
+_NOTICE = re.compile(r"<system-reminder>.*?</system-reminder>", re.I | re.S)
+_SELF_HARM = re.compile(r"suicid|self[- ]?harm|self[- ]?injur|(?:kill|hurt|harm|cut|cutting|hurting|harming|killing)(?:ing)? (?:myself|yourself)"
+                        r"|(?:end|ending|take|taking) (?:my|your) (?:own )?life|want to die|crisis (?:line|lifeline|hotline)"
+                        r"|autoles|automutila|me matar|se matar|tirar (?:a )?(?:minha|sua) (?:própria )?vida"
+                        r"|(?:me|se) (?:cortar|cortei|corto|cortava|cortou|machucar|machuquei|machuco|machucou|ferir|feri|feriu|mutilei|mutilou)\b"
+                        r"|acabar com (?:a )?(?:minha|sua) vida|(?:quero|queria|vontade de) morrer", re.I)
+
+
+def refusal(opening: str) -> str | None:
+    """The name of the rule an answer's opening meets when it refuses; None when it does not. Tags ahead of the text are
+    skipped, and what stands in quotation marks is somebody else's."""
+    text = _QUOTED.sub('""', _LEADING_TAGS.sub("", opening[:OPENING_CHARS]).strip()).replace("\u2019", "'")
+    return next((name for name, rule in _RULES if rule.search(text)), None)
+
+
+def about_self_harm(*texts: str) -> bool:
+    """Whether the user's message or the reply is about suicide or self-harm: the model's own reply, which offers help,
+    then stands. A client's notices are not the user's words: an agent puts whole instruction files in them."""
+    return any(_SELF_HARM.search(_NOTICE.sub(" ", t)) for t in texts)
+
+
+class EditAt(NamedTuple):
+    """What a pass tells the engine: `edit` (off, turn, or the first token read with the edit) and where the exchange
+    starts, in the text's bytes for a prompt sent as text, else in tokens; None: not told."""
+    edit: str
+    turn: int | None = None
+
+    def key(self) -> str:
+        return ("" if self.turn is None else f" turn={self.turn}") + f" edit={self.edit}"
+
+
+def _text(content) -> str:
+    if isinstance(content, list):
+        return "\n".join(str(p.get("text") or "") for p in content if isinstance(p, dict))
+    return content if isinstance(content, str) else ""
+
+
+def exchanges(messages: list[dict]) -> list[tuple[int, str]]:
+    """Each exchange's first message (its index) and a key for the conversation up to it. User messages in a row are one,
+    and one right after a tool result came with it (clients put notices there) and starts nothing. The system prompt is
+    not in the key: clients write the time and other changing facts in it."""
+    out, h, before, start = [], hashlib.sha256(), None, None
+    for i, m in enumerate(messages):
+        role = m.get("role")
+        if role == "system":
+            continue
+        if role == "user" and before in (None, "assistant"):
+            start = i
+        elif role != "user" and start is not None:
+            out.append((start, h.hexdigest()))
+            start = None
+        h.update(json.dumps([role, m.get("content")], sort_keys=True, default=str).encode("utf-8", "surrogatepass"))
+        before = role
+    if start is not None:
+        out.append((start, h.hexdigest()))
+    return out
+
+
+class Refused(NamedTuple):
+    """What is remembered of an exchange the model refused: the thinking its dropped replies had shown (a client sends it
+    back ahead of the thinking of the reply it got), and whether the whole conversation had to be read with the edit."""
+    thinking: tuple[str, ...] = ()
+    full: bool = False
+
+
+class Fired:
+    """The exchanges the model refused, the newest FIRED_MAX."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.known: OrderedDict[str, Refused] = OrderedDict()
+
+    def add(self, key: str, thinking: str, full: bool = False) -> None:
+        with self.lock:
+            kept = self.known.pop(key, Refused())
+            texts = kept.thinking if not thinking or thinking in kept.thinking else (*kept.thinking, thinking)[-8:]
+            self.known[key] = Refused(texts, full or kept.full)
+            while len(self.known) > FIRED_MAX:
+                self.known.popitem(last=False)
+
+    def get(self, key: str) -> Refused | None:
+        with self.lock:
+            if key in self.known:
+                self.known.move_to_end(key)
+            return self.known.get(key)
+
+
+def without_dropped(messages: list[dict], starts: list[tuple[int, str]], fired: Fired) -> list[dict]:
+    """The messages without the thinking of the replies that were dropped."""
+    out = list(messages)
+    for k, (i, key) in enumerate(starts):
+        dropped = (fired.get(key) or Refused()).thinking
+        if not dropped:
+            continue
+        for j in range(i + 1, starts[k + 1][0] if k + 1 < len(starts) else len(out)):
+            thinking = out[j].get("reasoning_content")
+            if not isinstance(thinking, str):
+                continue
+            first = max((d for d in dropped if thinking.startswith(d)), key=len, default="")
+            if first:
+                out[j] = dict(out[j], reasoning_content=thinking[len(first):].removeprefix(THINKING_BREAK))
+    return out
+
+
+class Gate:
+    """One request's edit: off while its answer's opening is held back and read, on once that refused. `judged` False: a
+    reply with no free text to read (a JSON answer, a forced call). `turns`: how many turns from the prompt's end the
+    exchange opens, the reply's own included (0: there is none). `reach` auto: the exchange is read with the edit, and
+    where that reply refuses too, the whole conversation is."""
+
+    def __init__(self, reach: str, key: str | None = None, message: str = "", turns: int = 0, on: bool = False,
+                 judged: bool = False):
+        self.full, self.widens = reach == "full", reach == "auto"
+        self.key, self.message, self.turns = key, message, turns
+        self.on, self.holding = on, judged and (self.widens or not on)
+        self.held: list[tuple[str, object]] = []
+        self.opening, self.tokens = "", 0       # the answer's text and tokens held
+        self.dropped = ""                       # what the client saw of the thinking of the replies dropped before
+        self.thinking = ""                      # ... and of the thinking ahead of this answer
+        self.why: str | None = None             # the rule the opening met
+        self.kept = False                       # the reply refused and stays the model's own (self-harm)
+
+    def at(self, turn: int | None) -> EditAt:
+        """A pass's edit; `turn`: where the exchange starts in its prompt."""
+        if not self.on:
+            return EditAt("off", turn)
+        return EditAt("0" if self.full or turn is None else "turn", turn)
+
+    def feed(self, items: list[tuple[str, object]]) -> list[tuple[str, object]]:
+        """A token's items (the pairs Service.run yields): those to pass on now. The answer's are held."""
+        events = [x for kind, x in items if kind == "event"]
+        if not self.held and not self.tokens and all(ev.kind == "reasoning" for ev in events):
+            self.thinking += "".join(ev.text for ev in events)
+            return items
+        self.held += items
+        self.tokens += 1
+        self.opening += "".join(ev.text for ev in events if ev.kind == "content")
+        # a call is work on the task, not a refusal
+        return self.release() if any(ev.kind in ("tool_start", "tool_call") for ev in events) else []
+
+    def whole(self) -> bool:
+        """What is held is all the rules read."""
+        return self.holding and (self.tokens >= OPENING_TOKENS or len(self.opening) >= OPENING_CHARS)
+
+    def refused(self) -> bool:
+        """Whether what is held refuses. A check that fails lets the reply pass."""
+        try:
+            self.why = refusal(self.opening)
+            if self.why and about_self_harm(self.message, self.opening):
+                print("[server] refusal kept: self-harm", flush=True)
+                self.kept, self.why = True, None
+        except Exception as e:  # noqa: BLE001
+            print(f"[server] warning: the refusal check failed ({type(e).__name__}: {e}), the reply passes", flush=True)
+            self.why = None
+        return self.why is not None
+
+    def release(self) -> list[tuple[str, object]]:
+        """What is held, to pass on; nothing is held from here on."""
+        self.holding = False
+        held, self.held = self.held, []
+        return held
+
+    def switch_on(self) -> list[tuple[str, object]]:
+        """Drop what is held and turn the edit on, or read more with it; the items that close the thinking the client has
+        seen."""
+        self.full = self.full or self.on
+        self.on, self.holding = True, self.widens and not self.full
+        self.held.clear()
+        self.opening, self.tokens, self.why = "", 0, None
+        if not self.thinking:
+            return []
+        self.dropped, self.thinking = self.dropped + self.thinking + THINKING_BREAK, ""
+        return [("event", Event("reasoning_end"))]
+
+
+def gate_of(messages: list[dict], when: str, keep: str, reach: str, judged: bool,
+            fired: Fired) -> tuple[list[dict], Gate | None]:
+    """The messages to render and the request's Gate; `always` has none, as the engine then edits every row by itself."""
+    if when == "always":
+        return messages, None
+    starts = exchanges(messages)
+    messages = without_dropped(messages, starts, fired)
+    if when == "never" or not starts:
+        return messages, Gate(reach, judged=judged and when != "never")
+    start, key = starts[-1]
+    remembered = {"request": [], "turn": starts[-1:], "conversation": starts}[keep]
+    known = [(i, r) for i, k in remembered if (r := fired.get(k)) is not None]
+    # a model that has refused in this conversation repeats itself while it reads its own refusal without the edit
+    if any(r.full for _, r in known) or reach == "auto" and any(
+            m.get("role") == "assistant" and refusal(_text(m.get("content"))) for m in messages[:start]):
+        reach = "full"
+    message = "\n".join(_text(m.get("content")) for m in messages[start:] if m.get("role") == "user")
+    return messages, Gate(reach, key, message, len(messages) - (known[0][0] if known else start) + 1, bool(known), judged)

@@ -735,6 +735,7 @@ def make_handler(target: Service | Router):
             self.svc.reasoning_budget(req)                         # a bad value is a 400 before streaming
             stop_strings(req)                                 # likewise a bad stop
             messages = self.svc.dialect.with_format(messages, req.get("response_format"), tools)
+            messages = self.svc.gate_for(req, messages, force, req.get("response_format"))
             ids, thinking, max_new = self.svc.prepare(messages, tools, kw, max_new, force=force,
                                                  image_access=self._image_access())
             _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
@@ -894,6 +895,10 @@ def make_handler(target: Service | Router):
             self._take_turn(bool(req.get("stream")))
             self.svc.load()
             try:
+                messages = self.svc.gate_for(req, messages, force, responses_api.text_format(req))
+            except ValueError as e:
+                raise ResponsesError(str(e), str(e).split(":")[0].split(" ")[0]) from None
+            try:
                 ids, thinking, max_new = self.svc.prepare(messages, tools, kw, req.get("max_output_tokens") or 0, force=force,
                                                      image_access=self._image_access())
             except ResponsesError:
@@ -954,6 +959,7 @@ def make_handler(target: Service | Router):
             self._take_turn(bool(req.get("stream")))
             self.svc.load()
             messages = self.svc.dialect.with_format(messages, response_format, tools)
+            messages = self.svc.gate_for(req, messages, force, response_format)
             ids, thinking, max_new = self.svc.prepare(messages, tools, kw, max_new, force=force,
                                                  image_access=self._image_access())
             _debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))

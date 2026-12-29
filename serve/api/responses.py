@@ -485,6 +485,9 @@ class Assembler:
                 extra, self.lps_reasoning = {"logprobs": self.lps_reasoning}, []
             out.append(self.event("response.reasoning_text.delta", item_id=self.item["id"], output_index=self.index,
                                   content_index=0, delta=ev.text, **extra))
+        elif kind == "reasoning_end":
+            if self.item is not None and self.item["type"] == "reasoning":
+                out += self.close()
         elif kind == "content":
             if not ev.text:
                 return out

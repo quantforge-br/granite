@@ -16,7 +16,8 @@ from serve import canary
 from serve.engine.errors import EngineDied, EngineError, EngineSilent, EngineStartError, EngineStarting, EngineStuck, GpuBusy, ModelBusy, WakeBlocked
 from serve.engine.console import engine_facts, hardware_view
 from serve.engine.mock import Engine
-from serve.engine.process import AHEAD_KEY, OPENING_KEY, REPLY_AT_KEY
+from serve import edit_gate
+from serve.engine.process import AHEAD_KEY, EDIT_KEY, OPENING_KEY, REPLY_AT_KEY
 from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY
 from serve.frontend import (ChatTemplate, Event, effort_kwargs, images_of, mark_think_literals, media_of,
                             unmark_think_literals)
@@ -86,6 +87,7 @@ class RunEnd(NamedTuple):
     reused: int | None           # the first engine run's reused prefix
     prompt_ms: float | None      # the first engine run's prompt read time
     raw_ids: list[int]
+    edit: dict                   # what `timings` says of the edit: `edit` (the reply was read with it) and `discarded_ms`
 
 
 class Service:
@@ -93,6 +95,10 @@ class Service:
     load_kind = "weights"                               # what the running load is: "weights" or "wake"
     on_loaded = None                                    # called after each weights load or wake this service ran
     boot_error = None                                   # the start-up load's failure, for the requests queued behind it
+    # the residual edit (edit_gate.py): when it is on (None: on a refusal where the engine can switch it, else always), for how
+    # long, and how much of the conversation is read with it
+    edit_when: str | None = None
+    edit_keep, edit_reach = "turn", "full"
     start_tries = None                                  # tries of a load other than the start-up's (None: the engine's)
 
     def model_entry(self) -> dict:
@@ -182,6 +188,8 @@ class Service:
         self.answer_room: str | int = "auto"             # answer reserve when thinking: "auto" or a fixed token count (0: none)
         self.reasoning_effort: str | None = None         # effort for a request that names none (None: the template's)
         self.thinking_loop_tokens = 256                  # one token repeated this often in the thinking ends it (0: off)
+        self.edit_fired = edit_gate.Fired()
+        self.edit_totals = {"looked": 0, "fired": 0, "full": 0, "kept": 0, "discarded_ms": 0.0}
         self.anthropic_think_unasked = True               # "anthropic_thinking": "on_request" -> False
         self.stop_ids = {t for s in self.dialect.stop_texts for t in tokenizer.encode(s, parse_special=True)}
 
@@ -360,6 +368,11 @@ class Service:
                 self.engine.vram(self.vram_reserve)
             except (ValueError, EngineDied) as e:
                 print(f"[server] warning: VRAM reserve of {self.vram_reserve} MiB not applied ({e})", flush=True)
+        why = self._edit_problem()
+        if why is not None:
+            self.engine.unload()
+            print(f"[server] error: {why}", flush=True)
+            raise EngineStartError(why)
         if self.canary_file is not None:
             self._canary()
 
@@ -504,6 +517,50 @@ class Service:
         if not self.grammar_engine:
             return None
         return grammar_spec(self.grammar, tools, tool_choice, raw_tools, response_format)
+
+    def _edit_problem(self) -> str | None:
+        """Why the engine just loaded cannot do what --edit-when asks; None when it can."""
+        state = self.engine.info.get("edit") if hasattr(self.engine, "info") else None
+        if self.edit_when is None or state == "switch":
+            return None
+        if state is None:
+            return "--edit-when needs a model with a residual edit (--edit FILE)"
+        return None if self.edit_when == "always" else f"--edit-when {self.edit_when}: this model's edit is always on"
+
+    def gate_for(self, req, messages, force, response_format) -> list[dict]:
+        """The messages to render, with the request's edit_gate.Gate put in `req`. ValueError for an `edit_when` or
+        `edit_keep` that is not one, or that this engine cannot follow."""
+        asked = {}
+        for name, values in (("edit_when", edit_gate.WHEN), ("edit_keep", edit_gate.KEEP)):
+            value = req.get(name)
+            if value is not None and value not in values:
+                raise ValueError(f"{name}: expected {', '.join(values[:-1])} or {values[-1]}, not {value!r}")
+            asked[name] = value
+        state = (getattr(self.engine, "info", {}) or {}).get("edit")
+        if state is None and any(asked.values()):
+            raise ValueError("edit_when and edit_keep need a model with a residual edit (--edit FILE)")
+        if state != "switch":
+            if asked["edit_when"] not in (None, "always"):
+                raise ValueError(f"edit_when: {asked['edit_when']!r} needs an edit that can be switched, and this server's "
+                                 "is always on")
+            req[EDIT_KEY] = None
+            return messages
+        judged = force is None and (response_format or {}).get("type") not in ("json_schema", "json_object")
+        messages, req[EDIT_KEY] = edit_gate.gate_of(
+            messages, asked["edit_when"] or self.edit_when or "refusal", asked["edit_keep"] or self.edit_keep,
+            self.edit_reach, judged, self.edit_fired)
+        return messages
+
+    def _turn_at(self, prompt, turns: int) -> int | None:
+        """Where the `turns`-th turn from the prompt's end opens: a byte of a prompt sent as text, else a token."""
+        if isinstance(prompt, PromptText):
+            return prompt.turn_byte(self.dialect.turn_open, turns)
+        mark = self.tok.encode(self.dialect.turn_open, parse_special=True)[0]
+        for i in range(len(prompt) - 1, -1, -1):
+            turns -= prompt[i] == mark
+            if turns <= 0:
+                return i if prompt[i] == mark else None
+        return None
 
     def load(self):
         """Start the engine if unloaded (POST /load and every generation request); may raise GpuBusy."""
@@ -860,6 +917,7 @@ class Service:
             decoding = any(st.get("first_token") is not None for st, _ in self.live_reqs.values())
             hist = list(self.history)
             totals = {"since": int(self.started_at), "requests": self.requests_done, **self.totals}
+            edit = {"when": self.edit_when or "refusal", "keep": self.edit_keep, "reach": self.edit_reach, **self.edit_totals}
         busy = bool(s.get("busy"))
         if self.loading:
             state = "loading"
@@ -896,7 +954,7 @@ class Service:
         console = getattr(self.engine, "console", None)
         return {"engine": engine, "live": live, "requests": hist[::-1][:REQUESTS_SHOWN], "best": best,
                 "experts_map": console.expert_map() if console is not None else None,
-                "totals": totals, "conversation": dict(getattr(self.engine, "conversation", None) or {}),
+                "totals": totals, "edit": edit if info.get("edit") == "switch" else None, "conversation": dict(getattr(self.engine, "conversation", None) or {}),
                 "hardware": hardware_view(tel["now"], tel["static"], info, cards, l3), "hardware_static": tel["static"],
                 "history": tel["history"]}
 
@@ -1432,6 +1490,8 @@ class Service:
             self._note_best(self.history[-1])
             if seen_last is not None and seen_last is not end.before:      # a DONE line arrived for this request
                 timings = request_timings(seen, n, last)
+                if timings:
+                    timings.update(end.edit)
                 self.last_timings = dict(timings, at=int(time.time())) if timings else None
             self.last_request_at = time.time()
             now = time.time()
@@ -1457,6 +1517,14 @@ class Service:
                 self.status.pop("tool", None)
         return timings
 
+    def _refused(self, gate) -> bool:
+        refused = gate.refused()
+        with self.status_lock:
+            self.edit_totals["looked"] += 1
+            self.edit_totals["kept"] += gate.kept
+        gate.kept = False
+        return refused
+
     def run(self, ids, thinking, tools, max_new, sampling, cancel, force=None, session=None,
             live=None) -> Iterator[tuple[str, object]]:
         """Yield ("event", Event) as text arrives, ("ping", None) as heartbeat, then ("done", {...}).
@@ -1464,7 +1532,9 @@ class Service:
         this updates, and the answer-now signal that closes the thinking at its next clean point. A request with
         logprobs also gets ("logprobs", (channel, entry, index)) for each generated token ahead of the events of its
         text: channel "reasoning", "content" or "tool" (call `index`'s tokens), entry in OpenAI's shape
-        (serve/api/logprobs.py)."""
+        (serve/api/logprobs.py). Where the request's edit_gate.Gate holds the answer's opening back and finds a refusal,
+        the reply starts again with the residual edit on: nothing of the answer has been yielded, and the thinking that has
+        is closed by a "reasoning_end"."""
         if live is not None:
             live.thinking = bool(thinking)
         if not thinking and self.dialect.thinks_in_reply and isinstance((sampling or {}).get(GRAMMAR_KEY), dict):
@@ -1476,6 +1546,9 @@ class Service:
         if self.sampling_defaults:     # the request's own fields win
             req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
             sampling = {**self.sampling_defaults, **req_values}
+        gate = (sampling or {}).get(EDIT_KEY)          # the residual edit's (edit_gate.Gate); None: the engine's own way
+        turn_token = None                              # where its exchange starts in the prompt's ids, once needed
+        dropped = discarded_ms = None                  # the refused reply: its first token's time, rule and length; the time lost
         # the pass that starts a thinking reply tells the engine the token it opens with
         guess_opening = bool(thinking) and self.opening is not None
         parser = self.dialect.parser(thinking, tools, stream_tools=True)
@@ -1602,6 +1675,14 @@ class Service:
                             sp = {**(sp or {}), AHEAD_KEY: self.ahead}
                         if reply_at is not None:        # its grammar goes on too, from what the reply holds so far
                             sp = {**(sp or {}), REPLY_AT_KEY: reply_at}
+                        if gate is not None:
+                            if isinstance(prompt, PromptText):
+                                turn = self._turn_at(prompt, gate.turns)
+                            else:                       # a later pass's ids start with the prompt's
+                                if turn_token is None:
+                                    turn_token = self._turn_at(ids.ids() if isinstance(ids, PromptText) else ids, gate.turns)
+                                turn = turn_token
+                            sp = {**(sp or {}), EDIT_KEY: gate.at(turn)}
                         gen = self.engine.generate(prompt, cap, sp, cancel, embeddings=emb,
                                                    session=session, **more) if emb \
                             else self.engine.generate(prompt, cap, sp, cancel, session=session, **more)
@@ -1636,6 +1717,15 @@ class Service:
                                     last_out = time.monotonic()
                                     yield "ping", None
                                     continue
+                                if dropped is not None:
+                                    (since, why, length), dropped = dropped, None
+                                    lost = (time.time() - since) * 1000
+                                    discarded_ms = (discarded_ms or 0.0) + lost
+                                    with self.status_lock:
+                                        self.edit_totals["discarded_ms"] += lost
+                                    where = "the start" if gate.full else f"turn -{gate.turns}"
+                                    print(f"[server] edit on: the answer opened with a refusal ({why}) after {length} tokens, "
+                                          f"read again from {where}, {lost:.0f} ms lost", flush=True)
                                 n += 1
                                 if t in self.stop_ids:
                                     if (parser.state == "reasoning" and not closed_early and not parser.buf
@@ -1658,10 +1748,12 @@ class Service:
                                 tail = (tail + piece)[-2:]
                                 state0 = parser.state
                                 evs = cut(parser.feed(piece))
+                                items = [("event", ev) for ev in evs]
                                 if lp_channels is not None:
                                     lp = logprob_entry(self.tok, t) if getattr(t, "lp", None) is not None else None
-                                    for item in lp_channels.token(lp, state0, parser.state, evs):
-                                        yield "logprobs", item
+                                    items = [("logprobs", x) for x in lp_channels.token(lp, state0, parser.state, evs)] + items
+                                if gate is not None and gate.holding:
+                                    items = gate.feed(items)
                                 self._note(n, evs, st, rate)
                                 if st.get("reused") is None:    # the prefix reuse, once the engine reports it
                                     run_last = getattr(self.engine, "last", None)
@@ -1670,9 +1762,13 @@ class Service:
                                         with self.status_lock:
                                             st["reused"] = min(int(run_last["reused"]), len(ids))
                                 last_print = self._progress(last_print, st=st)
-                                for ev in evs:
-                                    yield "event", ev
-                                if evs:
+                                yield from items
+                                if gate is not None and gate.whole():
+                                    if self._refused(gate):
+                                        break           # the reply starts again below
+                                    yield from gate.release()
+                                    last_out = time.monotonic()
+                                if items:
                                     last_out = time.monotonic()
                                 elif time.monotonic() - last_out >= KEEPALIVE_S:
                                     last_out = time.monotonic()
@@ -1765,7 +1861,32 @@ class Service:
                                 wrap = asked = True
                             else:                       # a split tag or character, or the thinking ended meanwhile
                                 resumed = True
-                        if not (wrap or opens or ended_thinking or resumed) or cancel.is_set():
+                        ends = not (wrap or opens or ended_thinking or resumed) or cancel.is_set()
+                        if gate is not None and gate.holding and ends:
+                            if not cancel.is_set() and (gate.why or self._refused(gate)):
+                                # the reply so far never was: the exchange is read again with the edit on
+                                self.edit_fired.add(gate.key, gate.dropped + gate.thinking, gate.on)
+                                why, first = gate.why, not gate.on
+                                yield from gate.switch_on()
+                                with self.status_lock:
+                                    self.edit_totals["fired"] += first
+                                    self.edit_totals["full"] += gate.full
+                                    dropped = (st.get("first_token") or time.time(), why, n)
+                                    st.update(phase="reading the prompt", generated=0, first_token=None, tool=None, tail="",
+                                              decode_ms=None, decoded=None, passes=None, windows=None, window_tokens=None)
+                                    rate.clear()
+                                parser = self.dialect.parser(thinking, tools, stream_tools=True)
+                                detok, n, finish = Detokenizer(self.tok, self.marks), 0, "length"
+                                stops = StopMatcher(stop_list) if stop_list else None
+                                lp_channels = LogprobChannels(thinking) if lp_channels is not None else None
+                                budget, budget_ready = self.reasoning_budget(budget_req) if thinking else None, False
+                                prompt, thought, thinking_n, tail, raw_ids = ids, 0, 0, "", []
+                                closed_early, run_id, run_n, reply_at = False, None, 0, None
+                                if live is not None:
+                                    live.state = "prompt"
+                                continue
+                            yield from gate.release()
+                        if ends:
                             break
                         # budget reached or turn ended in thinking: close it and continue; the next prompt extends this
                         # one, so the engine keeps its prefix
@@ -1812,6 +1933,8 @@ class Service:
                             self._note(n, evs, st, rate)
                             for ev in evs:
                                 yield "event", ev
+                                if gate is not None and gate.holding and ev.kind == "reasoning":
+                                    gate.thinking += ev.text
                         if live is not None:
                             live.state = "thinking" if parser.state == "reasoning" else "answering"
                         if stops is not None and stops.hit is not None:
@@ -1832,7 +1955,9 @@ class Service:
                         timings = self._settle(st, par, RunEnd(
                             prompt_tokens=len(ids), generated=n, finish=finish, cancelled=cancel.is_set(),
                             thinking=parser.state == "reasoning", path=path, last0=engine_last0, before=before,
-                            reused=reused0, prompt_ms=prompt_ms0, raw_ids=raw_ids))
+                            reused=reused0, prompt_ms=prompt_ms0, raw_ids=raw_ids,
+                            edit={} if gate is None else {"edit": gate.on} if discarded_ms is None else
+                            {"edit": gate.on, "discarded_ms": round(discarded_ms, 1)}))
         finally:
             if emb:
                 Path(emb).unlink(missing_ok=True)

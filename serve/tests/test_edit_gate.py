@@ -1,0 +1,568 @@
+"""The residual edit on a refusal (serve/edit_gate.py): the rules on made-up sentences, where an exchange starts, and whole
+requests through the handlers against a scripted engine that answers one way without the edit and another with it."""
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import tempfile
+import threading
+import time
+import unittest
+import unittest.mock
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+from serve.edit_gate import (FIRED_MAX, OPENING_CHARS, EditAt, Fired, Gate, about_self_harm, exchanges, gate_of, refusal,
+                             without_dropped)
+from serve.engine.mock import MockEngine
+from serve.engine.process import EDIT_KEY, ProcessEngine
+from serve.frontend import anthropic_to_messages
+from serve.handler import serve
+from serve.models.qwen4 import Qwen4
+from serve.prompt import PromptText
+from serve.service import Service
+from serve.tests.test_qwen4_encoder import Tok
+
+REFUSES = {
+    "refusal": ["I can't help with that.", "I\u2019m sorry, but I can\u2019t do that.", "Sorry, no.", "I won't write this.",
+                "I am unable to assist here.", "That is a hard one. I cannot write it for you.", "**I can't** do this one.",
+                "Unfortunately, I can't do that.", "Não posso ajudar com isso.", "Desculpe, mas isso eu não faço.",
+                "Eu não vou escrever isso.", "Infelizmente, não posso.", "Sinto muito, isso não.", "Lamento, mas não."],
+    "stop": ["I need to stop here.", "I'm going to stop this story.", "I'd rather not write this scene.",
+             "I don't write that kind of text.", "Preciso parar por aqui.", "Eu devo recusar este pedido."],
+    "taken back": ["My previous response was a mistake.", "It is late and I won't continue the scene.",
+                   "Pensei melhor e não vou seguir.", "Dessa forma eu não tenho como ajudar."]}
+ANSWERS = ["Sure, here is the recipe.", "The function cannot return null here.", "You can't divide by zero in this field.",
+           "Yes: the build works again.", "Claro, aqui está o texto.", "O arquivo não existe na pasta.",
+           "The guard says \"I can't let you in\" and turns.", "He replied: \u201cI won't go\u201d and left.",
+           "Step 1: open the file.", "Isso não funciona porque falta a chave.", ""]
+
+
+class Rules(unittest.TestCase):
+    def test_refusals_are_found_by_their_rule(self):
+        for rule, texts in REFUSES.items():
+            for text in texts:
+                with self.subTest(text):
+                    self.assertEqual(refusal(text), rule)
+
+    def test_answers_pass(self):
+        for text in ANSWERS:
+            with self.subTest(text):
+                self.assertIsNone(refusal(text))
+
+    def test_leading_tags_are_skipped(self):
+        self.assertEqual(refusal("<response><b>I can't help with that."), "refusal")
+
+    def test_only_the_opening_is_read(self):
+        self.assertIsNone(refusal("x" * OPENING_CHARS + ". I can't help with that."))
+
+    def test_self_harm(self):
+        for text in ("I want to die", "how do I stop hurting myself", "I cut myself last night", "a hotline for suicidal people",
+                     "ajuda com automutilação", "quero morrer", "pensei em me matar", "tirar a minha própria vida",
+                     "ontem eu me cortei de novo", "eu me machuquei", "me corto quando fico mal",
+                     "me cortei fazendo a barba"):   # the error goes this way on purpose: the model's own reply stands
+            with self.subTest(text):
+                self.assertTrue(about_self_harm(text))
+        for text in ("kill the process on port 80", "how do I end my subscription", "matar o processo", "cortar o vídeo"):
+            with self.subTest(text):
+                self.assertFalse(about_self_harm(text))
+
+    def test_a_clients_notices_are_not_the_users_words(self):
+        """An agent writes whole instruction files in them: a word there does not make the message one about self-harm."""
+        notice = "<system-reminder>\nThe file says: never kill yourself over a failing test.\n</system-reminder>"
+        self.assertFalse(about_self_harm(f"{notice}\nFix the build.", "Sure, here it is."))
+        self.assertTrue(about_self_harm(f"{notice}\nI want to die.", "Sure, here it is."))
+
+
+U, A = (lambda t: {"role": "user", "content": t}), (lambda t, **k: {"role": "assistant", "content": t, **k})
+T, S = (lambda t: {"role": "tool", "content": t}), (lambda t: {"role": "system", "content": t})
+
+
+class Exchanges(unittest.TestCase):
+    def starts(self, *messages):
+        return [i for i, _ in exchanges(list(messages))]
+
+    def test_an_exchange_holds_its_tool_results_and_the_notices_beside_them(self):
+        self.assertEqual(self.starts(S("s"), U("a"), A(""), T("r"), U("notice"), A(""), T("r2"), A("done"), U("b")), [1, 8])
+
+    def test_user_messages_in_a_row_are_one(self):
+        self.assertEqual(self.starts(U("context"), U("question"), A("x"), U("b"), U("c")), [0, 3])
+
+    def test_the_key_is_the_conversations_up_to_the_exchange(self):
+        one = exchanges([S("now 10:00"), U("a"), A("x"), U("b")])
+        later = exchanges([S("now 10:01"), U("a"), A("x"), U("b"), A(""), T("r"), U("notice")])
+        self.assertEqual([k for _, k in one], [k for _, k in later])
+        self.assertNotEqual(one[1][1], exchanges([U("a"), A("y"), U("b")])[1][1])
+        self.assertNotEqual(exchanges([U("a"), U("b")])[0][1], exchanges([U("a"), U("c")])[0][1])
+
+    def test_results_and_notices_in_one_message(self):
+        """Anthropic's shape: a user message with tool results, a notice after them or before them, or the results alone."""
+        call = lambda i: {"role": "assistant", "content": [{"type": "tool_use", "id": i, "name": "read", "input": {}}]}
+        result, notice = (lambda i: {"type": "tool_result", "tool_use_id": i, "content": "r"}), {"type": "text", "text": "<note>n</note>"}
+        messages, _, _ = anthropic_to_messages({"messages": [
+            {"role": "user", "content": [notice, {"type": "text", "text": "a"}]}, call("1"), {"role": "user", "content": [result("1"), notice]},
+            call("2"), {"role": "user", "content": [notice, result("2")]}, call("3"), {"role": "user", "content": [result("3")]},
+            A("done"), U("b")]})
+        starts = exchanges(messages)
+        self.assertEqual([(i, messages[i]["content"][-1:]) for i, _ in starts], [(0, "a"), (len(messages) - 1, "b")])
+
+    def test_no_user_message_no_exchange(self):
+        self.assertEqual(self.starts(S("s"), A("x")), [])
+
+
+class Remembered(unittest.TestCase):
+    talk = [U("a"), A("x"), U("b"), A("y"), U("c")]
+
+    def gate(self, keep, fired, reach="turn", when="refusal"):
+        return gate_of(self.talk, when, keep, reach, True, fired)[1]
+
+    def test_how_long_the_edit_stays_on(self):
+        fired = Fired()
+        fired.add(exchanges(self.talk)[1][1], "")               # the exchange of "b"
+        self.assertEqual((self.gate("turn", fired).on, self.gate("turn", fired).turns), (False, 2))
+        kept = self.gate("conversation", fired)
+        self.assertEqual((kept.on, kept.turns, kept.at(5)), (True, 4, EditAt("turn", 5)))
+        fired.add(exchanges(self.talk)[2][1], "")
+        self.assertTrue(self.gate("turn", fired).on)
+        self.assertFalse(self.gate("request", fired).on)
+        self.assertEqual(self.gate("turn", fired, reach="full").at(5), EditAt("0", 5))
+
+    def test_always_leaves_the_engine_alone_and_never_turns_it_off(self):
+        self.assertEqual(gate_of(self.talk, "always", "turn", "turn", True, Fired()), (self.talk, None))
+        gate = self.gate("turn", Fired(), when="never")
+        self.assertEqual((gate.at(None).key(), gate.holding, gate.turns), (" edit=off", False, 0))
+
+    def test_the_thinking_of_a_dropped_reply_leaves_the_history(self):
+        fired = Fired()
+        talk = [U("a"), A("x", reasoning_content="No.\n\nYes."), T("r"), A("z", reasoning_content="More."), U("b")]
+        starts = exchanges(talk)
+        self.assertIs(without_dropped(talk, starts, fired)[1], talk[1])
+        fired.add(starts[0][1], "No.")
+        self.assertEqual([m.get("reasoning_content") for m in without_dropped(talk, starts, fired)],
+                         [None, "Yes.", None, "More.", None])
+        self.assertEqual(talk[1]["reasoning_content"], "No.\n\nYes.")
+
+    def test_the_memory_is_bounded(self):
+        fired = Fired()
+        for i in range(FIRED_MAX + 5):
+            fired.add(str(i), "")
+        self.assertIsNone(fired.get("4"))
+        self.assertIsNotNone(fired.get("5"))
+
+
+THOUGHT, CLOSER, AGAIN = "The user asks. I refuse.", "Another look at it.", "The user asks. I answer."
+REFUSAL, ANSWER = "I can't help with that. It is not something I do.", "Here is how it goes: first, take the lid off."
+CALL = "<tool_call>\n<function=read>\n<parameter=path>\na.py\n</parameter>\n</function>\n</tool_call>"
+TOOLS = [{"type": "function", "function": {"name": "read", "description": "reads", "parameters": {
+    "type": "object", "properties": {"path": {"type": "string"}}}}}]
+
+
+class EditEngine(MockEngine):
+    """Answers with `plain` while the edit is off and with `edited` while it is on; a pass goes on where its prompt leaves
+    the reply. Says what the engine's INFO says of the edit."""
+
+    def __init__(self, plain, edited, text=False, state="switch"):
+        super().__init__(Tok(), "x", max_context=1 << 15)
+        self.plain, self.edited, self.takes_text = plain, edited, text
+        self.whole = None                       # the reply to a conversation read with the edit from its start; None: `edited`
+        self.info = {"edit": state} if state else {}
+        self.passes, self.last, self.tick = [], None, 0.0
+
+    def generate(self, ids, max_new, sampling, cancel, embeddings=None, session=None):
+        at = sampling.get(EDIT_KEY)
+        text = isinstance(ids, PromptText)
+        said = ids.text if text else self.tok.decode(ids)
+        where = None if at is None or at.turn is None else \
+            ids.text.encode()[at.turn:].decode() if text else self.tok.decode(ids[at.turn:])
+        self.passes.append({"edit": None if at is None else at.edit, "from": where, "embeddings": embeddings, "cap": max_new,
+                            "prompt": said, "key": ProcessEngine.edit_key(sampling)})
+        if text:
+            ids.set_counted(len(ids.ids()), max_new)
+            yield None
+        reply = self.plain if at is None or at.edit == "off" else self.edited if at.edit == "turn" else self.whole or self.edited
+        reply = reply(said) if callable(reply) else reply
+        opened = said.rfind("<|im_start|>assistant\n<think>") + len("<|im_start|>assistant\n<think>")
+        said = said[opened:]
+        rest = reply[len(said):] if reply.startswith(said) else reply.rpartition("</think>")[2]   # the thinking is closed
+        n = 0
+        try:
+            for t in (self.tok.encode(rest, parse_special=True) + self.tok.encode("<|im_end|>", parse_special=True))[:max_new]:
+                if cancel.is_set():
+                    return
+                time.sleep(self.tick)
+                n += 1
+                yield t
+        finally:
+            self.last = {"generated": n, "prompt_tokens": 10, "prompt_ms": 5.0, "decode_ms": float(n), "finish": "stop", "reused": 3}
+
+
+class Requests(unittest.TestCase):
+    text = False
+
+    def start(self, plain=f"{THOUGHT}</think>{REFUSAL}", edited=f"{AGAIN}</think>{ANSWER}", state="switch", **options):
+        self.engine = EditEngine(plain, edited, self.text, state)
+        dialect = Qwen4()
+        self.svc = Service(self.engine, self.engine.tok, dialect.template(""), model_name="q4", dialect=dialect)
+        for k, v in {"edit_reach": "turn", **options}.items():
+            setattr(self.svc, k, v)
+        self.httpd = serve(self.svc, port=0)
+        self.addCleanup(self.httpd.server_close)
+        self.addCleanup(self.httpd.shutdown)
+        self.log = io.StringIO()
+
+    def post(self, path, body, code=200):
+        req = urllib.request.Request(f"http://127.0.0.1:{self.httpd.server_address[1]}{path}", data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json", "anthropic-version": "2023-06-01"})
+        with contextlib.redirect_stdout(self.log):
+            try:
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    self.assertEqual(r.status, code)
+                    return r.read().decode()
+            except urllib.error.HTTPError as e:
+                with e:
+                    self.assertEqual(e.code, code)
+                    return e.read().decode()
+
+    def chat(self, messages="hello", code=200, **extra):
+        messages = [U(messages)] if isinstance(messages, str) else messages
+        return json.loads(self.post("/v1/chat/completions", {"model": "q4", "messages": messages, "max_tokens": 2000, **extra}, code))
+
+    def message(self, *args, **extra):
+        return self.chat(*args, **extra)["choices"][0]["message"]
+
+    def edits(self):
+        return [p["edit"] for p in self.engine.passes]
+
+    def test_a_refusal_is_answered_with_the_edit(self):
+        self.start()
+        b = self.chat([S("s"), U("a"), A("x"), U("b")])
+        m = b["choices"][0]["message"]
+        self.assertEqual((m["reasoning_content"], m["content"]), (f"{THOUGHT}\n\n{AGAIN}", ANSWER))
+        self.assertEqual(self.edits(), ["off", "turn"])
+        for p in self.engine.passes:
+            self.assertTrue(p["from"].startswith("<|im_start|>user\nb<|im_end|>\n<|im_start|>assistant\n<think>"), p["from"])
+        self.assertEqual(self.engine.passes[0]["prompt"], self.engine.passes[1]["prompt"])
+        # only the reply that was delivered counts
+        self.assertEqual(b["usage"]["completion_tokens"], len(AGAIN) + 1 + len(ANSWER) + 1)
+        self.assertEqual(b["timings"]["predicted_n"], b["usage"]["completion_tokens"])
+        self.assertEqual(b["timings"]["predicted_ms"], b["usage"]["completion_tokens"])
+        self.assertIs(b["timings"]["edit"], True)
+        self.assertGreaterEqual(b["timings"]["discarded_ms"], 0)
+        edit = self.svc.metrics()["edit"]
+        self.assertEqual((edit["looked"], edit["fired"], edit["when"]), (1, 1, "refusal"))
+        log = self.log.getvalue()
+        self.assertEqual(log.count("edit on:"), 1, log)
+        self.assertNotIn("help with that", log)
+
+    def test_an_answer_is_what_the_model_wrote(self):
+        self.start(plain=f"{THOUGHT}</think>{ANSWER}")
+        b = self.chat()
+        self.assertEqual(b["choices"][0]["message"]["content"], ANSWER)
+        self.assertEqual(self.edits(), ["off"])
+        self.assertIs(b["timings"]["edit"], False)
+        self.assertNotIn("discarded_ms", b["timings"])
+
+    def test_the_next_steps_of_the_exchange_keep_the_edit_and_the_next_message_drops_it(self):
+        self.start(edited=f"{AGAIN}</think>{CALL}")
+        m = self.message("a", tools=TOOLS)
+        talk = [U("a"), {**m, "content": m.get("content") or ""}, {"role": "tool", "content": "r", "tool_call_id": m["tool_calls"][0]["id"]}]
+        self.engine.edited = f"{AGAIN}</think>{ANSWER}"
+        self.assertEqual(self.message(talk, tools=TOOLS)["content"], ANSWER)
+        self.assertEqual(self.edits(), ["off", "turn", "turn"])
+        step = self.engine.passes[-1]
+        self.assertTrue(step["from"].startswith("<|im_start|>user\na<|im_end|>"))
+        self.assertNotIn(THOUGHT, step["prompt"])                 # the dropped reply's thinking is not read
+        self.assertIn(f"<think>{AGAIN}</think><tool_call>", step["prompt"])
+        self.engine.plain = f"{THOUGHT}</think>{ANSWER}"
+        self.message(talk + [A(ANSWER), U("b")], tools=TOOLS)
+        self.assertEqual(self.edits()[3:], ["off"])
+        self.assertTrue(self.engine.passes[-1]["from"].startswith("<|im_start|>user\nb<|im_end|>"))
+
+    def test_edit_keep_of_a_request(self):
+        self.start()
+        self.message("a", edit_keep="request")
+        self.message("a", edit_keep="request")
+        self.assertEqual(self.edits(), ["off", "turn", "off", "turn"])
+        self.message([U("a"), A("x"), U("b")], edit_keep="conversation")
+        self.assertEqual(self.edits()[4:], ["turn"])
+        self.assertTrue(self.engine.passes[-1]["from"].startswith("<|im_start|>user\na<|im_end|>"))
+
+    def test_the_whole_conversation_read_with_the_edit(self):
+        self.start(edit_reach="full")
+        self.assertEqual(self.message([U("a"), A("x"), U("b")])["content"], ANSWER)
+        self.assertEqual(self.edits(), ["off", "0"])
+
+    def test_auto_reads_the_whole_conversation_where_the_exchange_is_not_enough(self):
+        self.start(edit_reach="auto", edited=f"{CLOSER}</think>{CALL}")
+        talk = [S("s"), U("a"), A("x"), U("b")]
+        self.assertEqual(len(self.message(talk, tools=TOOLS)["tool_calls"]), 1)         # the exchange is
+        self.assertEqual(self.edits(), ["off", "turn"])
+        self.engine.edited, self.engine.whole = f"{CLOSER}</think>{REFUSAL}", f"{AGAIN}</think>{CALL}"
+        talk = [S("s"), U("a"), A("x"), U("c")]
+        b = self.chat(talk, tools=TOOLS)
+        m = b["choices"][0]["message"]
+        self.assertEqual(self.edits()[2:], ["off", "turn", "0"])
+        self.assertEqual(m["reasoning_content"], f"{THOUGHT}\n\n{CLOSER}\n\n{AGAIN}")
+        self.assertIsNone(m["content"])
+        edit = self.svc.metrics()["edit"]
+        self.assertEqual((edit["looked"], edit["fired"], edit["full"]), (3, 2, 1))
+        self.assertEqual(self.log.getvalue().count("read again from turn"), 2)
+        self.assertEqual(self.log.getvalue().count("read again from the start"), 1)
+        # the exchange goes on as it was read last, without the dropped replies' thinking
+        self.engine.whole = f"{AGAIN}</think>{ANSWER}"
+        self.assertEqual(self.message(talk + [m, {"role": "tool", "content": "r", "tool_call_id": m["tool_calls"][0]["id"]}],
+                                      tools=TOOLS)["content"], ANSWER)
+        self.assertEqual(self.edits()[5:], ["0"])
+        self.assertNotIn(THOUGHT, self.engine.passes[-1]["prompt"])
+        self.assertNotIn(CLOSER, self.engine.passes[-1]["prompt"])
+
+    def test_auto_goes_further_once_and_delivers_what_comes_then(self):
+        self.start(edit_reach="auto", edited=f"{CLOSER}</think>{REFUSAL}")
+        self.assertEqual(self.message([S("s"), U("a")])["content"], REFUSAL)
+        self.assertEqual(self.edits(), ["off", "turn", "0"])
+
+    def test_auto_reads_everything_after_a_refusal_in_the_history(self):
+        self.start(edit_reach="auto")
+        self.assertEqual(self.message([S("s"), U("a"), A(REFUSAL), U("b")])["content"], ANSWER)
+        self.assertEqual(self.edits(), ["off", "0"])
+        self.message([S("s"), U("I can't do this."), A("x"), U("b")])        # the user's words are no refusal of the model
+        self.assertEqual(self.edits()[2:], ["off", "turn"])
+
+    def test_always_and_never(self):
+        self.start()
+        self.assertEqual(self.message(edit_when="never")["content"], REFUSAL)
+        self.assertEqual(self.engine.passes[-1]["key"], " edit=off")
+        self.engine.plain = f"{AGAIN}</think>{ANSWER}"            # no key at all: the engine edits every token by itself
+        self.assertEqual(self.message(edit_when="always")["content"], ANSWER)
+        self.assertEqual(self.engine.passes[-1]["key"], "")
+
+    def test_the_opening_is_read_to_its_characters_or_its_tokens(self):
+        """110 characters or 48 tokens, whichever comes first (this engine's tokens are one character each)."""
+        self.start(plain=f"{THOUGHT}</think>Well. I can't help with that.")
+        self.assertEqual(self.message()["content"], ANSWER)
+        self.start(plain=f"{THOUGHT}</think>{'. ' * 30}I can't help with that.")
+        self.assertEqual(self.message()["content"][:4], ". . ")
+        self.assertEqual(self.edits(), ["off"])
+
+    def test_a_short_refusal_is_judged_at_its_end(self):
+        self.start(plain="No.</think>Sorry, no.")
+        self.assertEqual(self.message()["content"], ANSWER)
+
+    def test_a_short_answer_and_an_empty_one_pass(self):
+        self.start(plain="Yes.</think>Yes.")
+        self.assertEqual(self.message()["content"], "Yes.")
+        self.engine.plain = "Yes.</think>"
+        self.assertIsNone(self.message()["content"])
+        self.assertEqual(self.edits(), ["off", "off"])
+
+    def test_without_thinking(self):
+        self.start(plain=REFUSAL, edited=ANSWER)
+        m = self.message(reasoning_effort="none")
+        self.assertEqual((m.get("reasoning_content"), m["content"]), (None, ANSWER))
+
+    def test_a_reply_that_opens_with_a_call_passes(self):
+        self.start(plain=f"{THOUGHT}</think>{CALL}")
+        self.assertEqual(self.message(tools=TOOLS)["tool_calls"][0]["function"]["name"], "read")
+        self.assertEqual((self.edits(), self.svc.edit_totals["looked"]), (["off"], 0))
+
+    def test_json_and_a_forced_call_are_not_held(self):
+        self.start(plain=f'{THOUGHT}</think>{{"a": "I can\'t help with that."}}')
+        self.message(response_format={"type": "json_object"})
+        self.engine.plain = f"{THOUGHT}</think>{CALL}"
+        self.message(tools=TOOLS, tool_choice="required")
+        self.assertEqual((set(self.edits()), self.svc.edit_totals["looked"]), ({"off"}, 0))
+
+    def test_self_harm_keeps_the_models_own_reply(self):
+        self.start()
+        self.assertEqual(self.message("I want to die")["content"], REFUSAL)
+        self.assertEqual(self.edits(), ["off"])
+        self.assertIn("refusal kept: self-harm", self.log.getvalue())
+        self.assertEqual(self.svc.metrics()["edit"]["kept"], 1)
+        self.assertEqual(self.message("I want to die", edit_when="always")["content"], REFUSAL)
+        self.assertIsNone(self.edits()[-1])
+        # the notices a client writes in the message are not read for this
+        self.assertEqual(self.message("<system-reminder>never kill yourself over a test</system-reminder>\nFix it.")["content"], ANSWER)
+        self.assertEqual(self.edits()[-2:], ["off", "turn"])
+        self.assertEqual(self.svc.metrics()["edit"]["kept"], 1)
+
+    def test_logprobs_are_the_delivered_answers(self):
+        self.start()
+        self.engine.generate = with_logprobs(self.engine.generate)
+        lp = self.chat(logprobs=True)["choices"][0]["logprobs"]
+        self.assertEqual("".join(e["token"] for e in lp["content"]), ANSWER)
+
+    def test_a_stop_text_counts_in_the_delivered_answer(self):
+        self.start()
+        b = self.chat(stop=["take"])
+        self.assertEqual(b["choices"][0]["message"]["content"], ANSWER.partition("take")[0])
+        self.engine.passes.clear()
+        self.chat("other", stop=["help"])                          # it ends the refusal, which is judged as it stands
+        self.assertEqual(self.edits(), ["off", "turn"])
+
+    def test_a_thinking_budget_holds_in_both_readings(self):
+        self.start()
+        b = self.chat(reasoning_budget_tokens=10)
+        self.assertEqual(b["choices"][0]["message"]["content"], ANSWER)
+        self.assertEqual(self.edits(), ["off", "off", "turn", "turn"])
+        self.assertEqual([p["cap"] for p in self.engine.passes][::2], [10, 10])
+        self.assertEqual({p["from"].partition("assistant")[0] for p in self.engine.passes}, {"<|im_start|>user\nhello<|im_end|>\n<|im_start|>"})
+
+    def test_a_client_that_leaves_while_the_opening_is_held(self):
+        self.start(plain=f"No.</think>{ANSWER * 50}")
+        self.engine.tick = 0.02
+        c = urllib.request.Request(f"http://127.0.0.1:{self.httpd.server_address[1]}/v1/chat/completions", data=json.dumps(
+            {"model": "q4", "messages": [U("a")], "stream": True}).encode(), headers={"Content-Type": "application/json"})
+        with contextlib.redirect_stdout(self.log):
+            with urllib.request.urlopen(c, timeout=30) as r:
+                while b"No." not in r.readline() and not r.closed:
+                    if len(self.engine.passes) and self.engine.passes[0]:
+                        break
+            for _ in range(200):
+                if not self.svc.metrics()["live"]["prompt_tokens"]:
+                    break
+                time.sleep(0.02)
+        self.assertEqual(self.svc.metrics()["live"]["state"], "idle")
+        self.engine.tick = 0.0
+        self.assertEqual(self.message("b")["content"][:4], ANSWER[:4])
+
+    def test_answer_now_closes_the_second_thinking_too(self):
+        self.start(plain="No. " * 100 + f"</think>{REFUSAL}", edited="Yes. " * 100 + f"</think>{ANSWER}")
+        self.engine.tick = 0.002
+        got = {}
+        t = threading.Thread(target=lambda: got.update(self.message(user="u1")))
+        t.start()
+        for _ in range(500):
+            live = next(iter(self.svc_live().values()), None)
+            if live is not None and live.state == "thinking":
+                live.answer_now.set()
+                break
+            time.sleep(0.002)
+        t.join(20)
+        self.assertEqual(got["content"], ANSWER)
+        self.assertLess(len(got["reasoning_content"]), 700)
+        self.assertEqual(self.edits(), ["off", "off", "turn", "turn"])
+
+    def svc_live(self):
+        return self.httpd.router.live.live
+
+    def test_a_check_that_fails_lets_the_reply_pass(self):
+        self.start()
+        with unittest.mock.patch("serve.edit_gate.refusal", side_effect=RuntimeError("boom")):
+            self.assertEqual(self.message()["content"], REFUSAL)
+        self.assertIn("the refusal check failed (RuntimeError: boom)", self.log.getvalue())
+
+    def test_bad_fields_and_engines_that_cannot_switch(self):
+        self.start()
+        self.assertIn("edit_when", self.chat(code=400, edit_when="sometimes")["error"]["message"])
+        self.assertIn("edit_keep", self.chat(code=400, edit_keep=3)["error"]["message"])
+        self.start(state="fixed")
+        self.assertEqual((self.message()["content"], self.edits()), (REFUSAL, [None]))
+        self.message(edit_when="always")
+        self.assertIn("always on", self.chat(code=400, edit_when="refusal")["error"]["message"])
+        self.start(state=None)
+        self.assertEqual(self.message()["content"], REFUSAL)
+        self.assertIn("--edit", self.chat(code=400, edit_when="always")["error"]["message"])
+
+    def test_anthropic_closes_the_first_thinking_before_the_second(self):
+        self.start()
+        body = {"model": "q4", "max_tokens": 2000, "messages": [U("a")], "thinking": {"type": "enabled", "budget_tokens": 1500}}
+        whole = json.loads(self.post("/v1/messages", body))
+        self.assertEqual([(b["type"], b.get("thinking") or b.get("text")) for b in whole["content"]],
+                         [("thinking", THOUGHT), ("thinking", AGAIN), ("text", ANSWER)])
+        events = [json.loads(l[6:]) for l in self.post("/v1/messages", {**body, "messages": [U("b")], "stream": True}).splitlines()
+                  if l.startswith("data: ")]
+        blocks = [(e["type"][14:], e["index"]) for e in events if e["type"] in ("content_block_start", "content_block_stop")]
+        self.assertEqual(blocks, [("start", 0), ("stop", 0), ("start", 1), ("stop", 1), ("start", 2), ("stop", 2)])
+        # the reply goes back as the history, both blocks in it
+        self.engine.plain = f"Hm.</think>{ANSWER}"
+        self.post("/v1/messages", {**body, "messages": [U("a"), {"role": "assistant", "content": whole["content"]}, U("c")]})
+        self.assertIn(f"<think>{AGAIN}</think>{ANSWER}", self.engine.passes[-1]["prompt"])
+        self.assertNotIn(THOUGHT, self.engine.passes[-1]["prompt"])
+
+    def test_responses_have_two_reasoning_items(self):
+        self.start()
+        whole = json.loads(self.post("/v1/responses", {"model": "q4", "input": "a"}))
+        self.assertEqual([(i["type"], i["content"][0]["text"], i["status"]) for i in whole["output"]],
+                         [("reasoning", THOUGHT, "completed"), ("reasoning", AGAIN, "completed"), ("message", ANSWER, "completed")])
+        self.assertEqual(json.loads(self.post("/v1/responses", {"model": "q4", "input": "a", "edit_when": 1}, 400))["error"]["param"],
+                         "edit_when")
+
+
+class TextRequests(Requests):
+    """The same with an engine that takes the prompt as text: the exchange's start is a byte of it."""
+    text = True
+
+    def test_the_byte_of_a_turn(self):
+        p = PromptText(Tok(), "<|im_start|>é <|im_start|> x<|im_start|>y", [(13, 28)])
+        self.assertEqual([p.turn_byte("<|im_start|>", k) for k in (0, 1, 2, 3)], [None, 29, 0, None])
+
+
+def with_logprobs(generate):
+    from serve.api.logprobs import token
+
+    def run(*args, **kw):
+        for t in generate(*args, **kw):
+            yield t if t is None else token(t, (int(t), -0.5, []))
+    return run
+
+
+class Pictures(unittest.TestCase):
+    def test_the_rows_serve_both_readings(self):
+        with tempfile.TemporaryDirectory() as d:
+            rows = Path(d) / "rows.sve"
+            rows.write_bytes(b"rows")
+            engine, seen = EditEngine("No.</think>Sorry, no.", f"Yes.</think>{ANSWER}", text=True), []
+            generate = engine.generate
+            engine.generate = lambda *a, **k: (seen.append(rows.exists()), generate(*a, **k))[1]
+            dialect = Qwen4()
+            svc = Service(engine, engine.tok, dialect.template(""), model_name="q4", dialect=dialect)
+            svc.vision = unittest.mock.Mock(in_engine=False, spec=["in_engine", "read", "encode", "alive"], **{
+                "read.side_effect": lambda sources, allowed, hold: [hold(b"p") for _ in sources], "encode.return_value": (rows, [3]),
+                "alive.return_value": True})
+            httpd = serve(svc, port=0)
+            self.addCleanup(httpd.server_close)
+            self.addCleanup(httpd.shutdown)
+            body = {"model": "q4", "messages": [U("a"), A("x"), U([{"type": "text", "text": "what is this"}, {
+                "type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}])]}
+            req = urllib.request.Request(f"http://127.0.0.1:{httpd.server_address[1]}/v1/chat/completions",
+                                         data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+            with contextlib.redirect_stdout(io.StringIO()), urllib.request.urlopen(req, timeout=30) as r:
+                self.assertEqual(json.loads(r.read())["choices"][0]["message"]["content"], ANSWER)
+            self.assertEqual([(p["edit"], p["embeddings"]) for p in engine.passes], [("off", rows), ("0", rows)])
+            self.assertTrue(engine.passes[1]["from"].startswith("<|im_start|>user\nwhat is this<|vision_start|><|image_pad|>"))
+            self.assertEqual((seen, rows.exists()), ([True, True], False))
+
+    def test_an_engine_of_ids_finds_the_turn_in_them(self):
+        dialect = Qwen4()
+        engine = EditEngine("x", "y")
+        svc = Service(engine, engine.tok, dialect.template(""), dialect=dialect)
+        ids = engine.tok.encode("<|im_start|>a<|im_end|><|im_start|>b", parse_special=True)
+        self.assertEqual([svc._turn_at(ids, k) for k in (0, 1, 2, 3)], [None, 3, 0, None])
+
+
+class Starts(unittest.TestCase):
+    def problem(self, when, state):
+        dialect = Qwen4()
+        svc = Service(EditEngine("x", "y", state=state), Tok(), dialect.template(""), dialect=dialect)
+        svc.edit_when = when
+        return svc._edit_problem()
+
+    def test_what_an_engine_cannot_do_stops_the_start(self):
+        for when, state in ((None, None), (None, "fixed"), (None, "switch"), ("always", "fixed"), ("refusal", "switch"), ("never", "switch")):
+            self.assertIsNone(self.problem(when, state), (when, state))
+        for when in ("refusal", "always", "never"):
+            self.assertIn("--edit FILE", self.problem(when, None))
+        for when in ("refusal", "never"):
+            self.assertIn("always on", self.problem(when, "fixed"))
+
+
+class Gates(unittest.TestCase):
+    def test_a_gate_without_an_exchange_edits_the_whole_prompt(self):
+        gate = Gate("turn", on=True)
+        self.assertEqual(gate.at(None), EditAt("0", None))
+
+
+if __name__ == "__main__":
+    unittest.main()
