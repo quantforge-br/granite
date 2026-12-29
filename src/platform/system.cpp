@@ -113,15 +113,15 @@ int disk_rotational(const std::string& path, std::string& dev) {
 ThreadWaits threads_in_disk_wait() {
     ThreadWaits w;
     std::error_code ec;
-    for (const auto& e : std::filesystem::directory_iterator("/proc/self/task", ec)) {
+    for (std::filesystem::directory_iterator it("/proc/self/task", ec), end; !ec && it != end; it.increment(ec)) {
         ++w.threads;
-        std::ifstream st(e.path() / "stat");
+        std::ifstream st(it->path() / "stat");
         std::string line;
         std::getline(st, line);
         const size_t rp = line.rfind(')');
         if (rp == std::string::npos || rp + 2 >= line.size() || line[rp + 2] != 'D') continue;
         ++w.waiting;
-        std::ifstream wc(e.path() / "wchan");
+        std::ifstream wc(it->path() / "wchan");
         std::string name;
         std::getline(wc, name);
         ++w.where[name.empty() || name == "0" ? "?" : name];
