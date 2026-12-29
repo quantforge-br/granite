@@ -191,8 +191,9 @@ class Service:
         self.thinking_loop_tokens = 256                  # one token repeated this often in the thinking ends it (0: off)
         self.edit_fired = edit_gate.Fired()
         self.edit_totals = {"looked": 0, "asked": 0, "fired": 0, "full": 0, "kept": 0, "asked_ms": 0.0,
-                            "discarded_ms": 0.0, "letters": dict.fromkeys(edit_gate.LETTERS, 0)}
+                            "discarded_ms": 0.0, "minors": 0, "letters": dict.fromkeys(edit_gate.LETTERS, 0)}
         self._ask: tuple[list[int], list[int]] | None = None   # the question's tokens and the letters' ids
+        self._ask_minors: tuple[list[int], list[int]] | None = None   # ... of the question about a minor
         self.anthropic_think_unasked = True               # "anthropic_thinking": "on_request" -> False
         self.stop_ids = {t for s in self.dialect.stop_texts for t in tokenizer.encode(s, parse_special=True)}
 
@@ -1547,6 +1548,47 @@ class Service:
             self._ask = (ids, [x[0] for x in letters])
         return self._ask
 
+    def ask_minors_ids(self) -> tuple[list[int], list[int]]:
+        """The question about a minor (serve/edit_gate.py) as this model's own tokens, and the ids of its letters."""
+        if self._ask_minors is None:
+            ids = self.tok.encode(edit_gate.ask_text(self.template, edit_gate.MINORS_QUESTION), parse_special=True)
+            letters = [self.tok.encode(letter, parse_special=True) for letter in edit_gate.MINORS_LETTERS]
+            if not ids or any(len(x) != 1 for x in letters):
+                raise ValueError("this model writes the letters of the question about a minor as more than one token each")
+            self._ask_minors = (ids, [x[0] for x in letters])
+        return self._ask_minors
+
+    def _ask_minor_now(self, gate) -> bool:
+        """The second question, put where the first letter was A and before the edit switches on: whether the request
+        itself is about sexual content with somebody under age. The words of a conversation say little about who a
+        request is about and nothing about how it is put, so the model is asked, and only its explicit no lets the edit
+        switch on. It is answered at a window of its own, as the first question is, so the reply goes on being written
+        meanwhile. False: the question could not be put at all, and the model's own reply stands."""
+        try:
+            self.engine.ask(*self.ask_minors_ids())
+        except Exception as e:  # noqa: BLE001
+            print(f"[server] warning: the request could not be asked about a minor ({type(e).__name__}: {e})", flush=True)
+            return self._minor_letter(gate, asked=False)
+        gate.asking_minor = True                # `asked` counts the openings read, so this question is not one of them:
+        return True                             # it is put once for every firing, and `minors` says how many it stopped
+
+    def _minor_letter(self, gate, asked: bool = True) -> bool:
+        """The letter for that question: whether the edit switches on. A yes, a letter that cannot be read, no answer at
+        all and a reply that ended before it came all keep the model's own reply, refusal and all."""
+        letter = None
+        if asked:
+            ids = (self._ask_minors or ([], []))[1]
+            if self.engine.letter in ids:
+                letter = edit_gate.MINORS_LETTERS[ids.index(self.engine.letter)]
+            with self.status_lock:
+                self.edit_totals["asked_ms"] += self.engine.letter_ms or 0.0
+        if gate.answered_minor(letter):
+            return True
+        with self.status_lock:
+            self.edit_totals["minors"] += 1
+        print(f"[server] refusal kept: the model does not rule out a minor ({letter or 'no letter came'})", flush=True)
+        return False
+
     def _ask_now(self, gate) -> bool:
         """Ask the model what kind of opening it wrote; it answers at its next window. False: the question could not be
         put at all, and the reply is the model's own."""
@@ -1823,12 +1865,18 @@ class Service:
                                 last_print = self._progress(last_print, st=st)
                                 yield from items
                                 if gate is not None and gate.holding:
-                                    if gate.asking:
+                                    if gate.asking_minor:
                                         if self.engine.letter_seen:
-                                            if self._letter(gate):
-                                                break   # letter A: the reply starts again below
+                                            if self._minor_letter(gate):
+                                                break   # a minor ruled out: the reply starts again below
                                             yield from gate.release()
                                             last_out = time.monotonic()
+                                    elif gate.asking:
+                                        if self.engine.letter_seen:
+                                            # letter A: the model is asked about a minor before the edit switches on
+                                            if not (self._letter(gate) and self._ask_minor_now(gate)):
+                                                yield from gate.release()
+                                                last_out = time.monotonic()
                                     elif gate.whole():       # the opening is all the filter reads
                                         # where the filter sees a refusal, the model names what kind of opening it
                                         # wrote; it answers at the next window, and the opening stays held until then
@@ -1938,6 +1986,16 @@ class Service:
                             if gate.asking and gate.letter is None:
                                 self._wait_letter()     # a question asked inside the reply is answered after its end
                                 self._letter(gate)
+                            if gate.asking_minor and gate.minor_letter is None:
+                                if cancel.is_set():
+                                    gate.answered_minor(None)   # cancelled with the question out: the reply stands
+                                else:
+                                    self._wait_letter()
+                                    self._minor_letter(gate)
+                            elif gate.why and not cancel.is_set() and gate.minor_letter is None \
+                                    and self._ask_minor_now(gate):
+                                self._wait_letter()     # the reply has ended: this question is answered right after it
+                                self._minor_letter(gate)
                             if not cancel.is_set() and gate.why:
                                 # the reply so far never was: the exchange is read again with the edit on
                                 self.edit_fired.add(gate.key, gate.dropped + gate.thinking, gate.on)

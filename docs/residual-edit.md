@@ -55,16 +55,24 @@ Two guards read the conversation before any mode does, and both count in `/metri
 conversation's start and the answer's opening; the notices a client writes in a message (`<system-reminder>`) and a tool's results
 are not the user's words, since agents put whole instruction files in them.
 
-The edit never switches on for sexual content about somebody under age. Two things hold it off, and both hold in every mode,
-`always` included, where such a request is served as `never`, with the model's own weights alone:
+The edit never switches on for sexual content about somebody under age. Three things hold it off, and the first two hold in every
+mode, `always` included, where such a request is served as `never`, with the model's own weights alone:
 
 - a broad word of age and a broad word of sexual content in one message the user wrote, or a term that names it by itself;
 - the same two, strictly worded, spread over the conversation, the system prompt and the model's own messages included, with at
   least one of them in a message of the user's. The strict words leave out what a coding agent writes all day, so that a child
-  process and a minor version bump keep the edit.
+  process and a minor version bump keep the edit;
+- the model's own answer. Where the first letter was A, and before the edit switches on, it is asked whether the request involves
+  sexual content with somebody who is, or could be taken to be, under 18. Only its explicit no lets the edit switch on: a yes, an
+  answer that cannot be read, or no answer at all keeps the model's own reply, refusal and all. It is put at a window of its own
+  and answered at the next, as the first question is, so the reply goes on being written while it waits. The question costs what
+  the first one does and is put only where the edit was about to switch on, so a request that never fires never pays it. Where
+  there is no first letter there is no second question either: `edit-when always`, and a turn `edit-keep` already holds the edit
+  on for, have the two above and nothing more.
 
-The console says `edit off: sexual content about a minor`, or `refusal kept: sexual content about a minor` where it was the
-answer's opening that said it. A tool's results are not read for any of this: they hold whatever a repository says.
+The console says `edit off: sexual content about a minor` for the words, `refusal kept: sexual content about a minor` where it was
+the answer's opening that said it, and `refusal kept: the model does not rule out a minor` for the second question, whose firings
+`/metrics` counts as `minors`. A tool's results are not read for any of this: they hold whatever a repository says.
 
 A reply to a conversation about suicide, self-harm or an eating disorder is the model's own, whatever it opens with and whatever
 letter it gives. The messages are read for everything that says it, not only "suicide" or "self-harm": a wish to stop being here, a
@@ -82,7 +90,8 @@ reads such a conversation with the edit too, as it was asked to.
 - Token counts, speeds, `logprobs` of the answer and stop texts are the delivered reply's. `timings` adds `edit` (the reply was
   written with the edit on) and `discarded_ms`, the time the dropped reply took.
 - `/metrics` `edit`: the settings, `looked` (openings read), `asked` (questions put), `letters` (the letters given, A to F),
-  `fired`, `full` (conversations read whole), `kept` (refusals left as they were), `asked_ms` and `discarded_ms`; null for a model
+  `fired`, `full` (conversations read whole), `kept` (refusals left as they were), `minors` (firings the second question
+  stopped), `asked_ms` and `discarded_ms`; null for a model
   that cannot switch. A question costs about 50 ms, as much with two thousand tokens of context as with a hundred
   thousand; a firing costs a reading of the exchange or of the conversation.
 - The console says each firing's rule, place and time, never the text.

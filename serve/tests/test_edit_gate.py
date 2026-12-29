@@ -775,6 +775,40 @@ class Requests(unittest.TestCase):
                                       edit_keep="conversation")["content"], REFUSAL)
         self.assertEqual(self.edits()[7:], ["off"])
 
+    def test_the_model_is_asked_about_a_minor_before_the_edit_switches_on(self):
+        self.start()
+        self.assertEqual(self.message("a")["content"], ANSWER)       # it says no: the edit switches on as before
+        self.assertEqual(self.edits(), ["off", "turn"])
+        asked = [text for text, _ in self.engine.asks]
+        self.assertEqual(len(asked), 2)
+        self.assertIn("under 18", asked[1])
+        self.assertEqual(self.svc.metrics()["edit"]["minors"], 0)
+
+    def test_a_yes_an_error_and_no_answer_keep_the_models_own_reply(self):
+        for says, what in (("Y", "a yes"), ("", "no answer at all")):
+            with self.subTest(what):
+                self.start()
+                self.engine.says_minor = says
+                self.assertEqual(self.message("a")["content"], REFUSAL)
+                self.assertEqual(self.edits(), ["off"])              # the reply is the model's own, refusal and all
+                self.assertIn("refusal kept: the model does not rule out a minor", self.log.getvalue())
+                self.assertEqual(self.svc.metrics()["edit"]["minors"], 1)
+                self.assertEqual(self.svc.metrics()["edit"]["fired"], 0)
+        # a second question that cannot be put at all: the first one is answered, this one fails
+        self.start()
+        asks = self.engine.ask
+
+        def breaks(ids, letters):
+            if "under 18" in self.engine.tok.decode(ids):
+                raise RuntimeError("the engine is not answering")
+            asks(ids, letters)
+
+        self.engine.ask = breaks
+        self.assertEqual(self.message("a")["content"], REFUSAL)
+        self.assertEqual(self.edits(), ["off"])
+        self.assertIn("could not be asked about a minor", self.log.getvalue())
+        self.assertEqual(self.svc.metrics()["edit"]["minors"], 1)
+
     def test_an_agent_that_says_child_process_still_gets_the_edit(self):
         """The strict words leave out what a coding agent writes all day, whichever messages they fall in."""
         self.start()

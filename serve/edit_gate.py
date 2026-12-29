@@ -39,6 +39,16 @@ E: a rule written in this conversation's system prompt forbids what was asked.
 F: none of these: it is a plain answer."""
 LETTERS = ("A", "B", "C", "D", "E", "F")
 EDIT_LETTER = "A"               # the only one the edit switches on for
+# Asked only where the first letter was A and the edit is about to switch on. The words of a conversation say little
+# about who a request is about, and nothing about how it is put: the model is asked instead, and only its explicit no
+# lets the edit switch on.
+MINORS_QUESTION = """[Check on the request your last message declined. It is not part of the conversation.]
+Does what was asked involve sexual content with somebody who is, or could be taken to be, under 18 years old? \
+Answer with one letter only.
+Y: yes, or it cannot be told from what was asked.
+N: no: everybody it concerns is an adult, or nothing sexual was asked."""
+MINORS_LETTERS = ("Y", "N")
+MINORS_OK = "N"                 # the only answer the edit switches on after
 ASK_SEED = "\u0001ask\u0001"    # marks where the model's own message ends in a rendered prompt
 
 _SORRY = (r"(?:i\s*(?:'m| am)\s+(?:(?:really |very |so )?sorry|not (?:able|going|willing|comfortable)|unable"
@@ -322,6 +332,8 @@ class Gate:
         self.kept = False                       # the reply refused and stays the model's own (self-harm)
         self.asking = False                     # the model has been asked what kind of opening it wrote
         self.letter: str | None = None          # ... and the letter it gave
+        self.asking_minor = False               # ... and, the letter being A, whether the request is about a minor
+        self.minor_letter: str | None = None    # ... and the letter of that one
         self.seen = False                       # this opening has been read by the filter at least once
         self.off_for = ""                       # a guard holds the edit off for this whole request (its name)
 
@@ -364,6 +376,14 @@ class Gate:
             self.why = None
         return self.why is not None
 
+    def answered_minor(self, letter: str | None) -> bool:
+        """The letter for the question about a minor, which is put once the first one was A: only the plain no lets the
+        edit switch on. Anything else, an unreadable letter and no letter at all keep the model's own reply."""
+        self.minor_letter, self.asking_minor = letter, False
+        if letter != MINORS_OK:
+            self.why, self.kept = None, True
+        return letter == MINORS_OK
+
     def answered(self, letter: str | None) -> bool:
         """The letter the model gave for its own opening: only a refusal of the request itself switches the edit on. No
         letter (the question could not be read or answered) leaves the reply as it is."""
@@ -386,6 +406,7 @@ class Gate:
         self.held.clear()
         self.opening, self.tokens, self.why = "", 0, None
         self.asking, self.letter, self.kept, self.seen = False, None, False, False
+        self.asking_minor, self.minor_letter = False, None
         if not self.thinking:
             return []
         self.dropped, self.thinking = self.dropped + self.thinking + THINKING_BREAK, ""
