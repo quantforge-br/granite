@@ -59,6 +59,8 @@ bool decode_image(const uint8_t* data, size_t len, Image& out, std::string& err,
     return true;
 }
 
+bool aspect_fits(int w, int h) { return w > 0 && h > 0 && std::max(w, h) <= 200ll * std::min(w, h); }
+
 Size fit_size(int w, int h, const Geometry& g) {
     if (w <= 0 || h <= 0) return {0, 0};
     const int f = g.patch * g.merge;

@@ -46,7 +46,12 @@ Image resize_bicubic_to(const Image& src, int w, int h);
 /// `src` resampled to w x h (Pillow-style Lanczos, three lobes).
 Image resize_lanczos_to(const Image& src, int w, int h);
 
-/// The canvas size for a w x h picture: a multiple of patch * merge, within [min_tokens, max_tokens] merged tokens.
+/// Whether a w x h picture's longer side is at most 200 times the other: the reference processor refuses the rest, whose
+/// canvas, one merged token high, passes any max_tokens.
+bool aspect_fits(int w, int h);
+
+/// The canvas size for a w x h picture that aspect_fits: a multiple of patch * merge, within [min_tokens, max_tokens]
+/// merged tokens.
 Size fit_size(int w, int h, const Geometry& g);
 
 /// The picture resized to the `target` canvas, each side on its own (no padding).
