@@ -297,7 +297,7 @@ bool parse_depth(const std::string& s, long long& tokens) {
     char* e = nullptr;
     if (d.back() == 'k') {
         const double v = std::strtod(d.c_str(), &e);
-        if (e != d.c_str() + d.size() - 1 || v <= 0) return false;
+        if (e != d.c_str() + d.size() - 1 || !(v > 0 && v < 1e12)) return false;   // strtod reads "inf" and "nan" too
         tokens = (long long) (v * 1024);
         // "262k" names the 262144 context: a number that rounds, in thousands, to a power of two is that power
         for (long long p = 32768; p <= (1ll << 30); p *= 2)

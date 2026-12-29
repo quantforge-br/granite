@@ -2,7 +2,9 @@
 import json
 import io
 import subprocess
+import sys
 import tempfile
+import threading
 import time
 import unittest
 import urllib.error
@@ -89,6 +91,45 @@ class Lifecycle(unittest.TestCase):
         proc.kill.assert_not_called()
         self.assertIsNone(engine.proc)
 
+    def test_close_ends_an_engine_that_stopped_reading_a_write(self):
+        # a prompt the engine does not read fills the pipe and holds the writers' turn: QUIT must not wait for it
+        engine = ProcessEngine("missing-executable", [], lazy=True)
+        engine.WRITE_WAIT_S = 0.1
+        engine.proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], stdin=subprocess.PIPE,
+                                       stdout=subprocess.PIPE, text=True)
+        engine.ended = False
+        failed = []
+
+        def write():
+            try:
+                engine._send_text("PROMPT 4194304", b"x" * (4 << 20))
+            except EngineDied as e:
+                failed.append(e)
+        writer = threading.Thread(target=write, daemon=True)
+        writer.start()
+        while not engine.wlock.locked():
+            time.sleep(0.01)
+        t0 = time.monotonic()
+        engine.close()
+        self.assertLess(time.monotonic() - t0, 10)
+        writer.join(10)
+        self.assertEqual(len(failed), 1)
+        self.assertIsNone(engine.proc)
+
+    def test_a_line_waits_for_the_text_before_it(self):
+        engine = ProcessEngine("missing-executable", [], lazy=True)
+        pipe = io.BytesIO()
+        engine.proc = mock.Mock()
+        engine.proc.stdin = io.TextIOWrapper(pipe, write_through=True)
+        engine.ended = False
+        with engine.wlock:                                       # another thread's text is on its way
+            stop = threading.Thread(target=engine._send_stop)
+            stop.start()
+            stop.join(0.1)
+            self.assertEqual(pipe.getvalue(), b"")
+        stop.join(10)
+        self.assertEqual(pipe.getvalue(), b"STOP\n")
+
     def test_native_lazy_constructor_does_not_start_a_process(self):
         engine = ProcessEngine("missing-executable", ["--max-context", "16384"], lazy=True)
         self.assertFalse(engine.alive())
@@ -135,6 +176,13 @@ class Lifecycle(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertIn("data: [DONE]", stream)
         self.assertEqual(self.engine.starts, 2)
+
+    def test_a_request_with_a_bad_field_loads_nothing(self):
+        ask = {"model": "granite", "messages": [{"role": "user", "content": "Hello"}], "max_tokens": 32}
+        for bad in ({"stop": 5}, {"reasoning_budget_tokens": "many"}):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.request("/v1/chat/completions", {**ask, **bad})[0], 400)
+        self.assertEqual(self.engine.starts, 0)
 
     def test_a_missing_engine_binary_is_a_503_with_the_reason(self):
         with tempfile.TemporaryDirectory() as d:

@@ -2364,6 +2364,7 @@ class LiveRate(unittest.TestCase):
         from types import SimpleNamespace
         engine = ProcessEngine.__new__(ProcessEngine)
         engine.proc = SimpleNamespace(stdin=io.StringIO(), poll=lambda: None)   # alive() asks it
+        engine.wlock = threading.Lock()
         engine.lines = queue.Queue()
         engine.can_stop = False
         engine.max_context = 262144
@@ -3730,7 +3731,7 @@ class SilentEngine(unittest.TestCase):
         import queue
         engine = ProcessEngine.__new__(ProcessEngine)
         engine.proc = mock.Mock()
-        engine.proc.stdin = io.StringIO()
+        engine.proc.stdin, engine.wlock = io.StringIO(), threading.Lock()
         engine.proc.poll.return_value = None
         engine.lines, engine.can_stop, engine.max_context = queue.Queue(), can_stop, 4096
         engine.silence_s, engine.log_path = silence, None
@@ -3796,7 +3797,7 @@ class SilentEngine(unittest.TestCase):
         # a late answer would be read as the next command's
         from serve.engine.errors import EngineSilent
         engine = self.bare(0)
-        engine.info, engine.wlock = {}, threading.Lock()
+        engine.info = {}
         with self.assertRaisesRegex(EngineSilent, "did not answer the SLEEP command"):
             engine._vram_command("SLEEP", 0.2)
         engine.proc.kill.assert_called_once()
@@ -3806,7 +3807,7 @@ class SilentEngine(unittest.TestCase):
         import queue
         from serve.engine.errors import EngineSilent
         engine = self.bare(0.3)
-        engine.wlock, engine.prompt_lock, engine.prompt_q = threading.Lock(), threading.Lock(), queue.Queue()
+        engine.prompt_lock, engine.prompt_q = threading.Lock(), queue.Queue()
         with self.assertRaisesRegex(EngineSilent, "did not answer a prompt for 0.3 s"):
             engine._hold_prompt([1, 2], None)
         engine.proc.kill.assert_called_once()

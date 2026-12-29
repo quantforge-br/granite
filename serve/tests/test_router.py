@@ -768,6 +768,10 @@ class Names(unittest.TestCase):
         with mock.patch("sys.stderr", io.StringIO()) as err, self.assertRaises(SystemExit):
             server.check_models([self.service(tok, "A", shared), self.service(tok, "B", shared)])
         self.assertIn("share the conversation folder", err.getvalue())
+        again = [*shared[:-1], "/y/../x/"]                       # the same folder under another spelling
+        with mock.patch("sys.stderr", io.StringIO()) as err, self.assertRaises(SystemExit):
+            server.check_models([self.service(tok, "A", shared), self.service(tok, "B", again)])
+        self.assertIn("share the conversation folder", err.getvalue())
         server.check_models([self.service(tok, "A", shared), self.service(tok, "B")])
 
 

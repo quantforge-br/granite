@@ -51,7 +51,7 @@ const std::vector<std::string> kStageNames{"residual", "ssm-in", "ssm", "ssm-out
                                            "router", "plan", "up", "down", "exchange", "head"};
 const std::vector<bool> kStageWaits{false, false, false, false, false, false, false, false, false, false, false, true, false};
 constexpr int kOneWave = 768;   // the most rows of a prompt without a second wave for the cards' exchange to hide behind
-constexpr int kStamps = 512, kDecodeEvery = 200, kChunkEvery = 16;
+constexpr int kStamps = 1024, kDecodeEvery = 200, kChunkEvery = 16;   // kStamps: of a prompt's two waves on a card
 
 // The buffers that only a forward writes and reads: one allocation, carved in order. A pass with no base sizes it.
 struct Work {
@@ -166,7 +166,6 @@ class Session final : public model::ModelSession {
     float *bias, *mask, *lp;
     int32_t* picks;
     int32_t* history = nullptr;
-    size_t history_cap = 0;
     int hist_len = 0;
     int heads = 0, skipped = 0;        // the last window's rows with logits, and those before them
     int row_lists = 0, list_len = 0;   // the lists of a row, both cards'; the entries of the last window's
@@ -651,6 +650,7 @@ public:
         mask = a.c->take<float>(kVocab);
         lp = a.c->take<float>(bk::row_logprobs_scratch_floats(kRows, kVocab) + kRows * bk::kLogprobStride);
         picks = a.c->take<int32_t>(kRows);
+        history = a.c->take<int32_t>((size_t) kRows * model::kMostHistory);
         check(cudaEventCreateWithFlags(&picked, cudaEventDisableTiming));
         if (m.draft.layers) {
             std::array<Drafter::Lend, kCards> lent;
@@ -700,9 +700,8 @@ public:
     Result prefill_chunk(const model::PrefillRequest& r) override try {
         if (auto z = begin(r.tokens, r.n_tokens, r.pos); !z.ok()) return z;
         if (draft) tap_from = r.pos + r.n_tokens + std::max<int64_t>(r.rows_after, 0) - draft->reach();
-        const int most = clocks[1].on() ? kChunk : 2 * kChunk;   // the stage clock times one wave
         for (int i = 0, n; i < r.n_tokens; i += n) {
-            n = std::min(most, r.n_tokens - i);
+            n = std::min(2 * kChunk, r.n_tokens - i);
             forward(r.tokens + i, n, 0, true);
             if (r.progress) r.progress(i + n);
             if (r.stop && r.stop()) break;
@@ -712,6 +711,7 @@ public:
 
     Result decode_window(const model::DecodeRequest& r) override try {
         if (r.ahead && r.n_tokens > kRows) return {Status::Refused, "more rows read ahead than a window holds"};
+        if (r.history && r.history_len > model::kMostHistory) return {Status::Refused, "the penalties look back over more tokens than a session holds"};
         if (auto z = begin(r.tokens, r.n_tokens, r.pos); !z.ok()) return z;
         once = 0;
         for (int i = 0; i < r.n_tokens; i += kRows) {
@@ -748,10 +748,6 @@ public:
             hist_len = r.history ? r.history_len : 0;
             if (hist_len > 0) {
                 const size_t bytes = (size_t) hist_len * heads * 4;
-                if (bytes > history_cap) {
-                    history = (int32_t*) a.c->alloc(bytes);
-                    history_cap = bytes;
-                }
                 check(cudaMemcpyAsync(history, r.history + (size_t) (i + skipped) * hist_len, bytes, cudaMemcpyHostToDevice, st));
             }
             if (apart) bk::sample_parts(a.lists, row_lists, heads, kVocab, sampling, picks, st);

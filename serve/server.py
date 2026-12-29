@@ -326,8 +326,8 @@ def check_models(services: list[Service]) -> None:
         args = getattr(svc.engine, "spawn", (None, []))[1]
         where = flag_value(args, "--conversation-cache-dir")
         if where and (flag_value(args, "--conversation-cache-disk-mib") or "0") != "0" and \
-                folders.setdefault(where, svc.model) != svc.model:
-            fail(f"--config: {svc.model} and {folders[where]} share the conversation folder {where}: give each its own")
+                folders.setdefault(os.path.realpath(where), svc.model) != svc.model:
+            fail(f"--config: {svc.model} and {folders[os.path.realpath(where)]} share the conversation folder {where}: give each its own")
 
 
 def main() -> int:

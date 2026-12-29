@@ -223,6 +223,9 @@ class OverHttp(unittest.TestCase):
         # a browser page sends JSON; text/plain from a page is the cross-site "simple request" shape
         self.assertEqual(self.req("POST", "/v1/chat/completions", self.chat_body(),
                                   {"Content-Type": "text/plain", "Origin": f"http://127.0.0.1:{self.port}"})[0], 415)
+        # a media type has no case
+        self.assertEqual(self.req("POST", "/v1/chat/completions", self.chat_body(),
+                                  {"Content-Type": "Application/JSON", "Origin": f"http://127.0.0.1:{self.port}"})[0], 200)
 
     def test_configured_origins_pass(self):
         self.start(cors_origins=["https://chat.example.com"], trusted_origins=["https://host.example.com"],
