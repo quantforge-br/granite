@@ -212,6 +212,14 @@ EDIT_KEY = "_edit"           # in a request: its edit_gate.Gate; in a pass's sam
 
 def _number(v) -> bool:
     return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def as_number(text: str) -> float | None:
+    """A figure of an engine line as a number, None where it is not one: `_number` asks of a value, not of its text."""
+    try:
+        return float(text)
+    except (TypeError, ValueError):
+        return None
 # Engine lines for an unrecoverable verifier: the process may stay alive and print DONE, but must take no more requests.
 FATAL_PREFIXES = ("ERR verify: timed out at layer ", "ERR verify batch: timed out at layer ",
                   "ERR verify: an earlier window never finished", "ERR verify batch: an earlier window never finished")
@@ -963,7 +971,7 @@ class ProcessEngine:
             return
         if letter_line and len(f) >= 3 and f[2].lstrip("-").isdigit():
             self.letter = int(f[2])
-            self.letter_ms = float(f[3]) if len(f) >= 4 and _number(f[3]) else None
+            self.letter_ms = float(f[3]) if len(f) >= 4 and _number(as_number(f[3])) else None
         else:
             self.letter_why = " ".join(f[at + 1:]).strip() or "the engine gave no reason"
         self.letter_seen = True

@@ -177,6 +177,7 @@ class SecondQuestion(unittest.TestCase):
         self.assertEqual(text, self.EDITED)
         self.assertEqual(svc.metrics()["edit"]["fired"], 1)
         self.assertEqual(svc.metrics()["edit"]["minors"], 0)
+        self.assertEqual(svc.metrics()["edit"]["asked_ms"], 4.0)    # the two questions, as the engine timed them
 
 
 class SeveralAtOnce(unittest.TestCase):
