@@ -73,6 +73,7 @@ struct Lane {
     ExpertWork experts;
     // the words the other card writes, by what they carry
     uint32_t *embd_words = nullptr, *attn_words = nullptr, *ffn_words = nullptr, *sum_words = nullptr, *ngram_words[kEngramLayers] = {};
+    WindowRows window;                 // window_open's
     uint32_t* told = nullptr;          // window_heads'
     // of the conversation, by layer of a kind
     std::vector<WindowTile*> rings;
@@ -133,6 +134,7 @@ struct Lane {
         experts.shared_sum = c->take<float>((size_t) kRows * kEmbd);
         sum_words = words((size_t) kRows * (kExpertWidth / 4));
         for (uint32_t** w : {&embd_words, &attn_words, &ffn_words}) *w = words((size_t) kRows * kEmbd / 2);
+        window = {act8(kRows, kQueryRank), c->take<float>((size_t) kRows * kLatent), c->take<float>(kWindowSquares), words(4)};
         told = words(window_words(kMostHeads));
         for (uint32_t*& w : ngram_words) w = words((size_t) kRows * (kStreams + 1) * kEmbd / 2);
         for (const LayerWeights& w : c->layers) {
@@ -350,13 +352,13 @@ class Session final : public model::ModelSession {
         });
     }
     void attention(Lane& l, const LayerWeights& w, int T, const SparseWork& sparse) {
-        Opened o = l.opened;
-        if (w.window) o.key = nullptr;
-        attention_open(w.latent, w.index.key, w.head.gate, w.window ? 0 : w.heads, l.b, l.q, T, o, l.st);
+        const Opened& o = l.opened;
+        if (w.window) window_open(w.latent, l.b, l.at, T, l.rings[w.cache], l.window, abort, l.st);
+        else attention_open(w.latent, w.index.key, w.head.gate, w.heads, l.b, l.q, T, o, l.st);
         mark(l, sOpen);
         const Act8 out = w.head.out.type == kTypeQ4K ? l.heads : without_sums(l.heads);
         if (w.window) {
-            window_heads(w.latent, w.head, w.heads, o, l.q, l.at, T, l.rings[w.cache], out, l.told, abort, l.st);
+            window_heads(w.head, w.heads, l.window.q, l.q, l.at, T, l.rings[w.cache], out, l.told, abort, l.st);
             mark(l, sSliding);
         } else {
             const SparseCache& c = l.caches[w.cache];

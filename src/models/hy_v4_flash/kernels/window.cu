@@ -9,22 +9,20 @@
 // there, which a head only needs in the end: they come first in the launch and wait for nothing, so that whoever waits for them has them.
 //
 // The ring's rows go in tiles of 16 by their absolute position, and a row's sums go tile by tile, the oldest first: tiles outside its
-// window add zeros. So its bits do not depend on the window it came in. The launch's own rows are not in the ring yet when a block
-// reads it: each block rounds them itself, into its own copy of the tiles they fall in, and the first head's blocks store them.
+// window add zeros. So its bits do not depend on the window it came in, whose rows are all in the ring when the heads read it.
 //
 // The latents' sum has FP16 products: a code x, as a byte x + 128, is the low half of the FP16 value 1152 + x, so that a mask makes
 // two of them, and 1152 times the weights' sum comes off in the end.
 #include "query.cuh"
 #include "words.cuh"
 
-#include <cstddef>
+#include <algorithm>
 
 namespace granite::models::hy_v4_flash {
 namespace {
 
 constexpr int kWarps = kQueryWarps, kThreads = 32 * kWarps;
 constexpr int kTiles = kWindow / kTileRows + 2;            // the most tiles that a pass's rows see
-constexpr int kOwnTiles = 2;                               // that a launch's rows fall in
 constexpr float kLift = 64.0f;                             // of the probabilities, over FP16's subnormal range
 constexpr float kOffset = 1152.0f;
 constexpr int kSides = 2;                                  // a head's blocks
@@ -43,12 +41,8 @@ struct Told {
 static_assert(sizeof(Told) == sizeof(uint32_t) * kPass * kToldWords && sizeof(Told) % 16 == 0);
 
 struct Shared {
-    WindowTile mine[kOwnTiles];                            // but for the other block's columns
     union {
-        struct {
-            QueryRows q;
-            float squares[kPass + kRows][kQueryRank / kUnit], inv[kPass + kRows];
-        } in;
+        QueryRows in;
         struct {
             float p[kPass][kTiles * kTileRows];            // the scores, then the probabilities
             float top[kPass][kTiles], inv[kPass];
@@ -69,7 +63,8 @@ struct GateSums {
     Left<2> part[kGateTiles][kGateParts];
     int done[kGateTiles];                                  // of a tile's parts
 };
-static_assert(sizeof(Shared) <= 99 * 1024 && sizeof(GateSums) <= sizeof(Shared) && kGateTiles <= 32 * kWarps);
+constexpr size_t kBytes = std::max(sizeof(Shared), sizeof(GateSums));
+static_assert(kBytes <= 99 * 1024 && kGateTiles <= 32 * kWarps);
 extern __shared__ __align__(16) char shared_memory[];
 
 __device__ __forceinline__ void tell(uint32_t* to, uint32_t bits) { *const_cast<volatile uint32_t*>(to) = filled(bits); }
@@ -82,141 +77,76 @@ __device__ __forceinline__ uint32_t hear(uint32_t* from, uint32_t* abort) {
     return ~w;
 }
 
-/// A row's place in a tile, for a tile in shared memory as for one in the ring.
-__device__ __forceinline__ void put_code(WindowTile& tile, int row, int col, int code) {
-    tile.keys[col / 32][4 * (row & 7) + col % 32 / 8][col % 8 / 4 * 8 + (row >> 3) * 4 + col % 4] = (int8_t) code;
-    tile.columns[col / 16][4 * (col & 7) + row / 4][(col >> 3 & 1) * 4 + row % 4] = (uint8_t) (code + 128);
-}
-__device__ __forceinline__ void put_rope(WindowTile& tile, int row, int col, uint32_t bits) {
-    tile.rope[col / 16][4 * (row & 7) + col % 16 / 4][col % 4 / 2 * 4 + (row >> 3) * 2 + col % 2] = (uint16_t) bits;
-}
-
 /// A gate block's: every kGateBlocks-th tile of 16 rows, a warp a part of its columns. The last of a tile's warps adds the parts up.
 template <int TY>
-__device__ __forceinline__ void gate_rows(GateSums& S, const uint8_t* w, int heads, const Act8& x, int T, uint32_t* words) {
+__device__ __forceinline__ void gate_rows(GateSums& S, const uint8_t* w, int heads, const Act8& x, int first, int n, uint32_t* words) {
     constexpr int kAcross = kEmbd / kTileCols, kEach = kAcross / kGateParts;
     static_assert(iq::Grid<TY>::kWords == 0);
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, cols = heads * kHeadDim;
     if (tid < kGateTiles) S.done[tid] = 0;
     __syncthreads();
 #pragma unroll 1
-    for (int first = 0; first < T; first += kPass) {
-        const int n = min(T - first, kPass);
+    for (int i = warp;; i += kWarps) {
+        const int mine = i / kGateParts, part = i % kGateParts, tile = blockIdx.x + mine * kGateBlocks;
+        if (tile >= cols / kTileRows) break;
+        TileSums f;
+        run_tiles<TY>(f, w + (size_t) tile * kAcross * kTileBytes<TY>, nullptr, entries(x, kEmbd, lane, [&](int e) { return e < n ? first + e : -1; }), part * kEach, kEach);
+        S.part[mine][part].put(f);
+        __syncwarp();
+        __threadfence_block();
+        const int before = __shfl_sync(0xffffffffu, lane == 0 ? atomicAdd(&S.done[mine], 1) : 0, 0);
+        if (before != kGateParts - 1) continue;
+        __threadfence_block();
 #pragma unroll 1
-        for (int i = warp;; i += kWarps) {
-            const int mine = i / kGateParts, part = i % kGateParts, tile = blockIdx.x + mine * kGateBlocks;
-            if (tile >= cols / kTileRows) break;
-            TileSums f;
-            run_tiles<TY>(f, w + (size_t) tile * kAcross * kTileBytes<TY>, nullptr, entries(x, kEmbd, lane, [&](int e) { return e < n ? first + e : -1; }), part * kEach, kEach);
-            S.part[mine][part].put(f);
-            __syncwarp();
-            __threadfence_block();
-            const int before = __shfl_sync(0xffffffffu, lane == 0 ? atomicAdd(&S.done[mine], 1) : 0, 0);
-            if (before != kGateParts - 1) continue;
-            __threadfence_block();
-            if (lane == 0) S.done[mine] = 0;
-#pragma unroll 1
-            for (int j = lane; j < kTileRows * n; j += 32) {
-                float v = S.part[mine][0].at(j % kTileRows, j / kTileRows);
+        for (int j = lane; j < kTileRows * n; j += 32) {
+            float v = S.part[mine][0].at(j % kTileRows, j / kTileRows);
 #pragma unroll
-                for (int p = 1; p < kGateParts; ++p) v = __fadd_rn(v, S.part[mine][p].at(j % kTileRows, j / kTileRows));
-                tell(words + (size_t) (first + j / kTileRows) * cols + tile * kTileRows + j % kTileRows, __float_as_uint(v));
-            }
+            for (int p = 1; p < kGateParts; ++p) v = __fadd_rn(v, S.part[mine][p].at(j % kTileRows, j / kTileRows));
+            tell(words + (size_t) (j / kTileRows) * cols + tile * kTileRows + j % kTileRows, __float_as_uint(v));
         }
-        __syncthreads();
     }
 }
 
-__global__ void __launch_bounds__(kThreads, 1) heads_kernel(const LatentWeights l, const HeadWeights w, int heads, const Opened o, const Act8 x, const Place* at, int T,
-                                                            WindowTile* ring, const Act8 out, Told* told, uint32_t* gate, uint32_t* abort) {
+__global__ void __launch_bounds__(kThreads, 1) heads_kernel(const HeadWeights w, int heads, const Act8 rows, const Act8 x, const Place* at, int first, int n,
+                                                            const WindowTile* ring, const Act8 out, Told* told, uint32_t* gate, uint32_t* abort) {
     if (blockIdx.x < kGateBlocks) {
         GateSums& sums = *reinterpret_cast<GateSums*>(shared_memory);
-#define GRANITE_HY_CASE(TY) if (w.gate.type == iq::TY) gate_rows<iq::TY>(sums, w.gate.w, heads, x, T, gate);
+#define GRANITE_HY_CASE(TY) if (w.gate.type == iq::TY) gate_rows<iq::TY>(sums, w.gate.w, heads, x, first, n, gate);
         GRANITE_HY_GATE_TYPES(GRANITE_HY_CASE)
 #undef GRANITE_HY_CASE
         return;
     }
     Shared& S = *reinterpret_cast<Shared*>(shared_memory);
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, c = lane & 3;
-    const int block = blockIdx.x - kGateBlocks, side = block % kSides, head = block / kSides % heads, first = block / kSides / heads * kPass;
-    const int n = min(T - first, kPass), pos = at->pos;
-    const bool stores = head == 0 && first == 0;
-    const int own = pos / kTileRows;                       // the first of the launch's own tiles
-    const auto ring_tile = [&](int tile) -> WindowTile& { return ring[tile % (kRing / kTileRows)]; };
-    Told* const both = told + block / kSides * kSides;
+    const int block = blockIdx.x - kGateBlocks, side = block % kSides, head = block / kSides, pos = at->pos;
+    Told* const both = told + head * kSides;
     Told &to = both[side], &from = both[1 - side];
 
     // The head's matrices are most of what a block waits for: the first of each are on their way while the warps do what comes before.
     constexpr int kAcross = kQueryRank / kTileCols, kPlainUnits = kPlain / 16, kValueUnits = kLatent / 16 / kSides;
 
-    // ---- the launch's rows: the pass's queries, and everyone's latents, normed and rounded
-    const auto bring = [&](size_t offset, int words) {     // of the own tiles, 16 bytes a word
-#pragma unroll 1
-        for (int i = tid; i < kOwnTiles * words; i += kThreads)
-            reinterpret_cast<uint4*>(reinterpret_cast<char*>(&S.mine[i / words]) + offset)[i % words] =
-                reinterpret_cast<const uint4*>(reinterpret_cast<const char*>(&ring_tile(own + i / words)) + offset)[i % words];
-    };
-    constexpr int kKeyBytes = sizeof(WindowTile::keys) / kSides, kColumnBytes = sizeof(WindowTile::columns) / kSides;
-    bring(offsetof(WindowTile, keys) + side * kKeyBytes, kKeyBytes / 16);
-    bring(offsetof(WindowTile, columns) + side * kColumnBytes, kColumnBytes / 16);
-    bring(offsetof(WindowTile, scale), sizeof(WindowTile::scale) / 16);
-    if (side == 1) bring(offsetof(WindowTile, rope), sizeof(WindowTile::rope) / 16);
-    constexpr int kQ = kQueryRank / 32, kL = kLatent / 32;
-#pragma unroll 1
-    for (int i = warp; i < n * kQ + T * kL; i += kWarps) {
-        const bool query = i < n * kQ;
-        const int row = query ? i / kQ : (i - n * kQ) / kL, unit = query ? i % kQ : (i - n * kQ) % kL;
-        const float v = query ? o.q[(size_t) (first + row) * kQueryRank + 32 * unit + lane] : o.kv[(size_t) row * kKeyRow + 32 * unit + lane];
-        const float s = warp_sum(__fmul_rn(v, v));
-        if (lane == 0) S.in.squares[query ? row : kPass + row][unit] = s;
-    }
     TilesAsked q_b(w.q_b.w + ((size_t) (head * kSides + side) * (kHalfHead / kTileRows) + warp / 2) * kAcross * kTileBytes<iq::Q8_0>, warp % 2 * (kAcross / 2), kAcross / 2);
-    __syncthreads();
-    if (tid < kPass + kRows) {
-        const bool query = tid < kPass;
-        if (query ? tid < n : tid - kPass < T) {
-            float s = S.in.squares[tid][0];
-#pragma unroll 1
-            for (int k = 1; k < (query ? kQ : kL); ++k) s = __fadd_rn(s, S.in.squares[tid][k]);
-            S.in.inv[tid] = rsqrtf(__fmaf_rn(s, query ? 1.0f / kQueryRank : 1.0f / kLatent, kNormEps));
-        }
-    }
-    __syncthreads();
-    round_queries(S.in.q, o.q + (size_t) first * kQueryRank, S.in.inv, l.q_norm, n);
-#pragma unroll 1
-    for (int i = warp; i < T * (kGroups + side); i += kWarps) {   // the second block's have the rope part after them
-        const int row = i / (kGroups + side), k = i % (kGroups + side), group = side * kGroups + k, p = pos + row, slot = p % kTileRows;
-        WindowTile &mine = S.mine[p / kTileRows - own], &stored = ring_tile(p / kTileRows);
-        const float* const kv = o.kv + (size_t) row * kKeyRow + group * kKeyGroup;
-        if (k == kGroups) {
-            const Angle turn(kTurnsWindow, p + at->shift, lane);
-            const float a = kv[2 * lane], b = kv[2 * lane + 1];
-            const uint32_t x = bf_bits(turn.first(a, b)), y = bf_bits(turn.second(a, b));
-            put_rope(mine, slot, 2 * lane, x), put_rope(mine, slot, 2 * lane + 1, y);
-            if (stores) put_rope(stored, slot, 2 * lane, x), put_rope(stored, slot, 2 * lane + 1, y);
-            continue;
-        }
-        float v[2];
+    {   // the pass's queries
+        constexpr int kCodes = kQueryRank / 16, kEach = kCodes + kQueryRank / kUnit / 4, kMost = (kPass * kEach + kThreads - 1) / kThreads;
+        const auto from_row = [&](int e, int k) { return k < kCodes ? reinterpret_cast<const uint4*>(rows.q + (size_t) (first + e) * kQueryRank) + k
+                                                                    : reinterpret_cast<const uint4*>(rows.s + (size_t) (first + e) * (kQueryRank / kUnit)) + k - kCodes; };
+        uint4 v[kMost];
 #pragma unroll
-        for (int j = 0; j < 2; ++j) v[j] = kv[32 * j + lane] * S.in.inv[kPass + row] * __ldg(l.kv_norm + group * kKeyGroup + 32 * j + lane);
-        const Scale s(warp_max(fmaxf(fabsf(v[0]), fabsf(v[1]))));
+        for (int j = 0; j < kMost; ++j)
+            if (const int i = tid + j * kThreads; i < n * kEach) v[j] = *from_row(i / kEach, i % kEach);
 #pragma unroll
-        for (int j = 0; j < 2; ++j) {
-            const int code = s.code(v[j]), col = group * kKeyGroup + 32 * j + lane;
-            put_code(mine, slot, col, code);
-            if (stores) put_code(stored, slot, col, code);
-        }
-        if (lane == 0) {
-            mine.scale[group][slot] = s.s;
-            if (stores) stored.scale[group][slot] = s.s;
-        }
+        for (int j = 0; j < kMost; ++j)
+            if (const int i = tid + j * kThreads; i < n * kEach) {
+                const int e = i / kEach, k = i % kEach;
+                (k < kCodes ? reinterpret_cast<uint4*>(S.in.q[e]) + k : reinterpret_cast<uint4*>(S.in.s[e]) + k - kCodes)[0] = v[j];
+            }
     }
     __syncthreads();
 
     // ---- the query: q_b, two warps a tile of 16 rows; its last kRope rows turned are the second block's alone
     {
         TileSums f;
-        q_b.run(f, QueryEntries{S.in.q, n, lane});
+        q_b.run(f, QueryEntries{S.in, n, lane});
         S.part.tile[warp].put(f);
     }
     UnitsAsked k_b(w.k_b + ((size_t) (head * kSides + side) * (kCols / 32) + warp / 2) * kPlainUnits * kUnitBytes, warp % 2 * (kPlainUnits / 2), kPlainUnits / 2);
@@ -272,7 +202,7 @@ __global__ void __launch_bounds__(kThreads, 1) heads_kernel(const LatentWeights 
 
     // ---- the scores: a warp a tile at a time, over the block's columns, the second block's with the rope part; then the other's on top
     const int oldest = max(pos + first - kWindow + 1, 0) / kTileRows, tiles = (pos + first + n - 1) / kTileRows - oldest + 1;
-    const auto tile_at = [&](int k) -> const WindowTile& { return oldest + k >= own ? S.mine[oldest + k - own] : ring_tile(oldest + k); };
+    const auto tile_at = [&](int k) -> const WindowTile& { return ring[(oldest + k) % (kRing / kTileRows)]; };
     {
         uint2 q[kCols / 32], turned[kRope / 16];
         float scale[kGroups][2];
@@ -440,13 +370,13 @@ __global__ void __launch_bounds__(kThreads, 1) heads_kernel(const LatentWeights 
         const int e = i / kEnds, unit = side * kEnds + i % kEnds;
         const size_t col = ((size_t) (first + e) * heads + head) * kHeadDim + 32 * unit;
         const float v = __fadd_rn(unit_sum(unit, e), __uint_as_float(hear(&from.value[e][i % kEnds * 32 + lane], abort)));
-        put_unit(__fmul_rn(v, sigmoid(__uint_as_float(hear(gate + col + lane, abort)))), out, col / kUnit);
+        put_unit(__fmul_rn(v, sigmoid(__uint_as_float(hear(gate + ((size_t) e * heads + head) * kHeadDim + 32 * unit + lane, abort)))), out, col / kUnit);
     }
 }
 
 }  // namespace
 
-void window_heads(const LatentWeights& l, const HeadWeights& w, int heads, const Opened& o, const Act8& x, const Place* at, int T, WindowTile* ring, const Act8& out,
+void window_heads(const HeadWeights& w, int heads, const Act8& q, const Act8& x, const Place* at, int T, const WindowTile* ring, const Act8& out,
                   uint32_t* told, uint32_t* abort, void* stream) {
     static_assert(kLatent % kKeyGroup == 0 && kKeyGroup == 64 && kRing >= kWindow + kRows + 2 * kTileRows && kTiles % 2 == 0);
     require(T >= 1 && T <= kRows && heads <= kHeadsWide / kCards && w.q_b.type == iq::Q8_0, "window_heads: rows");
@@ -455,9 +385,11 @@ void window_heads(const LatentWeights& l, const HeadWeights& w, int heads, const
     GRANITE_HY_GATE_TYPES(GRANITE_HY_CASE)
 #undef GRANITE_HY_CASE
     require(known, "window_heads: no kernel for the gate's type");
-    if (cudaFuncSetAttribute(heads_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(Shared)) != cudaSuccess) check_launch("window_heads");
-    heads_kernel<<<kGateBlocks + kSides * heads * ((T + kPass - 1) / kPass), kThreads, sizeof(Shared), (cudaStream_t) stream>>>(
-        l, w, heads, o, x, at, T, ring, out, reinterpret_cast<Told*>(told), told + (size_t) 2 * kRows * heads * kToldWords, abort);
+    if (cudaFuncSetAttribute(heads_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kBytes) != cudaSuccess) check_launch("window_heads");
+    // A launch a pass: no more blocks than processors, so that whoever a block waits for is on the card in whatever order they start.
+    for (int first = 0; first < T; first += kPass)
+        heads_kernel<<<kGateBlocks + kSides * heads, kThreads, kBytes, (cudaStream_t) stream>>>(
+            w, heads, q, x, at, first, std::min(T - first, kPass), ring, out, reinterpret_cast<Told*>(told), told + (size_t) 2 * kPass * heads * kToldWords, abort);
     check_launch("window_heads");
 }
 
