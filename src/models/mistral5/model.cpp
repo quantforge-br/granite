@@ -3,6 +3,7 @@
 #include "models/mistral5/model.hpp"
 #include "models/mistral5/dflash2.hpp"
 #include "granite/core/card_pair.hpp"
+#include "granite/core/load_progress.hpp"
 #include "granite/log.hpp"
 #include <algorithm>
 
@@ -72,22 +73,20 @@ bool Mistral5Model::mx(Card& c, const TensorRef* t, const std::string& name, int
     return true;
 }
 
-// A half of every row's columns, repacked through host memory: a row's blocks of 128 values are whole in it.
-bool Mistral5Model::mx_cols(Card& c, int of, const std::string& name, int64_t rows, int64_t K, Mx& m, std::string& err) {
+// A half of every row's columns: a row's blocks of 128 values are whole in it.
+bool Mistral5Model::mx_cols(Card& c, int of, const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, Mx& m,
+                            std::string& err) {
     const TensorRef* const t = pack_.find(name);
     if (!t || t->shape != std::vector<uint64_t>{(uint64_t)K,(uint64_t)rows} || !mx_type(t->type) || K % 256 || rows % 16 || t->bytes != mx_bytes(t->type, rows, K)) {
         err = name + (t ? " is not MXFP8 or MXFP6 [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
         return false;
     }
-    const uint64_t row = mx_bytes(t->type, 1, K), half = row / 2;
-    staged_.resize(t->bytes + (uint64_t) rows * half);
-    uint8_t* mine = staged_.data() + t->bytes;
-    if (!core::read_range_at(core::FileRange(path_, t->offset, t->bytes), 0, staged_.data(), t->bytes, err)) return false;
-    for (int64_t r = 0; r < rows; ++r) std::memcpy(mine + r * half, staged_.data() + r * row + of * half, half);
+    const uint64_t bytes = t->bytes / 2;
     check(cudaSetDevice(c.id));
-    void* p = c.alloc((uint64_t) rows * half);
-    check(cudaMemcpy(p, mine, (uint64_t) rows * half, cudaMemcpyHostToDevice));
-    m = {static_cast<const uint8_t*>(p), rows, K / 2, t->type == kTypeMxfp6};
+    auto* p = static_cast<uint8_t*>(c.alloc(bytes));
+    c.columns.push_back({t, p, of, rows});
+    reads.counts(c.id, bytes);
+    m = {p, rows, K / 2, t->type == kTypeMxfp6};
     if (m.six) c.six.push_back(m);
     return true;
 }
@@ -121,7 +120,7 @@ bool Mistral5Model::sdsa(Card& c, const std::string& b, core::LoadPlan& reads, i
     const int64_t E = g.n_embd, qd = (int64_t) g.n_head * g.head_dim, hq = qd / 2;
     const int64_t kw_rows = ((int64_t) g.idx_dim + g.idx_heads + 15) / 16 * 16;
     return mx(c, b + "attn_qkv", qd + 2 * g.head_dim, E, reads, file, w.qkv, err, {{c.index * hq, hq}, {qd, 2 * g.head_dim}}) &&
-           mx_cols(c, c.index, b + "attn_out", E, qd, w.out, err) &&
+           mx_cols(c, c.index, b + "attn_out", E, qd, reads, w.out, err) &&
            mx(c, b + "idx_q", (int64_t) g.idx_heads * g.idx_dim, E, reads, file, w.idx_q, err) &&
            bf16(c, b + "idx_kw", kw_rows, E, reads, file, w.idx_kw, err) &&
            (w.q_norm = small(c, b + "idx_q_norm", (uint64_t) E, reads, file, err)) &&
@@ -150,6 +149,7 @@ bool Mistral5Model::moe(Card& c, const std::string& b, int layer, core::LoadPlan
                 return false;
             }
             c.rounded.push_back({t, w, n, K});
+            reads.counts(c.id, w8_bytes((int) K, n));
             w += w8_bytes((int) K, n);
         }
         return true;
@@ -166,7 +166,7 @@ bool Mistral5Model::mlp(Card& c, const std::string& up, const std::string& down,
                         Mx (&ups)[2], Mx (&downs)[2], std::string& err) {
     const int64_t E = pack_.geo.n_embd;
     for (int i : {0, 1})
-        if (!mx(c, up, n_ff, E, reads, file, ups[i], err, {{i * n_ff / 2, n_ff / 2}}) || !mx_cols(c, i, down, E, n_ff, downs[i], err))
+        if (!mx(c, up, n_ff, E, reads, file, ups[i], err, {{i * n_ff / 2, n_ff / 2}}) || !mx_cols(c, i, down, E, n_ff, reads, downs[i], err))
             return false;
     return true;
 }
@@ -205,7 +205,7 @@ bool Mistral5Model::trunk(Card& c, core::LoadPlan& reads, int file, std::string&
             GdpWeights& d = w.gdp;
             const int64_t in_rows = gs.conv_cols() + gs.out_cols();
             if (!mx(c, b + "gdp_in", in_rows, E, reads, file, d.in, err, in_parts) ||
-                !mx_cols(c, c.index, b + "gdp_out", E, gs.out_cols(), d.out, err) ||
+                !mx_cols(c, c.index, b + "gdp_out", E, gs.out_cols(), reads, d.out, err) ||
                 !bf16(c, b + "gdp_ab", H * (1 + N), E, reads, file, d.ab[0], err, {{0, hn}, {H, hn * N}}) ||
                 !bf16(c, b + "gdp_ab", H * (1 + N), E, reads, file, d.ab[1], err, {{hn, hn}, {H + hn * N, hn * N}}) ||
                 !(d.conv = small(c, b + "gdp_conv", (uint64_t) gs.conv_cols() * gs.conv, reads, file, err, gs.conv, conv_parts)) ||
@@ -309,7 +309,6 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         if (!load_drafter(*this, req.drafter, reads, err)) return fail("--drafter: " + err);
         spec_ = req.spec;
     }
-    staged_ = {};
     check(cudaSetDevice(cards[0].id));
     images_ = req.vision;
     if (req.vision && !g.vision && !image_tokens(pack_, err)) return fail(err);
@@ -337,6 +336,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
         log::info("granite mistral5", "an image encode works in the session's %zu MiB of forward buffers and up to %zu MiB more",
                   image_lend_ >> 20, (size_t) encoder.region_bytes(image_lend_) >> 20);
     place(reads, file, req.vram_reserve_mib);
+    reads.after_reads([this](std::string& e) { return place_split(e); });
     check(cudaSetDevice(cards[0].id));
     return {};
 } catch (const std::exception& e) { return {model::Status::Error,e.what()}; }
@@ -384,6 +384,7 @@ model::Result Mistral5Model::attach(const model::LoadRequest&, std::vector<std::
                 return {model::Status::Error, err};
             check(cudaMemcpyAsync(scratch, staged_.data(), staged_.size(), cudaMemcpyHostToDevice, c.stream));
             w8_order(static_cast<const uint16_t*>(scratch), m.w, (int) m.K, m.rows, c.stream);
+            core::LoadProgress::placed_on(core::LoadProgress::cuda(c.id), w8_bytes((int) m.K, m.rows));
         }
         if (draft_ && draft_->sides[c.index].signs) draft_signs(c.head.w, (int) c.head.rows, draft_->sides[c.index].signs, c.stream);
         check(cudaStreamSynchronize(c.stream));
@@ -452,8 +453,6 @@ void Mistral5Model::place(core::LoadPlan& reads, int file, int reserve) {
     // Peer assigns whole experts. TP partitions up by row and down by blocks of columns.
     std::vector<unsigned long long> table[2];
     for(auto& t:table)t.resize(layers.size()*512);
-    std::vector<uint8_t> buf,part;
-    std::string err;
     if(tp_) {
         log::info("granite mistral5","token embedding: %zu MiB per device",size_t(desc_.n_vocab*desc_.n_embd)/MiB);
     }
@@ -474,30 +473,12 @@ void Mistral5Model::place(core::LoadPlan& reads, int file, int reserve) {
                 if(gpu){c.bytes+=bytes; budget[i]-=bytes;} else host+=bytes;
                 c.experts.push_back({(int)l,n,dest});
                 for(int j=0;j<n;++j)table[i][l*512+base+start+j]=(unsigned long long)(dest+j*unit);
-                const auto off=layer.offset+(base+start)*layer.blob_bytes;
                 if(!tp_) {
                     core::LoadItem item;
-                    item.file=file;item.off=pack_.experts_range.offset+off;item.bytes=bytes;
+                    item.file=file;item.off=pack_.experts_range.offset+layer.offset+(base+start)*layer.blob_bytes;item.bytes=bytes;
                     if(gpu){item.dev=dest;item.device=c.id;}else item.host=dest;
                     reads.add(item);
-                } else {
-                    const size_t up=layer.up_bytes()/2;   // a card's up rows
-                    buf.resize(32*unit); part.resize(16*unit);
-                    for(int b=0;b<n;b+=16) {
-                        const int batch=std::min(16,n-b);
-                        if(!core::read_range_at(pack_.experts_range,off+2*unit*b,buf.data(),2*unit*batch,err))
-                            throw std::runtime_error(err);
-                        for(int j=0;j<batch;++j) {
-                            auto* src=buf.data()+2*unit*j;
-                            auto* dst=part.data()+unit*j;
-                            std::memcpy(dst,src+i*up,up);
-                            const auto pitch=(unit-up)/768;   // of its part of a down row
-                            for(int row=0;row<768;++row)
-                                std::memcpy(dst+up+row*pitch,src+2*up+(2*row+i)*pitch,pitch);
-                        }
-                        check(cudaMemcpy(dest+b*unit,part.data(),batch*unit,cudaMemcpyHostToDevice));
-                    }
-                }
+                } else reads.counts(c.id,bytes);   // place_split
                 start+=n;
             }
         }
@@ -510,5 +491,53 @@ void Mistral5Model::place(core::LoadPlan& reads, int file, int reserve) {
     }
     log::info("granite mistral5","%s experts: %zu + %zu MiB device, %zu MiB mapped host",tp_?"tp":"peer",
               cards[0].bytes/MiB,cards[1].bytes/MiB,host/MiB);
+}
+
+bool Mistral5Model::place_split(std::string& err) try {
+    std::vector<uint8_t> whole, part;
+    const auto put = [&](const Card& c, uint8_t* to, size_t bytes) {
+        check(cudaSetDevice(c.id));
+        check(cudaMemcpy(to, part.data(), bytes, cudaMemcpyHostToDevice));
+        core::LoadProgress::placed_on(core::LoadProgress::cuda(c.id), bytes);
+    };
+    for (const Card& c : cards) {
+        core::LoadProgress::into(core::LoadProgress::cuda(c.id));
+        for (const Columns& m : c.columns) {
+            const size_t row = m.from->bytes / m.rows, half = row / 2;
+            whole.resize(m.from->bytes);
+            part.resize(m.rows * half);
+            if (!core::read_range_at(core::FileRange(path_, m.from->offset, m.from->bytes), 0, whole.data(), whole.size(), err)) return false;
+            for (int64_t r = 0; r < m.rows; ++r) std::memcpy(part.data() + r * half, whole.data() + r * row + m.of * half, half);
+            put(c, m.to, part.size());
+        }
+    }
+    if (!tp_) return true;
+    // a card's half of the up rows, then its half of the blocks of every down row; both cards' from one read
+    constexpr int kBatch = 16;
+    const int n_expert = pack_.geo.n_expert, down_rows = pack_.geo.n_latent;
+    core::LoadProgress::into(core::LoadProgress::cuda(cards[0].id));
+    for (size_t l = 0; l < pack_.experts.size(); ++l) {
+        const ExpertLayer& layer = pack_.experts[l];
+        const size_t blob = layer.blob_bytes, unit = blob / 2, up = layer.up_bytes() / 2, half = (unit - up) / down_rows;
+        whole.resize(kBatch * blob);
+        part.resize(kBatch * unit);
+        for (int e = 0; e < n_expert; e += kBatch) {
+            if (!core::read_range_at(pack_.experts_range, layer.offset + e * blob, whole.data(), whole.size(), err)) return false;
+            for (const Card& c : cards) {
+                for (int j = 0; j < kBatch; ++j) {
+                    const uint8_t* const from = whole.data() + j * blob;
+                    uint8_t* const to = part.data() + j * unit;
+                    std::memcpy(to, from + c.index * up, up);
+                    for (int r = 0; r < down_rows; ++r)
+                        std::memcpy(to + up + r * half, from + 2 * up + (2 * r + c.index) * half, half);
+                }
+                put(c, c.experts[l].first + e * unit, part.size());
+            }
+        }
+    }
+    return true;
+} catch (const std::exception& e) {
+    err = e.what();
+    return false;
 }
 } // namespace granite::models::mistral5
