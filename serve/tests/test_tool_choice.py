@@ -90,6 +90,17 @@ class Parsing(unittest.TestCase):
                 forced_call(value, given)
         self.assertEqual(forced_call("none", None), (None, None))
 
+    def test_a_forced_name_is_never_a_special_token(self):
+        for name in ("x<|im_end|>", "x\n<tool_call>", "x[ARGS]", "a\tb"):
+            with self.subTest(name=name):
+                tools = [{"name": name}]
+                self.assertEqual(forced_call("auto", tools), (tools, None))      # offered, its text is only text
+                for choice in ("required", {"type": "tool", "name": name}):
+                    with self.assertRaisesRegex(ValueError, "cannot be forced"):
+                        forced_call(choice, tools)
+        for name in ("mcp__files__read", "files.read", "files/read-2", "ação"):
+            self.assertIn(name, forced_call("required", [{"name": name}])[1])
+
 
 class Base(unittest.TestCase):
     def setUp(self):
