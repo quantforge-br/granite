@@ -53,6 +53,10 @@ void open_section() {
         for (int n : {1, 8})
             bench("open " + std::string(sparse ? "sparse" : "wide") + " T=" + std::to_string(n), (double) (qa.bytes.size() + kv.bytes.size() + gate.bytes.size()),
                   [&] { attention_open(w, sparse ? key.on : nullptr, gate.on, heads, x.on_b, x.on, n, o, nullptr); });
+        if (sparse)
+            for (int n : {1, 8})
+                bench("open sparse, no gate T=" + std::to_string(n), (double) (qa.bytes.size() + kv.bytes.size() + key.bytes.size()),
+                      [&] { attention_open(w, key.on, gate.on, 0, x.on_b, x.on, n, o, nullptr); });
         release();
     }
 }
@@ -576,9 +580,16 @@ void sparse_section() {
     w.q_b = qb.on, w.k_b = kb.on, w.v_b = vb.on, w.sinks = dev(sinks);
     IndexWeights x;
     x.query = index_query.on, x.value = pool_value.on, x.gate = pool_gate.on, x.key_norm = dev(key_norm), x.norm = dev(pool_norm), x.weight = dev(proj), x.place = dev(place);
+    const Matrix gates[2] = {{iqt::Q4_K, kHeads * kHeadDim, kEmbd, rng}, {iqt::IQ4_XS, kHeads * kHeadDim, kEmbd, rng}};
     std::vector<std::vector<Values>> q_rows((size_t) kHeads);
+    std::vector<Values> gate_rows[2];
+    for (auto& of : gate_rows) of.resize((size_t) kHeads * kHeadDim);
     for (int h = 0; h < kHeads; h += 5)
-        for (int r = 0; r < kHeadDim; ++r) q_rows[h].push_back(qb.row(h * kHeadDim + r));
+        for (int r = h * kHeadDim; r < (h + 1) * kHeadDim; ++r) {
+            q_rows[h].push_back(qb.row(r));
+            for (int i = 0; i < 2; ++i) gate_rows[i][r] = gates[i].row(r);
+        }
+    int turn_of = 0;
     const int kPositions = g_small ? 4096 : 40960, kTiles = kPositions / (kPool * 16);
     const auto cache = [&] {
         SparseCache c;
@@ -612,9 +623,11 @@ void sparse_section() {
                                                            : std::vector<std::pair<int, int>>{{0, 3}, {13, 16}, {2045, 9}, {2100, 5}, {9001, 8}, {40000, 16}, {33333, 1}};
     for (const auto& [pos, T] : cases) {
         const std::string name = "sparse at " + std::to_string(pos) + ", T=" + std::to_string(T);
-        const std::vector<float> q = floats((size_t) T * kQueryRank, 0, 2, rng), kv = floats((size_t) T * kKeyRow, 0, 2, rng), gate = floats((size_t) T * kHeads * kHeadDim, 0, 1, rng),
+        const std::vector<float> q = floats((size_t) T * kQueryRank, 0, 2, rng), kv = floats((size_t) T * kKeyRow, 0, 2, rng),
                                  key = floats((size_t) T * kIndexDim, 0, 2, rng), tail = floats((size_t) kTail * 2 * kIndexDim, 0, 1, rng);
         const Rows rows(T, kEmbd, rng);
+        const int gate = turn_of++ % 2;
+        float* const gated = alloc<float>((size_t) T * kHeads * kHeadDim);
         const auto start = [&] {
             const SparseCache c = cache();
             must(cudaMemcpy(c.latent, latent.data(), latent.size(), cudaMemcpyHostToDevice)), must(cudaMemcpy(c.scale, scale.data(), scale.size() * 2, cudaMemcpyHostToDevice));
@@ -632,14 +645,15 @@ void sparse_section() {
             sparse_open(l, w, x, kHeads, o, rows.on_b + (size_t) first * kEmbd, at, n, c, k, nullptr);
             sparse_score(at, n, c, k, nullptr);
             sparse_pick(at, 0, n, k, nullptr);
-            sparse_heads(kHeads, at, n, c, k, nullptr);
-            sparse_values(w, kHeads, dev(std::vector<float>(gate.begin() + (size_t) first * kHeads * kHeadDim, gate.end())), n, k, out, nullptr);
+            sparse_heads(gates[gate].on, kHeads, rows.from(first), at, n, c, k, gated, nullptr);
+            sparse_values(w, kHeads, gated, n, k, out, nullptr);
             return out;
         };
         const size_t kept = g_memory.size();
         const SparseCache c = start(), one = start();
         const SparseWork k = work(T), k1 = work(1);
         const Fetched got(run(0, T, c, k), T, kHeads * kHeadDim);
+        const auto gate_words = host(gated, (size_t) T * kHeads * kHeadDim);   // before a row alone takes their place
         bool alone = true;
         for (int t = 0; t < T; ++t) alone = got.same_row(t, Fetched(run(t, 1, one, k1), 1, kHeads * kHeadDim), 0) && alone;
         expect(alone, name + ": the rows one by one have the same bits");
@@ -751,7 +765,7 @@ void sparse_section() {
         expect(picks, name + ": the best pools, ascending, and the row's own");
         // the values
         worst = 0;
-        double squares = 0, all_squares = 0;
+        double squares = 0, all_squares = 0, gate_error = 0;
         int ties = 0, compared = 0;
         const auto head_error = [&](int t, int h) {
             g_ties.start();
@@ -787,13 +801,27 @@ void sparse_section() {
             for (double& v : mean) v = bf16(v);
             double error = 0;
             squares = 0;
-            for (int r = 0; r < kHeadDim; ++r) {
-                double v = 0;
-                for (int j = 0; j < kLatent; ++j) v += vb(h * kHeadDim + r, j) * mean[j];
-                const size_t col = (size_t) h * kHeadDim + r;
-                v *= sigmoid(gate[(size_t) t * kHeads * kHeadDim + col]);
-                const double e = std::fabs(got(t, (int) col) - v) / std::max(got.s[((size_t) t * kHeads * kHeadDim + col) / kUnit], 1e-30f);
-                error = larger(error, e), squares += e * e;
+            for (int unit = 0; unit < kHeadDim / kUnit; ++unit) {
+                Values v(kUnit), part(kUnit);
+                double most = 0;                                // before the gate
+                for (int r = 0; r < kUnit; ++r) {
+                    const size_t col = (size_t) h * kHeadDim + kUnit * unit + r;
+                    for (int j = 0; j < kLatent; ++j) v[r] += vb((int) col, j) * mean[j];
+                    double open = 0, size = 0;
+                    for (int c = 0; c < kEmbd; ++c) {
+                        const double one = gate_rows[gate][col][c] * rows.code(t, c);
+                        open += one, size += std::fabs(one);
+                    }
+                    gate_error = larger(gate_error, std::fabs(gate_words[(size_t) t * kHeads * kHeadDim + col] - open) / size);
+                    most = std::max(most, std::fabs(v[r])), part[r] = sigmoid(open);
+                }
+                const double step = std::max(got.s[((size_t) t * kHeads * kHeadDim + h * kHeadDim) / kUnit + unit], 1e-30f);
+                for (int r = 0; r < kUnit; ++r) {
+                    // what is over half a step was there before the gate, whose own part of a row's largest values can leave far smaller steps
+                    double e = std::fabs(got(t, h * kHeadDim + kUnit * unit + r) - v[r] * part[r]) / step;
+                    if (e > 0.5) e = 0.5 + (e - 0.5) * step / std::max(step, part[r] * most / 127);
+                    error = larger(error, e), squares += e * e;
+                }
             }
             return error;
         };
@@ -815,6 +843,7 @@ void sparse_section() {
                 g_ties.other.clear();
                 worst = larger(worst, e), all_squares += squares, compared += kHeadDim;
             }
+        within(gate_error, 1e-6, name + ": the gate's sums");
         within(worst, kBound, name + ": values, in steps of their rounding, " + std::to_string(ties) + " ties taken the other way");
         within(std::sqrt(all_squares / compared), 0.31, name + ": their root mean square, 0.289 at the best");
         const auto [least, most] = std::minmax_element(got.q.begin(), got.q.end());
@@ -824,13 +853,12 @@ void sparse_section() {
                 const Opened o{dev(q), dev(kv), nullptr, dev(key)};
                 const Place* at = dev(std::vector<Place>{place_at(pos)});
                 const Act8 out = blank(n, kHeads * kHeadDim);
-                const float* g = dev(gate);
                 const std::string end = " at " + std::to_string(pos) + " T=" + std::to_string(n);
                 bench("sparse open" + end, (double) (qb.bytes.size() + kb.bytes.size() + index_query.bytes.size()), [&] { sparse_open(l, w, x, kHeads, o, rows.on_b, at, n, c, k, nullptr); });
                 bench("sparse score" + end, pos / kPool * 136.0, [&] { sparse_score(at, n, c, k, nullptr); });
                 bench("sparse pick" + end, 0, [&] { sparse_pick(at, 0, n, k, nullptr); });
-                bench("sparse heads" + end, (double) n * kPicked * (kLatent + 2 * kKeyGroups + 2 * kRope), [&] { sparse_heads(kHeads, at, n, c, k, nullptr); });
-                bench("sparse values" + end, (double) vb.bytes.size(), [&] { sparse_values(w, kHeads, g, n, k, out, nullptr); });
+                bench("sparse heads" + end, (double) n * kPicked * (kLatent + 2 * kKeyGroups + 2 * kRope), [&] { sparse_heads(gates[gate].on, kHeads, rows.on, at, n, c, k, gated, nullptr); });
+                bench("sparse values" + end, (double) vb.bytes.size(), [&] { sparse_values(w, kHeads, gated, n, k, out, nullptr); });
             }
         while (g_memory.size() > kept) must(cudaFree(g_memory.back())), g_memory.pop_back();
     }

@@ -81,7 +81,7 @@ __device__ __forceinline__ void shared_hidden(OpenParts& part, const Tiles& w, i
         const int n = min(T - first, kPass);
         TileSums f;
         run_tiles<iq::Q8_0, true>(f, w.w + (size_t) (2 * tile + kind) * kEmbdTiles * kTileBytes<iq::Q8_0>, nullptr,
-                            entries(x, kEmbd, lane, [&](int e) { return e < n ? first + e : -1; }), (warp & 1) * (kEmbdTiles / 2), kEmbdTiles / 2);
+                                  entries(x, kEmbd, lane, [&](int e) { return e < n ? first + e : -1; }), (warp & 1) * (kEmbdTiles / 2), kEmbdTiles / 2);
         part.tile[warp].put(f);
         __syncthreads();
 #pragma unroll 1

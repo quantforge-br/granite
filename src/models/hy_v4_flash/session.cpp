@@ -354,7 +354,7 @@ class Session final : public model::ModelSession {
     void attention(Lane& l, const LayerWeights& w, int T, const SparseWork& sparse) {
         const Opened& o = l.opened;
         if (w.window) window_open(w.latent, l.b, l.at, T, l.rings[w.cache], l.window, abort, l.st);
-        else attention_open(w.latent, w.index.key, w.head.gate, w.heads, l.b, l.q, T, o, l.st);
+        else attention_open(w.latent, w.index.key, w.head.gate, 0, l.b, l.q, T, o, l.st);
         mark(l, sOpen);
         const Act8 out = w.head.out.type == kTypeQ4K ? l.heads : without_sums(l.heads);
         if (w.window) {
@@ -368,7 +368,7 @@ class Session final : public model::ModelSession {
             mark(l, sScore);
             sparse_pick(l.at, 0, T, sparse, l.st);
             mark(l, sPick);
-            sparse_heads(w.heads, l.at, T, c, sparse, l.st);
+            sparse_heads(w.head.gate, w.heads, l.q, l.at, T, c, sparse, o.gate, l.st);
             mark(l, sRead);
             sparse_values(w.head, w.heads, o.gate, T, sparse, out, l.st);
             mark(l, sValues);
