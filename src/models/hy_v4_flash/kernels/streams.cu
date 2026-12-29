@@ -496,7 +496,7 @@ __global__ void __launch_bounds__(32 * kOpenWarps) engram_open_kernel(const Engr
         __syncthreads();
         UnitSums f;
         const int entry = lane >> 2;
-        run_units(f, w.kv + (size_t) tile * (kEngramIn / 16) * kUnitBytes, warp * kUnits, kUnits,
+        run_units(f, w.kv + tile * kUnitRow<kEngramIn>, warp * kUnits, kUnits,
                   [&](int unit) { return entry < n ? *reinterpret_cast<const uint2*>(x[entry] + 16 * unit + 4 * (lane & 3)) : make_uint2(0u, 0u); });
         part[warp].put(f);
         __syncthreads();

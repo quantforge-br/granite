@@ -23,15 +23,21 @@ constexpr int kPass = 8;             ///< the rows a pass over a matrix takes
 constexpr int kChunk = 2048;         ///< the most rows of a prompt's run
 constexpr int kUnit = 32;            ///< columns under one scale of a rounded row
 constexpr int kTileRows = 16, kTileCols = 256;
+constexpr int kUnitBytes = 1024;     ///< of a BF16 matrix's unit: 32 rows by 16 columns
+/// Bytes from one row of units to the next, as a card holds them. Rows of a multiple of 96 KB would all start on the same memory channels,
+/// and what is read side by side would share those (560 GB/s instead of 750): such a row has a unit after it that nobody reads.
+constexpr size_t unit_row(int cols) { return ((size_t) cols / 16 + (cols % 1536 == 0)) * kUnitBytes; }
 
-/// A matrix in GGUF's blocks, in tiles of 16 rows by 256 columns (tools/convert/iq_frag.py); `type` is ggml's.
+/// A matrix in GGUF's blocks, in tiles of 16 rows by 256 columns (tools/convert/iq_frag.py); `type` is ggml's, kNibbles more once
+/// nibble_order() has been over it.
 struct Tiles {
     const uint8_t* w = nullptr;
     int type = 0;
 };
+constexpr int kNibbles = 128;
 /// A tile's bytes; 0 for a type no kernel here takes.
 constexpr size_t tile_bytes(int type) {
-    switch (type) {
+    switch (type % kNibbles) {
         case 8: return 16 * 272;     // Q8_0
         case 12: return 16 * 144;    // Q4_K
         case 16: return 16 * 66;     // IQ2_XXS
@@ -44,6 +50,11 @@ constexpr size_t tile_bytes(int type) {
     }
     return 0;
 }
+/// Five of ggml's types take fewer instructions with a tile's words turned around (kernels/nibbles.cuh), and the kernels take them no other
+/// way: Q1_0, IQ2_XXS, IQ2_XS, IQ2_S and IQ4_XS. The number of the others is their own.
+constexpr int nibble_type(int type) { return type == 41 || type == 16 || type == 17 || type == 22 || type == 23 ? type + kNibbles : type; }
+/// Turns a matrix as the pack has it around, on the card and in place, if its type is one of those.
+void nibble_order(Tiles& w, int64_t rows, int64_t cols, void* stream);
 
 /// Rounded rows: q[row][cols]; per 32 columns s[row][cols / 32] the scale and sum[row][cols / 32] the scale times the sum of
 /// the codes, which only a matrix with offsets (Q4_K) reads. A scale's last two bits are zero.
@@ -167,7 +178,7 @@ void engram_add(const EngramWeights& w, float* h, const float* post, const Updat
                 uint32_t* arrived, uint32_t* abort, void* stream);
 
 /// An attention's products of the residual: q_a x [T][kQueryRank], kv_a x [T][kKeyRow] and gate x [T][heads kHeadDim]; a sparse
-/// layer's indexer key x [T][kIndexDim] too (`key` null: none).
+/// layer's indexer key x [T][kIndexDim] too (`key` null: none). With no heads there is no gate.
 struct Opened {
     float *q = nullptr, *kv = nullptr, *gate = nullptr, *key = nullptr;
 };
@@ -184,12 +195,23 @@ struct WindowTile {
     uint8_t columns[kLatent / 16][32][8];   ///< the codes plus 128 [16 columns][lane]: columns g and g + 8, rows 4 t .. 4 t + 3
     float scale[kKeyGroups][kTileRows];
 };
-/// The attention of a sliding layer's heads: queries from o.q, the scores of the last kWindow rows, their values, times the sigmoid of
-/// o.gate: out [T][heads kHeadDim] int8. The rows' own latents enter the ring. `told` [2 kRows][heads][kToldWords] are the words that a
-/// head's two blocks tell each other, zero before and after.
-constexpr int kToldWords = kHeadDim / 4 + kWindow + 2 * kTileRows + kHeadDim / 2;   ///< of a block and row: query, scores, value
-void window_heads(const LatentWeights& l, const HeadWeights& w, int heads, const Opened& o, const Place* at, int T, WindowTile* ring,
-                  const Act8& out, uint32_t* told, uint32_t* abort, void* stream);
+/// What a sliding layer's heads have in common, of the rows b: the inner queries normed and rounded, for window_heads, and the latents, which
+/// enter the ring with their rope parts. The rest is the launch's own; `arrived` [4] is zero before and after.
+struct WindowRows {
+    Act8 q;                       ///< [T][kQueryRank], without `sum`
+    float* kv = nullptr;          ///< [T][kLatent]
+    float* squares = nullptr;     ///< [kWindowSquares]
+    uint32_t* arrived = nullptr;
+};
+constexpr int kWindowSquares = kRows * (kQueryRank + kLatent) / 32;
+void window_open(const LatentWeights& l, const uint16_t* b, const Place* at, int T, WindowTile* ring, const WindowRows& o, uint32_t* abort, void* stream);
+/// The attention of a sliding layer's heads: queries from q as window_open leaves them, the scores of the last kWindow rows of the ring, their
+/// values, times the sigmoid of w.gate x: out [T][heads kHeadDim] int8. `told` are the words that the launch's blocks tell each other,
+/// window_words(heads) of them, zero before and after.
+constexpr int kToldWords = kHeadDim / 4 + kWindow + 2 * kTileRows + kHeadDim / 2;   ///< of a head's block and row: query, scores, value
+constexpr size_t window_words(int heads) { return (size_t) kPass * heads * (2 * kToldWords + kHeadDim); }
+void window_heads(const HeadWeights& w, int heads, const Act8& q, const Act8& x, const Place* at, int T, const WindowTile* ring, const Act8& out,
+                  uint32_t* told, uint32_t* abort, void* stream);
 /// A sparse layer's cache, a row a position: int8 latents under a scale a kKeyGroup values, and the rope part turned by its position.
 /// Then what the layer chooses rows by: a key for every kPool positions, int8 under a scale a half of it, in tiles of 16; and what the
 /// last kTail positions, at p % kTail, give the key of their pool.
@@ -229,9 +251,9 @@ void sparse_open(const LatentWeights& l, const HeadWeights& w, const IndexWeight
 /// of them (the lower number wins a tie). `first`: what row of `picked` the scores' first is.
 void sparse_score(const Place* at, int T, const SparseCache& c, const SparseWork& k, void* stream);
 void sparse_pick(const Place* at, int first, int T, const SparseWork& k, void* stream);
-/// What the heads read of the picked rows, a part of them a block; then the parts as one, the values times the sigmoid of `gate`:
-/// out [T][heads kHeadDim] int8.
-void sparse_heads(int heads, const Place* at, int T, const SparseCache& c, const SparseWork& k, void* stream);
+/// What the heads read of the picked rows, a part of them a block, and beside it gate x [T][heads kHeadDim]; then the parts as one, the values
+/// times the sigmoid of that: out [T][heads kHeadDim] int8.
+void sparse_heads(const Tiles& gate, int heads, const Act8& x, const Place* at, int T, const SparseCache& c, const SparseWork& k, float* gates, void* stream);
 void sparse_values(const HeadWeights& w, int heads, const float* gate, int T, const SparseWork& k, const Act8& out, void* stream);
 
 /// The card's part of an attention's output: FP16 into own [T][kEmbd] and to the other card. The columns are kHeadDim a head.
@@ -263,15 +285,17 @@ struct ExpertWork {
     uint32_t* made = nullptr;           ///< [kOutParts]: how many groups have left their part there; zero before and after
     float* sum = nullptr;               ///< [T][kExpertWidth / 2]: the card's half of its experts' sum
     Link sum_link;                      ///< FP16 words [T][kExpertWidth / 4]: the other card's part of that half
+    float* shared_sum = nullptr;        ///< [T][kEmbd]: the shared expert's part of the block's output
 };
-/// The router's scores, the experts' input and the shared expert's hidden values of a window's rows.
-void experts_open(const ExpertWeights& w, int card, const uint16_t* b, const Act8& x, int T, const ExpertWork& k, void* stream);
-/// The kUsed likeliest of a row's sigmoid(score) + bias (the lower number wins a tie), weighed by their shares of the sigmoids.
-void experts_choose(const float* bias, int T, const ExpertWork& k, void* stream);
+/// The router's scores and the experts' input of a window's rows.
+void experts_open(const ExpertWeights& w, int card, const uint16_t* b, int T, const ExpertWork& k, void* stream);
+/// The kUsed likeliest of a row's sigmoid(score) + bias (the lower number wins a tie), weighed by their shares of the sigmoids; and the
+/// shared expert's hidden values.
+void experts_choose(const ExpertWeights& w, const Act8& x, int T, const ExpertWork& k, void* stream);
 /// hidden = min(silu(gate y), 10) clip(up y, 10) of every row and expert.
 void experts_in(const Tiles& w, int T, const ExpertWork& k, uint32_t* abort, void* stream);
-/// The experts' weighted sums, a row's in the order of the experts' numbers.
-void experts_out(const Tiles& w, int card, int T, const ExpertWork& k, void* stream);
+/// The experts' weighted sums, a row's in the order of the experts' numbers; and the shared expert's part of the output.
+void experts_out(const ExpertWeights& w, int card, int T, const ExpertWork& k, void* stream);
 /// The card's part of the block's output, routed and shared: FP16 into own [T][kEmbd] and to the other card.
 void experts_close(const ExpertWeights& w, int T, const ExpertWork& k, uint16_t* own, const Link& link, uint32_t* abort, void* stream);
 

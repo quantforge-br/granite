@@ -73,6 +73,7 @@ struct Lane {
     ExpertWork experts;
     // the words the other card writes, by what they carry
     uint32_t *embd_words = nullptr, *attn_words = nullptr, *ffn_words = nullptr, *sum_words = nullptr, *ngram_words[kEngramLayers] = {};
+    WindowRows window;                 // window_open's
     uint32_t* told = nullptr;          // window_heads'
     // of the conversation, by layer of a kind
     std::vector<WindowTile*> rings;
@@ -88,12 +89,14 @@ struct Lane {
         a.sum = c->take<float>(rows * (width / kUnit));
         return a;
     }
-    // Zero from the start: a word that is not has arrived.
-    uint32_t* words(size_t n) {
-        uint32_t* const w = c->take<uint32_t>(n);
-        check(cudaMemsetAsync(w, 0, n * 4, st));
-        return w;
+    template <class V>
+    V* zeros(size_t n) {
+        V* const v = c->take<V>(n);
+        check(cudaMemsetAsync(v, 0, n * sizeof(V), st));
+        return v;
     }
+    // A word that is not zero has arrived.
+    uint32_t* words(size_t n) { return zeros<uint32_t>(n); }
     void allocate(int64_t positions) {
         constexpr int kMostHeads = kHeadsWide / kCards, kSparse = kHeadsSparse / kCards;
         tokens = c->take<int32_t>(kRows);
@@ -130,15 +133,18 @@ struct Lane {
         experts.parts = c->take<float>((size_t) kRows * kUsed * kExpertWidth);
         experts.made = words(kOutParts);
         experts.sum = c->take<float>((size_t) kRows * (kExpertWidth / 2));
+        experts.shared_sum = c->take<float>((size_t) kRows * kEmbd);
         sum_words = words((size_t) kRows * (kExpertWidth / 4));
         for (uint32_t** w : {&embd_words, &attn_words, &ffn_words}) *w = words((size_t) kRows * kEmbd / 2);
-        told = words((size_t) 2 * kRows * kMostHeads * kToldWords);
+        window = {act8(kRows, kQueryRank), c->take<float>((size_t) kRows * kLatent), c->take<float>(kWindowSquares), words(4)};
+        told = words(window_words(kMostHeads));
         for (uint32_t*& w : ngram_words) w = words((size_t) kRows * (kStreams + 1) * kEmbd / 2);
+        // The heads read whole tiles and pools: a row that nobody has written yet has the probability zero, which gives zero under a finite scale only.
         for (const LayerWeights& w : c->layers) {
             if (w.window) {
-                rings.push_back(c->take<WindowTile>(kRing / kTileRows));
+                rings.push_back(zeros<WindowTile>(kRing / kTileRows));
             } else {
-                caches.push_back({c->take<int8_t>((size_t) positions * kLatent), c->take<uint16_t>((size_t) positions * kKeyGroups),
+                caches.push_back({c->take<int8_t>((size_t) positions * kLatent), zeros<uint16_t>((size_t) positions * kKeyGroups),
                                   c->take<uint16_t>((size_t) positions * kRope), c->take<PoolTile>((size_t) positions / kPage), nullptr});
             }
         }
@@ -324,15 +330,15 @@ class Session final : public model::ModelSession {
                 continue;
             }
             each([&](Lane& l) {
-                experts_open(l.c->layers[k].experts, l.c->index, l.b, l.q, T, l.experts, l.st);
+                experts_open(l.c->layers[k].experts, l.c->index, l.b, T, l.experts, l.st);
                 mark(l, sExpOpen);
-                experts_choose(l.c->layers[k].experts.bias, T, l.experts, l.st);
+                experts_choose(l.c->layers[k].experts, l.q, T, l.experts, l.st);
                 mark(l, sChoose);
             });
             each([&](Lane& l) {
                 experts_in(l.c->layers[k].experts.in, T, l.experts, abort, l.st);
                 mark(l, sExpIn);
-                experts_out(l.c->layers[k].experts.out, l.c->index, T, l.experts, l.st);
+                experts_out(l.c->layers[k].experts, l.c->index, T, l.experts, l.st);
                 mark(l, sExpOut);
             });
             each([&](Lane& l) {
@@ -349,13 +355,13 @@ class Session final : public model::ModelSession {
         });
     }
     void attention(Lane& l, const LayerWeights& w, int T, const SparseWork& sparse) {
-        Opened o = l.opened;
-        if (w.window) o.key = nullptr;
-        attention_open(w.latent, w.index.key, w.head.gate, w.heads, l.b, l.q, T, o, l.st);
+        const Opened& o = l.opened;
+        if (w.window) window_open(w.latent, l.b, l.at, T, l.rings[w.cache], l.window, abort, l.st);
+        else attention_open(w.latent, w.index.key, w.head.gate, 0, l.b, l.q, T, o, l.st);
         mark(l, sOpen);
         const Act8 out = w.head.out.type == kTypeQ4K ? l.heads : without_sums(l.heads);
         if (w.window) {
-            window_heads(w.latent, w.head, w.heads, o, l.at, T, l.rings[w.cache], out, l.told, abort, l.st);
+            window_heads(w.head, w.heads, l.window.q, l.q, l.at, T, l.rings[w.cache], out, l.told, abort, l.st);
             mark(l, sSliding);
         } else {
             const SparseCache& c = l.caches[w.cache];
@@ -365,7 +371,7 @@ class Session final : public model::ModelSession {
             mark(l, sScore);
             sparse_pick(l.at, 0, T, sparse, l.st);
             mark(l, sPick);
-            sparse_heads(w.heads, l.at, T, c, sparse, l.st);
+            sparse_heads(w.head.gate, w.heads, l.q, l.at, T, c, sparse, o.gate, l.st);
             mark(l, sRead);
             sparse_values(w.head, w.heads, o.gate, T, sparse, out, l.st);
             mark(l, sValues);

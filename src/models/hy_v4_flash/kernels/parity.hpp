@@ -123,32 +123,35 @@ inline double rounded_bf16(double x) {
     return std::ldexp(rounded(std::ldexp(m, 8)), e - 8);
 }
 
-// A BF16 matrix as values and as the pack's units.
+// A BF16 matrix as values and as a card holds its units: what fills up a row is NaN.
 struct Units {
     int rows, cols;
     std::vector<uint8_t> bytes;
     Values value;
     const uint8_t* on = nullptr;
-    Units(int rows, int cols, double size, Rng& rng) : rows(rows), cols(cols), bytes((size_t) rows * cols * 2), value((size_t) rows * cols) {
+    Units(int rows, int cols, double size, Rng& rng) : rows(rows), cols(cols), bytes((size_t) rows / 32 * unit_row(cols), 0xff), value((size_t) rows * cols) {
         std::normal_distribution<double> n(0, size);
         for (int r = 0; r < rows; ++r)
             for (int c = 0; c < cols; ++c) {
                 const uint16_t b = bf16_bits(n(rng));
                 value[(size_t) r * cols + c] = bf16_value(b);
-                const size_t unit = (size_t) (r / 32) * (cols / 16) + c / 16;
+                const size_t unit = r / 32 * unit_row(cols) + (size_t) c / 16 * kUnitBytes;
                 const int row = r % 16, col = c % 16, lane = 4 * (row % 8) + col / 4;
-                std::memcpy(bytes.data() + unit * 1024 + r % 32 / 16 * 512 + lane * 16 + 8 * (col % 4 / 2) + 4 * (row / 8) + 2 * (col % 2), &b, 2);
+                std::memcpy(bytes.data() + unit + r % 32 / 16 * 512 + lane * 16 + 8 * (col % 4 / 2) + 4 * (row / 8) + 2 * (col % 2), &b, 2);
             }
         on = dev(bytes);
     }
     double operator()(int r, int c) const { return value[(size_t) r * cols + c]; }
 };
-// A matrix in tiles, read back one value at a time.
+// A matrix in tiles, read back one value at a time from the pack's order; on the card in the kernels'.
 struct Matrix {
     int type, rows, cols;
     std::vector<uint8_t> bytes;
     Tiles on;
-    Matrix(int type, int rows, int cols, Rng& rng) : type(type), rows(rows), cols(cols), bytes(iqt::weights(type, rows, cols, rng)) { on = {dev(bytes), type}; }
+    Matrix(int type, int rows, int cols, Rng& rng) : type(type), rows(rows), cols(cols), bytes(iqt::weights(type, rows, cols, rng)) {
+        on = {dev(bytes), type};
+        nibble_order(on, rows, cols, nullptr);
+    }
     Values row(int r) const {
         Values v((size_t) cols);
         const size_t tile = iqt::tile_size(type);
@@ -328,8 +331,10 @@ struct Pool {
         for (int e : experts) {
             bytes.push_back(iqt::weights(type, rows, cols, rng));
             must(cudaMemcpy(p + one * e, bytes.back().data(), one, cudaMemcpyHostToDevice));
+            Tiles its{p + one * e, type};
+            nibble_order(its, rows, cols, nullptr);
         }
-        on = {p, type};
+        on = {p, nibble_type(type)};
     }
     double value(int i, int cols, int r, int c) const { return iqt::value(type, bytes[(size_t) i].data() + ((size_t) (r / 16) * (cols / 256) + c / 256) * iqt::tile_size(type), r % 16, c % 256); }
 };

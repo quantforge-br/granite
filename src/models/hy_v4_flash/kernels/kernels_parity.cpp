@@ -53,6 +53,10 @@ void open_section() {
         for (int n : {1, 8})
             bench("open " + std::string(sparse ? "sparse" : "wide") + " T=" + std::to_string(n), (double) (qa.bytes.size() + kv.bytes.size() + gate.bytes.size()),
                   [&] { attention_open(w, sparse ? key.on : nullptr, gate.on, heads, x.on_b, x.on, n, o, nullptr); });
+        if (sparse)
+            for (int n : {1, 8})
+                bench("open sparse, no gate T=" + std::to_string(n), (double) (qa.bytes.size() + kv.bytes.size() + key.bytes.size()),
+                      [&] { attention_open(w, key.on, gate.on, 0, x.on_b, x.on, n, o, nullptr); });
         release();
     }
 }
@@ -385,17 +389,24 @@ void window_section() {
     Matrix qb(iqt::Q8_0, heads * kHeadDim, kQueryRank, rng);
     Units kb(heads * kLatent, kPlain, 0.06, rng), vb(heads * kHeadDim, kLatent, 0.05, rng);
     const std::vector<float> q_norm = floats(kQueryRank, 1, 0.2, rng), kv_norm = floats(kLatent, 1, 0.2, rng), sinks = floats(heads, 1, 1, rng);
+    const Units qa(kQueryRank, kEmbd, 0.03, rng), kva(kKeyRow, kEmbd, 0.03, rng);
     LatentWeights l;
-    l.q_norm = dev(q_norm), l.kv_norm = dev(kv_norm);
+    l.q_a = qa.on, l.kv_a = kva.on, l.q_norm = dev(q_norm), l.kv_norm = dev(kv_norm);
     HeadWeights w;
     w.q_b = qb.on, w.k_b = kb.on, w.v_b = vb.on, w.sinks = dev(sinks);
-    uint32_t* const told = alloc<uint32_t>((size_t) 2 * kRows * heads * kToldWords);
+    Matrix gates[2] = {{iqt::IQ4_XS, heads * kHeadDim, kEmbd, rng}, {iqt::Q4_K, heads * kHeadDim, kEmbd, rng}};
+    uint32_t* const told = alloc<uint32_t>(window_words(heads));
+    const WindowRows rows{{alloc<int8_t>((size_t) kRows * kQueryRank), alloc<float>((size_t) kRows * kQueryRank / kUnit), nullptr},
+                          alloc<float>((size_t) kRows * kLatent), alloc<float>(kWindowSquares), alloc<uint32_t>(4)};
     std::vector<std::vector<Values>> q_rows((size_t) heads);
+    std::vector<Values> gate_rows[2];
+    for (auto& of : gate_rows) of.resize((size_t) heads * kHeadDim);
     for (int h = 0; h < heads; h += heads > 2 ? 13 : 1)
-        for (int r = 0; r < kHeadDim; ++r) q_rows[h].push_back(qb.row(h * kHeadDim + r));
-    for (const auto& [pos, T] : std::vector<std::pair<int, int>>{{0, 3}, {13, 11}, {506, 9}, {1019, 16}, {5000, 1}}) {
-        if (g_small && (pos == 506 || pos == 5000)) continue;
-        // what is in the ring: rows of any codes
+        for (int r = h * kHeadDim; r < (h + 1) * kHeadDim; ++r) {
+            q_rows[h].push_back(qb.row(r));
+            for (int i = 0; i < 2; ++i) gate_rows[i][r] = gates[i].row(r);
+        }
+    const auto ring_before = [&](int pos) {   // rows of any codes
         Ring ring;
         std::uniform_real_distribution<float> size(0.01f, 0.03f);
         std::normal_distribution<double> d(0, 1);
@@ -404,12 +415,28 @@ void window_section() {
             for (int c = 0; c < kLatent; c += kKeyGroup) ring.scale(p, c) = size(rng);
             for (int c = 0; c < kRope; ++c) ring.rope(p, c) = bf16_bits(d(rng));
         }
-        const std::vector<float> q = floats((size_t) T * kQueryRank, 0, 2, rng), kv = floats((size_t) T * kKeyRow, 0, 2, rng), gate = floats((size_t) T * heads * kHeadDim, 0, 1, rng);
+        return ring;
+    };
+    int turn_of = 0;
+    for (const auto& [pos, T] : std::vector<std::pair<int, int>>{{0, 3}, {13, 11}, {506, 9}, {1019, 16}, {5000, 1}}) {
+        if (g_small && (pos == 506 || pos == 5000)) continue;
+        Ring ring = ring_before(pos);
+        const int gate = turn_of++ % 2;
+        w.gate = gates[gate].on;
+        const Rows in(T, kEmbd, rng);
+        const auto times = [&](const Units& u) {
+            Values y((size_t) T * u.rows);
+            for (int t = 0; t < T; ++t)
+                for (int r = 0; r < u.rows; ++r)
+                    for (int c = 0; c < kEmbd; ++c) y[(size_t) t * u.rows + r] += u(r, c) * in.wide(t, c);
+            return y;
+        };
+        const Values q = times(qa), kv = times(kva);
         const auto run = [&](int first, int n, WindowTile* on) {
-            const Opened o{dev(std::vector<float>(q.begin() + (size_t) first * kQueryRank, q.end())), dev(std::vector<float>(kv.begin() + (size_t) first * kKeyRow, kv.end())),
-                           dev(std::vector<float>(gate.begin() + (size_t) first * heads * kHeadDim, gate.end())), nullptr};
+            const Place* const at = dev(std::vector<Place>{place_at(pos + first)});
+            window_open(l, in.on_b + (size_t) first * kEmbd, at, n, on, rows, g_abort, nullptr);
             const Act8 out = blank(n, heads * kHeadDim);
-            window_heads(l, w, heads, o, dev(std::vector<Place>{place_at(pos + first)}), n, on, out, told, g_abort, nullptr);
+            window_heads(w, heads, rows.q, in.from(first), at, n, on, out, told, g_abort, nullptr);
             return out;
         };
         WindowTile *on = dev(ring.tiles), *step = dev(ring.tiles);
@@ -422,12 +449,12 @@ void window_section() {
         ring.tiles = host(on, ring.tiles.size());
         const auto stepped = host(step, ring.tiles.size());
         expect(std::memcmp(ring.tiles.data(), stepped.data(), stepped.size() * sizeof(WindowTile)) == 0, name + ": and leave the same ring");
-        expect(all_zero(host(told, (size_t) 2 * kRows * heads * kToldWords)) && *g_abort == 0, name + ": the words are empty again");
+        expect(all_zero(host(told, window_words(heads))) && all_zero(host(rows.arrived, 4)) && *g_abort == 0, name + ": the words are empty again");
         // the rows that entered the ring
         double worst = 0, turned = 0;
         bool kept = true;
         for (int t = 0; t < T; ++t) {
-            const float* const x = kv.data() + (size_t) t * kKeyRow;
+            const double* const x = kv.data() + (size_t) t * kKeyRow;
             double ss = 0;
             for (int c = 0; c < kLatent; ++c) ss += (double) x[c] * x[c];
             ss = 1 / std::sqrt(ss / kLatent + (double) kNormEps);
@@ -436,9 +463,10 @@ void window_section() {
                 worst = larger(worst, std::fabs(ring.code(pos + t, c) * s - x[c] * ss * kv_norm[c]) / s);
                 kept = kept && ring.turned(pos + t, c) == ring.code(pos + t, c) + 128;
             }
+            double top = 0;                                 // of the row's: a small value is what is left of large terms
+            for (int c = kLatent; c < kKeyRow; ++c) top = std::max(top, std::fabs(x[c]));
             for (int i = 0; i < kRope / 2; ++i) {
                 double a = x[kLatent + 2 * i], b = x[kLatent + 2 * i + 1];
-                const double top = std::hypot(a, b);
                 turn(a, b, pos + kAhead + t, i);
                 const auto beyond = [&](int c, double want) { return std::fabs(bf16_value(ring.rope(pos + t, c)) - want) - std::fabs(want) * 0x1p-8; };
                 turned = larger(turned, std::max({0.0, beyond(2 * i, a), beyond(2 * i + 1, b)}) / top);
@@ -494,7 +522,9 @@ void window_section() {
             for (int r = 0; r < kHeadDim; ++r) {
                 double v = 0;
                 for (int c = 0; c < kLatent; ++c) v += vb(h * kHeadDim + r, c) * latent[c];
-                v *= sigmoid(gate[((size_t) t * heads + h) * kHeadDim + r]);
+                double open = 0;
+                for (int c = 0; c < kEmbd; ++c) open += gate_rows[gate][(size_t) h * kHeadDim + r][c] * in.code(t, c);
+                v *= sigmoid(open);
                 const size_t col = (size_t) h * kHeadDim + r;
                 const double e = std::fabs(got(t, (int) col) - v) / std::max(got.s[((size_t) t * heads * kHeadDim + col) / kUnit], 1e-30f);
                 error = larger(error, e), squares += e * e;
@@ -524,14 +554,48 @@ void window_section() {
         const auto [least, most] = std::minmax_element(got.q.begin(), got.q.end());
         expect(*least < -100 && *most > 100, name + ": there is something to compare");
     }
-    const std::vector<float> q = floats((size_t) 8 * kQueryRank, 0, 2, rng), kv = floats((size_t) 8 * kKeyRow, 0, 2, rng), gate = floats((size_t) 8 * heads * kHeadDim, 0, 1, rng);
-    const Opened o{dev(q), dev(kv), dev(gate), nullptr};
+    for (int gate : {0, 1}) {
+        constexpr int kPos = 1500;
+        const Rows in(kRows, kEmbd, rng);
+        const Ring ring = ring_before(kPos);
+        w.gate = gates[gate].on;
+        bool same = true, sums = true;
+        const auto run = [&](int first, int n, WindowTile* on) {
+            const Place* const at = dev(std::vector<Place>{place_at(kPos + first)});
+            window_open(l, in.on_b + (size_t) first * kEmbd, at, n, on, rows, g_abort, nullptr);
+            const Act8 out = blank(n, heads * kHeadDim);
+            window_heads(w, heads, rows.q, in.from(first), at, n, on, out, told, g_abort, nullptr);
+            const Fetched got(out, n, heads * kHeadDim);
+            const std::vector<float> sum = host(out.sum, got.s.size());
+            for (size_t u = 0; u < sum.size(); ++u) {
+                int all = 0;
+                for (size_t i = u * kUnit; i < (u + 1) * kUnit; ++i) all += got.q[i];
+                sums = sums && sum[u] == got.s[u] * (float) all;
+            }
+            return got;
+        };
+        std::vector<Fetched> alone;
+        WindowTile* const step = dev(ring.tiles);
+        for (int t = 0; t < kRows; ++t) alone.push_back(run(t, 1, step));
+        for (int T = 2; T <= kRows; ++T) {
+            const Fetched got = run(0, T, dev(ring.tiles));
+            for (int t = 0; t < T; ++t) same = got.same_row(t, alone[(size_t) t], 0) && same;
+        }
+        const std::string name = "window of any length, gate " + std::to_string(gates[gate].on.type);
+        expect(same, name + ": a row has the same bits as alone");
+        expect(sums, name + ": the sums are those of the codes");
+        expect(all_zero(host(told, window_words(heads))) && all_zero(host(rows.arrived, 4)) && *g_abort == 0, name + ": the words are empty again");
+    }
+    const Rows in(8, kEmbd, rng);
+    w.gate = gates[0].on;
     WindowTile* on = alloc<WindowTile>(kRing / kTileRows);
     const Place* at = dev(std::vector<Place>{place_at(3000)});
     const Act8 out = blank(8, heads * kHeadDim);
     for (int n : {1, 8})
-        bench("window " + std::to_string(heads) + " heads T=" + std::to_string(n), (double) (qb.bytes.size() + kb.bytes.size() + vb.bytes.size()),
-              [&] { window_heads(l, w, heads, o, at, n, on, out, told, g_abort, nullptr); });
+        bench("window open T=" + std::to_string(n), (double) (qa.bytes.size() + kva.bytes.size()), [&] { window_open(l, in.on_b, at, n, on, rows, g_abort, nullptr); });
+    for (int n : {1, 8})
+        bench("window " + std::to_string(heads) + " heads T=" + std::to_string(n), (double) (qb.bytes.size() + kb.bytes.size() + vb.bytes.size() + gates[0].bytes.size()),
+              [&] { window_heads(w, heads, rows.q, in.on, at, n, on, out, told, g_abort, nullptr); });
     release();
 }
 
@@ -551,9 +615,16 @@ void sparse_section() {
     w.q_b = qb.on, w.k_b = kb.on, w.v_b = vb.on, w.sinks = dev(sinks);
     IndexWeights x;
     x.query = index_query.on, x.value = pool_value.on, x.gate = pool_gate.on, x.key_norm = dev(key_norm), x.norm = dev(pool_norm), x.weight = dev(proj), x.place = dev(place);
+    const Matrix gates[2] = {{iqt::Q4_K, kHeads * kHeadDim, kEmbd, rng}, {iqt::IQ4_XS, kHeads * kHeadDim, kEmbd, rng}};
     std::vector<std::vector<Values>> q_rows((size_t) kHeads);
+    std::vector<Values> gate_rows[2];
+    for (auto& of : gate_rows) of.resize((size_t) kHeads * kHeadDim);
     for (int h = 0; h < kHeads; h += 5)
-        for (int r = 0; r < kHeadDim; ++r) q_rows[h].push_back(qb.row(h * kHeadDim + r));
+        for (int r = h * kHeadDim; r < (h + 1) * kHeadDim; ++r) {
+            q_rows[h].push_back(qb.row(r));
+            for (int i = 0; i < 2; ++i) gate_rows[i][r] = gates[i].row(r);
+        }
+    int turn_of = 0;
     const int kPositions = g_small ? 4096 : 40960, kTiles = kPositions / (kPool * 16);
     const auto cache = [&] {
         SparseCache c;
@@ -587,9 +658,11 @@ void sparse_section() {
                                                            : std::vector<std::pair<int, int>>{{0, 3}, {13, 16}, {2045, 9}, {2100, 5}, {9001, 8}, {40000, 16}, {33333, 1}};
     for (const auto& [pos, T] : cases) {
         const std::string name = "sparse at " + std::to_string(pos) + ", T=" + std::to_string(T);
-        const std::vector<float> q = floats((size_t) T * kQueryRank, 0, 2, rng), kv = floats((size_t) T * kKeyRow, 0, 2, rng), gate = floats((size_t) T * kHeads * kHeadDim, 0, 1, rng),
+        const std::vector<float> q = floats((size_t) T * kQueryRank, 0, 2, rng), kv = floats((size_t) T * kKeyRow, 0, 2, rng),
                                  key = floats((size_t) T * kIndexDim, 0, 2, rng), tail = floats((size_t) kTail * 2 * kIndexDim, 0, 1, rng);
         const Rows rows(T, kEmbd, rng);
+        const int gate = turn_of++ % 2;
+        float* const gated = alloc<float>((size_t) T * kHeads * kHeadDim);
         const auto start = [&] {
             const SparseCache c = cache();
             must(cudaMemcpy(c.latent, latent.data(), latent.size(), cudaMemcpyHostToDevice)), must(cudaMemcpy(c.scale, scale.data(), scale.size() * 2, cudaMemcpyHostToDevice));
@@ -607,14 +680,15 @@ void sparse_section() {
             sparse_open(l, w, x, kHeads, o, rows.on_b + (size_t) first * kEmbd, at, n, c, k, nullptr);
             sparse_score(at, n, c, k, nullptr);
             sparse_pick(at, 0, n, k, nullptr);
-            sparse_heads(kHeads, at, n, c, k, nullptr);
-            sparse_values(w, kHeads, dev(std::vector<float>(gate.begin() + (size_t) first * kHeads * kHeadDim, gate.end())), n, k, out, nullptr);
+            sparse_heads(gates[gate].on, kHeads, rows.from(first), at, n, c, k, gated, nullptr);
+            sparse_values(w, kHeads, gated, n, k, out, nullptr);
             return out;
         };
         const size_t kept = g_memory.size();
         const SparseCache c = start(), one = start();
         const SparseWork k = work(T), k1 = work(1);
         const Fetched got(run(0, T, c, k), T, kHeads * kHeadDim);
+        const auto gate_words = host(gated, (size_t) T * kHeads * kHeadDim);   // before a row alone takes their place
         bool alone = true;
         for (int t = 0; t < T; ++t) alone = got.same_row(t, Fetched(run(t, 1, one, k1), 1, kHeads * kHeadDim), 0) && alone;
         expect(alone, name + ": the rows one by one have the same bits");
@@ -726,7 +800,7 @@ void sparse_section() {
         expect(picks, name + ": the best pools, ascending, and the row's own");
         // the values
         worst = 0;
-        double squares = 0, all_squares = 0;
+        double squares = 0, all_squares = 0, gate_error = 0;
         int ties = 0, compared = 0;
         const auto head_error = [&](int t, int h) {
             g_ties.start();
@@ -762,13 +836,27 @@ void sparse_section() {
             for (double& v : mean) v = bf16(v);
             double error = 0;
             squares = 0;
-            for (int r = 0; r < kHeadDim; ++r) {
-                double v = 0;
-                for (int j = 0; j < kLatent; ++j) v += vb(h * kHeadDim + r, j) * mean[j];
-                const size_t col = (size_t) h * kHeadDim + r;
-                v *= sigmoid(gate[(size_t) t * kHeads * kHeadDim + col]);
-                const double e = std::fabs(got(t, (int) col) - v) / std::max(got.s[((size_t) t * kHeads * kHeadDim + col) / kUnit], 1e-30f);
-                error = larger(error, e), squares += e * e;
+            for (int unit = 0; unit < kHeadDim / kUnit; ++unit) {
+                Values v(kUnit), part(kUnit);
+                double most = 0;                                // before the gate
+                for (int r = 0; r < kUnit; ++r) {
+                    const size_t col = (size_t) h * kHeadDim + kUnit * unit + r;
+                    for (int j = 0; j < kLatent; ++j) v[r] += vb((int) col, j) * mean[j];
+                    double open = 0, size = 0;
+                    for (int c = 0; c < kEmbd; ++c) {
+                        const double one = gate_rows[gate][col][c] * rows.code(t, c);
+                        open += one, size += std::fabs(one);
+                    }
+                    gate_error = larger(gate_error, std::fabs(gate_words[(size_t) t * kHeads * kHeadDim + col] - open) / size);
+                    most = std::max(most, std::fabs(v[r])), part[r] = sigmoid(open);
+                }
+                const double step = std::max(got.s[((size_t) t * kHeads * kHeadDim + h * kHeadDim) / kUnit + unit], 1e-30f);
+                for (int r = 0; r < kUnit; ++r) {
+                    // what is over half a step was there before the gate, whose own part of a row's largest values can leave far smaller steps
+                    double e = std::fabs(got(t, h * kHeadDim + kUnit * unit + r) - v[r] * part[r]) / step;
+                    if (e > 0.5) e = 0.5 + (e - 0.5) * step / std::max(step, part[r] * most / 127);
+                    error = larger(error, e), squares += e * e;
+                }
             }
             return error;
         };
@@ -790,6 +878,7 @@ void sparse_section() {
                 g_ties.other.clear();
                 worst = larger(worst, e), all_squares += squares, compared += kHeadDim;
             }
+        within(gate_error, 1e-6, name + ": the gate's sums");
         within(worst, kBound, name + ": values, in steps of their rounding, " + std::to_string(ties) + " ties taken the other way");
         within(std::sqrt(all_squares / compared), 0.31, name + ": their root mean square, 0.289 at the best");
         const auto [least, most] = std::minmax_element(got.q.begin(), got.q.end());
@@ -799,13 +888,12 @@ void sparse_section() {
                 const Opened o{dev(q), dev(kv), nullptr, dev(key)};
                 const Place* at = dev(std::vector<Place>{place_at(pos)});
                 const Act8 out = blank(n, kHeads * kHeadDim);
-                const float* g = dev(gate);
                 const std::string end = " at " + std::to_string(pos) + " T=" + std::to_string(n);
                 bench("sparse open" + end, (double) (qb.bytes.size() + kb.bytes.size() + index_query.bytes.size()), [&] { sparse_open(l, w, x, kHeads, o, rows.on_b, at, n, c, k, nullptr); });
                 bench("sparse score" + end, pos / kPool * 136.0, [&] { sparse_score(at, n, c, k, nullptr); });
                 bench("sparse pick" + end, 0, [&] { sparse_pick(at, 0, n, k, nullptr); });
-                bench("sparse heads" + end, (double) n * kPicked * (kLatent + 2 * kKeyGroups + 2 * kRope), [&] { sparse_heads(kHeads, at, n, c, k, nullptr); });
-                bench("sparse values" + end, (double) vb.bytes.size(), [&] { sparse_values(w, kHeads, g, n, k, out, nullptr); });
+                bench("sparse heads" + end, (double) n * kPicked * (kLatent + 2 * kKeyGroups + 2 * kRope), [&] { sparse_heads(gates[gate].on, kHeads, rows.on, at, n, c, k, gated, nullptr); });
+                bench("sparse values" + end, (double) vb.bytes.size(), [&] { sparse_values(w, kHeads, gated, n, k, out, nullptr); });
             }
         while (g_memory.size() > kept) must(cudaFree(g_memory.back())), g_memory.pop_back();
     }
@@ -827,6 +915,7 @@ struct Expert {   // work memory for T rows
         k.parts = alloc<float>((size_t) T * kUsed * kExpertWidth);
         k.made = alloc<uint32_t>(kOutParts);
         k.sum = alloc<float>((size_t) T * kExpertWidth / 2);
+        k.shared_sum = alloc<float>((size_t) T * kEmbd);
         k.sum_link = {alloc<uint32_t>((size_t) T * kExpertWidth / 4), alloc<uint32_t>((size_t) T * kExpertWidth / 4)};
     }
 };
@@ -847,8 +936,10 @@ void experts_section() {
     ExpertWeights w;
     w.router = router.on, w.bias = dev(bias), w.down = down.on, w.up = up.on, w.shared_in = shared_in.on, w.shared_out = shared_out.on;
     const Expert all(T), one(1);
-    experts_open(w, card, x.on_b, x.on, T, all.k, nullptr);
-    experts_open(w, card, x.on_b + (size_t) picked * kEmbd, x.from(picked), 1, one.k, nullptr);
+    experts_open(w, card, x.on_b, T, all.k, nullptr);
+    experts_open(w, card, x.on_b + (size_t) picked * kEmbd, 1, one.k, nullptr);
+    experts_choose(w, x.on, T, all.k, nullptr);
+    experts_choose(w, x.from(picked), 1, one.k, nullptr);
     const size_t row_words = kCards * kLatentWords;
     auto input = host(all.k.input, T * row_words);
     {
@@ -876,7 +967,7 @@ void experts_section() {
                 eh = larger(eh, std::fabs(shared(t, r) - silu(a) * b) / std::max(shared.s[((size_t) t * kFfShare + r) / 32], 1e-30f));
             }
         }
-        within(es, 1e-6, "experts open: scores"), within(ei, 0.501, "experts open: input, in steps"), within(eh, 0.501, "experts open: shared expert, in steps");
+        within(es, 1e-6, "experts open: scores"), within(ei, 0.501, "experts open: input, in steps"), within(eh, 0.501, "experts choose: shared expert, in steps");
         bool words = true;
         for (int t = 0; t < T; ++t)
             for (int i = 0; i < kLatentWords; ++i) {
@@ -892,7 +983,9 @@ void experts_section() {
     for (int e = 0; e < kExperts; ++e) scores[(size_t) 2 * kExperts + e] = -1.0f - (float) (e % 40 != 7);   // only 13 lead, the others tie
     const auto choose = [&](const std::vector<float>& s, const std::vector<float>& b, int rows, const Expert& on) {
         must(cudaMemcpy(on.k.scores, s.data(), (size_t) rows * kExperts * 4, cudaMemcpyHostToDevice));
-        experts_choose(dev(b), rows, on.k, nullptr);
+        ExpertWeights by = w;
+        by.bias = dev(b);
+        experts_choose(by, rows == 1 ? x.from(picked) : x.on, rows, on.k, nullptr);
         return host(on.k.plan, 1)[0];
     };
     const auto check_plan = [&](const std::string& name, const Plan& plan, const std::vector<float>& s, const std::vector<float>& b, int rows) {
@@ -974,8 +1067,10 @@ void experts_section() {
         }
         within(worst, 0.501, name + " in, in steps");
         expect(alone, name + " in: a row alone has the same bits");
-        experts_out(out.on, card, T, all.k, nullptr);
-        experts_out(out.on, card, 1, one.k, nullptr);
+        ExpertWeights typed = w;
+        typed.out = out.on;
+        experts_out(typed, card, T, all.k, nullptr);
+        experts_out(typed, card, 1, one.k, nullptr);
         const auto sum = host(all.k.sum, (size_t) T * kHalf), sum1 = host(one.k.sum, kHalf);
         const auto sent = host(all.k.sum_link.to, (size_t) T * kHalf / 2), sent1 = host(one.k.sum_link.to, kHalf / 2);
         worst = 0;
@@ -1003,13 +1098,13 @@ void experts_section() {
         free.input_link = free.sum_link = {};
         must(cudaMemcpy(one.k.input, input.data() + picked * row_words, row_words * 4, cudaMemcpyHostToDevice));
         bench(name + " in T=1", (double) in.one * kUsed, [&] { experts_in(in.on, 1, free, g_abort, nullptr); });
-        bench(name + " out T=1", (double) out.one * kUsed, [&] { experts_out(out.on, card, 1, free, nullptr); });
+        bench(name + " out T=1", (double) out.one * kUsed, [&] { experts_out(typed, card, 1, free, nullptr); });
         ExpertWork many = all.k;
         many.input_link = many.sum_link = {};
         must(cudaMemcpy(all.k.input, input.data(), input.size() * 4, cudaMemcpyHostToDevice));
         const std::string rows = " T=" + std::to_string(T);
         bench(name + " in" + rows, 0, [&] { experts_in(in.on, T, many, g_abort, nullptr); });
-        bench(name + " out" + rows, 0, [&] { experts_out(out.on, card, T, many, nullptr); });
+        bench(name + " out" + rows, 0, [&] { experts_out(typed, card, T, many, nullptr); });
         for (void* p : {(void*) in.on.w, (void*) out.on.w}) must(cudaFree(p)), g_memory.erase(std::find(g_memory.begin(), g_memory.end(), p));
     }
     // the way back, with the other card's part of the half
@@ -1041,9 +1136,9 @@ void experts_section() {
     ExpertWork free = all.k;
     free.input_link = {nullptr, all.k.input}, free.sum_link = {};
     for (int n : {1, 8}) {
-        bench("experts open T=" + std::to_string(n), (double) (router.bytes.size() + down.bytes.size() + shared_in.bytes.size()), [&] { experts_open(w, card, x.on_b, x.on, n, free, nullptr); });
-        bench("experts choose T=" + std::to_string(n), 0, [&] { experts_choose(w.bias, n, free, nullptr); });
-        bench("experts close T=" + std::to_string(n), (double) (up.bytes.size() + shared_out.bytes.size()), [&] { experts_close(w, n, free, own, {}, g_abort, nullptr); });
+        bench("experts open T=" + std::to_string(n), (double) (router.bytes.size() + down.bytes.size()), [&] { experts_open(w, card, x.on_b, n, free, nullptr); });
+        bench("experts choose T=" + std::to_string(n), (double) shared_in.bytes.size(), [&] { experts_choose(w, x.on, n, free, nullptr); });
+        bench("experts close T=" + std::to_string(n), (double) up.bytes.size(), [&] { experts_close(w, n, free, own, {}, g_abort, nullptr); });
     }
     release();
 }

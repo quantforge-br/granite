@@ -24,8 +24,9 @@ struct Query {
 };
 
 /// run_tiles' entries in shared memory.
-struct QueryEntries {
-    const QueryRows& in;
+template <class R>
+struct SharedEntries {
+    const R& in;
     int n, lane;
     __device__ __forceinline__ uint2 codes(int column) const {
         const int e = lane >> 2;
@@ -38,7 +39,15 @@ struct QueryEntries {
             s[i] = e < n ? in.s[e][unit] : 0.0f;
         }
     }
+    __device__ __forceinline__ void sums(int unit, float (&s)[2]) const {
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int e = 2 * (lane & 3) + i;
+            s[i] = e < n ? in.sum[e][unit] : 0.0f;
+        }
+    }
 };
+using QueryEntries = SharedEntries<QueryRows>;
 
 /// `in` from rows q [n][kQueryRank] and their inverse root mean squares.
 __device__ __forceinline__ void round_queries(QueryRows& in, const float* q, const float* inv, const float* norm, int n) {

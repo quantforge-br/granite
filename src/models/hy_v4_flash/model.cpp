@@ -2,6 +2,7 @@
 #include "models/hy_v4_flash/model.hpp"
 
 #include "granite/core/card_pair.hpp"
+#include "granite/core/on_device.hpp"
 #include "granite/log.hpp"
 
 #include <algorithm>
@@ -63,36 +64,44 @@ struct HyModel::Reader {
         if (!t) throw std::runtime_error(name + " is missing");
         return *t;
     }
-    // Part `part` of `parts` equal ones of a tensor of `bytes` bytes.
-    const void* take(const std::string& name, int type, uint64_t bytes, int part = 0, int parts = 1) const {
+    // Part `part` of `parts` equal ones of a tensor of `bytes` bytes. In `rows` rows, if they are to be `apart` bytes apart and not next to
+    // each other.
+    const void* take(const std::string& name, int type, uint64_t bytes, int part = 0, int parts = 1, int rows = 1, size_t apart = 0) const {
         const TensorRef& t = find(name);
         if (t.type != type || t.bytes != bytes || bytes % parts)
             throw std::runtime_error(name + " has type " + std::to_string(t.type) + " and " + std::to_string(t.bytes) + " bytes, not " +
                                      std::to_string(type) + " and " + std::to_string(bytes));
+        const uint64_t mine = bytes / parts;
+        if (apart * rows <= mine) rows = 1;
         const size_t at = c.weights;
-        c.weights = at + aligned(bytes / parts);
+        c.weights = at + aligned(rows > 1 ? apart * rows : mine);
         if (!room) return nullptr;
-        core::LoadItem it;
-        it.file = file;
-        it.off = t.offset + bytes / parts * part;
-        it.bytes = bytes / parts;
-        it.dev = room + at;
-        it.device = c.id;
-        reads.add(it);
-        return it.dev;
+        for (int r = 0; r < rows; ++r) {
+            core::LoadItem it;
+            it.file = file;
+            it.bytes = mine / rows;
+            it.off = t.offset + mine * part + it.bytes * r;
+            it.dev = room + at + apart * r;
+            it.device = c.id;
+            reads.add(it);
+        }
+        return room + at;
     }
     const float* floats(const std::string& name, uint64_t n) const { return static_cast<const float*>(take(name, kTypeF32, n * 4)); }
     /// BF16 units of `rows` by `cols`: whole, or the card's half of the rows.
-    const uint8_t* units(const std::string& name, int64_t rows, int64_t cols, bool half = false) const {
-        return static_cast<const uint8_t*>(take(name, kTypeUnits + kTypeBf16, (uint64_t) (rows * cols * 2), half ? c.index : 0, half ? kCards : 1));
+    const uint8_t* units(const std::string& name, int rows, int cols, bool half = false) const {
+        const int parts = half ? kCards : 1;
+        return static_cast<const uint8_t*>(take(name, kTypeUnits + kTypeBf16, (uint64_t) rows * cols * 2, half ? c.index : 0, parts, rows / parts / 32, unit_row(cols)));
     }
-    /// Tiles of `rows` by `cols` in whichever of the types a kernel takes: whole, or the card's half of the rows.
+    /// Tiles of `rows` by `cols` in whichever of the types a kernel takes: whole, or the card's half of the rows. Of the type that they will have.
     Tiles tiles(const std::string& name, int64_t rows, int64_t cols, bool half = false) const {
         Tiles t;
         t.type = find(name).type - kTypeTiles;
         if (tile_bytes(t.type) == 0) throw std::runtime_error(name + ": a type this engine has no kernel for");
         t.w = static_cast<const uint8_t*>(take(name, kTypeTiles + t.type, (uint64_t) (rows / kTileRows * (cols / kTileCols)) * tile_bytes(t.type),
                                                half ? c.index : 0, half ? kCards : 1));
+        if (room) c.tiles.push_back({t, half ? rows / kCards : rows, cols});
+        t.type = nibble_type(t.type);
         return t;
     }
     /// Of the attention at `b` with `all` heads, the latents' weights and the card's half of the heads.
@@ -207,6 +216,19 @@ void HyModel::load_drafter(const Reader& r) {
     }
 }
 
+bool HyModel::turn_tiles(std::string& err) try {
+    for (Card& c : cards) {
+        const core::OnDevice on(c.id);
+        for (Card::Matrix& m : c.tiles) nibble_order(m.w, m.rows, m.cols, c.stream);
+        c.tiles.clear();
+        check(cudaStreamSynchronize(c.stream));
+    }
+    return true;
+} catch (const std::exception& e) {
+    err = e.what();
+    return false;
+}
+
 model::Result HyModel::plan(const model::LoadRequest& req, core::LoadPlan& reads, std::vector<std::unique_ptr<model::ModelSession>>& sessions) try {
     const auto fail = [](const std::string& why) { return model::Result{model::Status::Error, "hy_v4_flash: " + why}; };
     if (req.paths.empty()) return fail("no model path");
@@ -259,6 +281,7 @@ model::Result HyModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
             room = static_cast<uint8_t*>(c.whole(c.weights));
         }
     }
+    reads.after_reads([this](std::string& err) { return turn_tiles(err); });
     sessions.push_back(make_session(*this));
     size_t free = 0, total = 0;
     for (int i : {1, 0}) {

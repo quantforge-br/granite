@@ -32,11 +32,8 @@ __global__ void __launch_bounds__(kPromptThreads) open_kernel(const LatentWeight
         const int tile = (block * kPromptWarps + warp) * kTwo;
         float f[kTwo][kEights][4];
         tile_product<TY>(f, room, gate + (size_t) tile * (kEmbd / kTileCols) * kTileBytes<TY>, kEmbd / kTileCols, Whole{x, kEmbd}, rows.n, rows);
-#pragma unroll
-        for (int m = 0; m < kTwo; ++m)
-            each_value<2>(f[m], rows.n, [&](int e, int r, float v) {
-                sigmoids[(size_t) rows(e) * heads * kHeadDim + (tile + m) * kTileRows + r] = half_of(sigmoid(v));
-            });
+        each_value<2>(f, rows.n, Apart<uint16_t>{sigmoids + (size_t) rows.first * heads * kHeadDim + tile * kTileRows, (size_t) heads * kHeadDim},
+                      [](int, int, float v) { return half_of(sigmoid(v)); });
         return;
     }
     constexpr int kQ = kQueryRank / 32, kKv = kKeyRow / 32;
@@ -46,8 +43,8 @@ __global__ void __launch_bounds__(kPromptThreads) open_kernel(const LatentWeight
     float* const y = which == 0 ? out.q : which == 1 ? out.kv : out.key;
     const int ld = which == 0 ? kQueryRank : which == 1 ? kKeyRow : kIndexDim;
     float f[kEights][8];
-    unit_product(f, *reinterpret_cast<UnitRoom<kStageUnits>*>(shared), w + (unit < all ? (size_t) at * (kEmbd / 16) * kUnitBytes : 0), kEmbd / 16, b, rows.n, rows);
-    if (unit < all) each_value<4>(f, rows.n, [&](int e, int r, float v) { y[(size_t) rows(e) * ld + 32 * at + r] = v; });
+    unit_product(f, *reinterpret_cast<UnitRoom<kStageUnits>*>(shared), w + (unit < all ? at * kUnitRow<kEmbd> : 0), kEmbd / 16, b, rows.n, rows);
+    if (unit < all) each_value<4>(f, rows.n, Apart<float>{y + (size_t) rows.first * ld + 32 * at, (size_t) ld}, [](int, int, float v) { return v; });
 }
 
 // The inner queries, normed: int8 for the heads, BF16 for the indexer. A warp a row.
@@ -110,7 +107,6 @@ __global__ void __launch_bounds__(kPromptThreads) queries_kernel(const HeadWeigh
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3, n = share.n;
     if (n == 0) return;
     if (threadIdx.x == 0) S.head = share.part, S.first = share.first;
-    const auto rows = [&](int e) { return S.first + e; };
     {
         constexpr int kTiles = kQueryRank / kTileCols;
         float f[kTwo][kEights][4];
@@ -120,7 +116,7 @@ __global__ void __launch_bounds__(kPromptThreads) queries_kernel(const HeadWeigh
         for (int m = 0; m < kTwo; ++m) {
             const int col = (tile + m) * kTileRows;
             if (col < kPlain) {
-                each_value<2>(f[m], n, [&](int e, int r, float v) { S.plain[e][col + r] = (uint16_t) bf_bits(v); });
+                each_value<2>(f[m], n, Apart<uint16_t>{S.plain[0] + col, sizeof(S.plain[0]) / 2}, [](int, int, float v) { return (uint16_t) bf_bits(v); });
                 continue;
             }
             // lanes 4 g + t of an even and the next odd g have the halves of two pairs, 8 columns apart: the even one turns the first, the other the second
@@ -129,14 +125,16 @@ __global__ void __launch_bounds__(kPromptThreads) queries_kernel(const HeadWeigh
             for (int k = 0; k < kEights; ++k)
 #pragma unroll
                 for (int i = 0; i < 2; ++i) {
-                    const int e = 8 * k + 2 * t + i;
-                    if (8 * k >= n) break;
-                    const float low = f[m][k][i], high = f[m][k][2 + i], mine = odd ? high : low, other = __shfl_xor_sync(0xffffffffu, odd ? low : high, 4);
-                    if (e >= n) continue;
-                    const Angle turn(__ldg(angles + (size_t) rows(e) * (kRope / 2) + c / 2));
-                    const float a = odd ? other : mine, b = odd ? mine : other;
-                    *reinterpret_cast<uint32_t*>(turned + ((size_t) rows(e) * heads + S.head) * kRope + c) = bf_bits(turn.first(a, b)) | bf_bits(turn.second(a, b)) << 16;
+                    const float low = f[m][k][i], high = f[m][k][2 + i], other = __shfl_xor_sync(0xffffffffu, odd ? low : high, 4);
+                    f[m][k][i] = odd ? other : low, f[m][k][2 + i] = odd ? high : other;
                 }
+            const int first = S.first;
+            const float2* const angle = angles + (size_t) (first + 2 * t) * (kRope / 2) + c / 2;
+            each_entry<kEights>(n, Apart<uint16_t>{turned + ((size_t) first * heads + S.head) * kRope + c, (size_t) heads * kRope}, [&](int k, int i, uint16_t* to) {
+                const Angle turn(__ldg(angle + (8 * k + i) * (kRope / 2)));
+                const float a = f[m][k][i], b = f[m][k][2 + i];
+                *reinterpret_cast<uint32_t*>(to) = bf_bits(turn.first(a, b)) | bf_bits(turn.second(a, b)) << 16;
+            });
         }
     }
     __syncthreads();
@@ -148,33 +146,26 @@ __global__ void __launch_bounds__(kPromptThreads) queries_kernel(const HeadWeigh
         block_units(f, w.k_b + ((size_t) S.head * (kLatent / 32) + unit) * kUnits * kUnitBytes, kUnits, n,
                     [&](int k, int u) { return *reinterpret_cast<const uint2*>(S.plain[8 * k + g] + 16 * u + 4 * t); });
         // a scale for 64 of them: two warps'
-#pragma unroll
-        for (int k = 0; k < kEights; ++k)
-#pragma unroll
-            for (int i = 0; i < 2; ++i) {
-                if (8 * k >= n) break;
-                float top = fmaxf(fmaxf(fabsf(f[k][i]), fabsf(f[k][2 + i])), fmaxf(fabsf(f[k][4 + i]), fabsf(f[k][6 + i])));
-#pragma unroll
-                for (int o = 4; o < 32; o <<= 1) top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, o));
-                if (g == 0) S.top[warp][8 * k + 2 * t + i] = top;
-            }
+        warp_tops<4>(f, S.top[warp]);
         __syncthreads();
+        uint32_t four[kEights][2];
+        float size[kEights][2];
 #pragma unroll
         for (int k = 0; k < kEights; ++k)
 #pragma unroll
             for (int i = 0; i < 2; ++i) {
                 const int e = 8 * k + 2 * t + i;
-                if (8 * k >= n) break;
-                const Scale s(fmaxf(S.top[warp][min(e, n - 1)], S.top[warp ^ 1][min(e, n - 1)]));
-                uint32_t four = 0;
+                const Scale s(fmaxf(S.top[warp][e], S.top[warp ^ 1][e]));
+                uint32_t own = 0;
 #pragma unroll
-                for (int r = 0; r < 4; ++r) four |= (uint32_t) (uint8_t) s.code(f[k][2 * r + i]) << (8 * r);
-                four = across(four, g & 3);
-                if (e >= n) continue;
-                const size_t to = (size_t) rows(e) * heads + S.head;
-                *reinterpret_cast<uint32_t*>(codes + to * kLatent + 32 * unit + 8 * (g & 3) + (g & 4)) = four;
-                if (g == 0 && (warp & 1) == 0) scale[to * kKeyGroups + group] = __fmul_rn(s.s, 1.0f / 16);
+                for (int r = 0; r < 4; ++r) own |= (uint32_t) (uint8_t) s.code(f[k][2 * r + i]) << (8 * r);
+                four[k][i] = across(own, g & 3), size[k][i] = __fmul_rn(s.s, 1.0f / 16);
             }
+        const size_t to = (size_t) S.first * heads + S.head;
+        each_entry<kEights>(n, Apart<int8_t>{codes + to * kLatent + 32 * unit + 8 * (g & 3) + (g & 4), (size_t) heads * kLatent},
+                            [&](int k, int i, int8_t* at) { *reinterpret_cast<uint32_t*>(at) = four[k][i]; });
+        if (g == 0 && (warp & 1) == 0)
+            each_entry<kEights>(n, Apart<float>{scale + to * kKeyGroups + group, (size_t) heads * kKeyGroups}, [&](int k, int i, float* at) { *at = size[k][i]; });
         __syncthreads();
     }
 }
@@ -190,9 +181,7 @@ __global__ void __launch_bounds__(kPromptThreads) out_kernel(const uint8_t* __re
     const int tile = (rows.part * kPromptWarps + (threadIdx.x >> 5)) * kTwo;
     float f[kTwo][kEights][4];
     tile_product<TY>(f, room, w + (size_t) tile * (cols / kTileCols) * kTileBytes<TY>, cols / kTileCols, Whole{x, cols}, rows.n, rows);
-#pragma unroll
-    for (int m = 0; m < kTwo; ++m)
-        each_value<2>(f[m], rows.n, [&](int e, int r, float v) { own[(size_t) rows(e) * kEmbd + (tile + m) * kTileRows + r] = half_of(v); });
+    each_value<2>(f, rows.n, Apart<uint16_t>{own + (size_t) rows.first * kEmbd + tile * kTileRows, kEmbd}, [](int, int, float v) { return half_of(v); });
 }
 
 // ---- the first layer's dense block ----
@@ -206,8 +195,7 @@ __global__ void __launch_bounds__(kPromptThreads) dense_in_kernel(const DenseWei
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, unit = blockIdx.y * kHalfWarps + warp % kHalfWarps;
     const Pass rows(blockIdx.x, T);
     float f[kEights][8];
-    unit_product(f, *reinterpret_cast<UnitRoom<kStageUnits>*>(shared), (warp < kHalfWarps ? w.gate : w.up) + (size_t) unit * (kEmbd / 16) * kUnitBytes, kEmbd / 16, x,
-                 rows.n, rows);
+    unit_product(f, *reinterpret_cast<UnitRoom<kStageUnits>*>(shared), (warp < kHalfWarps ? w.gate : w.up) + unit * kUnitRow<kEmbd>, kEmbd / 16, x, rows.n, rows);
     if (warp >= kHalfWarps)
 #pragma unroll
         for (int n = 0; n < kEights; ++n)
@@ -219,21 +207,19 @@ __global__ void __launch_bounds__(kPromptThreads) dense_in_kernel(const DenseWei
     for (int n = 0; n < kEights; ++n)
 #pragma unroll
         for (int i = 0; i < 8; ++i) f[n][i] = __fmul_rn(silu(f[n][i]), up[warp][n][i][lane]);
-    each_value<4>(f, rows.n, [&](int e, int r, float v) { hidden[(size_t) rows(e) * (kDenseFf / 2) + 32 * unit + r] = (uint16_t) bf_bits(v); });
+    each_value<4>(f, rows.n, Apart<uint16_t>{hidden + (size_t) rows.first * (kDenseFf / 2) + 32 * unit, kDenseFf / 2}, [](int, int, float v) { return (uint16_t) bf_bits(v); });
 }
 
-/// 32 rows a warp of a BF16 matrix that leads to the residual, `cols` columns: with `more` [T][kEmbd] added, FP16.
-__global__ void __launch_bounds__(kPromptThreads) back_kernel(const uint8_t* __restrict__ w, int cols, const uint16_t* __restrict__ x, int T, const float* __restrict__ more,
+/// 32 rows a warp of a BF16 matrix that leads to the residual, `cols` columns and `row` bytes from one warp's to the next: with `more` [T][kEmbd] added, FP16.
+__global__ void __launch_bounds__(kPromptThreads) back_kernel(const uint8_t* __restrict__ w, size_t row, int cols, const uint16_t* __restrict__ x, int T, const float* __restrict__ more,
                                                               uint16_t* __restrict__ own) {
     extern __shared__ __align__(16) char shared[];
     const int unit = blockIdx.y * kPromptWarps + (threadIdx.x >> 5);
     const Pass rows(blockIdx.x, T);
     float f[kEights][8];
-    unit_product(f, *reinterpret_cast<UnitRoom<kStageUnits>*>(shared), w + (size_t) unit * (cols / 16) * kUnitBytes, cols / 16, x, rows.n, rows);
-    each_value<4>(f, rows.n, [&](int e, int r, float v) {
-        const size_t at = (size_t) rows(e) * kEmbd + 32 * unit + r;
-        own[at] = half_of(more != nullptr ? __fadd_rn(v, more[at]) : v);
-    });
+    unit_product(f, *reinterpret_cast<UnitRoom<kStageUnits>*>(shared), w + unit * row, cols / 16, x, rows.n, rows);
+    each_value<4>(f, rows.n, Apart<uint16_t>{own + (size_t) rows.first * kEmbd + 32 * unit, kEmbd},
+                  [&](int e, int r, float v) { return half_of(more != nullptr ? __fadd_rn(v, more[(size_t) rows(e) * kEmbd + 32 * unit + r]) : v); });
 }
 
 // ---- the n-gram table ----
@@ -264,10 +250,9 @@ __global__ void __launch_bounds__(kPromptThreads) keys_kernel(const EngramWeight
     const int unit = blockIdx.y * kPromptWarps + (threadIdx.x >> 5), vector = unit / (kHalf / 32), col = unit % (kHalf / 32) * 32;
     const Pass rows(blockIdx.x, T);
     float f[kEights][8];
-    unit_product(f, *reinterpret_cast<UnitRoom<kStageUnits>*>(shared), w.kv + (size_t) unit * (kEngramIn / 16) * kUnitBytes, kEngramIn / 16, x, rows.n, rows);
-    each_value<4>(f, rows.n, [&](int e, int r, float v) {
-        own[((size_t) rows(e) * kVectors + vector) * kHalf + col + r] = half_of(__fadd_rn(v, __ldg(w.kv_bias + vector * kEmbd + card * kHalf + col + r)));
-    });
+    unit_product(f, *reinterpret_cast<UnitRoom<kStageUnits>*>(shared), w.kv + unit * kUnitRow<kEngramIn>, kEngramIn / 16, x, rows.n, rows);
+    each_value<4>(f, rows.n, Apart<uint16_t>{own + ((size_t) rows.first * kVectors + vector) * kHalf + col, kVectors * kHalf},
+                  [&](int, int r, float v) { return half_of(__fadd_rn(v, __ldg(w.kv_bias + vector * kEmbd + card * kHalf + col + r))); });
 }
 
 bool prompt_rows(int T) { return T >= 1 && T <= kChunk; }
@@ -335,7 +320,7 @@ void prompt_dense(const DenseWeights& w, const uint16_t* x, int T, uint16_t* hid
     constexpr size_t kBytes = sizeof(UnitRoom<kStageUnits>);
     allow_shared(dense_in_kernel, kBytes, "prompt_dense"), allow_shared(back_kernel, kBytes, "prompt_dense");
     dense_in_kernel<<<dim3(passes(T), kDenseFf / 2 / (kPartUnits / 2)), kPromptThreads, kBytes, (cudaStream_t) stream>>>(w, x, T, hidden);
-    back_kernel<<<dim3(passes(T), kEmbd / kPartUnits), kPromptThreads, kBytes, (cudaStream_t) stream>>>(w.down, kDenseFf / 2, hidden, T, nullptr, own);
+    back_kernel<<<dim3(passes(T), kEmbd / kPartUnits), kPromptThreads, kBytes, (cudaStream_t) stream>>>(w.down, unit_row(kDenseFf / 2), kDenseFf / 2, hidden, T, nullptr, own);
     check_launch("prompt_dense");
 }
 void prompt_engram(const EngramWeights& w, int card, const uint16_t* rows, const int32_t* valid, int T, uint16_t* x, uint16_t* own, void* stream) {
@@ -349,7 +334,7 @@ void prompt_engram(const EngramWeights& w, int card, const uint16_t* rows, const
 void prompt_back(const uint8_t* w, int cols, const uint16_t* x, int T, const float* more, uint16_t* own, void* stream) {
     require(prompt_rows(T) && cols / 16 % kStageUnits == 0, "prompt_back: rows");
     allow_shared(back_kernel, sizeof(UnitRoom<kStageUnits>), "prompt_back");
-    back_kernel<<<dim3(passes(T), kEmbd / kPartUnits), kPromptThreads, sizeof(UnitRoom<kStageUnits>), (cudaStream_t) stream>>>(w, cols, x, T, more, own);
+    back_kernel<<<dim3(passes(T), kEmbd / kPartUnits), kPromptThreads, sizeof(UnitRoom<kStageUnits>), (cudaStream_t) stream>>>(w, unit_row(cols), cols, x, T, more, own);
     check_launch("prompt_back");
 }
 

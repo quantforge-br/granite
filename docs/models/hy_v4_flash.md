@@ -27,6 +27,9 @@ python3 tools/model_file.py verify model.granite
 | Drafter | BF16 where it makes the latent rows and the correction's way down, the rest Q8_0 as llama.cpp rounds it |
 
 Blocks change place and nothing else: tiles of 16 rows by 256 columns, a part a card where the cards share a matrix by columns.
+Once a card has read its tiles it reorders the code words of Q1_0, IQ2_XXS, IQ2_XS, IQ2_S and IQ4_XS inside each of them, so that a
+kernel unpacks two steps of columns at a time, and leaves a gap after BF16 rows that would all start on the same memory channels. The
+file stays as it is.
 The router is FP32 in the GGUF and every value of it is a BF16 one; a value that is not stops the conversion. `--sums` names a list by
 `sha256sum`: a source file that does not match its line stops it too. Without `--drafter` the pack is the same without a drafter.
 
@@ -58,7 +61,8 @@ The path takes exactly two alike cards with peer access and one session. There i
 latents and BF16 turned keys, on both cards; the sliding layers keep the same in a ring.
 
 A window's kernels replay from captured graphs, one a card for each shape of window: a shape's first window runs from the
-stream, its second is captured.
+stream, its second is captured. Processors that a launch leaves free take other work of the layer: the attention's output gate runs
+beside the heads, the shared expert's first products beside the choice of the routed ones.
 
 ## Two cards
 
@@ -116,12 +120,12 @@ The most memory each card held during a request, and the least it had free:
 
 | `--max-context` | Drafter | Prompt (tokens) | Used on GPU 0, GPU 1 (MiB) | Free (MiB) |
 | ---: | --- | ---: | ---: | ---: |
-| 65,536 | yes | 64,000 | 23,367, 23,331 | 779, 815 |
-| 131,072 | yes | 124,945 | 23,909, 23,849 | 237, 297 |
-| 196,608 | `--spec 0` | 191,161 | 23,923, 23,887 | 223, 259 |
+| 65,536 | yes | 64,000 | 23,371, 23,335 | 775, 811 |
+| 131,072 | yes | 124,945 | 23,887, 23,851 | 259, 295 |
+| 196,608 | `--spec 0` | 191,161 | 23,927, 23,891 | 219, 255 |
 
-The caches are whole from the start: a longer prompt takes no more of them. The weights take 21,899 MiB a card with the drafter and
-21,416 without, a position 8.1 KiB a card, in the 12 sparse layers alone. Use 65,536 with the drafter: it leaves room for whatever else
+The caches are whole from the start: a longer prompt takes no more of them. The weights take 21,904 MiB a card with the drafter and
+21,421 without, a position 8.1 KiB a card, in the 12 sparse layers alone. Use 65,536 with the drafter: it leaves room for whatever else
 is on the cards. Do not use 131,072 with the drafter on a card that also draws the desktop: another program's window can take what is
 left. A longer context gains from `--spec 0`, which frees the drafter's memory. A start that does not fit says so. The kernels take at
 most 196,608 of context.
@@ -129,16 +133,21 @@ most 196,608 of context.
 The replies to the two longest prompts had both notes that stood a tenth and two thirds into the text. Pictures take 20 MiB a card
 more.
 
-`granite-bench` on two RTX 3090s at 270 W each, seed 7:
+`granite-bench` on two RTX 3090s at 270 W each, seed 7, built from `0fa7b599` (the commits that follow it on its branch change a test and
+this page: the engine they build is the same file, byte for byte):
 
-| | No drafter | Drafter |
-| --- | ---: | ---: |
-| 512-token prompt (tok/s) | 3,158 | 3,142 |
-| 2k prompt (tok/s) | 4,053 | 4,064 |
-| 16k prompt (tok/s) | 4,292 | 4,301 |
-| 64k prompt (tok/s) | 4,172 | 4,179 |
-| Decode: conversation, structured, prose (tok/s) | 116, 114, 115 | 193, 438, 152 |
-| Tokens a window: conversation, structured, prose | 1 | 2.40, 7.86, 1.77 |
+| With the drafter | |
+| --- | ---: |
+| 256-token prompt (tok/s) | 2,646 |
+| 512-token prompt (tok/s) | 3,455 |
+| 2k prompt (tok/s) | 4,384 |
+| 16k prompt (tok/s) | 4,551 |
+| 64k prompt (tok/s) | 4,444 |
+| Decode: conversation, structured, prose (tok/s) | 217, 491, 170 |
+| A window: conversation, structured, prose (ms) | 11.1, 16.0, 10.4 |
+| Tokens a window: conversation, structured, prose | 2.41, 7.86, 1.77 |
+
+Without it a token takes 7.64 ms, 131 tok/s.
 
 ## Limits
 

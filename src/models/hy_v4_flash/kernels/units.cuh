@@ -1,6 +1,6 @@
 // src/models/hy_v4_flash/kernels/units.cuh - what a warp's lanes read of a matrix and add of it. Device code only.
 //
-// Two forms. A tile: 16 rows by 256 columns of GGUF's blocks (granite/kernels/iq_tile.cuh), eight int8 steps `mma m16n8k32`; lane
+// Two forms. A tile: 16 rows by 256 columns of GGUF's blocks (granite/kernels/iq_tile.cuh, nibbles.cuh), eight int8 steps `mma m16n8k32`; lane
 // 4 g + t has rows g and g + 8. A unit: 32 rows by 16 columns of BF16 (tools/convert/units32.py), two steps `mma m16n8k16`;
 // lane 4 g + t has rows g, g + 8, g + 16, g + 24. The second operand has eight entries, a row of a window each: the lane holds
 // entry g's columns, and the sums it gets are those of entries 2 t and 2 t + 1.
@@ -11,7 +11,7 @@
 
 #include "granite/models/hy_v4_flash/kernels.hpp"
 
-#include "granite/kernels/iq_tile.cuh"
+#include "nibbles.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -19,26 +19,6 @@
 #include <stdexcept>
 #include <string>
 #include <type_traits>
-
-namespace granite::kernels::iq {
-
-constexpr int Q1_0 = 41;
-// One bit a value, set for +d: a byte a row and step, four words a lane, then the rows' two scales, of 128 columns each.
-template <> struct Iq<Q1_0> {
-    static constexpr int kHalves = 0, kFlush = 4; static constexpr bool kMins = false;
-    uint4 q; uint2 dw; float d[2];
-    __device__ __forceinline__ void load(const uint8_t* p, int lane) { q = ld4(p + lane * 16); dw = ld2(p + 512 + (lane >> 2) * 8); }
-    __device__ __forceinline__ void open(int) {}
-    __device__ __forceinline__ void open_part(int i) { d[0] = h2f((dw.x >> (16 * i)) & 0xffffu); d[1] = h2f((dw.y >> (16 * i)) & 0xffffu); }
-    __device__ __forceinline__ static uint32_t val(uint32_t bits) { return ~((((bits & 15u) * 0x204081u) & 0x01010101u) * 0xfeu); }
-    template <int S> __device__ __forceinline__ void step(const uint32_t*, uint32_t (&a)[4]) const {
-        const uint32_t w = (&q.x)[S >> 1] >> (16 * (S & 1));
-        a[0] = val(w); a[2] = val(w >> 4); a[1] = val(w >> 8); a[3] = val(w >> 12);
-    }
-    __device__ __forceinline__ int scale(int, int) const { return 1; }
-};
-
-}  // namespace granite::kernels::iq
 
 namespace granite::models::hy_v4_flash {
 namespace {
@@ -55,9 +35,10 @@ inline void require(bool ok, const char* what) {
 
 constexpr int kBiasBits = 0x4b400000;      // 1.5 2^23
 constexpr float kBias = 12582912.0f;
-constexpr int kUnitBytes = 1024;           // of BF16: rows 16 .. 31 in its second half
 template <int TY>
 constexpr size_t kTileBytes = tile_bytes(TY);
+template <int COLS>
+constexpr size_t kUnitRow = unit_row(COLS);   // of units, each with its rows 16 .. 31 in its second half
 
 __device__ __forceinline__ float bf(uint32_t bits) { return __uint_as_float(bits << 16); }
 /// The nearest BF16 value's bits, ties to even.
@@ -65,7 +46,15 @@ __device__ __forceinline__ uint32_t bf_bits(float x) {
     const uint32_t v = __float_as_uint(x);
     return (v + 0x7fffu + ((v >> 16) & 1u)) >> 16;
 }
-__device__ __forceinline__ float sigmoid(float x) { return __frcp_rn(1.0f + expf(-x)); }
+/// 1 / x, the nearest, of an x from 2^-126 to below 2^126: __frcp_rn without its question whether x is another, a branch that keeps what a
+/// lane does for one value apart from what it does for the next.
+__device__ __forceinline__ float inverse(float x) {
+    float r;
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
+    return __fmaf_rn(r, -__fmaf_rn(x, r, -1.0f), r);
+}
+/// Below -87 it is what it is there, 1.6e-38.
+__device__ __forceinline__ float sigmoid(float x) { return inverse(1.0f + expf(-fmaxf(x, -87.0f))); }
 __device__ __forceinline__ float silu(float x) { return __fmul_rn(x, sigmoid(x)); }
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
@@ -106,14 +95,12 @@ struct Scale {
     float s, inv;
     __device__ __forceinline__ explicit Scale(float amax) {
         s = __int_as_float(__float_as_int(__fmul_rn(amax, 1.0f / 127.0f)) + 3 & ~3);   // amax / 127, or a rounding over it
-        inv = amax < 1e-30f ? 0.0f : __frcp_rn(s);
+        inv = amax < 1e-30f ? 0.0f : inverse(s);
         if (amax < 1e-30f) s = 0.0f;
     }
-    __device__ __forceinline__ int code(float x) const {
-        int q;
-        asm("cvt.rni.sat.s8.f32 %0, %1;" : "=r"(q) : "f"(__fmul_rn(x, inv)));
-        return q;
-    }
+    /// The nearest, ties to even: the last bits of 1.5 2^23 + x / s, which is 127 in size at the most. An addition, not a conversion.
+    static __device__ __forceinline__ int code(float x, float inv) { return __float_as_int(__fadd_rn(__fmul_rn(x, inv), kBias)) - kBiasBits; }
+    __device__ __forceinline__ int code(float x) const { return code(x, inv); }
 };
 /// A warp's 32 values as int8 under one scale, a lane a value: group `at` of a rounded row.
 __device__ __forceinline__ void put_unit(float x, const Act8& out, size_t at) {
@@ -167,6 +154,16 @@ struct TileSums {
     }
 };
 
+// Copies into shared memory that a thread does not wait for before copies_wait().
+__device__ __forceinline__ void copy16(void* shared, const void* global) {
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"((uint32_t) __cvta_generic_to_shared(shared)), "l"(global) : "memory");
+}
+__device__ __forceinline__ void copy4(void* shared, const void* global) {
+    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" :: "r"((uint32_t) __cvta_generic_to_shared(shared)), "l"(global) : "memory");
+}
+__device__ __forceinline__ void copies_commit() { asm volatile("cp.async.commit_group;" ::: "memory"); }
+__device__ __forceinline__ void copies_wait() { asm volatile("cp.async.wait_group 0;" ::: "memory"); }
+
 /// Where a warp finds the rounded rows of its eight entries: entry e is row `row[e]` of `x`, below 0: none.
 template <class Row>
 struct Entries {
@@ -191,11 +188,11 @@ template <class Row>
 __device__ __forceinline__ Entries<Row> entries(const Act8& x, int cols, int lane, const Row& row) { return {x, cols, lane, row}; }
 
 /// Adds the products of tiles first .. first + n - 1 of a row of tiles at `w` with the entries.
-template <int TY, class E>
+/// kAhead: a lane has the next tile on its way while it is at one; of Q8_0 that is 40 more words.
+template <int TY, bool kAhead = TY != iq::Q8_0, class E>
 __device__ __forceinline__ void run_tiles(TileSums& f, const uint8_t* w, const uint32_t* grid, const E& x, int first, int n) {
     using W = iq::Iq<TY>;
     constexpr size_t kBytes = kTileBytes<TY>;
-    constexpr bool kAhead = TY != iq::Q8_0;   // its tile is 40 words a lane
     const int lane = threadIdx.x & 31;
     W b, next;
     w += first * kBytes;
@@ -377,8 +374,8 @@ __device__ __forceinline__ int before(int v, int (&warps)[WARPS], int& all) {
 }
 
 /// switch over a tensor's type: CASE(TY) for each of a set.
-#define GRANITE_HY_GATE_TYPES(X) X(IQ4_XS) X(Q4_K)
-#define GRANITE_HY_EXPERT_TYPES(X) X(Q1_0) X(IQ2_XXS) X(IQ2_XS) X(IQ2_S) X(IQ3_XXS)
+#define GRANITE_HY_GATE_TYPES(X) X(IQ4_XS_N) X(Q4_K)
+#define GRANITE_HY_EXPERT_TYPES(X) X(Q1_0_N) X(IQ2_XXS_N) X(IQ2_XS_N) X(IQ2_S_N) X(IQ3_XXS)
 
 }  // namespace
 }  // namespace granite::models::hy_v4_flash
