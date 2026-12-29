@@ -210,6 +210,9 @@ def make_handler(target: Service | Router):
                 raise BadBody(400, "the request body ended early")
             return data
 
+        def _json_body(self) -> bool:
+            return self.headers.get("Content-Type", "").lower().startswith("application/json")
+
         def _foreign_page(self) -> bool:
             """Without an API key, refuse a /v1 POST from another site's page: its Origin must be allowed (no Origin
             is fine) and, with one, the body must be JSON."""
@@ -224,7 +227,7 @@ def make_handler(target: Service | Router):
                                  f"web pages of {origin} may not use this server without an API key; start the server with --api-key KEY, "
                                  f"or add the page's host with --allowed-host (or its origin with --cors-origin)"}})
                 return True
-            if not self.headers.get("Content-Type", "").startswith("application/json"):
+            if not self._json_body():
                 self._json(415, {"error": {"message": "send application/json"}})
                 return True
             return False
@@ -668,7 +671,7 @@ def make_handler(target: Service | Router):
 
         def _own_page(self, what) -> bool:
             """Require a JSON body and no foreign Origin, so another site's page cannot control the model."""
-            if not self.headers.get("Content-Type", "").startswith("application/json"):
+            if not self._json_body():
                 self._json(415, {"error": {"message": "send application/json"}})
                 return False
             # Origin must be this server's address or a trusted origin; proxy-added headers prove nothing
