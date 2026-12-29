@@ -1,6 +1,6 @@
 // src/models/hy_v4_flash/kernels/units.cuh - what a warp's lanes read of a matrix and add of it. Device code only.
 //
-// Two forms. A tile: 16 rows by 256 columns of GGUF's blocks (granite/kernels/iq_tile.cuh), eight int8 steps `mma m16n8k32`; lane
+// Two forms. A tile: 16 rows by 256 columns of GGUF's blocks (granite/kernels/iq_tile.cuh, nibbles.cuh), eight int8 steps `mma m16n8k32`; lane
 // 4 g + t has rows g and g + 8. A unit: 32 rows by 16 columns of BF16 (tools/convert/units32.py), two steps `mma m16n8k16`;
 // lane 4 g + t has rows g, g + 8, g + 16, g + 24. The second operand has eight entries, a row of a window each: the lane holds
 // entry g's columns, and the sums it gets are those of entries 2 t and 2 t + 1.
@@ -11,7 +11,7 @@
 
 #include "granite/models/hy_v4_flash/kernels.hpp"
 
-#include "granite/kernels/iq_tile.cuh"
+#include "nibbles.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -378,8 +378,8 @@ __device__ __forceinline__ int before(int v, int (&warps)[WARPS], int& all) {
 }
 
 /// switch over a tensor's type: CASE(TY) for each of a set.
-#define GRANITE_HY_GATE_TYPES(X) X(IQ4_XS) X(Q4_K)
-#define GRANITE_HY_EXPERT_TYPES(X) X(Q1_0) X(IQ2_XXS) X(IQ2_XS) X(IQ2_S) X(IQ3_XXS)
+#define GRANITE_HY_GATE_TYPES(X) X(IQ4_XS_N) X(Q4_K)
+#define GRANITE_HY_EXPERT_TYPES(X) X(Q1_0) X(IQ2_XXS_N) X(IQ2_XS_N) X(IQ2_S_N) X(IQ3_XXS)
 
 }  // namespace
 }  // namespace granite::models::hy_v4_flash

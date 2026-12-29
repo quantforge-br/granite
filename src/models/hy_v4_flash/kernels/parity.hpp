@@ -143,12 +143,15 @@ struct Units {
     }
     double operator()(int r, int c) const { return value[(size_t) r * cols + c]; }
 };
-// A matrix in tiles, read back one value at a time.
+// A matrix in tiles, read back one value at a time from the pack's order; on the card in the kernels'.
 struct Matrix {
     int type, rows, cols;
     std::vector<uint8_t> bytes;
     Tiles on;
-    Matrix(int type, int rows, int cols, Rng& rng) : type(type), rows(rows), cols(cols), bytes(iqt::weights(type, rows, cols, rng)) { on = {dev(bytes), type}; }
+    Matrix(int type, int rows, int cols, Rng& rng) : type(type), rows(rows), cols(cols), bytes(iqt::weights(type, rows, cols, rng)) {
+        on = {dev(bytes), type};
+        nibble_order(on, rows, cols, nullptr);
+    }
     Values row(int r) const {
         Values v((size_t) cols);
         const size_t tile = iqt::tile_size(type);
@@ -328,8 +331,10 @@ struct Pool {
         for (int e : experts) {
             bytes.push_back(iqt::weights(type, rows, cols, rng));
             must(cudaMemcpy(p + one * e, bytes.back().data(), one, cudaMemcpyHostToDevice));
+            Tiles its{p + one * e, type};
+            nibble_order(its, rows, cols, nullptr);
         }
-        on = {p, type};
+        on = {p, nibble_type(type)};
     }
     double value(int i, int cols, int r, int c) const { return iqt::value(type, bytes[(size_t) i].data() + ((size_t) (r / 16) * (cols / 256) + c / 256) * iqt::tile_size(type), r % 16, c % 256); }
 };

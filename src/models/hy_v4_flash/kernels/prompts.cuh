@@ -139,21 +139,26 @@ struct Walk : iq::Iq<TY> {
             even(W::s0), even(W::s1);
         }
     }
-    /// To step S, the one after where the lane is.
-    __device__ __forceinline__ void forward(int S) {
+    /// To step S, the one after where the lane is and the j-th of a turn, whose steps are even in number.
+    __device__ __forceinline__ void forward(int S, int j) {
         if constexpr (TY == iq::Q1_0) {
             shift(W::q, 16);
-        } else if constexpr (TY == iq::IQ4_XS || TY == iq::Q4_K) {   // two words a step
+        } else if constexpr (TY == iq::IQ4_XS_N || TY == iq::Q4_K) {   // two words a step
             W::q0 = make_uint4(W::q0.z, W::q0.w, W::q1.x, W::q1.y), W::q1 = make_uint4(W::q1.z, W::q1.w, W::q2.x, W::q2.y);
             W::q2 = make_uint4(W::q2.z, W::q2.w, W::q3.x, W::q3.y), W::q3.x = W::q3.z, W::q3.y = W::q3.w;
+        } else if constexpr (iq::kPaired<TY>) {   // two words every two steps
+            if ((j & 1) == 0) {
+                W::q0 = make_uint4(W::q0.z, W::q0.w, W::q1.x, W::q1.y), W::q1.x = W::q1.z, W::q1.y = W::q1.w;
+                if constexpr (TY == iq::IQ2_S_N) W::hi >>= 8;
+            }
         } else {
             W::q0 = make_uint4(W::q0.y, W::q0.z, W::q0.w, W::q1.x), W::q1.x = W::q1.y, W::q1.y = W::q1.z, W::q1.z = W::q1.w;
         }
         if constexpr (TY == iq::IQ3_XXS) shift(W::sg, 16);
-        if constexpr (TY == iq::IQ2_XXS || TY == iq::IQ3_XXS) W::ls.lo >>= 2, W::ls.hi >>= 2, W::ls.lo8 >>= 2, W::ls.hi8 >>= 2;
-        if constexpr (TY == iq::IQ2_XS || TY == iq::IQ2_S) shift(W::sc.x, W::sc.y, 8), shift(W::sc.z, W::sc.w, 8);
-        if constexpr (TY == iq::IQ2_S) W::hi >>= 4;
-        if constexpr (TY == iq::IQ4_XS) {   // 48 bits a row, the last 16 of both in one word
+        if constexpr (TY == iq::IQ2_XXS_N) W::ls[0] >>= 4, W::ls[1] >>= 4;
+        if constexpr (TY == iq::IQ3_XXS) W::ls.lo >>= 2, W::ls.hi >>= 2, W::ls.lo8 >>= 2, W::ls.hi8 >>= 2;
+        if constexpr (TY == iq::IQ2_XS_N || TY == iq::IQ2_S_N) shift(W::sc.x, W::sc.y, 8), shift(W::sc.z, W::sc.w, 8);
+        if constexpr (TY == iq::IQ4_XS_N) {   // 48 bits a row, the last 16 of both in one word
             W::sc.x = __funnelshift_r(W::sc.x, W::sc.z & 0xffffu, 6), W::sc.y = __funnelshift_r(W::sc.y, W::sc.z >> 16, 6);
             W::sc.z = (W::sc.z & 0xffffu) >> 6 | W::sc.z >> 22 << 16;
         }
@@ -161,16 +166,19 @@ struct Walk : iq::Iq<TY> {
         if constexpr (W::kFlush < kSteps)
             if (S % W::kFlush == 0) W::open_part(S / W::kFlush);
     }
-    __device__ __forceinline__ void values(const uint32_t* grid, uint32_t (&a)[4]) const { W::template step<0>(grid, a); }
+    __device__ __forceinline__ void values(const uint32_t* grid, uint32_t (&a)[4], int j) const {
+        if (iq::kPaired<TY> && (j & 1)) W::template step<1>(grid, a);
+        else W::template step<0>(grid, a);
+    }
     /// A word of each of load()'s, for behind().
     __device__ __forceinline__ uint32_t words() const {
         if constexpr (TY == iq::Q1_0) return W::q.x | W::dw.x;
-        else if constexpr (TY == iq::IQ4_XS) return W::q0.x | W::q1.x | W::q2.x | W::q3.x | W::sc.x;
+        else if constexpr (TY == iq::IQ4_XS_N) return W::q0.x | W::q1.x | W::q2.x | W::q3.x | W::sc.x;
         else if constexpr (TY == iq::Q4_K) return W::q0.x | W::q1.x | W::q2.x | W::q3.x | W::s0.x | W::s1.x;
-        else if constexpr (TY == iq::IQ2_XXS) return W::q0.x | W::q1.x | W::dw;
+        else if constexpr (TY == iq::IQ2_XXS_N) return W::q0.x | W::q1.x | W::dw;
         else if constexpr (TY == iq::IQ3_XXS) return W::q0.x | W::q1.x | W::sg.x | W::dw;
-        else if constexpr (TY == iq::IQ2_XS) return W::q0.x | W::q1.x | W::sc.x | W::dw;
-        else if constexpr (TY == iq::IQ2_S) return W::q0.x | W::q1.x | W::hi | W::sc.x | W::dw;
+        else if constexpr (TY == iq::IQ2_XS_N) return W::q0.x | W::q1.x | W::sc.x | W::dw;
+        else if constexpr (TY == iq::IQ2_S_N) return W::q0.x | W::q1.x | W::hi | W::sc.x | W::dw;
     }
 };
 /// Its values are the words themselves, 34 a lane: too many for the registers with the next tile's, so they come kLoaded steps at a time.
@@ -187,8 +195,8 @@ struct Walk<iq::Q8_0> {
         s0 = iq::ld1(scale), s1 = iq::ld1(scale + 128);
     }
     __device__ __forceinline__ void begin(int) { d[0] = iq::h2f(s0 & 0xffffu), d[1] = iq::h2f(s1 & 0xffffu); }
-    __device__ __forceinline__ void forward(int) { q0 = q1, d[0] = iq::h2f(s0 >> 16), d[1] = iq::h2f(s1 >> 16); }
-    __device__ __forceinline__ void values(const uint32_t*, uint32_t (&a)[4]) const { a[0] = q0.x, a[2] = q0.y, a[1] = q0.z, a[3] = q0.w; }
+    __device__ __forceinline__ void forward(int, int) { q0 = q1, d[0] = iq::h2f(s0 >> 16), d[1] = iq::h2f(s1 >> 16); }
+    __device__ __forceinline__ void values(const uint32_t*, uint32_t (&a)[4], int) const { a[0] = q0.x, a[2] = q0.y, a[1] = q0.z, a[3] = q0.w; }
     __device__ __forceinline__ uint32_t words() const { return q0.x | q1.x | s0 | s1; }
 };
 
@@ -202,8 +210,8 @@ struct Step {
     float k[2];                                          // of rows g and g + 8, what the products are times
     float first[2], zero[2];                             // the same of the first 16 columns, and what takes the bias off them
     float off[2];
-    __device__ __forceinline__ void open(const W& w, const uint32_t* grid) {
-        w.values(grid, a);
+    __device__ __forceinline__ void open(const W& w, const uint32_t* grid, int j) {
+        w.values(grid, a, j);
         const bool second = threadIdx.x & 2;
 #pragma unroll
         for (int r = 0; r < 2; ++r) {
@@ -266,8 +274,8 @@ struct WideStep {
     static constexpr int kStart = kBare ? kBiasBits : 0;
     uint32_t a[4];
     int of[2][2];                                        // rows g and g + 8, of the first 16 columns and of the second
-    __device__ __forceinline__ void open(const W& w, const uint32_t* grid) {
-        w.values(grid, a);
+    __device__ __forceinline__ void open(const W& w, const uint32_t* grid, int j) {
+        w.values(grid, a, j);
         const bool second = threadIdx.x & 2;
 #pragma unroll
         for (int r = 0; r < 2; ++r) {
@@ -330,7 +338,7 @@ struct Halves {
 
 /// How many steps a turn of a tile's loop has. Their products overlap; all eight's instructions are more than the card keeps near.
 template <int TY>
-constexpr int kStepsAtOnce = TY == iq::Q8_0 || TY == iq::IQ4_XS || TY == iq::Q4_K ? 2 : 4;
+constexpr int kStepsAtOnce = TY == iq::Q8_0 || TY == iq::IQ4_XS_N || TY == iq::Q4_K ? 2 : 4;
 
 /// f[m][n] = the sums of a warp's M rows of tiles, the first at w, each of `tiles` tiles, by entries 8 n .. 8 n + 7 of `ne`. Row e of the
 /// entries is row(e) of x.
@@ -384,9 +392,9 @@ __device__ __forceinline__ void tile_product(float (&f)[M][kEights][4], TileRoom
                     float d[2];
 #pragma unroll
                     for (int j = 0; j < D; ++j) {
-                        if (S + j > 0) now.forward(S + j);
+                        if (S + j > 0) now.forward(S + j, j);
                         if (j == 0) d[0] = now.d[0], d[1] = now.d[1];       // a block's scale holds for as many columns or more
-                        step[j].open(now, room.grid);
+                        step[j].open(now, room.grid, j);
                     }
                     parts<PARTS, kEights>(ne, [&](int n) {
                         constexpr int z = WideStep<TY>::kStart;
@@ -400,8 +408,8 @@ __device__ __forceinline__ void tile_product(float (&f)[M][kEights][4], TileRoom
                 Step<TY> step[D];
 #pragma unroll
                 for (int j = 0; j < D; ++j) {
-                    if (j > 0 || (W::kLoaded == kTileUnits && S > 0)) now.forward(S + j);
-                    step[j].open(now, room.grid);
+                    if (j > 0 || (W::kLoaded == kTileUnits && S > 0)) now.forward(S + j, j);
+                    step[j].open(now, room.grid, j);
                 }
                 parts<PARTS, kEights>(ne, [&](int n) {
 #pragma unroll

@@ -58,6 +58,8 @@ public:
         uint8_t* block = nullptr;              ///< what is left of the allocation that small ones share
         size_t left = 0;
         std::vector<cudaEvent_t> events;
+        struct Matrix { Tiles w; int64_t rows, cols; };
+        std::vector<Matrix> tiles;             ///< as the pack has them: plan() has them turned around once they are read
         uint64_t weights = 0;                  ///< bytes
         const uint16_t* embd = nullptr;        ///< the embeddings of the card's half of the vocabulary, BF16
         Mix out_mix;
@@ -88,6 +90,7 @@ private:
     struct Reader;
     void load(const Reader& r);
     void load_drafter(const Reader& r);
+    bool turn_tiles(std::string& err);
 
     Pack pack_;
     model::ModelDesc desc_;

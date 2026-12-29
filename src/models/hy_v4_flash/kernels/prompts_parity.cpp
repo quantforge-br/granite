@@ -1046,11 +1046,11 @@ void experts_section() {
         const Matrix one_in(type, 2 * kFfShare, kExpertWidth, rng), one_out(type, kExpertWidth, kFfShare, rng);
         uint8_t *a = alloc<uint8_t>(one_in.bytes.size() * kExperts), *b = alloc<uint8_t>(one_out.bytes.size() * kExperts);
         for (int e = 0; e < kExperts; ++e) {
-            must(cudaMemcpy(a + one_in.bytes.size() * e, one_in.bytes.data(), one_in.bytes.size(), cudaMemcpyHostToDevice));
-            must(cudaMemcpy(b + one_out.bytes.size() * e, one_out.bytes.data(), one_out.bytes.size(), cudaMemcpyHostToDevice));
+            must(cudaMemcpy(a + one_in.bytes.size() * e, one_in.on.w, one_in.bytes.size(), cudaMemcpyDeviceToDevice));
+            must(cudaMemcpy(b + one_out.bytes.size() * e, one_out.on.w, one_out.bytes.size(), cudaMemcpyDeviceToDevice));
         }
         bench("experts " + std::to_string(type) + " T=2048", (double) (one_in.bytes.size() + one_out.bytes.size()) * kExperts,
-              [&] { prompt_experts({a, type}, {b, type}, card, n, k.k, nullptr); }, 20);
+              [&] { prompt_experts({a, one_in.on.type}, {b, one_out.on.type}, card, n, k.k, nullptr); }, 20);
         for (void* p : {(void*) a, (void*) b}) must(cudaFree(p)), g_memory.erase(std::find(g_memory.begin(), g_memory.end(), p));
     }
     bench("experts shared T=2048", 0, [&] { prompt_experts_shared(w, n, k.k, nullptr); }, 40);
