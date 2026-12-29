@@ -67,6 +67,10 @@ public:
             o.engram = args.next("--engram");
             return true;
         }
+        if (a == "--kv") {
+            o.kv = args.next("--kv");
+            return true;
+        }
         return a != "--drafter" && model::parse_draft_flag(a, args, o);
     }
     // the pack's drafter makes a whole block unless --spec caps the window or turns it off
