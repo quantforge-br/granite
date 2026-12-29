@@ -30,6 +30,8 @@ Flow Request::decode_loop(B& b) {
     b.decode_stats_begin();
     if (cancelled) finish = "cancel";
 
+    runtime_.ask_req.store(false);   // a question that came in too late for the reply before this one is not asked here
+    runtime_.ask_pos = -1;           // ... and this reply is not there to be asked about until it ends
     const std::vector<int64_t>& eos_ids = runtime_.o.eos_ids;
     std::vector<float> lp_rows;             // logprobs=K: the picks' rows (row_logprobs)
     std::vector<std::string> lp_fields;     // and each pick's P line fields, sent ahead of its T line
@@ -164,12 +166,19 @@ Flow Request::decode_loop(B& b) {
             return Flow::error;
         }
         if (timed_round && !eos) b.observe_policy(from_sfx, T, a, sfx_match, round0);
-        if (eos) { finish = "stop"; break; }
+        if (eos) {
+            finish = "stop";
+            // the reply's last window: the state holds every token but the pick that ended it, so a question asked
+            // here reads the whole answer
+            if (runtime_.ask_req.load(std::memory_order_relaxed)) b.ask(outv[(size_t) keep - 1], p + keep);
+            break;
+        }
         if (grammar_dead) { finish = "error"; break; }
         b.shed_low();
         if (runtime_.halted()) { finish = "cancel"; break; }
         x = outv[(size_t) keep - 1];
         p += keep;
+        if (runtime_.ask_req.load(std::memory_order_relaxed)) b.ask(x, p);
     }
     if (gguard != nullptr)
         granite::log::info("granite grammar", "%lld windows checked, %lld masked resamples, %.3f ms in grammar code (%.2f us/window)",

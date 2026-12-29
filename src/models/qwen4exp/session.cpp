@@ -397,7 +397,7 @@ public:
         } catch (const std::exception& e) {
             return fail(e.what());
         }
-        if (df_) df_->note(r.pos, T);
+        if (df_ && !df_quiet_) df_->note(r.pos, T);
         hold(r.tokens, T, r.pos);
         head_rows_ = T;
         std::string err;
@@ -482,7 +482,7 @@ public:
                 const int T = std::min(kMaxRows, r.n_tokens - done);
                 stage(r.tokens + done, T, r.pos + done);
                 forward(T, false, r.pos + done + T);
-                if (df_) df_->note(r.pos + done, T);
+                if (df_ && !df_quiet_) df_->note(r.pos + done, T);
                 hold(r.tokens + done, T, r.pos + done);
                 commit(T);
                 done += T;
@@ -548,6 +548,13 @@ public:
         std::vector<core::DeviceRegion> r;
         for (int c = 0; c < n_; ++c) running_regions(lane_[c].b, r);
         return sizeof prev_ + sizeof rotary_ + core::RunningState::sum(r);
+    }
+    void drafter_quiet(bool on) override { df_quiet_ = on; }
+    void clear_launch_error() override {
+        for (int c = 0; c < n_; ++c) {
+            core::OnDevice on(lane_[c].device);
+            cudaGetLastError();
+        }
     }
     model::Result running_state(int64_t pos, bool save, core::RunningState& st) override {
         after_commit();
@@ -811,8 +818,8 @@ private:
             pc.ple_hist = b.ple_hist;
         }
         t.edit = edit_;
-        t.drafter = df_.get();
-        if (df_) t.draft_from = end - m_.drafter()->meta.window;
+        t.drafter = df_quiet_ ? nullptr : df_.get();
+        if (t.drafter) t.draft_from = end - m_.drafter()->meta.window;
         pp.read(t, tokens, T, pos, prev_);
         for (int i = std::max(0, T - 2); i < T; ++i) {
             prev_[0] = prev_[1];
@@ -1197,9 +1204,12 @@ private:
     /// replay reads that changes from window to window is data at fixed addresses, and the reads take their buffers by their
     /// place in the window.
     void forward(int T, bool head, int64_t end) {
+        // The rows of a question the reply goes back from are not the shape's own: a replay would carry the tap that
+        // writes the drafter's rings, and a capture taken from them would leave every later window of that shape
+        // without it. They run direct, and the shape's own graph stays as it was.
         const int key = graph_key(T, head, end);
-        auto it = graphs_.find(key);
-        const bool capture = it == graphs_.end() && !direct_.insert(key).second;
+        auto it = df_quiet_ ? graphs_.end() : graphs_.find(key);
+        const bool capture = !df_quiet_ && it == graphs_.end() && !direct_.insert(key).second;
         const cudaStream_t s = lane_[0].s;
         std::string err;
         order(1, 0);   // the second card's inputs are there
@@ -1333,6 +1343,7 @@ private:
     /// The drafter's tap: the first card's rows of layer l's first read, when l is one it reads; after the last, the rows'
     /// context forks onto the drafter's stream (the window's rows, accepted or not: a later window overwrites the rest).
     void tap(int l, int T) {
+        if (df_quiet_) return;
         const int slot = df_->slot_of_layer(l);
         if (slot < 0) return;
         const Lane& k = lane_[0];
@@ -1350,7 +1361,7 @@ private:
 
     /// The window's stream waits for the drafter's commit.
     void join_drafter() {
-        if (!df_) return;
+        if (!df_ || df_quiet_) return;   // a quiet window committed nothing: there is no event of its own to wait for
         core::OnDevice on(lane_[0].device);
         df_->join(lane_[0].s);
     }
@@ -1407,6 +1418,7 @@ private:
     std::vector<int> of_;                  // layer -> its index among the GDN or the sparse-attention layers
     Lane lane_[2];
     std::unique_ptr<Dflash2Hook> df_;      // the drafter's tap, context and block (a start with one)
+    bool df_quiet_ = false;                // the rows being read leave the drafter's rings and record alone
     core::PairWords words_;
     std::map<int, core::CapturedGraph> graphs_;   // the forward by window shape (graph_key)
     std::set<int> direct_;                 // shapes whose first window ran outside a capture

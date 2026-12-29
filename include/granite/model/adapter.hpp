@@ -169,6 +169,13 @@ public:
     /// The part of the last decode_window's time, in ms, that a window like it will not take again: the draft policy, which
     /// learns what windows cost, leaves it out.
     virtual double once_ms() const { return 0.0; }
+    /// The rows read from now on leave the drafter's context as it is: nothing of them is written to its rings, and its
+    /// record of the positions they hold does not move. For a question asked between two windows of a reply, which the
+    /// state goes back from: the rows the reply itself writes there are the only ones the drafter sees.
+    virtual void drafter_quiet(bool on) { (void) on; }
+    /// Lets go of the last launch error of this session's cards.  A caller that answers a failed call of its own and goes
+    /// on calls it, so the error it already reported is not read again as the next call's.
+    virtual void clear_launch_error() {}
     /// Whether the engine may fill a window with prompt-lookup drafts (CommonOptions::suffix_draft) in place of the
     /// drafter's: any window's rows are verified the same way, so only speed changes.
     virtual bool copy_drafts() const { return false; }

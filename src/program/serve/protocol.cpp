@@ -73,6 +73,43 @@ void Runtime::report_conversations(long long restored, double restored_ms) {
                                                                     conversations->evictions(), restored, restored_ms));
 }
 
+// ASK ids=<id,...> letters=<id,...>
+void Runtime::take_ask_line(const std::string& line) {
+    Asked a;
+    std::string e;
+    if (!id_list(line, "ids=", a.ids, e) || !id_list(line, "letters=", a.letters, e)) {
+        std::printf("ASK ERR bad request: %s\n", e.c_str());
+        std::fflush(stdout);
+        return;
+    }
+    for (const std::vector<int32_t>& v : {a.ids, a.letters}) {   // a token this model does not have reads nothing
+        for (int32_t id : v) {
+            if (id < n_vocab) continue;
+            std::printf("ASK ERR bad request: token id %d is past this model's vocabulary\n", (int) id);
+            std::fflush(stdout);
+            return;
+        }
+    }
+    {
+        std::lock_guard<std::mutex> lk(ask_mu);
+        asked = std::move(a);
+    }
+    ask_req.store(true);
+    {   // between requests nothing reads the flag: this line wakes the command loop, which answers there
+        std::lock_guard<std::mutex> lk(in_mu);
+        in_lines.push_back("ASK");
+    }
+    in_cv.notify_one();
+}
+
+bool Runtime::take_ask(Asked& out) {
+    if (!ask_req.exchange(false)) return false;
+    std::lock_guard<std::mutex> lk(ask_mu);
+    out = std::move(asked);
+    asked = {};
+    return !out.ids.empty();
+}
+
 bool Runtime::next_line(std::string& out) {
     std::unique_lock<std::mutex> lk(in_mu);
     in_cv.wait(lk, [&] { return !in_lines.empty() || in_eof; });
@@ -255,6 +292,10 @@ int Runtime::init_protocol() {
         while (getline_fd(l)) {
             if (!l.empty() && l.back() == '\r') l.pop_back();
             if (l == "STOP") { stop_req.store(true); continue; }
+            if (l.rfind("ASK ", 0) == 0) {
+                take_ask_line(l);
+                continue;
+            }
             if (l.rfind("PROMPTI ", 0) == 0) {
                 take_prompt_ids(l);
                 continue;

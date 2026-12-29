@@ -239,6 +239,33 @@ public:
     void take_prompt_ids(const std::string& line);
     /// PMATCH <handle> | PFREE <handle>, from the main loop.
     void prompt_command(const std::string& line);
+    // ---- ASK ids=<id,...> letters=<id,...>: between two windows of a reply, the model reads the question the server
+    // asks about the answer it has opened and names one of `letters` (`LETTER <id> <ms>`, or `ASK ERR <why>`).  The
+    // state goes back to where it stood and the reply goes on as if nothing had been asked.  The reader thread takes
+    // the line in; the request serves it at its next window, once.
+    struct Asked {
+        std::vector<int32_t> ids, letters;
+    };
+    std::mutex ask_mu{};
+    Asked asked{};
+    std::atomic<bool> ask_req{};
+    /// The pick no window of the last reply read, for a question asked after its DONE; -1 when the reply ended on an
+    /// end token, whose own mark the question's rows open with.
+    int32_t ask_tail = -1;
+    /// Where that reply ended, which is where the session stands; -1 when no reply is there to ask about.
+    int64_t ask_pos = -1;
+    /// ASK, from the reader thread: held and answered at the next window, or between requests (the "ASK" line it
+    /// leaves behind wakes the command loop).
+    void take_ask_line(const std::string& line);
+    /// ASK between requests: the question is read where the last reply ended.
+    virtual void ask_after_reply() {
+        Asked q;
+        if (!take_ask(q)) return;
+        std::printf("ASK ERR this engine answers no question about a reply\n");
+        std::fflush(stdout);
+    }
+    /// Moves the question out, when one came.
+    bool take_ask(Asked& out);
     std::atomic<bool> stop_req{};
     std::atomic<bool> stdin_lost{};
     std::thread reader_{};
