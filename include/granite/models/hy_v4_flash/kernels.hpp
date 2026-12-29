@@ -50,9 +50,9 @@ constexpr size_t tile_bytes(int type) {
     }
     return 0;
 }
-/// Four of ggml's types take fewer instructions with a tile's words turned around (kernels/nibbles.cuh), and the kernels take them no other
-/// way: IQ2_XXS, IQ2_XS, IQ2_S and IQ4_XS. The number of the others is their own.
-constexpr int nibble_type(int type) { return type == 16 || type == 17 || type == 22 || type == 23 ? type + kNibbles : type; }
+/// Five of ggml's types take fewer instructions with a tile's words turned around (kernels/nibbles.cuh), and the kernels take them no other
+/// way: Q1_0, IQ2_XXS, IQ2_XS, IQ2_S and IQ4_XS. The number of the others is their own.
+constexpr int nibble_type(int type) { return type == 41 || type == 16 || type == 17 || type == 22 || type == 23 ? type + kNibbles : type; }
 /// Turns a matrix as the pack has it around, on the card and in place, if its type is one of those.
 void nibble_order(Tiles& w, int64_t rows, int64_t cols, void* stream);
 

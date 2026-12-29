@@ -1,4 +1,4 @@
-// src/models/hy_v4_flash/kernels/nibbles.cuh - four of GGUF's block types in an order whose values take a lane about a third of the
+// src/models/hy_v4_flash/kernels/nibbles.cuh - five of GGUF's block types in an order whose values take a lane a half to a third of the
 // instructions. The bytes and the values are the pack's: nibble_order() (nibbles.cu) turns the words of a tile around once they are on the
 // card. Device code only.
 //
@@ -9,6 +9,9 @@
 // scales there: lane 4 g + 2 r + h has those of row g + 8 r and steps 4 h .. 4 h + 3, a nibble each. IQ2_XS has the ninth bit of the index.
 // A magnitude of the grids is 8, 25 or 43. The table in shared memory has it as a nibble 0, 1 or 2, the sign becomes the nibble's third bit,
 // and a byte permute makes the value of it.
+//
+// Q1_0. A bit a value, set for +d: 16 a lane and step, four a word of values. Bit j of nibble i is that of value i of word j, so that a byte
+// permute by the nibbles' lower three bits makes each of the first three words, and one by the fourth bit the last.
 //
 // IQ4_XS. Bits 2 and 3 of every code change places. Codes that differ in the new bit 3 alone then have values of one sign, so that the byte
 // permute, which gives the sign of a byte for a selector above 7, gives for the half of the values that is not meant what the other half's
@@ -22,7 +25,22 @@
 namespace granite::kernels::iq {
 
 using models::hy_v4_flash::kNibbles;
+constexpr int Q1_0 = 41, Q1_0_N = kNibbles + Q1_0;
 constexpr int IQ2_XXS_N = kNibbles + IQ2_XXS, IQ2_XS_N = kNibbles + IQ2_XS, IQ2_S_N = kNibbles + IQ2_S, IQ4_XS_N = kNibbles + IQ4_XS;
+
+template <> struct Iq<Q1_0_N> {   // four words a lane, then the rows' two scales, of 128 columns each
+    static constexpr int kHalves = 0, kFlush = 4; static constexpr bool kMins = false;
+    uint4 q; uint2 dw; float d[2];
+    __device__ __forceinline__ void load(const uint8_t* p, int lane) { q = ld4(p + lane * 16); dw = ld2(p + 512 + (lane >> 2) * 8); }
+    __device__ __forceinline__ void open(int) {}
+    __device__ __forceinline__ void open_part(int i) { d[0] = h2f((dw.x >> (16 * i)) & 0xffffu); d[1] = h2f((dw.y >> (16 * i)) & 0xffffu); }
+    template <int S> __device__ __forceinline__ void step(const uint32_t*, uint32_t (&a)[4]) const {
+        const uint32_t w = (&q.x)[S >> 1] >> (16 * (S & 1)), c = w & 0x7777u;
+        a[0] = prmt(0x01ff01ffu, 0x01ff01ffu, c), a[1] = prmt(0x0101ffffu, 0x0101ffffu, c), a[2] = prmt(0xffffffffu, 0x01010101u, c);
+        a[3] = prmt(0x01ff01ffu, 0x01ff01ffu, w >> 3 & 0x1111u);
+    }
+    __device__ __forceinline__ int scale(int, int) const { return 1; }
+};
 
 /// Entry i of a grid of eight bytes 8, 25 or 43 an entry as nibbles: a magnitude's own upper one.
 __device__ __forceinline__ uint32_t magnitudes(const uint64_t* grid, int i) {
