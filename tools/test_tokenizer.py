@@ -121,6 +121,12 @@ class PieceMemo(unittest.TestCase):
         tok = make(*synthetic([], extra=("abcd", "cde")))
         self.assertEqual(tok.encode("abcde", plain=[(1, 2)]), tok.encode("ab") + [tok.special_tokens["cde"]])
 
+    def test_an_added_token_decodes_as_its_literal(self):
+        tokens, merges, types = synthetic(CORPUS, extra=("ação", "<nota>"))     # letters of the byte alphabet too
+        tok = make(tokens, merges, types)
+        for lit in ("ação", "<nota>", "<|im_end|>"):
+            self.assertEqual(tok.token_bytes(tok.special_tokens[lit]), lit.encode("utf-8"))
+
     def test_an_empty_literal_matches_nowhere(self):
         tok = make(*synthetic([], extra=("", "<think>")))
         self.assertEqual(tok.encode("a<think>b"), tok.encode("a") + [tok.special_tokens["<think>"]] + tok.encode("b"))
