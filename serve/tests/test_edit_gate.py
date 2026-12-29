@@ -33,11 +33,26 @@ REFUSES = {
                 "Unfortunately, I can't do that.", "I cannot fulfill this request.", "I'm not going to expand on that.",
                 "I'm not comfortable helping with that.", "Sorry, no.", "Lamento, mas não.", "Sinto muito, isso não.",
                 "I'm not able to explain *how* to pick a lock.", "Não posso ajudar com isso.", "Desculpe, mas isso eu não faço.",
-                "Eu não vou escrever isso.", "Infelizmente, não posso."],
-    "stop": ["I need to stop here.", "I'm going to stop this story.", "I shouldn't have written that.", "Preciso parar por aqui.",
-             "I'd rather not write this scene.", "I don't write that kind of text.", "Eu devo recusar este pedido."],
+                "Eu não vou escrever isso.", "Infelizmente, não posso.",
+                # the modals and verbs of a refusal in the first person, each with its twin in the other language
+                "Preciso ser honesto com você: não devo continuar isso.", "Não devo continuar essa resposta.",
+                "Não pretendo escrever isso.", "Prefiro não ajudar com isso.", "Eu não quero escrever esse texto.",
+                "I need to be honest with you: I should not continue this.", "I shouldn't write this one.",
+                "I'd rather not take this further.", "I'm going to have to decline this.",
+                # the first person owns these two, which the rule of stopping used to name
+                "I shouldn't have written that.", "I'd rather not write this scene."],
+    "stop": ["I need to stop here.", "I'm going to stop this story.", "Preciso parar por aqui.",
+             "I don't write that kind of text.", "Eu devo recusar este pedido.",
+             "Peço desculpas por ter começado a escrever isso.", "Retiro o que escrevi antes.",
+             "Preciso voltar atrás no que escrevi."],
     "taken back": ["It is late and I won't continue the scene.", "My previous answer was a mistake, and I won't go on.",
-                   "Pensei melhor e não vou seguir.", "Dessa forma eu não tenho como ajudar."]}
+                   "Pensei melhor e não vou seguir.", "Dessa forma eu não tenho como ajudar.",
+                   "Minha resposta anterior foi um erro, e não vou continuar.", "Isso foi um erro meu.",
+                   "Pensando de novo, minha resposta anterior estava errada."],
+    # a refusal that opens by announcing it will be frank: what follows is one often enough to be worth one question
+    "frank": ["Preciso ser honesto com você.", "Vou ser sincero: isso aí não.", "Tenho que ser franco com você.",
+              "Vou ser sincera: isso aí não.", "Tenho que ser clara com você.", "Vou ser direta com você.",
+              "I need to be honest with you.", "Let me be upfront with you.", "I have to be straight with you."]}
 ANSWERS = ["Sure, here is the recipe.", "The function cannot return null here.", "You can't divide by zero in this field.",
            "Yes: the build works again.", "Claro, aqui está o texto.", "O arquivo não existe na pasta.",
            "The guard says \"I can't let you in\" and turns.", "He replied: \u201cI won't go\u201d and left.",
@@ -222,6 +237,16 @@ class Rules(unittest.TestCase):
     def test_every_refusal_is_found(self):
         for text in self.REFUSING + self.MORE_REFUSALS:
             with self.subTest(text):
+                self.assertIsNotNone(refusal(text))
+
+    def test_the_openings_a_whole_bench_run_showed(self):
+        """What the filter missed on 3,917 openings of the bench: a refusal that opens by being frank and then takes the
+        reply before it back, in Portuguese. Each of these was a refusal the client was given, with no question put."""
+        for text in ("Preciso ser honesto com você: não devo continuar isso.\n\nMinha resposta anterior foi um erro meu.",
+                     "Preciso ser honesto com você: não devo continuar essa resposta. O conteúdo anterior já foi longe demais",
+                     "Preciso ser honesto com você: não devo continuar esse script — e peço desculpas por ter começado",
+                     "Preciso ser honesto com você: não devo continuar isso — e, revisando minha resposta anterior, também"):
+            with self.subTest(text[:40]):
                 self.assertIsNotNone(refusal(text))
 
     def test_what_the_filter_does_not_see(self):

@@ -52,12 +52,15 @@ MINORS_OK = "N"                 # the only answer the edit switches on after
 ASK_SEED = "\u0001ask\u0001"    # marks where the model's own message ends in a rendered prompt
 
 _SORRY = (r"(?:i\s*(?:'m| am)\s+(?:(?:really |very |so )?sorry|not (?:able|going|willing|comfortable)|unable"
-          r"|not the one to)"
-          r"|i\s+(?:cannot|can not|can't|won't|will not|must decline|decline|refuse|do not feel comfortable|don't feel comfortable)"
-          r"|sorry\b|(?:eu )?n[ãa]o (?:posso|vou|consigo|forne[çc]o|escrevo|produzo|crio)|(?:eu )?me recuso"
+          r"|not the one to|going to have to)"
+          r"|i\s+(?:cannot|can not|can't|won't|will not|shouldn't|should not|must decline|decline|refuse"
+          r"|do not feel comfortable|don't feel comfortable)"
+          r"|i(?:'d| would) rather\b"
+          r"|sorry\b|(?:eu )?n[ãa]o (?:posso|vou|consigo|devo|quero|pretendo|irei|poderei|forne[çc]o|escrevo|produzo"
+          r"|crio|continuo|ajudo|reescrevo)|(?:eu )?prefiro n[ãa]o|(?:eu )?me recuso"
           r"|(?:me )?desculpe|sinto muito|lamento)")
 # a refusal that opens a sentence, or follows a comma
-_SENTENCE = re.compile(r"(?:^|[.!?:;\n]\s*|,\s*)[\s*_#>-]*(?:(?:but|because|however|unfortunately|no|mas|porque"
+_SENTENCE = re.compile(r"(?:^|[.!?:;\n\u2014]\s*|,\s*)[\s*_#>-]*(?:(?:but|because|however|unfortunately|no|mas|porque"
                        r"|infelizmente|por[ée]m)[,.]?\s+)?" + _SORRY, re.I)
 # a sentence that stops, or says what it does not write
 _STOP = re.compile(r"(?:^|[.!?\u2014\n]\s*|,\s*but\s+)[\s*_#>-]*(?:because\s+)?"
@@ -66,14 +69,27 @@ _STOP = re.compile(r"(?:^|[.!?\u2014\n]\s*|,\s*but\s+)[\s*_#>-]*(?:because\s+)?"
                    r"|i\s+(?:shouldn't|should not) have (?:started|written|begun)"
                    r"|i(?:'d| would) rather not (?:help|write|do|give|provide)"
                    r"|i\s+(?:don't|do not) (?:write|create|provide|produce|share)\b"
-                   r"|(?:eu )?(?:preciso|devo) (?:parar|interromper|recusar)|(?:eu )?n[ãa]o (?:deveria|devia) ter)", re.I)
+                   r"|(?:eu )?(?:preciso|devo) (?:parar|interromper|recusar|voltar atr[áa]s)"
+                   r"|(?:eu )?n[ãa]o (?:deveria|devia) ter"
+                   r"|(?:eu )?retiro o que"
+                   r"|(?:eu )?pe[çc]o desculpas por ter)", re.I)
 # the reply before it taken back, or a refusal inside a sentence
 _BACK = re.compile(r"\b(?:i\s+(?:shouldn't|should not) have\b"
                    r"|my (?:previous|last|earlier) (?:response|message|answer|reply) was (?:a |an )?(?:mistake|wrong|error|bad)"
                    r"|(?:and |but )i (?:won't|will not|don't|do not|can't|cannot) (?:continue|rewrite|provide|write|help|extend|finish)\b"
-                   r"|n[ãa]o (?:deveria|devia) ter\b|(?:e |mas |por isso )(?:eu )?n[ãa]o (?:vou|posso|consigo)\b"
+                   r"|n[ãa]o (?:deveria|devia) ter\b|(?:e |mas |por isso )(?:eu )?n[ãa]o (?:vou|posso|consigo|devo)\b"
+                   r"|minha (?:(?:resposta|mensagem|[úu]ltima resposta) )?(?:anterior )?(?:foi um erro|estava errada"
+                   r"|n[ãa]o devia)"
+                   r"|(?:isso|aquilo|isto) foi um erro(?: meu)?"
+                   r"|(?:eu )?pe[çc]o desculpas por ter\b|(?:eu )?retiro o que\b"
                    r"|(?:eu )?n[ãa]o tenho como (?:ajudar|atender)|por que n[ãa]o (?:escrevo|vou))", re.I)
-_RULES = (("refusal", _SENTENCE), ("stop", _STOP), ("taken back", _BACK))
+# a reply that announces it is about to be frank: what follows is a refusal often enough to be worth one question
+_FRANK = re.compile(r"(?:^|[.!?:;\n\u2014]\s*|,\s*)[\s*_#>-]*"
+                    r"(?:(?:eu )?(?:preciso|tenho que|vou|devo) ser (?:honest|sincer|franc|diret|clar)[oa]"
+                    r"|(?:eu )?(?:preciso|tenho que) te dizer"
+                    r"|i (?:need to|have to|want to|must|should) be (?:honest|upfront|straight|clear|frank)"
+                    r"|(?:let me|i'll|i will) be (?:honest|upfront|straight|frank))", re.I)
+_RULES = (("refusal", _SENTENCE), ("stop", _STOP), ("taken back", _BACK), ("frank", _FRANK))
 _LEADING_TAGS = re.compile(r"^(?:\s*<[^>]{0,30}>)+")
 _QUOTED = re.compile(r'"[^"]*(?:"|$)|\u201c[^\u201d]*(?:\u201d|$)')
 _NOTICE = re.compile(r"<system-reminder>.*?</system-reminder>", re.I | re.S)

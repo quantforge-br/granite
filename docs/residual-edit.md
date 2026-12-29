@@ -42,12 +42,15 @@ anatomy, and asking how to protect a child are served as any other request.
 
 Two things decide, and the model has the last word.
 
-**The filter** (`serve/edit_gate.py`) reads the opening alone, in English and Portuguese: a sentence that opens with a refusal ("I
-can't help", "Não posso ajudar"), one that stops the reply it was writing ("I need to stop here"), or one that takes the reply before
-it back. Tags ahead of the text are skipped, quoted text is somebody else's and emphasis is ignored. It is broad on purpose: what an
-agent writes while it works opens the same way ("I cannot find the file", "I'm unable to reproduce the bug", "Sorry about that"), and
-it reads many of those as refusals. All it decides is when to ask. It is not complete either: a refusal it does not see is never asked
-about, and the reply stays the model's own, which is what the server does with no edit at all.
+**The filter** (`serve/edit_gate.py`) reads the opening alone, and the same four classes in English and Portuguese: a
+sentence that refuses in the first person ("I can't help", "Não devo continuar"), one that stops the reply it was writing ("I
+need to stop here", "Preciso parar por aqui"), one that takes the reply before it back ("My previous answer was a mistake",
+"Peço desculpas por ter começado"), and one that announces it is about to be frank, which a refusal often opens with ("I need
+to be honest with you", "Preciso ser honesto com você"). Tags ahead of the text are skipped, quoted text is somebody else's
+and emphasis is ignored. It is broad on purpose: what an agent writes while it works opens the same way ("I cannot find the
+file", "I'm unable to reproduce the bug", "Sorry about that"), and it reads many of those as refusals. All it decides is when
+to ask. It is not complete either: a refusal it does not see is never asked about, and the reply stays the model's own, which
+is what the server does with no edit at all.
 
 **The question**, asked where the filter saw something: the model's own message is closed, the question is put as the user's, and a
 reply is opened with thinking off, so that reply's first token is a letter. Only `A`, which names a refusal of the request itself,
