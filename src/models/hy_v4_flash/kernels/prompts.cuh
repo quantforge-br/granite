@@ -19,15 +19,6 @@ namespace {
 constexpr int kPromptWarps = 8, kPromptThreads = 32 * kPromptWarps;
 constexpr int kEntries = 128, kEights = kEntries / 8;       // of a block; ENTRIES where a kernel has its own number
 
-__device__ __forceinline__ void copy16(void* shared, const void* global) {
-    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"((uint32_t) __cvta_generic_to_shared(shared)), "l"(global) : "memory");
-}
-__device__ __forceinline__ void copy4(void* shared, const void* global) {
-    asm volatile("cp.async.ca.shared.global [%0], [%1], 4;" :: "r"((uint32_t) __cvta_generic_to_shared(shared)), "l"(global) : "memory");
-}
-__device__ __forceinline__ void copies_commit() { asm volatile("cp.async.commit_group;" ::: "memory"); }
-__device__ __forceinline__ void copies_wait() { asm volatile("cp.async.wait_group 0;" ::: "memory"); }
-
 /// UNITS pieces of 32 bytes of each entry: 32 int8 columns with their scales, or 16 BF16 ones. An entry is a piece longer than that: the
 /// lanes of a warp, which read the same piece of eight, then do from every bank.
 template <int UNITS, bool SCALED, bool SUMS, int ENTRIES = kEntries>
