@@ -51,7 +51,7 @@ const std::vector<std::string> kStageNames{"residual", "ssm-in", "ssm", "ssm-out
                                            "router", "plan", "up", "down", "exchange", "head"};
 const std::vector<bool> kStageWaits{false, false, false, false, false, false, false, false, false, false, false, true, false};
 constexpr int kOneWave = 768;   // the most rows of a prompt without a second wave for the cards' exchange to hide behind
-constexpr int kStamps = 512, kDecodeEvery = 200, kChunkEvery = 16;
+constexpr int kStamps = 1024, kDecodeEvery = 200, kChunkEvery = 16;   // kStamps: of a prompt's two waves on a card
 
 // The buffers that only a forward writes and reads: one allocation, carved in order. A pass with no base sizes it.
 struct Work {
@@ -700,9 +700,8 @@ public:
     Result prefill_chunk(const model::PrefillRequest& r) override try {
         if (auto z = begin(r.tokens, r.n_tokens, r.pos); !z.ok()) return z;
         if (draft) tap_from = r.pos + r.n_tokens + std::max<int64_t>(r.rows_after, 0) - draft->reach();
-        const int most = clocks[1].on() ? kChunk : 2 * kChunk;   // the stage clock times one wave
         for (int i = 0, n; i < r.n_tokens; i += n) {
-            n = std::min(most, r.n_tokens - i);
+            n = std::min(2 * kChunk, r.n_tokens - i);
             forward(r.tokens + i, n, 0, true);
             if (r.progress) r.progress(i + n);
             if (r.stop && r.stop()) break;
