@@ -51,7 +51,8 @@ __device__ __forceinline__ uint2 pack_query(float4 v) {
     return make_uint2(pack_bf16(v.x * 0x1p60f, v.y * 0x1p60f), pack_bf16(v.z * 0x1p60f, v.w * 0x1p60f));
 }
 
-/// A key's score as idx_topk takes it: finite, so that a pass over the scores always parts them. NaN is the least.
+/// A key's score as idx_topk takes it: finite, so that a pass over the scores always parts them. NaN is the least. This file is
+/// built without fast math: with subnormals flushed, a pass over scores less than a normal number apart would not part them.
 __device__ __forceinline__ float bounded(float v) { return fminf(fmaxf(v, -1e37f), 1e37f); }
 
 // ---- a window's scores --------------------------------------------------------------------------------------------------
