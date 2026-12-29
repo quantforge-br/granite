@@ -144,6 +144,7 @@ int main() {
         std::string err;
         CHECK(!vocab_from_pack("[1]", kTypes, 14, {}, bad, err));
         CHECK(!vocab_from_pack(kVocab, "{}", 14, {}, bad, err));
+        CHECK(!vocab_from_pack(kVocab, "[1, 1, 1, 1", 14, {}, bad, err) && err == "token_type.json: unterminated");
     }
     {   // a pair of surrogates is one character, one alone is none and leaves what follows it
         const auto text = [](const char* json) {
