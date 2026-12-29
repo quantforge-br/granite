@@ -17,7 +17,7 @@ namespace granite::models::hy_v4_flash {
 namespace {
 
 constexpr int kPromptWarps = 8, kPromptThreads = 32 * kPromptWarps;
-constexpr int kEntries = 128, kEights = kEntries / 8;
+constexpr int kEntries = 128, kEights = kEntries / 8;       // of a block; ENTRIES where a kernel has its own number
 
 __device__ __forceinline__ void copy16(void* shared, const void* global) {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16;" :: "r"((uint32_t) __cvta_generic_to_shared(shared)), "l"(global) : "memory");
@@ -30,23 +30,23 @@ __device__ __forceinline__ void copies_wait() { asm volatile("cp.async.wait_grou
 
 /// UNITS pieces of 32 bytes of each entry: 32 int8 columns with their scales, or 16 BF16 ones. An entry is a piece longer than that: the
 /// lanes of a warp, which read the same piece of eight, then do from every bank.
-template <int UNITS, bool SCALED, bool SUMS>
+template <int UNITS, bool SCALED, bool SUMS, int ENTRIES = kEntries>
 struct alignas(16) Stage {
     static constexpr int kLong = 2 * UNITS + 2;
-    uint4 x[kEntries][kLong];
-    float2 s[SCALED ? UNITS : 1][SCALED ? kEntries / 2 : 1];       // of two entries
-    float2 sum[SUMS ? UNITS : 1][SUMS ? kEntries / 2 : 1];
+    uint4 x[ENTRIES][kLong];
+    float2 s[SCALED ? UNITS : 1][SCALED ? ENTRIES / 2 : 1];        // of two entries
+    float2 sum[SUMS ? UNITS : 1][SUMS ? ENTRIES / 2 : 1];
 };
 
-/// f(i) for i of MANY that some of the `ne` entries have a part in, asked for each of PARTS equal parts of kEntries.
+/// f(i) for i of MANY that some of the `ne` entries have a part in, asked for each of PARTS equal parts of ENTRIES.
 constexpr int kFull = 4, kAny = kEights;
-template <int PARTS, int MANY, class F>
+template <int PARTS, int MANY, int ENTRIES = kEntries, class F>
 __device__ __forceinline__ void parts(int ne, const F& f) {
     constexpr int P = PARTS < MANY ? PARTS : MANY, kEach = MANY / P;
-    static_assert(MANY % P == 0 && kEntries % P == 0);
+    static_assert(MANY % P == 0 && ENTRIES % P == 0);
 #pragma unroll
     for (int p = 0; p < P; ++p) {
-        if (p * (kEntries / P) >= ne) break;
+        if (p * (ENTRIES / P) >= ne) break;
 #pragma unroll
         for (int i = 0; i < kEach; ++i) f(p * kEach + i);
     }
@@ -54,11 +54,11 @@ __device__ __forceinline__ void parts(int ne, const F& f) {
 
 /// Brings the stages of `ne` entries: entry e is row `row(e)`, of `width` bytes, of the values. What a thread copies of a stage are the same
 /// places of entries that lie apart, so where they are is worked out once.
-template <int UNITS, int PARTS>
+template <int UNITS, int PARTS, int ENTRIES = kEntries>
 struct Copies {
-    static constexpr int kPieces = 2 * UNITS, kApart = kPromptThreads / kPieces, kMany = kEntries * kPieces / kPromptThreads;
-    static constexpr int kScalesApart = kPromptThreads / UNITS, kScales = kEntries * UNITS / kPromptThreads;
-    static_assert(kPromptThreads % kPieces == 0 && kApart % 4 == 0 && kScalesApart % 2 == 0 && kEntries * UNITS % kPromptThreads == 0);
+    static constexpr int kPieces = 2 * UNITS, kApart = kPromptThreads / kPieces, kMany = ENTRIES * kPieces / kPromptThreads;
+    static constexpr int kScalesApart = kPromptThreads / UNITS, kScales = ENTRIES * UNITS / kPromptThreads;
+    static_assert(kPromptThreads % kPieces == 0 && kApart % 4 == 0 && kScalesApart % 2 == 0 && ENTRIES * UNITS % kPromptThreads == 0);
     uint32_t value[kMany], scale[kScales];
     int ne;
     template <class Row>
@@ -77,17 +77,17 @@ struct Copies {
     }
     /// The entries' UNITS pieces from byte `from` on.
     template <bool SCALED, bool SUMS>
-    __device__ __forceinline__ void bring(Stage<UNITS, SCALED, SUMS>& to, const uint8_t* x, const float* s, const float* sum, uint32_t from) const {
+    __device__ __forceinline__ void bring(Stage<UNITS, SCALED, SUMS, ENTRIES>& to, const uint8_t* x, const float* s, const float* sum, uint32_t from) const {
         const int tid = threadIdx.x, e = tid / kPieces, at = tid % kPieces;
         uint4* const x0 = &to.x[e][at];
-        parts<PARTS, kMany>(ne, [&](int i) { copy16(x0 + i * (kApart * to.kLong), x + (value[i] + from)); });
+        parts<PARTS, kMany, ENTRIES>(ne, [&](int i) { copy16(x0 + i * (kApart * to.kLong), x + (value[i] + from)); });
         if constexpr (SCALED) {
             const int first = tid / UNITS, u = tid % UNITS;
             float* const s0 = reinterpret_cast<float*>(&to.s[u][first >> 1]) + (first & 1);
-            parts<PARTS, kScales>(ne, [&](int i) { copy4(s0 + i * kScalesApart, s + (scale[i] + from / kUnit)); });
+            parts<PARTS, kScales, ENTRIES>(ne, [&](int i) { copy4(s0 + i * kScalesApart, s + (scale[i] + from / kUnit)); });
             if constexpr (SUMS) {
                 float* const sum0 = reinterpret_cast<float*>(&to.sum[u][first >> 1]) + (first & 1);
-                parts<PARTS, kScales>(ne, [&](int i) { copy4(sum0 + i * kScalesApart, sum + (scale[i] + from / kUnit)); });
+                parts<PARTS, kScales, ENTRIES>(ne, [&](int i) { copy4(sum0 + i * kScalesApart, sum + (scale[i] + from / kUnit)); });
             }
         }
         copies_commit();
@@ -105,9 +105,9 @@ constexpr int kTileUnits = kTileCols / kUnit;
 /// How many columns of an expert's rounded rows have one scale: the block that makes a row's piece has that many of them.
 constexpr int kWide = 128;
 template <int TY> constexpr bool kOffsets = iq::Iq<TY>::kMins;
-template <int TY>
+template <int TY, int ENTRIES = kEntries>
 struct TileRoom {
-    Stage<kTileUnits, true, kOffsets<TY>> stage[2];
+    Stage<kTileUnits, true, kOffsets<TY>, ENTRIES> stage[2];
     uint32_t grid[iq::Grid<TY>::kWords > 0 ? iq::Grid<TY>::kWords : 1];
 };
 
@@ -340,14 +340,14 @@ struct Halves {
 template <int TY>
 constexpr int kStepsAtOnce = TY == iq::Q8_0 || TY == iq::IQ4_XS_N || TY == iq::Q4_K ? 2 : 4;
 
-/// f[m][n] = the sums of a warp's M rows of tiles, the first at w, each of `tiles` tiles, by entries 8 n .. 8 n + 7 of `ne`. Row e of the
-/// entries is row(e) of x.
-template <int TY, int PARTS = kFull, int M, class X, class Row>
-__device__ __forceinline__ void tile_product(float (&f)[M][kEights][4], TileRoom<TY>& room, const uint8_t* w, int tiles, const X& x, int ne, const Row& row) {
+/// f[m][n] = the sums of a warp's M rows of tiles, the first at w, each of `tiles` tiles, by entries 8 n .. 8 n + 7 of `ne`, N eights at the most.
+/// Row e of the entries is row(e) of x.
+template <int TY, int PARTS = kFull, int M, int N, class X, class Row>
+__device__ __forceinline__ void tile_product(float (&f)[M][N][4], TileRoom<TY, 8 * N>& room, const uint8_t* w, int tiles, const X& x, int ne, const Row& row) {
     using W = Walk<TY>;
     constexpr size_t kBytes = kTileBytes<TY>;
     const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
-    const Copies<kTileUnits, PARTS> copies((size_t) x.width(), ne, row);
+    const Copies<kTileUnits, PARTS, 8 * N> copies((size_t) x.width(), ne, row);
     const auto fetch = [&](int k) {
         const Act8& at = x.of(k);
         copies.bring(room.stage[k & 1], reinterpret_cast<const uint8_t*>(at.q), at.s, at.sum, (uint32_t) x.from(k));
@@ -355,7 +355,7 @@ __device__ __forceinline__ void tile_product(float (&f)[M][kEights][4], TileRoom
 #pragma unroll
     for (int m = 0; m < M; ++m)
 #pragma unroll
-        for (int n = 0; n < kEights; ++n) f[m][n][0] = f[m][n][1] = f[m][n][2] = f[m][n][3] = 0.0f;
+        for (int n = 0; n < N; ++n) f[m][n][0] = f[m][n][1] = f[m][n][2] = f[m][n][3] = 0.0f;
     W next;
     next.load(w, lane, 0);
     fetch(0);
@@ -378,7 +378,7 @@ __device__ __forceinline__ void tile_product(float (&f)[M][kEights][4], TileRoom
             if constexpr (W::kLoaded == kTileUnits) take(0);
             const uint32_t* b = reinterpret_cast<const uint32_t*>(&at.x[g][0]) + Step<TY>::column() / 4;
             const float2 *s = &at.s[0][t], *sum = &at.sum[0][kOffsets<TY> ? t : 0];
-            constexpr int D = kStepsAtOnce<TY>, kScales = kEntries / 2, kSums = kOffsets<TY> ? kScales : 0;
+            constexpr int D = kStepsAtOnce<TY>, kScales = 8 * N / 2, kSums = kOffsets<TY> ? kScales : 0;
             static_assert(W::kLoaded % D == 0);
 #pragma unroll 1
             for (int S = 0; S < kTileUnits; S += D, b += D * (kUnit / 4), s += D * kScales, sum += D * kSums) {
@@ -396,7 +396,7 @@ __device__ __forceinline__ void tile_product(float (&f)[M][kEights][4], TileRoom
                         if (j == 0) d[0] = now.d[0], d[1] = now.d[1];       // a block's scale holds for as many columns or more
                         step[j].open(now, room.grid, j);
                     }
-                    parts<PARTS, kEights>(ne, [&](int n) {
+                    parts<PARTS, N, 8 * N>(ne, [&](int n) {
                         constexpr int z = WideStep<TY>::kStart;
                         int c[4] = {z, z, z, z};
 #pragma unroll
@@ -411,7 +411,7 @@ __device__ __forceinline__ void tile_product(float (&f)[M][kEights][4], TileRoom
                     if (j > 0 || (W::kLoaded == kTileUnits && S > 0)) now.forward(S + j, j);
                     step[j].open(now, room.grid, j);
                 }
-                parts<PARTS, kEights>(ne, [&](int n) {
+                parts<PARTS, N, 8 * N>(ne, [&](int n) {
 #pragma unroll
                     for (int j = 0; j < D; ++j) step[j].add(f[m][n], b + j * (kUnit / 4) + n * (8 * 4 * at.kLong), s + j * kScales + 4 * n, sum + j * kSums + 4 * n);
                 });
@@ -504,11 +504,11 @@ __device__ __forceinline__ void block_units(float (&f)[N][8], const uint8_t* w, 
 }
 
 /// put(entry, row, value) for each of a lane's values, `row` among the warp's; R: how many rows of a tile or unit are eight apart.
-template <int R, class Put>
-__device__ __forceinline__ void each_value(const float (&f)[kEights][2 * R], int ne, const Put& put) {
+template <int R, int N, class Put>
+__device__ __forceinline__ void each_value(const float (&f)[N][2 * R], int ne, const Put& put) {
     const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
 #pragma unroll
-    for (int n = 0; n < kEights; ++n)
+    for (int n = 0; n < N; ++n)
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
             const int e = 8 * n + 2 * t + i;
@@ -520,13 +520,13 @@ __device__ __forceinline__ void each_value(const float (&f)[kEights][2 * R], int
 
 /// A lane's values of a warp's 8 R rows as int8, WARPS warps' under one scale: entry e's into row to(e) of `out`, the warp's first at column
 /// `col`. Every unit of the row gets the scale. `top` is the block's, free between two barriers.
-template <int WARPS, int R, class To>
-__device__ __forceinline__ void round_rows(const float (&f)[kEights][2 * R], int ne, const Act8& out, int cols, int col, float (&top)[kPromptWarps][kEntries],
+template <int WARPS, int R, int N, int TOP, class To>
+__device__ __forceinline__ void round_rows(const float (&f)[N][2 * R], int ne, const Act8& out, int cols, int col, float (&top)[kPromptWarps][TOP],
                                            const To& to) {
-    static_assert(kPromptWarps % WARPS == 0 && WARPS * 8 * R % kUnit == 0);
+    static_assert(kPromptWarps % WARPS == 0 && WARPS * 8 * R % kUnit == 0 && TOP >= 8 * N);
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3, mates = warp / WARPS * WARPS;
 #pragma unroll
-    for (int n = 0; n < kEights; ++n)
+    for (int n = 0; n < N; ++n)
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
             if (8 * n >= ne) break;
@@ -539,7 +539,7 @@ __device__ __forceinline__ void round_rows(const float (&f)[kEights][2 * R], int
         }
     __syncthreads();
 #pragma unroll
-    for (int n = 0; n < kEights; ++n)
+    for (int n = 0; n < N; ++n)
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
             const int e = 8 * n + 2 * t + i;
