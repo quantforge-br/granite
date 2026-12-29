@@ -57,8 +57,10 @@ Width 3,072, vocabulary 120,832, 42 layers over four residual streams that a hyp
 bin/granite serve --model model.granite --engram Hy4.1-flash-Engram-BF16.gguf --gpu 0,1 --max-context 65536
 ```
 
-The path takes exactly two alike cards with peer access and one session. There is no `--kv` choice: the sparse layers keep int8
-latents and BF16 turned keys, on both cards; the sliding layers keep the same in a ring.
+The path takes exactly two alike cards with peer access and one session. Sparse layers keep int8 latents and BF16 turned keys, on
+both cards by default. `--kv basinkv` is an explicit opt-in that keeps a resident prefix of each sparse cache on the cards and backs
+the suffix with one shared mapped, pinned host allocation. It reduces device-cache residency at the cost of PCIe reads for cold
+sparse rows. Sliding-window rings remain on the cards in both modes.
 
 A window's kernels replay from captured graphs, one a card for each shape of window: a shape's first window runs from the
 stream, its second is captured. Processors that a launch leaves free take other work of the layer: the attention's output gate runs
@@ -124,8 +126,10 @@ The most memory each card held during a request, and the least it had free:
 | 131,072 | yes | 124,945 | 23,887, 23,851 | 259, 295 |
 | 196,608 | `--spec 0` | 191,161 | 23,927, 23,891 | 219, 255 |
 
-The caches are whole from the start: a longer prompt takes no more of them. The weights take 21,904 MiB a card with the drafter and
-21,421 without, a position 8.1 KiB a card, in the 12 sparse layers alone. Use 65,536 with the drafter: it leaves room for whatever else
+The default caches are whole from the start: a longer prompt takes no more of them. With `--kv basinkv`, only the resident prefix is
+on each card and the remaining sparse rows use pinned host RAM, so the available context is bounded by host-memory budget and PCIe
+bandwidth. The weights take 21,904 MiB a card with the drafter and 21,421 without, a position 8.1 KiB a card, in the 12 sparse layers
+alone before BasinKV paging. Use 65,536 with the drafter: it leaves room for whatever else
 is on the cards. Do not use 131,072 with the drafter on a card that also draws the desktop: another program's window can take what is
 left. A longer context gains from `--spec 0`, which frees the drafter's memory. A start that does not fit says so. The kernels take at
 most 196,608 of context.

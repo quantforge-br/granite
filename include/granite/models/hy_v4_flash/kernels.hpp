@@ -220,13 +220,56 @@ struct PoolTile {
     int8_t keys[kIndexDim / 32][32][16];    ///< as WindowTile's
     float scale[2][kTileRows];
 };
+
+/// Optional BasinKV backing for a sparse layer. The leading `near` positions
+/// stay in device memory. The suffix is one mapped, pinned host allocation
+/// laid out as latent rows, scales, rotary rows and pool tiles. Keeping the
+/// layout per layer lets the existing attention kernels use the same cache
+/// representation in both modes.
+struct BasinKV {
+    uint8_t* cold = nullptr;       ///< mapped device pointer to the suffix
+    int32_t near = 0;              ///< first position in `cold`, page aligned
+    int32_t cells = 0;             ///< allocated positions, including padding
+
+    size_t cold_bytes() const {
+        const size_t n = cells > near ? (size_t) (cells - near) : 0;
+        return n * (kLatent + 2 * kKeyGroups + 2 * kRope) + (n / (kPool * kTileRows)) * sizeof(PoolTile);
+    }
+};
 struct SparseCache {
     int8_t* latent = nullptr;       ///< [positions][kLatent]
     uint16_t* scale = nullptr;      ///< FP16 [positions][kKeyGroups]
     uint16_t* rope = nullptr;       ///< BF16 [positions][kRope]
     PoolTile* pools = nullptr;      ///< [positions / (kPool kTileRows)]
     float* tail = nullptr;          ///< [kTail][2][kIndexDim]: a position's value and gate
+    BasinKV basin;                  ///< --kv basinkv: cold rows in mapped host memory
 };
+
+#ifdef __CUDACC__
+__device__ __forceinline__ int8_t* basin_latent(const SparseCache& c, size_t p) {
+    if (!c.basin.cold || p < (size_t) c.basin.near) return c.latent + p * kLatent;
+    return reinterpret_cast<int8_t*>(c.basin.cold + (p - c.basin.near) * kLatent);
+}
+__device__ __forceinline__ uint16_t* basin_scale(const SparseCache& c, size_t p) {
+    if (!c.basin.cold || p < (size_t) c.basin.near) return c.scale + p * kKeyGroups;
+    const size_t n = (size_t) (c.basin.cells - c.basin.near);
+    const size_t off = n * kLatent;
+    return reinterpret_cast<uint16_t*>(c.basin.cold + off + (p - c.basin.near) * kKeyGroups * sizeof(uint16_t));
+}
+__device__ __forceinline__ uint16_t* basin_rope(const SparseCache& c, size_t p) {
+    if (!c.basin.cold || p < (size_t) c.basin.near) return c.rope + p * kRope;
+    const size_t n = (size_t) (c.basin.cells - c.basin.near);
+    const size_t off = n * (kLatent + kKeyGroups * sizeof(uint16_t));
+    return reinterpret_cast<uint16_t*>(c.basin.cold + off + (p - c.basin.near) * kRope * sizeof(uint16_t));
+}
+__device__ __forceinline__ PoolTile* basin_pool(const SparseCache& c, size_t pool) {
+    const size_t p = pool * kPool;
+    if (!c.basin.cold || p < (size_t) c.basin.near) return c.pools + pool / kTileRows;
+    const size_t n = (size_t) (c.basin.cells - c.basin.near);
+    const size_t off = n * (kLatent + (kKeyGroups + kRope) * sizeof(uint16_t));
+    return reinterpret_cast<PoolTile*>(c.basin.cold + off + ((p - c.basin.near) / (kPool * kTileRows)) * sizeof(PoolTile));
+}
+#endif
 /// A window's rows in a sparse layer.
 struct SparseWork {
     int8_t* codes = nullptr;        ///< [T][heads][kLatent]: the heads' queries in the latents' space
@@ -331,6 +374,7 @@ struct LatentRows {
     int8_t* latent = nullptr;       ///< [rows][kLatent]
     uint16_t* scale = nullptr;      ///< FP16 [rows][kKeyGroups]
     uint16_t* rope = nullptr;       ///< BF16 [rows][kRope]
+    BasinKV basin;                  ///< optional mapped suffix when rows are written into a sparse cache
 };
 /// Where a sliding layer has its rows for a run: position p's is row p - window_base(pos), from kWindow before the run on.
 constexpr int kSpan = 64;            ///< rows of a run that see the same cells
@@ -339,6 +383,7 @@ constexpr int window_base(int pos) { return pos / kSpan * kSpan - kWindow; }
 /// The latents of the rows kv [T][kKeyRow]: a sparse layer's into its cache, a sliding layer's into its rows for the run. `places`, here and
 /// below: the rows' rotary positions [T].
 void prompt_latents(const LatentWeights& w, bool sparse, const float* kv, const Place* at, const RopePos* places, int T, const LatentRows& to, void* stream);
+void prompt_latents(const LatentWeights& w, bool sparse, const float* kv, const Place* at, const RopePos* places, int T, const SparseCache& to, void* stream);
 /// What a run reads of the ring, and what it leaves there.
 void prompt_window_open(const WindowTile* ring, const Place* at, const LatentRows& to, void* stream);
 void prompt_window_close(const LatentRows& from, const Place* at, int T, WindowTile* ring, void* stream);

@@ -19,6 +19,7 @@
 #include "granite/kernels/sampler.hpp"
 #include "granite/log.hpp"
 #include "granite/model/batch_window.hpp"
+#include "granite/platform/memory.hpp"
 #include "granite/program/expert_spill.hpp"
 #include "models/hy_v4_flash/drafter.hpp"
 #include "models/hy_v4_flash/model.hpp"
@@ -46,6 +47,7 @@ constexpr int kTypeQ4K = 12;                // the one type whose product reads 
 constexpr int kCellsFormat = 600;           // a parked cache's rows: a sparse layer's
 constexpr int kPage = kPool * kTileRows;    // positions behind one tile of pool keys
 constexpr int kGoBack = kRing - kWindow;    // positions a ring can go back by
+constexpr int kBasinHot = 32768;            // resident sparse-cache positions per layer at most
 
 // --profile: the stages a window's stamps close on each card. One that begins with a wait for the other card holds the wait.
 enum Stage { sStreams, sFetch, sNgrams, sOpen, sSliding, sQueries, sScore, sPick, sRead, sValues, sAttnOut, sDense, sExpOpen, sChoose, sExpIn, sExpOut, sClose, sHead, sStages };
@@ -97,7 +99,7 @@ struct Lane {
     }
     // A word that is not zero has arrived.
     uint32_t* words(size_t n) { return zeros<uint32_t>(n); }
-    void allocate(int64_t positions) {
+    void allocate(int64_t positions, bool basin, uint8_t* cold, int hot, size_t layer_bytes) {
         constexpr int kMostHeads = kHeadsWide / kCards, kSparse = kHeadsSparse / kCards;
         tokens = c->take<int32_t>(kRows);
         at = c->take<Place>(1);
@@ -140,12 +142,24 @@ struct Lane {
         told = words(window_words(kMostHeads));
         for (uint32_t*& w : ngram_words) w = words((size_t) kRows * (kStreams + 1) * kEmbd / 2);
         // The heads read whole tiles and pools: a row that nobody has written yet has the probability zero, which gives zero under a finite scale only.
+        int sparse = 0;
         for (const LayerWeights& w : c->layers) {
             if (w.window) {
                 rings.push_back(zeros<WindowTile>(kRing / kTileRows));
             } else {
-                caches.push_back({c->take<int8_t>((size_t) positions * kLatent), zeros<uint16_t>((size_t) positions * kKeyGroups),
-                                  c->take<uint16_t>((size_t) positions * kRope), c->take<PoolTile>((size_t) positions / kPage), nullptr});
+                SparseCache cache;
+                if (basin) {
+                    cache.latent = c->take<int8_t>((size_t) hot * kLatent);
+                    cache.scale = zeros<uint16_t>((size_t) hot * kKeyGroups);
+                    cache.rope = c->take<uint16_t>((size_t) hot * kRope);
+                    cache.pools = c->take<PoolTile>((size_t) hot / kPage);
+                    cache.basin = {cold + (size_t) sparse * layer_bytes, hot, (int32_t) positions};
+                } else {
+                    cache = {c->take<int8_t>((size_t) positions * kLatent), zeros<uint16_t>((size_t) positions * kKeyGroups),
+                             c->take<uint16_t>((size_t) positions * kRope), c->take<PoolTile>((size_t) positions / kPage), nullptr, {}};
+                }
+                caches.push_back(cache);
+                ++sparse;
             }
         }
         tails = c->take<float>(caches.size() * kTailFloats);
@@ -162,6 +176,10 @@ class Session final : public model::ModelSession {
     core::PairWords words;
     uint32_t* abort = nullptr;         // what ends every wait of the kernels: host memory
     int64_t positions = 0;             // of the sparse layers' caches: whole pages
+    uint8_t* basin_cold = nullptr;     // mapped device pointer to one shared host backing
+    void* basin_host = nullptr;        // owning host allocation, shared by both cards
+    size_t basin_layer_bytes = 0;
+    int basin_hot = 0;
     float *bias, *mask, *lp;
     int32_t* picks;
     int32_t* history = nullptr;
@@ -539,24 +557,43 @@ class Session final : public model::ModelSession {
         core::ConversationBuffer core::ConversationKv::*buffer;
         size_t bytes;                  // a position
         uint8_t* (*of)(const SparseCache&);
+        int kind;                      // the field's offset in a BasinKV host row
     };
     static constexpr size_t kPoolBytes = sizeof(PoolTile) / kPage;
-    static constexpr Part kParts[] = {{&core::ConversationKv::k, kLatent, [](const SparseCache& c) { return (uint8_t*) c.latent; }},
-                                      {&core::ConversationKv::v, kRope * 2, [](const SparseCache& c) { return (uint8_t*) c.rope; }},
-                                      {&core::ConversationKv::k_scale, kKeyGroups * 2, [](const SparseCache& c) { return (uint8_t*) c.scale; }},
-                                      {&core::ConversationKv::v_scale, kPoolBytes, [](const SparseCache& c) { return (uint8_t*) c.pools; }}};
+    static constexpr Part kParts[] = {{&core::ConversationKv::k, kLatent, [](const SparseCache& c) { return (uint8_t*) c.latent; }, 0},
+                                      {&core::ConversationKv::v, kRope * 2, [](const SparseCache& c) { return (uint8_t*) c.rope; }, 1},
+                                      {&core::ConversationKv::k_scale, kKeyGroups * 2, [](const SparseCache& c) { return (uint8_t*) c.scale; }, 2},
+                                      {&core::ConversationKv::v_scale, kPoolBytes, [](const SparseCache& c) { return (uint8_t*) c.pools; }, 3}};
     static_assert(sizeof(PoolTile) % kPage == 0);
     static constexpr size_t kCellBytes = kLatent + kRope * 2 + kKeyGroups * 2 + kPoolBytes;
     static int64_t pages(int64_t p) { return (p + kPage - 1) / kPage * kPage; }
+    static uint8_t* basin_part(const SparseCache& c, int kind) {
+        const size_t n = (size_t) (c.basin.cells - c.basin.near);
+        const size_t scale = n * kLatent;
+        const size_t rope = scale + n * kKeyGroups * 2;
+        const size_t pools = rope + n * kRope * 2;
+        return c.basin.cold + (kind == 0 ? 0 : kind == 1 ? rope : kind == 2 ? scale : pools);
+    }
     // copy(host, cells, bytes) for the first `cells` positions of every sparse layer's cache on a card.
     template <class Kv, class Copy>
     void copy_cells(Lane& l, Kv& kv, int64_t cells, Copy&& copy) {
-        for (size_t i = 0; i < kv.size(); ++i)
-            for (const Part& part : kParts)
-                (kv[i].*part.buffer).visit(0, (size_t) cells * part.bytes, [&, to = part.of(l.caches[i])](auto* host, size_t n, size_t off) {
+        for (size_t i = 0; i < kv.size(); ++i) {
+            const SparseCache& c = l.caches[i];
+            for (const Part& part : kParts) {
+                const int64_t hot = c.basin.cold ? std::min<int64_t>(cells, c.basin.near) : cells;
+                (kv[i].*part.buffer).visit(0, (size_t) hot * part.bytes, [&, to = part.of(c)](auto* host, size_t n, size_t off) {
                     check(copy(host, to + off, n, l.st));
                     return true;
                 });
+                if (hot < cells && c.basin.cold) {
+                    (kv[i].*part.buffer).visit((size_t) hot * part.bytes, (size_t) (cells - hot) * part.bytes,
+                                               [&, to = basin_part(c, part.kind)](auto* host, size_t n, size_t off) {
+                                                   check(copy(host, to + off, n, l.st));
+                                                   return true;
+                                               });
+                }
+            }
+        }
         check(cudaStreamSynchronize(l.st));
     }
     size_t ring_bytes() const { return kRing / kTileRows * sizeof(WindowTile); }
@@ -577,12 +614,32 @@ public:
         const int own = bk::sampler_part_lists(kHalf);
         row_lists = kCards * own;
         positions = pages(m.ctx);
+        if (m.basin) {
+            basin_hot = (int) std::min<int64_t>(positions / 2, kBasinHot);
+            basin_hot = basin_hot / kPage * kPage;
+            const BasinKV layout{nullptr, basin_hot, (int32_t) positions};
+            basin_layer_bytes = layout.cold_bytes();
+            const int sparse_layers = (int) std::count_if(m.cards[0].layers.begin(), m.cards[0].layers.end(), [](const LayerWeights& w) { return !w.window; });
+            const size_t total = (size_t) sparse_layers * basin_layer_bytes;
+            bool known = false;
+            const uint64_t budget = platform::ram_budget(&known);
+            if (known && total > budget) throw std::runtime_error("BasinKV needs " + std::to_string(total >> 20) + " MiB of pinned RAM, only " +
+                                                                  std::to_string(budget >> 20) + " MiB available after the RAM reserve");
+            check(cudaSetDevice(m.cards[0].id));
+            if (cudaHostAlloc(&basin_host, total, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess ||
+                cudaHostGetDevicePointer(reinterpret_cast<void**>(&basin_cold), basin_host, 0) != cudaSuccess) {
+                if (basin_host) cudaFreeHost(basin_host), basin_host = nullptr;
+                throw std::runtime_error("cannot pin BasinKV's " + std::to_string(total >> 20) + " MiB of host memory");
+            }
+            std::memset(basin_host, 0, total);
+            log::info(kTag, "BasinKV: %zu MiB pinned for both cards, %d resident positions/layer", total >> 20, basin_hot);
+        }
         for (int i : {0, 1}) {
             lanes[i].c = &m.cards[i];
             lanes[i].st = m.cards[i].stream;
         }
         each([&](Lane& l) {
-            l.allocate(positions);
+            l.allocate(positions, m.basin, basin_cold, basin_hot, basin_layer_bytes);
             l.c->event();
             l.logits = l.c->take<float>((size_t) kRows * (l.c->index ? kHalf : kVocab));
             l.lists = l.c->take<int32_t>((size_t) kRows * (l.c->index ? own : row_lists) * bk::kSamplerNarrowMax * 2);
@@ -639,6 +696,7 @@ public:
         if (dumped) std::fclose(dumped);
         if (clock.on()) clock.report(kTag), prompts->report();
         if (draft) draft->report();
+        if (basin_host) cudaFreeHost(basin_host);
     }
 
     // Back from `top`, the rings still hold what a row reads, and `tail` the start of the pool that the row at p is in.
@@ -862,9 +920,12 @@ public:
         return {};
     } catch (const std::exception& e) { return {Status::Error, std::string("a parked cache: ") + e.what()}; }
     std::string info_words() const override {   // the cards hold every expert
-        return "kv=int8 " + program::spill_words({0, (int64_t) (kLayers - 1) * kExperts, 0});
+        return std::string("kv=") + (m.basin ? "basinkv" : "int8") + " " + program::spill_words({0, (int64_t) (kLayers - 1) * kExperts, 0});
     }
-    int64_t kv_bytes() const override { return (int64_t) (cells_bytes(positions) + a.rings.size() * ring_bytes() + tail_bytes()); }
+    int64_t kv_bytes() const override {
+        const int64_t sparse = m.basin ? (int64_t) basin_hot * kCellBytes * (int64_t) a.caches.size() : cells_bytes(positions);
+        return sparse + (int64_t) (a.rings.size() * ring_bytes() + tail_bytes());
+    }
 };
 
 }  // namespace

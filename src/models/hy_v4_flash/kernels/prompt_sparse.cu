@@ -42,7 +42,7 @@ struct ReadCells {
     }
 };
 
-__global__ void __launch_bounds__(kHeadThreads) sparse_kernel(const float* __restrict__ sinks, int heads, const HeadQueries q, const LatentRows rows, const Place* at, int T,
+__global__ void __launch_bounds__(kHeadThreads) sparse_kernel(const float* __restrict__ sinks, int heads, const HeadQueries q, const SparseCache rows, const Place* at, int T,
                                                                 const PromptSparse k) {
     extern __shared__ __align__(16) char shared[];
     HeadsMemory& S = *reinterpret_cast<HeadsMemory*>(shared);
@@ -95,7 +95,7 @@ bool prompt_rows(int T) { return T >= 1 && T <= kChunk; }
 void prompt_sparse(const HeadWeights& w, int heads, const HeadQueries& q, const SparseCache& c, const Place* at, int T, const PromptSparse& k, void* stream) {
     require(prompt_rows(T) && heads % kBlockHeads == 0, "prompt_sparse: rows");
     allow_shared(sparse_kernel, sizeof(HeadsMemory), "prompt_sparse");
-    sparse_kernel<<<dim3(heads / kBlockHeads, prompt_unions(T)), kHeadThreads, sizeof(HeadsMemory), (cudaStream_t) stream>>>(w.sinks, heads, q, {c.latent, c.scale, c.rope}, at, T, k);
+    sparse_kernel<<<dim3(heads / kBlockHeads, prompt_unions(T)), kHeadThreads, sizeof(HeadsMemory), (cudaStream_t) stream>>>(w.sinks, heads, q, c, at, T, k);
     check_launch("prompt_sparse");
 }
 void prompt_values(const HeadWeights& w, int heads, const uint16_t* sigmoids, int T, const PromptSparse& k, const Act8& out, void* stream) {

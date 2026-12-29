@@ -237,6 +237,7 @@ model::Result HyModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     geo = pack_.geo;
     hash = std::move(pack_.hash);
     if (req.sessions != 1 || req.peer_devices.size() != 1) return fail("it runs on two GPUs, one session");
+    if (!req.kv.empty() && req.kv != "int8" && req.kv != "basinkv") return fail("--kv " + req.kv + ": expected int8 or basinkv");
     if (req.engram.empty()) return fail("--engram FILE is missing: the model's n-gram table (the release's Engram GGUF)");
     if (!table.open(req.engram, hash.table, err)) return fail("--engram: " + err);
     ctx = req.max_context > 0 ? req.max_context : 32768;
@@ -250,6 +251,7 @@ model::Result HyModel::plan(const model::LoadRequest& req, core::LoadPlan& reads
     }
     if (req.spec > 1 && !geo.draft.present) return fail("--spec above 1: the pack has no drafter");
     spec = req.spec > 1 ? std::min(req.spec, kRows) : 0;
+    basin = req.kv == "basinkv";
     tp_check = req.diag_tp_check;
     dump = req.diag_dump;
     check(cudaGetDevice(&cards[0].id));

@@ -71,6 +71,10 @@ public:
     }
     // the pack's drafter makes a whole block unless --spec caps the window or turns it off
     std::optional<int> finish_flags(program::CommonOptions& o) const override {
+        if (!o.kv.empty() && o.kv != "int8" && o.kv != "basinkv") {
+            log::error("granite hy_v4_flash", "--kv %s: expected int8 or basinkv", o.kv.c_str());
+            return 2;
+        }
         Pack p;
         std::string err;
         if (!o.model.empty() && !open_pack(o.model, p, err)) {
