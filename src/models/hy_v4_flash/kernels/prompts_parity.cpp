@@ -316,7 +316,11 @@ void window_section() {
     values.check("window: values");
     const auto [least, most] = std::minmax_element(y.q.begin(), y.q.end());
     expect(*least < -100 && *most > 100, "window: there is something to compare");
-    if (g_bench) {
+    // --small shrinks the fixture to kAll=700, while the throughput probes use
+    // kChunk=2048. Keep those probes out of the sanitizer-sized fixture so the
+    // test checks kernel parity without indexing past its deliberately small
+    // host vectors.
+    if (g_bench && !g_small) {
         const Place* at = dev(std::vector<Place>{place_at(4096)});
         const RopePos* places = places_from(4096, kChunk);
         const Act8 to = blank(kChunk, cols);
