@@ -899,8 +899,9 @@ def make_handler(target: Service | Router):
             self.svc.load()
             try:
                 messages = self.svc.gate_for(req, messages, force, responses_api.text_format(req))
-            except ValueError as e:
-                raise ResponsesError(str(e), str(e).split(":")[0].split(" ")[0]) from None
+            except ValueError as e:        # a named field's own message says which; anything else is about the input
+                field = str(e).split(":")[0]
+                raise ResponsesError(str(e), field if field in ("edit_when", "edit_keep") else "input") from None
             try:
                 ids, thinking, max_new = self.svc.prepare(messages, tools, kw, req.get("max_output_tokens") or 0, force=force,
                                                      image_access=self._image_access())

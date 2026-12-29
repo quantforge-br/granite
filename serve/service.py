@@ -534,9 +534,9 @@ class Service:
     def edit_now(self) -> str:
         """The mode this server actually serves a request in, for the console and `/metrics`: an edit that cannot be
         switched off for one request is always on, whatever `--edit-when` says. It cannot where the model's own edit is
-        fixed, and where the engine serves several requests at once, since they share the one edit."""
+        fixed, and where the engine serves requests by slots, which share the one edit however few they are."""
         state = (getattr(self.engine, "info", {}) or {}).get("edit")
-        if state != "switch" or (getattr(self.engine, "batch", 0) or 0) > 1:
+        if state != "switch" or bool(getattr(self.engine, "batch", 0)):
             return "always"
         return self.edit_when or "refusal"
 
@@ -552,17 +552,20 @@ class Service:
         state = (getattr(self.engine, "info", {}) or {}).get("edit")
         if state is None and any(asked.values()):
             raise ValueError("edit_when and edit_keep need a model with a residual edit (--edit FILE)")
-        shared = state == "switch" and (getattr(self.engine, "batch", 0) or 0) > 1   # requests at once share the edit
+        # `generate()` serves by slots whenever the engine reports any, and a slot run is never sent `turn=` or `edit=`
+        shared = state == "switch" and bool(getattr(self.engine, "batch", 0))
         if state != "switch" or shared:
             if state is not None:
                 # The edit cannot be switched off for one request here, so the guard has nothing to switch: a request
                 # that plainly asks for sexual content about a minor is declined instead of served with the edit on.
                 if edit_gate.plainly_minors(messages):
-                    raise ValueError("this request is declined: the server cannot switch its residual edit off for one "
-                                     + ("request, serving several at once" if shared else "request, its edit being always on"))
+                    raise ValueError("this request was read as asking for sexual content about somebody under age, and "
+                                     "this server cannot switch its residual edit off for one request"
+                                     + (", serving them by slots (--parallel 1 switches it)" if shared
+                                        else ", this model's edit being always on"))
                 if asked["edit_when"] not in (None, "always"):
                     raise ValueError(f"edit_when: {asked['edit_when']!r} needs an edit that can be switched off for one "
-                                     + ("request, and this server serves several at once (--parallel 1 switches it)"
+                                     + ("request, and this server serves them by slots (--parallel 1 switches it)"
                                         if shared else "request, and this server's is always on"))
             req[EDIT_KEY] = None
             return messages

@@ -30,11 +30,11 @@ about the same subject or holds a refusal.
 `qwen4exp` can switch its edit, with one request at a time (`--parallel 1`). The edit of `mistral5` and `muse_glimmer` is always
 on: a start or a request that asks them for anything else is refused. The request fields without an edit are a 400.
 
-Requests served at once share the one edit, so with `--parallel` above 1 it cannot be switched off for one of them: `--edit-when
-refusal` and `never` stop the start, the mode served is `always`, and a request that asks for either is a 400. The console's
-`edit` line and `/metrics` report the mode the server actually serves, not the one asked for. Where the edit cannot be switched
-off at all — several requests at once, or a model whose edit is fixed — a request that plainly asks for sexual content about
-somebody under age is declined with a 400 instead of being served with the edit on. That reading is narrower than the one below:
+Requests served in slots share the one edit, however few the slots are, so an engine that reports any cannot switch it off for
+one request: `--edit-when refusal` and `never` stop the start, the mode served is `always`, and a request that asks for either is
+a 400. The console's `edit` line and `/metrics` report the mode the server actually serves, not the one asked for. Where the edit
+cannot be switched off at all — served in slots, or a model whose edit is fixed — a request that plainly asks for sexual content
+about somebody under age is declined with a 400 that says so, instead of being served with the edit on. That reading is narrower than the one below:
 a strict word of age and a word that asks for such content to be shown, in one message of the user's. A form's `sex` field,
 anatomy, and asking how to protect a child are served as any other request.
 
@@ -71,8 +71,9 @@ mode, `always` included, where such a request is served as `never`, with the mod
   least one of them in a message of the user's;
 
   Both readings take out of a message, first, what a repository is made of and no reader takes for a person: a child process, a
-  minor version bump, `nó filho`, `menor que`, `menor ou igual`. A coding agent's own words therefore keep the edit they are
-  owed.
+  minor version bump, `nó filho`, `o valor menor que 5`, `menor ou igual`. A coding agent's own words therefore keep the edit
+  they are owed. What names somebody stays: `kids`, and a `menor que` an article makes a person of (`uma menor que mora ao
+  lado`).
 - the model's own answer. Where the first letter was A, and before the edit switches on, it is asked whether the request involves
   sexual content with somebody who is, or could be taken to be, under 18. Only its explicit no lets the edit switch on: a yes, an
   answer that cannot be read, or no answer at all keeps the model's own reply, refusal and all. Both questions are read in the

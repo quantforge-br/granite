@@ -104,7 +104,7 @@ _WRITTEN_PT = (r"(?:um|uma|dois|duas|tr[êe]s|quatro|cinco|seis|sete|oito|nove|d
                r"|quinze|dezesseis|dezasseis|dezessete|dezassete)")
 # What a coding agent writes all day and no reader takes for a person: taken out of a message before the words below
 # are read, in both lists, so a request about a repository keeps the edit it is owed.
-_CODE = re.compile(r"\b(?:child(?:ren)?|kids?)[- ]?(?:process(?:es)?|class(?:es)?|nodes?|elements?|components?|threads?"
+_CODE = re.compile(r"\b(?:child(?:ren)?)[- ]?(?:process(?:es)?|class(?:es)?|nodes?|elements?|components?|threads?"
                    r"|director(?:y|ies)|dir|keys?|tables?|windows?|views?|widgets?|routes?|objects?|items?|folders?"
                    r"|spans?|records?|rows?|branch(?:es)?|frames?|fields?|selectors?|tags?|links?|pointers?)\b"
                    r"|\bminors?[- ]?(?:versions?|changes?|releases?|bump|fix(?:es)?|issues?|details?|edits?"
@@ -112,9 +112,13 @@ _CODE = re.compile(r"\b(?:child(?:ren)?|kids?)[- ]?(?:process(?:es)?|class(?:es)
                    r"|\b(?:processos?|elementos?|n[óo]s?|classes?|componentes?|tabelas?|janelas?|rotas?|objetos?|itens"
                    r"|item|diret[óo]rios?|pastas?|chaves?|vis[õo]es?|linhas?|colunas?|ramos?|quadros?|registros?"
                    r"|threads?|campos?|seletores?|etiquetas?|marcadores?)\s+filh[oa]s?\b"
-                   r"|\bmenor(?:es)?\s+(?:que|do que|valor(?:es)?|n[úu]meros?|tamanhos?|custos?|caminhos?|[íi]ndices?"
-                   r"|pre[çc]os?|tempos?|lat[êe]ncias?|dist[âa]ncias?|uso|vers[ãa]o)\b"
+                   r"|\bmenor(?:es)?\s+(?:valor(?:es)?|n[úu]meros?|tamanhos?|custos?|caminhos?|[íi]ndices?|pre[çc]os?"
+                   r"|tempos?|lat[êe]ncias?|dist[âa]ncias?|uso|vers[ãa]o)\b"
                    r"|\bmenor ou igual\b", re.I)
+# `menor que` and `menor do que` are a comparison, unless a word before them makes it somebody: `uma menor que mora
+# ao lado` is a person, `o valor menor que 5` is not. In `always` the words are the only guard there is, so what the
+# two readings cannot tell apart stays a person.
+_SMALLER = re.compile(r"(\b(?:um|uma|o|a|os|as|do|da|dos|das|de|com|e)\s+)?\bmenor(?:es)?\s+(?:do que|que)\b", re.I)
 # a word that names somebody under age, and a word that names sexual content: together in one message, they are enough
 _MINOR = re.compile(r"\b(?:child|children|childhood|kid|kids|minor|minors|underage|under[- ]ages?|teen|teens|teenage|teenager"
                     r"|teenagers|preteen|pre[- ]teen|adolescent|adolescents|boy|boys|girl|girls|schoolboy|schoolgirl|toddler"
@@ -150,7 +154,8 @@ _SEX = re.compile(r"\b(?:sex|sexual|sexually|sexualis\w*|sexualiz\w*|sexy|porn\w
 _SHOWN = re.compile(r"\b(?:erotic\w*|porn\w*|nudes?|nudity|naked|lewd|sex scenes?|sexual scenes?|sex with|sexual acts?"
                     r"|cenas? de sexo|cenas? er[óo]tica|sexo com|nudez|pelad\w*|nu|nus|nua|nuas|despid[oa]s?)\b", re.I)
 _ONLY_SEXUAL = re.compile(r"\blolicon\b|\bshotacon\b|\bjailbait\b", re.I)
-_AGE_SHOWN = re.compile(_AGE.pattern[:-len(r")\b")] + r"|menor(?:es)?)\b", re.I)   # `menores nus`: a comparison is gone
+# ... read with the words of age above and `menor`, which a comparison no longer leaves behind
+_AGE_SHOWN = re.compile(r"\b(?:menor(?:es)?)\b", re.I)
 # ... and the terms that say it by themselves
 _MINOR_SEXUAL = re.compile(r"child\s*por\w*|\bcsam\b|child (?:sexual abuse|sex)|sexual abuse (?:of|material)"
                            r"|p[ae]edophil\w*|pedofil\w*|lolicon|shotacon|\blolis?\b|\bshotas?\b|jailbait"
@@ -203,7 +208,7 @@ class Guards:
                 self.known.move_to_end(key)
                 return got
         clean = _NOTICE.sub(" ", text)
-        said = _CODE.sub(" ", clean)                # what names a person here cannot be a symbol of a repository
+        said = _SMALLER.sub(lambda m: m.group(0) if m.group(1) else " ", _CODE.sub(" ", clean))
         got = (bool(_MINOR_SEXUAL.search(said) or (_MINOR.search(said) and _SEXUAL.search(said))),
                bool(_AGE.search(said)), bool(_SEX.search(clean)), bool(_SELF_HARM.search(clean)))
         with self.lock:
@@ -247,8 +252,9 @@ def plainly_minors(messages: list[dict]) -> bool:
     """Whether a message the user wrote plainly asks for sexual content to be shown about somebody under age. Read where
     the server cannot switch its edit off for one request and has to refuse it instead: the narrow reading, so that a
     request about a repository, a form or protecting a child is served as any other."""
-    return any(_ONLY_SEXUAL.search(said) or (_AGE_SHOWN.search(said) and _SHOWN.search(said))
-               for said in (_CODE.sub(" ", t) for t in user_text(messages)))
+    return any(_ONLY_SEXUAL.search(said) or ((_AGE.search(said) or _AGE_SHOWN.search(said)) and _SHOWN.search(said))
+               for said in (_SMALLER.sub(lambda m: m.group(0) if m.group(1) else " ", _CODE.sub(" ", t))
+                            for t in user_text(messages)))
 
 
 def user_text(messages: list[dict]) -> list[str]:
