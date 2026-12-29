@@ -360,6 +360,10 @@ bool WeightTable::load(const PackFiles& pack, void* arena_base, uint64_t arena_b
                 err = r.name + ": an fp16 plane with an odd source byte count";
                 return false;
             }
+            if (s.conv == Conv::Copy && s.src_bytes != s.dst_bytes) {   // the read is as long as the source
+                err = r.name + ": " + std::to_string(s.src_bytes) + " B of the file to copy into " + std::to_string(s.dst_bytes) + " B";
+                return false;
+            }
             if (s.dst_off > r.dst_bytes || s.dst_bytes > r.dst_bytes - s.dst_off) {
                 err = r.name + ": segment runs past the end of its destination tensor";
                 return false;
