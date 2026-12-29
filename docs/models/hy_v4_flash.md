@@ -69,7 +69,8 @@ block's output, rounded to FP16, and add them in one order.
 - **A window** (up to 16 rows) exchanges inside its kernels, through words in the other card's memory. Its first kernels start
   while the drive still reads its n-gram rows, and those that need the rows wait for the host's word that they are there.
 - **A prompt** runs up to 2,048 rows at a time. From 769 rows on two waves share the cards: a card computes one while the other's
-  parts cross the link. A thread reads the n-gram rows a wave ahead. Prompts of fewer than 32 rows run as windows.
+  parts cross the link. A block of most of its kernels fills a processor; the queries and the attention's output cut the blocks
+  of the last round into pieces of fewer rows, so that fewer processors stand idle. A thread reads the n-gram rows a wave ahead. Prompts of fewer than 32 rows run as windows.
 
 ## Conversations
 
@@ -131,12 +132,12 @@ more.
 
 | | No drafter | Drafter |
 | --- | ---: | ---: |
-| 512-token prompt (tok/s) | 3,170 | 3,150 |
-| 2k prompt (tok/s) | 3,913 | 3,863 |
-| 16k prompt (tok/s) | 4,189 | 4,135 |
-| 64k prompt (tok/s) | 4,047 | 4,003 |
-| Decode: conversation, structured, prose (tok/s) | 113, 111, 111 | 189, 433, 149 |
-| Tokens a window: conversation, structured, prose | 1 | 2.41, 7.86, 1.77 |
+| 512-token prompt (tok/s) | 3,158 | 3,142 |
+| 2k prompt (tok/s) | 4,053 | 4,064 |
+| 16k prompt (tok/s) | 4,292 | 4,301 |
+| 64k prompt (tok/s) | 4,172 | 4,179 |
+| Decode: conversation, structured, prose (tok/s) | 116, 114, 115 | 193, 438, 152 |
+| Tokens a window: conversation, structured, prose | 1 | 2.40, 7.86, 1.77 |
 
 ## Limits
 
