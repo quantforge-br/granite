@@ -1,5 +1,6 @@
 // tests/program/session_engine_test.cpp - the serve loop over a stand-in model whose session parks no conversation (this binary run with
-// --serve): with the conversation cache asked for, a request of another conversation is served and does not end the engine. CPU only.
+// --serve): with the conversation cache asked for, a request of another conversation is served and does not end the engine; a STOP ends
+// the request it was sent for and no other; every refused picture is one line. CPU only.
 #include "program/serve/session_engine.hpp"
 
 #include "granite/core/checkpoint_regions.hpp"
@@ -8,11 +9,14 @@
 #include "granite/program/engine_session.hpp"
 #include "granite/program/options.hpp"
 
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -28,16 +32,28 @@ void check(bool ok, const char* what, const std::string& got) {
 }
 
 constexpr int kVocab = 16;
+constexpr auto kStep = std::chrono::milliseconds(2);   // a window's or a prompt token's time, for a line sent meanwhile to come in
 
-/// Follows every token with the next id. It has a running state and gives no cells, as the default session does.
+/// Follows every token with the next id. It has a running state and gives no cells, as the default session does. The
+/// bytes of a picture are the reason it refuses it with.
 class Session final : public model::ModelSession {
 public:
     Result decode_window(const model::DecodeRequest& r) override {
+        std::this_thread::sleep_for(kStep);
         for (int i = 0; r.row_tokens && i < r.n_tokens; ++i) r.row_tokens[i] = (r.tokens[i] + 1) % kVocab;
         if (r.next_token) *r.next_token = (r.tokens[r.n_tokens - 1] + 1) % kVocab;
         return {};
     }
-    Result prefill_chunk(const model::PrefillRequest&) override { return {}; }
+    Result prefill_chunk(const model::PrefillRequest& r) override {
+        for (int i = 0; i < r.n_tokens && !(r.stop && r.stop()); ++i) {
+            std::this_thread::sleep_for(kStep);
+            r.progress(i + 1);
+        }
+        return {};
+    }
+    Result encode_image(const uint8_t* data, size_t bytes, std::vector<float>&, int&, model::ImageGrid&) override {
+        return {model::Status::Error, std::string((const char*) data, bytes).substr(1)};
+    }
     Result set_logit_bias(const float*) override { return {}; }
     size_t running_bytes() const override { return 8; }
     Result running_state(int64_t, bool, core::RunningState& s) override {
@@ -82,6 +98,74 @@ int serve() {
     return program::serve::run_session(o, file, Adapter{}, started);
 }
 
+/// The engine's pipes, line by line.
+struct Lines {
+    platform::PipedChild child;
+    std::string held;
+    void send(const std::string& s) { (void) platform::pipe_write_all(child.in_fd, s.data(), s.size()); }
+    /// The next line that starts with one of `verbs`; "" when none comes.
+    std::string next(const std::vector<std::string>& verbs) {
+        for (;;) {
+            for (size_t end; (end = held.find('\n')) != std::string::npos;) {
+                const std::string line = held.substr(0, end);
+                held.erase(0, end + 1);
+                for (const std::string& v : verbs)
+                    if (line.rfind(v, 0) == 0) return line;
+            }
+            char part[4096];
+            const int64_t n = platform::pipe_wait_readable(child.out_fd, 10000) ? platform::pipe_read(child.out_fd, part, sizeof part) : 0;
+            if (n <= 0) return {};
+            held.append(part, (size_t) n);
+        }
+    }
+    /// The DONE line's words: DONE, the tokens written, the prompt's, two times, the end, ..., the prompt tokens read, two more.
+    std::vector<std::string> done() { return program::split(next({"DONE", "ERR"}), ' '); }
+};
+
+void lines(const std::string& self, const std::string& log) {
+    Lines e;
+    std::string err;
+    check(platform::spawn_piped({self, "--serve"}, log, e.child, err) && !e.next({"READY"}).empty(), "the engine starts over its pipes", err);
+
+    // a STOP in the same write as its request, as when it comes in while the prompt's text is tokenized
+    for (int i = 0; i < 5; ++i) {
+        e.send("GEN 40 temperature=0 5\nSTOP\n");
+        const std::vector<std::string> d = e.done();
+        check(d.size() == 17 && d[5] == "cancel" && std::stoi(d[1]) < 40, "a STOP right behind its request ends it", d.empty() ? "" : d[0]);
+    }
+    e.send("STOP\n");
+    e.send("GEN 3 temperature=0 5\n");
+    const std::vector<std::string> d = e.done();
+    check(d.size() == 17 && d[5] == "length" && d[1] == "3", "one between two requests does not end the next", d.empty() ? "" : d[0]);
+
+    // stopped in its prompt: what was read of it is counted
+    std::string ids = "1";
+    for (int i = 0; i < 39; ++i) ids += "," + std::to_string(i % kVocab);
+    e.send("GEN 3 temperature=0 " + ids + "\n");
+    (void) e.next({"PP"});
+    e.send("STOP\n");
+    const std::vector<std::string> c = e.done();
+    check(c.size() == 17 && c[5] == "cancel" && std::stoi(c[14]) > 0 && std::stoi(c[14]) < 39, "a prompt stopped on its way counts the tokens read",
+          c.size() == 17 ? c[14] : "");
+
+    // a reason that holds bytes of the file is one line, and an empty one is a refusal too
+    const std::string image = (std::filesystem::temp_directory_path() / "session_engine_test.image").string();
+    for (const std::string reason : {"a\nERR b", ""}) {
+        std::ofstream(image, std::ios::binary) << "x" << reason;
+        e.send("ENC " + image + " " + image + ".rows\n");
+        const std::string line = e.next({"ENC", "ERR"});
+        check(line == (reason.empty() ? "ENC ERR " : "ENC ERR a ERR b"), "a refused picture is one line", line);
+        e.send("GEN 2 temperature=0 5\n");
+        const std::vector<std::string> after = e.done();
+        check(after.size() == 17 && after[1] == "2", "and the request after it gets its own reply", after.empty() ? "" : after[0]);
+    }
+    std::filesystem::remove(image);
+
+    e.send("QUIT\n");
+    if (platform::child_wait(e.child.child, 10000) < 0) platform::child_kill(e.child.child), (void) platform::child_wait(e.child.child, -1);
+    platform::child_close(e.child.child);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -98,6 +182,7 @@ int main(int argc, char** argv) {
         check(ok, "a request of another conversation is served", d.err);
     }
     engine.stop();
+    lines(std::filesystem::absolute(argv[0]).string(), log);
     std::filesystem::remove(log);
     return failures;
 }

@@ -275,8 +275,12 @@ public:
     /// What the waiting question is to request `serial`, and the question itself.  `mine` and `older` move it out and
     /// clear the flag; `later` leaves it waiting for the request it was asked of.
     AskWhen take_ask(Asked& out, int64_t serial);
-    std::atomic<bool> stop_req{};
+    /// The last request a STOP was for: the last one read when the line came in, as for a question. One that arrives
+    /// between requests is for the one that ended, and one that arrives before its request begins waits for it.
+    std::atomic<int64_t> stop_of{-1};
     std::atomic<bool> stdin_lost{};
+    /// Whether the client gave up the request now running, or is gone.
+    bool stopped() const { return stop_of.load() == runs || stdin_lost.load(); }
     std::thread reader_{};
     std::atomic<bool> reader_stop_{};
     std::mutex in_mu{};

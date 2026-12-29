@@ -138,7 +138,7 @@ int Runtime::next_line_within(std::string& out, int ms) {
 }
 
 bool Runtime::halted() {
-    if (stop_req.load() || stdin_lost.load()) return true;
+    if (stopped()) return true;
     if (granite::platform::ram_guard_level() != granite::platform::RamLevel::Critical) return false;
     ram_stop.store(true);
     return true;
@@ -172,7 +172,6 @@ int Runtime::init_protocol() {
     }
 
     gent_seq = 0;
-    stop_req.store(false);
     stdin_lost.store(false);   // set once at EOF: the peer is gone, so no request keeps running
 
     in_eof = false;
@@ -297,7 +296,7 @@ int Runtime::init_protocol() {
         };
         while (getline_fd(l)) {
             if (!l.empty() && l.back() == '\r') l.pop_back();
-            if (l == "STOP") { stop_req.store(true); continue; }
+            if (l == "STOP") { stop_of.store(reads.load()); continue; }
             if (l.rfind("ASK ", 0) == 0) {
                 take_ask_line(l);
                 continue;
@@ -336,7 +335,6 @@ int Runtime::init_protocol() {
             in_cv.notify_one();
         }
         stdin_lost.store(true);
-        stop_req.store(true);
         std::lock_guard<std::mutex> lk(in_mu);
         in_eof = true;
         in_cv.notify_one();

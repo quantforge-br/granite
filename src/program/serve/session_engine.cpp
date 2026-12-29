@@ -1178,6 +1178,7 @@ Flow SessionRequest::read_to(int64_t to) {
             const Block& b = blocks_[next_block_++];
             r = rt_.session().prefill_embeddings(b.rows.data(), b.n_rows, at, b.grid);
             at += b.n_rows;
+            if (r.ok()) runtime_.pp_reached = at;
         } else {
             const int64_t end = next_block_ < blocks_.size() ? std::min(to, blocks_[next_block_].at) : to;
             granite::model::PrefillRequest pr;
@@ -1187,7 +1188,11 @@ Flow SessionRequest::read_to(int64_t to) {
             pr.total_tokens = (int) (n - 1 - at);
             pr.rows_after = to - end;
             const int64_t base = at;
-            pr.progress = [this, base](int k) { progress_line("PP", base + k); granite::core::progress_beat(); };
+            pr.progress = [this, base](int k) {
+                runtime_.pp_reached = base + k;
+                progress_line("PP", base + k);
+                granite::core::progress_beat();
+            };
             pr.live = [this, base](int k) {
                 granite::core::progress_beat();
                 const double ms = std::chrono::duration<double, std::milli>(Clock::now() - r0).count();
@@ -1226,7 +1231,9 @@ Flow SessionRequest::read_to(int64_t to) {
 void SessionRuntime::enc_command(const std::string& cmd) {
     const bool video = cmd.rfind("ENCV ", 0) == 0;
     std::vector<std::string> replies;
-    std::string fail;
+    bool failed = false;
+    std::string why;
+    const auto fail = [&](const std::string& reason) { failed = true; why = reason; };
     const auto ms_since = [](Clock::time_point t) { return (int) std::chrono::duration<double, std::milli>(Clock::now() - t).count(); };
     const auto write_record = [&](std::FILE* fo, const std::vector<float>& rows, int n, granite::model::ImageGrid grid) {
         const int32_t width = n > 0 ? (int32_t) (rows.size() / (size_t) n) : 0;
@@ -1241,24 +1248,23 @@ void SessionRuntime::enc_command(const std::string& cmd) {
         vo.group_tokens = geo.max_tokens;
         granite::vision::Video v;
         const auto te = Clock::now();
-        if (!session().reads_patches()) fail = "this model reads no video";
-        else if (!granite::vision::parse_encv(cmd, vpath, opath, vo, fail)) {
-        } else if (!granite::vision::read_video(vpath, vo, v, fail)) {
-        } else {
+        if (!session().reads_patches()) fail("this model reads no video");
+        else if (!granite::vision::parse_encv(cmd, vpath, opath, vo, why) || !granite::vision::read_video(vpath, vo, v, why)) failed = true;
+        else {
             std::vector<float> patches, rows;
             granite::vision::patchify_video(v.frames, (int) v.indices.size(), v.canvas, geo, patches);
             const int groups = v.groups(), nx = v.canvas.w / 32, ny = v.canvas.h / 32;
             const size_t per = patches.size() / (size_t) groups;
             std::FILE* fo = std::fopen(opath.c_str(), "wb");
-            if (!fo) fail = "cannot write " + opath;
-            for (int gi = 0; fail.empty() && gi < groups; ++gi) {
+            if (!fo) fail("cannot write " + opath);
+            for (int gi = 0; !failed && gi < groups; ++gi) {
                 const std::vector<float> part(patches.begin() + (ptrdiff_t) (gi * per), patches.begin() + (ptrdiff_t) ((gi + 1) * per));
                 const granite::model::Result er = session().encode_patches(part, v.canvas.w, v.canvas.h, rows);
-                if (!er.ok()) fail = er.message;
-                else if (!write_record(fo, rows, nx * ny, {nx, ny})) fail = "short write to " + opath;
+                if (!er.ok()) fail(er.message);
+                else if (!write_record(fo, rows, nx * ny, {nx, ny})) fail("short write to " + opath);
             }
-            if (!close_file(fo) && fail.empty()) fail = "short write to " + opath;
-            if (fail.empty())
+            if (!close_file(fo) && !failed) fail("short write to " + opath);
+            if (!failed)
                 replies.push_back("ENC OK " + std::to_string(groups) + " " + std::to_string(nx) + " " + std::to_string(ny) + " " +
                                   std::to_string(ms_since(te)) + " " +
                                   granite::vision::times_text(granite::vision::group_times(v.indices, v.fps)));
@@ -1269,8 +1275,8 @@ void SessionRuntime::enc_command(const std::string& cmd) {
         in >> word;
         std::vector<std::string> words;
         while (in >> word) words.push_back(word);
-        if (words.empty() || words.size() % 2 != 0) fail = "expected: ENC <image> <out> [<image> <out> ...]";
-        for (size_t i = 0; i < words.size() && fail.empty(); i += 2) {
+        if (words.empty() || words.size() % 2 != 0) fail("expected: ENC <image> <out> [<image> <out> ...]");
+        for (size_t i = 0; i < words.size() && !failed; i += 2) {
             std::ifstream f(words[i], std::ios::binary);
             const std::vector<uint8_t> bytes((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
             std::vector<float> rows;
@@ -1279,16 +1285,16 @@ void SessionRuntime::enc_command(const std::string& cmd) {
             const auto te = Clock::now();
             const granite::model::Result er = bytes.empty() ? granite::model::Result{granite::model::Status::Error, "cannot read the image " + words[i]}
                                                            : session().encode_image(bytes.data(), bytes.size(), rows, rows_n, grid);
-            if (!er.ok()) { fail = er.message; break; }
+            if (!er.ok()) { fail(er.message); break; }
             std::FILE* fo = std::fopen(words[i + 1].c_str(), "wb");
             const bool written = fo && write_record(fo, rows, rows_n, grid);
-            if (!close_file(fo) || !written) { fail = "cannot write " + words[i + 1]; break; }
+            if (!close_file(fo) || !written) { fail("cannot write " + words[i + 1]); break; }
             replies.push_back("ENC OK " + std::to_string(rows_n) + " " + std::to_string(grid.nx) + " " + std::to_string(grid.ny) + " " +
                               std::to_string(ms_since(te)));
         }
     }
     session().images_done();
-    if (!fail.empty()) std::printf("ENC ERR %s\n", fail.c_str());
+    if (failed) std::fputs(("ENC " + granite::protocol::error_line(why)).c_str(), stdout);
     else for (const std::string& r : replies) std::printf("%s\n", r.c_str());
     std::fflush(stdout);
 }
