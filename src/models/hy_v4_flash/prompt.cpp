@@ -18,8 +18,17 @@ constexpr const char* kTag = "granite hy_v4_flash prompt";
 constexpr int kWaves = 2;                   // on the cards at a time
 constexpr int kFeeds = 2 * kWaves;          // whose table rows have room in host memory: a pair's are read while the pair before it runs
 constexpr int kLoneRows = 768;              // up to here a prompt goes in one wave: two of half the rows leave more processors idle
-constexpr int kSteps = 2 * kLayers - 1;     // a wave's: the attention and the feed-forward block of each layer, but the last block
-constexpr int kLag = 3;                     // the turns between the first steps of a pair's waves
+// A layer's steps. After each of them but the first something crosses that the wave's next one waits for.
+enum class Step { Open, Read, Route, Compute, Close };
+// A round: a layer of both of a pair's waves, the second half a layer behind. Between two steps of a wave the other one has work for longer than
+// what crosses takes: about a millisecond for an output, a quarter of that for what the experts give.
+struct Turn {
+    int slot;
+    Step step;
+    int behind;                             // rounds
+};
+constexpr Turn kRound[] = {{0, Step::Open, 0},  {1, Step::Route, 1},   {0, Step::Read, 0}, {1, Step::Compute, 1}, {0, Step::Route, 0},
+                           {1, Step::Close, 1}, {0, Step::Compute, 0}, {1, Step::Open, 0}, {0, Step::Close, 0},   {1, Step::Read, 0}};
 constexpr int kHalf = kVocab / kCards, kHalfWidth = kExpertWidth / kCards, kKeyWidth = (kStreams + 1) * kEmbd / kCards;
 constexpr int kTypeQ4K = 12;                // the one type whose product reads a row's sums
 
@@ -50,9 +59,6 @@ std::vector<Wave> cut(int64_t pos, int n) {
     }
     return waves;
 }
-
-/// The turn in which step i of wave w goes to the cards: read()'s loop, the other way round.
-constexpr int turn_of(int w, int i) { return kWaves * (w / kWaves * kSteps + i) + w % kWaves * kLag; }
 
 // A card's memory, dealt out: once without memory, for its size, and once with it.
 struct Arena {
@@ -166,13 +172,13 @@ class Feed {
     int32_t token(int at) const { return at >= 0 ? r.tokens[at] : r.before[-1 - at]; }
     void read() {
         struct Part {
-            int turn, w, e;                 // sent to the cards in this turn: rows of a wave for an n-gram layer
+            int round, w, e;                // sent to the cards in this round: rows of a wave for an n-gram layer
         };
         std::vector<Part> order;
         for (int w = 0; w < (int) waves.size(); ++w)
             for (int k = 1; k < kLayers; ++k)
-                if (const int e = m.geo.engram[k]; e >= 0) order.push_back({turn_of(w, 2 * (k - 1)), w, e});
-        std::sort(order.begin(), order.end(), [](const Part& a, const Part& b) { return a.turn < b.turn; });
+                if (const int e = m.geo.engram[k]; e >= 0) order.push_back({w / kWaves * kLayers + k, w, e});
+        std::sort(order.begin(), order.end(), [](const Part& a, const Part& b) { return std::pair(a.round, a.w) < std::pair(b.round, b.w); });
         std::vector<uint32_t> wanted;
         for (const Part& p : order) {
             {
@@ -343,7 +349,8 @@ struct PromptPass::Impl {
         each([&](Side& d) { send(d, kKeys, {{other(d).keys[d.c->index], d.keys[d.c->index], (size_t) T * kKeyWidth * 2}}); });
     }
 
-    void attention(const PromptRead& r, int k, int s, int T, int64_t pos) {
+    // An attention's rows and all that is made of them alone; nothing after this reads d.b and d.q again.
+    void opens(const PromptRead& r, int k, int s, int T, int64_t pos) {
         each([&](Side& d) {
             const LayerWeights& w = d.c->layers[(size_t) k];
             Side::Slot& v = d.slot[s];
@@ -372,11 +379,30 @@ struct PromptPass::Impl {
             if (w.window) sliding(d, w, v, T);
             else if (last) caches(d, w, v, T);
             else choosing(d, w, v, T);
-            if (last) return;
-            prompt_attention_out(w.head.out, w.heads, with_sums(d.heads, w.head.out.type == kTypeQ4K), T, v.own, d.st);
+        });
+    }
+    // What its heads read, and its output.
+    void reads(int k, int s, int T) {
+        each([&](Side& d) {
+            const LayerWeights& w = d.c->layers[(size_t) k];
+            Side::Slot& v = d.slot[s];
+            const Act8 heads = with_sums(d.heads, w.head.out.type == kTypeQ4K);
+            if (w.window) {
+                prompt_window(w.head, w.heads, d.queries, d.latents, d.sigmoids, v.at, T, heads, d.st);
+                mark(d, sSliding);
+            } else {
+                const SparseCache& c = (*d.on.caches)[(size_t) w.cache];
+                prompt_choose(v.at, T, c, d.sparse, d.st);
+                mark(d, sPools);
+                prompt_sparse(w.head, w.heads, d.queries, c, v.at, T, d.sparse, d.st);
+                mark(d, sRead);
+                prompt_values(w.head, w.heads, d.sigmoids, T, d.sparse, heads, d.st);
+                mark(d, sValues);
+            }
+            prompt_attention_out(w.head.out, w.heads, heads, T, v.own, d.st);
             mark(d, sOut);
         });
-        if (k < kLayers - 1) swap_outputs(s, T);
+        swap_outputs(s, T);
     }
     void sliding(Side& d, const LayerWeights& w, const Side::Slot& v, int T) {
         const Place* const at = v.at;
@@ -388,8 +414,6 @@ struct PromptPass::Impl {
         prompt_latents(w.latent, false, d.kv, at, v.places, T, d.latents, d.st);
         prompt_window_close(d.latents, at, T, ring, d.st);
         mark(d, sLatents);
-        prompt_window(w.head, w.heads, d.queries, d.latents, d.sigmoids, at, T, with_sums(d.heads, w.head.out.type == kTypeQ4K), d.st);
-        mark(d, sSliding);
     }
     void choosing(Side& d, const LayerWeights& w, const Side::Slot& v, int T) {
         const Place* const at = v.at;
@@ -401,12 +425,6 @@ struct PromptPass::Impl {
         mark(d, sLatents);
         prompt_index(w.index, d.inner_b, d.b, d.key, at, v.places, v.angles.sparse, T, c, d.sparse, d.st);
         mark(d, sIndex);
-        prompt_choose(at, T, c, d.sparse, d.st);
-        mark(d, sPools);
-        prompt_sparse(w.head, w.heads, d.queries, c, at, T, d.sparse, d.st);
-        mark(d, sRead);
-        prompt_values(w.head, w.heads, d.sigmoids, T, d.sparse, with_sums(d.heads, w.head.out.type == kTypeQ4K), d.st);
-        mark(d, sValues);
     }
     void caches(Side& d, const LayerWeights& w, const Side::Slot& v, int T) {
         const SparseCache& c = (*d.on.caches)[(size_t) w.cache];
@@ -415,51 +433,63 @@ struct PromptPass::Impl {
         prompt_index(w.index, nullptr, nullptr, d.key, v.at, v.places, nullptr, T, c, d.sparse, d.st);
         mark(d, sIndex);
     }
-    void feed_forward(int k, int s, int T, int64_t pos) {
+    // A feed-forward block's rows; the routing of a layer that has experts, and what these read.
+    void routes(int k, int s, int T, int64_t pos) {
         each([&](Side& d) {
             const LayerWeights& w = d.c->layers[(size_t) k];
-            Side::Slot& v = d.slot[s];
-            arrive(d, s);
-            Update u;
-            u.own = v.own, u.other = v.other, u.norm = w.attn_post_norm;
-            streams(v.h, v.post, u, {w.ffn_mix, kMixes, w.ffn_norm, d.b, k ? with_sums(d.q, false) : Act8{}}, T, d.on.sums, d.on.arrived, abort, d.st);
-            clear(d, s);
-            mark(d, sStreams);
-            see("hc_attn_out", k, d, s, T, pos);
-            if (k == 0) {
-                prompt_dense(w.dense, d.b, T, d.hidden, v.own, d.st);
-                mark(d, sDense);
-                return;
-            }
-            clear(d, kInputs), clear(d, kSums);   // an attention, of the other wave too, has other things in that memory
+            block(d, k, s, T, pos);
             prompt_experts_open(w.experts, d.c->index, d.b, d.q, T, d.experts, d.st);
             mark(d, sRoute);
         });
-        if (k) experts(k, s, T);
-        swap_outputs(s, T);
-    }
-    void experts(int k, int s, int T) {
         each([&](Side& d) {
             const Act8 &from = d.experts.input[d.c->index], &to = other(d).experts.input[d.c->index];
             send(d, kInputs, {{to.q, from.q, (size_t) T * kHalfWidth}, {to.s, from.s, (size_t) T * (kHalfWidth / kUnit) * 4}});
         });
         each([&](Side& d) {
-            const ExpertWeights& w = d.c->layers[(size_t) k].experts;
-            prompt_experts_choose(w.bias, T, d.experts, d.st);
+            prompt_experts_choose(d.c->layers[(size_t) k].experts.bias, T, d.experts, d.st);
             mark(d, sPick);
+        });
+    }
+    void block(Side& d, int k, int s, int T, int64_t pos) {
+        const LayerWeights& w = d.c->layers[(size_t) k];
+        Side::Slot& v = d.slot[s];
+        arrive(d, s);
+        Update u;
+        u.own = v.own, u.other = v.other, u.norm = w.attn_post_norm;
+        streams(v.h, v.post, u, {w.ffn_mix, kMixes, w.ffn_norm, d.b, k ? with_sums(d.q, false) : Act8{}}, T, d.on.sums, d.on.arrived, abort, d.st);
+        clear(d, s);
+        mark(d, sStreams);
+        see("hc_attn_out", k, d, s, T, pos);
+    }
+    void dense(int k, int s, int T, int64_t pos) {
+        each([&](Side& d) {
+            block(d, k, s, T, pos);
+            prompt_dense(d.c->layers[(size_t) k].dense, d.b, T, d.hidden, d.slot[s].own, d.st);
+            mark(d, sDense);
+        });
+        swap_outputs(s, T);
+    }
+    void computes(int k, int T) {
+        each([&](Side& d) {
+            const ExpertWeights& w = d.c->layers[(size_t) k].experts;
             arrive(d, kInputs);
             prompt_experts(w.in, w.out, d.c->index, T, d.experts, d.st);
+            clear(d, kInputs);
             mark(d, sExperts);
         });
         each([&](Side& d) { send(d, kSums, {{other(d).experts.got, d.experts.give, (size_t) T * kHalfWidth * 2}}); });
+    }
+    void closes(int k, int s, int T) {
         each([&](Side& d) {
             const ExpertWeights& w = d.c->layers[(size_t) k].experts;
             prompt_experts_shared(w, T, d.experts, d.st);
             mark(d, sShared);
             arrive(d, kSums);
             prompt_experts_close(w, T, d.experts, d.slot[s].own, d.st);
+            clear(d, kSums);
             mark(d, sClose);
         });
+        swap_outputs(s, T);
     }
     void swap_outputs(int s, int T) {
         each([&](Side& d) { send(d, s, {{other(d).slot[s].other, d.slot[s].own, (size_t) T * kEmbd * 2}}); });
@@ -494,17 +524,27 @@ struct PromptPass::Impl {
             for (int i = 1; i < kStreams; ++i) check(cudaMemcpy2DAsync(s.h + i * kEmbd, kStreams * kRow, s.h, kStreams * kRow, kRow, T, cudaMemcpyDeviceToDevice, d.st));
         });
     }
-    void step(const PromptRead& r, Feed& feed, const std::vector<Wave>& waves, int w, int i) {
-        const int k = i / 2, s = w % kWaves, T = waves[(size_t) w].n;
+    void step(const PromptRead& r, Feed& feed, const std::vector<Wave>& waves, int w, int k, Step step) {
+        if (k == kLayers - 1 && step != Step::Open) return;
+        const int s = w % kWaves, T = waves[(size_t) w].n;
         const int64_t pos = r.pos + waves[(size_t) w].first;
         const int next = k + 1 < kLayers ? m.geo.engram[k + 1] : -1;
-        if (i % 2 == 0) {
-            attention(r, k, s, T, pos);     // first: the rows may still be on their way from the drive
-            if (next >= 0) bring(feed, waves, w, next);
-            return;
+        switch (step) {
+            case Step::Open: return opens(r, k, s, T, pos);
+            case Step::Read:
+                reads(k, s, T);             // first: the rows may still be on their way from the drive
+                if (next >= 0) bring(feed, waves, w, next);
+                return;
+            case Step::Route:
+                if (k) routes(k, s, T, pos);
+                return;
+            case Step::Compute:
+                if (next >= 0) keys([](const Side& d, int l) -> const EngramWeights& { return d.c->layers[(size_t) l].ngrams; }, k + 1, s, T);
+                return k ? computes(k, T) : dense(k, s, T, pos);
+            case Step::Close:
+                if (k) closes(k, s, T);
+                return;
         }
-        if (next >= 0) keys([](const Side& d, int l) -> const EngramWeights& { return d.c->layers[(size_t) l].ngrams; }, k + 1, s, T);
-        feed_forward(k, s, T, pos);
     }
     // Waits for the cards after a wave, and compares their streams.
     void ended(const std::vector<Wave>& waves, int w) {
@@ -541,24 +581,24 @@ struct PromptPass::Impl {
         each([&](Side& d) { mark(d, -1); });
         {
             Feed feed(m, r, waves, feed_rows, feed_valid);
-            for (int turn = 0, done = 0; done < count; ++turn) {
-                const int s = turn % kWaves, at = turn - s * kLag;
-                if (at < 0) continue;
-                const int w = at / (kWaves * kSteps) * kWaves + s, i = at % (kWaves * kSteps) / kWaves;
-                if (w >= count) continue;
-                if (i == 0) {
-                    over_to(w - kWaves + 1);
-                    feed.release(over);
-                    if (w && r.stop && r.stop()) {
-                        count = w;
-                        continue;
+            for (int round = 0, done = 0; done < count; ++round) {
+                for (const Turn& turn : kRound) {
+                    const int l = round - turn.behind, w = l / kLayers * kWaves + turn.slot, k = l % kLayers;
+                    if (l < 0 || w >= count) continue;
+                    if (turn.step == Step::Open && k == 0) {
+                        over_to(w - kWaves + 1);
+                        feed.release(over);
+                        if (w && r.stop && r.stop()) {
+                            count = w;
+                            continue;
+                        }
+                        begin(r, feed, waves, w);
                     }
-                    begin(r, feed, waves, w);
-                }
-                step(r, feed, waves, w, i);
-                if (i == kSteps - 1) {
-                    each([&](Side& d) { check(cudaEventRecord(d.slot[s].ended, d.st)); });
-                    ++done;
+                    step(r, feed, waves, w, k, turn.step);
+                    if (turn.step == Step::Open && k == kLayers - 1) {
+                        each([&](Side& d) { check(cudaEventRecord(d.slot[turn.slot].ended, d.st)); });
+                        ++done;
+                    }
                 }
             }
             over_to(count);
