@@ -99,20 +99,23 @@ struct QueryMemory {
         uint16_t plain[kEntries][kPlain + 16];               // a row is a piece longer than its values, as a stage's are
     };
     float top[kPromptWarps][kEntries];
+    int head, first;                                          // the block's: a warp has no register left for them after q_b
 };
-__global__ void __launch_bounds__(kPromptThreads) queries_kernel(const HeadWeights w, int heads, const Act8 inner, const float2* __restrict__ angles, int T,
+__global__ void __launch_bounds__(kPromptThreads) queries_kernel(const HeadWeights w, int heads, const Act8 inner, const float2* __restrict__ angles, const Rounds rounds,
                                                                  int8_t* __restrict__ codes, float* __restrict__ scale, uint16_t* __restrict__ turned) {
     extern __shared__ __align__(16) char shared[];
     QueryMemory& S = *reinterpret_cast<QueryMemory*>(shared);
     static_assert(kPartRows == kHeadDim && kLatent == 2 * kPartUnits && kKeyGroup == 64 && kPlain % 64 == 0);
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3, head = blockIdx.y;
-    const Pass rows(blockIdx.x, T);
-    const int n = rows.n;
+    const Share share(rounds, blockIdx.x);
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3, n = share.n;
+    if (n == 0) return;
+    if (threadIdx.x == 0) S.head = share.part, S.first = share.first;
+    const auto rows = [&](int e) { return S.first + e; };
     {
         constexpr int kTiles = kQueryRank / kTileCols;
         float f[kTwo][kEights][4];
         const int tile = warp * kTwo;
-        tile_product<iq::Q8_0>(f, S.room, w.q_b.w + ((size_t) head * (kHeadDim / kTileRows) + tile) * kTiles * kTileBytes<iq::Q8_0>, kTiles, Whole{inner, kQueryRank}, n, rows);
+        tile_product<iq::Q8_0>(f, S.room, w.q_b.w + ((size_t) share.part * (kHeadDim / kTileRows) + tile) * kTiles * kTileBytes<iq::Q8_0>, kTiles, Whole{inner, kQueryRank}, n, share);
 #pragma unroll
         for (int m = 0; m < kTwo; ++m) {
             const int col = (tile + m) * kTileRows;
@@ -132,7 +135,7 @@ __global__ void __launch_bounds__(kPromptThreads) queries_kernel(const HeadWeigh
                     if (e >= n) continue;
                     const Angle turn(__ldg(angles + (size_t) rows(e) * (kRope / 2) + c / 2));
                     const float a = odd ? other : mine, b = odd ? mine : other;
-                    *reinterpret_cast<uint32_t*>(turned + ((size_t) rows(e) * heads + head) * kRope + c) = bf_bits(turn.first(a, b)) | bf_bits(turn.second(a, b)) << 16;
+                    *reinterpret_cast<uint32_t*>(turned + ((size_t) rows(e) * heads + S.head) * kRope + c) = bf_bits(turn.first(a, b)) | bf_bits(turn.second(a, b)) << 16;
                 }
         }
     }
@@ -142,7 +145,7 @@ __global__ void __launch_bounds__(kPromptThreads) queries_kernel(const HeadWeigh
     for (int half = 0; half < 2; ++half) {
         const int unit = half * kPromptWarps + warp, group = unit / 2;
         float f[kEights][8];
-        block_units(f, w.k_b + ((size_t) head * (kLatent / 32) + unit) * kUnits * kUnitBytes, kUnits, n,
+        block_units(f, w.k_b + ((size_t) S.head * (kLatent / 32) + unit) * kUnits * kUnitBytes, kUnits, n,
                     [&](int k, int u) { return *reinterpret_cast<const uint2*>(S.plain[8 * k + g] + 16 * u + 4 * t); });
         // a scale for 64 of them: two warps'
 #pragma unroll
@@ -168,7 +171,7 @@ __global__ void __launch_bounds__(kPromptThreads) queries_kernel(const HeadWeigh
                 for (int r = 0; r < 4; ++r) four |= (uint32_t) (uint8_t) s.code(f[k][2 * r + i]) << (8 * r);
                 four = across(four, g & 3);
                 if (e >= n) continue;
-                const size_t to = (size_t) rows(e) * heads + head;
+                const size_t to = (size_t) rows(e) * heads + S.head;
                 *reinterpret_cast<uint32_t*>(codes + to * kLatent + 32 * unit + 8 * (g & 3) + (g & 4)) = four;
                 if (g == 0 && (warp & 1) == 0) scale[to * kKeyGroups + group] = __fmul_rn(s.s, 1.0f / 16);
             }
@@ -178,12 +181,13 @@ __global__ void __launch_bounds__(kPromptThreads) queries_kernel(const HeadWeigh
 
 // attn_output: the card's part, FP16
 template <int TY>
-__global__ void __launch_bounds__(kPromptThreads) out_kernel(const uint8_t* __restrict__ w, int cols, const Act8 x, int T, uint16_t* __restrict__ own) {
+__global__ void __launch_bounds__(kPromptThreads) out_kernel(const uint8_t* __restrict__ w, int cols, const Act8 x, const Rounds rounds, uint16_t* __restrict__ own) {
     extern __shared__ __align__(16) char shared[];
     auto& room = *reinterpret_cast<TileRoom<TY>*>(shared);
+    const Share rows(rounds, blockIdx.x);
+    if (rows.n == 0) return;
     stage_grid<TY>(room.grid);
-    const int tile = (blockIdx.y * kPromptWarps + (threadIdx.x >> 5)) * kTwo;
-    const Pass rows(blockIdx.x, T);
+    const int tile = (rows.part * kPromptWarps + (threadIdx.x >> 5)) * kTwo;
     float f[kTwo][kEights][4];
     tile_product<TY>(f, room, w + (size_t) tile * (cols / kTileCols) * kTileBytes<TY>, cols / kTileCols, Whole{x, cols}, rows.n, rows);
 #pragma unroll
@@ -305,17 +309,19 @@ void prompt_angles(const RopePos* places, int T, const RowAngles& out, void* str
 void prompt_queries(const HeadWeights& w, int heads, const Act8& inner, const float* angles, int T, const HeadQueries& out, void* stream) {
     require(prompt_rows(T) && w.q_b.type == iq::Q8_0, "prompt_queries: rows");
     allow_shared(queries_kernel, sizeof(QueryMemory), "prompt_queries");
-    queries_kernel<<<dim3(passes(T), heads), kPromptThreads, sizeof(QueryMemory), (cudaStream_t) stream>>>(w, heads, inner, reinterpret_cast<const float2*>(angles), T, out.codes, out.scale,
-                                                                                                                         out.turned);
+    const Rounds rounds(T, heads);
+    queries_kernel<<<rounds.blocks, kPromptThreads, sizeof(QueryMemory), (cudaStream_t) stream>>>(w, heads, inner, reinterpret_cast<const float2*>(angles), rounds, out.codes, out.scale,
+                                                                                                  out.turned);
     check_launch("prompt_queries");
 }
 void prompt_attention_out(const Tiles& w, int heads, const Act8& x, int T, uint16_t* own, void* stream) {
     require(prompt_rows(T) && kEmbd % kPartRows == 0, "prompt_attention_out: rows");
+    const Rounds rounds(T, kEmbd / kPartRows);
     switch (w.type) {
 #define GRANITE_HY_CASE(TY)                                                                                                                                        \
     case iq::TY:                                                                                                                                                   \
         allow_shared(out_kernel<iq::TY>, sizeof(TileRoom<iq::TY>), "prompt_attention_out");                                                                        \
-        out_kernel<iq::TY><<<dim3(passes(T), kEmbd / kPartRows), kPromptThreads, sizeof(TileRoom<iq::TY>), (cudaStream_t) stream>>>(w.w, heads * kHeadDim, x, T, own); \
+        out_kernel<iq::TY><<<rounds.blocks, kPromptThreads, sizeof(TileRoom<iq::TY>), (cudaStream_t) stream>>>(w.w, heads * kHeadDim, x, rounds, own); \
         break;
         GRANITE_HY_GATE_TYPES(GRANITE_HY_CASE)
 #undef GRANITE_HY_CASE

@@ -584,6 +584,27 @@ struct Pass {
 };
 inline int passes(int T) { return (T + kEntries - 1) / kEntries; }
 
+/// The blocks that `parts` parts of a matrix are for T rows. A block fills a processor, so they run in rounds: those of the last round are cut
+/// into pieces of fewer rows, as many as find a processor.
+constexpr int kProcessors = 82;
+struct Rounds {
+    int T, passes, whole, pieces, blocks;                    // whole: blocks with all of a pass
+    Rounds(int T, int parts) : T(T), passes((T + kEntries - 1) / kEntries) {
+        const int all = passes * parts, last = all % kProcessors;
+        pieces = last == 0 ? 1 : 4 * last <= kProcessors ? 4 : 2 * last <= kProcessors ? 2 : 1;
+        whole = all - last, blocks = whole + last * pieces;
+    }
+};
+/// Which part and rows a block has: the blocks of a part go one after the other over the rows. n is 0 where a piece is past the last.
+struct Share : Pass {
+    int part;
+    __device__ __forceinline__ Share(const Rounds& r, int block) : Pass(0, 0) {
+        const int in = block - r.whole, at = in < 0 ? block : r.whole + in / r.pieces, many = in < 0 ? kEntries : kEntries / r.pieces;
+        part = at / r.passes;
+        first = at % r.passes * kEntries + (in < 0 ? 0 : in % r.pieces * many), n = max(min(r.T - first, many), 0);
+    }
+};
+
 /// A kernel's shared memory, which it asks for at its launch: more than a kernel may declare.
 template <class Kernel>
 void allow_shared(Kernel* kernel, size_t bytes, const char* what) {
