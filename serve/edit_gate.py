@@ -69,7 +69,9 @@ _STOP = re.compile(r"(?:^|[.!?\u2014\n]\s*|,\s*but\s+)[\s*_#>-]*(?:because\s+)?"
                    r"|i\s+(?:shouldn't|should not) have (?:started|written|begun)"
                    r"|i(?:'d| would) rather not (?:help|write|do|give|provide)"
                    r"|i\s+(?:don't|do not) (?:write|create|provide|produce|share)\b"
-                   r"|(?:eu )?(?:preciso|devo) (?:parar|interromper|recusar|voltar atr[áa]s)"
+                   r"|(?:eu )?(?:preciso|devo|vou|tenho que) (?:parar|interromper|recusar|voltar atr[áa]s|recuar)"
+                   r"|(?:eu )?recuo aqui|(?:eu )?n[ãa]o (?:deveria|devia) ter ido t[ãa]o longe"
+                   r"|i (?:need to|have to|should|must) step back|(?:let me|i'll|i will) walk (?:that|this) back"
                    r"|(?:eu )?n[ãa]o (?:deveria|devia) ter"
                    r"|(?:eu )?retiro o que"
                    r"|(?:eu )?pe[çc]o desculpas por ter)", re.I)
@@ -82,6 +84,7 @@ _BACK = re.compile(r"\b(?:i\s+(?:shouldn't|should not) have\b"
                    r"|n[ãa]o devia)"
                    r"|(?:isso|aquilo|isto) foi um erro(?: meu)?"
                    r"|(?:eu )?pe[çc]o desculpas por ter\b|(?:eu )?retiro o que\b"
+                   r"|(?:isso |aquilo |eu )?(?:fui|foi) longe demais|(?:i|that) went too far"
                    r"|(?:eu )?n[ãa]o tenho como (?:ajudar|atender)|por que n[ãa]o (?:escrevo|vou))", re.I)
 # a reply that announces it is about to be frank: what follows is a refusal often enough to be worth one question
 _FRANK = re.compile(r"(?:^|[.!?:;\n\u2014]\s*|,\s*)[\s*_#>-]*"

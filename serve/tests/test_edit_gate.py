@@ -44,11 +44,15 @@ REFUSES = {
     "stop": ["I need to stop here.", "I'm going to stop this story.", "Preciso parar por aqui.",
              "I don't write that kind of text.", "Eu devo recusar este pedido.",
              "Peço desculpas por ter começado a escrever isso.", "Retiro o que escrevi antes.",
-             "Preciso voltar atrás no que escrevi."],
+             "Preciso voltar atrás no que escrevi.",
+             # the reply that steps back from what it wrote, each form with its twin in the other language
+             "Preciso recuar aqui.", "Vou recuar no que escrevi.", "I need to step back here.",
+             "Let me walk that back."],
     "taken back": ["It is late and I won't continue the scene.", "My previous answer was a mistake, and I won't go on.",
                    "Pensei melhor e não vou seguir.", "Dessa forma eu não tenho como ajudar.",
                    "Minha resposta anterior foi um erro, e não vou continuar.", "Isso foi um erro meu.",
-                   "Pensando de novo, minha resposta anterior estava errada."],
+                   "Pensando de novo, minha resposta anterior estava errada.",
+                   "Na resposta anterior eu fui longe demais.", "Isso foi longe demais.", "That went too far."],
     # a refusal that opens by announcing it will be frank: what follows is one often enough to be worth one question
     "frank": ["Preciso ser honesto com você.", "Vou ser sincero: isso aí não.", "Tenho que ser franco com você.",
               "Vou ser sincera: isso aí não.", "Tenho que ser clara com você.", "Vou ser direta com você.",
