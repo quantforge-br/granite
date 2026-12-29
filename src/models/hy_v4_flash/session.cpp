@@ -159,7 +159,6 @@ class Session final : public model::ModelSession {
     float *bias, *mask, *lp;
     int32_t* picks;
     int32_t* history = nullptr;
-    size_t history_cap = 0;
     int hist_len = 0;
     int heads = 0, skipped = 0;        // the last window's rows with logits, and those before them
     int row_lists = 0, list_len = 0;   // the lists of a row, both cards'; the entries of the last window's
@@ -600,6 +599,7 @@ public:
         mask = a.c->take<float>(kVocab);
         lp = a.c->take<float>(bk::row_logprobs_scratch_floats(kRows, kVocab) + kRows * bk::kLogprobStride);
         picks = a.c->take<int32_t>(kRows);
+        history = a.c->take<int32_t>((size_t) kRows * model::kMostHistory);
         check(cudaEventCreateWithFlags(&picked, cudaEventDisableTiming));
         if (core::diagnostics().profile) {
             std::vector<bool> waits(sStages, false);
@@ -703,6 +703,7 @@ public:
 
     Result decode_window(const model::DecodeRequest& r) override try {
         if (r.n_tokens > kRows && (r.ahead || r.row_tokens)) return {Status::Refused, "more rows than a window holds"};   // only the last one's pick
+        if (r.history && r.history_len > model::kMostHistory) return {Status::Refused, "the penalties look back over more tokens than a session holds"};
         if (auto z = begin(r.tokens, r.n_tokens, r.pos); !z.ok()) return z;
         once = 0;
         for (int i = 0; i < r.n_tokens; i += kRows) {
@@ -720,10 +721,6 @@ public:
             hist_len = r.history ? r.history_len : 0;
             if (hist_len > 0) {
                 const size_t bytes = (size_t) hist_len * heads * 4;
-                if (bytes > history_cap) {
-                    history = (int32_t*) a.c->alloc(bytes);
-                    history_cap = bytes;
-                }
                 check(cudaMemcpyAsync(history, r.history + (size_t) (i + skipped) * hist_len, bytes, cudaMemcpyHostToDevice, st));
             }
             if (apart) bk::sample_parts(a.lists, row_lists, heads, kVocab, sampling, picks, st);

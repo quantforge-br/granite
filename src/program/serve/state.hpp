@@ -93,7 +93,7 @@ public:
     virtual void print_info() = 0;   // the INFO line
     /// The pack's tokenizer rule, set before the input starts.
     granite::model::ModelAdapter::PreTokenizer pre_{};
-    static constexpr int kPenaltyWindowCap = 4096;
+    static constexpr int kPenaltyWindowCap = granite::model::kMostHistory;
     // ---- what a model answers: one call per batch window at most, the rest per command or per request
     virtual bool next_batch_window() = 0;
     virtual bool vram_command(const std::string& cmd, std::string& e, bool for_sleep, std::string* reply = nullptr) = 0;

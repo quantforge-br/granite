@@ -196,7 +196,6 @@ class Session final : public model::ModelSession {
     float *logits = nullptr, *bias = nullptr, *mask = nullptr, *lp = nullptr;
     int* picks = nullptr;
     int* history = nullptr;
-    size_t history_cap = 0;
     int hist_len = 0, heads = 0;
     int skipped = 0;   // the last window's rows before those the draws read
     int64_t at = 0;
@@ -1142,6 +1141,7 @@ public:
         mask = floats((size_t) V);
         lp = floats(bk::row_logprobs_scratch_floats(kRows, V) + (size_t) kRows * bk::kLogprobStride);
         picks = static_cast<int*>(a.c->alloc((size_t) kRows * 4));
+        history = static_cast<int*>(a.c->alloc((size_t) kRows * model::kMostHistory * 4));
         if (m.draft_) draft = std::make_unique<Drafter>(m, lanes[1].st);
         for (int k = 0; k < g.n_layers; ++k)
             if (k + 1 == g.n_layers || (draft && draft->slot_of(k) >= 0)) stops.push_back(k + 1);
@@ -1312,6 +1312,7 @@ public:
     Result decode_window(const model::DecodeRequest& r) override try {
         once = 0;
         if (r.ahead && r.n_tokens > kRows) return {Status::Refused, "more rows read ahead than a window holds"};
+        if (r.history && r.history_len > model::kMostHistory) return {Status::Refused, "the penalties look back over more tokens than a session holds"};
         if (Result z = begin(r.tokens, r.n_tokens, r.pos); !z.ok()) return z;
         tap_from = 0;
         heads = 0;
@@ -1337,10 +1338,6 @@ public:
             hist_len = r.history ? r.history_len : 0;
             if (hist_len > 0) {
                 const size_t bytes = (size_t) hist_len * heads * 4;
-                if (bytes > history_cap) {
-                    history = static_cast<int*>(a.c->alloc(bytes));
-                    history_cap = bytes;
-                }
                 check(cudaMemcpyAsync(history, r.history + (size_t) (i + skipped) * hist_len, bytes, cudaMemcpyHostToDevice, st));
             }
             pick_rows(skipped, heads, hist_len);
