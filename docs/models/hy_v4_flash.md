@@ -60,7 +60,7 @@ bin/granite serve --model model.granite --engram Hy4.1-flash-Engram-BF16.gguf --
 The path takes exactly two alike cards with peer access and one session. Sparse layers keep int8 latents and BF16 turned keys, on
 both cards by default. `--kv basinkv` is an explicit opt-in that keeps a resident prefix of each sparse cache on the cards and backs
 the suffix with one shared mapped, pinned host allocation. It reduces device-cache residency at the cost of PCIe reads for cold
-sparse rows. Sliding-window rings remain on the cards in both modes.
+sparse rows. It does not page expert weights or reduce the resident expert set. Sliding-window rings remain on the cards in both modes.
 
 A window's kernels replay from captured graphs, one a card for each shape of window: a shape's first window runs from the
 stream, its second is captured. Processors that a launch leaves free take other work of the layer: the attention's output gate runs
