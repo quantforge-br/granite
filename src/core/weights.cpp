@@ -166,6 +166,10 @@ bool WeightTable::load(const PackFiles& pack, void* arena_base, uint64_t arena_b
             return false;
         }
         r.name = name;
+        if (kind < 0 || kind > 5) {
+            err = r.name + ": the dense index gives it kind " + std::to_string(kind) + ", which this build does not read";
+            return false;
+        }
         // 16-bit floats are stored as they are in the GGUF:
         // index kinds 4 (BF16) and 5 (F16) are copied and take the engine forms of kinds 1 and 3
         if (kind == 4 || kind == 5) {
@@ -319,6 +323,13 @@ bool WeightTable::load(const PackFiles& pack, void* arena_base, uint64_t arena_b
                               (unsigned long long) r.dst_bytes, (unsigned long long) want_src,
                               (unsigned long long) want_dst);
                 err = buf;
+                bad = true;
+            }
+            // a copied one holds what its shape says: the kernels go by the shape
+            const uint64_t width = r.raw16 ? 2 : r.kind == WeightKind::F32 ? 4 : 0;
+            if (width != 0 && (!mul_u64(row_elems, width, want_dst) || r.dst_bytes != want_dst)) {
+                err = r.name + ": " + std::to_string(row_elems) + " elements of " + std::to_string(width) + " B do not make its " +
+                      std::to_string(r.dst_bytes) + " B";
                 bad = true;
             }
             segs[n_segs++] = Seg{0, r.src_bytes, 0, r.dst_bytes, c};
