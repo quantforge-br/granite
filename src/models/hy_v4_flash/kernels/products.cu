@@ -53,7 +53,7 @@ __global__ void __launch_bounds__(kThreads) open_kernel(const LatentWeights l, c
         for (int first = 0; first < T; first += kPass) {
             if (item < latents) {
                 const int which = item < kQ ? 0 : item < kQ + kKv ? 1 : 2, tile = item - (which == 0 ? 0 : which == 1 ? kQ : kQ + kKv);
-                const uint8_t* const w = (which == 0 ? l.q_a : which == 1 ? l.kv_a : key) + (size_t) tile * (kEmbd / 16) * kUnitBytes;
+                const uint8_t* const w = (which == 0 ? l.q_a : which == 1 ? l.kv_a : key) + tile * kUnitRow<kEmbd>;
                 unit_rows<kEmbd>(part.unit, w, b, first, T, which == 0 ? out.q : which == 1 ? out.kv : out.key,
                                  which == 0 ? kQueryRank : which == 1 ? kKeyRow : kIndexDim, 32 * tile);
                 continue;
@@ -107,7 +107,7 @@ __global__ void __launch_bounds__(kThreads) dense_in_kernel(const DenseWeights w
     for (int first = 0; first < T; first += kPass) {
         const int n = min(T - first, kPass);
         UnitSums f;
-        run_units(f, (warp < 2 ? w.gate : w.up) + (size_t) tile * 2 * kUnits * kUnitBytes, (warp & 1) * kUnits, kUnits, BfRows(x, kEmbd, first, T));
+        run_units(f, (warp < 2 ? w.gate : w.up) + tile * kUnitRow<kEmbd>, (warp & 1) * kUnits, kUnits, BfRows(x, kEmbd, first, T));
         part[warp].put(f);
         __syncthreads();
 #pragma unroll 1
@@ -127,7 +127,7 @@ __global__ void __launch_bounds__(kThreads) dense_out_kernel(const uint8_t* __re
     for (int first = 0; first < T; first += kPass) {
         const int n = min(T - first, kPass);
         UnitSums f;
-        run_units(f, w + (size_t) tile * (kCols / 16) * kUnitBytes, warp * kUnits, kUnits, BfRows(x, kCols, first, T));
+        run_units(f, w + tile * kUnitRow<kCols>, warp * kUnits, kUnits, BfRows(x, kCols, first, T));
         part[warp].put(f);
         __syncthreads();
 #pragma unroll 1

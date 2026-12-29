@@ -123,21 +123,21 @@ inline double rounded_bf16(double x) {
     return std::ldexp(rounded(std::ldexp(m, 8)), e - 8);
 }
 
-// A BF16 matrix as values and as the pack's units.
+// A BF16 matrix as values and as a card holds its units: what fills up a row is NaN.
 struct Units {
     int rows, cols;
     std::vector<uint8_t> bytes;
     Values value;
     const uint8_t* on = nullptr;
-    Units(int rows, int cols, double size, Rng& rng) : rows(rows), cols(cols), bytes((size_t) rows * cols * 2), value((size_t) rows * cols) {
+    Units(int rows, int cols, double size, Rng& rng) : rows(rows), cols(cols), bytes((size_t) rows / 32 * unit_row(cols), 0xff), value((size_t) rows * cols) {
         std::normal_distribution<double> n(0, size);
         for (int r = 0; r < rows; ++r)
             for (int c = 0; c < cols; ++c) {
                 const uint16_t b = bf16_bits(n(rng));
                 value[(size_t) r * cols + c] = bf16_value(b);
-                const size_t unit = (size_t) (r / 32) * (cols / 16) + c / 16;
+                const size_t unit = r / 32 * unit_row(cols) + (size_t) c / 16 * kUnitBytes;
                 const int row = r % 16, col = c % 16, lane = 4 * (row % 8) + col / 4;
-                std::memcpy(bytes.data() + unit * 1024 + r % 32 / 16 * 512 + lane * 16 + 8 * (col % 4 / 2) + 4 * (row / 8) + 2 * (col % 2), &b, 2);
+                std::memcpy(bytes.data() + unit + r % 32 / 16 * 512 + lane * 16 + 8 * (col % 4 / 2) + 4 * (row / 8) + 2 * (col % 2), &b, 2);
             }
         on = dev(bytes);
     }

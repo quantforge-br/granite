@@ -309,7 +309,7 @@ __global__ void __launch_bounds__(kThreads) correct_kernel(const DraftWeights w,
     // ---- down: a warp 32 rows
     {
         UnitSums d;
-        run_units(d, w.down + (size_t) (warp * (kHalf / 16) + blockIdx.x) * kUnitBytes, 0, 1,
+        run_units(d, w.down + warp * kUnitRow<kHalf> + blockIdx.x * kUnitBytes, 0, 1,
                   [&](int) { return lane < 4 ? *reinterpret_cast<const uint2*>(S.hidden + 4 * lane) : make_uint2(0u, 0u); });
         if ((lane & 3) == 0)
 #pragma unroll

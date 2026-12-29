@@ -63,28 +63,34 @@ struct HyModel::Reader {
         if (!t) throw std::runtime_error(name + " is missing");
         return *t;
     }
-    // Part `part` of `parts` equal ones of a tensor of `bytes` bytes.
-    const void* take(const std::string& name, int type, uint64_t bytes, int part = 0, int parts = 1) const {
+    // Part `part` of `parts` equal ones of a tensor of `bytes` bytes. In `rows` rows, if they are to be `apart` bytes apart and not next to
+    // each other.
+    const void* take(const std::string& name, int type, uint64_t bytes, int part = 0, int parts = 1, int rows = 1, size_t apart = 0) const {
         const TensorRef& t = find(name);
         if (t.type != type || t.bytes != bytes || bytes % parts)
             throw std::runtime_error(name + " has type " + std::to_string(t.type) + " and " + std::to_string(t.bytes) + " bytes, not " +
                                      std::to_string(type) + " and " + std::to_string(bytes));
+        const uint64_t mine = bytes / parts;
+        if (apart * rows <= mine) rows = 1;
         const size_t at = c.weights;
-        c.weights = at + aligned(bytes / parts);
+        c.weights = at + aligned(rows > 1 ? apart * rows : mine);
         if (!room) return nullptr;
-        core::LoadItem it;
-        it.file = file;
-        it.off = t.offset + bytes / parts * part;
-        it.bytes = bytes / parts;
-        it.dev = room + at;
-        it.device = c.id;
-        reads.add(it);
-        return it.dev;
+        for (int r = 0; r < rows; ++r) {
+            core::LoadItem it;
+            it.file = file;
+            it.bytes = mine / rows;
+            it.off = t.offset + mine * part + it.bytes * r;
+            it.dev = room + at + apart * r;
+            it.device = c.id;
+            reads.add(it);
+        }
+        return room + at;
     }
     const float* floats(const std::string& name, uint64_t n) const { return static_cast<const float*>(take(name, kTypeF32, n * 4)); }
     /// BF16 units of `rows` by `cols`: whole, or the card's half of the rows.
-    const uint8_t* units(const std::string& name, int64_t rows, int64_t cols, bool half = false) const {
-        return static_cast<const uint8_t*>(take(name, kTypeUnits + kTypeBf16, (uint64_t) (rows * cols * 2), half ? c.index : 0, half ? kCards : 1));
+    const uint8_t* units(const std::string& name, int rows, int cols, bool half = false) const {
+        const int parts = half ? kCards : 1;
+        return static_cast<const uint8_t*>(take(name, kTypeUnits + kTypeBf16, (uint64_t) rows * cols * 2, half ? c.index : 0, parts, rows / parts / 32, unit_row(cols)));
     }
     /// Tiles of `rows` by `cols` in whichever of the types a kernel takes: whole, or the card's half of the rows.
     Tiles tiles(const std::string& name, int64_t rows, int64_t cols, bool half = false) const {
