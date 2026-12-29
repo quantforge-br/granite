@@ -249,11 +249,11 @@ struct Step {
                 f[i] = __fmaf_rn(__fmaf_rn(whole(c[i]), k[i >> 1], one), s[i & 1], f[i]);
             }
         } else {
-            mma8(c, a, *reinterpret_cast<const uint2*>(b));
-            // a scale's last two bits are zero, so 1.5 2^23 times it is exact, and one operation takes it off and scales
-            const float z[2] = {__fmul_rn(s[0], -kBias), __fmul_rn(s[1], -kBias)};
+            // from zero and then converted: a sum that starts as a float's bits first needs them in four registers
+            c[0] = c[1] = c[2] = c[3] = 0;
+            mma8_more(c, a, *reinterpret_cast<const uint2*>(b));
 #pragma unroll
-            for (int i = 0; i < 4; ++i) f[i] = __fmaf_rn(__fmaf_rn(__int_as_float(c[i]), s[i & 1], z[i & 1]), k[i >> 1], f[i]);
+            for (int i = 0; i < 4; ++i) f[i] = __fmaf_rn(__fmul_rn((float) c[i], s[i & 1]), k[i >> 1], f[i]);
         }
         if constexpr (kMins) {
             const float2 sum = *sums;
@@ -264,14 +264,14 @@ struct Step {
 };
 
 /// The same where kWide columns of the entries have one scale: the turn's products add up as integers, each times its block's own small one, and
-/// become a float once. Q1_0's have none of their own: they add up in the product itself.
+/// become a float once. Q1_0's have none of their own: they add up in the products themselves, every other one in a second sum, for a product
+/// starts once the one that it adds to is done.
 template <int TY>
 struct WideStep {
     using W = Walk<TY>;
     static constexpr bool kTwo = W::kHalves == 2, kBare = TY == iq::Q1_0_N;
     static_assert(!W::kMins && TY != iq::Q8_0 && kWide == 4 * kUnit);
-    // Q1_0: 127 kWide is below 2^22, so the sums stay floats' bits; the others': 62 127 31 kWide is below 2^31
-    static constexpr int kStart = kBare ? kBiasBits : 0;
+    static constexpr int kSums = kBare ? 2 : 1;          // at most 62 127 31 kWide in size, below 2^31
     uint32_t a[4];
     int of[2][2];                                        // rows g and g + 8, of the first 16 columns and of the second
     __device__ __forceinline__ void open(const W& w, const uint32_t* grid, int j) {
@@ -308,9 +308,7 @@ struct WideStep {
         const float2 both = *s;
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
-            const float k = i & 1 ? both.y : both.x;
-            const float v = kBare ? __fmaf_rn(__int_as_float(c[i]), k, __fmul_rn(k, -kBias)) : __fmul_rn((float) c[i], k);
-            f[i] = __fmaf_rn(v, d[i >> 1], f[i]);
+            f[i] = __fmaf_rn(__fmul_rn((float) c[i], i & 1 ? both.y : both.x), d[i >> 1], f[i]);
         }
     }
 };
@@ -397,10 +395,13 @@ __device__ __forceinline__ void tile_product(float (&f)[M][N][4], TileRoom<TY, 8
                         step[j].open(now, room.grid, j);
                     }
                     parts<PARTS, N, 8 * N>(ne, [&](int n) {
-                        constexpr int z = WideStep<TY>::kStart;
-                        int c[4] = {z, z, z, z};
+                        constexpr int kSums = WideStep<TY>::kSums;
+                        int sums[kSums][4] = {}, (&c)[4] = sums[0];
 #pragma unroll
-                        for (int j = 0; j < D; ++j) step[j].add(c, b + j * (kUnit / 4) + n * (8 * 4 * at.kLong));
+                        for (int j = 0; j < D; ++j) step[j].add(sums[j % kSums], b + j * (kUnit / 4) + n * (8 * 4 * at.kLong));
+                        if constexpr (kSums == 2)
+#pragma unroll
+                            for (int i = 0; i < 4; ++i) c[i] += sums[1][i];
                         WideStep<TY>::close(f[m][n], c, d, s + 4 * n);
                     });
                     continue;
