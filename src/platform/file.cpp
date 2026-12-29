@@ -169,7 +169,8 @@ bool rename_replace(const std::string& from, const std::string& to) {
 bool remove_file(const std::string& path) {
     std::error_code ec;
     std::filesystem::remove(path, ec);
-    return !std::filesystem::exists(path, ec);
+    const bool there = std::filesystem::exists(path, ec);
+    return !there && !ec;   // an error: nobody can tell
 }
 
 bool touch_file(const std::string& path) {

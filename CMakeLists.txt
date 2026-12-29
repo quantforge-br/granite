@@ -537,6 +537,8 @@ target_compile_definitions(granite-bench PRIVATE
   GRANITE_BENCH_CUDA="${CMAKE_CUDA_COMPILER_VERSION}")
 
 if(BUILD_TESTING)
+find_package(Python3 COMPONENTS Interpreter QUIET)
+
 # closing the engine's stdin mid-request stops it (runs the real engine on a model pack:
 # -DGRANITE_STDIN_STOP_MODEL=<pack>, with python3; -DGRANITE_STDIN_STOP_ARGS=<engine args, ;-separated>)
 if(GRANITE_STDIN_STOP_MODEL AND Python3_Interpreter_FOUND)
@@ -614,7 +616,6 @@ add_executable(gqa_attn_parity tests/kernels/gqa_attn_parity.cpp)
 target_link_libraries(gqa_attn_parity PRIVATE kernels_infra ${_gpu_runtime_target})
 granite_gpu_test(NAME gqa_attn_parity COMMAND gqa_attn_parity)
 set_tests_properties(gqa_attn_parity PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
-find_package(Python3 COMPONENTS Interpreter QUIET)
 
 # appending a community row to docs/community/benchmarks.json: formatting cases, and a byte comparison with
 # tools/check_benchmarks.py --fix (python3)
@@ -638,11 +639,16 @@ if(Python3_Interpreter_FOUND)
 endif()
 
 # the C++ tokenizer's ids against tools/tokenizer.py over a corpus
-# (-DGRANITE_TOKENIZER_DIR=<a pack's extracted tokenizer/ directory>, with python3 and the regex package)
+# (-DGRANITE_TOKENIZER_DIR=<a pack's extracted tokenizer/ directory>, with python3 and the regex package;
+# -DGRANITE_TOKENIZER_BIG=<more text files, ;-separated>)
 if(GRANITE_TOKENIZER_DIR AND Python3_Interpreter_FOUND)
+  set(_tokenizer_big "")
+  if(GRANITE_TOKENIZER_BIG)
+    set(_tokenizer_big --big ${GRANITE_TOKENIZER_BIG})
+  endif()
   granite_cpu_test(NAME tokenizer_parity
                   COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/tokenizer_parity.py
-                          $<TARGET_FILE:tokenizer_test> ${GRANITE_TOKENIZER_DIR} ${GRANITE_TOKENIZER_BIG})
+                          $<TARGET_FILE:tokenizer_test> ${GRANITE_TOKENIZER_DIR} ${_tokenizer_big})
   set_tests_properties(tokenizer_parity PROPERTIES TIMEOUT 600 SKIP_RETURN_CODE 77)
 endif()
 # the converter and migration tests need an interpreter WITH numpy: probe the configured one, a .venv, and the

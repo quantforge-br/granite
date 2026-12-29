@@ -189,7 +189,7 @@ int main(int argc, char** argv) {
                 ok = encode(group, v.canvas, out) && std::fwrite(hdr, sizeof hdr, 1, o) == 1 &&
                      std::fwrite(out.data(), sizeof(float) * (size_t) n_embd, (size_t) n, o) == (size_t) n;
             }
-            if (o) std::fclose(o);
+            if (o) ok = std::fclose(o) == 0 && ok;   // what the buffer held may fail here
             if (!ok) { std::printf("ERR the video could not be encoded to %s\n", out_path.c_str()); std::fflush(stdout); continue; }
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
             std::printf("OK %d %d %d %.0f %s\n", v.groups(), nx, ny, ms, times_text(group_times(v.indices, v.fps)).c_str());
@@ -218,9 +218,9 @@ int main(int argc, char** argv) {
         FILE* o = std::fopen(out_path.c_str(), "wb");
         if (!o) { std::printf("ERR cannot write %s\n", out_path.c_str()); std::fflush(stdout); continue; }
         const int32_t hdr[5] = {0x31455653, n, nx, ny, n_embd};
-        const bool ok = std::fwrite(hdr, sizeof hdr, 1, o) == 1 &&
-                        std::fwrite(out.data(), sizeof(float) * (size_t) n_embd, (size_t) n, o) == (size_t) n;
-        std::fclose(o);
+        bool ok = std::fwrite(hdr, sizeof hdr, 1, o) == 1 &&
+                  std::fwrite(out.data(), sizeof(float) * (size_t) n_embd, (size_t) n, o) == (size_t) n;
+        ok = std::fclose(o) == 0 && ok;
         if (!ok) { std::printf("ERR short write to %s\n", out_path.c_str()); std::fflush(stdout); continue; }
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         std::printf("OK %d %d %d %.0f\n", n, nx, ny, ms);

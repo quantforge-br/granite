@@ -145,7 +145,7 @@ bool Mistral5Model::moe(Card& c, const std::string& b, int layer, core::LoadPlan
         m = {w, rows, K};
         for (const auto& [name, n] : parts) {
             const TensorRef* const t = pack_.find(b + name);
-            if (!t || t->type != kTypeBF16 || t->shape != std::vector<uint64_t>{(uint64_t) K, (uint64_t) n} || K % 128 || n % 16) {
+            if (!t || t->type != kTypeBF16 || t->shape != std::vector<uint64_t>{(uint64_t) K, (uint64_t) n} || t->bytes != (uint64_t) K * n * 2 || K % 128 || n % 16) {
                 err = b + name + (t ? " is not BF16 [" + std::to_string(n) + "][" + std::to_string(K) + "]" : " is missing");
                 return false;
             }

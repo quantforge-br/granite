@@ -235,6 +235,7 @@ class ProcessEngine:
     silent_note = None                   # why the server ended a silent engine
     last_err = None                      # an ERR that was the last stdout line
     stopping = False                     # set at shutdown: the engine is not started from then on
+    WRITE_WAIT_S = 5.0                   # how long QUIT waits for a write under way before the engine is terminated
     EXIT_WAIT_S = 5.0                    # how long the end of the output waits for the exit status before it is published
     slot_drafts = {}                     # batch slot -> (accepted, offered, time) of its last BDONE, counts None when absent
     batch = 0                            # --batch: the engine's batch slots (0: one request at a time)
@@ -323,6 +324,7 @@ class ProcessEngine:
         self.quit_s = QUIT_DISK_S if (flag_value(args, "--conversation-cache-disk-mib") or "0") != "0" else QUIT_S
         self.log_path = log
         self.proc, self.pump, self.log = None, None, None
+        self.wlock = threading.Lock()                    # serializes the process's stdin writes
         if "slot_cv" not in self.__dict__:               # restart() wakes waiters even when the start failed
             self.slot_cv = threading.Condition()
         if "sleep_lock" not in self.__dict__:            # start, sleep, wake and close never overlap, across restarts too
@@ -483,7 +485,6 @@ class ProcessEngine:
             self.prompt_lock = threading.Lock()         # one held prompt asked at a time: its answers come in order
         self.gen = self.__dict__.get("gen", 0) + 1      # which engine process this is
         self._ctl_erred = False                         # the control lines ended on an ERR
-        self.wlock = threading.Lock()                   # serializes stdin writes
         self.letter = self.letter_ms = None              # ASK: the letter the model gave for its own opening
         self.ask_tag = 0                                 # ... and the tag of the question it answers
         self.letter_why = ""                             # ... or why the question went unanswered
@@ -969,6 +970,15 @@ class ProcessEngine:
                 self.proc.stdin.flush()
         except PIPE_GONE:
             raise self._died() from None
+
+    def _send_stop(self) -> None:
+        """STOP for the solo request; an engine that is gone has stopped."""
+        try:
+            with self.wlock:
+                self.proc.stdin.write("STOP\n")
+                self.proc.stdin.flush()
+        except PIPE_GONE:
+            pass
 
     def _check_up(self) -> None:
         """EngineDied when this engine process is over or still loading: it would read a command once it is up."""
@@ -1576,11 +1586,12 @@ class ProcessEngine:
         """A header line and the text it counts, the text's bytes written as they are."""
         self._check_up()
         try:
-            self.proc.stdin.flush()
-            pipe = self.proc.stdin.buffer
-            pipe.write(head.encode("utf-8") + b"\n")
-            pipe.write(body)
-            pipe.flush()
+            with self.wlock:
+                self.proc.stdin.flush()
+                pipe = self.proc.stdin.buffer
+                pipe.write(head.encode("utf-8") + b"\n")
+                pipe.write(body)
+                pipe.flush()
         except PIPE_GONE:
             raise self._died() from None
 
@@ -1593,8 +1604,7 @@ class ProcessEngine:
             if isinstance(ids, PromptText):
                 body, spans = ids.encoded()
                 plain = " plain=" + ",".join(f"{a}:{b}" for a, b in spans) if spans else ""
-                with self.wlock:
-                    self._send_text(f"PROMPT {len(body)}{plain}", body)
+                self._send_text(f"PROMPT {len(body)}{plain}", body)
             else:
                 self._send("PROMPTI" + (" img" if embeddings else "") + " " + ",".join(str(int(t)) for t in ids))
             sent, silence = time.monotonic(), float(self.silence_s or 0)
@@ -1714,11 +1724,7 @@ class ProcessEngine:
             clip = " clip=1" if text.clip else ""
             self._send_text(f"GENT {int(max_new)}{keys}{clip} {len(body)}{plain}", body)
         else:
-            try:
-                self.proc.stdin.write(f"{head} {','.join(str(int(t)) for t in ids)}\n")
-                self.proc.stdin.flush()
-            except PIPE_GONE:                            # the engine died
-                raise self._died() from None
+            self._send(f"{head} {','.join(str(int(t)) for t in ids)}")
         done = False
         quiet = Silence(float(self.silence_s or 0), len(ids))
         beat = quiet.heard
@@ -1729,11 +1735,7 @@ class ProcessEngine:
                 if not soft_sent and stop_soon is not None and stop_soon.is_set():
                     if not self.can_stop:
                         return                            # an engine that cannot stop early: STOP and drain below
-                    try:
-                        self.proc.stdin.write("STOP\n")
-                        self.proc.stdin.flush()
-                    except PIPE_GONE:
-                        pass
+                    self._send_stop()
                     soft_sent = True
                 try:
                     line = self.lines.get(timeout=quiet.wait(0.5))    # polls the cancel event
@@ -1798,11 +1800,7 @@ class ProcessEngine:
         finally:
             if not done:                                  # consumer left early: STOP and drain to DONE
                 if self.can_stop:
-                    try:
-                        self.proc.stdin.write("STOP\n")
-                        self.proc.stdin.flush()
-                    except PIPE_GONE:
-                        pass
+                    self._send_stop()
                 # never wait untimed: this holds the request FIFO. With STOP the whole drain gets the current
                 # allowance; without it the engine runs to max_new, so each line only has to come in time.
                 quiet.heard = time.monotonic()
@@ -1852,9 +1850,14 @@ class ProcessEngine:
         try:
             if self.proc.poll() is None:
                 try:
-                    self.proc.stdin.write("QUIT\n")
-                    self.proc.stdin.flush()
-                    self.proc.stdin.close()  # the engine must see EOF before shutdown
+                    if not self.wlock.acquire(timeout=self.WRITE_WAIT_S):   # it stopped reading in the middle of a write
+                        raise subprocess.TimeoutExpired("QUIT", self.WRITE_WAIT_S)
+                    try:
+                        self.proc.stdin.write("QUIT\n")
+                        self.proc.stdin.flush()
+                        self.proc.stdin.close()  # the engine must see EOF before shutdown
+                    finally:
+                        self.wlock.release()
                     self.proc.wait(timeout=self.quit_s)
                 except (OSError, ValueError, subprocess.TimeoutExpired):
                     self.proc.terminate()

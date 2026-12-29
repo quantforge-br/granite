@@ -210,6 +210,9 @@ def make_handler(target: Service | Router):
                 raise BadBody(400, "the request body ended early")
             return data
 
+        def _json_body(self) -> bool:
+            return self.headers.get("Content-Type", "").lower().startswith("application/json")
+
         def _foreign_page(self) -> bool:
             """Without an API key, refuse a /v1 POST from another site's page: its Origin must be allowed (no Origin
             is fine) and, with one, the body must be JSON."""
@@ -224,7 +227,7 @@ def make_handler(target: Service | Router):
                                  f"web pages of {origin} may not use this server without an API key; start the server with --api-key KEY, "
                                  f"or add the page's host with --allowed-host (or its origin with --cors-origin)"}})
                 return True
-            if not self.headers.get("Content-Type", "").startswith("application/json"):
+            if not self._json_body():
                 self._json(415, {"error": {"message": "send application/json"}})
                 return True
             return False
@@ -668,7 +671,7 @@ def make_handler(target: Service | Router):
 
         def _own_page(self, what) -> bool:
             """Require a JSON body and no foreign Origin, so another site's page cannot control the model."""
-            if not self.headers.get("Content-Type", "").startswith("application/json"):
+            if not self._json_body():
                 self._json(415, {"error": {"message": "send application/json"}})
                 return False
             # Origin must be this server's address or a trusted origin; proxy-added headers prove nothing
@@ -725,6 +728,8 @@ def make_handler(target: Service | Router):
             checked_sampling(req)                             # a sampling value out of range is a 400 likewise
             max_new = checked_answer_cap(req, "max_completion_tokens", "max_tokens")
             checked_return_progress(req)                      # and a return_progress that is not a boolean
+            self.svc.reasoning_budget(req)
+            stop_strings(req)
             self._open_live("chatcmpl-" + uuid.uuid4().hex[:24], req)
             req[LOGPROBS_KEY] = checked_logprobs(req)         # and a bad logprobs / top_logprobs
             self._take_turn(bool(req.get("stream")))
@@ -732,8 +737,6 @@ def make_handler(target: Service | Router):
             req[BIAS_KEY] = checked_bias(req, self.svc.engine)     # a bad logit_bias is a 400 before streaming
             req[GRAMMAR_KEY] = self.svc.grammar_for(tools, req.get("tool_choice"), req.get("tools"),
                                                req.get("response_format"))
-            self.svc.reasoning_budget(req)                         # a bad value is a 400 before streaming
-            stop_strings(req)                                 # likewise a bad stop
             messages = self.svc.dialect.with_format(messages, req.get("response_format"), tools)
             messages = self.svc.gate_for(req, messages, force, req.get("response_format"))
             ids, thinking, max_new = self.svc.prepare(messages, tools, kw, max_new, force=force,

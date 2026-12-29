@@ -126,9 +126,9 @@ class MissingFieldsHide(unittest.TestCase):
         self.slot = {**self.svc.slot_table()[0][0], "is_processing": True, "state": "generation", "generated": 10}
         self.gpu = {k: None for k in GPU_KEYS} | {"index": 0, "mem_used": 1, "mem_total": 2, "pcie_gen": 5, "pcie_width": 16}
 
-    def draw(self, slot, gpu):
+    def draw(self, slot, gpu, harness=HARNESS):
         with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False) as f:
-            f.write(HARNESS)
+            f.write(harness)
         self.addCleanup(os.unlink, f.name)
         r = subprocess.run([NODE, f.name, str(ROOT / "serve" / "web" / "app.js")], input=json.dumps({"slot": slot, "gpu": gpu, "reqs": []}),
                            capture_output=True, text=True, timeout=30)
@@ -145,6 +145,12 @@ class MissingFieldsHide(unittest.TestCase):
         self.assertIn("Traffic in", out["gpu"])
         for gone in ("SM clock", "Memory clock", "Host → GPU", "Experts held", "Throttling"):
             self.assertNotIn(gone, out["gpu"])
+
+    def test_a_browser_that_keeps_nothing_still_draws(self):
+        storage = "sessionStorage: { getItem: () => null, setItem() {} }"
+        refuses = 'sessionStorage: { getItem() { throw new Error("denied"); }, setItem() { throw new Error("denied"); } }'
+        self.assertIn(storage, HARNESS)
+        self.assertEqual(self.draw(self.slot, self.gpu, HARNESS.replace(storage, refuses)), self.draw(self.slot, self.gpu))
 
     def test_each_lights_up_when_its_field_arrives(self):
         slot = {**self.slot, "started": 1, "path": "/v1/messages", "prompt_ms": 310.0, "accept_pos": [0.9, 0.5],

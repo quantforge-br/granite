@@ -110,7 +110,11 @@ class Vision:
         self.ready_s = 0.0                              # last start's time to READY
         self.proc = None
         if start:
-            self._start()
+            try:
+                self._start()
+            except (OSError, RuntimeError):
+                shutil.rmtree(self.dir, ignore_errors=True)
+                raise
         else:
             self.stopped = True
         self.lock = threading.Lock()
@@ -127,16 +131,15 @@ class Vision:
         frame_pipes(self.proc, False)
         try:
             line = self._readline(VISION_READY_S, "the vision encoder did not start")
-        except RuntimeError:                            # silent: it was ended, and is not left half-started
-            self.stopped = True
-            raise
-        if line.startswith("VIDEO "):                    # whether it reads video, before READY
-            self.video = line[6:].strip()
-            line = self._readline(VISION_READY_S, "the vision encoder did not start")
-        if not line.startswith("READY"):
+            if line.startswith("VIDEO "):                # whether it reads video, before READY
+                self.video = line[6:].strip()
+                line = self._readline(VISION_READY_S, "the vision encoder did not start")
+            if not line.startswith("READY"):
+                raise RuntimeError("the vision encoder did not start: " + line.strip())
+        except RuntimeError:                            # not left half-started
             self._kill()
             self.stopped = True
-            raise RuntimeError("the vision encoder did not start: " + line.strip())
+            raise
         self.ready_s = time.time() - t0
         self.stopped = False
 
@@ -434,8 +437,9 @@ class Vision:
             self.proc.stdin.write("QUIT\n")
             self.proc.stdin.flush()
             self.proc.wait(timeout=10)
-        except Exception:
-            self.proc.kill()
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            pass
+        self._kill()                                    # nothing to end when it quit; its pipes close either way
 
     def close(self):
         """Shutdown: the encoder quits, and its work folder goes with the embeddings cached in it."""

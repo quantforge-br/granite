@@ -1,6 +1,7 @@
 // tests/program/engine_session_test.cpp - Engine::start against a stand-in engine (this binary run with --serve): an
 // error-marked log line during a healthy start does not fail it, an engine that exits before READY does, with its
-// error lines in the reason. Also the default engine and fixtures paths and the community refusal of engine flags. CPU only.
+// error lines in the reason. Also the default engine and fixtures paths and the community refusal of engine flags and the
+// spelling of depths. CPU only.
 #include "granite/program/engine_session.hpp"
 
 #include <cstdio>
@@ -95,6 +96,16 @@ int main(int argc, char** argv) {
         check(got == "--community runs the fixed preset: --kv would make the row incomparable", "an engine flag is refused by name", got);
         got = community_refusal({});
         check(got == "--community runs the fixed preset: an engine flag would make the row incomparable", "and without one", got);
+    }
+    {   // -p's depths
+        using granite::program::parse_depth;
+        long long n = 0;
+        check(parse_depth("16384", n) && n == 16384 && parse_depth("32k", n) && n == 32768 && parse_depth("1.5K", n) && n == 1536,
+              "a depth in tokens and in k");
+        check(parse_depth("262k", n) && n == 262144, "262k names the context");
+        bool none = true;
+        for (const char* bad : {"", "k", "0", "-1", "-1k", "0k", "8kk", "infk", "nank", "1e300k"}) none = none && !parse_depth(bad, n);
+        check(none, "what is no depth is refused");
     }
     return failures ? 1 : 0;
 }

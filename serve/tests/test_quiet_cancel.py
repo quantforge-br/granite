@@ -183,7 +183,7 @@ class QuietWaitPolicy(unittest.TestCase):
         engine = object.__new__(ProcessEngine)
         engine.proc = mock.Mock()
         engine.proc.poll.return_value = None
-        engine.proc.stdin = io.StringIO()
+        engine.proc.stdin, engine.wlock = io.StringIO(), threading.Lock()
         engine.lines = mock.Mock()
         engine.can_stop, engine.silence_s, engine.log_path = True, 10, None
         now = [0.0]
@@ -210,7 +210,7 @@ class QuietWaitPolicy(unittest.TestCase):
                 engine = object.__new__(ProcessEngine)
                 engine.proc = mock.Mock()
                 engine.proc.poll.return_value = None
-                engine.proc.stdin = io.StringIO()
+                engine.proc.stdin, engine.wlock = io.StringIO(), threading.Lock()
                 engine.lines = mock.Mock()
                 engine.can_stop, engine.silence_s = True, 0
                 engine._ctl_mode = 'solo'
@@ -232,8 +232,8 @@ class QuietWaitPolicy(unittest.TestCase):
                     heartbeats = list(gen)
                 self.assertEqual(heartbeats, [None, None], 'a quiet 21 seconds emits two heartbeats, not 42')
                 self.assertTrue(all(0 < wait <= .5 for wait in waits), 'cancellation uses bounded blocking waits')
-                engine._send.assert_not_called()
-                self.assertNotIn('STOP', engine.proc.stdin.getvalue())
+                self.assertEqual([c.args for c in engine._send.call_args_list], [] if control else [('GEN 1 1',)])
+                self.assertEqual(engine.proc.stdin.getvalue(), '')
 
 
 if __name__ == '__main__':
