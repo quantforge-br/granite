@@ -559,22 +559,32 @@ void window_section() {
         const Rows in(kRows, kEmbd, rng);
         const Ring ring = ring_before(kPos);
         w.gate = gates[gate].on;
+        bool same = true, sums = true;
         const auto run = [&](int first, int n, WindowTile* on) {
             const Place* const at = dev(std::vector<Place>{place_at(kPos + first)});
             window_open(l, in.on_b + (size_t) first * kEmbd, at, n, on, rows, g_abort, nullptr);
             const Act8 out = blank(n, heads * kHeadDim);
             window_heads(w, heads, rows.q, in.from(first), at, n, on, out, told, g_abort, nullptr);
-            return Fetched(out, n, heads * kHeadDim);
+            const Fetched got(out, n, heads * kHeadDim);
+            const std::vector<float> sum = host(out.sum, got.s.size());
+            for (size_t u = 0; u < sum.size(); ++u) {
+                int all = 0;
+                for (size_t i = u * kUnit; i < (u + 1) * kUnit; ++i) all += got.q[i];
+                sums = sums && sum[u] == got.s[u] * (float) all;
+            }
+            return got;
         };
         std::vector<Fetched> alone;
         WindowTile* const step = dev(ring.tiles);
         for (int t = 0; t < kRows; ++t) alone.push_back(run(t, 1, step));
-        bool same = true;
-        for (int T = 2; T <= kRows; T += g_small ? 7 : 1) {
+        for (int T = 2; T <= kRows; ++T) {
             const Fetched got = run(0, T, dev(ring.tiles));
             for (int t = 0; t < T; ++t) same = got.same_row(t, alone[(size_t) t], 0) && same;
         }
-        expect(same && all_zero(host(told, window_words(heads))), "window: a row has the same bits in a window of any length, gate " + std::to_string(gates[gate].on.type));
+        const std::string name = "window of any length, gate " + std::to_string(gates[gate].on.type);
+        expect(same, name + ": a row has the same bits as alone");
+        expect(sums, name + ": the sums are those of the codes");
+        expect(all_zero(host(told, window_words(heads))) && all_zero(host(rows.arrived, 4)) && *g_abort == 0, name + ": the words are empty again");
     }
     const Rows in(8, kEmbd, rng);
     w.gate = gates[0].on;
