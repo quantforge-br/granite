@@ -3,6 +3,7 @@
 
 #include "batch_plan.hpp"
 #include "decode_loop.hpp"
+#include "prompt_parts.hpp"
 #include "granite/core/diag.hpp"
 #include "granite/core/device.hpp"
 #include "granite/core/on_device.hpp"
@@ -334,12 +335,13 @@ public:
             ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
             return ok;
         };
-        if (pos + (int64_t) ids.size() + 1 >= o.max_context) {
+        if (!question_fits(pos, (int64_t) ids.size(), o.max_context)) {
             why = "the question does not fit the context";
             return done(false);
         }
         granite::core::CheckpointBytes& hold = ask_hold_;   // one block, reused: a question holds no memory of its own
         if (const granite::model::Result r = save_running_now(hold, pos); !r.ok()) {
+            session().clear_launch_error();   // answered here, so the reply that goes on does not read it as its own
             why = r.message;
             return done(false);
         }
@@ -391,11 +393,13 @@ public:
     /// read ahead of the next prompt (after_reply) are dropped first: the question is about the reply, not about them.
     void ask_after_reply() override {
         Asked q;
-        if (!take_ask(q)) return;
-        const auto fail = [](const std::string& why) {
-            std::printf("ASK ERR %s\n", why.c_str());
+        const AskWhen when = take_ask(q, runs);
+        const auto fail = [&q](const std::string& why) {
+            std::printf("ASK ERR %lld %s\n", (long long) q.tag, why.c_str());
             std::fflush(stdout);
         };
+        if (when == AskWhen::none || when == AskWhen::later) return;   // none waiting, or one whose request is to come
+        if (when == AskWhen::older) return fail("the reply this question was asked of is no longer the session's");
         if (batch_on()) return fail("a question needs one request at a time");
         if (ask_pos < 0 || ask_pos > (int64_t) live.size()) return fail("no reply of this conversation has just ended");
         if (ahead > 0) {
@@ -410,7 +414,7 @@ public:
         double ms = 0;
         std::string why;
         if (!ask_letter(ids, q.letters, ask_pos, letter, ms, why)) return fail(why);
-        std::printf("LETTER %d %.1f\n", (int) letter, ms);
+        std::printf("LETTER %lld %d %.1f\n", (long long) q.tag, (int) letter, ms);
         std::fflush(stdout);
     }
 
@@ -690,7 +694,13 @@ public:
     /// either way; a question that could not be answered says so and nothing else changes.
     void ask(int32_t x, int64_t pos) {
         Runtime::Asked q;
-        if (!rt_.take_ask(q)) return;
+        const Runtime::AskWhen when = rt_.take_ask(q, rt_.runs);
+        if (when == Runtime::AskWhen::none || when == Runtime::AskWhen::later) return;
+        if (when == Runtime::AskWhen::older) {   // it was asked of a reply this request has already replaced
+            std::printf("ASK ERR %lld the reply this question was asked of is no longer the session's\n", (long long) q.tag);
+            std::fflush(stdout);
+            return;
+        }
         std::vector<int32_t> ids;
         ids.reserve(q.ids.size() + 1);
         // the state does not hold this pick yet: without it the model reads its answer one token short. A reply that
@@ -701,9 +711,9 @@ public:
         double ms = 0;
         std::string why;
         if (rt_.ask_letter(ids, q.letters, pos, letter, ms, why))
-            std::printf("LETTER %d %.1f\n", (int) letter, ms);
+            std::printf("LETTER %lld %d %.1f\n", (long long) q.tag, (int) letter, ms);
         else
-            std::printf("ASK ERR %s\n", why.c_str());
+            std::printf("ASK ERR %lld %s\n", (long long) q.tag, why.c_str());
         std::fflush(stdout);
     }
 

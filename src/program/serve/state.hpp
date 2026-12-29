@@ -245,10 +245,18 @@ public:
     // the line in; the request serves it at its next window, once.
     struct Asked {
         std::vector<int32_t> ids, letters;
+        int64_t tag = 0;    ///< the client's own number for this question, given back with its answer
+        int64_t of = 0;     ///< the request it was asked of: `reads` when its line came in
     };
     std::mutex ask_mu{};
     Asked asked{};
     std::atomic<bool> ask_req{};
+    /// Requests read from the input (the reader thread) and the one the command loop is on (take_line).  A question
+    /// belongs to the request that was the last one read when its line came in, so a reply is never asked of another's.
+    std::atomic<int64_t> reads{};
+    int64_t runs = 0;
+    /// What a waiting question is to the request now running.
+    enum class AskWhen { none, mine, older, later };
     /// The pick no window of the last reply read, for a question asked after its DONE; -1 when the reply ended on an
     /// end token, whose own mark the question's rows open with.
     int32_t ask_tail = -1;
@@ -260,19 +268,37 @@ public:
     /// ASK between requests: the question is read where the last reply ended.
     virtual void ask_after_reply() {
         Asked q;
-        if (!take_ask(q)) return;
-        std::printf("ASK ERR this engine answers no question about a reply\n");
+        if (take_ask(q, runs) == AskWhen::none) return;
+        std::printf("ASK ERR %lld this engine answers no question about a reply\n", (long long) q.tag);
         std::fflush(stdout);
     }
-    /// Moves the question out, when one came.
-    bool take_ask(Asked& out);
+    /// What the waiting question is to request `serial`, and the question itself.  `mine` and `older` move it out and
+    /// clear the flag; `later` leaves it waiting for the request it was asked of.
+    AskWhen take_ask(Asked& out, int64_t serial);
     std::atomic<bool> stop_req{};
     std::atomic<bool> stdin_lost{};
     std::thread reader_{};
     std::atomic<bool> reader_stop_{};
     std::mutex in_mu{};
     std::condition_variable in_cv{};
-    std::deque<std::string> in_lines{};
+    /// A line waiting, with the number of the request it came in with: the reader counts the requests it reads, so a
+    /// question is answered of the very reply its client was reading, whatever the engine made of the lines between.
+    struct InLine {
+        std::string text;
+        int64_t of = 0;
+    };
+    std::deque<InLine> in_lines{};
+    /// Takes the front line, and with it the request it belongs to: in_mu is held.  A new request begins here, even one
+    /// that is refused before it reads anything, so no question of it finds the reply before it still in place.
+    std::string take_line() {
+        InLine line = std::move(in_lines.front());
+        in_lines.pop_front();
+        if (line.of != runs) {
+            runs = line.of;
+            ask_pos = -1;
+        }
+        return std::move(line.text);
+    }
     bool in_eof{};
     std::atomic<bool> ram_stop{};
     uint64_t guard_floor{};

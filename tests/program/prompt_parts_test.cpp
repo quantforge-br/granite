@@ -7,8 +7,11 @@
 #include <vector>
 
 using granite::program::serve::first_window_at;
+using granite::program::serve::field_number;
 using granite::program::serve::id_list;
+using granite::program::serve::is_request_line;
 using granite::program::serve::position_of;
+using granite::program::serve::question_fits;
 using granite::program::serve::root_boundary;
 using granite::program::serve::token_at_byte;
 
@@ -80,6 +83,23 @@ int main() {
     check(!id_list("ASK ids=1,x,3 letters=1", "ids=", got, why) && got.empty(), "a list with something else in it");
     check(!id_list("ASK ids=1,-2 letters=1", "ids=", got, why) && got.empty(), "a list with a token that is no id");
     check(!id_list("ASK ids=1,3000000000 letters=1", "ids=", got, why) && got.empty(), "an id past what one holds");
+    check(!id_list("ASK xids=1 letters=2", "ids=", got, why) && got.empty(), "a key that is the tail of another word");
+    check(id_list("ASK n=3 ids=1 letters=2", "ids=", got, why) && got == std::vector<int32_t>{1}, "a list after the tag");
+
+    // ASK n=<tag>: the client's own number for a question, given back with its answer
+    check(field_number("ASK n=7 ids=1", "n=") == 7 && field_number("ASK n=0 ids=1", "n=") == 0, "a tag");
+    check(field_number("ASK ids=1", "n=") == -1 && field_number("ASK xn=7 ids=1", "n=") == -1, "no tag");
+    check(field_number("ASK n= ids=1", "n=") == -2 && field_number("ASK n=x ids=1", "n=") == -2, "a tag that is no number");
+
+    // a question of `rows` rows read from `pos` fits a context of `max_context` positions, and not one more
+    check(question_fits(4000, 96, 4096) && !question_fits(4000, 97, 4096), "a question that fills the context");
+    check(!question_fits(4000, 0, 4096) && !question_fits(-1, 10, 4096), "no rows, or nowhere to read them");
+
+    // the request lines both the reader thread and the command loop count
+    check(is_request_line("GEN 40 1,2") && is_request_line("GENI 40 1,2") && is_request_line("BGENT 0 40 11"),
+          "a request's verb");
+    check(!is_request_line("GENERATE 1") && !is_request_line("PROMPT 11") && !is_request_line("ASK n=1 ids=1") &&
+          !is_request_line("GEN") && !is_request_line(""), "a line that writes no reply");
 
     // a byte of the text as a token of the prompt: the id is the count of bytes it spells
     const std::vector<int32_t> spelled{4, 1, 0, 3, 2};

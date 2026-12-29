@@ -73,23 +73,25 @@ void Runtime::report_conversations(long long restored, double restored_ms) {
                                                                     conversations->evictions(), restored, restored_ms));
 }
 
-// ASK ids=<id,...> letters=<id,...>
+// ASK n=<tag> ids=<id,...> letters=<id,...>
 void Runtime::take_ask_line(const std::string& line) {
     Asked a;
-    std::string e;
-    if (!id_list(line, "ids=", a.ids, e) || !id_list(line, "letters=", a.letters, e)) {
-        std::printf("ASK ERR bad request: %s\n", e.c_str());
+    const int64_t tag = field_number(line, "n=");
+    a.tag = tag < 0 ? 0 : tag;   // a question whose tag does not read is answered with 0
+    const auto refuse = [&a](const std::string& why) {
+        std::printf("ASK ERR %lld bad request: %s\n", (long long) a.tag, why.c_str());
         std::fflush(stdout);
-        return;
-    }
+    };
+    std::string e;
+    if (tag < 0) return refuse("no n=<tag>");
+    if (!id_list(line, "ids=", a.ids, e) || !id_list(line, "letters=", a.letters, e)) return refuse(e);
     for (const std::vector<int32_t>& v : {a.ids, a.letters}) {   // a token this model does not have reads nothing
         for (int32_t id : v) {
-            if (id < n_vocab) continue;
-            std::printf("ASK ERR bad request: token id %d is past this model's vocabulary\n", (int) id);
-            std::fflush(stdout);
-            return;
+            if (id >= n_vocab) return refuse("token id " + std::to_string(id) + " is past this model's vocabulary");
         }
     }
+    if (ask_req.load()) return refuse("a question is already waiting");
+    const int64_t a_of = a.of = reads.load();
     {
         std::lock_guard<std::mutex> lk(ask_mu);
         asked = std::move(a);
@@ -97,25 +99,31 @@ void Runtime::take_ask_line(const std::string& line) {
     ask_req.store(true);
     {   // between requests nothing reads the flag: this line wakes the command loop, which answers there
         std::lock_guard<std::mutex> lk(in_mu);
-        in_lines.push_back("ASK");
+        in_lines.push_back({"ASK", a_of});
     }
     in_cv.notify_one();
 }
 
-bool Runtime::take_ask(Asked& out) {
-    if (!ask_req.exchange(false)) return false;
-    std::lock_guard<std::mutex> lk(ask_mu);
-    out = std::move(asked);
-    asked = {};
-    return !out.ids.empty();
+Runtime::AskWhen Runtime::take_ask(Asked& out, int64_t serial) {
+    if (!ask_req.load()) return AskWhen::none;
+    {
+        std::lock_guard<std::mutex> lk(ask_mu);
+        if (asked.of > serial) {   // its own request has not begun: it waits for the reply it was asked of
+            out.tag = asked.tag;
+            return AskWhen::later;
+        }
+        out = std::move(asked);
+        asked = {};
+    }
+    ask_req.store(false);
+    return out.of == serial ? AskWhen::mine : AskWhen::older;
 }
 
 bool Runtime::next_line(std::string& out) {
     std::unique_lock<std::mutex> lk(in_mu);
     in_cv.wait(lk, [&] { return !in_lines.empty() || in_eof; });
     if (in_lines.empty()) return false;
-    out = std::move(in_lines.front());
-    in_lines.pop_front();
+    out = take_line();
     return true;
 }
 
@@ -125,8 +133,7 @@ int Runtime::next_line_within(std::string& out, int ms) {
     if (!in_cv.wait_for(lk, std::chrono::milliseconds(ms), [&] { return !in_lines.empty() || in_eof; }))
         return 0;
     if (in_lines.empty()) return -1;
-    out = std::move(in_lines.front());
-    in_lines.pop_front();
+    out = take_line();
     return 1;
 }
 
@@ -140,8 +147,7 @@ bool Runtime::halted() {
 bool Runtime::try_next_line(std::string& out) {
     std::lock_guard<std::mutex> lk(in_mu);
     if (in_lines.empty()) return false;
-    out = std::move(in_lines.front());
-    in_lines.pop_front();
+    out = take_line();
     return true;
 }
 
@@ -300,6 +306,9 @@ int Runtime::init_protocol() {
                 take_prompt_ids(l);
                 continue;
             }
+            // by the verb of the line as it came in, before anything is made of it: a request refused further on, or
+            // rewritten into another verb, is still the request a question that follows was asked of
+            if (is_request_line(l)) reads.fetch_add(1);
             if (l.rfind("GENT ", 0) == 0 || l.rfind("SGENT ", 0) == 0 || l.rfind("BGENT ", 0) == 0 ||
                 l.rfind("PROMPT ", 0) == 0) {
                 const bool prompt = l.rfind("PROMPT ", 0) == 0;
@@ -317,13 +326,13 @@ int Runtime::init_protocol() {
                 l = rewritten;
                 if (!framed) {   // the input ended inside the payload: report it
                     std::lock_guard<std::mutex> lk(in_mu);
-                    in_lines.push_back(l);
+                    in_lines.push_back({l, reads.load()});
                     in_cv.notify_one();
                     break;
                 }
             }
             std::lock_guard<std::mutex> lk(in_mu);
-            in_lines.push_back(l);
+            in_lines.push_back({l, reads.load()});
             in_cv.notify_one();
         }
         stdin_lost.store(true);
