@@ -56,6 +56,11 @@ public:
             granite::log::info("granite serve", "prompt cache off: the model keeps no running state");
             o.prompt_cache = 0;
         }
+        // and one whose session gives no cells has no conversation to park
+        if ((o.conversation_cache_mib > 0 || o.conversation_cache_disk_mib > 0) && session().cells_bytes(1) == 0) {
+            granite::log::warn("granite serve", "conversation cache off: this model parks no conversation");
+            o.conversation_cache_mib = o.conversation_cache_disk_mib = 0;
+        }
         // one policy for the solo windows and one for the batch windows, whose rounds cost differently
         policy.emplace(session().max_window());
         bpolicy.emplace(session().max_window());
