@@ -491,7 +491,7 @@ if(BUILD_TESTING)
   # the serve loop over a stand-in model and session (CPU, no model)
   add_executable(session_engine_test tests/program/session_engine_test.cpp)
   target_include_directories(session_engine_test PRIVATE src)
-  target_link_libraries(session_engine_test PRIVATE serve_shared warnings)
+  target_link_libraries(session_engine_test PRIVATE serve_shared engine_session warnings)
   granite_cpu_test(NAME session_engine_test COMMAND session_engine_test)
   set_tests_properties(session_engine_test PROPERTIES TIMEOUT 60)
   # the host half of the vision library needs no GPU: the decode guard is checked here
