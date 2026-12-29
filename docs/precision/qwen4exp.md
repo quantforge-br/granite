@@ -119,6 +119,11 @@ These are runs on two cards. The order of the sums moves the loss as much: the e
 0.0007 more on one card than on two, and 0.0025 more on the Python rows alone. There, each window's mean of a run on one
 card and one on two puts all the roundings together at +0.0006 (95% interval −0.0003 to +0.0015).
 
+Where a read is cut moves the reply too: what is left of eight rows or fewer goes through a decode window's kernels. A
+conversation that goes on from a checkpoint is cut there, and leaves the bits of the same read, cut at the same place,
+from token 0. Over the rows above, the two tokens before the scored ones read apart change the likeliest token of 3.5%
+of the rows and lose 0.0007 less than one read of them all (95% interval 0.0001 to 0.0012 less).
+
 `qwen4exp_f16_gemm_parity`, `qwen4exp_qsa_parity` and `qwen4exp_w4_experts_parity` compare the products with a CPU
 reference in double precision, and `qwen4exp_basinkv_parity` the attention through the offloaded cache bit for bit with the resident one.
 
