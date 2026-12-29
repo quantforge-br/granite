@@ -1,6 +1,6 @@
 set(_hy src/models/hy_v4_flash)
 add_library(hy_v4_flash_kernels STATIC ${_hy}/kernels/draft.cu ${_hy}/kernels/experts.cu ${_hy}/kernels/nibbles.cu ${_hy}/kernels/products.cu ${_hy}/kernels/prompt_experts.cu
-  ${_hy}/kernels/prompt_index.cu ${_hy}/kernels/prompt_sparse.cu ${_hy}/kernels/prompt_window.cu ${_hy}/kernels/prompts.cu ${_hy}/kernels/sparse.cu ${_hy}/kernels/streams.cu ${_hy}/kernels/window.cu)
+  ${_hy}/kernels/prompt_index.cu ${_hy}/kernels/prompt_sparse.cu ${_hy}/kernels/prompt_window.cu ${_hy}/kernels/prompts.cu ${_hy}/kernels/sparse.cu ${_hy}/kernels/streams.cu ${_hy}/kernels/window.cu ${_hy}/kernels/window_open.cu)
 target_include_directories(hy_v4_flash_kernels PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 target_link_libraries(hy_v4_flash_kernels PUBLIC ${_gpu_runtime_target})
 if(BUILD_TESTING)

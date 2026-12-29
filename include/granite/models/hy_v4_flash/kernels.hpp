@@ -178,7 +178,7 @@ void engram_add(const EngramWeights& w, float* h, const float* post, const Updat
                 uint32_t* arrived, uint32_t* abort, void* stream);
 
 /// An attention's products of the residual: q_a x [T][kQueryRank], kv_a x [T][kKeyRow] and gate x [T][heads kHeadDim]; a sparse
-/// layer's indexer key x [T][kIndexDim] too (`key` null: none). With no heads there is no gate.
+/// layer's indexer key x [T][kIndexDim] too (`key` null: none).
 struct Opened {
     float *q = nullptr, *kv = nullptr, *gate = nullptr, *key = nullptr;
 };
@@ -195,13 +195,23 @@ struct WindowTile {
     uint8_t columns[kLatent / 16][32][8];   ///< the codes plus 128 [16 columns][lane]: columns g and g + 8, rows 4 t .. 4 t + 3
     float scale[kKeyGroups][kTileRows];
 };
-/// The attention of a sliding layer's heads: queries from o.q, the scores of the last kWindow rows, their values, times the sigmoid of
-/// w.gate x, which o does not have: out [T][heads kHeadDim] int8. The rows' own latents enter the ring. `told` are the words that the
-/// launch's blocks tell each other, window_words(heads) of them, zero before and after.
+/// What a sliding layer's heads have in common, of the rows b: the inner queries normed and rounded, for window_heads, and the latents, which
+/// enter the ring with their rope parts. The rest is the launch's own; `arrived` [4] is zero before and after.
+struct WindowRows {
+    Act8 q;                       ///< [T][kQueryRank], without `sum`
+    float* kv = nullptr;          ///< [T][kLatent]
+    float* squares = nullptr;     ///< [kWindowSquares]
+    uint32_t* arrived = nullptr;
+};
+constexpr int kWindowSquares = kRows * (kQueryRank + kLatent) / 32;
+void window_open(const LatentWeights& l, const uint16_t* b, const Place* at, int T, WindowTile* ring, const WindowRows& o, uint32_t* abort, void* stream);
+/// The attention of a sliding layer's heads: queries from q as window_open leaves them, the scores of the last kWindow rows of the ring, their
+/// values, times the sigmoid of w.gate x: out [T][heads kHeadDim] int8. `told` are the words that the launch's blocks tell each other,
+/// window_words(heads) of them, zero before and after.
 constexpr int kToldWords = kHeadDim / 4 + kWindow + 2 * kTileRows + kHeadDim / 2;   ///< of a head's block and row: query, scores, value
-constexpr size_t window_words(int heads) { return (size_t) kRows * heads * (2 * kToldWords + kHeadDim); }
-void window_heads(const LatentWeights& l, const HeadWeights& w, int heads, const Opened& o, const Act8& x, const Place* at, int T, WindowTile* ring,
-                  const Act8& out, uint32_t* told, uint32_t* abort, void* stream);
+constexpr size_t window_words(int heads) { return (size_t) kPass * heads * (2 * kToldWords + kHeadDim); }
+void window_heads(const HeadWeights& w, int heads, const Act8& q, const Act8& x, const Place* at, int T, const WindowTile* ring, const Act8& out,
+                  uint32_t* told, uint32_t* abort, void* stream);
 /// A sparse layer's cache, a row a position: int8 latents under a scale a kKeyGroup values, and the rope part turned by its position.
 /// Then what the layer chooses rows by: a key for every kPool positions, int8 under a scale a half of it, in tiles of 16; and what the
 /// last kTail positions, at p % kTail, give the key of their pool.

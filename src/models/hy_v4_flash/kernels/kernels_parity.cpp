@@ -50,15 +50,6 @@ void open_section() {
         const std::string name = "open gate " + std::to_string(type);
         within(worst, 1e-6, name);
         expect(same(y, (size_t) 9 * rows, z, 0, rows), name + ": a row alone has the same bits");
-        if (type == iqt::IQ4_XS) {   // as a sliding layer has it
-            Opened own{alloc<float>((size_t) T * kQueryRank), alloc<float>((size_t) T * kKeyRow), nullptr, nullptr};
-            const auto latents = [&](int n) { attention_open(w, nullptr, gate.on, 0, x.on_b, x.on, n, own, nullptr); };
-            latents(T);
-            expect(same(host(own.q, (size_t) T * kQueryRank), 0, host(o.q, (size_t) T * kQueryRank), 0, (size_t) T * kQueryRank) &&
-                       same(host(own.kv, (size_t) T * kKeyRow), 0, host(o.kv, (size_t) T * kKeyRow), 0, (size_t) T * kKeyRow),
-                   "open without a gate: the same bits");
-            for (int n : {1, 8}) bench("open latents T=" + std::to_string(n), (double) (qa.bytes.size() + kv.bytes.size()), [&] { latents(n); });
-        }
         for (int n : {1, 8})
             bench("open " + std::string(sparse ? "sparse" : "wide") + " T=" + std::to_string(n), (double) (qa.bytes.size() + kv.bytes.size() + gate.bytes.size()),
                   [&] { attention_open(w, sparse ? key.on : nullptr, gate.on, heads, x.on_b, x.on, n, o, nullptr); });
@@ -394,15 +385,18 @@ void window_section() {
     Matrix qb(iqt::Q8_0, heads * kHeadDim, kQueryRank, rng);
     Units kb(heads * kLatent, kPlain, 0.06, rng), vb(heads * kHeadDim, kLatent, 0.05, rng);
     const std::vector<float> q_norm = floats(kQueryRank, 1, 0.2, rng), kv_norm = floats(kLatent, 1, 0.2, rng), sinks = floats(heads, 1, 1, rng);
+    const Units qa(kQueryRank, kEmbd, 0.03, rng), kva(kKeyRow, kEmbd, 0.03, rng);
     LatentWeights l;
-    l.q_norm = dev(q_norm), l.kv_norm = dev(kv_norm);
+    l.q_a = qa.on, l.kv_a = kva.on, l.q_norm = dev(q_norm), l.kv_norm = dev(kv_norm);
     HeadWeights w;
     w.q_b = qb.on, w.k_b = kb.on, w.v_b = vb.on, w.sinks = dev(sinks);
     Matrix gates[2] = {{iqt::IQ4_XS, heads * kHeadDim, kEmbd, rng}, {iqt::Q4_K, heads * kHeadDim, kEmbd, rng}};
     uint32_t* const told = alloc<uint32_t>(window_words(heads));
+    const WindowRows rows{{alloc<int8_t>((size_t) kRows * kQueryRank), alloc<float>((size_t) kRows * kQueryRank / kUnit), nullptr},
+                          alloc<float>((size_t) kRows * kLatent), alloc<float>(kWindowSquares), alloc<uint32_t>(4)};
     std::vector<std::vector<Values>> q_rows((size_t) heads);
     std::vector<Values> gate_rows[2];
-    for (auto& rows : gate_rows) rows.resize((size_t) heads * kHeadDim);
+    for (auto& of : gate_rows) of.resize((size_t) heads * kHeadDim);
     for (int h = 0; h < heads; h += heads > 2 ? 13 : 1)
         for (int r = h * kHeadDim; r < (h + 1) * kHeadDim; ++r) {
             q_rows[h].push_back(qb.row(r));
@@ -420,14 +414,22 @@ void window_section() {
             for (int c = 0; c < kLatent; c += kKeyGroup) ring.scale(p, c) = size(rng);
             for (int c = 0; c < kRope; ++c) ring.rope(p, c) = bf16_bits(d(rng));
         }
-        const std::vector<float> q = floats((size_t) T * kQueryRank, 0, 2, rng), kv = floats((size_t) T * kKeyRow, 0, 2, rng);
         const int gate = turn_of++ % 2;
         w.gate = gates[gate].on;
-        const Rows open_to(T, kEmbd, rng);
+        const Rows in(T, kEmbd, rng);
+        const auto times = [&](const Units& u) {
+            Values y((size_t) T * u.rows);
+            for (int t = 0; t < T; ++t)
+                for (int r = 0; r < u.rows; ++r)
+                    for (int c = 0; c < kEmbd; ++c) y[(size_t) t * u.rows + r] += u(r, c) * in.wide(t, c);
+            return y;
+        };
+        const Values q = times(qa), kv = times(kva);
         const auto run = [&](int first, int n, WindowTile* on) {
-            const Opened o{dev(std::vector<float>(q.begin() + (size_t) first * kQueryRank, q.end())), dev(std::vector<float>(kv.begin() + (size_t) first * kKeyRow, kv.end())), nullptr, nullptr};
+            const Place* const at = dev(std::vector<Place>{place_at(pos + first)});
+            window_open(l, in.on_b + (size_t) first * kEmbd, at, n, on, rows, g_abort, nullptr);
             const Act8 out = blank(n, heads * kHeadDim);
-            window_heads(l, w, heads, o, open_to.from(first), dev(std::vector<Place>{place_at(pos + first)}), n, on, out, told, g_abort, nullptr);
+            window_heads(w, heads, rows.q, in.from(first), at, n, on, out, told, g_abort, nullptr);
             return out;
         };
         WindowTile *on = dev(ring.tiles), *step = dev(ring.tiles);
@@ -440,12 +442,12 @@ void window_section() {
         ring.tiles = host(on, ring.tiles.size());
         const auto stepped = host(step, ring.tiles.size());
         expect(std::memcmp(ring.tiles.data(), stepped.data(), stepped.size() * sizeof(WindowTile)) == 0, name + ": and leave the same ring");
-        expect(all_zero(host(told, window_words(heads))) && *g_abort == 0, name + ": the words are empty again");
+        expect(all_zero(host(told, window_words(heads))) && all_zero(host(rows.arrived, 4)) && *g_abort == 0, name + ": the words are empty again");
         // the rows that entered the ring
         double worst = 0, turned = 0;
         bool kept = true;
         for (int t = 0; t < T; ++t) {
-            const float* const x = kv.data() + (size_t) t * kKeyRow;
+            const double* const x = kv.data() + (size_t) t * kKeyRow;
             double ss = 0;
             for (int c = 0; c < kLatent; ++c) ss += (double) x[c] * x[c];
             ss = 1 / std::sqrt(ss / kLatent + (double) kNormEps);
@@ -454,9 +456,10 @@ void window_section() {
                 worst = larger(worst, std::fabs(ring.code(pos + t, c) * s - x[c] * ss * kv_norm[c]) / s);
                 kept = kept && ring.turned(pos + t, c) == ring.code(pos + t, c) + 128;
             }
+            double top = 0;                                 // of the row's: a small value is what is left of large terms
+            for (int c = kLatent; c < kKeyRow; ++c) top = std::max(top, std::fabs(x[c]));
             for (int i = 0; i < kRope / 2; ++i) {
                 double a = x[kLatent + 2 * i], b = x[kLatent + 2 * i + 1];
-                const double top = std::hypot(a, b);
                 turn(a, b, pos + kAhead + t, i);
                 const auto beyond = [&](int c, double want) { return std::fabs(bf16_value(ring.rope(pos + t, c)) - want) - std::fabs(want) * 0x1p-8; };
                 turned = larger(turned, std::max({0.0, beyond(2 * i, a), beyond(2 * i + 1, b)}) / top);
@@ -513,7 +516,7 @@ void window_section() {
                 double v = 0;
                 for (int c = 0; c < kLatent; ++c) v += vb(h * kHeadDim + r, c) * latent[c];
                 double open = 0;
-                for (int c = 0; c < kEmbd; ++c) open += gate_rows[gate][(size_t) h * kHeadDim + r][c] * open_to.code(t, c);
+                for (int c = 0; c < kEmbd; ++c) open += gate_rows[gate][(size_t) h * kHeadDim + r][c] * in.code(t, c);
                 v *= sigmoid(open);
                 const size_t col = (size_t) h * kHeadDim + r;
                 const double e = std::fabs(got(t, (int) col) - v) / std::max(got.s[((size_t) t * heads * kHeadDim + col) / kUnit], 1e-30f);
@@ -544,16 +547,16 @@ void window_section() {
         const auto [least, most] = std::minmax_element(got.q.begin(), got.q.end());
         expect(*least < -100 && *most > 100, name + ": there is something to compare");
     }
-    const std::vector<float> q = floats((size_t) 8 * kQueryRank, 0, 2, rng), kv = floats((size_t) 8 * kKeyRow, 0, 2, rng);
-    const Opened o{dev(q), dev(kv), nullptr, nullptr};
-    const Rows x(8, kEmbd, rng);
+    const Rows in(8, kEmbd, rng);
     w.gate = gates[0].on;
     WindowTile* on = alloc<WindowTile>(kRing / kTileRows);
     const Place* at = dev(std::vector<Place>{place_at(3000)});
     const Act8 out = blank(8, heads * kHeadDim);
     for (int n : {1, 8})
+        bench("window open T=" + std::to_string(n), (double) (qa.bytes.size() + kva.bytes.size()), [&] { window_open(l, in.on_b, at, n, on, rows, g_abort, nullptr); });
+    for (int n : {1, 8})
         bench("window " + std::to_string(heads) + " heads T=" + std::to_string(n), (double) (qb.bytes.size() + kb.bytes.size() + vb.bytes.size() + gates[0].bytes.size()),
-              [&] { window_heads(l, w, heads, o, x.on, at, n, on, out, told, g_abort, nullptr); });
+              [&] { window_heads(w, heads, rows.q, in.on, at, n, on, out, told, g_abort, nullptr); });
     release();
 }
 
