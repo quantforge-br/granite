@@ -209,6 +209,11 @@ int main(int argc, char** argv) {
             std::fflush(stdout);
             continue;
         }
+        if (!aspect_fits(img.w, img.h)) {
+            std::printf("ERR the image is %dx%d; one side may be at most 200 times the other\n", img.w, img.h);
+            std::fflush(stdout);
+            continue;
+        }
         const Size sz = fit_size(img.w, img.h, geo);
         std::vector<float> planar, patches, out;
         normalize_planar(to_canvas(img, sz), planar);

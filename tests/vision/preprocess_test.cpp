@@ -38,6 +38,15 @@ int main() {
         }
     }
 
+    // the longest pictures taken stay within the most tokens; past them a canvas would not
+    for (const Case& c : {Case{3400, 17, 1, 0}, Case{17, 3401, 0, 0}, Case{1677600, 8388, 1, 0}, Case{1000000, 17, 0, 0}, Case{0, 9, 0, 0}}) {
+        const Size got = fit_size(c.w, c.h, g);
+        if (aspect_fits(c.w, c.h) != (c.ow != 0) || (c.ow != 0 && (int64_t) got.w * got.h > 4096ll * 32 * 32)) {
+            std::fprintf(stderr, "FAIL aspect_fits %dx%d, canvas %dx%d\n", c.w, c.h, got.w, got.h);
+            ++failures;
+        }
+    }
+
     // a source that is neither constant nor separable, one side down and one up; one canvas row per line
     Image src{13, 7, std::vector<uint8_t>(13 * 7 * 3)};
     for (int y = 0; y < src.h; ++y)
