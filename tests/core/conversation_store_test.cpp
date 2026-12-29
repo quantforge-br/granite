@@ -120,6 +120,26 @@ void round_trip() {
     check(store.load(m, out, err) && same(a, out), "it reads back after a restart");
 }
 
+// a buffer with bytes past its cells: the file has no place for them, so the conversation is not written
+void bytes_past_the_cells() {
+    TempDir dir;
+    std::string err;
+    for (int which : {0, 1}) {
+        SavedConversation a = image(1, kBlockCells + 100);
+        ConversationBuffer& over = which ? a.kv[0].pooled : a.kv[0].k;
+        over.resize_for_overwrite(over.size() + 1);
+        over.visit(0, over.size(), [](uint8_t* p, size_t c, size_t) { std::memset(p, 7, c); return true; });
+        const std::vector<int32_t> prompt = prompt_after(a);
+        ConversationStore store;
+        check(store.open(dir.path.string(), 42, kNoCap, err), "a store opens");
+        store.put(std::move(a), kNoCap);
+        store.flush();
+        SavedConversation out;
+        check(files_in(dir.path) == 0 && !store.load(match(store, prompt), out, err),
+              which ? "pooled bytes with no rows: nothing is written" : "a byte past the cells: nothing is written");
+    }
+}
+
 // the conversation a match named has gone and another one stands in its place
 void match_of_a_gone_conversation() {
     TempDir dir;
@@ -287,6 +307,7 @@ void damaged_section(const char* what, uint32_t kind, F change) {
 
 int main() {
     round_trip();
+    bytes_past_the_cells();
     match_of_a_gone_conversation();
     reads_beside_evictions();
     shared_block_written_again();
