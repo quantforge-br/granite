@@ -41,6 +41,7 @@
 #include "granite/core/card_pair.hpp"
 #include "granite/core/checkpoint_regions.hpp"
 #include "granite/core/conversation_cache.hpp"
+#include "granite/core/conversation_store.hpp"
 #include "granite/core/diag.hpp"
 #include "granite/core/stage_clock.hpp"
 #include "granite/kernels/dense_ops.hpp"
@@ -1248,6 +1249,10 @@ public:
     }
     bool takes_guess() const override { return true; }
     bool reads_ahead() const override { return true; }
+    uint64_t edit_identity() const override {
+        const std::vector<float>& e = m.edit_.data;
+        return e.empty() ? 0 : core::conversation_store_hash(e.data(), e.size() * sizeof(float), 0);
+    }
     bool goes_back_to(int64_t p) const override { return p == at || (p >= 0 && p < at && held(p)); }
 
     Result prefill_chunk(const model::PrefillRequest& r) override try {

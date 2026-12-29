@@ -212,7 +212,7 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
   src/models/qwen4exp/model.cpp src/models/qwen4exp/session.cpp src/models/qwen4exp/ngram.cpp src/models/qwen4exp/dflash2.cpp
   src/models/qwen4exp/prompt.cpp src/models/qwen4exp/vision_encoder.cpp)
 target_include_directories(model_qwen4exp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
-target_link_libraries(model_qwen4exp PUBLIC model tokenizer engine_session qwen4exp_kernels window_gemm core vision_cuda ${_gpu_runtime_target})
+target_link_libraries(model_qwen4exp PUBLIC model tokenizer engine_session qwen4exp_kernels tiers window_gemm core vision_cuda ${_gpu_runtime_target})
 if(BUILD_TESTING)
   # (i8row: the int8-row matrices against a CPU dot, and every column count, the multi-matrix and the segment launches
   # bitwise their own calls)
@@ -554,6 +554,17 @@ if(GRANITE_STDIN_STOP_MODEL AND Python3_Interpreter_FOUND)
                    ${GRANITE_STDIN_STOP_ARGS})
   set_property(TEST stdin_stop_test APPEND PROPERTY LABELS gpu)
   set_tests_properties(stdin_stop_test PROPERTIES TIMEOUT 600)
+endif()
+
+# a question asked inside a reply leaves its tokens untouched (runs the real engine on a model pack:
+# -DGRANITE_ASK_MODEL=<pack>, with python3; -DGRANITE_ASK_ARGS=<engine args, ;-separated>)
+if(GRANITE_ASK_MODEL AND Python3_Interpreter_FOUND)
+  add_test(NAME ask_letter_test
+           COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/ask_letter_test.py
+                   $<TARGET_FILE:granite> ${GRANITE_ASK_MODEL} ${CMAKE_CURRENT_SOURCE_DIR}/data/bench/prefill.ids
+                   ${GRANITE_ASK_ARGS})
+  set_property(TEST ask_letter_test APPEND PROPERTY LABELS gpu)
+  set_tests_properties(ask_letter_test PROPERTIES TIMEOUT 1800)
 endif()
 
 # the engine enforces a request grammar on what it samples (runs the real engine on a model pack:

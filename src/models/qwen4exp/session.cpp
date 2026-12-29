@@ -23,6 +23,7 @@
 
 #include "granite/core/card_pair.hpp"
 #include "granite/core/checkpoint_regions.hpp"
+#include "granite/core/conversation_store.hpp"
 #include "granite/core/diag.hpp"
 #include "granite/core/graph.hpp"
 #include "granite/core/on_device.hpp"
@@ -399,7 +400,7 @@ public:
         } catch (const std::exception& e) {
             return fail(e.what());
         }
-        if (df_) df_->note(r.pos, T);
+        if (df_ && !df_quiet_) df_->note(r.pos, T);
         hold(r.tokens, T, r.pos);
         head_rows_ = T;
         std::string err;
@@ -484,7 +485,7 @@ public:
                 const int T = std::min(kMaxRows, r.n_tokens - done);
                 stage(r.tokens + done, T, r.pos + done);
                 forward(T, false, r.pos + done + T);
-                if (df_) df_->note(r.pos + done, T);
+                if (df_ && !df_quiet_) df_->note(r.pos + done, T);
                 hold(r.tokens + done, T, r.pos + done);
                 commit(T);
                 done += T;
@@ -551,6 +552,13 @@ public:
         for (int c = 0; c < n_; ++c) running_regions(lane_[c].b, r);
         return sizeof prev_ + sizeof rotary_ + core::RunningState::sum(r);
     }
+    void drafter_quiet(bool on) override { df_quiet_ = on; }
+    void clear_launch_error() override {
+        for (int c = 0; c < n_; ++c) {
+            core::OnDevice on(lane_[c].device);
+            cudaGetLastError();
+        }
+    }
     model::Result running_state(int64_t pos, bool save, core::RunningState& st) override {
         after_commit();
         st.head.assign(sizeof prev_ + sizeof rotary_, 0);
@@ -588,6 +596,22 @@ public:
         rows_ = 0;
         head_rows_ = 0;
         return sync("restoring a checkpoint");
+    }
+
+    uint64_t edit_identity() const override {
+        uint64_t h = 0;
+        for (const ResidualEdit& e : m_.edits()) {
+            h = core::conversation_store_hash(&e.layer, sizeof e.layer, h);
+            h = core::conversation_store_hash(&e.scale, sizeof e.scale, h);
+        }
+        const std::vector<uint8_t>& basis = m_.edit_bytes();
+        return m_.edits().empty() ? 0 : core::conversation_store_hash(basis.data(), basis.size(), h);
+    }
+    bool switches_edit() const override { return !m_.edits().empty(); }
+    model::Result set_edit(bool on) override {
+        if (!on && !switches_edit()) return {model::Status::Refused, "qwen4exp: no residual edit is loaded"};
+        edit_ = on;
+        return {};
     }
 
     model::Result set_logit_bias(const float* bias) override {
@@ -796,8 +820,9 @@ private:
             pc.block_pos = b.block_pos;
             pc.ple_hist = b.ple_hist;
         }
-        t.drafter = df_.get();
-        if (df_) t.draft_from = end - m_.drafter()->meta.window;
+        t.edit = edit_;
+        t.drafter = df_quiet_ ? nullptr : df_.get();
+        if (t.drafter) t.draft_from = end - m_.drafter()->meta.window;
         pp.read(t, tokens, T, pos, prev_);
         for (int i = std::max(0, T - 2); i < T; ++i) {
             prev_[0] = prev_[1];
@@ -960,7 +985,7 @@ private:
         a.R = k.b.R;
         a.R_out = k.b.R;
         a.apply = fold != Fold::None;
-        if (a.apply && from) {
+        if (a.apply && from && edit_) {
             a.edit = from->edit;
             a.edit_scale = from->edit_scale;
         }
@@ -1174,17 +1199,20 @@ private:
     // bound have their own graph, sized for the entire context.
     static constexpr int kShortBlocks = 4096;
     int graph_key(int T, bool head, int64_t end) const {
-        return 8 * T + (head ? 1 : 0) + (end / shapes_.idx_block < kShortBlocks ? 0 : 2) +
-               (lane_[0].b.kv.basin.paged(end) ? 4 : 0);
+        return 16 * T + (head ? 1 : 0) + (end / shapes_.idx_block < kShortBlocks ? 0 : 2) +
+               (lane_[0].b.kv.basin.paged(end) ? 4 : 0) + (edit_ ? 0 : 8);
     }
 
     /// body() replayed from its shape's graph, captured on the shape's second window (its first runs direct). What a
     /// replay reads that changes from window to window is data at fixed addresses, and the reads take their buffers by their
     /// place in the window.
     void forward(int T, bool head, int64_t end) {
+        // The rows of a question the reply goes back from are not the shape's own: a replay would carry the tap that
+        // writes the drafter's rings, and a capture taken from them would leave every later window of that shape
+        // without it. They run direct, and the shape's own graph stays as it was.
         const int key = graph_key(T, head, end);
-        auto it = graphs_.find(key);
-        const bool capture = it == graphs_.end() && !direct_.insert(key).second;
+        auto it = df_quiet_ ? graphs_.end() : graphs_.find(key);
+        const bool capture = !df_quiet_ && it == graphs_.end() && !direct_.insert(key).second;
         const cudaStream_t s = lane_[0].s;
         std::string err;
         order(1, 0);   // the second card's inputs are there
@@ -1318,6 +1346,7 @@ private:
     /// The drafter's tap: the first card's rows of layer l's first read, when l is one it reads; after the last, the rows'
     /// context forks onto the drafter's stream (the window's rows, accepted or not: a later window overwrites the rest).
     void tap(int l, int T) {
+        if (df_quiet_) return;
         const int slot = df_->slot_of_layer(l);
         if (slot < 0) return;
         const Lane& k = lane_[0];
@@ -1335,7 +1364,7 @@ private:
 
     /// The window's stream waits for the drafter's commit.
     void join_drafter() {
-        if (!df_) return;
+        if (!df_ || df_quiet_) return;   // a quiet window committed nothing: there is no event of its own to wait for
         core::OnDevice on(lane_[0].device);
         df_->join(lane_[0].s);
     }
@@ -1379,8 +1408,9 @@ private:
     std::vector<int> of_;                  // layer -> its index among the GDN or the sparse-attention layers
     Lane lane_[2];
     std::unique_ptr<Dflash2Hook> df_;      // the drafter's tap, context and block (a start with one)
+    bool df_quiet_ = false;                // the rows being read leave the drafter's rings and record alone
     core::PairWords words_;
-    std::map<int, core::CapturedGraph> graphs_;   // the forward by window shape (rows, head, selection bound)
+    std::map<int, core::CapturedGraph> graphs_;   // the forward by window shape (graph_key)
     std::set<int> direct_;                 // shapes whose first window ran outside a capture
     int reads_[2] = {};                    // per card: the window's hyper-connection reads queued so far
     int32_t* host_ = nullptr;              // pinned: the staging slots, then the picks
@@ -1390,6 +1420,7 @@ private:
     int64_t pos0_ = 0;                     // positions kept
     int64_t win_pos_ = 0;                  // the last window's first position, and its rows (0: none waiting)
     int rows_ = 0;
+    bool edit_ = true;                     // the rows read from now on take the residual edit
     bool beside_ = false;                  // the first card's side stream holds a commit its stream does not wait for yet
     int32_t win_tok_[kMaxRows] = {};
     struct {

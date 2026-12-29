@@ -319,6 +319,14 @@ class Cli(Tmp):
             e = self.run_main("--model", path, "--engine-bin", str(self.engine_bin), "--gpu", "x")
         self.assertEqual(getattr(e, "code", None), 2)
 
+    def test_an_edit_that_switches_serves_one_request_at_a_time(self):
+        base = ["--model", self.build(), "--engine-bin", str(self.engine_bin), "--gpu", "0", "--edit-when"]
+        for when, parallel, refused in (("refusal", "2", True), ("never", "2", True), ("always", "2", False), ("refusal", "1", False)):
+            err = io.StringIO()
+            with self.subTest((when, parallel)), mock.patch("sys.stderr", err):
+                self.run_main(*base, when, "--parallel", parallel)
+                self.assertEqual(f"--edit-when {when} needs --parallel 1" in err.getvalue(), refused)
+
     def test_vision_flags_reach_model_config(self):
         path = self.build(vision=True)
         base = ["--model", path, "--engine-bin", str(self.engine_bin), "--gpu", "0"]

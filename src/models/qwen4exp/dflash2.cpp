@@ -454,15 +454,17 @@ uint16_t* Dflash2Hook::ring(int l, int kv) const {
 
 void Dflash2Hook::commit(const int32_t* pos3_d, int rows, void* stream) {
     const cudaStream_t s = (cudaStream_t) stream;
-    if (cudaEventRecord(fork_ev_, s) != cudaSuccess || cudaStreamWaitEvent(side_, fork_ev_, 0) != cudaSuccess)
-        throw std::runtime_error("the drafter's commit could not fork");
+    cudaError_t e = cudaEventRecord(fork_ev_, s);
+    if (e == cudaSuccess) e = cudaStreamWaitEvent(side_, fork_ev_, 0);
+    if (e != cudaSuccess) throw std::runtime_error(std::string("the drafter's commit could not fork: ") + cudaGetErrorString(e));
     commit_rows(pos3_d, rows, side_);
-    if (cudaEventRecord(join_ev_, side_) != cudaSuccess) throw std::runtime_error("the drafter's commit could not be joined");
+    if ((e = cudaEventRecord(join_ev_, side_)) != cudaSuccess)
+        throw std::runtime_error(std::string("the drafter's commit could not be joined: ") + cudaGetErrorString(e));
 }
 
 void Dflash2Hook::join(void* stream) {
-    if (cudaStreamWaitEvent((cudaStream_t) stream, join_ev_, 0) != cudaSuccess)
-        throw std::runtime_error("the drafter's commit could not be joined");
+    if (cudaError_t e = cudaStreamWaitEvent((cudaStream_t) stream, join_ev_, 0); e != cudaSuccess)
+        throw std::runtime_error(std::string("the drafter's commit could not be joined on its window: ") + cudaGetErrorString(e));
 }
 
 // c = rms(fc tap) * hidden_norm; each layer's keys (normed per head, rotated) and values into its ring at the rows'

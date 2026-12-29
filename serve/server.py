@@ -134,6 +134,8 @@ def check_model(a, file_engine: list[str], cli_engine: list[str], used_argv: lis
         fail("the server needs --model and the engine binary: run it as granite serve --config FILE (or --mock-engine)")
     if (file_engine or cli_engine) and not a.model:
         fail("engine flags need --model")
+    if a.edit_when in ("refusal", "never") and (a.parallel or 1) > 1:
+        fail(f"--edit-when {a.edit_when} needs --parallel 1: requests served at once share the edit")
     pack = bool(a.model) and not (a.mock_engine and a.config)   # the scripted engine of a config file reads no model files
     if pack:
         if not a.engine_bin:
@@ -307,6 +309,7 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
     svc.answer_room = a.answer_room
     svc.reasoning_effort = a.reasoning_effort
     svc.thinking_loop_tokens = a.thinking_loop_tokens
+    svc.edit_when, svc.edit_keep, svc.edit_reach = a.edit_when, a.edit_keep, a.edit_reach
     svc.gpu_indices = gpus_in_play(cfg, engine_args(cfg) if not a.mock_engine else [])   # the cards /metrics reads
     svc.gpu_index = svc.gpu_indices[0]
     if multi:
@@ -431,6 +434,9 @@ def main() -> int:
                     shared = None if m.slot_full_context else getattr(m, "shared_context", None)
                     print(tagged("slots", slots_text(engine.batch, engine.max_context, shared) + ", others queue"),
                           flush=True)
+            if (state := (getattr(engine, "info", None) or {}).get("edit")) is not None:
+                print(tagged("edit", f"when={s.edit_now()}" + (f" keep={s.edit_keep} reach={s.edit_reach}"
+                                                               if state == "switch" else "")), flush=True)
             print(tagged("weights", f"loaded{f' {s.model}' if multi else ''}, ctx={engine.max_context} "
                                     f"images={'on' if s.vision else 'off'}"), flush=True)
             # with image input on, whether video works too: the encoder's own word (FFmpeg found or not), once

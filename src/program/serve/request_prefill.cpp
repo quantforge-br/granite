@@ -3,6 +3,7 @@
 #include "request.hpp"
 
 #include <algorithm>
+#include <array>
 
 namespace granite::program::serve {
 
@@ -62,6 +63,10 @@ Flow Request::read_prompt() {
         if (end > std::max(resume, root_at) && end < last) media_at = end;
     }
     at = read_from;
+    // The exchange the request names is read again from the last checkpoint before it, with the edit or without it. The
+    // read does not stop for that where it would not otherwise (parts cut elsewhere round otherwise): a conversation that
+    // goes on takes one where it goes on.
+    hold_at = runtime_.o.prompt_cache > 0 && from_live && turn_from >= at ? at : -1;
     // the first window carries the last prompt token: the first generated token is sampled from it, and the draft
     // layer takes its rows like any accepted window.  A text tail short enough rides in that window too, one pass
     // sooner to the first token; it takes no checkpoint, this close to the stop it follows.
@@ -69,16 +74,23 @@ Flow Request::read_prompt() {
     const auto text_from = [&](int64_t from) {
         return std::none_of(runtime_.req_imgs.begin(), runtime_.req_imgs.end(), [&](const ImgKey& k) { return k.start >= from; });
     };
-    for (const int64_t to : {root_at, media_at, turn_at, n - 1}) {
-        if (to <= at) continue;
-        if (to == n - 1 && first_window_at(n, at, tail_rows(), text_from(at)) == at) {
+    // no part mixes rows read with the edit and rows read without it
+    std::array<int64_t, 6> stops{root_at, media_at, hold_at, edit_from, turn_at, n - 1};
+    std::sort(stops.begin(), stops.end());
+    const auto stops_end = std::unique(stops.begin(), stops.end());
+    for (auto stop = stops.begin(); stop != stops_end; ++stop) {
+        const int64_t to = *stop;
+        if (to < at || (to == at && to != hold_at)) continue;
+        if (to == n - 1 && first_window_at(n, at, tail_rows(), text_from(at), edit_from) == at) {
             fold_p0 = at;
             break;
         }
+        if (const Flow flow = set_edit(edit_from >= 0 && at >= edit_from); flow != Flow::proceed) return flow;
         const Flow flow = read_to(to);
         if (flow == Flow::quit) break;   // stopped while reading: the rest of the request runs, and ends as cancelled
         if (flow != Flow::proceed) return flow;
     }
+    if (const Flow flow = set_edit(edit_from >= 0); flow != Flow::proceed) return flow;
     prompt_ms = std::chrono::duration<double, std::milli>(Clock::now() - r0).count();
     std::printf("REUSED %lld\n", (long long) resume);   // the prompt is read; the first window comes next
     std::fflush(stdout);

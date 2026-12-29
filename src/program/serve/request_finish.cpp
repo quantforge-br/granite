@@ -25,6 +25,10 @@ Flow Request::complete() {
         runtime_.live.swap(consumed);
         runtime_.live_imgs = runtime_.imgs_below(runtime_.req_imgs, (int64_t) runtime_.live.size());
         runtime_.live_ok = runtime_.o.prompt_cache > 0;
+        // a question asked about this reply after its DONE reads this pick first: no window has read it. A reply that
+        // ended on an end token leaves none, for the question's own rows open with the mark the model just wrote.
+        runtime_.ask_tail = std::strcmp(finish, "stop") == 0 ? -1 : x;
+        runtime_.ask_pos = (int64_t) runtime_.live.size();
     }
     runtime_.ckd_finish();
     const DoneCounts dc = done_counts();
@@ -79,7 +83,7 @@ Flow Request::complete() {
             sl.max_new = runtime_.admit_max_new;
             sl.t0 = Clock::now();
             sl.ids = runtime_.live;
-            sl.cvec = runtime_.cvec_cached;
+            sl.edit_from = runtime_.edit_from;
             sl.imgs = runtime_.live_imgs;
             sl.lp_top = req_logprobs;
             sl.guard = std::move(gguard);   // the request's grammar, already past the tokens the request decoded here
@@ -105,7 +109,7 @@ Flow Request::complete() {
         BSlot& sb = runtime_.bs[(size_t) slot_b];
         sb = BSlot{};
         sb.ids = runtime_.live;
-        sb.cvec = runtime_.cvec_cached;
+        sb.edit_from = runtime_.edit_from;
         sb.imgs = runtime_.live_imgs;
         sb.cached = runtime_.live_ok && runtime_.o.prompt_cache > 0;
         if (sb.cached) sb.checks = std::move(runtime_.checks);
@@ -133,7 +137,7 @@ void Request::leave_slot() {
     runtime_.live = std::move(solo_book.live);
     runtime_.live_imgs = std::move(solo_book.live_imgs);
     runtime_.live_ok = solo_book.live_ok;
-    runtime_.cvec_cached = solo_book.cvec;
+    runtime_.edit_from = solo_book.edit_from;
     runtime_.checks = std::move(solo_book.checks);
 }
 

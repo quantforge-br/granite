@@ -10,6 +10,11 @@ Protocol (one line each):
     that can reads its last token, E (the reply's end) and U (a user turn's opening; R after a reply that holds C, a call and its
     result's opening), and the next request keeps as many of those rows as its prompt goes on through. `ERR ...` is a failure; a prompt that does not fit the
     context is `ERR <context_overflow|context_no_room> prompt=N [max_new=N] context=N [slot=N]: <message>`.
+  * inside a solo request: `ASK n=<tag> ids=<id,...> letters=<id,...>` has the engine read `ids` at its next window of the reply (the
+    question of serve/edit_gate.py, which the server opens with the message's own closing mark), name the one of `letters` it
+    scores highest and put its running state back, so the reply goes on as if nothing had been asked: `LETTER <tag> <id> <ms>`, or
+    `ASK ERR <tag> <why>`, the tag being the question's own. One question at a time, answered where the reply it was asked of
+    stands: one that arrives as that reply ends is answered right after its DONE, and one whose reply is gone says so.
   * any time after READY: `CONV parked=N bytes=N evictions=N [restored=N restored_ms=X]`, the conversation cache's
     figures after a park or a restore (never a reply line, like INFO).
   * solo, text (INFO text_prompt=1): `GENT <max_new> [k=v ...] <nbytes> [plain=a:b,...]`, a newline, then nbytes of
@@ -122,7 +127,8 @@ def relay_auto_flags(line: str) -> bool:
 # First words of the stdout lines the server reads (or knowingly ignores); any other line is the engine talking to
 # its log, such as a device-side trap message.
 PROTOCOL_LINES = (AUTO_FLAGS, "INFO ", "CONV ", "READY", "T ", "P ", "PP ", "PL ", "PT ", "RESUME ", "REUSED ", "DONE", "ERR",
-                  "PROMPT ", "PMATCH ", "BADM ", "BT ", "BP ", "BDONE ", "VRAM ", "ENC ", "VIDEO ") + CONSOLE_LINES
+                  "PROMPT ", "PMATCH ", "BADM ", "BT ", "BP ", "BDONE ", "VRAM ", "ENC ", "VIDEO ", "LETTER ",
+                  "ASK ERR") + CONSOLE_LINES
 
 
 def log_unparsed(line: str, log) -> None:
@@ -201,10 +207,19 @@ PENALTY_LAST_N_DEFAULT = 64  # the penalty window of a request that sets a penal
 OPENING_KEY = "_opening"     # in a pass's sampling: the id of the token the reply most likely starts with
 AHEAD_KEY = "_ahead"         # in a reply's last pass: the ids of the tokens a next prompt most likely goes on with
 REPLY_AT_KEY = "_reply_at"   # in a pass that goes on where the last one stopped: how many of its ids come before the reply
+EDIT_KEY = "_edit"           # in a request: its edit_gate.Gate; in a pass's sampling: that Gate's EditAt
 
 
 def _number(v) -> bool:
     return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def as_number(text: str) -> float | None:
+    """A figure of an engine line as a number, None where it is not one: `_number` asks of a value, not of its text."""
+    try:
+        return float(text)
+    except (TypeError, ValueError):
+        return None
 # Engine lines for an unrecoverable verifier: the process may stay alive and print DONE, but must take no more requests.
 FATAL_PREFIXES = ("ERR verify: timed out at layer ", "ERR verify batch: timed out at layer ",
                   "ERR verify: an earlier window never finished", "ERR verify batch: an earlier window never finished")
@@ -478,6 +493,10 @@ class ProcessEngine:
             self.prompt_lock = threading.Lock()         # one held prompt asked at a time: its answers come in order
         self.gen = self.__dict__.get("gen", 0) + 1      # which engine process this is
         self._ctl_erred = False                         # the control lines ended on an ERR
+        self.letter = self.letter_ms = None              # ASK: the letter the model gave for its own opening
+        self.ask_tag = 0                                 # ... and the tag of the question it answers
+        self.letter_why = ""                             # ... or why the question went unanswered
+        self.letter_seen = False
         self.console = ConsoleLines()                   # this process's XSLOT and XMAP figures
         self.heard = time.monotonic()                   # when it last said anything
         self.ended = False                              # alive from here
@@ -897,6 +916,65 @@ class ProcessEngine:
         reads the rest as what it already allowed."""
         at = sampling.get(REPLY_AT_KEY)
         return f" gprompt={int(at)}" if at and sampling.get(GRAMMAR_KEY) else ""
+
+    @staticmethod
+    def edit_key(sampling: dict) -> str:
+        """The GEN line's ` turn=N edit=E` (serve/edit_gate.py): where the exchange starts and what is read with the
+        model's residual edit; without them the engine edits every token."""
+        at = sampling.get(EDIT_KEY)
+        return at.key() if at is not None else ""
+
+    def ask(self, ids: list[int], letters: list[int]) -> None:
+        """ASK (serve/edit_gate.py): the engine reads `ids` at its next window of this reply and says which of
+        `letters` it scores highest, then goes back to where it stood. `letter` holds the answer once `letter_seen`.
+        Each question carries a tag of its own, so an answer that comes after this one gave up is not read as its.
+
+        The question is read in the mode the reply is in: where the reply is being written with the model's residual
+        edit, the letter is the edited model's. The server asks before the edit switches on, so its letters are the
+        model's own; `edit-reach auto`, which asks again of a reply already written with the edit, is the exception.
+        The time the question takes is the reply's: it lands in the `decode_ms` of this reply's DONE, and the server
+        reports it apart as `asked_ms`."""
+        self.letter = self.letter_ms = None
+        self.letter_why = ""
+        self.letter_seen = False
+        self.ask_tag += 1
+        self._send(f"ASK n={self.ask_tag} ids={','.join(str(int(t)) for t in ids)}"
+                   f" letters={','.join(str(int(t)) for t in letters)}")
+
+    def wait_letter(self, timeout: float) -> None:
+        """The answer to a question put while no reply is being read: the engine is idle, so the only lines coming are
+        its own. Lines that are not the answer are logged as any unparsed line."""
+        end = time.monotonic() + timeout
+        while not self.letter_seen:
+            try:
+                line = self.lines.get(timeout=max(0.05, end - time.monotonic()))
+            except queue.Empty:
+                self.letter_why = f"no answer came in {timeout:.0f} s"
+                self.letter_seen = True
+                return
+            if line is None:
+                raise self._died()
+            if line.startswith("LETTER ") or line.startswith("ASK ERR"):
+                self._note_letter(line)
+            else:
+                log_unparsed(line, self.log)
+
+    def _note_letter(self, line: str) -> None:
+        """`LETTER <tag> <id> <ms>`, or `ASK ERR <tag> <why>`: the question's answer, or why there is none. An answer
+        whose tag is not the question's is one a question before it gave up on: it is dropped and logged."""
+        f = line.split()
+        letter_line = line.startswith("LETTER ")
+        at = 1 if letter_line else 2                      # LETTER <tag> <id> <ms>, ASK ERR <tag> <why>
+        tag = int(f[at]) if len(f) > at and f[at].lstrip("-").isdigit() else -1
+        if tag != self.ask_tag or self.letter_seen:
+            log_unparsed(line, self.log)                  # an answer a question before this one gave up on
+            return
+        if letter_line and len(f) >= 3 and f[2].lstrip("-").isdigit():
+            self.letter = int(f[2])
+            self.letter_ms = float(f[3]) if len(f) >= 4 and _number(as_number(f[3])) else None
+        else:
+            self.letter_why = " ".join(f[at + 1:]).strip() or "the engine gave no reason"
+        self.letter_seen = True
 
     def _send(self, text: str):
         self._check_up()
@@ -1652,7 +1730,7 @@ class ProcessEngine:
         self._reset_read()
         self.prefill_tok_s_mean = None
         keys = self.sampling_keys(sampling or {}) + self.reply_at_key(sampling or {}) + self.opening_key(sampling or {}) \
-            + self.ahead_key(sampling or {})
+            + self.ahead_key(sampling or {}) + self.edit_key(sampling or {})
         head = f"GENI {int(max_new)}{keys} {embeddings}" if embeddings else f"GEN {int(max_new)}{keys}"
         if text is not None:
             body, spans = text.encoded()
@@ -1720,6 +1798,11 @@ class ProcessEngine:
                     yield None
                 elif line.startswith("RESUME "):
                     self._note_resume(line)
+                elif line.startswith("LETTER ") or line.startswith("ASK ERR"):
+                    self._note_letter(line)
+                    if cancel.is_set():
+                        return
+                    yield None                            # the caller reads `letter` at its next tick
                 elif line.startswith("DONE"):
                     self._parse_done(line)
                     done = True

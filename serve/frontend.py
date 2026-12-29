@@ -642,7 +642,8 @@ class ToolCall:
 
 @dataclass
 class Event:
-    kind: str                     # "reasoning" | "content" | "tool_call"
+    kind: str                     # "reasoning" | "content" | "tool_start" | "tool_args" | "tool_call"; "reasoning_end":
+                                  # the thinking so far is over and another follows (edit_gate.Gate)
     text: str = ""
     call: ToolCall | None = None
 

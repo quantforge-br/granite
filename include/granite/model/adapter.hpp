@@ -145,6 +145,14 @@ public:
     }
     /// A logit bias (device copy, n_vocab floats) for the next draws; null clears it.
     virtual Result set_logit_bias(const float* bias) { (void) bias; return {Status::NotImplemented, "this model takes no logit bias"}; }
+    /// The residual edit the session applies to what it reads, as a number that tells it from another edit (its vectors
+    /// and its strength); 0 without one.
+    virtual uint64_t edit_identity() const { return 0; }
+    /// Whether set_edit can leave the edit off.
+    virtual bool switches_edit() const { return false; }
+    /// The rows read from now on take the edit, as a session starts with, or go as the model's own weights read them. The
+    /// state behind them stays as it was read.
+    virtual Result set_edit(bool on) { (void) on; return {Status::NotImplemented, "this model has no edit to switch"}; }
     /// Draws the token of row `row` of the last decoded window again under `bias` (n_vocab floats): the grammar's mask.
     virtual Result resample_row(int row, const float* bias, int32_t& token) { (void) row; (void) bias; (void) token; return {Status::NotImplemented, "this model cannot draw again"}; }
     /// The rows a decode window may hold; 1 when the session drafts nothing.
@@ -163,6 +171,13 @@ public:
     /// The part of the last decode_window's time, in ms, that a window like it will not take again: the draft policy, which
     /// learns what windows cost, leaves it out.
     virtual double once_ms() const { return 0.0; }
+    /// The rows read from now on leave the drafter's context as it is: nothing of them is written to its rings, and its
+    /// record of the positions they hold does not move. For a question asked between two windows of a reply, which the
+    /// state goes back from: the rows the reply itself writes there are the only ones the drafter sees.
+    virtual void drafter_quiet(bool on) { (void) on; }
+    /// Lets go of the last launch error of this session's cards.  A caller that answers a failed call of its own and goes
+    /// on calls it, so the error it already reported is not read again as the next call's.
+    virtual void clear_launch_error() {}
     /// Whether the engine may fill a window with prompt-lookup drafts (CommonOptions::suffix_draft) in place of the
     /// drafter's: any window's rows are verified the same way, so only speed changes.
     virtual bool copy_drafts() const { return false; }

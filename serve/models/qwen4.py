@@ -102,6 +102,7 @@ class Qwen4(Qwen):
     """Qwen4 (`Qwen4-35B-A3B`): Qwen3.5's tool calls, thinking written compactly, the effort in the system turn (xhigh,
     high, low or off) and the tool results in their own role."""
     name = "qwen4"
+    turn_open = "<|im_start|>"
     reasoning_close = "</think>"
     effort_turn = ""
     call_newlines = 0                   # the encoder writes a call right after the thinking's close or the answer
