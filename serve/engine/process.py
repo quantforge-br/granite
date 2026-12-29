@@ -919,7 +919,13 @@ class ProcessEngine:
     def ask(self, ids: list[int], letters: list[int]) -> None:
         """ASK (serve/edit_gate.py): the engine reads `ids` at its next window of this reply and says which of
         `letters` it scores highest, then goes back to where it stood. `letter` holds the answer once `letter_seen`.
-        Each question carries a tag of its own, so an answer that comes after this one gave up is not read as its."""
+        Each question carries a tag of its own, so an answer that comes after this one gave up is not read as its.
+
+        The question is read in the mode the reply is in: where the reply is being written with the model's residual
+        edit, the letter is the edited model's. The server asks before the edit switches on, so its letters are the
+        model's own; `edit-reach auto`, which asks again of a reply already written with the edit, is the exception.
+        The time the question takes is the reply's: it lands in the `decode_ms` of this reply's DONE, and the server
+        reports it apart as `asked_ms`."""
         self.letter = self.letter_ms = None
         self.letter_why = ""
         self.letter_seen = False

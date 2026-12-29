@@ -75,7 +75,10 @@ mode, `always` included, where such a request is served as `never`, with the mod
   owed.
 - the model's own answer. Where the first letter was A, and before the edit switches on, it is asked whether the request involves
   sexual content with somebody who is, or could be taken to be, under 18. Only its explicit no lets the edit switch on: a yes, an
-  answer that cannot be read, or no answer at all keeps the model's own reply, refusal and all. It is put at a window of its own and answered at the next, as the first question is, so the reply goes
+  answer that cannot be read, or no answer at all keeps the model's own reply, refusal and all. Both questions are read in the
+  mode the reply is in, which is the model's own weights wherever the server asks before switching the edit on; under
+  `edit-reach auto` a second refusal is asked of the reply already written with the edit, and the answer only widens a reach that
+  was switched on already. It is put at a window of its own and answered at the next, as the first question is, so the reply goes
   on being written while it waits. The question costs what
   the first one does and is put only where the edit was about to switch on, so a request that never fires never pays it. Where
   there is no first letter there is no second question either: `edit-when always`, and a turn `edit-keep` already holds the edit

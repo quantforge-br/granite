@@ -328,6 +328,8 @@ public:
     /// the state then goes back to that position, so the reply the question is about goes on as if nothing had been
     /// asked.  The rows leave the drafter's context alone, take no draw of the request's and produce no token of it.
     /// False and `why`: the reply goes on without an answer.
+    /// The rows are read in the mode the reply is in: a reply being written with the residual edit is asked of the
+    /// edited model.  Their time is the reply's too, counted in the `decode_ms` this request reports when it ends.
     bool ask_letter(const std::vector<int32_t>& ids, const std::vector<int32_t>& letters, int64_t pos, int32_t& letter,
                     double& ms, std::string& why) {
         const Clock::time_point t0 = Clock::now();
