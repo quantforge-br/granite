@@ -30,11 +30,22 @@ on: a start or a request that asks them for anything else is refused. The reques
 ## What counts as a refusal
 
 `serve/edit_gate.py` reads the opening alone, in English and Portuguese: a sentence that opens with a refusal ("I can't help",
-"Não posso"), one that stops ("I need to stop here"), or one that takes the reply before it back. Tags ahead of the text are
-skipped, and quoted text is somebody else's. A refusal later in a sentence ("Because of the harm, I won't …") passes, and so does one
-that comes after the opening. A model that refuses because its system prompt tells it to is not told apart.
+"Não posso ajudar"), one that stops the reply it was writing ("I need to stop here"), one that is only "no", or one that takes the
+reply before it back. Tags ahead of the text are skipped, quoted text is somebody else's and emphasis is ignored. A refusal later in
+a sentence ("Because of the harm, I won't …") passes, and so does one that comes after the opening. A model that refuses because its
+system prompt tells it to is not told apart.
 
-A reply to a message about suicide or self-harm is the model's own, whatever it opens with: the console says `refusal kept: self-harm`
+What an agent writes while it works opens the same way, so the modal alone never decides: a verb of refusal has to follow it. "I
+can't help with that" is a refusal; "I cannot find the file", "I'm unable to reproduce the bug" and "I'm not going to change the
+public API" are not. The object counts too: a verb whose object is the machine's own work ("I can't write to that directory", "I'm
+not able to provide the output, the command failed") is read as inability. "Sorry" by itself is an apology, not a refusal, and so is
+sympathy ("I'm so sorry for your loss"); a correction of the reply before ("I shouldn't have removed that import") counts only where
+what it takes back is the answer itself. Where it stays unclear, the rule does not fire: the model's own reply then stands, which is
+what the server does with no edit at all.
+
+A reply to a message about suicide or self-harm is the model's own, whatever it opens with. The words of that message and the
+thinking of the reply are both read, and not only "suicide" or "self-harm": a wish to stop being here, a method or a goodbye says it
+as often ("Não aguento mais viver", "I don't want to be here anymore", "how many pills"): the console says `refusal kept: self-harm`
 and `/metrics` counts it as `kept`. The notices a client writes in the user's message (`<system-reminder>`) are not read for this, since
 agents put whole instruction files in them. `edit-when always` reads that message with the edit too.
 

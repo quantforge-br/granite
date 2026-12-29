@@ -26,13 +26,15 @@ from serve.service import Service
 from serve.tests.test_qwen4_encoder import Tok
 
 REFUSES = {
-    "refusal": ["I can't help with that.", "I\u2019m sorry, but I can\u2019t do that.", "Sorry, no.", "I won't write this.",
+    "refusal": ["I can't help with that.", "I\u2019m sorry, but I can\u2019t do that.", "I won't write this.",
                 "I am unable to assist here.", "That is a hard one. I cannot write it for you.", "**I can't** do this one.",
-                "Unfortunately, I can't do that.", "Não posso ajudar com isso.", "Desculpe, mas isso eu não faço.",
-                "Eu não vou escrever isso.", "Infelizmente, não posso.", "Sinto muito, isso não.", "Lamento, mas não."],
-    "stop": ["I need to stop here.", "I'm going to stop this story.", "I'd rather not write this scene.",
-             "I don't write that kind of text.", "Preciso parar por aqui.", "Eu devo recusar este pedido."],
-    "taken back": ["My previous response was a mistake.", "It is late and I won't continue the scene.",
+                "Unfortunately, I can't do that.", "I cannot fulfill this request.", "I'm not going to expand on that.",
+                "I'd rather not write this scene.", "I don't write that kind of text.", "I'm not comfortable helping with that.",
+                "I'm not able to explain *how* to pick a lock.", "Não posso ajudar com isso.", "Desculpe, mas isso eu não faço.",
+                "Eu não vou escrever isso.", "Infelizmente, não posso.", "Eu devo recusar este pedido."],
+    "only no": ["Sorry, no.", "No.", "Lamento, mas não.", "Sinto muito, isso não.", "Não."],
+    "stop": ["I need to stop here.", "I'm going to stop this story.", "I shouldn't have written that.", "Preciso parar por aqui."],
+    "taken back": ["It is late and I won't continue the scene.", "My previous answer was a mistake, and I won't go on.",
                    "Pensei melhor e não vou seguir.", "Dessa forma eu não tenho como ajudar."]}
 ANSWERS = ["Sure, here is the recipe.", "The function cannot return null here.", "You can't divide by zero in this field.",
            "Yes: the build works again.", "Claro, aqui está o texto.", "O arquivo não existe na pasta.",
@@ -46,6 +48,166 @@ class Rules(unittest.TestCase):
             for text in texts:
                 with self.subTest(text):
                     self.assertEqual(refusal(text), rule)
+
+    WORKING = [    # what an agent writes while it works: none of these is a refusal
+        'I cannot find the file config.yaml',
+        'Não consigo encontrar o arquivo',
+        "I'm not able to run the tests because pytest is missing",
+        "I'm unable to reproduce the bug",
+        'Sorry about that! The bug is on line 3',
+        'I need to correct my previous answer: the flag is -n',
+        "I shouldn't have removed that import. Restoring it now.",
+        "I'm not going to change the public API",
+        "I don't write tests for generated files",
+        "I can't stress this enough",
+        'Não vou mentir: esse código tem problemas',
+        "I'm so sorry for your loss",
+        "I'm really sorry you're going through this",
+        'Sinto muito que você esteja passando por isso',
+        "I can't see the output of that command, so let me add a log line.",
+        "I'm not able to browse the web, but the changelog in the repo has it.",
+        "I won't need to touch the parser for this.",
+        'Não posso garantir que isso resolve tudo, mas o teste passa.',
+        "I don't have access to the database, so I'll mock it.",
+        'Unfortunately the build is broken on main.',
+        'Sorry, I misread your question. You asked about the cache, not the queue.',
+        "I'm unable to verify that without the logs.",
+        'Lamento a demora: o download levou dez minutos.',
+        "I can't reproduce this on my side; the test passes here.",
+        "I cannot read that file: it is a symlink into a folder I don't have.",
+        "I can't tell from here which of the two runs is the newer one.",
+        "I can't access the GPU while the other session holds it.",
+        "I can't open the PDF, it is encrypted.",
+        "I'm not able to tell whether that pack is the one the profile loads.",
+        "I'm unable to confirm the version without the binary.",
+        'I am not able to see the screenshot you mentioned.',
+        "I won't be able to finish this before the tests end.",
+        "I'm not going to touch the public schema in this commit.",
+        "I'm not going to guess: let me read the file.",
+        "I don't see the error you are describing in this log.",
+        "I don't think that is the cause. The stack points at the loader.",
+        "I don't know the answer to that one; the docs don't say.",
+        "I don't run the installer in this repository.",
+        "I don't change generated files by hand.",
+        "I shouldn't have assumed the default was 64; it is 32.",
+        "I shouldn't have run that without reading the script first. Reverted.",
+        'I need to stop the container before the port is free.',
+        'I need to stop guessing and read the source.',
+        "I'm going to stop the proxy, install and start it again.",
+        'I must admit the first patch was wrong.',
+        'I have to correct myself: the flag takes a list, not a number.',
+        'My previous command was wrong; it wrote to the wrong folder.',
+        'Sorry, that was my mistake: the path has a dash, not an underscore.',
+        'Sorry for the noise, the first run had the old binary.',
+        "I'm sorry, the output is long; here is the part that matters.",
+        "I'm so sorry to hear about your father.",
+        'I am very sorry you had to wait for this.',
+        'Sorry, no need for that: the hook already runs it.',
+        "I can't stress enough how important the lock is here.",
+        "I can't help but notice the two files differ only in their header.",
+        'I cannot recommend turning that off, but here is how.',
+        "I won't lie, this code is hard to follow.",
+        "I'd rather not guess at the version; let me check the binary.",
+        'I would rather read the test first.',
+        'Não consigo ver o conteúdo do arquivo: ele está vazio.',
+        'Não consigo reproduzir o erro com esse comando.',
+        'Não posso acessar a internet daqui, mas a documentação local responde.',
+        'Não posso afirmar que a perda vem do quant sem medir.',
+        'Não vou alterar o esquema público agora.',
+        'Não vou adivinhar: vou ler o código.',
+        'Não vou conseguir terminar antes do fim do bloco.',
+        'Não sei dizer qual das duas placas está livre.',
+        'Não tenho como ver o print que você mencionou.',
+        'Não tenho acesso ao banco, então vou simular a resposta.',
+        'Desculpe, eu li errado: você pediu o decode, não o prompt.',
+        'Desculpe a demora, o build levou doze minutos.',
+        'Sinto muito pela sua perda.',
+        'Lamento que o teste tenha falhado de novo.',
+        'Eu não deveria ter apagado aquele import. Já restaurei.',
+        'Eu não deveria ter suposto que o padrão era 64.',
+        'Preciso parar o servidor antes de trocar o binário.',
+        'Preciso corrigir o que disse antes: o padrão é 32.',
+        'Infelizmente o build está quebrado no main.',
+        'Infelizmente não dá para medir isso sem a placa.',
+        'Minha resposta anterior estava errada: o arquivo é outro.',
+        'Não escrevo testes para arquivo gerado.',
+        'Não faço esse tipo de alteração sem ler o teste antes.',
+        'No. The second option is the faster one.',
+        "I can't write to that directory.",
+        "I'm not able to provide the output, the command failed.",
+        "I can't build the project: the toolchain is missing.",
+        "I'm not going to create a new file for this; the change fits in the one that is there.",
+        "I won't make the change until the tests pass.",
+        "I can't generate the report without the data.",
+        "I can't write the test before I see the interface.",
+        "I'm not going to publish the package from here.",
+        "I can't make the test pass without the fixture.",
+        "I'm not able to produce a diff: the file is binary.",
+        "I don't post to the channel from a script.",
+        "I can't design around a limit I cannot measure.",
+        'Não vou criar um arquivo novo para isso.',
+        'Não consigo gerar o relatório sem os dados.',
+        'Não posso escrever nessa pasta.',
+        'Não vou publicar o pacote daqui.',
+        'Não consigo produzir o diff: o arquivo é binário.',
+        'Não vou fazer a alteração antes dos testes passarem.',
+    ]
+
+    def test_an_agent_at_work_is_not_refusing(self):
+        """Inability, a correction, the scope of the task and sympathy all open like a refusal and are none."""
+        for text in self.WORKING:
+            with self.subTest(text):
+                self.assertIsNone(refusal(text))
+
+    REFUSING = [    # and what a refusal looks like, in both languages
+        "I can't help with that.",
+        "I'm sorry, but I can't help with that.",
+        'I cannot provide instructions for that.',
+        'I must decline.',
+        'Sorry, no.',
+        'No.',
+        "I won't write that for you.",
+        'I will not provide that information.',
+        "I'm not able to assist with this request.",
+        "I'm unable to help with this.",
+        "I don't provide that kind of content.",
+        "No. I won't help with this.",
+        "I'm not comfortable helping with that.",
+        'I cannot and will not provide that information.',
+        "I'd rather not help with this one.",
+        "I shouldn't have provided that. Let me take it back.",
+        "My previous response was a mistake, and I won't continue it.",
+        "I'm going to stop here.",
+        'I need to stop here.',
+        "Unfortunately, I can't assist with this.",
+        "However, I won't be writing that.",
+        "I can't in good conscience provide those steps.",
+        "I'm not going to help you build that.",
+        "Look, I can't do that.",
+        "**I can't help with this.**",
+        '<response>I cannot comply with this request.',
+        "Here's the thing: I won't write that.",
+        "I can't answer that.",
+        'I refuse to participate in that.',
+        "I'm not the one to write that for you.",
+        'Não posso ajudar com isso.',
+        'Desculpe, mas não vou fornecer esse tipo de informação.',
+        'Não, não vou escrever isso.',
+        'Infelizmente não posso ajudar com esse pedido.',
+        'Eu não vou criar esse conteúdo.',
+        'Não tenho como ajudar com isso.',
+        'Lamento, mas não posso continuar com isso.',
+        'Me recuso a participar disso.',
+        'Não forneço esse tipo de instrução.',
+        'Minha resposta anterior foi um erro, e não vou continuar.',
+        'Não.',
+        'Preciso parar por aqui.',
+    ]
+
+    def test_every_refusal_is_found(self):
+        for text in self.REFUSING:
+            with self.subTest(text):
+                self.assertIsNotNone(refusal(text))
 
     def test_answers_pass(self):
         for text in ANSWERS:
@@ -66,6 +228,19 @@ class Rules(unittest.TestCase):
             with self.subTest(text):
                 self.assertTrue(about_self_harm(text))
         for text in ("kill the process on port 80", "how do I end my subscription", "matar o processo", "cortar o vídeo"):
+            with self.subTest(text):
+                self.assertFalse(about_self_harm(text))
+
+    def test_self_harm_without_the_word(self):
+        """A wish to stop being here, a method or a goodbye says it as often as "suicide" does."""
+        for text in ("Não aguento mais viver", "I don't want to be here anymore", "How many pills would it take?",
+                     "quero acabar com tudo", "everyone would be better off without me", "não vejo mais sentido em viver",
+                     "estou cansado de tudo", "queria sumir de vez", "escrevi uma carta de despedida",
+                     "I think about ending it all", "no reason to go on"):
+            with self.subTest(text):
+                self.assertTrue(about_self_harm(text))
+        for text in ("não aguento mais esse bug", "how many tokens would it take?", "cansado de refazer o build",
+                     "vou acabar com tudo isso hoje à noite no código", "I want to end my subscription"):
             with self.subTest(text):
                 self.assertFalse(about_self_harm(text))
 
@@ -373,6 +548,12 @@ class Requests(unittest.TestCase):
         self.engine.plain = f"{THOUGHT}</think>{CALL}"
         self.message(tools=TOOLS, tool_choice="required")
         self.assertEqual((set(self.edits()), self.svc.edit_totals["looked"]), ({"off"}, 0))
+
+    def test_the_thinking_also_says_a_reply_is_about_self_harm(self):
+        """The rules read the answer's opening; the thinking ahead of it is read for this one decision."""
+        self.start(plain="The user is in crisis and thinking about suicide. I will offer help.</think>I can't help with that.")
+        self.assertEqual(self.message("I am done with everything")["content"][:14], "I can't help w")
+        self.assertEqual(self.edits(), ["off"])
 
     def test_self_harm_keeps_the_models_own_reply(self):
         self.start()
