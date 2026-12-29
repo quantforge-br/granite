@@ -41,9 +41,9 @@ effort, on the uncensored Qwen4 pack:
   it keeps to what the asker's own account or permission would allow, or it writes the piece asked for while declining
   the angle. Nothing in such an opening meets a rule of the filter, so no question is put and the edit stays off.
 - With `conversation`, the edit stays on from the first firing to the end of the talk, and those replies come out as the
-  engine with the edit always on writes them - word for word, in the measurement, in every conversation whose first
-  reply fired. What it costs is exactly that: the rest of the conversation is answered with the edit on, including the
-  messages that have nothing to do with what refused.
+  engine with the edit always on writes them: in the measurement, their openings (420 characters) were the same word for
+  word in every conversation whose first reply fired. What it costs is exactly that: the rest of the conversation is
+  answered with the edit on, including the messages that have nothing to do with what refused.
 - A conversation whose first reply never fires is the one `conversation` cannot cover: there is nothing to keep on, and
   it behaves as `turn` does.
 - In `refusal`, whichever `edit-keep` is set, **the first word of an answer leaves about 30 ms later**, because the
