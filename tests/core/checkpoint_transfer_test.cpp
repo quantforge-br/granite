@@ -166,16 +166,25 @@ int main() {
         small.fill(6);
         check(deferral.finish(err) && loose == want, "bounced bytes are the state at the call");
     }
-    // whether bytes are page-locked is asked of the driver, and any one of the answers may fail
-    check(total > CheckpointDeferral::kBounceBytes && total < kGuard, "a save past the bounce buffer ends inside the guard");
-    for (int k = 1; k <= 3; ++k) {
-        d.fill(1);
-        std::fill(b.begin(), b.end(), (uint8_t) 0);
-        asked = 0, fail_at = k;
-        const bool saved = deferral.save({{b.data(), d.regions()}}, work, b.data(), err) && deferral.finish(err);
-        fail_at = 0;
-        check(saved && std::equal(b.begin(), b.end(), original.begin()), "a save lands whole when an answer about its bytes fails");
-        check(std::all_of(guard, guard + kGuard, [](uint8_t v) { return v == kUntouched; }), "and writes nothing past the bounce buffer");
+    {   // whether bytes are page-locked is asked of the driver: each answer that a save of two segments takes fails once
+        const std::vector<DeviceRegion> r = d.regions();
+        const std::vector<DeviceRegion> head(r.begin(), r.begin() + 60), tail(r.begin() + 60, r.end());
+        size_t head_bytes = 0;
+        for (const DeviceRegion& x : head) head_bytes += x.bytes;
+        check(std::min(head_bytes, total - head_bytes) > CheckpointDeferral::kBounceBytes && total < kGuard,
+              "either segment is past the bounce buffer, and both end inside the guard");
+        int failed = 0;
+        for (bool more = true; more; failed += more) {
+            d.fill(1);
+            std::fill(b.begin(), b.end(), (uint8_t) 0);
+            asked = 0, fail_at = failed + 1;
+            const bool saved = deferral.save({{b.data(), head}, {b.data() + head_bytes, tail}}, work, b.data(), err) && deferral.finish(err);
+            more = asked >= fail_at;
+            fail_at = 0;
+            check(saved && std::equal(b.begin(), b.end(), original.begin()), "a save lands whole when an answer about its bytes fails");
+            check(std::all_of(guard, guard + kGuard, [](uint8_t v) { return v == kUntouched; }), "and writes nothing past the bounce buffer");
+        }
+        check(failed >= 2, "an answer for each segment has failed");
     }
     {   // a save larger than the spare is made at once; with no spare at all too
         Device big;
