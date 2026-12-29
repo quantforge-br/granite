@@ -38,6 +38,14 @@ int main() {
     check((int) (sys->avformat_version() >> 16) == sys->abi.avformat,
           "the loaded release is a row of the table");
     check(!sys->path.empty(), "and the file it came from is named");
+    // a release of which this machine has only some libraries, before a whole one
+    ff::AbiRow part = sys->abi;
+    part.release = "part", part.swscale = 99;
+    Ffmpeg whole;
+    check(load_ffmpeg({part, sys->abi}, whole, why) && whole.version == sys->version, "a release that lacks a library is passed over");
+    check(!load_ffmpeg({part, none}, f, why) && why.find("FFmpeg part is incomplete") == 0 &&
+              why.find(granite::platform::DynLib::versioned_name("swscale", 99)) != std::string::npos,
+          "with no whole one, the reason names what it lacks");
     check(line.rfind("VIDEO on FFmpeg ", 0) == 0, "the line says on with the release");
     check(sys->error_text(ff::kErrorEof).find("End of file") != std::string::npos, "FFmpeg's own text for AVERROR_EOF");
     return failures ? 1 : 0;
