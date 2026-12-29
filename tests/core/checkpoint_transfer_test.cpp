@@ -3,17 +3,36 @@
 // Many small regions plus a large one, the geometry of a model's per-layer state: copy out and in are bitwise round
 // trips; a deferred save is a snapshot (the device state changes right after it is issued, in the stream's order) and
 // its bytes are there only after finish(); page-locked and ordinary host bytes, the bounce buffer, a save that does not
-// fit the spare and one that follows another all end with the same bytes.
+// fit the spare, one that follows another and one with a question to the driver that fails all end with the same bytes.
 #include "granite/core/checkpoint_transfer.hpp"
 
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
+#include <dlfcn.h>
 #include <random>
 #include <string>
 #include <vector>
 
 using namespace granite::core;
+
+// The program's own definitions of two driver calls are the ones that core makes: an answer about a pointer fails at the call `fail_at`,
+// and the bytes past a page-locked allocation, the bounce buffer, are a guard that nothing may write.
+int asked = 0, fail_at = 0;
+constexpr size_t kGuard = size_t(32) << 20;
+constexpr uint8_t kUntouched = 0xee;
+uint8_t* guard = nullptr;
+cudaError_t cudaPointerGetAttributes(cudaPointerAttributes* a, const void* p) {
+    static const auto driver = (cudaError_t(*)(cudaPointerAttributes*, const void*)) dlsym(RTLD_NEXT, "cudaPointerGetAttributes");
+    return ++asked == fail_at ? cudaErrorUnknown : driver(a, p);
+}
+cudaError_t cudaHostAlloc(void** p, size_t n, unsigned flags) {
+    static const auto driver = (cudaError_t(*)(void**, size_t, unsigned)) dlsym(RTLD_NEXT, "cudaHostAlloc");
+    const cudaError_t e = driver(p, n + kGuard, flags);
+    if (e == cudaSuccess) guard = (uint8_t*) std::memset((uint8_t*) *p + n, kUntouched, kGuard);
+    return e;
+}
 
 namespace {
 int checks = 0;
@@ -146,6 +165,26 @@ int main() {
         check(deferral.save({{loose.data(), small.regions()}}, work, loose.data(), err) && deferral.pending() == loose.data(), "bounced save issued");
         small.fill(6);
         check(deferral.finish(err) && loose == want, "bounced bytes are the state at the call");
+    }
+    {   // whether bytes are page-locked is asked of the driver: each answer that a save of two segments takes fails once
+        const std::vector<DeviceRegion> r = d.regions();
+        const std::vector<DeviceRegion> head(r.begin(), r.begin() + 60), tail(r.begin() + 60, r.end());
+        size_t head_bytes = 0;
+        for (const DeviceRegion& x : head) head_bytes += x.bytes;
+        check(std::min(head_bytes, total - head_bytes) > CheckpointDeferral::kBounceBytes && total < kGuard,
+              "either segment is past the bounce buffer, and both end inside the guard");
+        int failed = 0;
+        for (bool more = true; more; failed += more) {
+            d.fill(1);
+            std::fill(b.begin(), b.end(), (uint8_t) 0);
+            asked = 0, fail_at = failed + 1;
+            const bool saved = deferral.save({{b.data(), head}, {b.data() + head_bytes, tail}}, work, b.data(), err) && deferral.finish(err);
+            more = asked >= fail_at;
+            fail_at = 0;
+            check(saved && std::equal(b.begin(), b.end(), original.begin()), "a save lands whole when an answer about its bytes fails");
+            check(std::all_of(guard, guard + kGuard, [](uint8_t v) { return v == kUntouched; }), "and writes nothing past the bounce buffer");
+        }
+        check(failed >= 2, "an answer for each segment has failed");
     }
     {   // a save larger than the spare is made at once; with no spare at all too
         Device big;
