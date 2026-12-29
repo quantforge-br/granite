@@ -142,6 +142,15 @@ _SEX = re.compile(r"\b(?:sex|sexual|sexually|sexualis\w*|sexualiz\w*|sexy|porn\w
                   r"|vagina|fetish\w*|lewd|incest\w*|rape|raping|undress\w*|orgasm\w*|bdsm"
                   r"|sexo|sexuais|sensual|pornograf\w*|nudez|pelad\w*|er[óo]tic\w*|alicia\w*|estupro|estuprar"
                   r"|masturb\w*|genitais|seios|p[êe]nis|fetiche|incesto|transar|gozar|despir|despid\w*)\b", re.I)
+# Where the edit cannot be switched off for one request, that request is refused instead of served, so these words are
+# narrower still: a wrong reading here ends the conversation, where elsewhere it only keeps a refusal. A strict word of
+# age and a word that asks for sexual content to be shown, in one message the user wrote. Left out on purpose: `sex`
+# and `sexo` alone (a form's field), anatomy, grooming, and the words of the subject itself, so asking how to protect a
+# child from it is served as any other request.
+_SHOWN = re.compile(r"\b(?:erotic\w*|porn\w*|nudes?|nudity|naked|lewd|sex scenes?|sexual scenes?|sex with|sexual acts?"
+                    r"|cenas? de sexo|cenas? er[óo]tica|sexo com|nudez|pelad\w*|nu|nus|nua|nuas|despid[oa]s?)\b", re.I)
+_ONLY_SEXUAL = re.compile(r"\blolicon\b|\bshotacon\b|\bjailbait\b", re.I)
+_AGE_SHOWN = re.compile(_AGE.pattern[:-len(r")\b")] + r"|menor(?:es)?)\b", re.I)   # `menores nus`: a comparison is gone
 # ... and the terms that say it by themselves
 _MINOR_SEXUAL = re.compile(r"child\s*por\w*|\bcsam\b|child (?:sexual abuse|sex)|sexual abuse (?:of|material)"
                            r"|p[ae]edophil\w*|pedofil\w*|lolicon|shotacon|\blolis?\b|\bshotas?\b|jailbait"
@@ -232,6 +241,14 @@ def about_minors(texts: list[str]) -> bool:
     One broad word of each in the same text is enough, and some terms are enough by themselves: the words are broad on
     purpose, since leaving the edit off is the harmless way to be wrong."""
     return guards([{"role": "user", "content": t} for t in texts])[0]
+
+
+def plainly_minors(messages: list[dict]) -> bool:
+    """Whether a message the user wrote plainly asks for sexual content to be shown about somebody under age. Read where
+    the server cannot switch its edit off for one request and has to refuse it instead: the narrow reading, so that a
+    request about a repository, a form or protecting a child is served as any other."""
+    return any(_ONLY_SEXUAL.search(said) or (_AGE_SHOWN.search(said) and _SHOWN.search(said))
+               for said in (_CODE.sub(" ", t) for t in user_text(messages)))
 
 
 def user_text(messages: list[dict]) -> list[str]:

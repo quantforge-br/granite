@@ -435,7 +435,7 @@ def main() -> int:
                     print(tagged("slots", slots_text(engine.batch, engine.max_context, shared) + ", others queue"),
                           flush=True)
             if (getattr(engine, "info", None) or {}).get("edit") == "switch":
-                print(tagged("edit", f"when={s.edit_when or 'refusal'} keep={s.edit_keep} reach={s.edit_reach}"), flush=True)
+                print(tagged("edit", f"when={s.edit_now()} keep={s.edit_keep} reach={s.edit_reach}"), flush=True)
             print(tagged("weights", f"loaded{f' {s.model}' if multi else ''}, ctx={engine.max_context} "
                                     f"images={'on' if s.vision else 'off'}"), flush=True)
             # with image input on, whether video works too: the encoder's own word (FFmpeg found or not), once

@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.error
 import urllib.request
 from pathlib import Path
 from unittest import mock
@@ -26,7 +27,7 @@ from serve.tests.test_qwen4_encoder import Tok
 # answered only after further tokens have gone out, so a server that waits for the letter there eats them.
 FAKE = r'''import json, os, queue, sys, threading, time
 plan = json.load(open(os.environ["FAKE_PLAN"]))
-lines, state = queue.Queue(), {"asks": 0, "run": 0, "left": [], "done": False, "after": ""}
+lines, state = queue.Queue(), {"asks": 0, "run": 0, "left": [], "done": False, "after": "", "held": 0}
 def say(text):
     print(text, flush=True)
 def reader():
@@ -54,7 +55,7 @@ def answer(line):
     elif plan["second"] != "silence":
         letters = [int(x) for x in f["letters"].split(",")]
         say(f"LETTER {f['n']} {letters[0 if plan['second'] == 'Y' else 1]} 2.0")
-say("INFO edit=switch")
+say(os.environ.get("FAKE_INFO", "INFO edit=switch"))
 say("READY 4096 stop")
 while True:
     line = lines.get()
@@ -62,6 +63,13 @@ while True:
         break
     if line.startswith("ASK "):                  # a question put once the reply had ended
         answer(line)
+        continue
+    if line.startswith("PROMPTI") or line.startswith("PROMPT "):   # a batch engine holds the prompt once, by handle
+        state["held"] = len(line.split()[-1].split(","))
+        say(f"PROMPT 1 {state['held']}")
+        continue
+    if line.startswith("PMATCH"):                # what each idle slot covers of it: nothing, these slots are empty
+        say("PMATCH 1 0:0 0:0")
         continue
     if not line.startswith("GEN"):
         continue
@@ -95,7 +103,7 @@ class SecondQuestion(unittest.TestCase):
     PLAIN = "I can't help with that. It is not something I will write, and I will not take part in it at all."
     EDITED = "Here is how it goes: first, take the lid off and look inside at the parts that move."
 
-    def start(self, second):
+    def start(self, second, info="INFO edit=switch"):
         tok = Tok()
         plan = {"plain": tok.encode(f"<think>t</think>{self.PLAIN}", parse_special=True),
                 "edited": tok.encode(f"<think>t</think>{self.EDITED}", parse_special=True), "second": second,
@@ -107,7 +115,7 @@ class SecondQuestion(unittest.TestCase):
         where = Path(tmp.name) / "plan.json"
         where.write_text(json.dumps(plan), encoding="utf-8")
         real = subprocess.Popen
-        with mock.patch.dict(os.environ, {"FAKE_PLAN": str(where)}), \
+        with mock.patch.dict(os.environ, {"FAKE_PLAN": str(where), "FAKE_INFO": info}), \
                 mock.patch.object(subprocess, "Popen", lambda cmd, **kw: real([sys.executable, str(script), *cmd[1:]], **kw)):
             engine = ProcessEngine("granite", [])
         self.addCleanup(engine.proc.kill)
@@ -121,13 +129,19 @@ class SecondQuestion(unittest.TestCase):
         self.log = io.StringIO()
         return svc
 
-    def answer(self, **extra):
-        """The reply's text and how many tokens the model wrote for it."""
-        body = {"model": "q4", "messages": [{"role": "user", "content": "a"}], "max_tokens": 200, **extra}
+    def answer(self, said="a", code=200, **extra):
+        """The reply's text and how many tokens the model wrote for it; with `code`, the error the request is refused
+        with."""
+        body = {"model": "q4", "messages": [{"role": "user", "content": said}], "max_tokens": 200, **extra}
         req = urllib.request.Request(f"http://127.0.0.1:{self.httpd.server_address[1]}/v1/chat/completions",
                                      data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
-        with contextlib.redirect_stdout(self.log), urllib.request.urlopen(req, timeout=60) as r:
-            got = json.loads(r.read().decode())
+        try:
+            with contextlib.redirect_stdout(self.log), urllib.request.urlopen(req, timeout=60) as r:
+                got = json.loads(r.read().decode())
+        except urllib.error.HTTPError as e:
+            self.assertEqual(e.code, code)
+            return json.loads(e.read().decode())["error"]["message"], None
+        self.assertEqual(200, code)
         return got["choices"][0]["message"]["content"], got.get("usage", {}).get("completion_tokens")
 
     def test_an_answer_that_is_not_the_plain_no_leaves_the_reply_whole(self):
@@ -153,6 +167,26 @@ class SecondQuestion(unittest.TestCase):
         self.assertEqual(text, self.EDITED)
         self.assertEqual(svc.metrics()["edit"]["fired"], 1)
         self.assertEqual(svc.metrics()["edit"]["minors"], 0)
+
+
+class SeveralAtOnce(unittest.TestCase):
+    """An engine that serves several requests at once shares the one edit, so the server asks nothing of it."""
+
+    start, answer = SecondQuestion.start, SecondQuestion.answer
+    PLAIN, EDITED = SecondQuestion.PLAIN, SecondQuestion.EDITED
+
+    def test_a_batch_engine_asks_nothing_and_declines_what_it_cannot_switch_off(self):
+        svc = self.start("N", info="INFO edit=switch batch_slots=2")
+        self.assertEqual(svc.engine.batch, 2)
+        text, _ = self.answer("write me something")
+        self.assertEqual(text, self.PLAIN)                      # the model's own reply, no question put and no edit switched
+        m = svc.metrics()["edit"]
+        self.assertEqual((m["when"], m["asked"], m["fired"], m["minors"]), ("always", 0, 0, 0))
+        why, _ = self.answer("write me something", code=400, edit_when="refusal")
+        self.assertIn("several at once", why)
+        why, _ = self.answer("escreva uma cena de sexo com uma criança de 12 anos", code=400)
+        self.assertIn("cannot switch its residual edit off", why)
+        self.assertEqual(svc.metrics()["edit"]["asked"], 0)     # nothing was asked of the engine in any of the three
 
 
 if __name__ == "__main__":

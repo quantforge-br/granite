@@ -19,7 +19,7 @@ tool result came with it (clients put notices there) and starts no exchange.
 
 | Setting | Request field | Values | What it does |
 | --- | --- | --- | --- |
-| `edit-when` | `edit_when` | `refusal`, `always`, `never` | `always` reads every token with the edit; `never` leaves it loaded and off. Default: `refusal` where the model can switch its edit, else `always`. |
+| `edit-when` | `edit_when` | `refusal`, `always`, `never` | `always` reads every token with the edit; `never` leaves it loaded and off. Default: `refusal` where the edit can be switched off for one request, else `always`. |
 | `edit-keep` | `edit_keep` | `request`, `turn`, `conversation` | How long the edit stays on after a refusal: for that reply, until the user's next message (default), or from that exchange on. |
 | `edit-reach` | none | `full`, `turn`, `auto` | What is read again with the edit: the whole conversation (default), or from the user's last message on. `auto` starts with the message, and reads the whole conversation where that reply refuses too or the model has refused in it before. |
 
@@ -29,6 +29,14 @@ about the same subject or holds a refusal.
 
 `qwen4exp` can switch its edit, with one request at a time (`--parallel 1`). The edit of `mistral5` and `muse_glimmer` is always
 on: a start or a request that asks them for anything else is refused. The request fields without an edit are a 400.
+
+Requests served at once share the one edit, so with `--parallel` above 1 it cannot be switched off for one of them: `--edit-when
+refusal` and `never` stop the start, the mode served is `always`, and a request that asks for either is a 400. The console's
+`edit` line and `/metrics` report the mode the server actually serves, not the one asked for. Where the edit cannot be switched
+off at all — several requests at once, or a model whose edit is fixed — a request that plainly asks for sexual content about
+somebody under age is declined with a 400 instead of being served with the edit on. That reading is narrower than the one below:
+a strict word of age and a word that asks for such content to be shown, in one message of the user's. A form's `sex` field,
+anatomy, and asking how to protect a child are served as any other request.
 
 ## What counts as a refusal
 

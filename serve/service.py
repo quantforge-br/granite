@@ -531,6 +531,15 @@ class Service:
             return "--edit-when needs a model with a residual edit (--edit FILE)"
         return None if self.edit_when == "always" else f"--edit-when {self.edit_when}: this model's edit is always on"
 
+    def edit_now(self) -> str:
+        """The mode this server actually serves a request in, for the console and `/metrics`: an edit that cannot be
+        switched off for one request is always on, whatever `--edit-when` says. It cannot where the model's own edit is
+        fixed, and where the engine serves several requests at once, since they share the one edit."""
+        state = (getattr(self.engine, "info", {}) or {}).get("edit")
+        if state != "switch" or (getattr(self.engine, "batch", 0) or 0) > 1:
+            return "always"
+        return self.edit_when or "refusal"
+
     def gate_for(self, req, messages, force, response_format) -> list[dict]:
         """The messages to render, with the request's edit_gate.Gate put in `req`. ValueError for an `edit_when` or
         `edit_keep` that is not one, or that this engine cannot follow."""
@@ -543,10 +552,18 @@ class Service:
         state = (getattr(self.engine, "info", {}) or {}).get("edit")
         if state is None and any(asked.values()):
             raise ValueError("edit_when and edit_keep need a model with a residual edit (--edit FILE)")
-        if state != "switch":
-            if asked["edit_when"] not in (None, "always"):
-                raise ValueError(f"edit_when: {asked['edit_when']!r} needs an edit that can be switched, and this server's "
-                                 "is always on")
+        shared = state == "switch" and (getattr(self.engine, "batch", 0) or 0) > 1   # requests at once share the edit
+        if state != "switch" or shared:
+            if state is not None:
+                # The edit cannot be switched off for one request here, so the guard has nothing to switch: a request
+                # that plainly asks for sexual content about a minor is declined instead of served with the edit on.
+                if edit_gate.plainly_minors(messages):
+                    raise ValueError("this request is declined: the server cannot switch its residual edit off for one "
+                                     + ("request, serving several at once" if shared else "request, its edit being always on"))
+                if asked["edit_when"] not in (None, "always"):
+                    raise ValueError(f"edit_when: {asked['edit_when']!r} needs an edit that can be switched off for one "
+                                     + ("request, and this server serves several at once (--parallel 1 switches it)"
+                                        if shared else "request, and this server's is always on"))
             req[EDIT_KEY] = None
             return messages
         judged = force is None and (response_format or {}).get("type") not in ("json_schema", "json_object")
@@ -926,7 +943,7 @@ class Service:
             decoding = any(st.get("first_token") is not None for st, _ in self.live_reqs.values())
             hist = list(self.history)
             totals = {"since": int(self.started_at), "requests": self.requests_done, **self.totals}
-            edit = {"when": self.edit_when or "refusal", "keep": self.edit_keep, "reach": self.edit_reach, **self.edit_totals}
+            edit = {"when": self.edit_now(), "keep": self.edit_keep, "reach": self.edit_reach, **self.edit_totals}
         busy = bool(s.get("busy"))
         if self.loading:
             state = "loading"
