@@ -5,6 +5,7 @@
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -38,6 +39,36 @@ inline int64_t position_of(std::string_view text) {
     const char* const end = text.data() + text.size();
     const auto read = std::from_chars(text.data(), end, at);
     return read.ec == std::errc{} && read.ptr == end ? at : -2;
+}
+
+/// The ids of `key=<id,...>` in `line`, a list of its own ending at the next space: false and `error` when the key is
+/// not there, its list is empty, or a number is not an id. Nothing is written to `out` unless every id reads.
+inline bool id_list(std::string_view line, std::string_view key, std::vector<int32_t>& out, std::string& error) {
+    const size_t at = line.find(key);
+    if (at == std::string_view::npos) {
+        error = "no " + std::string(key);
+        return false;
+    }
+    const size_t from = at + key.size();
+    std::string_view text = line.substr(from, line.find(' ', from) - from);
+    std::vector<int32_t> ids;
+    while (!text.empty()) {
+        const size_t comma = text.find(',');
+        const int64_t id = position_of(text.substr(0, comma));
+        if (id < 0 || id > INT32_MAX) {
+            error = "not an id in " + std::string(key) + std::string(text.substr(0, comma));
+            return false;
+        }
+        ids.push_back((int32_t) id);
+        if (comma == std::string_view::npos) break;
+        text.remove_prefix(comma + 1);
+    }
+    if (ids.empty()) {
+        error = std::string(key) + "is empty";
+        return false;
+    }
+    out = std::move(ids);
+    return true;
 }
 
 /// The token that starts at byte `at` of the text `ids` spell, `bytes(id)` being the bytes one stands for; -1 when none

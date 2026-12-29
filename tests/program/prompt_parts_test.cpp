@@ -7,6 +7,7 @@
 #include <vector>
 
 using granite::program::serve::first_window_at;
+using granite::program::serve::id_list;
 using granite::program::serve::position_of;
 using granite::program::serve::root_boundary;
 using granite::program::serve::token_at_byte;
@@ -66,6 +67,19 @@ int main() {
     check(first_window_at(514, 513, 16, true, -1) == 513, "nothing left to read: the last token alone");
     check(first_window_at(514, 509, 16, true, 513) == 513, "a tail whose last token alone is read with the edit: the last token alone");
     check(first_window_at(514, 509, 16, true, 509) == 509 && first_window_at(514, 509, 16, true, 0) == 509, "a tail read with the edit");
+
+    // ASK ids=<id,...> letters=<id,...>: each key's list ends where the next key starts
+    std::vector<int32_t> got;
+    std::string why;
+    check(id_list("ASK ids=1,2,3 letters=32,33", "ids=", got, why) && got == std::vector<int32_t>{1, 2, 3}, "a list of ids");
+    check(id_list("ASK ids=1,2,3 letters=32,33", "letters=", got, why) && got == std::vector<int32_t>{32, 33}, "the next key's");
+    check(id_list("ASK ids=7", "ids=", got, why) && got == std::vector<int32_t>{7}, "one id");
+    got.clear();
+    check(!id_list("ASK letters=1", "ids=", got, why) && got.empty(), "a key that is not there");
+    check(!id_list("ASK ids= letters=1", "ids=", got, why) && got.empty(), "an empty list");
+    check(!id_list("ASK ids=1,x,3 letters=1", "ids=", got, why) && got.empty(), "a list with something else in it");
+    check(!id_list("ASK ids=1,-2 letters=1", "ids=", got, why) && got.empty(), "a list with a token that is no id");
+    check(!id_list("ASK ids=1,3000000000 letters=1", "ids=", got, why) && got.empty(), "an id past what one holds");
 
     // a byte of the text as a token of the prompt: the id is the count of bytes it spells
     const std::vector<int32_t> spelled{4, 1, 0, 3, 2};

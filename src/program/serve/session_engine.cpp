@@ -323,6 +323,97 @@ public:
         if (!granite::core::running_copy_out(rs, to.data(), e)) return {granite::model::Status::Error, e};
         return {};
     }
+    /// ASK: the model reads `ids` at the position the state stands and names the one of `letters` it scores highest;
+    /// the state then goes back to that position, so the reply the question is about goes on as if nothing had been
+    /// asked.  The rows leave the drafter's context alone, take no draw of the request's and produce no token of it.
+    /// False and `why`: the reply goes on without an answer.
+    bool ask_letter(const std::vector<int32_t>& ids, const std::vector<int32_t>& letters, int64_t pos, int32_t& letter,
+                    double& ms, std::string& why) {
+        const Clock::time_point t0 = Clock::now();
+        const auto done = [&](bool ok) {
+            ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
+            return ok;
+        };
+        if (pos + (int64_t) ids.size() + 1 >= o.max_context) {
+            why = "the question does not fit the context";
+            return done(false);
+        }
+        granite::core::CheckpointBytes& hold = ask_hold_;   // one block, reused: a question holds no memory of its own
+        if (const granite::model::Result r = save_running_now(hold, pos); !r.ok()) {
+            why = r.message;
+            return done(false);
+        }
+        ask_logits_.assign((size_t) n_vocab, 0.0f);   // the head's row, kept between questions
+        std::vector<float>& logits = ask_logits_;
+        granite::model::Result r;
+        session().drafter_quiet(true);
+        if (ids.size() > 1) {
+            granite::model::PrefillRequest pr;
+            pr.tokens = ids.data();
+            pr.n_tokens = (int) ids.size() - 1;
+            pr.pos = pos;
+            pr.rows_after = 1;
+            pr.total_tokens = pr.n_tokens;
+            r = session().prefill_chunk(pr);
+        }
+        if (r.ok()) {
+            granite::model::DecodeRequest d;
+            d.tokens = ids.data() + (ids.size() - 1);
+            d.n_tokens = 1;
+            d.pos = pos + (int64_t) ids.size() - 1;
+            d.logits = logits.data();
+            r = session().decode_window(d);
+        }
+        session().drafter_quiet(false);
+        const granite::model::Result back = restore_running_from(hold, pos);
+        // the question's own failure is answered here, so the cards do not hand it to the reply that goes on
+        if (!r.ok() || !back.ok()) session().clear_launch_error();
+        if (!back.ok()) {
+            live_ok = false;   // the session may be anywhere in those rows: the next request reads its prompt again
+            why = back.message;
+            return done(false);
+        }
+        if (!r.ok()) {
+            why = r.message;
+            return done(false);
+        }
+        letter = -1;
+        for (const int32_t id : letters)
+            if (id >= 0 && id < n_vocab && (letter < 0 || logits[(size_t) id] > logits[(size_t) letter])) letter = id;
+        if (letter < 0) {
+            why = "no letter of the question is a token of this model";
+            return done(false);
+        }
+        return done(true);
+    }
+
+    /// ASK between requests: the question is read where the last reply ended, and the state goes back there. The rows
+    /// read ahead of the next prompt (after_reply) are dropped first: the question is about the reply, not about them.
+    void ask_after_reply() override {
+        Asked q;
+        if (!take_ask(q)) return;
+        const auto fail = [](const std::string& why) {
+            std::printf("ASK ERR %s\n", why.c_str());
+            std::fflush(stdout);
+        };
+        if (batch_on()) return fail("a question needs one request at a time");
+        if (ask_pos < 0 || ask_pos > (int64_t) live.size()) return fail("no reply of this conversation has just ended");
+        if (ahead > 0) {
+            live.resize(live.size() - (size_t) ahead);
+            ahead = 0;
+        }
+        std::vector<int32_t> ids;
+        ids.reserve(q.ids.size() + 1);
+        if (ask_tail >= 0 && ask_tail != q.ids[0]) ids.push_back(ask_tail);
+        ids.insert(ids.end(), q.ids.begin(), q.ids.end());
+        int32_t letter = -1;
+        double ms = 0;
+        std::string why;
+        if (!ask_letter(ids, q.letters, ask_pos, letter, ms, why)) return fail(why);
+        std::printf("LETTER %d %.1f\n", (int) letter, ms);
+        std::fflush(stdout);
+    }
+
     /// A checkpoint's or a parked conversation's running state back into the session.
     granite::model::Result restore_running_from(const granite::core::CheckpointBytes& from, int64_t pos) {
         granite::core::RunningState rs;
@@ -339,7 +430,8 @@ public:
         if (o.prompt_cache <= 0) return;
         const size_t bytes = session().running_bytes();
         if (bytes == 0) return;
-        const size_t keep = (size_t) (o.prompt_cache + 1) * (size_t) std::max(o.batch, 1);
+        // one block more: the question a reply is asked about itself holds the running state while it is read
+        const size_t keep = (size_t) (o.prompt_cache + 1) * (size_t) std::max(o.batch, 1) + 1;
         if (!granite::core::CheckpointBytes::allocator_type::reserve(bytes, keep, &granite::core::kCheckpointPin))
             granite::log::warn("granite serve", "checkpoint blocks not reserved: out of host memory");
         if (std::string e; !ckd.reserve(bytes, e)) granite::log::warn("granite serve", "deferred checkpoint copy off: %s", e.c_str());
@@ -382,6 +474,8 @@ private:
         return true;
     }
 
+    granite::core::CheckpointBytes ask_hold_;   // ASK: the running state of the reply a question is asked about
+    std::vector<float> ask_logits_;             // ... and the row the letter is read from
     std::optional<granite::program::grammar::PackVocab> vocab_;
     granite::model::LoadedModel& model_;
     std::vector<std::unique_ptr<granite::model::ModelSession>> sessions_;
@@ -592,6 +686,26 @@ public:
         else rt_.policy->observe(false, T, a, 0, ms);   // the session read the tree's rows as a path
     }
     void shed_low() { rt_.shed_if_low(); }
+    /// ASK, between two windows: `x` is the pick no window has read, `pos` where the state stands.  The reply goes on
+    /// either way; a question that could not be answered says so and nothing else changes.
+    void ask(int32_t x, int64_t pos) {
+        Runtime::Asked q;
+        if (!rt_.take_ask(q)) return;
+        std::vector<int32_t> ids;
+        ids.reserve(q.ids.size() + 1);
+        // the state does not hold this pick yet: without it the model reads its answer one token short. A reply that
+        // ended wrote the mark the question's own rows open with, so that mark is not read twice.
+        if (x != q.ids[0]) ids.push_back(x);
+        ids.insert(ids.end(), q.ids.begin(), q.ids.end());
+        int32_t letter = -1;
+        double ms = 0;
+        std::string why;
+        if (rt_.ask_letter(ids, q.letters, pos, letter, ms, why))
+            std::printf("LETTER %d %.1f\n", (int) letter, ms);
+        else
+            std::printf("ASK ERR %s\n", why.c_str());
+        std::fflush(stdout);
+    }
 
 private:
     Flow prepare_image() override;

@@ -25,6 +25,10 @@ Flow Request::complete() {
         runtime_.live.swap(consumed);
         runtime_.live_imgs = runtime_.imgs_below(runtime_.req_imgs, (int64_t) runtime_.live.size());
         runtime_.live_ok = runtime_.o.prompt_cache > 0;
+        // a question asked about this reply after its DONE reads this pick first: no window has read it. A reply that
+        // ended on an end token leaves none, for the question's own rows open with the mark the model just wrote.
+        runtime_.ask_tail = std::strcmp(finish, "stop") == 0 ? -1 : x;
+        runtime_.ask_pos = (int64_t) runtime_.live.size();
     }
     runtime_.ckd_finish();
     const DoneCounts dc = done_counts();
