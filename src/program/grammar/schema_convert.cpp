@@ -81,10 +81,17 @@ std::string build_repetition(const std::string& item_rule, int min_items, int ma
     return result;
 }
 
-void build_min_max_int(int64_t min_value, int64_t max_value, std::stringstream& out, int decimals_left = 16,
-                       bool top_level = true) {
-    auto has_min = min_value != (std::numeric_limits<int64_t>::min)();
-    auto has_max = max_value != (std::numeric_limits<int64_t>::max)();
+std::string digits_of(WideInt v) {   // of 0 or more
+    std::string s;
+    do s.insert(s.begin(), (char) ('0' + (int) (v % 10)));
+    while ((v /= 10) > 0);
+    return s;
+}
+
+void build_min_max_int(std::optional<WideInt> min_bound, std::optional<WideInt> max_bound, std::stringstream& out,
+                       int decimals_left = 16, bool top_level = true) {
+    const bool has_min = min_bound.has_value(), has_max = max_bound.has_value();
+    WideInt min_value = min_bound.value_or(0), max_value = max_bound.value_or(0);
 
     auto digit_range = [&](char from, char to) {
         out << "[";
@@ -172,8 +179,8 @@ void build_min_max_int(int64_t min_value, int64_t max_value, std::stringstream& 
             min_value = 0;
         }
 
-        auto min_s = std::to_string(min_value);
-        auto max_s = std::to_string(max_value);
+        auto min_s = digits_of(min_value);
+        auto max_s = digits_of(max_value);
         auto min_digits = min_s.length();
         auto max_digits = max_s.length();
 
@@ -224,14 +231,14 @@ void build_min_max_int(int64_t min_value, int64_t max_value, std::stringstream& 
     if (has_min) {
         if (min_value < 0) {
             out << "\"-\" (";
-            build_min_max_int((std::numeric_limits<int64_t>::min)(), -min_value, out, decimals_left, /* top_level= */ false);
+            build_min_max_int(std::nullopt, -min_value, out, decimals_left, /* top_level= */ false);
             out << ") | [0] | [1-9] ";
             more_digits(0, decimals_left - 1);
         } else if (min_value == 0) {
             out << "[0] | [1-9] ";
             more_digits(0, less_decimals);
         } else {
-            at_least(std::to_string(min_value), decimals_left, top_level);
+            at_least(digits_of(min_value), decimals_left, top_level);
         }
         return;
     }
@@ -246,7 +253,7 @@ void build_min_max_int(int64_t min_value, int64_t max_value, std::stringstream& 
             build_min_max_int(0, max_value, out, decimals_left, /* top_level= */ true);
         } else {
             out << "\"-\" (";
-            build_min_max_int(-max_value, (std::numeric_limits<int64_t>::max)(), out, decimals_left, /* top_level= */ true);
+            build_min_max_int(-max_value, std::nullopt, out, decimals_left, /* top_level= */ true);
             out << ")";
         }
         return;
@@ -1012,7 +1019,7 @@ struct SchemaConverter::Impl {
                 return visit_primitive(rule_name, "string");
             }
             case SchemaNode::Integer: {
-                if (schema.minimum == (std::numeric_limits<int64_t>::min)() && schema.maximum == (std::numeric_limits<int64_t>::max)()) {
+                if (!schema.minimum && !schema.maximum) {
                     return visit_primitive(rule_name, "integer");
                 }
                 std::stringstream out;

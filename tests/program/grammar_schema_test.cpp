@@ -5,6 +5,7 @@
 #include "granite/program/grammar/schema.hpp"
 
 #include <cstdio>
+#include <iterator>
 #include <string>
 
 using namespace granite::program::grammar;
@@ -565,6 +566,25 @@ static void test_limits() {
         auto g = build(open);
         CHECK(g && ok(g, "-7") && ok(g, "7"));
     }
+    // bounds at the ends of the 64-bit integers and past them hold to the last digit; an open side ends at 16 digits
+    const char* const ends[] = {"-9223372036854775809", "-9223372036854775808", "-9223372036854775807", "-1", "0",
+                                "9223372036854775806", "9223372036854775807", "9223372036854775808", "18446744073709551615"};
+    const int n_ends = (int) std::size(ends);
+    for (int lo = -1; lo < n_ends; ++lo)
+        for (int hi = lo < 0 ? 0 : lo; hi <= n_ends; ++hi) {   // -1 and n_ends: no such bound
+            std::string schema = R"({"type":"integer")";
+            if (lo >= 0) schema += std::string(",\"minimum\":") + ends[lo];
+            if (hi < n_ends) schema += std::string(",\"maximum\":") + ends[hi];
+            auto g = build(schema + "}");
+            int wrong = !g;
+            const bool open = lo < 0 || hi == n_ends;
+            for (int v = 0; g && v < n_ends; ++v) {
+                const bool in = v >= lo && v <= hi;
+                wrong += ok(g, ends[v]) != in && !(in && open);
+            }
+            if (wrong) std::printf("%s}: %d of the ends wrong\n", schema.c_str(), wrong);
+            CHECK(wrong == 0);
+        }
     // an inclusive and an exclusive bound together: the tighter one holds, whichever it is
     auto inner = build(R"({"type":"integer","minimum":0,"exclusiveMinimum":5,"maximum":20,"exclusiveMaximum":10})");
     CHECK(inner && !ok(inner, "5") && ok(inner, "6") && ok(inner, "9") && !ok(inner, "10"));

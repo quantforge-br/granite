@@ -50,15 +50,21 @@ class Builder {
         if (max >= 0 && min > max) fail(path, min_key + " is above " + max_key + ", no value is valid");
     }
 
+    // no bound is farther out than this, past every 64-bit integer
+    static constexpr WideInt kFar = (WideInt) 10'000'000'000 * 10'000'000'000;
+
     // a fractional bound is rounded inwards, towards the integers it still admits
-    static int64_t get_bound(const JsonValue& schema, const std::string& key, const std::string& path, bool round_up) {
+    static WideInt get_bound(const JsonValue& schema, const std::string& key, const std::string& path, bool round_up) {
         const JsonValue& value = *schema.get(key);
-        if (value.is_integer()) return value.as_int();
+        if (value.is_integer()) {
+            WideInt v = 0;
+            for (const char c : value.s)
+                if (c != '-') v = std::min(kFar, v * 10 + (c - '0'));
+            return value.s[0] == '-' ? -v : v;
+        }
         if (value.type != Type::Number) fail(path, key + " must be a number");
         const double d = round_up ? std::ceil(value.as_double()) : std::floor(value.as_double());
-        if (d >= 0x1p63) return INT64_MAX;
-        if (d < -0x1p63) return INT64_MIN;
-        return (int64_t) d;
+        return d >= 1e20 ? kFar : d <= -1e20 ? -kFar : (WideInt) d;
     }
 
     static SchemaNode::Format get_format(const JsonValue& schema, const std::string& path) {
@@ -241,19 +247,14 @@ class Builder {
         node->kind = SchemaNode::Integer;
         // an exclusive bound beside the inclusive one: the tighter holds. Draft 4 states a boolean there, no bound of its own.
         const auto exclusive = [&](const char* key) { return schema.contains(key) && schema.get(key)->type != Type::Bool; };
-        // the ends of the range stay out of the arithmetic: past an end there is no bound to move
-        if (schema.contains("minimum")) node->minimum = get_bound(schema, "minimum", path, /* round_up */ true);
-        if (exclusive("exclusiveMinimum")) {
-            const int64_t v = get_bound(schema, "exclusiveMinimum", path, /* round_up */ false);
-            node->minimum = std::max(node->minimum, v == INT64_MIN || v == INT64_MAX ? v : v + 1);
-        }
-        if (schema.contains("maximum")) node->maximum = get_bound(schema, "maximum", path, /* round_up */ false);
-        if (exclusive("exclusiveMaximum")) {
-            const int64_t v = get_bound(schema, "exclusiveMaximum", path, /* round_up */ true);
-            node->maximum = std::min(node->maximum, v == INT64_MIN || v == INT64_MAX ? v : v - 1);
-        }
-        node->maximum = std::max(node->maximum, -INT64_MAX);   // the converter negates it
-        if (node->minimum > node->maximum) fail(path, "the minimum is above the maximum, no value is valid");
+        WideInt low = -kFar, high = kFar;
+        if (schema.contains("minimum")) low = get_bound(schema, "minimum", path, /* round_up */ true);
+        if (exclusive("exclusiveMinimum")) low = std::max(low, get_bound(schema, "exclusiveMinimum", path, /* round_up */ false) + 1);
+        if (schema.contains("maximum")) high = get_bound(schema, "maximum", path, /* round_up */ false);
+        if (exclusive("exclusiveMaximum")) high = std::min(high, get_bound(schema, "exclusiveMaximum", path, /* round_up */ true) - 1);
+        if (low > high) fail(path, "the minimum is above the maximum, no value is valid");
+        if (low > 1 - kFar) node->minimum = low;
+        if (high < kFar - 1) node->maximum = high;
         return node;
     }
 
