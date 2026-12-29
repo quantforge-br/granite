@@ -7,6 +7,7 @@
 #include <vector>
 
 using granite::program::serve::first_window_at;
+using granite::program::serve::position_of;
 using granite::program::serve::root_boundary;
 using granite::program::serve::token_at_byte;
 
@@ -55,12 +56,16 @@ int main() {
     check(root_boundary(ds, (int64_t) ds.size() - 1, kTurn, -1, 2048) == 3000, "a user-turn token: the root at the system prompt's end");
 
     // the first window: the last prompt token, and a short text tail before it when the model's window holds it
-    check(first_window_at(514, 509, 16, true) == 509, "a tail of five rows in a window of sixteen: the window starts at the read's stop");
-    check(first_window_at(514, 498, 16, true) == 498, "a tail that fills the window");
-    check(first_window_at(514, 497, 16, true) == 513, "a tail one row too long: the last token alone");
-    check(first_window_at(514, 509, 1, true) == 513, "a window of one row: the last token alone");
-    check(first_window_at(514, 509, 16, false) == 513, "a tail with a picture's rows: the last token alone");
-    check(first_window_at(514, 513, 16, true) == 513, "nothing left to read: the last token alone");
+    check(first_window_at(514, 509, 16, true, -1) == 509, "a tail of five rows in a window of sixteen: the window starts at the read's stop");
+    check(first_window_at(514, 498, 16, true, -1) == 498, "a tail that fills the window");
+    check(first_window_at(514, 497, 16, true, -1) == 513, "a tail one row too long: the last token alone");
+    check(first_window_at(514, 509, 1, true, -1) == 513, "a window of one row: the last token alone");
+    check(first_window_at(514, 509, 16, false, -1) == 513, "a tail with a picture's rows: the last token alone");
+    check(position_of("0") == 0 && position_of("524287") == 524287 && position_of("-1") == -1, "a position");
+    check(position_of("") == -2 && position_of("abc") == -2 && position_of("12x") == -2 && position_of("1 2") == -2, "no position");
+    check(first_window_at(514, 513, 16, true, -1) == 513, "nothing left to read: the last token alone");
+    check(first_window_at(514, 509, 16, true, 513) == 513, "a tail whose last token alone is read with the edit: the last token alone");
+    check(first_window_at(514, 509, 16, true, 509) == 509 && first_window_at(514, 509, 16, true, 0) == 509, "a tail read with the edit");
 
     // a byte of the text as a token of the prompt: the id is the count of bytes it spells
     const std::vector<int32_t> spelled{4, 1, 0, 3, 2};

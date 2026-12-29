@@ -74,8 +74,10 @@ bool Runtime::touch_check(int64_t to, ConvCheckpoint::Source source) {
 void Runtime::keep_check(ConvCheckpoint&& c) {
     c.used = ++check_clock;
     checks.push_back(std::move(c));
+    ConvCheckpoint* before = nullptr;
     for (ConvCheckpoint& k : checks)
-        if ((int64_t) k.ids.size() == turn_check) k.used = check_clock;
+        if ((int64_t) k.ids.size() <= turn_from && (before == nullptr || k.ids.size() > before->ids.size())) before = &k;
+    if (before != nullptr) before->used = check_clock;
     while ((int) checks.size() > o.prompt_cache) {
         std::vector<uint64_t> stamps;
         stamps.reserve(checks.size());
