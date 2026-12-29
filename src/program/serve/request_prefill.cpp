@@ -63,7 +63,10 @@ Flow Request::read_prompt() {
         if (end > std::max(resume, root_at) && end < last) media_at = end;
     }
     at = read_from;
-    hold_at = runtime_.o.prompt_cache > 0 && turn_from >= at && turn_from < n - 1 ? turn_from : -1;
+    // The exchange the request names is read again from the last checkpoint before it, with the edit or without it. The
+    // read does not stop for that where it would not otherwise (parts cut elsewhere round otherwise): a conversation that
+    // goes on takes one where it goes on.
+    hold_at = runtime_.o.prompt_cache > 0 && from_live && turn_from >= at ? at : -1;
     // the first window carries the last prompt token: the first generated token is sampled from it, and the draft
     // layer takes its rows like any accepted window.  A text tail short enough rides in that window too, one pass
     // sooner to the first token; it takes no checkpoint, this close to the stop it follows.
@@ -77,8 +80,8 @@ Flow Request::read_prompt() {
     const auto stops_end = std::unique(stops.begin(), stops.end());
     for (auto stop = stops.begin(); stop != stops_end; ++stop) {
         const int64_t to = *stop;
-        if (to < at || (to == at && to != hold_at)) continue;   // an exchange that starts here still takes its checkpoint
-        if (to == n - 1 && first_window_at(n, at, tail_rows(), text_from(at)) == at) {
+        if (to < at || (to == at && to != hold_at)) continue;
+        if (to == n - 1 && first_window_at(n, at, tail_rows(), text_from(at), edit_from) == at) {
             fold_p0 = at;
             break;
         }

@@ -48,7 +48,7 @@ void Request::respell_prompt() {
     if (!respells() || !runtime_.live_ok || !runtime_.live_imgs.empty()) return;
     const auto bytes = [this](int32_t id) { return runtime_.token_bytes(id); };
     const std::vector<int32_t>& held = runtime_.live;
-    const auto [least, most] = std::minmax(runtime_.edit_from, runtime_.turn_check);
+    const auto [least, most] = std::minmax(runtime_.edit_from, runtime_.turn_from);
     for (const int64_t h : {(int64_t) held.size(), most, least}) {
         if (h < 1 || h > (int64_t) held.size()) continue;
         const HeldMeet meet = meet_held(ids32.data(), n, held.data(), h, true, bytes);
@@ -250,7 +250,7 @@ Flow Request::restore() {
     runtime_.ckd_finish();
     // what is reused was read as this request reads it, and so was every checkpoint inside it
     runtime_.edit_from = edit_from;
-    runtime_.turn_check = turn_from;
+    runtime_.turn_from = turn_from;
     // this request rewrites every cell from `resume` on, so a checkpoint past it (or not on this prompt's
     // path) no longer has its cells; the ones kept are prefixes of both the old tokens and the new
     runtime_.checks.erase(std::remove_if(runtime_.checks.begin(), runtime_.checks.end(), [&](const ConvCheckpoint& c) {

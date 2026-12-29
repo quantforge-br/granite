@@ -2,8 +2,10 @@
 // (header-only, no GPU).
 #pragma once
 
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
+#include <string_view>
 #include <vector>
 
 namespace granite::program::serve {
@@ -24,9 +26,18 @@ inline int64_t root_boundary(const std::vector<int64_t>& ids, int64_t below, int
 }
 
 /// The position the first window starts at, in a prompt of `n` tokens read up to `at`: `at` when the rows from there to
-/// the prompt's end are text (`text`) and fit the `rows` a model's first window may hold; else the last prompt token.
-inline int64_t first_window_at(int64_t n, int64_t at, int rows, bool text) {
-    return text && at < n - 1 && n - at <= rows ? at : n - 1;
+/// the prompt's end are text (`text`), fit the `rows` a model's first window may hold and are all read alike, with the
+/// residual edit or without it (`edit_from`: the first token read with it; -1: none); else the last prompt token.
+inline int64_t first_window_at(int64_t n, int64_t at, int rows, bool text, int64_t edit_from) {
+    return text && at < n - 1 && n - at <= rows && at >= edit_from ? at : n - 1;
+}
+
+/// The position a request's key spells; -2 when `text` is no number.
+inline int64_t position_of(std::string_view text) {
+    int64_t at = 0;
+    const char* const end = text.data() + text.size();
+    const auto read = std::from_chars(text.data(), end, at);
+    return read.ec == std::errc{} && read.ptr == end ? at : -2;
 }
 
 /// The token that starts at byte `at` of the text `ids` spell, `bytes(id)` being the bytes one stands for; -1 when none

@@ -200,11 +200,11 @@ int Runtime::init_protocol() {
             std::string head = tk[0] == "PROMPT" ? tk[0] : tk[0].substr(0, tk[0].size() - 1);
             long long nbytes = -1;
             std::string plain_text;
-            long long turn = -1;   // turn=N counts the text's bytes here, the prompt's tokens from here on
+            int64_t turn = -1;   // turn=N counts the text's bytes here, the prompt's tokens from here on
             for (size_t i = 1; i < tk.size(); ++i) {
                 if (i < lead) head += " " + tk[i];
                 else if (tk[i].rfind("plain=", 0) == 0) plain_text = tk[i].substr(6);
-                else if (tk[i].rfind("turn=", 0) == 0) turn = std::atoll(tk[i].c_str() + 5);
+                else if (tk[i].rfind("turn=", 0) == 0) turn = position_of(std::string_view(tk[i]).substr(5));
                 else if (tk[i].find('=') != std::string::npos) head += " " + tk[i];
                 else if (nbytes < 0) {
                     const auto read = std::from_chars(tk[i].data(), tk[i].data() + tk[i].size(), nbytes);
@@ -240,7 +240,7 @@ int Runtime::init_protocol() {
                 line_out.clear();
                 return true;
             }
-            if (turn >= 0) {
+            if (turn != -1) {
                 const int64_t at = token_at_byte(tids, (size_t) turn, [&](int32_t id) { return std::string_view(text_tokenizer.token_bytes(id)); });
                 if (at < 0) { line_out = "ERR_GENT turn: no token starts at that byte"; return true; }
                 head += " turn=" + std::to_string((long long) at);

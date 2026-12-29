@@ -182,9 +182,9 @@ public:
     /// `live` and `checks` were read with the model's residual edit from this token on (-1: without it): what a request
     /// with another start may go on from is only what comes before both (core::same_reading).
     int64_t edit_from = -1;
-    /// The start of the exchange the last request belongs to, when it named one: its checkpoint stays in the chain, for a
-    /// reading of the exchange with the edit or, later, without it.
-    int64_t turn_check = -1;
+    /// The start of the exchange the last request belongs to, when it named one (-1: none): the last checkpoint before it
+    /// stays in the chain, for a reading of the exchange with the edit or, later, without it.
+    int64_t turn_from = -1;
     bool edited{};          ///< the model has a residual edit loaded
     bool switches_edit{};   ///< and a request may leave it off, or start it inside its prompt
     std::optional<granite::core::ConversationCache> conversations;

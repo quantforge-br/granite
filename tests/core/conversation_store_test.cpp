@@ -38,7 +38,7 @@ constexpr int64_t kBlockCells = 4096;   // the store's cells a block file
 constexpr int64_t kCellBytes = 64;
 constexpr uint64_t kNoCap = ~0ull;
 // where a file's header holds its counts, and the header's own size (its hash comes last)
-constexpr size_t kImagesAt = 232, kBlockCellsAt = 256, kSectionsAt = 20, kTableHashAt = 312, kHeaderBytes = 336;
+constexpr size_t kVersionAt = 8, kImagesAt = 232, kBlockCellsAt = 256, kSectionsAt = 20, kTableHashAt = 312, kHeaderBytes = 336;
 // the section table, a record's size, and where a record holds its numbers
 constexpr size_t kTableAt = 4096, kSectionBytes = 96, kMetaAt = 32;
 constexpr uint32_t kStateA = 10, kStateB = 11, kKvShape = 20, kKvRates = 26;   // kinds of sections
@@ -342,6 +342,8 @@ int main() {
     reads_beside_evictions();
     shared_block_written_again();
     edited_from_a_token_on();
+    damaged("a file of the format before this one: the file is dropped",
+            [](auto& h) { patch(h, kVersionAt, kConversationFormat - 1); });
     damaged("blocks that reach past the tokens: the file is dropped",
             [](auto& h) { patch(h, kBlockCellsAt, 2 * kBlockCells); });
     damaged("blocks whose cells wrap: the file is dropped",

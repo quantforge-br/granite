@@ -107,9 +107,9 @@ protected:
     int64_t turn_at{};
     int64_t root_at{};
     int64_t media_at{};
-    int64_t hold_at{};   ///< `turn_from`, when this read passes it
-    /// Whether the read stops at `to` with a conversation checkpoint: the root, the end of the last picture, the start of
-    /// the exchange, the turn.
+    int64_t hold_at{};   ///< where the live conversation goes on, when the request's exchange starts there or later
+    /// Whether the read takes a conversation checkpoint at `to`: the root, the end of the last picture, `hold_at`, the
+    /// turn. Not where the edit starts: what comes before it is read again in the parts it was read in without the edit.
     bool part_checkpoint(int64_t to) const { return to == turn_at || to == root_at || to == media_at || to == hold_at; }
     int64_t at{};
     int64_t fold_p0{};
