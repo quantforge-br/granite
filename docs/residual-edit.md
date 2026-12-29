@@ -12,7 +12,8 @@ only where it would refuse:
    switches the edit on; anything else releases the words.
 5. The edit on: the reply is dropped before any of the answer reached the client. The conversation is read again with the edit on,
    and the client gets that reply.
-6. The user's next message is read without the edit again, and so is the exchange before it.
+6. The edit stays on to the end of the conversation: every message of it after that one is read with the edit, and so is
+   the exchange before it. With `edit-keep turn` the user's next message is read without the edit again instead.
 
 An exchange is a message of the user with the replies, tool calls and tool results that follow it. A user message right after a
 tool result came with it (clients put notices there) and starts no exchange.
@@ -20,11 +21,11 @@ tool result came with it (clients put notices there) and starts no exchange.
 | Setting | Request field | Values | What it does |
 | --- | --- | --- | --- |
 | `edit-when` | `edit_when` | `refusal`, `always`, `never` | `always` reads every token with the edit; `never` leaves it loaded and off. Default: `refusal` where the edit can be switched off for one request, else `always`. |
-| `edit-keep` | `edit_keep` | `request`, `turn`, `conversation` | How long the edit stays on after a refusal: for that reply, until the user's next message (default), or from that exchange on. |
+| `edit-keep` | `edit_keep` | `request`, `turn`, `conversation` | How long the edit stays on after a refusal: for that reply, until the user's next message, or from that exchange to the end of the talk (default). |
 | `edit-reach` | none | `full`, `turn`, `auto` | What is read again with the edit: the whole conversation (default), or from the user's last message on. `auto` starts with the message, and reads the whole conversation where that reply refuses too or the model has refused in it before. |
 
-`full` costs a reading of the whole conversation when it fires, and another when the user's next message goes back to the model's
-own weights. `turn` costs a reading of the last exchange, but the model refuses more often where the conversation before it is
+`full` costs a reading of the whole conversation when it fires, and, under `edit-keep turn` or `request`, another when the
+conversation goes back to the model's own weights. `turn` costs a reading of the last exchange, but the model refuses more often where the conversation before it is
 about the same subject or holds a refusal. Once an exchange of a conversation has refused, the filter reads 300
 characters of every later answer of that conversation instead of 110, and holds up to 130 tokens instead of 48: there a
 model takes a refusal back late in a reply, past the first sentence, and only there is the longer wait worth it. The
