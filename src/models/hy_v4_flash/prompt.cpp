@@ -92,6 +92,7 @@ struct Side {                               // a card
         RowAngles angles;
         float *h, *post;
         uint16_t *own, *other;              // the cards' parts of the last sublayer's output
+        Act8 shared;                        // the shared expert's, from Route to Close: the other wave routes in between
         cudaEvent_t ended;
     } slot[kWaves];
     // an n-gram layer's: the table rows, and the keys by card
@@ -109,6 +110,11 @@ struct Side {                               // a card
     PromptSparse sparse;
     uint16_t *grams, *hidden;
     PromptExperts experts;
+    PromptExperts of(const Slot& s) const {
+        PromptExperts e = experts;
+        e.shared = s.shared;
+        return e;
+    }
 
     void deal(Arena& a, int64_t positions) {
         constexpr size_t T = kChunk, kWide = kHeadsWide / kCards, kFew = kHeadsSparse / kCards;
@@ -117,11 +123,19 @@ struct Side {                               // a card
             s.angles = {a.take<float>(T * kRope), a.take<float>(T * kRope)};
             s.h = a.take<float>(T * kStreams * kEmbd), s.post = a.take<float>(T * kStreams);
             s.own = a.take<uint16_t>(T * kEmbd), s.other = a.take<uint16_t>(T * kEmbd);
+            s.shared = a.act8(T, kFfShare);
         }
         rows = a.take<uint16_t>(T * kEngramIn);
         for (uint16_t*& k : keys) k = a.take<uint16_t>(T * kKeyWidth);
         b = a.take<uint16_t>(T * kEmbd), q = a.act8(T, kEmbd, true);
-        // an attention's memory, and a feed-forward block's in the same place
+        // what the experts' steps hand on, or read while the other wave is between Open and Read
+        experts.scores = a.take<float>(T * kExperts);
+        for (Act8& half : experts.input) half = a.act8(T, kHalfWidth);
+        experts.plan = {a.take<uint16_t>(T * kUsed), a.take<float>(T * kUsed), a.take<int32_t>(2 * kExperts), a.take<int32_t>(kExperts), a.take<int32_t>(T * kUsed),
+                        a.take<int32_t>(1), a.take<PromptPlan::Group>((size_t) prompt_groups(kChunk))};
+        experts.sum = a.take<float>(T * kHalfWidth), experts.give = a.take<uint16_t>(T * kHalfWidth), experts.got = a.take<uint16_t>(T * kHalfWidth);
+        experts.wide = a.take<uint16_t>(T * kHalfWidth), experts.back = a.take<float>(T * kEmbd);
+        // an attention's memory from Open to Read, and in the same place what Compute alone uses: no attention is between the two then
         const size_t from = a.at;
         inner_wide = a.take<float>(T * kQueryRank), kv = a.take<float>(T * kKeyRow), key = a.take<float>(T * kIndexDim);
         sigmoids = a.take<uint16_t>(T * kWide * kHeadDim), inner = a.act8(T, kQueryRank), inner_b = a.take<uint16_t>(T * kQueryRank);
@@ -141,15 +155,7 @@ struct Side {                               // a card
         const size_t block = a.at;
         hidden = a.take<uint16_t>(T * (kDenseFf / kCards));
         a.at = block;
-        experts.scores = a.take<float>(T * kExperts);
-        for (Act8& half : experts.input) half = a.act8(T, kHalfWidth);
-        experts.shared = a.act8(T, kFfShare);
-        experts.plan = {a.take<uint16_t>(T * kUsed), a.take<float>(T * kUsed), a.take<int32_t>(2 * kExperts), a.take<int32_t>(kExperts), a.take<int32_t>(T * kUsed),
-                        a.take<int32_t>(1), a.take<PromptPlan::Group>((size_t) prompt_groups(kChunk))};
-        experts.hidden = a.act8(T * kUsed, kFfShare);
-        experts.parts = a.take<uint16_t>(T * kUsed * kExpertWidth), experts.sum = a.take<float>(T * kHalfWidth);
-        experts.give = a.take<uint16_t>(T * kHalfWidth), experts.got = a.take<uint16_t>(T * kHalfWidth), experts.wide = a.take<uint16_t>(T * kHalfWidth);
-        experts.back = a.take<float>(T * kEmbd);
+        experts.hidden = a.act8(T * kUsed, kFfShare), experts.parts = a.take<uint16_t>(T * kUsed * kExpertWidth);
     }
 };
 
@@ -438,7 +444,7 @@ struct PromptPass::Impl {
         each([&](Side& d) {
             const LayerWeights& w = d.c->layers[(size_t) k];
             block(d, k, s, T, pos);
-            prompt_experts_open(w.experts, d.c->index, d.b, d.q, T, d.experts, d.st);
+            prompt_experts_open(w.experts, d.c->index, d.b, d.q, T, d.of(d.slot[s]), d.st);
             mark(d, sRoute);
         });
         each([&](Side& d) {
@@ -482,7 +488,7 @@ struct PromptPass::Impl {
     void closes(int k, int s, int T) {
         each([&](Side& d) {
             const ExpertWeights& w = d.c->layers[(size_t) k].experts;
-            prompt_experts_shared(w, T, d.experts, d.st);
+            prompt_experts_shared(w, T, d.of(d.slot[s]), d.st);
             mark(d, sShared);
             arrive(d, kSums);
             prompt_experts_close(w, T, d.experts, d.slot[s].own, d.st);
