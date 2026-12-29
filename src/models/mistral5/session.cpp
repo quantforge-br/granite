@@ -170,7 +170,6 @@ class Session final:public model::ModelSession {
     float *logits,*bias,*mask,*lp;
     int *picks;
     int *history=nullptr;
-    size_t history_cap=0;
     int hist_len=0,heads=0;
     int skipped=0;   // the last window's rows before those with logits
     int row_lists=0,list_len=0;   // the lists a row has over both halves of the vocabulary; the entries of the last window's
@@ -969,6 +968,7 @@ public:
         bias=floats(g.n_vocab);mask=floats(g.n_vocab);
         lp=floats(bk::row_logprobs_scratch_floats(kRows,g.n_vocab)+kRows*bk::kLogprobStride);
         picks=(int*)a.c->alloc(kRows*4);
+        history=(int*)a.c->alloc((size_t)kRows*model::kMostHistory*4);
         check(cudaEventCreateWithFlags(&picked,cudaEventDisableTiming));
         graphs=decltype(graphs)(2*(size_t)max_window()+3);   // every size of window by its two states, a prompt's last rows, the drafter's block
         if(core::diagnostics().profile)
@@ -1118,6 +1118,7 @@ public:
     bool takes_guess() const override{return true;}
     Result decode_window(const model::DecodeRequest& r) override try {
         if(r.ahead&&r.n_tokens>kRows)return {Status::Refused,"more rows read ahead than a window holds"};
+        if(r.history&&r.history_len>model::kMostHistory)return {Status::Refused, "the penalties look back over more tokens than a session holds"};
         if(auto z=begin(r.tokens,r.n_tokens,r.pos);!z.ok())return z;
         tap_from=0;
         once=0;
@@ -1154,7 +1155,6 @@ public:
             hist_len=r.history?r.history_len:0;
             if(hist_len>0) {
                 size_t bytes=(size_t)hist_len*heads*4;
-                if(bytes>history_cap){history=(int*)a.c->alloc(bytes);history_cap=bytes;}
                 check(cudaMemcpyAsync(history,r.history+(size_t)(i+skipped)*hist_len,bytes,cudaMemcpyHostToDevice,st));
             }
             if(apart) bk::sample_parts(a.lists,row_lists,heads,g.n_vocab,sampling,picks,st);

@@ -131,6 +131,7 @@ struct Bufs {
     // head and draws
     float *logits = nullptr, *lp = nullptr, *bias = nullptr, *mask = nullptr;
     int32_t* pick = nullptr;
+    int32_t* penalized = nullptr;   // each row's last tokens, for the penalties
 };
 
 void lay(Bufs& b, Carve& c, const Geometry& g, const Dims& d, bool basin) {
@@ -206,6 +207,7 @@ void lay(Bufs& b, Carve& c, const Geometry& g, const Dims& d, bool basin) {
     b.bias = c.take<float>((uint64_t) g.n_vocab);
     b.mask = c.take<float>((uint64_t) g.n_vocab);
     b.pick = c.take<int32_t>(32);
+    b.penalized = c.take<int32_t>(R * model::kMostHistory);
 }
 
 /// --profile: the stages a window's stamps close on every card. A read's time holds its wait for the other card's part.
@@ -260,7 +262,6 @@ public:
             if (k.arena) cudaFree(k.arena);
             if (k.s) cudaStreamDestroy(k.s);
         }
-        if (hist_) cudaFree(hist_);
         if (host_) cudaFreeHost(host_);
     }
 
@@ -388,6 +389,8 @@ public:
     model::Result decode_window(const model::DecodeRequest& r) override {
         const int T = r.n_tokens;
         if (T < 1 || T > kMaxRows || r.tokens == nullptr) return fail("a window holds 1 to " + std::to_string(kMaxRows) + " rows");
+        if (r.history != nullptr && r.history_len > model::kMostHistory)
+            return {model::Status::Refused, "the penalties look back over more tokens than a session holds"};
         if (r.pos < 0 || r.pos + T > ctx_) return fail("the window passes the context");
         if (model::Result e = settle(r.pos); !e.ok()) return e;
         try {
@@ -603,7 +606,7 @@ public:
         bk::SamplerParams sp = sampling_;
         sp.logit_bias = k.b.mask;
         sp.counter += (uint64_t) row;
-        bk::sample_tokens(k.b.logits + (size_t) row * g_.n_vocab, 1, g_.n_vocab, history_len_ > 0 ? d_hist_ + (size_t) row * history_len_ : nullptr,
+        bk::sample_tokens(k.b.logits + (size_t) row * g_.n_vocab, 1, g_.n_vocab, history_len_ > 0 ? k.b.penalized + (size_t) row * history_len_ : nullptr,
                           history_len_, sp, k.b.pick + 24, k.s);
         int32_t t = 0;
         if (cudaMemcpyAsync(&t, k.b.pick + 24, 4, cudaMemcpyDeviceToHost, k.s) != cudaSuccess || cudaStreamSynchronize(k.s) != cudaSuccess)
@@ -1352,26 +1355,13 @@ private:
         sp.counter += (uint64_t) first;
         history_len_ = r.history != nullptr ? r.history_len : 0;
         if (history_len_ > 0) {
-            const size_t want = (size_t) kMaxRows * history_len_;
-            if (d_hist_len_ < want) {
-                if (hist_) cudaFree(hist_);
-                hist_ = nullptr;
-                d_hist_len_ = 0;
-                if (cudaMalloc(&hist_, want * 4) != cudaSuccess) {
-                    cudaGetLastError();
-                    err = "out of device memory for the sampling history";
-                    return nullptr;
-                }
-                d_hist_len_ = want;
-            }
-            d_hist_ = (int32_t*) hist_;
-            if (cudaMemcpyAsync(d_hist_, r.history, (size_t) r.n_tokens * history_len_ * 4, cudaMemcpyHostToDevice, k.s) != cudaSuccess) {
+            if (cudaMemcpyAsync(k.b.penalized, r.history, (size_t) r.n_tokens * history_len_ * 4, cudaMemcpyHostToDevice, k.s) != cudaSuccess) {
                 err = "the sampling history's copy failed";
                 return nullptr;
             }
         }
         bk::sample_tokens(k.b.logits + (size_t) first * g_.n_vocab, n, g_.n_vocab,
-                          history_len_ > 0 ? d_hist_ + (size_t) first * history_len_ : nullptr, history_len_, sp, k.b.pick, k.s);
+                          history_len_ > 0 ? k.b.penalized + (size_t) first * history_len_ : nullptr, history_len_, sp, k.b.pick, k.s);
         if (cudaMemcpyAsync(pick_h_, k.b.pick, (size_t) n * 4, cudaMemcpyDeviceToHost, k.s) != cudaSuccess) {
             err = "the pick failed";
             return nullptr;
@@ -1413,9 +1403,6 @@ private:
     // draws
     bk::SamplerParams sampling_;
     bool bias_on_ = false;
-    void* hist_ = nullptr;
-    int32_t* d_hist_ = nullptr;
-    size_t d_hist_len_ = 0;
     int history_len_ = 0;
 };
 

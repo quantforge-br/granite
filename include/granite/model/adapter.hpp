@@ -77,6 +77,8 @@ struct LoadRequest {
     bool diag_tp_check = false;       ///< diagnostic: after each call a tensor-parallel model checks its cards hold the same state
 };
 
+constexpr int kMostHistory = 4096;    ///< the most tokens a request's penalties look back over
+
 struct DecodeRequest {
     const int32_t* tokens = nullptr;  ///< window of tokens, row 0 is the next position
     int n_tokens = 0;
@@ -88,7 +90,7 @@ struct DecodeRequest {
     float* logits = nullptr;          ///< n_vocab logits after the window's last row (optional)
     const kernels::SamplerParams* sampling = nullptr;   ///< how next_token is drawn (null: greedy)
     const int32_t* history = nullptr; ///< per row, the last `history_len` tokens the pick follows (host), for the penalties
-    int history_len = 0;
+    int history_len = 0;              ///< at most kMostHistory
     /// Rows 1 .. n_tokens-1 are the drafts the session's own drafter left last (draft_end), in order. A sampled window may
     /// then keep each by the drafter's proposal (speculative sampling) instead of comparing it with its own draw.
     bool drawn_drafts = false;
