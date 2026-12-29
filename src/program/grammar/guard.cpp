@@ -53,6 +53,7 @@ bool vocab_from_pack(std::string_view vocab_json, std::string_view types_json, s
                 if (id < n_vocab) types[id] = (int8_t) t;
                 ++id;
             } while (sc.eat(','));
+            if (!sc.eat(']')) { err = "token_type.json: unterminated"; return false; }
         }
     }
     std::vector<std::string> bytes(n_vocab);

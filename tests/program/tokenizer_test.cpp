@@ -170,6 +170,7 @@ void synthetic() {
     CHECK(ids == fresh(turn, false));
     std::string bad;
     CHECK(!t.load("{\"a\":1", "", "[]", bad));
+    CHECK(!t.load("{\"a\":0}", "", "[1", bad) && bad == "token_type.json: unterminated");
     for (const char* id : {"-1", "4000000000", "18446744073709551617"})   // the last is 1 in 64 bits
         CHECK(!t.load(std::string("{\"a\":0,\"b\":") + id + "}", "", "[]", bad));
 }
