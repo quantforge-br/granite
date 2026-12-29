@@ -46,7 +46,15 @@ __device__ __forceinline__ uint32_t bf_bits(float x) {
     const uint32_t v = __float_as_uint(x);
     return (v + 0x7fffu + ((v >> 16) & 1u)) >> 16;
 }
-__device__ __forceinline__ float sigmoid(float x) { return __frcp_rn(1.0f + expf(-x)); }
+/// 1 / x, the nearest, of an x from 2^-126 to below 2^126: __frcp_rn without its question whether x is another, a branch that keeps what a
+/// lane does for one value apart from what it does for the next.
+__device__ __forceinline__ float inverse(float x) {
+    float r;
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(x));
+    return __fmaf_rn(r, -__fmaf_rn(x, r, -1.0f), r);
+}
+/// Below -87 it is what it is there, 1.6e-38.
+__device__ __forceinline__ float sigmoid(float x) { return inverse(1.0f + expf(-fmaxf(x, -87.0f))); }
 __device__ __forceinline__ float silu(float x) { return __fmul_rn(x, sigmoid(x)); }
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
@@ -87,14 +95,12 @@ struct Scale {
     float s, inv;
     __device__ __forceinline__ explicit Scale(float amax) {
         s = __int_as_float(__float_as_int(__fmul_rn(amax, 1.0f / 127.0f)) + 3 & ~3);   // amax / 127, or a rounding over it
-        inv = amax < 1e-30f ? 0.0f : __frcp_rn(s);
+        inv = amax < 1e-30f ? 0.0f : inverse(s);
         if (amax < 1e-30f) s = 0.0f;
     }
-    __device__ __forceinline__ int code(float x) const {
-        int q;
-        asm("cvt.rni.sat.s8.f32 %0, %1;" : "=r"(q) : "f"(__fmul_rn(x, inv)));
-        return q;
-    }
+    /// The nearest, ties to even: the last bits of 1.5 2^23 + x / s, which is 127 in size at the most. An addition, not a conversion.
+    static __device__ __forceinline__ int code(float x, float inv) { return __float_as_int(__fadd_rn(__fmul_rn(x, inv), kBias)) - kBiasBits; }
+    __device__ __forceinline__ int code(float x) const { return code(x, inv); }
 };
 /// A warp's 32 values as int8 under one scale, a lane a value: group `at` of a rounded row.
 __device__ __forceinline__ void put_unit(float x, const Act8& out, size_t at) {

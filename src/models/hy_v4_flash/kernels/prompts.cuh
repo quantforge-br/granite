@@ -504,57 +504,114 @@ __device__ __forceinline__ void block_units(float (&f)[N][8], const uint8_t* w, 
         }
 }
 
-/// put(entry, row, value) for each of a lane's values, `row` among the warp's; R: how many rows of a tile or unit are eight apart.
-template <int R, int N, class Put>
-__device__ __forceinline__ void each_value(const float (&f)[N][2 * R], int ne, const Put& put) {
+/// Where the entries' values go: entry e's `ld` places after those of the one before it.
+template <class T>
+struct Apart {
+    T* first;
+    size_t ld;
+    __device__ __forceinline__ T* operator()(int e) const { return first + e * ld; }
+};
+/// `own`, the place of one of the first eight entries, 8 n entries on: for places that lie apart no more than an offset.
+template <class T>
+__device__ __forceinline__ T* onward(const Apart<T>& at, T* own, int n, int) { return own + n * (8 * at.ld); }
+template <class At, class T>
+__device__ __forceinline__ T* onward(const At& at, T*, int, int e) { return at(e); }
+
+/// Puts make(entry, row, value) for each of a lane's values, `row` places after at(entry), `row` among the warp's: M parts of 8 R rows each, whose
+/// rows are eight apart. Of the last eight, what no entry has is made of the last one's and not put.
+template <int R, int M, int N, class At, class Make>
+__device__ __forceinline__ void each_value(const float (&f)[M][N][2 * R], int ne, const At& at, const Make& make) {
     const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+    auto* const own0 = at(min(2 * t, ne - 1));
+    auto* const own1 = at(min(2 * t + 1, ne - 1));
 #pragma unroll
-    for (int n = 0; n < N; ++n)
+    for (int n = 0; n < N; ++n) {
+        if (8 * n >= ne) break;
 #pragma unroll
         for (int i = 0; i < 2; ++i) {
-            const int e = 8 * n + 2 * t + i;
-            if (e >= ne) continue;
+            const int e = 8 * n + 2 * t + i, is = min(e, ne - 1);
+            auto* const to = onward(at, i ? own1 : own0, n, is) + g;
 #pragma unroll
-            for (int r = 0; r < R; ++r) put(e, 8 * r + g, f[n][2 * r + i]);
+            for (int m = 0; m < M; ++m)
+#pragma unroll
+                for (int r = 0; r < R; ++r) {
+                    const auto v = make(is, 8 * (R * m + r) + g, f[m][n][2 * r + i]);
+                    if (e < ne) to[8 * (R * m + r)] = v;
+                }
         }
+    }
+}
+template <int R, int N, class At, class Make>
+__device__ __forceinline__ void each_value(const float (&f)[N][2 * R], int ne, const At& at, const Make& make) {
+    each_value<R>(reinterpret_cast<const float (&)[1][N][2 * R]>(f), ne, at, make);
 }
 
-/// A lane's values of a warp's 8 R rows as int8, WARPS warps' under one scale: entry e's into row to(e) of `out`, the warp's first at column
-/// `col`. Every unit of the row gets the scale. `top` is the block's, free between two barriers.
-template <int WARPS, int R, int N, int TOP, class To>
-__device__ __forceinline__ void round_rows(const float (&f)[N][2 * R], int ne, const Act8& out, int cols, int col, float (&top)[kPromptWarps][TOP],
-                                           const To& to) {
-    static_assert(kPromptWarps % WARPS == 0 && WARPS * 8 * R % kUnit == 0 && TOP >= 8 * N);
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3, mates = warp / WARPS * WARPS;
+/// put(n, i, to) for each entry 8 n + 2 t + i that there is, i < 2, with its place. Exchanges between lanes come before it: here they no longer all go along.
+template <int N, class T, class Put>
+__device__ __forceinline__ void each_entry(int ne, const Apart<T>& at, const Put& put) {
+    const int t = threadIdx.x & 3;
+    T* const own[2] = {at(2 * t), at(2 * t + 1)};
 #pragma unroll
     for (int n = 0; n < N; ++n)
 #pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            if (8 * n >= ne) break;
-            float most = fabsf(f[n][i]);
+        for (int i = 0; i < 2; ++i)
+            if (8 * n + 2 * t + i < ne) put(n, i, onward(at, own[i], n, 0));
+}
+
+/// top[e] = the greatest size among a warp's values of entry e. An entry has eight lanes: three times each gives half of the entries it still
+/// has to another, for the other half of that one's, so that all of them together do what each would do alone.
+template <int R, int N>
+__device__ __forceinline__ void warp_tops(const float (&f)[N][2 * R], float* top) {
+    static_assert(N % 4 == 0);
+    const int lane = threadIdx.x & 31, g = lane >> 2, t = lane & 3;
+    const auto most = [&](int j) {   // of the lane's own values of its j-th entry
+        float v = fabsf(f[j / 2][j % 2]);
 #pragma unroll
-            for (int r = 1; r < R; ++r) most = fmaxf(most, fabsf(f[n][2 * r + i]));
+        for (int r = 1; r < R; ++r) v = fmaxf(v, fabsf(f[j / 2][2 * r + j % 2]));
+        return v;
+    };
+    const auto keep = [&](float low, float high, int o) { return fmaxf(lane & o ? high : low, __shfl_xor_sync(0xffffffffu, lane & o ? low : high, o)); };
+    float a[N], b[N / 2];            // each step an array: as one that shrinks it would be memory
 #pragma unroll
-            for (int o = 4; o < 32; o <<= 1) most = fmaxf(most, __shfl_xor_sync(0xffffffffu, most, o));
-            if (g == 0) top[warp][8 * n + 2 * t + i] = most;
-        }
+    for (int j = 0; j < N; ++j) a[j] = keep(most(j), most(j + N), 16);
+#pragma unroll
+    for (int j = 0; j < N / 2; ++j) b[j] = keep(a[j], a[j + N / 2], 8);
+#pragma unroll
+    for (int j = 0; j < N / 4; ++j) {
+        const int at = g * (N / 4) + j;
+        top[at / 2 * 8 + 2 * t + at % 2] = keep(b[j], b[j + N / 4], 4);
+    }
+}
+/// What round_rows() has in shared memory: every warp's greatest values, then what the values of every scale are times.
+template <int ENTRIES>
+struct Tops {
+    float top[kPromptWarps][ENTRIES], inv[kPromptWarps / 2][ENTRIES];
+};
+/// A lane's values of a warp's 8 R rows as int8, WARPS warps' under one scale: entry e's into row `row` + e of `out`, the block's first at column
+/// `col`. Every unit of the row gets the scale. One thread makes it for all. Nobody may have S before, and nobody has it after the next barrier.
+template <int WARPS, int R, int N, int ENTRIES>
+__device__ __forceinline__ void round_rows(const float (&f)[N][2 * R], int ne, const Act8& out, int cols, size_t row, int col, Tops<ENTRIES>& S) {
+    constexpr int kWarpCols = 8 * R, kUnits = WARPS * kWarpCols / kUnit, kSets = kPromptWarps / WARPS;
+    static_assert(WARPS >= 2 && kPromptWarps % WARPS == 0 && WARPS * kWarpCols % kUnit == 0 && ENTRIES == 8 * N);
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+    warp_tops<R>(f, S.top[warp]);
     __syncthreads();
+#pragma unroll 1
+    for (int i = tid; i < kSets * ENTRIES; i += kPromptThreads) {
+        const int set = i / ENTRIES, e = i % ENTRIES;
+        if (e >= ne) continue;
+        float most = S.top[set * WARPS][e];
 #pragma unroll
-    for (int n = 0; n < N; ++n)
+        for (int w = 1; w < WARPS; ++w) most = fmaxf(most, S.top[set * WARPS + w][e]);
+        const Scale s(most);
+        S.inv[set][e] = s.inv;
+        float* const scales = out.s + (row + e) * (cols / kUnit) + col / kUnit + set * kUnits;
 #pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            const int e = 8 * n + 2 * t + i;
-            if (e >= ne) continue;
-            float most = top[mates][e];
-#pragma unroll
-            for (int w = 1; w < WARPS; ++w) most = fmaxf(most, top[mates + w][e]);
-            const Scale s(most);
-            const size_t row = to(e);
-#pragma unroll
-            for (int r = 0; r < R; ++r) out.q[row * cols + col + 8 * r + g] = (int8_t) s.code(f[n][2 * r + i]);
-            if (g == 0 && col % kUnit == 0) out.s[row * (cols / kUnit) + col / kUnit] = s.s;
-        }
+        for (int u = 0; u < kUnits; ++u) scales[u] = s.s;
+    }
     __syncthreads();
+    const float* const inv = S.inv[warp / WARPS];
+    each_value<R>(f, ne, Apart<int8_t>{out.q + row * cols + col + warp * kWarpCols, (size_t) cols}, [&](int e, int, float v) { return (int8_t) Scale::code(v, inv[e]); });
 }
 
 /// A lane's values of a warp's 32 rows, of the eight entries n, as int8 under one scale: entry e's into row to(e) of `out`, from column `col`
