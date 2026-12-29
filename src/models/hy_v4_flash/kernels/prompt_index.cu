@@ -105,10 +105,8 @@ __global__ void __launch_bounds__(kPromptThreads) own_kernel(const IndexWeights 
     const Pass rows(blockIdx.x, T);
     float f[kEights][8];
     unit_product(f, *reinterpret_cast<UnitRoom<kStageUnits>*>(shared), (gate ? w.gate : w.value) + (size_t) unit * kUnits * kUnitBytes, kUnits, x, rows.n, rows);
-    each_value<4>(f, rows.n, [&](int e, int r, float v) {
-        const int col = 32 * unit + r;
-        own[((size_t) rows(e) * 2 + gate) * kIndexDim + col] = gate ? __fadd_rn(v, __ldg(w.place + (pos + rows(e)) % kPool * kIndexDim + col)) : v;
-    });
+    each_value<4>(f, rows.n, Apart<float>{own + ((size_t) rows.first * 2 + gate) * kIndexDim + 32 * unit, 2 * kIndexDim},
+                  [&](int e, int r, float v) { return gate ? __fadd_rn(v, __ldg(w.place + (pos + rows(e)) % kPool * kIndexDim + 32 * unit + r)) : v; });
 }
 // The pools whose last row is one of them, a warp a pool: a mean of the four rows' values by the softmax of their gates, turned by the first
 // one's position.

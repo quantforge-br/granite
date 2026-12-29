@@ -262,7 +262,7 @@ __device__ __forceinline__ void latent_means(HeadsMemory& S, const LatentRows& c
         for (int i = 0; i < 2; ++i)
             if (g == 0) S.top[tile][8 * eight(m) + 2 * t + i] = all[m][i];
     __syncthreads();
-    if (tid < kQueries) S.shrink[tid] = __fdiv_rn(1.0f, __fadd_rn(S.top[0][tid], S.top[1][tid]));
+    if (tid < kQueries) S.shrink[tid] = inverse(__fadd_rn(S.top[0][tid], S.top[1][tid]));
     __syncthreads();
 #pragma unroll
     for (int q = 0; q < kGroups; ++q)
