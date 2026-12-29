@@ -804,6 +804,9 @@ def forced_call(tool_choice, tools: list[dict] | None, opening=None) -> tuple[li
             name = names[0]
     elif name not in names:
         raise ValueError(f"tool_choice: the request has no tool named {name!r}")
+    # the opening is the server's own text, where a special token's name is that token: the client's part may not be one
+    if name and (not name.isprintable() or any(c in "<>[]" for c in name)):
+        raise ValueError(f"tool_choice: a call to a tool named {name!r} cannot be forced")
     if opening is not None:
         return tools, opening(name)
     return tools, CALL_START + (f"\n<function={name}>\n" if name else "\n<function=")
