@@ -7,6 +7,7 @@
 #include "granite/platform/system.hpp"
 
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <cstdint>
 #include <cstdio>
@@ -84,6 +85,14 @@ int main() {
     check(disk_free_bytes(dir) > 0, "the volume reports free space");
     check(remove_file(a) && !file_size(a, size), "a file is removed");
     check(list_files(dir, files) && files.empty(), "the directory is empty again");
+    check(remove_file(a), "a file that is not there is removed");
+    if (::geteuid() != 0) {   // a directory nobody may look into: whether the file is gone cannot be told
+        const std::string shut = dir + "/shut";
+        check(::mkdir(shut.c_str(), 0700) == 0 && ::chmod(shut.c_str(), 0) == 0, "a closed directory");
+        check(!remove_file(shut + "/x"), "a file that cannot be looked at is not removed");
+        ::chmod(shut.c_str(), 0700);
+        remove_file(shut);
+    }
 
     const int direct = open_write_unbuffered(dir + "/c.bin");
     if (direct >= 0) {   // where the platform offers unbuffered writes: aligned buffer, offset and count
