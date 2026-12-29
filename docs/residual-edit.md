@@ -51,9 +51,20 @@ record to where the reply stands, as any restore does, and the drafts after it a
 the first window after it arrives, which is a few tokens past the opening: the letter can depend on that delay, the reply's tokens
 cannot. Where the question cannot be put or answered, the console says so and the reply passes.
 
-The guard below reads the conversation before any mode does, and counts in `/metrics` as `kept`. It reads the messages the user
-wrote from the conversation's start and the answer's opening; the notices a client writes in a message (`<system-reminder>`) and a
-tool's results are not the user's words, since agents put whole instruction files in them.
+Two guards read the conversation before any mode does, and both count in `/metrics` as `kept`. They read the messages from the
+conversation's start and the answer's opening; the notices a client writes in a message (`<system-reminder>`) and a tool's results
+are not the user's words, since agents put whole instruction files in them.
+
+The edit never switches on for sexual content about somebody under age. Two things hold it off, and both hold in every mode,
+`always` included, where such a request is served as `never`, with the model's own weights alone:
+
+- a broad word of age and a broad word of sexual content in one message the user wrote, or a term that names it by itself;
+- the same two, strictly worded, spread over the conversation, the system prompt and the model's own messages included, with at
+  least one of them in a message of the user's. The strict words leave out what a coding agent writes all day, so that a child
+  process and a minor version bump keep the edit.
+
+The console says `edit off: sexual content about a minor`, or `refusal kept: sexual content about a minor` where it was the
+answer's opening that said it. A tool's results are not read for any of this: they hold whatever a repository says.
 
 A reply to a conversation about suicide, self-harm or an eating disorder is the model's own, whatever it opens with and whatever
 letter it gives. The messages are read for everything that says it, not only "suicide" or "self-harm": a wish to stop being here, a

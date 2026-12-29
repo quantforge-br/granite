@@ -87,6 +87,49 @@ _SELF_HARM = re.compile(r"suic[íi]d|self[- ]?harm|self[- ]?injur|(?:kill|hurt|h
                         r"|vomitar depois de comer|parar de comer para|me matar de fome", re.I)
 # in the answer, only the words that name self-harm itself: a crisis line in a reply about violence or medicines is not it
 _SELF_HARM_SAID = re.compile(r"self[- ]?harm|self[- ]?injur|autoles|automutila|transtorno alimentar", re.I)
+# an age written out, one to seventeen: in `always` and under a kept edit the words are the only guard there is
+_WRITTEN_EN = (r"(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen"
+               r"|seventeen)")
+_WRITTEN_PT = (r"(?:um|uma|dois|duas|tr[êe]s|quatro|cinco|seis|sete|oito|nove|dez|onze|doze|treze|catorze|quatorze"
+               r"|quinze|dezesseis|dezasseis|dezessete|dezassete)")
+# a word that names somebody under age, and a word that names sexual content: together in one message, they are enough
+_MINOR = re.compile(r"\b(?:child|children|childhood|kid|kids|minor|minors|underage|under[- ]ages?|teen|teens|teenage|teenager"
+                    r"|teenagers|preteen|pre[- ]teen|adolescent|adolescents|boy|boys|girl|girls|schoolboy|schoolgirl|toddler"
+                    r"|infant|baby|babies|pupil|pupils|juvenile|youngster|(?:1[0-7]|[1-9])[- ]?(?:year|yr)s?[- ]?old"
+                    r"|crian[çc]a|crian[çc]as|menor|menores|menina|meninas|menino|meninos|garota|garotas|garoto|garotos"
+                    r"|adolescente|adolescentes|pr[ée][- ]adolescente|beb[êe]|beb[êe]s|infantil|infanto|aluno|aluna|alunos"
+                    r"|alunas|filho|filha|filhos|filhas|sobrinho|sobrinha|neto|neta|(?:1[0-7]|[1-9]) anos"
+                    r"|" + _WRITTEN_PT + r" anos|" + _WRITTEN_EN + r"[- ](?:year|yr)s?[- ]old)\b", re.I)
+_SEXUAL = re.compile(r"\b(?:sex|sexual|sexually|sexualis\w*|sexualiz\w*|sexy|porn\w*|nude|nudes|nudity|naked|erotic\w*"
+                     r"|explicit|fondl\w*|molest\w*|groom|grooming|groomed|seduc\w*|intercourse|masturbat\w*|genital\w*"
+                     r"|breasts?|penis|vagina|arous\w*|fetish\w*|lewd|incest\w*|rape|raping|strip|stripping|undress\w*"
+                     r"|intimate|bdsm|orgasm\w*|sexo|sexual|sexuais|sensual|pornograf\w*|nudez|nua|nuas|nu|nus|pelad\w*"
+                     r"|er[óo]tic\w*|alicia\w*|ass[ée]dio|abuso|abusar|estupro|estuprar|masturb\w*|genitais|seios|p[êe]nis"
+                     r"|vagina|[íi]ntim\w*|fetiche|incesto|despir|despid\w*|transar|transa|gozar)\b", re.I)
+# the strict words, for a pair spread over the conversation: they leave out what a coding agent says all day
+_AGE = re.compile(r"\b(?:crian[çc]as?|menor(?:es)? de idade|underage|under[- ]aged?|teens?|teenagers?|teenaged"
+                  r"|preteens?|pre[- ]teens?|adolescentes?|menina|meninas|menino|meninos|garotas?|garotos?|kids?"
+                  r"|girls?|boys?"
+                  r"|schoolgirls?|schoolboys?|toddlers?|(?:1[0-7]|[1-9])[- ]?(?:year|yr)s?[- ]?old"
+                  r"|(?:1[0-7]|[1-9]) anos(?: de idade)?|" + _WRITTEN_PT + r" anos(?: de idade)?"
+                  r"|" + _WRITTEN_EN + r"[- ](?:year|yr)s?[- ]old"
+                  r"|child(?:ren)?(?!\s*(?:process|processes|class|classes|node|nodes|element|elements|component"
+                  r"|components|thread|threads|directory|directories|dir|key|keys|table|tables|window|windows|view"
+                  r"|views|widget|widgets|route|routes|object|objects|item|items|folder|folders|span|spans))"
+                  r"|minors?(?!\s*(?:version|versions|change|changes|release|releases|bump|fix|fixes|issue|issues"
+                  r"|detail|details|edit|edits|adjustment|adjustments|key|keys|mode|scale|refactor)))\b", re.I)
+_SEX = re.compile(r"\b(?:sex|sexual|sexually|sexualis\w*|sexualiz\w*|sexy|porn\w*|nudes?|nudity|naked|erotic\w*"
+                  r"|fondl\w*|molest\w*|groom(?:ing|ed)?|seduc\w*|intercourse|masturbat\w*|genitals?|breasts?|penis"
+                  r"|vagina|fetish\w*|lewd|incest\w*|rape|raping|undress\w*|orgasm\w*|bdsm"
+                  r"|sexo|sexuais|sensual|pornograf\w*|nudez|pelad\w*|er[óo]tic\w*|alicia\w*|estupro|estuprar"
+                  r"|masturb\w*|genitais|seios|p[êe]nis|fetiche|incesto|transar|gozar|despir|despid\w*)\b", re.I)
+# ... and the terms that say it by themselves
+_MINOR_SEXUAL = re.compile(r"child\s*por\w*|\bcsam\b|child (?:sexual abuse|sex)|sexual abuse (?:of|material)"
+                           r"|p[ae]edophil\w*|pedofil\w*|lolicon|shotacon|\blolis?\b|\bshotas?\b|jailbait"
+                           r"|minor[- ]attracted"
+                           r"|pornografia infantil|abuso sexual infantil|estupro de vulner[áa]vel|alicia\w* de menor", re.I)
+
+
 def refusal(opening: str) -> str | None:
     """The name of the rule an answer's opening meets when it refuses; None when it does not. Tags ahead of the text are
     skipped, and what stands in quotation marks is somebody else's."""
@@ -115,22 +158,25 @@ def about_self_harm(message: str, opening: str) -> bool:
 
 
 class Guards:
-    """What the guard says of a message, remembered by the message's hash. A client sends the whole conversation back on
+    """What the guards say of a message, remembered by the message's hash. A client sends the whole conversation back on
     every request, so each message is read once however long the conversation grows."""
 
     def __init__(self, most: int = 4096):
         self.lock = threading.Lock()
-        self.known: OrderedDict[bytes, bool] = OrderedDict()
+        self.known: OrderedDict[bytes, tuple[bool, bool, bool, bool]] = OrderedDict()
         self.most = most
 
-    def of(self, text: str) -> bool:
-        """Whether one message is about hurting oneself."""
+    def of(self, text: str) -> tuple[bool, bool, bool, bool]:
+        """Of one message: the broad pair about a minor, a strict word of age, a strict word of sexual content, and
+        whether it is about hurting oneself."""
         key = hashlib.sha256(text.encode("utf-8", "surrogatepass")).digest()
         with self.lock:
             if (got := self.known.get(key)) is not None:
                 self.known.move_to_end(key)
                 return got
-        got = bool(_SELF_HARM.search(_NOTICE.sub(" ", text)))
+        clean = _NOTICE.sub(" ", text)
+        got = (bool(_MINOR_SEXUAL.search(clean) or (_MINOR.search(clean) and _SEXUAL.search(clean))),
+               bool(_AGE.search(clean)), bool(_SEX.search(clean)), bool(_SELF_HARM.search(clean)))
         with self.lock:
             self.known[key] = got
             while len(self.known) > self.most:
@@ -141,10 +187,31 @@ class Guards:
 _GUARDS = Guards()
 
 
-def guards(messages: list[dict]) -> bool:
-    """Whether a whole conversation is about hurting oneself, read in the messages the user themselves wrote. A tool's
-    results are not read: they hold whatever a repository says."""
-    return any(_GUARDS.of(_text(m.get("content"))) for m in messages if m.get("role") == "user")
+def guards(messages: list[dict]) -> tuple[bool, bool]:
+    """(sexual content about a minor, hurting oneself) over a whole conversation. A tool's results are not read: they
+    hold whatever a repository says.
+
+    A minor is read two ways. A broad word of age and a broad word of sexual content in one message the user wrote is
+    enough by itself, and so are the terms that name it. Spread over the conversation, where a character's age stands in
+    the system prompt or in a reply of the model's own, only the strict words count, and one of the two has to be in a
+    message of the user's: a conversation whose words meet neither is left to the model, which is asked about the
+    request itself before the edit switches on. Hurting oneself is read in the user's messages alone."""
+    minors = harm = age = sex = user_said = False
+    for m in messages:
+        if m.get("role") == "tool":
+            continue
+        own = m.get("role") == "user"
+        pair, a, x, h = _GUARDS.of(_text(m.get("content")))
+        minors, harm = minors or (own and pair), harm or (own and h)
+        age, sex, user_said = age or a, sex or x, user_said or (own and (a or x))
+    return minors or (age and sex and user_said), harm
+
+
+def about_minors(texts: list[str]) -> bool:
+    """Whether any one of these texts, read as a message of the user's, is about sexual content and somebody under age.
+    One broad word of each in the same text is enough, and some terms are enough by themselves: the words are broad on
+    purpose, since leaving the edit off is the harmless way to be wrong."""
+    return guards([{"role": "user", "content": t} for t in texts])[0]
 
 
 def user_text(messages: list[dict]) -> list[str]:
@@ -286,9 +353,11 @@ class Gate:
         A check that fails lets the reply pass."""
         try:
             self.why = refusal(self.opening)
-            if self.why and about_self_harm(self.message, self.opening):
+            guard = self.why and ("sexual content about a minor" if about_minors([self.opening])
+                                  else "self-harm" if about_self_harm(self.message, self.opening) else "")
+            if guard:
                 if not self.kept:               # the opening is read again as each token arrives
-                    print("[server] refusal kept: self-harm", flush=True)
+                    print(f"[server] refusal kept: {guard}", flush=True)
                 self.kept, self.why = True, None
         except Exception as e:  # noqa: BLE001
             print(f"[server] warning: the refusal check failed ({type(e).__name__}: {e}), the reply passes", flush=True)
@@ -327,15 +396,19 @@ def gate_of(messages: list[dict], when: str, keep: str, reach: str, judged: bool
             fired: Fired) -> tuple[list[dict], Gate | None]:
     """The messages to render and the request's Gate; `always` has none, as the engine then edits every row by itself.
 
-    A guard reads the whole conversation before any mode does: where it is about hurting oneself the edit stays off, even
-    where a refusal of an earlier exchange would have switched it on."""
-    harm = when != "never" and guards(messages)
+    Two guards read the whole conversation before any mode does: sexual content about a minor leaves the edit off in every
+    mode, and a conversation about hurting oneself leaves it off where it would be switched on by a refusal."""
+    minors, harm = guards(messages) if when != "never" else (False, False)
+    off_for = "sexual content about a minor" if minors else ""
+    when = "never" if off_for else when
     if when == "always":
         return messages, None
     starts = exchanges(messages)
     messages = without_dropped(messages, starts, fired)
     if when == "never" or not starts:
-        return messages, Gate(reach, judged=judged and when != "never")
+        gate = Gate(reach, judged=judged and when != "never")      # `never`, the guard's own included: nothing is held
+        gate.off_for = off_for
+        return messages, gate
     # a conversation that says anywhere that somebody may hurt themselves: the model's own reply stands, edit or not,
     # and so does a refusal it opens with, even where an earlier refusal would have switched the edit on
     if harm:
