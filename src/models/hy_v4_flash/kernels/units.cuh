@@ -20,26 +20,6 @@
 #include <string>
 #include <type_traits>
 
-namespace granite::kernels::iq {
-
-constexpr int Q1_0 = 41;
-// One bit a value, set for +d: a byte a row and step, four words a lane, then the rows' two scales, of 128 columns each.
-template <> struct Iq<Q1_0> {
-    static constexpr int kHalves = 0, kFlush = 4; static constexpr bool kMins = false;
-    uint4 q; uint2 dw; float d[2];
-    __device__ __forceinline__ void load(const uint8_t* p, int lane) { q = ld4(p + lane * 16); dw = ld2(p + 512 + (lane >> 2) * 8); }
-    __device__ __forceinline__ void open(int) {}
-    __device__ __forceinline__ void open_part(int i) { d[0] = h2f((dw.x >> (16 * i)) & 0xffffu); d[1] = h2f((dw.y >> (16 * i)) & 0xffffu); }
-    __device__ __forceinline__ static uint32_t val(uint32_t bits) { return ~((((bits & 15u) * 0x204081u) & 0x01010101u) * 0xfeu); }
-    template <int S> __device__ __forceinline__ void step(const uint32_t*, uint32_t (&a)[4]) const {
-        const uint32_t w = (&q.x)[S >> 1] >> (16 * (S & 1));
-        a[0] = val(w); a[2] = val(w >> 4); a[1] = val(w >> 8); a[3] = val(w >> 12);
-    }
-    __device__ __forceinline__ int scale(int, int) const { return 1; }
-};
-
-}  // namespace granite::kernels::iq
-
 namespace granite::models::hy_v4_flash {
 namespace {
 
@@ -379,7 +359,7 @@ __device__ __forceinline__ int before(int v, int (&warps)[WARPS], int& all) {
 
 /// switch over a tensor's type: CASE(TY) for each of a set.
 #define GRANITE_HY_GATE_TYPES(X) X(IQ4_XS_N) X(Q4_K)
-#define GRANITE_HY_EXPERT_TYPES(X) X(Q1_0) X(IQ2_XXS_N) X(IQ2_XS_N) X(IQ2_S_N) X(IQ3_XXS)
+#define GRANITE_HY_EXPERT_TYPES(X) X(Q1_0_N) X(IQ2_XXS_N) X(IQ2_XS_N) X(IQ2_S_N) X(IQ3_XXS)
 
 }  // namespace
 }  // namespace granite::models::hy_v4_flash

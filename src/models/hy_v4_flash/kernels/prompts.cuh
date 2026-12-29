@@ -141,7 +141,7 @@ struct Walk : iq::Iq<TY> {
     }
     /// To step S, the one after where the lane is and the j-th of a turn, whose steps are even in number.
     __device__ __forceinline__ void forward(int S, int j) {
-        if constexpr (TY == iq::Q1_0) {
+        if constexpr (TY == iq::Q1_0_N) {
             shift(W::q, 16);
         } else if constexpr (TY == iq::IQ4_XS_N || TY == iq::Q4_K) {   // two words a step
             W::q0 = make_uint4(W::q0.z, W::q0.w, W::q1.x, W::q1.y), W::q1 = make_uint4(W::q1.z, W::q1.w, W::q2.x, W::q2.y);
@@ -172,7 +172,7 @@ struct Walk : iq::Iq<TY> {
     }
     /// A word of each of load()'s, for behind().
     __device__ __forceinline__ uint32_t words() const {
-        if constexpr (TY == iq::Q1_0) return W::q.x | W::dw.x;
+        if constexpr (TY == iq::Q1_0_N) return W::q.x | W::dw.x;
         else if constexpr (TY == iq::IQ4_XS_N) return W::q0.x | W::q1.x | W::q2.x | W::q3.x | W::sc.x;
         else if constexpr (TY == iq::Q4_K) return W::q0.x | W::q1.x | W::q2.x | W::q3.x | W::s0.x | W::s1.x;
         else if constexpr (TY == iq::IQ2_XXS_N) return W::q0.x | W::q1.x | W::dw;
@@ -268,7 +268,7 @@ struct Step {
 template <int TY>
 struct WideStep {
     using W = Walk<TY>;
-    static constexpr bool kTwo = W::kHalves == 2, kBare = TY == iq::Q1_0;
+    static constexpr bool kTwo = W::kHalves == 2, kBare = TY == iq::Q1_0_N;
     static_assert(!W::kMins && TY != iq::Q8_0 && kWide == 4 * kUnit);
     // Q1_0: 127 kWide is below 2^22, so the sums stay floats' bits; the others': 62 127 31 kWide is below 2^31
     static constexpr int kStart = kBare ? kBiasBits : 0;
