@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
+#include <cstring>
 #include <mutex>
 #include <thread>
 
@@ -262,6 +263,8 @@ struct PromptPass::Impl {
         const auto shared = [](auto*& p, size_t n) { check(cudaHostAlloc(&p, n * sizeof *p, cudaHostAllocPortable)); };
         shared(feed_rows, (size_t) kFeeds * kEngramLayers * kChunk * kEngramIn);
         shared(feed_valid, (size_t) kFeeds * kChunk);
+        // a picture's waves read rows nobody wrote and weigh them with zero, which a value that is not finite would survive
+        std::memset(feed_rows, 0, (size_t) kFeeds * kEngramLayers * kChunk * kEngramIn * sizeof *feed_rows);
         std::string err;
         std::vector<bool> waits(sStages, false);
         waits[sCross] = true;
