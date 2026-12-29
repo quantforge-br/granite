@@ -24,6 +24,8 @@ with open(starts, "a") as f:
     f.write("start\n")
 if mode == "no-context":
     print("READY 0", flush=True)
+if mode == "no-number":
+    print("READY stop", flush=True)
 if mode == "closed-output":
     os.close(1)
 if mode == "slow":
@@ -59,7 +61,7 @@ class EngineStart(unittest.TestCase):
         return engine
 
     def test_a_failed_start_ends_the_process(self):
-        for mode in ("no-context", "closed-output"):
+        for mode in ("no-context", "no-number", "closed-output"):
             with self.subTest(mode=mode):
                 engine = self.engine(mode)
                 engine.EXIT_WAIT_S = 0.2

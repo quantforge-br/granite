@@ -403,7 +403,7 @@ class ProcessEngine:
                 self.video = line[6:].strip()
             if line.startswith("READY"):
                 f = line.split()
-                self.max_context = int(f[1])
+                self.max_context = int(f[1]) if f[1:] and f[1].isdigit() else 0
                 self.can_stop = "stop" in f[2:]
                 break
         loading.set()
