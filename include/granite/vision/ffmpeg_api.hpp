@@ -70,7 +70,7 @@ struct Ffmpeg {
 };
 
 /// Tries each row of `rows` in order and fills `out` from the first whose four libraries load and agree. False
-/// with `why` (the names tried, or what the first library found lacks) otherwise.
+/// with `why` (what the first release found lacks, or the names tried) otherwise.
 bool load_ffmpeg(const std::vector<ff::AbiRow>& rows, Ffmpeg& out, std::string& why);
 
 /// The process's FFmpeg, loaded from `ff::kAbiRows` on the first call; null with `why` when video is off.

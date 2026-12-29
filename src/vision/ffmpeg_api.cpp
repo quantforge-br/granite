@@ -82,7 +82,11 @@ std::string Ffmpeg::error_text(int code) const {
 }
 
 bool load_ffmpeg(const std::vector<ff::AbiRow>& rows, Ffmpeg& out, std::string& why) {
-    std::string tried;
+    std::string tried, unfit;
+    // a release that does not serve leaves the next one its turn: programs bring some of a release's libraries along
+    const auto pass_over = [&](const std::string& reason) {
+        if (unfit.empty()) unfit = reason;
+    };
     for (const ff::AbiRow& row : rows) {
         const std::string fname = DynLib::versioned_name("avformat", row.avformat);
         DynLib f = DynLib::open_app(fname);
@@ -97,19 +101,23 @@ bool load_ffmpeg(const std::vector<ff::AbiRow>& rows, Ffmpeg& out, std::string& 
         const char* missing = !u ? "avutil" : !c ? "avcodec" : !s ? "swscale" : nullptr;
         if (missing != nullptr) {
             const int major = !u ? row.avutil : !c ? row.avcodec : row.swscale;
-            why = "FFmpeg " + std::string(row.release) + " is incomplete: " + fname + " loaded, " +
-                  DynLib::versioned_name(missing, major) + " did not";
-            return false;
+            pass_over("FFmpeg " + std::string(row.release) + " is incomplete: " + fname + " loaded, " +
+                      DynLib::versioned_name(missing, major) + " did not");
+            continue;
         }
         Ffmpeg got;
-        if (!bind(u, f, c, s, got, why)) return false;
+        std::string lacks;
+        if (!bind(u, f, c, s, got, lacks)) {
+            pass_over(lacks);
+            continue;
+        }
         const unsigned vf = got.avformat_version(), vc = got.avcodec_version(), vu = got.avutil_version(),
                        vs = got.swscale_version();
         if ((int) (vf >> 16) != row.avformat || (int) (vc >> 16) != row.avcodec || (int) (vu >> 16) != row.avutil ||
             (int) (vs >> 16) != row.swscale) {
-            why = "FFmpeg's libraries are from different releases (libavformat " + version_text(vf) + ", libavcodec " +
-                  version_text(vc) + ", libavutil " + version_text(vu) + ", libswscale " + version_text(vs) + ")";
-            return false;
+            pass_over("FFmpeg's libraries are from different releases (libavformat " + version_text(vf) + ", libavcodec " +
+                      version_text(vc) + ", libavutil " + version_text(vu) + ", libswscale " + version_text(vs) + ")");
+            continue;
         }
         got.abi = row;
         got.version = "FFmpeg " + std::string(row.release) + " (libavformat " + version_text(vf) + ")";
@@ -118,7 +126,7 @@ bool load_ffmpeg(const std::vector<ff::AbiRow>& rows, Ffmpeg& out, std::string& 
         out = got;   // a DynLib never closes its library, so the functions stay valid for the life of the process
         return true;
     }
-    why = "no FFmpeg libraries found (tried " + tried + ")";
+    why = !unfit.empty() ? unfit : "no FFmpeg libraries found (tried " + tried + ")";
     return false;
 }
 
