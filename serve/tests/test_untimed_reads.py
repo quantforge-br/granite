@@ -77,7 +77,7 @@ class UntimedReads(unittest.TestCase):
 
     def test_vision_ready_read_times_out(self):
         silent = Silent()
-        proc = SimpleNamespace(stdin=io.StringIO(), stdout=silent, kill=silent.kill, poll=lambda: None)
+        proc = SimpleNamespace(stdin=io.StringIO(), stdout=silent, kill=silent.kill, poll=lambda: None, wait=lambda timeout: 0)
         v = Vision.__new__(Vision)
         v.spawn = (["granite-vision"], None, None)
         v.dir = Path(tempfile.mkdtemp(prefix="granite-vision-test-"))
@@ -99,6 +99,17 @@ class UntimedReads(unittest.TestCase):
                         self.assertRaises((OSError, RuntimeError)):
                     Vision({"vision_bin": binary, "model": "/none"})
                 self.assertEqual(list(Path(d).glob("granite-vision-*")), [])
+
+    def test_an_encoder_silent_at_its_start_is_reaped_and_its_pipes_closed(self):
+        for says in ("", "VIDEO off none\n"):                                    # silent at once, or before READY
+            with self.subTest(says=says), mock.patch.object(vision, "VISION_READY_S", 2.0):
+                child = f"import sys, time; sys.stdout.write({says!r}); sys.stdout.flush(); time.sleep(60)"
+                v = Vision.__new__(Vision)
+                v.spawn, v.stopped, v.proc = ([sys.executable, "-c", child], None, None), False, None
+                with self.assertRaisesRegex(RuntimeError, "said nothing"):
+                    v._start()
+                self.assertTrue(v.stopped and v.proc.stdin.closed and v.proc.stdout.closed)
+                self.assertIsNotNone(v.proc.returncode)
 
     def test_unload_ends_an_encoder_that_ignores_quit_and_closes_its_pipes(self):
         v = Vision.__new__(Vision)
