@@ -70,7 +70,8 @@ block's output, rounded to FP16, and add them in one order.
   while the drive still reads its n-gram rows, and those that need the rows wait for the host's word that they are there.
 - **A prompt** runs up to 2,048 rows at a time. From 769 rows on two waves share the cards: a card computes one while the other's
   parts cross the link. A block of most of its kernels fills a processor; the queries and the attention's output cut the blocks
-  of the last round into pieces of fewer rows, so that fewer processors stand idle. A thread reads the n-gram rows a wave ahead. Prompts of fewer than 32 rows run as windows.
+  of the last round into pieces of fewer rows, so that fewer processors stand idle. A thread reads the n-gram rows a wave ahead.
+  Prompts of fewer than 32 rows run as windows.
 
 ## Conversations
 
