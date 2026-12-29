@@ -293,16 +293,17 @@ class Tokenizer:
         if b is None:
             if i < 0 or i >= len(self.tokens):
                 raise IndexError("token id %d is outside the vocabulary (%d)" % (i, len(self.tokens)))
-            raw = bytearray()
-            for ch in self.tokens[i]:
-                v = UNICODE_TO_BYTE.get(ch)
-                if v is None:
-                    if self.special_tokens.get(self.tokens[i]) == i:    # a special's text is the literal itself
-                        raw = bytearray(self.tokens[i].encode("utf-8"))
-                        break
-                    raise KeyError("token %d contains a character outside the byte alphabet: %r" % (i, ch))
-                raw.append(v)
-            b = cache[i] = bytes(raw)
+            if self.special_tokens.get(self.tokens[i]) == i:    # an added token's text is the literal itself
+                b = self.tokens[i].encode("utf-8")
+            else:
+                raw = bytearray()
+                for ch in self.tokens[i]:
+                    v = UNICODE_TO_BYTE.get(ch)
+                    if v is None:
+                        raise KeyError("token %d contains a character outside the byte alphabet: %r" % (i, ch))
+                    raw.append(v)
+                b = bytes(raw)
+            cache[i] = b
         return b
 
     def decode(self, ids: list[int], errors: str = "replace") -> str:
