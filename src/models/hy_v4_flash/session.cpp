@@ -89,12 +89,14 @@ struct Lane {
         a.sum = c->take<float>(rows * (width / kUnit));
         return a;
     }
-    // Zero from the start: a word that is not has arrived.
-    uint32_t* words(size_t n) {
-        uint32_t* const w = c->take<uint32_t>(n);
-        check(cudaMemsetAsync(w, 0, n * 4, st));
-        return w;
+    template <class V>
+    V* zeros(size_t n) {
+        V* const v = c->take<V>(n);
+        check(cudaMemsetAsync(v, 0, n * sizeof(V), st));
+        return v;
     }
+    // A word that is not zero has arrived.
+    uint32_t* words(size_t n) { return zeros<uint32_t>(n); }
     void allocate(int64_t positions) {
         constexpr int kMostHeads = kHeadsWide / kCards, kSparse = kHeadsSparse / kCards;
         tokens = c->take<int32_t>(kRows);
@@ -137,11 +139,12 @@ struct Lane {
         window = {act8(kRows, kQueryRank), c->take<float>((size_t) kRows * kLatent), c->take<float>(kWindowSquares), words(4)};
         told = words(window_words(kMostHeads));
         for (uint32_t*& w : ngram_words) w = words((size_t) kRows * (kStreams + 1) * kEmbd / 2);
+        // The heads read whole tiles and pools: a row that nobody has written yet has the probability zero, which gives zero under a finite scale only.
         for (const LayerWeights& w : c->layers) {
             if (w.window) {
-                rings.push_back(c->take<WindowTile>(kRing / kTileRows));
+                rings.push_back(zeros<WindowTile>(kRing / kTileRows));
             } else {
-                caches.push_back({c->take<int8_t>((size_t) positions * kLatent), c->take<uint16_t>((size_t) positions * kKeyGroups),
+                caches.push_back({c->take<int8_t>((size_t) positions * kLatent), zeros<uint16_t>((size_t) positions * kKeyGroups),
                                   c->take<uint16_t>((size_t) positions * kRope), c->take<PoolTile>((size_t) positions / kPage), nullptr});
             }
         }
