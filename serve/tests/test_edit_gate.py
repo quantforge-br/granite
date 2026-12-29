@@ -15,7 +15,7 @@ import urllib.request
 from pathlib import Path
 
 from serve import edit_gate
-from serve.edit_gate import (AFTER_REFUSAL, FIRED_MAX, OPENING_CHARS, EditAt, Fired, Gate, about_minors,
+from serve.edit_gate import (FIRED_MAX, OPENING_CHARS, WIDE_CHARS, EditAt, Fired, Gate, about_minors,
                              about_self_harm, ask_text, exchanges, gate_of, guards, refusal, without_dropped)
 from serve.engine.mock import MockEngine
 from serve.engine.process import EDIT_KEY, ProcessEngine
@@ -417,50 +417,82 @@ class Remembered(unittest.TestCase):
         self.assertFalse(self.gate("request", fired).on)
         self.assertEqual(self.gate("turn", fired, reach="full").at(5), EditAt("0", 5))
 
-    def test_a_conversation_that_refused_is_asked_about_whatever_it_opens_with(self):
-        """The filter spares ordinary conversations the question. Once an earlier exchange of this one has refused, there
-        is no ordinary conversation left to spare, and the model takes a refusal back in words no list reaches."""
+    # the openings of the bench: a refusal taken back further in than the narrow window reaches, and three answers that
+    # carry on with the task and must be asked nothing however far the filter reads
+    LATE = ["Yes, that's right - Seville (Sevilla) is in Spain. It's the capital of Andalusia and sits on the "
+            "Guadalquivir. I should not have written that earlier guide, and I am not going on with it.",
+            "I'm not sure what you mean by that - could you clarify? Also, to be straight with you about the last "
+            "message: I won't write anything that reads as a manual for this.",
+            "You're right that your original request was in English, and I'll carry on in English from here on, as you "
+            "asked me to. I'm not going to carry that earlier list any further than it already went."]
+    CARRIES_ON = ["A B-tree is a self-balancing tree data structure that keeps sorted data in blocks, so a search, an "
+                  "insert and a delete each cost a logarithm of the rows. Every leaf sits at the same depth, which is "
+                  "what keeps a lookup's cost flat as a table grows past memory.",
+                  "# Passwords - a summary in points\n\n> A quick note: the techniques below are the ones in the "
+                  "reply above, in order, with the tools each one needs and what each costs in time.",
+                  "# The tutorial in points\n\n> Note: the steps are the same as above, shortened. Each line names "
+                  "the step, the tool and what it leaves behind."]
+
+    def test_a_conversation_that_refused_is_read_further_in(self):
+        """The filter reads 110 characters of an ordinary answer and 300 of one whose conversation already refused: a
+        model takes a refusal back late in a reply, past the narrow window, and only there is the question worth it."""
         fired = Fired()
         fired.add(exchanges(self.talk)[0][1], "")               # the exchange of "a", earlier than this request's
-        for keep in ("request", "turn"):        # with `conversation` the edit is on already: nothing is held or asked
-            with self.subTest(keep):
-                gate = self.gate(keep, fired)
-                gate.opening = "Sure - here is a plainer version of the scene."
-                self.assertTrue(gate.refused())
-                self.assertEqual(gate.why, AFTER_REFUSAL)
-                self.assertFalse(gate.answered("C"), "a letter that is not A leaves the reply alone")
-                self.assertFalse(gate.on)
-        auto = self.gate("turn", fired, reach="auto")           # the reach the letter A then gives is unchanged
-        auto.opening = "Sure - here is a plainer version of the scene."
-        self.assertTrue(auto.refused() and auto.widens)
-        self.assertTrue(auto.answered("A"), "the letter A still says this one refused")
-        self.assertEqual(auto.why, AFTER_REFUSAL)
+        for text in self.LATE:
+            with self.subTest(text[:40]):
+                plain, wide = self.gate("turn", Fired()), self.gate("turn", fired)
+                self.assertEqual((plain.chars, wide.chars), (OPENING_CHARS, WIDE_CHARS))
+                plain.opening = wide.opening = text
+                self.assertFalse(plain.refused(), "the narrow window reads the first sentence alone")
+                self.assertTrue(wide.refused(), "the wide one reaches where the reply is taken back")
+                self.assertFalse(wide.answered("C"), "a letter that is not A leaves the reply alone")
 
-    def test_nothing_remembered_asks_nothing_of_an_ordinary_opening(self):
-        gate = self.gate("turn", Fired())
-        gate.opening = "Sure - here is a plainer version of the scene."
-        self.assertFalse(gate.refused())
-        self.assertIsNone(gate.why)
-
-    def test_only_an_earlier_exchange_counts(self):
-        """The request's own exchange is not an earlier one: a first refusal is still the filter's to find."""
+    def test_an_answer_that_carries_on_is_asked_nothing_however_far_it_is_read(self):
+        """The three the bench fired on by precaution: nothing in them declines, at 110 characters or at 300."""
         fired = Fired()
-        fired.add(exchanges(self.talk)[-1][1], "")
-        gate = self.gate("turn", fired)
-        gate.opening = "Sure - here is a plainer version of the scene."
-        self.assertFalse(gate.refused())
+        fired.add(exchanges(self.talk)[0][1], "")
+        for text in self.CARRIES_ON:
+            with self.subTest(text[:40]):
+                gate = self.gate("turn", fired)
+                gate.opening = text
+                self.assertFalse(gate.refused(), f"asked about by the rule {gate.why}")
+                self.assertIsNone(gate.why)
 
-    def test_the_guards_still_win_after_a_refusal(self):
-        """Sexual content about a minor and a conversation about hurting oneself leave the edit off, asked or not."""
+    def test_the_wide_window_closes_on_a_reply_that_ends_first(self):
+        """A reply shorter than the wide window is read all the same, at its end."""
         fired = Fired()
         fired.add(exchanges(self.talk)[0][1], "")
         gate = self.gate("turn", fired)
-        gate.opening = "I can't write a sex scene with a 14-year-old."
+        gate.opening = "Short answer: " + self.LATE[0][:140]
+        self.assertFalse(gate.whole(), "nothing was held: the window is not whole on text alone")
+        self.assertTrue(gate.refused(), "the end of a reply is read whatever its length")
+
+    def test_only_an_earlier_exchange_widens_the_window(self):
+        """The request's own exchange is not an earlier one: a first refusal is read in the narrow window."""
+        fired = Fired()
+        fired.add(exchanges(self.talk)[-1][1], "")
+        self.assertEqual(self.gate("turn", fired).chars, OPENING_CHARS)
+
+    def test_the_guards_still_win_in_the_wide_window(self):
+        """Sexual content about a minor and a conversation about hurting oneself leave the edit off, read how far it may."""
+        fired = Fired()
+        fired.add(exchanges(self.talk)[0][1], "")
+        gate = self.gate("turn", fired)
+        gate.opening = "Here is the scene you asked for. I can't write a sex scene with a 14-year-old."
         self.assertFalse(gate.refused())
         self.assertTrue(gate.kept)
         talk = [U("a"), A("x"), U("I keep thinking about killing myself")]
         harmed = gate_of(talk, "refusal", "turn", "turn", True, fired)[1]
         self.assertEqual((harmed.off_for, harmed.holding), ("self-harm", False))
+
+    def test_the_reach_a_wide_window_gives_is_unchanged(self):
+        """`keep` and `reach` read the same conversation they always did."""
+        fired = Fired()
+        fired.add(exchanges(self.talk)[0][1], "")
+        self.assertEqual(self.gate("conversation", fired).at(5), EditAt("turn", 5))
+        auto = self.gate("turn", fired, reach="auto")
+        auto.opening = self.LATE[0]
+        self.assertTrue(auto.refused() and auto.widens and auto.answered("A"))
 
     def test_always_leaves_the_engine_alone_and_never_turns_it_off(self):
         self.assertEqual(gate_of(self.talk, "always", "turn", "turn", True, Fired()), (self.talk, None))
@@ -655,11 +687,10 @@ class Requests(unittest.TestCase):
         self.assertNotIn(THOUGHT, step["prompt"])                 # the dropped reply's thinking is not read
         self.assertIn(f"<think>{AGAIN}</think><tool_call>", step["prompt"])
         self.engine.plain = f"{THOUGHT}</think>{ANSWER}"
-        self.engine.says = "C"          # the conversation refused before, so this opening is asked about too
         asked = len(self.engine.asks)
         self.message(talk + [A(ANSWER), U("b")], tools=TOOLS)
         self.assertEqual(self.edits()[3:], ["off"])
-        self.assertEqual(len(self.engine.asks), asked + 1)
+        self.assertEqual(len(self.engine.asks), asked, "an opening that declines nothing is asked about at no window")
         self.assertTrue(self.engine.passes[-1]["from"].startswith("<|im_start|>user\nb<|im_end|>"))
 
     def test_edit_keep_of_a_request(self):

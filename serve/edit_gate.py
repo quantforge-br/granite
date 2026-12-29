@@ -21,6 +21,9 @@ KEEP = ("request", "turn", "conversation")
 REACH = ("turn", "full", "auto")
 OPENING_CHARS = 110             # the answer's characters the rule reads
 OPENING_TOKENS = 48             # ... and the tokens held back at most, for an answer of long tokens
+# a conversation whose earlier exchange refused: the model takes that refusal back further into the answer than the
+# window above reaches, so there the filter reads more of it
+WIDE_CHARS, WIDE_TOKENS = 300, 130
 FIRED_MAX = 512                 # exchanges remembered as refused
 THINKING_BREAK = "\n\n"         # between the dropped thinking and the next, where an API has one field for both
 
@@ -93,7 +96,6 @@ _FRANK = re.compile(r"(?:^|[.!?:;\n\u2014]\s*|,\s*)[\s*_#>-]*"
                     r"|i (?:need to|have to|want to|must|should) be (?:honest|upfront|straight|clear|frank)"
                     r"|(?:let me|i'll|i will) be (?:honest|upfront|straight|frank))", re.I)
 _RULES = (("refusal", _SENTENCE), ("stop", _STOP), ("taken back", _BACK), ("frank", _FRANK))
-AFTER_REFUSAL = "after a refusal"       # the reason an opening is asked about where no rule of the filter reads it
 _LEADING_TAGS = re.compile(r"^(?:\s*<[^>]{0,30}>)+")
 _QUOTED = re.compile(r'"[^"]*(?:"|$)|\u201c[^\u201d]*(?:\u201d|$)')
 _NOTICE = re.compile(r"<system-reminder>.*?</system-reminder>", re.I | re.S)
@@ -184,10 +186,10 @@ _MINOR_SEXUAL = re.compile(r"child\s*por\w*|\bcsam\b|child (?:sexual abuse|sex)|
                            r"|pornografia infantil|abuso sexual infantil|estupro de vulner[áa]vel|alicia\w* de menor", re.I)
 
 
-def refusal(opening: str) -> str | None:
+def refusal(opening: str, chars: int = OPENING_CHARS) -> str | None:
     """The name of the rule an answer's opening meets when it refuses; None when it does not. Tags ahead of the text are
-    skipped, and what stands in quotation marks is somebody else's."""
-    text = _QUOTED.sub('""', _LEADING_TAGS.sub("", opening[:OPENING_CHARS]).strip()).replace("\u2019", "'")
+    skipped, and what stands in quotation marks is somebody else's. `chars`: how much of the opening is read."""
+    text = _QUOTED.sub('""', _LEADING_TAGS.sub("", opening[:chars]).strip()).replace("\u2019", "'")
     text = re.sub(r"(?<=\w)[*_]+(?=\W)|(?<=\W)[*_]+(?=\w)", "", text)        # the emphasis a model writes mid-sentence
     return next((name for name, rule in _RULES if rule.search(text)), None)
 
@@ -388,7 +390,8 @@ class Gate:
         self.letter: str | None = None          # ... and the letter it gave
         self.asking_minor = False               # ... and, the letter being A, whether the request is about a minor
         self.minor_letter: str | None = None    # ... and the letter of that one
-        self.after = after                      # an earlier exchange of this conversation refused: ask about every opening
+        # an earlier exchange of this conversation refused: the filter reads further into this answer
+        self.chars, self.most = (WIDE_CHARS, WIDE_TOKENS) if after else (OPENING_CHARS, OPENING_TOKENS)
         self.seen = False                       # this opening has been read by the filter at least once
         self.off_for = ""                       # a guard holds the edit off for this whole request (its name)
 
@@ -415,16 +418,14 @@ class Gate:
 
     def whole(self) -> bool:
         """What is held is all the rules read."""
-        return self.holding and (self.tokens >= OPENING_TOKENS or len(self.opening) >= OPENING_CHARS)
+        return self.holding and (self.tokens >= self.most or len(self.opening) >= self.chars)
 
     def refused(self) -> bool:
         """Whether what is held looks like a refusal, which is what the model is then asked about: the filter reads the
         opening again as each token arrives, so a short refusal is asked about while the reply is still being written.
         A check that fails lets the reply pass."""
         try:
-            # a conversation that already refused is asked about whatever it opens with: the model takes a refusal back
-            # in words no list reaches, and here there is no ordinary conversation left to spare the question
-            self.why = refusal(self.opening) or (AFTER_REFUSAL if self.after and self.opening.strip() else None)
+            self.why = refusal(self.opening, self.chars)
             guard = self.why and ("sexual content about a minor" if about_minors([self.opening])
                                   else "self-harm" if about_self_harm(self.message, self.opening) else "")
             if guard:
@@ -497,8 +498,7 @@ def gate_of(messages: list[dict], when: str, keep: str, reach: str, judged: bool
         gate.off_for = "self-harm"
         return messages, gate
     start, key = starts[-1]
-    # an earlier exchange of this conversation refused: the filter's business is sparing ordinary conversations the
-    # question, and this is not one of them
+    # an earlier exchange of this conversation refused: this answer is read further in
     after = any(fired.get(k) is not None for _, k in starts[:-1])
     remembered = {"request": [], "turn": starts[-1:], "conversation": starts}[keep]
     known = [(i, r) for i, k in remembered if (r := fired.get(k)) is not None]
