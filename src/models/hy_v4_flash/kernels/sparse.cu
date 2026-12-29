@@ -511,7 +511,7 @@ __global__ void __launch_bounds__(kThreads, 1) heads_kernel(const Place* at, con
             for (int first = 0; first < T; first += kPass) {
                 const auto put = [&](int e, int col, float v) { gates[(size_t) (first + e) * kHeads * kHeadDim + col] = v; };
 #define GRANITE_HY_CASE(TY) \
-    if (gate.type == iq::TY) gate_rows<iq::TY>(sums, blockIdx.x - parts, gridDim.x - parts, gate.w, kHeads * kHeadDim, x, first, min(T - first, kPass), put);
+    if (gate.type == iq::TY) gate_rows<iq::TY>(sums, blockIdx.x - parts, gridDim.x - parts, gate.w, kHeads * kHeadDim / kTileRows, [](int tile) { return tile; }, x, first, min(T - first, kPass), put);
                 GRANITE_HY_GATE_TYPES(GRANITE_HY_CASE)
 #undef GRANITE_HY_CASE
             }
