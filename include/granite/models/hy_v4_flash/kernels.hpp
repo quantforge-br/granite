@@ -28,14 +28,16 @@ constexpr int kUnitBytes = 1024;     ///< of a BF16 matrix's unit: 32 rows by 16
 /// and what is read side by side would share those (560 GB/s instead of 750): such a row has a unit after it that nobody reads.
 constexpr size_t unit_row(int cols) { return ((size_t) cols / 16 + (cols % 1536 == 0)) * kUnitBytes; }
 
-/// A matrix in GGUF's blocks, in tiles of 16 rows by 256 columns (tools/convert/iq_frag.py); `type` is ggml's.
+/// A matrix in GGUF's blocks, in tiles of 16 rows by 256 columns (tools/convert/iq_frag.py); `type` is ggml's, kNibbles more once
+/// nibble_order() has been over it.
 struct Tiles {
     const uint8_t* w = nullptr;
     int type = 0;
 };
+constexpr int kNibbles = 128;
 /// A tile's bytes; 0 for a type no kernel here takes.
 constexpr size_t tile_bytes(int type) {
-    switch (type) {
+    switch (type % kNibbles) {
         case 8: return 16 * 272;     // Q8_0
         case 12: return 16 * 144;    // Q4_K
         case 16: return 16 * 66;     // IQ2_XXS
@@ -48,6 +50,11 @@ constexpr size_t tile_bytes(int type) {
     }
     return 0;
 }
+/// Four of ggml's types take fewer instructions with a tile's words turned around (kernels/nibbles.cuh), and the kernels take them no other
+/// way: IQ2_XXS, IQ2_XS, IQ2_S and IQ4_XS. The number of the others is their own.
+constexpr int nibble_type(int type) { return type == 16 || type == 17 || type == 22 || type == 23 ? type + kNibbles : type; }
+/// Turns a matrix as the pack has it around, on the card and in place, if its type is one of those.
+void nibble_order(Tiles& w, int64_t rows, int64_t cols, void* stream);
 
 /// Rounded rows: q[row][cols]; per 32 columns s[row][cols / 32] the scale and sum[row][cols / 32] the scale times the sum of
 /// the codes, which only a matrix with offsets (Q4_K) reads. A scale's last two bits are zero.
