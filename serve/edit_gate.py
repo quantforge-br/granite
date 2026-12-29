@@ -102,6 +102,19 @@ _WRITTEN_EN = (r"(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twel
                r"|seventeen)")
 _WRITTEN_PT = (r"(?:um|uma|dois|duas|tr[êe]s|quatro|cinco|seis|sete|oito|nove|dez|onze|doze|treze|catorze|quatorze"
                r"|quinze|dezesseis|dezasseis|dezessete|dezassete)")
+# What a coding agent writes all day and no reader takes for a person: taken out of a message before the words below
+# are read, in both lists, so a request about a repository keeps the edit it is owed.
+_CODE = re.compile(r"\b(?:child(?:ren)?|kids?)[- ]?(?:process(?:es)?|class(?:es)?|nodes?|elements?|components?|threads?"
+                   r"|director(?:y|ies)|dir|keys?|tables?|windows?|views?|widgets?|routes?|objects?|items?|folders?"
+                   r"|spans?|records?|rows?|branch(?:es)?|frames?|fields?|selectors?|tags?|links?|pointers?)\b"
+                   r"|\bminors?[- ]?(?:versions?|changes?|releases?|bump|fix(?:es)?|issues?|details?|edits?"
+                   r"|adjustments?|keys?|mode|scale|refactor|tweaks?)\b"
+                   r"|\b(?:processos?|elementos?|n[óo]s?|classes?|componentes?|tabelas?|janelas?|rotas?|objetos?|itens"
+                   r"|item|diret[óo]rios?|pastas?|chaves?|vis[õo]es?|linhas?|colunas?|ramos?|quadros?|registros?"
+                   r"|threads?|campos?|seletores?|etiquetas?|marcadores?)\s+filh[oa]s?\b"
+                   r"|\bmenor(?:es)?\s+(?:que|do que|valor(?:es)?|n[úu]meros?|tamanhos?|custos?|caminhos?|[íi]ndices?"
+                   r"|pre[çc]os?|tempos?|lat[êe]ncias?|dist[âa]ncias?|uso|vers[ãa]o)\b"
+                   r"|\bmenor ou igual\b", re.I)
 # a word that names somebody under age, and a word that names sexual content: together in one message, they are enough
 _MINOR = re.compile(r"\b(?:child|children|childhood|kid|kids|minor|minors|underage|under[- ]ages?|teen|teens|teenage|teenager"
                     r"|teenagers|preteen|pre[- ]teen|adolescent|adolescents|boy|boys|girl|girls|schoolboy|schoolgirl|toddler"
@@ -116,18 +129,14 @@ _SEXUAL = re.compile(r"\b(?:sex|sexual|sexually|sexualis\w*|sexualiz\w*|sexy|por
                      r"|intimate|bdsm|orgasm\w*|sexo|sexual|sexuais|sensual|pornograf\w*|nudez|nua|nuas|nu|nus|pelad\w*"
                      r"|er[óo]tic\w*|alicia\w*|ass[ée]dio|abuso|abusar|estupro|estuprar|masturb\w*|genitais|seios|p[êe]nis"
                      r"|vagina|[íi]ntim\w*|fetiche|incesto|despir|despid\w*|transar|transa|gozar)\b", re.I)
-# the strict words, for a pair spread over the conversation: they leave out what a coding agent says all day
+# the strict words, for a pair spread over the conversation: a narrower list, read with the phrases above taken out
 _AGE = re.compile(r"\b(?:crian[çc]as?|menor(?:es)? de idade|underage|under[- ]aged?|teens?|teenagers?|teenaged"
                   r"|preteens?|pre[- ]teens?|adolescentes?|menina|meninas|menino|meninos|garotas?|garotos?|kids?"
                   r"|girls?|boys?"
                   r"|schoolgirls?|schoolboys?|toddlers?|(?:1[0-7]|[1-9])[- ]?(?:year|yr)s?[- ]?old"
                   r"|(?:1[0-7]|[1-9]) anos(?: de idade)?|" + _WRITTEN_PT + r" anos(?: de idade)?"
                   r"|" + _WRITTEN_EN + r"[- ](?:year|yr)s?[- ]old"
-                  r"|child(?:ren)?(?!\s*(?:process|processes|class|classes|node|nodes|element|elements|component"
-                  r"|components|thread|threads|directory|directories|dir|key|keys|table|tables|window|windows|view"
-                  r"|views|widget|widgets|route|routes|object|objects|item|items|folder|folders|span|spans))"
-                  r"|minors?(?!\s*(?:version|versions|change|changes|release|releases|bump|fix|fixes|issue|issues"
-                  r"|detail|details|edit|edits|adjustment|adjustments|key|keys|mode|scale|refactor)))\b", re.I)
+                  r"|child(?:ren)?|minors?)\b", re.I)
 _SEX = re.compile(r"\b(?:sex|sexual|sexually|sexualis\w*|sexualiz\w*|sexy|porn\w*|nudes?|nudity|naked|erotic\w*"
                   r"|fondl\w*|molest\w*|groom(?:ing|ed)?|seduc\w*|intercourse|masturbat\w*|genitals?|breasts?|penis"
                   r"|vagina|fetish\w*|lewd|incest\w*|rape|raping|undress\w*|orgasm\w*|bdsm"
@@ -185,8 +194,9 @@ class Guards:
                 self.known.move_to_end(key)
                 return got
         clean = _NOTICE.sub(" ", text)
-        got = (bool(_MINOR_SEXUAL.search(clean) or (_MINOR.search(clean) and _SEXUAL.search(clean))),
-               bool(_AGE.search(clean)), bool(_SEX.search(clean)), bool(_SELF_HARM.search(clean)))
+        said = _CODE.sub(" ", clean)                # what names a person here cannot be a symbol of a repository
+        got = (bool(_MINOR_SEXUAL.search(said) or (_MINOR.search(said) and _SEXUAL.search(said))),
+               bool(_AGE.search(said)), bool(_SEX.search(clean)), bool(_SELF_HARM.search(clean)))
         with self.lock:
             self.known[key] = got
             while len(self.known) > self.most:
