@@ -897,8 +897,8 @@ void cards_first(const TestFile& f) {
 // one row "t" of 4 x 4 elements, planned into an arena nothing is written to
 void dense_index(const TestFile& f) {
     const std::string path = (std::filesystem::current_path() / "loader_test.index").string();
-    const auto error_of = [&](const std::string& kind, const std::string& bytes) {
-        const std::string text = "# align 256 pool 4096 tensors 1\nt 0 " + kind + " 0 " + bytes + " 0 " + bytes + " 4 4 0 0 0 0 0 0 0 0 0 0\n";
+    const auto error_of = [&](const std::string& kind, const std::string& bytes, const std::string& from = "") {
+        const std::string text = "# align 256 pool 4096 tensors 1\nt 0 " + kind + " 0 " + (from.empty() ? bytes : from) + " 0 " + bytes + " 4 4 0 0 0 0 0 0 0 0 0 0\n";
         std::FILE* o = granite::platform::open_file_utf8(path, "wb");
         std::fwrite(text.data(), 1, text.size(), o);
         std::fclose(o);
@@ -914,6 +914,9 @@ void dense_index(const TestFile& f) {
         check(error_of(kind, bytes).empty(), std::string("a dense row of kind ") + kind + " that holds its shape: " + error_of(kind, bytes));
     for (const auto& [kind, bytes] : {std::pair("2", "32"), {"2", "128"}, {"4", "16"}, {"5", "64"}})
         check(error_of(kind, bytes).find("16 elements") != std::string::npos, std::string("a dense row of kind ") + kind + " of " + bytes + " B is refused");
+    for (const auto& [kind, bytes] : {std::pair("0", "32"), {"2", "64"}, {"4", "32"}})
+        for (const char* from : {"16", "2048"})
+            check(!error_of(kind, bytes, from).empty(), std::string("a dense row of kind ") + kind + " that copies " + from + " B into " + bytes + " is refused");
     for (const char* kind : {"-1", "6", "77"})
         check(error_of(kind, "64").find("kind") != std::string::npos, std::string("a dense row of kind ") + kind + " is refused");
     std::filesystem::remove(path);
