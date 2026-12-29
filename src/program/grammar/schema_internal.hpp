@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -13,6 +14,8 @@
 #include "json_value.hpp"
 
 namespace granite::program::grammar {
+
+__extension__ typedef __int128 WideInt;   // an integer bound: those of int64 and uint64, and their negatives
 
 struct SchemaNode;
 using SchemaPtr = std::unique_ptr<SchemaNode>;
@@ -35,9 +38,8 @@ struct SchemaNode {
     std::vector<SchemaPtr> children;
     // Const (one value) / Enum
     std::vector<JsonValue> values;
-    // Integer bounds, inclusive
-    int64_t minimum = INT64_MIN;
-    int64_t maximum = INT64_MAX;
+    // Integer bounds, inclusive; none: open
+    std::optional<WideInt> minimum, maximum;
     // String
     std::string pattern;
     Format format = FormatNone;
