@@ -129,6 +129,10 @@ public:
     /// The image encoder on the first card: staged with --vision, else it refuses pictures. One per model; ENC runs
     /// between requests.
     ImageEncoder& encoder() { return vis_; }
+    /// The runtime edit's bases (empty for the pack's own section, which the pack's bytes tell apart).
+    const std::vector<uint8_t>& edit_bytes() const { return edit_.bytes; }
+    /// The active residual edits: the runtime file's, else the pack's section, each by layer ascending.
+    const std::vector<ResidualEdit>& edits() const { return edit_.layers.empty() ? pack_.edits : edit_.layers; }
 
 private:
     /// A copy the load leaves for after its reads: a card's rows of a matrix that the file holds side by side.
@@ -173,8 +177,6 @@ private:
     core::WeightTable pool_[2];         ///< the dense pool's rows, on each card
     uint8_t* fp8_base_[2] = {};         ///< the hc_fp8 section, on each card
     uint8_t* edit_base_[2] = {};        ///< the residual_edit section (when the pack has one), on each card
-    /// The active residual edits: the runtime file's, else the pack's section, each by layer ascending.
-    const std::vector<ResidualEdit>& edits() const { return edit_.layers.empty() ? pack_.edits : edit_.layers; }
     uint8_t* embd_[2] = {};
     std::vector<std::unique_ptr<uint8_t[]>> stage_;   ///< matrices whose card rows are cut from RAM (gathers_)
     std::vector<Gather> gathers_;

@@ -46,6 +46,7 @@ struct PromptTarget {
     const float* image = nullptr;  ///< host rows replacing the pad embeddings
     int32_t* block_start = nullptr;  ///< first token of the unfinished four-token indexer block
     int offset = 0, image_width = 0, image_row = 0;
+    bool edit = true;              ///< the rows take the residual edit
     Dflash2Hook* drafter = nullptr;
     /// The drafter takes only the rows at this position and after: the ones its window still reads once the request's
     /// last row is read.

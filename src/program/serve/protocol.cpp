@@ -1,5 +1,6 @@
 // src/program/serve/protocol.cpp - protocol operations for the persistent engine.
 #include "granite/protocol.hpp"
+#include "prompt_parts.hpp"
 #include "state.hpp"
 #include "granite_git.h"
 #include "granite/platform/cpu.hpp"
@@ -199,9 +200,11 @@ int Runtime::init_protocol() {
             std::string head = tk[0] == "PROMPT" ? tk[0] : tk[0].substr(0, tk[0].size() - 1);
             long long nbytes = -1;
             std::string plain_text;
+            long long turn = -1;   // turn=N counts the text's bytes here, the prompt's tokens from here on
             for (size_t i = 1; i < tk.size(); ++i) {
                 if (i < lead) head += " " + tk[i];
                 else if (tk[i].rfind("plain=", 0) == 0) plain_text = tk[i].substr(6);
+                else if (tk[i].rfind("turn=", 0) == 0) turn = std::atoll(tk[i].c_str() + 5);
                 else if (tk[i].find('=') != std::string::npos) head += " " + tk[i];
                 else if (nbytes < 0) {
                     const auto read = std::from_chars(tk[i].data(), tk[i].data() + tk[i].size(), nbytes);
@@ -236,6 +239,11 @@ int Runtime::init_protocol() {
                 std::fflush(stdout);
                 line_out.clear();
                 return true;
+            }
+            if (turn >= 0) {
+                const int64_t at = token_at_byte(tids, (size_t) turn, [&](int32_t id) { return std::string_view(text_tokenizer.token_bytes(id)); });
+                if (at < 0) { line_out = "ERR_GENT turn: no token starts at that byte"; return true; }
+                head += " turn=" + std::to_string((long long) at);
             }
             std::lock_guard<std::mutex> lk(gent_mu);
             const uint64_t seq = ++gent_seq;

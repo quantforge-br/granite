@@ -3,10 +3,12 @@
 #include "program/serve/prompt_parts.hpp"
 
 #include <cstdio>
+#include <string>
 #include <vector>
 
 using granite::program::serve::first_window_at;
 using granite::program::serve::root_boundary;
+using granite::program::serve::token_at_byte;
 
 namespace {
 int failures = 0;
@@ -59,6 +61,15 @@ int main() {
     check(first_window_at(514, 509, 1, true) == 513, "a window of one row: the last token alone");
     check(first_window_at(514, 509, 16, false) == 513, "a tail with a picture's rows: the last token alone");
     check(first_window_at(514, 513, 16, true) == 513, "nothing left to read: the last token alone");
+
+    // a byte of the text as a token of the prompt: the id is the count of bytes it spells
+    const std::vector<int32_t> spelled{4, 1, 0, 3, 2};
+    const auto bytes = [](int32_t id) { return std::string((size_t) id, 'x'); };
+    check(token_at_byte(spelled, 0, bytes) == 0 && token_at_byte(spelled, 4, bytes) == 1 && token_at_byte(spelled, 8, bytes) == 4,
+          "a byte where a token starts");
+    check(token_at_byte(spelled, 5, bytes) == 2, "a token without bytes starts where the next one does");
+    check(token_at_byte(spelled, 2, bytes) == -1 && token_at_byte(spelled, 9, bytes) == -1, "a byte inside a token");
+    check(token_at_byte(spelled, 10, bytes) == -1 && token_at_byte({}, 0, bytes) == -1, "a byte past the text");
     std::printf("%s\n", failures ? "FAILED" : "all ok");
     return failures ? 1 : 0;
 }

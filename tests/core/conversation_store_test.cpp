@@ -38,7 +38,7 @@ constexpr int64_t kBlockCells = 4096;   // the store's cells a block file
 constexpr int64_t kCellBytes = 64;
 constexpr uint64_t kNoCap = ~0ull;
 // where a file's header holds its counts, and the header's own size (its hash comes last)
-constexpr size_t kImagesAt = 224, kBlockCellsAt = 248, kSectionsAt = 272, kTableHashAt = 312, kHeaderBytes = 336;
+constexpr size_t kImagesAt = 232, kBlockCellsAt = 256, kSectionsAt = 20, kTableHashAt = 312, kHeaderBytes = 336;
 // the section table, a record's size, and where a record holds its numbers
 constexpr size_t kTableAt = 4096, kSectionBytes = 96, kMetaAt = 32;
 constexpr uint32_t kStateA = 10, kStateB = 11, kKvShape = 20, kKvRates = 26;   // kinds of sections
@@ -78,8 +78,8 @@ std::vector<int32_t> prompt_after(const SavedConversation& s) {
     return p;
 }
 
-ConversationStore::Match match(const ConversationStore& store, const std::vector<int32_t>& prompt) {
-    return store.best(prompt.data(), prompt.size(), {}, true);
+ConversationStore::Match match(const ConversationStore& store, const std::vector<int32_t>& prompt, int64_t edit_from = -1) {
+    return store.best(prompt.data(), prompt.size(), {}, edit_from);
 }
 
 bool same(const SavedConversation& a, const SavedConversation& b) {
@@ -210,6 +210,57 @@ void shared_block_written_again() {
     check(store.load(match(store, prompt_after(a)), out, err) && same(a, out), "the block stays for the first one");
 }
 
+// A conversation edited from some token on serves another reading of its tokens only up to there, from the disk too, and
+// shares the blocks that end before it.
+void edited_from_a_token_on() {
+    TempDir dir;
+    std::string err;
+    const int64_t n = 3 * kBlockCells + 100, from = 2 * kBlockCells + 50;
+    const auto read = [&](int64_t edit_from) {
+        SavedConversation s = image(1, n);
+        ConversationCheckpoint c;
+        c.ids.assign(s.live.ids.begin(), s.live.ids.begin() + from);
+        c.state_a.assign(1000, 9);
+        s.checkpoints.push_back(std::move(c));
+        s.edit_from = edit_from;
+        return s;
+    };
+    {
+        ConversationStore store;
+        store.open(dir.path.string(), 42, kNoCap, err);
+        store.put(read(from), kNoCap);
+        store.flush();
+    }
+    ConversationStore store;
+    store.open(dir.path.string(), 42, kNoCap, err);
+    const std::vector<int32_t> prompt = prompt_after(image(1, n));
+    check(match(store, prompt, from).tokens == n, "edited from the same token on: all of it serves");
+    check(match(store, prompt).tokens == from, "without the edit: what comes before it");
+    check(match(store, prompt, from + 1).tokens == from, "edited from a later token on: the same");
+    check(match(store, prompt, from - 1).tokens == 0, "edited from an earlier token on: nothing");
+    check(store.holds(prompt_after(image(1, n)), {}, from) == false && store.holds(image(1, n).live.ids, {}, from) &&
+              !store.holds(image(1, n).live.ids, {}, -1), "a stored conversation is one reading of its tokens");
+    SavedConversation out;
+    check(store.load(match(store, prompt), out, err) && (int64_t) out.live.ids.size() == from && out.edit_from == -1,
+          "read back up to there, it holds no edited token");
+    check(store.load(match(store, prompt, from), out, err) && out.edit_from == from, "read back whole, it keeps the edit's start");
+    const auto blocks = [&] {
+        size_t b = 0;
+        for (const auto& f : fs::directory_iterator(dir.path)) {   // `<16 hex>-b<16 hex>.bcs`
+            const std::string name = f.path().filename().string();
+            b += name.size() == 38 && name[17] == 'b' ? 1 : 0;
+        }
+        return b;
+    };
+    const size_t before = blocks();
+    SavedConversation other = read(-1);
+    other.live.ids.back() = -7;
+    other.checkpoints.clear();
+    store.put(std::move(other), kNoCap);
+    store.flush();
+    check(before == 3 && blocks() == 4, "the two readings share the blocks before the edit and no other");
+}
+
 template <class T>
 void patch(std::vector<uint8_t>& bytes, size_t at, T v) { std::memcpy(bytes.data() + at, &v, sizeof v); }
 
@@ -290,6 +341,7 @@ int main() {
     match_of_a_gone_conversation();
     reads_beside_evictions();
     shared_block_written_again();
+    edited_from_a_token_on();
     damaged("blocks that reach past the tokens: the file is dropped",
             [](auto& h) { patch(h, kBlockCellsAt, 2 * kBlockCells); });
     damaged("blocks whose cells wrap: the file is dropped",

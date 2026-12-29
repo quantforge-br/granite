@@ -53,6 +53,20 @@ HeldMeet meet_held(const int32_t* prompt, int64_t n, const int32_t* held, int64_
     return {h, j, false};
 }
 
+/// Where the prompt's token `at` stands once the held ids stand for the tokens they spell (`splice_held`); -1 when it is
+/// inside them and no held token starts where it does.
+template <class Bytes>
+int64_t spliced_at(const int32_t* prompt, const int32_t* held, const HeldMeet& m, int64_t at, Bytes bytes) {
+    if (at >= m.resume) return at + m.held - m.resume;
+    const int64_t k = std::mismatch(held, held + std::min(m.held, m.resume), prompt).first - held;
+    if (at <= k) return at;
+    size_t want = 0, got = 0;
+    for (int64_t i = k; i < at; ++i) want += bytes(prompt[i]).size();
+    int64_t h = k;
+    while (h < m.held && got < want) got += bytes(held[h++]).size();
+    return got == want ? h : -1;
+}
+
 /// Whether a prompt that grows from `n` to `grown` tokens still leaves `want` tokens of answer in a context of `ctx`
 /// (the engine keeps 8 free). A prompt that does not grow always fits: the request was admitted with it.
 inline bool respell_fits(int64_t grown, int64_t n, int64_t want, int64_t ctx) { return grown <= n || grown + want + 8 <= ctx; }

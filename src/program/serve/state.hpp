@@ -179,7 +179,14 @@ public:
     /// Adds a checkpoint to the chain; the least recently used one goes first past --prompt-cache.
     void keep_check(ConvCheckpoint&& c);
     uint64_t check_clock{};
-    bool cvec_cached{};
+    /// `live` and `checks` were read with the model's residual edit from this token on (-1: without it): what a request
+    /// with another start may go on from is only what comes before both (core::same_reading).
+    int64_t edit_from = -1;
+    /// The start of the exchange the last request belongs to, when it named one: its checkpoint stays in the chain, for a
+    /// reading of the exchange with the edit or, later, without it.
+    int64_t turn_check = -1;
+    bool edited{};          ///< the model has a residual edit loaded
+    bool switches_edit{};   ///< and a request may leave it off, or start it inside its prompt
     std::optional<granite::core::ConversationCache> conversations;
     // the disk tier under it (--conversation-cache-dir): what leaves the session or the RAM cache is written there,
     // and a prompt that starts with a stored conversation reads it back, after a restart too
@@ -188,7 +195,7 @@ public:
     static constexpr int64_t kDiskStaleTokens = 4096;   // a stored copy this close to the chain's end is kept
     static constexpr uint64_t kDiskQueueCap = 4ull << 30;   // images waiting for the writer, in RAM
     uint64_t disk_floor{};
-    bool disk_has(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks, bool cvec);
+    bool disk_has(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks, int64_t from);
     int64_t pp_total{};
     int64_t pp_from{};
     int64_t pp_next_check{};
@@ -258,7 +265,7 @@ public:
         // instead of reading its history again.
         std::vector<int32_t> ids;
         bool cached = false;           ///< idle, and its sessions still hold `ids`
-        bool cvec = true;              ///< the control vector setting `ids` were read with
+        int64_t edit_from = -1;        ///< the first of `ids` read with the model's edit; -1: none
         std::vector<ImgKey> imgs;      ///< the pictures in `ids`: a later request reuses them only with the same ones
         // the checkpoint its prompt read took at the last turn boundary (the history before the new turn's header): a
         // client's next turn renders the history again without this reply's thinking, so it matches the slot's
@@ -284,7 +291,8 @@ public:
     struct SoloBook {
         std::vector<int32_t> live;
         std::vector<ImgKey> live_imgs;
-        bool live_ok = false, cvec = true;
+        bool live_ok = false;
+        int64_t edit_from = -1;
         std::vector<ConvCheckpoint> checks;
     };
     int admit_slot{};

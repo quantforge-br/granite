@@ -212,7 +212,7 @@ add_library(model_qwen4exp STATIC src/models/qwen4exp/adapter.cpp src/models/qwe
   src/models/qwen4exp/model.cpp src/models/qwen4exp/session.cpp src/models/qwen4exp/ngram.cpp src/models/qwen4exp/dflash2.cpp
   src/models/qwen4exp/prompt.cpp src/models/qwen4exp/vision_encoder.cpp)
 target_include_directories(model_qwen4exp PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/src/program/tokenizer)
-target_link_libraries(model_qwen4exp PUBLIC model tokenizer engine_session qwen4exp_kernels window_gemm core vision_cuda ${_gpu_runtime_target})
+target_link_libraries(model_qwen4exp PUBLIC model tokenizer engine_session qwen4exp_kernels tiers window_gemm core vision_cuda ${_gpu_runtime_target})
 if(BUILD_TESTING)
   # (i8row: the int8-row matrices against a CPU dot, and every column count, the multi-matrix and the segment launches
   # bitwise their own calls)
