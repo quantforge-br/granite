@@ -55,30 +55,33 @@ struct Writer {
     }
 };
 
-std::vector<uint8_t> png(int w, int h, const std::vector<uint8_t>& idat) {
+std::vector<uint8_t> png(int w, int h, const std::vector<uint8_t>& idat, int colour = 2, const char* other = nullptr) {
     Writer p;
     const uint8_t sig[8] = {0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a};
     p.bytes.assign(sig, sig + 8);
     const std::vector<uint8_t> ihdr = {(uint8_t) (w >> 24), (uint8_t) (w >> 16), (uint8_t) (w >> 8), (uint8_t) w,
                                        (uint8_t) (h >> 24), (uint8_t) (h >> 16), (uint8_t) (h >> 8), (uint8_t) h,
-                                       8, 2, 0, 0, 0};
+                                       8, (uint8_t) colour, 0, 0, 0};
     p.chunk("IHDR", ihdr);
     p.chunk("IDAT", idat);
+    if (other) p.chunk(other, {});
     p.chunk("IEND", {});
     return p.bytes;
 }
 
-/// A 1x1 red RGB PNG: one filter-0 row in a stored deflate block, with its adler32.
-std::vector<uint8_t> one_pixel() {
-    const uint8_t row[4] = {0x00, 0xff, 0x00, 0x00};
-    std::vector<uint8_t> idat = {0x78, 0x01, 0x01, (uint8_t) sizeof row, 0x00, 0xfb, 0xff};
-    idat.insert(idat.end(), row, row + sizeof row);
-    const uint32_t sum = adler32(row, sizeof row);
+/// A picture one row high, `px` its RGB or RGBA bytes: a filter-0 row in a stored deflate block, with its adler32.
+std::vector<uint8_t> one_row(int w, const std::vector<uint8_t>& px, const char* other = nullptr) {
+    std::vector<uint8_t> row = {0x00};
+    row.insert(row.end(), px.begin(), px.end());
+    const uint8_t len = (uint8_t) row.size();
+    std::vector<uint8_t> idat = {0x78, 0x01, 0x01, len, 0x00, (uint8_t) ~len, 0xff};
+    idat.insert(idat.end(), row.begin(), row.end());
+    const uint32_t sum = adler32(row.data(), row.size());
     idat.push_back((uint8_t) (sum >> 24));
     idat.push_back((uint8_t) (sum >> 16));
     idat.push_back((uint8_t) (sum >> 8));
     idat.push_back((uint8_t) sum);
-    return png(1, 1, idat);
+    return png(w, 1, idat, px.size() == (size_t) w * 4 ? 6 : 2, other);
 }
 
 int failures = 0;
@@ -110,12 +113,29 @@ int main() {
     std::printf("budget:    %s\n", err.c_str());
 
     // A real 1x1 image decodes: the guard does not refuse ordinary pictures.
-    const std::vector<uint8_t> one = one_pixel();
+    const std::vector<uint8_t> one = one_row(1, {255, 0, 0});
     err.clear();
     check(decode_image(one.data(), one.size(), img, err), "a 1x1 image decodes");
     check(img.w == 1 && img.h == 1 && img.rgb.size() == 3 && img.rgb[0] == 255 && img.rgb[1] == 0,
           "the decoded pixels are the image's");
     check(err.empty(), "a decoded image has no error");
+
+    // A reason is one line of text, whatever bytes the file has where the decoder quotes it.
+    for (const char* type : {"\nERR", "\0\0\0\0", "\xdf\xfe\x01\x02"}) {
+        const std::vector<uint8_t> odd = one_row(1, {255, 0, 0}, type);
+        err.clear();
+        check(!decode_image(odd.data(), odd.size(), img, err) && err == "unreadable image", "a chunk with no name in text has a plain reason");
+    }
+    const std::vector<uint8_t> named = one_row(1, {255, 0, 0}, "ABCD");
+    check(!decode_image(named.data(), named.size(), img, err) && err.find("ABCD") != std::string::npos, "one with a name is named");
+
+    // Transparent pixels are white, whatever colour they hide; an opaque picture is as it was.
+    const std::vector<uint8_t> clear = one_row(3, {0, 0, 0, 0, 0, 0, 0, 255, 200, 100, 0, 128});
+    err.clear();
+    check(decode_on_white(clear.data(), clear.size(), img, err), "a transparent image decodes");
+    check(img.rgb == std::vector<uint8_t>({255, 255, 255, 0, 0, 0, 227, 177, 127}), "over white");
+    check(decode_on_white(one.data(), one.size(), img, err) && img.rgb == std::vector<uint8_t>({255, 0, 0}), "an opaque one keeps its pixels");
+    check(!decode_on_white(big.data(), big.size(), img, err), "the pixel limit holds there too");
 
     if (failures == 0) std::printf("preprocess limit: ok\n");
     return failures == 0 ? 0 : 1;

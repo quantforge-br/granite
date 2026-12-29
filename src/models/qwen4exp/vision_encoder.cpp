@@ -88,7 +88,7 @@ bool ImageEncoder::encode(const uint8_t* data, size_t bytes, std::vector<float>&
                           std::string& err) {
     if (!enc_) { err = "started without --vision"; return false; }
     vision::Image img;
-    if (!vision::decode_image(data, bytes, img, err)) return false;
+    if (!vision::decode_on_white(data, bytes, img, err)) return false;
     if (!vision::aspect_fits(img.w, img.h)) {
         err = "the image is " + std::to_string(img.w) + "x" + std::to_string(img.h) + "; one side may be at most 200 times the other";
         return false;

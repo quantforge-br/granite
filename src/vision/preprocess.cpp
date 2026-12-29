@@ -17,6 +17,17 @@
 
 namespace granite::vision {
 
+namespace {
+// The decoder's reason. It may hold bytes of the file itself (an unknown chunk's type), which are only kept as text.
+std::string failure() {
+    const char* const why = stbi_failure_reason();
+    if (!why || !*why) return "unreadable image";
+    for (const char* c = why; *c; ++c)
+        if ((unsigned char) *c < 0x20 || (unsigned char) *c >= 0x7f) return "unreadable image";
+    return why;
+}
+}  // namespace
+
 bool decode_image(const uint8_t* data, size_t len, Image& out, std::string& err, int64_t max_pixels, std::vector<uint8_t>* alpha) {
     if (data == nullptr || len == 0) { err = "empty image"; return false; }
     const int n = (int) std::min<size_t>(len, 0x7fffffff);
@@ -24,7 +35,7 @@ bool decode_image(const uint8_t* data, size_t len, Image& out, std::string& err,
     // The header first: a file that claims more pixels than the guard allows is refused before the decode allocates
     // anything.  stb's own size checks still apply afterwards.
     if (!stbi_info_from_memory(data, n, &w, &h, &c)) {
-        err = stbi_failure_reason() ? stbi_failure_reason() : "unreadable image";
+        err = failure();
         return false;
     }
     if ((int64_t) w * (int64_t) h > max_pixels) {
@@ -37,7 +48,7 @@ bool decode_image(const uint8_t* data, size_t len, Image& out, std::string& err,
     const bool keep = alpha && (c == 2 || c == 4);   // grey or colour with an alpha channel (or a transparent colour)
     uint8_t* px = stbi_load_from_memory(data, n, &w, &h, &c, keep ? 4 : 3);
     if (!px) {
-        err = stbi_failure_reason() ? stbi_failure_reason() : "unreadable image";
+        err = failure();
         return false;
     }
     out.w = w;
@@ -56,6 +67,18 @@ bool decode_image(const uint8_t* data, size_t len, Image& out, std::string& err,
         out.rgb.assign(px, px + (size_t) w * h * 3);
     }
     stbi_image_free(px);
+    return true;
+}
+
+bool decode_on_white(const uint8_t* data, size_t len, Image& out, std::string& err) {
+    std::vector<uint8_t> alpha;
+    if (!decode_image(data, len, out, err, kMaxImagePixels, &alpha)) return false;
+    for (size_t i = 0; i < alpha.size(); ++i)   // as PIL's paste with the alpha as the mask
+        for (int c = 0; c < 3; ++c) {
+            uint8_t& v = out.rgb[i * 3 + c];
+            const int t = 255 * (255 - alpha[i]) + v * alpha[i] + 128;
+            v = (uint8_t) (((t >> 8) + t) >> 8);
+        }
     return true;
 }
 

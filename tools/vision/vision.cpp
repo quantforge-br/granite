@@ -204,7 +204,7 @@ int main(int argc, char** argv) {
         const bool read_ok = static_cast<bool>(f);
         f.close();   // the caller removes the input once it has the reply
         Image img;
-        if (!read_ok || bytes.empty() || !decode_image(bytes.data(), bytes.size(), img, err)) {
+        if (!read_ok || bytes.empty() || !decode_on_white(bytes.data(), bytes.size(), img, err)) {
             std::printf("ERR cannot read the image %s\n", img_path.c_str());
             std::fflush(stdout);
             continue;

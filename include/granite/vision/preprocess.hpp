@@ -41,6 +41,9 @@ inline constexpr int64_t kMaxImagePixels = 64ll << 20;
 bool decode_image(const uint8_t* data, size_t len, Image& out, std::string& err,
                   int64_t max_pixels = kMaxImagePixels, std::vector<uint8_t>* alpha = nullptr);
 
+/// The same, a transparent picture laid over white: what its hidden pixels hold is not part of the picture.
+bool decode_on_white(const uint8_t* data, size_t len, Image& out, std::string& err);
+
 /// `src` resampled to w x h (Pillow-style bicubic).
 Image resize_bicubic_to(const Image& src, int w, int h);
 /// `src` resampled to w x h (Pillow-style Lanczos, three lobes).

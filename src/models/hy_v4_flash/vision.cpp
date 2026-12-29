@@ -71,7 +71,7 @@ bool ImageEncoder::encode(const uint8_t* data, size_t bytes, std::vector<float>&
     if (!ready_) { err = "started without --vision"; return false; }
     vision::Image img;
     ImagePlan plan;
-    if (!vision::decode_image(data, bytes, img, err) || !plan_image(img.w, img.h, plan, err)) return false;
+    if (!vision::decode_on_white(data, bytes, img, err) || !plan_image(img.w, img.h, plan, err)) return false;
     std::vector<float> patches;
     image_patches(img, plan, patches);
     n_rows = plan.n_rows();
