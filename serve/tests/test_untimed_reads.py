@@ -92,6 +92,25 @@ class UntimedReads(unittest.TestCase):
         finally:
             shutil.rmtree(v.dir)
 
+    def test_an_encoder_that_does_not_start_leaves_no_folder(self):
+        with tempfile.TemporaryDirectory() as d:
+            for binary in (sys.executable, str(Path(d) / "missing")):            # ends before READY; is not there
+                with self.subTest(binary=binary), mock.patch.object(tempfile, "tempdir", d), \
+                        self.assertRaises((OSError, RuntimeError)):
+                    Vision({"vision_bin": binary, "model": "/none"})
+                self.assertEqual(list(Path(d).glob("granite-vision-*")), [])
+
+    def test_unload_ends_an_encoder_that_ignores_quit_and_closes_its_pipes(self):
+        v = Vision.__new__(Vision)
+        v.stopped = False
+        v.proc = mock.Mock()
+        v.proc.stdin, v.proc.stdout = io.StringIO(), io.StringIO()
+        v.proc.wait.side_effect = [vision.subprocess.TimeoutExpired("vision", 10), 0]
+        v._quit()
+        v.proc.kill.assert_called_once()
+        self.assertEqual(v.proc.wait.call_count, 2)                              # reaped
+        self.assertTrue(v.proc.stdin.closed and v.proc.stdout.closed)
+
     def test_a_vision_answer_in_time_is_unchanged(self):
         v = Vision.__new__(Vision)
         v.proc = SimpleNamespace(stdout=SimpleNamespace(readline=lambda: "OK 7 1 1 1\n"))
