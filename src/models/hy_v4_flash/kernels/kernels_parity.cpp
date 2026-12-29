@@ -406,10 +406,7 @@ void window_section() {
             q_rows[h].push_back(qb.row(r));
             for (int i = 0; i < 2; ++i) gate_rows[i][r] = gates[i].row(r);
         }
-    int turn_of = 0;
-    for (const auto& [pos, T] : std::vector<std::pair<int, int>>{{0, 3}, {13, 11}, {506, 9}, {1019, 16}, {5000, 1}}) {
-        if (g_small && (pos == 506 || pos == 5000)) continue;
-        // what is in the ring: rows of any codes
+    const auto ring_before = [&](int pos) {   // rows of any codes
         Ring ring;
         std::uniform_real_distribution<float> size(0.01f, 0.03f);
         std::normal_distribution<double> d(0, 1);
@@ -418,6 +415,12 @@ void window_section() {
             for (int c = 0; c < kLatent; c += kKeyGroup) ring.scale(p, c) = size(rng);
             for (int c = 0; c < kRope; ++c) ring.rope(p, c) = bf16_bits(d(rng));
         }
+        return ring;
+    };
+    int turn_of = 0;
+    for (const auto& [pos, T] : std::vector<std::pair<int, int>>{{0, 3}, {13, 11}, {506, 9}, {1019, 16}, {5000, 1}}) {
+        if (g_small && (pos == 506 || pos == 5000)) continue;
+        Ring ring = ring_before(pos);
         const int gate = turn_of++ % 2;
         w.gate = gates[gate].on;
         const Rows in(T, kEmbd, rng);
@@ -550,6 +553,28 @@ void window_section() {
         within(std::sqrt(all_squares / compared), 0.295, name + ": their root mean square, 0.289 at the best");
         const auto [least, most] = std::minmax_element(got.q.begin(), got.q.end());
         expect(*least < -100 && *most > 100, name + ": there is something to compare");
+    }
+    for (int gate : {0, 1}) {
+        constexpr int kPos = 1500;
+        const Rows in(kRows, kEmbd, rng);
+        const Ring ring = ring_before(kPos);
+        w.gate = gates[gate].on;
+        const auto run = [&](int first, int n, WindowTile* on) {
+            const Place* const at = dev(std::vector<Place>{place_at(kPos + first)});
+            window_open(l, in.on_b + (size_t) first * kEmbd, at, n, on, rows, g_abort, nullptr);
+            const Act8 out = blank(n, heads * kHeadDim);
+            window_heads(w, heads, rows.q, in.from(first), at, n, on, out, told, g_abort, nullptr);
+            return Fetched(out, n, heads * kHeadDim);
+        };
+        std::vector<Fetched> alone;
+        WindowTile* const step = dev(ring.tiles);
+        for (int t = 0; t < kRows; ++t) alone.push_back(run(t, 1, step));
+        bool same = true;
+        for (int T = 2; T <= kRows; T += g_small ? 7 : 1) {
+            const Fetched got = run(0, T, dev(ring.tiles));
+            for (int t = 0; t < T; ++t) same = got.same_row(t, alone[(size_t) t], 0) && same;
+        }
+        expect(same && all_zero(host(told, window_words(heads))), "window: a row has the same bits in a window of any length, gate " + std::to_string(gates[gate].on.type));
     }
     const Rows in(8, kEmbd, rng);
     w.gate = gates[0].on;
