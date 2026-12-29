@@ -435,6 +435,8 @@ class Refusals(unittest.TestCase):
         self.refused(anthropic_doc(b"\x89PNG....", media="image/png"), "media type 'image/png' is not read")
         self.refused({"type": "document", "source": {"type": "base64", "media_type": "application/pdf",
                                                      "data": "@@@"}}, "not valid base64")
+        for media in (5, ["application/pdf"], {"a": 1}):            # no media type: the bytes say what it is
+            self.refused(anthropic_doc(b"%PDF-1.4\n garbage", media=media), "could not be read as a PDF")
 
     def test_files_are_named(self):
         self.refused({"type": "document", "source": {"type": "file", "file_id": "file_1"}}, "keeps no files")
