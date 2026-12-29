@@ -263,15 +263,17 @@ struct ExpertWork {
     uint32_t* made = nullptr;           ///< [kOutParts]: how many groups have left their part there; zero before and after
     float* sum = nullptr;               ///< [T][kExpertWidth / 2]: the card's half of its experts' sum
     Link sum_link;                      ///< FP16 words [T][kExpertWidth / 4]: the other card's part of that half
+    float* shared_sum = nullptr;        ///< [T][kEmbd]: the shared expert's part of the block's output
 };
-/// The router's scores, the experts' input and the shared expert's hidden values of a window's rows.
-void experts_open(const ExpertWeights& w, int card, const uint16_t* b, const Act8& x, int T, const ExpertWork& k, void* stream);
-/// The kUsed likeliest of a row's sigmoid(score) + bias (the lower number wins a tie), weighed by their shares of the sigmoids.
-void experts_choose(const float* bias, int T, const ExpertWork& k, void* stream);
+/// The router's scores and the experts' input of a window's rows.
+void experts_open(const ExpertWeights& w, int card, const uint16_t* b, int T, const ExpertWork& k, void* stream);
+/// The kUsed likeliest of a row's sigmoid(score) + bias (the lower number wins a tie), weighed by their shares of the sigmoids; and the
+/// shared expert's hidden values.
+void experts_choose(const ExpertWeights& w, const Act8& x, int T, const ExpertWork& k, void* stream);
 /// hidden = min(silu(gate y), 10) clip(up y, 10) of every row and expert.
 void experts_in(const Tiles& w, int T, const ExpertWork& k, uint32_t* abort, void* stream);
-/// The experts' weighted sums, a row's in the order of the experts' numbers.
-void experts_out(const Tiles& w, int card, int T, const ExpertWork& k, void* stream);
+/// The experts' weighted sums, a row's in the order of the experts' numbers; and the shared expert's part of the output.
+void experts_out(const ExpertWeights& w, int card, int T, const ExpertWork& k, void* stream);
 /// The card's part of the block's output, routed and shared: FP16 into own [T][kEmbd] and to the other card.
 void experts_close(const ExpertWeights& w, int T, const ExpertWork& k, uint16_t* own, const Link& link, uint32_t* abort, void* stream);
 

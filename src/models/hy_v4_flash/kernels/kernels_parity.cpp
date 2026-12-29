@@ -827,6 +827,7 @@ struct Expert {   // work memory for T rows
         k.parts = alloc<float>((size_t) T * kUsed * kExpertWidth);
         k.made = alloc<uint32_t>(kOutParts);
         k.sum = alloc<float>((size_t) T * kExpertWidth / 2);
+        k.shared_sum = alloc<float>((size_t) T * kEmbd);
         k.sum_link = {alloc<uint32_t>((size_t) T * kExpertWidth / 4), alloc<uint32_t>((size_t) T * kExpertWidth / 4)};
     }
 };
@@ -847,8 +848,10 @@ void experts_section() {
     ExpertWeights w;
     w.router = router.on, w.bias = dev(bias), w.down = down.on, w.up = up.on, w.shared_in = shared_in.on, w.shared_out = shared_out.on;
     const Expert all(T), one(1);
-    experts_open(w, card, x.on_b, x.on, T, all.k, nullptr);
-    experts_open(w, card, x.on_b + (size_t) picked * kEmbd, x.from(picked), 1, one.k, nullptr);
+    experts_open(w, card, x.on_b, T, all.k, nullptr);
+    experts_open(w, card, x.on_b + (size_t) picked * kEmbd, 1, one.k, nullptr);
+    experts_choose(w, x.on, T, all.k, nullptr);
+    experts_choose(w, x.from(picked), 1, one.k, nullptr);
     const size_t row_words = kCards * kLatentWords;
     auto input = host(all.k.input, T * row_words);
     {
@@ -876,7 +879,7 @@ void experts_section() {
                 eh = larger(eh, std::fabs(shared(t, r) - silu(a) * b) / std::max(shared.s[((size_t) t * kFfShare + r) / 32], 1e-30f));
             }
         }
-        within(es, 1e-6, "experts open: scores"), within(ei, 0.501, "experts open: input, in steps"), within(eh, 0.501, "experts open: shared expert, in steps");
+        within(es, 1e-6, "experts open: scores"), within(ei, 0.501, "experts open: input, in steps"), within(eh, 0.501, "experts choose: shared expert, in steps");
         bool words = true;
         for (int t = 0; t < T; ++t)
             for (int i = 0; i < kLatentWords; ++i) {
@@ -892,7 +895,9 @@ void experts_section() {
     for (int e = 0; e < kExperts; ++e) scores[(size_t) 2 * kExperts + e] = -1.0f - (float) (e % 40 != 7);   // only 13 lead, the others tie
     const auto choose = [&](const std::vector<float>& s, const std::vector<float>& b, int rows, const Expert& on) {
         must(cudaMemcpy(on.k.scores, s.data(), (size_t) rows * kExperts * 4, cudaMemcpyHostToDevice));
-        experts_choose(dev(b), rows, on.k, nullptr);
+        ExpertWeights by = w;
+        by.bias = dev(b);
+        experts_choose(by, rows == 1 ? x.from(picked) : x.on, rows, on.k, nullptr);
         return host(on.k.plan, 1)[0];
     };
     const auto check_plan = [&](const std::string& name, const Plan& plan, const std::vector<float>& s, const std::vector<float>& b, int rows) {
@@ -974,8 +979,10 @@ void experts_section() {
         }
         within(worst, 0.501, name + " in, in steps");
         expect(alone, name + " in: a row alone has the same bits");
-        experts_out(out.on, card, T, all.k, nullptr);
-        experts_out(out.on, card, 1, one.k, nullptr);
+        ExpertWeights typed = w;
+        typed.out = out.on;
+        experts_out(typed, card, T, all.k, nullptr);
+        experts_out(typed, card, 1, one.k, nullptr);
         const auto sum = host(all.k.sum, (size_t) T * kHalf), sum1 = host(one.k.sum, kHalf);
         const auto sent = host(all.k.sum_link.to, (size_t) T * kHalf / 2), sent1 = host(one.k.sum_link.to, kHalf / 2);
         worst = 0;
@@ -1003,13 +1010,13 @@ void experts_section() {
         free.input_link = free.sum_link = {};
         must(cudaMemcpy(one.k.input, input.data() + picked * row_words, row_words * 4, cudaMemcpyHostToDevice));
         bench(name + " in T=1", (double) in.one * kUsed, [&] { experts_in(in.on, 1, free, g_abort, nullptr); });
-        bench(name + " out T=1", (double) out.one * kUsed, [&] { experts_out(out.on, card, 1, free, nullptr); });
+        bench(name + " out T=1", (double) out.one * kUsed, [&] { experts_out(typed, card, 1, free, nullptr); });
         ExpertWork many = all.k;
         many.input_link = many.sum_link = {};
         must(cudaMemcpy(all.k.input, input.data(), input.size() * 4, cudaMemcpyHostToDevice));
         const std::string rows = " T=" + std::to_string(T);
         bench(name + " in" + rows, 0, [&] { experts_in(in.on, T, many, g_abort, nullptr); });
-        bench(name + " out" + rows, 0, [&] { experts_out(out.on, card, T, many, nullptr); });
+        bench(name + " out" + rows, 0, [&] { experts_out(typed, card, T, many, nullptr); });
         for (void* p : {(void*) in.on.w, (void*) out.on.w}) must(cudaFree(p)), g_memory.erase(std::find(g_memory.begin(), g_memory.end(), p));
     }
     // the way back, with the other card's part of the half
@@ -1041,9 +1048,9 @@ void experts_section() {
     ExpertWork free = all.k;
     free.input_link = {nullptr, all.k.input}, free.sum_link = {};
     for (int n : {1, 8}) {
-        bench("experts open T=" + std::to_string(n), (double) (router.bytes.size() + down.bytes.size() + shared_in.bytes.size()), [&] { experts_open(w, card, x.on_b, x.on, n, free, nullptr); });
-        bench("experts choose T=" + std::to_string(n), 0, [&] { experts_choose(w.bias, n, free, nullptr); });
-        bench("experts close T=" + std::to_string(n), (double) (up.bytes.size() + shared_out.bytes.size()), [&] { experts_close(w, n, free, own, {}, g_abort, nullptr); });
+        bench("experts open T=" + std::to_string(n), (double) (router.bytes.size() + down.bytes.size()), [&] { experts_open(w, card, x.on_b, n, free, nullptr); });
+        bench("experts choose T=" + std::to_string(n), (double) shared_in.bytes.size(), [&] { experts_choose(w, x.on, n, free, nullptr); });
+        bench("experts close T=" + std::to_string(n), (double) up.bytes.size(), [&] { experts_close(w, n, free, own, {}, g_abort, nullptr); });
     }
     release();
 }
