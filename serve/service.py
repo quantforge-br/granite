@@ -99,7 +99,7 @@ class Service:
     # the residual edit (edit_gate.py): when it is on (None: on a refusal where the engine can switch it, else always), for how
     # long, and how much of the conversation is read with it
     edit_when: str | None = None
-    edit_keep, edit_reach = "turn", "full"
+    edit_keep, edit_reach = "conversation", "full"
     start_tries = None                                  # tries of a load other than the start-up's (None: the engine's)
 
     def model_entry(self) -> dict:

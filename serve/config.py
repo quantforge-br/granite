@@ -671,9 +671,10 @@ def build_parser() -> argparse.ArgumentParser:
                          "that opens with a refusal is dropped before the client sees it and its exchange is read again with "
                          "the edit), always (every token is read with it) or never. Default: refusal where the model can "
                          "switch its edit and --parallel is 1, else always; a request's edit_when wins")
-    ap.add_argument("--edit-keep", choices=edit_gate.KEEP, default="turn",
+    ap.add_argument("--edit-keep", choices=edit_gate.KEEP, default="conversation",
                     help="how long the edit stays on after a refusal: request (that reply only), turn (until the user's next "
-                         "message, through the tool calls in between: the default) or conversation; a request's edit_keep wins")
+                         "message, through the tool calls in between) or conversation (from that exchange to the end of the "
+                         "talk: the default); a request's edit_keep wins")
     ap.add_argument("--edit-reach", choices=edit_gate.REACH, default="full",
                     help="what is read again with the edit after a refusal: full (the whole conversation: the default), turn "
                          "(from the user's last message on) or auto (turn, then full where that reply refuses too or the "

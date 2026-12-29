@@ -521,7 +521,7 @@ class SlotContext(unittest.TestCase):
 
     def test_edit_settings(self):
         a, _, _, cli_words = parse(["--edit", "x.safetensors", "--edit-strength", "1.25"])
-        self.assertEqual((a.edit_when, a.edit_keep, a.edit_reach), (None, "turn", "full"))
+        self.assertEqual((a.edit_when, a.edit_keep, a.edit_reach), (None, "conversation", "full"))
         self.assertEqual(cli_words, ["--edit", "x.safetensors", "--edit-strength", "1.25"])       # the engine's own
         a = parse(["--edit-keep", "request"], {"server": {"edit-when": "never", "edit-keep": "conversation"}, "engine": {"edit-reach": "auto"}})[0]
         self.assertEqual((a.edit_when, a.edit_keep, a.edit_reach), ("never", "request", "auto"))
@@ -534,8 +534,8 @@ class EveryOption(unittest.TestCase):
     def sample(self, act):
         if act.nargs == 0:
             return True
-        if act.choices:
-            return [c for c in act.choices][-1]
+        if act.choices:                                     # a value of its own, never the default it is compared against
+            return [c for c in act.choices if c != act.default][-1]
         if act.type is int or act.type in (parallel_count, budget_count, tcp_port):
             return 7
         if act.dest == "answer_room":

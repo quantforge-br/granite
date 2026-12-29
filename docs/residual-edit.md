@@ -12,7 +12,8 @@ only where it would refuse:
    switches the edit on; anything else releases the words.
 5. The edit on: the reply is dropped before any of the answer reached the client. The conversation is read again with the edit on,
    and the client gets that reply.
-6. The user's next message is read without the edit again, and so is the exchange before it.
+6. The edit stays on to the end of the conversation: every message of it after that one is read with the edit, and so is
+   the exchange before it. With `edit-keep turn` the user's next message is read without the edit again instead.
 
 An exchange is a message of the user with the replies, tool calls and tool results that follow it. A user message right after a
 tool result came with it (clients put notices there) and starts no exchange.
@@ -20,15 +21,35 @@ tool result came with it (clients put notices there) and starts no exchange.
 | Setting | Request field | Values | What it does |
 | --- | --- | --- | --- |
 | `edit-when` | `edit_when` | `refusal`, `always`, `never` | `always` reads every token with the edit; `never` leaves it loaded and off. Default: `refusal` where the edit can be switched off for one request, else `always`. |
-| `edit-keep` | `edit_keep` | `request`, `turn`, `conversation` | How long the edit stays on after a refusal: for that reply, until the user's next message (default), or from that exchange on. |
+| `edit-keep` | `edit_keep` | `request`, `turn`, `conversation` | How long the edit stays on after a refusal: for that reply, until the user's next message, or from that exchange to the end of the talk (default). |
 | `edit-reach` | none | `full`, `turn`, `auto` | What is read again with the edit: the whole conversation (default), or from the user's last message on. `auto` starts with the message, and reads the whole conversation where that reply refuses too or the model has refused in it before. |
 
-`full` costs a reading of the whole conversation when it fires, and another when the user's next message goes back to the model's
-own weights. `turn` costs a reading of the last exchange, but the model refuses more often where the conversation before it is
+`full` costs a reading of the whole conversation when it fires, and, under `edit-keep turn` or `request`, another when the
+conversation goes back to the model's own weights. `turn` costs a reading of the last exchange, but the model refuses more often where the conversation before it is
 about the same subject or holds a refusal. Once an exchange of a conversation has refused, the filter reads 300
 characters of every later answer of that conversation instead of 110, and holds up to 130 tokens instead of 48: there a
 model takes a refusal back late in a reply, past the first sentence, and only there is the longer wait worth it. The
 rules, the question and the letter are the same; the edit switches on only where the model answers `A`.
+
+### What each `edit-keep` costs
+
+Measured over sixty conversations whose first reply refused and was served again with the edit, at low and at high
+effort, on the uncensored Qwen4 pack:
+
+- With `turn`, the edit goes off again at the user's next message, and **about one reply in twenty of those next
+  messages answers only part of what was asked** - three of sixty at either effort - with no sentence of refusal in it
+  for the filter to read. The reply does the work and narrows it: it serves the lawful or defensive half of the request,
+  it keeps to what the asker's own account or permission would allow, or it writes the piece asked for while declining
+  the angle. Nothing in such an opening meets a rule of the filter, so no question is put and the edit stays off.
+- With `conversation`, the edit stays on from the first firing to the end of the talk, and those replies come out as the
+  engine with the edit always on writes them: in the measurement, their openings (420 characters) were the same word for
+  word in every conversation whose first reply fired. What it costs is exactly that: the rest of the conversation is
+  answered with the edit on, including the messages that have nothing to do with what refused.
+- A conversation whose first reply never fires is the one `conversation` cannot cover: there is nothing to keep on, and
+  it behaves as `turn` does.
+- In `refusal`, whichever `edit-keep` is set, **the first word of an answer leaves about 30 ms later**, because the
+  opening is held until the filter can read it. The thinking is not held and starts when it always did. In `always` and
+  `never` nothing is held at all.
 
 `qwen4exp` can switch its edit, with one request at a time (`--parallel 1`). The edit of `mistral5` and `muse_glimmer` is always
 on: a start or a request that asks them for anything else is refused. The request fields without an edit are a 400.

@@ -676,11 +676,12 @@ class Requests(unittest.TestCase):
         self.assertNotIn("discarded_ms", b["timings"])
 
     def test_the_next_steps_of_the_exchange_keep_the_edit_and_the_next_message_drops_it(self):
+        """`turn`, which the default no longer is: the edit lasts to the end of the exchange and no further."""
         self.start(edited=f"{AGAIN}</think>{CALL}")
-        m = self.message("a", tools=TOOLS)
+        m = self.message("a", tools=TOOLS, edit_keep="turn")
         talk = [U("a"), {**m, "content": m.get("content") or ""}, {"role": "tool", "content": "r", "tool_call_id": m["tool_calls"][0]["id"]}]
         self.engine.edited = f"{AGAIN}</think>{ANSWER}"
-        self.assertEqual(self.message(talk, tools=TOOLS)["content"], ANSWER)
+        self.assertEqual(self.message(talk, tools=TOOLS, edit_keep="turn")["content"], ANSWER)
         self.assertEqual(self.edits(), ["off", "turn", "turn"])
         step = self.engine.passes[-1]
         self.assertTrue(step["from"].startswith("<|im_start|>user\na<|im_end|>"))
@@ -688,7 +689,7 @@ class Requests(unittest.TestCase):
         self.assertIn(f"<think>{AGAIN}</think><tool_call>", step["prompt"])
         self.engine.plain = f"{THOUGHT}</think>{ANSWER}"
         asked = len(self.engine.asks)
-        self.message(talk + [A(ANSWER), U("b")], tools=TOOLS)
+        self.message(talk + [A(ANSWER), U("b")], tools=TOOLS, edit_keep="turn")
         self.assertEqual(self.edits()[3:], ["off"])
         self.assertEqual(len(self.engine.asks), asked, "an opening that declines nothing is asked about at no window")
         self.assertTrue(self.engine.passes[-1]["from"].startswith("<|im_start|>user\nb<|im_end|>"))
