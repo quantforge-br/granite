@@ -113,9 +113,9 @@ void coalescing(const TestFile& f) {
     check(std::memcmp(dst.data(), f.bytes.data() + 4096, 8000) == 0, "coalesced bytes");
 }
 
-// The bar's share per destination comes from the plan: what each item counts, summed where it lands, the main card
-// first, the other cards by ordinal, then RAM; a card the plan writes is listed though it counts nothing.  No device
-// is touched: the plan is only described.
+// The bar's share per destination comes from the plan: what each item counts and what the model places itself, summed
+// where it lands, the main card first, the other cards by ordinal, then RAM; a card the plan writes is listed though it
+// counts nothing.  No device is touched: the plan is only described.
 void shares_by_target() {
     LoadPlan plan;
     const int file = plan.file("unused.bin");
@@ -139,12 +139,18 @@ void shares_by_target() {
     add(fake_dev[2], 3, nullptr, 9000, 64, 0, Conv::Copy);                       // a card that counts nothing
     add(nullptr, 0, host.data() + 2000, 20000, 500, 0, Conv::Copy);              // a RAM image counted elsewhere
     add(fake_dev[3], 1, nullptr, 30000, 100, LoadItem::kOut, Conv::Copy);
+    plan.counts(2, 50);                                                          // the model's own, on a card with items
+    plan.counts(4, 7);                                                           // and on one without
     const auto got = plan.counted_by_target(1);
-    const std::vector<std::pair<std::string, uint64_t>> want = {{"cuda1", 300}, {"cuda2", 200}, {"cuda3", 0}, {"ram", 1000}};
+    const std::vector<std::pair<std::string, uint64_t>> want = {{"cuda1", 300}, {"cuda2", 250}, {"cuda3", 0}, {"cuda4", 7}, {"ram", 1000}};
     check(got == want, "shares: per destination, the main card first, then by ordinal, then ram");
     uint64_t sum = 0;
     for (const auto& [t, b] : got) sum += b;
     check(sum == plan.counted(), "shares: they sum to the plan's count");
+    LoadPlan joined, reused;
+    joined.append(plan);
+    reused.append_reusing(plan);
+    check(joined.counted_by_target(1) == want && reused.counted_by_target(1) == want, "shares: an appended plan brings them");
     LoadPlan cards_only;
     LoadItem it;
     it.file = cards_only.file("unused.bin");
@@ -833,8 +839,9 @@ void device(const TestFile& f) {
 }
 
 // A start's pass reads the card's share first though the plan queued its RAM item first: one worker, so the order is the
-// order the bytes land in, read back from the bar's lines (`into cuda0`, `weights`, `into ram`).  Last: it announces a
-// start's total, which every later placement would count against.
+// order the bytes land in, read back from the bar's lines (`into cuda0`, `weights`, `into ram`).  A step then places bytes
+// of the model's own, which the total and the card's share hold from the start.  Last: it announces a start's total, which
+// every later placement would count against.
 void cards_first(const TestFile& f) {
     if (!has_device()) return;
     constexpr uint64_t kLen = 16u << 20;   // one staging piece each: every placement is a line of the bar
@@ -854,6 +861,12 @@ void cards_first(const TestFile& f) {
     card.host = nullptr;
     card.dev = d;
     plan.add(card);
+    plan.counts(0, kLen);
+    plan.after_reads([](std::string&) {
+        LoadProgress::into("cuda0");
+        LoadProgress::placed_on("cuda0", kLen);
+        return true;
+    });
     const std::string path = (std::filesystem::current_path() / "loader_test_bar.txt").string();
     std::fflush(stderr);
     check(std::freopen(path.c_str(), "w", stderr) != nullptr, "cards first: capture the bar");
@@ -880,11 +893,11 @@ void cards_first(const TestFile& f) {
         else if (std::sscanf(l.c_str(), "granite load: weights %llu %llu", &a, &b) == 2) seq.push_back(std::to_string(a));
     }
     in.close();
-    const std::vector<std::string> want = {"0", "stages", "cuda0", std::to_string(kLen), "ram", std::to_string(2 * kLen)};
-    check(seq == want, "cards first: the card's bytes land first, then the bar reads ram");
-    const std::string k = std::to_string(kLen);
-    check(shares == std::vector<std::string>{"cuda0 0 " + k, "ram 0 " + k, "cuda0 " + k + " " + k, "ram " + k + " " + k},
-          "cards first: each share announced at 0, then once at its own total");
+    const std::string k = std::to_string(kLen), k2 = std::to_string(2 * kLen);
+    const std::vector<std::string> want = {"0", "stages", "cuda0", k, "ram", k2, "cuda0", std::to_string(3 * kLen)};
+    check(seq == want, "cards first: the card's bytes land first, then the bar reads ram, then the step's card");
+    check(shares == std::vector<std::string>{"cuda0 0 " + k2, "ram 0 " + k, "cuda0 " + k + " " + k2, "ram " + k + " " + k, "cuda0 " + k2 + " " + k2},
+          "cards first: each share announced at 0, on its way, then once at its own total");
     std::error_code ec;
     std::filesystem::remove(path, ec);
     std::filesystem::remove(after, ec);

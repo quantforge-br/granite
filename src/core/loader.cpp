@@ -265,9 +265,11 @@ void LoadPlan::add(LoadItem it) {
 }
 
 void LoadPlan::after_reads(std::function<bool(std::string&)> step) { steps_.push_back(std::move(step)); }
+void LoadPlan::counts(int device, uint64_t bytes) { own_.emplace_back(device, bytes); }
 
 void LoadPlan::append(const LoadPlan& other) {
     steps_.insert(steps_.end(), other.steps_.begin(), other.steps_.end());
+    own_.insert(own_.end(), other.own_.begin(), other.own_.end());
     for (LoadItem it : other.items_) {
         if (it.from == nullptr) {
             const File& f = other.files_[(size_t) it.file];
@@ -285,6 +287,7 @@ void LoadPlan::append_reusing(const LoadPlan& other) {
     };
     std::map<std::string, std::pair<void*, int>> on_device;   // its destination and device
     steps_.insert(steps_.end(), other.steps_.begin(), other.steps_.end());
+    own_.insert(own_.end(), other.own_.begin(), other.own_.end());
     for (const LoadItem& it : items_)
         if (it.from == nullptr && it.dev != nullptr) on_device.emplace(key(files_[(size_t) it.file], it), std::make_pair(it.dev, it.device));
     for (LoadItem it : other.items_) {
@@ -319,6 +322,7 @@ void LoadPlan::to_host(const void* dev_base, uint64_t bytes, uint8_t* host) {
 uint64_t LoadPlan::counted() const {
     uint64_t n = 0;
     for (const LoadItem& it : items_) n += it.count;
+    for (const auto& [d, bytes] : own_) n += bytes;
     return n;
 }
 
@@ -333,6 +337,7 @@ std::vector<std::pair<std::string, uint64_t>> LoadPlan::counted_by_target(int ma
             any_ram = true;
         }
     }
+    for (const auto& [d, bytes] : own_) cards[d == main_card ? -1 : d] += bytes;
     std::vector<std::pair<std::string, uint64_t>> out;
     for (const auto& [rank, bytes] : cards) out.emplace_back(LoadProgress::cuda(rank < 0 ? main_card : rank), bytes);
     if (any_ram) out.emplace_back("ram", ram);
@@ -676,6 +681,8 @@ bool Loader::run(const LoadPlan& plan, std::string& err) {
         std::vector<std::string> stages;
         for (const auto& [d, left] : card_left) stages.push_back(LoadProgress::cuda(d));
         if (device_tasks < rounds[0].size()) stages.push_back("ram");
+        for (const auto& [d, bytes] : plan.own())   // a card that only the model writes
+            if (const std::string t = LoadProgress::cuda(d); std::find(stages.begin(), stages.end(), t) == stages.end()) stages.push_back(t);
         LoadProgress::stages(stages);
     }
     if (device_tasks > 0) {

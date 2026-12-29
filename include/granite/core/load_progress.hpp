@@ -24,10 +24,11 @@
 //                                              the state takes at <tokens> (larger only when the K/V is elastic).
 //
 // A start plans everything first and places it in one pass (place_start in loader.hpp): the total is what that pass
-// places, announced once before its first byte, and never changes.  The loader counts every item it places; the one
-// counter reads 0 to the total over the whole load.  A line is printed when the counter has advanced by 1% of the total
-// or 250 ms have passed, and once with done == total at complete().  A start that places more or less than it announced
-// is a miscount: it is reported once as a warning (and stops a debug build) and the total stays as announced.
+// places, announced once before its first byte, and never changes.  The loader counts every item it places, and a model
+// what it places itself (LoadPlan::counts); the one counter reads 0 to the total over the whole load.  A line is printed
+// when the counter has advanced by 1% of the total or 250 ms have passed, and once with done == total at complete().  A
+// start that places more or less than it announced is a miscount: it is reported once as a warning (and stops a debug
+// build) and the total stays as announced.
 // Thread safe.
 #include <cassert>
 #include <chrono>
@@ -104,6 +105,17 @@ public:
             for (Share& s : w.shares)   // the stage the bar is labelled with: its own part so far
                 if (s.target == w.into && !s.finished) print_share_locked(s);
         }
+    }
+    /// placed() for bytes that the model itself lands in `target` (LoadPlan::counts).
+    static void placed_on(const std::string& target, uint64_t bytes) {
+        int share = -1;
+        {
+            std::lock_guard<std::mutex> lk(weights_mu());
+            const std::vector<Share>& shares = weights().shares;
+            for (size_t i = 0; i < shares.size(); ++i)
+                if (shares[i].target == target) share = (int) i;
+        }
+        placed(bytes, share);
     }
     /// Where the pass will place, in order (`cuda<N>`..., `ram`): announced once, before the first `into`.
     static void stages(const std::vector<std::string>& targets) {

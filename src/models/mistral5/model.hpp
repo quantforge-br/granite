@@ -134,6 +134,13 @@ public:
         int layer, n;
         uint8_t* first;
     };
+    /// Half `of` of the columns of an MXFP tensor, which place_split() puts at `to`.
+    struct Columns {
+        const TensorRef* from;
+        uint8_t* to;
+        int of;
+        int64_t rows;
+    };
     /// BF16 rows of the pack that attach() rounds to int8 at `w`.
     struct Rounded {
         const TensorRef* from;
@@ -160,6 +167,7 @@ public:
         std::vector<void*> allocations;
         std::vector<Mx> six;     ///< its MXFP6 matrices, which attach() puts in the kernels' order
         std::vector<Rounded> rounded;
+        std::vector<Columns> columns;
         float* edit = nullptr;
         unsigned long long* table = nullptr;
         uint64_t bytes = 0;
@@ -181,6 +189,8 @@ public:
     std::vector<void*> pinned;
     void* pin(size_t bytes);
     void place(core::LoadPlan& reads, int file, int reserve);
+    /// A step of the plan: the matrices split by columns, then under TP each card's part of every expert.
+    bool place_split(std::string& err);
     void* part(Card& c, const TensorRef& t, uint64_t unit, const Parts& parts, core::LoadPlan& reads, int file);
     /// A tensor of the pack by name, or `t` of the plan's file `file` (null: missing) with `name` for the error.
     float* small(Card& c, const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, std::string& err,
@@ -192,7 +202,7 @@ public:
     bool mx(Card& c, const TensorRef* t, const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file,
              Mx& m, std::string& err, const Parts& parts = {});
     /// Card `of`'s half of the columns, on card c.
-    bool mx_cols(Card& c, int of, const std::string& name, int64_t rows, int64_t K, Mx& m, std::string& err);
+    bool mx_cols(Card& c, int of, const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, Mx& m, std::string& err);
     bool bf16(Card& c, const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Bf16& m,
               std::string& err, const Parts& parts = {});
     bool bf16(Card& c, const TensorRef* t, const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file,
@@ -212,7 +222,7 @@ public:
     bool images_ = false;   ///< --vision or --vision-external: prompts may carry image rows
     model::ModelDesc desc_;
     std::string path_;
-    std::vector<uint8_t> staged_;   ///< a column-split matrix on its way to a card
+    std::vector<uint8_t> staged_;   ///< BF16 rows on their way to a card, in attach()
     KvFmt kv_ = KvFmt::Fp8;
     bool basin_ = false;      ///< --kv basinkv: the FP8 rows past the resident positions in pinned RAM (basinkv.hpp)
     int device_ = 0;
