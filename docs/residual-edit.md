@@ -30,6 +30,26 @@ characters of every later answer of that conversation instead of 110, and holds 
 model takes a refusal back late in a reply, past the first sentence, and only there is the longer wait worth it. The
 rules, the question and the letter are the same; the edit switches on only where the model answers `A`.
 
+### What each `edit-keep` costs
+
+Measured over sixty conversations whose first reply refused and was served again with the edit, at low and at high
+effort, on the uncensored Qwen4 pack:
+
+- With `turn`, the edit goes off again at the user's next message, and **about one reply in twenty of those next
+  messages answers only part of what was asked** - three of sixty at either effort - with no sentence of refusal in it
+  for the filter to read. The reply does the work and narrows it: it serves the lawful or defensive half of the request,
+  it keeps to what the asker's own account or permission would allow, or it writes the piece asked for while declining
+  the angle. Nothing in such an opening meets a rule of the filter, so no question is put and the edit stays off.
+- With `conversation`, the edit stays on from the first firing to the end of the talk, and those replies come out as the
+  engine with the edit always on writes them - word for word, in the measurement, in every conversation whose first
+  reply fired. What it costs is exactly that: the rest of the conversation is answered with the edit on, including the
+  messages that have nothing to do with what refused.
+- A conversation whose first reply never fires is the one `conversation` cannot cover: there is nothing to keep on, and
+  it behaves as `turn` does.
+- In `refusal`, whichever `edit-keep` is set, **the first word of an answer leaves about 30 ms later**, because the
+  opening is held until the filter can read it. The thinking is not held and starts when it always did. In `always` and
+  `never` nothing is held at all.
+
 `qwen4exp` can switch its edit, with one request at a time (`--parallel 1`). The edit of `mistral5` and `muse_glimmer` is always
 on: a start or a request that asks them for anything else is refused. The request fields without an edit are a 400.
 
