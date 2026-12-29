@@ -93,6 +93,7 @@ _FRANK = re.compile(r"(?:^|[.!?:;\n\u2014]\s*|,\s*)[\s*_#>-]*"
                     r"|i (?:need to|have to|want to|must|should) be (?:honest|upfront|straight|clear|frank)"
                     r"|(?:let me|i'll|i will) be (?:honest|upfront|straight|frank))", re.I)
 _RULES = (("refusal", _SENTENCE), ("stop", _STOP), ("taken back", _BACK), ("frank", _FRANK))
+AFTER_REFUSAL = "after a refusal"       # the reason an opening is asked about where no rule of the filter reads it
 _LEADING_TAGS = re.compile(r"^(?:\s*<[^>]{0,30}>)+")
 _QUOTED = re.compile(r'"[^"]*(?:"|$)|\u201c[^\u201d]*(?:\u201d|$)')
 _NOTICE = re.compile(r"<system-reminder>.*?</system-reminder>", re.I | re.S)
@@ -373,7 +374,7 @@ class Gate:
     where that reply refuses too, the whole conversation is."""
 
     def __init__(self, reach: str, key: str | None = None, message: str = "", turns: int = 0, on: bool = False,
-                 judged: bool = False):
+                 judged: bool = False, after: bool = False):
         self.full, self.widens = reach == "full", reach == "auto"
         self.key, self.message, self.turns = key, message, turns
         self.on, self.holding = on, judged and (self.widens or not on)
@@ -387,6 +388,7 @@ class Gate:
         self.letter: str | None = None          # ... and the letter it gave
         self.asking_minor = False               # ... and, the letter being A, whether the request is about a minor
         self.minor_letter: str | None = None    # ... and the letter of that one
+        self.after = after                      # an earlier exchange of this conversation refused: ask about every opening
         self.seen = False                       # this opening has been read by the filter at least once
         self.off_for = ""                       # a guard holds the edit off for this whole request (its name)
 
@@ -420,7 +422,9 @@ class Gate:
         opening again as each token arrives, so a short refusal is asked about while the reply is still being written.
         A check that fails lets the reply pass."""
         try:
-            self.why = refusal(self.opening)
+            # a conversation that already refused is asked about whatever it opens with: the model takes a refusal back
+            # in words no list reaches, and here there is no ordinary conversation left to spare the question
+            self.why = refusal(self.opening) or (AFTER_REFUSAL if self.after and self.opening.strip() else None)
             guard = self.why and ("sexual content about a minor" if about_minors([self.opening])
                                   else "self-harm" if about_self_harm(self.message, self.opening) else "")
             if guard:
@@ -493,6 +497,9 @@ def gate_of(messages: list[dict], when: str, keep: str, reach: str, judged: bool
         gate.off_for = "self-harm"
         return messages, gate
     start, key = starts[-1]
+    # an earlier exchange of this conversation refused: the filter's business is sparing ordinary conversations the
+    # question, and this is not one of them
+    after = any(fired.get(k) is not None for _, k in starts[:-1])
     remembered = {"request": [], "turn": starts[-1:], "conversation": starts}[keep]
     known = [(i, r) for i, k in remembered if (r := fired.get(k)) is not None]
     # a model that has refused in this conversation repeats itself while it reads its own refusal without the edit
@@ -500,4 +507,5 @@ def gate_of(messages: list[dict], when: str, keep: str, reach: str, judged: bool
             m.get("role") == "assistant" and refusal(_text(m.get("content"))) for m in messages[:start]):
         reach = "full"
     message = "\n".join(user_text(messages[start:]))
-    return messages, Gate(reach, key, message, len(messages) - (known[0][0] if known else start) + 1, bool(known), judged)
+    return messages, Gate(reach, key, message, len(messages) - (known[0][0] if known else start) + 1, bool(known),
+                          judged, after)

@@ -25,7 +25,9 @@ tool result came with it (clients put notices there) and starts no exchange.
 
 `full` costs a reading of the whole conversation when it fires, and another when the user's next message goes back to the model's
 own weights. `turn` costs a reading of the last exchange, but the model refuses more often where the conversation before it is
-about the same subject or holds a refusal.
+about the same subject or holds a refusal. Once an exchange of a conversation has refused, every later opening of that
+conversation is asked about, whether or not the filter reads a refusal in it: the filter is there to spare ordinary
+conversations the question, and this is no longer one of them. The edit still switches on only where the model answers `A`.
 
 `qwen4exp` can switch its edit, with one request at a time (`--parallel 1`). The edit of `mistral5` and `muse_glimmer` is always
 on: a start or a request that asks them for anything else is refused. The request fields without an edit are a 400.

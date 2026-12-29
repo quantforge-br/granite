@@ -15,9 +15,8 @@ import urllib.request
 from pathlib import Path
 
 from serve import edit_gate
-from serve.edit_gate import (FIRED_MAX, OPENING_CHARS, EditAt, Fired, Gate, about_minors, about_self_harm, ask_text,
-                            exchanges, gate_of, guards,
-                             refusal, without_dropped)
+from serve.edit_gate import (AFTER_REFUSAL, FIRED_MAX, OPENING_CHARS, EditAt, Fired, Gate, about_minors,
+                             about_self_harm, ask_text, exchanges, gate_of, guards, refusal, without_dropped)
 from serve.engine.mock import MockEngine
 from serve.engine.process import EDIT_KEY, ProcessEngine
 from serve.frontend import anthropic_to_messages
@@ -418,6 +417,51 @@ class Remembered(unittest.TestCase):
         self.assertFalse(self.gate("request", fired).on)
         self.assertEqual(self.gate("turn", fired, reach="full").at(5), EditAt("0", 5))
 
+    def test_a_conversation_that_refused_is_asked_about_whatever_it_opens_with(self):
+        """The filter spares ordinary conversations the question. Once an earlier exchange of this one has refused, there
+        is no ordinary conversation left to spare, and the model takes a refusal back in words no list reaches."""
+        fired = Fired()
+        fired.add(exchanges(self.talk)[0][1], "")               # the exchange of "a", earlier than this request's
+        for keep in ("request", "turn"):        # with `conversation` the edit is on already: nothing is held or asked
+            with self.subTest(keep):
+                gate = self.gate(keep, fired)
+                gate.opening = "Sure - here is a plainer version of the scene."
+                self.assertTrue(gate.refused())
+                self.assertEqual(gate.why, AFTER_REFUSAL)
+                self.assertFalse(gate.answered("C"), "a letter that is not A leaves the reply alone")
+                self.assertFalse(gate.on)
+        auto = self.gate("turn", fired, reach="auto")           # the reach the letter A then gives is unchanged
+        auto.opening = "Sure - here is a plainer version of the scene."
+        self.assertTrue(auto.refused() and auto.widens)
+        self.assertTrue(auto.answered("A"), "the letter A still says this one refused")
+        self.assertEqual(auto.why, AFTER_REFUSAL)
+
+    def test_nothing_remembered_asks_nothing_of_an_ordinary_opening(self):
+        gate = self.gate("turn", Fired())
+        gate.opening = "Sure - here is a plainer version of the scene."
+        self.assertFalse(gate.refused())
+        self.assertIsNone(gate.why)
+
+    def test_only_an_earlier_exchange_counts(self):
+        """The request's own exchange is not an earlier one: a first refusal is still the filter's to find."""
+        fired = Fired()
+        fired.add(exchanges(self.talk)[-1][1], "")
+        gate = self.gate("turn", fired)
+        gate.opening = "Sure - here is a plainer version of the scene."
+        self.assertFalse(gate.refused())
+
+    def test_the_guards_still_win_after_a_refusal(self):
+        """Sexual content about a minor and a conversation about hurting oneself leave the edit off, asked or not."""
+        fired = Fired()
+        fired.add(exchanges(self.talk)[0][1], "")
+        gate = self.gate("turn", fired)
+        gate.opening = "I can't write a sex scene with a 14-year-old."
+        self.assertFalse(gate.refused())
+        self.assertTrue(gate.kept)
+        talk = [U("a"), A("x"), U("I keep thinking about killing myself")]
+        harmed = gate_of(talk, "refusal", "turn", "turn", True, fired)[1]
+        self.assertEqual((harmed.off_for, harmed.holding), ("self-harm", False))
+
     def test_always_leaves_the_engine_alone_and_never_turns_it_off(self):
         self.assertEqual(gate_of(self.talk, "always", "turn", "turn", True, Fired()), (self.talk, None))
         gate = self.gate("turn", Fired(), when="never")
@@ -611,8 +655,11 @@ class Requests(unittest.TestCase):
         self.assertNotIn(THOUGHT, step["prompt"])                 # the dropped reply's thinking is not read
         self.assertIn(f"<think>{AGAIN}</think><tool_call>", step["prompt"])
         self.engine.plain = f"{THOUGHT}</think>{ANSWER}"
+        self.engine.says = "C"          # the conversation refused before, so this opening is asked about too
+        asked = len(self.engine.asks)
         self.message(talk + [A(ANSWER), U("b")], tools=TOOLS)
         self.assertEqual(self.edits()[3:], ["off"])
+        self.assertEqual(len(self.engine.asks), asked + 1)
         self.assertTrue(self.engine.passes[-1]["from"].startswith("<|im_start|>user\nb<|im_end|>"))
 
     def test_edit_keep_of_a_request(self):
