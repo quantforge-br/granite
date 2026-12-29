@@ -13,7 +13,9 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -95,6 +97,18 @@ void fixture(const std::string& clip) {
     for (int c = 0; c < 3; ++c) close &= std::llabs(got[c] - want[c]) <= px / 50;
     check(close, "the decoded pixels are the reference's (channel sums " + std::to_string(got[0]) + "," +
                      std::to_string(got[1]) + "," + std::to_string(got[2]) + ")");
+    // a container that states another size than its stream's: the frames are the stream's
+    std::ifstream in(clip, std::ios::binary);
+    std::string bytes((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    const size_t entry = bytes.rfind("avc1");
+    check(entry != std::string::npos && bytes.compare(entry + 28, 4, std::string("\0\x60\0\x40", 4)) == 0, "the clip's sample entry says 96x64");
+    bytes[entry + 29] = 112;
+    const std::string wider = (std::filesystem::temp_directory_path() / "granite_video_test.mp4").string();
+    std::ofstream(wider, std::ios::binary) << bytes;
+    Video w;
+    check(read_video(wider, VideoOptions{}, w, err), "a container that says 112x64 of a 96x64 stream decodes" + (err.empty() ? "" : ": " + err));
+    check(w.src_w == 96 && w.src_h == 64 && w.frames == v.frames, "to the same frames");
+    std::filesystem::remove(wider);
     Video bad;
     check(!read_video(clip + ".missing", VideoOptions{}, bad, err) && !err.empty(), "a missing file is refused with a reason");
 }

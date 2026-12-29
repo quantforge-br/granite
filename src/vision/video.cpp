@@ -258,6 +258,19 @@ struct Reader {
         return true;
     }
 
+    /// Whether the decoder says its frames are w x h, read where the container's size was. A frame keeps up to 63 of the
+    /// columns the stream crops at its left, for the planes' alignment.
+    bool decodes_to(int w, int h) const {
+        ff::AVCodecParameters* par = F.avcodec_parameters_alloc();
+        bool same = par != nullptr && F.avcodec_parameters_from_context(par, ctx) >= 0;
+        if (same) {
+            const int extra = w - ff::field<int>(par, F.abi.par_width);
+            same = extra >= 0 && extra < 64 && ff::field<int>(par, F.abi.par_height) == h;
+        }
+        F.avcodec_parameters_free(&par);
+        return same;
+    }
+
     /// The next decoded frame in `frm` (1), the end of the stream (0) or an error (-1, `err`).
     int next(std::string& err) {
         F.av_frame_unref(frm);
@@ -533,7 +546,8 @@ bool read_video_once(const std::string& path, const VideoOptions& o, Video& out,
     while (k < (size_t) n && (r = rd.next(err)) == 1) {
         if (i++ != out.indices[k]) continue;
         const int fw = ff::field<int>(rd.frm, ff::kFrameWidth), fh = ff::field<int>(rd.frm, ff::kFrameHeight);
-        if (k == 0 && pw > 0 && (fw != pw || fh != ph)) { err = F->version + ": layout check failed"; break; }
+        // the layout check on a frame: its size is the container's, or the stream's own where the two differ
+        if (k == 0 && pw > 0 && (fw != pw || fh != ph) && !rd.decodes_to(fw, fh)) { err = F->version + ": layout check failed"; break; }
         F->av_frame_apply_cropping(rd.frm, 0);
         const int w = ff::field<int>(rd.frm, ff::kFrameWidth), h = ff::field<int>(rd.frm, ff::kFrameHeight);
         if (w <= 0 || h <= 0 || ff::field<int>(rd.frm, ff::kFrameFormat) < 0) { err = "FFmpeg returned an empty frame"; break; }

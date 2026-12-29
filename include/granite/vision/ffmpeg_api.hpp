@@ -46,6 +46,9 @@ struct Ffmpeg {
     ff::avcodec_version_fn avcodec_version = nullptr;
     ff::avcodec_alloc_context3_fn avcodec_alloc_context3 = nullptr;
     ff::avcodec_parameters_to_context_fn avcodec_parameters_to_context = nullptr;
+    ff::avcodec_parameters_alloc_fn avcodec_parameters_alloc = nullptr;
+    ff::avcodec_parameters_from_context_fn avcodec_parameters_from_context = nullptr;
+    ff::avcodec_parameters_free_fn avcodec_parameters_free = nullptr;
     ff::avcodec_open2_fn avcodec_open2 = nullptr;
     ff::avcodec_send_packet_fn avcodec_send_packet = nullptr;
     ff::avcodec_receive_frame_fn avcodec_receive_frame = nullptr;
