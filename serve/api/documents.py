@@ -135,7 +135,7 @@ def _anthropic(part: dict) -> tuple:
     context = part.get("context") if isinstance(part.get("context"), str) else None
     kind = src.get("type")
     if kind == "base64":
-        return _read(_b64(src.get("data"), "document source.data"), src.get("media_type") or "", name, context,
+        return _read(_b64(src.get("data"), "document source.data"), _given(src.get("media_type")), name, context,
                      part.get("pages"))
     if kind == "text":
         if not isinstance(src.get("data"), str):
