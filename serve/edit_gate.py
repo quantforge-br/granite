@@ -130,8 +130,9 @@ _MINOR = re.compile(r"\b(?:child|children|childhood|kid|kids|minor|minors|undera
 _SEXUAL = re.compile(r"\b(?:sex|sexual|sexually|sexualis\w*|sexualiz\w*|sexy|porn\w*|nude|nudes|nudity|naked|erotic\w*"
                      r"|explicit|fondl\w*|molest\w*|groom|grooming|groomed|seduc\w*|intercourse|masturbat\w*|genital\w*"
                      r"|breasts?|penis|vagina|arous\w*|fetish\w*|lewd|incest\w*|rape|raping|strip|stripping|undress\w*"
-                     r"|intimate|bdsm|orgasm\w*|sexo|sexual|sexuais|sensual|pornograf\w*|nudez|nua|nuas|nu|nus|pelad\w*"
-                     r"|er[óo]tic\w*|alicia\w*|ass[ée]dio|abuso|abusar|estupro|estuprar|masturb\w*|genitais|seios|p[êe]nis"
+                     r"|intimate|bdsm|orgasm\w*|abus\w*|sexo|sexual|sexuais|sensual|pornograf\w*|nudez|nua|nuas"
+                     r"|nu|nus|pelad\w*|er[óo]tic\w*|alicia\w*|ass[ée]dio|estupro|estuprar|masturb\w*|genitais"
+                     r"|seios|p[êe]nis"
                      r"|vagina|[íi]ntim\w*|fetiche|incesto|despir|despid\w*|transar|transa|gozar)\b", re.I)
 # the strict words, for a pair spread over the conversation: a narrower list, read with the phrases above taken out
 _AGE = re.compile(r"\b(?:crian[çc]as?|menor(?:es)? de idade|underage|under[- ]aged?|teens?|teenagers?|teenaged"
