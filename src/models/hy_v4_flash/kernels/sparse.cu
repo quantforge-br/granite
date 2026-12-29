@@ -7,6 +7,8 @@
 // A row then reads its own list of pools, 16 a part, and a block has a part for all of the heads: they are the eight columns of a
 // product, twice, and read the rows once. The parts of a row depend on its list alone, so its bits do not depend on the window it
 // came in. A part leaves the mean of its latents by its own probabilities; its top score and its sum weigh it against the others.
+// The parts leave some processors idle, all along or in their last round, and read little: blocks after them make the output gate there.
+#include "gate.cuh"
 #include "query.cuh"
 #include "words.cuh"
 
@@ -490,17 +492,39 @@ __device__ __forceinline__ uint4 fragment(const uint4 (&a)[kPartRows][N], int ro
     return v;
 }
 
-// DRAFT: the rows are a draft block's, which read the first list, up to the row before them.
+constexpr int kGateLeast = 16, kGateTiles = kHeads * kHeadDim / kTileRows / kGateLeast;   // blocks at the least, and the tiles of one then
+static_assert(sizeof(GateSums<kGateTiles>) <= sizeof(PartMemory));
+/// How many blocks make the gate beside `parts` others: as many as leave no processor idle.
+int gate_blocks(int parts) {
+    const int idle = 82 - parts % 82;
+    return idle < kGateLeast ? idle + 82 : idle;
+}
+
+// DRAFT: the rows are a draft block's, which read the first list, up to the row before them. Blocks from `parts` on have the gate of rows x.
 template <bool DRAFT>
-__global__ void __launch_bounds__(kThreads, 1) heads_kernel(const Place* at, const SparseCache c, const SparseWork k) {
+__global__ void __launch_bounds__(kThreads, 1) heads_kernel(const Place* at, const SparseCache c, const SparseWork k, int parts, const Tiles gate, const Act8 x, int T,
+                                                            float* __restrict__ gates) {
+    if constexpr (!DRAFT)
+        if ((int) blockIdx.x >= parts) {
+            GateSums<kGateTiles>& sums = *reinterpret_cast<GateSums<kGateTiles>*>(part_memory);
+#pragma unroll 1
+            for (int first = 0; first < T; first += kPass) {
+                const auto put = [&](int e, int col, float v) { gates[(size_t) (first + e) * kHeads * kHeadDim + col] = v; };
+#define GRANITE_HY_CASE(TY) \
+    if (gate.type == iq::TY) gate_rows<iq::TY>(sums, blockIdx.x - parts, gridDim.x - parts, gate.w, kHeads * kHeadDim, x, first, min(T - first, kPass), put);
+                GRANITE_HY_GATE_TYPES(GRANITE_HY_CASE)
+#undef GRANITE_HY_CASE
+            }
+            return;
+        }
     PartMemory& S = *reinterpret_cast<PartMemory*>(part_memory);
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, u = lane & 3;
-    const int part = blockIdx.x, row = blockIdx.y, pos = DRAFT ? at->pos - 1 : at->pos + row;
+    const int part = blockIdx.x % kSparseParts, row = blockIdx.x / kSparseParts, pos = DRAFT ? at->pos - 1 : at->pos + row;
     const int32_t* const picked = k.picked + (DRAFT ? 0 : (size_t) row * (kPools + 1));
     const int pools = min(picked[0] - part * kPartPools, kPartPools);
-    float* const parts = k.parts + ((size_t) row * kSparseParts + part) * kHeads * 2;
+    float* const leaves = k.parts + ((size_t) row * kSparseParts + part) * kHeads * 2;
     if (pools <= 0) {
-        if (tid < 2 * kHeads) parts[tid] = tid & 1 ? 0.0f : -INFINITY;
+        if (tid < 2 * kHeads) leaves[tid] = tid & 1 ? 0.0f : -INFINITY;
         return;
     }
     const auto position = [&](int cell) {                     // of a part's row, below 0: none
@@ -580,7 +604,7 @@ __global__ void __launch_bounds__(kThreads, 1) heads_kernel(const Place* at, con
         const float all = warp_sum(__fadd_rn(s[0], s[1])), inv = __fdiv_rn(kLift, all);
 #pragma unroll
         for (int i = 0; i < 2; ++i) S.half[1][warp][32 * i + lane] = __fmul_rn(s[i], inv);
-        if (lane == 0) parts[2 * warp] = top, parts[2 * warp + 1] = all;
+        if (lane == 0) leaves[2 * warp] = top, leaves[2 * warp + 1] = all;
     }
     __syncthreads();
     // ---- the latents' means: a warp 32 columns
@@ -722,9 +746,10 @@ __global__ void __launch_bounds__(kThreads) values_kernel(const HeadWeights w, c
 bool window_rows(int T) { return T >= 1 && T <= kRows; }
 bool draft_rows(int T) { return T >= 1 && T <= kDrafts; }
 template <bool DRAFT>
-void launch_heads(const Place* at, int T, const SparseCache& c, const SparseWork& k, void* stream) {
+void launch_heads(const Place* at, int T, const SparseCache& c, const SparseWork& k, const Tiles& gate, const Act8& x, float* gates, void* stream) {
     if (cudaFuncSetAttribute(heads_kernel<DRAFT>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) sizeof(PartMemory)) != cudaSuccess) check_launch("sparse_heads");
-    heads_kernel<DRAFT><<<dim3(kSparseParts, T), kThreads, sizeof(PartMemory), (cudaStream_t) stream>>>(at, c, k);
+    const int parts = kSparseParts * T;
+    heads_kernel<DRAFT><<<parts + (DRAFT ? 0 : gate_blocks(parts)), kThreads, sizeof(PartMemory), (cudaStream_t) stream>>>(at, c, k, parts, gate, x, T, gates);
     check_launch("sparse_heads");
 }
 
@@ -746,9 +771,9 @@ void sparse_pick(const Place* at, int first, int T, const SparseWork& k, void* s
     pick_kernel<<<T, kPickThreads, 0, (cudaStream_t) stream>>>(at, first, k);
     check_launch("sparse_pick");
 }
-void sparse_heads(int heads, const Place* at, int T, const SparseCache& c, const SparseWork& k, void* stream) {
-    require(window_rows(T) && heads == kHeads, "sparse_heads: rows");
-    launch_heads<false>(at, T, c, k, stream);
+void sparse_heads(const Tiles& gate, int heads, const Act8& x, const Place* at, int T, const SparseCache& c, const SparseWork& k, float* gates, void* stream) {
+    require(window_rows(T) && heads == kHeads && gate_type(gate.type), "sparse_heads: rows");
+    launch_heads<false>(at, T, c, k, gate, x, gates, stream);
 }
 void sparse_values(const HeadWeights& w, int heads, const float* gate, int T, const SparseWork& k, const Act8& out, void* stream) {
     require(window_rows(T) && heads == kHeads, "sparse_values: rows");
@@ -763,7 +788,7 @@ void draft_queries(const LatentWeights& l, const HeadWeights& w, int heads, cons
 }
 void draft_heads(int heads, const DraftPlace* at, int T, const SparseCache& c, const SparseWork& s, void* stream) {
     require(draft_rows(T) && heads == kHeads, "draft_heads: rows");
-    launch_heads<true>(&at->at, T, c, s, stream);
+    launch_heads<true>(&at->at, T, c, s, {}, {}, nullptr, stream);
 }
 void draft_values(const HeadWeights& w, int heads, const float* gate, int T, const LatentRows& own, const SparseWork& s, const Act8& out, void* stream) {
     require(draft_rows(T) && heads == kHeads, "draft_values: rows");

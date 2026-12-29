@@ -13,6 +13,7 @@
 //
 // The latents' sum has FP16 products: a code x, as a byte x + 128, is the low half of the FP16 value 1152 + x, so that a mask makes
 // two of them, and 1152 times the weights' sum comes off in the end.
+#include "gate.cuh"
 #include "query.cuh"
 #include "words.cuh"
 
@@ -29,7 +30,6 @@ constexpr int kSides = 2;                                  // a head's blocks
 constexpr int kCols = kLatent / kSides, kGroups = kKeyGroups / kSides;   // the latents' columns of a block, and their scales
 constexpr int kHalfHead = kHeadDim / kSides;               // the query's and the value's rows that it finishes
 constexpr int kGateBlocks = 82 - kSides * kHeadsWide / kCards;   // with a processor each, and the heads of a pass
-constexpr int kGateParts = 4;                              // of a row's columns, each a warp's
 constexpr int kGateTiles = (kHeadsWide / kCards * kHeadDim / kTileRows + kGateBlocks - 1) / kGateBlocks;   // the most tiles of 16 rows of a block
 
 /// What a block tells the other one of its head.
@@ -59,12 +59,8 @@ struct Shared {
     uint16_t turned[kPass][kRope];
     float weights[kWarps][kPass][4];
 };
-struct GateSums {
-    Left<2> part[kGateTiles][kGateParts];
-    int done[kGateTiles];                                  // of a tile's parts
-};
-constexpr size_t kBytes = std::max(sizeof(Shared), sizeof(GateSums));
-static_assert(kBytes <= 99 * 1024 && kGateTiles <= 32 * kWarps);
+constexpr size_t kBytes = std::max(sizeof(Shared), sizeof(GateSums<kGateTiles>));
+static_assert(kBytes <= 99 * 1024);
 extern __shared__ __align__(16) char shared_memory[];
 
 __device__ __forceinline__ void tell(uint32_t* to, uint32_t bits) { *const_cast<volatile uint32_t*>(to) = filled(bits); }
@@ -77,41 +73,13 @@ __device__ __forceinline__ uint32_t hear(uint32_t* from, uint32_t* abort) {
     return ~w;
 }
 
-/// A gate block's: every kGateBlocks-th tile of 16 rows, a warp a part of its columns. The last of a tile's warps adds the parts up.
-template <int TY>
-__device__ __forceinline__ void gate_rows(GateSums& S, const uint8_t* w, int heads, const Act8& x, int first, int n, uint32_t* words) {
-    constexpr int kAcross = kEmbd / kTileCols, kEach = kAcross / kGateParts;
-    static_assert(iq::Grid<TY>::kWords == 0);
-    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, cols = heads * kHeadDim;
-    if (tid < kGateTiles) S.done[tid] = 0;
-    __syncthreads();
-#pragma unroll 1
-    for (int i = warp;; i += kWarps) {
-        const int mine = i / kGateParts, part = i % kGateParts, tile = blockIdx.x + mine * kGateBlocks;
-        if (tile >= cols / kTileRows) break;
-        TileSums f;
-        run_tiles<TY>(f, w + (size_t) tile * kAcross * kTileBytes<TY>, nullptr, entries(x, kEmbd, lane, [&](int e) { return e < n ? first + e : -1; }), part * kEach, kEach);
-        S.part[mine][part].put(f);
-        __syncwarp();
-        __threadfence_block();
-        const int before = __shfl_sync(0xffffffffu, lane == 0 ? atomicAdd(&S.done[mine], 1) : 0, 0);
-        if (before != kGateParts - 1) continue;
-        __threadfence_block();
-#pragma unroll 1
-        for (int j = lane; j < kTileRows * n; j += 32) {
-            float v = S.part[mine][0].at(j % kTileRows, j / kTileRows);
-#pragma unroll
-            for (int p = 1; p < kGateParts; ++p) v = __fadd_rn(v, S.part[mine][p].at(j % kTileRows, j / kTileRows));
-            tell(words + (size_t) (j / kTileRows) * cols + tile * kTileRows + j % kTileRows, __float_as_uint(v));
-        }
-    }
-}
-
 __global__ void __launch_bounds__(kThreads, 1) heads_kernel(const HeadWeights w, int heads, const Act8 rows, const Act8 x, const Place* at, int first, int n,
                                                             const WindowTile* ring, const Act8 out, Told* told, uint32_t* gate, uint32_t* abort) {
     if (blockIdx.x < kGateBlocks) {
-        GateSums& sums = *reinterpret_cast<GateSums*>(shared_memory);
-#define GRANITE_HY_CASE(TY) if (w.gate.type == iq::TY) gate_rows<iq::TY>(sums, w.gate.w, heads, x, first, n, gate);
+        GateSums<kGateTiles>& sums = *reinterpret_cast<GateSums<kGateTiles>*>(shared_memory);
+        const int cols = heads * kHeadDim;
+        const auto put = [&](int e, int col, float v) { tell(gate + (size_t) e * cols + col, __float_as_uint(v)); };
+#define GRANITE_HY_CASE(TY) if (w.gate.type == iq::TY) gate_rows<iq::TY>(sums, blockIdx.x, kGateBlocks, w.gate.w, cols, x, first, n, put);
         GRANITE_HY_GATE_TYPES(GRANITE_HY_CASE)
 #undef GRANITE_HY_CASE
         return;
@@ -380,11 +348,7 @@ void window_heads(const HeadWeights& w, int heads, const Act8& q, const Act8& x,
                   uint32_t* told, uint32_t* abort, void* stream) {
     static_assert(kLatent % kKeyGroup == 0 && kKeyGroup == 64 && kRing >= kWindow + kRows + 2 * kTileRows && kTiles % 2 == 0);
     require(T >= 1 && T <= kRows && heads <= kHeadsWide / kCards && w.q_b.type == iq::Q8_0, "window_heads: rows");
-    bool known = false;
-#define GRANITE_HY_CASE(TY) known = known || w.gate.type == iq::TY;
-    GRANITE_HY_GATE_TYPES(GRANITE_HY_CASE)
-#undef GRANITE_HY_CASE
-    require(known, "window_heads: no kernel for the gate's type");
+    require(gate_type(w.gate.type), "window_heads: no kernel for the gate's type");
     if (cudaFuncSetAttribute(heads_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) kBytes) != cudaSuccess) check_launch("window_heads");
     // A launch a pass: no more blocks than processors, so that whoever a block waits for is on the card in whatever order they start.
     for (int first = 0; first < T; first += kPass)

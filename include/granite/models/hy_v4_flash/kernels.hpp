@@ -178,7 +178,7 @@ void engram_add(const EngramWeights& w, float* h, const float* post, const Updat
                 uint32_t* arrived, uint32_t* abort, void* stream);
 
 /// An attention's products of the residual: q_a x [T][kQueryRank], kv_a x [T][kKeyRow] and gate x [T][heads kHeadDim]; a sparse
-/// layer's indexer key x [T][kIndexDim] too (`key` null: none).
+/// layer's indexer key x [T][kIndexDim] too (`key` null: none). With no heads there is no gate.
 struct Opened {
     float *q = nullptr, *kv = nullptr, *gate = nullptr, *key = nullptr;
 };
@@ -251,9 +251,9 @@ void sparse_open(const LatentWeights& l, const HeadWeights& w, const IndexWeight
 /// of them (the lower number wins a tie). `first`: what row of `picked` the scores' first is.
 void sparse_score(const Place* at, int T, const SparseCache& c, const SparseWork& k, void* stream);
 void sparse_pick(const Place* at, int first, int T, const SparseWork& k, void* stream);
-/// What the heads read of the picked rows, a part of them a block; then the parts as one, the values times the sigmoid of `gate`:
-/// out [T][heads kHeadDim] int8.
-void sparse_heads(int heads, const Place* at, int T, const SparseCache& c, const SparseWork& k, void* stream);
+/// What the heads read of the picked rows, a part of them a block, and beside it gate x [T][heads kHeadDim]; then the parts as one, the values
+/// times the sigmoid of that: out [T][heads kHeadDim] int8.
+void sparse_heads(const Tiles& gate, int heads, const Act8& x, const Place* at, int T, const SparseCache& c, const SparseWork& k, float* gates, void* stream);
 void sparse_values(const HeadWeights& w, int heads, const float* gate, int T, const SparseWork& k, const Act8& out, void* stream);
 
 /// The card's part of an attention's output: FP16 into own [T][kEmbd] and to the other card. The columns are kHeadDim a head.
