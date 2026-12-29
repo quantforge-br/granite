@@ -121,8 +121,9 @@ card and one on two puts all the roundings together at +0.0006 (95% interval −
 
 Where a read is cut moves the reply too: what is left of eight rows or fewer goes through a decode window's kernels. A
 conversation that goes on from a checkpoint is cut there, and leaves the bits of the same read, cut at the same place,
-from token 0. Over the rows above, the two tokens before the scored ones read apart change the likeliest token of 3.5%
-of the rows and lose 0.0007 less than one read of them all (95% interval 0.0001 to 0.0012 less).
+from token 0. Over the rows above, a cut 2, 8, 32 or 65 tokens before the prompt's end changes the likeliest token of 3.5%
+to 3.6% of the rows and loses 0.0007, 0.0000, 0.0001 and 0.0003 less than one read. The four together lose 0.0003 less
+(95% interval 0.0007 less to 0.0002 more), so neither path's kernels are the worse ones.
 
 `qwen4exp_f16_gemm_parity`, `qwen4exp_qsa_parity` and `qwen4exp_w4_experts_parity` compare the products with a CPU
 reference in double precision, and `qwen4exp_basinkv_parity` the attention through the offloaded cache bit for bit with the resident one.
