@@ -102,9 +102,13 @@ public:
     void to_host(const void* dev_base, uint64_t bytes, uint8_t* host);
     /// Runs `step` once every file read of the plan has landed, before its copies from memory; a false fails the run.
     void after_reads(std::function<bool(std::string&)> step);
+    /// The bar also counts `bytes` that the model itself places on `device`, in a step or after the run, and reports as they
+    /// land (LoadProgress::placed_on).
+    void counts(int device, uint64_t bytes);
     const std::vector<File>& files() const { return files_; }
     const std::vector<LoadItem>& items() const { return items_; }
     const std::vector<std::function<bool(std::string&)>>& steps() const { return steps_; }
+    const std::vector<std::pair<int, uint64_t>>& own() const { return own_; }
     bool empty() const { return items_.empty() && steps_.empty(); }
     /// The bytes the bar counts for the whole plan.
     uint64_t counted() const;
@@ -117,6 +121,7 @@ private:
     std::vector<File> files_;
     std::vector<LoadItem> items_;
     std::vector<std::function<bool(std::string&)>> steps_;
+    std::vector<std::pair<int, uint64_t>> own_;   // (device, bytes) of counts()
 };
 
 class Loader {
