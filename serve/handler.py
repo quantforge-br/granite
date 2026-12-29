@@ -725,6 +725,8 @@ def make_handler(target: Service | Router):
             checked_sampling(req)                             # a sampling value out of range is a 400 likewise
             max_new = checked_answer_cap(req, "max_completion_tokens", "max_tokens")
             checked_return_progress(req)                      # and a return_progress that is not a boolean
+            self.svc.reasoning_budget(req)
+            stop_strings(req)
             self._open_live("chatcmpl-" + uuid.uuid4().hex[:24], req)
             req[LOGPROBS_KEY] = checked_logprobs(req)         # and a bad logprobs / top_logprobs
             self._take_turn(bool(req.get("stream")))
@@ -732,8 +734,6 @@ def make_handler(target: Service | Router):
             req[BIAS_KEY] = checked_bias(req, self.svc.engine)     # a bad logit_bias is a 400 before streaming
             req[GRAMMAR_KEY] = self.svc.grammar_for(tools, req.get("tool_choice"), req.get("tools"),
                                                req.get("response_format"))
-            self.svc.reasoning_budget(req)                         # a bad value is a 400 before streaming
-            stop_strings(req)                                 # likewise a bad stop
             messages = self.svc.dialect.with_format(messages, req.get("response_format"), tools)
             ids, thinking, max_new = self.svc.prepare(messages, tools, kw, max_new, force=force,
                                                  image_access=self._image_access())

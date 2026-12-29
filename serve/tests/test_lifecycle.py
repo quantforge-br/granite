@@ -177,6 +177,13 @@ class Lifecycle(unittest.TestCase):
         self.assertIn("data: [DONE]", stream)
         self.assertEqual(self.engine.starts, 2)
 
+    def test_a_request_with_a_bad_field_loads_nothing(self):
+        ask = {"model": "granite", "messages": [{"role": "user", "content": "Hello"}], "max_tokens": 32}
+        for bad in ({"stop": 5}, {"reasoning_budget_tokens": "many"}):
+            with self.subTest(bad=bad):
+                self.assertEqual(self.request("/v1/chat/completions", {**ask, **bad})[0], 400)
+        self.assertEqual(self.engine.starts, 0)
+
     def test_a_missing_engine_binary_is_a_503_with_the_reason(self):
         with tempfile.TemporaryDirectory() as d:
             log = Path(d) / "engine.log"
