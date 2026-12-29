@@ -14,14 +14,20 @@ static_assert(kTogether <= 8 && kRowGroups * 8 * kTogether == kQueries);
 struct ReadCells {
     const uint32_t* read;                                      // 256 times a pool plus a bit a row
     int first, end, many, chunks;
-    __device__ __forceinline__ uint32_t entry(int i) const { return i < many ? __ldg(read + i) : 0u; }
-    __device__ __forceinline__ long place(int chunk, int cell) const {
+    __device__ __forceinline__ long place(const uint32_t* note, int chunk, int cell) const {
         const int i = (chunk * kCells + cell) / kPool;
-        const long p = (long) (entry(i) >> 8) * kPool + cell % kPool;
+        const long p = (long) (note[cell / kPool] >> 8) * kPool + cell % kPool;
         return i < many && p < end ? p : -1l;
     }
-    __device__ __forceinline__ void bring(int chunk, uint32_t* note) const {
-        if (threadIdx.x < kCells / kPool) note[threadIdx.x] = entry(chunk * (kCells / kPool) + threadIdx.x);
+    __device__ __forceinline__ void ahead(int chunk, uint32_t* note) const {
+        static_assert(kCells / kPool % 4 == 0 && kMostTogether % (kCells / kPool) == 0);
+        if (const int i = 4 * (int) threadIdx.x; i < kCells / kPool && chunk < chunks) copy16(note + i, read + chunk * (kCells / kPool) + i);
+    }
+    __device__ __forceinline__ void settle(int chunk, uint32_t* note) const {
+        if (const int i = 4 * (int) threadIdx.x; i < kCells / kPool)     // the thread that asked for them: nobody else knows that they are there
+#pragma unroll
+            for (int j = i; j < i + 4; ++j)
+                if (chunk * (kCells / kPool) + j >= many) note[j] = 0u;
     }
     static constexpr bool kSkips = true;
     __device__ __forceinline__ bool any(const uint32_t* note, int, int tile, int group) const {

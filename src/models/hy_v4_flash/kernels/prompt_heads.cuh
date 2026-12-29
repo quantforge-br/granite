@@ -1,10 +1,10 @@
 // src/models/hy_v4_flash/kernels/prompt_heads.cuh - the attention of a prompt's rows in the latents' space. Device code only.
 //
 // A block has kQueries queries, which read the same cells: a cell is a cached row, its latent int8 under a scale a kKeyGroup columns, its
-// rope part BF16. The cells come kCells at a time, a stage ahead. A warp makes eight queries' scores of 16 of them, and, once the warp
-// with the other 16 has its best score there too, their probabilities over the best so far; then, for everyone's queries, the sum of 32
-// columns of the latents, which stays in its registers from the first cell to the last. Where a better score came, what is there
-// shrinks first.
+// rope part BF16. The cells come kCells at a time, a stage ahead. A warp makes sixteen queries' scores of 16 of them, for which it reads
+// the cells once, and, once the warp with the other 16 has its best scores there too, their probabilities over the best so far; then, for
+// everyone's queries, the sum of 64 columns of the latents, which stays in its registers from the first cell to the last. Where a better
+// score came, what is there shrinks first.
 //
 // The latents' values enter as FP16, a code times its scale: a byte x + 128 is the low half of the FP16 value 1152 + x, so that a mask
 // makes two of them. A cell that a query does not see has the probability zero, and adds a zero.
@@ -18,13 +18,13 @@ namespace {
 
 constexpr int kQueries = 8 * kPromptWarps, kCells = 32, kCellTiles = kCells / 16;
 constexpr int kLatentPieces = kLatent / 16, kRopePieces = kRope / 8;
-constexpr int kHeadWarps = kQueries / 8 * kCellTiles, kHeadThreads = 32 * kHeadWarps, kWarpColumns = kLatent / kHeadWarps;
-static_assert(kHeadWarps == 16 && kWarpColumns == 32 && kKeyGroup == 2 * kWarpColumns);
+constexpr int kEachEights = 2;                                // eights of queries that a warp scores: they share what it reads of the cells
+constexpr int kHeadWarps = kQueries / 8 * kCellTiles / kEachEights, kHeadThreads = 32 * kHeadWarps, kWarpColumns = kLatent / kHeadWarps;
+static_assert(kKeyGroup % kWarpColumns == 0);
 
 /// What a block shares. A warp reads the same columns of eight rows at once: a row of a matrix is a little longer than its values, so
 /// that these are in different banks.
 struct CellStage {
-    uint32_t note[kCells / kPool];                            // what `cells` has to say of them
     uint4 latent[kCells][kLatentPieces + 1], rope[kCells][kRopePieces + 1];
     uint16_t scale[kCells][kKeyGroups];
 };
@@ -35,6 +35,7 @@ struct HeadsMemory {
             uint16_t turned[kQueries][kRope + 8];
             float scale[kQueries][kKeyGroups];
             CellStage stage[2];
+            uint32_t note[3][kCells / kPool];                 // what `cells` has to say of a stage's, and of the one after it
         };
         uint16_t means[kQueries][kLatent + 16];               // BF16, in the end
     };
@@ -90,8 +91,9 @@ __device__ __forceinline__ void bring_queries(HeadsMemory& S, const HeadQueries&
 
 /// The queries' means of the latents into S.means. `cells` has
 ///   chunks                  how many times kCells
-///   place(chunk, cell)      a cell's row in the cache, below 0: none
-///   bring(chunk, note)      copies what the next two read of note, with the chunk's cells
+///   place(note, chunk, cell)   a cell's row in the cache, below 0: none
+///   ahead(chunk, note)      asks for what is to be said of a chunk; once that is there
+///   settle(chunk, note)     makes it what place() and the next two read
 ///   kSkips                  whether groups of queries often see none of 16 cells
 ///   any(note, chunk, tile, group)   then, whether one of the group's queries sees one of them
 ///   sees(note, chunk, cell, query)
@@ -99,28 +101,29 @@ __device__ __forceinline__ void bring_queries(HeadsMemory& S, const HeadQueries&
 template <class Cells, class Sink>
 __device__ __forceinline__ void latent_means(HeadsMemory& S, const LatentRows& cache, const Cells& cells, const Sink& sink) {
     constexpr int kUnits = kWarpColumns / 16, kGroups = kQueries / 8;
-    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3, group = warp / kCellTiles, tile = warp % kCellTiles;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3, tile = warp % kCellTiles;
+    const auto eight = [&](int m) { return warp / kCellTiles * kEachEights + m; };
     const auto fetch = [&](int chunk) {
         CellStage& to = S.stage[chunk & 1];
-        static_assert(kHeadThreads * 2 == kCells * kLatentPieces && kHeadThreads / kCells > kRopePieces);
+        constexpr int kRowsEach = kHeadThreads / kLatentPieces;
 #pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            const int cell = tid / kLatentPieces + i * (kCells / 2), piece = tid % kLatentPieces;
-            const long p = cells.place(chunk, cell);
+        for (int i = 0; i < kCells / kRowsEach; ++i) {
+            const int cell = tid / kLatentPieces + i * kRowsEach, piece = tid % kLatentPieces;
+            const long p = cells.place(S.note[chunk % 3], chunk, cell);
             if (p >= 0) copy16(&to.latent[cell][piece], cache.latent + p * kLatent + 16 * piece);
         }
-        const int cell = tid / (kHeadThreads / kCells), piece = tid % (kHeadThreads / kCells);
-        if (piece <= kRopePieces) {
-            const long p = cells.place(chunk, cell);
-            if (piece < kRopePieces) {
-                if (p >= 0) copy16(&to.rope[cell][piece], cache.rope + p * kRope + 8 * piece);
-            } else if (p >= 0) {
-                copy16(to.scale[cell], cache.scale + p * kKeyGroups);
-            } else {
-                *reinterpret_cast<uint4*>(to.scale[cell]) = make_uint4(0u, 0u, 0u, 0u);
-            }
+        static_assert(kHeadThreads >= kCells * kRopePieces);
+        if (tid < kCells * kRopePieces) {
+            const int cell = tid / kRopePieces, piece = tid % kRopePieces;
+            const long p = cells.place(S.note[chunk % 3], chunk, cell);
+            if (p >= 0) copy16(&to.rope[cell][piece], cache.rope + p * kRope + 8 * piece);
         }
-        cells.bring(chunk, to.note);
+        if (const int cell = tid - (kHeadThreads - kCells); cell >= 0) {
+            const long p = cells.place(S.note[chunk % 3], chunk, cell);
+            if (p >= 0) copy16(to.scale[cell], cache.scale + p * kKeyGroups);
+            else *reinterpret_cast<uint4*>(to.scale[cell]) = make_uint4(0u, 0u, 0u, 0u);
+        }
+        cells.ahead(chunk + 1, S.note[(chunk + 1) % 3]);
         copies_commit();
     };
     float sum[kGroups][kUnits][2][2];
@@ -129,52 +132,76 @@ __device__ __forceinline__ void latent_means(HeadsMemory& S, const LatentRows& c
 #pragma unroll
         for (int u = 0; u < kUnits; ++u) sum[q][u][0][0] = sum[q][u][0][1] = sum[q][u][1][0] = sum[q][u][1][1] = 0.0f;
     // the sink's probability is with the first 16 cells'
-    float best[2] = {sink(8 * group + 2 * t), sink(8 * group + 2 * t + 1)}, all[2] = {tile ? 0.0f : 1.0f, tile ? 0.0f : 1.0f};
-    if (cells.chunks > 0) fetch(0);
+    float best[kEachEights][2], all[kEachEights][2];
+#pragma unroll
+    for (int m = 0; m < kEachEights; ++m)
+#pragma unroll
+        for (int i = 0; i < 2; ++i) best[m][i] = sink(8 * eight(m) + 2 * t + i), all[m][i] = tile ? 0.0f : 1.0f;
+    if (cells.chunks > 0) {
+        cells.ahead(0, S.note[0]);
+        copies_commit(), copies_wait();
+        cells.settle(0, S.note[0]);
+        __syncthreads();
+        fetch(0);
+    }
 #pragma unroll 1
     for (int k = 0; k < cells.chunks; ++k) {
         copies_wait();
+        cells.settle(k + 1, S.note[(k + 1) % 3]);
         __syncthreads();
         if (k + 1 < cells.chunks) fetch(k + 1);
         const CellStage& at = S.stage[k & 1];
+        const uint32_t* const note = S.note[k % 3];
         // ---- the scores of eight queries by 16 cells
-        float s[2][2], v[2][2] = {}, turn[2][2] = {};
+        float s[kEachEights][2][2], v[kEachEights][2][2] = {}, turn[kEachEights][2][2] = {};
         const auto scores = [&] {
 #pragma unroll
             for (int n = 0; n < kKeyGroups; ++n) {
-                int c[4];
+                int c[kEachEights][4];
 #pragma unroll
                 for (int half = 0; half < 2; ++half) {
                     const uint4 a = fragment<false>(at.latent, 16 * tile, 2 * (2 * n + half));
-                    const int8_t* const q = S.codes[8 * group + g] + 32 * (2 * n + half) + 4 * t;
-                    const uint2 b = make_uint2(*reinterpret_cast<const uint32_t*>(q), *reinterpret_cast<const uint32_t*>(q + 16));
-                    if (half == 0) mma8(c, &a.x, b);
-                    else mma8_more(c, &a.x, b);
+#pragma unroll
+                    for (int m = 0; m < kEachEights; ++m) {
+                        const int8_t* const q = S.codes[8 * eight(m) + g] + 32 * (2 * n + half) + 4 * t;
+                        const uint2 b = make_uint2(*reinterpret_cast<const uint32_t*>(q), *reinterpret_cast<const uint32_t*>(q + 16));
+                        if (half == 0) mma8(c[m], &a.x, b);
+                        else mma8_more(c[m], &a.x, b);
+                    }
                 }
 #pragma unroll
                 for (int r = 0; r < 2; ++r) {
                     const float d = bk::half_value(at.scale[16 * tile + g + 8 * r][n]);
 #pragma unroll
-                    for (int i = 0; i < 2; ++i) v[r][i] = __fmaf_rn(whole(c[2 * r + i]), __fmul_rn(d, S.scale[8 * group + 2 * t + i][n]), v[r][i]);
+                    for (int m = 0; m < kEachEights; ++m)
+#pragma unroll
+                        for (int i = 0; i < 2; ++i) v[m][r][i] = __fmaf_rn(whole(c[m][2 * r + i]), __fmul_rn(d, S.scale[8 * eight(m) + 2 * t + i][n]), v[m][r][i]);
                 }
             }
 #pragma unroll
             for (int n = 0; n < kRope / 16; ++n) {
-                const uint16_t* const q = S.turned[8 * group + g] + 16 * n + 2 * t;
-                mma_bf16(turn, fragment<false>(at.rope, 16 * tile, 2 * n), make_uint2(*reinterpret_cast<const uint32_t*>(q), *reinterpret_cast<const uint32_t*>(q + 8)));
+                const uint4 a = fragment<false>(at.rope, 16 * tile, 2 * n);
+#pragma unroll
+                for (int m = 0; m < kEachEights; ++m) {
+                    const uint16_t* const q = S.turned[8 * eight(m) + g] + 16 * n + 2 * t;
+                    mma_bf16(turn[m], a, make_uint2(*reinterpret_cast<const uint32_t*>(q), *reinterpret_cast<const uint32_t*>(q + 8)));
+                }
             }
         };
         if constexpr (Cells::kSkips) {
-            if (cells.any(at.note, k, tile, group)) scores();
+            bool any = false;                                 // a row's queries see the same cells, and a warp has a row's
+#pragma unroll
+            for (int m = 0; m < kEachEights; ++m) any |= cells.any(note, k, tile, eight(m));
+            if (any) scores();
         } else {
             scores();
         }
 #pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            const int q = 8 * group + 2 * t + i;
+        for (int e = 0; e < 2 * kEachEights; ++e) {
+            const int m = e >> 1, i = e & 1, q = 8 * eight(m) + 2 * t + i;
 #pragma unroll
-            for (int r = 0; r < 2; ++r) s[r][i] = cells.sees(at.note, k, 16 * tile + g + 8 * r, q) ? __fmaf_rn(turn[r][i], 1.0f / 16, v[r][i]) : -INFINITY;
-            float top = fmaxf(s[0][i], s[1][i]);
+            for (int r = 0; r < 2; ++r) s[m][r][i] = cells.sees(note, k, 16 * tile + g + 8 * r, q) ? __fmaf_rn(turn[m][r][i], 1.0f / 16, v[m][r][i]) : -INFINITY;
+            float top = fmaxf(s[m][0][i], s[m][1][i]);
 #pragma unroll
             for (int o = 4; o < 32; o <<= 1) top = fmaxf(top, __shfl_xor_sync(0xffffffffu, top, o));
             if (g == 0) S.top[tile][q] = top;
@@ -182,19 +209,19 @@ __device__ __forceinline__ void latent_means(HeadsMemory& S, const LatentRows& c
         __syncthreads();
         // ---- their probabilities over the best score so far
 #pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            const int q = 8 * group + 2 * t + i;
-            const float over = fmaxf(best[i], fmaxf(S.top[0][q], S.top[1][q])), less = over == best[i] ? 1.0f : expf(__fsub_rn(best[i], over));
+        for (int e = 0; e < 2 * kEachEights; ++e) {
+            const int m = e >> 1, i = e & 1, q = 8 * eight(m) + 2 * t + i;
+            const float over = fmaxf(best[m][i], fmaxf(S.top[0][q], S.top[1][q])), less = over == best[m][i] ? 1.0f : expf(__fsub_rn(best[m][i], over));
             float more = 0.0f;
 #pragma unroll
             for (int r = 0; r < 2; ++r) {
-                const float p = expf(__fsub_rn(s[r][i], over));
+                const float p = expf(__fsub_rn(s[m][r][i], over));
                 more = __fadd_rn(more, p);
                 S.p[q][16 * tile + 8 * r + g] = (uint16_t) bk::half_bits(p);
             }
 #pragma unroll
             for (int o = 4; o < 32; o <<= 1) more = __fadd_rn(more, __shfl_xor_sync(0xffffffffu, more, o));
-            all[i] = __fmaf_rn(all[i], less, more), best[i] = over;
+            all[m][i] = __fmaf_rn(all[m][i], less, more), best[m][i] = over;
             if (g == 0 && tile == 0) S.shrink[q] = less;
         }
         __syncthreads();
@@ -209,15 +236,19 @@ __device__ __forceinline__ void latent_means(HeadsMemory& S, const LatentRows& c
         }
 #pragma unroll
         for (int cell = 0; cell < kCells; cell += 16) {
-            const auto scale = [&](int i) { return (uint32_t) at.scale[cell + i][warp / 2]; };
+            const auto scale = [&](int i) { return (uint32_t) at.scale[cell + i][warp * kWarpColumns / kKeyGroup]; };
             const uint32_t d[2] = {scale(2 * t) | scale(2 * t + 1) << 16, scale(2 * t + 8) | scale(2 * t + 9) << 16};
-            const uint4 x = fragment<true>(at.latent, cell, 2 * warp);
-            const uint4 a[kUnits] = {make_uint4(values_of(x.x, d[0]), values_of(x.x >> 8, d[0]), values_of(x.y, d[1]), values_of(x.y >> 8, d[1])),
-                                     make_uint4(values_of(x.z, d[0]), values_of(x.z >> 8, d[0]), values_of(x.w, d[1]), values_of(x.w >> 8, d[1]))};
+            uint4 a[kUnits];
+#pragma unroll
+            for (int u = 0; u < kUnits; u += 2) {
+                const uint4 x = fragment<true>(at.latent, cell, kUnits * warp + u);
+                a[u] = make_uint4(values_of(x.x, d[0]), values_of(x.x >> 8, d[0]), values_of(x.y, d[1]), values_of(x.y >> 8, d[1]));
+                a[u + 1] = make_uint4(values_of(x.z, d[0]), values_of(x.z >> 8, d[0]), values_of(x.w, d[1]), values_of(x.w >> 8, d[1]));
+            }
 #pragma unroll
             for (int q = 0; q < kGroups; ++q) {
                 if constexpr (Cells::kSkips)
-                    if (!cells.any(at.note, k, cell / 16, q)) continue;
+                    if (!cells.any(note, k, cell / 16, q)) continue;
                 const uint2 b = shares(S.p, q, cell / 16);
 #pragma unroll
                 for (int u = 0; u < kUnits; ++u) mma_f16(sum[q][u], a[u], b);
@@ -226,8 +257,10 @@ __device__ __forceinline__ void latent_means(HeadsMemory& S, const LatentRows& c
     }
     __syncthreads();
 #pragma unroll
-    for (int i = 0; i < 2; ++i)
-        if (g == 0) S.top[tile][8 * group + 2 * t + i] = all[i];
+    for (int m = 0; m < kEachEights; ++m)
+#pragma unroll
+        for (int i = 0; i < 2; ++i)
+            if (g == 0) S.top[tile][8 * eight(m) + 2 * t + i] = all[m][i];
     __syncthreads();
     if (tid < kQueries) S.shrink[tid] = __fdiv_rn(1.0f, __fadd_rn(S.top[0][tid], S.top[1][tid]));
     __syncthreads();

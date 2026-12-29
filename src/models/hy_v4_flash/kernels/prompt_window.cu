@@ -107,12 +107,13 @@ struct WindowCells {
         chunks = (min(first + kSpan, end) - oldest + kCells - 1) / kCells;
     }
     __device__ __forceinline__ int at(int chunk, int cell) const { return oldest + chunk * kCells + cell; }
-    __device__ __forceinline__ long place(int chunk, int cell) const {
+    __device__ __forceinline__ long place(const uint32_t*, int chunk, int cell) const {
         const int p = at(chunk, cell);
         return p >= max(pos - kWindow, 0) && p < end ? p - run_base(pos) : -1;
     }
     static constexpr bool kSkips = false;                      // all but a few at the ends see each other
-    __device__ __forceinline__ void bring(int, uint32_t*) const {}
+    __device__ __forceinline__ void ahead(int, uint32_t*) const {}
+    __device__ __forceinline__ void settle(int, uint32_t*) const {}
     __device__ __forceinline__ bool sees(const uint32_t*, int chunk, int cell, int query) const {
         const int p = at(chunk, cell), row = first + query;
         return row >= pos && row < end && p <= row && p > row - kWindow;
