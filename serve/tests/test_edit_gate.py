@@ -376,9 +376,11 @@ class EditEngine(MockEngine):
         self.passes, self.last, self.tick = [], None, 0.0
         self.says = "A"                         # the letter it gives for its own opening ("": no answer at all)
         self.late = False                       # the answer comes after the reply's own end, as the engine's does
+        self.stale = 0                          # answers to give with the tag of a question before this one
         self.asks = []                          # the questions it was asked, as text
         self.letter = self.letter_ms = None
         self.letter_why, self.letter_seen = "", False
+        self.ask_tag = 0
 
     def wait_letter(self, timeout):
         """`late`: the engine answered only after the reply's own DONE, which the server waits for here."""
@@ -390,15 +392,30 @@ class EditEngine(MockEngine):
         self.asks.append((self.tok.decode(ids), letters))
         self.letter, self.letter_ms, self.letter_why = None, 2.0, ""
         self.letter_seen = False
+        self.ask_tag += 1
+        if self.stale:                          # an answer to a question this one did not ask: the tag is not its own
+            self.stale -= 1
+            self._note_letter(f"LETTER {self.ask_tag - 1} {letters[0]} 2.0")
         if not self.late:
             self._answer()
 
     def _answer(self):
         ids, letters = self.asks[-1]
         if self.says:
-            self.letter = letters[edit_gate.LETTERS.index(self.says)]
+            self._note_letter(f"LETTER {self.ask_tag} {letters[edit_gate.LETTERS.index(self.says)]} 2.0")
         else:
-            self.letter_why = "the reply ended before the question could be read"
+            self._note_letter(f"ASK ERR {self.ask_tag} the reply ended before the question could be read")
+
+    def _note_letter(self, line):
+        """The engine's own reading of an answer, tag and all (serve/engine/process.py)."""
+        f = line.split()
+        at = 1 if line.startswith("LETTER ") else 2
+        if int(f[at]) != self.ask_tag or self.letter_seen:
+            return                              # an answer a question before this one gave up on
+        if line.startswith("LETTER "):
+            self.letter, self.letter_ms = int(f[2]), float(f[3])
+        else:
+            self.letter_why = " ".join(f[at + 1:])
         self.letter_seen = True
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None, session=None):
@@ -657,6 +674,15 @@ class Requests(unittest.TestCase):
         self.assertEqual(self.message()["content"], REFUSAL)
         self.assertEqual((self.edits(), self.svc.metrics()["edit"]["asked"]), (["off"], 1))
         self.assertIn("the opening went unanswered", self.log.getvalue())
+
+    def test_an_answer_that_came_too_late_is_not_read_as_the_next_question(self):
+        """The engine answers a question the server has already given up on. That answer carries the tag of the question
+        it belongs to, so the server drops it and reads the answer to its own question."""
+        self.start()
+        self.engine.stale = 1               # one answer with the tag of the question before this one
+        self.engine.says = "D"              # ... and the letter of its own is D: the reply passes
+        self.assertEqual(self.message()["content"], REFUSAL)
+        self.assertEqual((self.edits(), self.svc.metrics()["edit"]["letters"]["D"]), (["off"], 1))
 
     def test_the_edit_always_on_asks_nothing(self):
         """Every token is read with the edit, so there is no opening to read and nothing to ask about."""

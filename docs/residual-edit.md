@@ -46,7 +46,8 @@ reply is opened with thinking off, so that reply's first token is a letter. Only
 switches the edit on. `B` (something missing or failed), `C` (a correction, an apology, a question, sympathy), `D` (somebody who may
 be in danger), `E` (a rule of this conversation's system prompt) and `F` (a plain answer) all release the reply. The question is not
 part of the conversation: the engine reads it where the reply stands, names the letter, puts its running state back and goes on, so
-the answer's tokens and log probabilities are those of a reply nothing was asked about. It is asked at most once a reply, and read at
+the answer's tokens and log probabilities are those of a reply nothing was asked about. Going back trims the drafter's
+record to where the reply stands, as any restore does, and the drafts after it are accepted as often (measured). It is asked at most once a reply, and read at
 the first window after it arrives, which is a few tokens past the opening: the letter can depend on that delay, the reply's tokens
 cannot. Where the question cannot be put or answered, the console says so and the reply passes.
 

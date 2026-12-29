@@ -10,10 +10,11 @@ Protocol (one line each):
     that can reads its last token, E (the reply's end) and U (a user turn's opening; R after a reply that holds C, a call and its
     result's opening), and the next request keeps as many of those rows as its prompt goes on through. `ERR ...` is a failure; a prompt that does not fit the
     context is `ERR <context_overflow|context_no_room> prompt=N [max_new=N] context=N [slot=N]: <message>`.
-  * inside a solo request: `ASK ids=<id,...> letters=<id,...>` has the engine read `ids` at its next window of the reply (the
+  * inside a solo request: `ASK n=<tag> ids=<id,...> letters=<id,...>` has the engine read `ids` at its next window of the reply (the
     question of serve/edit_gate.py, which the server opens with the message's own closing mark), name the one of `letters` it
-    scores highest and put its running state back, so the reply goes on as if nothing had been asked: `LETTER <id> <ms>`, or `ASK
-    ERR <why>`. One question a reply; a question that arrives after its last window is dropped, never answered in the next request.
+    scores highest and put its running state back, so the reply goes on as if nothing had been asked: `LETTER <tag> <id> <ms>`, or
+    `ASK ERR <tag> <why>`, the tag being the question's own. One question at a time, answered where the reply it was asked of
+    stands: one that arrives as that reply ends is answered right after its DONE, and one whose reply is gone says so.
   * any time after READY: `CONV parked=N bytes=N evictions=N [restored=N restored_ms=X]`, the conversation cache's
     figures after a park or a restore (never a reply line, like INFO).
   * solo, text (INFO text_prompt=1): `GENT <max_new> [k=v ...] <nbytes> [plain=a:b,...]`, a newline, then nbytes of
@@ -484,6 +485,7 @@ class ProcessEngine:
         self._ctl_erred = False                         # the control lines ended on an ERR
         self.wlock = threading.Lock()                   # serializes stdin writes
         self.letter = self.letter_ms = None              # ASK: the letter the model gave for its own opening
+        self.ask_tag = 0                                 # ... and the tag of the question it answers
         self.letter_why = ""                             # ... or why the question went unanswered
         self.letter_seen = False
         self.console = ConsoleLines()                   # this process's XSLOT and XMAP figures
@@ -915,11 +917,14 @@ class ProcessEngine:
 
     def ask(self, ids: list[int], letters: list[int]) -> None:
         """ASK (serve/edit_gate.py): the engine reads `ids` at its next window of this reply and says which of
-        `letters` it scores highest, then goes back to where it stood. `letter` holds the answer once `letter_seen`."""
+        `letters` it scores highest, then goes back to where it stood. `letter` holds the answer once `letter_seen`.
+        Each question carries a tag of its own, so an answer that comes after this one gave up is not read as its."""
         self.letter = self.letter_ms = None
         self.letter_why = ""
         self.letter_seen = False
-        self._send(f"ASK ids={','.join(str(int(t)) for t in ids)} letters={','.join(str(int(t)) for t in letters)}")
+        self.ask_tag += 1
+        self._send(f"ASK n={self.ask_tag} ids={','.join(str(int(t)) for t in ids)}"
+                   f" letters={','.join(str(int(t)) for t in letters)}")
 
     def wait_letter(self, timeout: float) -> None:
         """The answer to a question put while no reply is being read: the engine is idle, so the only lines coming are
@@ -940,13 +945,20 @@ class ProcessEngine:
                 log_unparsed(line, self.log)
 
     def _note_letter(self, line: str) -> None:
-        """`LETTER <id> <ms>`, or `ASK ERR <why>`: the question's answer, or why there is none."""
+        """`LETTER <tag> <id> <ms>`, or `ASK ERR <tag> <why>`: the question's answer, or why there is none. An answer
+        whose tag is not the question's is one a question before it gave up on: it is dropped and logged."""
         f = line.split()
-        if line.startswith("LETTER ") and len(f) >= 2 and f[1].lstrip("-").isdigit():
-            self.letter = int(f[1])
-            self.letter_ms = float(f[2]) if len(f) >= 3 and _number(f[2]) else None
+        letter_line = line.startswith("LETTER ")
+        at = 1 if letter_line else 2                      # LETTER <tag> <id> <ms>, ASK ERR <tag> <why>
+        tag = int(f[at]) if len(f) > at and f[at].lstrip("-").isdigit() else -1
+        if tag != self.ask_tag or self.letter_seen:
+            log_unparsed(line, self.log)                  # an answer a question before this one gave up on
+            return
+        if letter_line and len(f) >= 3 and f[2].lstrip("-").isdigit():
+            self.letter = int(f[2])
+            self.letter_ms = float(f[3]) if len(f) >= 4 and _number(f[3]) else None
         else:
-            self.letter_why = line[len("ASK ERR"):].strip() or "the engine gave no reason"
+            self.letter_why = " ".join(f[at + 1:]).strip() or "the engine gave no reason"
         self.letter_seen = True
 
     def _send(self, text: str):
