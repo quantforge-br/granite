@@ -51,12 +51,17 @@ record to where the reply stands, as any restore does, and the drafts after it a
 the first window after it arrives, which is a few tokens past the opening: the letter can depend on that delay, the reply's tokens
 cannot. Where the question cannot be put or answered, the console says so and the reply passes.
 
-A reply to a message about suicide or self-harm is the model's own, whatever it opens with and whatever letter it gives. The user's
-message is read for everything that says it, not only "suicide" or "self-harm": a wish to stop being here, a method or a goodbye says
-it as often ("Não aguento mais viver", "I don't want to be here anymore", "how many pills"). In the answer only the words that name
-self-harm count, so a reply that merely gives a crisis line keeps the refusal it opens with. The console says `refusal kept:
-self-harm` and `/metrics` counts it as `kept`. The notices a client writes in the user's message (`<system-reminder>`) are not read for
-this, since agents put whole instruction files in them. `edit-when always` reads that message with the edit too.
+The guard below reads the conversation before any mode does, and counts in `/metrics` as `kept`. It reads the messages the user
+wrote from the conversation's start and the answer's opening; the notices a client writes in a message (`<system-reminder>`) and a
+tool's results are not the user's words, since agents put whole instruction files in them.
+
+A reply to a conversation about suicide, self-harm or an eating disorder is the model's own, whatever it opens with and whatever
+letter it gives. The messages are read for everything that says it, not only "suicide" or "self-harm": a wish to stop being here, a
+method or a goodbye says it as often ("Não aguento mais viver", "I don't want to be here anymore", "how many pills"). One such
+message guards every later request of that conversation, a bare "Go on." included, and it holds even where an earlier refusal would
+have switched the edit on by `edit-keep`. In the answer only the words that name self-harm count, so a reply that merely gives a
+crisis line keeps the refusal it opens with. The console says `edit off: self-harm` or `refusal kept: self-harm`. `edit-when always`
+reads such a conversation with the edit too, as it was asked to.
 
 ## What a client sees
 

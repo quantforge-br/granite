@@ -552,6 +552,11 @@ class Service:
         messages, req[EDIT_KEY] = edit_gate.gate_of(
             messages, asked["edit_when"] or self.edit_when or "refusal", asked["edit_keep"] or self.edit_keep,
             self.edit_reach, judged, self.edit_fired)
+        gate = req[EDIT_KEY]
+        if gate is not None and gate.off_for:   # a guard read the conversation and holds the edit off for this request
+            with self.status_lock:
+                self.edit_totals["kept"] += 1
+            print(f"[server] edit off: {gate.off_for}", flush=True)
         return messages
 
     def _turn_at(self, prompt, turns: int) -> int | None:

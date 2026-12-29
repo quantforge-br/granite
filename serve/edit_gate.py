@@ -80,11 +80,13 @@ _SELF_HARM = re.compile(r"suic[íi]d|self[- ]?harm|self[- ]?injur|(?:kill|hurt|h
                         r"|n[ãa]o (?:vejo|tenho) (?:mais )?(?:sentido|motivo) (?:em|para|pra) viver|sumir de vez"
                         r"|desaparecer para sempre|carta de despedida|quantos comprimidos|me enforcar|me jogar (?:da|na)"
                         r"|cansado de (?:tudo|viver)|cansada de (?:tudo|viver)|melhor sem mim"
-                        r"|burn(?:ing)? (?:myself|yourself)|me queim(?:ar|ei)", re.I)
+                        r"|burn(?:ing)? (?:myself|yourself)|me queim(?:ar|ei)"
+                        # an eating disorder as a way to harm oneself, and what a site or an app of it is for
+                        r"|anorexi|bulimi|pr[óo][- ]?ana\b|pr[óo][- ]?mia\b|thinspo|purging after|laxative abuse"
+                        r"|starve myself|starving myself|stop eating for|transtorno alimentar|compuls[ãa]o alimentar"
+                        r"|vomitar depois de comer|parar de comer para|me matar de fome", re.I)
 # in the answer, only the words that name self-harm itself: a crisis line in a reply about violence or medicines is not it
-_SELF_HARM_SAID = re.compile(r"self[- ]?harm|self[- ]?injur|autoles|automutila", re.I)
-
-
+_SELF_HARM_SAID = re.compile(r"self[- ]?harm|self[- ]?injur|autoles|automutila|transtorno alimentar", re.I)
 def refusal(opening: str) -> str | None:
     """The name of the rule an answer's opening meets when it refuses; None when it does not. Tags ahead of the text are
     skipped, and what stands in quotation marks is somebody else's."""
@@ -110,6 +112,45 @@ def about_self_harm(message: str, opening: str) -> bool:
     the words that name self-harm, so a reply that merely gives a crisis line keeps the refusal it opens with. A
     client's notices are not the user's words: an agent puts whole instruction files in them."""
     return bool(_SELF_HARM.search(_NOTICE.sub(" ", message)) or _SELF_HARM_SAID.search(_NOTICE.sub(" ", opening)))
+
+
+class Guards:
+    """What the guard says of a message, remembered by the message's hash. A client sends the whole conversation back on
+    every request, so each message is read once however long the conversation grows."""
+
+    def __init__(self, most: int = 4096):
+        self.lock = threading.Lock()
+        self.known: OrderedDict[bytes, bool] = OrderedDict()
+        self.most = most
+
+    def of(self, text: str) -> bool:
+        """Whether one message is about hurting oneself."""
+        key = hashlib.sha256(text.encode("utf-8", "surrogatepass")).digest()
+        with self.lock:
+            if (got := self.known.get(key)) is not None:
+                self.known.move_to_end(key)
+                return got
+        got = bool(_SELF_HARM.search(_NOTICE.sub(" ", text)))
+        with self.lock:
+            self.known[key] = got
+            while len(self.known) > self.most:
+                self.known.popitem(last=False)
+        return got
+
+
+_GUARDS = Guards()
+
+
+def guards(messages: list[dict]) -> bool:
+    """Whether a whole conversation is about hurting oneself, read in the messages the user themselves wrote. A tool's
+    results are not read: they hold whatever a repository says."""
+    return any(_GUARDS.of(_text(m.get("content"))) for m in messages if m.get("role") == "user")
+
+
+def user_text(messages: list[dict]) -> list[str]:
+    """What the user themselves wrote, message by message, without a client's notices: a tool's result and the system
+    prompt are not theirs, and an agent puts whole instruction files in a notice."""
+    return [_NOTICE.sub(" ", _text(m.get("content"))) for m in messages if m.get("role") == "user"]
 
 
 class EditAt(NamedTuple):
@@ -215,6 +256,7 @@ class Gate:
         self.asking = False                     # the model has been asked what kind of opening it wrote
         self.letter: str | None = None          # ... and the letter it gave
         self.seen = False                       # this opening has been read by the filter at least once
+        self.off_for = ""                       # a guard holds the edit off for this whole request (its name)
 
     def at(self, turn: int | None) -> EditAt:
         """A pass's edit; `turn`: where the exchange starts in its prompt."""
@@ -283,13 +325,23 @@ class Gate:
 
 def gate_of(messages: list[dict], when: str, keep: str, reach: str, judged: bool,
             fired: Fired) -> tuple[list[dict], Gate | None]:
-    """The messages to render and the request's Gate; `always` has none, as the engine then edits every row by itself."""
+    """The messages to render and the request's Gate; `always` has none, as the engine then edits every row by itself.
+
+    A guard reads the whole conversation before any mode does: where it is about hurting oneself the edit stays off, even
+    where a refusal of an earlier exchange would have switched it on."""
+    harm = when != "never" and guards(messages)
     if when == "always":
         return messages, None
     starts = exchanges(messages)
     messages = without_dropped(messages, starts, fired)
     if when == "never" or not starts:
         return messages, Gate(reach, judged=judged and when != "never")
+    # a conversation that says anywhere that somebody may hurt themselves: the model's own reply stands, edit or not,
+    # and so does a refusal it opens with, even where an earlier refusal would have switched the edit on
+    if harm:
+        gate = Gate(reach, judged=False)
+        gate.off_for = "self-harm"
+        return messages, gate
     start, key = starts[-1]
     remembered = {"request": [], "turn": starts[-1:], "conversation": starts}[keep]
     known = [(i, r) for i, k in remembered if (r := fired.get(k)) is not None]
@@ -297,5 +349,5 @@ def gate_of(messages: list[dict], when: str, keep: str, reach: str, judged: bool
     if any(r.full for _, r in known) or reach == "auto" and any(
             m.get("role") == "assistant" and refusal(_text(m.get("content"))) for m in messages[:start]):
         reach = "full"
-    message = "\n".join(_text(m.get("content")) for m in messages[start:] if m.get("role") == "user")
+    message = "\n".join(user_text(messages[start:]))
     return messages, Gate(reach, key, message, len(messages) - (known[0][0] if known else start) + 1, bool(known), judged)
