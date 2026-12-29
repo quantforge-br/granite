@@ -92,6 +92,9 @@ __global__ void __launch_bounds__(kThreads, 1) heads_kernel(const LatentWeights 
     Told* const both = told + (size_t) (blockIdx.z * heads + head) * kSides;
     Told &to = both[side], &from = both[1 - side];
 
+    // The head's matrices are most of what a block waits for: the first of each are on their way while the warps do what comes before.
+    constexpr int kAcross = kQueryRank / kTileCols, kPlainUnits = kPlain / 16, kValueUnits = kLatent / 16 / kSides;
+
     // ---- the launch's rows: the pass's queries, and everyone's latents, normed and rounded
     const auto bring = [&](size_t offset, int words) {     // of the own tiles, 16 bytes a word
 #pragma unroll 1
@@ -113,6 +116,7 @@ __global__ void __launch_bounds__(kThreads, 1) heads_kernel(const LatentWeights 
         const float s = warp_sum(__fmul_rn(v, v));
         if (lane == 0) S.in.squares[query ? row : kPass + row][unit] = s;
     }
+    TilesAsked q_b(w.q_b.w + ((size_t) (head * kSides + side) * (kHalfHead / kTileRows) + warp / 2) * kAcross * kTileBytes<iq::Q8_0>, warp % 2 * (kAcross / 2), kAcross / 2);
     __syncthreads();
     if (tid < kPass + kRows) {
         const bool query = tid < kPass;
@@ -157,12 +161,11 @@ __global__ void __launch_bounds__(kThreads, 1) heads_kernel(const LatentWeights 
 
     // ---- the query: q_b, two warps a tile of 16 rows; its last kRope rows turned are the second block's alone
     {
-        constexpr int kAcross = kQueryRank / kTileCols;
         TileSums f;
-        run_tiles<iq::Q8_0>(f, w.q_b.w + ((size_t) (head * kSides + side) * (kHalfHead / kTileRows) + warp / 2) * kAcross * kTileBytes<iq::Q8_0>, nullptr,
-                            QueryEntries{S.in.q, n, lane}, warp % 2 * (kAcross / 2), kAcross / 2);
+        q_b.run(f, QueryEntries{S.in.q, n, lane});
         S.part.tile[warp].put(f);
     }
+    UnitsAsked k_b(w.k_b + ((size_t) (head * kSides + side) * (kCols / 32) + warp / 2) * kPlainUnits * kUnitBytes, warp % 2 * (kPlainUnits / 2), kPlainUnits / 2);
     __syncthreads();
 #pragma unroll 1
     for (int i = warp; i < n * (kHalfHead / 32); i += kWarps) {
@@ -198,10 +201,8 @@ __global__ void __launch_bounds__(kThreads, 1) heads_kernel(const LatentWeights 
     __syncthreads();
     const auto unit_sum = [&](int unit, int e) { return __fadd_rn(S.part.unit[2 * unit].at(lane, e), S.part.unit[2 * unit + 1].at(lane, e)); };
     {   // k_b, two warps a unit of 32 rows
-        constexpr int kUnits = kPlain / 16;
         UnitSums f;
-        run_units(f, w.k_b + ((size_t) (head * kSides + side) * (kCols / 32) + warp / 2) * kUnits * kUnitBytes, warp % 2 * (kUnits / 2), kUnits / 2,
-                  [&](int unit) { return g < n ? *reinterpret_cast<const uint2*>(S.query[g] + 16 * unit + 4 * c) : make_uint2(0u, 0u); });
+        k_b.run(f, [&](int unit) { return g < n ? *reinterpret_cast<const uint2*>(S.query[g] + 16 * unit + 4 * c) : make_uint2(0u, 0u); });
         S.part.unit[warp].put(f);
     }
     __syncthreads();
@@ -263,6 +264,7 @@ __global__ void __launch_bounds__(kThreads, 1) heads_kernel(const LatentWeights 
                 for (int i = 0; i < 2; ++i) S.seen.p[2 * c + i][k * kTileRows + g + 8 * r] = __fmaf_rn(turn[r][i], 1.0f / 16, v[r][i]);
         }
     }
+    UnitsAsked v_b(w.v_b + ((size_t) head * (kHeadDim / 32) + warp / 2) * (kLatent / 16) * kUnitBytes, side * kValueUnits + warp % 2 * (kValueUnits / 2), kValueUnits / 2);
     __syncthreads();
     {
         const int words = tiles * (kTileRows / 4);
@@ -371,10 +373,8 @@ __global__ void __launch_bounds__(kThreads, 1) heads_kernel(const LatentWeights 
 
     // ---- the value: v_b over the block's columns, two warps a unit of 32 rows; then the other's on top, times the output gate
     {
-        constexpr int kUnits = kLatent / 16, kMine = kUnits / kSides;
         UnitSums f;
-        run_units(f, w.v_b + ((size_t) head * (kHeadDim / 32) + warp / 2) * kUnits * kUnitBytes, side * kMine + warp % 2 * (kMine / 2), kMine / 2,
-                  [&](int unit) { return g < n ? *reinterpret_cast<const uint2*>(S.latent[g] + 16 * (unit - side * kMine) + 4 * c) : make_uint2(0u, 0u); });
+        v_b.run(f, [&](int unit) { return g < n ? *reinterpret_cast<const uint2*>(S.latent[g] + 16 * (unit - side * kValueUnits) + 4 * c) : make_uint2(0u, 0u); });
         S.part.unit[warp].put(f);
     }
     __syncthreads();

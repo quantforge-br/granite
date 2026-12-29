@@ -400,29 +400,33 @@ __global__ void __launch_bounds__(32 * kCloseWarps) close_kernel(const ExpertWei
 #pragma unroll 1
     for (int first = 0; first < T; first += kPass) {
         const int n = min(T - first, kPass);
+        // a warp asks for its weights before it waits for the other card's half of the sum
+        const auto bring = [&] {
 #pragma unroll 1
-        for (int i = tid; i < n * kHalfLatent / 8; i += 32 * kCloseWarps) {   // eight values a thread
-            const size_t at = (size_t) first * kHalfLatent + 8 * i;
-            float other[8] = {};
-            if (k.sum_link.from != nullptr) {
-                const uint4 v = take_words(k.sum_link.from + at / 2, abort);
-                other[0] = half_low(~v.x), other[1] = half_high(~v.x), other[2] = half_low(~v.y), other[3] = half_high(~v.y);
-                other[4] = half_low(~v.z), other[5] = half_high(~v.z), other[6] = half_low(~v.w), other[7] = half_high(~v.w);
-            }
+            for (int i = tid; i < n * kHalfLatent / 8; i += 32 * kCloseWarps) {   // eight values a thread
+                const size_t at = (size_t) first * kHalfLatent + 8 * i;
+                float other[8] = {};
+                if (k.sum_link.from != nullptr) {
+                    const uint4 v = take_words(k.sum_link.from + at / 2, abort);
+                    other[0] = half_low(~v.x), other[1] = half_high(~v.x), other[2] = half_low(~v.y), other[3] = half_high(~v.y);
+                    other[4] = half_low(~v.z), other[5] = half_high(~v.z), other[6] = half_low(~v.w), other[7] = half_high(~v.w);
+                }
 #pragma unroll
-            for (int j = 0; j < 8; ++j) x[0][8 * i + j] = (uint16_t) bf_bits(__fadd_rn(k.sum[at + j], other[j]));
-        }
-        __syncthreads();
+                for (int j = 0; j < 8; ++j) x[0][8 * i + j] = (uint16_t) bf_bits(__fadd_rn(k.sum[at + j], other[j]));
+            }
+            __syncthreads();
+        };
         if (warp < 2) {
+            UnitsAsked asked(w.up + (size_t) tile * kUnits * kUnitBytes, warp * (kUnits / 2), kUnits / 2);
+            bring();
             UnitSums f;
-            run_units(f, w.up + (size_t) tile * kUnits * kUnitBytes, warp * (kUnits / 2), kUnits / 2, [&](int unit) {
-                return (lane >> 2) < n ? *reinterpret_cast<const uint2*>(x[lane >> 2] + 16 * unit + 4 * (lane & 3)) : make_uint2(0u, 0u);
-            });
+            asked.run(f, [&](int unit) { return (lane >> 2) < n ? *reinterpret_cast<const uint2*>(x[lane >> 2] + 16 * unit + 4 * (lane & 3)) : make_uint2(0u, 0u); });
             up[warp].put(f);
         } else {
+            TilesAsked asked(w.shared_out.w + (size_t) (2 * tile + warp - 2) * kOutTiles * kTileBytes<iq::Q8_0>, 0, kOutTiles);
+            bring();
             TileSums f;
-            run_tiles<iq::Q8_0>(f, w.shared_out.w + (size_t) (2 * tile + warp - 2) * kOutTiles * kTileBytes<iq::Q8_0>, nullptr,
-                                entries(k.shared, kFfShare, lane, [&](int e) { return e < n ? first + e : -1; }), 0, kOutTiles);
+            asked.run(f, entries(k.shared, kFfShare, lane, [&](int e) { return e < n ? first + e : -1; }));
             shared[warp - 2].put(f);
         }
         __syncthreads();

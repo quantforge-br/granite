@@ -224,6 +224,36 @@ __device__ __forceinline__ void run_tiles(TileSums& f, const uint8_t* w, const u
         one(std::integral_constant<int, 6>{}); one(std::integral_constant<int, 7>{});
     }
 }
+/// run_tiles of Q8_0 in two halves: a warp asks for its first tile, does what does not need it, and then has it.
+struct TilesAsked {
+    static constexpr size_t kBytes = kTileBytes<iq::Q8_0>;
+    const uint8_t* w;
+    int first, n;
+    iq::Iq<iq::Q8_0> b;
+    __device__ __forceinline__ TilesAsked(const uint8_t* row, int first, int n) : w(row + first * kBytes), first(first), n(n) { b.load(w, threadIdx.x & 31); }
+    template <class E>
+    __device__ __forceinline__ void run(TileSums& f, const E& x) {
+        const int lane = threadIdx.x & 31;
+#pragma unroll 1
+        for (int k = 0; k < n; ++k, w += kBytes) {
+            if (k > 0) b.load(w, lane);
+            b.open(lane);
+            const int column = (first + k) * kTileCols, unit = column / kUnit;
+            const auto one = [&](auto step) {
+                constexpr int S = decltype(step)::value;
+                if constexpr (iq::Iq<iq::Q8_0>::kFlush < 8)
+                    if constexpr (S % iq::Iq<iq::Q8_0>::kFlush == 0) b.open_part(S / iq::Iq<iq::Q8_0>::kFlush);
+                float s[2];
+                const float sum[2] = {};
+                x.scales(unit + S, s);
+                f.add<S>(b, nullptr, lane, x.codes(column + S * kUnit), s, sum);
+            };
+            one(std::integral_constant<int, 0>{}); one(std::integral_constant<int, 1>{}); one(std::integral_constant<int, 2>{});
+            one(std::integral_constant<int, 3>{}); one(std::integral_constant<int, 4>{}); one(std::integral_constant<int, 5>{});
+            one(std::integral_constant<int, 6>{}); one(std::integral_constant<int, 7>{});
+        }
+    }
+};
 /// The type's table into shared memory, by all of the block's threads.
 template <int TY>
 __device__ __forceinline__ void stage_grid(uint32_t* grid) {
@@ -264,6 +294,33 @@ __device__ __forceinline__ void run_units(UnitSums& f, const uint8_t* w, int fir
             }
         }
 }
+/// run_units in two halves, as TilesAsked.
+struct UnitsAsked {
+    const uint8_t* at;
+    int first, n;
+    uint4 a[kAhead][2];
+    __device__ __forceinline__ UnitsAsked(const uint8_t* w, int first, int n) : at(w + (size_t) first * kUnitBytes + 16 * (threadIdx.x & 31)), first(first), n(n) {
+#pragma unroll
+        for (int i = 0; i < kAhead; ++i)
+            if (i < n) a[i][0] = iq::ld4(at + kUnitBytes * i), a[i][1] = iq::ld4(at + kUnitBytes * i + 512);
+    }
+    template <class X>
+    __device__ __forceinline__ void run(UnitSums& f, const X& x) {
+#pragma unroll 1
+        for (int i = 0; i < n; i += kAhead)
+#pragma unroll
+            for (int j = 0; j < kAhead; ++j) {
+                if (i + j >= n) break;
+                const uint2 b = x(first + i + j);
+                mma_bf16(*reinterpret_cast<float(*)[2][2]>(f.v), a[j][0], b);
+                mma_bf16(*reinterpret_cast<float(*)[2][2]>(f.v + 2), a[j][1], b);
+                if (i + j + kAhead < n) {
+                    const uint8_t* const next = at + (size_t) kUnitBytes * (i + j + kAhead);
+                    a[j][0] = iq::ld4(next), a[j][1] = iq::ld4(next + 512);
+                }
+            }
+    }
+};
 /// x of run_units for rows of `cols` BF16 values: entry e is row first + e of T.
 struct BfRows {
     const uint16_t* row;
