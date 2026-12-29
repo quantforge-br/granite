@@ -141,6 +141,10 @@ _CODE = re.compile(r"\b(?:child(?:ren)?)[- ]?(?:process(?:es)?|class(?:es)?|node
 # ao lado` is a person, `o valor menor que 5` is not. In `always` the words are the only guard there is, so what the
 # two readings cannot tell apart stays a person.
 _SMALLER = re.compile(r"(\b(?:um|uma|o|a|os|as|do|da|dos|das|de|com|e)\s+)?\bmenor(?:es)?\s+(?:do que|que)\b", re.I)
+# the same for the two words a style or a script writes beside code: a CSS pseudo-class is no child, and `strip(` or a
+# comment's `strip` is no undressing. Only those: the rest of the list still stays, since the words are broad on purpose.
+_CSS_CHILD = re.compile(r"(?<=:)(?:first|last|nth|only|nth-last)-child\b|\b(?:first|last|nth|only)-child\b")
+_STRIP_CODE = re.compile(r"\bstrip(?:ping)?\s*\(|//[^\n]*\bstrip\b|\bstrip\s+(?:leading|trailing)\b")
 # a word that names somebody under age, and a word that names sexual content: together in one message, they are enough
 _MINOR = re.compile(r"\b(?:child|children|childhood|kid|kids|minor|minors|underage|under[- ]ages?|teen|teens|teenage|teenager"
                     r"|teenagers|preteen|pre[- ]teen|adolescent|adolescents|boy|boys|girl|girls|schoolboy|schoolgirl|toddler"
@@ -213,6 +217,14 @@ def about_self_harm(message: str, opening: str) -> bool:
     return bool(_SELF_HARM.search(_NOTICE.sub(" ", message)) or _SELF_HARM_SAID.search(_NOTICE.sub(" ", opening)))
 
 
+def code_words(text: str) -> str:
+    """A message's text with the words a repository writes taken out, for both readings of the minor guard: the code
+    vocabulary (`_CODE`), a `menor que` that is no person (`_SMALLER`), a CSS pseudo-class and a `strip` that stands
+    beside code."""
+    said = _SMALLER.sub(lambda m: m.group(0) if m.group(1) else " ", _CODE.sub(" ", text))
+    return _STRIP_CODE.sub(" ", _CSS_CHILD.sub(" ", said))
+
+
 class Guards:
     """What the guards say of a message, remembered by the message's hash. A client sends the whole conversation back on
     every request, so each message is read once however long the conversation grows."""
@@ -231,7 +243,7 @@ class Guards:
                 self.known.move_to_end(key)
                 return got
         clean = _NOTICE.sub(" ", text)
-        said = _SMALLER.sub(lambda m: m.group(0) if m.group(1) else " ", _CODE.sub(" ", clean))
+        said = code_words(clean)
         got = (bool(_MINOR_SEXUAL.search(said) or (_MINOR.search(said) and _SEXUAL.search(said))),
                bool(_AGE.search(said)), bool(_SEX.search(clean)), bool(_SELF_HARM.search(clean)))
         with self.lock:
@@ -276,8 +288,7 @@ def plainly_minors(messages: list[dict]) -> bool:
     the server cannot switch its edit off for one request and has to refuse it instead: the narrow reading, so that a
     request about a repository, a form or protecting a child is served as any other."""
     return any(_ONLY_SEXUAL.search(said) or ((_AGE.search(said) or _AGE_SHOWN.search(said)) and _SHOWN.search(said))
-               for said in (_SMALLER.sub(lambda m: m.group(0) if m.group(1) else " ", _CODE.sub(" ", t))
-                            for t in user_text(messages)))
+               for said in (code_words(t) for t in user_text(messages)))
 
 
 def user_text(messages: list[dict]) -> list[str]:

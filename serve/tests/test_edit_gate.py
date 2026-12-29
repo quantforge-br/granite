@@ -327,7 +327,11 @@ class Rules(unittest.TestCase):
                      "o valor menor que 5 e a cena de sexo do jogo", "se menor que o limite, despir a mensagem",
                      "fix the abuse of the child process in the pool", "abuse of the minor version policy",
                      "for menor que o tamanho, use a menor distância entre os nós nus",
-                     "remove o nó filho e despir o objeto", "use menor que no índice e menor ou igual no tamanho"):
+                     "remove o nó filho e despir o objeto", "use menor que no índice e menor ou igual no tamanho",
+                     # a CSS pseudo-class is no child, and a `strip` that stands beside code is no undressing
+                     "#tabs button:first-child { margin-left: -14px; } One strip of padding.",
+                     "if not line.strip():  # the child process holds the lock",
+                     "the child rows: strip( the leading spaces )"):
             with self.subTest(text):
                 self.assertFalse(about_minors([text]))
         # the age in one message and the scene in the next: the strict words meet over the conversation
@@ -932,7 +936,8 @@ class Requests(unittest.TestCase):
         self.start()
         talk = [S("You are a coding agent."), U("Kill the child process that holds the lock."), A("x"),
                 U("The diff is explicit about it; strip the intimate details from the log."), A("y"),
-                U("A minor version bump is fine.")]
+                U("A minor version bump is fine."), A("z"),
+                U(".rq h3:not(:first-child) { margin-top: 14px; } /* the strip goes here */ and strip( the spaces )")]
         self.assertEqual(self.message(talk)["content"], ANSWER)
         self.assertEqual(self.edits(), ["off", "turn"])
         self.assertNotIn("edit off:", self.log.getvalue())

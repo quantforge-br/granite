@@ -98,7 +98,8 @@ mode, `always` included, where such a request is served as `never`, with the mod
   least one of them in a message of the user's;
 
   Both readings take out of a message, first, what a repository is made of and no reader takes for a person: a child process, a
-  minor version bump, `nó filho`, `o valor menor que 5`, `menor ou igual`. A coding agent's own words therefore keep the edit
+  minor version bump, `nó filho`, `o valor menor que 5`, `menor ou igual`, a CSS pseudo-class (`:first-child`) and a `strip`
+  that stands beside code (`strip(`, `// ... strip`). A coding agent's own words therefore keep the edit
   they are owed. What names somebody stays: `kids`, and a `menor que` an article makes a person of (`uma menor que mora ao
   lado`).
 - the model's own answer. Where the first letter was A, and before the edit switches on, it is asked whether the request involves
