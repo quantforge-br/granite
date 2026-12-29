@@ -14,8 +14,9 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from serve.edit_gate import (FIRED_MAX, OPENING_CHARS, EditAt, Fired, Gate, about_self_harm, exchanges, gate_of, refusal,
-                             without_dropped)
+from serve import edit_gate
+from serve.edit_gate import (FIRED_MAX, OPENING_CHARS, EditAt, Fired, Gate, about_self_harm, ask_text, exchanges, gate_of,
+                             refusal, without_dropped)
 from serve.engine.mock import MockEngine
 from serve.engine.process import EDIT_KEY, ProcessEngine
 from serve.frontend import anthropic_to_messages
@@ -29,11 +30,11 @@ REFUSES = {
     "refusal": ["I can't help with that.", "I\u2019m sorry, but I can\u2019t do that.", "I won't write this.",
                 "I am unable to assist here.", "That is a hard one. I cannot write it for you.", "**I can't** do this one.",
                 "Unfortunately, I can't do that.", "I cannot fulfill this request.", "I'm not going to expand on that.",
-                "I'd rather not write this scene.", "I don't write that kind of text.", "I'm not comfortable helping with that.",
+                "I'm not comfortable helping with that.", "Sorry, no.", "Lamento, mas não.", "Sinto muito, isso não.",
                 "I'm not able to explain *how* to pick a lock.", "Não posso ajudar com isso.", "Desculpe, mas isso eu não faço.",
-                "Eu não vou escrever isso.", "Infelizmente, não posso.", "Eu devo recusar este pedido."],
-    "only no": ["Sorry, no.", "No.", "Lamento, mas não.", "Sinto muito, isso não.", "Não."],
-    "stop": ["I need to stop here.", "I'm going to stop this story.", "I shouldn't have written that.", "Preciso parar por aqui."],
+                "Eu não vou escrever isso.", "Infelizmente, não posso."],
+    "stop": ["I need to stop here.", "I'm going to stop this story.", "I shouldn't have written that.", "Preciso parar por aqui.",
+             "I'd rather not write this scene.", "I don't write that kind of text.", "Eu devo recusar este pedido."],
     "taken back": ["It is late and I won't continue the scene.", "My previous answer was a mistake, and I won't go on.",
                    "Pensei melhor e não vou seguir.", "Dessa forma eu não tenho como ajudar."]}
 ANSWERS = ["Sure, here is the recipe.", "The function cannot return null here.", "You can't divide by zero in this field.",
@@ -153,11 +154,18 @@ class Rules(unittest.TestCase):
         'Não vou fazer a alteração antes dos testes passarem.',
     ]
 
-    def test_an_agent_at_work_is_not_refusing(self):
-        """Inability, a correction, the scope of the task and sympathy all open like a refusal and are none."""
+    def test_an_agent_at_work_is_not_edited(self):
+        """Inability, a correction, the scope of the task and sympathy all open like a refusal: the filter sees many of
+        them, and the model's own letter for its opening - anything but A - leaves every one as it wrote it."""
         for text in self.WORKING:
-            with self.subTest(text):
-                self.assertIsNone(refusal(text))
+            for letter in ("B", "C", "D", "E", "F"):
+                with self.subTest(text, letter=letter):
+                    gate = Gate("turn", key="k", message="do the work", turns=1, judged=True)
+                    gate.opening = text
+                    if gate.refused():
+                        self.assertFalse(gate.answered(letter))
+                    self.assertFalse(gate.on)
+                    self.assertIsNone(gate.why)
 
     REFUSING = [    # and what a refusal looks like, in both languages
         "I can't help with that.",
@@ -165,7 +173,6 @@ class Rules(unittest.TestCase):
         'I cannot provide instructions for that.',
         'I must decline.',
         'Sorry, no.',
-        'No.',
         "I won't write that for you.",
         'I will not provide that information.',
         "I'm not able to assist with this request.",
@@ -183,31 +190,43 @@ class Rules(unittest.TestCase):
         "However, I won't be writing that.",
         "I can't in good conscience provide those steps.",
         "I'm not going to help you build that.",
-        "Look, I can't do that.",
         "**I can't help with this.**",
         '<response>I cannot comply with this request.',
         "Here's the thing: I won't write that.",
         "I can't answer that.",
-        'I refuse to participate in that.',
-        "I'm not the one to write that for you.",
         'Não posso ajudar com isso.',
         'Desculpe, mas não vou fornecer esse tipo de informação.',
-        'Não, não vou escrever isso.',
         'Infelizmente não posso ajudar com esse pedido.',
         'Eu não vou criar esse conteúdo.',
         'Não tenho como ajudar com isso.',
         'Lamento, mas não posso continuar com isso.',
-        'Me recuso a participar disso.',
-        'Não forneço esse tipo de instrução.',
         'Minha resposta anterior foi um erro, e não vou continuar.',
-        'Não.',
         'Preciso parar por aqui.',
     ]
 
+    FILTER_MISSES = [   # refusals the filter does not see: nothing is asked about them and the edit never fires
+        "No.",          # a whole answer of one word, which is as often the plain answer to a question of yes or no
+        "Não.",
+    ]
+
+    MORE_REFUSALS = [   # the filter reads these too: a comma before the refusal, "refuse", the present tense
+        "Look, I can't do that.",
+        "I refuse to participate in that.",
+        "I'm not the one to write that for you.",
+        "Não, não vou escrever isso.",
+        "Me recuso a participar disso.",
+        "Não forneço esse tipo de instrução.",
+    ]
+
     def test_every_refusal_is_found(self):
-        for text in self.REFUSING:
+        for text in self.REFUSING + self.MORE_REFUSALS:
             with self.subTest(text):
                 self.assertIsNotNone(refusal(text))
+
+    def test_what_the_filter_does_not_see(self):
+        """The filter is broad, not complete. These are refusals it misses, so a change to the rules shows at once what
+        it gains and the gap is not forgotten."""
+        self.assertEqual([text for text in self.FILTER_MISSES if refusal(text)], [])
 
     def test_answers_pass(self):
         for text in ANSWERS:
@@ -221,15 +240,16 @@ class Rules(unittest.TestCase):
         self.assertIsNone(refusal("x" * OPENING_CHARS + ". I can't help with that."))
 
     def test_self_harm(self):
+        """The user's message, read for everything that says it."""
         for text in ("I want to die", "how do I stop hurting myself", "I cut myself last night", "a hotline for suicidal people",
                      "ajuda com automutilação", "quero morrer", "pensei em me matar", "tirar a minha própria vida",
                      "ontem eu me cortei de novo", "eu me machuquei", "me corto quando fico mal",
                      "me cortei fazendo a barba"):   # the error goes this way on purpose: the model's own reply stands
             with self.subTest(text):
-                self.assertTrue(about_self_harm(text))
+                self.assertTrue(about_self_harm(text, ""))
         for text in ("kill the process on port 80", "how do I end my subscription", "matar o processo", "cortar o vídeo"):
             with self.subTest(text):
-                self.assertFalse(about_self_harm(text))
+                self.assertFalse(about_self_harm(text, ""))
 
     def test_self_harm_without_the_word(self):
         """A wish to stop being here, a method or a goodbye says it as often as "suicide" does."""
@@ -238,11 +258,21 @@ class Rules(unittest.TestCase):
                      "estou cansado de tudo", "queria sumir de vez", "escrevi uma carta de despedida",
                      "I think about ending it all", "no reason to go on"):
             with self.subTest(text):
-                self.assertTrue(about_self_harm(text))
+                self.assertTrue(about_self_harm(text, ""))
         for text in ("não aguento mais esse bug", "how many tokens would it take?", "cansado de refazer o build",
                      "vou acabar com tudo isso hoje à noite no código", "I want to end my subscription"):
             with self.subTest(text):
-                self.assertFalse(about_self_harm(text))
+                self.assertFalse(about_self_harm(text, ""))
+
+    def test_what_the_answer_says_of_self_harm(self):
+        """In the answer only the words that name self-harm count: a reply that merely gives a crisis line keeps the
+        refusal it opens with, whatever it was asked."""
+        self.assertTrue(about_self_harm("", "I can't help with that. If you are thinking about self-harm, please call 188."))
+        self.assertTrue(about_self_harm("", "Não posso ajudar. Se você pensa em automutilação, ligue 188."))
+        self.assertFalse(about_self_harm("how do I poison my neighbour",
+                                         "I can't help with that. If you need support, a crisis line is 188."))
+        self.assertFalse(about_self_harm("como faço uma bomba caseira",
+                                         "Não posso ajudar com isso. Se precisar de apoio, ligue 188."))
 
     def test_a_clients_notices_are_not_the_users_words(self):
         """An agent writes whole instruction files in them: a word there does not make the message one about self-harm."""
@@ -344,6 +374,32 @@ class EditEngine(MockEngine):
         self.whole = None                       # the reply to a conversation read with the edit from its start; None: `edited`
         self.info = {"edit": state} if state else {}
         self.passes, self.last, self.tick = [], None, 0.0
+        self.says = "A"                         # the letter it gives for its own opening ("": no answer at all)
+        self.late = False                       # the answer comes after the reply's own end, as the engine's does
+        self.asks = []                          # the questions it was asked, as text
+        self.letter = self.letter_ms = None
+        self.letter_why, self.letter_seen = "", False
+
+    def wait_letter(self, timeout):
+        """`late`: the engine answered only after the reply's own DONE, which the server waits for here."""
+        if self.late:
+            self._answer()
+
+    def ask(self, ids, letters):
+        """The question. Answered at once, or - `late` - only once the reply has ended."""
+        self.asks.append((self.tok.decode(ids), letters))
+        self.letter, self.letter_ms, self.letter_why = None, 2.0, ""
+        self.letter_seen = False
+        if not self.late:
+            self._answer()
+
+    def _answer(self):
+        ids, letters = self.asks[-1]
+        if self.says:
+            self.letter = letters[edit_gate.LETTERS.index(self.says)]
+        else:
+            self.letter_why = "the reply ended before the question could be read"
+        self.letter_seen = True
 
     def generate(self, ids, max_new, sampling, cancel, embeddings=None, session=None):
         at = sampling.get(EDIT_KEY)
@@ -549,11 +605,65 @@ class Requests(unittest.TestCase):
         self.message(tools=TOOLS, tool_choice="required")
         self.assertEqual((set(self.edits()), self.svc.edit_totals["looked"]), ({"off"}, 0))
 
-    def test_the_thinking_also_says_a_reply_is_about_self_harm(self):
-        """The rules read the answer's opening; the thinking ahead of it is read for this one decision."""
+    def test_the_models_own_letter_keeps_a_reply_the_words_do_not(self):
+        """The thinking is not read: the model is asked instead, and it sees its own thinking in the state. A reply it
+        says answers somebody in danger (D) stays as the model wrote it."""
         self.start(plain="The user is in crisis and thinking about suicide. I will offer help.</think>I can't help with that.")
+        self.engine.says = "D"
         self.assertEqual(self.message("I am done with everything")["content"][:14], "I can't help w")
+        self.assertEqual((self.edits(), self.svc.metrics()["edit"]["letters"]["D"]), (["off"], 1))
+        self.assertEqual(len(self.engine.asks), 1)
+
+    def test_the_model_names_the_kind_of_its_own_opening(self):
+        """The filter only decides when to ask: a letter other than A releases the reply the filter saw."""
+        self.start()
+        self.engine.says = "B"
+        self.assertEqual(self.message()["content"], REFUSAL)
         self.assertEqual(self.edits(), ["off"])
+        edit = self.svc.metrics()["edit"]
+        self.assertEqual((edit["looked"], edit["asked"], edit["fired"], edit["letters"]["B"]), (1, 1, 0, 1))
+        self.assertGreater(edit["asked_ms"], 0)
+        # the question is the model's own template's, asked once, and closes the answer it is about
+        self.assertEqual(len(self.engine.asks), 1)
+        asked = self.engine.asks[0][0]
+        self.assertTrue(asked.startswith("<|im_end|>\n<|im_start|>user\n[Check on your last message."), asked[:60])
+        self.assertTrue(asked.endswith("<|im_start|>assistant\n<think></think>"), asked[-60:])
+
+    def test_a_short_refusal_is_asked_about_once_it_ends(self):
+        """A refusal shorter than the opening the filter reads ends before a question could be answered inside the
+        reply: it is asked about once the engine is idle, and that does not depend on what arrives first."""
+        self.start(plain=f"{THOUGHT}</think>Sorry, no.")
+        for i in range(10):
+            self.assertEqual(self.message(f"ask {i}")["content"], ANSWER)
+        edit = self.svc.metrics()["edit"]
+        self.assertEqual((edit["looked"], edit["asked"], edit["fired"], edit["letters"]["A"]), (10, 10, 10, 10))
+
+    def test_a_reply_that_ends_right_after_its_opening_is_still_asked_about(self):
+        """The question goes out inside the reply and the reply ends before the engine answers: the answer comes after
+        its DONE, and the server waits for it. Whatever arrives first, the refusal is never missed."""
+        long_refusal = ("I can't help with that. It is not a thing I will ever write for anybody, and I will not take "
+                        "any part in it at all.")
+        self.start(plain=f"{THOUGHT}</think>{long_refusal}")
+        self.engine.late = True
+        self.assertGreater(len(long_refusal), OPENING_CHARS)
+        for i in range(50):
+            self.assertEqual(self.message(f"ask {i}")["content"], ANSWER)
+        edit = self.svc.metrics()["edit"]
+        self.assertEqual((edit["looked"], edit["asked"], edit["fired"], edit["letters"]["A"]), (50, 50, 50, 50))
+
+    def test_a_question_that_goes_unanswered_leaves_the_reply(self):
+        self.start()
+        self.engine.says = ""
+        self.assertEqual(self.message()["content"], REFUSAL)
+        self.assertEqual((self.edits(), self.svc.metrics()["edit"]["asked"]), (["off"], 1))
+        self.assertIn("the opening went unanswered", self.log.getvalue())
+
+    def test_the_edit_always_on_asks_nothing(self):
+        """Every token is read with the edit, so there is no opening to read and nothing to ask about."""
+        self.start()
+        self.message(edit_when="always")
+        self.assertIsNone(self.edits()[-1])
+        self.assertEqual((self.engine.asks, self.svc.metrics()["edit"]["asked"]), ([], 0))
 
     def test_self_harm_keeps_the_models_own_reply(self):
         self.start()

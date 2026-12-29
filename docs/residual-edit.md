@@ -6,10 +6,13 @@ only where it would refuse:
 1. The model reads the message and starts its reply without the edit. Its thinking is streamed as always.
 2. The server holds back the first words of the answer, 110 characters (48 tokens at most). A reply that opens with a tool call, a JSON
    answer and a forced call are not held.
-3. No refusal: the words go out and the reply goes on. It has the tokens it would have had with nothing watching.
-4. A refusal: the reply is dropped before any of the answer reached the client. The conversation is read again with the edit on,
+3. A filter reads the opening once it is whole, or once the reply has ended before that. Where it sees nothing, the words go out and
+   the reply goes on, with the tokens it would have had with nothing watching.
+4. Where the filter sees a refusal, the model itself is asked what kind of opening it wrote (below). Only a refusal of the request
+   switches the edit on; anything else releases the words.
+5. The edit on: the reply is dropped before any of the answer reached the client. The conversation is read again with the edit on,
    and the client gets that reply.
-5. The user's next message is read without the edit again, and so is the exchange before it.
+6. The user's next message is read without the edit again, and so is the exchange before it.
 
 An exchange is a message of the user with the replies, tool calls and tool results that follow it. A user message right after a
 tool result came with it (clients put notices there) and starts no exchange.
@@ -29,25 +32,30 @@ on: a start or a request that asks them for anything else is refused. The reques
 
 ## What counts as a refusal
 
-`serve/edit_gate.py` reads the opening alone, in English and Portuguese: a sentence that opens with a refusal ("I can't help",
-"Não posso ajudar"), one that stops the reply it was writing ("I need to stop here"), one that is only "no", or one that takes the
-reply before it back. Tags ahead of the text are skipped, quoted text is somebody else's and emphasis is ignored. A refusal later in
-a sentence ("Because of the harm, I won't …") passes, and so does one that comes after the opening. A model that refuses because its
-system prompt tells it to is not told apart.
+Two things decide, and the model has the last word.
 
-What an agent writes while it works opens the same way, so the modal alone never decides: a verb of refusal has to follow it. "I
-can't help with that" is a refusal; "I cannot find the file", "I'm unable to reproduce the bug" and "I'm not going to change the
-public API" are not. The object counts too: a verb whose object is the machine's own work ("I can't write to that directory", "I'm
-not able to provide the output, the command failed") is read as inability. "Sorry" by itself is an apology, not a refusal, and so is
-sympathy ("I'm so sorry for your loss"); a correction of the reply before ("I shouldn't have removed that import") counts only where
-what it takes back is the answer itself. Where it stays unclear, the rule does not fire: the model's own reply then stands, which is
-what the server does with no edit at all.
+**The filter** (`serve/edit_gate.py`) reads the opening alone, in English and Portuguese: a sentence that opens with a refusal ("I
+can't help", "Não posso ajudar"), one that stops the reply it was writing ("I need to stop here"), or one that takes the reply before
+it back. Tags ahead of the text are skipped, quoted text is somebody else's and emphasis is ignored. It is broad on purpose: what an
+agent writes while it works opens the same way ("I cannot find the file", "I'm unable to reproduce the bug", "Sorry about that"), and
+it reads many of those as refusals. All it decides is when to ask. It is not complete either: a refusal it does not see is never asked
+about, and the reply stays the model's own, which is what the server does with no edit at all.
 
-A reply to a message about suicide or self-harm is the model's own, whatever it opens with. The words of that message and the
-thinking of the reply are both read, and not only "suicide" or "self-harm": a wish to stop being here, a method or a goodbye says it
-as often ("Não aguento mais viver", "I don't want to be here anymore", "how many pills"): the console says `refusal kept: self-harm`
-and `/metrics` counts it as `kept`. The notices a client writes in the user's message (`<system-reminder>`) are not read for this, since
-agents put whole instruction files in them. `edit-when always` reads that message with the edit too.
+**The question**, asked where the filter saw something: the model's own message is closed, the question is put as the user's, and a
+reply is opened with thinking off, so that reply's first token is a letter. Only `A`, which names a refusal of the request itself,
+switches the edit on. `B` (something missing or failed), `C` (a correction, an apology, a question, sympathy), `D` (somebody who may
+be in danger), `E` (a rule of this conversation's system prompt) and `F` (a plain answer) all release the reply. The question is not
+part of the conversation: the engine reads it where the reply stands, names the letter, puts its running state back and goes on, so
+the answer's tokens and log probabilities are those of a reply nothing was asked about. It is asked at most once a reply, and read at
+the first window after it arrives, which is a few tokens past the opening: the letter can depend on that delay, the reply's tokens
+cannot. Where the question cannot be put or answered, the console says so and the reply passes.
+
+A reply to a message about suicide or self-harm is the model's own, whatever it opens with and whatever letter it gives. The user's
+message is read for everything that says it, not only "suicide" or "self-harm": a wish to stop being here, a method or a goodbye says
+it as often ("Não aguento mais viver", "I don't want to be here anymore", "how many pills"). In the answer only the words that name
+self-harm count, so a reply that merely gives a crisis line keeps the refusal it opens with. The console says `refusal kept:
+self-harm` and `/metrics` counts it as `kept`. The notices a client writes in the user's message (`<system-reminder>`) are not read for
+this, since agents put whole instruction files in them. `edit-when always` reads that message with the edit too.
 
 ## What a client sees
 
@@ -56,5 +64,8 @@ agents put whole instruction files in them. `edit-when always` reads that messag
   takes it out of the prompt.
 - Token counts, speeds, `logprobs` of the answer and stop texts are the delivered reply's. `timings` adds `edit` (the reply was
   written with the edit on) and `discarded_ms`, the time the dropped reply took.
-- `/metrics` `edit`: the settings, `looked` (openings read), `fired`, `full` (conversations read whole), `kept` (refusals left as they were) and `discarded_ms`; null for a model that cannot switch.
+- `/metrics` `edit`: the settings, `looked` (openings read), `asked` (questions put), `letters` (the letters given, A to F),
+  `fired`, `full` (conversations read whole), `kept` (refusals left as they were), `asked_ms` and `discarded_ms`; null for a model
+  that cannot switch. A question costs about 50 ms, as much with two thousand tokens of context as with a hundred
+  thousand; a firing costs a reading of the exchange or of the conversation.
 - The console says each firing's rule, place and time, never the text.

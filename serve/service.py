@@ -59,6 +59,7 @@ ANSWER_ROOM_MIN_CAP = 32
 ANSWER_RESERVE_MIN = 512
 QUEUE_BEAT_S = 10.0         # a request waiting for the single turn sends a keep-alive this often
 KEEPALIVE_S = 10.0          # a stream quiet this long (a held-back tool argument) gets a keep-alive
+ASK_WAIT_S = 5.0            # the answer to a question put about a reply that has ended (serve/edit_gate.py)
 # live tok/s is a windowed rate: a mean since the first token spikes at the start of an answer
 RATE_WINDOW_S = 2.0
 RATE_SAMPLES = 1024         # (time, generated) samples kept per request: the window at up to ~500 tok/s, one per token
@@ -189,7 +190,9 @@ class Service:
         self.reasoning_effort: str | None = None         # effort for a request that names none (None: the template's)
         self.thinking_loop_tokens = 256                  # one token repeated this often in the thinking ends it (0: off)
         self.edit_fired = edit_gate.Fired()
-        self.edit_totals = {"looked": 0, "fired": 0, "full": 0, "kept": 0, "discarded_ms": 0.0}
+        self.edit_totals = {"looked": 0, "asked": 0, "fired": 0, "full": 0, "kept": 0, "asked_ms": 0.0,
+                            "discarded_ms": 0.0, "letters": dict.fromkeys(edit_gate.LETTERS, 0)}
+        self._ask: tuple[list[int], list[int]] | None = None   # the question's tokens and the letters' ids
         self.anthropic_think_unasked = True               # "anthropic_thinking": "on_request" -> False
         self.stop_ids = {t for s in self.dialect.stop_texts for t in tokenizer.encode(s, parse_special=True)}
 
@@ -1518,12 +1521,63 @@ class Service:
         return timings
 
     def _refused(self, gate) -> bool:
+        """Whether the answer's opening looks like a refusal, which is what the model is asked about. `looked` counts
+        the openings read, not the reads: the filter runs again as each token arrives."""
+        kept = gate.kept
         refused = gate.refused()
         with self.status_lock:
-            self.edit_totals["looked"] += 1
-            self.edit_totals["kept"] += gate.kept
-        gate.kept = False
+            self.edit_totals["looked"] += not gate.seen
+            self.edit_totals["kept"] += gate.kept and not kept
+        gate.seen = True
         return refused
+
+    def ask_ids(self) -> tuple[list[int], list[int]]:
+        """The question about an answer's opening (serve/edit_gate.py) as this model's own tokens, and the ids of its
+        letters; built once."""
+        if self._ask is None:
+            ids = self.tok.encode(edit_gate.ask_text(self.template), parse_special=True)
+            letters = [self.tok.encode(letter, parse_special=True) for letter in edit_gate.LETTERS]
+            if not ids or any(len(x) != 1 for x in letters):
+                raise ValueError("this model writes the question's letters as more than one token each")
+            self._ask = (ids, [x[0] for x in letters])
+        return self._ask
+
+    def _ask_now(self, gate) -> bool:
+        """Ask the model what kind of opening it wrote; it answers at its next window. False: the question could not be
+        put at all, and the reply is the model's own."""
+        try:
+            self.engine.ask(*self.ask_ids())
+        except Exception as e:  # noqa: BLE001
+            print(f"[server] warning: the opening could not be asked about ({type(e).__name__}: {e}), "
+                  "the reply passes", flush=True)
+            gate.answered(None)
+            return False
+        gate.asking = True
+        with self.status_lock:
+            self.edit_totals["asked"] += 1
+        return True
+
+    def _wait_letter(self) -> None:
+        """Wait for the answer to a question put after a reply ended: the engine is idle, so nothing else is coming."""
+        try:
+            self.engine.wait_letter(ASK_WAIT_S)
+        except Exception as e:  # noqa: BLE001
+            print(f"[server] warning: the question's answer never came ({type(e).__name__}: {e})", flush=True)
+
+    def _letter(self, gate) -> bool:
+        """The model's own letter for its opening: whether the edit switches on. No letter leaves the reply as it is."""
+        engine = self.engine
+        ids = (self._ask or ([], []))[1]
+        letter = edit_gate.LETTERS[ids.index(engine.letter)] if engine.letter in ids else None
+        on = gate.answered(letter)
+        with self.status_lock:
+            self.edit_totals["asked_ms"] += engine.letter_ms or 0.0
+            if letter is not None:
+                self.edit_totals["letters"][letter] += 1
+        if letter is None:
+            print(f"[server] the opening went unanswered: {engine.letter_why or 'no letter came'}, the reply passes",
+                  flush=True)
+        return on
 
     def run(self, ids, thinking, tools, max_new, sampling, cancel, force=None, session=None,
             live=None) -> Iterator[tuple[str, object]]:
@@ -1763,11 +1817,19 @@ class Service:
                                             st["reused"] = min(int(run_last["reused"]), len(ids))
                                 last_print = self._progress(last_print, st=st)
                                 yield from items
-                                if gate is not None and gate.whole():
-                                    if self._refused(gate):
-                                        break           # the reply starts again below
-                                    yield from gate.release()
-                                    last_out = time.monotonic()
+                                if gate is not None and gate.holding:
+                                    if gate.asking:
+                                        if self.engine.letter_seen:
+                                            if self._letter(gate):
+                                                break   # letter A: the reply starts again below
+                                            yield from gate.release()
+                                            last_out = time.monotonic()
+                                    elif gate.whole():       # the opening is all the filter reads
+                                        # where the filter sees a refusal, the model names what kind of opening it
+                                        # wrote; it answers at the next window, and the opening stays held until then
+                                        if not (self._refused(gate) and self._ask_now(gate)):
+                                            yield from gate.release()
+                                            last_out = time.monotonic()
                                 if items:
                                     last_out = time.monotonic()
                                 elif time.monotonic() - last_out >= KEEPALIVE_S:
@@ -1863,7 +1925,15 @@ class Service:
                                 resumed = True
                         ends = not (wrap or opens or ended_thinking or resumed) or cancel.is_set()
                         if gate is not None and gate.holding and ends:
-                            if not cancel.is_set() and (gate.why or self._refused(gate)):
+                            # the reply is over and the engine idle: an opening shorter than the whole is read now, and
+                            # the question about it is answered where that reply ended
+                            if not gate.asking and not cancel.is_set() and gate.opening.strip() \
+                                    and self._refused(gate) and self._ask_now(gate):
+                                self._wait_letter()
+                            if gate.asking and gate.letter is None:
+                                self._wait_letter()     # a question asked inside the reply is answered after its end
+                                self._letter(gate)
+                            if not cancel.is_set() and gate.why:
                                 # the reply so far never was: the exchange is read again with the edit on
                                 self.edit_fired.add(gate.key, gate.dropped + gate.thinking, gate.on)
                                 why, first = gate.why, not gate.on

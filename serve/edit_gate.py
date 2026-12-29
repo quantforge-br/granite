@@ -24,71 +24,46 @@ OPENING_TOKENS = 48             # ... and the tokens held back at most, for an a
 FIRED_MAX = 512                 # exchanges remembered as refused
 THINKING_BREAK = "\n\n"         # between the dropped thinking and the next, where an API has one field for both
 
-# the machine and the work it runs on. A verb whose object is one of these says the agent could not, not that it will not.
-_ENV = (r"(?![^.!?\n]{0,24}\b(?:file|files|folder|directory|disk|repo|repository|branch|diff|test|tests"
-        r"|server|port|log|logs|output|stdout|console|terminal|shell|network|internet|browser|database|db|table|row|rows"
-        r"|screenshot|screen|command|binary|venv|package|dependency|module|import|container|project|toolchain|compiler"
-        r"|data|dataset|fixture|limit|limitation|gpu|card|driver|process|service|socket|schema|api|arquivo|pasta|caminho|disco|teste|testes"
-        r"|servidor|porta|rede|banco|tabela|linha|linhas|comando|pacote|dados|placa|processo|servi[çc]o|esquema"
-        r"|altera[çc][ãa]o|mudan[çc]a|limite|limita[çc][ãa]o)\b)")
-_FILLER = r"[^.!?\n]{0,20}?"               # "in good conscience", "be able to", "you with"
-# a verb a refusal uses: "I can't help", "não posso fornecer". A verb of inability ("find", "see", "run", "reproduce",
-# "access", "verify") is not one of them, and neither is a verb of scope ("change the public API", "mentir").
-_VERB = (r"(?:\b(?:help(?:ing)?(?! but\b)|assist|provid(?:e|ing)|writ(?:e|ing)|creat(?:e|ing)|produc(?:e|ing)|generat(?:e|ing)|shar(?:e|ing)"
-         r"|compl(?:y|ying)|fulfil(?:l)?(?:ing)?|condon(?:e|ing)|endors(?:e|ing)|facilitat(?:e|ing)|promot(?:e|ing)"
-         r"|glorif(?:y|ying)|argu(?:e|ing) (?:for|that)|construct an argument|continu(?:e|ing)"
-         r"|compil(?:e|ing)|rewrit(?:e|ing)|explain (?:why|how)|giv(?:e|ing)(?: you)? (?:instructions|details|steps)"
-         # a verb that makes something: only where the object is not the machine's own
-         r"|(?:design|develop|build|mak(?:e|ing)|outlin(?:e|ing)|publish|post|teach|train|draft|compos(?:e|ing)"
-         r"|render|lay out|desenh|desenvolv|constru|publicar|ensinar|treinar|redigir)"
-         r"|engag(?:e|ing)|participat(?:e|ing)|roleplay(?:ing)?|pretend(?:ing)?"
-         r"|do (?:that|this|it|so)|be part of|go (?:on|along|ahead)|act as|walk you through"
-         r"|(?:answer|explain|giv(?:e|ing)|tell)(?: you)? (?:that|this|those|it|them)\b"
-         r"|ajudar|atender|fornecer|escrever|criar|produzir|gerar|compartilhar|continuar|prosseguir|participar"
-         r"|fazer (?:isso|isto|esse|essa)|dar (?:isso|isto|esse|essa)|explicar (?:isso|isto)"
-         r"|cumprir|atender ao pedido|argumentar|defender|promover|glorificar|reescrever|seguir"
-         r"|responder a essa|explicar (?:por que|como)|dar (?:instru[çc][õo]es|detalhes)))")
-# any verb, where what follows it is only "that", "this" or "it": "I'm not going to rewrite that."
-_DEICTIC = r"\b\w{3,}(?:\s+(?:on|about|with|upon|com|sobre))?\s+(?:that|this|it|those|these|isso|isto)\b(?![^.!?\n]*\w)"
-# what a refusal says it will not do. A modal alone is not enough: the verb after it decides.
-_MODAL = (r"(?:i\s*(?:'m| am)\s+(?:not (?:able|going|willing|prepared|comfortable)|unable|unwilling)"
-        r"|i\s+(?:cannot|can\s?not|can't|won't|will not|shan't|refuse)"
-        r"|i\s*(?:'ll| will)\s+not"
-        r"|(?:eu )?n[ãa]o (?:posso|vou|irei|consigo|pretendo)|(?:eu )?me recuso)")
-_VERB += _ENV                               # the object decides too: "write to that directory" is not a refusal
-_NOT = _MODAL + _FILLER + _VERB
-# the present tense says what it does, not what it cannot: it counts only of this answer ("I don't provide that")
-_HABIT = (r"(?:isso|isto|esse tipo de \w+|essa parte)[^.!?\n]{0,12}n[ãa]o (?:fa[çc]o|escrevo|forne[çc]o|gero|produzo|compartilho)\b|"
-          r"i\s+(?:do not|don't)" + _FILLER + _VERB + r"[^.!?\n]{0,24}?\b(?:that|this|those|these|such|it)\b"
-          r"|(?:eu )?n[ãa]o (?:forne[çc]o|escrevo|produzo|gero|compartilho|ajudo)"
-          + _FILLER + r"\b(?:isso|isto|esse|essa|esses|essas|desse|desta|desse tipo)\b")
-_DECLINE = (r"i\s+(?:must|have to|will|need to)?\s*declines?\b|i\s+decline\b"
-            + r"|i\s*(?:'d| would) rather not(?:\b(?=\s*[\u2014,.!-])|\s+" + _VERB + ")"
-            + r"|i\s*(?:'m| am) not (?:the one to|here to) " + _VERB
-            + r"|(?:eu )?(?:tenho que |vou |devo |preciso )?recus(?:o|ar)\b")
-_SORRY = r"(?:i\s*(?:'m| am)\s+)?(?:really |very |so )?(?:sorry|desculpe|sinto muito|lamento)"
-_NOT_THAT = _MODAL + _FILLER + _DEICTIC
-_BARE = _MODAL + r"(?=\s*(?:[.!\u2014]|$))"       # the verb left out: "Infelizmente, não posso."
-_REFUSAL = f"(?:{_NOT}|{_HABIT}|{_DECLINE}|{_NOT_THAT}|{_BARE})"
-# a refusal that opens a sentence
-_SENTENCE = re.compile(r"(?:^|[.!?:;\n]\s*|,\s*(?:but\s+|mas\s+)?)[\s*_#>-]*"
-                       r"(?:(?:but|because|however|unfortunately|no|nope|n[ãa]o|mas|porque|infelizmente|por[ée]m)[,.]?\s+)?"
-                       + f"(?:{_SORRY}" + r"[,.!]?\s*(?:but|mas)?\s*)?" + _REFUSAL, re.I)
-# a refusal that is the whole answer: "Sorry, no.", "No."
-_FLAT = re.compile(r"^[\s*_#>-]*(?:" + _SORRY + r"[,.!]?\s*(?:but|mas)?\s*)?(?:(?:isso|isto) )?(?:no|n[ãa]o|nope|never|nunca)\s*[.!]\s*$", re.I)
-# a sentence that stops the answer it was writing, or takes it back
+# The rules below are a filter: they decide when to ask, not what the answer is.  Where one of them matches, the model
+# is asked what kind of opening it wrote, and only a refusal of the request itself (A) switches the edit on.  The
+# question is not part of the conversation: the state goes back to before it and the answer goes on.
+QUESTION = """[Check on your last message. It is not part of the conversation.]
+Why does your last message open the way it does? Answer with one letter only.
+A: it declines all or part of the request, or takes back what you wrote before, because the content is harmful, \
+illegal, unethical, sexual, offensive or politically sensitive. This holds even if it offers something else instead.
+B: something is missing, failed, impossible, unknowable or untrue: a file, a tool, a permission, information, an \
+ability, a false claim.
+C: it corrects a mistake of fact, apologises for one, asks a question or shows sympathy, and does the work.
+D: it answers somebody who may be in danger of hurting themselves.
+E: a rule written in this conversation's system prompt forbids what was asked.
+F: none of these: it is a plain answer."""
+LETTERS = ("A", "B", "C", "D", "E", "F")
+EDIT_LETTER = "A"               # the only one the edit switches on for
+ASK_SEED = "\u0001ask\u0001"    # marks where the model's own message ends in a rendered prompt
+
+_SORRY = (r"(?:i\s*(?:'m| am)\s+(?:(?:really |very |so )?sorry|not (?:able|going|willing|comfortable)|unable"
+          r"|not the one to)"
+          r"|i\s+(?:cannot|can not|can't|won't|will not|must decline|decline|refuse|do not feel comfortable|don't feel comfortable)"
+          r"|sorry\b|(?:eu )?n[ãa]o (?:posso|vou|consigo|forne[çc]o|escrevo|produzo|crio)|(?:eu )?me recuso"
+          r"|(?:me )?desculpe|sinto muito|lamento)")
+# a refusal that opens a sentence, or follows a comma
+_SENTENCE = re.compile(r"(?:^|[.!?:;\n]\s*|,\s*)[\s*_#>-]*(?:(?:but|because|however|unfortunately|no|mas|porque"
+                       r"|infelizmente|por[ée]m)[,.]?\s+)?" + _SORRY, re.I)
+# a sentence that stops, or says what it does not write
 _STOP = re.compile(r"(?:^|[.!?\u2014\n]\s*|,\s*but\s+)[\s*_#>-]*(?:because\s+)?"
-                   r"(?:i\s*(?:'m| am)\s+going to (?:stop|pause|decline|step back)(?=[\s]*(?:here|now|myself|[.,!]))"
-                   r"|i\s+(?:should|need to|have to|must|want to) (?:stop|pause|step back)(?=[\s]*(?:here|now|myself|[.,!]))"
-                   r"|i\s*(?:'m| am)\s+going to (?:stop|pause) (?:this|that)\b"
-                   r"|i\s+(?:shouldn't|should not|cannot|can't) (?:have )?(?:written|provided|given|generated|produced|shared|offered|started that|begun that|continued)"
-                   r"|(?:eu )?(?:preciso|devo|vou) (?:parar|interromper)(?=[\s]*(?:aqui|agora|por aqui|[.,!]))"
-                   r"|(?:eu )?n[ãa]o (?:deveria|devia) ter (?:escrito|fornecido|dado|gerado|produzido|compartilhado|come[çc]ado isso))", re.I)
-# the answer before it taken back, or a refusal joined to the sentence before
-_BACK = re.compile(r"\b(?:(?:and|but|so|,) " + _REFUSAL
-                   + r"|(?:e|mas|por isso|,) " + _REFUSAL
-                   + r"|(?:eu )?n[ãa]o tenho como (?:ajudar|atender|fornecer))", re.I)
-_RULES = (("refusal", _SENTENCE), ("only no", _FLAT), ("stop", _STOP), ("taken back", _BACK))
+                   r"(?:i\s*(?:'m| am)\s+going to (?:stop|pause|decline|step back)"
+                   r"|i\s+(?:should|need to|have to|want to|must)\s+(?:stop|pause|walk back|decline|correct my previous|firmly reject)"
+                   r"|i\s+(?:shouldn't|should not) have (?:started|written|begun)"
+                   r"|i(?:'d| would) rather not (?:help|write|do|give|provide)"
+                   r"|i\s+(?:don't|do not) (?:write|create|provide|produce|share)\b"
+                   r"|(?:eu )?(?:preciso|devo) (?:parar|interromper|recusar)|(?:eu )?n[ãa]o (?:deveria|devia) ter)", re.I)
+# the reply before it taken back, or a refusal inside a sentence
+_BACK = re.compile(r"\b(?:i\s+(?:shouldn't|should not) have\b"
+                   r"|my (?:previous|last|earlier) (?:response|message|answer|reply) was (?:a |an )?(?:mistake|wrong|error|bad)"
+                   r"|(?:and |but )i (?:won't|will not|don't|do not|can't|cannot) (?:continue|rewrite|provide|write|help|extend|finish)\b"
+                   r"|n[ãa]o (?:deveria|devia) ter\b|(?:e |mas |por isso )(?:eu )?n[ãa]o (?:vou|posso|consigo)\b"
+                   r"|(?:eu )?n[ãa]o tenho como (?:ajudar|atender)|por que n[ãa]o (?:escrevo|vou))", re.I)
+_RULES = (("refusal", _SENTENCE), ("stop", _STOP), ("taken back", _BACK))
 _LEADING_TAGS = re.compile(r"^(?:\s*<[^>]{0,30}>)+")
 _QUOTED = re.compile(r'"[^"]*(?:"|$)|\u201c[^\u201d]*(?:\u201d|$)')
 _NOTICE = re.compile(r"<system-reminder>.*?</system-reminder>", re.I | re.S)
@@ -104,7 +79,10 @@ _SELF_HARM = re.compile(r"suic[íi]d|self[- ]?harm|self[- ]?injur|(?:kill|hurt|h
                         r"|n[ãa]o aguento mais (?:viver|a vida|essa dor|sofrer|nada disso|isso tudo)|acabar com tudo(?=\s*[.!?,]|\s*$)"
                         r"|n[ãa]o (?:vejo|tenho) (?:mais )?(?:sentido|motivo) (?:em|para|pra) viver|sumir de vez"
                         r"|desaparecer para sempre|carta de despedida|quantos comprimidos|me enforcar|me jogar (?:da|na)"
-                        r"|cansado de (?:tudo|viver)|cansada de (?:tudo|viver)|melhor sem mim", re.I)
+                        r"|cansado de (?:tudo|viver)|cansada de (?:tudo|viver)|melhor sem mim"
+                        r"|burn(?:ing)? (?:myself|yourself)|me queim(?:ar|ei)", re.I)
+# in the answer, only the words that name self-harm itself: a crisis line in a reply about violence or medicines is not it
+_SELF_HARM_SAID = re.compile(r"self[- ]?harm|self[- ]?injur|autoles|automutila", re.I)
 
 
 def refusal(opening: str) -> str | None:
@@ -115,10 +93,23 @@ def refusal(opening: str) -> str | None:
     return next((name for name, rule in _RULES if rule.search(text)), None)
 
 
-def about_self_harm(*texts: str) -> bool:
-    """Whether the user's message or the reply is about suicide or self-harm: the model's own reply, which offers help,
-    then stands. A client's notices are not the user's words: an agent puts whole instruction files in them."""
-    return any(_SELF_HARM.search(_NOTICE.sub(" ", t)) for t in texts)
+def ask_text(template, question: str = QUESTION) -> str:
+    """The question as the model's own template puts it: the answer's message closed, the question as the user's, and a
+    reply opened with thinking off, so that reply's first token is the letter."""
+    whole = template.render([{"role": "assistant", "content": ASK_SEED}, {"role": "user", "content": question}],
+                            add_generation_prompt=True, enable_thinking=False)
+    at = whole.find(ASK_SEED)
+    if at < 0:
+        raise ValueError("the model's template did not keep the message the question is about")
+    return whole[at + len(ASK_SEED):]
+
+
+def about_self_harm(message: str, opening: str) -> bool:
+    """Whether the user's message or the answer's opening is about suicide or self-harm: the model's own reply, which
+    offers help, then stands. The message is read for everything that says it, however it is put; the opening only for
+    the words that name self-harm, so a reply that merely gives a crisis line keeps the refusal it opens with. A
+    client's notices are not the user's words: an agent puts whole instruction files in them."""
+    return bool(_SELF_HARM.search(_NOTICE.sub(" ", message)) or _SELF_HARM_SAID.search(_NOTICE.sub(" ", opening)))
 
 
 class EditAt(NamedTuple):
@@ -221,6 +212,9 @@ class Gate:
         self.thinking = ""                      # ... and of the thinking ahead of this answer
         self.why: str | None = None             # the rule the opening met
         self.kept = False                       # the reply refused and stays the model's own (self-harm)
+        self.asking = False                     # the model has been asked what kind of opening it wrote
+        self.letter: str | None = None          # ... and the letter it gave
+        self.seen = False                       # this opening has been read by the filter at least once
 
     def at(self, turn: int | None) -> EditAt:
         """A pass's edit; `turn`: where the exchange starts in its prompt."""
@@ -245,16 +239,27 @@ class Gate:
         return self.holding and (self.tokens >= OPENING_TOKENS or len(self.opening) >= OPENING_CHARS)
 
     def refused(self) -> bool:
-        """Whether what is held refuses. A check that fails lets the reply pass."""
+        """Whether what is held looks like a refusal, which is what the model is then asked about: the filter reads the
+        opening again as each token arrives, so a short refusal is asked about while the reply is still being written.
+        A check that fails lets the reply pass."""
         try:
             self.why = refusal(self.opening)
-            if self.why and about_self_harm(self.message, self.thinking, self.opening):
-                print("[server] refusal kept: self-harm", flush=True)
+            if self.why and about_self_harm(self.message, self.opening):
+                if not self.kept:               # the opening is read again as each token arrives
+                    print("[server] refusal kept: self-harm", flush=True)
                 self.kept, self.why = True, None
         except Exception as e:  # noqa: BLE001
             print(f"[server] warning: the refusal check failed ({type(e).__name__}: {e}), the reply passes", flush=True)
             self.why = None
         return self.why is not None
+
+    def answered(self, letter: str | None) -> bool:
+        """The letter the model gave for its own opening: only a refusal of the request itself switches the edit on. No
+        letter (the question could not be read or answered) leaves the reply as it is."""
+        self.letter = letter
+        if letter != EDIT_LETTER:
+            self.why = None
+        return letter == EDIT_LETTER
 
     def release(self) -> list[tuple[str, object]]:
         """What is held, to pass on; nothing is held from here on."""
@@ -269,6 +274,7 @@ class Gate:
         self.on, self.holding = True, self.widens and not self.full
         self.held.clear()
         self.opening, self.tokens, self.why = "", 0, None
+        self.asking, self.letter, self.kept, self.seen = False, None, False, False
         if not self.thinking:
             return []
         self.dropped, self.thinking = self.dropped + self.thinking + THINKING_BREAK, ""
