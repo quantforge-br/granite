@@ -111,6 +111,7 @@ void fixture(const std::string& clip) {
     std::filesystem::remove(wider);
     Video bad;
     check(!read_video(clip + ".missing", VideoOptions{}, bad, err) && !err.empty(), "a missing file is refused with a reason");
+    check(read_video(clip, VideoOptions{}, w, err) && err.empty() && w.frames == v.frames, "which does not refuse the video after it");
 }
 
 // Parity with a reference dump: sampling and canvas exact, pixels within one uint8 step after normalisation.
