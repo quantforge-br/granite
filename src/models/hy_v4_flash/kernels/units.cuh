@@ -191,11 +191,11 @@ template <class Row>
 __device__ __forceinline__ Entries<Row> entries(const Act8& x, int cols, int lane, const Row& row) { return {x, cols, lane, row}; }
 
 /// Adds the products of tiles first .. first + n - 1 of a row of tiles at `w` with the entries.
-template <int TY, class E>
+/// kAhead: a lane has the next tile on its way while it is at one; of Q8_0 that is 40 more words.
+template <int TY, bool kAhead = TY != iq::Q8_0, class E>
 __device__ __forceinline__ void run_tiles(TileSums& f, const uint8_t* w, const uint32_t* grid, const E& x, int first, int n) {
     using W = iq::Iq<TY>;
     constexpr size_t kBytes = kTileBytes<TY>;
-    constexpr bool kAhead = TY != iq::Q8_0;   // its tile is 40 words a lane
     const int lane = threadIdx.x & 31;
     W b, next;
     w += first * kBytes;

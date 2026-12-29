@@ -130,6 +130,7 @@ struct Lane {
         experts.parts = c->take<float>((size_t) kRows * kUsed * kExpertWidth);
         experts.made = words(kOutParts);
         experts.sum = c->take<float>((size_t) kRows * (kExpertWidth / 2));
+        experts.shared_sum = c->take<float>((size_t) kRows * kEmbd);
         sum_words = words((size_t) kRows * (kExpertWidth / 4));
         for (uint32_t** w : {&embd_words, &attn_words, &ffn_words}) *w = words((size_t) kRows * kEmbd / 2);
         told = words((size_t) 2 * kRows * kMostHeads * kToldWords);
@@ -325,15 +326,15 @@ class Session final : public model::ModelSession {
                 continue;
             }
             each([&](Lane& l) {
-                experts_open(l.c->layers[k].experts, l.c->index, l.b, l.q, T, l.experts, l.st);
+                experts_open(l.c->layers[k].experts, l.c->index, l.b, T, l.experts, l.st);
                 mark(l, sExpOpen);
-                experts_choose(l.c->layers[k].experts.bias, T, l.experts, l.st);
+                experts_choose(l.c->layers[k].experts, l.q, T, l.experts, l.st);
                 mark(l, sChoose);
             });
             each([&](Lane& l) {
                 experts_in(l.c->layers[k].experts.in, T, l.experts, abort, l.st);
                 mark(l, sExpIn);
-                experts_out(l.c->layers[k].experts.out, l.c->index, T, l.experts, l.st);
+                experts_out(l.c->layers[k].experts, l.c->index, T, l.experts, l.st);
                 mark(l, sExpOut);
             });
             each([&](Lane& l) {
