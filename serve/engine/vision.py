@@ -110,7 +110,11 @@ class Vision:
         self.ready_s = 0.0                              # last start's time to READY
         self.proc = None
         if start:
-            self._start()
+            try:
+                self._start()
+            except (OSError, RuntimeError):
+                shutil.rmtree(self.dir, ignore_errors=True)
+                raise
         else:
             self.stopped = True
         self.lock = threading.Lock()
@@ -434,8 +438,9 @@ class Vision:
             self.proc.stdin.write("QUIT\n")
             self.proc.stdin.flush()
             self.proc.wait(timeout=10)
-        except Exception:
-            self.proc.kill()
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            pass
+        self._kill()                                    # nothing to end when it quit; its pipes close either way
 
     def close(self):
         """Shutdown: the encoder quits, and its work folder goes with the embeddings cached in it."""
