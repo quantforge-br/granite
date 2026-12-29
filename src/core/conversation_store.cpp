@@ -1332,7 +1332,7 @@ void ConversationStore::writer() {
 bool ConversationStore::write_job(Job& job, uint64_t& wrote, uint64_t& whole, std::string& error) {
     const SavedConversation& img = job.image;
     const int64_t n_ids = (int64_t) img.live.ids.size();
-    // each layer's bytes per cell and per pooled row; whole blocks need every layer's buffers to divide evenly
+    // each layer's bytes per cell and per pooled row
     std::vector<Rate> rates(img.kv.size());
     bool blocky = !img.kv.empty();
     for (size_t i = 0; i < img.kv.size(); ++i) {
@@ -1340,12 +1340,18 @@ bool ConversationStore::write_job(Job& job, uint64_t& wrote, uint64_t& whole, st
         const ConversationBuffer* b[4] = {&kv.k, &kv.v, &kv.k_scale, &kv.v_scale};
         for (int k = 0; k < 4; ++k) {
             rates[i].cell[k] = kv.cells > 0 ? b[k]->size() / (uint64_t) kv.cells : 0;
-            if (kv.cells <= 0 || b[k]->size() % (uint64_t) kv.cells) blocky = false;
+            // the file says a buffer's size as whole cells: anything over them would be lost without a word
+            if (b[k]->size() != rates[i].cell[k] * (uint64_t) std::max<int64_t>(kv.cells, 0)) {
+                error = "a K/V buffer that is not whole cells";
+                return false;
+            }
         }
+        if (kv.cells <= 0) blocky = false;
         rates[i].row = kv.pooled_rows > 0 ? kv.pooled.size() / (uint64_t) kv.pooled_rows : 0;
-        if ((kv.pooled_rows > 0 && kv.pooled.size() % (uint64_t) kv.pooled_rows) ||
-            (kv.pooled_rows == 0 && kv.pooled.size() != 0))
-            blocky = false;
+        if (kv.pooled.size() != rates[i].row * (uint64_t) std::max<int64_t>(kv.pooled_rows, 0)) {
+            error = "a K/V buffer that is not whole pooled rows";
+            return false;
+        }
         if (kv.page_size <= 0 || kBlockCells % kv.page_size || kv.cells < n_ids ||
             (kv.pooled_rows > 0 && kv.pooled_rows < n_ids))
             blocky = false;
