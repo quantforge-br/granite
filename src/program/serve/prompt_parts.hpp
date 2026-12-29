@@ -41,10 +41,40 @@ inline int64_t position_of(std::string_view text) {
     return read.ec == std::errc{} && read.ptr == end ? at : -2;
 }
 
+/// Where `key` begins as a field of its own in `line`, at the line's start or after a space; npos when it is only part
+/// of a longer word (`xids=` is not `ids=`).
+inline size_t field_at(std::string_view line, std::string_view key) {
+    for (size_t at = line.find(key); at != std::string_view::npos; at = line.find(key, at + 1))
+        if (at == 0 || line[at - 1] == ' ') return at;
+    return std::string_view::npos;
+}
+
+/// The number of the field `key=<n>`; -1 when the key is not a field of the line, or what follows it is no number.
+inline int64_t field_number(std::string_view line, std::string_view key) {
+    const size_t at = field_at(line, key);
+    if (at == std::string_view::npos) return -1;
+    const size_t from = at + key.size();
+    return position_of(line.substr(from, line.find(' ', from) - from));
+}
+
+/// Whether a question of `rows` rows read from `pos` fits a context of `max_context` positions.
+inline bool question_fits(int64_t pos, int64_t rows, int64_t max_context) {
+    return pos >= 0 && rows > 0 && pos + rows <= max_context;
+}
+
+/// Whether `line` is a request that writes a reply, by its verb alone: the reader thread and the command loop count
+/// these to tell which reply a question was asked of, so both must count the same lines.
+inline bool is_request_line(std::string_view line) {
+    for (std::string_view verb : {"GEN", "GENI", "GENT", "SGEN", "SGENI", "SGENT", "BGEN", "BGENI", "BGENT"})
+        if (line.size() > verb.size() && line[verb.size()] == ' ' && line.compare(0, verb.size(), verb) == 0) return true;
+    return false;
+}
+
 /// The ids of `key=<id,...>` in `line`, a list of its own ending at the next space: false and `error` when the key is
-/// not there, its list is empty, or a number is not an id. Nothing is written to `out` unless every id reads.
+/// not a field of the line, its list is empty, or a number is not an id. Nothing is written to `out` unless every id
+/// reads.
 inline bool id_list(std::string_view line, std::string_view key, std::vector<int32_t>& out, std::string& error) {
-    const size_t at = line.find(key);
+    const size_t at = field_at(line, key);
     if (at == std::string_view::npos) {
         error = "no " + std::string(key);
         return false;

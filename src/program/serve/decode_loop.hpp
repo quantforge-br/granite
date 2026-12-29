@@ -30,8 +30,6 @@ Flow Request::decode_loop(B& b) {
     b.decode_stats_begin();
     if (cancelled) finish = "cancel";
 
-    runtime_.ask_req.store(false);   // a question that came in too late for the reply before this one is not asked here
-    runtime_.ask_pos = -1;           // ... and this reply is not there to be asked about until it ends
     const std::vector<int64_t>& eos_ids = runtime_.o.eos_ids;
     std::vector<float> lp_rows;             // logprobs=K: the picks' rows (row_logprobs)
     std::vector<std::string> lp_fields;     // and each pick's P line fields, sent ahead of its T line
