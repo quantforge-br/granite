@@ -55,9 +55,10 @@ inline void require(bool ok, const char* what) {
 
 constexpr int kBiasBits = 0x4b400000;      // 1.5 2^23
 constexpr float kBias = 12582912.0f;
-constexpr int kUnitBytes = 1024;           // of BF16: rows 16 .. 31 in its second half
 template <int TY>
 constexpr size_t kTileBytes = tile_bytes(TY);
+template <int COLS>
+constexpr size_t kUnitRow = unit_row(COLS);   // of units, each with its rows 16 .. 31 in its second half
 
 __device__ __forceinline__ float bf(uint32_t bits) { return __uint_as_float(bits << 16); }
 /// The nearest BF16 value's bits, ties to even.

@@ -23,6 +23,10 @@ constexpr int kPass = 8;             ///< the rows a pass over a matrix takes
 constexpr int kChunk = 2048;         ///< the most rows of a prompt's run
 constexpr int kUnit = 32;            ///< columns under one scale of a rounded row
 constexpr int kTileRows = 16, kTileCols = 256;
+constexpr int kUnitBytes = 1024;     ///< of a BF16 matrix's unit: 32 rows by 16 columns
+/// Bytes from one row of units to the next, as a card holds them. Rows of a multiple of 96 KB would all start on the same memory channels,
+/// and what is read side by side would share those (560 GB/s instead of 750): such a row has a unit after it that nobody reads.
+constexpr size_t unit_row(int cols) { return ((size_t) cols / 16 + (cols % 1536 == 0)) * kUnitBytes; }
 
 /// A matrix in GGUF's blocks, in tiles of 16 rows by 256 columns (tools/convert/iq_frag.py); `type` is ggml's.
 struct Tiles {

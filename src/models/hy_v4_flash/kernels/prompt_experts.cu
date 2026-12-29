@@ -50,8 +50,7 @@ __global__ void __launch_bounds__(kPromptThreads) open_kernel(const ExpertWeight
     }
     const int unit = (blockIdx.y - kSharedParts) * kPromptWarps + warp, down = unit - kExperts / 32;
     float f[kEights][8];
-    unit_product(f, *reinterpret_cast<UnitRoom<kStageUnits>*>(shared), (down < 0 ? w.router + (size_t) unit * (kEmbd / 16) * kUnitBytes : w.down + (size_t) down * (kEmbd / 16) * kUnitBytes),
-                 kEmbd / 16, b, rows.n, rows);
+    unit_product(f, *reinterpret_cast<UnitRoom<kStageUnits>*>(shared), down < 0 ? w.router + unit * kUnitRow<kEmbd> : w.down + down * kUnitRow<kEmbd>, kEmbd / 16, b, rows.n, rows);
     if (down < 0) {
         each_value<4>(f, rows.n, [&](int e, int r, float v) { k.scores[(size_t) rows(e) * kExperts + 32 * unit + r] = v; });
         return;

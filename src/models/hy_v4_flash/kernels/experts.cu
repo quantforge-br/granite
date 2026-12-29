@@ -25,7 +25,7 @@ __device__ __forceinline__ float added(const Left<4> (&part)[N], int first, int 
 
 // ---- the scores, the input and the shared expert's hidden values ----
 
-constexpr int kOpenWarps = 8, kEmbdUnits = kEmbd / 16, kEmbdTiles = kEmbd / kTileCols;
+constexpr int kOpenWarps = 8, kEmbdTiles = kEmbd / kTileCols;
 union OpenParts {
     Left<4> unit[kOpenWarps];
     Left<2> tile[kOpenWarps];
@@ -34,12 +34,12 @@ union OpenParts {
 /// 32 rows of the router or of the card's half of routed_down, by a block of kOpenWarps: a part of the columns a warp.
 __device__ __forceinline__ void open_rows(OpenParts& part, const uint8_t* w, bool down, int tile, int card, const uint16_t* b, int T, const ExpertWork& k) {
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    constexpr int kUnits = kEmbdUnits / kOpenWarps;
+    constexpr int kUnits = kEmbd / 16 / kOpenWarps;
 #pragma unroll 1
     for (int first = 0; first < T; first += kPass) {
         const int n = min(T - first, kPass);
         UnitSums f;
-        run_units(f, w + (size_t) tile * kEmbdUnits * kUnitBytes, warp * kUnits, kUnits, BfRows(b, kEmbd, first, T));
+        run_units(f, w + tile * kUnitRow<kEmbd>, warp * kUnits, kUnits, BfRows(b, kEmbd, first, T));
         part.unit[warp].put(f);
         __syncthreads();
 #pragma unroll 1
@@ -448,7 +448,7 @@ __global__ void __launch_bounds__(32 * kCloseWarps) close_kernel(const uint8_t* 
     for (int first = 0; first < T; first += kPass) {
         const int n = min(T - first, kPass);
         // a warp asks for its weights before it waits for the other card's half of the sum
-        UnitsAsked asked(w + (size_t) tile * kUnits * kUnitBytes, warp * (kUnits / kCloseWarps), kUnits / kCloseWarps);
+        UnitsAsked asked(w + tile * kUnitRow<kHalfLatent>, warp * (kUnits / kCloseWarps), kUnits / kCloseWarps);
 #pragma unroll 1
         for (int i = tid; i < n * kHalfLatent / 8; i += 32 * kCloseWarps) {   // eight values a thread
             const size_t at = (size_t) first * kHalfLatent + 8 * i;
