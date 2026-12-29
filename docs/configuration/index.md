@@ -127,7 +127,8 @@ Output is exactly plain decoding's (greedy) or matches the target distribution (
 ## Conversation cache
 
 Checkpoints (`prompt-cache`) work on every model. Parking conversations in RAM or on disk (`conversation-cache-*`) works on
-`inkling2`, `mistral5`, `muse_glimmer`, `nemotron_h` and `hy_v4_flash`; `qwen4exp` parks none.
+`inkling2`, `mistral5`, `muse_glimmer`, `nemotron_h` and `hy_v4_flash`; `qwen4exp` parks none, and turns the setting off with a
+warning.
 
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
