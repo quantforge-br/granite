@@ -133,7 +133,7 @@ struct Lane {
         experts.shared_sum = c->take<float>((size_t) kRows * kEmbd);
         sum_words = words((size_t) kRows * (kExpertWidth / 4));
         for (uint32_t** w : {&embd_words, &attn_words, &ffn_words}) *w = words((size_t) kRows * kEmbd / 2);
-        told = words((size_t) 2 * kRows * kMostHeads * kToldWords);
+        told = words(window_words(kMostHeads));
         for (uint32_t*& w : ngram_words) w = words((size_t) kRows * (kStreams + 1) * kEmbd / 2);
         for (const LayerWeights& w : c->layers) {
             if (w.window) {
@@ -353,11 +353,11 @@ class Session final : public model::ModelSession {
     void attention(Lane& l, const LayerWeights& w, int T, const SparseWork& sparse) {
         Opened o = l.opened;
         if (w.window) o.key = nullptr;
-        attention_open(w.latent, w.index.key, w.head.gate, w.heads, l.b, l.q, T, o, l.st);
+        attention_open(w.latent, w.index.key, w.head.gate, w.window ? 0 : w.heads, l.b, l.q, T, o, l.st);
         mark(l, sOpen);
         const Act8 out = w.head.out.type == kTypeQ4K ? l.heads : without_sums(l.heads);
         if (w.window) {
-            window_heads(w.latent, w.head, w.heads, o, l.at, T, l.rings[w.cache], out, l.told, abort, l.st);
+            window_heads(w.latent, w.head, w.heads, o, l.q, l.at, T, l.rings[w.cache], out, l.told, abort, l.st);
             mark(l, sSliding);
         } else {
             const SparseCache& c = l.caches[w.cache];

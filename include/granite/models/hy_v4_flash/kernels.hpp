@@ -178,7 +178,7 @@ void engram_add(const EngramWeights& w, float* h, const float* post, const Updat
                 uint32_t* arrived, uint32_t* abort, void* stream);
 
 /// An attention's products of the residual: q_a x [T][kQueryRank], kv_a x [T][kKeyRow] and gate x [T][heads kHeadDim]; a sparse
-/// layer's indexer key x [T][kIndexDim] too (`key` null: none).
+/// layer's indexer key x [T][kIndexDim] too (`key` null: none). With no heads there is no gate.
 struct Opened {
     float *q = nullptr, *kv = nullptr, *gate = nullptr, *key = nullptr;
 };
@@ -196,10 +196,11 @@ struct WindowTile {
     float scale[kKeyGroups][kTileRows];
 };
 /// The attention of a sliding layer's heads: queries from o.q, the scores of the last kWindow rows, their values, times the sigmoid of
-/// o.gate: out [T][heads kHeadDim] int8. The rows' own latents enter the ring. `told` [2 kRows][heads][kToldWords] are the words that a
-/// head's two blocks tell each other, zero before and after.
-constexpr int kToldWords = kHeadDim / 4 + kWindow + 2 * kTileRows + kHeadDim / 2;   ///< of a block and row: query, scores, value
-void window_heads(const LatentWeights& l, const HeadWeights& w, int heads, const Opened& o, const Place* at, int T, WindowTile* ring,
+/// w.gate x, which o does not have: out [T][heads kHeadDim] int8. The rows' own latents enter the ring. `told` are the words that the
+/// launch's blocks tell each other, window_words(heads) of them, zero before and after.
+constexpr int kToldWords = kHeadDim / 4 + kWindow + 2 * kTileRows + kHeadDim / 2;   ///< of a head's block and row: query, scores, value
+constexpr size_t window_words(int heads) { return (size_t) kRows * heads * (2 * kToldWords + kHeadDim); }
+void window_heads(const LatentWeights& l, const HeadWeights& w, int heads, const Opened& o, const Act8& x, const Place* at, int T, WindowTile* ring,
                   const Act8& out, uint32_t* told, uint32_t* abort, void* stream);
 /// A sparse layer's cache, a row a position: int8 latents under a scale a kKeyGroup values, and the rope part turned by its position.
 /// Then what the layer chooses rows by: a key for every kPool positions, int8 under a scale a half of it, in tiles of 16; and what the
