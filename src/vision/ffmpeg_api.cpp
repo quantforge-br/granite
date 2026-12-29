@@ -53,6 +53,9 @@ bool bind(const DynLib& u, const DynLib& f, const DynLib& c, const DynLib& s, Ff
     get(c, "avcodec_version", out.avcodec_version);
     get(c, "avcodec_alloc_context3", out.avcodec_alloc_context3);
     get(c, "avcodec_parameters_to_context", out.avcodec_parameters_to_context);
+    get(c, "avcodec_parameters_alloc", out.avcodec_parameters_alloc);
+    get(c, "avcodec_parameters_from_context", out.avcodec_parameters_from_context);
+    get(c, "avcodec_parameters_free", out.avcodec_parameters_free);
     get(c, "avcodec_open2", out.avcodec_open2);
     get(c, "avcodec_send_packet", out.avcodec_send_packet);
     get(c, "avcodec_receive_frame", out.avcodec_receive_frame);
