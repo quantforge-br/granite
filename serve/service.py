@@ -190,7 +190,7 @@ class Service:
         self.reasoning_effort: str | None = None         # effort for a request that names none (None: the template's)
         self.thinking_loop_tokens = 256                  # one token repeated this often in the thinking ends it (0: off)
         self.edit_fired = edit_gate.Fired()
-        self.edit_totals = {"looked": 0, "asked": 0, "fired": 0, "full": 0, "kept": 0, "asked_ms": 0.0,
+        self.edit_totals = {"looked": 0, "asked": 0, "fired": 0, "full": 0, "kept": 0, "unread": 0, "asked_ms": 0.0,
                             "discarded_ms": 0.0, "minors": 0, "letters": dict.fromkeys(edit_gate.LETTERS, 0)}
         self._ask: tuple[list[int], list[int]] | None = None   # the question's tokens and the letters' ids
         self._ask_minors: tuple[list[int], list[int]] | None = None   # ... of the question about a minor
@@ -1554,6 +1554,8 @@ class Service:
         with self.status_lock:
             self.edit_totals["looked"] += not gate.seen
             self.edit_totals["kept"] += gate.kept and not kept
+            # an opening read as empty is an answer that never reached the filter: the reply goes out unread
+            self.edit_totals["unread"] += not gate.seen and not gate.opening.strip()
         gate.seen = True
         return refused
 
@@ -1874,7 +1876,7 @@ class Service:
                                     lp = logprob_entry(self.tok, t) if getattr(t, "lp", None) is not None else None
                                     items = [("logprobs", x) for x in lp_channels.token(lp, state0, parser.state, evs)] + items
                                 if gate is not None and gate.holding:
-                                    items = gate.feed(items)
+                                    items = gate.feed(items, parser.state == "reasoning")
                                 self._note(n, evs, st, rate)
                                 if st.get("reused") is None:    # the prefix reuse, once the engine reports it
                                     run_last = getattr(self.engine, "last", None)

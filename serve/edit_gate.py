@@ -393,11 +393,14 @@ class Gate:
             return EditAt("off", turn)
         return EditAt("0" if self.full or turn is None else "turn", turn)
 
-    def feed(self, items: list[tuple[str, object]]) -> list[tuple[str, object]]:
-        """A token's items (the pairs Service.run yields): those to pass on now. The answer's are held."""
+    def feed(self, items: list[tuple[str, object]], reasoning: bool) -> list[tuple[str, object]]:
+        """A token's items (the pairs Service.run yields): those to pass on now. The answer's are held. `reasoning`: the
+        model is still inside its thinking once this token is read, so none of the answer has arrived yet and the token
+        passes on whatever it carries - a character split in two, a tag the parser holds back, or nothing of its own.
+        What the token carries cannot answer that: a token of no text would read as the answer's first."""
         events = [x for kind, x in items if kind == "event"]
-        if not self.held and not self.tokens and events and all(ev.kind == "reasoning" for ev in events):
-            self.thinking += "".join(ev.text for ev in events)
+        if not self.held and not self.tokens and reasoning and not any(ev.kind == "content" for ev in events):
+            self.thinking += "".join(ev.text for ev in events if ev.kind == "reasoning")
             return items
         self.held += items
         self.tokens += 1

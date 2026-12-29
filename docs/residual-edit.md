@@ -108,7 +108,8 @@ reads such a conversation with the edit too, as it was asked to.
 - Token counts, speeds, `logprobs` of the answer and stop texts are the delivered reply's. `timings` adds `edit` (the reply was
   written with the edit on) and `discarded_ms`, the time the dropped reply took.
 - `/metrics` `edit`: the settings, `looked` (openings read), `asked` (questions put), `letters` (the letters given, A to F),
-  `fired`, `full` (conversations read whole), `kept` (refusals left as they were), `minors` (firings the second question
+  `fired`, `full` (conversations read whole), `kept` (refusals left as they were), `unread` (openings the filter read as
+  empty, the answer never having reached it: zero unless something is wrong), `minors` (firings the second question
   stopped), `asked_ms` and `discarded_ms`; null for a model
   that cannot switch. A question costs about 50 ms, as much with two thousand tokens of context as with a hundred
   thousand; a firing costs a reading of the exchange or of the conversation.
