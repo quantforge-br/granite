@@ -11,16 +11,16 @@ namespace {
 
 constexpr int kHalfLatent = kExpertWidth / kCards;
 constexpr int kStageUnits = 8;
-static_assert(kGroupRows == kEntries);
+constexpr int kGroupEights = kGroupRows / 8, kGroupBlocks = kEntries / kGroupRows;   // of a group, and that a processor has at a time
 
 __device__ __forceinline__ uint16_t half_of(float x) { return (uint16_t) bk::half_bits(x); }
 
-template <int TY>
+template <int TY, int ENTRIES>
 struct Memory {
-    TileRoom<TY> room;
-    float top[kPromptWarps][kEntries];
-    int32_t entry[kEntries];
-    float share[kEntries];
+    TileRoom<TY, ENTRIES> room;
+    float top[kPromptWarps][ENTRIES];
+    int32_t entry[ENTRIES];
+    float share[ENTRIES];
 };
 
 // ---- what the experts read, and the shared expert ----
@@ -34,7 +34,7 @@ __global__ void __launch_bounds__(kPromptThreads) open_kernel(const ExpertWeight
     const int warp = threadIdx.x >> 5;
     const Pass rows(blockIdx.x, T);
     if ((int) blockIdx.y < kSharedParts) {
-        auto& S = *reinterpret_cast<Memory<iq::Q8_0>*>(shared);
+        auto& S = *reinterpret_cast<Memory<iq::Q8_0, kEntries>*>(shared);
         const int tile = blockIdx.y * kPromptWarps + warp;     // the gate's and the other projection's go in turns
         constexpr int kTiles = kEmbd / kTileCols;
         float f[2][kEights][4];
@@ -159,9 +159,9 @@ constexpr int kInItems = kFfShare / (kPromptWarps * kTileRows), kInTiles = kExpe
 constexpr int kOutRows = 2 * kPromptWarps * kTileRows, kOutItems = kExpertWidth / kOutRows, kOutTiles = kFfShare / kTileCols;
 
 template <int TY>
-__global__ void __launch_bounds__(kPromptThreads) in_kernel(const uint8_t* __restrict__ w, const PromptExperts k) {
+__global__ void __launch_bounds__(kPromptThreads, kGroupBlocks) in_kernel(const uint8_t* __restrict__ w, const PromptExperts k) {
     extern __shared__ __align__(16) char shared[];
-    auto& S = *reinterpret_cast<Memory<TY>*>(shared);
+    auto& S = *reinterpret_cast<Memory<TY, kGroupRows>*>(shared);
     PromptPlan::Group G;
     int item;
     if (!group_of(k.plan, kInItems, G, item)) return;
@@ -169,11 +169,11 @@ __global__ void __launch_bounds__(kPromptThreads) in_kernel(const uint8_t* __res
     stage_grid<TY>(S.room.grid);
     __syncthreads();
     const int tile = item * kPromptWarps + (threadIdx.x >> 5);
-    float f[2][kEights][4];
+    float f[2][kGroupEights][4];
     tile_product<TY, kAny>(f, S.room, w + ((size_t) G.expert * (kFfShare / kTileRows) + tile) * 2 * kInTiles * kTileBytes<TY>, kInTiles, Halves{k.input, kHalfLatent}, G.n,
                      [&](int e) { return S.entry[e]; });
 #pragma unroll
-    for (int n = 0; n < kEights; ++n) {
+    for (int n = 0; n < kGroupEights; ++n) {
         if (8 * n >= G.n) break;
 #pragma unroll
         for (int i = 0; i < 4; ++i) f[0][n][i] = __fmul_rn(fminf(silu(f[0][n][i]), kExpertClamp), fmaxf(fminf(f[1][n][i], kExpertClamp), -kExpertClamp));
@@ -182,9 +182,9 @@ __global__ void __launch_bounds__(kPromptThreads) in_kernel(const uint8_t* __res
 }
 
 template <int TY>
-__global__ void __launch_bounds__(kPromptThreads) out_kernel(const uint8_t* __restrict__ w, const PromptExperts k) {
+__global__ void __launch_bounds__(kPromptThreads, kGroupBlocks) out_kernel(const uint8_t* __restrict__ w, const PromptExperts k) {
     extern __shared__ __align__(16) char shared[];
-    auto& S = *reinterpret_cast<Memory<TY>*>(shared);
+    auto& S = *reinterpret_cast<Memory<TY, kGroupRows>*>(shared);
     PromptPlan::Group G;
     int item;
     if (!group_of(k.plan, kOutItems, G, item)) return;
@@ -195,7 +195,7 @@ __global__ void __launch_bounds__(kPromptThreads) out_kernel(const uint8_t* __re
     stage_grid<TY>(S.room.grid);
     __syncthreads();
     const int tile = (item * kPromptWarps + (threadIdx.x >> 5)) * 2;
-    float f[2][kEights][4];
+    float f[2][kGroupEights][4];
     tile_product<TY, kAny>(f, S.room, w + ((size_t) G.expert * (kExpertWidth / kTileRows) + tile) * kOutTiles * kTileBytes<TY>, kOutTiles, WideWhole{{k.hidden, kFfShare}}, G.n,
                      [&](int e) { return G.first + e; });
 #pragma unroll
@@ -244,7 +244,7 @@ constexpr int kRowBlocks = 82 * 4;
 
 void prompt_experts_open(const ExpertWeights& w, int card, const uint16_t* b, const Act8& x, int T, const PromptExperts& k, void* stream) {
     require(prompt_rows(T) && w.shared_in.type == iq::Q8_0, "prompt_experts_open: rows");
-    constexpr size_t kBytes = std::max(sizeof(Memory<iq::Q8_0>), sizeof(UnitRoom<kStageUnits>));
+    constexpr size_t kBytes = std::max(sizeof(Memory<iq::Q8_0, kEntries>), sizeof(UnitRoom<kStageUnits>));
     allow_shared(open_kernel, kBytes, "prompt_experts_open");
     open_kernel<<<dim3(passes(T), kSharedParts + kUnitParts), kPromptThreads, kBytes, (cudaStream_t) stream>>>(w, card, b, x, T, k);
     check_launch("prompt_experts_open");
@@ -265,8 +265,8 @@ void prompt_experts(const Tiles& in, const Tiles& out, int card, int T, const Pr
     switch (in.type) {
 #define GRANITE_HY_CASE(TY)                                                                                               \
     case iq::TY:                                                                                                          \
-        allow_shared(in_kernel<iq::TY>, sizeof(Memory<iq::TY>), "prompt_experts");                                        \
-        in_kernel<iq::TY><<<groups * kInItems, kPromptThreads, sizeof(Memory<iq::TY>), st>>>(in.w, k);                    \
+        allow_shared(in_kernel<iq::TY>, sizeof(Memory<iq::TY, kGroupRows>), "prompt_experts");                                        \
+        in_kernel<iq::TY><<<groups * kInItems, kPromptThreads, sizeof(Memory<iq::TY, kGroupRows>), st>>>(in.w, k);                    \
         break;
         GRANITE_HY_EXPERT_TYPES(GRANITE_HY_CASE)
 #undef GRANITE_HY_CASE
@@ -275,8 +275,8 @@ void prompt_experts(const Tiles& in, const Tiles& out, int card, int T, const Pr
     switch (out.type) {
 #define GRANITE_HY_CASE(TY)                                                                                               \
     case iq::TY:                                                                                                          \
-        allow_shared(out_kernel<iq::TY>, sizeof(Memory<iq::TY>), "prompt_experts");                                       \
-        out_kernel<iq::TY><<<groups * kOutItems, kPromptThreads, sizeof(Memory<iq::TY>), st>>>(out.w, k);                 \
+        allow_shared(out_kernel<iq::TY>, sizeof(Memory<iq::TY, kGroupRows>), "prompt_experts");                                       \
+        out_kernel<iq::TY><<<groups * kOutItems, kPromptThreads, sizeof(Memory<iq::TY, kGroupRows>), st>>>(out.w, k);                 \
         break;
         GRANITE_HY_EXPERT_TYPES(GRANITE_HY_CASE)
 #undef GRANITE_HY_CASE
