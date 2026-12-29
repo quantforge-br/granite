@@ -40,13 +40,13 @@ __global__ void __launch_bounds__(256) latents_kernel(const float* __restrict__ 
             for (int k = 0; k < 2; ++k) {
                 int q;
                 asm("cvt.rni.sat.s8.f32 %0, %1;" : "=r"(q) : "f"(__fmul_rn(k ? b : a, over)));
-                to.latent[row * kLatent + 64 * group + 32 * k + lane] = (int8_t) q;
+                prompt_latent_at(to, row)[64 * group + 32 * k + lane] = (int8_t) q;
             }
-            if (lane == 0) to.scale[row * kKeyGroups + group] = (uint16_t) bits;
+            if (lane == 0) prompt_scale_at(to, row)[group] = (uint16_t) bits;
         }
         const Angle turn(sparse ? kTurnsSparse : kTurnsWindow, places[t], lane);
         const float a = from[kLatent + 2 * lane], b = from[kLatent + 2 * lane + 1];
-        *reinterpret_cast<uint32_t*>(to.rope + row * kRope + 2 * lane) = bf_bits(turn.first(a, b)) | bf_bits(turn.second(a, b)) << 16;
+        *reinterpret_cast<uint32_t*>(prompt_rope_at(to, row) + 2 * lane) = bf_bits(turn.first(a, b)) | bf_bits(turn.second(a, b)) << 16;
     }
 }
 
@@ -162,6 +162,9 @@ void prompt_latents(const LatentWeights& w, bool sparse, const float* kv, const 
     require(prompt_rows(T), "prompt_latents: rows");
     latents_kernel<<<std::min((T + 7) / 8, kRowBlocks), 256, 0, (cudaStream_t) stream>>>(w.kv_norm, sparse, kv, at, places, T, to);
     check_launch("prompt_latents");
+}
+void prompt_latents(const LatentWeights& w, bool sparse, const float* kv, const Place* at, const RopePos* places, int T, const SparseCache& to, void* stream) {
+    prompt_latents(w, sparse, kv, at, places, T, LatentRows{to.latent, to.scale, to.rope, to.basin}, stream);
 }
 void prompt_window_open(const WindowTile* ring, const Place* at, const LatentRows& to, void* stream) {
     out_of_ring_kernel<<<kRowBlocks, 256, 0, (cudaStream_t) stream>>>(const_cast<WindowTile*>(ring), at, to);

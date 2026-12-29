@@ -393,7 +393,7 @@ void sparse_section() {
         const auto run = [&](int first, int n, const SparseCache& c, const PromptSparse& k, const Act8& out) {
             const Place* at = dev(std::vector<Place>{place_at(pos + first)});
             const RopePos* places = places_from(pos + first, n);
-            prompt_latents(l, true, on_kv + (size_t) first * kKeyRow, at, places, n, {c.latent, c.scale, c.rope}, nullptr);
+            prompt_latents(l, true, on_kv + (size_t) first * kKeyRow, at, places, n, c, nullptr);
             prompt_index(x, inner.on_b + (size_t) first * kQueryRank, rows.on_b + (size_t) first * kEmbd, on_key + (size_t) first * kIndexDim, at, places, angles_from(pos + first, n, true), n, c, k, nullptr);
             prompt_choose(at, n, c, k, nullptr);
             prompt_sparse(w, heads, q.from(first), c, at, n, k, nullptr);
@@ -402,6 +402,46 @@ void sparse_section() {
         run(0, T, c, k, out);
         const Fetched y(out, T, cols);
         for (int at = 0, i = 0; i < (int) now.runs.size(); at += now.runs[i++]) run(at, now.runs[i], c1, k1, out1);
+        // Exercise the opt-in BasinKV layout with a prompt that crosses the
+        // resident prefix.  The mapped suffix is initialized with the same
+        // cache image as the all-device reference, then both paths must leave
+        // identical attention output bits.
+        if (pos + T > kPositions / 2) {
+            const int near = (kPositions / 2) / (kPool * kTileRows) * (kPool * kTileRows);
+            BasinKV layout{nullptr, near, kPositions};
+            void* host_backing = nullptr;
+            void* mapped = nullptr;
+            must(cudaHostAlloc(&host_backing, layout.cold_bytes(), cudaHostAllocMapped | cudaHostAllocPortable));
+            must(cudaHostGetDevicePointer(&mapped, host_backing, 0));
+            const size_t cold = (size_t) kPositions - near;
+            const size_t scale_off = cold * kLatent;
+            const size_t rope_off = scale_off + cold * kKeyGroups * sizeof(uint16_t);
+            const size_t pool_off = rope_off + cold * kRope * sizeof(uint16_t);
+            std::memcpy(mapped, latent.data() + (size_t) near * kLatent, cold * kLatent);
+            std::memcpy((uint8_t*) mapped + scale_off, scale.data() + (size_t) near * kKeyGroups, cold * kKeyGroups * sizeof(uint16_t));
+            std::memcpy((uint8_t*) mapped + rope_off, rope.data() + (size_t) near * kRope, cold * kRope * sizeof(uint16_t));
+            const size_t first_pool = (size_t) near / (kPool * kTileRows);
+            std::memcpy((uint8_t*) mapped + pool_off, pools.data() + first_pool, (pools.size() - first_pool) * sizeof(PoolTile));
+            SparseCache basin;
+            basin.latent = alloc<int8_t>((size_t) near * kLatent);
+            basin.scale = alloc<uint16_t>((size_t) near * kKeyGroups);
+            basin.rope = alloc<uint16_t>((size_t) near * kRope);
+            basin.pools = alloc<PoolTile>(first_pool);
+            basin.tail = dev(tail);
+            basin.basin = {static_cast<uint8_t*>(mapped), near, kPositions};
+            must(cudaMemcpy(basin.latent, latent.data(), (size_t) near * kLatent, cudaMemcpyHostToDevice));
+            must(cudaMemcpy(basin.scale, scale.data(), (size_t) near * kKeyGroups * sizeof(uint16_t), cudaMemcpyHostToDevice));
+            must(cudaMemcpy(basin.rope, rope.data(), (size_t) near * kRope * sizeof(uint16_t), cudaMemcpyHostToDevice));
+            must(cudaMemcpy(basin.pools, pools.data(), first_pool * sizeof(PoolTile), cudaMemcpyHostToDevice));
+            const PromptSparse kb = work(T);
+            const Act8 outb = blank(T, cols);
+            run(0, T, basin, kb, outb);
+            expect(host(out.sum, (size_t) T * cols / kUnit) == host(outb.sum, (size_t) T * cols / kUnit) &&
+                       host(out.q, (size_t) T * cols) == host(outb.q, (size_t) T * cols) &&
+                       host(out.s, (size_t) T * cols / kUnit) == host(outb.s, (size_t) T * cols / kUnit),
+                   name + ": BasinKV mapped suffix matches resident cache");
+            must(cudaFreeHost(host_backing));
+        }
         {
             const SparseCache c2 = on_card(tail);
             prompt_index(x, nullptr, nullptr, on_key, dev(std::vector<Place>{place_at(pos)}), places_from(pos, T), nullptr, T, c2, k1, nullptr);

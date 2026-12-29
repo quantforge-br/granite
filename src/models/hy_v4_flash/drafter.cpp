@@ -37,7 +37,7 @@ Drafter::Drafter(HyModel& m, const DraftSide (&sides)[kCards], uint32_t* abort) 
         k.x = c.take<float>((size_t) kDrafts * kEmbd);
         k.token = c.take<uint16_t>(kEmbd);
         k.fused = c.take<float>(kHalf);
-        k.own = {c.take<int8_t>((size_t) kDrafts * kLatent), c.take<uint16_t>((size_t) kDrafts * kKeyGroups), c.take<uint16_t>((size_t) kDrafts * kRope)};
+        k.own = {c.take<int8_t>((size_t) kDrafts * kLatent), c.take<uint16_t>((size_t) kDrafts * kKeyGroups), c.take<uint16_t>((size_t) kDrafts * kRope), {}};
         k.lead = c.take<float>((size_t) kDrafts * 2 * kHalf);
         k.chance = c.take<float>(kDrafts);
         k.logits = c.take<float>((size_t) kDrafts * kTokens);

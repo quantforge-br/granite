@@ -89,6 +89,28 @@ __device__ __forceinline__ void bring_queries(HeadsMemory& S, const HeadQueries&
     }
 }
 
+__device__ __forceinline__ int8_t* prompt_latent_at(const LatentRows& c, size_t p) {
+    if (!c.basin.cold) return c.latent + p * kLatent;
+    SparseCache cache;
+    cache.latent = c.latent, cache.scale = c.scale, cache.rope = c.rope, cache.basin = c.basin;
+    return basin_latent(cache, p);
+}
+__device__ __forceinline__ uint16_t* prompt_scale_at(const LatentRows& c, size_t p) {
+    if (!c.basin.cold) return c.scale + p * kKeyGroups;
+    SparseCache cache;
+    cache.latent = c.latent, cache.scale = c.scale, cache.rope = c.rope, cache.basin = c.basin;
+    return basin_scale(cache, p);
+}
+__device__ __forceinline__ uint16_t* prompt_rope_at(const LatentRows& c, size_t p) {
+    if (!c.basin.cold) return c.rope + p * kRope;
+    SparseCache cache;
+    cache.latent = c.latent, cache.scale = c.scale, cache.rope = c.rope, cache.basin = c.basin;
+    return basin_rope(cache, p);
+}
+__device__ __forceinline__ int8_t* prompt_latent_at(const SparseCache& c, size_t p) { return basin_latent(c, p); }
+__device__ __forceinline__ uint16_t* prompt_scale_at(const SparseCache& c, size_t p) { return basin_scale(c, p); }
+__device__ __forceinline__ uint16_t* prompt_rope_at(const SparseCache& c, size_t p) { return basin_rope(c, p); }
+
 /// The queries' means of the latents into S.means. `cells` has
 ///   chunks                  how many times kCells
 ///   place(note, chunk, cell)   a cell's row in the cache, below 0: none
@@ -98,8 +120,8 @@ __device__ __forceinline__ void bring_queries(HeadsMemory& S, const HeadQueries&
 ///   any(note, chunk, tile, group)   then, whether one of the group's queries sees one of them
 ///   sees(note, chunk, cell, query)
 /// sink(query): the score of what gives nothing.
-template <class Cells, class Sink>
-__device__ __forceinline__ void latent_means(HeadsMemory& S, const LatentRows& cache, const Cells& cells, const Sink& sink) {
+template <class Cache, class Cells, class Sink>
+__device__ __forceinline__ void latent_means(HeadsMemory& S, const Cache& cache, const Cells& cells, const Sink& sink) {
     constexpr int kUnits = kWarpColumns / 16, kGroups = kQueries / 8;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3, tile = warp % kCellTiles;
     const auto eight = [&](int m) { return warp / kCellTiles * kEachEights + m; };
@@ -110,17 +132,17 @@ __device__ __forceinline__ void latent_means(HeadsMemory& S, const LatentRows& c
         for (int i = 0; i < kCells / kRowsEach; ++i) {
             const int cell = tid / kLatentPieces + i * kRowsEach, piece = tid % kLatentPieces;
             const long p = cells.place(S.note[chunk % 3], chunk, cell);
-            if (p >= 0) copy16(&to.latent[cell][piece], cache.latent + p * kLatent + 16 * piece);
+            if (p >= 0) copy16(&to.latent[cell][piece], prompt_latent_at(cache, p) + 16 * piece);
         }
         static_assert(kHeadThreads >= kCells * kRopePieces);
         if (tid < kCells * kRopePieces) {
             const int cell = tid / kRopePieces, piece = tid % kRopePieces;
             const long p = cells.place(S.note[chunk % 3], chunk, cell);
-            if (p >= 0) copy16(&to.rope[cell][piece], cache.rope + p * kRope + 8 * piece);
+            if (p >= 0) copy16(&to.rope[cell][piece], prompt_rope_at(cache, p) + 8 * piece);
         }
         if (const int cell = tid - (kHeadThreads - kCells); cell >= 0) {
             const long p = cells.place(S.note[chunk % 3], chunk, cell);
-            if (p >= 0) copy16(to.scale[cell], cache.scale + p * kKeyGroups);
+            if (p >= 0) copy16(to.scale[cell], prompt_scale_at(cache, p));
             else *reinterpret_cast<uint4*>(to.scale[cell]) = make_uint4(0u, 0u, 0u, 0u);
         }
         cells.ahead(chunk + 1, S.note[(chunk + 1) % 3]);

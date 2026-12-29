@@ -135,7 +135,7 @@ __global__ void __launch_bounds__(256) pools_kernel(const float* __restrict__ no
             v[u] = __fdiv_rn(sum, all), s = __fmaf_rn(v[u], v[u], s);
         }
         const float inv = rsqrtf(__fmaf_rn(warp_sum(s), 1.0f / kIndexDim, kNormEps));
-        PoolTile& tile = c.pools[pool / kTileRows];
+        PoolTile& tile = *basin_pool(c, pool);
         const int slot = pool % kTileRows;
 #pragma unroll
         for (int half = 0; half < 2; ++half) {
@@ -174,10 +174,10 @@ struct ScoreMemory {
     int8_t q[kScoreBlock][kIndexHeads][kIndexDim];
     float scale[kScoreBlock][kIndexUnits][kIndexHeads], weight[kScoreBlock][kIndexHeads];
 };
-__global__ void __launch_bounds__(kPromptThreads) score_kernel(const Place* at, int first, int T, const PoolTile* __restrict__ pools, const SparseWork k) {
+__global__ void __launch_bounds__(kPromptThreads) score_kernel(const Place* at, int first, int T, const SparseCache c, const SparseWork k) {
     extern __shared__ __align__(16) char shared[];
     ScoreMemory& S = *reinterpret_cast<ScoreMemory*>(shared);
-    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, c = lane & 3;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, col4 = lane & 3;
     const int from = blockIdx.y * kScoreBlock, n = min(T - from, kScoreBlock), before = (at->pos + first + from + n - 1) / kPool;   // the last row's own pool
     const int tiles = (before + kTileRows - 1) / kTileRows;
     if (before < kPools || (int) blockIdx.x * kPromptWarps >= tiles) return;   // sparse_pick takes them all
@@ -195,7 +195,7 @@ __global__ void __launch_bounds__(kPromptThreads) score_kernel(const Place* at, 
     __syncthreads();
 #pragma unroll 1
     for (int m = blockIdx.x * kPromptWarps + warp; m < tiles; m += gridDim.x * kPromptWarps) {
-        const PoolTile& tile = pools[m];
+        const PoolTile& tile = *basin_pool(c, (size_t) m * kTileRows);
         uint4 keys[kIndexUnits];
         float each[2][2];
 #pragma unroll
@@ -211,14 +211,14 @@ __global__ void __launch_bounds__(kPromptThreads) score_kernel(const Place* at, 
 #pragma unroll
                 for (int s = 0; s < kIndexUnits; ++s) {
                     int sum[4];
-                    mma8(sum, &keys[s].x, *reinterpret_cast<const uint2*>(S.q[t][half + g] + 32 * s + 8 * c));
-                    const float2 d = *reinterpret_cast<const float2*>(&S.scale[t][s][half + 2 * c]);
+                    mma8(sum, &keys[s].x, *reinterpret_cast<const uint2*>(S.q[t][half + g] + 32 * s + 8 * col4));
+                    const float2 d = *reinterpret_cast<const float2*>(&S.scale[t][s][half + 2 * col4]);
                     // a scale's last two bits are zero, so 1.5 2^23 times it is exact, and one operation takes it off and scales
                     const float z[2] = {__fmul_rn(d.x, -kBias), __fmul_rn(d.y, -kBias)};
 #pragma unroll
                     for (int i = 0; i < 4; ++i) v[i] = __fmaf_rn(__fmaf_rn(__int_as_float(sum[i]), i & 1 ? d.y : d.x, z[i & 1]), each[s >> 1][i >> 1], v[i]);
                 }
-                const float2 weight = *reinterpret_cast<const float2*>(&S.weight[t][half + 2 * c]);
+                const float2 weight = *reinterpret_cast<const float2*>(&S.weight[t][half + 2 * col4]);
 #pragma unroll
                 for (int i = 0; i < 4; ++i) score[i >> 1] = __fmaf_rn(i & 1 ? weight.y : weight.x, fmaxf(v[i], 0.0f), score[i >> 1]);
             }
@@ -226,7 +226,7 @@ __global__ void __launch_bounds__(kPromptThreads) score_kernel(const Place* at, 
             for (int r = 0; r < 2; ++r) {
 #pragma unroll
                 for (int d = 2; d; d >>= 1) score[r] = __fadd_rn(score[r], __shfl_xor_sync(0xffffffffu, score[r], d));
-                if (c == 0) k.scores[(size_t) (from + t) * k.pools + (size_t) m * kTileRows + g + 8 * r] = score[r];
+                if (col4 == 0) k.scores[(size_t) (from + t) * k.pools + (size_t) m * kTileRows + g + 8 * r] = score[r];
             }
         }
     }
@@ -305,7 +305,7 @@ void prompt_choose(const Place* at, int T, const SparseCache& c, const PromptSpa
     allow_shared(score_kernel, sizeof(ScoreMemory), "prompt_choose"), allow_shared(read_kernel, sizeof(ReadMemory), "prompt_choose");
     for (int first = 0; first < T; first += kScoreRows) {
         const int n = std::min(T - first, kScoreRows);
-        score_kernel<<<dim3(kSegments, (n + kScoreBlock - 1) / kScoreBlock), kPromptThreads, sizeof(ScoreMemory), st>>>(at, first, n, c.pools, k.k);
+        score_kernel<<<dim3(kSegments, (n + kScoreBlock - 1) / kScoreBlock), kPromptThreads, sizeof(ScoreMemory), st>>>(at, first, n, c, k.k);
         sparse_pick(at, first, n, k.k, stream);
     }
     read_kernel<<<prompt_unions(T), kReadThreads, sizeof(ReadMemory), st>>>(at, T, k);

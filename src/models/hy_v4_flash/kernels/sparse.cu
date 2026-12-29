@@ -163,7 +163,7 @@ __device__ __forceinline__ uint32_t half_above(float x) {
 
 // The rows' latents and keys into the cache, from its row `first` on.
 __device__ __forceinline__ void latent_block(float (&squares)[kRows][kKeyRow / 32], float (&inv)[kRows], const LatentWeights& l, const float* kv, int pos, int T,
-                                             const LatentRows& c, size_t first) {
+                                             const SparseCache& cache, size_t first) {
     constexpr int kUnits = kLatent / 32;
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
 #pragma unroll 1
@@ -187,7 +187,7 @@ __device__ __forceinline__ void latent_block(float (&squares)[kRows][kKeyRow / 3
         if (group == kKeyGroups) {
             const Angle turn(kTurnsSparse, pos + row, lane);
             const float a = from[2 * lane], b = from[2 * lane + 1];
-            *reinterpret_cast<uint32_t*>(c.rope + p * kRope + 2 * lane) = bf_bits(turn.first(a, b)) | bf_bits(turn.second(a, b)) << 16;
+            *reinterpret_cast<uint32_t*>(basin_rope(cache, p) + 2 * lane) = bf_bits(turn.first(a, b)) | bf_bits(turn.second(a, b)) << 16;
             continue;
         }
         float v[2];
@@ -199,9 +199,9 @@ __device__ __forceinline__ void latent_block(float (&squares)[kRows][kKeyRow / 3
         for (int k = 0; k < 2; ++k) {
             int q;
             asm("cvt.rni.sat.s8.f32 %0, %1;" : "=r"(q) : "f"(__fmul_rn(v[k], over)));
-            c.latent[p * kLatent + group * kKeyGroup + 32 * k + lane] = (int8_t) q;
+            basin_latent(cache, p)[group * kKeyGroup + 32 * k + lane] = (int8_t) q;
         }
-        if (lane == 0) c.scale[p * kKeyGroups + group] = (uint16_t) bits;
+        if (lane == 0) basin_scale(cache, p)[group] = (uint16_t) bits;
     }
 }
 
@@ -262,7 +262,7 @@ __device__ __forceinline__ void pool_block(PoolMemory& S, const IndexWeights& x,
 #pragma unroll 1
     for (int i = warp; i < pools * 2; i += kWarps) {   // a half of a key, a pair of values a lane
         const int pool = i >> 1, half = i & 1, number = oldest + pool, slot = number % kTileRows;
-        PoolTile& tile = c.pools[number / kTileRows];
+        PoolTile& tile = *basin_pool(c, number);
         const float* const from = S.pooled[pool] + 64 * half + 2 * lane;
         const float* const norm = x.norm + 64 * half + 2 * lane;
         float a = from[0] * S.inv[pool] * __ldg(norm), b = from[1] * S.inv[pool] * __ldg(norm + 1);
@@ -299,7 +299,7 @@ __global__ void __launch_bounds__(kThreads, 1) open_kernel(const LatentWeights l
     if (block < kHeads) return head_block(S.head, l, w, block, o, turned, T, k);
     if ((block -= kHeads) < kIndexBlocks) return index_block(S.index, l, x, block, o, turned, T, k);
     if ((block -= kIndexBlocks) < kWeightBlocks) return weight_block(S.weights, x, block, b, T, k);
-    if (block == kWeightBlocks) return latent_block(S.latent.squares, S.latent.inv, l, o.kv, turned, T, {c.latent, c.scale, c.rope}, (size_t) at->pos);
+    if (block == kWeightBlocks) return latent_block(S.latent.squares, S.latent.inv, l, o.kv, turned, T, c, (size_t) at->pos);
     pool_block(S.pool, x, o.key, *at, T, c);
 }
 
@@ -317,17 +317,21 @@ __global__ void __launch_bounds__(kThreads, 1) draft_open_kernel(const LatentWei
     const int32_t* const from = picked + (size_t) at->row * (kPools + 1);
 #pragma unroll 1
     for (int i = threadIdx.x; i <= kPools; i += kThreads) k.picked[i] = from[i];
-    latent_block(S.latent.squares, S.latent.inv, l, o.kv, at->at.pos + at->at.shift, T, own, 0);
+    SparseCache own_cache;
+    own_cache.latent = own.latent;
+    own_cache.scale = own.scale;
+    own_cache.rope = own.rope;
+    latent_block(S.latent.squares, S.latent.inv, l, o.kv, at->at.pos + at->at.shift, T, own_cache, 0);
 }
 
 // ---- the choice of pools ----
 
 constexpr int kScoreWarps = 8, kScoreBlocks = 80, kIndexSteps = kIndexDim / 32;
 
-__global__ void __launch_bounds__(32 * kScoreWarps) score_kernel(const Place* at, int T, const PoolTile* __restrict__ pools, const SparseWork k) {
+__global__ void __launch_bounds__(32 * kScoreWarps) score_kernel(const Place* at, int T, const SparseCache c, const SparseWork k) {
     __shared__ int8_t q[kRows][kIndexHeads][kIndexDim];
     __shared__ float scale[kRows][kIndexHeads][kIndexSteps], weight[kRows][kIndexHeads];
-    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, c = lane & 3;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, col4 = lane & 3;
     const int tiles = ((at->pos + T - 1) / kPool + kTileRows - 1) / kTileRows, blocks = gridDim.x;   // of the pools before the last row's own
     if ((int) blockIdx.x * kScoreWarps >= tiles) return;
 #pragma unroll 1
@@ -340,7 +344,7 @@ __global__ void __launch_bounds__(32 * kScoreWarps) score_kernel(const Place* at
     __syncthreads();
 #pragma unroll 1
     for (int n = blockIdx.x * kScoreWarps + warp; n < tiles; n += blocks * kScoreWarps) {
-        const PoolTile& tile = pools[n];
+        const PoolTile& tile = *basin_pool(c, (size_t) n * kTileRows);
         uint4 keys[kIndexSteps];
         float each[2][2];
 #pragma unroll
@@ -356,22 +360,22 @@ __global__ void __launch_bounds__(32 * kScoreWarps) score_kernel(const Place* at
 #pragma unroll
                 for (int s = 0; s < kIndexSteps; ++s) {
                     int sum[4];
-                    mma8(sum, &keys[s].x, *reinterpret_cast<const uint2*>(q[t][half + g] + 32 * s + 8 * c));
+                    mma8(sum, &keys[s].x, *reinterpret_cast<const uint2*>(q[t][half + g] + 32 * s + 8 * col4));
 #pragma unroll
                     for (int r = 0; r < 2; ++r)
 #pragma unroll
-                        for (int i = 0; i < 2; ++i) v[r][i] = __fmaf_rn(whole(sum[2 * r + i]), __fmul_rn(each[s >> 1][r], scale[t][half + 2 * c + i][s]), v[r][i]);
+                    for (int i = 0; i < 2; ++i) v[r][i] = __fmaf_rn(whole(sum[2 * r + i]), __fmul_rn(each[s >> 1][r], scale[t][half + 2 * col4 + i][s]), v[r][i]);
                 }
 #pragma unroll
                 for (int r = 0; r < 2; ++r)
 #pragma unroll
-                    for (int i = 0; i < 2; ++i) score[r] = __fmaf_rn(weight[t][half + 2 * c + i], fmaxf(v[r][i], 0.0f), score[r]);
+                    for (int i = 0; i < 2; ++i) score[r] = __fmaf_rn(weight[t][half + 2 * col4 + i], fmaxf(v[r][i], 0.0f), score[r]);
             }
 #pragma unroll
             for (int r = 0; r < 2; ++r) {
 #pragma unroll
                 for (int d = 2; d; d >>= 1) score[r] = __fadd_rn(score[r], __shfl_xor_sync(0xffffffffu, score[r], d));
-                if (c == 0) k.scores[(size_t) t * k.pools + (size_t) n * kTileRows + g + 8 * r] = score[r];
+                if (col4 == 0) k.scores[(size_t) t * k.pools + (size_t) n * kTileRows + g + 8 * r] = score[r];
             }
         }
     }
@@ -538,9 +542,9 @@ __global__ void __launch_bounds__(kThreads, 1) heads_kernel(const Place* at, con
     for (int i = tid; i < pools * kPool * kPieces; i += kThreads) {
         const int cell = i / kPieces, piece = i % kPieces;
         const size_t p = max(position(cell), 0);
-        S.latent[cell][piece ^ (cell & 7)] = reinterpret_cast<const uint4*>(c.latent + p * kLatent)[piece];
-        if (piece < kRope / 8) S.rope[cell][piece ^ (cell & 7)] = reinterpret_cast<const uint4*>(c.rope + p * kRope)[piece];
-        if (piece >= kPieces - kKeyGroups) S.scale[cell][piece - (kPieces - kKeyGroups)] = bk::half_value(c.scale[p * kKeyGroups + piece - (kPieces - kKeyGroups)]);
+        S.latent[cell][piece ^ (cell & 7)] = reinterpret_cast<const uint4*>(basin_latent(c, p))[piece];
+        if (piece < kRope / 8) S.rope[cell][piece ^ (cell & 7)] = reinterpret_cast<const uint4*>(basin_rope(c, p))[piece];
+        if (piece >= kPieces - kKeyGroups) S.scale[cell][piece - (kPieces - kKeyGroups)] = bk::half_value(basin_scale(c, p)[piece - (kPieces - kKeyGroups)]);
     }
 #pragma unroll 1
     for (int i = tid; i < kHeads * kPieces; i += kThreads) {
@@ -763,7 +767,7 @@ void sparse_open(const LatentWeights& l, const HeadWeights& w, const IndexWeight
 }
 void sparse_score(const Place* at, int T, const SparseCache& c, const SparseWork& k, void* stream) {
     require(window_rows(T) && k.pools % kTileRows == 0, "sparse_score: rows");
-    score_kernel<<<kScoreBlocks, 32 * kScoreWarps, 0, (cudaStream_t) stream>>>(at, T, c.pools, k);
+    score_kernel<<<kScoreBlocks, 32 * kScoreWarps, 0, (cudaStream_t) stream>>>(at, T, c, k);
     check_launch("sparse_score");
 }
 void sparse_pick(const Place* at, int first, int T, const SparseWork& k, void* stream) {

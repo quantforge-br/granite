@@ -82,6 +82,7 @@ public:
     int32_t image_pad = -1;                    ///< the token that a picture's rows have in the text
     int64_t ctx = 0;
     int spec = 0;                              ///< the most rows of a window of drafts, 0: there is no drafter
+    bool basin = false;                         ///< --kv basinkv: sparse cache suffix in mapped host memory
     bool tp_check = false;
     std::string dump;                          ///< --diag-dump: the directory of the streams (Session::dump), or empty
 

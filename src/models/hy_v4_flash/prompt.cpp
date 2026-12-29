@@ -142,7 +142,7 @@ struct Side {                               // a card
         heads = a.act8(T, (int) kWide * kHeadDim, true);
         queries = {a.take<int8_t>(T * kWide * kLatent), a.take<float>(T * kWide * kKeyGroups), a.take<uint16_t>(T * kWide * kRope)};
         const size_t kind = a.at;
-        latents = {a.take<int8_t>((size_t) kWindowRows * kLatent), a.take<uint16_t>((size_t) kWindowRows * kKeyGroups), a.take<uint16_t>((size_t) kWindowRows * kRope)};
+        latents = {a.take<int8_t>((size_t) kWindowRows * kLatent), a.take<uint16_t>((size_t) kWindowRows * kKeyGroups), a.take<uint16_t>((size_t) kWindowRows * kRope), {}};
         a.at = kind;
         sparse.key = a.take<uint16_t>(T * kIndexDim), sparse.own = a.take<float>(T * 2 * kIndexDim);
         sparse.k.index = a.take<int8_t>(T * kIndexHeads * kIndexDim), sparse.k.index_scale = a.take<float>(T * kIndexHeads * (kIndexDim / 32));
@@ -427,14 +427,14 @@ struct PromptPass::Impl {
         prompt_inner(w.latent, d.inner_wide, T, d.inner, d.inner_b, d.st);
         prompt_queries(w.head, w.heads, d.inner, v.angles.sparse, T, d.queries, d.st);
         mark(d, sQueries);
-        prompt_latents(w.latent, true, d.kv, at, v.places, T, {c.latent, c.scale, c.rope}, d.st);
+        prompt_latents(w.latent, true, d.kv, at, v.places, T, {c.latent, c.scale, c.rope, c.basin}, d.st);
         mark(d, sLatents);
         prompt_index(w.index, d.inner_b, d.b, d.key, at, v.places, v.angles.sparse, T, c, d.sparse, d.st);
         mark(d, sIndex);
     }
     void caches(Side& d, const LayerWeights& w, const Side::Slot& v, int T) {
         const SparseCache& c = (*d.on.caches)[(size_t) w.cache];
-        prompt_latents(w.latent, true, d.kv, v.at, v.places, T, {c.latent, c.scale, c.rope}, d.st);
+        prompt_latents(w.latent, true, d.kv, v.at, v.places, T, {c.latent, c.scale, c.rope, c.basin}, d.st);
         mark(d, sLatents);
         prompt_index(w.index, nullptr, nullptr, d.key, v.at, v.places, nullptr, T, c, d.sparse, d.st);
         mark(d, sIndex);
