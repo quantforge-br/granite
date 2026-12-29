@@ -1,4 +1,4 @@
-// src/program/serve/prompt_parts.hpp - where a prompt's read stops for a checkpoint, and where its first window starts
+// src/program/serve/prompt_parts.hpp - where a prompt's read stops, and where its first window starts
 // (header-only, no GPU).
 #pragma once
 
@@ -27,6 +27,18 @@ inline int64_t root_boundary(const std::vector<int64_t>& ids, int64_t below, int
 /// the prompt's end are text (`text`) and fit the `rows` a model's first window may hold; else the last prompt token.
 inline int64_t first_window_at(int64_t n, int64_t at, int rows, bool text) {
     return text && at < n - 1 && n - at <= rows ? at : n - 1;
+}
+
+/// The token that starts at byte `at` of the text `ids` spell, `bytes(id)` being the bytes one stands for; -1 when none
+/// starts there.
+template <class Bytes>
+int64_t token_at_byte(const std::vector<int32_t>& ids, size_t at, Bytes bytes) {
+    size_t done = 0;
+    for (size_t i = 0; i < ids.size(); ++i) {
+        if (done >= at) return done == at ? (int64_t) i : -1;
+        done += bytes(ids[i]).size();
+    }
+    return -1;
 }
 
 }  // namespace granite::program::serve

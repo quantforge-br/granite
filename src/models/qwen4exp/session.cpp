@@ -23,6 +23,7 @@
 
 #include "granite/core/card_pair.hpp"
 #include "granite/core/checkpoint_regions.hpp"
+#include "granite/core/conversation_store.hpp"
 #include "granite/core/diag.hpp"
 #include "granite/core/graph.hpp"
 #include "granite/core/on_device.hpp"
@@ -587,6 +588,22 @@ public:
         return sync("restoring a checkpoint");
     }
 
+    uint64_t edit_identity() const override {
+        uint64_t h = 0;
+        for (const ResidualEdit& e : m_.edits()) {
+            h = core::conversation_store_hash(&e.layer, sizeof e.layer, h);
+            h = core::conversation_store_hash(&e.scale, sizeof e.scale, h);
+        }
+        const std::vector<uint8_t>& basis = m_.edit_bytes();
+        return m_.edits().empty() ? 0 : core::conversation_store_hash(basis.data(), basis.size(), h);
+    }
+    bool switches_edit() const override { return !m_.edits().empty(); }
+    model::Result set_edit(bool on) override {
+        if (!on && !switches_edit()) return {model::Status::Refused, "qwen4exp: no residual edit is loaded"};
+        edit_ = on;
+        return {};
+    }
+
     model::Result set_logit_bias(const float* bias) override {
         const Lane& k = lane_[0];
         bias_on_ = bias != nullptr;
@@ -793,6 +810,7 @@ private:
             pc.block_pos = b.block_pos;
             pc.ple_hist = b.ple_hist;
         }
+        t.edit = edit_;
         t.drafter = df_.get();
         if (df_) t.draft_from = end - m_.drafter()->meta.window;
         pp.read(t, tokens, T, pos, prev_);
@@ -957,7 +975,7 @@ private:
         a.R = k.b.R;
         a.R_out = k.b.R;
         a.apply = fold != Fold::None;
-        if (a.apply && from) {
+        if (a.apply && from && edit_) {
             a.edit = from->edit;
             a.edit_scale = from->edit_scale;
         }
@@ -1171,8 +1189,8 @@ private:
     // bound have their own graph, sized for the entire context.
     static constexpr int kShortBlocks = 4096;
     int graph_key(int T, bool head, int64_t end) const {
-        return 8 * T + (head ? 1 : 0) + (end / shapes_.idx_block < kShortBlocks ? 0 : 2) +
-               (lane_[0].b.kv.basin.paged(end) ? 4 : 0);
+        return 16 * T + (head ? 1 : 0) + (end / shapes_.idx_block < kShortBlocks ? 0 : 2) +
+               (lane_[0].b.kv.basin.paged(end) ? 4 : 0) + (edit_ ? 0 : 8);
     }
 
     /// body() replayed from its shape's graph, captured on the shape's second window (its first runs direct). What a
@@ -1390,7 +1408,7 @@ private:
     Lane lane_[2];
     std::unique_ptr<Dflash2Hook> df_;      // the drafter's tap, context and block (a start with one)
     core::PairWords words_;
-    std::map<int, core::CapturedGraph> graphs_;   // the forward by window shape (rows, head, selection bound)
+    std::map<int, core::CapturedGraph> graphs_;   // the forward by window shape (graph_key)
     std::set<int> direct_;                 // shapes whose first window ran outside a capture
     int reads_[2] = {};                    // per card: the window's hyper-connection reads queued so far
     int32_t* host_ = nullptr;              // pinned: the staging slots, then the picks
@@ -1400,6 +1418,7 @@ private:
     int64_t pos0_ = 0;                     // positions kept
     int64_t win_pos_ = 0;                  // the last window's first position, and its rows (0: none waiting)
     int rows_ = 0;
+    bool edit_ = true;                     // the rows read from now on take the residual edit
     bool beside_ = false;                  // the first card's side stream holds a commit its stream does not wait for yet
     int32_t win_tok_[kMaxRows] = {};
     struct {

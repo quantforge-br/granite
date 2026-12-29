@@ -27,6 +27,7 @@
 #include "granite/core/card_pair.hpp"
 #include "granite/core/checkpoint_regions.hpp"
 #include "granite/core/conversation_cache.hpp"
+#include "granite/core/conversation_store.hpp"
 #include "granite/core/diag.hpp"
 #include "granite/core/graph.hpp"
 #include "granite/core/stage_clock.hpp"
@@ -1031,6 +1032,10 @@ public:
         heads=0;
     }
     bool reads_ahead() const override{return true;}
+    uint64_t edit_identity() const override {
+        const std::vector<float>& e=m.edit_.data;
+        return e.empty()?0:core::conversation_store_hash(e.data(),e.size()*sizeof(float),0);
+    }
     double once_ms() const override{return once;}
     bool goes_back_to(int64_t p) const override{return p==at||(held_at>=0&&p>=held_at&&p<at);}
     Result begin(const int* ids,int n,int64_t p) {

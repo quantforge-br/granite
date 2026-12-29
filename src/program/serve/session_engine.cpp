@@ -64,9 +64,12 @@ public:
             slot_sampling_.resize((size_t) o.batch);
         }
         conversations.emplace((size_t) o.conversation_cache_mib << 20, (size_t) o.conversation_cache_slots);
+        edited = session().edit_identity() != 0;
+        switches_edit = edited && o.batch == 0 && session().switches_edit();   // slots share their windows
         if (o.conversation_cache_disk_mib > 0) {
             const auto t0 = Clock::now();
-            std::string text = "granite conversation state " + model_.desc().arch + " vision_in_engine " + (o.vision_in_engine ? "1" : "0");
+            const std::string text = "granite conversation state " + model_.desc().arch + " vision_in_engine " +
+                                     (o.vision_in_engine ? "1" : "0") + " edit " + std::to_string(session().edit_identity());
             const uint64_t identity = granite::core::conversation_store_hash_file(
                 o.model, granite::core::conversation_store_hash(text.data(), text.size(), 1));
             std::string de;
@@ -134,8 +137,9 @@ public:
         const std::string slots = o.batch > 0 ? " batch_slots=" + std::to_string(o.batch) + " slot_cache=" +
                                                     std::to_string(o.prompt_cache > 0 ? 1 : 0) + " slot0_solo=1 solo_any_slot=1"
                                               : std::string();
-        std::printf("INFO logit_bias=%lld context=%lld spec=%d mtp_max=0 lookup=0%s engine=" GRANITE_VERSION "\n",
-                    (long long) n_vocab, (long long) o.max_context, o.spec, slots.c_str());
+        std::printf("INFO logit_bias=%lld context=%lld spec=%d mtp_max=0 lookup=0%s%s engine=" GRANITE_VERSION "\n",
+                    (long long) n_vocab, (long long) o.max_context, o.spec, slots.c_str(),
+                    !edited ? "" : switches_edit ? " edit=switch" : " edit=fixed");
     }
     bool next_batch_window() override;
     void slot_window_begin(int b, SlotWin& w, int limit);
@@ -175,10 +179,10 @@ public:
         if (at_exit)
             while (conversations->size() > 0) {
                 granite::core::SavedConversation s = conversations->take(conversations->size() - 1);
-                if (!disk_has(s.live.ids, s.live.imgs, s.checkpoints, s.cvec) && disk.put(std::move(s), kDiskQueueCap)) ++written;
+                if (!disk_has(s.live.ids, s.live.imgs, s.checkpoints, s.edit_from) && disk.put(std::move(s), kDiskQueueCap)) ++written;
             }
         const uint64_t floor = std::max<uint64_t>((uint64_t) o.conversation_cache_min_free_mib << 20, disk_floor);
-        const auto spill = [&](const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks, bool cvec) {
+        const auto spill = [&](const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks, int64_t from) {
             if (at_exit) disk.flush();   // one image in RAM at a time
             const int64_t positions = (int64_t) ids.size();
             if (!capture_admit(session().running_bytes() + session().cells_bytes(positions), floor)) {
@@ -187,7 +191,7 @@ public:
             }
             granite::core::SavedConversation image;
             std::string se;
-            if (!capture(image, ids, imgs, cks, cvec, se)) {
+            if (!capture(image, ids, imgs, cks, from, se)) {
                 granite::log::warn("granite serve", "conversation cache: not written to disk (%s)", se.c_str());
                 return;
             }
@@ -195,15 +199,15 @@ public:
         };
         const int active = active_;
         const bool slot0_cached = o.batch > 0 && !bs.empty() && bs[0].cached;
-        if (live_ok && !live.empty() && !slot0_cached && !disk_has(live, live_imgs, checks, cvec_cached)) {
+        if (live_ok && !live.empty() && !slot0_cached && !disk_has(live, live_imgs, checks, edit_from)) {
             set_active(0);
-            spill(live, live_imgs, checks, cvec_cached);
+            spill(live, live_imgs, checks, edit_from);
         }
         for (int b = 0; b < (int) bs.size() && written < limit; ++b) {
             BSlot& sl = bs[(size_t) b];
-            if (!sl.cached || sl.active || disk_has(sl.ids, sl.imgs, sl.checks, sl.cvec)) continue;
+            if (!sl.cached || sl.active || disk_has(sl.ids, sl.imgs, sl.checks, sl.edit_from)) continue;
             set_active(b);
-            spill(sl.ids, sl.imgs, sl.checks, sl.cvec);
+            spill(sl.ids, sl.imgs, sl.checks, sl.edit_from);
         }
         set_active(active);
         if (at_exit) disk.flush();
@@ -233,7 +237,7 @@ public:
     }
     /// The session's conversation as an image: its running state and its positional state by layer.
     bool capture(granite::core::SavedConversation& image, const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
-                 const std::vector<ConvCheckpoint>& cks, bool cvec, std::string& e) {
+                 const std::vector<ConvCheckpoint>& cks, int64_t from, std::string& e) {
         const int64_t positions = (int64_t) ids.size();
         image.live.ids = ids;
         image.live.imgs = imgs;
@@ -241,7 +245,7 @@ public:
         if (r.ok()) r = session().save_cells(image.kv, positions);
         if (!r.ok()) { e = r.message; return false; }
         image.checkpoints = cks;
-        image.cvec = cvec;
+        image.edit_from = from;
         return true;
     }
     // The outgoing conversation leaves the session for the RAM tier, or the disk tier when there is no room or the
@@ -252,7 +256,7 @@ public:
         if (o.conversation_cache_min_tokens > 0 && (int64_t) live.size() < o.conversation_cache_min_tokens) return true;
         int64_t deepest = 0;
         for (const ConvCheckpoint& c : checks) deepest = std::max<int64_t>(deepest, (int64_t) c.ids.size());
-        const bool disk_wants = disk.enabled() && !(kept > 0 && kept >= deepest) && !disk_has(live, live_imgs, checks, cvec_cached);
+        const bool disk_wants = disk.enabled() && !(kept > 0 && kept >= deepest) && !disk_has(live, live_imgs, checks, edit_from);
         bool to_disk = !conversations->enabled() || kept > 0;
         if (to_disk && !disk_wants) return true;
         const int64_t positions = (int64_t) live.size();
@@ -266,11 +270,11 @@ public:
             return true;
         }
         granite::core::SavedConversation image;
-        if (!capture(image, live, live_imgs, checks, cvec_cached, err)) return false;
+        if (!capture(image, live, live_imgs, checks, edit_from, err)) return false;
         (void) (to_disk ? disk.put(std::move(image), kDiskQueueCap) : conversations->put(std::move(image), held));
         report_conversations();
         for (auto& s : conversations->take_spilled())
-            if (!disk_has(s.live.ids, s.live.imgs, s.checkpoints, s.cvec)) disk.put(std::move(s), kDiskQueueCap);
+            if (!disk_has(s.live.ids, s.live.imgs, s.checkpoints, s.edit_from)) disk.put(std::move(s), kDiskQueueCap);
         return true;
     }
     bool slot0_solo() const override { return o.batch > 0; }
@@ -603,6 +607,15 @@ private:
         if (!r.ok()) {
             std::printf("ERR %s\n", r.message.c_str());
             return Flow::next;
+        }
+        return Flow::proceed;
+    }
+    Flow set_edit(bool on) override {
+        if (!runtime_.switches_edit) return Flow::proceed;   // no edit, or one every row takes
+        const granite::model::Result r = rt_.session().set_edit(on);
+        if (!r.ok()) {
+            std::printf("ERR %s\n", r.message.c_str());
+            return Flow::error;
         }
         return Flow::proceed;
     }

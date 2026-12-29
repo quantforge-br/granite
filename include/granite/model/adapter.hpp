@@ -143,6 +143,14 @@ public:
     }
     /// A logit bias (device copy, n_vocab floats) for the next draws; null clears it.
     virtual Result set_logit_bias(const float* bias) { (void) bias; return {Status::NotImplemented, "this model takes no logit bias"}; }
+    /// The residual edit the session applies to what it reads, as a number that tells it from another edit (its vectors
+    /// and its strength); 0 without one.
+    virtual uint64_t edit_identity() const { return 0; }
+    /// Whether set_edit can leave the edit off.
+    virtual bool switches_edit() const { return false; }
+    /// The rows read from now on take the edit, as a session starts with, or go as the model's own weights read them. The
+    /// state behind them stays as it was read.
+    virtual Result set_edit(bool on) { (void) on; return {Status::NotImplemented, "this model has no edit to switch"}; }
     /// Draws the token of row `row` of the last decoded window again under `bias` (n_vocab floats): the grammar's mask.
     virtual Result resample_row(int row, const float* bias, int32_t& token) { (void) row; (void) bias; (void) token; return {Status::NotImplemented, "this model cannot draw again"}; }
     /// The rows a decode window may hold; 1 when the session drafts nothing.
