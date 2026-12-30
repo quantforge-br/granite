@@ -1,19 +1,11 @@
-// src/kernels/cpu/expert_layout.cpp - the per-layer expert table.  See the header.
+// src/kernels/cpu/expert_layout.cpp - see the header.
 #include "granite/kernels/cpu/expert_layout.hpp"
 
-#include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <string>
 #include "granite/platform/compiler.hpp"
-#include <sstream>
 
 namespace granite::kernels::cpu {
-namespace {
-ExpertLayout g_layout;
-}
-
-const ExpertLayout& expert_layout() { return g_layout; }
 
 int cpu_isa_cap() { return 3; }   // no cap
 
@@ -85,20 +77,6 @@ bool cpu_avxvnni_int8_ok() {
     return ok;
 }
 
-bool cpu_avx1_ok() {
-    // AVX (Sandy Bridge, 2011): AVX + OSXSAVE with the OS saving the YMM state; FMA, F16C and AVX2 not needed.
-    // From the upstream fork (rwkeyes).
-    static const bool ok = [] {
-        if (cpu_isa_cap() < 1) return false;
-        unsigned r[4] = {0, 0, 0, 0};
-        platform::cpuid(1, 0, r);
-        if (!((r[2] >> 27) & 1u) || !((r[2] >> 28) & 1u)) return false;   // OSXSAVE, AVX
-        const unsigned long long xcr0 = platform::xgetbv0();
-        return (xcr0 & 0x6) == 0x6;
-    }();
-    return ok;
-}
-
 std::string cpu_name() {
     unsigned r[12] = {};
     {
@@ -127,78 +105,6 @@ void q2_rows_any(const uint8_t* w, size_t row_bytes, int nblocks, const ActQ* co
 void act_quant_any(const float* x, int n, ActQ& a) {
     if (cpu_avx512_ok()) act_quant_q8_1(x, n, a);
     else act_quant_q8_1_avx2(x, n, a);
-}
-
-
-bool expert_layout_load_text(const std::string& text, int64_t n_layers, int64_t n_expert, std::string& err,
-                             int64_t n_embd, int64_t n_ff, float swiglu_limit) {
-    ExpertLayout L;
-    L.n_layers = n_layers;
-    L.n_expert = n_expert;
-    if (text.empty()) {
-        err = "the expert layout is empty";
-        return false;
-    }
-    std::istringstream in(text);
-    L.native = true;
-    L.fmt.resize((size_t) n_layers);
-    L.offset.assign((size_t) n_layers, ~0ull);
-    L.bytes.assign((size_t) n_layers, 0);
-    L.max_blob = 0;
-    std::string line;
-    while (std::getline(in, line)) {
-        if (line.empty() || line[0] == '#') {
-            if (!line.empty() && line[0] == '#') {
-                // "# experts vN: ...".  A version this engine does not know may mean columns it would misread,
-                // so it is refused rather than parsed as far as the known columns go.
-                static const char kHeader[] = "# experts v";
-                if (line.compare(0, sizeof kHeader - 1, kHeader) == 0) {
-                    L.version = std::atoi(line.c_str() + sizeof kHeader - 1);
-                    if (L.version > kExpertLayoutVersion) {
-                        err = "the expert layout is v" + std::to_string(L.version) + "; this engine reads up to v" +
-                              std::to_string(kExpertLayoutVersion) + " (the model was converted by a newer "
-                              "tools/convert/convert.py: update the engine)";
-                        return false;
-                    }
-                }
-                // the header records the expert count; a pruned model ships fewer experts than the geometry the
-                // caller passes, which is a compile-time default, so the header wins.
-                const size_t at = line.find("(n_expert ");
-                if (at != std::string::npos) L.n_expert = std::atoll(line.c_str() + at + 10);
-            }
-            continue;
-        }
-        std::istringstream ss(line);
-        long long l = -1, gt = -1, dt = -1, ut = -1;
-        unsigned long long off = 0, blob = 0;
-        // v7 adds the up rows' type as a sixth column
-        if (!(ss >> l >> gt >> dt >> off >> blob) || l < 0 || l >= n_layers || (L.version >= 7 && !(ss >> ut))) {
-            err = "expert layout: a malformed line: " + line;
-            return false;
-        }
-        NativeFmt f;
-        if (!native_fmt((int) gt, (int) dt, n_embd, n_ff, f, err, swiglu_limit, (int) ut)) return false;
-        if (f.bytes != blob) {
-            err = "expert layout: layer " + std::to_string(l) + " blob is " + std::to_string(blob) +
-                  " B but its formats make " + std::to_string(f.bytes);
-            return false;
-        }
-        L.fmt[(size_t) l] = f;
-        L.offset[(size_t) l] = off;
-        L.bytes[(size_t) l] = blob;
-        if (blob > L.max_blob) L.max_blob = blob;
-    }
-    uint64_t at = 0;
-    for (int64_t l = 0; l < n_layers; ++l) {
-        if (L.offset[(size_t) l] != at) {
-            err = "expert layout: layer " + std::to_string(l) + " is missing or not contiguous";
-            return false;
-        }
-        at += L.bytes[(size_t) l] * (uint64_t) L.n_expert;
-    }
-    L.total = at;
-    g_layout = L;
-    return true;
 }
 
 }  // namespace granite::kernels::cpu
