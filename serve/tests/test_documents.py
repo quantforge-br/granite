@@ -237,6 +237,36 @@ class Scans(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "page 2: its image is larger than"):
                 documents.expand_documents([anthropic_doc(make_pdf(["Cover text", jpeg()]))])
 
+    def test_an_image_up_to_the_pixel_limit_is_read_and_one_past_it_is_refused(self):
+        picture = jpeg(4400, 4400)                      # four bytes a pixel are past what pypdf unpacks by itself
+        items = documents.expand_documents([anthropic_doc(make_pdf([picture]))])
+        self.assertEqual(items[1]["image_url"], "data:image/jpeg;base64," + b64(picture))
+        past = make_pdf(["Cover text", jpeg(1000, 1000)]).replace(b"/Width 1000 /Height 1000", b"/Width 9999 /Height 9999")
+        with self.assertRaisesRegex(ValueError, "page 2: its image is larger than 64 megapixels"):
+            documents.expand_documents([anthropic_doc(past)])
+
+    def test_an_image_that_unpacks_to_too_much_is_a_refusal_not_an_empty_page(self):
+        with mock.patch.dict(documents._IMAGE_LIMITS, image_maximum_buffer_size=1000):
+            with self.assertRaisesRegex(ValueError, "page 1: its image is too large to read"):
+                documents.expand_documents([anthropic_doc(make_pdf([jpeg()]))])
+
+    def test_a_scan_is_read_beside_an_image_that_cannot_be(self):
+        from pypdf import PdfWriter
+        from pypdf.generic import EncodedStreamObject, NameObject, NumberObject
+        scan = jpeg()
+        for side in (8, 1000):                          # smaller and larger than the scan
+            writer = PdfWriter(clone_from=io.BytesIO(make_pdf([scan])))
+            broken = EncodedStreamObject()
+            broken.update({NameObject("/Subtype"): NameObject("/Image"), NameObject("/Filter"): NameObject("/Unknown"),
+                           NameObject("/Width"): NumberObject(side), NameObject("/Height"): NumberObject(side)})
+            broken._data = b"?"
+            writer.pages[0]["/Resources"]["/XObject"][NameObject("/Im0")] = writer._add_object(broken)
+            out = io.BytesIO()
+            writer.write(out)
+            with self.subTest(side=side):
+                items = documents.expand_documents([anthropic_doc(out.getvalue())])
+                self.assertEqual(items[1].get("image_url"), "data:image/jpeg;base64," + b64(scan))
+
     def test_the_images_of_a_document_are_bounded(self):
         with mock.patch.object(documents, "MAX_IMAGE_BYTES", len(b64(jpeg())) * 3 // 2):
             documents.expand_documents([anthropic_doc(make_pdf([jpeg()]))])

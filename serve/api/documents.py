@@ -29,6 +29,10 @@ MIN_SCAN_PIXELS = 64 * 64           # a smaller image on a page without text is 
 SPARSE_TEXT = 200                   # a page with less text is read with its main image too (a stamped scan, a slide)
 MIN_PICTURE_PIXELS = 512 * 512      # the main image of a page that has some text must be this large
 MAX_IMAGE_BYTES = 512 << 20         # the page images of one PDF, as sent on
+# what pypdf may unpack for one page image: IMAGE_MAX_PIXELS of up to four bytes, and as much again on the way there
+_IMAGE_LIMITS = {**dict.fromkeys(("image_maximum_buffer_size", "zlib_maximum_output_length", "lzw_maximum_output_length",
+                                  "run_length_maximum_output_length", "jbig2_maximum_output_length"), 4 * IMAGE_MAX_PIXELS),
+                 "stream_decoding_work_maximum_length": 8 * IMAGE_MAX_PIXELS}
 _CACHE_ENTRIES = 32
 _CACHE_BYTES = 256 << 20            # what the cached PDFs' items hold together
 
@@ -327,45 +331,53 @@ def _page_list(want, n: int, name: str) -> tuple[list[int], str | None]:
             ",".join(f"{first}" if first == last else f"{first}-{last}" for first, last in runs))
 
 
-def _stated_pixels(img) -> int:
-    """The size an embedded image states, read without decoding it; 0 when it states none (an inline image)."""
+def _stated_pixels(page, name) -> int:
+    """The size the page's image `name` states, read without decoding it; 0 when it states none. A name is a list for
+    an image inside a form."""
     try:
-        stated = img.indirect_reference.get_object()
-        return int(stated["/Width"]) * int(stated["/Height"])
-    except Exception:  # noqa: BLE001  a damaged or an inline image
+        if name[0] == "~":                            # an inline image, decoded with the page
+            return page.images[name].image.width * page.images[name].image.height
+        node = page
+        for part in [name] if isinstance(name, str) else name:
+            node = node["/Resources"]["/XObject"][part]
+        return int(node["/Width"]) * int(node["/Height"])
+    except Exception:  # noqa: BLE001  a damaged image
         return 0
 
 
 def _scan_of(page, min_pixels: int) -> str | None:
-    """The largest embedded image of a page as a data: URL, or None when it has fewer than `min_pixels`. ValueError
-    for one past the encoder's IMAGE_MAX_PIXELS, before it is decoded."""
+    """The largest embedded image of a page that can be decoded, as a data: URL, or None when it has fewer than
+    `min_pixels`. ValueError for one past the encoder's IMAGE_MAX_PIXELS, before it is decoded."""
+    from pypdf import apply_configuration
+    from pypdf.errors import LimitReachedError
     try:
-        images = list(page.images)
-    except Exception:  # noqa: BLE001  an image filter pypdf cannot decode
+        sizes = [(_stated_pixels(page, name), name) for name in page.images.keys()]
+    except Exception:  # noqa: BLE001  damaged resources
         return None
-    if any(_stated_pixels(img) > IMAGE_MAX_PIXELS for img in images):
-        raise ValueError(f"its image is larger than {IMAGE_MAX_PIXELS >> 20} megapixels")
-    best, size = None, 0
-    for img in images:
+    for pixels, name in sorted(sizes, key=lambda s: s[0], reverse=True):
+        if pixels > IMAGE_MAX_PIXELS:
+            raise ValueError(f"its image is larger than {IMAGE_MAX_PIXELS >> 20} megapixels")
+        if pixels < min_pixels:
+            return None
         try:
-            pil = img.image
-        except Exception:  # noqa: BLE001
+            with apply_configuration(**_IMAGE_LIMITS):
+                img = page.images[name]
+                pil = img.image
+        except LimitReachedError as e:
+            raise ValueError(f"its image is too large to read: {e}") from None
+        except Exception:  # noqa: BLE001  an image filter pypdf cannot decode
             continue
-        if pil is None:
-            continue
-        pixels = pil.width * pil.height
-        if pixels > size:
-            best, size = (img, pil), pixels
-    if best is None or size < min_pixels:
+        if pil is not None:
+            break
+    else:
         return None
-    img, pil = best
     if (pil.format or "").upper() == "JPEG" and img.data[:2] == b"\xff\xd8":
         raw, media = img.data, "image/jpeg"           # the scan's own bytes, not a second encoding
     else:
         out = io.BytesIO()
         if pil.mode not in ("RGB", "L", "RGBA", "LA"):
             pil = pil.convert("RGB")
-        pil.save(out, format="PNG")
+        pil.save(out, format="PNG", compress_level=1)     # read once on this machine: a large scan takes seconds at 6
         raw, media = out.getvalue(), "image/png"
     return f"data:{media};base64,{base64.b64encode(raw).decode()}"
 
