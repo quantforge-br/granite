@@ -119,6 +119,17 @@ class ChunkedBody(unittest.TestCase):
         finally:
             self.svc.max_payload = old
 
+    def test_a_client_still_sending_a_refused_body_reads_the_answer(self):
+        old = self.svc.max_payload, self.svc.api_key
+        try:
+            for limit, key, want in ((1000, "", 413), (old[0], "secret", 401)):
+                self.svc.max_payload, self.svc.api_key = limit, key
+                with self.subTest(status=want):
+                    status, body = self.chat(b"Content-Length: %d" % (16 << 20) + CRLF, b"x" * (16 << 20))
+                    self.assertEqual(status, want, body)
+        finally:
+            self.svc.max_payload, self.svc.api_key = old
+
     def test_the_body_cap_defaults_to_256_mib_and_the_413_names_a_custom_one(self):
         self.assertEqual(self.svc.max_payload, 256 << 20)
         old = self.svc.max_payload

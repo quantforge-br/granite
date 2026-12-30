@@ -47,6 +47,7 @@ TURN_POLL_S = 0.5                           # how soon a request waiting for its
 # per-read deadline, not a total one - a slow client that keeps sending bytes is never cut off. A header read that
 # expires is ended by handle_one_request itself; a body that stops arriving is the 408 in _body.
 HTTP_BODY_S = 60.0
+LINGER_S = 5.0                      # how long a body refused unread is still taken in after the answer
 
 
 class BadBody(Exception):
@@ -87,6 +88,7 @@ def make_handler(target: Service | Router):
         turn = None                                         # this request's router turn
         sse_open = False                                    # the stream's headers went out
         live = None                                         # this request's entry in router.live (answer now)
+        body_left = False                                   # the request came with a body that was not read to its end
 
         # a request's session identity, the headers a load balancer names its flows by (tinyllb's order), then the
         # request body's own field; the slot the engine runs a conversation in follows it.  The grok build CLI names
@@ -122,6 +124,7 @@ def make_handler(target: Service | Router):
             """Without an API key, check the Host header (DNS-rebinding protection); a key makes the check moot."""
             if not super().parse_request():
                 return False
+            self.body_left = self.command == "POST"
             host = self.headers.get("Host")
             if svc.api_key or host_allowed(host, svc.host_names, "*" in svc.allowed_hosts):
                 return True
@@ -133,6 +136,22 @@ def make_handler(target: Service | Router):
                              f"name on purpose? Start the server with --allowed-host NAME, "
                              f"or with --api-key KEY, which turns this check off"}})
             return False
+
+        def finish(self):
+            """A body refused unread is taken in for a while and dropped: a close would reset the connection under a client
+            that is still sending, before it reads why."""
+            super().finish()
+            if not self.body_left:
+                return
+            until = time.monotonic() + LINGER_S
+            try:
+                self.connection.shutdown(socket.SHUT_WR)
+                while (left := until - time.monotonic()) > 0:
+                    self.connection.settimeout(left)
+                    if not self.connection.recv(1 << 16):
+                        break
+            except OSError:
+                pass
 
         def _chunked(self) -> bool:
             """The body is sent as Transfer-Encoding: chunked (it wins over a Content-Length, RFC 9112)."""
@@ -174,6 +193,7 @@ def make_handler(target: Service | Router):
                     for _ in range(64):                       # the trailers, up to the blank line
                         if self._readline(8193).strip() == b"":
                             break
+                    self.body_left = False
                     return bytes(body)
                 total += size
                 if total > limit:
@@ -208,6 +228,7 @@ def make_handler(target: Service | Router):
             if len(data) != length:
                 self.close_connection = True
                 raise BadBody(400, "the request body ended early")
+            self.body_left = False
             return data
 
         def _json_body(self) -> bool:
@@ -658,6 +679,7 @@ def make_handler(target: Service | Router):
                     complete = True
                 else:
                     complete = len(self.rfile.read(length)) == length
+                    self.body_left = not complete
             except BadBody as e:
                 self._json(e.status, {"error": {"message": f"control request: {e}"}})
                 return False
