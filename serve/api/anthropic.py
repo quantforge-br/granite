@@ -10,6 +10,16 @@ from serve.prompt import tokens_known
 from serve.service import Service
 
 
+# the API's error types by status; any other is the request's (4xx) or the server's (5xx). A 409: the model is busy.
+ERROR_TYPES = {401: "authentication_error", 403: "permission_error", 404: "not_found_error", 409: "overloaded_error",
+               413: "request_too_large"}
+
+
+def error_body(status: int, message: str) -> dict:
+    kind = ERROR_TYPES.get(status, "api_error" if status >= 500 else "invalid_request_error")
+    return {"type": "error", "error": {"type": kind, "message": message}}
+
+
 def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, cancel, force=None, session=None,
                      live=None):
     mid = live.id if live else "msg_" + uuid.uuid4().hex[:24]

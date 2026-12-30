@@ -18,7 +18,7 @@ from urllib.parse import parse_qs, urlsplit
 from serve.api import responses as responses_api
 from serve.api.responses import error_body as responses_error_body
 from serve import ROOT
-from serve.api.anthropic import anthropic_collect, anthropic_events
+from serve.api.anthropic import anthropic_collect, anthropic_events, error_body as anthropic_error_body
 from serve.api.documents import sources as document_sources
 from serve.engine.errors import ClientGone, EngineDied, EngineError, EngineStarting, EngineStuck, GpuBusy, ModelBusy
 from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY
@@ -348,6 +348,8 @@ def make_handler(target: Service | Router):
             self.wfile.write(data)
 
         def _json(self, code, obj):
+            if code >= 400 and self.path.startswith("/v1/messages"):
+                obj = anthropic_error_body(code, obj["error"]["message"])
             if self.sse_open:
                 return self._stream_error(obj)
             body = json.dumps(obj, ensure_ascii=False).encode()
@@ -737,10 +739,7 @@ def make_handler(target: Service | Router):
                 text = "model: required" if anthropic else "model is required"
             else:
                 text = f"model: {name}" if anthropic else f"The model '{name}' does not exist"
-            if anthropic:
-                self._json(404, {"type": "error", "error": {"type": "not_found_error", "message": text}})
-            else:
-                self._json(404, responses_error_body(text, "invalid_request_error", "model", "model_not_found"))
+            self._json(404, responses_error_body(text, "invalid_request_error", "model", "model_not_found"))
 
         def _openai(self, req):
             messages, tools, kw = openai_to_messages(req)
