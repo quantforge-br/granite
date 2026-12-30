@@ -14,22 +14,19 @@
 #include "granite/core/checkpoint_regions.hpp"
 #include "granite/core/conversation_cache.hpp"
 #include "granite/core/diag.hpp"
-#include "granite/core/graph.hpp"
 #include "granite/core/stage_clock.hpp"
 #include "granite/kernels/router.hpp"
 #include "granite/kernels/sampler.hpp"
 #include "granite/log.hpp"
-#include "granite/model/batch_window.hpp"
+#include "granite/model/pair_graphs.hpp"
 #include "granite/model/window_draws.hpp"
 #include "granite/program/expert_spill.hpp"
 #include "models/nemotron_h/dflash2.hpp"
 
 #include <algorithm>
 #include <array>
-#include <chrono>
 #include <cmath>
 #include <cstdio>
-#include <set>
 
 namespace granite::models::nemotron_h {
 namespace bk = granite::kernels;
@@ -174,17 +171,8 @@ class Session final : public model::ModelSession {
     std::vector<uint8_t> seen[kCards];   // --diag-tp-check: a card's bytes read back
     core::StageClock clocks[2];          // decode windows, prompts
     core::StageClock* clock = nullptr;
-    // A window's launches by its shape, as graphs, which the driver keeps memory for. `direct`: the shapes seen. A card starts a graph
-    // when all of it has been submitted, so a window is several, each longer than the one before: a card works on the first while
-    // the rest is on its way.
-    using Shape = std::vector<uint64_t>;
-    using Parts = std::vector<std::array<core::CapturedGraph, kCards>>;
-    model::GraphLru<Parts> graphs{6 * kRows};
-    Parts* recording = nullptr;
-    std::set<Shape> direct;
-    bool room = true;                    // for more graphs
+    model::PairGraphs graphs;            // of the windows, the drafter's reads of their rows and its blocks
     std::FILE* dumped = nullptr;         // --diag-dump
-    double once = 0;                     // ms of the last decode_window that went into graphs
     std::unique_ptr<Drafter> draft;
     int64_t tap_from = 0;                // the drafter reads a prompt's rows from this position on
     int tapped[2] = {};                  // the first row of each wave that it reads
@@ -207,63 +195,10 @@ class Session final : public model::ModelSession {
         std::fprintf(dumped, "{\"name\": \"residual-%d\", \"ne\": [%d, %d, 1, 1], \"type\": \"f32\", \"pos\": %lld}\n", k, kEmbd, n, (long long) pos);
         if (std::fwrite(h.data(), 4, h.size(), dumped) != h.size()) throw std::runtime_error("--diag-dump: the write failed");
     }
-    // Runs `body`, a window's launches, by replaying its shape's graphs: a kernel starts sooner after the one before than on a
-    // stream. A shape's first window runs direct, which also loads its kernels, and its second is captured.
-    template <class Fn>
-    void replay(const Shape& shape, Fn&& body) {
-        auto* of = graphs.find(shape);
-        if (!of && room && !direct.insert(shape).second) {
-            const auto from = std::chrono::steady_clock::now();
-            of = capture(shape, body);
-            once += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count();
-        }
-        if (!of) return body();
-        std::string err;
-        for (const auto& part : *of)
-            each([&](Lane& l) { captured(part[l.c->index].launch(l.st, err), err); });
-    }
-    static void captured(bool ok, const std::string& err) {
-        if (!ok) throw std::runtime_error("a window's graph: " + err);
-    }
-    void begin_part() {
-        std::string err;
-        recording->emplace_back();
-        each([&](Lane& l) { captured(recording->back()[l.c->index].begin(l.st, err), err); });
-    }
-    void end_part() {
-        std::string err;
-        each([&](Lane& l) { captured(recording->back()[l.c->index].close(l.st, err), err); });
-    }
-    // Between two blocks of a window that is being recorded: what follows is another graph.
+    // Between two blocks of a window: a window is several graphs, each longer than the one before, so that a card works on the
+    // first while the rest is on its way.
     void cut_after(int block) {
-        if (!recording || (block != 0 && block != 3 && block != 11)) return;
-        end_part();
-        begin_part();
-    }
-    // Both cards' graphs of `body` at once; none, and none after them, when the driver has no memory for them.
-    template <class Fn>
-    Parts* capture(const Shape& shape, Fn&& body) {
-        Parts made;
-        recording = &made;
-        try {
-            begin_part();
-            body();
-            end_part();
-        } catch (...) {
-            recording = nullptr;
-            each([&](Lane& l) {   // of a stream that records nothing: an error, and no graph
-                cudaGraph_t dropped = nullptr;
-                cudaStreamEndCapture(l.st, &dropped);
-                if (dropped) cudaGraphDestroy(dropped);
-            });
-            throw;
-        }
-        recording = nullptr;
-        std::string err;
-        for (auto& part : made) each([&](Lane& l) { room = room && part[l.c->index].build(err); });
-        if (room) return &graphs.insert(shape, std::move(made));
-        log::warn(kTag, "%s: windows of new shapes run without graphs", err.c_str());
-        return nullptr;
+        if (block == 0 || block == 3 || block == 11) graphs.cut();
     }
     void mark(Lane& l, int stage) {
         if (clock) clock->stamp(l.c->index, stage, l.st);
@@ -444,7 +379,7 @@ class Session final : public model::ModelSession {
                 mark(l, kHead);
             });
         };
-        if (window && !clock && !dumped) replay({(uint64_t) shape}, blocks);
+        if (window && !clock && !dumped) graphs.replay({(uint64_t) shape}, blocks);
         else blocks();
         if (draft && !window) {
             for (int w = 0; w < waves; ++w) {
@@ -564,7 +499,7 @@ class Session final : public model::ModelSession {
     }
     // The last window's rows, n of them, into the drafter's context.
     void feed(int n) {
-        replay({1ull << 40 | (uint64_t) n}, [&] { each([&](Lane& l) { draft->commit(l.c->index, 0, n, l.waves[0].at); }); });
+        graphs.replay({1ull << 40 | (uint64_t) n}, [&] { each([&](Lane& l) { draft->commit(l.c->index, 0, n, l.waves[0].at); }); });
         draft->note(at - n, n);
     }
     // Where the states are read or written whole: a run of no rows brings them to `at`, and the rings' last rows go to `history`,
@@ -605,6 +540,7 @@ public:
             lanes[i].c = &m.cards[i];
             lanes[i].st = m.cards[i].stream;
         }
+        graphs.init({{{devices[0], lanes[0].st}, {devices[1], lanes[1].st}}}, 6 * kRows, kTag);
         each([&](Lane& l) {
             Card& c = *l.c;
             l.carve();
@@ -650,14 +586,14 @@ public:
     bool reads_ahead() const override { return true; }
     bool takes_guess() const override { return true; }
     int prompt_tail_rows() const override { return kRows; }
-    double once_ms() const override { return once; }
+    double once_ms() const override { return graphs.once; }
     int max_window() const override { return draft ? std::clamp(m.spec, 1, kRows) : 1; }
     bool copy_drafts() const override { return draft != nullptr; }
 
     Result draft_begin(int32_t anchor, int64_t pos, int n) override try {
         if (!draft) return {Status::NotImplemented, "this start has no drafter"};
         if (const int rows = draft->begin(anchor, pos, n)) {
-            replay({2ull << 40 | (uint64_t) rows}, [&] { draft->block(rows); });
+            graphs.replay({2ull << 40 | (uint64_t) rows}, [&] { draft->block(rows); });
             draft->walk();
         }
         return {};
@@ -688,7 +624,7 @@ public:
         if (r.ahead && r.n_tokens > kRows) return {Status::Refused, "more rows read ahead than a window holds"};
         if (r.history && r.history_len > model::kMostHistory) return {Status::Refused, "the penalties look back over more tokens than a session holds"};
         if (auto z = begin(r.tokens, r.n_tokens, r.pos); !z.ok()) return z;
-        once = 0;
+        graphs.once = 0;
         for (int i = 0; i < r.n_tokens; i += kRows) {
             const int n = std::min(kRows, r.n_tokens - i);
             const bool last = i + n == r.n_tokens;
