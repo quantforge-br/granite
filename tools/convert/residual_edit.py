@@ -9,7 +9,8 @@ the map y - s (y B) B^T. The engine applies that map to a layer's two block outp
 before a hyper-connection takes them, so an edited layer must give every weight that writes them the same B and s, bit
 for bit: the mixer's output projection (`linear_attn.out_proj.weight` or `self_attn.o_proj.weight`), the routed experts'
 down projection (`mlp.experts.down_proj`) and the shared expert's (`mlp.shared_expert.down_proj.weight`). An edit of any
-other weight, a layer with only some of its writers edited or with two bases, and a basis of another rank are refused.
+other weight or of layer 0 is refused. Each basis must be orthonormal and each scale in [0, 2]. A zero scale leaves its
+layer out. If all scales are zero, use the input pack.
 
 The section holds the bases in layer order, F32 [n_embd][2] each, row-major. Every section of IN is copied byte for byte
 and checked against the SHA-256 in IN's table; `meta` gets the new name (when given) and `residual_edit`. OUT is written
@@ -30,13 +31,13 @@ from typing import NoReturn
 import numpy as np
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))   # for model_file
 from model_file import ModelFile, ModelWriter  # noqa: E402
-import model_sections as S  # noqa: E402
 
-RANK = 2   # the engine's kEditRank
-EDIT = re.compile(r"^(?:.*\.)?layers\.(\d+)\.(.+)\.(B|s)$")
+# The engine's Qwen4-35B-A3B geometry and external edit limit.
+LAYERS, WIDTH, RANK = 40, 2048, 2
+MAX_BYTES = 4 << 20
+EDIT = re.compile(r"([0-9]{1,9})\.(.+)\.(B|s)")
 MIXER = ("linear_attn.out_proj.weight", "self_attn.o_proj.weight")
 FFN = ("mlp.experts.down_proj", "mlp.shared_expert.down_proj.weight")
 
@@ -45,42 +46,88 @@ def die(msg: str) -> NoReturn:
     raise SystemExit(f"residual_edit: {msg}")
 
 
-def read_edit(path: Path, n_embd: int) -> dict[int, tuple[bytes, float]]:
-    """layer -> (its basis, F32 [n_embd][2] bytes, and its scale), checked to be one edit of all the layer's writers."""
-    head, base = S.read_safetensors_header(path)
+def unique_object(fields: list) -> dict:
+    obj = dict(fields)
+    if len(obj) != len(fields):
+        die("duplicate JSON key")
+    return obj
+
+
+def read_edit(data: bytes) -> dict[int, tuple[bytes, float]]:
+    """Active layers in order, each with its shared basis bytes and scale."""
+    if len(data) > MAX_BYTES:
+        die("edit exceeds 4 MiB")
+    base = 8 + int.from_bytes(data[:8], "little")
+    if base > len(data):
+        die("truncated safetensors header")
+    try:
+        head = json.loads(data[8:base].decode(), object_pairs_hook=unique_object)
+    except (ValueError, RecursionError) as e:
+        die(f"bad safetensors header: {e}")
+    if not isinstance(head, dict):
+        die("expected a safetensors header object")
+    payload = data[base:]
     parts: dict[int, dict[str, dict[str, bytes]]] = {}
-    with open(path, "rb") as f:
-        for k, v in head.items():
-            if k == "__metadata__":
-                continue
-            m = EDIT.match(k)
-            if not m:
-                die(f"{path.name}: {k} is not a layer's <weight>.B or <weight>.s")
-            layer, weight, part = int(m[1]), m[2], m[3]
-            if weight not in MIXER + FFN:
-                die(f"{path.name}: {k} edits {weight}, which does not write a block output")
-            want = [n_embd, RANK] if part == "B" else [1]
-            if v["dtype"] != "F32" or list(v["shape"]) != want:
-                die(f"{path.name}: {k} is {v['dtype']} {v['shape']}, not F32 {want}")
-            a, b = v["data_offsets"]
-            f.seek(base + a)
-            parts.setdefault(layer, {}).setdefault(weight, {})[part] = f.read(b - a)
+    ranges = []
+    for k, v in head.items():
+        if k == "__metadata__":
+            if not isinstance(v, dict) or not all(isinstance(x, str) for x in v.values()):
+                die("expected string metadata")
+            continue
+        prefix, _, suffix = k.partition("layers.")
+        m = EDIT.fullmatch(suffix)
+        if not m or (prefix and not prefix.endswith(".")):
+            die(f"{k} is not a layer's <weight>.B or <weight>.s")
+        layer, weight, part = int(m[1]), m[2], m[3]
+        if not 0 < layer < LAYERS:
+            die(f"layer {layer}: expected layers 1 to {LAYERS - 1}")
+        mixer = MIXER[1 if layer % 4 == 3 else 0]
+        if weight not in (mixer, *FFN):
+            die(f"{k} does not write a block output of layer {layer}")
+        want = [WIDTH, RANK] if part == "B" else [1]
+        if (not isinstance(v, dict) or v.get("dtype") != "F32" or v.get("shape") != want
+                or any(type(d) is not int for d in v["shape"])):
+            die(f"{k}: expected F32 {want}")
+        offsets = v.get("data_offsets")
+        if not isinstance(offsets, list) or len(offsets) != 2 or any(type(o) is not int for o in offsets):
+            die(f"{k}: invalid data offsets")
+        a, b = offsets
+        if not 0 <= a <= b <= len(payload) or b - a != (WIDTH * RANK if part == "B" else 1) * 4:
+            die(f"{k}: invalid tensor extent")
+        ranges.append((a, b))
+        writer = parts.setdefault(layer, {}).setdefault(weight, {})
+        if part in writer:
+            die(f"{k}: duplicate writer tensor")
+        writer[part] = payload[a:b]
+
+    end = 0
+    for a, b in sorted(ranges):
+        if a != end:
+            die("overlapping or missing tensor data")
+        end = b
+    if end != len(payload):
+        die("trailing tensor data")
+    if not parts:
+        die("no edit")
+
     out = {}
     for layer, ws in sorted(parts.items()):
-        mixers = [w for w in MIXER if w in ws]
-        if len(mixers) != 1 or any(w not in ws for w in FFN) or any(set(p) != {"B", "s"} for p in ws.values()):
-            die(f"layer {layer}: the edit does not take its mixer's output projection and both down projections, each "
-                f"with B and s ({sorted(ws)})")
+        if len(ws) != 3 or any(set(p) != {"B", "s"} for p in ws.values()):
+            die(f"layer {layer}: expected B and s for its mixer and both down projections")
         forms = {(p["B"], p["s"]) for p in ws.values()}
         if len(forms) != 1:
             die(f"layer {layer}: its writers' edits differ; the engine applies one to the layer's block outputs")
         basis, scale = forms.pop()
-        s = float(np.frombuffer(scale, np.float32)[0])
-        if not np.isfinite(s) or not np.all(np.isfinite(np.frombuffer(basis, np.float32))):
-            die(f"layer {layer}: a scale or basis value that is not finite")
-        out[layer] = (basis, s)
+        s = float(np.frombuffer(scale, "<f4")[0])
+        if not 0 <= s <= 2:
+            die(f"layer {layer}: expected a scale in [0, 2]")
+        b = np.frombuffer(basis, "<f4").reshape(WIDTH, RANK).astype(np.float64)
+        if not np.isfinite(b).all() or np.max(np.abs(b.T @ b - np.eye(RANK))) > 1e-4:
+            die(f"layer {layer}: expected a finite orthonormal basis")
+        if s:
+            out[layer] = (basis, s)
     if not out:
-        die(f"{path.name}: no edit")
+        die("all scales are zero, use the input pack")
     return out
 
 
@@ -93,17 +140,25 @@ def convert(pack: Path, edit: Path, out: Path, name: str | None) -> None:
     meta_raw = src.read("meta")
     if hashlib.sha256(meta_raw).digest() != src.sections["meta"][2]:
         die(f"section meta: its bytes do not match the SHA-256 in {pack}'s table")
-    meta = json.loads(meta_raw)
-    kv = meta.get("gguf_kv", {})
-    arch = kv.get("general.architecture")
     try:
-        n_layers, n_embd = int(kv[f"{arch}.block_count"]), int(kv[f"{arch}.embedding_length"])
-    except (KeyError, TypeError, ValueError):
-        die(f"meta: the pack's {arch} keys do not give its layers and width")
-    edits = read_edit(edit, n_embd)
-    if max(edits) >= n_layers:
-        die(f"the edit takes layer {max(edits)}; the pack has {n_layers}")
-    bytes_a_layer = n_embd * RANK * 4
+        meta = json.loads(meta_raw, object_pairs_hook=unique_object)
+    except (ValueError, RecursionError) as e:
+        die(f"bad pack metadata: {e}")
+    kv = meta.get("gguf_kv") if isinstance(meta, dict) else None
+    if not isinstance(kv, dict) or kv.get("general.architecture") != "qwen4exp":
+        die("meta: expected a qwen4exp pack")
+    layers = kv.get("qwen4exp.block_count")
+    width = kv.get("qwen4exp.embedding_length")
+    ple = kv.get("qwen4exp.ple.layers")
+    if (type(layers) is not int or layers != LAYERS or type(width) is not int or width != WIDTH
+            or ple != [1] or type(ple[0]) is not int):
+        die("meta: expected Qwen4-35B-A3B geometry")
+    if "residual_edit" in meta:
+        die("meta: already has a residual edit")
+    with edit.open("rb") as f:
+        data = f.read(MAX_BYTES + 1)
+    edits = read_edit(data)
+    bytes_a_layer = WIDTH * RANK * 4
     if name:
         meta["name"] = name
     meta["residual_edit"] = {
@@ -112,7 +167,7 @@ def convert(pack: Path, edit: Path, out: Path, name: str | None) -> None:
         "basis": f"F32 [n_embd][{RANK}] a layer, row-major, in layer order",
         "rule": "each block output y of a listed layer, its mixer's and its feed-forward's, becomes y - scale (y B) B^T "
                 "before a hyper-connection takes it",
-        "source": f"{edit.name}: SHA-256 {hashlib.sha256(edit.read_bytes()).hexdigest()}; the weight edit "
+        "source": f"{edit.name}: SHA-256 {hashlib.sha256(data).hexdigest()}; the weight edit "
                   "W - s B B^T W its writers share",
         "tool": "tools/convert/residual_edit.py",
     }
@@ -159,10 +214,7 @@ def main():
         die("--out must be another file than --pack")
     if out.exists() and not a.force:
         die(f"{out} exists (use --force to overwrite)")
-    try:
-        convert(pack, edit, out, a.name)
-    except S.ConvertError as e:
-        die(str(e))
+    convert(pack, edit, out, a.name)
 
 
 if __name__ == "__main__":
