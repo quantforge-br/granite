@@ -15,7 +15,7 @@ target_include_directories(model_nemotron_h PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/s
 target_link_libraries(model_nemotron_h PUBLIC model tokenizer engine_session nemotron_h_kernels kernels_infra core ${_gpu_runtime_target})
 if(BUILD_TESTING)
   # Scores a pack against a base of llama.cpp's (docs/precision/nemotron_h.md)
-  add_executable(nemotron_h_quality ${_nh}/quality.cpp)
+  add_executable(nemotron_h_quality ${_nh}/quality.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/program/base_quality.cpp)
   target_include_directories(nemotron_h_quality PRIVATE ${_gpu_include_directories})
   target_link_libraries(nemotron_h_quality PRIVATE model_nemotron_h)
 endif()
