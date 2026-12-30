@@ -474,11 +474,8 @@ model::Result MuseModel::plan(const model::LoadRequest& req, core::LoadPlan& rea
     // A card's own copy of the edit: a layer's two vectors, each at a multiple of its width, so the kernels that read
     // several values at a time find them aligned.
     const auto edit_of = [&](const Card& c, int layer, LayerWeights& w) {
-        const float* const file = edit_.data.data() + (size_t) layer * kEditStride;
-        w.edit_attn = c.edit + (size_t) layer * 2 * kEditWidth;
-        w.edit_attn_s = file[kEditWidth];
-        w.edit_mlp = w.edit_attn + kEditWidth;
-        w.edit_mlp_s = file[2 * kEditWidth + 1];
+        w.edit_attn = edit_.basis(c.edit, layer, 0, w.edit_attn_s);
+        w.edit_mlp = edit_.basis(c.edit, layer, 1, w.edit_mlp_s);
     };
     if (!edit_.data.empty()) {
         std::vector<float> vectors((size_t) g.n_layers * 2 * kEditWidth);
