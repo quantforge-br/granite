@@ -76,6 +76,9 @@ them, and decode speed stays within a few percent.
 - **Tool calls:** the grammar starts where the model opens a call, or at the opening the server writes for a forced one (`tool_choice`), and
   holds the call to the tool's name and parameter schema. Parameters may come in any order, optional ones anywhere; one the tool does not
   declare is refused. `strict: true` asks for the same on a server started with `--no-grammar`. A call written inside the thinking is not held.
+- **One call at a time:** with `parallel_tool_calls: false` (Chat Completions, Responses) or `disable_parallel_tool_use: true` in Messages'
+  `tool_choice`, the server ends the reply after its first call, with the grammar on or off. The reply ends as with any call: `tool_calls`,
+  `tool_use` or `completed`. The model writes nothing after that call, so a sentence it would have added there is not in the reply either.
 - **The schema in the prompt:** under `json_schema` the system prompt opens with "Your output should be an instance of a JSON object following
   this schema: " and the schema, as [Mistral's API does](https://docs.mistral.ai/inference/conversations/structured-output/custom), ahead of
   the client's own system prompt. The grammar alone does not tell the model of the schema while it thinks, and an answer planned as a

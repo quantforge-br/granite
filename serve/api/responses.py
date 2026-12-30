@@ -21,7 +21,7 @@ import time
 import uuid
 
 from serve.api.logprobs import MAX_TOP as MAX_TOP_LOGPROBS, REQUEST_KEY as LOGPROBS_KEY
-from serve.frontend import IMAGE_PARTS, VIDEO_PARTS, Event, _parts_of, call_arguments, effort_kwargs, late_media_to_user, stable_tool_order
+from serve.frontend import IMAGE_PARTS, VIDEO_PARTS, Event, _parts_of, call_arguments, effort_kwargs, late_media_to_user, one_call, stable_tool_order
 
 ENCRYPTED_PREFIX = "granite.r1:"                   # our own reasoning replay strings; others' are ignored
 HOSTED_TOOLS = ("web_search", "web_search_preview", "file_search", "computer_use_preview", "computer_use",
@@ -293,6 +293,10 @@ def request_tools(req: dict):
             skipped.append(kind)                     # the model cannot run OpenAI's hosted tools: left out
         else:
             raise ResponsesError("a tool needs a type", param + ".type")
+    try:
+        one_call(req)                            # a bad value is a 400 before streaming
+    except ValueError as e:
+        raise ResponsesError(str(e), str(e).partition(":")[0]) from None
     choice = req.get("tool_choice")
     if choice == "none":
         return None, names, skipped

@@ -18,7 +18,7 @@ from serve.engine.console import engine_facts, hardware_view
 from serve.engine.mock import Engine
 from serve.engine.process import AHEAD_KEY, OPENING_KEY, REPLY_AT_KEY
 from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY
-from serve.frontend import (ChatTemplate, Event, effort_kwargs, images_of, mark_think_literals, media_of,
+from serve.frontend import (ChatTemplate, Event, effort_kwargs, images_of, mark_think_literals, media_of, one_call,
                             unmark_think_literals)
 from serve.util import vram
 from serve.util.logbuf import LogBuffer
@@ -1490,8 +1490,15 @@ class Service:
         stop_list = stop_strings(sampling)
         stops = StopMatcher(stop_list) if stop_list else None
 
+        single, called = one_call(sampling or {}), False    # the request wants at most one call; that call has ended
+
         def cut(evs):
-            """The events with the answer text cut at a stop string."""
+            """The events with the answer text cut at a stop string, and none after the only call a request wants."""
+            nonlocal called
+            if called:
+                return []
+            if single and (end := next((i for i, ev in enumerate(evs) if ev.kind == "tool_call"), None)) is not None:
+                called, evs = True, evs[:end + 1]
             if stops is None:
                 return evs
             out = []
@@ -1508,7 +1515,6 @@ class Service:
                     out.append(Event("content", held))
                 out.append(ev)
             return out
-        one_call = self.dialect.forced_call_ends_reply and bool(force) and force.rstrip().endswith(">")     # a named choice: the reply is that one call
         opening = []                                    # without thinking the prompt ends with the forced opening:
         if force and not thinking:                      # the parser reads it as if the model had written it
             opening, force = parser.feed(self.as_written(self.dialect.nothink_lead + force)), None
@@ -1689,8 +1695,8 @@ class Service:
                                         and parser.state == "reasoning" and not parser.buf and not detok.pending()):
                                     wrap = looped = True
                                     break
-                                if one_call and any(ev.kind == "tool_call" for ev in evs):
-                                    finish = "stop"         # no second call after a forced one
+                                if called:
+                                    finish = "stop"         # gen.close() below STOPs the engine
                                     break
                                 if budget and parser.state == "reasoning":
                                     thought += 1

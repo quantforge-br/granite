@@ -512,6 +512,7 @@ def _order_chat_tool_results(messages: list[dict]) -> None:
 
 def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
     """OpenAI Chat Completions -> (template messages, template tools, template kwargs)."""
+    one_call(req)                               # a bad value is a 400 before streaming
     messages = []
     for m in _object_list(req.get("messages"), "messages"):
         role = m.get("role")
@@ -596,6 +597,7 @@ def pin_billing_stamp(system: str) -> str:
 def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[dict], list[dict] | None, dict]:
     """Anthropic Messages -> (template messages, tools, kwargs). `think_unasked`: a request that asks nothing about
     thinking gets the template default; False renders it without thinking."""
+    one_call(req)                               # a bad value is a 400 before streaming
     messages = []
     system = req.get("system")
     if system:
@@ -802,6 +804,17 @@ def tool_choice_of(tool_choice) -> tuple[str, str | None]:
             raise ValueError("tool_choice: a named choice needs the tool's name")
     raise ValueError(f"tool_choice: unsupported value {json.dumps(tool_choice)[:120]}; use auto, none, required "
                      "(Anthropic: any) or a named tool")
+
+
+def one_call(req: dict) -> bool:
+    """True when a request wants at most one call in the reply: OpenAI's `parallel_tool_calls: false`, or Anthropic's
+    `disable_parallel_tool_use: true` in its tool_choice. ValueError for anything but a boolean."""
+    choice = req.get("tool_choice")
+    several, single = req.get("parallel_tool_calls"), choice.get("disable_parallel_tool_use") if isinstance(choice, dict) else None
+    for key, value in (("parallel_tool_calls", several), ("tool_choice.disable_parallel_tool_use", single)):
+        if value is not None and not isinstance(value, bool):
+            raise ValueError(f"{key}: expected true or false, not {value!r}")
+    return several is False or single is True
 
 
 def forced_call(tool_choice, tools: list[dict] | None, opening=None) -> tuple[list[dict] | None, str | None]:
