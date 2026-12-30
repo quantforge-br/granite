@@ -7,6 +7,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <unordered_set>
 #include <vector>
@@ -59,6 +60,21 @@ struct SchemaDocument {
     SchemaPtr root;
     std::map<std::string, SchemaPtr> refs;
     std::map<std::string, std::string> texts;   ///< each of `refs` as the JSON it was written in
+};
+
+/// One level of a recursive walk over a schema, through its $refs too. Throws before the walk would leave the stack.
+class SchemaLevel {
+public:
+    explicit SchemaLevel(int& depth) : depth_(depth) {
+        if (++depth_ > kMax) throw std::runtime_error("the schema is nested more than " + std::to_string(kMax) + " levels deep, its $refs followed");
+    }
+    ~SchemaLevel() { --depth_; }
+    SchemaLevel(const SchemaLevel&) = delete;
+    SchemaLevel& operator=(const SchemaLevel&) = delete;
+
+private:
+    static constexpr int kMax = 500;
+    int& depth_;
 };
 
 /// Builds the tree for `schema`; `root` is the document that local $refs point into (the schema itself when null).

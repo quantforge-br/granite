@@ -312,6 +312,7 @@ bool is_reserved_name(const std::string& name) {
 }
 
 const int kMaxPatternDepth = 100;
+const size_t kMaxKeyLength = 400;   // the groups in groups of not_strings that a grammar may have
 
 bool non_literal(char c) {
     switch (c) {
@@ -760,6 +761,12 @@ struct SchemaConverter::Impl {
 
     // A rule that matches a JSON string that is none of the provided strings.
     std::string not_strings(const std::vector<std::string>& strings) {
+        for (const std::string& s : strings) {
+            const size_t length = utf8_points(s).size();
+            if (length <= kMaxKeyLength) continue;
+            errors.push_back("a property name of " + std::to_string(length) + " characters beside additionalProperties, " + std::to_string(kMaxKeyLength) + " are the most");
+            return "";
+        }
         Trie trie(strings);
 
         std::string char_rule = prim("char");
@@ -901,29 +908,17 @@ struct SchemaConverter::Impl {
             rule += " (";
             if (!required_props.empty()) rule += " \",\" space ( ";
 
-            std::function<std::string(const std::vector<std::string>&, bool)> get_recursive_refs =
-                [&](const std::vector<std::string>& ks, bool first_is_optional) {
-                    std::string res;
-                    if (ks.empty()) return res;
-                    const std::string& k = ks[0];
-                    std::string kv_rule_name = prop_kv_rule_names[k];
-                    std::string comma_ref = "( \",\" space " + kv_rule_name + " )";
-                    if (first_is_optional) {
-                        res = comma_ref + (k == "*" ? "*" : "?");
-                    } else {
-                        res = kv_rule_name + (k == "*" ? " " + comma_ref + "*" : "");
-                    }
-                    if (ks.size() > 1) {
-                        res += " " + add_rule(name + (name.empty() ? "" : "-") + k + "-rest",
-                                              get_recursive_refs(std::vector<std::string>(ks.begin() + 1, ks.end()), true));
-                    }
-                    return res;
-                };
-
-            for (size_t i = 0; i < optional_props.size(); i++) {
-                if (i > 0) rule += " | ";
-                rule += get_recursive_refs(std::vector<std::string>(optional_props.begin() + (std::ptrdiff_t) i, optional_props.end()), false);
+            // from the last one back: the rule text when it is the first one written, and when others may be before it
+            std::vector<std::string> first(optional_props.size());
+            std::string after;
+            for (size_t i = optional_props.size(); i-- > 0;) {
+                const std::string& k = optional_props[i];
+                const std::string kv = prop_kv_rule_names[k], comma_ref = "( \",\" space " + kv + " )";
+                const std::string rest = after.empty() ? "" : " " + add_rule(name + (name.empty() ? "" : "-") + k + "-rest", after);
+                first[i] = kv + (k == "*" ? " " + comma_ref + "*" : "") + rest;
+                after = comma_ref + (k == "*" ? "*" : "?") + rest;
             }
+            rule += join(first, " | ");
             if (!required_props.empty()) rule += " )";
             rule += " )?";
         }
@@ -1128,7 +1123,10 @@ struct SchemaConverter::Impl {
         return is_reserved_name(sanitize(name)) ? name + "-" : name.empty() ? "root" : name;
     }
 
+    int depth = 0;   // of `visit`
+
     std::string visit(const SchemaNode& schema, const std::string& name) {
+        const SchemaLevel level(depth);
         std::string rule_name = rule_name_of(name);
         std::string sub_name = name + (name.empty() ? "" : "-");
 

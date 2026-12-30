@@ -674,6 +674,44 @@ static void test_pointers_and_surrogates() {
 
 // Limits no value meets are refused (an inverted repetition once grew rules without end), and bounds at the ends of the
 // range stay in it.
+// A schema too deep for the walks over it is refused, whatever nests it; one of any width is not.
+static void test_nesting() {
+    const auto chain = [](const std::string& before, const std::string& after, int links) {
+        std::string defs;
+        for (int i = 0; i < links; ++i)
+            defs += "\"D" + std::to_string(i) + "\":" + before + R"({"$ref":"#/$defs/D)" + std::to_string(i + 1) + "\"}" + after + ",";
+        return R"({"$ref":"#/$defs/D0","$defs":{)" + defs + "\"D" + std::to_string(links) + R"(":{"type":"object"}}})";
+    };
+    const std::pair<const char*, const char*> links[] = {
+        {"", ""},
+        {R"({"type":"object","properties":{"n":)", R"(},"required":["n"]})"},
+        {R"({"type":"object","properties":{"m":{"type":"null"},"n":)", "}}"},
+        {R"({"type":"object","additionalProperties":)", "}"},
+        {R"({"type":"array","items":)", "}"},
+        {R"({"type":"array","prefixItems":[)", "]}"},
+        {R"({"anyOf":[{"type":"null"},)", "]}"},
+        {R"({"type":["array","null"],"items":)", "}"},
+        {R"({"allOf":[)", R"(,{"type":"object","properties":{"k":{"type":"null"}}}]})"},
+        {R"({"allOf":[{"type":"object","properties":{"n":)", R"(}},{"type":"object","properties":{"n":{}}}]})"},
+    };
+    std::string err;
+    for (const auto& [before, after] : links) {
+        CHECK(build(chain(before, after, 100)));
+        for (const int n : {500, 20000}) {
+            err.clear();
+            CHECK(json_schema_to_gbnf(chain(before, after, n), err).empty() && err.find("levels deep") != std::string::npos);
+        }
+    }
+    std::string many;
+    for (int i = 0; i < 20000; ++i) many += (i ? ",\"p" : "\"p") + std::to_string(i) + R"(":{"type":"null"})";
+    auto wide = build(R"({"type":"object","properties":{)" + many + "}}");
+    CHECK(wide && ok(wide, R"({"p0":null,"p3":null,"p19999":null})") && !pre(wide, R"({"p3":null,"p0")"));
+    // the keys that are not the named one: a group in a group for each character
+    const auto named = [](size_t n) { return R"({"type":"object","properties":{")" + std::string(n, 'a') + R"(":{"type":"null"}},"additionalProperties":{"type":"null"}})"; };
+    CHECK(build(named(300)));
+    CHECK(json_schema_to_gbnf(named(100000), err).empty() && err.find("a property name of 100000 characters") != std::string::npos);
+}
+
 static void test_limits() {
     std::string err;
     for (const char* bad : {R"({"type":"array","items":{"type":"integer"},"minItems":5,"maxItems":2})",
@@ -867,6 +905,7 @@ int main() {
     test_calls_share_block();
     test_boolean_schemas();
     test_pointers_and_surrogates();
+    test_nesting();
     test_limits();
     if (g_fail) { std::printf("grammar_schema_test: %d failures\n", g_fail); return 1; }
     std::printf("grammar_schema_test: ok\n");

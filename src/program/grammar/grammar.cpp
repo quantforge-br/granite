@@ -25,41 +25,6 @@ using Rule = std::vector<Element>;
 
 // --------------------------------------------------------------------------------------------- parser
 
-// A rule that can reach itself as its leftmost symbol would never leave the closure.
-bool left_recursive(const std::vector<Rule>& rules, size_t idx, std::vector<bool>& visited,
-                    std::vector<bool>& in_progress, std::vector<bool>& may_be_empty) {
-    if (in_progress[idx]) return true;
-    if (visited[idx]) return false;
-    in_progress[idx] = true;
-    const Rule& rule = rules[idx];
-    bool at_start = true;
-    for (const Element& e : rule) {
-        if (end_of_seq(e)) {
-            if (at_start) {
-                may_be_empty[idx] = true;
-                break;
-            }
-            at_start = true;
-        } else {
-            at_start = false;
-        }
-    }
-    bool descend = true;
-    for (const Element& e : rule) {
-        if (e.type == ElemType::RuleRef && descend) {
-            if (left_recursive(rules, e.value, visited, in_progress, may_be_empty)) return true;
-            if (!may_be_empty[e.value]) descend = false;
-        } else if (end_of_seq(e)) {
-            descend = true;
-        } else {
-            descend = false;
-        }
-    }
-    in_progress[idx] = false;
-    visited[idx] = true;
-    return false;
-}
-
 // The rules that can match nothing, through any chain of references.
 std::vector<bool> empty_rules(const std::vector<Rule>& rules) {
     struct Alternate { size_t rule, open; };   // `open`: its references not known to match nothing
@@ -90,12 +55,19 @@ std::vector<bool> empty_rules(const std::vector<Rule>& rules) {
     return empty;
 }
 
-// A rule from which the closure would never end: a cycle of references, each reached with no character read, one of them
-// with something after it, which every turn of the cycle leaves on the stack. A cycle of last references leaves nothing
-// and comes back to the same stack. The rules' count when there is none.
-size_t endless_rule(const std::vector<Rule>& rules) {
-    struct Edge { size_t to; bool leaves; };
-    const std::vector<bool> empty = empty_rules(rules);
+// The rules with an alternate of nothing at all.
+std::vector<bool> blank_rules(const std::vector<Rule>& rules) {
+    std::vector<bool> blank(rules.size());
+    for (size_t r = 0; r < rules.size(); ++r)
+        for (size_t i = 0; i < rules[r].size(); ++i)
+            if (end_of_seq(rules[r][i]) && (i == 0 || end_of_seq(rules[r][i - 1]))) blank[r] = true;
+    return blank;
+}
+
+struct Edge { size_t to; bool leaves; };   // a reference to a rule; `leaves`: something follows it
+
+// The references that each rule may start with, after others that are all `empty`.
+std::vector<std::vector<Edge>> first_references(const std::vector<Rule>& rules, const std::vector<bool>& empty) {
     std::vector<std::vector<Edge>> edges(rules.size());
     for (size_t r = 0; r < rules.size(); ++r) {
         bool at_start = true;
@@ -106,29 +78,46 @@ size_t endless_rule(const std::vector<Rule>& rules) {
             at_start = end_of_seq(e) || (at_start && ref && empty[e.value]);
         }
     }
-    // Tarjan's components: rules of one component reach one another
-    size_t count = 0, found = rules.size();
-    std::vector<size_t> order(rules.size()), low(rules.size()), part(rules.size(), rules.size()), open;
-    std::function<void(size_t)> visit = [&](size_t r) {
-        order[r] = low[r] = ++count;
-        open.push_back(r);
-        for (const Edge& e : edges[r]) {
-            if (!order[e.to]) visit(e.to);
-            if (part[e.to] == rules.size()) low[r] = std::min(low[r], low[e.to]);
+    return edges;
+}
+
+// The first rule with an edge inside a cycle, one that leaves something when `leaving`; the rules' count when there is
+// none. Tarjan's components: rules of one component reach one another.
+size_t rule_in_cycle(const std::vector<std::vector<Edge>>& edges, bool leaving) {
+    const size_t n = edges.size();
+    size_t count = 0;
+    std::vector<size_t> order(n), low(n), part(n, n), next(n), open, path;
+    for (size_t start = 0; start < n; ++start) {
+        if (!order[start]) path.push_back(start);
+        while (!path.empty()) {
+            const size_t r = path.back();
+            if (!order[r]) {
+                order[r] = low[r] = ++count;
+                open.push_back(r);
+            }
+            if (next[r] < edges[r].size()) {
+                const size_t to = edges[r][next[r]].to;
+                if (!order[to]) {
+                    path.push_back(to);   // comes back to this edge
+                    continue;
+                }
+                if (part[to] == n) low[r] = std::min(low[r], low[to]);
+                ++next[r];
+                continue;
+            }
+            path.pop_back();
+            if (low[r] != order[r]) continue;
+            for (size_t m = n; m != r;) {
+                m = open.back();
+                open.pop_back();
+                part[m] = r;
+            }
         }
-        if (low[r] != order[r]) return;
-        for (size_t m = rules.size(); m != r;) {
-            m = open.back();
-            open.pop_back();
-            part[m] = r;
-        }
-    };
-    for (size_t r = 0; r < rules.size(); ++r)
-        if (!order[r]) visit(r);
-    for (size_t r = 0; r < rules.size() && found == rules.size(); ++r)
+    }
+    for (size_t r = 0; r < n; ++r)
         for (const Edge& e : edges[r])
-            if (e.leaves && part[e.to] == part[r]) found = r;
-    return found;
+            if ((e.leaves || !leaving) && part[e.to] == part[r]) return r;
+    return n;
 }
 
 // Throws if a rule refers to a rule that is not defined or if any rule is left-recursive.
@@ -142,13 +131,11 @@ void check_rules(const std::vector<Rule>& rules, const std::function<std::string
                 throw std::runtime_error("undefined rule identifier '" + name_of(e.value) + "'");
         }
     }
-    std::vector<bool> visited(rules.size()), in_progress(rules.size()), may_be_empty(rules.size());
-    for (size_t i = 0; i < rules.size(); ++i) {
-        if (left_recursive(rules, i, visited, in_progress, may_be_empty))
-            throw std::runtime_error("left recursion in rule '" + name_of((uint32_t) i) + "'");
-    }
-    if (const size_t r = endless_rule(rules); r < rules.size())
-        throw std::runtime_error("left recursion in rule '" + name_of((uint32_t) r) + "'");
+    // A rule that comes back to itself as its first reference would never leave the closure. Past references that match
+    // nothing only through others, a cycle that leaves nothing on the stack comes back to the same stack and ends.
+    size_t r = rule_in_cycle(first_references(rules, blank_rules(rules)), false);
+    if (r == rules.size()) r = rule_in_cycle(first_references(rules, empty_rules(rules)), true);
+    if (r < rules.size()) throw std::runtime_error("left recursion in rule '" + name_of((uint32_t) r) + "'");
 }
 
 }  // namespace

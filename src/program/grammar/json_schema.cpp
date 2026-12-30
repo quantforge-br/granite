@@ -33,6 +33,7 @@ class Builder {
     std::map<std::string, SchemaPtr> refs_;
     // ref nodes get their target once every $ref is built, a cycle would otherwise need it too early
     std::vector<SchemaNode*> pending_;
+    int depth_ = 0;   // of build_node
 
     [[noreturn]] static void fail(const std::string& path, const std::string& msg) {
         throw std::runtime_error("JSON schema error at " + path + ": " + msg);
@@ -287,6 +288,7 @@ class Builder {
     }
 
     SchemaPtr build_node(const JsonValue& schema, const std::string& path) {
+        const SchemaLevel level(depth_);
         // a boolean schema: `true` is the empty schema, `false` has no valid value
         if (schema.type == Type::Bool) {
             if (!schema.b) fail(path, "the schema false has no valid value");
