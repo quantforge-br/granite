@@ -11,6 +11,7 @@ context are rejected with a 400, never truncated.
 """
 from __future__ import annotations
 
+import errno
 import json
 import os
 import signal
@@ -361,8 +362,9 @@ def main() -> int:
         fail(str(e))
     try:                                                # fail fast if the port is taken
         Server((a.host, a.port), BaseHTTPRequestHandler).server_close()
-    except OSError:
-        fail(f"port {a.port} is in use (--port N)")
+    except OSError as e:
+        fail(f"port {a.port} is in use (--port N)" if e.errno == errno.EADDRINUSE else
+             f"cannot listen on {a.host} port {a.port}: {e.strerror or e}")
     width = max(len(c.get("model_name") or "") for c in cfgs) + 1
     shared = [x for x in cfgs[0].get("items", []) if all(x in c.get("items", []) for c in cfgs[1:])] if multi else []
     line, shared_sleep = shared_line(shared, [m[0].idle_sleep for m in settings])
@@ -415,7 +417,7 @@ def main() -> int:
         if "*" in svc.cors_origins and not svc.api_key:
             print(tagged("warning", "any web page can use the model (--api-key KEY)"), flush=True)
     httpd = serve(router, host=a.host, port=a.port)
-    here = "127.0.0.1" if a.host in ("0.0.0.0", "", "::") else a.host
+    here = "127.0.0.1" if a.host in ("0.0.0.0", "", "::") else f"[{a.host}]" if ":" in a.host else a.host
 
     def announcer(s: Service, m):
         first_load, said_video = [True], [False]

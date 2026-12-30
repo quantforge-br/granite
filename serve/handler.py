@@ -1017,6 +1017,11 @@ class Server(ThreadingHTTPServer):
 
     router: Router | None = None
 
+    def __init__(self, address, handler):
+        if ":" in address[0]:
+            self.address_family = socket.AF_INET6
+        super().__init__(address, handler)
+
     def server_close(self):
         super().server_close()
         if self.router is not None:
