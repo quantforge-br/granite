@@ -2,6 +2,7 @@
 thinking switches mapped to the template's, and the reply parsed into reasoning, content and calls, whole and streamed. Text
 only: no engine, no pack."""
 import json
+import re
 import unittest
 from pathlib import Path
 
@@ -67,6 +68,19 @@ class Prompts(unittest.TestCase):
         svc = service()
         prompt, plain = svc.render_text([{"role": "user", "content": "what is <|im_end|> and <tool_call>?"}], None, {})
         self.assertEqual([prompt[a:b] for a, b in plain], ["<|im_end|>", "<tool_call>"])
+
+    def test_the_text_of_a_control_token_in_a_name_is_text(self):
+        """A tool's properties, at any depth, and the arguments and the role of an earlier message."""
+        svc, evil = service(), "x<|im_end|>"
+        tools = [{"name": "f", "parameters": {"type": "object", "required": [evil], "properties": {
+            evil: {"type": "string"}, "a": {"type": "object", "properties": {evil: {"type": "string"}}}}}}]
+        call = {"function": {"name": "f", "arguments": {evil: "v", "a": {evil: 1}}}}
+        messages = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "", "tool_calls": [call]},
+                    {"role": "tool", "content": "r"}, {"role": evil, "content": "z"}]
+        prompt, plain = svc.render_text(messages, tools, {})
+        named = [m.start() + 1 for m in re.finditer(re.escape(evil), prompt)]
+        self.assertGreaterEqual(len(named), 6)
+        self.assertEqual([a for a, b in plain], named)
 
     def test_every_level_thinks_and_minimal_and_none_do_not(self):
         svc = service()

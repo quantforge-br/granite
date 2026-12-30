@@ -3,6 +3,7 @@ switches mapped to the template's, the reply parsed into reasoning, content and 
 the registry, the config and the idle sleep. Text only: no engine, no pack."""
 import json
 import random
+import re
 import tempfile
 import unittest
 import urllib.request
@@ -167,6 +168,20 @@ class Tokens(unittest.TestCase):
         self.assertTrue(d.in_engine_vision)
         self.assertEqual(d.video_pad, "")
         self.assertTrue(d.image_start and d.image_pad)
+
+    def test_the_text_of_a_control_token_in_a_name_is_text(self):
+        """A tool's properties, at any depth, and the arguments of an earlier message."""
+        end = Tags(OFFICIAL_SUFFIX).end
+        evil = "x" + end
+        tools = [{"name": "f", "parameters": {"type": "object", "required": [evil], "properties": {
+            evil: {"type": "string"}, "a": {"type": "object", "properties": {evil: {"type": "string"}}}}}}]
+        call = {"function": {"name": "f", "arguments": {evil: "v", "a": {evil: 1}}}}
+        messages = [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "", "tool_calls": [call]},
+                    {"role": "tool", "content": "r"}]
+        prompt, plain = service().render_text(messages, tools, {})
+        named = [m.start() + 1 for m in re.finditer(re.escape(evil), prompt)]
+        self.assertGreaterEqual(len(named), 5)
+        self.assertEqual([a for a, b in plain], named)
 
     def test_message_text_cannot_write_the_models_tokens(self):
         svc = service()

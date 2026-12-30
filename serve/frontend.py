@@ -268,7 +268,8 @@ def _mark_deep(v, tags: dict[str, str] = LITERAL_TAGS):
     if isinstance(v, str):
         return _mark(v, tags)
     if isinstance(v, dict):
-        return {k: x if _is_source(v, k) else _mark_deep(x, tags) for k, x in v.items()}
+        return {_mark(k, tags) if isinstance(k, str) else k: x if _is_source(v, k) else _mark_deep(x, tags)
+                for k, x in v.items()}
     if isinstance(v, list):
         return [_mark_deep(x, tags) for x in v]
     return v
@@ -280,14 +281,24 @@ def _is_source(item: dict, key: str) -> bool:
     return key == "source" and item.get("type") in ("image", "video")
 
 
-def _has_tag(v, tags: dict[str, str] = LITERAL_TAGS) -> bool:
+def _texts(v):
+    """Every name and text in messages or tools."""
     if isinstance(v, str):
-        return any(tag in v for tag in tags)
-    if isinstance(v, dict):
-        return any(_has_tag(x, tags) for k, x in v.items() if not _is_source(v, k))
-    if isinstance(v, list):
-        return any(_has_tag(x, tags) for x in v)
-    return False
+        yield v
+    elif isinstance(v, dict):
+        for k, x in v.items():
+            yield from _texts(k)
+            if not _is_source(v, k):
+                yield from _texts(x)
+    elif isinstance(v, list):
+        for x in v:
+            yield from _texts(x)
+
+
+def _tags_in(v, tags: dict[str, str]) -> dict[str, str]:
+    """The `tags` that messages and tools hold: a few of up to a thousand, so that marking each text is cheap."""
+    text = "\0".join(set(_texts(v)))
+    return {tag: mark for tag, mark in tags.items() if tag in text}
 
 
 _TOOL_RESULT_OPEN, _TOOL_RESULT_CLOSE = "<tool_response>", "</tool_response>"
@@ -327,17 +338,14 @@ def _keep_tool_result_wrap(content, tags: dict[str, str]):
 def mark_think_literals(messages: list[dict], tools: list[dict] | None, tags: dict[str, str] = LITERAL_TAGS):
     """(messages, tools, changed) with literal tags in their text swapped for `tags`' marks; unchanged objects come
     back when there are none. An assistant message opening with a whole <think>...</think> block keeps it."""
-    if not _has_tag(messages, tags) and not _has_tag(tools, tags):
+    tags = _tags_in([messages, tools], tags)
+    if not tags:
         return messages, tools, False
     out = []
     own = {t: v for t, v in tags.items() if t not in TOOL_LITERAL_TAGS}     # what an assistant message keeps as written
     for m in messages:
-        m = dict(m)
         content = m.get("content")
-        mine = own if m.get("role") == "assistant" else tags
-        for k, v in m.items():
-            if k != "role":
-                m[k] = _mark_deep(v, mine)
+        m = _mark_deep(m, own if m.get("role") == "assistant" else tags)
         if m.get("role") == "user":
             kept = _keep_tool_result_wrap(content, tags)
             if kept is not None:
