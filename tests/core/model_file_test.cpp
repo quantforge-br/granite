@@ -57,6 +57,26 @@ bool refused(const std::string& path, const std::string& want) {
     return err.find(want) != std::string::npos;
 }
 
+void safetensors_headers() {
+    granite::core::Json j;
+    std::string err;
+    auto valid = [&](const std::string& s) {
+        err.clear();
+        const bool ok = granite::core::parse_safetensors_header(s.data(), s.size(), j, err);
+        check(ok == err.empty(), "a failed header explains why");
+        return ok;
+    };
+    check(valid(R"({"a":{"dtype":"F32"},"b":{"dtype":"F32"},"__metadata__":{"file":"test"}})"), "independent keys");
+    const std::string duplicate = R"({"a":0,"\u0061":1})";
+    check(!valid(duplicate) && err.find("duplicate") != std::string::npos, "escaped duplicate tensor key");
+    check(!valid(R"({"t":{"shape":[1],"shape":[2]}})"), "duplicate within a tensor");
+    check(!valid(R"({"__metadata__":{"a":"1","a":"2"}})"), "duplicate metadata key");
+    check(!valid(R"({"__metadata__":[]})") && !valid(R"({"__metadata__":{"a":0}})"), "string map for metadata");
+    check(!valid("[]") && !valid("{} []"), "one header object");
+    check(granite::core::parse_json(duplicate.data(), duplicate.size(), j, err) && j.get("a") && j.get("a")->u64() == 1,
+          "ordinary JSON still keeps the last value");
+}
+
 // an offset, a size or a count that is not one lies past every bound
 void counts() {
     const std::string s = R"({"n": 5, "minus": -5, "half": 0.5, "text": "5", "most": 18446744073709551615})";
@@ -271,6 +291,7 @@ int main() {
     check(refused(twin, "the section 'meta' is there twice"), "two sections of one name are refused");
     for (const std::string& p : {ok, old, bad, ver, cut, twin}) std::remove(p.c_str());
     counts();
+    safetensors_headers();
     gguf_cases(base);
     pack_tensor_cases(base);
     geometry_cases(base);

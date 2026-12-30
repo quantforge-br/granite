@@ -100,7 +100,8 @@ file is the OpenUncensored one: F32 `<weight>.B` of shape [2048, 2] and `<weight
 layer, the basis row-interleaved by feature and the mixer named for the layer's kind (`linear_attn.out_proj.weight` on
 a Gated DeltaNet layer, `self_attn.o_proj.weight` on a QSA layer). The bases are copied to both cards into the same
 16-byte aligned layout as a section. `--edit-strength S` replaces every layer's scale with S, a number in `[0, 2]`; S = 0
-disables the edit (no edit pointers, the unedited baseline); without the flag the file's own scale applies. A file whose
+disables the edit after validation. Without the flag the file's own scale applies. All file scales must be in
+`[0, 2]` even with an override. The reader rejects duplicate keys and non-string metadata values. A file whose
 writers disagree, whose basis is not orthonormal or not finite, or that edits another weight or an out-of-range layer
 stops the start with a message. A pack that carries its own `residual_edit` section applies it, and `--edit` or
 `--edit-strength` beside it is refused: the two entries never combine.

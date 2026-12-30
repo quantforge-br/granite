@@ -34,9 +34,9 @@ bool parse_edit(const std::vector<uint8_t>& bytes, const Geometry& geo, const st
     if (geo.n_embd != kEditWidth || bytes.size() < 8 || bytes.size() > kMaxBytes) return fail("size or width");
     uint64_t n;
     std::memcpy(&n, bytes.data(), 8);
-    if (n > bytes.size() - 8 || n % 8) return fail("bad safetensors header length");
+    if (n > bytes.size() - 8) return fail("bad safetensors header length");
     core::Json header;
-    if (!core::parse_json(reinterpret_cast<const char*>(bytes.data() + 8), n, header, err)) return false;
+    if (!core::parse_safetensors_header(reinterpret_cast<const char*>(bytes.data() + 8), n, header, err)) return false;
     const uint8_t* payload = bytes.data() + 8 + n;
     const size_t size = bytes.size() - 8 - n;
     std::vector<std::pair<size_t, size_t>> ranges;
@@ -77,6 +77,8 @@ bool parse_edit(const std::vector<uint8_t>& bytes, const Geometry& geo, const st
         float* s = b + 3*kEditWidth;
         const auto id = std::to_string(k);
         if (!tensor("B."+id, true, b) || !tensor("s."+id, false, s)) return fail("invalid B or s for mixer "+id);
+        for (int i = 0; i < 3; ++i)
+            if (s[i] < 0 || s[i] > 2) return fail("file strength outside [0,2]");
         if (!strength.empty() && !gains(strength, s)) return fail("expected --edit-strength S or S0,S1,S2");
         for (int i = 0; i < 3; ++i) {
             if (!std::isfinite(s[i]) || s[i] < 0 || s[i] > 2) return fail("strength outside [0,2]");

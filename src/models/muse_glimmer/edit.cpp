@@ -52,22 +52,16 @@ bool read_edit(const Pack& pack, const EditOptions& options, Edit& edit, std::st
     if (!ok || size < 8) return fail("failed to read file");
     uint64_t n = 0;
     std::memcpy(&n, bytes.data(), 8);
-    if (n > size - 8 || n % 8) return fail("bad safetensors header length");
+    if (n > size - 8) return fail("bad safetensors header length");
     core::Json header;
-    if (!core::parse_json(reinterpret_cast<const char*>(bytes.data() + 8), n, header, err)) return false;
+    if (!core::parse_safetensors_header(reinterpret_cast<const char*>(bytes.data() + 8), n, header, err)) return false;
     const uint8_t* payload = bytes.data() + 8 + n;
     const size_t payload_size = size - 8 - n;
-    if (!header.is_object()) return fail("expected a safetensors header object");
     // Include auxiliary tensors in the layout check. Only V.layers.* supplies the edit.
     std::vector<std::pair<size_t, size_t>> ranges;
     size_t writer_tensors = 0;
     for (const auto& [key, item] : header.members) {
-        if (key == "__metadata__") {
-            if (!item.is_object()) return fail("invalid metadata");
-            for (const auto& entry : item.members)
-                if (!entry.second.is_string()) return fail("non-string metadata value");
-            continue;
-        }
+        if (key == "__metadata__") continue;
         size_t lo, hi;
         if (!f32_tensor(item, payload_size, lo, hi)) return fail("invalid F32 tensor " + key);
         ranges.emplace_back(lo, hi);

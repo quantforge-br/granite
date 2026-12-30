@@ -106,6 +106,7 @@ struct JsonParser {
     const char* end;
     const char* begin;
     std::string err;
+    bool unique_keys = false;
 
     bool fail(const char* what) {
         if (err.empty()) err = std::string(what) + " at byte " + std::to_string((size_t) (p - begin));
@@ -218,7 +219,8 @@ struct JsonParser {
                 ++p;
                 Json child;
                 if (!value(child, depth + 1)) return false;
-                v.members[std::move(key)] = std::move(child);
+                if (!v.members.insert_or_assign(std::move(key), std::move(child)).second && unique_keys)
+                    return fail("duplicate object key");
                 ws();
                 if (p < end && *p == ',') { ++p; continue; }
                 if (p < end && *p == '}') { ++p; return true; }
@@ -250,14 +252,29 @@ struct JsonParser {
     }
 };
 
-}  // namespace
-
-bool parse_json(const char* text, size_t n, Json& out, std::string& err) {
-    JsonParser ps{text, text + n, text, {}};
+bool parse_document(const char* text, size_t n, Json& out, std::string& err, bool unique_keys) {
+    JsonParser ps{text, text + n, text, {}, unique_keys};
     out = Json{};
     if (!ps.value(out, 0)) { err = "json: " + ps.err; return false; }
     ps.ws();
     if (ps.p != ps.end) { err = "json: trailing data at byte " + std::to_string((size_t) (ps.p - ps.begin)); return false; }
+    return true;
+}
+
+}  // namespace
+
+bool parse_json(const char* text, size_t n, Json& out, std::string& err) {
+    return parse_document(text, n, out, err, false);
+}
+
+bool parse_safetensors_header(const char* text, size_t n, Json& out, std::string& err) {
+    if (!parse_document(text, n, out, err, true)) return false;
+    if (!out.is_object()) { err = "expected a safetensors header object"; return false; }
+    if (const Json* meta = out.get("__metadata__")) {
+        if (!meta->is_object()) { err = "invalid metadata"; return false; }
+        for (const auto& entry : meta->members)
+            if (!entry.second.is_string()) { err = "non-string metadata value"; return false; }
+    }
     return true;
 }
 

@@ -57,7 +57,7 @@ std::vector<Tensor> whole(const std::vector<int>& layers = {8, 9, 10, 11}, float
     return out;
 }
 
-void write(const std::string& path, const std::vector<Tensor>& tensors, size_t cut = 0, bool metadata = true) {
+void write(const std::string& path, const std::vector<Tensor>& tensors, size_t cut = 0, bool metadata = true, bool pad = true) {
     std::string header = "{", data;
     bool first = true;
     if (metadata) {
@@ -72,7 +72,8 @@ void write(const std::string& path, const std::vector<Tensor>& tensors, size_t c
         first = false;
     }
     header += "}";
-    header.resize((header.size() + 7) / 8 * 8, ' ');
+    if (pad) header.resize((header.size() + 7) / 8 * 8, ' ');
+    else if (header.size() % 8 == 0) header.insert(1, 1, ' ');
     const uint64_t n = header.size();
     std::string file(reinterpret_cast<const char*>(&n), sizeof n);
     file += header + data;
@@ -144,6 +145,18 @@ int main() {
         write(path, t);
         expect(!read({path, strength}), what);
     };
+    refused("a missing tensor even with a zero override", [](auto& t) { t.pop_back(); }, "0");
+    refused("a zero scale past the model", [](auto& t) { t = whole({kLayers}, 0.f); });
+    refused("a zero scale at the folded layer", [](auto& t) { t = whole({0}, 0.f); });
+    refused("a negative scale", [](auto& t) { t = whole({8}, -0.5f); });
+    refused("an excessive scale even with an override", [](auto& t) { t = whole({8}, 2.01f); }, "1");
+    refused("a repeated dtype", [](auto& t) { t[0].dtype = R"(F16","dtype":"F32)"; });
+    write(path, whole({8}), 0, true, false);
+    expect(read({path, ""}) && edit.layers.size() == 1 && edit.layers[0].scale == 1.5f, "unpadded header");
+    write(path, whole({8}, 0.f));
+    expect(read({path, ""}) && edit.bytes.empty() && edit.layers.empty(), "no upload for file zeros");
+    write(path, whole({8}, 2.f));
+    expect(read({path, ""}) && edit.layers.size() == 1 && edit.layers[0].scale == 2.f, "largest valid file scale");
     refused("a tensor that is missing", [](auto& t) { t.pop_back(); });
     refused("a layer with only its mixer edited", [](auto& t) {
         t.erase(t.begin());   // layer 8's mixer.B

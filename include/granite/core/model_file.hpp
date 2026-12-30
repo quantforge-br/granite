@@ -83,6 +83,9 @@ struct Json {
 /// Parses `text`.  False with `err` (and the position) on a syntax error.
 bool parse_json(const char* text, size_t n, Json& out, std::string& err);
 
+/// Safetensors headers require unique object keys and string-valued metadata.
+bool parse_safetensors_header(const char* text, size_t n, Json& out, std::string& err);
+
 class ModelFile {
 public:
     struct Section {

@@ -40,7 +40,7 @@ std::vector<Tensor> whole() {
         }
     return out;
 }
-void write(const std::string& path, const std::vector<Tensor>& tensors, size_t cut = 0, const std::string& fields = "") {
+void write(const std::string& path, const std::vector<Tensor>& tensors, size_t cut = 0, const std::string& fields = "", bool pad = true) {
     std::string header = "{" + fields, data;
     for (const Tensor& t : tensors) {
         const size_t bytes = t.values.size() * sizeof(float);
@@ -50,7 +50,8 @@ void write(const std::string& path, const std::vector<Tensor>& tensors, size_t c
                   std::to_string(lo) + "," + std::to_string(lo + bytes) + "]}";
     }
     header += "}";
-    header.resize((header.size() + 7) / 8 * 8, ' ');
+    if (pad) header.resize((header.size() + 7) / 8 * 8, ' ');
+    else if (header.size() % 8 == 0) header.insert(1, 1, ' ');
     const uint64_t n = header.size();
     std::string file(reinterpret_cast<const char*>(&n), sizeof n);
     file += header + data;
@@ -101,6 +102,8 @@ int main() {
     expect(read("") && matches(original), "every basis and gain in its place");
     expect(read("0.5") && all_gains(0.5f), "a strength stands for every gain");
     expect(read("0") && edit.data.empty(), "a strength of 0 is no edit");
+    write(path, original, 0, "", false);
+    expect(read("") && matches(original), "unpadded header");
     auto mixed = original;
     mixed[1].values[0] = -0.f;
     mixed[3].values[0] = 2.f;
@@ -151,6 +154,8 @@ int main() {
     refused("a gain overlapping a vector", [](auto& t) { t[1].overlap = true; });
     refused("a truncated auxiliary tensor", [](auto& t) { t.push_back({"aux", "F32", "[2]", {1.f}}); });
     refused("an overflowing shape", [](auto& t) { t.push_back({"aux", "F32", "[4194304,4194304,4194304]", {1.f}}); });
+    write(path, original, 0, R"("V.layers.0.attn.s":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},)");
+    expect(!read(""), "a duplicate tensor name");
     write(path, original, 0, R"("__metadata__":{"version":1},)");
     expect(!read(""), "non-string metadata");
     write(path, whole());

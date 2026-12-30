@@ -83,7 +83,6 @@ bool read_edit(const Pack& pack, const EditOptions& options, Edit& edit, std::st
     const bool override = !options.strength.empty();
     if (override && !parse_strength(options.strength, strength))
         return fail("invalid --edit-strength: expected a number in [0, 2]");
-    if (override && strength == 0.f) return true;
     uint64_t size = 0;
     if (!platform::file_size(options.path, size) || !size || size > kEditMaxBytes)
         return fail("missing or oversized file: " + options.path);
@@ -97,9 +96,8 @@ bool read_edit(const Pack& pack, const EditOptions& options, Edit& edit, std::st
     if (hlen > size - 8) return fail("bad safetensors header length");
     core::Json header;
     std::string jerr;
-    if (!core::parse_json(reinterpret_cast<const char*>(bytes.data() + 8), (size_t) hlen, header, jerr))
+    if (!core::parse_safetensors_header(reinterpret_cast<const char*>(bytes.data() + 8), (size_t) hlen, header, jerr))
         return fail("bad safetensors header: " + jerr);
-    if (!header.is_object()) return fail("bad safetensors header: not an object");
     const uint8_t* payload = bytes.data() + 8 + hlen;
     const uint64_t payload_size = size - 8 - hlen;
 
@@ -114,6 +112,8 @@ bool read_edit(const Pack& pack, const EditOptions& options, Edit& edit, std::st
         std::string weight;
         char part = 0;
         if (!split_key(key, layer, weight, part)) return fail(key + " is not a layer's <weight>.B or <weight>.s");
+        if (layer >= pack.geo.n_layers || layer + 1 == pack.geo.ple_layer)
+            return fail(key + " names an unavailable block output");
         int kind = -1;
         for (int i = 0; i < 2 && kind < 0; ++i)
             if (weight == kMixers[i]) kind = i;
@@ -162,7 +162,8 @@ bool read_edit(const Pack& pack, const EditOptions& options, Edit& edit, std::st
                 return fail("layer " + std::to_string(layer) + ": its writers' edits differ; the engine applies one to the layer's block outputs");
         float file_scale = 0.f;
         std::memcpy(&file_scale, payload + p.sp[ref], 4);
-        if (!std::isfinite(file_scale)) return fail("layer " + std::to_string(layer) + ": a scale that is not finite");
+        if (!std::isfinite(file_scale) || file_scale < 0 || file_scale > 2)
+            return fail("layer " + std::to_string(layer) + ": expected a finite scale in [0, 2]");
         const float scale = override ? strength : file_scale;
         std::memcpy(b.data(), payload + p.bp[ref], (size_t) basis_bytes);
         for (const float v : b)

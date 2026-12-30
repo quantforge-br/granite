@@ -8,7 +8,7 @@ using namespace granite::models::mistral5;
 
 namespace {
 // Three unit columns per mixer. Only the last mixer can have a nonzero gain.
-std::vector<uint8_t> fixture(float last_gain) {
+std::vector<uint8_t> fixture(float last_gain, const std::string& extra = {}, bool pad = true) {
     std::string header = "{";
     std::vector<float> data;
     auto tensor = [&](const std::string& name, const std::string& shape, size_t count) {
@@ -24,8 +24,9 @@ std::vector<uint8_t> fixture(float last_gain) {
         float* s = tensor("s." + std::to_string(k), "[3]", 3);
         if (k == kEditLast) s[1] = last_gain;
     }
-    header += "}";
-    header.resize((header.size() + 7) / 8 * 8, ' ');
+    header += extra + "}";
+    if (pad) header.resize((header.size() + 7) / 8 * 8, ' ');
+    else if (header.size() % 8 == 0) header.insert(1, 1, ' ');
     const uint64_t n = header.size();
     std::vector<uint8_t> bytes(8 + n + data.size() * sizeof(float));
     std::memcpy(bytes.data(), &n, 8);
@@ -47,6 +48,7 @@ int test_gains() {
     auto expect = [&](bool ok, const char* what) {
         if (!ok) std::printf("FAIL: %s %s\n", what, err.c_str()), ++failures;
     };
+    expect(parse_edit(fixture(0.5f, {}, false), geo, "", edit, err) && !edit.data.empty(), "unpadded header");
     auto active = fixture(0.5f);
     auto zero = fixture(0.f);
     const int last = (kEditLast - kEditFirst) * kEditStride;
@@ -63,6 +65,10 @@ int test_gains() {
     expect(parse_edit(active, geo, "0", edit, err) && empty(), "zero scalar override");
     expect(parse_edit(active, geo, "", edit, err) && !empty(), "restore active edit");
     expect(parse_edit(active, geo, "0,0,0", edit, err) && empty(), "zero triple override");
+    expect(!parse_edit(fixture(2.01f), geo, "0", edit, err), "invalid file gain hidden by a zero override");
+    expect(!parse_edit(fixture(-0.5f), geo, "1", edit, err), "invalid file gain hidden by a nonzero override");
+    expect(!parse_edit(fixture(1.f, R"(,"__metadata__":{"x":1})"), geo, "", edit, err), "non-string metadata");
+    expect(!parse_edit(fixture(1.f, R"(,"__metadata__":{},"__metadata__":{})"), geo, "", edit, err), "duplicate metadata");
     zero.push_back(0);
     expect(!parse_edit(zero, geo, "", edit, err), "zero file gains still require a valid payload");
     err.clear();
