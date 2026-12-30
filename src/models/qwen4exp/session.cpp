@@ -304,6 +304,10 @@ public:
                 err = "cannot create a stream" + at;
                 return false;
             }
+            if (c == 0 && !bk::sampler_wide_reserve((int) g.n_vocab, k.s)) {
+                err = "no memory for the sampler's long lists" + at;
+                return false;
+            }
             const bool basin = m_.flags().kv == "basinkv";
             Carve count(nullptr);
             lay(k.b, count, g, d_, basin);
