@@ -57,6 +57,8 @@ class Migration(unittest.TestCase):
     def test_refused(self):
         for old, why in (({"models": []}, "already has"), ([], "JSON object"), ({"x": 1}, "unexpected key"),
                          ({"engine": {"kv": "int8"}}, "names no model"),
+                         ({"server": {"model": "m", "edit_when": "never"}}, "'edit-when' is gone"),
+                         ({"server": {"model": "m"}, "engine": {"--edit-reach": "auto"}}, "'edit-reach' is gone"),
                          ({"server": None}, '"server" must be an object'),
                          ({"server": {"model": "m"}, "engine": []}, '"engine" must be an object')):
             with self.assertRaisesRegex(ValueError, why):

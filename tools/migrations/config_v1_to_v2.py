@@ -19,6 +19,7 @@ ENTRY_KEYS = {"model", "alias", "gpu", "vision", "parallel", "slot-full-context"
               "temperature", "top-p", "top-k", "min-p", "presence-penalty", "frequency-penalty", "repetition-penalty",
               "penalty-last-n", "seed", "reasoning-effort", "reasoning-budget-tokens", "thinking-loop-tokens", "answer-room", "grammar",
               "fit-max-tokens", "video-max-tokens"}
+GONE = {"edit-when", "edit-keep", "edit-reach"}        # the edit switched on by a refusal
 # server options that apply per model and leave "server"
 MODEL_OPTIONS = ENTRY_KEYS | {"idle-sleep", "idle-unload", "min-free-vram-mib"}
 
@@ -38,6 +39,10 @@ def migrated(old) -> dict:
     for part in ("server", "engine"):
         if not isinstance(old.get(part, {}), dict):
             raise ValueError(f'"{part}" must be an object')
+        gone = sorted(GONE & {name_of(k) for k in old.get(part, {})})
+        if gone:
+            raise ValueError(f"{gone[0]!r} is gone: an edit that is loaded applies to every token. Remove it, and \"edit\" too "
+                             "if the model is to run without the edit")
     server, engine, entry, shared = {}, {}, {}, {}
     for key, value in old.get("server", {}).items():
         name = name_of(key)
