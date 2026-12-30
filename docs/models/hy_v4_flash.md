@@ -108,7 +108,7 @@ temperature 0.9 and top-p 1.
 Enable them with `--vision dynamic` (config: `"vision": "dynamic"`) and send an OpenAI `image_url` content part. The encoder is the
 pack's own (`vision/mmproj`), and it runs on the CPU in FP32: it takes no VRAM and leaves the context in place, but a large picture
 waits for it. On 16 cores a picture of 640 by 320 pixels takes 1.0 s, one of 800 by 640 2.6 s and one of 2048 by 1536 37 s: scale
-pictures down to about 1000 pixels a side unless small print matters. A picture is scaled to a grid of 32-pixel cells, 4 to 4,096
+pictures down to about 1000 pixels a side unless small print matters. A transparent picture lies on white. A picture is scaled to a grid of 32-pixel cells, 4 to 4,096
 of them, and one more than 200 times longer than wide is refused.
 
 Its rows replace the pad tokens that the server writes between `<image_start>` and `<image_end>`, one a cell and one more at the end
@@ -127,8 +127,8 @@ The most memory each card held during a request, and the least it had free:
 | 196,608 | `--spec 0` | 191,161 | 23,927, 23,891 | 219, 255 |
 
 The default caches are whole from the start: a longer prompt takes no more of them. With `--kv basinkv`, only the resident prefix is
-on each card and the remaining sparse rows use pinned host RAM, so the available context is bounded by host-memory budget and PCIe
-bandwidth. The weights take 21,904 MiB a card with the drafter and 21,421 without, a position 8.1 KiB a card, in the 12 sparse layers
+on each card, half the context and at most 32,768 positions, and the remaining sparse rows use pinned host RAM: 258 MiB at 65,536
+of context, 776 at 131,072 and 1,293 at 196,608. The weights take 21,904 MiB a card with the drafter and 21,421 without, a position 8.1 KiB a card, in the 12 sparse layers
 alone before BasinKV paging. Use 65,536 with the drafter: it leaves room for whatever else
 is on the cards. Do not use 131,072 with the drafter on a card that also draws the desktop: another program's window can take what is
 left. A longer context gains from `--spec 0`, which frees the drafter's memory. A start that does not fit says so. The kernels take at
