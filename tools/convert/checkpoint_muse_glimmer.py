@@ -443,10 +443,6 @@ def build(a, Job, fingerprint, die) -> None:
         die(str(e))
     finally:
         if not ok:
-            try:
-                w.f.close()
-            except OSError:
-                pass
-            partial.unlink(missing_ok=True)
+            w.discard()
     os.replace(partial, out)
     print(f"done: {len(job.rows)} sections, {out.stat().st_size / (1 << 30):.3f} GiB, {time.time() - job.t0:.1f} s -> {out}")

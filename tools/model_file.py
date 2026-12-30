@@ -4,7 +4,7 @@
     w.add_bytes("meta", json_bytes)
     w.add_file("experts", "/path/experts.bin")        # streamed and hashed while copied
     w.add_chunks("dense", chunk_iterator)             # streamed
-    w.close()
+    w.close()                                         # or w.discard(), when any of it failed
 
     m = ModelFile(path)                               # version 2 only; a Basalt pack is refused, naming MIGRATION
     m.names(); m.section("meta") -> (offset, bytes); m.read("meta") -> bytes; m.verify("dense") -> bool
@@ -14,6 +14,7 @@
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import os
 import struct
@@ -49,7 +50,7 @@ class ModelWriter:
     def __init__(self, path: str):
         self.path = path
         self.f = open(path, "wb")
-        self.f.write(b"\0" * HEADER_BYTES)
+        self.f.seek(HEADER_BYTES)
         self.entries: list[tuple[str, int, int, bytes]] = []
 
     def _start(self, name: str) -> int:
@@ -146,6 +147,13 @@ class ModelWriter:
         for name, off, n, digest in self.entries:
             self.f.write(ENTRY.pack(name.encode(), off, n, digest, b"\0" * 16))
         self.f.close()
+
+    def discard(self) -> None:
+        """Removes a file that could not be finished, before the close that fails again on a full disk."""
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(self.path)
+        with contextlib.suppress(OSError):
+            self.f.close()
 
 
 class ModelFile:

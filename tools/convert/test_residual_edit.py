@@ -16,6 +16,7 @@ sys.path.insert(0, str(HERE.parent))
 import residual_edit as R  # noqa: E402
 from model_file import ModelFile, ModelWriter  # noqa: E402
 from test_gptq_pack import write_safetensors  # noqa: E402
+from test_model_file import left_by_a_full_disk  # noqa: E402
 
 LAYERS, EMBD = 6, 64
 PREFIX = "model.language_model.layers"
@@ -65,6 +66,10 @@ class ResidualEditTest(unittest.TestCase):
             R.convert(self.pack, self.edit, self.d / "out.granite", None)
         self.assertFalse((self.d / "out.granite").exists())
         self.assertFalse((self.d / "out.granite.partial").exists())
+
+    def test_a_full_disk_leaves_no_file(self):
+        out = self.d / "out.granite"
+        self.assertEqual(left_by_a_full_disk(lambda: R.convert(self.pack, self.edit, out, None), out), [])
 
     def test_the_bases_and_their_map(self):
         out = self.d / "out.granite"

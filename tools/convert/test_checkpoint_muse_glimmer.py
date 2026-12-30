@@ -20,6 +20,7 @@ sys.path.insert(0, str(HERE.parent))
 import checkpoint as C  # noqa: E402
 import checkpoint_muse_glimmer as M  # noqa: E402
 from model_file import ModelFile  # noqa: E402
+from test_model_file import left_by_a_full_disk  # noqa: E402
 from test_checkpoint import write_safetensors  # noqa: E402
 
 E, F, NH, NKV, HD, V, LAYERS = 256, 512, 4, 2, 128, 32, 2
@@ -197,6 +198,11 @@ class ConvertTest(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.tmp.cleanup()
+
+    def test_a_full_disk_leaves_no_file(self):
+        out = self.out.parent / "full" / "tiny.granite"
+        out.parent.mkdir()
+        self.assertEqual(left_by_a_full_disk(lambda: convert(self.dir, out), out), [])
 
     def tensor(self, name):
         t = self.meta["tensors"][name]

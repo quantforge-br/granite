@@ -16,6 +16,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))
 import mistral5_dflash2 as D  # noqa: E402
 from model_file import ModelFile  # noqa: E402
+from test_model_file import left_by_a_full_disk  # noqa: E402
 
 E, F, HD, HEADS, KV, RANK, VOCAB, GROUP = 128, 256, 64, 2, 1, 32, 48, 16
 CONV = 2 * 4 * (E // GROUP)
@@ -184,6 +185,12 @@ class ConvertTest(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "bad hash"):
                 D.convert(Path(tmp), Path(tmp) / "drafter.granite")
             self.assertEqual(list(Path(tmp).glob("drafter*")), [])
+
+    def test_a_full_disk_leaves_no_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            checkpoint(Path(tmp), np.random.default_rng(11))
+            out = Path(tmp) / "drafter.granite"
+            self.assertEqual(left_by_a_full_disk(lambda: D.convert(Path(tmp), out), out), [])
 
     def test_causal_drafter_of_the_readouts(self):
         cfg = json.loads(json.dumps(CONFIG))

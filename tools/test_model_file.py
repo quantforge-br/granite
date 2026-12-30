@@ -3,7 +3,9 @@ refuses a damaged GGUF header.
 
     python3 -m unittest tools.test_model_file
 """
+import contextlib
 import io
+import resource
 import struct
 import sys
 import tempfile
@@ -14,6 +16,30 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from gguf_reader import GGUFFile  # noqa: E402
 from model_file import ENTRY, HEADER, MAX_SECTIONS, ModelFile, ModelWriter, main  # noqa: E402
+
+
+@contextlib.contextmanager
+def full_disk(size: int):
+    """No file grows past `size` bytes: the write that would fails, and so does each one after it."""
+    soft, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (size, hard))
+    try:
+        yield
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (soft, hard))
+
+
+def left_by_a_full_disk(convert, out: Path) -> list[str]:
+    """What `convert`, which writes `out`, leaves beside it when the disk fills up at the start, midway and at the end."""
+    convert()
+    size = out.stat().st_size
+    out.unlink()
+    before, left = set(out.parent.iterdir()), set()
+    for limit in (0, 4096, size // 2, size - 1):
+        with full_disk(limit), contextlib.suppress(OSError):
+            convert()
+        left |= set(out.parent.iterdir()) - before
+    return sorted(p.name for p in left)
 
 
 class Verify(unittest.TestCase):
@@ -31,6 +57,21 @@ class Verify(unittest.TestCase):
         with redirect_stdout(out), redirect_stderr(err):
             rc = main(list(args))
         return rc, out.getvalue() + err.getvalue()
+
+    def test_a_file_that_could_not_be_finished_is_discarded(self):
+        path = self.path.with_name("other.granite")
+
+        def write():
+            w = ModelWriter(str(path))
+            try:
+                w.add_bytes("meta", bytes(5000))
+                w.close()
+            except OSError:
+                w.discard()
+                raise
+        self.assertEqual(left_by_a_full_disk(write, path), [])
+        write()
+        self.assertTrue(ModelFile(str(path)).verify("meta"))
 
     def test_an_intact_file_passes(self):
         rc, text = self.run_main("verify", str(self.path))

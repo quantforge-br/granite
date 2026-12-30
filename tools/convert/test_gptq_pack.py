@@ -16,6 +16,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE.parent))
 import gptq_pack as G  # noqa: E402
 from model_file import ModelFile, ModelWriter  # noqa: E402
+from test_model_file import left_by_a_full_disk  # noqa: E402
 
 LAYERS, EXPERTS, EMBD, FF, VOCAB = 2, 3, 64, 32, 96
 
@@ -205,6 +206,10 @@ class GptqPackTest(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 G.convert(self.pack, self.ckpt, self.d / "out.granite", None)
             self.assertFalse((self.d / "out.granite.partial").exists())
+
+    def test_a_full_disk_leaves_no_file(self):
+        out = self.d / "out.granite"
+        self.assertEqual(left_by_a_full_disk(lambda: G.convert(self.pack, self.ckpt, out, None), out), [])
 
     def test_asymmetric_or_act_order_is_refused(self):
         for over in ({"sym": False}, {"desc_act": True}, {"group_size": 128}, {"bits": 8}):

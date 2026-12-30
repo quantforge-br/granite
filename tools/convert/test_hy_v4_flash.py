@@ -20,6 +20,7 @@ import checkpoint_hy_v4_flash as H  # noqa: E402
 import iq_frag as F  # noqa: E402
 import units32 as U  # noqa: E402
 from model_file import ModelFile  # noqa: E402
+from test_model_file import left_by_a_full_disk  # noqa: E402
 from test_gguf_muse_glimmer import write_gguf  # noqa: E402
 from test_nemotron_h import bf16  # noqa: E402
 
@@ -328,6 +329,11 @@ class ConvertTest(unittest.TestCase):
                                                             "expert_out": ["IQ2_S", "Q1_0"]})
         self.assertEqual([s["sha256"] for s in self.meta["sources"]], [l.split()[0] for l in self.fx.sums.read_text().splitlines()])
         self.assertEqual(self.pack.read("vision/mmproj"), self.fx.mmproj.read_bytes())
+
+    def test_a_full_disk_leaves_no_file(self):
+        out = self.root / "full" / "m.granite"
+        out.parent.mkdir()
+        self.assertEqual(left_by_a_full_disk(lambda: self.fx.convert(out), out), [])
 
     def refused(self, message: str, *more: str):
         out = self.root / "refused.granite"

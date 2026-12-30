@@ -189,8 +189,7 @@ def convert(src, out) -> int:
             raise S.ConvertError("a section that does not match its hash after writing")
         tmp.rename(out)
     except BaseException:
-        w.f.close()
-        tmp.unlink(missing_ok=True)
+        w.discard()
         raise
     return len(tensors)
 

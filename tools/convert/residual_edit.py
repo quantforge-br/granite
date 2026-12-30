@@ -138,8 +138,7 @@ def convert(pack: Path, edit: Path, out: Path, name: str | None) -> None:
         ok = True
     finally:
         if not ok:
-            w.f.close()
-            partial.unlink(missing_ok=True)
+            w.discard()
     os.replace(partial, out)
     print(f"done: {len(w.entries)} sections, {out.stat().st_size / (1 << 30):.3f} GiB, {time.time() - t0:.1f} s -> {out}")
 

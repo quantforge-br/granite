@@ -15,6 +15,7 @@ sys.path.insert(0, str(HERE.parent))
 import nemotron_h_dflash2 as N  # noqa: E402
 import units32 as U  # noqa: E402
 from model_file import ModelFile  # noqa: E402
+from test_model_file import left_by_a_full_disk  # noqa: E402
 
 E, F, V, H, D, R, G = 128, 128, 64, 4, 32, 32, 16
 CONFIG = {
@@ -118,6 +119,11 @@ class DrafterTest(unittest.TestCase):
         for to, name in floats.items():
             np.testing.assert_array_equal(self.bytes_of(to).view("<f4"), widen(self.x[name]).reshape(-1))
         np.testing.assert_array_equal(self.bytes_of("k_norm").view("<f4"), np.concatenate([widen(self.x[f"layers.{l}.self_attn.k_norm.weight"]) for l in range(2)]))
+
+    def test_a_full_disk_leaves_no_file(self):
+        out = self.root / "full" / "d.granite"
+        out.parent.mkdir()
+        self.assertEqual(left_by_a_full_disk(lambda: N.convert(self.root / "src", out), out), [])
 
     def test_what_the_engine_does_not_run_is_refused(self):
         def draft(**kv):

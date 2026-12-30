@@ -221,8 +221,7 @@ def convert(src, out, codes="e2m3"):
             raise ValueError("bad hash after writing")
         tmp.rename(out)
     except BaseException:                       # no partial file is left behind
-        w.f.close()
-        tmp.unlink(missing_ok=True)
+        w.discard()
         raise
     return len(tensors), (total[0] / total[1]) ** 0.5 if total[1] else 0.0
 

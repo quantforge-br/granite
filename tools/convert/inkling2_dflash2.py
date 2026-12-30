@@ -150,8 +150,7 @@ def convert(src, out):
             raise ValueError("bad hash after writing")
         tmp.rename(out)
     except BaseException:                       # no partial file is left behind
-        w.f.close()
-        tmp.unlink(missing_ok=True)
+        w.discard()
         raise
     return len(tensors)
 
