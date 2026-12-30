@@ -4,6 +4,7 @@
 
 Each binary runs as `--serve` with BASE plus any flags after `--` (which replace BASE values). The bench fixtures'
 prompts (conv, struct, prose: comma-separated token ids per line) run at temperature 0 and every token is compared.
+A drafter in the pack drafts at its own window; one in a file of its own is off without `-- --drafter FILE`.
 Pin the main card's tier (`-- --expert-cache N`) when the builds' VRAM use differs, since auto-sized tiers change
 rounding.
 
@@ -22,7 +23,7 @@ sys.path.insert(0, str(HERE))
 
 PROMPTS = ("conv", "struct", "prose")
 # flags after `--` replace these
-BASE = ["--spec", "7", "--max-context", "8192"]
+BASE = ["--max-context", "8192"]
 
 
 def set_args(args: list[str], extra: list[str]) -> list[str]:

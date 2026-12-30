@@ -4,7 +4,7 @@
 The base is `llama-perplexity --kl-divergence-base`'s file (wikitext-2, 512-token chunks, second half scored). The
 engine runs as `--serve` with the model plus --ppl-base and --ppl-out; per chunk it reads the first half as a prompt
 and teacher-forces the rest through verify windows of T tokens (see the engine's ppl_gate.hpp). Flags this tool does
-not know are passed to the engine as they are; it sets only what the measurement needs (--spec 5, the first two
+not know are passed to the engine as they are; it sets only what the measurement needs (the context, the first two
 visible GPUs when there are two: --gpu 0,1), and an engine flag given here replaces that value.
 
   python3 tools/ppl_gate.py --model FILE.granite --base base.kld --out DIR [--engine-bin BIN] [--chunks 20] [--t 3]
@@ -109,7 +109,7 @@ def set_args(args: list[str], extra: list[str]) -> list[str]:
 def run(a) -> int:
     n_ctx, n_vocab, n_chunk, chunks = read_base(a.base)
     first = n_ctx // 2
-    args = ["--model", str(Path(a.model).resolve()), "--spec", "5", "--max-context", "4096"]
+    args = ["--model", str(Path(a.model).resolve()), "--max-context", "4096"]
     if gpu_count() > 1:
         args += ["--gpu", "0,1"]
     args = set_args(args, a.engine_args + ["--ppl-base", str(Path(a.base).resolve())])

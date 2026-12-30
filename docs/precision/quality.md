@@ -56,7 +56,8 @@ differently: every expert on the card, or a static spill (a fixed `--expert-cach
 [guide](../models/inkling2.md#memory)).
 
 Two builds: `python3 tools/greedy_identity.py REF_BIN NEW_BIN --model MODEL.granite [-- ENGINE ARGS...]` runs the bench
-fixtures greedy through each and prints `GREEDY IDENTICAL` or the first difference.
+fixtures greedy through each and prints `GREEDY IDENTICAL` or the first difference. A drafter that is a file of its own
+(`mistral5`, `nemotron_h`) drafts only with `--drafter FILE` among the engine's arguments.
 
 Drafting on and off, token by token: one engine session per configuration over `--serve`, with the model's cards
 (`--gpu 0,1` for `mistral5` and `muse_glimmer`, which need two):
