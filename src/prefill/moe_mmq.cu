@@ -199,17 +199,6 @@ size_t read_past_bytes(int t, int64_t cols) {
     return per > 1 ? (size_t) ((per - blocks % per) % per) * ggml_type_size((ggml_type) t) : 0;
 }
 
-size_t gu_slot_bytes(int gate_type, int up_type, int64_t n_ff, int64_t n_embd) {
-    if (up_type == gate_type) return matrix_bytes(gate_type, 2 * n_ff, n_embd);
-    const size_t a = ggml_type_size((ggml_type) gate_type), b = ggml_type_size((ggml_type) up_type);
-    size_t l = a, x = a, y = b;
-    while (y != 0) { const size_t t = x % y; x = y; y = t; }
-    l = a / x * b;                                    // lcm of the two block sizes
-    while (l % 16 != 0) l *= 2;
-    const size_t raw = matrix_bytes(gate_type, n_ff, n_embd) + matrix_bytes(up_type, n_ff, n_embd);
-    return (raw + l - 1) / l * l;
-}
-
 size_t q8_bytes(int64_t rows, int64_t cols) {
     return (size_t) rows * (size_t) pad512(cols) * sizeof(block_q8_1_mmq) / (4 * QK8_1) + 128 * sizeof(block_q8_1_mmq);
 }
