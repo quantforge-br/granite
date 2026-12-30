@@ -67,8 +67,13 @@ class ChatTemplate:
 
     def render(self, messages: list[dict], tools: list[dict] | None = None, add_generation_prompt: bool = True,
                **kwargs) -> str:
-        return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
-                                    **kwargs)
+        try:
+            return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
+                                        **kwargs)
+        except TemplateRequestError:
+            raise
+        except (jinja2.TemplateError, TypeError) as e:       # a shape the template does not expect, such as no message
+            raise TemplateRequestError(f"the model's chat template cannot render these messages: {e}") from None
 
 
 # ------------------------------------------------------------------------------------------------ requests
@@ -510,12 +515,16 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
     messages = []
     for m in _object_list(req.get("messages"), "messages"):
         role = m.get("role")
+        if not isinstance(role, str):
+            raise ValueError("each message needs a role")
         if role == "developer":
             role = "system"
         out = {"role": role, "content": _parts_of(m.get("content"))}
         if role == "tool":
             out["_call_id"] = m.get("tool_call_id")
         if m.get("reasoning_content"):
+            if not isinstance(m["reasoning_content"], str):
+                raise ValueError("a message's reasoning_content must be a string")
             out["reasoning_content"] = m["reasoning_content"]
         if m.get("tool_calls"):
             calls = []
@@ -610,7 +619,7 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
             elif kind == "thinking":
                 reasoning.append(block.get("thinking", ""))
             elif kind == "tool_use":
-                calls.append({"function": {"name": _call_name(block), "arguments": block.get("input") or {}},
+                calls.append({"function": {"name": _call_name(block), "arguments": call_arguments(block.get("input") or None)},
                               "_call_id": block.get("id")})
             elif kind == "tool_result":
                 messages.append({"role": "tool", "content": _parts_of(block.get("content")),

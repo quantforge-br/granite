@@ -1005,6 +1005,22 @@ class ClientShapes(unittest.TestCase):
             with self.subTest(message=message), self.assertRaises(ValueError):
                 anthropic_to_messages({"messages": [message]})
 
+    def test_malformed_chat_messages_are_a_400(self):
+        from serve.frontend import openai_to_messages
+        for message in ({"content": "hi"}, {"role": None, "content": "hi"}, {"role": 5, "content": "hi"},
+                        {"role": "assistant", "content": "hi", "reasoning_content": 5}):
+            with self.subTest(message=message), self.assertRaises(ValueError):
+                openai_to_messages({"messages": [message]})
+
+    def test_a_tool_use_input_is_an_object_whatever_was_sent(self):
+        from serve.frontend import anthropic_to_messages
+        for sent, want in (({"a": 1}, {"a": 1}), ('{"a": 1}', {"a": 1}), ("text", {"arguments": "text"}), ([1], {"arguments": [1]}),
+                           ([], {}), (None, {})):
+            with self.subTest(sent=sent):
+                messages = anthropic_to_messages({"messages": [{"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "t", "name": "f", "input": sent}]}]})[0]
+                self.assertEqual(messages[0]["tool_calls"][0]["function"]["arguments"], want)
+
     def test_malformed_tools_are_a_400(self):
         # a "tools" value that is not a list of named tool objects is a 400 naming the field, on both APIs,
         # not a dropped connection (an AttributeError/TypeError in the request thread)

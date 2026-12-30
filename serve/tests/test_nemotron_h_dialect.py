@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 from serve.engine.mock import MockEngine
-from serve.frontend import openai_to_messages
+from serve.frontend import TemplateRequestError, openai_to_messages
 from serve.models import dialect_for
 from serve.models.nemotron_h import MARK, NemotronH
 from serve.service import Service
@@ -61,6 +61,13 @@ class Prompts(unittest.TestCase):
             msgs, tools, kwargs = openai_to_messages({"messages": messages, "tools": case["tools"], **body_of.get(name, {})})
             with self.subTest(case=name):
                 self.assertEqual(svc.render_text(msgs, tools, kwargs)[0], case["text"])
+
+    def test_a_shape_the_template_does_not_expect_is_a_refusal(self):
+        template = NemotronH().template(OFFICIAL)
+        for messages in ([], [{"role": "user", "content": "hi"},
+                              {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "f", "arguments": [1]}}]}]):
+            with self.subTest(messages=messages), self.assertRaisesRegex(TemplateRequestError, "cannot render these messages"):
+                template.render(messages)
 
     def test_the_text_of_a_control_token_in_a_message_is_text(self):
         svc = service()
