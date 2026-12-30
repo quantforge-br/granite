@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import numpy as np
 
@@ -79,6 +80,57 @@ class ResidualEditTest(unittest.TestCase):
             with self.subTest(key=k, value=value):
                 self.write_pack({k: value})
                 self.refused("meta: expected")
+
+    def test_force_cannot_overwrite_inputs_or_aliases(self):
+        for source in (self.pack, self.edit):
+            before = source.read_bytes()
+            hard = self.d / ("hard-" + source.name)
+            link = self.d / ("link-" + source.name)
+            hard.hardlink_to(source)
+            link.symlink_to(source)
+            for out in (source, hard, link):
+                with self.subTest(output=out):
+                    with self.assertRaisesRegex(SystemExit, "different file"):
+                        R.convert(self.pack, self.edit, out, None, force=True)
+                    self.assertTrue(out.samefile(source))
+                    self.assertEqual(source.read_bytes(), before)
+            self.assertTrue(link.is_symlink())
+
+    def test_partial_files_are_untouched(self):
+        for i, source in enumerate((self.edit, self.pack, None)):
+            out = self.d / f"out{i}.granite"
+            partial = self.d / f"out{i}.granite.partial"
+            partial.write_bytes(source.read_bytes() if source else b"unrelated")
+            before = partial.read_bytes()
+            R.convert(partial if source == self.pack else self.pack, partial if source == self.edit else self.edit,
+                      out, None)
+            self.assertEqual(partial.read_bytes(), before)
+            self.assertTrue(ModelFile(str(out)).verify("residual_edit"))
+
+    def test_cli_requires_force_to_replace_a_previous_output(self):
+        out = self.d / "out.granite"
+        out.write_bytes(b"previous")
+        args = ["residual_edit.py", "--pack", str(self.pack), "--edit", str(self.edit), "--out", str(out)]
+        with patch.object(sys, "argv", args), self.assertRaisesRegex(SystemExit, "--force"):
+            R.main()
+        self.assertEqual(out.read_bytes(), b"previous")
+        with patch.object(sys, "argv", args + ["--force"]):
+            R.main()
+        self.assertTrue(ModelFile(str(out)).verify("residual_edit"))
+
+    def test_an_output_created_during_conversion_is_protected(self):
+        out = self.d / "out.granite"
+        close = ModelWriter.close
+
+        def publish_first(writer):
+            close(writer)
+            out.write_bytes(b"other")
+
+        before = set(self.d.iterdir())
+        with patch.object(ModelWriter, "close", publish_first), self.assertRaisesRegex(SystemExit, "--force"):
+            R.convert(self.pack, self.edit, out, None)
+        self.assertEqual(out.read_bytes(), b"other")
+        self.assertEqual(set(self.d.iterdir()), before | {out})
 
     def test_a_full_disk_leaves_no_file(self):
         out = self.d / "out.granite"

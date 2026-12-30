@@ -120,7 +120,8 @@ that carries the edit as section `residual_edit` (each listed layer's B) and `me
 same active basis bytes. The converter checks the 4 MiB file limit, tensor layout, layer writers, orthonormality
 (`1e-4` tolerance on the Gram matrix) and scales in `[0, 2]`. Layer 0 is excluded because the n-gram embedding
 folds its FFN output. The converter checks zero-scale layers before omitting them. If all scales are zero, use
-the input pack.
+the input pack. Choose a separate output file. `--force` can replace a previous output but refuses either input,
+including aliases through hard links or symbolic links.
 
 The engine does not hash a pack when it loads it. `python3 tools/model_file.py verify FILE.granite` reads every section
 and checks it against the SHA-256 in the file's table.

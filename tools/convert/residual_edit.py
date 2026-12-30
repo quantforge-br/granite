@@ -14,7 +14,8 @@ layer out. If all scales are zero, use the input pack.
 
 The section holds the bases in layer order, F32 [n_embd][2] each, row-major. Every section of IN is copied byte for byte
 and checked against the SHA-256 in IN's table; `meta` gets the new name (when given) and `residual_edit`. OUT is written
-beside itself as OUT.partial and renamed when complete. Needs numpy.
+in a private temporary directory beside the destination and published when complete. Neither input can be the output,
+even with --force. Needs numpy.
 """
 from __future__ import annotations
 
@@ -24,6 +25,7 @@ import json
 import os
 import re
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import NoReturn
@@ -131,7 +133,18 @@ def read_edit(data: bytes) -> dict[int, tuple[bytes, float]]:
     return out
 
 
-def convert(pack: Path, edit: Path, out: Path, name: str | None) -> None:
+def check_output(pack: Path, edit: Path, out: Path, force: bool) -> None:
+    if out.exists():
+        if out.samefile(pack) or out.samefile(edit):
+            die("--out must be a different file from --pack and --edit")
+        if not out.is_file():
+            die(f"{out} is not a regular file")
+    if not force and (out.exists() or out.is_symlink()):
+        die(f"{out} exists (use --force to overwrite)")
+
+
+def convert(pack: Path, edit: Path, out: Path, name: str | None, *, force: bool = False) -> None:
+    check_output(pack, edit, out, force)
     src = ModelFile(str(pack))
     if "meta" not in src.sections:
         die(f"{pack}: no meta section")
@@ -173,28 +186,31 @@ def convert(pack: Path, edit: Path, out: Path, name: str | None) -> None:
     }
     new_meta = json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
-    partial = Path(str(out) + ".partial")
-    partial.unlink(missing_ok=True)
-    w = ModelWriter(str(partial))
     t0 = time.time()
-    ok = False
-    try:
-        for sec, (off, size, digest) in src.sections.items():
-            if sec == "meta":
-                w.add_bytes(sec, new_meta)
-            else:
-                w.add_file(sec, str(pack), off, size)
-                if w.entries[-1][3] != digest:
-                    die(f"section {sec}: its bytes do not match the SHA-256 in {pack}'s table")
-            print(f"  {sec:<44} {w.entries[-1][2] / (1 << 30):9.3f} GiB", flush=True)
-        w.add_bytes("residual_edit", b"".join(b for b, _ in edits.values()))
-        print(f"  {'residual_edit':<44} {len(edits)} layers", flush=True)
-        w.close()
-        ok = True
-    finally:
-        if not ok:
-            w.discard()
-    os.replace(partial, out)
+    with tempfile.TemporaryDirectory(dir=out.parent) as tmp:
+        partial = Path(tmp) / "pack"
+        w = ModelWriter(str(partial))
+        with w.f:
+            for sec, (off, size, digest) in src.sections.items():
+                if sec == "meta":
+                    w.add_bytes(sec, new_meta)
+                else:
+                    w.add_file(sec, str(pack), off, size)
+                    if w.entries[-1][3] != digest:
+                        die(f"section {sec}: its bytes do not match the SHA-256 in {pack}'s table")
+                print(f"  {sec:<44} {w.entries[-1][2] / (1 << 30):9.3f} GiB", flush=True)
+            w.add_bytes("residual_edit", b"".join(b for b, _ in edits.values()))
+            print(f"  {'residual_edit':<44} {len(edits)} layers", flush=True)
+            w.close()
+        if force:
+            check_output(pack, edit, out, force)
+            os.replace(partial, out)
+        else:
+            # Another conversion may have finished while the sections were being copied.
+            try:
+                os.link(partial, out)
+            except FileExistsError:
+                die(f"{out} exists (use --force to overwrite)")
     print(f"done: {len(w.entries)} sections, {out.stat().st_size / (1 << 30):.3f} GiB, {time.time() - t0:.1f} s -> {out}")
 
 
@@ -210,11 +226,7 @@ def main():
     for p in (pack, edit):
         if not p.is_file():
             die(f"missing input: {p}")
-    if out.exists() and out.resolve() == pack.resolve():
-        die("--out must be another file than --pack")
-    if out.exists() and not a.force:
-        die(f"{out} exists (use --force to overwrite)")
-    convert(pack, edit, out, a.name)
+    convert(pack, edit, out, a.name, force=a.force)
 
 
 if __name__ == "__main__":
