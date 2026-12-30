@@ -1,7 +1,8 @@
-// src/models/qwen4exp/edit_test.cpp - the runtime residual edit's reader: the OpenUncensored safetensors format and
+// src/models/qwen4exp/edit_test.cpp - the packed and external residual edit readers: the OpenUncensored safetensors format and
 // what it refuses (shape, layers, orthonormal bases, writers, strength range, a pack that already has a section).
 #include "models/qwen4exp/edit.hpp"
 
+#include "granite/core/model_format.hpp"
 #include "granite/models/qwen4exp/shape.hpp"
 #include "granite/platform/system.hpp"
 
@@ -87,6 +88,100 @@ Tensor* find(std::vector<Tensor>& t, const std::string& name) {
     return nullptr;
 }
 
+// A sparse .granite with just the metadata and, optionally, its edit section.
+bool fixture(Pack& p, const std::string& path, const std::string& meta, const std::vector<float>& data) {
+    using namespace granite::core;
+    FileHeader h{};
+    std::memcpy(h.magic, kModelMagic, sizeof h.magic);
+    h.version = kModelVersion;
+    h.n_sections = data.empty() ? 1 : 2;
+    SectionEntry m{}, b{};
+    std::strcpy(m.name, "meta");
+    m.offset = kSectionAlign;
+    m.bytes = meta.size();
+    std::strcpy(b.name, "residual_edit");
+    b.offset = 2 * kSectionAlign;
+    b.bytes = data.size() * sizeof(float);
+    h.file_bytes = data.empty() ? m.offset + m.bytes : b.offset + b.bytes;
+    std::ofstream f(path, std::ios::binary);
+    f.write((const char*) &h, sizeof h).write((const char*) &m, sizeof m);
+    if (!data.empty()) f.write((const char*) &b, sizeof b);
+    f.seekp(m.offset).write(meta.data(), m.bytes);
+    if (!data.empty()) f.seekp(b.offset).write((const char*) data.data(), b.bytes);
+    f.close();
+    std::string err;
+    const bool ok = f.good() && p.file.open(path, err) && p.file.load_meta(err);
+    expect(ok, "read the fixture: " + err);
+    return ok;
+}
+
+void packed(const std::string& path, Pack& pack) {
+    const size_t stride = kWidth * kEditRank * sizeof(float);
+    const auto layer = [](int l, double scale, int offset) {
+        return "{\"layer\":" + std::to_string(l) + ",\"scale\":" + std::to_string(scale) +
+               ",\"offset\":" + std::to_string(offset) + "}";
+    };
+    const auto meta = [](const std::string& layers, int rank = 2, const std::string& name = "residual_edit") {
+        return "{\"residual_edit\":{\"section\":\"" + name + "\",\"rank\":" + std::to_string(rank) +
+               ",\"layers\":[" + layers + "]}}";
+    };
+    std::string err;
+    const auto read = [&](const std::string& json, const std::vector<float>& data) {
+        if (!fixture(pack, path + ".granite", json, data)) return false;
+        err.clear();
+        const bool ok = read_packed_edit(pack, err);
+        expect(ok == err.empty(), "a packed edit error exactly when refused");
+        return ok;
+    };
+    auto tensors = whole({8, 10});
+    for (Tensor& t : tensors) {
+        if (t.name.find("layers.10.") == std::string::npos) continue;
+        if (t.name.ends_with(".s")) t.values[0] = 0.25f;
+        else t.values[0] = -1.f;
+    }
+    write(path, tensors);
+    expect(read_edit(pack, {path, ""}, err), "external edit for comparison");
+    const Edit external = pack.edit;
+    const auto one = basis();
+    auto two = one;
+    two.insert(two.end(), one.begin(), one.end());
+    auto three = two;
+    three.insert(three.end(), one.begin(), one.end());
+    three[two.size()] = -1.f;
+    const std::string first = layer(8, 1.5, 0), zero = layer(8, 0, 0);
+    const auto placed = [&](const Edit& e) {
+        return e.layers.size() == 2 && e.layers[0].layer == 8 && e.layers[0].scale == 1.5f && e.layers[0].basis == 0 &&
+               e.layers[1].layer == 10 && e.layers[1].scale == 0.25f && e.layers[1].basis == stride;
+    };
+    const auto conflict = [&](const EditOptions& options) {
+        err.clear();
+        return !read_edit(pack, options, err) && err.find("residual_edit section") != std::string::npos;
+    };
+    const Edit& edit = pack.edit;
+    expect(read(meta(first + "," + layer(9, 0, stride) + "," + layer(10, 0.25, 2 * stride)), three) &&
+               read_edit(pack, {}, err) && placed(edit) && placed(external) && edit.bytes == external.bytes,
+           "both sources give the same active layers and bytes after an interior zero");
+    expect(conflict({path, ""}) && conflict({path, "1.0"}) && conflict({"", "1.0"}), "a section precludes external options");
+    expect(read(meta(zero), one) && edit.layers.empty() && edit.bytes.empty() && conflict({path, ""}) && conflict({"", "1.0"}),
+           "zero still owns the section but leaves no upload or edit identity");
+    expect(!read("{}", one) && !read(meta(first), {}), "section and metadata must occur together");
+    expect(!read(meta(""), one) && !read(meta(first, 3), one) && !read(meta(first, 2, "other"), one), "section description");
+    expect(!read(meta(first), two) && !read(meta(first + "," + layer(9, 1, stride)), one), "exact length");
+    expect(!read(meta(layer(0, 0, 0)), one) && !read(meta(layer(kLayers, 0, 0)), one), "unavailable layers even at zero");
+    expect(!read(meta(zero + "," + layer(8, 1, stride)), two) && !read(meta(zero + "," + layer(7, 1, stride)), two),
+           "unique ascending layers including zero gains");
+    for (int offset : {-1, 0, 8, (int) stride + 16})
+        expect(!read(meta(first + "," + layer(9, 1, offset)), two), "contiguous offsets in layer order");
+    expect(!read(meta(layer(8, -1, 0)), one) && !read(meta(layer(8, 2.1, 0)), one), "packed gain range");
+    expect(!read(meta(R"({"layer":8,"scale":1e999,"offset":0})"), one), "a non-finite packed scale");
+    expect(!read(meta(zero), basis(false)), "non-unit basis even at zero");
+    two.back() = std::numeric_limits<float>::quiet_NaN();
+    expect(!read(meta(first + "," + layer(9, 0, stride)), two) && edit.layers.empty() && edit.bytes.empty(),
+           "a non-finite last basis rejects the entire edit");
+    expect(read(meta(layer(8, 2, 0)), one) && read("{}", {}) && edit.layers.empty() && edit.bytes.empty(),
+           "a plain pack clears the previous edit");
+}
+
 }  // namespace
 
 int main() {
@@ -99,11 +194,11 @@ int main() {
     pack.geo.n_embd = kWidth;
     pack.geo.n_layers = kLayers;
     pack.geo.ple_layer = 1;
-    Edit edit;
+    Edit& edit = pack.edit;
     std::string err;
     const auto read = [&](const EditOptions& o) {
         err.clear();
-        const bool ok = read_edit(pack, o, edit, err);
+        const bool ok = read_edit(pack, o, err);
         expect(ok == err.empty(), "an error text exactly when refused");
         return ok;
     };
@@ -131,13 +226,6 @@ int main() {
         expect(!read({path, bad}), std::string("a strength of ") + bad);
     expect(read({"", ""}) && edit.bytes.empty(), "no file and no strength is no edit");
     expect(!read({"", "1.0"}), "--edit-strength without --edit");
-    pack.edits.push_back({8, 1.5f, 0});
-    expect(!read({path, ""}), "--edit on a pack with a residual_edit section");
-    expect(!read({path, "1.0"}), "--edit with a strength on a pack with a residual_edit section");
-    expect(!read({"", "1.0"}), "--edit-strength alone on a pack with a residual_edit section");
-    expect(read({"", ""}), "no flags on a pack with a residual_edit section");
-    pack.edits.clear();
-
     const auto refused = [&](const char* what, const std::function<void(std::vector<Tensor>&)>& change,
                              const std::string& strength = "") {
         std::vector<Tensor> t = whole();
@@ -155,6 +243,11 @@ int main() {
     expect(read({path, ""}) && edit.layers.size() == 1 && edit.layers[0].scale == 1.5f, "unpadded header");
     write(path, whole({8}, 0.f));
     expect(read({path, ""}) && edit.bytes.empty() && edit.layers.empty(), "no upload for file zeros");
+    expect(read({path, "1"}) && edit.layers.size() == 1 && edit.layers[0].scale == 1.f, "override a file zero");
+    refused("an invalid basis even at zero strength", [](auto& t) {
+        t = whole({8}, 0.f);
+        for (auto& x : t) if (x.name.ends_with(".B")) x.values = basis(false);
+    }, "0");
     write(path, whole({8}, 2.f));
     expect(read({path, ""}) && edit.layers.size() == 1 && edit.layers[0].scale == 2.f, "largest valid file scale");
     refused("a tensor that is missing", [](auto& t) { t.pop_back(); });
@@ -243,29 +336,10 @@ int main() {
     expect(read({path, ""}), "no __metadata__ is still an edit");
     std::ofstream(path, std::ios::binary) << "short";
     expect(!read({path, ""}), "a file with no header");
+    packed(path, pack);
     std::filesystem::remove_all(dir);
     expect(!read({path, ""}), "a file that is not there");
 
-    // the entry checks a pack's section shares: order, range, alignment, the folded layer
-    std::vector<ResidualEdit> out;
-    std::vector<EditEntry> entries;
-    std::string cerr;
-    const uint64_t one = (uint64_t) kWidth * kEditRank * 4;
-    expect(check_edit_entries({{8, 1.5f, 0}, {9, 1.5f, one}}, kEditRank, pack.geo, 100, 2 * one, out, cerr, "x") && out.size() == 2 &&
-               out[0].basis == 100 && out[1].basis == 100 + one,
-           "entries checked in order with their base");
-    out.clear();
-    expect(!check_edit_entries({{9, 1.5f, 0}, {8, 1.5f, one}}, kEditRank, pack.geo, 0, 2 * one, out, cerr, "x"), "entries out of order");
-    out.clear();
-    expect(!check_edit_entries({{8, 1.5f, 8}}, kEditRank, pack.geo, 0, one + 8, out, cerr, "x"), "a basis not 16-byte aligned");
-    out.clear();
-    expect(!check_edit_entries({{8, 1.5f, one}}, kEditRank, pack.geo, 0, one, out, cerr, "x"), "a basis past the bytes");
-    out.clear();
-    expect(!check_edit_entries({{0, 1.5f, 0}}, kEditRank, pack.geo, 0, one, out, cerr, "x"), "the folded layer");
-    out.clear();
-    expect(!check_edit_entries({{8, std::numeric_limits<float>::infinity(), 0}}, kEditRank, pack.geo, 0, one, out, cerr, "x"), "a scale that is not finite");
-    out.clear();
-    expect(!check_edit_entries({{8, 1.5f, 0}}, kEditRank + 1, pack.geo, 0, one, out, cerr, "x"), "another rank");
     if (!failures) std::printf("ok\n");
     return failures ? 1 : 0;
 }

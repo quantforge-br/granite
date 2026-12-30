@@ -156,7 +156,7 @@ model::Result QwenModel::plan(const model::LoadRequest& req, core::LoadPlan& rea
     std::string err;
     const std::string& path = req.paths.front();
     if (!open_pack(path, pack_, err)) return fail(err);
-    if (!read_edit(pack_, edit_options_, edit_, err)) return fail(err);
+    if (!read_edit(pack_, edit_options_, err)) return fail(err);
     if (!req.kv.empty() && req.kv != "int8" && req.kv != "basinkv")
         return fail("--kv " + req.kv + ": expected int8 or basinkv");
     flags_ = req;
@@ -372,18 +372,16 @@ model::Result QwenModel::place_card(int c, int file, core::LoadPlan& reads, cons
         return {};
     };
     if (model::Result r = section("hc_fp8", fp8_base_[c]); !r.ok()) return r;
-    if (!edit_.bytes.empty()) {
-        // the runtime edit's bases, copied from host memory: one allocation per card, the same layout as the section
-        if (!(edit_base_[c] = device_buf(edit_.bytes.size()))) return fail("out of device memory for the residual edit" + on);
+    if (!edit_bytes().empty()) {
+        if (!(edit_base_[c] = device_buf(edit_bytes().size()))) return fail("out of device memory for the residual edit" + on);
         core::LoadItem it;
-        it.from = edit_.bytes.data();
-        it.bytes = edit_.bytes.size();
+        it.from = edit_bytes().data();
+        it.bytes = edit_bytes().size();
         it.dev = edit_base_[c];
         it.device = dev;
         reads.add(it);
-        on_card += edit_.bytes.size();
-    } else if (!pack_.edits.empty())
-        if (model::Result r = section("residual_edit", edit_base_[c]); !r.ok()) return r;
+        on_card += edit_bytes().size();
+    }
 
     // the head: each card scores half the vocabulary from a plane of its rows
     {
@@ -755,14 +753,10 @@ bool QwenModel::resolve(int card, std::string& err) {
             at += row * (uint64_t) count;
         }
     }
-    if (!edits().empty()) {
-        // a runtime edit's bases are relative to its copied bytes; a section's are absolute in the file
-        const uint64_t base = edit_.bytes.empty() ? pack_.file.find("residual_edit")->offset : 0;
-        for (const ResidualEdit& e : edits()) {
-            LayerWeights& w = layers_[card][(size_t) e.layer];
-            w.edit = (const float*) (edit_base_[card] + (e.basis - base));
-            w.edit_scale = e.scale;
-        }
+    for (const ResidualEdit& e : edits()) {
+        LayerWeights& w = layers_[card][(size_t) e.layer];
+        w.edit = (const float*) (edit_base_[card] + e.basis);
+        w.edit_scale = e.scale;
     }
     head_hc_[card].norm = f32("output_hc_norm.weight", (uint64_t) HN);
     head_hc_[card].down = fp8("output_hc_down.weight", LR, HN);

@@ -17,18 +17,9 @@ struct EditOptions {
     std::string strength;
 };
 
-/// The runtime edit's device image: the bases packed in layer order (each n_embd*kEditRank floats, so every basis
-/// stays 16-byte aligned), and the layers mapped into it (basis relative to `bytes`).
-struct Edit {
-    std::vector<uint8_t> bytes;
-    std::vector<ResidualEdit> layers;
-};
-
 constexpr size_t kEditMaxBytes = 4 << 20;
 
-/// Reads the file named by `options.path` and validates it with the same entry checks as a pack's residual_edit
-/// section. No path leaves `edit` empty; a strength of 0 disables the edit; a pack with its own section beside --edit,
-/// or --edit-strength without --edit, is refused.
-bool read_edit(const Pack& pack, const EditOptions& options, Edit& edit, std::string& err);
+/// Load an external edit into the pack. A packed edit precludes both external options, even with zero gains.
+bool read_edit(Pack& pack, const EditOptions& options, std::string& err);
 
 }  // namespace granite::models::qwen4exp

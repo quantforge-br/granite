@@ -8,6 +8,7 @@
 #include <climits>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <sstream>
 
 namespace granite::models::qwen4exp {
@@ -122,35 +123,6 @@ bool read_dflash2(const core::ModelFile& f, const Geometry& g, Dflash2Meta& d, s
     return true;
 }
 
-// meta.residual_edit and its section: absent leaves no edits; a malformed one is an error. The layer before the n-gram
-// embedding takes none: the embedding folds its feed-forward's write.
-bool read_residual_edit(const core::ModelFile& f, const Geometry& g, std::vector<ResidualEdit>& out, std::string& err) {
-    const Json* m = f.meta().get("residual_edit");
-    if (m == nullptr) return true;
-    const core::ModelFile::Section* sec = f.find("residual_edit");
-    const Json* layers = m->is_object() ? m->get("layers") : nullptr;
-    int rank = 0;
-    if (sec == nullptr || !int_of(*m, "rank", rank) || layers == nullptr || !layers->is_array() ||
-        layers->count != layers->items.size()) {
-        err = "meta.residual_edit is not a rank " + std::to_string(kEditRank) + " edit with its layers and its section";
-        return false;
-    }
-    std::vector<EditEntry> entries;
-    for (const Json& x : layers->items) {
-        EditEntry e;
-        const Json *scale = x.get("scale"), *off = x.get("offset");
-        if (!int_of(x, "layer", e.layer) || scale == nullptr || !scale->is_number() || !std::isfinite(scale->num()) ||
-            off == nullptr || off->type != Json::Type::Int) {
-            err = "meta.residual_edit has an entry that is not a layer in order, a scale and a basis in its section";
-            return false;
-        }
-        e.scale = (float) scale->num();
-        e.offset = off->u64();
-        entries.push_back(e);
-    }
-    return check_edit_entries(entries, rank, g, sec->offset, sec->bytes, out, err, "meta.residual_edit");
-}
-
 // The experts are the GSQ allocation's, a pair of formats a layer, or int4 in every layer: `int4`.
 bool read_experts(const core::ModelFile& f, const Geometry& g, std::vector<ExpertLayer>& out, bool& int4, std::string& err) {
     std::vector<uint8_t> text;
@@ -209,25 +181,62 @@ bool read_experts(const core::ModelFile& f, const Geometry& g, std::vector<Exper
 
 }  // namespace
 
-bool check_edit_entries(const std::vector<EditEntry>& entries, int rank, const Geometry& g, uint64_t base, uint64_t size,
-                        std::vector<ResidualEdit>& out, std::string& err, const std::string& what) {
-    if (rank != kEditRank) {
-        err = what + " is not a rank " + std::to_string(kEditRank) + " edit";
+bool Edit::append(const Geometry& g, int layer, double scale, const uint8_t* basis, std::string& err, float strength) {
+    auto fail = [&](const char* what) {
+        err = "residual edit: layer " + std::to_string(layer) + ": " + what;
         return false;
+    };
+    if (layer < 0 || layer >= g.n_layers || layer + 1 == g.ple_layer) return fail("unavailable block output");
+    if (!std::isfinite(scale) || scale < 0 || scale > 2) return fail("expected a finite scale in [0, 2]");
+    double c00 = 0, c01 = 0, c11 = 0;
+    for (int i = 0; i < g.n_embd; ++i) {
+        float row[kEditRank];
+        std::memcpy(row, basis + i * sizeof row, sizeof row);
+        const double x = row[0], y = row[1];
+        if (!std::isfinite(x) || !std::isfinite(y)) return fail("a basis value that is not finite");
+        c00 += x * x;
+        c01 += x * y;
+        c11 += y * y;
     }
-    const uint64_t bytes = (uint64_t) g.n_embd * kEditRank * 4;
-    for (const EditEntry& x : entries) {
-        if (x.layer < 0 || x.layer >= g.n_layers || (!out.empty() && x.layer <= out.back().layer) || !std::isfinite(x.scale) ||
-            x.offset % 16 != 0 || !within(x.offset, bytes, size)) {
-            err = what + " has an entry that is not a layer in order, a scale and a basis inside its bytes";
-            return false;
-        }
-        if (x.layer + 1 == g.ple_layer) {
-            err = what + " edits layer " + std::to_string(x.layer) + ", whose feed-forward write the n-gram embedding folds";
-            return false;
-        }
-        out.push_back({x.layer, x.scale, base + x.offset});
+    if (std::abs(c00 - 1.0) > 1e-4 || std::abs(c11 - 1.0) > 1e-4 || std::abs(c01) > 1e-4)
+        return fail("non-orthonormal basis");
+    const float gain = strength < 0 ? (float) scale : strength;
+    if (gain != 0.f) {
+        layers.push_back({layer, gain, bytes.size()});
+        bytes.insert(bytes.end(), basis, basis + (size_t) g.n_embd * kEditRank * sizeof(float));
     }
+    return true;
+}
+
+bool read_packed_edit(Pack& p, std::string& err) {
+    p.edit = {};
+    const Json* m = p.file.meta().get("residual_edit");
+    const auto* sec = p.file.find("residual_edit");
+    if (!m && !sec) return true;
+    auto fail = [&](const char* what) { err = std::string("meta.residual_edit: ") + what; return false; };
+    if (!m || !sec) return fail("expected both metadata and section");
+    const Json *layers = m->get("layers"), *name = m->get("section");
+    int rank = 0;
+    if ((name && name->s != "residual_edit") || !int_of(*m, "rank", rank) || rank != kEditRank ||
+        !layers || !layers->is_array() || !layers->count || layers->count != layers->items.size())
+        return fail("expected a rank-2 edit with a nonempty layer list");
+    const uint64_t stride = (uint64_t) p.geo.n_embd * kEditRank * sizeof(float);
+    if (sec->bytes != layers->count * stride) return fail("expected one basis per layer");
+    std::vector<uint8_t> data;
+    if (!p.file.read("residual_edit", data, err)) return false;
+    Edit out;
+    int prev = -1;
+    uint64_t offset = 0;
+    for (const Json& x : layers->items) {
+        int layer;
+        const Json *scale = x.get("scale"), *off = x.get("offset");
+        if (!int_of(x, "layer", layer) || layer <= prev || !scale || !scale->is_number() || !off || off->u64() != offset)
+            return fail("expected ascending layers, scales and contiguous bases in layer order");
+        if (!out.append(p.geo, layer, scale->num(), data.data() + offset, err)) return false;
+        prev = layer;
+        offset += stride;
+    }
+    p.edit = std::move(out);
     return true;
 }
 
@@ -427,7 +436,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         err = path + ": per_layer_token_embd.weight is not IQ4_NL or Q8_0 [" + std::to_string(ple_rows) + "][" + std::to_string(p.geo.ple_dim) + "]";
         return false;
     }
-    if (!read_dflash2(p.file, p.geo, p.dflash2, err) || !read_residual_edit(p.file, p.geo, p.edits, err)) {
+    if (!read_dflash2(p.file, p.geo, p.dflash2, err) || !read_packed_edit(p, err)) {
         err = path + ": " + err;
         return false;
     }

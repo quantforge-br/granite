@@ -122,8 +122,8 @@ same bytes and the same validation, so both entries give the same output. The co
 writers of one layer with different edits; both refuse an edit of layer 0, whose FFN output the n-gram embedding's step
 folds.
 
-The engine does not hash a pack when it loads it. `python3 tools/model_file.py verify FILE.granite` reads every section
-and checks it against the SHA-256 in the file's table.
+Both loaders validate zero-scale layers before omitting them from the upload and edit identity. The engine skips full
+pack hashes at startup. Run `python3 tools/model_file.py verify FILE.granite` to check each section's SHA-256.
 
 ## Architecture
 

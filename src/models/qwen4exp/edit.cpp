@@ -68,10 +68,10 @@ struct Parts {
 
 }  // namespace
 
-bool read_edit(const Pack& pack, const EditOptions& options, Edit& edit, std::string& err) {
+bool read_edit(Pack& pack, const EditOptions& options, std::string& err) {
     auto fail = [&](const std::string& what) { err = "residual edit: " + what; return false; };
-    edit = {};
-    const bool section = !pack.edits.empty() || pack.file.find("residual_edit") != nullptr;
+    const bool section = pack.file.find("residual_edit") != nullptr;
+    if (!section) pack.edit = {};
     if (options.path.empty()) {
         if (!options.strength.empty())
             return fail(section ? "the pack already carries a residual_edit section; --edit-strength is refused beside it"
@@ -146,8 +146,6 @@ bool read_edit(const Pack& pack, const EditOptions& options, Edit& edit, std::st
 
     Edit out;
     const uint64_t basis_bytes = (uint64_t) width * kEditRank * 4;
-    std::vector<EditEntry> entries;
-    std::vector<float> b((size_t) width * kEditRank);
     for (const auto& [layer, p] : layers) {
         const int mixer = pack.geo.is_qsa(layer) ? 1 : 0;
         const bool want[4] = {mixer == 0, mixer == 1, true, true};
@@ -162,32 +160,9 @@ bool read_edit(const Pack& pack, const EditOptions& options, Edit& edit, std::st
                 return fail("layer " + std::to_string(layer) + ": its writers' edits differ; the engine applies one to the layer's block outputs");
         float file_scale = 0.f;
         std::memcpy(&file_scale, payload + p.sp[ref], 4);
-        if (!std::isfinite(file_scale) || file_scale < 0 || file_scale > 2)
-            return fail("layer " + std::to_string(layer) + ": expected a finite scale in [0, 2]");
-        const float scale = override ? strength : file_scale;
-        std::memcpy(b.data(), payload + p.bp[ref], (size_t) basis_bytes);
-        for (const float v : b)
-            if (!std::isfinite(v)) return fail("layer " + std::to_string(layer) + ": a basis value that is not finite");
-        double c00 = 0, c01 = 0, c11 = 0;
-        for (int i = 0; i < width; ++i) {
-            const double x = b[(size_t) i * kEditRank], y = b[(size_t) i * kEditRank + 1];
-            c00 += x * x;
-            c01 += x * y;
-            c11 += y * y;
-        }
-        if (std::abs(c00 - 1.0) > 1e-4 || std::abs(c11 - 1.0) > 1e-4 || std::abs(c01) > 1e-4)
-            return fail("layer " + std::to_string(layer) + ": non-orthonormal basis");
-        if (scale == 0.f) continue;   // a file's zero scale leaves the layer out, its basis still checked
-        entries.push_back({layer, scale, out.bytes.size()});
-        const uint8_t* raw = reinterpret_cast<const uint8_t*>(b.data());
-        out.bytes.insert(out.bytes.end(), raw, raw + basis_bytes);
+        if (!out.append(pack.geo, layer, file_scale, payload + p.bp[ref], err, strength)) return false;
     }
-    std::vector<ResidualEdit> checked;
-    std::string cerr;
-    if (!check_edit_entries(entries, kEditRank, pack.geo, 0, out.bytes.size(), checked, cerr, "the edit"))
-        return fail(cerr);
-    out.layers = std::move(checked);
-    edit = std::move(out);
+    pack.edit = std::move(out);
     return true;
 }
 

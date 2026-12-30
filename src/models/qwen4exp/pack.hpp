@@ -95,7 +95,7 @@ struct Dflash2Meta {
 };
 
 /// A layer's residual edit (meta.residual_edit): each block output y of the layer, its mixer's and its feed-forward's,
-/// becomes y - scale (y B) B^T before a hyper-connection takes it. B: f32 [n_embd][kEditRank] at `basis` (absolute), its
+/// becomes y - scale (y B) B^T before a hyper-connection takes it. B: f32 [n_embd][kEditRank] at byte offset `basis`, its
 /// columns orthonormal.
 struct ResidualEdit {
     int layer = 0;
@@ -103,19 +103,14 @@ struct ResidualEdit {
     uint64_t basis = 0;
 };
 
-/// One layer of a residual edit before it is placed: the layer, its scale and the offset of its F32 [n_embd][kEditRank]
-/// basis inside the edit's bytes (a pack section or a runtime file).
-struct EditEntry {
-    int layer = 0;
-    float scale = 0.f;
-    uint64_t offset = 0;
-};
+/// One device image for both edit sources. Only active layers contribute to the upload and cache identity.
+struct Edit {
+    std::vector<uint8_t> bytes;
+    std::vector<ResidualEdit> layers;
 
-/// Validates an edit's entries against the geometry and its `size` bytes starting at `base`: rank kEditRank, layers
-/// ascending inside the model, none whose feed-forward write the n-gram embedding folds, finite scales, 16-byte aligned
-/// bases; fills `out` with basis = base + offset. `what` names the source in errors.
-bool check_edit_entries(const std::vector<EditEntry>& entries, int rank, const Geometry& g, uint64_t base, uint64_t size,
-                        std::vector<ResidualEdit>& out, std::string& err, const std::string& what);
+    /// Append in ascending layer order. Check the file's basis and scale before replacing a gain or skipping a zero.
+    bool append(const Geometry& g, int layer, double scale, const uint8_t* basis, std::string& err, float strength = -1.f);
+};
 
 struct Pack {
     core::ModelFile file;
@@ -128,7 +123,7 @@ struct Pack {
     std::vector<ExpertLayer> experts;           ///< per layer
     bool int4 = false;                          ///< Q4_0 experts (kernels/w4_experts.hpp), else IQ ones (kernels/gsq_moe.hpp)
     Dflash2Meta dflash2;
-    std::vector<ResidualEdit> edits;            ///< by layer, ascending; none without a residual_edit section
+    Edit edit;
 
     const I8Matrix* i8(const std::string& name) const {
         auto it = dense_i8.find(name);
@@ -138,6 +133,9 @@ struct Pack {
 
 /// The name of layer `l`'s tensor `suffix`.
 inline std::string blk(int l, const char* suffix) { return "blk." + std::to_string(l) + "." + suffix; }
+
+/// Read the optional residual_edit section after the geometry and metadata have been checked.
+bool read_packed_edit(Pack& p, std::string& err);
 
 /// Opens the pack and fills `p`. False with `err` when it is not a Qwen4-35B-A3B pack this engine runs.
 bool open_pack(const std::string& path, Pack& p, std::string& err);
