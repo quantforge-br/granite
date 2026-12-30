@@ -7,6 +7,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT))
 from serve.frontend import OutputParser, parse_tool_call  # noqa: E402
+from serve.models import dialect_for  # noqa: E402
 
 NULLABLE = {"anyOf": [{"type": "string", "minLength": 1, "maxLength": 1000}, {"type": "null"}]}
 TOOL = {"name": "write_note", "parameters": {"type": "object", "properties": {
@@ -123,6 +124,36 @@ class UnionParameters(unittest.TestCase):
             events += p.finish()
             streamed = "".join(e.text for e in events if e.kind == "tool_args")
             self.assertEqual(json.loads(streamed), {"name": "123", "every": 8}, step)
+
+
+class ReferencedParameters(unittest.TestCase):
+    """A $ref and an enum are read as the tool-call grammar reads them: what it has written bare is text."""
+    TOOL = {"name": "write", "parameters": {"type": "object", "properties": {
+        "level": {"$ref": "#/$defs/Level"}, "code": {"$ref": "#/$defs/Code"}, "maybe": {"anyOf": [{"$ref": "#/$defs/Code"}, {"type": "null"}]},
+        "bare": {"enum": ["1", "2"]}, "typed": {"type": "string", "enum": ["1", "2"]},
+        "mixed": {"type": ["string", "null"], "enum": ["a", None]}, "count": {"$ref": "#/$defs/Count"}, "gone": {"$ref": "#/$defs/None"}},
+        "$defs": {"Level": {"type": "string", "enum": ["1", "2", "3"]}, "Code": {"type": "string"}, "Count": {"type": "integer"}}}}
+    VALUES = (("level", "2", "2"), ("code", "88045", "88045"), ("code", "true", "true"), ("maybe", "3.10", "3.10"), ("maybe", "null", None),
+              ("bare", "1", "1"), ("typed", "1", "1"), ("mixed", '"a"', "a"), ("mixed", "null", None), ("count", "7", 7), ("gone", "7", 7))
+    CALLS = {"qwen4exp": "<tool_call>\n<function=write>\n<parameter={}>\n{}\n</parameter>\n</function>\n</tool_call>",
+             "nemotron_h": "<tool_call>\n<function=write>\n<parameter={}>\n{}\n</parameter>\n</function>\n</tool_call>\n",
+             "muse_glimmer": ' to=write<|message|><atem:function_calls>\n<atem:invoke name="write">\n<atem:parameter name="{}">{}'
+                             "</atem:parameter>\n</atem:invoke>\n</atem:function_calls>",
+             "hy_v4_flash": "<tool_calls:opensource><tool_call:opensource>write<arg_key:opensource>{}</arg_key:opensource>"
+                            "<arg_value:opensource>{}</arg_value:opensource></tool_call:opensource></tool_calls:opensource>"}
+
+    def test_every_dialect_that_writes_values_bare(self):
+        for architecture, call in self.CALLS.items():
+            dialect = dialect_for(architecture)
+            for name, value, want in self.VALUES:
+                text = call.format(name, value)
+                for tag, mark in dialect.marked_controls.items():
+                    text = text.replace(tag, mark)
+                with self.subTest(architecture=architecture, name=name, value=value):
+                    parser = dialect.parser(False, [self.TOOL], stream_tools=True)
+                    events = parser.feed(text) + parser.finish()
+                    self.assertEqual([e.call.arguments for e in events if e.kind == "tool_call"], [{name: want}])
+                    self.assertEqual(json.loads("".join(e.text for e in events if e.kind == "tool_args")), {name: want})
 
 
 if __name__ == "__main__":

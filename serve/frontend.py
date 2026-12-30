@@ -821,11 +821,13 @@ def forced_call(tool_choice, tools: list[dict] | None, opening=None) -> tuple[li
 
 
 def _text_kinds(schema) -> tuple[bool, bool]:
-    """(text, null) for a parameter schema: whether the grammar lets the model write it as raw text (type "string",
-    a type list naming "string", or an anyOf/oneOf/one-branch allOf of plain strings and null), and whether null is
-    one of its types."""
+    """(text, null) for a parameter schema: whether the grammar lets the model write it as raw text (an enum of
+    strings, type "string", a type list naming "string", or an anyOf/oneOf/one-branch allOf of plain strings and
+    null), and whether null is one of its types."""
     if not isinstance(schema, dict):
         return False, False
+    if isinstance(schema.get("enum"), list) and schema["enum"]:     # with any other value in it, each is written as JSON
+        return all(isinstance(value, str) for value in schema["enum"]), False
     t = schema.get("type")
     if isinstance(t, str):
         return t == "string", t == "null"
@@ -841,7 +843,7 @@ def _text_kinds(schema) -> tuple[bool, bool]:
         bt = b.get("type") if isinstance(b, dict) else None
         types = bt if isinstance(bt, list) else [bt]
         if (not types or any(x not in ("string", "null") for x in types)
-                or any(k in b for k in ("enum", "const", "anyOf", "oneOf", "allOf", "properties", "items", "$ref"))):
+                or any(k in b for k in ("enum", "const", "anyOf", "oneOf", "allOf", "properties", "items"))):
             return False, False
         text = text or "string" in types
         null = null or "null" in types
@@ -880,6 +882,15 @@ def _deref(root: dict, schema):
     return schema
 
 
+def _parameter(root: dict, schema) -> dict:
+    """A parameter's schema with its $ref, and those of its union's branches, followed; {} if it does not resolve."""
+    schema = _deref(root, schema)
+    if not isinstance(schema, dict):
+        return {}
+    return {k: [_deref(root, branch) for branch in v] if k in ("anyOf", "oneOf", "allOf") and isinstance(v, list) else v
+            for k, v in schema.items()}
+
+
 def _union_variants(root: dict, schema, out: list, depth: int = 0) -> None:
     """The object variants of a oneOf/anyOf union, nested unions flattened."""
     schema = _deref(root, schema)
@@ -896,10 +907,12 @@ def _union_variants(root: dict, schema, out: list, depth: int = 0) -> None:
 def _tool_properties(tool: dict | None) -> dict:
     """A tool's parameter schemas by name. Parameters sent as a union ({"properties": {}, "oneOf": [...]}) take the
     properties of every variant, string enums united, as the tool-call grammar does."""
-    params = (tool or {}).get("parameters") or {}
-    props = params.get("properties") if isinstance(params, dict) else None
-    if props or not isinstance(params, dict):
-        return props or {}
+    params = (tool or {}).get("parameters")
+    if not isinstance(params, dict):
+        return {}
+    props = params.get("properties")
+    if props and isinstance(props, dict):
+        return {name: _parameter(params, prop) for name, prop in props.items()}
     variants = []
     for k in ("oneOf", "anyOf"):
         for alt in params.get(k) if isinstance(params.get(k), list) else []:
@@ -907,8 +920,7 @@ def _tool_properties(tool: dict | None) -> dict:
     merged = {}
     for v in variants:
         for name, prop in v["properties"].items():
-            value = _deref(params, prop)
-            value = value if value is not None else {}
+            value = _parameter(params, prop)
             cur = merged.get(name)
             if cur is None:
                 merged[name] = value
