@@ -213,6 +213,9 @@ control tokens count: the same text quoted in an answer or in a call's arguments
 The encoder accepts three `reasoning_effort` settings (`low`, `high` as the release default, and `max`). There is no
 switch to turn reasoning off, so `enable_thinking: false` renders as `low`. Numeric effort values are refused.
 
+A `system` or `developer` message later in the conversation is a system turn after a user message. The release takes none
+after a reply or a tool result, so there it is a user message.
+
 | Client effort | Encoder setting |
 | --- | --- |
 | `none`, `minimal`, `low` | `low` |

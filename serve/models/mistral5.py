@@ -82,6 +82,19 @@ def _arguments(a):
     return a
 
 
+def _system_where_taken(messages: list[dict]) -> list[dict]:
+    """The release takes a system message first and after a user's, and refuses one after a reply or a tool result:
+    there it is a user message in its place."""
+    out, before = [], None              # `before`: the role the system messages in a row follow
+    for m in messages:
+        if m.get("role") != "system":
+            before = m.get("role")
+        elif before in ("assistant", "tool"):
+            m = dict(m, role="user")
+        out.append(m)
+    return out
+
+
 class Mistral5Template:
     """Renders messages as the v15 instruct tokenizer encodes them. `reasoning_effort` is low, high or max; thinking
     off renders as low, the least the release knows (it has no switch)."""
@@ -113,6 +126,7 @@ class Mistral5Template:
             ctl(SETTINGS)
             data(json.dumps({"reasoning_effort": effort}, ensure_ascii=False))
             ctl(SETTINGS_END)
+        messages = _system_where_taken(messages)
         users = [i for i, m in enumerate(messages) if m.get("role") == "user"]
         last_user = users[-1] if users else -1
         head_at = next(iter(users or (i for i, m in enumerate(messages) if m.get("role") != "system")), len(messages))

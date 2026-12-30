@@ -56,8 +56,6 @@ class Prompts(unittest.TestCase):
                    "history_without_thinking": {"chat_template_kwargs": {"preserve_reasoning": False}}}
         svc = service()
         for name, case in GOLDEN.items():
-            if name == "late_system":       # the server makes a system message after the first a user's
-                continue
             messages = [dict(m, tool_calls=[dict(c, function=dict(c["function"], arguments=json.dumps(c["function"]["arguments"]))) for c in m["tool_calls"]])
                         if m.get("tool_calls") else m for m in case["messages"]]
             msgs, tools, kwargs = openai_to_messages({"messages": messages, "tools": case["tools"], **body_of.get(name, {})})

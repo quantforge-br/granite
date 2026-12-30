@@ -157,4 +157,5 @@ The server passes the engine `--vision` for `dynamic` and `--vision-external` fo
 takes `--vision-external` on every model, with rows from another encoder, and refuses a projector file its encoder does not
 run.
 
-Which images a request may name: [image sources](configuration/image-sources.md). An image may not sit in a system prompt.
+Which images a request may name: [image sources](configuration/image-sources.md). An image may not sit in a system prompt
+(a later `system` or `developer` message that holds one is sent to the model as a user message).

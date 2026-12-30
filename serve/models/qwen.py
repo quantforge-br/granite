@@ -7,6 +7,15 @@ from serve.models import Dialect
 from serve.util.text import IM_END
 
 
+class QwenTemplate(frontend.ChatTemplate):
+    """A template that takes a system message only first: a later one is a user message in its place, since merging it
+    into the first would change the prompt's start and lose the cache."""
+
+    def render(self, messages, tools=None, **kwargs):
+        messages = [dict(m, role="user") if i and m.get("role") == "system" else m for i, m in enumerate(messages)]
+        return super().render(messages, tools=tools, **kwargs)
+
+
 class Qwen(Dialect):
     name = "qwen"
     stop_texts = (IM_END, "<|endoftext|>")
@@ -20,7 +29,7 @@ class Qwen(Dialect):
             "supports_system_role": True, "supports_preserve_reasoning": True}
 
     def template(self, source):
-        return frontend.ChatTemplate(source)
+        return QwenTemplate(source)
 
     def parser(self, thinking, tools, stream_tools=True):
         return frontend.OutputParser(thinking=thinking, tools=tools, stream_tools=stream_tools)
