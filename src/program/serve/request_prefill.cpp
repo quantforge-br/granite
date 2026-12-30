@@ -7,8 +7,12 @@
 
 namespace granite::program::serve {
 
+namespace {
+constexpr float kLeastTemperature = 1e-30f;   // below it a logit over the temperature leaves a float's range: the best token wins
+}
+
 Flow Request::read_prompt() {
-    req_sp.greedy = req_temperature <= 0.0f;
+    req_sp.greedy = req_temperature < kLeastTemperature;
     req_sp.temperature = req_temperature;
     req_sp.top_p = req_top_p;
     req_sp.top_k = req_top_k;

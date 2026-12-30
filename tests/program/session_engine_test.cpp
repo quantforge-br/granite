@@ -34,14 +34,15 @@ void check(bool ok, const char* what, const std::string& got) {
 constexpr int kVocab = 16;
 constexpr auto kStep = std::chrono::milliseconds(2);   // a window's or a prompt token's time, for a line sent meanwhile to come in
 
-/// Follows every token with the next id. It has a running state and gives no cells, as the default session does. The
+/// Follows every token with the next id, or with the one after it where it is asked to draw. It has a running state and gives no cells, as the default session does. The
 /// bytes of a picture are the reason it refuses it with.
 class Session final : public model::ModelSession {
 public:
     Result decode_window(const model::DecodeRequest& r) override {
         std::this_thread::sleep_for(kStep);
-        for (int i = 0; r.row_tokens && i < r.n_tokens; ++i) r.row_tokens[i] = (r.tokens[i] + 1) % kVocab;
-        if (r.next_token) *r.next_token = (r.tokens[r.n_tokens - 1] + 1) % kVocab;
+        const int step = r.sampling && !r.sampling->greedy ? 2 : 1;
+        for (int i = 0; r.row_tokens && i < r.n_tokens; ++i) r.row_tokens[i] = (r.tokens[i] + step) % kVocab;
+        if (r.next_token) *r.next_token = (r.tokens[r.n_tokens - 1] + step) % kVocab;
         return {};
     }
     Result prefill_chunk(const model::PrefillRequest& r) override {
@@ -137,6 +138,14 @@ void lines(const std::string& self, const std::string& log) {
     e.send("GEN 3 temperature=0 5\n");
     const std::vector<std::string> d = e.done();
     check(d.size() == 17 && d[5] == "length" && d[1] == "3", "one between two requests does not end the next", d.empty() ? "" : d[0]);
+
+    // a temperature that a logit cannot be divided by takes the best token, as 0 does
+    for (const auto& [temperature, token] : {std::pair{"0", "T 6"}, {"1e-38", "T 6"}, {"0.01", "T 7"}}) {
+        e.send(std::string("GEN 1 seed=1 temperature=") + temperature + " 5\n");
+        const std::string line = e.next({"T ", "ERR"});
+        check(line == token, "the temperature decides whether a token is drawn", std::string(temperature) + ": " + line);
+        (void) e.done();
+    }
 
     // stopped in its prompt: what was read of it is counted
     std::string ids = "1";
