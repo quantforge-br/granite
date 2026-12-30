@@ -46,12 +46,12 @@ std::string join(const std::vector<std::string>& v, const std::string& sep) {
 
 bool read_json(const std::string& text, JsonValue& v, std::string& err) { return JsonReader::parse(text, v, err); }
 
-// Follows local $ref links ("#/a/b") to the schema they name; null if one does not resolve.
+// Follows local $ref links ("#", "#/a/b") to the schema they name; null if one does not resolve.
 const JsonValue* deref(const JsonValue* root, const JsonValue* s) {
     for (int guard = 0; s && s->is(Type::Object) && guard < 32; ++guard) {
         const JsonValue* r = s->get("$ref");
         if (!r || !r->is(Type::String)) break;
-        if (r->s.compare(0, 2, "#/") != 0 || !root) return nullptr;
+        if (!is_local_ref(r->s) || !root) return nullptr;
         const JsonValue* cur = root;
         size_t pos = 2;
         while (cur && pos <= r->s.size()) {

@@ -104,7 +104,7 @@ class Builder {
         for (int guard = 0; guard < 32; ++guard) {
             if (cur->type == Type::Bool) return !cur->b;
             const JsonValue* ref = cur->type == Type::Object ? cur->get("$ref") : nullptr;
-            if (!ref || ref->type != Type::String || ref->s.compare(0, 2, "#/") != 0) return false;
+            if (!ref || ref->type != Type::String || !is_local_ref(ref->s)) return false;
             cur = &resolve_ref(ref->s, "#");
         }
         return false;
@@ -113,7 +113,7 @@ class Builder {
     SchemaPtr build_ref(const JsonValue& value, const std::string& path) {
         if (value.type != Type::String) fail(path, "$ref must be a string");
         const std::string& ref = value.s;
-        if (ref.compare(0, 2, "#/") != 0) {
+        if (!is_local_ref(ref)) {
             fail(path, "unsupported $ref " + ref + ", only references into the same document are supported");
         }
         if (refs_.find(ref) == refs_.end()) {

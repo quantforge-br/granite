@@ -137,8 +137,14 @@ static void test_ref() {
     // a recursive reference
     auto tree = build(R"({"$ref":"#/definitions/node","definitions":{"node":{"type":"object","properties":{"v":{"type":"integer"},"kids":{"type":"array","items":{"$ref":"#/definitions/node"}}},"required":["v"]}}})");
     CHECK(tree && ok(tree, R"({"v":1,"kids":[{"v":2},{"v":3,"kids":[{"v":4}]}]})") && !pre(tree, R"({"v":1,"kids":[{"kids")"));
+    // `#`, the document itself: a tree of its own kind
+    auto self = build(R"({"type":"object","properties":{"tag":{"type":"string","enum":["div","p"]},"kids":{"type":"array","items":{"$ref":"#"}}},"required":["tag","kids"],"additionalProperties":false})");
+    CHECK(self && ok(self, R"({"tag":"div","kids":[{"tag":"p","kids":[]},{"tag":"div","kids":[{"tag":"p","kids":[]}]}]})"));
+    CHECK(self && !pre(self, R"({"tag":"div","kids":[{"tag":"p","kids":[1)") && !pre(self, R"({"tag":"div","kids":[{"kids")"));
     std::string err;
     CHECK(json_schema_to_gbnf(R"({"$ref":"#/nope"})", err).empty() && !err.empty());
+    CHECK(json_schema_to_gbnf(R"({"items":{"$ref":"#nope"}})", err).empty() && err.find("unsupported $ref") != std::string::npos);
+    CHECK(json_schema_to_gbnf(R"({"$ref":"#"})", err).empty() && err.find("leads only to itself") != std::string::npos);
     CHECK(json_schema_to_gbnf("{", err).empty());
     // references that lead only to one another
     for (const char* loop : {R"({"$defs":{"a":{"$ref":"#/$defs/a"}},"allOf":[{"$ref":"#/$defs/a"}]})",
@@ -280,6 +286,11 @@ static void test_text_unions() {
     auto ref = Grammar::parse(tool_call_gbnf(R"([{"name":"w","parameters":{"type":"object","properties":{"p":{"$ref":"#/$defs/s"}},
         "required":["p"],"$defs":{"s":{"type":"string"}}}}])", ToolGrammarOptions{}, err), err);
     CHECK(ref && call_ok(ref, head + "notes/x.txt" + tail));
+    // a $ref to the parameters themselves is a JSON object of them
+    auto self = Grammar::parse(tool_call_gbnf(R"([{"name":"w","parameters":{"type":"object","properties":{"p":{"$ref":"#"},"n":{"type":"integer"}},
+        "required":["n"]}}])", ToolGrammarOptions{}, err), err);
+    CHECK(self && call_ok(self, head + R"({"p":{"n":2},"n":1})" + "\n</parameter>\n<parameter=n>\n3" + tail) && !pre(self, head + R"({"p":{"p")") &&
+          !pre(self, head + "notes"));
 }
 
 // Parameters sent as a union of objects ({"properties":{},"oneOf":[...]}): the parameters of every variant are allowed,

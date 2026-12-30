@@ -29,8 +29,9 @@ def check_format(response_format) -> bool:
     while nodes:
         node = nodes.pop()
         if isinstance(node, dict):
-            if any(isinstance(node.get(k), str) and not node[k].startswith("#") for k in ("$ref", "$dynamicRef")):
-                raise ValueError("response_format supports only local schema references (#...)")
+            if any(isinstance(node.get(k), str) and node[k] != "#" and not node[k].startswith(local)
+                   for k, local in (("$ref", "#/"), ("$dynamicRef", "#"))):
+                raise ValueError("response_format supports only local schema references (# or #/...)")
             nodes.extend(node.values())
         elif isinstance(node, list):
             nodes.extend(node)

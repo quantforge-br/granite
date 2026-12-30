@@ -38,6 +38,17 @@ STORY_SCHEMA = object_schema({
 FORMAT = {"type": "json_schema", "json_schema": {"name": "h3_story", "strict": True, "schema": STORY_SCHEMA}}
 
 
+class References(unittest.TestCase):
+    def test_the_references_the_engine_takes(self):
+        def check(ref):
+            schema = {"type": "object", "properties": {"next": {"$ref": ref}}, "$defs": {"a": {"type": "integer"}}}
+            return check_format({"type": "json_schema", "json_schema": {"name": "a", "schema": schema}})
+        for ref in ("#", "#/$defs/a"):
+            self.assertTrue(check(ref), ref)
+        for ref in ("#a", "", "a.json#/$defs/a", "http://a/b"):
+            with self.subTest(ref=ref), self.assertRaisesRegex(ValueError, "only local schema references"):
+                check(ref)
+
 class DeepSchemas(unittest.TestCase):
     def test_a_schema_deeper_than_the_stack(self):
         deep = {"$ref": "#/a"}

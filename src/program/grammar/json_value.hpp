@@ -145,6 +145,9 @@ struct JsonValue {
     }
 };
 
+/// Whether a $ref points into its own document: `#`, the whole of it, or a JSON Pointer.
+inline bool is_local_ref(const std::string& ref) { return ref == "#" || ref.compare(0, 2, "#/") == 0; }
+
 /// The key a segment of a JSON Pointer (RFC 6901) names: `~1` is a slash and `~0` a tilde.
 inline std::string pointer_key(const std::string& segment) {
     std::string key;
