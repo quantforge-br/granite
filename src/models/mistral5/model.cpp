@@ -6,6 +6,10 @@
 #include "granite/core/load_progress.hpp"
 #include "granite/log.hpp"
 #include <algorithm>
+#include <atomic>
+#include <exception>
+#include <mutex>
+#include <thread>
 
 namespace granite::models::mistral5 {
 constexpr int kTypeF32 = 0;
@@ -493,6 +497,34 @@ void Mistral5Model::place(core::LoadPlan& reads, int file, int reserve) {
               cards[0].bytes/MiB,cards[1].bytes/MiB,host/MiB);
 }
 
+namespace {
+/// A thread of place_split(): per card a copy stream and two page-locked buffers, filled in turn.
+struct SplitStaging {
+    cudaStream_t stream[2] = {};
+    uint8_t* half[2][2] = {};       ///< [turn][card]
+    cudaEvent_t copied[2][2] = {};  ///< the last copy out of that buffer
+    void make(const int (&ids)[2], size_t bytes) {
+        for (int c = 0; c < 2; ++c) {
+            check(cudaSetDevice(ids[c]));
+            check(cudaStreamCreateWithFlags(&stream[c], cudaStreamNonBlocking));
+            for (int t = 0; t < 2; ++t) {
+                check(cudaEventCreateWithFlags(&copied[t][c], cudaEventDisableTiming));
+                check(cudaHostAlloc((void**) &half[t][c], bytes, cudaHostAllocPortable));
+            }
+        }
+    }
+    ~SplitStaging() {   // no copy reads a buffer once its stream is done
+        for (int c = 0; c < 2; ++c) {
+            if (stream[c]) { cudaStreamSynchronize(stream[c]); cudaStreamDestroy(stream[c]); }
+            for (int t = 0; t < 2; ++t) {
+                if (copied[t][c]) cudaEventDestroy(copied[t][c]);
+                if (half[t][c]) cudaFreeHost(half[t][c]);
+            }
+        }
+    }
+};
+} // namespace
+
 bool Mistral5Model::place_split(std::string& err) try {
     std::vector<uint8_t> whole, part;
     const auto put = [&](const Card& c, uint8_t* to, size_t bytes) {
@@ -512,29 +544,63 @@ bool Mistral5Model::place_split(std::string& err) try {
         }
     }
     if (!tp_) return true;
-    // a card's half of the up rows, then its half of the blocks of every down row; both cards' from one read
-    constexpr int kBatch = 16;
-    const int n_expert = pack_.geo.n_expert, down_rows = pack_.geo.n_latent;
+    // a card's half of the up rows, then its half of the blocks of every down row; both cards' from one read. The drive,
+    // the cut and the copies overlap: each thread takes the next batch of experts, and its reads do not wait for its copies.
+    constexpr int kThreads = 8, kBatch = 8;
+    const int batches = pack_.geo.n_expert / kBatch, down_rows = pack_.geo.n_latent;
+    uint64_t most = 0;
+    for (const ExpertLayer& layer : pack_.experts) most = std::max(most, layer.blob_bytes);
     core::LoadProgress::into(core::LoadProgress::cuda(cards[0].id));
-    for (size_t l = 0; l < pack_.experts.size(); ++l) {
-        const ExpertLayer& layer = pack_.experts[l];
-        const size_t blob = layer.blob_bytes, unit = blob / 2, up = layer.up_bytes() / 2, half = (unit - up) / down_rows;
-        whole.resize(kBatch * blob);
-        part.resize(kBatch * unit);
-        for (int e = 0; e < n_expert; e += kBatch) {
-            if (!core::read_range_at(pack_.experts_range, layer.offset + e * blob, whole.data(), whole.size(), err)) return false;
-            for (const Card& c : cards) {
-                for (int j = 0; j < kBatch; ++j) {
-                    const uint8_t* const from = whole.data() + j * blob;
-                    uint8_t* const to = part.data() + j * unit;
-                    std::memcpy(to, from + c.index * up, up);
-                    for (int r = 0; r < down_rows; ++r)
-                        std::memcpy(to + up + r * half, from + 2 * up + (2 * r + c.index) * half, half);
+    std::atomic<size_t> next{0};
+    std::atomic<bool> failed{false};
+    std::mutex fail_mu;
+    std::exception_ptr failure;   // the first
+    const auto work = [&] {
+        SplitStaging staging;
+        try {
+            staging.make({cards[0].id, cards[1].id}, kBatch * (most / 2));
+            std::vector<uint8_t> blobs(kBatch * most);
+            for (int turn = 0; !failed.load(); turn ^= 1) {
+                const size_t i = next.fetch_add(1), l = i / batches, e = i % batches * kBatch;
+                if (l >= pack_.experts.size()) break;
+                const ExpertLayer& layer = pack_.experts[l];
+                const size_t blob = layer.blob_bytes, unit = blob / 2, up = layer.up_bytes() / 2, half = (unit - up) / down_rows;
+                std::string why;
+                if (!core::read_range_at(pack_.experts_range, layer.offset + e * blob, blobs.data(), kBatch * blob, why))
+                    throw std::runtime_error(why);
+                for (const Card& c : cards) {
+                    uint8_t* const cut = staging.half[turn][c.index];
+                    check(cudaSetDevice(c.id));
+                    check(cudaEventSynchronize(staging.copied[turn][c.index]));
+                    for (int j = 0; j < kBatch; ++j) {
+                        const uint8_t* const from = blobs.data() + j * blob;
+                        uint8_t* const to = cut + j * unit;
+                        std::memcpy(to, from + c.index * up, up);
+                        for (int r = 0; r < down_rows; ++r)
+                            std::memcpy(to + up + r * half, from + 2 * up + (2 * r + c.index) * half, half);
+                    }
+                    check(cudaMemcpyAsync(c.experts[l].first + e * unit, cut, kBatch * unit, cudaMemcpyHostToDevice,
+                                          staging.stream[c.index]));
+                    check(cudaEventRecord(staging.copied[turn][c.index], staging.stream[c.index]));
+                    core::LoadProgress::placed_on(core::LoadProgress::cuda(c.id), kBatch * unit);
                 }
-                put(c, c.experts[l].first + e * unit, part.size());
             }
+            for (cudaStream_t s : staging.stream) check(cudaStreamSynchronize(s));
+        } catch (...) {
+            std::lock_guard<std::mutex> lock(fail_mu);
+            if (!failed.exchange(true)) failure = std::current_exception();
+        }
+    };
+    {
+        std::vector<std::jthread> pool;
+        try {
+            for (int i = 0; i < kThreads; ++i) pool.emplace_back(work);
+        } catch (...) {
+            failed = true;   // the threads that did start stop
+            throw;
         }
     }
+    if (failure) std::rethrow_exception(failure);
     return true;
 } catch (const std::exception& e) {
     err = e.what();
