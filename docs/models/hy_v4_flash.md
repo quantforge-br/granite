@@ -122,9 +122,9 @@ The most memory each card held during a request, and the least it had free:
 
 | `--max-context` | Drafter | Prompt (tokens) | Used on GPU 0, GPU 1 (MiB) | Free (MiB) |
 | ---: | --- | ---: | ---: | ---: |
-| 65,536 | yes | 64,000 | 23,371, 23,335 | 775, 811 |
-| 131,072 | yes | 124,945 | 23,887, 23,851 | 259, 295 |
-| 196,608 | `--spec 0` | 191,161 | 23,927, 23,891 | 219, 255 |
+| 65,536 | yes | 64,000 | 23,376, 23,394 | 770, 752 |
+| 131,072 | yes | 124,945 | 23,898, 23,916 | 248, 230 |
+| 196,608 | `--spec 0` | 191,161 | 23,960, 23,978 | 186, 168 |
 
 The default caches are whole from the start: a longer prompt takes no more of them. With `--kv basinkv`, only the resident prefix
 is on each card, half the context and at most 32,768 positions, and the remaining sparse rows use pinned host RAM: 258 MiB at
