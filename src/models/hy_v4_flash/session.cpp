@@ -13,11 +13,10 @@
 #include "granite/core/checkpoint_regions.hpp"
 #include "granite/core/conversation_cache.hpp"
 #include "granite/core/diag.hpp"
-#include "granite/core/graph.hpp"
 #include "granite/core/stage_clock.hpp"
 #include "granite/kernels/sampler.hpp"
 #include "granite/log.hpp"
-#include "granite/model/batch_window.hpp"
+#include "granite/model/pair_graphs.hpp"
 #include "granite/model/window_draws.hpp"
 #include "granite/platform/memory.hpp"
 #include "granite/program/expert_spill.hpp"
@@ -29,10 +28,8 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <chrono>
 #include <cstdio>
 #include <cstring>
-#include <set>
 
 namespace granite::models::hy_v4_flash {
 namespace bk = granite::kernels;
@@ -199,15 +196,10 @@ class Session final : public model::ModelSession {
     std::array<std::array<cudaEvent_t, kCards>, kFeedSlots> passed{};   // a slot's window has run
     std::vector<uint8_t> seen[kCards];   // --diag-tp-check: a card's bytes read back
     core::StageClock clock;
-    using Shape = std::vector<uint64_t>;
-    using Graphs = std::array<core::CapturedGraph, kCards>;
-    model::GraphLru<Graphs> graphs{4 * kRows};
-    std::set<Shape> direct;              // shapes that have run once
-    bool room = true;                    // for more graphs
+    model::PairGraphs graphs;            // by the rows of a window and those up to their logits, or by the rows of a drafter's block
     std::FILE* dumped = nullptr;         // --diag-dump
     std::unique_ptr<PromptPass> prompts;
     std::unique_ptr<Drafter> draft;      // null when windows hold no drafts
-    double once = 0;                     // ms of the last decode_window that went into graphs
 
     // Each card in turn, its device current; the first card's is current after.
     template <class Fn>
@@ -232,51 +224,6 @@ class Session final : public model::ModelSession {
         check(cudaMemcpy(v.data(), h, v.size() * 4, cudaMemcpyDeviceToHost));
         std::fprintf(dumped, "{\"name\": \"%s-%d\", \"ne\": [%d, %d, %d, 1], \"type\": \"f32\", \"pos\": %lld}\n", name, layer, kEmbd, kStreams, n, (long long) at);
         if (std::fwrite(v.data(), 4, v.size(), dumped) != v.size()) throw std::runtime_error("--diag-dump: the write failed");
-    }
-
-    // The graphs of a window's shape, null while there are none: its first window runs direct, which also loads its kernels, and its
-    // second is captured. A kernel starts sooner after the one before in a graph than on a stream.
-    template <class Fn>
-    Graphs* graphs_of(const Shape& shape, Fn&& body) {
-        auto* of = graphs.find(shape);
-        if (!of && room && !direct.insert(shape).second) {
-            const auto from = std::chrono::steady_clock::now();
-            of = capture(shape, body);
-            once += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count();
-        }
-        return of;
-    }
-    // Both cards' graphs of `body` at once; none, and none after them, when the driver has no memory for them.
-    template <class Fn>
-    Graphs* capture(const Shape& shape, Fn&& body) {
-        Graphs made;
-        std::string err;
-        const auto on = [&](bool ok) {
-            if (!ok) throw std::runtime_error("a window's graph: " + err);
-        };
-        try {
-            each([&](Lane& l) { on(made[l.c->index].begin(l.st, err)); });
-            body();
-            each([&](Lane& l) { on(made[l.c->index].close(l.st, err)); });
-        } catch (...) {
-            each([&](Lane& l) {   // of a stream that records nothing: an error, and no graph
-                cudaGraph_t dropped = nullptr;
-                cudaStreamEndCapture(l.st, &dropped);
-                if (dropped) cudaGraphDestroy(dropped);
-            });
-            throw;
-        }
-        each([&](Lane& l) { room = room && made[l.c->index].build(err); });
-        if (room) return &graphs.insert(shape, std::move(made));
-        log::warn(kTag, "%s: windows of new shapes run without graphs", err.c_str());
-        return nullptr;
-    }
-
-    void run(const Graphs& of) {
-        std::string err;
-        each([&](Lane& l) {
-            if (!of[l.c->index].launch(l.st, err)) throw std::runtime_error("a window's graph: " + err);
-        });
     }
 
     // The words that `of` picks in a lane, this card's and the other's.
@@ -428,8 +375,8 @@ class Session final : public model::ModelSession {
             check(cudaMemcpyAsync(l.at, &place, sizeof place, cudaMemcpyHostToDevice, l.st));
         });
         const auto body = [&] { launch(T, head); };
-        if (const Graphs* of = clock.on() || dumped ? nullptr : graphs_of({shape}, body)) {
-            run(*of);
+        if (const auto* of = clock.on() || dumped ? nullptr : graphs.ready({shape}, body)) {
+            graphs.launch(*of);
             feed(ids, T, slot);
         } else {   // a launch may block until the card is idle: nothing on it may wait for this thread
             feed(ids, T, slot);
@@ -608,6 +555,7 @@ public:
             lanes[i].c = &m.cards[i];
             lanes[i].st = m.cards[i].stream;
         }
+        graphs.init({{{devices[0], lanes[0].st}, {devices[1], lanes[1].st}}}, 4 * kRows, kTag);
         each([&](Lane& l) {
             l.allocate(positions, m.basin, basin_cold, basin_hot, basin_layer_bytes);
             l.c->event();
@@ -672,7 +620,7 @@ public:
     bool reads_ahead() const override { return true; }
     bool takes_guess() const override { return true; }
     int prompt_tail_rows() const override { return kRows; }
-    double once_ms() const override { return once; }
+    double once_ms() const override { return graphs.once; }
     int max_window() const override { return draft ? m.spec : 1; }
     bool copy_drafts() const override { return draft != nullptr; }
 
@@ -681,8 +629,8 @@ public:
         const int rows = draft->begin(anchor, pos, pictures.shift(pos), n);
         if (!rows) return {};
         const auto body = [&] { draft->launch(rows); };
-        if (const Graphs* of = draft->timed() ? nullptr : graphs_of({1ull << 32 | (uint64_t) rows}, body)) run(*of);
-        else body();
+        if (draft->timed()) body();
+        else graphs.replay({1ull << 32 | (uint64_t) rows}, body);
         draft->launched(rows);
         return {};
     } catch (const std::exception& e) { return {Status::Error, std::string("the drafter: ") + e.what()}; }
@@ -735,7 +683,7 @@ public:
         if (r.n_tokens > kRows && (r.ahead || r.row_tokens)) return {Status::Refused, "more rows than a window holds"};   // only the last one's pick
         if (r.history && r.history_len > model::kMostHistory) return {Status::Refused, "the penalties look back over more tokens than a session holds"};
         if (auto z = begin(r.tokens, r.n_tokens, r.pos); !z.ok()) return z;
-        once = 0;
+        graphs.once = 0;
         for (int i = 0; i < r.n_tokens; i += kRows) {
             const int n = std::min(kRows, r.n_tokens - i);
             const bool last = i + n == r.n_tokens;
