@@ -24,6 +24,8 @@ Keep model-specific C++/CUDA code in `src/models/<arch>/` and shared infrastruct
 
 `BasinKV` is an opt-in cache mode. A model may accept `--kv basinkv` only when its architecture has an explicit, parity-tested BasinKV path. The default cache format and behavior must remain unchanged, and BasinKV must never be enabled implicitly by a profile, pack or memory-pressure fallback. Document the resident device portion, pinned-RAM requirement and quality/performance gates for every architecture that exposes the flag.
 
+`BasinKV` is an opt-in cache mode. A model may accept `--kv basinkv` only when its architecture has an explicit, parity-tested BasinKV path. The default cache format and behavior must remain unchanged, and BasinKV must never be enabled implicitly by a profile, pack or memory-pressure fallback. Document the resident device portion, pinned-RAM requirement and quality/performance gates for every architecture that exposes the flag.
+
 ## Kernel creation and tuning
 
 - **Isolate hot kernels per model.** Place hot `__global__` kernels (GEMV/GEMM, MoE, attention, recurrence, P2P/epilogue fusions) in `src/models/<arch>/kernels/`. Do not add model-specific fast paths to shared monoliths (`iq_kernels.cu`, `native_mmvq.cu`, `moe_mmq.cu`).

@@ -24,7 +24,7 @@ class Settle(unittest.TestCase):
 
     def settle(self, st, par=False, **end):
         end = {"prompt_tokens": 100, "generated": 50, "finish": "stop", "cancelled": False, "thinking": False,
-               "path": "/v1/messages", "last0": None, "before": None, "reused": None, "prompt_ms": None, "raw_ids": [],
+               "path": "/v1/messages", "last0": None, "before": None, "reused": None, "prompt_ms": None, "raw_ids": [], "edit": {},
                **end}
         out = io.StringIO()
         with contextlib.redirect_stdout(out), self.svc.status_lock:
