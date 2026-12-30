@@ -970,6 +970,7 @@ public:
         lp=floats(bk::row_logprobs_scratch_floats(kRows,g.n_vocab)+kRows*bk::kLogprobStride);
         picks=(int*)a.c->alloc(kRows*4);
         history=(int*)a.c->alloc((size_t)kRows*model::kMostHistory*4);
+        if(!bk::sampler_wide_reserve(g.n_vocab,st)) throw std::runtime_error("no memory for the sampler's long lists");
         check(cudaEventCreateWithFlags(&picked,cudaEventDisableTiming));
         graphs=decltype(graphs)(2*(size_t)max_window()+3);   // every size of window by its two states, a prompt's last rows, the drafter's block
         if(core::diagnostics().profile)
