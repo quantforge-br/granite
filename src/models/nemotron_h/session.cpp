@@ -703,6 +703,7 @@ public:
         for (int i = 0, n; i < r.n_tokens; i += n) {
             n = std::min(2 * kChunk, r.n_tokens - i);
             forward(r.tokens + i, n, 0, true);
+            if (draft && n <= kRows) feed(n);   // read as a window, whose rows go to the drafter by themselves
             if (r.progress) r.progress(i + n);
             if (r.stop && r.stop()) break;
         }
