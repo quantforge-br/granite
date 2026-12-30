@@ -16,6 +16,13 @@ CUDA 13 needs an NVIDIA driver of the R580 branch or newer (580.95.05 for CUDA 1
 build made every reply loop endlessly and that 615.71.09 fixed it (#514): if output loops or looks garbled, update the driver
 before anything else.
 
+## Video
+
+Video input loads FFmpeg 6, 7, 8 or 9 at run time (`libavformat`, `libavcodec`, `libavutil` and `libswscale`). Nothing of
+FFmpeg is linked or built: a machine without those shared libraries still runs text and images, and the server reports
+`video off` with the reason. NVDEC decodes frames when the loaded FFmpeg and the cards offer it; otherwise the CPU decodes
+them.
+
 ## Platform code
 
 OS code lives only in `src/platform/` and `include/granite/platform/`. Anywhere else there is no `__linux__`, `<sys/mman.h>`,

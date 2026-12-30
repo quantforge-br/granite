@@ -1,7 +1,8 @@
 # Sampling and thinking
 
 A request's sampling fields win. A field it leaves out takes the server option of the same name, then the model file's `sampling`
-default, then the engine's. `/props` reports what is in effect. An out-of-range value is a 400 that names the field.
+default, then the engine's. `/props` reports the defaults it knows; fields it leaves out use the engine defaults. An
+out-of-range value is a 400 that names the field.
 
 | Field | Type, values | What it does |
 | --- | --- | --- |
@@ -14,13 +15,14 @@ default, then the engine's. `/props` reports what is in effect. An out-of-range 
 | `penalty_last_n` | 0..4096 | Window for the penalties (default 64). |
 | `seed` | integer | Fixes the draw. |
 
-Also read: `max_tokens` / `max_completion_tokens` (`0` or `-1` = the rest of the context), `stop`, `logit_bias`, `reasoning_effort`,
-`enable_thinking`, `reasoning_budget_tokens` (`0` = no thinking budget). Anthropic's `thinking.budget_tokens` is the same budget.
+Also read: `max_tokens` / `max_completion_tokens` (`0` or a negative number = the rest of the context), `stop`, `logit_bias`,
+`reasoning_effort`, `enable_thinking`, `reasoning_budget_tokens` (`0` = no thinking budget). Responses uses `max_output_tokens`,
+which must be at least 1. Anthropic's `thinking.budget_tokens` is the same budget.
 
 llama.cpp clients also work: `POST /tokenize` (`content`, `parse_special`) and `/detokenize` (`tokens`) use the model's tokenizer, `/props` reports `chat_template_caps` for the model (tool calls, parallel calls, reasoning effort,
 system role, preserve reasoning), `chat_template_kwargs.preserve_reasoning` keeps earlier turns' thinking in the prompt,
 `chat_template_kwargs.thinking` (Qwen4's name for `enable_thinking`) wins over `chat_template_kwargs.enable_thinking`, and
-`reasoning_budget` is read on the chat endpoint: `0` is thinking off, `-1` is no cap at the highest effort, and N > 0 is an N-token
+`reasoning_budget` is read on the chat endpoint: `0` is thinking off, any negative value is no cap at the highest effort, and N > 0 is an N-token
 budget at the level it names (up to 2048 low, up to 8192 medium, else high). When fields disagree, off from any of them wins, then
 `chat_template_kwargs.reasoning_effort`, then `reasoning_effort`, then the level a `reasoning_budget` implies, and last the entry's
 `reasoning-effort` (unset: the template's default). For the token
@@ -123,8 +125,9 @@ The call takes the API key like every `/v1` route. A page on another origin read
 `/props` (llama.cpp's route, unchanged for its clients) carries one extra key, `granite`: `{"version": "...", "capabilities":
 ["answer_now", "logprobs", "documents"]}`. A client that finds `granite` there talks to Granite; `"answer_now" in granite.capabilities` says the
 endpoint above is served, `"logprobs"` that logprobs come back on all three APIs with the thinking's and tool calls' tokens
-([logprobs](#logprobs)), and `"documents"` that messages may carry PDF, Office and text documents ([documents](documents.md)). Later features add their names
-to the same list.
+([logprobs](#logprobs)), and `"documents"` that messages may carry PDF, Office and text documents ([documents](documents.md)).
+`"video"` is added while video input works (image input on, a model that reads video, and FFmpeg found;
+[video](../running.md#video)). Later features add their names to the same list.
 
 ## Thinking loops
 

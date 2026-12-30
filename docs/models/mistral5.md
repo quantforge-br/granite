@@ -80,7 +80,7 @@ Two RTX 3090 at 270 W, tensor parallel, `--spec 8`. `fp8` with the drafter start
 | the reply after 213k | 313.9 tok/s | 305.0 tok/s |
 
 `--max-context 1048576` starts without a drafter and without `--vision`, with 3,960 MiB pinned.
-With IQ3_XXS experts, sixteen codes spread over 483k and over 920k tokens of documents all came back.
+On an earlier pack with IQ3_XXS experts, sixteen codes spread over 483k and over 920k tokens of documents all came back.
 
 ## Two cards
 
@@ -180,7 +180,7 @@ faster.
 
 ### Two drafters
 
-The same cards, IQ3_XXS experts, `basinkv` cache, 524,288 positions, `--spec 8`. Sampled at temperature 1 and min_p 0.005 without a
+The same cards, a pack with IQ3_XXS experts, `basinkv` cache, 524,288 positions, `--spec 8`. Sampled at temperature 1 and min_p 0.005 without a
 seed, but for the greedy row. The intervals are 95%, resampling whole prompts.
 
 | Prompts | Release's | tlwu's | tokens a second |

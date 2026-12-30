@@ -20,7 +20,7 @@ python3 tools/migrations/config_v1_to_v2.py granite_config.json -o granite_confi
 ```
 
 `mistral5_mxfp6.py` writes a migrated Nano pack again with the MXFP8 matrices of its blocks and its head rounded to
-MXFP6: E2M3 codes under a power-of-two scale per 32 values, in the layout `mxfp6_mmvq` reads
+MXFP6: E2M3 codes under a power-of-two scale per 32 values, in the layout `mx6_mmvq` reads
 ([kernels.hpp](../../include/granite/models/mistral5/kernels.hpp)). The rounding loses precision once (about 1.2% of the
 weights' RMS on the Nano Preview); every other tensor and section is copied, and the old file is only read. It needs
 numpy and free disk space for a second copy of the pack.
@@ -31,7 +31,7 @@ python3 tools/migrations/mistral5_mxfp6.py Nano.granite Nano-MXFP6.granite
 
 `mistral5_iq3.py` writes a migrated Nano pack again with the routed experts of its 28 MoE layers taken from
 ISTA-DASLab's GSQ-RCO IQ3_S GGUF of the model, the one file it accepts (checked by its SHA-256). Every router of the GGUF must match the
-pack's byte for byte, which proves the layer and expert order; the MTP layer's experts stay MXFP4, and every other
+pack's values exactly (each BF16 value equals its F32 counterpart), which proves the layer and expert order; the MTP layer's experts stay MXFP4, and every other
 section is copied and checked against the SHA-256 in the old file's table. It needs Python 3.11+ (no packages) and free
 disk space for a second copy of the pack.
 

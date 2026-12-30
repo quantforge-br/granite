@@ -5,6 +5,15 @@ The rows submitted to upstream Basalt before the fork, of its models and cards, 
 [upstream archive](archive/upstream-basalt/README.md); upstream's page,
 [basalt.jgulfo.com/community](https://basalt.jgulfo.com/community/), reads upstream's copy of the file, not granite's.
 
+The file is `{"preset": "granite-bench --community", "runs": [...]}`. Every row has `submitter`, `date` (`YYYY-MM-DD`),
+`commit` (7 to 40 hex digits), `preset`, `model` (one of the names `tools/check_benchmarks.py` lists), `gpus` (a non-empty list
+of objects with `name`, `vram_gib` and `power_w`, optionally `pcie` and `h2d_gbps`), `ram_gib`, `os` (`Linux`), `quant`, `kv`
+(one of `fp16`, `int8`, `int4`, `q4_0`, `k8v4`, `fp8+fp4`, `fp8`), `prefill_16k_tps`, `prefill_64k_tps` and `decode_tps`.
+Optional keys are `notes` (at most 200 characters), `cpu` (at most 80 characters), `ram_gbps`,
+`engine_args` (at most 300 characters) and the per-fixture `decode_conv_tps`, `decode_struct_tps`, `decode_prose_tps`,
+`accept_*_pct` (0 to 100) and `draft_len_*` fields below. `python3 tools/check_benchmarks.py docs/community/benchmarks.json`
+checks the file and its canonical format.
+
 ## Add your run
 
 1. Stop any running granite server (the GPUs must be free), then run `granite-bench --community --model PACK`. It starts
@@ -18,12 +27,13 @@ The rows submitted to upstream Basalt before the fork, of its models and cards, 
 The row records `model` (the name the model's adapter reports for the pack's architecture, `Inkling-2-Mini` for one, not
 its file name), `quant` and `kv`, the KV cache format the run used: the preset passes `--kv int8` where the model takes
 it, else the format the model's adapter names for community rows, else the model's default (`fp16` for Nemotron Cascade,
-the pack's own `int4` or `int8` for Muse Glimmer). Rows of different models are not comparable. `quant` is the format
-word at the end of the pack's name, or the adapter's when the name has none (`NVFP4` for the Inkling pack). A pack whose
-routed experts came from another file names their quantization itself, and the row records that. For a GGUF it is the
+the pack's own `int4` or `int8` for Muse Glimmer). Rows of different models are not comparable. For a GGUF, `quant` is the
 part of the file name after its `general.basename` (`Inkling-2-Mini-UD-Q4_K_XL.gguf` records `Q4_K_XL`,
-`Inkling-2-Mini-GSQ-RCO-IQ3_XS.gguf` records `GSQ-RCO-IQ3_XS`), since a GGUF's metadata does not name its mix; otherwise
-`unknown`.
+`Inkling-2-Mini-GSQ-RCO-IQ3_XS.gguf` records `GSQ-RCO-IQ3_XS`), since a GGUF's metadata does not name its mix. For a pack,
+`meta.routed_experts.main` names the quantization when the converter wrote it (NemoChonk Nano's migration does); otherwise
+`quant` is the last word of the pack's name after leading `NVIDIA-` or `UD-` prefixes, when that word carries a digit
+(`NVFP4`, `Q4_K_M`, `IQ1_M`), or the adapter's `community_quant` when it has one (`NVFP4` for Inkling 2 Mini, `INT4` for
+Muse Glimmer, `Q5` for Nemotron Cascade), and `unknown` when neither does.
 
 The bench refuses a row when the engine reports experts read from the SSD, or does not report where its experts live. No
 model reads them from there: Inkling 2 Mini keeps those the cards have no room for in page-locked RAM, the others hold every

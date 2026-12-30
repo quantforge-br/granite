@@ -1,3 +1,8 @@
+# Archived: model kernel specialization plan
+
+Historical plan preserved for reference. Current rules are in [CONTRIBUTING.md](../../CONTRIBUTING.md) and
+[adding a model](../adding-a-model.md); open work is in [ROADMAP.md](../../ROADMAP.md).
+
 # Plano de Evolução Arquitetural e Documental do Granite (`sm_86` / 2x RTX 3090)
 
 Diagnóstico e detalhamento da trilha "Kernels especializados por modelo e quantização" do

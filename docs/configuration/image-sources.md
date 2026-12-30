@@ -1,7 +1,7 @@
 # Image sources
 
-A request names an image as a `data:` URL, `http(s)` URL, `file:` URL or path. What the server reads depends on whether the request is
-from this machine. A [document](documents.md) named by URL or path follows the same rules.
+A request names an image (or a video) as a `data:` URL, `http(s)` URL, `file:` URL or path. What the server reads depends on
+whether the request is from this machine. A [document](documents.md) named by URL or path follows the same rules.
 
 | Source | From this machine | From anywhere else |
 |---|---|---|
@@ -9,7 +9,9 @@ from this machine. A [document](documents.md) named by URL or path follows the s
 | `http(s)` URL | yes, any host | only a host named with `--image-url-host` |
 | path or `file:` URL | yes, any file the server's user can read | only under a directory named with `--image-dir` |
 
-Limits for every source: 32 MiB and 64 megapixels per image, 60 s per read, regular files only, 1 GiB of files per request.
+Limits for every source: 32 MiB and 64 megapixels per image, 1 GiB per video, 60 s per read, regular files only, 1 GiB of
+images and 1 GiB of videos per request; two videos are read at once. Videos are read only by `qwen4exp` with image input on
+([video](../running.md#video)).
 
 **This machine** means a loopback peer with no forwarding header, no non-local `Host`, and no `Origin` or `Sec-Fetch-Site` other than
 `none` (any web page counts as remote, including the server's own page). `--image-remote-only` makes every request remote.

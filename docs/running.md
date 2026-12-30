@@ -4,13 +4,13 @@ Settings: [configuration](configuration/index.md). Diagnostic flags: [diagnostic
 
 ## Start-up
 
-The page is up at once and the model loads behind it. The header reads `Loading` with the percent over a progress bar while weights load; choosing a model in the picker loads it, and the Unload button beside the model name unloads the loaded one until the next request; each reads `Loading…` or `Unloading…` until the server shows the change, and a refused one shows its error in the header. `/health` and `/metrics`
-show the load: `load.percent` and `load.gib`, the GiB placed so far in one figure over every byte the model loads (a card, a second card, RAM). A failed start-up load ends the server. Requests wait during a load and get a 503 if it fails.
+The page is up at once and the model loads behind it. The header reads `Loading` with the percent over a progress bar while weights load; choosing a model in the picker loads it, and the Unload button beside the model name unloads the loaded one until the next request; each reads `Loading…` or `Unloading…` until the server shows the change, and a refused one shows its error in the header. `/health` reports the `percent`; `/metrics` `live.load` and `/v1/status` `load` give `percent` and `gib`, the GiB placed so far in one figure over every byte the model loads (a card, a second card, RAM). A failed start-up load with one model ends the server; with several models it stays `failed` and the others remain servable. Requests wait during a load and get a 503 if it fails.
 
 ## Concurrent requests: `--parallel N`
 
-`--parallel N` (1 to 8) serves N requests at once in batch slots. Further requests wait in arrival order. `--max-context` is shared:
-each slot holds `max-context / N` tokens (`--parallel 4 --max-context 262144` gives four slots of 65,536). A request longer than its slot
+`--parallel N` (1 to 8) serves N requests at once in batch slots. Further requests wait in arrival order, except that a later
+request whose prompt resumes a slot's held prefix may pass the oldest waiter up to four times. `--max-context` is shared:
+each slot holds `max(256, max-context / N)` tokens (`--parallel 4 --max-context 262144` gives four slots of 65,536). A request longer than its slot
 is refused with a 400 that names the length; the start log's `slots` line shows the context each slot gets. `--slot-full-context` gives every slot the whole `--max-context`, at N times the KV cache.
 
 Slots depend on the model: `inkling2` runs the slots' windows as one batch through the weights, `qwen4exp` decodes them one slot
@@ -32,10 +32,10 @@ session and its parallel subagents (Claude Code's `x-claude-code-session-id`, Op
 name the parent session), and each conversation keeps the slot its K/V is in. A request that continues none of the session's own slots
 takes an unowned one first; with every slot owned, the session's own least recently used one comes before another session's.
 
-### Prompts beside decoding slots
+### Prompt reads
 
-A prompt of up to 16,384 tokens is read at once, and the slots wait a few seconds. A longer one is read beside them, on its own thread,
-while the slots keep decoding. Another request's prompt waits until that read ends.
+A prompt's read runs on the engine before the next decode window; the slots wait while it is read. A prompt that continues a
+slot's conversation reads only its new tokens.
 
 ## The console log
 
@@ -48,7 +48,7 @@ Each request ends with one `done` line:
 ```
 
 - `pp=<prompt tokens>/<cached>c`: the rate counts newly read tokens only.
-- `acc`: drafts accepted over drafts offered. `dl`: tokens per window, from the engine's own window count over the whole request (its solo and batch runs and every pass). With `--parallel` a window serves every busy slot in a fixed number of rows, so `dl` falls toward 1.0 as the slots fill. Both are absent when the request did not draft.
+- `acc`: drafts accepted over drafts offered. `dl`: tokens per window, from the engine's own window count over the whole request (its solo and batch runs and every pass). With `--parallel` on a batching model (`inkling2`) a window serves every busy slot in a fixed number of rows, so `dl` falls toward 1.0 as the slots fill. Both are absent when the request did not draft.
 - `end`: `stop`, `length`, `cancelled`, `disconnect` or `error`.
 - `hit`: the share of decode's expert lookups whose expert is on the card (below 100% when experts are in RAM). `pcie`: the share
   read over PCIe or from another card. Both show for a model that reports its expert lookups: Inkling 2 Mini, which reads none over PCIe.
@@ -142,20 +142,42 @@ the queued one).
 ## Vision: `--vision`
 
 `--vision off | dynamic | cpu | GPU` (config: `"vision"` in a model entry, where `GPU` is a card index as `nvidia-smi` numbers them).
-Every model takes `dynamic`; a mode the model cannot take stops the start:
+A model with an image encoder takes `dynamic` (`inkling2`, `qwen4exp`, `mistral5`, `muse_glimmer` and `hy_v4_flash`);
+`nemotron_h` reads no images. A mode the model cannot take stops the start:
 
-- **`dynamic` (in-engine):** the model's own image encoder runs inside the engine process on the main card, from the pack's
+- **`dynamic` (in-engine):** the model's own image encoder runs inside the engine process (on the main card for card
+  encoders), from the pack's
   weights, its `vision/mmproj` section or `--mmproj FILE`. `inkling2` borrows the encoder region from the experts for each
   request; `qwen4exp`, `mistral5` and `muse_glimmer` stream the encoder's weights from page-locked RAM and keep its region on the
-  main card. A pack with no encoder needs `--mmproj FILE`.
+  main card; `hy_v4_flash` runs its encoder on the CPU and needs no VRAM. A pack with no encoder needs `--mmproj FILE` where
+  the model takes a projector file; the Hy4.1-flash pack carries its encoder and refuses `--mmproj`.
 - **`cpu` or a GPU index (sidecar):** runs the external `granite-vision` encoder process on the CPU or on that card alone. Only
   `qwen4exp` takes it ([Qwen4-35B-A3B](models/qwen4exp.md#images)): the sidecar runs its `qwen3vl_merger` projector and nobody
   else's. `--lazy` drops a sidecar. The sidecar also reads videos for `qwen4exp` when it reports video on at start
   (`--video-max-tokens`, [configuration](configuration/index.md#vision)).
 
 The server passes the engine `--vision` for `dynamic` and `--vision-external` for the sidecar. Run by hand, the engine also
-takes `--vision-external` on every model, with rows from another encoder, and refuses a projector file its encoder does not
-run.
+takes `--vision-external` on every model that reads image rows, with rows from another encoder, and refuses a projector
+file its encoder does not run.
+
+An image can have up to 64 megapixels. `qwen4exp`, `hy_v4_flash` and the sidecar refuse one more than 200 times longer
+than wide. A transparent picture lies on white, except in `inkling2`, which lays it over its reference processor's grey
+checkerboard.
 
 Which images a request may name: [image sources](configuration/image-sources.md). An image may not sit in a system prompt
 (a later `system` or `developer` message that holds one is sent to the model as a user message).
+
+## Video
+
+`qwen4exp` also reads videos when image input is on (`--vision dynamic` or the sidecar). Every API takes video parts:
+Chat Completions `video_url` or `input_video`, Responses `input_video`, and Anthropic `video`. Each names a data URL,
+URL or path under the same source rules as images ([image sources](configuration/image-sources.md)), and may set `fps`
+(more than 0, at most 60) and `max_frames` (4 to 768). Frames are sampled at 2 a second by default and paired in time
+order; each pair becomes a group with its mean time and a run of video pad rows. `--video-max-tokens` (64 to 65,536,
+default 8,192) caps the merged tokens of all groups of one video. A video may be up to 1 GiB, a request's videos 1 GiB
+together, and two videos are read at once. A system prompt or a tool result cannot hold a video.
+
+Videos need FFmpeg 6, 7, 8 or 9 shared libraries loaded at run time ([platforms](platforms.md#video)); decode guards cap a
+source at 600 s and 100,000 frames, a frame at 64 megapixels and the sampled frames held at 256 megapixels. Without them the
+server's `video` start line reports the reason and a video request is refused. While video works, `/props` adds `video`
+to `granite.capabilities` and `/v1/models` adds it to the model's input modalities.

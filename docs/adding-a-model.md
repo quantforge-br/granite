@@ -16,7 +16,8 @@ model's name or width, and that a model includes no shared kernel beyond the [sh
   maps the architecture id to it.
 
 Registering it is one word: the id in `GRANITE_BUILTIN_MODELS` (`cmake/models.cmake`), which adds it to `-DGRANITE_MODELS`
-([building](building.md#models-in-the-build)) and to the registration in `src/models/builtin.cpp`. Everything of the model in
+([building](building.md#models-in-the-build)) and to the registration in `src/models/builtin.cpp`; a model in the maintenance
+scope also joins `GRANITE_MAINTAINED_MODELS`, which the default `maintained` build uses. Everything of the model in
 the build (its libraries, kernels, tests and tools, in `CMakeLists.txt` or in its own `src/models/<arch>/<arch>.cmake`) sits
 under `if(GRANITE_MODEL_<ARCH>)`, so a build without it compiles none of it.
 
@@ -33,16 +34,18 @@ The router then needs one config entry. Nothing in the server outside `serve/mod
   range of the file it reads in one `LoadPlan` (`granite/core/loader.hpp`), with copies of bytes the plan itself places (a second
   home) as memory sources; nothing is placed yet. The start announces the plan's bytes as the one total, places
   them in one unbuffered pass on a thread pool (the ranges bound for a card first, the main card then the others, each streamed
-  through small pinned staging; then the ranges bound for RAM; the one bar names the stage and its own part: `loading model
-  weights: cuda0 3.1/12.5`, ..., `ram`; each destination's share is summed from the plan and the result line splits the
-  total by it: `loaded <total>GiB <seconds>s  cuda0=<GiB> ram=<GiB>`), then calls the model's `attach`: what needs the bytes landed (packed forms,
+  through small pinned staging; then the ranges bound for RAM; `granite load: stages <target>...` lists the destinations in
+  order and `granite load: into <target>` names the stage the pass is in; `granite load: weights <done> <total>` is the one
+  progress count, and `granite load: share <target> <done> <total>` gives each destination's part), then calls the model's
+  `attach`: what needs the bytes landed (packed forms,
   checks) and the sessions, when nothing was sized after them. A model makes its sessions in
   `plan` instead when a cache or tier sizes itself from the memory they leave. `core/ram_load` allocates and pins the RAM tier:
   `plan` allocates it, the pass gives it its pages as it reads into it, and it is pinned once its reads have landed (in
   `attach`, or as a step of the plan, `LoadPlan::after_reads`, when the pass copies from it), so a start holds no RAM before
   its bytes arrive; a tier sized before that pin leaves the VRAM the pin maps on its card free (`pin_mapping_bytes`).
 - Conversations: `save_cells` and `restore_cells` give the RAM and disk tiers what they need.
-- `--parallel` slots in one pass through the weights: derive the session from `model::BatchSession`, write its hooks and run
+- `--batch N` slots (the server's `--parallel N`) in one pass through the weights: derive the session from
+  `model::BatchSession`, write its hooks and run
   the batch check, see [batched decoding](design/batching.md#adding-batching-to-a-model).
 
 ## Kernels

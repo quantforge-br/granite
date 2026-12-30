@@ -130,7 +130,7 @@ class ModelSpec:
 
 def model_config(spec: ModelSpec, engine_bin: str) -> dict:
     """The engine settings a model implies; its `engine_words` follow its arguments as given (the engine's parser lets
-    a later flag win). Its `vision` adds the model's own encoder inside the engine ("dynamic", every model), which reads
+    a later flag win). Its `vision` adds the model's own encoder inside the engine ("dynamic", a model with an encoder), which reads
     the pack's own encoder weights, the model file's projector or the --mmproj file; or, for a model whose projector the
     sidecar reads, the sidecar ("cpu" or a GPU number) on the model file's projector. ValueError for a mode the model
     cannot take or an encoder that cannot be set up."""

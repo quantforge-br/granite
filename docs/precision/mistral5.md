@@ -3,7 +3,7 @@
 The [supported pack](../models/mistral5.md#pack) keeps the routed experts of its 28 MoE layers in the formats of
 ISTA-DASLab's GSQ-RCO IQ3_S build: a layer's up projections in IQ3_S, IQ3_XXS or IQ2_XXS and its down ones in IQ3_S,
 IQ3_XXS or IQ2_S. The migration copies them unchanged from the one GGUF it accepts, checked by its SHA-256, after every router of
-that file matched the pack's byte for byte. The blocks' matrices and the head are MXFP6: E2M3 codes under a power-of-two scale
+that file matched the pack's values exactly. The blocks' matrices and the head are MXFP6: E2M3 codes under a power-of-two scale
 per 32 values, rounded once from the migrated pack's MXFP8, which costs about 1.2% of the weights' RMS on the Nano
 Preview. The MTP layer's experts stay MXFP4 and nothing reads them. The token embedding is BF16.
 
@@ -24,7 +24,9 @@ kernels, the KL against the release moved by +0.0001 [−0.0002, +0.0004] from t
 +0.0016 [+0.0003, +0.0029].
 
 `--kv` sets the form of the sparse layers' keys and values. `fp8`, the default, is the release's: E4M3 codes under a
-power-of-two scale per 128 values. `int8` uses a scale of the largest magnitude over 127 per 128 values. The indexer's
+power-of-two scale per 128 values. `int8` uses a scale of the largest magnitude over 127 per 128 values. `basinkv` keeps the
+same `fp8` rows, with the resident prefix on the cards and the rest in pinned host RAM; `mistral5_basinkv_parity` checks that
+the paged and resident rows give the same attention bits across prompt chunks, decode windows, rewrites and eviction. The indexer's
 keys are 128 E4M3 codes under a power-of-two scale, and a query is rounded per row and head to E4M3 before it scores
 them. Among equal scores the lower position is selected.
 
