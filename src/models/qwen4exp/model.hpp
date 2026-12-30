@@ -198,6 +198,9 @@ private:
 
 /// A session over `model`; null with `err` set.
 std::unique_ptr<model::ModelSession> make_session(QwenModel& model, std::string& err);
+/// The sampler's long lists of a session that make_session gave: once the n-gram table has its share of the cards, from the
+/// room that it leaves there. False with `err` set.
+bool reserve_long_lists(model::ModelSession& session, std::string& err);
 
 /// The device bytes a session takes on a card that holds `g` (card_geo()) for `context` positions.
 uint64_t session_bytes(const Geometry& g, int64_t context, bool basin);

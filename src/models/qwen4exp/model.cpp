@@ -274,7 +274,10 @@ model::Result QwenModel::plan(const model::LoadRequest& req, core::LoadPlan& rea
         if (!s) return fail(err);
         sessions.push_back(std::move(s));
     }
-    return place_table(file, reads);
+    if (const model::Result r = place_table(file, reads); !r.ok()) return r;
+    for (const std::unique_ptr<model::ModelSession>& s : sessions)
+        if (!reserve_long_lists(*s, err)) return fail(err);
+    return {};
 }
 
 model::Result QwenModel::place_table(int file, core::LoadPlan& reads) {

@@ -304,10 +304,6 @@ public:
                 err = "cannot create a stream" + at;
                 return false;
             }
-            if (c == 0 && !bk::sampler_wide_reserve((int) g.n_vocab, k.s)) {
-                err = "no memory for the sampler's long lists" + at;
-                return false;
-            }
             const bool basin = m_.flags().kv == "basinkv";
             Carve count(nullptr);
             lay(k.b, count, g, d_, basin);
@@ -389,6 +385,13 @@ public:
             if (!df_->init(w, err)) return false;
         }
         return true;
+    }
+    bool reserve_long_lists(std::string& err) {
+        const Lane& k = lane_[0];
+        core::OnDevice on(k.device);
+        if (bk::sampler_wide_reserve((int) g_.n_vocab, k.s)) return true;
+        err = "no memory for the sampler's long lists on CUDA" + std::to_string(k.device);
+        return false;
     }
 
     model::Result decode_window(const model::DecodeRequest& r) override {
@@ -1455,5 +1458,7 @@ std::unique_ptr<model::ModelSession> make_session(QwenModel& model, std::string&
     if (!s->init(err)) return nullptr;
     return s;
 }
+
+bool reserve_long_lists(model::ModelSession& session, std::string& err) { return static_cast<Session&>(session).reserve_long_lists(err); }
 
 }  // namespace granite::models::qwen4exp
