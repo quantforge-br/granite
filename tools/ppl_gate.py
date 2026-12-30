@@ -121,7 +121,7 @@ def run(a) -> int:
                     eng.send(f"GEN {n_ctx - 1 - first} ppl={k} ppl_t={a.t} {ids}")
                     while not (line := eng.read()).startswith("DONE"):
                         if line.startswith("ERR"):
-                            print(f"{where}{line}")
+                            print(f"{where}{line.strip()}")
                             return 1
                     f = line.split()
                     pp_ms += float(f[3]); dec_ms += float(f[4])

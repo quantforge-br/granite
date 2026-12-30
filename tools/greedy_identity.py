@@ -39,7 +39,7 @@ def run(label: str, engine_bin: str, args: list[str], prompts: list[str], tokens
                     if line.startswith("T "):
                         got.append(int(line.split()[1]))
                     elif line.startswith("ERR"):
-                        print(f"{label}: {line}", file=sys.stderr)
+                        print(f"{label}: {line.strip()}", file=sys.stderr)
                         return None
                 out.append(got)
             eng.quit()
