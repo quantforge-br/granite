@@ -118,9 +118,11 @@ bin/granite --serve \
 
 Alternatively, `tools/convert/residual_edit.py --pack IN.granite --edit EDIT.safetensors --out OUT.granite` writes a pack
 that carries the edit as section `residual_edit` (each listed layer's B) and `meta.residual_edit` (its scale), with the
-same bytes and the same validation, so both entries give the same output. The converter and the runtime loader refuse
-writers of one layer with different edits; both refuse an edit of layer 0, whose FFN output the n-gram embedding's step
-folds.
+same active basis bytes. The converter checks the 4 MiB file limit, tensor layout, layer writers, orthonormality
+(`1e-4` tolerance on the Gram matrix) and scales in `[0, 2]`. Layer 0 is excluded because the n-gram embedding
+folds its FFN output. The converter checks zero-scale layers before omitting them. If all scales are zero, use
+the input pack. Choose a separate output file. `--force` can replace a previous output but refuses either input,
+including aliases through hard links or symbolic links.
 
 Both loaders validate zero-scale layers before omitting them from the upload and edit identity. The engine skips full
 pack hashes at startup. Run `python3 tools/model_file.py verify FILE.granite` to check each section's SHA-256.
