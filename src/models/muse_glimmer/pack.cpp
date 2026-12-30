@@ -117,22 +117,7 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
             return false;
         }
     }
-    const core::ModelFile::Section* sec = p.file.find("gguf");
-    for (const auto& [name, t] : tj->members) {
-        TensorRef r;
-        r.name = name;
-        r.type = t.get("type_id") ? (int) t.get("type_id")->num() : 0;
-        if (const Json* sh = t.get("shape"))
-            for (const Json& dd : sh->items) r.shape.push_back(dd.u64());
-        r.bytes = t.get("bytes") ? t.get("bytes")->u64() : 0;
-        if (!sec || !t.get("offset") || !r.bytes || t.get("offset")->u64() > sec->bytes ||
-            r.bytes > sec->bytes - t.get("offset")->u64()) {
-            err = path + ": tensor " + name + " has no place in the gguf section";
-            return false;
-        }
-        r.offset = sec->offset + t.get("offset")->u64();
-        p.tensors.emplace(name, std::move(r));
-    }
+    if (!core::read_pack_tensors(p.file, "gguf", p.tensors, err)) return false;
     // the picture token's id from the tokenizer's vocabulary (meta keeps only the head of the token list)
     std::vector<uint8_t> raw;
     Json vocab;

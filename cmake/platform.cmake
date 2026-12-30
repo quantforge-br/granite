@@ -30,7 +30,7 @@ target_link_libraries(platform PUBLIC warnings ${CMAKE_DL_LIBS})
 
 # The .granite reader (host-only like `platform`): the engine's `core` and the vision programs, which open a section in
 # place, link the one copy.
-add_library(model_file STATIC ${GRANITE_CMAKE_ROOT}/src/core/model_file.cpp)
+add_library(model_file STATIC ${GRANITE_CMAKE_ROOT}/src/core/model_file.cpp ${GRANITE_CMAKE_ROOT}/src/core/pack_tensors.cpp)
 target_include_directories(model_file PUBLIC ${GRANITE_CMAKE_ROOT}/include)
 target_link_libraries(model_file PUBLIC platform warnings)
 

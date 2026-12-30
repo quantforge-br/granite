@@ -4,10 +4,8 @@
 #include "granite/kernels/cpu/expert.hpp"
 
 #include <immintrin.h>
-#include "granite/platform/compiler.hpp"
 
 #include <cmath>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include "granite/log.hpp"
@@ -165,34 +163,6 @@ inline void row_dot_multi(const uint8_t* codes, const uint8_t* scales, const Act
 }
 
 }  // namespace
-
-const char* CpuFeatures::reason() const {
-    if (usable()) return "ok";
-    // Named individually: "AVX-512 not supported" sends a user looking for a new CPU when the machine may have
-    // AVX-512F and be missing only VNNI, which is a much narrower and more explicable gap.
-    static char buf[160];
-    std::snprintf(buf, sizeof buf, "missing %s%s%s%s%s", avx512f ? "" : "AVX512F ",
-                  avx512bw ? "" : "AVX512BW ", avx512vl ? "" : "AVX512VL ",
-                  avx512_vnni ? "" : "AVX512-VNNI ", avx512_vbmi ? "" : "AVX512-VBMI");
-    return buf;
-}
-
-CpuFeatures cpu_features() {
-    CpuFeatures f;
-    int reg[4] = {0, 0, 0, 0};
-    unsigned r[4] = {0, 0, 0, 0};
-    platform::cpuid(0, 0, r);
-    if (r[0] < 7) return f;
-    platform::cpuid(7, 0, r);
-    for (int i = 0; i < 4; ++i) reg[i] = (int) r[i];
-    const unsigned ebx = (unsigned) reg[1], ecx = (unsigned) reg[2];
-    f.avx512f = (ebx >> 16) & 1u;
-    f.avx512bw = (ebx >> 30) & 1u;
-    f.avx512vl = (ebx >> 31) & 1u;
-    f.avx512_vnni = (ecx >> 11) & 1u;
-    f.avx512_vbmi = (ecx >> 1) & 1u;
-    return f;
-}
 
 void act_quant_q8_1(const float* x, int n, ActQ& a) {
     a.nchunks = n / QKA;

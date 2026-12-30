@@ -450,37 +450,6 @@ int ExpertPool::split_multi_batch(const NativeFmt& f, ExpertJobMulti* jobs, int 
     return nb * (fused_gu_parts_ + fused_d_parts_);
 }
 
-void ExpertPool::start_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n) {
-    pend_tasks_ = 0;
-    if (n <= 0) return;
-    if (n > kMaxSplitMulti) {
-        run_split_multi_native(f, jobs, n);
-        return;
-    }
-    pend_t0_ = std::chrono::steady_clock::now();
-    const int tasks = split_multi_batch(f, jobs, n, pend_gu_share_);
-    idle_stop();
-    mode_ = 8;
-    njobs_ = tasks;
-    pend_epoch_ = begin_batch(tasks);
-    pend_tasks_ = tasks;
-    pend_n_ = n;
-}
-
-void ExpertPool::finish_split_multi_native() {
-    if (pend_tasks_ <= 0) return;
-    drain(-1, pend_epoch_);
-    wait_done(pend_tasks_);
-    hstate_.store(kIdle, std::memory_order_relaxed);
-    hstate_ms_.store(now_ms(), std::memory_order_relaxed);
-    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - pend_t0_).count();
-    ms_multi_gu += ms * pend_gu_share_;
-    ms_multi_down += ms * (1.0 - pend_gu_share_);
-    multi_bytes += (int64_t) pend_n_ * (int64_t) nfmt_->bytes;
-    mode_ = 0;
-    pend_tasks_ = 0;
-}
-
 void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n) {
     if (n <= 0) return;
     // more distinct experts than buffers: run them in batches

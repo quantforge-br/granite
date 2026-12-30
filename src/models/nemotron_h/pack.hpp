@@ -3,11 +3,11 @@
 #pragma once
 
 #include "granite/core/model_file.hpp"
+#include "granite/core/pack_tensors.hpp"
 #include "granite/models/nemotron_h/geometry.hpp"
 
 #include <array>
 #include <cstdint>
-#include <map>
 #include <string>
 #include <vector>
 
@@ -30,28 +30,11 @@ struct Geometry {
     }
 };
 
-struct TensorRef {
-    std::string name;
-    int type = 0;
-    std::vector<uint64_t> shape;   ///< GGUF order, innermost first
-    uint64_t offset = 0;           ///< absolute file offset
-    uint64_t bytes = 0;
-};
-
-struct Tensors : std::map<std::string, TensorRef> {
-    const TensorRef* get(const std::string& n) const {
-        auto it = find(n);
-        return it == end() ? nullptr : &it->second;
-    }
-};
 struct Pack {
     core::ModelFile file;
     Geometry geo;
-    Tensors tensors;
+    core::PackTensors tensors;
 };
-
-/// The tensors of a file's meta, whose bytes are in `section`. False with `err` when one lies outside it.
-bool read_tensors(const core::ModelFile& file, const std::string& section, Tensors& tensors, std::string& err);
 
 /// Opens the pack and fills `p`. False with `err` when it is not a Nemotron Cascade 3 pack, is malformed or has sizes
 /// this engine does not run.

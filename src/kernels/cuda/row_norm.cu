@@ -3,7 +3,6 @@
 // normalised.
 #include "granite/kernels/row_norm.hpp"
 
-#include "granite/kernels/mhc.hpp"
 
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
@@ -82,38 +81,6 @@ rms_norm_rows_kernel(const float* __restrict__ x, const float* __restrict__ w, i
     rms_scale_store(v, n, w, eps, out + (size_t) blockIdx.x * n, red);
 }
 
-// Stage: collapse the four hyper-connection streams of one token with pre[0..3] (the arithmetic of hc_pre), store
-// the collapsed row, and normalise it.
-__global__ void __launch_bounds__(kThreads)
-hc_pre_rms_norm_kernel(const float* __restrict__ x, const float* __restrict__ pre, int pre_stride,
-                       const float* __restrict__ w, int n, float eps, float* __restrict__ cur,
-                       float* __restrict__ out) {
-    __shared__ float red[kThreads / 32];
-    const int t = blockIdx.x, n4 = n >> 2;
-    float p[kHcMult];
-#pragma unroll
-    for (int s = 0; s < kHcMult; ++s) p[s] = pre[(size_t) t * pre_stride + s];
-    const float4* xv = reinterpret_cast<const float4*>(x + (size_t) t * kHcMult * n);
-    float4 v[kMaxVec];
-#pragma unroll
-    for (int c = 0; c < kMaxVec; ++c) {
-        const int i = threadIdx.x + c * kThreads;
-        if (i < n4) {
-            float4 acc = xv[i];
-            acc.x *= p[0]; acc.y *= p[0]; acc.z *= p[0]; acc.w *= p[0];
-#pragma unroll
-            for (int s = 1; s < kHcMult; ++s) {
-                const float4 q = xv[(size_t) s * n4 + i];
-                acc.x = fmaf(q.x, p[s], acc.x); acc.y = fmaf(q.y, p[s], acc.y);
-                acc.z = fmaf(q.z, p[s], acc.z); acc.w = fmaf(q.w, p[s], acc.w);
-            }
-            v[c] = acc;
-            reinterpret_cast<float4*>(cur + (size_t) t * n)[i] = acc;
-        }
-    }
-    rms_scale_store(v, n, w, eps, out + (size_t) t * n, red);
-}
-
 // The block's sum of a value from every thread (each gets it): warp sums, then the warps' in order.
 __device__ __forceinline__ float block_total(float v, float* red) {
     v = warp_sum(v);
@@ -182,14 +149,6 @@ void rms_norm_bf16(const float* x, const float* w, int n_tokens, int n, float ep
     check_geometry(n);
     if (n_tokens <= 0) return;
     rms_norm_rows_kernel<<<n_tokens, kThreads, 0, (cudaStream_t) stream>>>(x, w, n, eps, out);
-    if (!stream) cudaStreamSynchronize(nullptr);
-}
-
-void hc_pre_rms_norm(const float* x, const float* pre, int pre_stride, const float* w, int n_tokens, int n, float eps,
-                     float* cur, float* out, void* stream) {
-    check_geometry(n);
-    if (n_tokens <= 0) return;
-    hc_pre_rms_norm_kernel<<<n_tokens, kThreads, 0, (cudaStream_t) stream>>>(x, pre, pre_stride, w, n, eps, cur, out);
     if (!stream) cudaStreamSynchronize(nullptr);
 }
 

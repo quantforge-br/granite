@@ -5,6 +5,7 @@
 
 #include "granite/core/card_pair.hpp"
 #include "granite/kernels/pair_sum.hpp"
+#include "granite/kernels/sampler.hpp"
 #include "granite/log.hpp"
 
 #include <algorithm>
@@ -15,7 +16,7 @@ namespace granite::models::muse_glimmer {
 // when the pack holds another type, shape or size.
 void MuseModel::range(const Card& c, const std::string& name, int type, uint64_t whole, std::vector<uint64_t> shape,
                       uint64_t off, uint64_t bytes, void* dev, uint8_t* host, core::LoadPlan& reads, int file) {
-    const TensorRef* t = pack_.find(name);
+    const core::PackTensor* t = pack_.find(name);
     if (!t) throw std::runtime_error(name + " is missing");
     if (t->type != type || t->bytes != whole || t->shape != shape || off + bytes > whole)
         throw std::runtime_error(name + " is not the tensor this engine reads (type " + std::to_string(t->type) + ", " +
@@ -175,7 +176,7 @@ Weight MuseModel::weight(Card& c, const std::string& prefix, const char* whole,
         throw std::runtime_error(prefix + whole + ": a width the engine does not run");
     for (const auto& p : parts) {
         const std::string name = prefix + p.first + card;
-        const TensorRef* t = pack_.find(name);
+        const core::PackTensor* t = pack_.find(name);
         Iq& m = w.part[w.parts++];
         m.type = t ? t->type - kTypeGguf : -1;
         m.rows = p.second;
@@ -498,6 +499,10 @@ model::Result MuseModel::plan(const model::LoadRequest& req, core::LoadPlan& rea
         if (!encoder.stage(projector, g.n_embd, g.rms_eps, req.diag_dump, err))
             return {model::Status::Error, "muse_glimmer: --vision: " + (req.mmproj.empty() ? path : req.mmproj) + ": " + err};
     }
+    // on the stream the session draws on, and before what is left is counted
+    check(cudaSetDevice(cards[0].id));
+    if (!granite::kernels::sampler_wide_reserve(g.n_vocab, cards[0].stream))
+        return {model::Status::Error, "muse_glimmer: no memory for the sampler's long lists"};
     // what each card has free, and what goes there beside the copies of the other card's shares
     uint64_t room[2] = {};
     for (int i : {1, 0}) {

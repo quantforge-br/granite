@@ -54,20 +54,20 @@ HyModel::~HyModel() {
 // driver's pages of 2 MiB. Without `room`, only counts what they take (Card::weights).
 struct HyModel::Reader {
     Card& c;
-    const Tensors& from;
+    const core::PackTensors& from;
     core::LoadPlan& reads;
     int file;
     uint8_t* room;
 
-    const TensorRef& find(const std::string& name) const {
-        const TensorRef* t = from.get(name);
+    const core::PackTensor& find(const std::string& name) const {
+        const core::PackTensor* t = from.get(name);
         if (!t) throw std::runtime_error(name + " is missing");
         return *t;
     }
     // Part `part` of `parts` equal ones of a tensor of `bytes` bytes. In `rows` rows, if they are to be `apart` bytes apart and not next to
     // each other.
     const void* take(const std::string& name, int type, uint64_t bytes, int part = 0, int parts = 1, int rows = 1, size_t apart = 0) const {
-        const TensorRef& t = find(name);
+        const core::PackTensor& t = find(name);
         if (t.type != type || t.bytes != bytes || bytes % parts)
             throw std::runtime_error(name + " has type " + std::to_string(t.type) + " and " + std::to_string(t.bytes) + " bytes, not " +
                                      std::to_string(type) + " and " + std::to_string(bytes));
