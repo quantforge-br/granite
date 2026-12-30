@@ -38,9 +38,9 @@ its cached prefix and parses it once.
 ## Refusals
 
 Each is a 400 that names the document: a password-protected or unreadable PDF, more than 600 pages read, a page past the end, `pages`
-on a document that is not a PDF, more than 64 MiB, a media type other than PDF, Word, PowerPoint, Excel or text, text that is not
-UTF-8, a URL or path the image rules refuse. The server keeps no files: a `file_id` or a
-`file` source is refused with the field to send instead. Citations are not produced.
+on a document that is not a PDF, more than 64 MiB, an Excel file whose sheets hold more than 64 million characters, a media type other
+than PDF, Word, PowerPoint, Excel or text, text that is not UTF-8, a URL or path the image rules refuse. The server keeps no files: a
+`file_id` or a `file` source is refused with the field to send instead. Citations are not produced.
 
 ## Example
 

@@ -380,6 +380,23 @@ class OfficeFiles(unittest.TestCase):
         self.assertEqual(self.read(office(parts), name="deck.pptx"),
                          '<document name="deck.pptx" slides="1">\n[slide 1]\nRoadmap\nShip documents\n</document>')
 
+    def test_the_text_of_an_excel_file_is_bounded(self):
+        parts = zipped(XLSX)
+        parts["xl/sharedStrings.xml"] = f"<sst {S}><si><t>{'a' * 1000}</t></si></sst>"
+        parts["xl/worksheets/sheet1.xml"] = (f"<worksheet {S}><sheetData><row>" + '<c t="s"><v>0</v></c>' * 50 +
+                                             "</row></sheetData></worksheet>")
+        data = office(parts)
+        self.assertEqual(self.read(data).count("a" * 1000), 50)
+        with mock.patch.object(documents, "MAX_SHEETS_TEXT", 50_000):       # the cells' text alone, without the bars
+            with self.assertRaises(ValueError) as e:
+                self.read(data)
+        self.assertIn("document 'f': an Excel file's sheets hold more than 50,000 characters", str(e.exception))
+
+    def test_a_paragraph_inside_another_is_read_once(self):
+        parts = zipped(PPTX)
+        parts["ppt/slides/slide2.xml"] = f'<p:sld xmlns:p="x" {A}><a:p><a:t>out</a:t><a:p><a:t>in</a:t></a:p></a:p></p:sld>'
+        self.assertIn("[slide 1]\nout\nin\n\n[slide 2]", self.read(office(parts)))
+
     def test_every_api_reads_them(self):
         data_url = "data:application/vnd.openxmlformats-officedocument.wordprocessingml.document;base64," + b64(DOCX)
         responses = input_messages({"input": [{"role": "user", "content": [

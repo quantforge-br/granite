@@ -41,6 +41,7 @@ _OFFICE_TYPES = {"application/vnd.openxmlformats-officedocument.wordprocessingml
                  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet": "Excel (.xlsx)"}
 MAX_PART_BYTES = 64 << 20           # one XML part of an Office file, unpacked
 MAX_PARTS_BYTES = 256 << 20         # all the parts read from one Office file, unpacked
+MAX_SHEETS_TEXT = 64_000_000        # characters of one Excel file's sheets: many cells may name one shared text
 _TEXT_TYPES = ("application/json", "application/xml", "application/x-yaml", "application/yaml", "application/csv",
                "application/javascript", "application/x-sh")
 
@@ -407,12 +408,13 @@ def _read_office(data: bytes, name: str, kind: str) -> tuple[str, str]:
                 return body, f'slides="{len(slides)}"'
             sheets = _targets(part, "xl/workbook.xml", "xl/_rels/workbook.xml.rels", "xl/", f"{_PR}Relationship",
                               "sheets")
-            shared = [_text_of_node(si, f"{_S}t") for si in part("xl/sharedStrings.xml").iter(f"{_S}si")] \
+            shared = [_text_of_node(si, f"{_S}t") for si in part("xl/sharedStrings.xml").iterfind(f"{_S}si")] \
                 if "xl/sharedStrings.xml" in z.namelist() else []
-            body = "\n\n".join(f"[sheet {title}]\n" + _sheet(part(path), shared) for title, path in sheets)
+            room = [MAX_SHEETS_TEXT]
+            body = "\n\n".join(f"[sheet {title}]\n" + _sheet(part(path), shared, room) for title, path in sheets)
             return body, f'sheets="{len(sheets)}"'
-    except ValueError:
-        raise
+    except ValueError as e:
+        raise ValueError(f"document {name!r}: {e}") from None
     except Exception as e:  # noqa: BLE001  a damaged archive or XML part
         raise ValueError(f"document {name!r} could not be read as a {kind} file: {e}") from None
 
@@ -448,7 +450,13 @@ def _text_of_node(node, tag: str) -> str:
 
 
 def _paragraphs(root, p_tag: str, t_tag: str) -> str:
-    return "\n".join(line for line in (_text_of_node(p, t_tag) for p in root.iter(p_tag)) if line.strip())
+    lines = []
+    for node in root.iter():
+        if node.tag == p_tag:
+            lines.append([])
+        elif node.tag == t_tag and lines:
+            lines[-1].append(node.text or "")
+    return "\n".join(line for line in map("".join, lines) if line.strip())
 
 
 def _docx(root) -> str:
@@ -475,11 +483,12 @@ def _docx(root) -> str:
     return _clean("\n".join(lines))
 
 
-def _sheet(root, shared: list[str]) -> str:
+def _sheet(root, shared: list[str], room: list[int]) -> str:
+    """A sheet's rows as lines of text; `room`: the characters the file's sheets may still give."""
     rows = []
-    for row in root.iter(f"{_S}row"):
+    for row in root.iterfind(f"{_S}sheetData/{_S}row"):
         cells = []
-        for c in row.iter(f"{_S}c"):
+        for c in row.iterfind(f"{_S}c"):
             kind, v = c.get("t"), c.find(f"{_S}v")
             if kind == "s" and v is not None and (v.text or "").isdigit() and int(v.text) < len(shared):
                 cells.append(shared[int(v.text)])
@@ -490,6 +499,9 @@ def _sheet(root, shared: list[str]) -> str:
             else:
                 cells.append((v.text or "") if v is not None else "")
         if any(cells):
+            room[0] -= sum(map(len, cells)) + 3 * len(cells)
+            if room[0] < 0:
+                raise ValueError(f"an Excel file's sheets hold more than {MAX_SHEETS_TEXT:,} characters")
             rows.append(" | ".join(cells))
     return "\n".join(rows)
 
