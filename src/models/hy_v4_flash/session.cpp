@@ -21,6 +21,7 @@
 #include "granite/model/batch_window.hpp"
 #include "granite/platform/memory.hpp"
 #include "granite/program/expert_spill.hpp"
+#include "models/hy_v4_flash/cells.hpp"
 #include "models/hy_v4_flash/drafter.hpp"
 #include "models/hy_v4_flash/model.hpp"
 #include "models/hy_v4_flash/prompt.hpp"
@@ -44,7 +45,7 @@ using Card = HyModel::Card;
 constexpr const char* kTag = "granite hy_v4_flash";
 constexpr int kHalf = kVocab / kCards;
 constexpr int kTypeQ4K = 12;                // the one type whose product reads a row's sums
-constexpr int kCellsFormat = 600;           // a parked cache's rows: a sparse layer's
+constexpr int kCellsFormat = 601;           // a parked cache's rows: a sparse layer's
 constexpr int kPage = kPool * kTileRows;    // positions behind one tile of pool keys
 constexpr int kGoBack = kRing - kWindow;    // positions a ring can go back by
 constexpr int kBasinHot = 32768;            // resident sparse-cache positions per layer at most
@@ -580,18 +581,9 @@ class Session final : public model::ModelSession {
         for (size_t i = 0; i < kv.size(); ++i) {
             const SparseCache& c = l.caches[i];
             for (const Part& part : kParts) {
-                const int64_t hot = c.basin.cold ? std::min<int64_t>(cells, c.basin.near) : cells;
-                (kv[i].*part.buffer).visit(0, (size_t) hot * part.bytes, [&, to = part.of(c)](auto* host, size_t n, size_t off) {
-                    check(copy(host, to + off, n, l.st));
-                    return true;
-                });
-                if (hot < cells && c.basin.cold) {
-                    (kv[i].*part.buffer).visit((size_t) hot * part.bytes, (size_t) (cells - hot) * part.bytes,
-                                               [&, to = basin_part(c, part.kind)](auto* host, size_t n, size_t off) {
-                                                   check(copy(host, to + off, n, l.st));
-                                                   return true;
-                                               });
-                }
+                const bool split = c.basin.cold != nullptr;
+                copy_rows(kv[i].*part.buffer, cells, part.bytes, split ? c.basin.near : cells, part.of(c), split ? basin_part(c, part.kind) : nullptr,
+                          [&](auto* host, uint8_t* cell, size_t n) { check(copy(host, cell, n, l.st)); });
             }
         }
         check(cudaStreamSynchronize(l.st));
