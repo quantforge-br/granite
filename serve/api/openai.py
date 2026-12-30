@@ -6,6 +6,7 @@ import time
 import uuid
 
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, logprobs_part
+from serve.edit_gate import THINKING_BREAK
 from serve.frontend import Event
 from serve.service import Service
 
@@ -87,6 +88,8 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
             ev: Event = x
             if ev.kind == "reasoning" and ev.text:
                 yield chunk({"reasoning_content": ev.text})
+            elif ev.kind == "reasoning_end":       # one field holds both
+                yield chunk({"reasoning_content": THINKING_BREAK})
             elif ev.kind == "content" and ev.text:
                 yield chunk({"content": ev.text})
             elif ev.kind == "tool_start":

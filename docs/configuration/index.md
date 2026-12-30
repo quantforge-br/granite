@@ -53,9 +53,9 @@ Command line `--name`; the Where column says which config block takes it.
 | --- | --- | --- | --- | --- |
 | `model` | model entry | path | required | The `.granite` file: weights, tokenizer, chat template, optional drafter and vision projector, and default sampling. Or a GGUF for `inkling2` ([GGUF](../models/inkling2.md#gguf)). |
 | `alias` | model entry | string | name in the file | The model name the API reports. |
-| `host` | server | address | `127.0.0.1` | Listen address. `0.0.0.0` serves the network; never without `api-key`. |
+| `host` | server | address | `127.0.0.1` | Listen address. `0.0.0.0` serves the network; without `api-key` the start warns that it is open. |
 | `port` | server | integer | `8080` | TCP port. |
-| `api-key` | command line | string | none | Require this key on `/v1/*` (`Authorization: Bearer` or `x-api-key`). Command line only. |
+| `api-key` | command line | string | none | Require this key on `/v1/*`, `/models`, `/metrics`, `/slots`, `/props`, `/status`, `/api/logs`, `/load` and `/unload` (`Authorization: Bearer` or `x-api-key`); `/health` stays open. Command line only. |
 | `api-key-file` | command line | path | none | Read that key from the first line of this file, which keeps it out of the process list. Not with `api-key`. Command line only. |
 | `allowed-host` | server | string, repeatable | none | Also answer to this `Host` name; `"*"` turns the check off. |
 | `cors-origin` | server | string, repeatable | none | Let web pages from this origin call `/v1/*`. |
@@ -88,7 +88,7 @@ Command line `--name`; the Where column says which config block takes it.
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
 | `max-context` | engine | tokens | `8192` | Longest context, up to the pack's context length (`inkling2` and `qwen4exp`: at least 1,024). Shared by `parallel` slots. The KV cache grows with it. |
-| `kv` | engine | `fp16`, `fp8`, `int8`, `basinkv` | model | `inkling2`: `fp16` (default), `fp8`, `int8` ([guide](../models/inkling2.md#memory)). `qwen4exp`: `int8` (default), `basinkv` ([sparse KV offload](../models/qwen4exp.md#sparse-kv-offload)). `mistral5`: `fp8` (default), `int8`, `basinkv` ([guide](../models/mistral5.md#kv-in-ram)). `muse_glimmer` keeps its trained 4-bit global / FP16 sliding cache; `basinkv` moves to RAM what only prompts read of it, exactly ([guide](../models/muse_glimmer.md#kv-in-ram)). `hy_v4_flash`: `int8` (default), `basinkv` ([guide](../models/hy_v4_flash.md#memory-and-speed)). `nemotron_h` keeps FP16, with no choice. |
+| `kv` | engine | `fp16`, `fp8`, `int8`, `basinkv` | model | `inkling2`: `fp16` (default), `fp8`, `int8` ([guide](../models/inkling2.md#memory)). `qwen4exp`: `int8` (default), `basinkv` ([sparse KV offload](../models/qwen4exp.md#sparse-kv-offload)). `mistral5`: `fp8` (default), `int8`, `basinkv` ([guide](../models/mistral5.md#kv-in-ram)). `muse_glimmer` keeps its pack's trained global cache (4-bit for INT4, int8 for GSQ-RCO) and FP16 sliding cache; `basinkv` moves to RAM what only prompts read of it, exactly ([guide](../models/muse_glimmer.md#kv-in-ram)). `hy_v4_flash`: `int8` (default), `basinkv` ([guide](../models/hy_v4_flash.md#memory-and-speed)). `nemotron_h` keeps FP16, with no choice. |
 
 ## Experts and memory
 
@@ -97,7 +97,7 @@ Command line `--name`; the Where column says which config block takes it.
 | `expert-mode` | engine (`mistral5`) | `tp`, `peer` | `tp` | `mistral5` routed-expert placement across the two cards: `tp` splits every expert across both cards and stops the start when they do not all fit on the cards; `peer` keeps whole experts per card and those without room in RAM ([guide](../models/mistral5.md#two-cards)). Another value is an unknown-argument error. |
 | `expert-cache` | engine (`inkling2`) | `auto` or a count | `auto` | `auto`: every expert on the card when it fits beside the context, else the least routed go to page-locked RAM, just enough, and the CPU computes them ([guide](../models/inkling2.md#memory)). A count keeps at most N on the card: a diagnostic for one card (a second card then idles). |
 | `expert-profile` | engine (`inkling2`) | file | `data/profiles/inkling2-24x128.prof` | The routing counts that pick which experts go to RAM first. |
-| `vram-reserve-mib` | engine | MiB | 0 | `inkling2`: the free VRAM that `POST /v1/vram` with `"reserve_mib": null` goes back to ([lending VRAM](../running.md#lending-vram-post-v1vram)); its start's sizing keeps its own margin and does not read it. `qwen4exp`: on two cards the n-gram table leaves 2 GiB plus this much free on each card. `mistral5`, `muse_glimmer`, `nemotron_h`, `hy_v4_flash`: the VRAM each card keeps free beyond what the start places (at least 256 MiB). |
+| `vram-reserve-mib` | engine | MiB | 0 | `inkling2`: the free VRAM that `POST /v1/vram` with `"reserve_mib": null` goes back to ([lending VRAM](../running.md#lending-vram-post-v1vram)); its start's sizing keeps its own margin and does not read it. `qwen4exp`: on two cards the n-gram table leaves 2 GiB plus this much free on each card. `mistral5` and `muse_glimmer`: the VRAM each card keeps free beyond what the start places (at least 256 MiB). `nemotron_h` and `hy_v4_flash`: a start with less than this much free beside the weights and context fails. |
 | `ram-reserve-mib` | engine | MiB | 2048 | RAM left free for the rest of the system: while serving, the RAM guard holds it. `0` turns the guard off. [memory floors](../running.md#memory-floors) |
 
 ## Drafting
@@ -115,7 +115,10 @@ Output is exactly plain decoding's (greedy) or matches the target distribution (
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
 | `edit` | engine (`mistral5`, `muse_glimmer`, `qwen4exp`) | path | none | An OpenUncensored safetensors residual refusal edit, loaded at start without rewriting the `.granite` pack ([`mistral5`](../models/mistral5.md#residual-refusal-edit), [`muse_glimmer`](../models/muse_glimmer.md#residual-refusal-edit), [`qwen4exp`](../models/qwen4exp.md#residual-edits)). A `mistral5` or `qwen4exp` pack may carry its own `residual_edit` section, read without the flag; `--edit` beside it stops the start. |
-| `edit-strength` | engine (`mistral5`, `muse_glimmer`, `qwen4exp`) | number in `[0, 2]`; for `mistral5` also three comma-separated values, one per basis vector | the edit's own gains | Replaces the edit's gains. `0` applies no edit: the unedited baseline. Refused without an edit. |
+| `edit-strength` | engine (`mistral5`, `muse_glimmer`, `qwen4exp`) | number in `[0, 2]`; for `mistral5` also three comma-separated values, one per basis vector | the edit's own gains | Replaces the edit's gains. `0` applies no edit: the unedited baseline. Refused without an edit for `mistral5` and `qwen4exp`; `muse_glimmer` ignores it when no `--edit` is given. |
+| `edit-when` | entry | `refusal`, `always` or `never` | `refusal` where the model can switch its edit and `parallel` is 1, else `always` | When the edit is on: once the model refuses, on every token, or off. [guide](../residual-edit.md) |
+| `edit-keep` | entry | `request`, `turn` or `conversation` | `conversation` | How long it stays on after a refusal. |
+| `edit-reach` | entry | `full`, `turn` or `auto` | `full` | What is read again with it: the whole conversation, from the user's last message on, or first the one and then the other. |
 
 ## Parallel slots
 
@@ -147,9 +150,9 @@ warning.
 
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
-| `vision` | entry | `off`, `dynamic`, `cpu`, or GPU index | `off` | Image input: `dynamic` runs the model's own encoder in the engine on the main card (every model); `cpu` or a GPU number runs the `granite-vision` sidecar on the CPU or on that card (`qwen4exp` only). A mode the model cannot take stops the start. `lazy` drops a sidecar. 32 MiB and 64 megapixels per image. [running](../running.md#vision---vision) |
-| `mmproj` | engine | path | the model file's encoder | The vision projector GGUF from this file instead, as llama.cpp's releases of the model ship it: `inkling2v` (`inkling2`), `qwen3vl_merger` (`qwen4exp`), `pixtral` (`mistral5`, such as unsloth's `mmproj-BF16.gguf`), `muse-glimmer-1.5` (`muse_glimmer`, Meta's `mmproj-Muse-Glimmer-1.5-30B-INT4.gguf`, which its pack needs for pictures). A pack without an encoder takes pictures with it. Relative to the config file. Another projector type stops the start. |
-| `video-max-tokens` | entry | 64..65536 | 8192 | The most image tokens one video takes over all its frames (`qwen4exp`): frames are sampled at 2 a second (4 to 768; a video part may ask `fps` and `max_frames`) and scaled down together to fit. |
+| `vision` | entry | `off`, `dynamic`, `cpu`, or GPU index | `off` | Image input: `dynamic` runs the model's own encoder in the engine (main card for `inkling2`, `qwen4exp`, `mistral5` and `muse_glimmer`, CPU for `hy_v4_flash`; `nemotron_h` takes no images); `cpu` or a GPU number runs the `granite-vision` sidecar on the CPU or on that card (`qwen4exp` only). A mode the model cannot take stops the start. `lazy` drops a sidecar. 32 MiB and 64 megapixels per image; `qwen4exp`, `hy_v4_flash` and the sidecar refuse an aspect ratio over 200. `qwen4exp` also reads videos (`--video-max-tokens`). [running](../running.md#vision---vision) · [video](../running.md#video) |
+| `mmproj` | engine | path | the model file's encoder | The vision projector GGUF from this file instead, as llama.cpp's releases of the model ship it: `inkling2v` (`inkling2`), `qwen3vl_merger` (`qwen4exp`), `pixtral` (`mistral5`, such as unsloth's `mmproj-BF16.gguf`), `muse-glimmer-1.5` (`muse_glimmer`, Meta's `mmproj-Muse-Glimmer-1.5-30B-INT4.gguf`, which its pack needs for pictures). A pack without an encoder takes pictures with it. Relative to the config file. Another projector type stops the start. The Hy4.1-flash pack carries its own encoder and takes no `--mmproj`. |
+| `video-max-tokens` | entry | 64..65536 | 8192 | The most image tokens one video takes over all its frames (`qwen4exp`): frames are sampled at 2 a second (4 to 768; a video part may ask `fps` and `max_frames`) and scaled down together to fit. [video](../running.md#video) |
 | `image-url-host` | server | `HOST` or `HOST:PORT`, repeatable | none | Allow `http(s)` image URLs on this host from other machines. [image sources](image-sources.md) |
 | `image-dir` | server | directory, repeatable | none | Allow image files under this directory from other machines. [image sources](image-sources.md) |
 | `image-remote-only` | server | switch | off | Treat this machine's requests as remote too. [image sources](image-sources.md) |

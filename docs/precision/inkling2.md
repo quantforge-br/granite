@@ -5,7 +5,7 @@ Where Inkling 2 Mini rounds and how its output compares. Method: [quality](quali
 ## Summary
 
 - **Against the reference:** on one RTX 3090 the pack scores mean KLD 0.00289 and top-1 97.76% over 100 chunks; tensor
-  parallel on two, 0.00290 and 97.74% ([below](#against-the-reference)).
+  parallel on two, 0.00286 and 97.79% ([below](#against-the-reference)).
 - **The reference is not a true BF16 model.** No BF16 checkpoint exists: the release ships its routed experts in NVFP4 and
   MXFP8. The base is the official release with its experts dequantized to BF16, so its KLD is not comparable with KLDs
   measured against a true BF16 model.
@@ -14,8 +14,9 @@ Where Inkling 2 Mini rounds and how its output compares. Method: [quality](quali
 
 ## Weights
 
-The pack, from the official release ([guide](../models/inkling2.md#pack)). Every rounding is deterministic and runs once in the
-converter.
+The pack, from the official release ([guide](../models/inkling2.md#pack)). Every rounding stored in the pack is deterministic
+and runs once in the converter; the output head, a Q6_K token embedding and the DSpark drafter's projections round as they
+load.
 
 | Tensors | Stored as | From the release |
 | --- | --- | --- |
@@ -45,7 +46,7 @@ BF16 instead of Q8_0 scored 0.00218 for 1.2 GB more reads a token; it was not ta
 | A GGUF's experts in tiles (IQ1_S to IQ3_S, IQ4_NL, Q2_0) | as stored | decode: q8_1 activations, int32 sums a block; prompt: fp16 tensor cores, fp32 sums |
 | Router | F32 | fp32 sigmoid, top 8 |
 | Attention-residual mixes, controllers, norms | F32, BF16 weights | fp32 |
-| Attention caches | fp16 (`--kv fp8`: E4M3, unit scale; `--kv int8`: int8, an fp16 scale per 64 values) | decode: fp32 scores and softmax; prompt: fp16 tensor cores, fp32 accumulation |
+| Attention caches | fp16 (`--kv fp8`: E4M3, unit scale; `--kv int8`: int8, an fp16 scale per 64 values) | decode and prompt: fp16 tensor cores (probabilities rounded to fp16), fp32 accumulation and softmax |
 | Short-convolution state | fp32 | fp32 |
 
 A decode row's arithmetic does not depend on how many rows share its window. Prompt chunks round differently from decoded rows.

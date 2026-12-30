@@ -9,7 +9,8 @@ with default sampling. Flags and expert profiles are not stored in the file.
 - **Versions:** the engine reads version 2 only. An upstream Basalt pack (`.basalt`, magic `BASALTMF`) is the same container
   under other names: the engine refuses it, and [tools/migrations/pack_to_granite.py](../tools/migrations/README.md) writes
   the `.granite` from it once, without a download. What changed: [file format changes](granite-file-changelog.md).
-- **Optional architecture sections:** `dense_i8`, `head_i8` or `head_i4`, `hc_fp8`, `dflash2`, and `residual_edit` are
+- **Optional architecture sections:** `dense_i8`, `head_i8` or `head_i4`, `hc_fp8`, `dflash2`, `residual_edit` (a rank-2
+  projection-basis map for Qwen4, or the whole edit file for NemoChonk Nano) and `vision/mmproj` (the vision projector) are
   described in [granite-file-changelog.md](granite-file-changelog.md) and in each model's pack section:
   [Qwen4-35B-A3B](models/qwen4exp.md#pack), [NemoChonk Nano 95B A7B](models/mistral5.md),
   [Muse Glimmer 1.5 30B](models/muse_glimmer.md#pack), [Nemotron Cascade 3 30B A3B](models/nemotron_h.md#pack), and

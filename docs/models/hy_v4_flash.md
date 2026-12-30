@@ -129,7 +129,8 @@ The most memory each card held during a request, and the least it had free:
 The default caches are whole from the start: a longer prompt takes no more of them. With `--kv basinkv`, only the resident prefix
 is on each card, half the context and at most 32,768 positions, and the remaining sparse rows use pinned host RAM: 258 MiB at
 65,536 of context, 776 at 131,072 and 1,293 at 196,608. The weights take 21,904 MiB a card with the drafter and 21,421 without, a
-position 8.1 KiB a card, in the 12 sparse layers alone before BasinKV paging. Use 65,536 with the drafter: it leaves room for
+position 8.1 KiB a card, in the 12 sparse layers alone before BasinKV paging; `hy_v4_flash_prompts_parity` checks that the
+mapped suffix matches a resident cache bit for bit. Use 65,536 with the drafter: it leaves room for
 whatever else is on the cards. Do not use 131,072 with the drafter on a card that also draws the desktop: another program's window
 can take what is left. A longer context gains from `--spec 0`, which frees the drafter's memory. A start that does not fit says
 so. The kernels take at most 196,608 of context.

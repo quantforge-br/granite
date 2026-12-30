@@ -520,8 +520,14 @@ class SlotContext(unittest.TestCase):
 
 
     def test_edit_settings(self):
-        _, _, _, cli_words = parse(["--edit", "x.safetensors", "--edit-strength", "1.25"])
+        a, _, _, cli_words = parse(["--edit", "x.safetensors", "--edit-strength", "1.25"])
+        self.assertEqual((a.edit_when, a.edit_keep, a.edit_reach), (None, "conversation", "full"))
         self.assertEqual(cli_words, ["--edit", "x.safetensors", "--edit-strength", "1.25"])       # the engine's own
+        a = parse(["--edit-keep", "request"], {"server": {"edit-when": "never", "edit-keep": "conversation"}, "engine": {"edit-reach": "auto"}})[0]
+        self.assertEqual((a.edit_when, a.edit_keep, a.edit_reach), ("never", "request", "auto"))
+        for bad in ("on", "", "REFUSAL"):
+            with self.subTest(bad), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                parse(["--edit-when", bad])
 
 
 class EveryOption(unittest.TestCase):

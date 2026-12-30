@@ -1,7 +1,8 @@
 # Batched decoding
 
 How several conversations share one pass through the weights, for engine contributors. A model that follows this page gets
-`--parallel N` batching from the shared engine; the rest of it is the model's state and its stateful kernels.
+`--batch N` (the server's `--parallel N`) batching from the shared engine; the rest of it is the model's state and its stateful
+kernels.
 
 ## The idea
 
@@ -83,8 +84,8 @@ times the slots plus the shared scratch once, so more slots cost only their cach
    `batch_name`, `batch_context`, `batch_shared`, `batch_stream`, `batch_reserve` (room for positions), `batch_stage` (rows'
    tokens and positions to the card, the launch bounds into the graph key), `batch_forward` (the layers over the segments and
    the head; false with an error when the window fails), `batch_take` (a segment's logits rows into its session, its
-   history) and `batch_draw` (its draws, queued). The forward only launches: the driver captures a graph per
-   composition.
+   history), `batch_draw` (its draws, queued) and `batch_landed` (an optional post-sync check of the state the window left
+   the session). The forward only launches: the driver captures a graph per composition.
 4. Run the checks: `granite --model FILE --batch 4 --tokens-file PROMPT --diag-batch-check` (every row of every composition
    bitwise its solo window), then `tools/batch_identity.py ENGINE --model FILE --slots 1,2,4,8` (every slot's tokens, alone
    and together, equal to a one-slot engine's).
@@ -105,9 +106,9 @@ How Inkling 2 Mini went onto the driver: its state, the kernels that read it, it
   sum), all indexed by position. The block-attention mixes, loop controllers and messages live inside one forward: no state.
   The DSpark drafter's context is per session.
 - **Kernels that read state:** the attention's preparation (key and value convolutions, cache and ring writes), the attention
-  itself, `post_attn` (the attention output's convolution), `moe_finish` (the experts' sum's convolution), and `mix_norm`'s
-  L2 read-ahead of older cells. Each takes a segment table (`Segments` in its args: per segment its first row and its caches);
-  without one (n = 0) the call is one conversation's, as today.
+  itself, `post_attn` (the attention output's convolution) and `moe_finish` (the experts' sum's convolution). Each takes a
+  segment table (`Segments` in its args: per segment its first row and its caches); without one (n = 0) the call is one
+  conversation's, as today. `mix_norm` takes no segment table: batch windows disable its L2 read-ahead of older cells.
 - **Attention:** solo windows and batches take the same prepare, split and combine kernels.
 - **Cap:** 8 rows, the products' column limit (`kDecodeRows`).
 - **On the driver:** `batch_stage` stages every row's token and position, `batch_forward` runs the visits with each
@@ -135,7 +136,7 @@ rows.
   whatever the column count; experts compute per (row, expert) entry; attention splits a row's keys by its own key count,
   never by the launch's bound; convolutions read only their own segment.
 - **A request alone in its slot** runs the solo path: one busy slot is a group of one, which runs `decode_window`, the same
-  code as `--parallel 1`. Its tokens are bitwise those of `--parallel 1`.
+  code as `--batch 1` (the server's `--parallel 1`). Its tokens are bitwise those of `--batch 1`.
 - **Concurrent requests** each give the tokens they give alone, greedy: their rows' logits are bitwise the same, and verify
   keeps exactly the greedy tokens, whatever drafts a smaller row share left in the window.
 - **Sampling:** each session draws with its own sampler, counter and history, so a seeded request draws the same alone or
@@ -150,7 +151,7 @@ rows.
   rows of several sessions alone, then batched in order, in reverse order and in pairs; every row's pick and each window's
   last logits bitwise the solo window's.
 - **CLI identity:** greedy tokens of the branch against main, plain and drafted (`--spec 1` and default), short and 16K
-  prompts: `--parallel 1` is unchanged.
+  prompts: `--batch 1` is unchanged.
 - **Serve identity** (`tools/batch_identity.py`): each prompt first in a one-slot engine (`--batch 1`), then in an engine
   with `--batch N` alone in slot 0 and all together, one per slot; every slot's tokens must equal the one-slot run's, greedy,
   at 2, 4 and 8 slots.

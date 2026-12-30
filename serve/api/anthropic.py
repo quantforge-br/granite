@@ -66,6 +66,11 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
             continue
         if kind == "event":
             ev: Event = x
+            if ev.kind == "reasoning_end":
+                if open_kind == "thinking":
+                    yield close()
+                    open_kind = None
+                continue
             if ev.kind == "tool_args":
                 if pieces:
                     yield delta({"type": "input_json_delta", "partial_json": ev.text}, "tool")

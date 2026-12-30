@@ -11,7 +11,7 @@ Maintain these models:
 - **NemoChonk Nano 95B A7B** (`mistral5`), the Mistral 5 pack with its routed experts in tensor parallel. The [pack](docs/models/mistral5.md#pack) keeps the experts of ISTA-DASLab's GSQ-RCO IQ3_S build bit for bit, a format a layer and role, over an MXFP6 trunk.
 - **Muse Glimmer 1.5 30B INT4** (`muse_glimmer`). The pack keeps the release's 4-bit weights bit for bit, in groups of 256, and the engine runs the trained arithmetic: int8 activations per token (a card rounds its half of a row the cards split by that half's own largest value) and a 4-bit KV cache on the global layers.
 - **Muse Glimmer 1.5 30B GSQ-RCO IQ3_S** (`muse_glimmer`). The [pack](docs/models/muse_glimmer.md#gsq-rco-iq3_s) keeps ISTA-DASLab's GGUF blocks bit for bit, a type a tensor, with int8 activations in two scale levels and an int8 KV cache on the global layers.
-- **Nemotron Cascade 3 30B A3B with 5-bit experts** (`nemotron_h`). The [pack](docs/models/nemotron_h.md#pack) keeps the LayerFit GGUF's Q5_0 and Q5_1 experts bit for bit, the Mamba-2 projections in BF16 and the rest in Q8_0.
+- **Nemotron Cascade 3 30B A3B with 5-bit experts** (`nemotron_h`). The [pack](docs/models/nemotron_h.md#pack) keeps the LayerFit GGUF's Q5_0 and Q5_1 experts bit for bit, the Mamba-2 projections and token embedding in BF16, the shared expert, attention and head in Q8_0, and the norms, router, convolutions and recurrence vectors in FP32.
 - **Hy4.1-flash GSQ-RCO IQ2_XXS** (`hy_v4_flash`). The [pack](docs/models/hy_v4_flash.md#pack) keeps ISTA-DASLab's GGUF blocks bit for bit, a type a tensor, with the release's DFly2.1 drafter; the n-gram table stays a file on the drive.
 
 The target is one Linux workstation with **two NVIDIA GeForce RTX 3090s** (Ampere `sm_86`, 24 GiB of VRAM each), an **AMD Ryzen 9 9950X3D** and **64 GB of system RAM**. The GPUs run in tensor parallel (TP2) over PCIe with peer-to-peer access and no NVLink.
@@ -20,7 +20,9 @@ Tune kernels, the placement of weights across both GPUs and host RAM, and specul
 
 Other models and quantizations are outside the maintenance scope, even if the build still includes them. Do not add support for them or constrain a target's fast path to preserve their compatibility unless the operator explicitly expands the scope.
 
-Keep model-specific C++/CUDA code in `src/models/<arch>/` and shared infrastructure or header-only device primitives in `src/` and `include/`. The Python server in `serve/` provides the OpenAI and Anthropic APIs.
+Keep model-specific C++/CUDA code in `src/models/<arch>/` and shared infrastructure or header-only device primitives in `src/` and `include/`. The Python server in `serve/` provides OpenAI's Chat Completions and Responses APIs and Anthropic's Messages API.
+
+`BasinKV` is an opt-in cache mode. A model may accept `--kv basinkv` only when its architecture has an explicit, parity-tested BasinKV path. The default cache format and behavior must remain unchanged, and BasinKV must never be enabled implicitly by a profile, pack or memory-pressure fallback. Document the resident device portion, pinned-RAM requirement and quality/performance gates for every architecture that exposes the flag.
 
 `BasinKV` is an opt-in cache mode. A model may accept `--kv basinkv` only when its architecture has an explicit, parity-tested BasinKV path. The default cache format and behavior must remain unchanged, and BasinKV must never be enabled implicitly by a profile, pack or memory-pressure fallback. Document the resident device portion, pinned-RAM requirement and quality/performance gates for every architecture that exposes the flag.
 

@@ -43,7 +43,7 @@ build/nemotron_h_quality model.granite base.kld rows.f32 --gpu 0,1
 `--window` and `--wrong` cut the decoded half another way; the rows have to be the same bits. `--prompt` cuts the first half, and there the
 rows may move by a rounding: the attention adds a prompt's positions in an order that depends on how many rows the prompt has.
 
-The pack of the [LayerFit experts](../models/nemotron_h.md#pack) over 71 windows of 1,024 tokens, whose second halves are scored. Intervals
+The pack of the [LayerFit experts](../models/nemotron_h.md#pack) over 72 windows of 1,024 tokens, whose second halves are scored. Intervals
 (95%) resample whole windows. `Assistant` holds the replies of agent conversations, not the turns around them. BF16's perplexity is
 llama.cpp's own, since the [base stops 16 nats under the largest logit](quality.md#the-bf16-reference); in the conversations that also
 cuts tokens which do not count, and only a lower limit is known.

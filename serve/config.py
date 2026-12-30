@@ -9,7 +9,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from serve import ROOT
+from serve import ROOT, edit_gate
 from serve.engine.flags import flag_index
 from serve.engine.image_source import parse_url_host
 from serve.engine.vision import VIDEO_MAX_TOKENS, VISION_USAGE, vision_mode
@@ -25,7 +25,8 @@ ENTRY_OPTIONS = frozenset({"model", "alias"})
 MODEL_OPTIONS = frozenset({
     "gpu", "vision", "parallel", "slot-full-context", "idle-sleep", "idle-unload", "min-free-vram-mib", "fit-max-tokens",
     "grammar", "reasoning-effort", "reasoning-budget-tokens", "thinking-loop-tokens", "answer-room", "temperature", "top-p", "top-k", "min-p",
-    "presence-penalty", "frequency-penalty", "repetition-penalty", "penalty-last-n", "seed", "video-max-tokens"})
+    "presence-penalty", "frequency-penalty", "repetition-penalty", "penalty-last-n", "seed", "video-max-tokens",
+    "edit-when", "edit-keep", "edit-reach"})
 GRAMMAR_DEFAULT = True                      # the `grammar` option when neither the file nor the command line sets it
 
 
@@ -576,11 +577,11 @@ def build_parser() -> argparse.ArgumentParser:
                          "every model that takes it, a model entry that model's own; a list gives a flag several "
                          "values; the command line wins over it, for every model")
     ap.add_argument("--vision", nargs="?", const="", default="off", type=vision_setting, metavar="MODE|GPU",
-                    help="image input: off (default), dynamic (the model's own encoder inside the engine, every model; "
-                         "Inkling 2 borrows expert-cache slots on the main GPU while it reads an image, the others keep "
-                         "a region on it), cpu (no VRAM, slow) or a GPU number, as nvidia-smi numbers them: the "
-                         "granite-vision sidecar, always on that card, for Qwen4. A mode the model cannot take stops "
-                         "the start")
+                    help="image input: off (default), dynamic (the model's own encoder inside the engine; a model "
+                         "without one refuses it, and a CPU encoder needs no card), cpu "
+                         "(no VRAM, slow) or a GPU number, as nvidia-smi numbers them: the granite-vision sidecar, "
+                         "always on that card, for models whose projector it reads. A mode the model cannot take "
+                         "stops the start")
     ap.add_argument("--image-url-host", action="append", default=[], metavar="HOST[:PORT]", type=image_url_host,
                     help="let requests from other machines name http(s) image URLs on exactly this host (repeatable; "
                          "without a port, 80 and 443). A name must resolve to public addresses; an IP address is "
@@ -665,6 +666,19 @@ def build_parser() -> argparse.ArgumentParser:
                     help=f"the most image tokens one video may take over all its frames (default {VIDEO_MAX_TOKENS}): "
                          "frames are sampled at 2 a second (4 to 768; a request's video part may ask fps and "
                          "max_frames) and scaled down together to fit")
+    ap.add_argument("--edit-when", choices=edit_gate.WHEN, default=None,
+                    help="when the model's residual edit (--edit) is on: refusal (the model's own weights answer; a reply "
+                         "that opens with a refusal is dropped before the client sees it and its exchange is read again with "
+                         "the edit), always (every token is read with it) or never. Default: refusal where the model can "
+                         "switch its edit and --parallel is 1, else always; a request's edit_when wins")
+    ap.add_argument("--edit-keep", choices=edit_gate.KEEP, default="conversation",
+                    help="how long the edit stays on after a refusal: request (that reply only), turn (until the user's next "
+                         "message, through the tool calls in between) or conversation (from that exchange to the end of the "
+                         "talk: the default); a request's edit_keep wins")
+    ap.add_argument("--edit-reach", choices=edit_gate.REACH, default="full",
+                    help="what is read again with the edit after a refusal: full (the whole conversation: the default), turn "
+                         "(from the user's last message on) or auto (turn, then full where that reply refuses too or the "
+                         "conversation already holds a refusal)")
     ap.add_argument("--answer-room", type=answer_room, default="auto", metavar="auto|N",
                     help="output tokens kept for closing the thinking and the answer: auto (a quarter of the cap, at "
                          "least 512, at most half) or a whole number of tokens (0 = none); an explicit request budget "

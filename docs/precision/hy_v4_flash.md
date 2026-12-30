@@ -14,7 +14,8 @@ what it loses against the release is most of what this page measures.
 - **The caches** hold a position's 512 latent values as int8 under eight FP16 scales, and its 64 turned values in BF16. A head's
   query is rounded the same way in the latents' space. Scores and softmax are FP32; the weighted sum of the latents has FP16
   weights and an FP32 sum.
-- **The indexer** scores pools in FP32 from BF16 keys, and a tie goes to the lowest position.
+- **The indexer** scores pools in FP32 from int8 key and query codes with per-block scales, and a tie goes to the lowest
+  position.
 - **The streams** are FP32 on both cards. A block's output is the sum of the two cards' parts, each rounded to FP16, added in one
   order on both. The router's scores are FP32; a tie goes to the expert of the lowest number.
 
@@ -50,14 +51,19 @@ rows of a text, beside what the formats above cause when the reference itself ro
 | | Engine | Its formats, simulated |
 | --- | ---: | ---: |
 | Attention, 42 layers | 0.56% to 1.76% | 0.55% to 1.77% |
-| Experts, 37 layers | 0.78% to 1.42% | 0.78% to 1.42% |
+| Experts, 37 measured layers | 0.78% to 1.42% | 0.78% to 1.42% |
 | Experts of the last layer, which has a window's rows alone | 0.82% | 0.84% |
 
 With one scale for 32 values in a prompt too, the experts would be at 0.72% to 1.10%. The wider one moves the loss against BF16 by less
 than its measurement resolves.
 
 The port set itself a limit of 1% a sublayer, and the int8 formats do not meet it: the attention is over it in 22 of 42 layers, the
-experts in 27 of 38 (in 5 with one scale for 32 values). What decides about a format here is the loss against BF16.
+experts in 27 of the 38 measured (in 5 with one scale for 32 values). What decides about a format here is the loss against BF16.
+
+`--kv basinkv` keeps the sparse cache's resident prefix on the cards and its suffix in mapped, pinned host memory. The model
+guide gives the resident and pinned sizes ([memory](../models/hy_v4_flash.md#memory-and-speed)); `hy_v4_flash_prompts_parity`
+also runs a prompt across the boundary and checks that the mapped suffix gives bitwise the attention output of a wholly
+resident cache.
 
 In 2% of the rows of a layer the engine takes another expert than the reference for the last of the 16 places. The two are then
 less than 0.001 apart in the router's score, and the block's output moves by 7% (median; 24% at most).

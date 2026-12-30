@@ -1,7 +1,8 @@
 # Inkling 2 Mini
 
-Thinking Machines Lab's Inkling 2 Mini (Apache-2.0, architecture id `inkling2`): `granite serve PACK`. granite builds it by
-default; it is outside active maintenance ([AGENTS.md](../../AGENTS.md)). What granite supports: [models](index.md).
+Thinking Machines Lab's Inkling 2 Mini (Apache-2.0, architecture id `inkling2`): `granite serve PACK`. granite builds it
+with `-DGRANITE_MODELS=all` or `inkling2` in the list; it is outside active maintenance ([AGENTS.md](../../AGENTS.md)).
+What granite supports: [models](index.md).
 Rounding and quality: [precision](../precision/inkling2.md).
 
 Numbers marked upstream are Basalt's own, measured on Blackwell cards (RTX 5090, RTX 5060 Ti) before the fork, where the

@@ -83,7 +83,7 @@ window makes two launches: gate and up with the activation between them, then do
 expert) pairs by expert and runs the two products over blocks of them, the weights' group scales folded into int8 codes
 under one scale a row, leaves each pair's output as int8 codes with an fp16 scale every 16 columns, then adds each row's
 parts in one order, so a row's bits do not depend on its neighbours. Quality and speed against the GSQ-RCO pack:
-[precision](../precision/qwen4exp.md#int4-experts-in-groups-of-32) and [speed](#speed).
+[precision](../precision/qwen4exp.md#int4-experts-in-groups-of-32) and [speed](qwen4exp-speed.md).
 
 ### Residual edits
 
@@ -105,8 +105,8 @@ writers disagree, whose basis is not orthonormal or not finite, or that edits an
 stops the start with a message. A pack that carries its own `residual_edit` section applies it, and `--edit` or
 `--edit-strength` beside it is refused: the two entries never combine.
 
-The edit is applied to every token when it is loaded. The decode windows are captured with the edit and without it, about
-100 MiB more on each card once both are in use.
+By default the edit is on only where the model refuses ([guide](../residual-edit.md)); `--edit-when always` reads every token with
+it. The decode windows are captured with the edit and without it, about 100 MiB more on each card once both are in use.
 
 ```sh
 bin/granite --serve \
@@ -280,6 +280,14 @@ engine another file of the same projector type; another type stops the start. Se
 with a base64 PNG or JPEG data URL. The prompt workspace must fit on both cards.
 The target replaces image pad embeddings with projected rows and applies interleaved
 rotary positions to the attention and sparse indexer. The n-gram history keeps pad IDs.
+A transparent picture lies on white, and a picture more than 200 times longer than wide is refused.
+
+The same `--vision dynamic` or sidecar also reads videos for Qwen4: send an OpenAI `video_url` part (or `input_video`),
+an Anthropic `video` block or a Responses `input_video`, with a data URL, URL or path. A video part may set `fps`
+(at most 60) and `max_frames` (4 to 768); frames are sampled at 2 a second by default and paired in time order, each
+pair becoming one group with its mean time. `--video-max-tokens` (default 8,192) bounds all groups of one video.
+Videos are at most 1 GiB each and 1 GiB a request, and need FFmpeg 6 to 9 as shared libraries
+([platforms](../platforms.md#video)); a system prompt or tool result cannot hold one.
 
 ## Limits
 
@@ -287,38 +295,3 @@ rotary positions to the attention and sparse indexer. The n-gram history keeps p
   built. A sampled window keeps a draft only when its own draw is the draft's token.
 - On two cards a chunk under 1,024 rows waits for the other card's inputs and parts; a longer one copies them beside the
   work.
-
-## Speed
-
-`granite-bench` on two RTX 3090s at 270 W each, `--kv int8`, seed 42, each figure the mean of two processes in ABBA order:
-
-| | GSQ-RCO IQ3_S | AutoRound W4G32 |
-| --- | ---: | ---: |
-| 16k prompt, `--spec 8` (tok/s) | 13,121 | 14,994 |
-| 64k prompt, `--spec 8` (tok/s) | 12,812 | 14,582 |
-| Decode, `--spec 0`: conversation, structured, prose (tok/s) | 268, 429, 257 | 285, 466, 272 |
-| Decode, `--spec 8`: conversation, structured, prose (tok/s) | 436, 890, 359 | 464, 966, 401 |
-| Window at `--spec 8`: conversation, structured, prose (ms) | 6.36, 8.08, 5.91 | 5.78, 7.36, 5.51 |
-| Tokens a window at `--spec 8` | 2.77, 7.19, 2.12 | 2.68, 7.11, 2.21 |
-
-A window is 7% to 9% shorter with W4G32 and a prompt reads 14% faster. The packs write different texts, so three fixtures
-do not compare their acceptance. Over 569 paired prompts sampled at temperature 1, thinking off and on and up to 96k tokens
-of context, W4G32 kept as many drafts: 2.76 tokens a window against 2.75, a mean paired change of +0.7% (95% interval −0.4%
-to +1.9%), with the stock drafter in both and before the changes below.
-
-Prompts of the same kind, 574 for each pack and up to 96k tokens, before and after the hyper-connections took larger tiles
-and FP16 shares and the window's plan became records:
-
-| | GSQ-RCO IQ3_S Uncensored | AutoRound W4G32 |
-| --- | ---: | ---: |
-| Window (ms) | 7.12 → 6.59 | 6.76 → 6.08 |
-| Decode (tok/s) | 414 → 441 | 431 → 477 |
-| Prompt (tok/s) | 10,720 → 11,978 | 12,260 → 13,905 |
-| Tokens a window, mean paired change (95% interval) | +0.0% (−1.4% to +1.4%) | +1.6% (−0.04% to +3.3%) |
-
-W4G32 before and after the prompt's FP16 and int8 products, the drafter's own block kernels and the launches beside a
-window's: a window at `--spec 8` takes 5.73 → 5.47 ms in conversation and 7.28 → 6.88 ms in structured text, and a prompt
-of 33,323 tokens reads at 15,270 → 18,826 tok/s at `--spec 0`. The tables above are older than these changes.
-
-A cold prompt of 500,000 tokens read at 12,000 tok/s with W4G32 and 10,700 tok/s with IQ3_S before them, with
-`--max-context 524288`.

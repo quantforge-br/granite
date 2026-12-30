@@ -29,16 +29,20 @@ by its file name, so each entry needs its own file.
 
 ## Checks at start
 
-Each entry is checked before anything loads, by the engine's own rules:
+Entries are checked before the server starts serving:
 
 | | Model entry or command line | Top-level `engine` |
 |---|---|---|
 | Flag the model does not have | stops the start | left out for that model; a start line says so |
-| Value the model refuses (`max-context` past its maximum) | stops the start | stops the start |
 | Unknown name | stops the start | stops the start |
+| Value the model refuses (`max-context` past its maximum, `spec` without a drafter) | stops the load | stops the load |
+
+Flags, projectors and the GPU choice are checked before anything loads. Limits that depend on the model's plan (`max-context`
+past its maximum, a spec window without a drafter) are checked when the model loads, before it serves its first request.
 
 `kv` takes the forms the model has (`inkling2`: `fp16`, `fp8`, `int8`; `qwen4exp`: `int8`, `basinkv`; `mistral5`:
-`fp8`, `int8`, `basinkv`; `muse_glimmer`: `basinkv`, or no `kv` for the trained form on the cards; `hy_v4_flash`: `int8`, `basinkv`; `nemotron_h`: none);
+`fp8`, `int8`, `basinkv`; `muse_glimmer`: no `kv` (the pack's cache format on the cards) or `basinkv`;
+`hy_v4_flash`: `int8`, `basinkv`; `nemotron_h`: none);
 another value stops the start.
 Two entries that answer to the same name (an alias, or the same file), or two entries sharing a conversation folder on disk,
 stop the start too. Copies of one pack share a cache folder, so with
@@ -63,7 +67,7 @@ Clients wait through a swap; they do not get a 503 for it. A streamed response s
 |---|---|
 | Conversations on disk | kept in each model's folder |
 | Conversations in RAM and slots | written to disk at exit when `conversation-cache-disk-mib` is on (not `qwen4exp`, which parks none); otherwise lost |
-| Sleeping engine | wakes on the next request for it |
+| Sleeping engine | a sleeping target wakes on its next request; a sleeping model being swapped out is ended |
 | `POST /v1/vram` | the machine's; a model loaded later applies the last reserve too |
 | Metrics | per model (`GET /metrics?model=NAME`) |
 

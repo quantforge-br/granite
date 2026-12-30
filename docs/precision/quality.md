@@ -17,7 +17,8 @@ granite scores a model against a full-precision reference on the same text, thro
   below are skipped, a tiny underestimate.
 - **Reported:** PPL, mean KLD (the tables also give median and p99) and top-1 agreement.
 - **Length:** 20 chunks for a quick check. A change to numerics needs 100.
-- **Coverage:** the 256-token prefill halves run the prompt path for that length (Inkling 2 Mini's experts through MMQ).
+- **Coverage:** the 256-token prefill halves run the prompt path for that length (Inkling 2 Mini's NVFP4 experts through
+  tiled fp16 tensor cores, its Q8_0 experts and any experts spilled to RAM through MMQ).
 - **Determinism:** two runs of one build match row for row, with the placement pinned (see [greedy identity](#greedy-identity)).
 
 ## The BF16 reference
@@ -60,7 +61,7 @@ fixtures greedy through each and prints `GREEDY IDENTICAL` or the first differen
 (`mistral5`, `nemotron_h`) drafts only with `--drafter FILE` among the engine's arguments.
 
 Drafting on and off, token by token: one engine session per configuration over `--serve`, with the model's cards
-(`--gpu 0,1` for `mistral5` and `muse_glimmer`, which need two):
+(`--gpu 0,1` for `mistral5`, `muse_glimmer`, `nemotron_h` and `hy_v4_flash`, which need two):
 
 ```sh
 bin/granite --serve --model MODEL.granite {--spec 0 | --spec 8} --gpu 0 --max-context 8192
