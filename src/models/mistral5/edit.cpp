@@ -99,7 +99,9 @@ bool parse_edit(const std::vector<uint8_t>& bytes, const Geometry& geo, const st
     }
     if (next != size || header.members.size() != ranges.size() + (header.get("__metadata__") != nullptr))
         return fail("unexpected data");
-    edit = std::move(tmp);
+    // No active block means no device upload and the unedited cache identity.
+    const bool active = std::any_of(tmp.offsets.begin(), tmp.offsets.end(), [](int offset) { return offset >= 0; });
+    edit = active ? std::move(tmp) : Edit{};
     return true;
 }
 

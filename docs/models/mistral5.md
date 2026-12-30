@@ -253,7 +253,7 @@ bin/granite --serve \
   --edit-strength 1.0 --gpu 1,0 --kv fp8 --spec 0 --max-context 262144
 ```
 
-The edit loader accepts the rank-3, width-3072 file format for mixers 8 to 35. It verifies finite values and orthonormal bases before allocating the edit. Strength zero leaves all edit pointers disabled, which is the force-zero control. Strength values are limited to `[0, 2]`. A pack that carries its own `residual_edit` section in this format applies it, and `--edit` is then refused.
+The edit loader accepts the rank-3, width-3072 file format for mixers 8 to 35. It checks finite values and orthonormal bases even at zero strength. If all gains are zero after any override, the loader skips the upload to both cards and the session uses the unedited cache identity. Strength values are limited to `[0, 2]`. A pack that carries its own `residual_edit` section in this format applies it, and `--edit` is then refused.
 
 The projection's sums run in a fixed order, so a row holds the same bits in every run and in a window of any width: greedy replies repeat, and the drafter keeps the text of `--spec 0` with the edit on (40 of 40 replies).
 
