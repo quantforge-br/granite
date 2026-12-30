@@ -751,8 +751,8 @@ def make_handler(target: Service | Router):
             checked_return_progress(req)                      # and a return_progress that is not a boolean
             self.svc.reasoning_budget(req)
             stop_strings(req)
-            self._open_live("chatcmpl-" + uuid.uuid4().hex[:24], req)
             req[LOGPROBS_KEY] = checked_logprobs(req)         # and a bad logprobs / top_logprobs
+            self._open_live("chatcmpl-" + uuid.uuid4().hex[:24], req)
             self._take_turn(bool(req.get("stream")))
             self.svc.load()
             req[BIAS_KEY] = checked_bias(req, self.svc.engine)     # a bad logit_bias is a 400 before streaming
