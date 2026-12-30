@@ -1,7 +1,7 @@
 // tests/program/session_engine_test.cpp - the serve loop over a stand-in model whose session parks no conversation (this binary run with
 // --serve): with the conversation cache asked for, a request of another conversation is served and does not end the engine; a STOP ends
-// the request it was sent for and no other; every refused picture is one line; a question after a cancelled or grammatically dead reply
-// reads its last pick. CPU only.
+// the request it was sent for and no other; every refused picture is one line; a reply its grammar cannot continue ends as an
+// error. CPU only.
 #include "program/serve/session_engine.hpp"
 
 #include "granite/core/checkpoint_regions.hpp"
@@ -44,17 +44,12 @@ class Session final : public model::ModelSession {
 public:
     Result decode_window(const model::DecodeRequest& r) override {
         std::this_thread::sleep_for(kStep);
-        if (r.logits) {   // an ASK draw: the question's first row (the reply's last pick) names the letter
-            for (int i = 0; i < kVocab; ++i) r.logits[i] = i == first_ ? 1.0f : 0.0f;
-            return {};
-        }
         const int step = r.sampling && !r.sampling->greedy ? 2 : 1;
         for (int i = 0; r.row_tokens && i < r.n_tokens; ++i) r.row_tokens[i] = (r.tokens[i] + step) % kVocab;
         if (r.next_token) *r.next_token = (r.tokens[r.n_tokens - 1] + step) % kVocab;
         return {};
     }
     Result prefill_chunk(const model::PrefillRequest& r) override {
-        if (r.n_tokens > 0) first_ = r.tokens[0];
         for (int i = 0; i < r.n_tokens && !(r.stop && r.stop()); ++i) {
             std::this_thread::sleep_for(kStep);
             if (r.progress) r.progress(i + 1);
@@ -71,9 +66,6 @@ public:
         s.regions.clear();
         return {};
     }
-
-private:
-    int first_ = -1;   ///< the first token of the last prefill, which a question reads
 };
 
 class Model final : public model::LoadedModel {
@@ -213,50 +205,16 @@ void lines(const std::string& self, const std::string& log) {
     check(c.size() == 17 && c[5] == "cancel" && std::stoi(c[14]) > 0 && std::stoi(c[14]) < 39, "a prompt stopped on its way counts the tokens read",
           c.size() == 17 ? c[14] : "");
 
-    // a question asked after a reply that stopped before its limit reads the last pick the reply wrote, not the one
-    // before it; the same for a reply its grammar could not continue
-    for (int kind = 0; kind < 2; ++kind) {
-        int last = -1;
-        std::vector<std::string> d;
-        std::string endline;
-        if (kind == 0) {
-            e.send("GEN 50 temperature=0 5\n");
-            int got = 0;
-            for (;;) {
-                const std::string line = e.next({"T ", "DONE", "ERR"});
-                if (line.rfind("T ", 0) == 0) {
-                    last = std::stoi(line.substr(2));
-                    if (++got == 3) e.send("STOP\n");
-                } else {
-                    endline = line;
-                    d = program::split(line, ' ');
-                    break;
-                }
-            }
-            check(d.size() == 17 && d[5] == "cancel", "a reply stopped while writing ends as cancel", endline);
-        } else {
-            e.send("GEN 10 logit_bias=3:-100 grammar={\"kind\":\"json_schema\",\"schema\":{\"enum\":[\"z\"]}} 5\n");
-            for (;;) {
-                const std::string line = e.next({"T ", "DONE", "ERR"});
-                if (line.rfind("T ", 0) == 0) {
-                    last = std::stoi(line.substr(2));
-                } else {
-                    endline = line;
-                    d = program::split(line, ' ');
-                    break;
-                }
-            }
-            check(d.size() == 17 && d[5] == "error", "a reply its grammar cannot continue ends as error", endline);
-        }
-        std::string letters;
-        for (int i = 0; i < kVocab; ++i) letters += (i ? "," : "") + std::to_string(i);
-        e.send("ASK n=" + std::to_string(kind + 1) + " ids=10,11 letters=" + letters + "\n");
-        const std::string a = e.next({"LETTER", "ASK ERR"});
-        const std::vector<std::string> w = program::split(a, ' ');
-        check(last >= 0 && w.size() >= 3 && w[0] == "LETTER" && std::stoi(w[2]) == last,
-              kind == 0 ? "a question after a cancel reads the last pick" : "a question after a grammar error reads the last pick",
-              a + " (last pick " + std::to_string(last) + ")");
-    }
+    // stopped while it writes
+    e.send("GEN 50 temperature=0 5\n");
+    for (int i = 0; i < 3; ++i) (void) e.next({"T ", "DONE", "ERR"});
+    e.send("STOP\n");
+    const std::vector<std::string> w = e.done();
+    check(w.size() == 17 && w[5] == "cancel" && std::stoi(w[1]) >= 3 && std::stoi(w[1]) < 50, "a reply stopped while writing ends as cancel",
+          w.empty() ? "" : w[0]);
+    e.send("GEN 10 logit_bias=3:-100 grammar={\"kind\":\"json_schema\",\"schema\":{\"enum\":[\"z\"]}} 5\n");
+    const std::vector<std::string> g = e.done();
+    check(g.size() == 17 && g[5] == "error", "a reply its grammar cannot continue ends as error", g.empty() ? "" : g[0]);
 
     // a reason that holds bytes of the file is one line, and an empty one is a refusal too
     const std::string image = (std::filesystem::temp_directory_path() / "session_engine_test.image").string();

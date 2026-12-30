@@ -179,14 +179,6 @@ public:
     /// Adds a checkpoint to the chain; the least recently used one goes first past --prompt-cache.
     void keep_check(ConvCheckpoint&& c);
     uint64_t check_clock{};
-    /// `live` and `checks` were read with the model's residual edit from this token on (-1: without it): what a request
-    /// with another start may go on from is only what comes before both (core::same_reading).
-    int64_t edit_from = -1;
-    /// The start of the exchange the last request belongs to, when it named one (-1: none): the last checkpoint before it
-    /// stays in the chain, for a reading of the exchange with the edit or, later, without it.
-    int64_t turn_from = -1;
-    bool edited{};          ///< the model has a residual edit loaded
-    bool switches_edit{};   ///< and a request may leave it off, or start it inside its prompt
     std::optional<granite::core::ConversationCache> conversations;
     // the disk tier under it (--conversation-cache-dir): what leaves the session or the RAM cache is written there,
     // and a prompt that starts with a stored conversation reads it back, after a restart too
@@ -195,7 +187,7 @@ public:
     static constexpr int64_t kDiskStaleTokens = 4096;   // a stored copy this close to the chain's end is kept
     static constexpr uint64_t kDiskQueueCap = 4ull << 30;   // images waiting for the writer, in RAM
     uint64_t disk_floor{};
-    bool disk_has(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks, int64_t from);
+    bool disk_has(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks);
     int64_t pp_total{};
     int64_t pp_from{};
     int64_t pp_next_check{};
@@ -239,43 +231,10 @@ public:
     void take_prompt_ids(const std::string& line);
     /// PMATCH <handle> | PFREE <handle>, from the main loop.
     void prompt_command(const std::string& line);
-    // ---- ASK ids=<id,...> letters=<id,...>: between two windows of a reply, the model reads the question the server
-    // asks about the answer it has opened and names one of `letters` (`LETTER <id> <ms>`, or `ASK ERR <why>`).  The
-    // state goes back to where it stood and the reply goes on as if nothing had been asked.  The reader thread takes
-    // the line in; the request serves it at its next window, once.
-    struct Asked {
-        std::vector<int32_t> ids, letters;
-        int64_t tag = 0;    ///< the client's own number for this question, given back with its answer
-        int64_t of = 0;     ///< the request it was asked of: `reads` when its line came in
-    };
-    std::mutex ask_mu{};
-    Asked asked{};
-    std::atomic<bool> ask_req{};
-    /// Requests read from the input (the reader thread) and the one the command loop is on (take_line).  A question
-    /// belongs to the request that was the last one read when its line came in, so a reply is never asked of another's.
+    /// Requests read from the input (the reader thread) and the one the command loop is on (take_line).
     std::atomic<int64_t> reads{};
     int64_t runs = 0;
-    /// What a waiting question is to the request now running.
-    enum class AskWhen { none, mine, older, later };
-    /// The pick no window of the last reply read, for a question asked after its DONE; -1 when the reply ended on an
-    /// end token, whose own mark the question's rows open with.
-    int32_t ask_tail = -1;
-    /// Where that reply ended, which is where the session stands; -1 when no reply is there to ask about.
-    int64_t ask_pos = -1;
-    /// ASK, from the reader thread: held and answered at the next window, or between requests (the "ASK" line it
-    /// leaves behind wakes the command loop).
-    void take_ask_line(const std::string& line);
-    /// ASK between requests: the question is read where the last reply ended.
-    virtual void ask_after_reply() {
-        Asked q;
-        if (take_ask(q, runs) == AskWhen::none) return;
-        std::printf("ASK ERR %lld this engine answers no question about a reply\n", (long long) q.tag);
-        std::fflush(stdout);
-    }
-    /// What the waiting question is to request `serial`, and the question itself.  `mine` and `older` move it out and
-    /// clear the flag; `later` leaves it waiting for the request it was asked of.
-    AskWhen take_ask(Asked& out, int64_t serial);
-    /// The last request a STOP was for: the last one read when the line came in, as for a question. One that arrives
+    /// The last request a STOP was for: the last one read when the line came in. One that arrives
     /// between requests is for the one that ended, and one that arrives before its request begins waits for it.
     std::atomic<int64_t> stop_of{-1};
     std::atomic<bool> stdin_lost{};
@@ -285,22 +244,19 @@ public:
     std::atomic<bool> reader_stop_{};
     std::mutex in_mu{};
     std::condition_variable in_cv{};
-    /// A line waiting, with the number of the request it came in with: the reader counts the requests it reads, so a
-    /// question is answered of the very reply its client was reading, whatever the engine made of the lines between.
+    /// A line waiting, with the number of the request it came in with: a STOP names its request by that number,
+    /// whatever the engine made of the lines between.
     struct InLine {
         std::string text;
         int64_t of = 0;
     };
     std::deque<InLine> in_lines{};
     /// Takes the front line, and with it the request it belongs to: in_mu is held.  A new request begins here, even one
-    /// that is refused before it reads anything, so no question of it finds the reply before it still in place.
+    /// that is refused before it reads anything.
     std::string take_line() {
         InLine line = std::move(in_lines.front());
         in_lines.pop_front();
-        if (line.of != runs) {
-            runs = line.of;
-            ask_pos = -1;
-        }
+        runs = line.of;
         return std::move(line.text);
     }
     bool in_eof{};
@@ -322,7 +278,6 @@ public:
         // instead of reading its history again.
         std::vector<int32_t> ids;
         bool cached = false;           ///< idle, and its sessions still hold `ids`
-        int64_t edit_from = -1;        ///< the first of `ids` read with the model's edit; -1: none
         std::vector<ImgKey> imgs;      ///< the pictures in `ids`: a later request reuses them only with the same ones
         // the checkpoint its prompt read took at the last turn boundary (the history before the new turn's header): a
         // client's next turn renders the history again without this reply's thinking, so it matches the slot's
@@ -349,7 +304,6 @@ public:
         std::vector<int32_t> live;
         std::vector<ImgKey> live_imgs;
         bool live_ok = false;
-        int64_t edit_from = -1;
         std::vector<ConvCheckpoint> checks;
     };
     int admit_slot{};

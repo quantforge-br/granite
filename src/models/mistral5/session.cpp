@@ -27,7 +27,6 @@
 #include "granite/core/card_pair.hpp"
 #include "granite/core/checkpoint_regions.hpp"
 #include "granite/core/conversation_cache.hpp"
-#include "granite/core/conversation_store.hpp"
 #include "granite/core/diag.hpp"
 #include "granite/core/stage_clock.hpp"
 #include "granite/kernels/pair_sum.hpp"

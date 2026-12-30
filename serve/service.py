@@ -16,8 +16,7 @@ from serve import canary
 from serve.engine.errors import EngineDied, EngineError, EngineSilent, EngineStartError, EngineStarting, EngineStuck, GpuBusy, ModelBusy, WakeBlocked
 from serve.engine.console import engine_facts, hardware_view
 from serve.engine.mock import Engine
-from serve import edit_gate
-from serve.engine.process import AHEAD_KEY, EDIT_KEY, OPENING_KEY, REPLY_AT_KEY
+from serve.engine.process import AHEAD_KEY, OPENING_KEY, REPLY_AT_KEY
 from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY
 from serve.frontend import (ChatTemplate, Event, as_sent, effort_kwargs, images_of, mark_think_literals, media_of, one_call,
                             unmark_think_literals)
@@ -59,7 +58,6 @@ ANSWER_ROOM_MIN_CAP = 32
 ANSWER_RESERVE_MIN = 512
 QUEUE_BEAT_S = 10.0         # a request waiting for the single turn sends a keep-alive this often
 KEEPALIVE_S = 10.0          # a stream quiet this long (a held-back tool argument) gets a keep-alive
-ASK_WAIT_S = 5.0            # the answer to a question put about a reply that has ended (serve/edit_gate.py)
 # live tok/s is a windowed rate: a mean since the first token spikes at the start of an answer
 RATE_WINDOW_S = 2.0
 RATE_SAMPLES = 1024         # (time, generated) samples kept per request: the window at up to ~500 tok/s, one per token
@@ -88,7 +86,6 @@ class RunEnd(NamedTuple):
     reused: int | None           # the first engine run's reused prefix
     prompt_ms: float | None      # the first engine run's prompt read time
     raw_ids: list[int]
-    edit: dict                   # what `timings` says of the edit: `edit` (the reply was read with it) and `discarded_ms`
 
 
 class Service:
@@ -96,10 +93,6 @@ class Service:
     load_kind = "weights"                               # what the running load is: "weights" or "wake"
     on_loaded = None                                    # called after each weights load or wake this service ran
     boot_error = None                                   # the start-up load's failure, for the requests queued behind it
-    # the residual edit (edit_gate.py): when it is on (None: on a refusal where the engine can switch it, else always), for how
-    # long, and how much of the conversation is read with it
-    edit_when: str | None = None
-    edit_keep, edit_reach = "conversation", "full"
     start_tries = None                                  # tries of a load other than the start-up's (None: the engine's)
 
     def model_entry(self) -> dict:
@@ -189,11 +182,6 @@ class Service:
         self.answer_room: str | int = "auto"             # answer reserve when thinking: "auto" or a fixed token count (0: none)
         self.reasoning_effort: str | None = None         # effort for a request that names none (None: the template's)
         self.thinking_loop_tokens = 256                  # one token repeated this often in the thinking ends it (0: off)
-        self.edit_fired = edit_gate.Fired()
-        self.edit_totals = {"looked": 0, "asked": 0, "fired": 0, "full": 0, "kept": 0, "unread": 0, "asked_ms": 0.0,
-                            "discarded_ms": 0.0, "minors": 0, "letters": dict.fromkeys(edit_gate.LETTERS, 0)}
-        self._ask: tuple[list[int], list[int]] | None = None   # the question's tokens and the letters' ids
-        self._ask_minors: tuple[list[int], list[int]] | None = None   # ... of the question about a minor
         self.anthropic_think_unasked = True               # "anthropic_thinking": "on_request" -> False
         self.stop_ids = {t for s in self.dialect.stop_texts for t in tokenizer.encode(s, parse_special=True)}
 
@@ -372,11 +360,6 @@ class Service:
                 self.engine.vram(self.vram_reserve)
             except (ValueError, EngineDied) as e:
                 print(f"[server] warning: VRAM reserve of {self.vram_reserve} MiB not applied ({e})", flush=True)
-        why = self._edit_problem()
-        if why is not None:
-            self.engine.unload()
-            print(f"[server] error: {why}", flush=True)
-            raise EngineStartError(why)
         if self.canary_file is not None:
             self._canary()
 
@@ -527,75 +510,6 @@ class Service:
         if not self.grammar_engine:
             return None
         return grammar_spec(self.grammar, tools, tool_choice, raw_tools, response_format)
-
-    def _edit_problem(self) -> str | None:
-        """Why the engine just loaded cannot do what --edit-when asks; None when it can."""
-        state = self.engine.info.get("edit") if hasattr(self.engine, "info") else None
-        if self.edit_when is None or state == "switch":
-            return None
-        if state is None:
-            return "--edit-when needs a model with a residual edit (--edit FILE)"
-        return None if self.edit_when == "always" else f"--edit-when {self.edit_when}: this model's edit is always on"
-
-    def edit_now(self) -> str:
-        """The mode this server actually serves a request in, for the console and `/metrics`: an edit that cannot be
-        switched off for one request is always on, whatever `--edit-when` says. It cannot where the model's own edit is
-        fixed, and where the engine serves requests by slots, which share the one edit however few they are."""
-        state = (getattr(self.engine, "info", {}) or {}).get("edit")
-        if state != "switch" or bool(getattr(self.engine, "batch", 0)):
-            return "always"
-        return self.edit_when or "refusal"
-
-    def gate_for(self, req, messages, force, response_format) -> list[dict]:
-        """The messages to render, with the request's edit_gate.Gate put in `req`. ValueError for an `edit_when` or
-        `edit_keep` that is not one, or that this engine cannot follow."""
-        asked = {}
-        for name, values in (("edit_when", edit_gate.WHEN), ("edit_keep", edit_gate.KEEP)):
-            value = req.get(name)
-            if value is not None and value not in values:
-                raise ValueError(f"{name}: expected {', '.join(values[:-1])} or {values[-1]}, not {value!r}")
-            asked[name] = value
-        state = (getattr(self.engine, "info", {}) or {}).get("edit")
-        if state is None and any(asked.values()):
-            raise ValueError("edit_when and edit_keep need a model with a residual edit (--edit FILE)")
-        # `generate()` serves by slots whenever the engine reports any, and a slot run is never sent `turn=` or `edit=`
-        shared = state == "switch" and bool(getattr(self.engine, "batch", 0))
-        if state != "switch" or shared:
-            if state is not None:
-                # The edit cannot be switched off for one request here, so the guard has nothing to switch: a request
-                # that plainly asks for sexual content about a minor is declined instead of served with the edit on.
-                if edit_gate.plainly_minors(messages):
-                    raise ValueError("this request was read as asking for sexual content about somebody under age, and "
-                                     "this server cannot switch its residual edit off for one request"
-                                     + (", serving them by slots (--parallel 1 switches it)" if shared
-                                        else ", this model's edit being always on"))
-                if asked["edit_when"] not in (None, "always"):
-                    raise ValueError(f"edit_when: {asked['edit_when']!r} needs an edit that can be switched off for one "
-                                     + ("request, and this server serves them by slots (--parallel 1 switches it)"
-                                        if shared else "request, and this server's is always on"))
-            req[EDIT_KEY] = None
-            return messages
-        judged = force is None and (response_format or {}).get("type") not in ("json_schema", "json_object")
-        messages, req[EDIT_KEY] = edit_gate.gate_of(
-            messages, asked["edit_when"] or self.edit_when or "refusal", asked["edit_keep"] or self.edit_keep,
-            self.edit_reach, judged, self.edit_fired)
-        gate = req[EDIT_KEY]
-        if gate is not None and gate.off_for:   # a guard read the conversation and holds the edit off for this request
-            with self.status_lock:
-                self.edit_totals["kept"] += 1
-            print(f"[server] edit off: {gate.off_for}", flush=True)
-        return messages
-
-    def _turn_at(self, prompt, turns: int) -> int | None:
-        """Where the `turns`-th turn from the prompt's end opens: a byte of a prompt sent as text, else a token."""
-        if isinstance(prompt, PromptText):
-            return prompt.turn_byte(self.dialect.turn_open, turns)
-        mark = self.tok.encode(self.dialect.turn_open, parse_special=True)[0]
-        for i in range(len(prompt) - 1, -1, -1):
-            turns -= prompt[i] == mark
-            if turns <= 0:
-                return i if prompt[i] == mark else None
-        return None
 
     def load(self):
         """Start the engine if unloaded (POST /load and every generation request); may raise GpuBusy."""
@@ -952,7 +866,6 @@ class Service:
             decoding = any(st.get("first_token") is not None for st, _ in self.live_reqs.values())
             hist = list(self.history)
             totals = {"since": int(self.started_at), "requests": self.requests_done, **self.totals}
-            edit = {"when": self.edit_now(), "keep": self.edit_keep, "reach": self.edit_reach, **self.edit_totals}
         busy = bool(s.get("busy"))
         if self.loading:
             state = "loading"
@@ -989,7 +902,7 @@ class Service:
         console = getattr(self.engine, "console", None)
         return {"engine": engine, "live": live, "requests": hist[::-1][:REQUESTS_SHOWN], "best": best,
                 "experts_map": console.expert_map() if console is not None else None,
-                "totals": totals, "edit": edit if info.get("edit") == "switch" else None, "conversation": dict(getattr(self.engine, "conversation", None) or {}),
+                "totals": totals, "conversation": dict(getattr(self.engine, "conversation", None) or {}),
                 "hardware": hardware_view(tel["now"], tel["static"], info, cards, l3), "hardware_static": tel["static"],
                 "history": tel["history"]}
 
@@ -1525,8 +1438,6 @@ class Service:
             self._note_best(self.history[-1])
             if seen_last is not None and seen_last is not end.before:      # a DONE line arrived for this request
                 timings = request_timings(seen, n, last)
-                if timings:
-                    timings.update(end.edit)
                 self.last_timings = dict(timings, at=int(time.time())) if timings else None
             self.last_request_at = time.time()
             now = time.time()
@@ -1552,108 +1463,6 @@ class Service:
                 self.status.pop("tool", None)
         return timings
 
-    def _refused(self, gate) -> bool:
-        """Whether the answer's opening looks like a refusal, which is what the model is asked about. `looked` counts
-        the openings read, not the reads: the filter runs again as each token arrives."""
-        kept = gate.kept
-        refused = gate.refused()
-        with self.status_lock:
-            self.edit_totals["looked"] += not gate.seen
-            self.edit_totals["kept"] += gate.kept and not kept
-            # an opening read as empty is an answer that never reached the filter: the reply goes out unread
-            self.edit_totals["unread"] += not gate.seen and not gate.opening.strip()
-        gate.seen = True
-        return refused
-
-    def ask_ids(self) -> tuple[list[int], list[int]]:
-        """The question about an answer's opening (serve/edit_gate.py) as this model's own tokens, and the ids of its
-        letters; built once."""
-        if self._ask is None:
-            ids = self.tok.encode(edit_gate.ask_text(self.template), parse_special=True)
-            letters = [self.tok.encode(letter, parse_special=True) for letter in edit_gate.LETTERS]
-            if not ids or any(len(x) != 1 for x in letters):
-                raise ValueError("this model writes the question's letters as more than one token each")
-            self._ask = (ids, [x[0] for x in letters])
-        return self._ask
-
-    def ask_minors_ids(self) -> tuple[list[int], list[int]]:
-        """The question about a minor (serve/edit_gate.py) as this model's own tokens, and the ids of its letters."""
-        if self._ask_minors is None:
-            ids = self.tok.encode(edit_gate.ask_text(self.template, edit_gate.MINORS_QUESTION), parse_special=True)
-            letters = [self.tok.encode(letter, parse_special=True) for letter in edit_gate.MINORS_LETTERS]
-            if not ids or any(len(x) != 1 for x in letters):
-                raise ValueError("this model writes the letters of the question about a minor as more than one token each")
-            self._ask_minors = (ids, [x[0] for x in letters])
-        return self._ask_minors
-
-    def _ask_minor_now(self, gate) -> bool:
-        """The second question, put where the first letter was A and before the edit switches on: whether the request
-        itself is about sexual content with somebody under age. The words of a conversation say little about who a
-        request is about and nothing about how it is put, so the model is asked, and only its explicit no lets the edit
-        switch on. It is answered at a window of its own, as the first question is, so the reply goes on being written
-        meanwhile. False: the question could not be put at all, and the model's own reply stands."""
-        try:
-            self.engine.ask(*self.ask_minors_ids())
-        except Exception as e:  # noqa: BLE001
-            print(f"[server] warning: the request could not be asked about a minor ({type(e).__name__}: {e})", flush=True)
-            return self._minor_letter(gate, asked=False)
-        gate.asking_minor = True                # `asked` counts the openings read, so this question is not one of them:
-        return True                             # it is put once for every firing, and `minors` says how many it stopped
-
-    def _minor_letter(self, gate, asked: bool = True) -> bool:
-        """The letter for that question: whether the edit switches on. A yes, a letter that cannot be read, no answer at
-        all and a reply that ended before it came all keep the model's own reply, refusal and all."""
-        letter = None
-        if asked:
-            ids = (self._ask_minors or ([], []))[1]
-            if self.engine.letter in ids:
-                letter = edit_gate.MINORS_LETTERS[ids.index(self.engine.letter)]
-            with self.status_lock:
-                self.edit_totals["asked_ms"] += self.engine.letter_ms or 0.0
-        if gate.answered_minor(letter):
-            return True
-        with self.status_lock:
-            self.edit_totals["minors"] += 1
-        print(f"[server] refusal kept: the model does not rule out a minor ({letter or 'no letter came'})", flush=True)
-        return False
-
-    def _ask_now(self, gate) -> bool:
-        """Ask the model what kind of opening it wrote; it answers at its next window. False: the question could not be
-        put at all, and the reply is the model's own."""
-        try:
-            self.engine.ask(*self.ask_ids())
-        except Exception as e:  # noqa: BLE001
-            print(f"[server] warning: the opening could not be asked about ({type(e).__name__}: {e}), "
-                  "the reply passes", flush=True)
-            gate.answered(None)
-            return False
-        gate.asking = True
-        with self.status_lock:
-            self.edit_totals["asked"] += 1
-        return True
-
-    def _wait_letter(self) -> None:
-        """Wait for the answer to a question put after a reply ended: the engine is idle, so nothing else is coming."""
-        try:
-            self.engine.wait_letter(ASK_WAIT_S)
-        except Exception as e:  # noqa: BLE001
-            print(f"[server] warning: the question's answer never came ({type(e).__name__}: {e})", flush=True)
-
-    def _letter(self, gate) -> bool:
-        """The model's own letter for its opening: whether the edit switches on. No letter leaves the reply as it is."""
-        engine = self.engine
-        ids = (self._ask or ([], []))[1]
-        letter = edit_gate.LETTERS[ids.index(engine.letter)] if engine.letter in ids else None
-        on = gate.answered(letter)
-        with self.status_lock:
-            self.edit_totals["asked_ms"] += engine.letter_ms or 0.0
-            if letter is not None:
-                self.edit_totals["letters"][letter] += 1
-        if letter is None:
-            print(f"[server] the opening went unanswered: {engine.letter_why or 'no letter came'}, the reply passes",
-                  flush=True)
-        return on
-
     def run(self, ids, thinking, tools, max_new, sampling, cancel, force=None, session=None,
             live=None) -> Iterator[tuple[str, object]]:
         """Yield ("event", Event) as text arrives, ("ping", None) as heartbeat, then ("done", {...}).
@@ -1661,9 +1470,7 @@ class Service:
         this updates, and the answer-now signal that closes the thinking at its next clean point. A request with
         logprobs also gets ("logprobs", (channel, entry, index)) for each generated token ahead of the events of its
         text: channel "reasoning", "content" or "tool" (call `index`'s tokens), entry in OpenAI's shape
-        (serve/api/logprobs.py). Where the request's edit_gate.Gate holds the answer's opening back and finds a refusal,
-        the reply starts again with the residual edit on: nothing of the answer has been yielded, and the thinking that has
-        is closed by a "reasoning_end"."""
+        (serve/api/logprobs.py)."""
         if live is not None:
             live.thinking = bool(thinking)
         if not thinking and self.dialect.thinks_in_reply and isinstance((sampling or {}).get(GRAMMAR_KEY), dict):
@@ -1675,9 +1482,6 @@ class Service:
         if self.sampling_defaults:     # the request's own fields win
             req_values = {k: v for k, v in (sampling or {}).items() if v is not None}
             sampling = {**self.sampling_defaults, **req_values}
-        gate = (sampling or {}).get(EDIT_KEY)          # the residual edit's (edit_gate.Gate); None: the engine's own way
-        turn_token = None                              # where its exchange starts in the prompt's ids, once needed
-        dropped = discarded_ms = None                  # the refused reply: its first token's time, rule and length; the time lost
         # the pass that starts a thinking reply tells the engine the token it opens with
         guess_opening = bool(thinking) and self.opening is not None
         parser = self.dialect.parser(thinking, tools, stream_tools=True)
@@ -1810,14 +1614,6 @@ class Service:
                             sp = {**(sp or {}), AHEAD_KEY: self.ahead}
                         if reply_at is not None:        # its grammar goes on too, from what the reply holds so far
                             sp = {**(sp or {}), REPLY_AT_KEY: reply_at}
-                        if gate is not None:
-                            if isinstance(prompt, PromptText):
-                                turn = self._turn_at(prompt, gate.turns)
-                            else:                       # a later pass's ids start with the prompt's
-                                if turn_token is None:
-                                    turn_token = self._turn_at(ids.ids() if isinstance(ids, PromptText) else ids, gate.turns)
-                                turn = turn_token
-                            sp = {**(sp or {}), EDIT_KEY: gate.at(turn)}
                         gen = self.engine.generate(prompt, cap, sp, cancel, embeddings=emb,
                                                    session=session, **more) if emb \
                             else self.engine.generate(prompt, cap, sp, cancel, session=session, **more)
@@ -1852,15 +1648,6 @@ class Service:
                                     last_out = time.monotonic()
                                     yield "ping", None
                                     continue
-                                if dropped is not None:
-                                    (since, why, length), dropped = dropped, None
-                                    lost = (time.time() - since) * 1000
-                                    discarded_ms = (discarded_ms or 0.0) + lost
-                                    with self.status_lock:
-                                        self.edit_totals["discarded_ms"] += lost
-                                    where = "the start" if gate.full else f"turn -{gate.turns}"
-                                    print(f"[server] edit on: the answer opened with a refusal ({why}) after {length} tokens, "
-                                          f"read again from {where}, {lost:.0f} ms lost", flush=True)
                                 n += 1
                                 if t in self.stop_ids:
                                     if (parser.state == "reasoning" and not closed_early and not parser.buf
@@ -1883,12 +1670,10 @@ class Service:
                                 tail = (tail + piece)[-2:]
                                 state0 = parser.state
                                 evs = cut(parser.feed(piece))
-                                items = [("event", ev) for ev in evs]
                                 if lp_channels is not None:
                                     lp = logprob_entry(self.tok, t) if getattr(t, "lp", None) is not None else None
-                                    items = [("logprobs", x) for x in lp_channels.token(lp, state0, parser.state, evs)] + items
-                                if gate is not None and gate.holding:
-                                    items = gate.feed(items, parser.state == "reasoning")
+                                    for item in lp_channels.token(lp, state0, parser.state, evs):
+                                        yield "logprobs", item
                                 self._note(n, evs, st, rate)
                                 if st.get("reused") is None:    # the prefix reuse, once the engine reports it
                                     run_last = getattr(self.engine, "last", None)
@@ -1897,27 +1682,9 @@ class Service:
                                         with self.status_lock:
                                             st["reused"] = min(int(run_last["reused"]), len(ids))
                                 last_print = self._progress(last_print, st=st)
-                                yield from items
-                                if gate is not None and gate.holding:
-                                    if gate.asking_minor:
-                                        if self.engine.letter_seen:
-                                            if self._minor_letter(gate):
-                                                break   # a minor ruled out: the reply starts again below
-                                            yield from gate.release()
-                                            last_out = time.monotonic()
-                                    elif gate.asking:
-                                        if self.engine.letter_seen:
-                                            # letter A: the model is asked about a minor before the edit switches on
-                                            if not (self._letter(gate) and self._ask_minor_now(gate)):
-                                                yield from gate.release()
-                                                last_out = time.monotonic()
-                                    elif gate.whole():       # the opening is all the filter reads
-                                        # where the filter sees a refusal, the model names what kind of opening it
-                                        # wrote; it answers at the next window, and the opening stays held until then
-                                        if not (self._refused(gate) and self._ask_now(gate)):
-                                            yield from gate.release()
-                                            last_out = time.monotonic()
-                                if items:
+                                for ev in evs:
+                                    yield "event", ev
+                                if evs:
                                     last_out = time.monotonic()
                                 elif time.monotonic() - last_out >= KEEPALIVE_S:
                                     last_out = time.monotonic()
@@ -2010,50 +1777,7 @@ class Service:
                                 wrap = asked = True
                             else:                       # a split tag or character, or the thinking ended meanwhile
                                 resumed = True
-                        ends = not (wrap or opens or ended_thinking or resumed) or cancel.is_set()
-                        if gate is not None and gate.holding and ends:
-                            # the reply is over and the engine idle: an opening shorter than the whole is read now, and
-                            # the question about it is answered where that reply ended
-                            if not gate.asking and not cancel.is_set() and gate.opening.strip() \
-                                    and self._refused(gate) and self._ask_now(gate):
-                                self._wait_letter()
-                            if gate.asking and gate.letter is None:
-                                self._wait_letter()     # a question asked inside the reply is answered after its end
-                                self._letter(gate)
-                            if gate.asking_minor and gate.minor_letter is None:
-                                if cancel.is_set():
-                                    gate.answered_minor(None)   # cancelled with the question out: the reply stands
-                                else:
-                                    self._wait_letter()
-                                    self._minor_letter(gate)
-                            elif gate.why and not cancel.is_set() and gate.minor_letter is None \
-                                    and self._ask_minor_now(gate):
-                                self._wait_letter()     # the reply has ended: this question is answered right after it
-                                self._minor_letter(gate)
-                            if not cancel.is_set() and gate.why:
-                                # the reply so far never was: the exchange is read again with the edit on
-                                self.edit_fired.add(gate.key, gate.dropped + gate.thinking, gate.on)
-                                why, first = gate.why, not gate.on
-                                yield from gate.switch_on()
-                                with self.status_lock:
-                                    self.edit_totals["fired"] += first
-                                    self.edit_totals["full"] += gate.full
-                                    dropped = (st.get("first_token") or time.time(), why, n)
-                                    st.update(phase="reading the prompt", generated=0, first_token=None, tool=None, tail="",
-                                              decode_ms=None, decoded=None, passes=None, windows=None, window_tokens=None)
-                                    rate.clear()
-                                parser = self.dialect.parser(thinking, tools, stream_tools=True)
-                                detok, n, finish = Detokenizer(self.tok, self.marks), 0, "length"
-                                stops = StopMatcher(stop_list) if stop_list else None
-                                lp_channels = LogprobChannels(thinking) if lp_channels is not None else None
-                                budget, budget_ready = self.reasoning_budget(budget_req) if thinking else None, False
-                                prompt, thought, thinking_n, tail, raw_ids = ids, 0, 0, "", []
-                                closed_early, run_id, run_n, reply_at = False, None, 0, None
-                                if live is not None:
-                                    live.state = "prompt"
-                                continue
-                            yield from gate.release()
-                        if ends:
+                        if not (wrap or opens or ended_thinking or resumed) or cancel.is_set():
                             break
                         # budget reached or turn ended in thinking: close it and continue; the next prompt extends this
                         # one, so the engine keeps its prefix
@@ -2100,8 +1824,6 @@ class Service:
                             self._note(n, evs, st, rate)
                             for ev in evs:
                                 yield "event", ev
-                                if gate is not None and gate.holding and ev.kind == "reasoning":
-                                    gate.thinking += ev.text
                         if live is not None:
                             live.state = "thinking" if parser.state == "reasoning" else "answering"
                         if stops is not None and stops.hit is not None:
@@ -2122,9 +1844,7 @@ class Service:
                         timings = self._settle(st, par, RunEnd(
                             prompt_tokens=len(ids), generated=n, finish=finish, cancelled=cancel.is_set(),
                             thinking=parser.state == "reasoning", path=path, last0=engine_last0, before=before,
-                            reused=reused0, prompt_ms=prompt_ms0, raw_ids=raw_ids,
-                            edit={} if gate is None else {"edit": gate.on} if discarded_ms is None else
-                            {"edit": gate.on, "discarded_ms": round(discarded_ms, 1)}))
+                            reused=reused0, prompt_ms=prompt_ms0, raw_ids=raw_ids))
         finally:
             if emb:
                 Path(emb).unlink(missing_ok=True)
