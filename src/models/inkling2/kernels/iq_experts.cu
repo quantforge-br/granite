@@ -328,8 +328,6 @@ void tile_experts(const TiledExperts& L, uint8_t* experts, size_t stride, int n,
     }
 }
 
-size_t tiled_scratch_bytes(int64_t pairs, int64_t n_ff) { return (size_t) pairs * (size_t) (n_ff / 32) * sizeof(iqx::Q81); }
-
 void tiled_experts(const TiledExperts& L, const unsigned long long* ptr, const int32_t* start, const int32_t* n_groups,
                    const int32_t* dst, const int32_t* tok, int cap_groups, int rows, const void* x_q8_1, void* scratch,
                    float* out, void* stream) {
