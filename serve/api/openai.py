@@ -61,8 +61,8 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
 
     yield chunk({"role": "assistant", "content": ""})
     reading = progress                             # the prompt is still being read
-    calls = 0
-    streamed = {}                                  # tool call id -> index, for calls sent piece by piece
+    pieces = bool(req.get("stream"))               # a call goes out as it is written; a whole answer has it once it is over
+    started = {}                                   # tool call id -> index
     finished = set()                               # ... and the ones whose final tool_call came
     for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel, force=force, session=session, live=live):
         if reading and kind != "ping":
@@ -90,24 +90,26 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
             elif ev.kind == "content" and ev.text:
                 yield chunk({"content": ev.text})
             elif ev.kind == "tool_start":
-                streamed[ev.call.id] = calls
-                calls += 1
-                yield chunk({"tool_calls": [{"index": streamed[ev.call.id], "id": ev.call.id, "type": "function",
-                                             "function": {"name": ev.call.name, "arguments": ""}}]})
+                started[ev.call.id] = len(started)
+                if pieces:
+                    yield chunk({"tool_calls": [{"index": started[ev.call.id], "id": ev.call.id, "type": "function",
+                                                 "function": {"name": ev.call.name, "arguments": ""}}]})
             elif ev.kind == "tool_args":
-                yield chunk({"tool_calls": [{"index": streamed[ev.call.id], "function": {"arguments": ev.text}}]})
-            elif ev.kind == "tool_call" and ev.call.id in streamed:
-                finished.add(ev.call.id)
+                if pieces:
+                    yield chunk({"tool_calls": [{"index": started[ev.call.id], "function": {"arguments": ev.text}}]})
             elif ev.kind == "tool_call":
-                yield chunk({"tool_calls": [{"index": calls, "id": ev.call.id, "type": "function",
+                finished.add(ev.call.id)
+                if pieces and ev.call.id in started:
+                    continue                       # its pieces are out
+                index = started.setdefault(ev.call.id, len(started))
+                yield chunk({"tool_calls": [{"index": index, "id": ev.call.id, "type": "function",
                                              "function": {"name": ev.call.name,
                                                           "arguments": json.dumps(ev.call.arguments, ensure_ascii=False)}}]})
-                calls += 1
         else:
             # a call whose final tool_call never came was cut off: not "tool_calls"
             if lps or lps_reasoning or lps_tools:  # tokens whose text a stop string or the end held back
                 yield chunk({})
-            whole = calls and streamed.keys() <= finished
+            whole = started and started.keys() <= finished
             finish = "tool_calls" if whole and x["finish"] == "stop" else {"cancel": "stop"}.get(x["finish"], x["finish"])
             last = chunk({}, finish)
             last["usage"] = {"prompt_tokens": len(ids), "completion_tokens": x["completion_tokens"],
@@ -119,16 +121,8 @@ def openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cancel
             yield last
 
 
-def _is_json(text: str) -> bool:
-    try:
-        json.loads(text)
-        return True
-    except ValueError:
-        return False
-
-
 def openai_collect(chunks) -> dict:
-    content, reasoning, by_index, last = [], [], {}, None
+    content, reasoning, calls, last = [], [], [], None
     lps = None                                     # the tokens' logprobs, when the request asked
     lps_reasoning, lps_tools = [], {}
     for c in chunks:
@@ -143,17 +137,9 @@ def openai_collect(chunks) -> dict:
         d = c["choices"][0]["delta"]
         content.append(d.get("content") or "")
         reasoning.append(d.get("reasoning_content") or "")
-        for tc in d.get("tool_calls") or []:       # streamed calls arrive in pieces: merge them by index
-            cur = by_index.setdefault(tc.get("index", len(by_index)), {"id": None, "type": "function",
-                                                                        "function": {"name": "", "arguments": ""}})
-            cur["id"] = tc.get("id") or cur["id"]
-            fn = tc.get("function") or {}
-            cur["function"]["name"] += fn.get("name") or ""
-            cur["function"]["arguments"] += fn.get("arguments") or ""
+        for tc in d.get("tool_calls") or []:       # each whole: a call the output ended inside is not sent
+            calls.append({k: v for k, v in tc.items() if k != "index"})
         last = c
-    calls = [by_index[i] for i in sorted(by_index)]
-    if last["choices"][0]["finish_reason"] != "tool_calls":
-        calls = [c for c in calls if _is_json(c["function"]["arguments"])]   # a call the output ended inside
     msg = {"role": "assistant", "content": "".join(content) or None}
     if "".join(reasoning):
         msg["reasoning_content"] = "".join(reasoning)

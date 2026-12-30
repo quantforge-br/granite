@@ -23,12 +23,12 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
     started = tokens_known(ids)
     if started:
         yield start()
-    index, open_kind, used_tool = -1, None, False
+    index, open_kind = -1, None
     # granite's logprobs (the Messages API has none): each delta carries the entries of its tokens, the thinking's,
     # the text's or its call's; what is left rides message_delta
     want_lp = req.get(LOGPROBS_KEY) is not None
     lps: dict = {"content": [], "reasoning": [], "tool": {}}
-    calls = -1                                     # the tool_use block being written
+    current = -1                                   # the number of the call being written
 
     def close():
         return ("content_block_stop", {"type": "content_block_stop", "index": index})
@@ -36,12 +36,13 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
     def delta(d, channel):
         e = {"type": "content_block_delta", "index": index, "delta": d}
         if want_lp:
-            e["logprobs"] = lps["tool"].pop(calls, []) if channel == "tool" else lps[channel]
+            e["logprobs"] = lps["tool"].pop(current, []) if channel == "tool" else lps[channel]
             if channel != "tool":
                 lps[channel] = []
         return "content_block_delta", e
 
-    streamed, finished = set(), set()              # calls sent piece by piece; those whose final tool_call came
+    pieces = bool(req.get("stream"))               # a call goes out as it is written; a whole answer has it once it is over
+    numbers, finished = {}, set()                  # call id -> its number; the ones whose final tool_call came
     for kind, x in svc.run(ids, thinking, tools, max_new, req, cancel, force=force, session=session, live=live):
         if not started and (kind != "ping" or tokens_known(ids)):
             started = True
@@ -56,17 +57,19 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
         if kind == "event":
             ev: Event = x
             if ev.kind == "tool_args":
-                yield delta({"type": "input_json_delta", "partial_json": ev.text}, "tool")
+                if pieces:
+                    yield delta({"type": "input_json_delta", "partial_json": ev.text}, "tool")
                 continue
-            if ev.kind == "tool_call" and ev.call.id in streamed:
-                finished.add(ev.call.id)
-                continue
+            if ev.kind in ("tool_start", "tool_call"):
+                sent = pieces and ev.call.id in numbers
+                numbers.setdefault(ev.call.id, len(numbers))
+                if ev.kind == "tool_call":
+                    finished.add(ev.call.id)
+                if sent or (ev.kind == "tool_start" and not pieces):
+                    continue
             want = {"reasoning": "thinking", "content": "text", "tool_call": "tool_use", "tool_start": "tool_use"}[ev.kind]
             if ev.kind not in ("tool_call", "tool_start") and not ev.text:
                 continue
-            if ev.kind == "tool_start":
-                streamed.add(ev.call.id)
-                used_tool = True
             if open_kind != want or want == "tool_use":
                 if open_kind is not None:
                     yield close()
@@ -76,7 +79,8 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
                          "text": {"type": "text", "text": ""},
                          "tool_use": {"type": "tool_use", "id": ev.call.id if ev.call else "", "name":
                                       ev.call.name if ev.call else "", "input": {}}}[want]
-                calls += want == "tool_use"
+                if want == "tool_use":
+                    current = numbers[ev.call.id]
                 yield "content_block_start", {"type": "content_block_start", "index": index, "content_block": block}
             if want == "thinking":
                 yield delta({"type": "thinking_delta", "thinking": ev.text}, "reasoning")
@@ -85,14 +89,13 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
             elif ev.kind == "tool_start":
                 pass                                # its input follows as tool_args pieces
             else:
-                used_tool = True
                 yield delta({"type": "input_json_delta",
                              "partial_json": json.dumps(ev.call.arguments, ensure_ascii=False)}, "tool")
         else:
             if open_kind is not None:
                 yield close()
             stop = "stop_sequence" if x.get("stop_sequence") is not None else \
-                "tool_use" if used_tool and streamed <= finished and x["finish"] == "stop" else \
+                "tool_use" if numbers and numbers.keys() <= finished and x["finish"] == "stop" else \
                 {"stop": "end_turn", "length": "max_tokens", "cancel": "end_turn"}[x["finish"]]
             # input_tokens excludes the cached part, which is cache_read_input_tokens
             reused = min(x.get("reused") or 0, len(ids))
@@ -138,14 +141,8 @@ def anthropic_collect(events) -> dict:
                 b["text"] += d["text"]
             elif d["type"] == "thinking_delta":
                 b["thinking"] += d["thinking"]
-            else:                                  # input_json_delta pieces: parsed when complete
-                b["_json"] = b.get("_json", "") + d["partial_json"]
-        elif name == "content_block_stop" and blocks and "_json" in blocks[-1]:
-            b = blocks[-1]
-            try:
-                b["input"] = json.loads(b.pop("_json") or "{}")
-            except ValueError:                     # a call the output ended inside: it has no input to give
-                blocks.pop()
+            else:                                  # a whole call: one the output ended inside is not sent
+                b["input"] = json.loads(d["partial_json"])
         elif name == "message_delta":
             msg["stop_reason"] = e["delta"]["stop_reason"]
             msg["stop_sequence"] = e["delta"].get("stop_sequence")

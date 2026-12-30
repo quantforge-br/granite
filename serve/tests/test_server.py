@@ -845,21 +845,55 @@ class UnfinishedToolCall(unittest.TestCase):
         self.assertEqual((a["openai", False], a["anthropic", False]), (("length", []), ("max_tokens", [])))
         self.assertEqual((a["openai", True][0], a["anthropic", True][0]), ("length", "max_tokens"))
 
-    def test_collect_keeps_calls_whose_arguments_parse(self):
-        from serve.api.openai import openai_collect
+    # each dialect's text of a call with the path and the content, up to where the content ends, and what closes the call
+    DIALECTS = {
+        "qwen4exp": ("<tool_call>\n<function=write>\n<parameter=path>\n{}\n</parameter>\n<parameter=content>\n{}",
+                     "\n</parameter>\n</function>\n</tool_call>"),
+        "nemotron_h": ("<tool_call>\n<function=write>\n<parameter=path>\n{}\n</parameter>\n<parameter=content>\n{}",
+                       "\n</parameter>\n</function>\n</tool_call>\n"),
+        "mistral5": ('[TOOL_CALLS]write[ARGS]{{"path": "{}", "content": "{}', '"}'),
+        "muse_glimmer": (' to=write<|message|><atem:function_calls>\n<atem:invoke name="write">\n<atem:parameter name="path">{}'
+                         '</atem:parameter>\n<atem:parameter name="content">{}',
+                         "</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eom|><|start|>assistant"),
+        "hy_v4_flash": ("<tool_calls:opensource><tool_call:opensource>write<arg_key:opensource>path</arg_key:opensource>"
+                        "<arg_value:opensource>{}</arg_value:opensource><arg_key:opensource>content</arg_key:opensource>"
+                        "<arg_value:opensource>{}", "</arg_value:opensource></tool_call:opensource></tool_calls:opensource>")}
 
-        def chunk(delta, finish=None):
-            return {"id": "c", "created": 1, "model": "m", "usage": {},
-                    "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
-        whole = {"index": 0, "id": "a", "type": "function", "function": {"name": "f", "arguments": '{"x": 1}'}}
-        cut = {"index": 1, "id": "b", "type": "function", "function": {"name": "g", "arguments": '{"y": "ha'}}
-        for finish, want in (("stop", ["a"]), ("length", ["a"]), ("tool_calls", ["a", "b"])):
-            with self.subTest(finish=finish):
-                msg = openai_collect([chunk({"tool_calls": [whole]}), chunk({"tool_calls": [cut]}),
-                                      chunk({}, finish)])["choices"][0]["message"]
-                self.assertEqual([c["id"] for c in msg["tool_calls"]], want)
-        msg = openai_collect([chunk({"tool_calls": [cut]}), chunk({}, "stop")])["choices"][0]["message"]
-        self.assertNotIn("tool_calls", msg)
+    def test_a_whole_answer_has_the_calls_that_ended_in_every_dialect(self):
+        from serve.api.anthropic import anthropic_collect, anthropic_events
+        from serve.api.openai import openai_chunks, openai_collect
+        from serve.models import dialect_for
+        tools = [{"name": "write", "parameters": {"type": "object", "properties": self.PROPS}}]
+
+        class Reply:
+            model = "m"
+
+            def __init__(self, architecture, text, finish):
+                self.dialect, self.text, self.finish = dialect_for(architecture), text, finish
+
+            def run(self, *a, **kw):
+                for tag, mark in (self.dialect.marked_controls or {}).items():
+                    self.text = self.text.replace(tag, mark)
+                parser = self.dialect.parser(False, tools, stream_tools=True)
+                for event in parser.feed(self.text) + parser.finish():
+                    yield "event", event
+                yield "done", {"finish": self.finish, "completion_tokens": 1}
+
+        for architecture, (call, end) in self.DIALECTS.items():
+            whole, cut = call.format("a.txt", "all of it") + end, call.format("b.txt", "first ha")
+            for text, paths, stop in ((cut, [], False), (whole, ["a.txt"], True), (whole + cut, ["a.txt"], False)):
+                for finish in ("stop", "length"):
+                    with self.subTest(architecture=architecture, paths=paths, cut=not stop, finish=finish):
+                        args = ([1], False, tools, 64, None)
+                        choice = openai_collect(openai_chunks(Reply(architecture, text, finish), {}, *args))["choices"][0]
+                        self.assertEqual([json.loads(c["function"]["arguments"]) for c in choice["message"].get("tool_calls", [])],
+                                         [{"path": p, "content": "all of it"} for p in paths])
+                        self.assertEqual(choice["finish_reason"], "tool_calls" if stop and finish == "stop" else finish)
+                        message = anthropic_collect(anthropic_events(Reply(architecture, text, finish), {}, *args))
+                        self.assertEqual([b["input"] for b in message["content"] if b["type"] == "tool_use"],
+                                         [{"path": p, "content": "all of it"} for p in paths])
+                        self.assertEqual(message["stop_reason"], "max_tokens" if finish == "length" else
+                                         "tool_use" if stop else "end_turn")
 
     def test_a_whole_call(self):
         whole = {"path": "notes.txt", "content": "all of it"}
