@@ -28,9 +28,9 @@ pages 40-55 of a long manual without parsing it.
   (`[page K: scanned, as an image]`). A page with under 200 characters of text (a slide, a stamped scan) gives its text and then its
   largest image, when that has at least 512 x 512 pixels (`[page K, with its image]`). Images need `--vision` on a model that
   reads them (not `muse_glimmer`); a system prompt cannot hold one. A page with neither text nor image says `[page K: no text]`.
-- A Word (`.docx`) file is its paragraphs and tables (cells split by ` | `), a PowerPoint (`.pptx`) file its slides' text in
-  presentation order (`[slide K]`, `slides="N"`), an Excel (`.xlsx`) file each sheet's rows (`[sheet NAME]`, `sheets="N"`), with an
-  empty cell where a row has none under a column that other rows use.
+- A Word (`.docx`) file is its paragraphs and tables (cells split by ` | `, a table inside a cell after its row), a PowerPoint
+  (`.pptx`) file its slides' text in presentation order (`[slide K]`, `slides="N"`), an Excel (`.xlsx`) file each sheet's rows
+  (`[sheet NAME]`, `sheets="N"`), with an empty cell where a row has none under a column that other rows use.
 - A text document (`text/*`, JSON, YAML, XML) is its text. A `content` document (Anthropic) is its own text and image blocks.
 
 The same bytes give the same text every time, and a parsed PDF is kept, so a conversation that resends its document on every turn keeps

@@ -333,6 +333,10 @@ def zipped(data: bytes) -> dict:
         return {name: z.read(name).decode() for name in z.namelist()}
 
 
+def para(text: str) -> str:
+    return f"<w:p><w:r><w:t>{text}</w:t></w:r></w:p>"
+
+
 DOCX = office({"word/document.xml": f'<w:document {W}><w:body>'
                '<w:p><w:r><w:t>Spec</w:t></w:r></w:p>'
                '<w:p><w:r><w:t xml:space="preserve">Port </w:t></w:r><w:r><w:t>9473</w:t><w:tab/><w:t>fixed</w:t></w:r></w:p>'
@@ -362,6 +366,39 @@ class OfficeFiles(unittest.TestCase):
     def test_word(self):
         self.assertEqual(self.read(DOCX, name="spec.docx"),
                          '<document name="spec.docx">\nSpec\nPort 9473\tfixed\nkey | value\nworkers | 6\n</document>')
+
+    def word(self, body: str) -> str:
+        mc = 'xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"'
+        text = self.read(office({"word/document.xml": f"<w:document {W} {mc}><w:body>{body}</w:body></w:document>"}))
+        return text.removeprefix('<document name="f">\n').removesuffix("\n</document>")
+
+    def test_a_word_content_control_is_read_where_it_stands(self):
+        def held(inner: str) -> str:
+            return f"<w:sdt><w:sdtPr/><w:sdtContent>{inner}</w:sdtContent></w:sdt>"
+        cell = lambda text: f"<w:tc>{para(text)}</w:tc>"
+        self.assertEqual(self.word(para("before") + held(para("in") + held(para("deeper"))) + para("after")),
+                         "before\nin\ndeeper\nafter")
+        self.assertEqual(self.word("<w:tbl>" + held(f"<w:tr>{cell('a')}{held(cell('b'))}<w:tc>{held(para('c'))}</w:tc></w:tr>") +
+                                   "</w:tbl>"), "a | b | c")
+
+    def test_a_word_table_inside_a_cell_is_read_once_after_its_row(self):
+        inner = f"<w:tbl><w:tr><w:tc>{para('in 1')}</w:tc><w:tc>{para('in 2')}</w:tc></w:tr></w:tbl>"
+        row = lambda first: f"<w:tr><w:tc>{first}</w:tc><w:tc>{para('out 2')}</w:tc></w:tr>"
+        self.assertEqual(self.word(f"<w:tbl>{row(para('out 1') + inner + para(''))}{row(para('next'))}</w:tbl>"),
+                         "out 1 | out 2\nin 1 | in 2\nnext | out 2")
+        deep = para("a" * 100)
+        for _ in range(50):
+            deep = f"<w:tbl><w:tr><w:tc>{deep}</w:tc></w:tr></w:tbl>"
+        self.assertEqual(self.word(deep), "a" * 100)
+
+    def test_word_text_that_is_not_shown_is_not_read(self):
+        run = "<w:r><w:t>moved</w:t></w:r>"
+        self.assertEqual(self.word(f"<w:p><w:moveFrom>{run}</w:moveFrom><w:moveTo>{run}</w:moveTo></w:p>"), "moved")
+        self.assertEqual(self.word("<w:p><w:pPr><w:tabs><w:tab w:pos='9'/></w:tabs></w:pPr>"
+                                   "<w:del><w:r><w:tab/><w:delText>gone</w:delText></w:r></w:del><w:ins>" + run + "</w:ins></w:p>"), "moved")
+        box = f"<w:txbxContent>{para('in the box')}</w:txbxContent>"
+        self.assertEqual(self.word(f"<w:p><w:r><mc:AlternateContent><mc:Choice>{box}</mc:Choice><mc:Fallback>{box}</mc:Fallback>"
+                                   "</mc:AlternateContent></w:r></w:p>"), "in the box")
 
     def test_powerpoint_in_presentation_order(self):
         self.assertEqual(self.read(PPTX, name="deck.pptx"), '<document name="deck.pptx" slides="2">\n[slide 1]\n'

@@ -376,6 +376,7 @@ _A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
 _S = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"
 _R = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
 _PR = "{http://schemas.openxmlformats.org/package/2006/relationships}"
+_MC = "{http://schemas.openxmlformats.org/markup-compatibility/2006}"
 
 
 def _office_kind(data: bytes) -> str | None:
@@ -455,27 +456,57 @@ def _paragraphs(root, p_tag: str, t_tag: str) -> str:
     return "\n".join(line for line in map("".join, lines) if line.strip())
 
 
-def _docx(root) -> str:
-    def para(p) -> str:
-        out = []
-        for node in p.iter():
-            if node.tag == f"{_W}t":
-                out.append(node.text or "")
-            elif node.tag == f"{_W}tab":
-                out.append("\t")
-            elif node.tag in (f"{_W}br", f"{_W}cr"):
-                out.append("\n")
-        return "".join(out)
+def _within(node):
+    """`node`'s children, with what a content control or custom markup holds in its place."""
+    for child in node:
+        if child.tag in (f"{_W}sdt", f"{_W}sdtContent", f"{_W}customXml"):
+            yield from _within(child)
+        else:
+            yield child
 
+
+def _word_paragraph(p) -> str:
+    out, left = [], [p]
+    while left:
+        node = left.pop()
+        # its format (tab stops), text deleted or moved elsewhere, a text box's second copy for older readers
+        if node.tag in (f"{_W}pPr", f"{_W}del", f"{_W}moveFrom", f"{_MC}Fallback"):
+            continue
+        if node.tag == f"{_W}t":
+            out.append(node.text or "")
+        elif node.tag == f"{_W}tab":
+            out.append("\t")
+        elif node.tag in (f"{_W}br", f"{_W}cr"):
+            out.append("\n")
+        left.extend(reversed(node))
+    return "".join(out)
+
+
+def _word_table(table, lines: list[str]) -> None:
+    """A line per row; the tables inside a row's cells follow it, each with its own lines."""
+    for row in _within(table):
+        if row.tag != f"{_W}tr":
+            continue
+        cells, nested = [], []
+        for cell in _within(row):
+            if cell.tag == f"{_W}tc":
+                blocks = list(_within(cell))
+                cells.append(" ".join(_word_paragraph(b) for b in blocks if b.tag == f"{_W}p").strip())
+                nested += [b for b in blocks if b.tag == f"{_W}tbl"]
+        if any(cells) or not nested:
+            lines.append(" | ".join(cells))
+        for inner in nested:
+            _word_table(inner, lines)
+
+
+def _docx(root) -> str:
     body = root.find(f"{_W}body")
     lines = []
-    for block in (body if body is not None else []):
+    for block in _within(body if body is not None else ()):
         if block.tag == f"{_W}p":
-            lines.append(para(block))
+            lines.append(_word_paragraph(block))
         elif block.tag == f"{_W}tbl":
-            for row in block.iter(f"{_W}tr"):
-                lines.append(" | ".join(" ".join(para(p) for p in cell.iter(f"{_W}p")).strip()
-                                        for cell in row.iter(f"{_W}tc")))
+            _word_table(block, lines)
     return _clean("\n".join(lines))
 
 
