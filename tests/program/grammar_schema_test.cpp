@@ -107,6 +107,17 @@ static void test_extra_keys() {
     CHECK(empty && ok(empty, R"({"o":{"":1,"x":null}})") && !ok(empty, R"({"o":{"":null}})"));
 }
 
+// A property whose rule would have the name of one of the converter's own, once its name is made safe.
+static void test_reserved_names() {
+    for (const char* name : {"date_time", "date time", "date-time", "date_time_string", "decimal_part", "integral part"}) {
+        const std::string key = std::string("\"") + name + "\"";
+        auto g = build("{\"type\":\"object\",\"properties\":{" + key + R"(:{"type":"string","maxLength":4},"at":{"type":"string","format":"date-time"},"n":{"type":"number"}},"required":[)" +
+                       key + R"(,"at","n"]})");
+        CHECK(g && ok(g, "{" + key + R"(:"ab","at":"2026-01-02T03:04:05Z","n":1.5})"));
+        CHECK(g && !pre(g, "{" + key + R"(:"ab","at":""ab)") && !pre(g, "{" + key + ":\"abcde"));
+    }
+}
+
 static void test_array_nested() {
     auto a = build(R"({"type":"array","items":{"type":"integer"},"minItems":1,"maxItems":3})");
     CHECK(a && ok(a, "[1]") && ok(a, "[1,2,3]") && !ok(a, "[]") && !pre(a, "[1,2,3,4") && !pre(a, "[\"x\""));
@@ -707,6 +718,7 @@ int main() {
     test_enum_const();
     test_object();
     test_extra_keys();
+    test_reserved_names();
     test_array_nested();
     test_ref();
     test_tools();

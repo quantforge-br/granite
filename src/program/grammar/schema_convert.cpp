@@ -943,7 +943,7 @@ struct SchemaConverter::Impl {
     }
 
     std::string visit(const SchemaNode& schema, const std::string& name) {
-        std::string rule_name = is_reserved_name(name) ? name + "-" : name.empty() ? "root" : name;
+        std::string rule_name = is_reserved_name(sanitize(name)) ? name + "-" : name.empty() ? "root" : name;
         std::string sub_name = name + (name.empty() ? "" : "-");
 
         switch (schema.kind) {
