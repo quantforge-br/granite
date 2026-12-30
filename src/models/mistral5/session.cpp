@@ -29,23 +29,20 @@
 #include "granite/core/conversation_cache.hpp"
 #include "granite/core/conversation_store.hpp"
 #include "granite/core/diag.hpp"
-#include "granite/core/graph.hpp"
 #include "granite/core/stage_clock.hpp"
 #include "granite/kernels/pair_sum.hpp"
 #include "granite/kernels/row_norm.hpp"
 #include "granite/kernels/sampler.hpp"
 #include "granite/log.hpp"
-#include "granite/model/batch_window.hpp"
+#include "granite/model/pair_graphs.hpp"
 #include "granite/model/window_draws.hpp"
 #include "granite/program/expert_spill.hpp"
 
 #include <algorithm>
 #include <array>
 #include <bit>
-#include <chrono>
 #include <cmath>
 #include <numeric>
-#include <set>
 
 namespace granite::models::mistral5 {
 namespace bk = granite::kernels;
@@ -189,51 +186,10 @@ class Session final:public model::ModelSession {
     bool halves_cross=false;          // the other card's mixers, or the drafter, read a wave's rows as BF16
     int abw=0;                        // a card's decays and betas a row
     bool even=false;                  // a window's exchanges of each kind are even in number, so that it starts from the same words
-    // The kernels of a window by its shape (rows, rows with logits, `now`, keys), a graph a card: some 6 MiB of each card's
-    // memory, which the driver keeps for the next ones. `direct`: the shapes seen.
-    using Shape=std::vector<uint64_t>;
-    model::GraphLru<std::array<core::CapturedGraph,2>> graphs{0};
-    std::set<Shape> direct;
-    bool room=true;                   // for more graphs
-    double once=0;                    // ms of the last decode_window that went into graphs
+    model::PairGraphs graphs;         // of the windows, by their rows, those with logits, `now` and their keys, and of the drafter's block
     // Each card in turn, its device current; the first card's is current after.
     template<class Fn> void each(Fn&& f) {
         for(int i:{1,0}){check(cudaSetDevice(lanes[i].c->id));f(lanes[i]);}
-    }
-    // Launches `body`, a window's work, by replaying its shape's graphs: a kernel starts sooner after the one it waits for than
-    // on a stream. A shape's first window runs direct and its second is captured.
-    template<class Fn> void replay(const Shape& shape,Fn&& body) {
-        std::array<core::CapturedGraph,2>* of=graphs.find(shape);
-        if(!of&&room&&!direct.insert(shape).second) {
-            const auto from=std::chrono::steady_clock::now();
-            of=capture(shape,body);
-            once+=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-from).count();
-        }
-        if(!of) return body();
-        std::string err;
-        each([&](Lane& l){if(!(*of)[l.c->index].launch(l.st,err)) throw std::runtime_error("a window's graph: "+err);});
-    }
-    // Both cards' graphs of `body` at once; none, and none after them, when the driver has no memory for them.
-    template<class Fn> std::array<core::CapturedGraph,2>* capture(const Shape& shape,Fn&& body) {
-        std::array<core::CapturedGraph,2> made;
-        std::string err;
-        const auto on=[&](bool ok){if(!ok) throw std::runtime_error("a window's graph: "+err);};
-        try {
-            each([&](Lane& l){on(made[l.c->index].begin(l.st,err));});
-            body();
-            each([&](Lane& l){on(made[l.c->index].close(l.st,err));});
-        } catch(...) {
-            each([&](Lane& l) {   // of a stream that records nothing: an error, and no graph
-                cudaGraph_t dropped=nullptr;
-                cudaStreamEndCapture(l.st,&dropped);
-                if(dropped) cudaGraphDestroy(dropped);
-            });
-            throw;
-        }
-        each([&](Lane& l){room=room&&made[l.c->index].build(err);});
-        if(room) return &graphs.insert(shape,std::move(made));
-        log::warn("granite mistral5","%s: windows of new shapes run without graphs",err.c_str());
-        return nullptr;
     }
     void mark(Lane& l,int stage){if(clock)clock->stamp(l.c->index,stage,l.st);}
     // w's product of x's rows, rounded in the lane's scratch.
@@ -543,7 +499,7 @@ class Session final:public model::ModelSession {
                 product(l.c->head,last,head,l.logits,l.st,l.c->index?g.n_vocab/2:g.n_vocab);
             });
         };
-        if(head&&beside&&even) replay({(uint64_t)n,(uint64_t)head,(uint64_t)now,(uint64_t)keys},blocks);
+        if(head&&beside&&even) graphs.replay({(uint64_t)n,(uint64_t)head,(uint64_t)now,(uint64_t)keys},blocks);
         else blocks();
         // the second card's half of the vocabulary lands in the first card's logits before the first card's stream ends, or its
         // lists in the first card's
@@ -953,7 +909,7 @@ public:
         }
         draws.init(st,g.n_vocab,kRows,[&](size_t bytes){return a.c->alloc(bytes);});
         check(cudaEventCreateWithFlags(&picked,cudaEventDisableTiming));
-        graphs=decltype(graphs)(2*(size_t)max_window()+3);   // every size of window by its two states, a prompt's last rows, the drafter's block
+        graphs.init({{{m.cards[0].id,lanes[0].st},{m.cards[1].id,lanes[1].st}}},2*(size_t)max_window()+3,"granite mistral5");   // every size of window by its two states, a prompt's last rows, the drafter's block
         if(core::diagnostics().profile)
             for(auto& c:clocks) if(!c.init({devices[0],devices[1]},kStageNames,kStageWaits,kStamps,err)) throw std::runtime_error(err);
     }
@@ -1018,7 +974,7 @@ public:
         const std::vector<float>& e=m.edit_.data;
         return e.empty()?0:core::conversation_store_hash(e.data(),e.size()*sizeof(float),0);
     }
-    double once_ms() const override{return once;}
+    double once_ms() const override{return graphs.once;}
     bool goes_back_to(int64_t p) const override{return p==at||(held_at>=0&&p>=held_at&&p<at);}
     Result begin(const int* ids,int n,int64_t p) {
         if(!ids || p<0 || n<=0 || p>m.ctx_-n)return {Status::Refused,"invalid token range or context exhausted"};
@@ -1042,7 +998,7 @@ public:
         if(!draft)return {Status::NotImplemented,"this start has no drafter"};
         check(cudaSetDevice(a.c->id));
         if(draft->begin(anchor,pos,n)) {
-            replay({},[&]{draft->block();});
+            graphs.replay({},[&]{draft->block();});
             draft->walk();
             check(cudaGetLastError());
         }
@@ -1108,7 +1064,7 @@ public:
         if(r.history&&r.history_len>model::kMostHistory)return {Status::Refused, "the penalties look back over more tokens than a session holds"};
         if(auto z=begin(r.tokens,r.n_tokens,r.pos);!z.ok())return z;
         tap_from=0;
-        once=0;
+        graphs.once=0;
         for(int i=0;i<r.n_tokens;i+=kRows) {
             int n=std::min(kRows,r.n_tokens-i);
             const bool last=i+n==r.n_tokens;
