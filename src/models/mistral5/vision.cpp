@@ -306,7 +306,7 @@ bool ImageEncoder::stage(const Pack& pack, int fd, std::string& err) {
     if (!m->layout(g.v_merge, err)) return false;
     const int W = m->W, F = m->F, E = m->E, pp = 3 * m->patch * m->patch;
     auto read = [&](const std::string& name, int type, uint64_t bytes, uint8_t* dst) {
-        const TensorRef* t = pack.find(name);
+        const core::PackTensor* t = pack.find(name);
         if (!t || t->type != type || t->bytes != bytes) {
             err = name + ": missing or not of the encoder's shape";
             return false;

@@ -136,14 +136,14 @@ public:
     };
     /// Half `of` of the columns of an MXFP tensor, which place_split() puts at `to`.
     struct Columns {
-        const TensorRef* from;
+        const core::PackTensor* from;
         uint8_t* to;
         int of;
         int64_t rows;
     };
     /// BF16 rows of the pack that attach() rounds to int8 at `w`.
     struct Rounded {
-        const TensorRef* from;
+        const core::PackTensor* from;
         uint8_t* w;
         int64_t rows, K;
     };
@@ -191,21 +191,21 @@ public:
     void place(core::LoadPlan& reads, int file, int reserve);
     /// A step of the plan: the matrices split by columns, then under TP each card's part of every expert.
     bool place_split(std::string& err);
-    void* part(Card& c, const TensorRef& t, uint64_t unit, const Parts& parts, core::LoadPlan& reads, int file);
+    void* part(Card& c, const core::PackTensor& t, uint64_t unit, const Parts& parts, core::LoadPlan& reads, int file);
     /// A tensor of the pack by name, or `t` of the plan's file `file` (null: missing) with `name` for the error.
     float* small(Card& c, const std::string& name, uint64_t floats, core::LoadPlan& reads, int file, std::string& err,
                  uint64_t unit = 1, const Parts& parts = {});
-    float* small(Card& c, const TensorRef* t, const std::string& name, uint64_t floats, core::LoadPlan& reads, int file,
+    float* small(Card& c, const core::PackTensor* t, const std::string& name, uint64_t floats, core::LoadPlan& reads, int file,
                  std::string& err, uint64_t unit = 1, const Parts& parts = {});
     bool mx(Card& c, const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Mx& m,
              std::string& err, const Parts& parts = {});
-    bool mx(Card& c, const TensorRef* t, const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file,
+    bool mx(Card& c, const core::PackTensor* t, const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file,
              Mx& m, std::string& err, const Parts& parts = {});
     /// Card `of`'s half of the columns, on card c.
     bool mx_cols(Card& c, int of, const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, Mx& m, std::string& err);
     bool bf16(Card& c, const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file, Bf16& m,
               std::string& err, const Parts& parts = {});
-    bool bf16(Card& c, const TensorRef* t, const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file,
+    bool bf16(Card& c, const core::PackTensor* t, const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, int file,
               Bf16& m, std::string& err, const Parts& parts = {});
     bool ports(Card& c, const std::string& b, const char* port, core::LoadPlan& reads, int file, Ports& p, std::string& err);
     bool sdsa(Card& c, const std::string& b, core::LoadPlan& reads, int file, SdsaWeights& w, std::string& err);

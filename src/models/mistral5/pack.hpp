@@ -3,10 +3,10 @@
 #pragma once
 
 #include "granite/core/model_file.hpp"
+#include "granite/core/pack_tensors.hpp"
 #include "granite/models/mistral5/kernels.hpp"
 
 #include <cstdint>
-#include <map>
 #include <string>
 #include <vector>
 
@@ -60,14 +60,6 @@ struct Geometry {
     }
 };
 
-struct TensorRef {
-    std::string name;
-    int type = 0;
-    std::vector<uint64_t> shape;     ///< GGUF order, innermost first
-    uint64_t offset = 0;             ///< absolute file offset
-    uint64_t bytes = 0;
-};
-
 constexpr int kTypeMxfp4 = 39;
 
 /// A MoE layer's experts: `blob_bytes` each, one after another from `offset` in the experts section, an expert's up rows
@@ -82,22 +74,15 @@ struct ExpertLayer {
 struct Pack {
     core::ModelFile file;
     Geometry geo;
-    std::map<std::string, TensorRef> tensors;
+    core::PackTensors tensors;
     std::vector<ExpertLayer> experts;      ///< per MoE layer, the MTP block's last when it has one
     core::FileRange experts_range;
 
-    const TensorRef* find(const std::string& n) const {
-        auto it = tensors.find(n);
-        return it == tensors.end() ? nullptr : &it->second;
-    }
+    const core::PackTensor* find(const std::string& n) const { return tensors.get(n); }
 };
 
 /// The blocks of a layer pattern (M, *, - and E letters); false with `err` on a letter or order this engine does not run.
 bool parse_pattern(const std::string& pattern, std::vector<Block>& blocks, int& n_moe, std::string& err);
-
-/// The tensors a meta section's table lists (type_id, shape, bytes, offset), their offsets from `section`'s start.
-bool read_tensors(const core::ModelFile& file, const core::Json& table, const std::string& section,
-                  std::map<std::string, TensorRef>& tensors, std::string& err);
 
 /// The experts of `n_layers` layers from the text of `experts.layout`, a line a layer: formats expert_rows reads, or MXFP4 in
 /// both roles; the MTP block's layer (from `n_moe` on) is MXFP4. False with `err` when a line is malformed, a layer is

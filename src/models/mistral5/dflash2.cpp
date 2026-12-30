@@ -48,8 +48,8 @@ bool load_drafter(Mistral5Model& m, const std::string& path, core::LoadPlan& rea
         err = path + ": not a Mistral 5 DFlash 2 drafter file";
         return false;
     }
-    std::map<std::string, TensorRef> tensors;
-    if (!read_tensors(f, *tj, "dflash2", tensors, err)) return false;
+    core::PackTensors tensors;
+    if (!core::read_pack_tensors(f, "dflash2", tensors, err)) return false;
     auto num = [&](const char* k) {
         const core::Json* j = dj->get(k);
         return j && j->is_number() ? j->num() : 0.0;
@@ -96,10 +96,7 @@ bool load_drafter(Mistral5Model& m, const std::string& path, core::LoadPlan& rea
     }
     const int file = reads.file(path);
     Mistral5Model::Card& c1 = m.cards[1];
-    auto find = [&](const std::string& n) -> const TensorRef* {
-        auto it = tensors.find(n);
-        return it == tensors.end() ? nullptr : &it->second;
-    };
+    auto find = [&](const std::string& n) { return tensors.get(n); };
     using Parts = Mistral5Model::Parts;
     auto B16 = [&](Mistral5Model::Card& c, const std::string& n, int64_t rows, int64_t K, Bf16& x, const Parts& parts = {}) {
         return m.bf16(c, find(n), n, rows, K, reads, file, x, err, parts);
