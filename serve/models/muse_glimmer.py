@@ -12,10 +12,11 @@ the tool NAME and ` to=user<|message|>` the answer. `<|eom|>` ends a message, th
     </atem:function_calls>
 
 with a string written as it is and any other value as JSON. The framing is read by the control tokens the model wrote:
-the same text spelled in ordinary tokens, as in an answer about chat formats, is text. The template takes `reasoning_effort` as low, medium, high
-or xhigh and has no switch that turns the reasoning off. A picture is the `<|patch|>` the template writes for it, laid
-out as the release's processor lays it out: `<|image_start|>`, one `<|patch|>` per row of the engine's encoder (the
-server expands it), `<|image_end|>`. The template's video mark is not read.
+the same text spelled in ordinary tokens, as in an answer about chat formats, is text. The template takes
+`reasoning_effort` as low, medium, high or xhigh and has no switch that turns the reasoning off. A picture is the
+`<|patch|>` the template writes for it, laid out as the release's processor lays it out: `<|image_start|>`, one
+`<|patch|>` per row of the engine's encoder (the server expands it), `<|image_end|>`. The template's video mark is not
+read.
 """
 from __future__ import annotations
 
@@ -61,9 +62,10 @@ def _tag(pattern, head: str, s: str):
 
 
 class MuseGlimmerParser:
-    """Incremental parser of the model's text, its control tokens as marks (MARK). `state` says where the reply is: "content" where a message's header is
-    read (the reply's start and after each `<|start|>assistant`; the server writes a forced call's opening there),
-    "reasoning" and "text" in a body for `self` and for the user, "call" in a tool's, "between" after a message's end.
+    """Incremental parser of the model's text, its control tokens as marks (MARK). `state` says where the reply is:
+    "content" where a message's header is read (the reply's start and after each `<|start|>assistant`; the server
+    writes a forced call's opening there), "reasoning" and "text" in a body for `self` and for the user, "call" in a
+    tool's, "between" after a message's end.
     A call is named by its own `<atem:invoke>`, whatever recipient its message has. Messages of one kind show a line
     break (reasoning) or a blank line (text) apart. Text that may still grow into a marker is held back; text outside
     the format is shown as it is."""
