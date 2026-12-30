@@ -1,8 +1,8 @@
 // tests/program/grammar_llama_schema_test.cpp - llama.cpp's tests/test-json-schema-to-grammar.cpp run against granite's
 // schema converter: every case's grammar text must equal llama.cpp's expected text (up to the whitespace its own
-// trim() ignores). Cases are copied from llama.cpp (MIT, see THIRD_PARTY_LICENSES). Three rules differ from its text: a
+// trim() ignores). Cases are copied from llama.cpp (MIT, see THIRD_PARTY_LICENSES). Four rules differ from its text: a
 // negative maximum takes no leading zero, an object's extra key may be the start of a named one and stays a JSON
-// string, and an allOf leaves its branches' optional properties optional.
+// string, an allOf leaves its branches' optional properties optional, and a pattern's string stays a JSON string.
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
@@ -781,7 +781,8 @@ static void test_all(const std::string & title, std::function<void(const TestCas
             "pattern": "^\"$"
         })""",
         R"""(
-            root ::= "\"" ("\"") "\""
+            root ::= "\"" (root-char) "\""
+            root-char ::= [\\] (["] | "u00" ("2" [2]))
             space ::= | " " | "\n"{1,2} [ \t]{0,20}
         )"""
     });
@@ -807,7 +808,7 @@ static void test_all(const std::string & title, std::function<void(const TestCas
             "pattern": "^(\\([0-9]{1,3}\\))?[0-9]{3}-[0-9]{4} a{3,5}nd...$"
         })""",
         R"""(
-            dot ::= [^\x0A\x0D]
+            dot ::= [^"\\\x00-\x1F\x0A\x0D] | [\\] (["\\bft] | "u00" ("0" [0123456789bBcCeEfF] | "1" [0123456789aAbBcCdDeEfF] | "2" [2] | "5" [cC]))
             root ::= "\"" (("(" root-1{1,3} ")")? root-1{3,3} "-" root-1{4,4} " " "a"{3,5} "nd" dot dot dot) "\""
             root-1 ::= [0-9]
             space ::= | " " | "\n"{1,2} [ \t]{0,20}

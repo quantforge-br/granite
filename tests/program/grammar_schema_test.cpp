@@ -4,7 +4,9 @@
 #include "granite/program/grammar/grammar.hpp"
 #include "granite/program/grammar/schema.hpp"
 
+#include <cctype>
 #include <cstdio>
+#include <cstring>
 #include <iterator>
 #include <string>
 #include <vector>
@@ -518,12 +520,80 @@ static void test_control_escapes() {
     auto p = build(R"({"type":"string","pattern":"^[A\u0000]+$"})");
     CHECK(p);
     if (p) {
-        const std::string nul = std::string(1, '\0');
-        CHECK(ok(p, "\"" + nul + "A\"") && ok(p, "\"A\"") && !pre(p, "\"x\""));
+        CHECK(ok(p, R"("\u0000A")") && ok(p, R"("A")") && !pre(p, R"("x)") && !pre(p, "\"" + std::string(1, '\0')));
     }
     // Grammar::parse says what a raw NUL is instead of "unexpected end of input"
     err.clear();
     CHECK(!Grammar::parse("root ::= \"" + std::string(1, '\0') + "\"", err) && err.find("NUL") != std::string::npos);
+}
+
+// The end of the JSON string that starts at `text`'s start, npos when it is none.
+static size_t json_string_end(const std::string& text) {
+    if (text.empty() || text[0] != '"') return std::string::npos;
+    for (size_t i = 1; i < text.size(); ++i) {
+        if (text[i] == '"') return i + 1;
+        if ((unsigned char) text[i] < 0x20) return std::string::npos;
+        if (text[i] != '\\') continue;
+        if (++i == text.size()) return std::string::npos;
+        if (text[i] == 'u') {
+            for (int k = 0; k < 4; ++k)
+                if (++i >= text.size() || !std::isxdigit((unsigned char) text[i])) return std::string::npos;
+        } else if (!std::strchr("\"\\/bfnrt", text[i])) return std::string::npos;
+    }
+    return std::string::npos;
+}
+
+// A pattern is of the string's characters, its text is JSON: a character that JSON escapes is written as its escape.
+static void test_pattern_escapes() {
+    struct Case { const char* pattern; std::vector<const char*> taken, refused; };
+    const Case cases[] = {   // a refused text is refused where it stops
+        {R"(^.*$)", {R"("")", R"("a\"b\\c\té")", R"("\u0022\u005C\u0009")"}, {R"("\n)", R"("\u000a)", R"("\q)", "\"\t"}},
+        {R"(^[^,]+$)", {R"("a\"b")", R"("\n\u001F")"}, {R"(",)", R"("a"b)", R"("a\,)"}},
+        {R"(^[^"\\]+$)", {R"("a\n")"}, {R"("\")", R"("\\)", R"("\u0022)", R"("\u005c)"}},
+        {R"(^[^]$)", {R"("a")", R"("\"")"}, {R"("ab)"}},
+        {R"(^[^-a]+$)", {R"("b\"")"}, {R"("-)", R"("a)"}},
+        {R"(^a"b$)", {R"("a\"b")"}, {R"("a"b)", R"("ab)"}},
+        {R"(^a\\b$)", {R"("a\\b")", R"("a\u005cb")"}, {R"("a\b)", R"("a\"")"}},
+        {R"(^\n\u0001+$)", {R"("\n\u0001\u0001")"}, {"\"\n", R"("\n\u0002)"}},
+        {R"(^[ -~]+$)", {R"("a\"\\~")"}, {R"("\t)", R"("é)", R"("a"a)"}},
+        {R"(^[\\^]+$)", {R"("^\\^")"}, {R"("\")", R"("a)"}},
+        {R"(^[\t"]{2}$)", {R"("\t\"")"}, {R"("\n)", R"("\t")"}},
+        // a repetition is of one character, of whatever length its text is
+        {R"(^a\.?b$)", {R"("ab")", R"("a.b")"}, {R"("b)"}},
+        {R"(^caf\u00e9?s$)", {R"("cafs")", R"("cafés")"}, {R"("cafe)"}},
+        {R"(^café+$)", {R"("cafééé")"}, {R"("caf")", R"("cafécafé)"}},
+        {R"(^ab\"?$)", {R"("ab")", R"("ab\"")"}, {R"("\")"}},
+        {R"(^\s\S\w\W\d\D$)", {R"("a\"b")"}, {R"("a"b)", R"("\q)"}},
+        {R"(^costs 5\$)", {R"("x\"")"}, {R"("a"b)"}},
+    };
+    uint32_t seed = 1;
+    const auto random = [&](size_t n) { return (seed = seed * 1664525u + 1013904223u) / 65536 % n; };
+    std::vector<std::string> chars{"é"};   // what a walk may write
+    for (int c = 0; c < 0x80; ++c) chars.push_back(std::string(1, (char) c));
+    for (const Case& c : cases) {
+        std::string pattern;
+        for (const char* t = c.pattern; *t; ++t) pattern += *t == '\\' || *t == '"' ? std::string("\\") + *t : std::string(1, *t);
+        const auto g = build(R"({"type":"string","pattern":")" + pattern + "\"}");
+        for (const char* text : c.taken)
+            if (!g || !ok(g, text)) { std::printf("FAIL %s refuses %s\n", c.pattern, text); ++g_fail; }
+        for (const char* text : c.refused)
+            if (!g || pre(g, text)) { std::printf("FAIL %s takes %s\n", c.pattern, text); ++g_fail; }
+        for (int walk = 0; g && walk < 50; ++walk) {
+            GrammarState s(g);
+            std::string text;
+            while (!s.accepting() && text.size() < 200) {
+                std::vector<std::string> next, special;
+                for (const std::string& t : chars)
+                    if (s.allows(t)) (t == "\"" || t == "\\" ? special : next).push_back(t);
+                if (next.empty() && special.empty()) break;
+                const auto& from = next.empty() || (!special.empty() && random(3) == 0) ? special : next;
+                const std::string& t = from[random(from.size())];
+                s.accept(t);
+                text += t;
+            }
+            if (s.accepting() ? json_string_end(text) != text.size() : text.size() < 200) { std::printf("FAIL %s writes %s\n", c.pattern, text.c_str()); ++g_fail; }
+        }
+    }
 }
 
 // A form whose text end has characters of several bytes: the free text is checked by character.
@@ -900,6 +970,7 @@ int main() {
     test_union_parameters();
     test_definitions_of_several_schemas();
     test_control_escapes();
+    test_pattern_escapes();
     test_multibyte_text_end();
     test_calls_end();
     test_calls_share_block();
