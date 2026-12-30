@@ -33,6 +33,8 @@ pages 40-55 of a long manual without parsing it.
   (`.pptx`) file its slides' text in presentation order (`[slide K]`, `slides="N"`), an Excel (`.xlsx`) file each sheet's rows
   (`[sheet NAME]`, `sheets="N"`), with an empty cell where a row has none under a column that other rows use.
 - A text document (`text/*`, JSON, YAML, XML) is its text. A `content` document (Anthropic) is its own text and image blocks.
+- A `search_result` block (Anthropic; Claude Code passes them on from MCP tools) is its text inside
+  `<search_result title="..." source="...">`.
 
 The same bytes give the same text every time, and a parsed PDF is kept, so a conversation that resends its document on every turn keeps
 its cached prefix and parses it once.
@@ -42,7 +44,8 @@ its cached prefix and parses it once.
 Each is a 400 that names the document: a password-protected or unreadable PDF, more than 600 pages read, a page past the end, `pages`
 on a document that is not a PDF, more than 64 MiB, an Excel file whose sheets hold more than 64 million characters, a media type other
 than PDF, Word, PowerPoint, Excel or text, text that is not UTF-8, a page image past 64 megapixels, a URL or path the image rules
-refuse. The server keeps no files: a `file_id` or a `file` source is refused with the field to send instead. Citations are not
+refuse. A content part of a type the server does not know (`input_audio`, for one) is a 400 that names the type; what holds nothing to
+read, such as redacted thinking or the calls of tools another API ran, is left out. The server keeps no files: a `file_id` or a `file` source is refused with the field to send instead. Citations are not
 produced.
 
 ## Example

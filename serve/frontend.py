@@ -77,8 +77,8 @@ class ChatTemplate:
 
 
 # ------------------------------------------------------------------------------------------------ requests
-def _text(part: dict) -> str:
-    text = part.get("text", "")
+def _text(part: dict, key: str = "text") -> str:
+    text = part.get(key, "")
     if not isinstance(text, str):
         raise ValueError("the text of a content part must be a string")
     return text
@@ -207,26 +207,46 @@ def _video_item(part: dict) -> dict:
     return item
 
 
+# where each type of text part keeps its text; a compaction block is the summary of the messages it took the place of
+TEXT_PARTS = {"text": "text", "input_text": "text", "output_text": "text", "refusal": "refusal", "compaction": "content"}
+# what clients send back that holds nothing for this model to read: thinking in a form no template takes, the calls of
+# tools another API ran itself (_left_out adds their results), and notes about tools and models
+LEFT_OUT_PARTS = ("thinking", "redacted_thinking", "reasoning", "server_tool_use", "mcp_tool_use", "tool_reference",
+                  "tool_addition", "tool_removal", "fallback")
+
+
+def _left_out(part: dict) -> bool:
+    kind = str(part.get("type"))
+    return kind in LEFT_OUT_PARTS or kind.endswith("_tool_result") or kind == "compaction" and part.get("content") is None
+
+
 def _parts_of(content):
     """The one form of message and tool result content in every API: a string without images or videos, else its list
-    of text, image and video items. Documents become their text and page images first."""
+    of text, image and video items. Documents become their text and page images first. ValueError for a part of a type
+    this server does not know: the model would answer without what it holds."""
     if isinstance(content, dict):
         content = [content]
+    if not isinstance(content, list):
+        return _text_of(content)
     if has_document(content):
         content = expand_documents(content)
-    if not _has_image(content):
-        return _text_of(content)
     items = []
     for part in content:
-        if not isinstance(part, dict):
+        if isinstance(part, str):
+            part = {"text": part}
+        if not isinstance(part, dict) or _left_out(part):
             continue
-        if part.get("type") in IMAGE_PARTS:
+        kind = part.get("type") or "text"
+        key = TEXT_PARTS.get(str(kind))
+        if kind in IMAGE_PARTS:
             items.append({"type": "image", "source": _image_source(part)})
-        elif part.get("type") in VIDEO_PARTS:
+        elif kind in VIDEO_PARTS:
             items.append(_video_item(part))
-        elif part.get("type") in ("text", "input_text", None) and "text" in part:
-            items.append({"type": "text", "text": _text(part)})
-    return items
+        elif key is None:
+            raise ValueError(f"content parts of type {kind!r} are not supported (text, images, videos and documents are)")
+        elif key in part:
+            items.append({"type": "text", "text": _text(part, key)})
+    return items if _has_image(items) else _text_of(items)
 
 
 def images_of(messages: list[dict]) -> list[str]:
@@ -616,9 +636,7 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
         parts, reasoning, calls = [], [], []
         for block in content:
             kind = block.get("type")
-            if kind in ("text", "input_text", None) or kind in IMAGE_PARTS or kind in VIDEO_PARTS or kind == "document":
-                parts.append(block)
-            elif kind == "thinking":
+            if kind == "thinking":
                 reasoning.append(block.get("thinking", ""))
             elif kind == "tool_use":
                 calls.append({"function": {"name": _call_name(block), "arguments": call_arguments(block.get("input") or None)},
@@ -626,6 +644,8 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
             elif kind == "tool_result":
                 messages.append({"role": "tool", "content": _parts_of(block.get("content")),
                                  "_call_id": block.get("tool_use_id")})
+            elif not _left_out(block):
+                parts.append(block)
         if parts or calls or reasoning:
             out = {"role": role, "content": _parts_of(parts)}
             if reasoning:

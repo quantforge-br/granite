@@ -1012,6 +1012,57 @@ class ClientShapes(unittest.TestCase):
             with self.subTest(message=message), self.assertRaises(ValueError):
                 openai_to_messages({"messages": [message]})
 
+    SEARCH = {"type": "search_result", "source": "https://a.example/x", "title": 'The "x" page', "citations": {"enabled": True},
+              "content": [{"type": "text", "text": "The answer "}, {"type": "text", "text": "is 42."}]}
+    FOUND = '<search_result title="The \'x\' page" source="https://a.example/x">\nThe answer is 42.\n</search_result>'
+
+    def test_text_is_read_from_every_block_that_holds_some(self):
+        from serve.frontend import anthropic_to_messages, openai_to_messages
+        ask = {"type": "text", "text": "So?"}
+        for parts, want in (([self.SEARCH, ask], self.FOUND + "\n\nSo?"), (["plain", ask], "plainSo?"),
+                            ([{"type": "output_text", "text": "a"}, {"type": "refusal", "refusal": "I won't."}], "aI won't."),
+                            ([{"type": "compaction", "content": "They planned a trip.", "signature": "s"}], "They planned a trip.")):
+            with self.subTest(parts=parts):
+                self.assertEqual(openai_to_messages({"messages": [{"role": "user", "content": parts}]})[0][0]["content"], want)
+                result = {"type": "tool_result", "tool_use_id": "t", "content": parts}
+                self.assertEqual(anthropic_to_messages({"messages": [{"role": "user", "content": [result]}]})[0],
+                                 [{"role": "tool", "content": want}])
+        messages = anthropic_to_messages({"messages": [{"role": "user", "content": [self.SEARCH, ask]}]})[0]
+        self.assertEqual(messages, [{"role": "user", "content": self.FOUND + "\n\nSo?"}])
+        picture = {"type": "image", "source": {"type": "url", "url": "http://x/a.png"}}
+        messages = anthropic_to_messages({"messages": [{"role": "user", "content": [picture, self.SEARCH]}]})[0]
+        self.assertEqual(messages[0]["content"], [{"type": "image", "source": "http://x/a.png"}, {"type": "text", "text": "\n\n" + self.FOUND}])
+
+    def test_blocks_with_nothing_to_read_are_left_out(self):
+        from serve.frontend import anthropic_to_messages, openai_to_messages
+        text = {"type": "text", "text": "ok", "cache_control": {"type": "ephemeral"}}
+        for block in ({"type": "redacted_thinking", "data": "x"}, {"type": "server_tool_use", "id": "s", "name": "web_search", "input": {}},
+                      {"type": "web_search_tool_result", "tool_use_id": "s", "content": []},
+                      {"type": "mcp_tool_use", "id": "m", "name": "f", "server_name": "n", "input": {}},
+                      {"type": "mcp_tool_result", "tool_use_id": "m", "content": "r"}, {"type": "tool_reference", "tool_name": "f"},
+                      {"type": "tool_removal", "tool": {"type": "tool_reference", "name": "f"}},
+                      {"type": "fallback", "from": {"model": "a"}, "to": {"model": "b"}}, {"type": "compaction", "content": None}):
+            with self.subTest(type=block["type"]):
+                messages = [{"role": "assistant", "content": [block, text]}, {"role": "assistant", "content": [block]}]
+                self.assertEqual(anthropic_to_messages({"messages": messages})[0], [{"role": "assistant", "content": "ok"}])
+                result = {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": [block, text]}]}
+                self.assertEqual(anthropic_to_messages({"messages": [result]})[0], [{"role": "tool", "content": "ok"}])
+        thinking = {"type": "thinking", "thinking": "hm"}
+        self.assertEqual(openai_to_messages({"messages": [{"role": "assistant", "content": [thinking, text]}]})[0][0]["content"], "ok")
+
+    def test_a_block_of_an_unknown_type_is_a_400_that_names_it(self):
+        for block in ({"type": "hologram", "text": "x"}, {"type": "input_audio", "input_audio": {"data": "", "format": "wav"}},
+                      {"type": "container_upload", "file_id": "f"}, {"type": ["text"], "text": "x"}):
+            content = [{"type": "text", "text": "hi"}, block]
+            for path, body in (("/v1/chat/completions", {"messages": [{"role": "user", "content": content}]}),
+                               ("/v1/messages", {"max_tokens": 9, "messages": [{"role": "user", "content": content}]}),
+                               ("/v1/messages", {"max_tokens": 9, "messages": [{"role": "user", "content": [
+                                   {"type": "tool_result", "tool_use_id": "t", "content": content}]}]})):
+                with self.subTest(type=block["type"], path=path):
+                    code, reply = self.post(path, {"model": "granite", **body})
+                    self.assertEqual(code, 400)
+                    self.assertIn(f"content parts of type {block['type']!r} are not supported", reply["error"]["message"])
+
     def test_a_tool_use_input_is_an_object_whatever_was_sent(self):
         from serve.frontend import anthropic_to_messages
         for sent, want in (({"a": 1}, {"a": 1}), ('{"a": 1}', {"a": 1}), ("text", {"arguments": "text"}), ([1], {"arguments": [1]}),

@@ -22,7 +22,7 @@ from xml.etree import ElementTree
 
 from serve.engine.image_source import BASE64_SPACE, IMAGE_MAX_PIXELS, ImageRefused, ImageSources, load_image
 
-DOCUMENT_PARTS = ("document", "file", "input_file")
+DOCUMENT_PARTS = ("document", "file", "input_file", "search_result")
 MAX_DOCUMENT_BYTES = 64 << 20       # one document's bytes after base64
 MAX_PAGES = 600                     # pages read from one PDF
 MIN_SCAN_PIXELS = 64 * 64           # a smaller image on a page without text is decoration, not the page
@@ -116,6 +116,8 @@ def _document_items(part: dict) -> tuple:
     kind = part["type"]
     if kind == "document":                                   # Anthropic Messages
         return _anthropic(part)
+    if kind == "search_result":                              # Anthropic Messages: a passage with its title and source
+        return (_text_item(_search_result(part)),)
     spec = part.get("file") if kind == "file" else part      # Chat Completions nests the fields under "file"
     if not isinstance(spec, dict):
         raise ValueError(f"a {kind} part needs a \"file\" object with file_data")
@@ -585,6 +587,16 @@ def _quoted(name: str) -> str:
 
 
 _FOOTER = "\n</document>"
+
+
+def _search_result(part: dict) -> str:
+    body = part.get("content")
+    blocks = [{"type": "text", "text": body}] if isinstance(body, str) else body
+    if not isinstance(blocks, list) or not all(isinstance(b, dict) and b.get("type") == "text" and isinstance(b.get("text"), str)
+                                               for b in blocks):
+        raise ValueError("a search_result block's content must be a list of text blocks")
+    names = "".join(f" {key}={_quoted(part[key])}" for key in ("title", "source") if _given(part.get(key)))
+    return f"<search_result{names}>\n" + "".join(b["text"] for b in blocks) + "\n</search_result>"
 
 
 def _header(name: str, pages: int | None, context: str | None, read: str | None = None) -> str:
