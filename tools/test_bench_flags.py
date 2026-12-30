@@ -90,6 +90,11 @@ class BenchFlags(unittest.TestCase):
         self.assertNotIn("-p", cmd)
         self.assertEqual(cmd[cmd.index("--vram-reserve-mib") + 1], "-1")
 
+    def test_the_model_may_come_after_the_dashes(self):
+        r = subprocess.run([str(BENCH), "--engine", str(ENGINE), "--print-command", "--", "--model", "m.granite"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.split()[1:4], ["--serve", "--model", "m.granite"])
+
     def test_seed_is_the_benchs_and_is_not_passed_to_the_engine(self):
         cmd = self.command("--seed", "7")
         self.assertNotIn("--seed", cmd)

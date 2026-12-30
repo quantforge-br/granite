@@ -263,8 +263,8 @@ void usage(const std::string& engine) {
         "  -r N               repetitions of the whole set (default 1); with N > 1 the table shows mean +- stddev\n"
         "                     and the first repetition is the cold one\n"
         "  --quality [N]      the quality gate on N chunks (default 20): PPL / KLD / top-1 against --kld-base,\n"
-        "                     through the decode path, adaptation off, --spec 5. Alone it runs\n"
-        "                     only the gate; with -p / -t it runs after them\n"
+        "                     through the decode path. Alone it runs only the gate; with -p / -t it runs\n"
+        "                     after them\n"
         "  --kld-base FILE    llama.cpp KL-divergence base for the quality gate\n"
         "  --quality-t T      tokens per verify window in the quality gate (default 3)\n"
         "  --seed N           sampling seed (N >= 1) sent with every decode request, so the sampled fixtures\n"
@@ -792,7 +792,7 @@ int main(int argc, char** argv) {
     if (o.fixtures.empty() || o.community) {   // the model's own fixtures, when it has them; the community row's model name
         std::string answer;
         const std::string plan_log = granite::platform::temp_dir() + "/granite-bench-plan-" + std::to_string((long long) granite::platform::process_id());
-        const std::string abs_model = fs::absolute(o.model).string();
+        const std::string abs_model = o.model.empty() ? std::string() : fs::absolute(o.model).string();   // it may come after --
         const int asked = o.model.empty() ? 0 : engine_plan(engine_bin, {"--model", abs_model, "--gpu", probe_gpu}, plan_log, answer);
         if (o.community) {
             community_model = asked == 0 ? granite::program::plan_field(answer, "model") : std::string();
