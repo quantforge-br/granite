@@ -130,7 +130,7 @@ private:
 
 /// Where each loader reads from: the sections of the .granite.
 struct ModelSources {
-    FileRange dense, dense_index, experts, experts_layout, hc8;
+    FileRange dense, dense_index, experts, hc8;
     FileRange mtp_dense, mtp_dense_index, mtp_experts, mtp_draft_vocab;
     FileRange dflash2;   ///< a block drafter's safetensors, stored whole (meta.dflash2 maps it)
     /// The vision projector GGUF (`vision/mmproj`), opened in place by the image encoders.
