@@ -19,7 +19,7 @@ uint64_t mx_bytes(int type, int64_t rows, int64_t K) {
 }
 
 // The parts of `t` (units of `unit` bytes along its leading dimension) one after another in the card's memory.
-void* Mistral5Model::part(Card& c, const TensorRef& t, uint64_t unit, const Parts& parts, core::LoadPlan& reads, int file) {
+void* Mistral5Model::part(Card& c, const core::PackTensor& t, uint64_t unit, const Parts& parts, core::LoadPlan& reads, int file) {
     const Parts whole{{0, (int64_t) (t.bytes / unit)}};
     const Parts& ps = parts.empty() ? whole : parts;
     uint64_t bytes = 0;
@@ -45,7 +45,7 @@ float* Mistral5Model::small(Card& c, const std::string& name, uint64_t floats, c
     return small(c, pack_.find(name), name, floats, reads, file, err, unit, parts);
 }
 
-float* Mistral5Model::small(Card& c, const TensorRef* t, const std::string& name, uint64_t floats, core::LoadPlan& reads,
+float* Mistral5Model::small(Card& c, const core::PackTensor* t, const std::string& name, uint64_t floats, core::LoadPlan& reads,
                             int file, std::string& err, uint64_t unit, const Parts& parts) {
     if (!t || t->type != kTypeF32 || t->bytes != floats * 4) {
         err = name + (t ? " is not F32 of " + std::to_string(floats) + " values" : " is missing");
@@ -59,7 +59,7 @@ bool Mistral5Model::mx(Card& c, const std::string& name, int64_t rows, int64_t K
     return mx(c, pack_.find(name), name, rows, K, reads, file, m, err, parts);
 }
 
-bool Mistral5Model::mx(Card& c, const TensorRef* t, const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads,
+bool Mistral5Model::mx(Card& c, const core::PackTensor* t, const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads,
                         int file, Mx& m, std::string& err, const Parts& parts) {
     if (!t || t->shape != std::vector<uint64_t>{(uint64_t)K,(uint64_t)rows} || !mx_type(t->type) || K % 128 || rows % 16 || t->bytes != mx_bytes(t->type, rows, K)) {
         err = name + (t ? " is not MXFP8 or MXFP6 [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
@@ -76,7 +76,7 @@ bool Mistral5Model::mx(Card& c, const TensorRef* t, const std::string& name, int
 // A half of every row's columns: a row's blocks of 128 values are whole in it.
 bool Mistral5Model::mx_cols(Card& c, int of, const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads, Mx& m,
                             std::string& err) {
-    const TensorRef* const t = pack_.find(name);
+    const core::PackTensor* const t = pack_.find(name);
     if (!t || t->shape != std::vector<uint64_t>{(uint64_t)K,(uint64_t)rows} || !mx_type(t->type) || K % 256 || rows % 16 || t->bytes != mx_bytes(t->type, rows, K)) {
         err = name + (t ? " is not MXFP8 or MXFP6 [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
         return false;
@@ -96,7 +96,7 @@ bool Mistral5Model::bf16(Card& c, const std::string& name, int64_t rows, int64_t
     return bf16(c, pack_.find(name), name, rows, K, reads, file, m, err, parts);
 }
 
-bool Mistral5Model::bf16(Card& c, const TensorRef* t, const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads,
+bool Mistral5Model::bf16(Card& c, const core::PackTensor* t, const std::string& name, int64_t rows, int64_t K, core::LoadPlan& reads,
                          int file, Bf16& m, std::string& err, const Parts& parts) {
     if (!t || t->shape != std::vector<uint64_t>{(uint64_t)K,(uint64_t)rows} || t->type != kTypeBF16 || t->bytes != (uint64_t) rows * K * 2) {
         err = name + (t ? " is not BF16 [" + std::to_string(rows) + "][" + std::to_string(K) + "]" : " is missing");
@@ -134,7 +134,7 @@ bool Mistral5Model::moe(Card& c, const std::string& b, int layer, core::LoadPlan
     const Geometry& g = pack_.geo;
     const int64_t E = g.n_embd, LT = g.n_latent;
     w.layer = layer;
-    const TensorRef* up = pack_.find(b + "shexp_up");
+    const core::PackTensor* up = pack_.find(b + "shexp_up");
     const int64_t sf = up && up->shape.size() == 2 ? (int64_t) up->shape[1] : 0;
     if (sf <= 0 || sf > 32768 || sf % 256) { err = "invalid shared expert width"; return false; }
     const auto int8 = [&](std::initializer_list<std::pair<const char*, int64_t>> parts, int64_t K, Int8& m) {
@@ -143,7 +143,7 @@ bool Mistral5Model::moe(Card& c, const std::string& b, int layer, core::LoadPlan
         auto* w = (uint8_t*) c.alloc(w8_bytes((int) K, rows));
         m = {w, rows, K};
         for (const auto& [name, n] : parts) {
-            const TensorRef* const t = pack_.find(b + name);
+            const core::PackTensor* const t = pack_.find(b + name);
             if (!t || t->type != kTypeBF16 || t->shape != std::vector<uint64_t>{(uint64_t) K, (uint64_t) n} || t->bytes != (uint64_t) K * n * 2 || K % 128 || n % 16) {
                 err = b + name + (t ? " is not BF16 [" + std::to_string(n) + "][" + std::to_string(K) + "]" : " is missing");
                 return false;
@@ -287,7 +287,7 @@ model::Result Mistral5Model::plan(const model::LoadRequest& req, core::LoadPlan&
     const int file = reads.file(path);
     const int64_t E = g.n_embd, V = g.n_vocab;
 
-    const TensorRef* embd = pack_.find("token_embd");
+    const core::PackTensor* embd = pack_.find("token_embd");
     if (!embd || embd->type != kTypeBF16 || embd->bytes != (uint64_t) V * E * 2)
         return fail("token_embd is not BF16 [n_vocab][n_embd]");
     if (tp_) {

@@ -3,9 +3,9 @@
 #pragma once
 
 #include "granite/core/model_file.hpp"
+#include "granite/core/pack_tensors.hpp"
 
 #include <cstdint>
-#include <map>
 #include <string>
 #include <vector>
 
@@ -48,24 +48,13 @@ struct Geometry {
     int global_layers() const { return n_layers - window_layers(); }
 };
 
-struct TensorRef {
-    std::string name;
-    int type = 0;
-    std::vector<uint64_t> shape;   ///< GGUF order, innermost first
-    uint64_t offset = 0;           ///< absolute file offset
-    uint64_t bytes = 0;
-};
-
 struct Pack {
     core::ModelFile file;
     Geometry geo;
-    std::map<std::string, TensorRef> tensors;
+    core::PackTensors tensors;
     core::FileRange vision;   ///< the vision/mmproj section: the image encoder's projector (empty: the pack has none)
 
-    const TensorRef* find(const std::string& n) const {
-        auto it = tensors.find(n);
-        return it == tensors.end() ? nullptr : &it->second;
-    }
+    const core::PackTensor* find(const std::string& n) const { return tensors.get(n); }
 };
 
 /// Opens the pack and fills `p`. False with `err` when it is not a Muse Glimmer pack, is malformed or has a layout this

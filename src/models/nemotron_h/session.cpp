@@ -14,22 +14,19 @@
 #include "granite/core/checkpoint_regions.hpp"
 #include "granite/core/conversation_cache.hpp"
 #include "granite/core/diag.hpp"
-#include "granite/core/graph.hpp"
 #include "granite/core/stage_clock.hpp"
-#include "granite/kernels/logprobs.hpp"
 #include "granite/kernels/router.hpp"
 #include "granite/kernels/sampler.hpp"
 #include "granite/log.hpp"
-#include "granite/model/batch_window.hpp"
+#include "granite/model/pair_graphs.hpp"
+#include "granite/model/window_draws.hpp"
 #include "granite/program/expert_spill.hpp"
 #include "models/nemotron_h/dflash2.hpp"
 
 #include <algorithm>
 #include <array>
-#include <chrono>
 #include <cmath>
 #include <cstdio>
-#include <set>
 
 namespace granite::models::nemotron_h {
 namespace bk = granite::kernels;
@@ -163,34 +160,19 @@ class Session final : public model::ModelSession {
     cudaStream_t st;
     core::PairWords words;
     int last_state = 0;   // the last block with a state: a prompt ends there
-    float *bias, *mask, *lp;
-    int32_t* picks;
-    int32_t* history = nullptr;
-    int hist_len = 0;
-    int heads = 0, skipped = 0;        // the last window's rows with logits, and those before them
+    model::WindowDraws draws;
     int row_lists = 0, list_len = 0;   // the lists of a row, both cards'; the entries of the last window's
     int apart = 0;                     // the last window's rows whose second half of the logits is on the second card alone
     cudaEvent_t picked = nullptr;      // a window's picks are in host memory
     int64_t at = 0;                    // the conversation's position
     int64_t state_at = 0;              // that of Mamba's states: `at`, or where the last window started
     int64_t held_at = -1;              // the last window's start while its rows may be dropped, else -1
-    bk::SamplerParams sampling;
-    bool biased = false;
     std::vector<int32_t> staging;
     std::vector<uint8_t> seen[kCards];   // --diag-tp-check: a card's bytes read back
     core::StageClock clocks[2];          // decode windows, prompts
     core::StageClock* clock = nullptr;
-    // A window's launches by its shape, as graphs, which the driver keeps memory for. `direct`: the shapes seen. A card starts a graph
-    // when all of it has been submitted, so a window is several, each longer than the one before: a card works on the first while
-    // the rest is on its way.
-    using Shape = std::vector<uint64_t>;
-    using Parts = std::vector<std::array<core::CapturedGraph, kCards>>;
-    model::GraphLru<Parts> graphs{6 * kRows};
-    Parts* recording = nullptr;
-    std::set<Shape> direct;
-    bool room = true;                    // for more graphs
+    model::PairGraphs graphs;            // of the windows, the drafter's reads of their rows and its blocks
     std::FILE* dumped = nullptr;         // --diag-dump
-    double once = 0;                     // ms of the last decode_window that went into graphs
     std::unique_ptr<Drafter> draft;
     int64_t tap_from = 0;                // the drafter reads a prompt's rows from this position on
     int tapped[2] = {};                  // the first row of each wave that it reads
@@ -213,63 +195,10 @@ class Session final : public model::ModelSession {
         std::fprintf(dumped, "{\"name\": \"residual-%d\", \"ne\": [%d, %d, 1, 1], \"type\": \"f32\", \"pos\": %lld}\n", k, kEmbd, n, (long long) pos);
         if (std::fwrite(h.data(), 4, h.size(), dumped) != h.size()) throw std::runtime_error("--diag-dump: the write failed");
     }
-    // Runs `body`, a window's launches, by replaying its shape's graphs: a kernel starts sooner after the one before than on a
-    // stream. A shape's first window runs direct, which also loads its kernels, and its second is captured.
-    template <class Fn>
-    void replay(const Shape& shape, Fn&& body) {
-        auto* of = graphs.find(shape);
-        if (!of && room && !direct.insert(shape).second) {
-            const auto from = std::chrono::steady_clock::now();
-            of = capture(shape, body);
-            once += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - from).count();
-        }
-        if (!of) return body();
-        std::string err;
-        for (const auto& part : *of)
-            each([&](Lane& l) { captured(part[l.c->index].launch(l.st, err), err); });
-    }
-    static void captured(bool ok, const std::string& err) {
-        if (!ok) throw std::runtime_error("a window's graph: " + err);
-    }
-    void begin_part() {
-        std::string err;
-        recording->emplace_back();
-        each([&](Lane& l) { captured(recording->back()[l.c->index].begin(l.st, err), err); });
-    }
-    void end_part() {
-        std::string err;
-        each([&](Lane& l) { captured(recording->back()[l.c->index].close(l.st, err), err); });
-    }
-    // Between two blocks of a window that is being recorded: what follows is another graph.
+    // Between two blocks of a window: a window is several graphs, each longer than the one before, so that a card works on the
+    // first while the rest is on its way.
     void cut_after(int block) {
-        if (!recording || (block != 0 && block != 3 && block != 11)) return;
-        end_part();
-        begin_part();
-    }
-    // Both cards' graphs of `body` at once; none, and none after them, when the driver has no memory for them.
-    template <class Fn>
-    Parts* capture(const Shape& shape, Fn&& body) {
-        Parts made;
-        recording = &made;
-        try {
-            begin_part();
-            body();
-            end_part();
-        } catch (...) {
-            recording = nullptr;
-            each([&](Lane& l) {   // of a stream that records nothing: an error, and no graph
-                cudaGraph_t dropped = nullptr;
-                cudaStreamEndCapture(l.st, &dropped);
-                if (dropped) cudaGraphDestroy(dropped);
-            });
-            throw;
-        }
-        recording = nullptr;
-        std::string err;
-        for (auto& part : made) each([&](Lane& l) { room = room && part[l.c->index].build(err); });
-        if (room) return &graphs.insert(shape, std::move(made));
-        log::warn(kTag, "%s: windows of new shapes run without graphs", err.c_str());
-        return nullptr;
+        if (block == 0 || block == 3 || block == 11) graphs.cut();
     }
     void mark(Lane& l, int stage) {
         if (clock) clock->stamp(l.c->index, stage, l.st);
@@ -450,7 +379,7 @@ class Session final : public model::ModelSession {
                 mark(l, kHead);
             });
         };
-        if (window && !clock && !dumped) replay({(uint64_t) shape}, blocks);
+        if (window && !clock && !dumped) graphs.replay({(uint64_t) shape}, blocks);
         else blocks();
         if (draft && !window) {
             for (int w = 0; w < waves; ++w) {
@@ -466,7 +395,7 @@ class Session final : public model::ModelSession {
         }
         list_len = lists ? bk::sampler_part_entries(*lists, kVocab) : 0;
         if (head) each([&](Lane& l) { gather(l, head, lists); });
-        heads = head;
+        draws.heads = head;
         apart = lists ? head : 0;
         at += total;
         const bool kept = keep || !window;
@@ -518,22 +447,6 @@ class Session final : public model::ModelSession {
         }
     }
 
-    // Whether a window's picks can come from the cards' lists (sampler.hpp, sample_part): a greedy request or a narrow list, with
-    // no bias and no penalty, whose caller reads no row of logits with the picks. `sp` is then what the lists are made by.
-    bool lists_ok(const model::DecodeRequest& r, bk::SamplerParams& sp) const {
-        if (biased || r.logits || (r.history && r.history_len > 0)) return false;
-        sp = params(r);
-        return bk::sampler_parts_ok(sp, kVocab);
-    }
-    static bk::SamplerParams params(const model::DecodeRequest& r) {
-        bk::SamplerParams sp = r.sampling ? *r.sampling : bk::SamplerParams{};
-        if (!r.sampling) {
-            sp.greedy = true;
-            sp.temperature = 0;
-        }
-        sp.logit_bias = nullptr;
-        return sp;
-    }
     // The last window's logits whole, for a read of them by row.
     void join_logits() {
         if (!apart) return;
@@ -586,7 +499,7 @@ class Session final : public model::ModelSession {
     }
     // The last window's rows, n of them, into the drafter's context.
     void feed(int n) {
-        replay({1ull << 40 | (uint64_t) n}, [&] { each([&](Lane& l) { draft->commit(l.c->index, 0, n, l.waves[0].at); }); });
+        graphs.replay({1ull << 40 | (uint64_t) n}, [&] { each([&](Lane& l) { draft->commit(l.c->index, 0, n, l.waves[0].at); }); });
         draft->note(at - n, n);
     }
     // Where the states are read or written whole: a run of no rows brings them to `at`, and the rings' last rows go to `history`,
@@ -627,6 +540,7 @@ public:
             lanes[i].c = &m.cards[i];
             lanes[i].st = m.cards[i].stream;
         }
+        graphs.init({{{devices[0], lanes[0].st}, {devices[1], lanes[1].st}}}, 6 * kRows, kTag);
         each([&](Lane& l) {
             Card& c = *l.c;
             l.carve();
@@ -646,11 +560,7 @@ public:
             l.lists = c.take<int32_t>((size_t) kRows * (c.index ? own : row_lists) * bk::kSamplerNarrowMax * 2);
             check(cudaStreamSynchronize(l.st));   // the other card writes the words on its own stream
         });
-        bias = a.c->take<float>(kVocab);
-        mask = a.c->take<float>(kVocab);
-        lp = a.c->take<float>(bk::row_logprobs_scratch_floats(kRows, kVocab) + kRows * bk::kLogprobStride);
-        picks = a.c->take<int32_t>(kRows);
-        history = a.c->take<int32_t>((size_t) kRows * model::kMostHistory);
+        draws.init(st, kVocab, kRows, [&](size_t bytes) { return a.c->alloc(bytes); });
         check(cudaEventCreateWithFlags(&picked, cudaEventDisableTiming));
         if (m.draft.layers) {
             std::array<Drafter::Lend, kCards> lent;
@@ -676,14 +586,14 @@ public:
     bool reads_ahead() const override { return true; }
     bool takes_guess() const override { return true; }
     int prompt_tail_rows() const override { return kRows; }
-    double once_ms() const override { return once; }
+    double once_ms() const override { return graphs.once; }
     int max_window() const override { return draft ? std::clamp(m.spec, 1, kRows) : 1; }
     bool copy_drafts() const override { return draft != nullptr; }
 
     Result draft_begin(int32_t anchor, int64_t pos, int n) override try {
         if (!draft) return {Status::NotImplemented, "this start has no drafter"};
         if (const int rows = draft->begin(anchor, pos, n)) {
-            replay({2ull << 40 | (uint64_t) rows}, [&] { draft->block(rows); });
+            graphs.replay({2ull << 40 | (uint64_t) rows}, [&] { draft->block(rows); });
             draft->walk();
         }
         return {};
@@ -714,7 +624,7 @@ public:
         if (r.ahead && r.n_tokens > kRows) return {Status::Refused, "more rows read ahead than a window holds"};
         if (r.history && r.history_len > model::kMostHistory) return {Status::Refused, "the penalties look back over more tokens than a session holds"};
         if (auto z = begin(r.tokens, r.n_tokens, r.pos); !z.ok()) return z;
-        once = 0;
+        graphs.once = 0;
         for (int i = 0; i < r.n_tokens; i += kRows) {
             const int n = std::min(kRows, r.n_tokens - i);
             const bool last = i + n == r.n_tokens;
@@ -723,88 +633,48 @@ public:
             const int skip = std::clamp(r.forced - i, 0, n - 1);
             const int picked_rows = r.row_tokens ? n - skip : last && (r.next_token || r.logits) ? 1 : 0;
             bk::SamplerParams by;
-            forward(r.tokens + i, n, picked_rows, !drops, picked_rows && lists_ok(r, by) ? &by : nullptr);
-            if (!heads) {
+            forward(r.tokens + i, n, picked_rows, !drops, picked_rows && draws.lists_ok(r, by) ? &by : nullptr);
+            if (!draws.heads) {
                 if (draft) feed(n);   // rows nothing is picked from are its context too
                 continue;
             }
-            skipped = n - heads;
-            sampling = params(r);
-            sampling.counter += i + skipped;
-            sampling.logit_bias = biased ? bias : nullptr;
-            // Speculative sampling (sampler.hpp): for a sampled request on the narrow lists that gives no seed, the drafter draws its
-            // next drafts, and a window of them keeps each by its proposal, so that the tokens are distributed as the model's
+            draws.begin(r, i, n, draws.heads);
             if (draft) {
-                const bool draws = !sampling.greedy && sampling.temperature > 0.0f && sampling.draw_drafts &&
-                                   bk::sampler_list_len(sampling.top_k, kVocab) <= bk::kSamplerNarrowMax;
-                if (draws && r.drawn_drafts && draft->drawn() && i == 0 && skipped == 0 && heads > 1) {
+                bk::SamplerParams& sampling = draws.sampling;
+                const bool drawn = draws.draws_drafts();
+                if (drawn && r.drawn_drafts && draft->drawn() && i == 0 && draws.skipped == 0 && draws.heads > 1) {
                     sampling.drafts = draft->ids();
                     sampling.q_ids = draft->proposal_ids();
                     sampling.q_p = draft->proposal();
                     sampling.q_n = kDraftTop;
-                    sampling.n_drawn = heads - 1;
+                    sampling.n_drawn = draws.heads - 1;
                 }
-                draft->set_draw(draws ? sampling.temperature : 0.0f, sampling.seed);
+                draft->set_draw(drawn ? sampling.temperature : 0.0f, sampling.seed);
             }
-            hist_len = r.history ? r.history_len : 0;
-            if (hist_len > 0) {
-                const size_t bytes = (size_t) hist_len * heads * 4;
-                check(cudaMemcpyAsync(history, r.history + (size_t) (i + skipped) * hist_len, bytes, cudaMemcpyHostToDevice, st));
-            }
-            if (apart) bk::sample_parts(a.lists, row_lists, heads, kVocab, sampling, picks, st);
-            else bk::sample_tokens(a.logits, heads, kVocab, hist_len ? history : nullptr, hist_len, sampling, picks, st);
-            if (r.row_tokens) check(cudaMemcpyAsync(r.row_tokens + i + skipped, picks, heads * 4, cudaMemcpyDeviceToHost, st));
-            if (last && r.next_token) check(cudaMemcpyAsync(r.next_token, picks + heads - 1, 4, cudaMemcpyDeviceToHost, st));
-            if (last && r.logits) check(cudaMemcpyAsync(r.logits, a.logits + (size_t) (heads - 1) * kVocab, kVocab * 4, cudaMemcpyDeviceToHost, st));
+            draws.draw(r, i, last, a.logits, apart ? a.lists : nullptr, row_lists);
             check(cudaEventRecord(picked, st));
             if (draft) feed(n);   // while the host reads the picks
             check(cudaEventSynchronize(picked));
             if (words.aborted()) throw std::runtime_error("an exchange between the cards timed out");
-            if (clock || m.tp_check) finished(n | heads << 13 | (int) !drops << 20, n, n);
+            if (clock || m.tp_check) finished(n | draws.heads << 13 | (int) !drops << 20, n, n);
         }
         return {};
     } catch (const std::exception& e) { return {Status::Error, e.what()}; }
 
     Result set_logit_bias(const float* src) override try {
-        biased = src != nullptr;
-        if (!src) return {};
-        check(cudaMemcpyAsync(bias, src, kVocab * 4, cudaMemcpyHostToDevice, st));
-        check(cudaStreamSynchronize(st));
-        return {};
+        return draws.set_bias(src);
     } catch (const std::exception& e) { return {Status::Error, e.what()}; }
     Result resample_row(int row, const float* src, int32_t& token) override try {
-        row -= skipped;
-        if (row < 0 || row >= heads) return {Status::Error, "no logits for row"};
         join_logits();
-        auto sp = sampling;
-        sp.counter += row;
-        sp.n_drawn = 0;   // whatever its draft was
-        if (src) {
-            check(cudaMemcpyAsync(mask, src, kVocab * 4, cudaMemcpyHostToDevice, st));
-            sp.logit_bias = mask;
-        }
-        bk::sample_tokens(a.logits + (size_t) row * kVocab, 1, kVocab, hist_len ? history + row * hist_len : nullptr, hist_len, sp, picks, st);
-        check(cudaMemcpyAsync(&token, picks, 4, cudaMemcpyDeviceToHost, st));
-        check(cudaStreamSynchronize(st));
-        return {};
+        return draws.again(a.logits, row, src, token);
     } catch (const std::exception& e) { return {Status::Error, e.what()}; }
     Result copy_logits(int row, float* out) override try {
-        row -= skipped;
-        if (row < 0 || row >= heads) return {Status::Error, "no logits for row"};
         join_logits();
-        check(cudaMemcpy(out, a.logits + (size_t) row * kVocab, kVocab * 4, cudaMemcpyDeviceToHost));
-        return {};
+        return draws.read(a.logits, row, out);
     } catch (const std::exception& e) { return {Status::Error, e.what()}; }
     Result row_logprobs(int row, int n, const int32_t* ids, int top, float* out) override try {
-        row -= skipped;
-        if (row < 0 || n < 1 || row + n > heads || top < 0 || top > bk::kLogprobMaxTop) return {Status::Error, "invalid logprob range"};
         join_logits();
-        check(cudaMemcpyAsync(picks, ids, n * 4, cudaMemcpyHostToDevice, st));
-        float* const dest = lp + bk::row_logprobs_scratch_floats(n, kVocab);
-        bk::row_logprobs(a.logits + (size_t) row * kVocab, n, kVocab, picks, top, dest, lp, st);
-        check(cudaMemcpyAsync(out, dest, n * bk::kLogprobStride * 4, cudaMemcpyDeviceToHost, st));
-        check(cudaStreamSynchronize(st));
-        return {};
+        return draws.logprobs(a.logits, row, n, ids, top, out);
     } catch (const std::exception& e) { return {Status::Error, e.what()}; }
 
     size_t running_bytes() const override {
@@ -832,7 +702,7 @@ public:
     } catch (const std::exception& e) { return {Status::Error, e.what()}; }
     Result running_restored(int64_t p, const uint8_t* head) override try {
         at = state_at = p;
-        heads = 0;
+        draws.heads = 0;
         checkpoint(true);
         if (draft) draft->restored(p, head);
         return {};

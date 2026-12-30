@@ -343,10 +343,4 @@ void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, in
     check_launch();
 }
 
-void native_qsa_indexer_warm() {
-    cudaFuncAttributes a;
-    (void) cudaFuncGetAttributes(&a, append_tail);
-    (void) cudaGetLastError();
-}
-
 }  // namespace granite::models::qwen4exp::kernels

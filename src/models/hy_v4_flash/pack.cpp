@@ -10,30 +10,6 @@ namespace granite::models::hy_v4_flash {
 
 using core::Json;
 
-bool read_tensors(const core::ModelFile& file, const std::string& section, Tensors& tensors, std::string& err) {
-    const core::ModelFile::Section* sec = file.find(section);
-    const Json* table = file.meta().get("tensors");
-    if (!sec || !table || !table->is_object()) {
-        err = file.path() + ": no tensors, or no " + section + " section";
-        return false;
-    }
-    for (const auto& [name, t] : table->members) {
-        TensorRef r;
-        r.name = name;
-        r.type = t.get("type_id") ? (int) t.get("type_id")->num() : -1;
-        if (const Json* sh = t.get("shape"))
-            for (const Json& d : sh->items) r.shape.push_back(d.u64());
-        r.bytes = t.get("bytes") ? t.get("bytes")->u64() : 0;
-        if (!t.get("offset") || !r.bytes || t.get("offset")->u64() > sec->bytes || r.bytes > sec->bytes - t.get("offset")->u64()) {
-            err = file.path() + ": tensor " + name + " has no place in the " + section + " section";
-            return false;
-        }
-        r.offset = sec->offset + t.get("offset")->u64();
-        tensors.emplace(name, std::move(r));
-    }
-    return true;
-}
-
 bool open_pack(const std::string& path, Pack& p, std::string& err) {
     if (!p.file.open(path, err) || !p.file.load_meta(err)) return false;
     const Json& meta = p.file.meta();
@@ -131,8 +107,8 @@ bool open_pack(const std::string& path, Pack& p, std::string& err) {
         p.geo.draft.present = true;
         p.geo.draft.mask = (int32_t) mask->num();
     }
-    if (!read_tensors(p.file, "gguf", p.tensors, err)) return false;
-    const TensorRef* map = p.tensors.get("engram_tokens");
+    if (!core::read_pack_tensors(p.file, "gguf", p.tensors, err)) return false;
+    const core::PackTensor* map = p.tensors.get("engram_tokens");
     p.hash.token_map.resize(kVocab);
     p.hash.pad = (int32_t) pad->num();
     const int fd = platform::open_fd_utf8(path);

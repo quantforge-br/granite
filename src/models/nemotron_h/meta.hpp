@@ -2,8 +2,7 @@
 // check it without linking the model.
 #pragma once
 
-#include "granite/artifact/gguf_reader.hpp"
-#include "granite/model/adapter.hpp"
+#include "granite/model/meta.hpp"
 
 #include <string>
 
@@ -12,8 +11,7 @@ namespace granite::models::nemotron_h {
 inline constexpr const char* kArch = "nemotron_h";
 
 inline uint64_t key_u(const GgufFile& g, const char* suffix) {
-    const MetaValue* v = g.get(std::string(kArch) + "." + suffix);
-    return v ? v->u : 0;
+    return model::meta_u(g, kArch, suffix);
 }
 
 inline std::string validate_meta(const GgufFile& g) {
@@ -27,18 +25,6 @@ inline std::string validate_meta(const GgufFile& g) {
     return {};
 }
 
-inline model::ModelDesc describe_meta(const GgufFile& g) {
-    model::ModelDesc d;
-    d.arch = kArch;
-    d.n_layers = (int64_t) key_u(g, "block_count");
-    d.n_embd = (int64_t) key_u(g, "embedding_length");
-    d.context_length = (int64_t) key_u(g, "context_length");
-    d.n_expert = (int64_t) key_u(g, "expert_count");
-    d.n_expert_used = (int64_t) key_u(g, "expert_used_count");
-    d.n_ff_exp = (int64_t) key_u(g, "expert_feed_forward_length");
-    d.n_vocab = (int64_t) key_u(g, "vocab_size");
-    if (const MetaValue* t = g.get("tokenizer.ggml.tokens")) d.n_vocab = (int64_t) t->count;
-    return d;
-}
+inline model::ModelDesc describe_meta(const GgufFile& g) { return model::describe_gguf(g, kArch); }
 
 }  // namespace granite::models::nemotron_h

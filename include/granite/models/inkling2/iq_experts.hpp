@@ -28,8 +28,6 @@ TiledExperts tiled_layout(int gu_type, int d_type, int64_t n_ff, float gate_soft
 /// Puts `n` blobs at `experts` + e * stride (16-byte aligned), as GGUF holds them, into tiles, in place.
 void tile_experts(const TiledExperts& L, uint8_t* experts, size_t stride, int n, void* stream);
 
-/// Bytes of scratch tiled_experts needs for `pairs` (row, slot) pairs.
-size_t tiled_scratch_bytes(int64_t pairs, int64_t n_ff);
 /// A decode window's experts, native_expert_grouped's contract: group g's blob at ptr[g] and its entries
 /// [start[g], start[g + 1]), entry e reading row tok[e] of `x_q8_1` and writing row dst[e] of `out` (kWidth floats). A
 /// group's entries are different rows of the window (`rows` <= kDecodeRows). A row's result does not depend on the others.

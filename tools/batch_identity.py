@@ -17,53 +17,21 @@ from __future__ import annotations
 import argparse
 import json
 import re
-import subprocess
 import sys
 import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+
+from engine_process import Engine, EngineError  # noqa: E402
+
 PROMPTS = ("conv", "struct", "prose")
 
 
 def fixture_ids(fixtures: Path, name: str) -> str:
     line = (fixtures / f"{name}.ids").read_text().splitlines()[0].strip()
     return ",".join(t.strip() for t in line.split(",") if t.strip())
-
-
-class Engine:
-    def __init__(self, cmd: list[str], log: Path):
-        self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=open(log, "w"), text=True, bufsize=1)
-        while True:
-            line = self.p.stdout.readline()
-            if not line:
-                raise RuntimeError("the engine exited before READY")
-            if line.startswith("READY"):
-                break
-
-    def __enter__(self) -> Engine:
-        return self
-
-    def __exit__(self, *_) -> None:
-        """Ends the engine by closing its stdin and waits until it is gone: the next one needs its memory."""
-        try:
-            self.p.communicate(timeout=60)
-        except subprocess.TimeoutExpired:
-            self.p.kill()
-            self.p.wait()
-
-    def send(self, line: str) -> None:
-        try:
-            self.p.stdin.write(line + "\n")
-            self.p.stdin.flush()
-        except BrokenPipeError:
-            raise RuntimeError("the engine exited") from None
-
-    def read(self) -> str:
-        line = self.p.stdout.readline()
-        if not line:
-            raise RuntimeError("the engine exited")
-        return line.rstrip("\n")
 
 
 def ram_experts(log: Path) -> int:
@@ -100,7 +68,7 @@ def run_slots(eng: Engine, jobs: list[tuple[int, str]], max_new: int) -> tuple[d
                 live.add(b)
             return b
         elif f[0] == "ERR":
-            raise RuntimeError(line)
+            raise EngineError(line)
         return None
 
     for b, ids in jobs:
@@ -131,9 +99,10 @@ def main() -> int:
     # the reference: each prompt in an engine of one slot
     log = Path(a.log_dir) / "batch_identity.ref.log"
     try:
-        with Engine([a.engine, "--model", a.model, "--serve", "--batch", "1", "--prompt-cache", "0"] + extra, log) as eng:
+        cmd = [a.engine, "--model", a.model, "--serve", "--batch", "1", "--prompt-cache", "0"] + extra
+        with open(log, "w") as err, Engine(cmd, err) as eng:
             ref = {name: run_slots(eng, [(0, fixture_ids(fixtures, name))], a.tokens)[0][0] for name in PROMPTS}
-    except RuntimeError as e:
+    except EngineError as e:
         print(f"one slot: {e} (see {log})")
         return 2
     report["reference"] = ref
@@ -142,13 +111,13 @@ def main() -> int:
         log = Path(a.log_dir) / f"batch_identity.{n}.log"
         cmd = [a.engine, "--model", a.model, "--serve", "--batch", str(max(n, 2)), "--prompt-cache", "0"] + extra
         try:
-            with Engine(cmd, log) as eng:
+            with open(log, "w") as err, Engine(cmd, err) as eng:
                 alone = [run_slots(eng, [(0, ids[j])], a.tokens)[0][0] for j in range(n)]
                 if n == 1:
                     together, wall = run_slots(eng, [(0, ids[0])], a.tokens)
                 else:
                     together, wall = run_slots(eng, list(enumerate(ids)), a.tokens)
-        except RuntimeError as e:
+        except EngineError as e:
             print(f"{n} slots: {e} (see {log})")
             return 2
         total = sum(len(t) for t in together.values())

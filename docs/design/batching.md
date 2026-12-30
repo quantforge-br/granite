@@ -85,11 +85,7 @@ times the slots plus the shared scratch once, so more slots cost only their cach
    tokens and positions to the card, the launch bounds into the graph key), `batch_forward` (the layers over the segments and
    the head; false with an error when the window fails), `batch_take` (a segment's logits rows into its session, its
    history), `batch_draw` (its draws, queued) and `batch_landed` (an optional post-sync check of the state the window left
-   the session). A model whose forward only launches is captured by the driver, a graph per
-   composition. A model whose host steers its forward between launches
-   returns false from `batch_captured`: the driver runs its forward directly every window and the model replays its own
-   graphs of the stretches between. A session whose state the batch path does not cover yet returns false from
-   `batch_ready`, and the batch's windows run in turn.
+   the session). The forward only launches: the driver captures a graph per composition.
 4. Run the checks: `granite --model FILE --batch 4 --tokens-file PROMPT --diag-batch-check` (every row of every composition
    bitwise its solo window), then `tools/batch_identity.py ENGINE --model FILE --slots 1,2,4,8` (every slot's tokens, alone
    and together, equal to a one-slot engine's).
