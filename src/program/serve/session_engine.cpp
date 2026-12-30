@@ -360,7 +360,7 @@ public:
     /// The draft windows' policy (granite/spec/draft_policy.hpp): learns this machine's round times and the drafter's
     /// acceptance across requests.
     std::optional<granite::spec::DraftPolicy> policy, bpolicy;
-    /// Prompt lookup (--suffix-draft) for a model whose sessions take copied drafts: the solo request's history.
+    /// Prompt lookup for a model whose sessions take copied drafts: the solo request's history.
     bool lookup_on() const { return o.suffix_draft > 0 && sessions_[0]->copy_drafts(); }
     std::optional<granite::spec::SuffixDrafter> sfx;
     /// --draft-log FILE, opened once.

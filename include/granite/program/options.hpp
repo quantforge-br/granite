@@ -72,8 +72,8 @@ struct CommonOptions {
     std::string engram;                ///< --engram FILE: the n-gram table of a model that reads it from the drive
     /// The suffix drafter (prompt lookup): when the text being written repeats an earlier stretch of the context (code
     /// edits, quoted input, tool-call JSON) by at least this many tokens, a window may hold what followed it there instead
-    /// of the drafter's drafts, where the draft policy expects it to pay (granite/spec/draft_policy.hpp).  Read by the models
-    /// that take --suffix-draft; 0 = the drafter only.
+    /// of the model's drafts where the policy expects it to pay (granite/spec/draft_policy.hpp). Only sessions
+    /// with copy_drafts() use this threshold. Zero disables lookup.
     int suffix_draft = 3;
     std::string diag_dump;                 ///< --diag-dump DIR: a model's per-layer tensors, off by default
     bool diag_serial_prompt = false;       ///< --diag-serial-prompt: an adapter model reads its prompt one decode step at a time
