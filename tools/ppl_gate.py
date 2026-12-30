@@ -22,6 +22,10 @@ import sys
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from engine_process import Engine, EngineError, set_args  # noqa: E402
+
 ENGINE_BIN = Path(__file__).resolve().parents[1] / "bin" / "granite"
 
 
@@ -88,24 +92,6 @@ def gpu_count() -> int:
     return sum(1 for line in out.splitlines() if line.startswith("GPU "))
 
 
-def set_args(args: list[str], extra: list[str]) -> list[str]:
-    """`args` with each flag of `extra` replacing the same flag (and its value) in `args`, or added."""
-    out = list(args)
-    i = 0
-    while i < len(extra):
-        flag = extra[i]
-        has_value = i + 1 < len(extra) and not extra[i + 1].startswith("--")
-        value = [extra[i + 1]] if has_value else []
-        if flag in out:
-            j = out.index(flag)
-            old_has_value = j + 1 < len(out) and not out[j + 1].startswith("--")
-            out[j:j + 1 + old_has_value] = [flag, *value]
-        else:
-            out += [flag, *value]
-        i += 1 + has_value
-    return out
-
-
 def run(a) -> int:
     n_ctx, n_vocab, n_chunk, chunks = read_base(a.base)
     first = n_ctx // 2
@@ -118,56 +104,40 @@ def run(a) -> int:
     rows = out / "rows.tsv"
     rows.unlink(missing_ok=True)
     args = set_args(args, ["--ppl-out", str(rows)])
-    log = open(out / "engine.log", "w")
-    log.write(f"ppl_gate: engine={a.engine_bin} T={a.t} chunks={a.chunks} args={' '.join(args)}\n")
-    log.flush()
-    t0 = time.time()
-    eng = subprocess.Popen([a.engine_bin, "--serve", *args], stdin=subprocess.PIPE,
-                           stdout=subprocess.PIPE, stderr=log, text=True, bufsize=1)
+    where = ""
     try:
-        for line in eng.stdout:
-            if line.startswith("READY"):
-                break
-        else:
-            print("the engine exited before READY; see", out / "engine.log")
-            return 1
-        t_load = time.time() - t0
-        hits = look = off = 0
-        pp_ms = dec_ms = 0.0
-        nc = min(a.chunks, n_chunk) if a.chunks > 0 else n_chunk
-        t1 = time.time()
-        for k in range(nc):
-            ids = ",".join(str(t) for t in chunks[k][:first + 1])
-            eng.stdin.write(f"GEN {n_ctx - 1 - first} ppl={k} ppl_t={a.t} {ids}\n")
-            eng.stdin.flush()
-            for line in eng.stdout:
-                if line.startswith("ERR"):
-                    print(f"chunk {k}: {line.strip()}")
-                    return 1
-                if line.startswith("DONE"):
+        with open(out / "engine.log", "w") as log:
+            log.write(f"ppl_gate: engine={a.engine_bin} T={a.t} chunks={a.chunks} args={' '.join(args)}\n")
+            t0 = time.time()
+            with Engine([a.engine_bin, "--serve", *args], log) as eng:
+                t_load = time.time() - t0
+                hits = look = off = 0
+                pp_ms = dec_ms = 0.0
+                nc = min(a.chunks, n_chunk) if a.chunks > 0 else n_chunk
+                t1 = time.time()
+                for k in range(nc):
+                    where = f"chunk {k}: "
+                    ids = ",".join(str(t) for t in chunks[k][:first + 1])
+                    eng.send(f"GEN {n_ctx - 1 - first} ppl={k} ppl_t={a.t} {ids}")
+                    while not (line := eng.read()).startswith("DONE"):
+                        if line.startswith("ERR"):
+                            print(f"{where}{line}")
+                            return 1
                     f = line.split()
                     pp_ms += float(f[3]); dec_ms += float(f[4])
                     if f[8] != "0":
-                        print(f"chunk {k}: {f[8]} prompt tokens reused from an earlier request")
+                        print(f"{where}{f[8]} prompt tokens reused from an earlier request")
                     if len(f) > 10:
                         hits += int(f[9]); look += int(f[10])
                     if len(f) > 15:
                         off += int(f[15])
-                    break
-            else:
-                print(f"chunk {k}: the engine exited; see", out / "engine.log")
-                return 1
-            if a.progress and (k + 1) % a.progress == 0:
-                print(f"  {k + 1}/{nc} chunks, {time.time() - t1:.0f} s", flush=True)
-        t_run = time.time() - t1
-        eng.stdin.write("QUIT\n")
-        eng.stdin.flush()
-    finally:
-        try:
-            eng.communicate(timeout=60)   # closes the engine's stdin, which ends it after an error too
-        except subprocess.TimeoutExpired:
-            eng.kill()
-            eng.wait()
+                    if a.progress and (k + 1) % a.progress == 0:
+                        print(f"  {k + 1}/{nc} chunks, {time.time() - t1:.0f} s", flush=True)
+                t_run = time.time() - t1
+                eng.send("QUIT")
+    except EngineError as e:
+        print(f"{where}{e}; see", out / "engine.log")
+        return 1
     extra = {"T": a.t, "load s": f"{t_load:.0f}", "run s": f"{t_run:.1f}",
              "prompt ms/chunk": f"{pp_ms / nc:.0f}", "decode ms/chunk": f"{dec_ms / nc:.0f}",
              "decode routed experts": f"{look + off}: VRAM hits {100.0 * hits / max(1, look + off):.1f}%, "
