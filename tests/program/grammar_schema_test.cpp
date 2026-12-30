@@ -289,7 +289,7 @@ static void test_text_unions() {
     // a $ref to the parameters themselves is a JSON object of them
     auto self = Grammar::parse(tool_call_gbnf(R"([{"name":"w","parameters":{"type":"object","properties":{"p":{"$ref":"#"},"n":{"type":"integer"}},
         "required":["n"]}}])", ToolGrammarOptions{}, err), err);
-    CHECK(self && call_ok(self, head + R"({"p":{"n":2},"n":1})" + "\n</parameter>\n<parameter=n>\n3" + tail) && !pre(self, head + R"({"p":{"p")") &&
+    CHECK(self && call_ok(self, head + R"({"p":{"n":2},"n":1})" + "\n</parameter>\n<parameter=n>\n3" + tail) && !pre(self, head + R"({"p":{"x")") &&
           !pre(self, head + "notes"));
 }
 
