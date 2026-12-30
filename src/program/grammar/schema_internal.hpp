@@ -53,6 +53,7 @@ struct SchemaNode {
     // Object
     std::vector<SchemaProperty> properties;
     SchemaPtr additional_properties;   ///< null when not allowed
+    bool closed = false;               ///< it is written that they are not allowed
     std::vector<std::string> required;   ///< as written, of an Any too: in an allOf, names of any branch's properties
 };
 

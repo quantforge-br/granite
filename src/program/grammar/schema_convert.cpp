@@ -617,9 +617,14 @@ struct SchemaConverter::Impl {
         std::vector<std::string> rs;
         rs.reserve(alt_schemas.size());
         for (size_t i = 0; i < alt_schemas.size(); i++) {
-            rs.push_back(visit(*alt_schemas[i], name + (name.empty() ? "alternative-" : "-") + std::to_string(i)));
+            char type;
+            if (!one_type(branches(*alt_schemas[i]), type)) continue;   // no value is valid under it
+            const size_t known = errors.size();
+            std::string rule = visit(*alt_schemas[i], name + (name.empty() ? "alternative-" : "-") + std::to_string(i));
+            if (rule.empty()) errors.resize(known);   // nor is one here
+            else rs.push_back(std::move(rule));
         }
-        return join(rs, " | ");
+        return rs.empty() ? no_value(name) : join(rs, " | ");
     }
 
     std::string visit_pattern(const std::string& pattern, const std::string& name) {
@@ -633,7 +638,7 @@ struct SchemaConverter::Impl {
         } catch (const invalid_pattern& err) {
             rules = std::move(rules_snapshot);
             errors.push_back("Invalid pattern " + pattern + ": " + err.what());
-            return "";
+            return name;
         }
     }
 
@@ -1059,6 +1064,7 @@ struct SchemaConverter::Impl {
         return true;
     }
 
+    // The rule of a schema without a value is "".
     std::string no_value(const std::string& name) {
         errors.push_back("allOf of " + (name.empty() ? "the root" : name) + ": no value is valid under every branch");
         return "";
@@ -1102,16 +1108,15 @@ struct SchemaConverter::Impl {
             return visit(typed == parts.end() ? *parts[0] : **typed, name);
         }
         if (rest.size() < parts.size() && !(names && objects)) return visit_parts(rest, name);
-        if (type == 'o' || type == 0) return visit_objects(parts, name, rest.size() == 1 ? rest[0]->additional_properties.get() : nullptr);
+        if (type == 'o' || type == 0) return visit_objects(parts, name);
         if (!unions.empty()) {   // the alternatives of the first, each with the other parts
             Parts alts;
             for (const auto& alt : unions[0]->children) {
                 Parts both{alt.get()};
                 both.insert(both.end(), plain.begin(), plain.end());
-                const SchemaNode* all = make(SchemaNode::AllOf, both);
-                if (one_type(branches(*all), type)) alts.push_back(all);
+                alts.push_back(make(SchemaNode::AllOf, both));
             }
-            return alts.empty() ? no_value(name) : visit(*make(SchemaNode::AnyOf, alts), name);
+            return visit(*make(SchemaNode::AnyOf, alts), name);
         }
         if (type != 's' && std::none_of(plain.begin(), plain.end(), [](const SchemaNode* p) { return p->kind == SchemaNode::Integer; })) return visit(*plain[0], name);
         SchemaNode all;   // the tighter of the bounds of strings, or of integers
@@ -1128,8 +1133,9 @@ struct SchemaConverter::Impl {
         return visit(all, name);
     }
 
-    // The members of every object, a name once; those of a union's alternatives are optional.
-    std::string visit_objects(const Parts& parts, const std::string& name, const SchemaNode* additional_properties) {
+    // The members of every object, a name once; those of a union's alternatives are optional. Any others that an object
+    // names a schema for are of them all, unless one allows none.
+    std::string visit_objects(const Parts& parts, const std::string& name) {
         std::unordered_set<std::string> required;
         std::vector<std::pair<std::string, const SchemaNode*>> properties;
         std::unordered_map<std::string, size_t> at;
@@ -1139,8 +1145,12 @@ struct SchemaConverter::Impl {
             else properties[known->second].second = make(SchemaNode::AllOf, {properties[known->second].second, schema});
         };
         const SchemaNode* object = nullptr;
+        Parts others;
+        bool closed = false;
         for (const SchemaNode* part : parts) {
             if (part->kind == SchemaNode::Object && !object) object = part;
+            if (part->additional_properties && !any_object(*part)) others.push_back(part->additional_properties.get());
+            closed = closed || part->closed;
             required.insert(part->required.begin(), part->required.end());
             for (const auto& prop : part->properties) add(prop.name, prop.schema.get());
             std::vector<std::string> names;
@@ -1158,7 +1168,8 @@ struct SchemaConverter::Impl {
             }
         }
         if (properties.empty()) return visit(object ? *object : *parts[0], name);
-        return add_rule(rule_name_of(name), build_object_rule(properties, required, name, additional_properties));
+        const SchemaNode* additional = closed || others.empty() ? nullptr : make(SchemaNode::AllOf, others);
+        return add_rule(rule_name_of(name), build_object_rule(properties, required, name, additional));
     }
 
     std::string visit_all_of(const SchemaNode& schema, const std::string& name) {
@@ -1166,7 +1177,7 @@ struct SchemaConverter::Impl {
         const std::string rule_name = sanitize(rule_name_of(name));
         if (parts.empty()) return add_rule(rule_name, prim("value"));
         const auto [known, first] = all_of_rules.try_emplace(parts);
-        if (!first) return known->second;
+        if (!first) return known->second.empty() ? no_value(name) : known->second;
         if (!begun.empty() && begun.back() == rule_name) {   // the target of a $ref
             known->second = rule_name;
             known->second = visit_parts(parts, name);
@@ -1191,8 +1202,10 @@ struct SchemaConverter::Impl {
         switch (schema.kind) {
             case SchemaNode::Ref:
                 return schema.ref.empty() ? visit(*schema.target, name) : add_rule(rule_name, resolve_ref(schema));
-            case SchemaNode::AnyOf:
-                return add_rule(rule_name, generate_union_rule(name, schema.children));
+            case SchemaNode::AnyOf: {
+                const std::string rule = generate_union_rule(name, schema.children);
+                return rule.empty() ? "" : add_rule(rule_name, rule);
+            }
             case SchemaNode::AllOf:
                 return visit_all_of(schema, name);
             case SchemaNode::Const:

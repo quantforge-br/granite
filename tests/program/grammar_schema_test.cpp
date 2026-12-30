@@ -197,6 +197,10 @@ static void test_all_of() {
         {R"("allOf":[{"type":"number"},{"type":"integer","minimum":3},{"type":"integer","maximum":12}])", {"3", "12"}, {"2", "13", "3.5"}},
         {R"("allOf":[{"$ref":"#/$defs/N"},{"type":"string","minLength":2}])", {R"("ab")"}, {R"("a")", "null"}},
         {R"("allOf":[{"enum":["a","b",1]},{"enum":["b",1,"c"]},{"type":"string"}])", {R"("b")"}, {R"("a")", R"("c")", "1"}},
+        {R"("type":"integer","allOf":[{"type":"integer","minimum":3}])", {"3"}, {"2", R"("x")"}},
+        {R"("type":"array","allOf":[{"$ref":"#/$defs/L"}])", {"[1,2]"}, {R"(["x"])", "{}"}},
+        {R"("type":["array","string"],"allOf":[{"$ref":"#/$defs/L"}])", {"[1,2]"}, {R"("x")", R"(["x"])"}},
+        {R"("type":["string","integer"],"allOf":[{"enum":["a",null]}])", {R"("a")"}, {"null", "1"}},
         // the members of all: through a base of a base, beside the allOf, and once each
         {R"("allOf":[{"$ref":"#/$defs/B"},{"type":"object","properties":{"c":{"type":"integer"}},"required":["c"]}])",
          {R"({"a":1,"b":2,"c":3})"}, {R"({"c":3})", R"({"a":1,"b":2})"}},
@@ -208,6 +212,13 @@ static void test_all_of() {
          {R"({"a":5})", R"({"a":5,"z":null})"}, {R"({"a":2})", R"({"a":5,"a":5})"}},
         {R"("allOf":[{"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"integer"}}},{"required":["b"]}])",
          {R"({"b":1})", R"({"b":1,"a":1})"}, {"{}", R"({"a":1})"}},
+        // members that no branch names, where one has a schema for them
+        {R"("allOf":[{"$ref":"#/$defs/A"},{"type":"object","additionalProperties":{"type":"string"}}])",
+         {R"({"a":1,"x":"y"})", R"({"a":1})"}, {R"({"a":1,"x":2})", R"({"x":"y"})"}},
+        {R"("allOf":[{"type":"object","properties":{"a":{"type":"integer"}},"additionalProperties":{"type":"string"}},{"type":"object","properties":{"b":{"type":"null"}},"additionalProperties":{"maxLength":2}}])",
+         {R"({"a":1,"b":null,"x":"yz"})"}, {R"({"x":"xyz"})", R"({"x":1})"}},
+        {R"("allOf":[{"$ref":"#/$defs/A"},{"type":"object","properties":{"b":{"type":"null"}},"additionalProperties":false},{"type":"object","additionalProperties":{"type":"string"}}])",
+         {R"({"a":1,"b":null})"}, {R"({"a":1,"x":"y"})"}},
     };
     for (const Case& c : cases) {
         const auto g = of(c.schema);

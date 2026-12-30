@@ -194,6 +194,7 @@ class Builder {
         if (const JsonValue* additional = schema.get("additionalProperties")) {
             if (additional->type == Type::Bool) {
                 if (additional->b) node->additional_properties = std::make_unique<SchemaNode>();
+                node->closed = !additional->b;
             } else if (additional->type == Type::Object) {
                 node->additional_properties = build_node(*additional, path + "/additionalProperties");
             } else {
@@ -334,29 +335,29 @@ class Builder {
         const JsonValue* addl = schema.get("additionalProperties");
         const bool has_properties = schema.contains("properties") || (addl && !addl->is_true());
 
-        const bool has_all_of = schema.contains("allOf");
-        if (type_name == "object" || (type_name.empty() && has_properties)) {
-            return has_all_of ? build_all_of(schema, path, build_object(schema, path)) : build_object(schema, path);
-        }
-        if (type_name.empty()) {
-            // without a type the structural keywords decide, in the same order as the converter
-            if (has_all_of) return build_all_of(schema, path, build_any(schema));
-            if (schema.contains("items") || schema.contains("prefixItems")) return build_array(schema, path);
-            if (schema.contains("pattern") || schema.contains("minLength") || schema.contains("maxLength") ||
-                get_format(schema, path) != SchemaNode::FormatNone) {
-                return build_string(schema, path);
-            }
-            return build_any(schema);
-        }
-        if (type_name == "string") {
-            return has_all_of ? build_all_of(schema, path, build_string(schema, path)) : build_string(schema, path);
-        }
-        if (type_name == "array") return build_array(schema, path);
-        if (type_name == "integer") return build_integer(schema, path);
-        if (type_name == "number") return simple(SchemaNode::Number);
         if (type_name == "boolean") return simple(SchemaNode::Boolean);
         if (type_name == "null") return simple(SchemaNode::Null);
-        fail(path, "unrecognized type " + type_name);
+
+        const bool has_all_of = schema.contains("allOf");
+        const auto build_own = [&]() -> SchemaPtr {
+            if (type_name == "object" || (type_name.empty() && has_properties)) return build_object(schema, path);
+            if (type_name.empty()) {
+                // without a type the structural keywords decide, in the same order as the converter
+                if (has_all_of) return build_any(schema);
+                if (schema.contains("items") || schema.contains("prefixItems")) return build_array(schema, path);
+                if (schema.contains("pattern") || schema.contains("minLength") || schema.contains("maxLength") ||
+                    get_format(schema, path) != SchemaNode::FormatNone) {
+                    return build_string(schema, path);
+                }
+                return build_any(schema);
+            }
+            if (type_name == "string") return build_string(schema, path);
+            if (type_name == "array") return build_array(schema, path);
+            if (type_name == "integer") return build_integer(schema, path);
+            if (type_name == "number") return simple(SchemaNode::Number);
+            fail(path, "unrecognized type " + type_name);
+        };
+        return has_all_of ? build_all_of(schema, path, build_own()) : build_own();
     }
 
 public:
