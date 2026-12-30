@@ -78,8 +78,17 @@ constexpr int kStamps = 2048, kDecodeEvery = 200, kChunkEvery = 16;
 constexpr int stages_from(bool gguf) { return gguf ? 1024 : 256; }
 constexpr int piece_rows(bool gguf, int total) { return gguf || total >= 1536 ? 384 : total >= 640 ? 256 : 128; }
 // The rows of a piece whose MLP of its last layer the second card's stage runs; the first card's runs the other rows',
-// which leaves both stages the same work: the second card has that layer's attention besides.
-constexpr int seam_rows(int n) { return n * 5 / 8 & ~7; }
+// which leaves both stages the same work: the second card has that layer's attention besides. They are rounded with the
+// whole piece, and a chunk and a window round to forms of their own: a part no wider than a window is left to the first card.
+constexpr int seam_rows(int n) {
+    const int s = n * 5 / 8 & ~7;
+    return s > kRows ? s : 0;
+}
+static_assert([] {
+    for (int n = 1; n <= kPiece; ++n)
+        if (const int s = seam_rows(n); s > 0 && (s > kRows) != (n > kRows)) return false;
+    return true;
+}());
 // The cards take a prompt's pieces in turn from this many rows on: tensor parallelism reads fewer of them faster.
 constexpr int kTurnsFrom = 48;
 // A row's attention sums the positions in an order that hangs on how many rows it is launched with (attn_splits). Rows
