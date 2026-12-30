@@ -111,13 +111,16 @@ def tokens_known(prompt) -> bool:
 def primed(events, prompt):
     """`events` (a generator) advanced until the engine has counted a text prompt, so an error the count finds (a prompt
     over the context) is raised before a stream's headers go out, as it was when the server counted the tokens. The
-    items read on the way are replayed first. A prompt that is not text needs no wait."""
+    items read on the way are replayed first. A prompt that is not text needs no wait, and one that waits for its turn
+    is held only to the first keep-alive (None): the client hears it, and an error found later comes in the stream."""
     if not isinstance(prompt, PromptText) or tokens_known(prompt):
         return events
     held, later = [], None
     try:
         while not tokens_known(prompt):
             held.append(next(events))
+            if held[-1] is None:
+                break
     except StopIteration:
         pass
     except ValueError:

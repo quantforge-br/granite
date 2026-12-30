@@ -4,7 +4,9 @@ import http.client
 import json
 import unittest
 from pathlib import Path
+from unittest import mock
 
+from serve import service as service_module
 from serve.engine.mock import MockEngine
 from serve.frontend import ChatTemplate
 from serve.handler import serve
@@ -70,6 +72,23 @@ class TextService(unittest.TestCase):
         want = len(ByteTokenizer().encode(self.engine.seen_text, parse_special=True))
         self.assertEqual(usage["prompt_tokens"], want)
         self.assertIn("<|im_start|>user\nhi<|im_end|>", self.engine.seen_text)
+
+    def test_a_stream_that_waits_for_its_turn_hears_so(self):
+        for path in ("/v1/chat/completions", "/v1/messages", "/v1/responses"):
+            body = {**self.chat("hi"), "input": "hi", "max_tokens": 8, "max_output_tokens": 16, "stream": True}
+            c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+            with self.subTest(path=path), mock.patch.object(service_module, "QUEUE_BEAT_S", 0.05):
+                self.svc.fifo.acquire()
+                try:
+                    c.request("POST", path, json.dumps(body), {"Content-Type": "application/json"})
+                    r = c.getresponse()                    # its headers and a keep-alive, before the engine is free
+                    self.assertEqual(r.status, 200)
+                    while not (line := r.readline()).startswith(b": keep-alive"):
+                        self.assertTrue(line)
+                finally:
+                    self.svc.fifo.release()
+                self.assertIn("ok", r.read().decode())
+            c.close()
 
     def test_anthropic_message_start_has_the_counted_input_tokens(self):
         status, body = self.post("/v1/messages", {"model": "granite", "max_tokens": 8, "stream": True,
