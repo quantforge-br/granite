@@ -67,7 +67,4 @@ void native_qsa_indexer_append(const float* raw, const int32_t* relative_pos_dev
                                int64_t max_cells, const granite::kernels::RopeScaling& scaling, void* stream,
                                const int32_t* rope_pos_device = nullptr);
 
-/// Loads this file's kernels now (their first launch otherwise loads them inside the first prompt).
-void native_qsa_indexer_warm();
-
 }  // namespace granite::models::qwen4exp::kernels
