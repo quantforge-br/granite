@@ -711,6 +711,39 @@ struct DeviceRows {
     }
 };
 
+// After sampler_wide_reserve a draw from the whole vocabulary takes no memory of the card; without it the first draw does,
+// which shows that the reading sees it. Other programs on the card move what is free too, so each half is right when one of
+// its streams shows it. The buffers stay with a stream's handle: this runs before any other test makes a stream.
+int reserve_parity() {
+    const int NV = 131072, T = 8, kStreams = 5;
+    std::vector<float> l((size_t) NV * T);
+    std::mt19937 rng(131);
+    std::normal_distribution<float> g(0.0f, 3.0f);
+    for (auto& v : l) v = g(rng);
+    DeviceRows rows(l, T, {}, 0);
+    granite::kernels::SamplerParams p;
+    p.top_k = 0; p.temperature = 1.0f; p.seed = 5;
+    const std::vector<int> want = rows.sample(p, nullptr);   // loads the path's kernels
+    bool same = true, seen[2] = {};   // a draw that takes memory without the reserve; one that takes none after it
+    for (const bool reserved : {false, true})
+        for (int i = 0; i < kStreams; ++i) {
+            cudaStream_t s = nullptr;   // never destroyed: the next one has a handle of its own
+            check(cudaStreamCreateWithFlags(&s, cudaStreamNonBlocking), "reserve stream");
+            if (reserved && !granite::kernels::sampler_wide_reserve(NV, s)) {
+                std::printf("  the wide path's reserve: no memory\n");
+                return 1;
+            }
+            size_t before = 0, after = 0, total = 0;
+            check(cudaMemGetInfo(&before, &total), "free memory");
+            same = rows.sample(p, s) == want && same;
+            check(cudaMemGetInfo(&after, &total), "free memory");
+            seen[reserved] = seen[reserved] || (reserved ? after == before : after < before);
+        }
+    std::printf("  the wide path's reserve: a draw without it %s, one after it %s, picks %s\n", seen[0] ? "allocates" : "SHOWS NOTHING",
+                seen[1] ? "allocates nothing" : "ALLOCATES", same ? "identical" : "DIFFER");
+    return seen[0] && seen[1] && same ? 0 : 1;
+}
+
 // The counted window of row t: the last min(penalty_last_n, hist_len) entries (none without penalties).
 std::vector<int> window_of(const std::vector<int>& hist, int hist_len, int t, int last_n) {
     if (hist_len <= 0 || last_n <= 0) return {};
@@ -1494,7 +1527,7 @@ int main(int argc, char** argv) {
         bench_sampled();
         return 0;
     }
-    int bad = 0;
+    int bad = reserve_parity();
     const int NV = 512, NT = 4;
 
     // ---- logit_bias: added to every row before penalties and filters, on the greedy and the sampled path.  Each

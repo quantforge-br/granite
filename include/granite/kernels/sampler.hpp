@@ -13,7 +13,7 @@
 namespace granite::kernels {
 
 // The sampled list: top_k as given, 0 (off) or more than the vocabulary the whole vocabulary.  The top_k kernels keep
-// lists up to kSamplerNarrowMax; a longer one takes the wide path (sorted rows), which needs sampler_wide_reserve.
+// lists up to kSamplerNarrowMax; a longer one takes the wide path (sorted rows), whose memory a session reserves.
 constexpr int kSamplerNarrowMax = 64;
 inline int sampler_list_len(int top_k, int n_vocab) { return (top_k > 0 && top_k < n_vocab) ? top_k : n_vocab; }
 
@@ -99,8 +99,9 @@ void sample_part(const float* logits, size_t stride, int n_tokens, int span, int
 void sample_parts(const int32_t* lists, int row_lists, int n_tokens, int n_vocab, const SamplerParams& p, int* out,
                   void* stream);
 
-// The wide path's buffers on `stream` (about 16 bytes per vocabulary entry plus the sort's), made now: false when the
-// memory cannot be had.  A request that samples a list longer than 64 entries reserves them before its first window.
+// The wide path's buffers on `stream`, of the current device, made now: 128 bytes per vocabulary entry (eight rows of 16)
+// plus the eight sorts'.  False when the memory cannot be had.  A session reserves them at its start: a stream without them
+// gets them at its first draw from a longer list, which ends the process when the card has no memory left.
 bool sampler_wide_reserve(int n_vocab, void* stream);
 
 // The penalty-history rows of a verify window, on the host: row t of `out` (T rows of `h` slots) is the last `h`
