@@ -126,6 +126,17 @@ class Replies(unittest.TestCase):
         self.assertEqual(d.reasoning_close, "</think>")
         self.assertEqual("<think></think>" + d.nothink_lead + d.forced_opening("get_weather"), "<think></think>\n<tool_call>\n<function=get_weather>\n")
 
+    def test_a_forced_call_without_thinking_opens_the_same_as_ids_and_as_text(self):
+        svc, off = service(), {"enable_thinking": False}
+        ask, force = [{"role": "user", "content": "hi"}], svc.dialect.forced_opening("get_weather")
+        ids = svc.prepare(ask, TOOLS, off, 50, force=force)[0]
+        svc.engine.takes_text = True
+        prompt = svc.prepare(ask, TOOLS, off, 50, force=force)[0]
+        self.assertEqual((prompt.ids(), svc.tok.decode(ids)), (ids, prompt.text))
+        reply = {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "get_weather", "arguments": {"city": "Rio"}}}]}
+        history = svc.render_text([*ask, reply], TOOLS, {**off, "add_generation_prompt": False})[0]
+        self.assertTrue(history.startswith(prompt.text), history)      # the next prompt goes on from this one
+
 
 if __name__ == "__main__":
     unittest.main()
