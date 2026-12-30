@@ -195,7 +195,7 @@ The server uses the release's chat template. A reply is a list of messages, each
 
 A call is an `<atem:function_calls>` block with one `<atem:invoke name="...">` and an `<atem:parameter>` per argument.
 The tool grammar starts only where the block opens a message, right after its header: the same tag quoted inside the
-reasoning is text.
+reasoning is text. So are `<|start|>`, `<|message|>` and `<|eom|>` where the model spells them in ordinary tokens.
 
 The template names four reasoning efforts, `low`, `medium`, `high` and `xhigh`, and has no switch that turns the
 reasoning off. `none` and `minimal` are served as `low`, `max` as `xhigh`. The release's sampling is temperature 1,

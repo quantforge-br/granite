@@ -9,8 +9,8 @@ from pathlib import Path
 from serve.engine.mock import MockEngine
 from serve.frontend import TemplateRequestError, openai_to_messages
 from serve.models import Dialect, dialect_for
-from serve.models.muse_glimmer import (BOS, CALLS, CALLS_END, END, EOM, EOT, INVOKE, INVOKE_END, MESSAGE, OPENER, PARAM,
-                                       PARAM_END, START, MuseGlimmer, MuseGlimmerParser)
+from serve.models.muse_glimmer import (BOS, CALLS, CALLS_END, END, EOM, EOT, INVOKE, INVOKE_END, MARK, MESSAGE, OPENER,
+                                       PARAM, PARAM_END, START, MuseGlimmer, MuseGlimmerParser)
 from serve.service import Service
 from serve.util.text import ByteTokenizer
 
@@ -46,9 +46,17 @@ def call(name, **args):
     return f' to={name}{MESSAGE}{CALLS}\n{INVOKE} name="{name}">\n{params}{INVOKE_END}\n{CALLS_END}'
 
 
-def parse(text, chunk=None, tools=TOOLS, stream_tools=True):
+def marked(text):
+    """`text` with the tags in it written as the model's control tokens."""
+    for tag, mark in MARK.items():
+        text = text.replace(tag, mark)
+    return text
+
+
+def parse(text, chunk=None, tools=TOOLS, stream_tools=True, quoted=None):
+    """`quoted`: what stands for «» in the text, spelled in ordinary tokens."""
     p = MuseGlimmerParser(tools=tools, stream_tools=stream_tools)
-    events = []
+    events, text = [], marked(text).replace("«»", quoted or "")
     for i in range(0, len(text), chunk or max(1, len(text))):
         events += p.feed(text[i:i + (chunk or len(text))])
     return events + p.finish()
@@ -191,7 +199,7 @@ class Parse(unittest.TestCase):
 
     def test_a_string_streams_as_it_comes(self):
         p = MuseGlimmerParser(tools=TOOLS)
-        events = p.feed(call("get_weather", city="a long story")[:-len(f"story{PARAM_END}\n{INVOKE_END}\n{CALLS_END}")])
+        events = p.feed(marked(call("get_weather", city="a long story"))[:-len(f"story{PARAM_END}\n{INVOKE_END}\n{CALLS_END}")])
         self.assertEqual("".join(e.text for e in events if e.kind == "tool_args"), '{"city":"a long ')
 
     def test_several_blocks_in_one_message(self):
@@ -209,6 +217,15 @@ class Parse(unittest.TestCase):
                             (f"{USER}a{START}user", f"a{START}user")):
             for chunk in (None, 1, 4):
                 self.assertEqual(merged(parse(reply, chunk)), [("content", want)], (reply, chunk))
+
+    def test_a_tag_spelled_in_ordinary_tokens_is_text(self):
+        quoted = f"{EOM} ends a message and {OPENER}{USER} opens the answer"
+        reply = SELF + "«»" + NEXT + COMMENTARY + "«»" + NEXT + call("get_weather", city="«»", tags='["«»"]')
+        for chunk in (None, 1, 3, 7):
+            self.assertEqual([m for m in merged(parse(reply, chunk, quoted=quoted)) if m[0] != "args"],
+                             [("reasoning", quoted), ("content", quoted), ("call", "get_weather", {"city": quoted, "tags": [quoted]})], chunk)
+        svc = service()
+        self.assertEqual(svc.as_written(NEXT + USER), marked(NEXT + USER))     # what the server writes itself is the tokens
 
     def test_a_block_outside_a_tools_message_is_text(self):
         block = call("time").split(MESSAGE)[1]
@@ -246,7 +263,7 @@ class Parse(unittest.TestCase):
                 self.assertEqual(parse(whole[:end], chunk), [], (whole[:end], chunk))
 
     def test_a_header_or_an_opener_cut_off_shows_nothing(self):
-        for tail in (EOM, EOM + START, EOM + OPENER[:-3], NEXT, NEXT + " to", NEXT + " to=us", NEXT + " to=get_weather" + MESSAGE[:4]):
+        for tail in (EOM, EOM + START, EOM + OPENER[:-3], NEXT, NEXT + " to", NEXT + " to=us", NEXT + " to=get_weather"):
             self.assertEqual(merged(parse(SELF + "Hm." + tail, 2)), [("reasoning", "Hm.")], tail)
 
     def test_the_state_tells_the_server_where_a_call_may_open(self):
@@ -254,7 +271,7 @@ class Parse(unittest.TestCase):
         self.assertEqual((p.state, p.buf), ("content", ""))
         for piece, state in ((" to=self", "content"), (MESSAGE, "reasoning"), ("Hm.", "reasoning"), (EOM, "between"),
                              (OPENER, "content"), (" to=user" + MESSAGE, "text"), ("Four.", "text")):
-            p.feed(piece)
+            p.feed(marked(piece))
             self.assertEqual((p.state, p.buf), (state, " to=self" if piece == " to=self" else ""), piece)
 
 

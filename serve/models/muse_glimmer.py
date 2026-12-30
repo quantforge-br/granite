@@ -11,7 +11,8 @@ the tool NAME and ` to=user<|message|>` the answer. `<|eom|>` ends a message, th
     </atem:invoke>
     </atem:function_calls>
 
-with a string written as it is and any other value as JSON. The template takes `reasoning_effort` as low, medium, high
+with a string written as it is and any other value as JSON. The framing is read by the control tokens the model wrote:
+the same text spelled in ordinary tokens, as in an answer about chat formats, is text. The template takes `reasoning_effort` as low, medium, high
 or xhigh and has no switch that turns the reasoning off. A picture is the `<|patch|>` the template writes for it, laid
 out as the release's processor lays it out: `<|image_start|>`, one `<|patch|>` per row of the engine's encoder (the
 server expands it), `<|image_end|>`. The template's video mark is not read.
@@ -31,6 +32,11 @@ START, MESSAGE, EOM, EOT = "<|start|>", "<|message|>", "<|eom|>", "<|eot|>"
 OPENER = START + "assistant"            # opens every message of a reply; the prompt ends with the first one
 PATCH, IMAGE_START, IMAGE_END = "<|patch|>", "<|image_start|>", "<|image_end|>"
 PICTURE = IMAGE_START + PATCH + IMAGE_END   # a picture as the processor writes it, before the server's expansion
+# the control tokens a reply is read by, as the marks the Detokenizer writes for their ids
+MARK = {tag: chr(0xF2600 + k) for k, tag in enumerate((START, MESSAGE, EOM))}
+_TAGS = str.maketrans({mark: tag for tag, mark in MARK.items()})
+_MARKS = "".join(MARK.values())
+_MESSAGE, _EOM, _OPENER = MARK[MESSAGE], MARK[EOM], MARK[START] + "assistant"
 CALLS, CALLS_END = "<atem:function_calls>", "</atem:function_calls>"
 INVOKE, INVOKE_END = "<atem:invoke", "</atem:invoke>"
 PARAM, PARAM_END = "<atem:parameter", "</atem:parameter>"
@@ -40,10 +46,10 @@ ANY_TOOL = "tool"                       # the recipient the template's own text 
 JOIN = {"reasoning": "\n", "content": "\n\n"}                           # between two messages of one kind
 # the server's levels as the template names them
 EFFORTS = {"minimal": "low", "low": "low", "medium": "medium", "high": "high", "max": "xhigh", "xhigh": "xhigh"}
-_HEADER = re.compile(r"\s?to=([^\s<]+)[^\n<]*")                 # a header up to its <|message|>: the recipient
-_HEADER_START = re.compile(r"\s?(?:t|to|to=[^\n<]*)?")          # text that may still grow into one
-_INVOKE = re.compile(r'<atem:invoke\s+name="([^"]*)"\s*>')
-_PARAM = re.compile(r'<atem:parameter\s+name="([^"]*)"\s*>')
+_HEADER = re.compile(rf"\s?to=([^\s<{_MARKS}]+)[^\n<{_MARKS}]*")      # a header up to its <|message|>: the recipient
+_HEADER_START = re.compile(rf"\s?(?:t|to|to=[^\n<{_MARKS}]*)?")       # text that may still grow into one
+_INVOKE = re.compile(rf'<atem:invoke\s+name="([^"{_MARKS}]*)"\s*>')
+_PARAM = re.compile(rf'<atem:parameter\s+name="([^"{_MARKS}]*)"\s*>')
 
 
 def _tag(pattern, head: str, s: str):
@@ -55,7 +61,7 @@ def _tag(pattern, head: str, s: str):
 
 
 class MuseGlimmerParser:
-    """Incremental parser of the model's text. `state` says where the reply is: "content" where a message's header is
+    """Incremental parser of the model's text, its control tokens as marks (MARK). `state` says where the reply is: "content" where a message's header is
     read (the reply's start and after each `<|start|>assistant`; the server writes a forced call's opening there),
     "reasoning" and "text" in a body for `self` and for the user, "call" in a tool's, "between" after a message's end.
     A call is named by its own `<atem:invoke>`, whatever recipient its message has. Messages of one kind show a line
@@ -83,8 +89,8 @@ class MuseGlimmerParser:
 
     # ------------------------------------------------------------------ framing
     def _header(self, final: bool) -> bool:
-        end = self.buf.find(MESSAGE)
-        if end < 0 and _HEADER_START.fullmatch(self.buf, 0, len(self.buf) - frontend.hold_back(self.buf, (MESSAGE,))):
+        end = self.buf.find(_MESSAGE)
+        if end < 0 and _HEADER_START.fullmatch(self.buf):
             if final:
                 self.buf = ""               # a header the reply's end cut off
             return False
@@ -92,17 +98,17 @@ class MuseGlimmerParser:
         if m is None:                       # no header: text
             self._enter("text")
             return bool(self.buf)
-        self.buf = self.buf[end + len(MESSAGE):]
+        self.buf = self.buf[end + len(_MESSAGE):]
         to = m.group(1)
         self.body = BODIES.get(to, "text")
         self._enter(self.body if to in BODIES and to not in self.tools else "call")
         return True
 
     def _between(self, final: bool) -> bool:
-        if self.buf.startswith(OPENER):
-            self.buf, self.state = self.buf[len(OPENER):], "content"
+        if self.buf.startswith(_OPENER):
+            self.buf, self.state = self.buf[len(_OPENER):], "content"
             return True
-        if OPENER.startswith(self.buf):
+        if _OPENER.startswith(self.buf):
             if final:
                 self.buf = ""               # an opener the reply's end cut off
             return False
@@ -112,6 +118,7 @@ class MuseGlimmerParser:
     def _show(self, out: list, text: str) -> None:
         if not text:
             return
+        text = text.translate(_TAGS)
         kind = "reasoning" if self.state == "reasoning" else "content"
         if self.opens:
             self.opens = False
@@ -122,14 +129,14 @@ class MuseGlimmerParser:
 
     def _body(self, out: list, final: bool) -> bool:
         buf = self.buf
-        cut = min((i for i in (buf.find(EOM), buf.find(OPENER)) if i >= 0), default=-1)
+        cut = min((i for i in (buf.find(_EOM), buf.find(_OPENER)) if i >= 0), default=-1)
         if cut < 0:
-            cut = len(buf) - (0 if final else frontend.hold_back(buf, (EOM, OPENER)))
+            cut = len(buf) - (0 if final else frontend.hold_back(buf, (_OPENER,)))
             self._show(out, buf[:cut])
             self.buf = buf[cut:]
             return False
         self._show(out, buf[:cut])          # the message's end, or the next one opened without it
-        self.buf, self.state = buf[cut + len(EOM):] if buf.startswith(EOM, cut) else buf[cut:], "between"
+        self.buf, self.state = buf[cut + len(_EOM):] if buf.startswith(_EOM, cut) else buf[cut:], "between"
         return True
 
     # ------------------------------------------------------------------ a tool call
@@ -139,13 +146,14 @@ class MuseGlimmerParser:
 
     def _stream(self, out: list, value: str) -> None:
         """Streams what is new of a string value, as JSON string text."""
+        value = value.translate(_TAGS)
         if self.plain and len(value) > self.sent:
             self._args(out, json.dumps(value[self.sent:], ensure_ascii=False)[1:-1])
             self.sent = len(value)
 
     def _cut(self, out: list) -> None:
         """The open call ends unfinished: the arguments streamed are closed into valid JSON and it is no call."""
-        tail = "" if self.key is None else '"' if self.plain else json.dumps(self.buf, ensure_ascii=False)
+        tail = "" if self.key is None else '"' if self.plain else json.dumps(self.buf.translate(_TAGS), ensure_ascii=False)
         self._args(out, tail + ("}" if self.count else "{}"))
         self.call = self.key = None
 
@@ -171,7 +179,7 @@ class MuseGlimmerParser:
                 return False
             self._stream(out, buf[:len(buf) - frontend.hold_back(buf, (PARAM_END,))])
             return False
-        value = buf[:at]
+        value = buf[:at].translate(_TAGS)
         if self.plain:
             self._stream(out, value)
             self._args(out, '"')
@@ -221,8 +229,8 @@ class MuseGlimmerParser:
             if self.stream_tools:
                 out.append(Event("tool_start", call=self.call))
             return True
-        over = s.startswith((EOM, OPENER))
-        if not over and (more or any(t.startswith(s) for t in (CALLS, CALLS_END, EOM, OPENER))):
+        over = s.startswith((_EOM, _OPENER))
+        if not over and (more or any(t.startswith(s) for t in (CALLS, CALLS_END, _OPENER))):
             if not final:
                 return False
             s = ""                          # markup the reply's end cut off
@@ -291,6 +299,7 @@ class MuseGlimmerTemplate:
 class MuseGlimmer(Dialect):
     name = "muse_glimmer"
     stop_texts = (EOT, END)
+    marked_controls = MARK
     reasoning_close = EOM + OPENER      # ends the reasoning and opens the message that follows it
     reply_opening = " to=self" + MESSAGE
     thinks_in_reply = True
