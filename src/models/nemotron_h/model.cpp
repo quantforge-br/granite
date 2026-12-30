@@ -31,13 +31,13 @@ NemotronModel::~NemotronModel() {
 
 struct NemotronModel::Reader {
     Card& c;
-    const Tensors& from;
+    const core::PackTensors& from;
     core::LoadPlan& reads;
     int file;
 
     /// Into `to`, or into memory of the card's.
     const void* take(const std::string& name, int type, uint64_t bytes, void* to = nullptr) const {
-        const TensorRef* t = from.get(name);
+        const core::PackTensor* t = from.get(name);
         if (!t) throw std::runtime_error(name + " is missing");
         if (t->type != type || t->bytes != bytes)
             throw std::runtime_error(name + " has type " + std::to_string(t->type) + " and " + std::to_string(t->bytes) + " bytes, not " +
@@ -103,7 +103,7 @@ void NemotronModel::load(const Reader& r) {
         } else {
             w.router = floats(b + "router", (uint64_t) kExperts * kEmbd);
             w.router_bias = floats(b + "router_bias", kExperts);
-            const TensorRef* down = r.from.get(b + "down" + mine);
+            const core::PackTensor* down = r.from.get(b + "down" + mine);
             w.experts.down_type = down && down->type == kTypeUnits + kQ5_0 ? Units::Q5_0 : Units::Q5_1;
             w.experts.up = units(b + "up", Units::Q5_0, (int64_t) kExperts * kFfShare, kEmbd);
             w.experts.down = units(b + "down", w.experts.down_type, (int64_t) kExperts * kEmbd, kFfShare);
@@ -119,12 +119,12 @@ void NemotronModel::load_drafter(const std::string& path, core::LoadPlan& reads)
         if (!ok) throw std::runtime_error("--drafter " + path + ": " + why);
     };
     core::ModelFile f;
-    Tensors tensors;
+    core::PackTensors tensors;
     std::string err;
     on(f.open(path, err) && f.load_meta(err), err);
     const core::Json *arch = f.meta().get("arch"), *shape = f.meta().get("dflash2");
     on(arch && arch->is_string() && arch->s == "nemotron_h.dflash2" && shape && shape->is_object(), "not a DFlash 2 drafter of this model");
-    on(read_tensors(f, "dflash2", tensors, err), err);
+    on(core::read_pack_tensors(f, "dflash2", tensors, err), err);
     const auto num = [&](const char* k) {
         const core::Json* j = shape->get(k);
         return j && j->is_number() ? j->num() : -1.0;
