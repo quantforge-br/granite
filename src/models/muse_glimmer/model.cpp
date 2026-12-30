@@ -16,7 +16,7 @@ namespace granite::models::muse_glimmer {
 // when the pack holds another type, shape or size.
 void MuseModel::range(const Card& c, const std::string& name, int type, uint64_t whole, std::vector<uint64_t> shape,
                       uint64_t off, uint64_t bytes, void* dev, uint8_t* host, core::LoadPlan& reads, int file) {
-    const TensorRef* t = pack_.find(name);
+    const core::PackTensor* t = pack_.find(name);
     if (!t) throw std::runtime_error(name + " is missing");
     if (t->type != type || t->bytes != whole || t->shape != shape || off + bytes > whole)
         throw std::runtime_error(name + " is not the tensor this engine reads (type " + std::to_string(t->type) + ", " +
@@ -176,7 +176,7 @@ Weight MuseModel::weight(Card& c, const std::string& prefix, const char* whole,
         throw std::runtime_error(prefix + whole + ": a width the engine does not run");
     for (const auto& p : parts) {
         const std::string name = prefix + p.first + card;
-        const TensorRef* t = pack_.find(name);
+        const core::PackTensor* t = pack_.find(name);
         Iq& m = w.part[w.parts++];
         m.type = t ? t->type - kTypeGguf : -1;
         m.rows = p.second;
