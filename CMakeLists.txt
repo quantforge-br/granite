@@ -556,17 +556,6 @@ if(GRANITE_STDIN_STOP_MODEL AND Python3_Interpreter_FOUND)
   set_tests_properties(stdin_stop_test PROPERTIES TIMEOUT 600)
 endif()
 
-# a question asked inside a reply leaves its tokens untouched (runs the real engine on a model pack:
-# -DGRANITE_ASK_MODEL=<pack>, with python3; -DGRANITE_ASK_ARGS=<engine args, ;-separated>)
-if(GRANITE_ASK_MODEL AND Python3_Interpreter_FOUND)
-  add_test(NAME ask_letter_test
-           COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/program/ask_letter_test.py
-                   $<TARGET_FILE:granite> ${GRANITE_ASK_MODEL} ${CMAKE_CURRENT_SOURCE_DIR}/data/bench/prefill.ids
-                   ${GRANITE_ASK_ARGS})
-  set_property(TEST ask_letter_test APPEND PROPERTY LABELS gpu)
-  set_tests_properties(ask_letter_test PROPERTIES TIMEOUT 1800)
-endif()
-
 # the engine enforces a request grammar on what it samples (runs the real engine on a model pack:
 # -DGRANITE_GRAMMAR_MODEL=<pack>, with python3; -DGRANITE_GRAMMAR_ARGS=<engine args, ;-separated>)
 if(GRANITE_GRAMMAR_MODEL AND Python3_Interpreter_FOUND)

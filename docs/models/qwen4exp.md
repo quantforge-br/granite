@@ -105,9 +105,6 @@ writers disagree, whose basis is not orthonormal or not finite, or that edits an
 stops the start with a message. A pack that carries its own `residual_edit` section applies it, and `--edit` or
 `--edit-strength` beside it is refused: the two entries never combine.
 
-By default the edit is on only where the model refuses ([guide](../residual-edit.md)); `--edit-when always` reads every token with
-it. The decode windows are captured with the edit and without it, about 100 MiB more on each card once both are in use.
-
 ```sh
 bin/granite --serve \
   --model /models/Qwen4-35B-A3B-AutoRound-W4G32-Q8PLE.granite \

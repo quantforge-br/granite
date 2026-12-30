@@ -1,5 +1,5 @@
 // CPU-only ownership and matching policy for --serve's parked conversations.
-// Token equality, image identity, and the same reading (with or without the model's edit) are all required for reuse.
+// Token equality and image identity are both required for reuse.
 #pragma once
 
 #include "granite/core/conversation_buffer.hpp"
@@ -273,18 +273,6 @@ inline bool conversation_checkpoints_merge(ConversationCheckpointSplit&& split, 
     return true;
 }
 
-/// A conversation is read by the model's own weights up to `edit_from` and with its residual edit from there on (-1:
-/// never).  Where that starts inside the conversation's first `tokens` tokens; -1 when they end before it.
-inline int64_t edited_within(int64_t edit_from, int64_t tokens) {
-    return edit_from >= 0 && edit_from < tokens ? edit_from : -1;
-}
-
-/// Whether the state after the first `tokens` tokens is the same in a conversation edited from `a` on and in one edited
-/// from `b` on: what one of them holds there serves the other.
-inline bool same_reading(int64_t a, int64_t b, int64_t tokens) {
-    return edited_within(a, tokens) == edited_within(b, tokens);
-}
-
 struct SavedConversation {
     // Runtime compatibility only; NOT a model/weights identity or disk schema.
     std::array<int64_t, 18> geometry{};
@@ -293,7 +281,6 @@ struct SavedConversation {
     ConversationCheckpoint live;
     std::vector<ConversationCheckpoint> checkpoints;
     std::vector<ConversationKv> kv; // main layers followed by the draft layer
-    int64_t edit_from = -1;   ///< the first token read with the model's edit; -1: none
     /// an idle batch slot's conversation moved out of VRAM (ConversationCache::put_slot): outside the byte budget
     bool from_slot = false;
     // with a layer split, the later stages' own images, one per stage, in stage order
@@ -391,8 +378,7 @@ public:
     }
 
     template<class Token>
-    Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images,
-               int64_t edit_from) const {
+    Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images) const {
         Match best;
         // Ties prefer the most recently parked branch. The caller prefers its
         // already-active state when that offers the same prefix length.
@@ -400,7 +386,7 @@ public:
             const auto& e = entries_[i];
             auto consider = [&](const ConversationCheckpoint& c, bool live) {
                 const int64_t n = conversation_prefix(c, prompt, images);
-                if (n > best.tokens && same_reading(e.edit_from, edit_from, n)) best = {i, n, live};
+                if (n > best.tokens) best = {i, n, live};
             };
             consider(e.live, true);
             for (const auto& c : e.checkpoints) consider(c, false);
@@ -429,7 +415,7 @@ public:
     /// An idle batch slot's conversation, out of VRAM: kept whatever the byte budget (the caller has admitted its
     /// RAM), at most `keep` of them; the longest parked leaves first (to the tier below when spilling).
     void put_slot(SavedConversation&& image, size_t keep) {
-        drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.edit_from);
+        drop_superseded(image.live.ids, image.live.imgs, image.checkpoints);
         while (slot_count_ > 0 && slot_count_ >= keep && evict_oldest(true)) {}
         image.from_slot = true;
         const size_t n = image.bytes();
@@ -451,7 +437,7 @@ public:
     // checkpoints, or whose deepest checkpoint the outgoing chain does not hold (another conversation that only
     // shares the system prompt's root with it), is kept.  Returns how many were dropped.
     size_t drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
-                           const std::vector<ConversationCheckpoint>& checkpoints, int64_t edit_from) {
+                           const std::vector<ConversationCheckpoint>& checkpoints) {
         auto held = [&](const ConversationCheckpoint& c) {
             if (c.ids == ids && c.imgs == images) return true;
             for (const auto& k : checkpoints)
@@ -464,8 +450,7 @@ public:
             const ConversationCheckpoint* deepest = nullptr;
             for (const auto& c : e.checkpoints)
                 if (!deepest || c.ids.size() > deepest->ids.size()) deepest = &c;
-            if (deepest && !deepest->ids.empty() && held(*deepest) &&
-                same_reading(e.edit_from, edit_from, (int64_t) deepest->ids.size())) {
+            if (deepest && !deepest->ids.empty() && held(*deepest)) {
                 SavedConversation gone = std::move(entries_[i]);
                 entries_.erase(entries_.begin() + (std::ptrdiff_t) i);
                 forget(gone);
@@ -497,7 +482,7 @@ public:
     bool put(SavedConversation&& image, size_t held = 0) {
         const size_t n = image.bytes();
         if (!enabled() || held > budget_ || n > budget_ - held) return false;   // make_room's refusal, first
-        drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.edit_from);
+        drop_superseded(image.live.ids, image.live.imgs, image.checkpoints);
         if (!make_room(n, held)) return false;
         image.from_slot = false;
         entries_.push_back(std::move(image));

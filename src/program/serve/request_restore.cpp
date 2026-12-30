@@ -28,12 +28,6 @@ void Request::settle_ahead() {
             keep = h;
             break;
         }
-    // the exchange this request names may start inside those rows: its checkpoint is taken there
-    if (turn_from >= 0) {
-        const HeldMeet meet = meet_held(ids32.data(), n, runtime_.live.data(), keep, respells(), bytes);
-        const int64_t turn = meet.respelled() ? spliced_at(ids32.data(), runtime_.live.data(), meet, turn_from, bytes) : turn_from;
-        if (meet.held > 0 && turn >= held - ahead && turn < keep) keep = turn;
-    }
     if (keep < held && goes_back_to(keep)) runtime_.live.resize((size_t) keep);
 }
 
@@ -42,37 +36,22 @@ void Request::settle_ahead() {
 // that spell exactly the bytes of the prompt's next tokens, ending on a prompt token boundary, the held ids stand for
 // those tokens: the request continues them instead of reading the reply again from a checkpoint.
 // Not with pictures, when a token has no bytes, or when the longer prompt would leave no room for max_new.
-// Of a conversation read with the edit from some token on, a request that reads otherwise continues only the start: the
-// ids up to that token, or up to the exchange it reads again, stand for the prompt's in the same way.
 void Request::respell_prompt() {
     if (!respells() || !runtime_.live_ok || !runtime_.live_imgs.empty()) return;
     const auto bytes = [this](int32_t id) { return runtime_.token_bytes(id); };
     const std::vector<int32_t>& held = runtime_.live;
-    const auto [least, most] = std::minmax(runtime_.edit_from, runtime_.turn_from);
-    for (const int64_t h : {(int64_t) held.size(), most, least}) {
-        if (h < 1 || h > (int64_t) held.size()) continue;
-        const HeldMeet meet = meet_held(ids32.data(), n, held.data(), h, true, bytes);
-        if (meet.exact) return;
-        if (!meet.respelled()) continue;
-        const auto placed = [&](int64_t at) { return at < 0 ? -1 : spliced_at(ids32.data(), held.data(), meet, at, bytes); };
-        const int64_t turn = placed(turn_from), edited = placed(edit_from);
-        if ((turn < 0) != (turn_from < 0) || (edited < 0) != (edit_from < 0) ||
-            !granite::core::same_reading(runtime_.edit_from, edited, h))
-            continue;
-        const int64_t grown = meet.held + n - meet.resume;
-        if (!respell_fits(grown, n, runtime_.admit_slot >= 0 ? runtime_.admit_max_new : (long long) max_new, runtime_.o.max_context)) return;
-        const int64_t from = shared_start(held.data(), h, ids32.data(), n);
-        splice_held(held.data(), meet, ids32.data(), n, ids);
-        ids32 = std::vector<int32_t>(ids.begin(), ids.end());
-        runtime_.cur = ids;
-        granite::log::info("granite serve", "prompt kept the ids of %s from token %lld on: the same bytes in other pieces "
-                          "(%+lld tokens)", own_slot < 0 ? "the live conversation" : ("slot " + std::to_string(own_slot)).c_str(),
-                          (long long) from, (long long) (grown - n));
-        n = grown;
-        turn_from = turn;
-        edit_from = edited;
-        return;
-    }
+    const HeldMeet meet = meet_held(ids32.data(), n, held.data(), (int64_t) held.size(), true, bytes);
+    if (!meet.respelled()) return;
+    const int64_t grown = meet.held + n - meet.resume;
+    if (!respell_fits(grown, n, runtime_.admit_slot >= 0 ? runtime_.admit_max_new : (long long) max_new, runtime_.o.max_context)) return;
+    const int64_t from = shared_start(held.data(), (int64_t) held.size(), ids32.data(), n);
+    splice_held(held.data(), meet, ids32.data(), n, ids);
+    ids32 = std::vector<int32_t>(ids.begin(), ids.end());
+    runtime_.cur = ids;
+    granite::log::info("granite serve", "prompt kept the ids of %s from token %lld on: the same bytes in other pieces "
+                      "(%+lld tokens)", own_slot < 0 ? "the live conversation" : ("slot " + std::to_string(own_slot)).c_str(),
+                      (long long) from, (long long) (grown - n));
+    n = grown;
 }
 
 Flow Request::restore() {
@@ -94,13 +73,12 @@ Flow Request::restore() {
     }
 
     if (in_slot) {
-        solo_book = {std::move(runtime_.live), std::move(runtime_.live_imgs), runtime_.live_ok, runtime_.edit_from, std::move(runtime_.checks)};
+        solo_book = {std::move(runtime_.live), std::move(runtime_.live_imgs), runtime_.live_ok, std::move(runtime_.checks)};
         BSlot& sb = runtime_.bs[(size_t) slot_b];
         runtime_.live.clear();
         runtime_.live_imgs.clear();
         runtime_.checks.clear();
         runtime_.live_ok = false;
-        runtime_.edit_from = sb.edit_from;
         if (sb.cached) {
             runtime_.live = sb.ids;
             runtime_.live_imgs = sb.imgs;
@@ -117,7 +95,6 @@ Flow Request::restore() {
         runtime_.live = std::move(s0.ids);
         runtime_.live_imgs = std::move(s0.imgs);
         runtime_.live_ok = runtime_.o.prompt_cache > 0;
-        runtime_.edit_from = s0.edit_from;
         for (ConvCheckpoint& c : s0.checks) runtime_.checks.push_back(std::move(c));
         s0.checks.clear();
         s0.cached = false;
@@ -129,21 +106,20 @@ Flow Request::restore() {
     if (!in_slot) settle_ahead();
     if (runtime_.o.prompt_cache > 0) {
         respell_prompt();
-        const auto read_alike = [&](int64_t tokens) { return granite::core::same_reading(runtime_.edit_from, edit_from, tokens); };
-        if (runtime_.live_ok && read_alike((int64_t) runtime_.live.size()) && starts_with(runtime_.live, runtime_.live_imgs)) { resume = (int64_t) runtime_.live.size(); from_live = true; }
+        if (runtime_.live_ok && starts_with(runtime_.live, runtime_.live_imgs)) { resume = (int64_t) runtime_.live.size(); from_live = true; }
         for (const ConvCheckpoint& c : runtime_.checks)
-            if ((int64_t) c.ids.size() > resume && read_alike((int64_t) c.ids.size()) && starts_with(c.ids, c.imgs)) {
+            if ((int64_t) c.ids.size() > resume && starts_with(c.ids, c.imgs)) {
                 resume = (int64_t) c.ids.size();
                 from_live = false;
             }
     }
-    parked = runtime_.conversations->best(ids32, runtime_.req_imgs, edit_from);
+    parked = runtime_.conversations->best(ids32, runtime_.req_imgs);
 
     in_tokens = parked.tokens;   // where the incoming image continues: the RAM tier's match or the disk's
     in_live = parked.live;
     // the disk tier, when it holds a longer start than every other source: read back cut at its match, after the
     // RAM guard's wait below (the read takes RAM)
-    on_disk = runtime_.disk.enabled() ? runtime_.disk.best(ids32.data(), ids32.size(), runtime_.req_imgs, edit_from)
+    on_disk = runtime_.disk.enabled() ? runtime_.disk.best(ids32.data(), ids32.size(), runtime_.req_imgs)
                        : granite::core::ConversationStore::Match{};
     from_disk = on_disk.tokens > std::max(resume, parked.tokens);
     if (!from_disk && parked.tokens > resume) incoming.emplace(runtime_.conversations->take(parked.index));
@@ -216,7 +192,7 @@ Flow Request::restore() {
             in_live = true;
         }
         if (!incoming) {   // not read: the RAM tier's match, when the shed left one
-            const auto again = runtime_.conversations->best(ids32, runtime_.req_imgs, edit_from);
+            const auto again = runtime_.conversations->best(ids32, runtime_.req_imgs);
             if (again.tokens > resume) {
                 incoming.emplace(runtime_.conversations->take(again.index));
                 in_tokens = again.tokens;
@@ -248,9 +224,6 @@ Flow Request::restore() {
         runtime_.report_conversations((long long) resume, restore_ms);
     }
     runtime_.ckd_finish();
-    // what is reused was read as this request reads it, and so was every checkpoint inside it
-    runtime_.edit_from = edit_from;
-    runtime_.turn_from = turn_from;
     // this request rewrites every cell from `resume` on, so a checkpoint past it (or not on this prompt's
     // path) no longer has its cells; the ones kept are prefixes of both the old tokens and the new
     runtime_.checks.erase(std::remove_if(runtime_.checks.begin(), runtime_.checks.end(), [&](const ConvCheckpoint& c) {

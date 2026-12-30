@@ -37,12 +37,6 @@ protected:
     long long req_score{};
     int req_score_top{};
     int req_clip{};
-    /// edit=off|turn|N: where the reading with the model's residual edit starts (`edit_from`). Empty: the whole prompt.
-    std::string req_edit{};
-    /// turn=N: the token that opens the exchange this request belongs to (the last message of the user, and what followed
-    /// it); -1: not named. The read stops there with a checkpoint, which stays while the exchange goes on.
-    int64_t turn_from{};
-    int64_t edit_from{};   ///< the prompt's first token read with the edit, and every one after it; -1: none
     int req_opening{};    // opening=ID: the token the reply most likely starts with (-1: none)
     /// ahead=E,U[,C,R]: how the next prompt most likely goes on after this reply - the reply's end token E, then the
     /// token U that opens a user turn, or R after a reply that holds the token C (a call and its result). Empty: unknown.
@@ -107,10 +101,8 @@ protected:
     int64_t turn_at{};
     int64_t root_at{};
     int64_t media_at{};
-    int64_t hold_at{};   ///< where the live conversation goes on, when the request's exchange starts there or later
-    /// Whether the read takes a conversation checkpoint at `to`: the root, the end of the last picture, `hold_at`, the
-    /// turn. Not where the edit starts: what comes before it is read again in the parts it was read in without the edit.
-    bool part_checkpoint(int64_t to) const { return to == turn_at || to == root_at || to == media_at || to == hold_at; }
+    /// Whether the read stops at `to` with a conversation checkpoint: the root, the end of the last picture, the turn.
+    bool part_checkpoint(int64_t to) const { return to == turn_at || to == root_at || to == media_at; }
     int64_t at{};
     int64_t fold_p0{};
     double prompt_ms{};
@@ -149,8 +141,6 @@ protected:
     void report_expert_counts(const DoneCounts& dc) const;
     // ---- reading the prompt, per part.  read_to: Flow::quit when a stop ended the read.
     virtual Flow set_sampling() = 0;
-    /// Whether the rows read from now on take the model's edit.
-    virtual Flow set_edit(bool on) = 0;
     virtual Flow read_to(int64_t to) = 0;
     /// The prompt's last rows the first window may hold with the last prompt token (ModelSession::prompt_tail_rows),
     /// less the row of a guess of the reply's first token.

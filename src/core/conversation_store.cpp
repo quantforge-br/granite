@@ -71,7 +71,6 @@ struct Header {
     uint64_t identity, key, prefix_key, file_bytes;
     int64_t geometry[18];
     int64_t layer_lo, layer_hi;
-    int64_t edit_from;   // the first token read with the model's edit; -1: none of the file's
     int64_t n_ids, n_imgs, n_checks, n_kv;
     int64_t block_cells, n_blocks, position;   // a block's index, a state's tokens
     uint64_t table_offset, table_bytes, hash_offset, hash_count;
@@ -127,10 +126,9 @@ struct ReadFd {
     ReadFd& operator=(const ReadFd&) = delete;
 };
 
-// what names the first `n` tokens of a conversation edited from `edit_from` on: the tokens, their pictures, and the
-// edit's start when it is inside them
-uint64_t key_of(const int32_t* ids, size_t n, const std::vector<ConversationImageKey>& imgs, int64_t edit_from) {
-    uint64_t h = conversation_store_hash(ids, n * sizeof(int32_t), (uint64_t) (edited_within(edit_from, (int64_t) n) + 2));
+// The format is in the seed, so a new format never takes a block an older one left behind for its own.
+uint64_t key_of(const int32_t* ids, size_t n, const std::vector<ConversationImageKey>& imgs) {
+    uint64_t h = conversation_store_hash(ids, n * sizeof(int32_t), 1 + ((uint64_t) kConversationFormat << 32));
     for (const auto& k : imgs) {
         if (k.start >= (int64_t) n) continue;
         h = conversation_store_hash(&k.start, sizeof k.start, h);
@@ -139,8 +137,8 @@ uint64_t key_of(const int32_t* ids, size_t n, const std::vector<ConversationImag
     return h;
 }
 
-uint64_t key_of(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs, int64_t edit_from) {
-    return key_of(ids.data(), ids.size(), imgs, edit_from);
+uint64_t key_of(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs) {
+    return key_of(ids.data(), ids.size(), imgs);
 }
 
 // the images of `all` that start before `tokens`
@@ -344,7 +342,6 @@ struct ConversationStore::Entry {
     std::string name;                         ///< file name in the directory
     uint64_t key = 0, bytes = 0, used = 0;
     bool mine = true;                         ///< written under this identity (others count for the budget only)
-    int64_t edit_from = -1;                   ///< the first token read with the model's edit; -1: none
     std::vector<int32_t> ids;                 ///< live tokens
     std::vector<ConversationImageKey> imgs;   ///< live pictures
     std::vector<int64_t> checks;              ///< checkpoint lengths, in stored order
@@ -608,7 +605,7 @@ bool ConversationStore::open(const std::string& dir, uint64_t identity, uint64_t
                         return false;
                     }
                 }
-                ok = ok && key_of(e->ids, e->imgs, e->head.edit_from) == e->head.key;
+                ok = ok && key_of(e->ids, e->imgs) == e->head.key;
                 for (int64_t c : e->checks) ok = ok && c > 0 && c <= e->head.n_ids;
             }
             if (!ok) {   // fail closed: a file of this identity that does not check out is removed
@@ -620,7 +617,6 @@ bool ConversationStore::open(const std::string& dir, uint64_t identity, uint64_t
                 continue;
             }
             e->key = e->head.key;
-            e->edit_from = e->head.edit_from;
             for (uint64_t k : e->blocks) e->refs.push_back(part_name(identity_, 'b', k));
             for (uint64_t k : e->check_keys) e->refs.push_back(part_name(identity_, 's', k));
         }
@@ -660,8 +656,7 @@ const ConversationStore::Entry* ConversationStore::find_locked(uint64_t id) cons
 }
 
 ConversationStore::Match ConversationStore::best(const int32_t* prompt, size_t n,
-                                                 const std::vector<ConversationImageKey>& images,
-                                                 int64_t edit_from) const {
+                                                 const std::vector<ConversationImageKey>& images) const {
     Match best;
     if (!open_ || n < 2) return best;
     std::lock_guard<std::mutex> lk(mu_);
@@ -676,7 +671,7 @@ ConversationStore::Match ConversationStore::best(const int32_t* prompt, size_t n
         while (common + kChunk <= lim && std::memcmp(e.ids.data() + common, prompt + common, kChunk * 4) == 0) common += kChunk;
         while (common < lim && e.ids[common] == prompt[common]) ++common;
         auto usable = [&](int64_t len) {
-            if (len <= 0 || (size_t) len > common || !same_reading(e.edit_from, edit_from, len)) return false;
+            if (len <= 0 || (size_t) len > common) return false;
             // the pictures below `len` must be the same ones at the same places
             size_t j = 0;
             for (const auto& im : images) {
@@ -697,14 +692,12 @@ ConversationStore::Match ConversationStore::best(const int32_t* prompt, size_t n
     return best;
 }
 
-bool ConversationStore::holds(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
-                              int64_t edit_from) const {
+bool ConversationStore::holds(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images) const {
     if (!open_) return false;
-    const uint64_t key = key_of(ids, images, edit_from);
+    const uint64_t key = key_of(ids, images);
     std::lock_guard<std::mutex> lk(mu_);
     for (const auto& e : entries_)
-        if (e->mine && e->key == key && e->ids == ids && e->imgs == images &&
-            same_reading(e->edit_from, edit_from, (int64_t) ids.size())) return true;
+        if (e->mine && e->key == key && e->ids == ids && e->imgs == images) return true;
     return false;
 }
 
@@ -834,7 +827,6 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
         img.geometry = src.geometry;
         img.layer_lo = src.layer_lo;
         img.layer_hi = src.layer_hi;
-        img.edit_from = edited_within(src.edit_from, P);
         if (cut.root >= 0) {
             ConversationCheckpoint root = src.checkpoints[(size_t) cut.root];
             root.used = 0;
@@ -921,14 +913,13 @@ bool ConversationStore::load(const Match& m, SavedConversation& out, std::string
     std::copy(std::begin(h.geometry), std::end(h.geometry), img.geometry.begin());
     img.layer_lo = h.layer_lo;
     img.layer_hi = h.layer_hi;
-    img.edit_from = edited_within(h.edit_from, P);
     // a block or state file checks out against the token prefix it belongs to as well as its bytes
     auto open_part = [&](char kind, uint64_t key, int64_t prefix_tokens, int64_t position) -> bool {
         const std::string fname = part_name(identity_, kind, key);
         if (!open_file(fname, kind == 'b' ? kBlockFile : kStateFile, key, std::make_unique<ReadFd>(dir_ + "/" + fname)))
             return false;
         const Opened& f = opened.back();
-        const uint64_t prefix = key_of(all_ids.data(), (size_t) prefix_tokens, all_imgs, h.edit_from);
+        const uint64_t prefix = key_of(all_ids.data(), (size_t) prefix_tokens, all_imgs);
         if (f.h.prefix_key != prefix || f.h.position != position ||
             content_key(f.tab, f.hashes, prefix) != key) {
             error = "its bytes or its tokens do not match its key";
@@ -1154,8 +1145,7 @@ bool ConversationStore::put(SavedConversation&& image, uint64_t queue_cap) {
     std::lock_guard<std::mutex> lk(mu_);
     if (queue_bytes_ + bytes > queue_cap || !room_for(bytes)) return false;   // before the older copy of it goes
     auto job = std::make_shared<Job>();
-    image.edit_from = edited_within(image.edit_from, (int64_t) image.live.ids.size());
-    job->key = key_of(image.live.ids, image.live.imgs, image.edit_from);
+    job->key = key_of(image.live.ids, image.live.imgs);
     job->name = conversation_name(identity_, job->key);
     job->bytes = bytes;
     // the same conversation a turn back: its deepest checkpoint is one this chain holds
@@ -1171,7 +1161,7 @@ bool ConversationStore::put(SavedConversation&& image, uint64_t queue_cap) {
         int64_t deepest = 0;
         for (int64_t c : e.checks) deepest = std::max(deepest, c);
         const bool same = e.mine && e.key == job->key;
-        const bool superseded = e.mine && deepest > 0 && same_reading(e.edit_from, image.edit_from, deepest) && held(e.ids, deepest) &&
+        const bool superseded = e.mine && deepest > 0 && held(e.ids, deepest) &&
                                 imgs_below(e.imgs, deepest) == imgs_below(image.live.imgs, deepest);
         if (same || superseded) {
             if (!same) ++stats_.dropped;
@@ -1187,7 +1177,6 @@ bool ConversationStore::put(SavedConversation&& image, uint64_t queue_cap) {
     e->key = job->key;
     e->bytes = bytes;
     e->used = ++clock_;
-    e->edit_from = job->image.edit_from;
     e->ids = job->image.live.ids;
     e->imgs = job->image.live.imgs;
     for (const auto& c : job->image.checkpoints) {
@@ -1427,8 +1416,7 @@ bool ConversationStore::write_job(Job& job, uint64_t& wrote, uint64_t& whole, st
         Header h;
         std::memset(&h, 0, sizeof h);
         h.file_kind = kBlockFile;
-        h.edit_from = edited_within(img.edit_from, c0 + kBlockCells);
-        h.prefix_key = key_of(img.live.ids.data(), (size_t) (c0 + kBlockCells), img.live.imgs, img.edit_from);
+        h.prefix_key = key_of(img.live.ids.data(), (size_t) (c0 + kBlockCells), img.live.imgs);
         h.n_kv = (int64_t) img.kv.size();
         h.block_cells = kBlockCells;
         h.position = b;
@@ -1444,8 +1432,7 @@ bool ConversationStore::write_job(Job& job, uint64_t& wrote, uint64_t& whole, st
         Header h;
         std::memset(&h, 0, sizeof h);
         h.file_kind = kStateFile;
-        h.edit_from = edited_within(img.edit_from, (int64_t) c.ids.size());
-        h.prefix_key = key_of(img.live.ids.data(), c.ids.size(), img.live.imgs, img.edit_from);
+        h.prefix_key = key_of(img.live.ids.data(), c.ids.size(), img.live.imgs);
         h.n_ids = 0;
         h.position = (int64_t) c.ids.size();
         uint64_t key = 0;
@@ -1498,7 +1485,6 @@ bool ConversationStore::write_job(Job& job, uint64_t& wrote, uint64_t& whole, st
     std::copy(img.geometry.begin(), img.geometry.end(), h.geometry);
     h.layer_lo = img.layer_lo;
     h.layer_hi = img.layer_hi;
-    h.edit_from = img.edit_from;
     h.n_ids = n_ids;
     h.n_imgs = (int64_t) img.live.imgs.size();
     h.n_checks = (int64_t) img.checkpoints.size();
