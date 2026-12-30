@@ -6,7 +6,7 @@ from pathlib import Path
 
 from serve import canary
 from serve.api.logprobs import Token
-from serve.engine.errors import EngineStartError
+from serve.engine.errors import EngineDied, EngineError, EngineStartError
 from serve.engine.mock import MockEngine
 from serve.frontend import ChatTemplate
 from serve.service import Service
@@ -28,6 +28,7 @@ class Engine(MockEngine):
         super().__init__(tok, "Hello.", max_context=4096)
         self.spawn = (str(binary), ["--model", "m.granite", "--gpu", "0,1"], None, None, None)
         self.up, self.unloaded, self.info, self.last = False, True, {}, {}
+        self.finish, self.fails = "length", None
         self.picks, self.unloads, self.asked = [pick(5, -0.25, [(5, -0.25), (9, -1.5)])], 0, None
 
     def alive(self):
@@ -43,6 +44,9 @@ class Engine(MockEngine):
     def generate(self, ids, max_new, sampling, cancel, **kwargs):
         self.asked = (list(ids), max_new, dict(sampling))
         yield from self.picks
+        if self.fails is not None:
+            raise self.fails
+        self.last = {"finish": self.finish}
 
 
 class StartCanary(unittest.TestCase):
@@ -78,6 +82,27 @@ class StartCanary(unittest.TestCase):
             self.load_again()
         self.assertIn("start-up canary", str(e.exception))
         self.assertIn(str(self.svc.canary_file), str(e.exception))
+        self.assertFalse(self.engine.alive())
+
+    def test_a_read_that_a_shutdown_cut_short_records_nothing(self):
+        self.engine.picks, self.engine.finish = [], "cancel"
+        with self.assertRaises(EngineDied) as e:
+            self.svc.ensure_loaded()
+        self.assertIn("stopping", str(e.exception))
+        self.assertFalse(self.svc.canary_file.exists())
+
+    def test_a_read_the_engine_refuses_fails_the_load(self):
+        self.engine.fails = EngineError("CUDA error 719")
+        with self.assertRaises(EngineStartError) as e:
+            self.svc.ensure_loaded()
+        self.assertIn("CUDA error 719", str(e.exception))
+        self.assertFalse(self.engine.alive())
+
+    def test_a_hash_that_cannot_be_kept_fails_the_load(self):
+        self.svc.canary_file.parent.write_text("a file where the folder goes")
+        with self.assertRaises(EngineStartError) as e:
+            self.svc.ensure_loaded()
+        self.assertIn("start-up canary", str(e.exception))
         self.assertFalse(self.engine.alive())
 
     def test_another_binary_or_command_line_records_its_own(self):

@@ -364,13 +364,19 @@ class Service:
             self._canary()
 
     def _canary(self):
-        """The start-up canary (canary.py) on the engine just loaded: a different hash unloads it and fails the load."""
+        """The start-up canary (canary.py) on the engine just loaded: a different hash unloads it and fails the load, as
+        does a read the engine refuses or a hash that cannot be kept. A read that a shutdown cut short says nothing."""
         engine_bin, args = self.engine.spawn[0], self.engine.spawn[1]
         ids = self.tok.encode(canary.TEXT, parse_special=False)
         sampling = {"temperature": 0.0, LOGPROBS_KEY: canary.TOP}
-        picks = [t for t in self.engine.generate(ids, canary.PICKS, sampling, threading.Event()) if t is not None]
-        digest = canary.digest(picks)
-        why = canary.check(Path(self.canary_file), canary.key(engine_bin, args), digest)
+        try:
+            picks = [t for t in self.engine.generate(ids, canary.PICKS, sampling, threading.Event()) if t is not None]
+            if self.stopping.is_set() or (self.engine.last or {}).get("finish") == "cancel":
+                raise EngineDied("the server is stopping")
+            digest = canary.digest(picks)
+            why = canary.check(Path(self.canary_file), canary.key(engine_bin, args), digest)
+        except (ValueError, OSError) as e:
+            why = f"the start-up canary could not be read or kept: {e}"
         if why is not None:
             self.engine.unload()
             print(f"[server] error: {why}", flush=True)
