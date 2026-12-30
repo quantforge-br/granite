@@ -33,6 +33,12 @@ for raw in sys.stdin:
         break
 '''
 EXITS = LOGGED + "sys.exit(1)\n"
+KILLED = r'''
+import os, signal, sys
+sys.stderr.write("granite serve: reading the experts\n")
+sys.stderr.flush()
+os.kill(os.getpid(), signal.SIGKILL)
+'''
 
 
 class ErrorLineIsNotFailure(unittest.TestCase):
@@ -62,6 +68,14 @@ class ErrorLineIsNotFailure(unittest.TestCase):
                 ProcessEngine("granite", [], log=str(log))
             self.assertIn("a swap failed (layer 3)", str(ctx.exception))
             self.assertNotIn("profile copy", str(ctx.exception))
+
+    def test_an_engine_killed_as_it_loads_names_the_signal(self):
+        with tempfile.TemporaryDirectory() as d:
+            log, patch = self._engine(KILLED, d)
+            with contextlib.redirect_stdout(io.StringIO()), patch, self.assertRaises(EngineStartError) as ctx:
+                ProcessEngine("granite", [], log=str(log))
+            self.assertIn("killed by SIGKILL", str(ctx.exception))
+            self.assertIn("reading the experts", str(ctx.exception))
 
 
 if __name__ == "__main__":

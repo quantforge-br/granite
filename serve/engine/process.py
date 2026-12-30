@@ -414,9 +414,10 @@ class ProcessEngine:
             except OSError:
                 self.log_ready_pos = 0
         if self.max_context <= 0:
+            status = None
             if not timed_out:                           # its output ended: it is exiting
                 try:
-                    proc.wait(timeout=self.EXIT_WAIT_S)
+                    status = proc.wait(timeout=self.EXIT_WAIT_S)
                 except subprocess.TimeoutExpired:
                     pass
             try:                                        # still loading, or hung: end it so the turn is not held
@@ -432,6 +433,9 @@ class ProcessEngine:
                 reason = f"the engine did not report READY within {ENGINE_READY_S:.0f} s"
             elif errors := start_errors(log, log_start):   # the engine's own reason
                 reason = "; ".join(dict.fromkeys(errors))
+            elif status is not None and status < 0:
+                last = start_last_line(log, log_start)
+                reason = self._format_exit_status(status) + (f" as it loaded, last log line: {last}" if last else " as it loaded")
             else:
                 reason = start_last_line(log, log_start) or "the engine exited before it was ready"
             raise EngineStartError(reason + start_failure_hint(log, log_start), log)
