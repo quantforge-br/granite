@@ -5,6 +5,7 @@
 
 #include "granite/core/card_pair.hpp"
 #include "granite/kernels/pair_sum.hpp"
+#include "granite/kernels/sampler.hpp"
 #include "granite/log.hpp"
 
 #include <algorithm>
@@ -498,6 +499,10 @@ model::Result MuseModel::plan(const model::LoadRequest& req, core::LoadPlan& rea
         if (!encoder.stage(projector, g.n_embd, g.rms_eps, req.diag_dump, err))
             return {model::Status::Error, "muse_glimmer: --vision: " + (req.mmproj.empty() ? path : req.mmproj) + ": " + err};
     }
+    // on the stream the session draws on, and before what is left is counted
+    check(cudaSetDevice(cards[0].id));
+    if (!granite::kernels::sampler_wide_reserve(g.n_vocab, cards[0].stream))
+        return {model::Status::Error, "muse_glimmer: no memory for the sampler's long lists"};
     // what each card has free, and what goes there beside the copies of the other card's shares
     uint64_t room[2] = {};
     for (int i : {1, 0}) {
