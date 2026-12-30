@@ -22,11 +22,18 @@ void check(cudaError_t e, const char* what) {
     std::fprintf(stderr, "%s: %s\n", what, cudaGetErrorString(e));
     std::exit(1);
 }
+// On the stream whose kernels read it: a plain cudaMemcpy from pageable memory can return before the card has the bytes, and
+// only its own stream waits for them.
 template <class T>
-T* on_card(const std::vector<T>& v) {
+void upload(T* p, const std::vector<T>& v, cudaStream_t s) {
+    check(cudaMemcpyAsync(p, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice, s), "upload");
+    check(cudaStreamSynchronize(s), "upload");
+}
+template <class T>
+T* on_card(const std::vector<T>& v, cudaStream_t s) {
     T* p = nullptr;
     check(cudaMalloc(&p, v.size() * sizeof(T)), "malloc");
-    check(cudaMemcpy(p, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice), "upload");
+    upload(p, v, s);
     return p;
 }
 template <class T>
@@ -66,14 +73,14 @@ int main() {
             *best = -INFINITY;
         }
     }
-    float* const d_logits = on_card(logits);
-    float* const d_bias = on_card(bias);
-    float* const d_mask = on_card(mask);
-    int32_t* const d_out = on_card(std::vector<int32_t>((size_t) kRows));
-    float* const d_lp = on_card(std::vector<float>((size_t) kRows * kernels::kLogprobStride));
-    float* const d_scratch = on_card(std::vector<float>(kernels::row_logprobs_scratch_floats(kRows, NV)));
+    float* const d_logits = on_card(logits, s);
+    float* const d_bias = on_card(bias, s);
+    float* const d_mask = on_card(mask, s);
+    int32_t* const d_out = on_card(std::vector<int32_t>((size_t) kRows), s);
+    float* const d_lp = on_card(std::vector<float>((size_t) kRows * kernels::kLogprobStride), s);
+    float* const d_scratch = on_card(std::vector<float>(kernels::row_logprobs_scratch_floats(kRows, NV)), s);
     const int row_lists = kernels::sampler_part_lists(NV);
-    int32_t* const d_lists = on_card(std::vector<int32_t>((size_t) kRows * row_lists * kernels::kSamplerNarrowMax * 2));
+    int32_t* const d_lists = on_card(std::vector<int32_t>((size_t) kRows * row_lists * kernels::kSamplerNarrowMax * 2), s);
 
     std::vector<void*> taken;
     model::WindowDraws draws;
@@ -121,7 +128,7 @@ int main() {
                     by.counter += (uint64_t) (kFirst + skipped);
                     by.logit_bias = biased ? d_bias : nullptr;
                     const std::vector<int32_t> own(history.begin() + (kFirst + skipped) * H, history.end());
-                    int32_t* const d_hist = penalized ? on_card(own) : nullptr;
+                    int32_t* const d_hist = penalized ? on_card(own, s) : nullptr;
                     kernels::sample_tokens(drawn, heads, NV, d_hist, penalized ? H : 0, by, d_out, s);
                     const std::vector<int32_t> want = back(d_out, (size_t) heads, s);
                     expect(std::equal(want.begin(), want.end(), rows.begin() + kFirst + skipped), name + ": picks");
@@ -143,10 +150,8 @@ int main() {
                         }
                     std::vector<float> got((size_t) NV);
                     expect(draws.read(drawn, skipped, got.data()).ok() && same(got.data(), logits.data() + (size_t) skipped * NV, NV), name + ": read");
-                    kernels::row_logprobs(drawn, heads, NV, [&] {
-                        check(cudaMemcpy(d_out, want.data(), want.size() * 4, cudaMemcpyHostToDevice), "ids");
-                        return d_out;
-                    }(), 8, d_lp, d_scratch, s);
+                    upload(d_out, want, s);
+                    kernels::row_logprobs(drawn, heads, NV, d_out, 8, d_lp, d_scratch, s);
                     const std::vector<float> lp = back(d_lp, (size_t) heads * kernels::kLogprobStride, s);
                     std::vector<float> mine(lp.size());
                     expect(draws.logprobs(drawn, skipped, heads, want.data(), 8, mine.data()).ok(), name + ": logprobs fails");
