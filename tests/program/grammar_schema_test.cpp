@@ -156,6 +156,24 @@ static void test_ref() {
     CHECK(chain && ok(chain, "7"));
 }
 
+// Definitions whose names are alike once made safe for a rule, or are the name another rule has: each keeps its own.
+static void test_ref_names() {
+    for (const auto& [a, b] : {std::pair{"\u7528\u6237", "\u8ba2\u5355"}, std::pair{"A_B", "A-B"}, std::pair{"A_B", "A B"}}) {
+        const std::string defs = std::string(R"({"type":"object","properties":{"u":{"$ref":"#/$defs/)") + a + R"("},"o":{"$ref":"#/$defs/)" + b + R"("}},"required":["u","o"],"$defs":{")" +
+                                 a + R"(":{"type":"object","properties":{"n":{"type":"string"},"in":{"$ref":"#/$defs/)" + a + R"("}},"required":["n"]},")" + b +
+                                 R"(":{"type":"object","properties":{"k":{"type":"integer"},"in":{"$ref":"#/$defs/)" + b + R"("},"u":{"$ref":"#/$defs/)" + a + R"("}},"required":["k"]}}})";
+        auto g = build(defs);
+        CHECK(g && ok(g, R"({"u":{"n":"x","in":{"n":"y"}},"o":{"k":1,"in":{"k":2},"u":{"n":"z"}}})"));
+        CHECK(g && !pre(g, R"({"u":{"n":"x"},"o":{"n")") && !pre(g, R"({"u":{"n":"x"},"o":{"k":1,"in":{"n")") && !pre(g, R"({"u":{"n":"x","in":{"k")"));
+    }
+    // a property's rule and a definition's, the definition met before its name is written and after
+    auto g = build(R"({"type":"object","properties":{"ref-defs-b":{"type":"integer","minimum":5},"x":{"$ref":"#/$defs/b"},"y":{"$ref":"#/$defs/b-c"}},"required":["ref-defs-b","x","y"],
+        "$defs":{"b":{"type":"object","properties":{"c":{"type":"integer","minimum":7},"up":{"$ref":"#/$defs/b-c"}},"required":["c"]},
+                 "b-c":{"type":"object","properties":{"d":{"type":"boolean"},"b":{"$ref":"#/$defs/b"},"up":{"$ref":"#/$defs/b-c"}},"required":["d"]}}})");
+    CHECK(g && ok(g, R"({"ref-defs-b":5,"x":{"c":7,"up":{"d":true,"b":{"c":8},"up":{"d":false}}},"y":{"d":true}})"));
+    CHECK(g && !ok(g, R"({"ref-defs-b":5,"x":{"c":4},"y":{"d":true}})") && !pre(g, R"({"ref-defs-b":5,"x":5)") && !pre(g, R"({"ref-defs-b":5,"x":{"c":7},"y":{"c")"));
+}
+
 static const char* kTools = R"([
   {"name":"get_weather","description":"x","parameters":{"type":"object","properties":{
       "city":{"type":"string"},"days":{"type":"integer"},"metric":{"type":"boolean"},
@@ -326,6 +344,56 @@ static void test_union_parameters() {
     CHECK(!pre(g, head + tail));                            // every variant requires mode
     CHECK(!pre(g, head + par("mode", "view") + "<parameter=bogus>"));
     CHECK(!pre(g, head + par("mode", "create") + par("every", "x")));   // a merged parameter keeps its type
+}
+
+// Tools and an answer that define one name differently: each is held to its own, at any depth; the definitions that are
+// the same have one rule.
+static void test_definitions_of_several_schemas() {
+    const std::string id = R"({"type":"object","properties":{"id":{"type":"integer"},"sub":{"$ref":"#/$defs/Item"}},"required":["id"]})";
+    const std::string name = R"({"type":"object","properties":{"name":{"type":"string"},"sub":{"$ref":"#/$defs/Item"}},"required":["name"]})";
+    const auto tool = [](const std::string& tool, const std::string& defs) {
+        return "{\"name\":\"" + tool + R"(","parameters":{"type":"object","properties":{"items":{"type":"array","items":{"$ref":"#/$defs/Item"}}},"required":["items"],"$defs":{)" + defs + "}}}";
+    };
+    const auto holds = [](const std::shared_ptr<const Grammar>& g, const std::string& tool, const std::string& value) {
+        return call_ok(g, tool_form().json_args ? "<tool_call>" + tool + R"([ARGS]{"items":)" + value + "}</tool_call>"
+                                                : "<tool_call>\n<function=" + tool + ">\n<parameter=items>\n" + value + "\n</parameter>\n</function>\n</tool_call>");
+    };
+    const auto count = [](const std::string& text, const std::string& what) {
+        int n = 0;
+        for (size_t at = 0; (at = text.find(what, at)) != std::string::npos; ++at) ++n;
+        return n;
+    };
+    const ToolForm saved = tool_form();
+    ToolForm json;
+    json.call_open = "<tool_call>";
+    json.fn_mid = "[ARGS]";
+    json.call_close = "</tool_call>";
+    json.json_args = true;
+    json.trigger = json.call_open;
+    for (const ToolForm& form : {saved, json}) {
+        set_tool_form(form);
+        std::string err;
+        const std::string two = "[" + tool("a", "\"Item\":" + id) + "," + tool("b", "\"Item\":" + name) + "]";
+        auto g = Grammar::parse(tool_call_gbnf(two, ToolGrammarOptions{}, err), err);
+        CHECK(g && holds(g, "a", R"([{"id":1,"sub":{"id":2}}])") && holds(g, "b", R"([{"name":"x","sub":{"name":"y"}}])"));
+        CHECK(g && !holds(g, "a", R"([{"name":"x"}])") && !holds(g, "b", R"([{"id":1}])") && !holds(g, "b", R"([{"name":"x","sub":{"id":1}}])"));
+        // the same definition of a name that leads to different ones
+        const std::string way = R"("Item":{"type":"object","properties":{"to":{"$ref":"#/$defs/End"}},"required":["to"]},"End":{"type":)";
+        g = Grammar::parse(tool_call_gbnf("[" + tool("a", way + "\"integer\"}") + "," + tool("b", way + "\"boolean\"}") + "]", ToolGrammarOptions{}, err), err);
+        CHECK(g && holds(g, "a", R"([{"to":1}])") && holds(g, "b", R"([{"to":true}])") && !holds(g, "a", R"([{"to":true}])") && !holds(g, "b", R"([{"to":1}])"));
+        // what both tools define alike is written once
+        const std::string same = tool_call_gbnf("[" + tool("a", "\"Item\":" + id) + "," + tool("b", "\"Item\":" + id + ",\"Other\":" + name) + "]", ToolGrammarOptions{}, err);
+        CHECK(count(same, "\"\\\"id\\\"\"") == 1);
+        // an answer keeps the declared order and writes a member once, whatever the tools do with the definition
+        ToolGrammarOptions with;
+        with.answer_schema = R"({"type":"object","properties":{"items":{"type":"array","items":{"$ref":"#/$defs/Item"}}},"required":["items"],"$defs":{"Item":)" + name + "}}";
+        for (const std::string& item : {id, name}) {
+            g = Grammar::parse(tool_call_gbnf("[" + tool("a", "\"Item\":" + item) + "]", with, err), err);
+            CHECK(g && holds(g, "a", item == id ? R"([{"id":1}])" : R"([{"sub":{"name":"y"},"name":"x"}])"));
+            CHECK(g && ok(g, R"({"items":[{"name":"x","sub":{"name":"y"}}]})") && !pre(g, R"({"items":[{"id")") && !pre(g, R"({"items":[{"sub")"));
+        }
+    }
+    set_tool_form(saved);
 }
 
 static void test_request() {
@@ -732,9 +800,11 @@ int main() {
     test_reserved_names();
     test_array_nested();
     test_ref();
+    test_ref_names();
     test_tools();
     test_text_unions();
     test_union_parameters();
+    test_definitions_of_several_schemas();
     test_control_escapes();
     test_multibyte_text_end();
     test_calls_end();

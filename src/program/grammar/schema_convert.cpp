@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <functional>
 #include <limits>
+#include <list>
 #include <map>
 #include <sstream>
 #include <stdexcept>
@@ -484,23 +485,46 @@ std::string gbnf_format_literal(const std::string& literal) {
 
 struct SchemaConverter::Impl {
     std::map<std::string, std::string> rules;
-    std::unordered_set<std::string> refs_being_resolved;
+    std::vector<std::string> begun;   // the rules named before their text, which may name them: the innermost last
+    // The $refs of the documents that define them alike share their rules; a document with another definition of one
+    // has rules of its own.
+    struct Definitions {
+        std::map<std::string, std::string> texts;   // $ref -> its target's JSON
+        std::map<std::string, std::string> rules;   // $ref -> its rule, once begun
+    };
+    std::list<Definitions> definitions;
+    Definitions* refs = nullptr;   // of the document being converted
     std::vector<std::string> errors;
     std::vector<std::string> warnings;
 
     Impl() { rules["space"] = kSpaceRule; }
 
+    // The name, or the first of it with a number, that `fits`.
+    template <class F>
+    static std::string numbered(const std::string& name, F&& fits) {
+        std::string out = name;
+        for (int i = 0; !fits(out); ++i) out = name + std::to_string(i);
+        return out;
+    }
+    bool is_begun(const std::string& name) const { return std::find(begun.begin(), begun.end(), name) != begun.end(); }
+
     std::string add_rule(const std::string& name, const std::string& rule) {
-        std::string esc_name = sanitize(name);
-        if (rules.find(esc_name) == rules.end() || rules[esc_name] == rule) {
-            rules[esc_name] = rule;
-            return esc_name;
-        }
-        int i = 0;
-        while (rules.find(esc_name + std::to_string(i)) != rules.end() && rules[esc_name + std::to_string(i)] != rule) i++;
-        std::string key = esc_name + std::to_string(i);
+        const std::string key = numbered(sanitize(name), [&](const std::string& n) {
+            const auto it = rules.find(n);
+            // the text of the rule begun last comes under its name; the rules it holds have longer ones
+            return it != rules.end() ? it->second == rule : !is_begun(n) || begun.back() == n;
+        });
         rules[key] = rule;
         return key;
+    }
+
+    // Adds the rules of a schema that may hold itself: `rule` has the name before the text is written.
+    void begin_rule(const SchemaNode& schema, const std::string& name, std::string& rule) {
+        const std::string own = numbered(name, [&](const std::string& n) { return rules.find(n) == rules.end() && !is_begun(n); });
+        rule = own;
+        begun.push_back(own);
+        rule = visit(schema, own);
+        begun.pop_back();
     }
 
     std::string add_primitive(const std::string& name, const BuiltinRule& rule) {
@@ -772,19 +796,23 @@ struct SchemaConverter::Impl {
     }
 
     std::string resolve_ref(const SchemaNode& schema) {
-        auto it = schema.ref.find('#');
-        std::string ref_fragment = it != std::string::npos ? schema.ref.substr(it + 1) : schema.ref;
-        std::string ref_name = "ref" + sanitize(ref_fragment);
-        if (rules.find(ref_name) == rules.end() && refs_being_resolved.find(schema.ref) == refs_being_resolved.end()) {
-            if (!schema.target) {
-                errors.push_back("Unresolved $ref " + schema.ref);
-                return "";
-            }
-            refs_being_resolved.insert(schema.ref);
-            ref_name = visit(*schema.target, ref_name);
-            refs_being_resolved.erase(schema.ref);
-        }
-        return ref_name;
+        const auto [known, first] = refs->rules.try_emplace(schema.ref);
+        if (first) begin_rule(*schema.target, "ref" + sanitize(schema.ref.substr(1)), known->second);
+        return known->second;
+    }
+
+    std::string add_document(const SchemaDocument& doc, const std::string& name) {
+        const auto alike = [&](const Definitions& d) {
+            return std::all_of(doc.texts.begin(), doc.texts.end(), [&](const auto& t) {
+                const auto it = d.texts.find(t.first);
+                return it == d.texts.end() || it->second == t.second;
+            });
+        };
+        auto it = std::find_if(definitions.begin(), definitions.end(), alike);
+        if (it == definitions.end()) it = definitions.emplace(it);
+        it->texts.insert(doc.texts.begin(), doc.texts.end());
+        refs = &*it;
+        return visit(*doc.root, name);
     }
 
     size_t max_permute = 0;   // an object's members in any order; 0: as declared
@@ -1036,11 +1064,14 @@ std::string SchemaConverter::add_rule(const std::string& name, const std::string
     return impl_->add_rule(name, rule);
 }
 
-std::string SchemaConverter::add_schema(const std::string& name, const SchemaNode& schema) {
-    return impl_->visit(schema, name == "root" ? "" : name);
+std::string SchemaConverter::add_schema(const std::string& name, const SchemaDocument& doc) {
+    return impl_->add_document(doc, name == "root" ? "" : name);
 }
 
-void SchemaConverter::members_in_any_order(size_t max_permute) { impl_->max_permute = max_permute; }
+void SchemaConverter::members_in_any_order(size_t max_permute) {
+    impl_->max_permute = max_permute;
+    impl_->definitions.clear();   // their rules have the members in the other order
+}
 
 std::string SchemaConverter::any_order(const std::string& name, const std::vector<std::string>& required, const std::vector<std::string>& optional,
                                        const std::string& sep, size_t max_permute) {
@@ -1061,7 +1092,7 @@ std::string SchemaConverter::format_grammar() const {
 
 std::string schema_document_to_gbnf(const SchemaDocument& doc) {
     SchemaConverter converter;
-    converter.add_schema("", *doc.root);
+    converter.add_schema("root", doc);
     converter.check_errors();
     return converter.format_grammar();
 }

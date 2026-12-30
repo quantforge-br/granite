@@ -327,7 +327,7 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
             std::string args;
             try {
                 SchemaDocument d = build_schema_document(*schema);
-                args = c.add_schema(fn_id + "-args", *d.root);
+                args = c.add_schema(fn_id + "-args", d);
             } catch (const std::exception& e) {
                 err = "tools: " + nm->s + ": " + e.what();
                 return "";
@@ -385,7 +385,7 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
                 if (!raw) {
                     try {
                         SchemaDocument d = build_schema_document(*ps, params);
-                        value = c.add_schema(fn_id + "-" + m.first, *d.root);
+                        value = c.add_schema(fn_id + "-" + m.first, d);
                     } catch (const std::exception& e) {
                         err = "tools: " + nm->s + "." + m.first + ": " + e.what();
                         return "";
@@ -415,7 +415,7 @@ std::string tool_call_gbnf(const std::string& tools_json, const ToolGrammarOptio
         try {
             c.members_in_any_order(0);
             SchemaDocument d = build_schema_document(answer);
-            root = "(" + root + ") | " + c.add_schema("answer", *d.root);
+            root = "(" + root + ") | " + c.add_schema("answer", d);
         } catch (const std::exception& e) {
             err = std::string("schema: ") + e.what();
             return "";

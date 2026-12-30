@@ -1610,9 +1610,8 @@ int main() {
                 string ::= "\"" char* "\""
             )""",
         };
-        SchemaDocument doc = build_schema_document(parameters);
         SchemaConverter converter;
-        converter.add_schema("root", *doc.root->properties.at(0).schema);
+        converter.add_schema("root", build_schema_document(*parameters.get("properties")->get("item"), &parameters));
         converter.check_errors();
         tc.verify(converter.format_grammar());
         ++g_cases;

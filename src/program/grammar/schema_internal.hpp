@@ -57,6 +57,7 @@ struct SchemaNode {
 struct SchemaDocument {
     SchemaPtr root;
     std::map<std::string, SchemaPtr> refs;
+    std::map<std::string, std::string> texts;   ///< each of `refs` as the JSON it was written in
 };
 
 /// Builds the tree for `schema`; `root` is the document that local $refs point into (the schema itself when null).
@@ -72,8 +73,9 @@ public:
 
     /// Adds a rule (the name is made safe; an existing rule with other content gets a numeric suffix); returns the name.
     std::string add_rule(const std::string& name, const std::string& rule);
-    /// Adds the rules for a schema under `name` ("" for the root) and returns the rule name.
-    std::string add_schema(const std::string& name, const SchemaNode& schema);
+    /// Adds the rules for a document's schema under `name` and returns the rule name. A $ref's rules are shared with the
+    /// earlier documents, unless one of them has another definition under a $ref of this one.
+    std::string add_schema(const std::string& name, const SchemaDocument& doc);
     /// From now on add_schema takes an object's members in any order (any_order below); 0: in the declared order again.
     void members_in_any_order(size_t max_permute);
     /// A sequence of members in any order: each of `required` once, those of `optional` anywhere and repeatable, `sep`

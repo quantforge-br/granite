@@ -119,7 +119,9 @@ class Builder {
         if (refs_.find(ref) == refs_.end()) {
             // reserve the key first, so that a cycle back to this $ref stops here
             refs_[ref] = nullptr;
-            refs_[ref] = build_node(resolve_ref(ref, path), ref);
+            const JsonValue& target = resolve_ref(ref, path);
+            doc_.texts[ref] = target.dump();
+            refs_[ref] = build_node(target, ref);
         }
         auto node = std::make_unique<SchemaNode>();
         node->kind = SchemaNode::Ref;
