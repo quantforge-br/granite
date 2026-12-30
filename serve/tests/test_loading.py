@@ -91,6 +91,30 @@ class Loading(unittest.TestCase):
         return self.post("/v1/chat/completions", {"model": self.svc.model, "max_tokens": 8,
                                                   "messages": [{"role": "user", "content": "hi"}]})
 
+    def test_an_unload_while_an_image_is_read_starts_the_encoder_again(self):
+        test = self
+
+        class Encoder:
+            up = True
+
+            def alive(self):
+                return self.up
+
+            def restart(self):
+                self.up = True
+
+            def read(self, images, access, hold):
+                test.engine.unload()                       # the unload ends the encoder's process with the engine's
+                self.up = False
+                return [hold(b"picture") for _ in images]
+
+            def encode(self, datas):
+                test.assertTrue(self.up and test.engine.alive())
+                return None, [4 for _ in datas]
+        self.engine.go.set()
+        self.svc.vision = Encoder()
+        self.assertEqual(self.svc._encode_media([{"type": "image"}], ["x"], [], None), [4])
+
     def in_thread(self, fn):
         out = []
         t = threading.Thread(target=lambda: out.append(fn()), daemon=True)

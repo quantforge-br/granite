@@ -1224,8 +1224,7 @@ class Service:
                 raise
             # encode under the fifo: the encoder and a running engine must not use the GPU together
             with self.fifo:
-                if getattr(self.vision, "in_engine", False):   # the encoder lives in the engine: it must be running
-                    self.ensure_loaded()
+                self.ensure_loaded()                    # an unload since the request came ended the encoder too
                 try:
                     if not videos:
                         self.embeddings.path, counts = self.vision.encode(datas)
