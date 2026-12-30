@@ -1,6 +1,6 @@
 // src/program/grammar/schema_internal.hpp - the JSON schema tree and the converter from it to GBNF. A port of
-// llama.cpp's common/json-schema.cpp (schema -> tree) and common/json-schema-to-grammar.cpp (tree -> GBNF); the
-// grammar text it writes is the same. Internal to the grammar library.
+// llama.cpp's common/json-schema.cpp (schema -> tree) and common/json-schema-to-grammar.cpp (tree -> GBNF);
+// what it writes otherwise is in tests/program/grammar_llama_schema_test.cpp. Internal to the grammar library.
 #pragma once
 
 #include <cstdint>

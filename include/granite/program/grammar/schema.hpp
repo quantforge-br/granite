@@ -1,10 +1,11 @@
 // include/granite/program/grammar/schema.hpp - GBNF text built from a JSON schema or from a tool list.
 //
-// json_schema_to_gbnf is llama.cpp's json-schema-to-grammar: the same schema keywords and the same grammar text (type,
-// enum, const, properties/required/additionalProperties, items/prefixItems, minItems/maxItems, minLength/maxLength,
-// integer minimum/maximum, pattern, format, anyOf/oneOf/allOf, local ). What llama.cpp ignores is ignored here
-// too: uniqueItems, number bounds, a pattern that is not anchored or has no grammar form (any string is accepted);
-// what it refuses (a  outside the document) is refused.
+// json_schema_to_gbnf is llama.cpp's json-schema-to-grammar: the same schema keywords and, but for the cases that
+// tests/program/grammar_llama_schema_test.cpp names, the same grammar text (type, enum, const,
+// properties/required/additionalProperties, items/prefixItems, minItems/maxItems, minLength/maxLength, integer
+// minimum/maximum, pattern, format, anyOf/oneOf/allOf, local $ref). What llama.cpp ignores is ignored here too:
+// uniqueItems, number bounds, a pattern that is not anchored or has no grammar form (any string is accepted); what it
+// refuses (a $ref outside the document) is refused, and so is a schema nested too deep.
 //
 // tool_call_gbnf writes the tool-call text the server parses:
 //   <tool_call>\n<function=NAME>\n<parameter=P>\nVALUE\n</parameter>\n</function>\n</tool_call>
