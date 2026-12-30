@@ -126,8 +126,9 @@ struct ReadFd {
     ReadFd& operator=(const ReadFd&) = delete;
 };
 
+// The format is in the seed, so a new format never takes a block an older one left behind for its own.
 uint64_t key_of(const int32_t* ids, size_t n, const std::vector<ConversationImageKey>& imgs) {
-    uint64_t h = conversation_store_hash(ids, n * sizeof(int32_t), 1);
+    uint64_t h = conversation_store_hash(ids, n * sizeof(int32_t), 1 + ((uint64_t) kConversationFormat << 32));
     for (const auto& k : imgs) {
         if (k.start >= (int64_t) n) continue;
         h = conversation_store_hash(&k.start, sizeof k.start, h);
