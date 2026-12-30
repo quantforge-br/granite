@@ -72,7 +72,8 @@ public:
     bool load(const Match& m, SavedConversation& out, std::string& error);
 
     /// Queues `image` for writing; the writer thread owns it from here.  Files it supersedes (the same conversation
-    /// a turn back) are dropped.  False when the queue is over its byte cap (nothing queued).
+    /// a turn back) are dropped.  False, with nothing queued or dropped, when the queue is over its byte cap or the volume has no
+    /// room above its free floor.
     bool put(SavedConversation&& image, uint64_t queue_cap);
 
     /// Whether an image with these live tokens, edited from `edit_from` on, is stored or queued.
@@ -99,6 +100,8 @@ private:
     bool write_job(Job& job, uint64_t& wrote, uint64_t& whole, std::string& error);
     const Entry* find_locked(uint64_t id) const;
     void evict_locked();
+    /// Whether the volume keeps its free floor with `bytes` more on it; says so when it does not.
+    bool room_for(uint64_t bytes) const;
     void drop_locked(size_t index);
     void release_locked(const std::vector<std::string>& refs);
     void gc_locked(int64_t min_age);         ///< removes unused block and state files at least `min_age` s old

@@ -1152,7 +1152,7 @@ bool ConversationStore::put(SavedConversation&& image, uint64_t queue_cap) {
     }
     const uint64_t bytes = image.bytes();
     std::lock_guard<std::mutex> lk(mu_);
-    if (queue_bytes_ + bytes > queue_cap) return false;
+    if (queue_bytes_ + bytes > queue_cap || !room_for(bytes)) return false;   // before the older copy of it goes
     auto job = std::make_shared<Job>();
     image.edit_from = edited_within(image.edit_from, (int64_t) image.live.ids.size());
     job->key = key_of(image.live.ids, image.live.imgs, image.edit_from);
@@ -1236,10 +1236,18 @@ void ConversationStore::gc_locked(int64_t min_age) {
     }
 }
 
+bool ConversationStore::room_for(uint64_t bytes) const {
+    const uint64_t free_bytes = granite::platform::disk_free_bytes(dir_);
+    if (free_bytes >= bytes + kSpaceFloor) return true;
+    granite::log::warn("granite serve", "conversation cache: %s has %.1f GiB free, not written (%.1f GiB image, %.0f GiB kept free)",
+                       dir_.c_str(), (double) free_bytes / 1073741824.0, (double) bytes / 1073741824.0, (double) kSpaceFloor / 1073741824.0);
+    return false;
+}
+
 void ConversationStore::evict_locked() {
-    auto total = [&]() {
+    auto total = [&]() {   // what is on the disk: a queued conversation counts once it is written, by what it adds
         uint64_t t = 0;
-        for (const auto& e : entries_) t += e->bytes;
+        for (const auto& e : entries_) t += e->job ? 0 : e->bytes;
         for (const auto& [n, p] : parts_) t += p.bytes;
         return t;
     };
@@ -1272,14 +1280,9 @@ void ConversationStore::writer() {
         }
         std::string why;
         uint64_t wrote = 0, whole = 0;
-        const uint64_t free_bytes = granite::platform::disk_free_bytes(dir_);
-        const bool room = free_bytes >= job->bytes + kSpaceFloor;
+        const bool room = room_for(job->bytes);   // the writes ahead of it took some
         const bool ok = room && write_job(*job, wrote, whole, why);
-        if (!room)
-            granite::log::warn("granite serve", "conversation cache: %s has %.1f GiB free, not written (%.1f GiB "
-                              "image, %.0f GiB kept free)", dir_.c_str(), (double) free_bytes / 1073741824.0,
-                              (double) job->bytes / 1073741824.0, (double) kSpaceFloor / 1073741824.0);
-        else if (!ok)
+        if (room && !ok)
             granite::log::warn("granite serve", "conversation cache: %s", why.c_str());
         std::lock_guard<std::mutex> lk(mu_);
         if (!queue_.empty() && queue_.front() == job) {

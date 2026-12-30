@@ -354,10 +354,27 @@ void damaged_section(const char* what, uint32_t kind, F change) {
     check(changed > 0 && open && store.load_bytes(m) < (uint64_t) 1 << 30 && !store.load(m, out, err), what);
     if (!err.empty()) std::printf("    (%s)\n", err.c_str());
 }
+// a branch of a stored conversation counts what it adds, queued as written: nothing is evicted for blocks it shares
+void queued_branch() {
+    TempDir dir;
+    std::string err;
+    ConversationStore store;
+    constexpr int64_t kBlocks = 16, n = kBlocks * kBlockCells;
+    constexpr uint64_t kBytes = (uint64_t) n * kCellBytes * 2;   // a conversation's K/V
+    check(store.open(dir.path.string(), 42, 2 * kBytes + kBytes / 2, err), "a store with room for two and a half conversations opens");
+    check(store.put(image(1, n), kNoCap) && store.put(image(2, n), kNoCap), "two conversations are queued");
+    store.flush();
+    SavedConversation small = image(3, 100), branch = image(2, n);   // the branch: another last block of the second
+    for (int64_t i = n - 100; i < n; ++i) branch.live.ids[(size_t) i] += 1;
+    check(store.put(std::move(small), kNoCap) && store.put(std::move(branch), kNoCap), "a small one and a branch wait together");
+    store.flush();
+    check(store.stats().evicted == 0 && match(store, prompt_after(image(1, n))).tokens == n, "the first conversation is still there");
+}
 }  // namespace
 
 int main() {
     round_trip();
+    queued_branch();
     bytes_past_the_cells();
     match_of_a_gone_conversation();
     reads_beside_evictions();
