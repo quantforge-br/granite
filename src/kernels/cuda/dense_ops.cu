@@ -15,8 +15,6 @@
 namespace granite::kernels {
 namespace {
 
-constexpr int HD = 256;   // attention head width
-
 void check(const char* what) {
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { granite::log::error("granite", "%s: %s", what, cudaGetErrorString(e)); std::exit(1); }
@@ -51,28 +49,6 @@ __global__ void rms_norm_rows_kernel(const float* __restrict__ x, const float* _
     for (int64_t c = threadIdx.x; c < cols; c += blockDim.x) ss = fmaf(xr[c], xr[c], ss);
     const float inv = rsqrtf(block_sum(ss, red) / (float) cols + eps);
     for (int64_t c = threadIdx.x; c < cols; c += blockDim.x) yr[c] = xr[c] * inv * w[c];
-}
-
-__global__ void rms_norm_rows_bf16_kernel(const __nv_bfloat16* __restrict__ x, const float* __restrict__ w,
-                                          float* __restrict__ out, int64_t cols, float eps) {
-    __shared__ float red[32];
-    const __nv_bfloat16* xr = x + (int64_t) blockIdx.x * cols;
-    float* yr = out + (int64_t) blockIdx.x * cols;
-    float ss = 0.0f;
-    for (int64_t c = threadIdx.x; c < cols; c += blockDim.x) {
-        const float v = __bfloat162float(xr[c]);
-        ss = fmaf(v, v, ss);
-    }
-    const float inv = rsqrtf(block_sum(ss, red) / (float) cols + eps);
-    for (int64_t c = threadIdx.x; c < cols; c += blockDim.x) yr[c] = __bfloat162float(xr[c]) * inv * w[c];
-}
-__global__ void to_bf16_kernel(const float* __restrict__ x, __nv_bfloat16* __restrict__ y, int64_t n) {
-    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) y[i] = __float2bfloat16_rn(x[i]);
-}
-__global__ void to_f32_kernel(const __nv_bfloat16* __restrict__ x, float* __restrict__ y, int64_t n) {
-    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i < n) y[i] = __bfloat162float(x[i]);
 }
 
 // y[t][n] = sum_k x[t][k] w[n][k], x fp32, w BF16, on tf32 tensor cores (mma m16n8k8): a warp per 16 rows x 48 outputs.
@@ -526,15 +502,6 @@ __global__ void candidate_tree_kernel(const float* __restrict__ lp_rows, int str
     }
 }
 
-__global__ void attn_gate_kernel(const float* __restrict__ attn, const float* __restrict__ q_full, float* __restrict__ out,
-                                 int64_t n, int n_head) {
-    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= n) return;
-    const int64_t th = i / HD, d = i % HD;
-    const float g = q_full[th * 2 * HD + HD + d];
-    out[i] = attn[i] / (1.0f + expf(-g));
-}
-
 }  // namespace
 
 
@@ -543,23 +510,6 @@ void rms_norm_rows(const float* x, const float* w, float* out, int64_t rows, int
     if (rows <= 0) return;
     rms_norm_rows_kernel<<<(unsigned) rows, 512, 0, (cudaStream_t) stream>>>(x, w, out, cols, ld_out > 0 ? ld_out : cols, eps);
     check("rms_norm_rows");
-}
-
-void rms_norm_rows(const uint16_t* x, const float* w, float* out, int64_t rows, int64_t cols, float eps, void* stream) {
-    if (rows <= 0) return;
-    rms_norm_rows_bf16_kernel<<<(unsigned) rows, 512, 0, (cudaStream_t) stream>>>(reinterpret_cast<const __nv_bfloat16*>(x), w, out,
-                                                                                  cols, eps);
-    check("rms_norm_rows");
-}
-void to_bf16(const float* x, uint16_t* y, int64_t n, void* stream) {
-    if (n <= 0) return;
-    to_bf16_kernel<<<blocks_for(n), 256, 0, (cudaStream_t) stream>>>(x, reinterpret_cast<__nv_bfloat16*>(y), n);
-    check("to_bf16");
-}
-void to_f32(const uint16_t* x, float* y, int64_t n, void* stream) {
-    if (n <= 0) return;
-    to_f32_kernel<<<blocks_for(n), 256, 0, (cudaStream_t) stream>>>(reinterpret_cast<const __nv_bfloat16*>(x), y, n);
-    check("to_f32");
 }
 
 void bf16_rows_dot(const float* x, const uint16_t* w, float* y, int64_t T, int64_t N, int64_t K, void* stream, bool tiles) {
@@ -663,13 +613,6 @@ void candidate_tree(const float* lp_rows, int stride, int top, const float* h, c
     }
     candidate_tree_kernel<<<1, rank, (size_t) rank * sizeof(float), (cudaStream_t) stream>>>(lp_rows, stride, top, h, pred, succ, rank, anchor, max_depth, n_nodes, scale, out);
     check("candidate_tree");
-}
-
-void attn_gate(const float* attn, const float* q_full, float* out, int64_t T, int n_head, void* stream) {
-    const int64_t n = T * n_head * HD;
-    if (n <= 0) return;
-    attn_gate_kernel<<<blocks_for(n), 256, 0, (cudaStream_t) stream>>>(attn, q_full, out, n, n_head);
-    check("attn_gate");
 }
 
 }  // namespace granite::kernels
