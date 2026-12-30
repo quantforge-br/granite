@@ -342,6 +342,9 @@ int run_session_model(granite::program::CommonOptions& o, const granite::model::
         if (!err.empty()) return fatal_start_error(err);
         const granite::model::ModelDesc desc = adapter->describe(model_gguf);
         g_n_vocab = desc.n_vocab;
+        for (const int64_t id : o.tokens)
+            if (id < 0 || id >= g_n_vocab)
+                return fatal_start_error("token id " + std::to_string(id) + " is outside the model's vocabulary of " + std::to_string(g_n_vocab));
         granite::model::Started started;
         granite::model::LoadRequest lreq;
         lreq.paths = o.native_shards;
