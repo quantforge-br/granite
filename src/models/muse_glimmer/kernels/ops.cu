@@ -556,9 +556,10 @@ void swiglu_wide(const float* gu, int64_t ld, int64_t T, int64_t n, const Act& a
 bool value_quant_split(bool swiglu, const float* att, const float* gu, int64_t ld, int64_t T, int64_t n, const Act& act, void* stream,
                        void* meet) {
     static std::atomic<signed char> known[kCards];
+    if (!meet || T > kRows) return false;
     const int groups = (int) (n / kWGroup), parts = std::min({kMeetBlocks / (int) act_tokens(T), kMeetParts, groups});
     const int threads = (groups + parts - 1) / parts * 32;
-    if (!meet || T > kRows || threads > kWide ||
+    if (threads > kWide ||
         !together(known, value_quant_split_kernel<true>, kWide, value_quant_split_kernel<false>, kWide))
         return false;
     const auto run = [&](auto kernel) {
