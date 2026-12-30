@@ -86,6 +86,17 @@ class RunEnd(NamedTuple):
     reused: int | None           # the first engine run's reused prefix
     prompt_ms: float | None      # the first engine run's prompt read time
     raw_ids: list[int]
+    drafts: dict | None = None   # the request's counts over all its completed engine passes
+
+
+def _add_drafts(totals: dict, last: dict) -> None:
+    """Count a new DONE once. A pass without counts leaves the request's totals unknown."""
+    keys = ("drafts_offered", "drafts_accepted")
+    if any(last.get(k) is None or totals.get(k, 0) is None for k in keys):
+        totals.update(dict.fromkeys(keys))
+    else:
+        for k in keys:
+            totals[k] = totals.get(k, 0) + last[k]
 
 
 class Service:
@@ -838,6 +849,9 @@ class Service:
                            # a running request's own drafts (the engine's XSLOT counts), none before its first window
                            drafts_offered=row.get("drafts_offered") if console is None or "drafts_offered" in cons else None,
                            drafts_accepted=row.get("drafts_accepted") if console is None or "drafts_accepted" in cons else None)
+            elif "offered" in held:
+                # An idle slot has the settled request's totals. XSLOT may cover only part of that request.
+                row.update(drafts_offered=held["offered"], drafts_accepted=held.get("accepted"))
             rows.append(row)
         return rows, queue
 
@@ -1396,7 +1410,9 @@ class Service:
         timings = None
         if st.get("busy"):
             seen_last, n = getattr(self.engine, "last", None), end.generated
-            last = dict(seen_last or {}) if seen_last is not end.last0 else {}     # the same object: no DONE arrived
+            last = dict(seen_last or {}) if seen_last is not end.before and seen_last is not end.last0 else {}
+            if last and end.drafts:
+                last.update(end.drafts)
             if (st.get("passes") or 0) > 1 and last.get("decode_ms") is not None:
                 last["decode_ms"], last["generated"] = st["decode_ms"], st["decoded"]
             if end.reused is not None and last.get("reused") is not None:
@@ -1416,9 +1432,10 @@ class Service:
                              ("prompt_ms", last.get("prompt_ms") or 0.0),
                              ("decode_ms", last.get("decode_ms") or 0.0)):
                 self.totals[key] += add
-            if st.get("slot") is not None:
-                self.slot_last[st["slot"]] = {"ctx": seen + n, "offered": last.get("drafts_offered"),
-                                              "accepted": last.get("drafts_accepted"), "at": time.time()}
+            slot = self._slot_of(st) if not par else st.get("slot")
+            if slot is not None:
+                self.slot_last[slot] = {"ctx": seen + n, "offered": last.get("drafts_offered"),
+                                        "accepted": last.get("drafts_accepted"), "at": time.time()}
             ft = st.get("first_token")
             ttft = ft - st["started"] if ft and st.get("started") else None
             windows, window_tokens = st.get("windows") or 0, st.get("window_tokens") or 0
@@ -1524,6 +1541,7 @@ class Service:
         prompt_ms0 = None                               # the first engine run's prompt read time
         timings, before = None, None                    # this request's timings; the engine's `last` before it
         raw_ids = []                                    # every generated id (--debug)
+        drafts = {}                                     # one pair of counts per completed pass
         emb = getattr(self.embeddings, "path", None)
         # identity token: only a DONE line replaces engine.last, so a request without one records no stale figures
         engine_last0 = getattr(self.engine, "last", None)
@@ -1614,6 +1632,7 @@ class Service:
                             sp = {**(sp or {}), AHEAD_KEY: self.ahead}
                         if reply_at is not None:        # its grammar goes on too, from what the reply holds so far
                             sp = {**(sp or {}), REPLY_AT_KEY: reply_at}
+                        pass_before = getattr(self.engine, "last", None)
                         gen = self.engine.generate(prompt, cap, sp, cancel, embeddings=emb,
                                                    session=session, **more) if emb \
                             else self.engine.generate(prompt, cap, sp, cancel, session=session, **more)
@@ -1740,7 +1759,9 @@ class Service:
                                 self._say_died(e)
                                 if not leaving and not cancel.is_set():
                                     raise
-                        run_last = getattr(self.engine, "last", None)
+                            run_last = getattr(self.engine, "last", None)
+                            if isinstance(run_last, dict) and run_last is not pass_before:
+                                _add_drafts(drafts, run_last)
                         with self.status_lock:
                             st["run_windows"] = st["run_tokens"] = 0
                             if isinstance(run_last, dict) and run_last is not counted_last and run_last.get("windows"):
@@ -1844,7 +1865,7 @@ class Service:
                         timings = self._settle(st, par, RunEnd(
                             prompt_tokens=len(ids), generated=n, finish=finish, cancelled=cancel.is_set(),
                             thinking=parser.state == "reasoning", path=path, last0=engine_last0, before=before,
-                            reused=reused0, prompt_ms=prompt_ms0, raw_ids=raw_ids))
+                            reused=reused0, prompt_ms=prompt_ms0, raw_ids=raw_ids, drafts=drafts))
         finally:
             if emb:
                 Path(emb).unlink(missing_ok=True)

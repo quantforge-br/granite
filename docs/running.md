@@ -48,7 +48,12 @@ Each request ends with one `done` line:
 ```
 
 - `pp=<prompt tokens>/<cached>c`: the rate counts newly read tokens only.
-- `acc`: drafts accepted over drafts offered. `dl`: tokens per window, from the engine's own window count over the whole request (its solo and batch runs and every pass). With `--parallel` on a batching model (`inkling2`) a window serves every busy slot in a fixed number of rows, so `dl` falls toward 1.0 as the slots fill. Both are absent when the request did not draft.
+- `acc` divides drafts accepted by drafts offered. The counts in `timings.draft_n_accepted`
+  and `timings.draft_n` cover every pass of the request. They include prompt lookup and guesses of the first token
+  where supported, even with the model's drafter off (`--spec 0`). If a pass omits its counts, both totals are unavailable.
+- `dl` gives tokens per window, from the engine's own window count across all solo and batch runs of every pass.
+  With `--parallel` on a batching model (`inkling2`) a window serves every busy slot in a fixed number of rows, so
+  `dl` falls toward 1.0 as the slots fill. The log omits both figures when no drafts were offered.
 - `end`: `stop`, `length`, `cancelled`, `disconnect` or `error`.
 - `hit`: the share of decode's expert lookups whose expert is on the card (below 100% when experts are in RAM). `pcie`: the share
   read over PCIe or from another card. Both show for a model that reports its expert lookups: Inkling 2 Mini, which reads none over PCIe.

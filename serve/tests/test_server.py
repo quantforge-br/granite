@@ -3190,6 +3190,43 @@ class ThinkingBudget(unittest.TestCase):
         self.assertEqual(b["timings"]["cache_n"], CachingThinkingEngine.FIRST)
         self.assertEqual(b["timings"]["prompt_n"] + b["timings"]["cache_n"], b["usage"]["prompt_tokens"])
 
+    def test_draft_counts_cover_each_pass_of_the_reply(self):
+        from serve.engine.console import ConsoleLines
+
+        class DraftEngine(CachingThinkingEngine):
+            def generate(self, *args, **kwargs):
+                try:
+                    yield from super().generate(*args, **kwargs)
+                finally:
+                    pair = self.reports.pop(0)
+                    if pair is not None:
+                        self.last.update(drafts_offered=pair[0], drafts_accepted=pair[1])
+                    self.last["decode_ms"] = 0.0  # a rounded time does not erase a pass's counts
+
+        engine = self.svc.engine = DraftEngine(self.tok)
+        for reports, expected in [([(9, 2), (15, 0)], (24, 2)), ([(9, 2), (15, 3)], (24, 5)),
+                                  ([(1, 1), (0, 0)], (1, 1)), ([(0, 0), (0, 0)], (0, 0)),
+                                  ([None, (5, 1)], (None, None)), ([(5, 1), None], (None, None))]:
+            with self.subTest(reports=reports):
+                engine.reports = reports.copy()
+                code, b = self.openai(reasoning_budget_tokens=20)
+                self.assertEqual(code, 200, b)
+                self.assertFalse(engine.reports)
+                self.assertEqual(b["choices"][0]["message"]["content"], ThinkingEngine.ANSWER)
+                t = b["timings"]
+                if expected == (None, None):
+                    self.assertNotIn("draft_n", t)
+                    self.assertNotIn("draft_n_accepted", t)
+                else:
+                    self.assertEqual((t["draft_n"], t["draft_n_accepted"]), expected)
+                row = self.svc.history[-1]
+                self.assertEqual((row["drafts_offered"], row["drafts_accepted"]), expected)
+                engine.console = ConsoleLines()
+                engine.console.feed("XSLOT 0 9 20 0 0 0 0 7/9")
+                slot = self.svc.slot_table()[0][0]
+                self.assertEqual((slot["drafts_offered"], slot["drafts_accepted"]), expected)
+                self.assertEqual(slot["accept_pos"], [0.778])
+
     def test_prompt_time_of_a_wrapped_up_request_comes_from_its_first_pass(self):
         """The prompt is read in the first pass; a later pass's read time, beside the whole prompt, gave a rate
         hundreds of times too high."""
