@@ -7,6 +7,7 @@
 #include <cstdio>
 #include <iterator>
 #include <string>
+#include <vector>
 
 using namespace granite::program::grammar;
 
@@ -172,6 +173,60 @@ static void test_ref_names() {
                  "b-c":{"type":"object","properties":{"d":{"type":"boolean"},"b":{"$ref":"#/$defs/b"},"up":{"$ref":"#/$defs/b-c"}},"required":["d"]}}})");
     CHECK(g && ok(g, R"({"ref-defs-b":5,"x":{"c":7,"up":{"d":true,"b":{"c":8},"up":{"d":false}}},"y":{"d":true}})"));
     CHECK(g && !ok(g, R"({"ref-defs-b":5,"x":{"c":4},"y":{"d":true}})") && !pre(g, R"({"ref-defs-b":5,"x":5)") && !pre(g, R"({"ref-defs-b":5,"x":{"c":7},"y":{"c")"));
+}
+
+// An allOf takes what every branch takes, whatever the branches are.
+static void test_all_of() {
+    const std::string defs = R"("$defs":{"S":{"type":"string"},"I":{"type":"integer"},"L":{"type":"array","items":{"type":"integer"}},"N":{"anyOf":[{"type":"string"},{"type":"null"}]},
+        "A":{"type":"object","properties":{"a":{"type":"integer"}},"required":["a"]},
+        "B":{"allOf":[{"$ref":"#/$defs/A"},{"type":"object","properties":{"b":{"type":"integer"}},"required":["b"]}]}})";
+    const auto of = [&](const std::string& schema) { return build("{" + schema + "," + defs + "}"); };
+    struct Case { const char* schema; std::vector<const char*> taken, refused; };
+    const Case cases[] = {
+        // one branch is that branch
+        {R"("allOf":[{"$ref":"#/$defs/S"}],"description":"x")", {R"("x")"}, {"1", "{}"}},
+        {R"("allOf":[{"$ref":"#/$defs/I"}],"default":3)", {"3"}, {R"("x")", "{}"}},
+        {R"("allOf":[{"$ref":"#/$defs/L"}])", {"[1,2]"}, {R"(["x"])", "{}"}},
+        {R"("allOf":[{"$ref":"#/$defs/N"}])", {R"("x")", "null"}, {"1", "{}"}},
+        {R"("allOf":[{"type":"object","properties":{"a":{"type":"integer"}}}])", {R"({"a":1})", "{}"}, {R"({"a":"x"})"}},
+        {R"("allOf":[{"description":"anything"}])", {"1", R"({"a":[null]})"}, {"x"}},
+        // the bounds of all, those beside the allOf too
+        {R"("type":"string","allOf":[{"minLength":2},{"maxLength":3}])", {R"("ab")", R"("abc")"}, {R"("a")", R"("abcd")", "{}"}},
+        {R"("allOf":[{"type":"number"},{"type":"integer","minimum":3},{"type":"integer","maximum":12}])", {"3", "12"}, {"2", "13", "3.5"}},
+        {R"("allOf":[{"$ref":"#/$defs/N"},{"type":"string","minLength":2}])", {R"("ab")"}, {R"("a")", "null"}},
+        {R"("allOf":[{"enum":["a","b",1]},{"enum":["b",1,"c"]},{"type":"string"}])", {R"("b")"}, {R"("a")", R"("c")", "1"}},
+        // the members of all: through a base of a base, beside the allOf, and once each
+        {R"("allOf":[{"$ref":"#/$defs/B"},{"type":"object","properties":{"c":{"type":"integer"}},"required":["c"]}])",
+         {R"({"a":1,"b":2,"c":3})"}, {R"({"c":3})", R"({"a":1,"b":2})"}},
+        {R"("type":"object","allOf":[{"$ref":"#/$defs/A"}],"properties":{"c":{"type":"integer"}},"required":["c"])",
+         {R"({"a":1,"c":3})"}, {R"({"c":3})", R"({"a":1})"}},
+        {R"("type":"object","properties":{"c":{"type":"integer"}},"required":["c"],"allOf":[{"$ref":"#/$defs/A"}])",
+         {R"({"c":3,"a":1})"}, {R"({"c":3})", R"({"a":1})"}},
+        {R"("allOf":[{"$ref":"#/$defs/A"},{"type":"object","properties":{"a":{"type":"integer","minimum":3},"z":{"type":"null"}}}])",
+         {R"({"a":5})", R"({"a":5,"z":null})"}, {R"({"a":2})", R"({"a":5,"a":5})"}},
+        {R"("allOf":[{"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"integer"}}},{"required":["b"]}])",
+         {R"({"b":1})", R"({"b":1,"a":1})"}, {"{}", R"({"a":1})"}},
+    };
+    for (const Case& c : cases) {
+        const auto g = of(c.schema);
+        const auto in = of(std::string(R"("type":"object","properties":{"v":{)") + c.schema + R"(}},"required":["v"])");
+        for (const char* text : c.taken)
+            if (!g || !ok(g, text) || !in || !ok(in, R"({"v":)" + std::string(text) + "}")) { std::printf("FAIL %s refuses %s\n", c.schema, text); ++g_fail; }
+        for (const char* text : c.refused)
+            if (!g || ok(g, text) || !in || ok(in, R"({"v":)" + std::string(text) + "}")) { std::printf("FAIL %s takes %s\n", c.schema, text); ++g_fail; }
+    }
+    // a type that holds itself through an allOf
+    auto list = build(R"({"$ref":"#/$defs/Node","$defs":{"Node":{"type":"object","properties":{"v":{"type":"integer"},"next":{"allOf":[{"$ref":"#/$defs/Node"}],"description":"x"}},"required":["v"]}}})");
+    CHECK(list && ok(list, R"({"v":1,"next":{"v":2,"next":{"v":3}}})") && !pre(list, R"({"v":1,"next":{"next")"));
+    auto tree = build(R"({"$ref":"#/$defs/T","$defs":{"T":{"allOf":[{"type":"object","properties":{"v":{"type":"integer"}},"required":["v"]},{"type":"object","properties":{"kids":{"type":"array","items":{"$ref":"#/$defs/T"}}}}]}}})");
+    CHECK(tree && ok(tree, R"({"v":1,"kids":[{"v":2,"kids":[]},{"v":3}]})") && !pre(tree, R"({"v":1,"kids":[{"kids")"));
+    // branches that no value fits
+    std::string err;
+    for (const char* none : {R"({"allOf":[{"type":"string"},{"type":"integer"}]})", R"({"allOf":[{"enum":["a"]},{"enum":["b"]}]})",
+                             R"({"allOf":[{"type":"string","minLength":3},{"type":"string","maxLength":2}]})", R"({"type":"object","allOf":[{"const":1}]})"}) {
+        CHECK(json_schema_to_gbnf(none, err).empty() && err.find("no value is valid under every branch") != std::string::npos);
+    }
+    CHECK(json_schema_to_gbnf(R"({"allOf":[{"type":"string"},false]})", err).empty() && !err.empty());
 }
 
 static const char* kTools = R"([
@@ -801,6 +856,7 @@ int main() {
     test_array_nested();
     test_ref();
     test_ref_names();
+    test_all_of();
     test_tools();
     test_text_unions();
     test_union_parameters();

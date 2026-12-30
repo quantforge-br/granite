@@ -1,8 +1,8 @@
 // tests/program/grammar_llama_schema_test.cpp - llama.cpp's tests/test-json-schema-to-grammar.cpp run against granite's
 // schema converter: every case's grammar text must equal llama.cpp's expected text (up to the whitespace its own
-// trim() ignores). Cases are copied from llama.cpp (MIT, see THIRD_PARTY_LICENSES). Two rules differ from its text: a
-// negative maximum takes no leading zero, and an object's extra key may be the start of a named one and stays a JSON
-// string.
+// trim() ignores). Cases are copied from llama.cpp (MIT, see THIRD_PARTY_LICENSES). Three rules differ from its text: a
+// negative maximum takes no leading zero, an object's extra key may be the start of a named one and stays a JSON
+// string, and an allOf leaves its branches' optional properties optional.
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
@@ -1276,14 +1276,16 @@ static void test_all(const std::string & title, std::function<void(const TestCas
         })""",
         R"""(
             a-kv ::= "\"a\"" space ":" space number
+            a-rest ::= ( "," space b-kv )? b-rest
             b-kv ::= "\"b\"" space ":" space number
+            b-rest ::= ( "," space d-kv )? d-rest
             c-kv ::= "\"c\"" space ":" space number
             d-kv ::= "\"d\"" space ":" space number
             d-rest ::= ( "," space c-kv )?
             decimal-part ::= [0-9]{1,16}
             integral-part ::= [0] | [1-9] [0-9]{0,15}
             number ::= ("-"? integral-part) ("." decimal-part)? ([eE] [-+]? integral-part)?
-            root ::= "{" space a-kv "," space b-kv ( "," space ( d-kv d-rest | c-kv ) )? space "}"
+            root ::= "{" space  (a-kv a-rest | b-kv b-rest | d-kv d-rest | c-kv )? space "}"
             space ::= | " " | "\n"{1,2} [ \t]{0,20}
         )"""
     });

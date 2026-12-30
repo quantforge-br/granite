@@ -146,18 +146,31 @@ class Builder {
         return node;
     }
 
+    static std::vector<std::string> required_names(const JsonValue& schema) {
+        std::vector<std::string> names;
+        if (const JsonValue* required = schema.get("required"); required && required->type == Type::Array) {
+            for (const auto& name : required->items) {
+                if (name.type == Type::String) names.push_back(name.s);
+            }
+        }
+        return names;
+    }
+
+    // An allOf; what the schema says beside it, `own`, is one more branch, first or last as its properties are written.
+    SchemaPtr build_all_of(const JsonValue& schema, const std::string& path, SchemaPtr own) {
+        SchemaPtr node = build_alternatives(SchemaNode::AllOf, *schema.get("allOf"), path + "/allOf");
+        const auto first = std::find_if(schema.members.begin(), schema.members.end(),
+                                        [](const auto& m) { return m.first == "allOf" || m.first == "properties"; });
+        node->children.insert(first->first == "allOf" ? node->children.end() : node->children.begin(), std::move(own));
+        return node;
+    }
+
     SchemaPtr build_object(const JsonValue& schema, const std::string& path) {
         auto node = std::make_unique<SchemaNode>();
         node->kind = SchemaNode::Object;
 
-        std::unordered_set<std::string> required;
-        if (const JsonValue* req = schema.get("required")) {
-            if (req->type == Type::Array) {
-                for (const auto& name : req->items) {
-                    if (name.type == Type::String) required.insert(name.s);
-                }
-            }
-        }
+        node->required = required_names(schema);
+        const std::unordered_set<std::string> required(node->required.begin(), node->required.end());
 
         if (const JsonValue* properties = schema.get("properties")) {
             if (properties->type != Type::Object) fail(path, "properties must be an object");
@@ -266,6 +279,13 @@ class Builder {
         return node;
     }
 
+    // A schema that says nothing of its value, except in an allOf: the members that are required there.
+    static SchemaPtr build_any(const JsonValue& schema) {
+        auto node = simple(SchemaNode::Any);
+        node->required = required_names(schema);
+        return node;
+    }
+
     SchemaPtr build_node(const JsonValue& schema, const std::string& path) {
         // a boolean schema: `true` is the empty schema, `false` has no valid value
         if (schema.type == Type::Bool) {
@@ -312,26 +332,22 @@ class Builder {
         const JsonValue* addl = schema.get("additionalProperties");
         const bool has_properties = schema.contains("properties") || (addl && !addl->is_true());
 
+        const bool has_all_of = schema.contains("allOf");
+        if (type_name == "object" || (type_name.empty() && has_properties)) {
+            return has_all_of ? build_all_of(schema, path, build_object(schema, path)) : build_object(schema, path);
+        }
         if (type_name.empty()) {
             // without a type the structural keywords decide, in the same order as the converter
-            if (has_properties) return build_object(schema, path);
-            if (schema.contains("allOf")) return build_alternatives(SchemaNode::AllOf, *schema.get("allOf"), path + "/allOf");
+            if (has_all_of) return build_all_of(schema, path, build_any(schema));
             if (schema.contains("items") || schema.contains("prefixItems")) return build_array(schema, path);
             if (schema.contains("pattern") || schema.contains("minLength") || schema.contains("maxLength") ||
                 get_format(schema, path) != SchemaNode::FormatNone) {
                 return build_string(schema, path);
             }
-            return simple(SchemaNode::Any);
-        }
-        if (type_name == "object") {
-            if (!has_properties && schema.contains("allOf")) {
-                return build_alternatives(SchemaNode::AllOf, *schema.get("allOf"), path + "/allOf");
-            }
-            return build_object(schema, path);
+            return build_any(schema);
         }
         if (type_name == "string") {
-            if (schema.contains("allOf")) return build_alternatives(SchemaNode::AllOf, *schema.get("allOf"), path + "/allOf");
-            return build_string(schema, path);
+            return has_all_of ? build_all_of(schema, path, build_string(schema, path)) : build_string(schema, path);
         }
         if (type_name == "array") return build_array(schema, path);
         if (type_name == "integer") return build_integer(schema, path);

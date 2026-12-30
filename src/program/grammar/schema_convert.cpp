@@ -518,12 +518,13 @@ struct SchemaConverter::Impl {
         return key;
     }
 
-    // Adds the rules of a schema that may hold itself: `rule` has the name before the text is written.
-    void begin_rule(const SchemaNode& schema, const std::string& name, std::string& rule) {
+    // Adds the rules of a schema that may hold itself: `rule` has the name before `write` writes the text under it.
+    template <class F>
+    void begin_rule(const std::string& name, std::string& rule, F&& write) {
         const std::string own = numbered(name, [&](const std::string& n) { return rules.find(n) == rules.end() && !is_begun(n); });
         rule = own;
         begun.push_back(own);
-        rule = visit(schema, own);
+        rule = write(own);
         begun.pop_back();
     }
 
@@ -797,7 +798,7 @@ struct SchemaConverter::Impl {
 
     std::string resolve_ref(const SchemaNode& schema) {
         const auto [known, first] = refs->rules.try_emplace(schema.ref);
-        if (first) begin_rule(*schema.target, "ref" + sanitize(schema.ref.substr(1)), known->second);
+        if (first) begin_rule("ref" + sanitize(schema.ref.substr(1)), known->second, [&](const std::string& own) { return visit(*schema.target, own); });
         return known->second;
     }
 
@@ -812,6 +813,8 @@ struct SchemaConverter::Impl {
         if (it == definitions.end()) it = definitions.emplace(it);
         it->texts.insert(doc.texts.begin(), doc.texts.end());
         refs = &*it;
+        all_of_rules.clear();
+        made.clear();
         return visit(*doc.root, name);
     }
 
@@ -935,52 +938,207 @@ struct SchemaConverter::Impl {
         return add_primitive(rule_name == "root" ? "root" : type, primitive_rules().at(type));
     }
 
-    std::string visit_all_of(const SchemaNode& schema, const std::string& name, const std::string& rule_name) {
+    using Parts = std::vector<const SchemaNode*>;
+    std::map<Parts, std::string> all_of_rules;   // the branches of an allOf -> its rule, once begun
+    std::map<std::pair<SchemaNode::Kind, Parts>, SchemaPtr> made;
+
+    // The AllOf or AnyOf of `parts`, the same node each time.
+    const SchemaNode* make(SchemaNode::Kind kind, const Parts& parts) {
+        SchemaPtr& node = made[{kind, parts}];
+        if (!node) {
+            node = std::make_unique<SchemaNode>();
+            node->kind = kind;
+            for (const SchemaNode* part : parts) {
+                node->children.push_back(std::make_unique<SchemaNode>());
+                node->children.back()->kind = SchemaNode::Ref;
+                node->children.back()->target = part;
+            }
+        }
+        return node.get();
+    }
+
+    // The branches of an allOf, through $refs and the allOfs inside it, each once. A schema that says nothing is none.
+    static Parts branches(const SchemaNode& all_of) {
+        Parts out, todo{&all_of};
+        std::unordered_set<const SchemaNode*> seen;
+        while (!todo.empty()) {
+            const SchemaNode* s = todo.back();
+            todo.pop_back();
+            if ((s->kind == SchemaNode::Any && s->required.empty()) || !seen.insert(s).second) continue;
+            if (s->kind == SchemaNode::Ref) todo.push_back(s->target);
+            else if (s->kind != SchemaNode::AllOf) out.push_back(s);
+            else for (auto child = s->children.rbegin(); child != s->children.rend(); ++child) todo.push_back(child->get());
+        }
+        return out;
+    }
+
+    static char type_of(const JsonValue& v) { return "nbdsao"[(int) v.type]; }
+    // The JSON type of a schema's values, as a letter; 0: of several.
+    static char type_of(const SchemaNode& s) {
+        switch (s.kind) {
+            case SchemaNode::Null: return 'n';
+            case SchemaNode::Boolean: return 'b';
+            case SchemaNode::Number: case SchemaNode::Integer: return 'd';
+            case SchemaNode::String: return 's';
+            case SchemaNode::Array: case SchemaNode::Tuple: return 'a';
+            case SchemaNode::Object: return 'o';
+            case SchemaNode::Const: case SchemaNode::Enum: {
+                const char t = type_of(s.values.at(0));
+                return std::all_of(s.values.begin(), s.values.end(), [&](const JsonValue& v) { return type_of(v) == t; }) ? t : '\0';
+            }
+            default: return 0;
+        }
+    }
+    static bool any_array(const SchemaNode& s) {
+        return s.kind == SchemaNode::Array && s.items->kind == SchemaNode::Any && s.min_items == 0 && s.max_items < 0;
+    }
+    static bool any_object(const SchemaNode& s) {
+        return s.kind == SchemaNode::Object && s.properties.empty() && s.additional_properties && s.additional_properties->kind == SchemaNode::Any;
+    }
+    // The type that all the parts have, 0 for any of several; false when two have different ones.
+    static bool one_type(const Parts& parts, char& type) {
+        type = 0;
+        for (const SchemaNode* part : parts) {
+            const char t = type_of(*part);
+            if (t && type && t != type) return false;
+            if (t) type = t;
+        }
+        return true;
+    }
+
+    std::string no_value(const std::string& name) {
+        errors.push_back("allOf of " + (name.empty() ? "the root" : name) + ": no value is valid under every branch");
+        return "";
+    }
+
+    // The rule of the values valid under every part, none of them a $ref or an allOf. Where one rule cannot hold two at
+    // once it takes more than both do: the first of two patterns, unions or arrays counts, the values of an enum are held
+    // to the others' type alone, and the members of a union's alternatives may be mixed.
+    std::string visit_parts(const Parts& parts, const std::string& name) {
+        if (parts.size() == 1) return visit(*parts[0], name);
+        char type = 0;
+        if (!one_type(parts, type)) return no_value(name);
+
+        Parts listed, unions, plain, rest;
+        bool names = false, objects = false;   // required members named by the parts out of `rest`; objects in it
+        for (const SchemaNode* part : parts) {
+            if (part->kind == SchemaNode::Enum || part->kind == SchemaNode::Const) listed.push_back(part);
+            else if (part->kind == SchemaNode::AnyOf) unions.push_back(part);
+            else plain.push_back(part);
+            if (part->kind == SchemaNode::Any || any_object(*part) || any_array(*part)) {
+                names = names || !part->required.empty();
+            } else {
+                objects = objects || part->kind == SchemaNode::Object;
+                rest.push_back(part);
+            }
+        }
+        if (!listed.empty()) {
+            std::vector<std::string> values;
+            for (const JsonValue& v : listed[0]->values) {
+                const std::string text = generate_constant_rule(v);
+                const bool in_all = std::all_of(listed.begin() + 1, listed.end(), [&](const SchemaNode* l) {
+                    return std::any_of(l->values.begin(), l->values.end(), [&](const JsonValue& w) { return generate_constant_rule(w) == text; });
+                });
+                if (in_all && (!type || type_of(v) == type)) values.push_back(text);
+            }
+            return values.empty() ? no_value(name) : add_rule(rule_name_of(name), "(" + join(values, " | ") + ")");
+        }
+        // any value, any object and any array say no more than the others, but for the members an object must have
+        if (rest.empty()) {
+            const auto typed = std::find_if(parts.begin(), parts.end(), [](const SchemaNode* p) { return type_of(*p) != 0; });
+            return visit(typed == parts.end() ? *parts[0] : **typed, name);
+        }
+        if (rest.size() < parts.size() && !(names && objects)) return visit_parts(rest, name);
+        if (type == 'o' || type == 0) return visit_objects(parts, name, rest.size() == 1 ? rest[0]->additional_properties.get() : nullptr);
+        if (!unions.empty()) {   // the alternatives of the first, each with the other parts
+            Parts alts;
+            for (const auto& alt : unions[0]->children) {
+                Parts both{alt.get()};
+                both.insert(both.end(), plain.begin(), plain.end());
+                const SchemaNode* all = make(SchemaNode::AllOf, both);
+                if (one_type(branches(*all), type)) alts.push_back(all);
+            }
+            return alts.empty() ? no_value(name) : visit(*make(SchemaNode::AnyOf, alts), name);
+        }
+        if (type != 's' && std::none_of(plain.begin(), plain.end(), [](const SchemaNode* p) { return p->kind == SchemaNode::Integer; })) return visit(*plain[0], name);
+        SchemaNode all;   // the tighter of the bounds of strings, or of integers
+        all.kind = type == 's' ? SchemaNode::String : SchemaNode::Integer;
+        for (const SchemaNode* part : plain) {
+            if (all.pattern.empty()) all.pattern = part->pattern;
+            if (all.format == SchemaNode::FormatNone) all.format = part->format;
+            all.min_length = std::max(all.min_length, part->min_length);
+            if (part->max_length >= 0 && (all.max_length < 0 || part->max_length < all.max_length)) all.max_length = part->max_length;
+            if (part->minimum && (!all.minimum || *part->minimum > *all.minimum)) all.minimum = part->minimum;
+            if (part->maximum && (!all.maximum || *part->maximum < *all.maximum)) all.maximum = part->maximum;
+        }
+        if ((all.max_length >= 0 && all.min_length > all.max_length) || (all.minimum && all.maximum && *all.minimum > *all.maximum)) return no_value(name);
+        return visit(all, name);
+    }
+
+    // The members of every object, a name once; those of a union's alternatives are optional.
+    std::string visit_objects(const Parts& parts, const std::string& name, const SchemaNode* additional_properties) {
         std::unordered_set<std::string> required;
         std::vector<std::pair<std::string, const SchemaNode*>> properties;
-        std::map<std::string, size_t> enum_values;
-        std::function<void(const SchemaNode&, bool)> add_component = [&](const SchemaNode& comp, bool is_required) {
-            if (comp.kind == SchemaNode::Ref) {
-                if (const auto* target = comp.target) add_component(*target, is_required);
-            } else if (comp.kind == SchemaNode::Object) {
-                for (const auto& prop : comp.properties) {
-                    properties.emplace_back(prop.name, prop.schema.get());
-                    if (is_required) required.insert(prop.name);
-                }
-            } else if (comp.kind == SchemaNode::Enum) {
-                for (const auto& v : comp.values) enum_values[generate_constant_rule(v)] += 1;
-            }
+        std::unordered_map<std::string, size_t> at;
+        const auto add = [&](const std::string& prop, const SchemaNode* schema) {
+            const auto [known, first] = at.emplace(prop, properties.size());
+            if (first) properties.emplace_back(prop, schema);
+            else properties[known->second].second = make(SchemaNode::AllOf, {properties[known->second].second, schema});
         };
-        for (const auto& child : schema.children) {
-            if (child->kind == SchemaNode::AnyOf) {
-                for (const auto& alt : child->children) add_component(*alt, false);
-            } else {
-                add_component(*child, true);
+        const SchemaNode* object = nullptr;
+        for (const SchemaNode* part : parts) {
+            if (part->kind == SchemaNode::Object && !object) object = part;
+            required.insert(part->required.begin(), part->required.end());
+            for (const auto& prop : part->properties) add(prop.name, prop.schema.get());
+            std::vector<std::string> names;
+            std::unordered_map<std::string, Parts> either;
+            for (const auto& alt : part->children)
+                for (const SchemaNode* branch : branches(*alt))
+                    for (const auto& prop : branch->properties) {
+                        Parts& schemas = either[prop.name];
+                        if (schemas.empty()) names.push_back(prop.name);
+                        schemas.push_back(prop.schema.get());
+                    }
+            for (const std::string& prop : names) {
+                const Parts& schemas = either.at(prop);
+                add(prop, schemas.size() == 1 ? schemas[0] : make(SchemaNode::AnyOf, schemas));
             }
         }
-        if (!enum_values.empty()) {
-            std::vector<std::string> enum_intersection;
-            for (const auto& p : enum_values) {
-                if (p.second == schema.children.size()) enum_intersection.push_back(p.first);
-            }
-            if (!enum_intersection.empty()) {
-                return add_rule(rule_name, "(" + join(enum_intersection, " | ") + ")");
-            }
+        if (properties.empty()) return visit(object ? *object : *parts[0], name);
+        return add_rule(rule_name_of(name), build_object_rule(properties, required, name, additional_properties));
+    }
+
+    std::string visit_all_of(const SchemaNode& schema, const std::string& name) {
+        const Parts parts = branches(schema);
+        const std::string rule_name = sanitize(rule_name_of(name));
+        if (parts.empty()) return add_rule(rule_name, prim("value"));
+        const auto [known, first] = all_of_rules.try_emplace(parts);
+        if (!first) return known->second;
+        if (!begun.empty() && begun.back() == rule_name) {   // the target of a $ref
+            known->second = rule_name;
+            known->second = visit_parts(parts, name);
+        } else {
+            begin_rule(rule_name, known->second, [&](const std::string& own) { return visit_parts(parts, own == rule_name ? name : own); });
         }
-        return add_rule(rule_name, build_object_rule(properties, required, name, nullptr));
+        return known->second;
+    }
+
+    // A rule of a schema under `name`, "" for the root's, keeps clear of the converter's own.
+    static std::string rule_name_of(const std::string& name) {
+        return is_reserved_name(sanitize(name)) ? name + "-" : name.empty() ? "root" : name;
     }
 
     std::string visit(const SchemaNode& schema, const std::string& name) {
-        std::string rule_name = is_reserved_name(sanitize(name)) ? name + "-" : name.empty() ? "root" : name;
+        std::string rule_name = rule_name_of(name);
         std::string sub_name = name + (name.empty() ? "" : "-");
 
         switch (schema.kind) {
             case SchemaNode::Ref:
-                return add_rule(rule_name, resolve_ref(schema));
+                return schema.ref.empty() ? visit(*schema.target, name) : add_rule(rule_name, resolve_ref(schema));
             case SchemaNode::AnyOf:
                 return add_rule(rule_name, generate_union_rule(name, schema.children));
             case SchemaNode::AllOf:
-                return visit_all_of(schema, name, rule_name);
+                return visit_all_of(schema, name);
             case SchemaNode::Const:
                 return add_rule(rule_name, generate_constant_rule(schema.values.at(0)));
             case SchemaNode::Enum: {
@@ -989,10 +1147,7 @@ struct SchemaConverter::Impl {
                 return add_rule(rule_name, "(" + join(enum_values, " | ") + ")");
             }
             case SchemaNode::Object: {
-                if (schema.properties.empty() && schema.additional_properties &&
-                    schema.additional_properties->kind == SchemaNode::Any) {
-                    return add_rule(rule_name, prim("object"));
-                }
+                if (any_object(schema)) return add_rule(rule_name, prim("object"));
                 std::vector<std::pair<std::string, const SchemaNode*>> properties;
                 std::unordered_set<std::string> required;
                 for (const auto& prop : schema.properties) {
@@ -1012,9 +1167,7 @@ struct SchemaConverter::Impl {
                 return add_rule(rule_name, rule);
             }
             case SchemaNode::Array: {
-                if (schema.items->kind == SchemaNode::Any && schema.min_items == 0 && schema.max_items < 0) {
-                    return visit_primitive(rule_name, "array");
-                }
+                if (any_array(schema)) return visit_primitive(rule_name, "array");
                 std::string item_rule_name = visit(*schema.items, sub_name + "item");
                 int max_items = schema.max_items < 0 ? (std::numeric_limits<int>::max)() : schema.max_items;
                 return add_rule(rule_name, "\"[\" space " + build_repetition(item_rule_name, schema.min_items, max_items, "\",\" space") + " space \"]\"");

@@ -31,7 +31,7 @@ struct SchemaNode {
     enum Format { FormatNone, FormatUuid, FormatDate, FormatTime, FormatDateTime };
 
     Kind kind = Any;
-    // Ref: the $ref text and its target (owned by SchemaDocument::refs)
+    // Ref: the $ref text and its target (owned by SchemaDocument::refs); without a text it stands for the target in place
     std::string ref;
     const SchemaNode* target = nullptr;
     // AnyOf / AllOf alternatives, Tuple items
@@ -52,6 +52,7 @@ struct SchemaNode {
     // Object
     std::vector<SchemaProperty> properties;
     SchemaPtr additional_properties;   ///< null when not allowed
+    std::vector<std::string> required;   ///< as written, of an Any too: in an allOf, names of any branch's properties
 };
 
 struct SchemaDocument {
