@@ -9,7 +9,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from serve import ROOT, edit_gate
+from serve import ROOT
 from serve.engine.flags import flag_index
 from serve.engine.image_source import parse_url_host
 from serve.engine.vision import VIDEO_MAX_TOKENS, VISION_USAGE, vision_mode
@@ -25,8 +25,7 @@ ENTRY_OPTIONS = frozenset({"model", "alias"})
 MODEL_OPTIONS = frozenset({
     "gpu", "vision", "parallel", "slot-full-context", "idle-sleep", "idle-unload", "min-free-vram-mib", "fit-max-tokens",
     "grammar", "reasoning-effort", "reasoning-budget-tokens", "thinking-loop-tokens", "answer-room", "temperature", "top-p", "top-k", "min-p",
-    "presence-penalty", "frequency-penalty", "repetition-penalty", "penalty-last-n", "seed", "video-max-tokens",
-    "edit-when", "edit-keep", "edit-reach"})
+    "presence-penalty", "frequency-penalty", "repetition-penalty", "penalty-last-n", "seed", "video-max-tokens"})
 GRAMMAR_DEFAULT = True                      # the `grammar` option when neither the file nor the command line sets it
 
 
@@ -666,19 +665,6 @@ def build_parser() -> argparse.ArgumentParser:
                     help=f"the most image tokens one video may take over all its frames (default {VIDEO_MAX_TOKENS}): "
                          "frames are sampled at 2 a second (4 to 768; a request's video part may ask fps and "
                          "max_frames) and scaled down together to fit")
-    ap.add_argument("--edit-when", choices=edit_gate.WHEN, default=None,
-                    help="when the model's residual edit (--edit) is on: refusal (the model's own weights answer; a reply "
-                         "that opens with a refusal is dropped before the client sees it and its exchange is read again with "
-                         "the edit), always (every token is read with it) or never. Default: refusal where the model can "
-                         "switch its edit and --parallel is 1, else always; a request's edit_when wins")
-    ap.add_argument("--edit-keep", choices=edit_gate.KEEP, default="conversation",
-                    help="how long the edit stays on after a refusal: request (that reply only), turn (until the user's next "
-                         "message, through the tool calls in between) or conversation (from that exchange to the end of the "
-                         "talk: the default); a request's edit_keep wins")
-    ap.add_argument("--edit-reach", choices=edit_gate.REACH, default="full",
-                    help="what is read again with the edit after a refusal: full (the whole conversation: the default), turn "
-                         "(from the user's last message on) or auto (turn, then full where that reply refuses too or the "
-                         "conversation already holds a refusal)")
     ap.add_argument("--answer-room", type=answer_room, default="auto", metavar="auto|N",
                     help="output tokens kept for closing the thinking and the answer: auto (a quarter of the cap, at "
                          "least 512, at most half) or a whole number of tokens (0 = none); an explicit request budget "

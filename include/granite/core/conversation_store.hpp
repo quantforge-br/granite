@@ -32,7 +32,7 @@ namespace granite::core {
 /// The stored-conversation format, written in every file header; a file of another format is dropped.  Change it
 /// whenever the stored bytes of a conversation change: the file layouts, the snapshot layout, the K/V or GDN state
 /// layout, a checkpoint state.
-inline constexpr uint32_t kConversationFormat = 3;
+inline constexpr uint32_t kConversationFormat = 4;
 
 struct ConversationStoreBuffer;
 
@@ -58,9 +58,9 @@ public:
     bool open(const std::string& dir, uint64_t identity, uint64_t budget, std::string& error);
     bool enabled() const { return open_; }
 
-    /// The longest stored prefix of `prompt` (live tokens or a checkpoint, with the same pictures and read as a
-    /// conversation edited from `edit_from` on reads it), at most prompt.size() - 1 tokens; tokens == 0 when there is none.
-    Match best(const int32_t* prompt, size_t n, const std::vector<ConversationImageKey>& images, int64_t edit_from) const;
+    /// The longest stored prefix of `prompt` (live tokens or a checkpoint, with the same pictures), at most
+    /// prompt.size() - 1 tokens; tokens == 0 when there is none.
+    Match best(const int32_t* prompt, size_t n, const std::vector<ConversationImageKey>& images) const;
 
     /// Bytes `load` allocates for `m` (the RAM admission's figure).
     uint64_t load_bytes(const Match& m) const;
@@ -76,8 +76,8 @@ public:
     /// room above its free floor.
     bool put(SavedConversation&& image, uint64_t queue_cap);
 
-    /// Whether an image with these live tokens, edited from `edit_from` on, is stored or queued.
-    bool holds(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images, int64_t edit_from) const;
+    /// Whether an image with these live tokens is stored or queued.
+    bool holds(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images) const;
 
     /// Waits until every queued image is written.
     void flush();

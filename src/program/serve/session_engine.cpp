@@ -3,7 +3,6 @@
 
 #include "batch_plan.hpp"
 #include "decode_loop.hpp"
-#include "prompt_parts.hpp"
 #include "granite/core/diag.hpp"
 #include "granite/core/device.hpp"
 #include "granite/core/on_device.hpp"
@@ -70,8 +69,6 @@ public:
             slot_sampling_.resize((size_t) o.batch);
         }
         conversations.emplace((size_t) o.conversation_cache_mib << 20, (size_t) o.conversation_cache_slots);
-        edited = session().edit_identity() != 0;
-        switches_edit = edited && o.batch == 0 && session().switches_edit();   // slots share their windows
         if (o.conversation_cache_disk_mib > 0) {
             const auto t0 = Clock::now();
             const std::string text = "granite conversation state " + model_.desc().arch + " vision_in_engine " +
@@ -144,8 +141,7 @@ public:
                                                     std::to_string(o.prompt_cache > 0 ? 1 : 0) + " slot0_solo=1 solo_any_slot=1"
                                               : std::string();
         std::printf("INFO logit_bias=%lld context=%lld spec=%d mtp_max=0 lookup=0%s%s engine=" GRANITE_VERSION "\n",
-                    (long long) n_vocab, (long long) o.max_context, o.spec, slots.c_str(),
-                    !edited ? "" : switches_edit ? " edit=switch" : " edit=fixed");
+                    (long long) n_vocab, (long long) o.max_context, o.spec, slots.c_str(), session().edit_identity() != 0 ? " edit=on" : "");
     }
     bool next_batch_window() override;
     void slot_window_begin(int b, SlotWin& w, int limit);
@@ -185,10 +181,10 @@ public:
         if (at_exit)
             while (conversations->size() > 0) {
                 granite::core::SavedConversation s = conversations->take(conversations->size() - 1);
-                if (!disk_has(s.live.ids, s.live.imgs, s.checkpoints, s.edit_from) && disk.put(std::move(s), kDiskQueueCap)) ++written;
+                if (!disk_has(s.live.ids, s.live.imgs, s.checkpoints) && disk.put(std::move(s), kDiskQueueCap)) ++written;
             }
         const uint64_t floor = std::max<uint64_t>((uint64_t) o.conversation_cache_min_free_mib << 20, disk_floor);
-        const auto spill = [&](const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks, int64_t from) {
+        const auto spill = [&](const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks) {
             if (at_exit) disk.flush();   // one image in RAM at a time
             const int64_t positions = (int64_t) ids.size();
             if (!capture_admit(session().running_bytes() + session().cells_bytes(positions), floor)) {
@@ -197,7 +193,7 @@ public:
             }
             granite::core::SavedConversation image;
             std::string se;
-            if (!capture(image, ids, imgs, cks, from, se)) {
+            if (!capture(image, ids, imgs, cks, se)) {
                 granite::log::warn("granite serve", "conversation cache: not written to disk (%s)", se.c_str());
                 return;
             }
@@ -205,15 +201,15 @@ public:
         };
         const int active = active_;
         const bool slot0_cached = o.batch > 0 && !bs.empty() && bs[0].cached;
-        if (live_ok && !live.empty() && !slot0_cached && !disk_has(live, live_imgs, checks, edit_from)) {
+        if (live_ok && !live.empty() && !slot0_cached && !disk_has(live, live_imgs, checks)) {
             set_active(0);
-            spill(live, live_imgs, checks, edit_from);
+            spill(live, live_imgs, checks);
         }
         for (int b = 0; b < (int) bs.size() && written < limit; ++b) {
             BSlot& sl = bs[(size_t) b];
-            if (!sl.cached || sl.active || disk_has(sl.ids, sl.imgs, sl.checks, sl.edit_from)) continue;
+            if (!sl.cached || sl.active || disk_has(sl.ids, sl.imgs, sl.checks)) continue;
             set_active(b);
-            spill(sl.ids, sl.imgs, sl.checks, sl.edit_from);
+            spill(sl.ids, sl.imgs, sl.checks);
         }
         set_active(active);
         if (at_exit) disk.flush();
@@ -243,7 +239,7 @@ public:
     }
     /// The session's conversation as an image: its running state and its positional state by layer.
     bool capture(granite::core::SavedConversation& image, const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
-                 const std::vector<ConvCheckpoint>& cks, int64_t from, std::string& e) {
+                 const std::vector<ConvCheckpoint>& cks, std::string& e) {
         const int64_t positions = (int64_t) ids.size();
         image.live.ids = ids;
         image.live.imgs = imgs;
@@ -251,7 +247,6 @@ public:
         if (r.ok()) r = session().save_cells(image.kv, positions);
         if (!r.ok()) { e = r.message; return false; }
         image.checkpoints = cks;
-        image.edit_from = from;
         return true;
     }
     // The outgoing conversation leaves the session for the RAM tier, or the disk tier when there is no room or the
@@ -262,7 +257,7 @@ public:
         if (o.conversation_cache_min_tokens > 0 && (int64_t) live.size() < o.conversation_cache_min_tokens) return true;
         int64_t deepest = 0;
         for (const ConvCheckpoint& c : checks) deepest = std::max<int64_t>(deepest, (int64_t) c.ids.size());
-        const bool disk_wants = disk.enabled() && !(kept > 0 && kept >= deepest) && !disk_has(live, live_imgs, checks, edit_from);
+        const bool disk_wants = disk.enabled() && !(kept > 0 && kept >= deepest) && !disk_has(live, live_imgs, checks);
         bool to_disk = !conversations->enabled() || kept > 0;
         if (to_disk && !disk_wants) return true;
         const int64_t positions = (int64_t) live.size();
@@ -276,11 +271,11 @@ public:
             return true;
         }
         granite::core::SavedConversation image;
-        if (!capture(image, live, live_imgs, checks, edit_from, err)) return false;
+        if (!capture(image, live, live_imgs, checks, err)) return false;
         (void) (to_disk ? disk.put(std::move(image), kDiskQueueCap) : conversations->put(std::move(image), held));
         report_conversations();
         for (auto& s : conversations->take_spilled())
-            if (!disk_has(s.live.ids, s.live.imgs, s.checkpoints, s.edit_from)) disk.put(std::move(s), kDiskQueueCap);
+            if (!disk_has(s.live.ids, s.live.imgs, s.checkpoints)) disk.put(std::move(s), kDiskQueueCap);
         return true;
     }
     bool slot0_solo() const override { return o.batch > 0; }
@@ -329,102 +324,6 @@ public:
         if (!granite::core::running_copy_out(rs, to.data(), e)) return {granite::model::Status::Error, e};
         return {};
     }
-    /// ASK: the model reads `ids` at the position the state stands and names the one of `letters` it scores highest;
-    /// the state then goes back to that position, so the reply the question is about goes on as if nothing had been
-    /// asked.  The rows leave the drafter's context alone, take no draw of the request's and produce no token of it.
-    /// False and `why`: the reply goes on without an answer.
-    /// The rows are read in the mode the reply is in: a reply being written with the residual edit is asked of the
-    /// edited model.  Their time is the reply's too, counted in the `decode_ms` this request reports when it ends.
-    bool ask_letter(const std::vector<int32_t>& ids, const std::vector<int32_t>& letters, int64_t pos, int32_t& letter,
-                    double& ms, std::string& why) {
-        const Clock::time_point t0 = Clock::now();
-        const auto done = [&](bool ok) {
-            ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-            return ok;
-        };
-        if (!question_fits(pos, (int64_t) ids.size(), o.max_context)) {
-            why = "the question does not fit the context";
-            return done(false);
-        }
-        granite::core::CheckpointBytes& hold = ask_hold_;   // one block, reused: a question holds no memory of its own
-        if (const granite::model::Result r = save_running_now(hold, pos); !r.ok()) {
-            session().clear_launch_error();   // answered here, so the reply that goes on does not read it as its own
-            why = r.message;
-            return done(false);
-        }
-        ask_logits_.assign((size_t) n_vocab, 0.0f);   // the head's row, kept between questions
-        std::vector<float>& logits = ask_logits_;
-        granite::model::Result r;
-        session().drafter_quiet(true);
-        if (ids.size() > 1) {
-            granite::model::PrefillRequest pr;
-            pr.tokens = ids.data();
-            pr.n_tokens = (int) ids.size() - 1;
-            pr.pos = pos;
-            pr.rows_after = 1;
-            pr.total_tokens = pr.n_tokens;
-            r = session().prefill_chunk(pr);
-        }
-        if (r.ok()) {
-            granite::model::DecodeRequest d;
-            d.tokens = ids.data() + (ids.size() - 1);
-            d.n_tokens = 1;
-            d.pos = pos + (int64_t) ids.size() - 1;
-            d.logits = logits.data();
-            r = session().decode_window(d);
-        }
-        session().drafter_quiet(false);
-        const granite::model::Result back = restore_running_from(hold, pos);
-        // the question's own failure is answered here, so the cards do not hand it to the reply that goes on
-        if (!r.ok() || !back.ok()) session().clear_launch_error();
-        if (!back.ok()) {
-            live_ok = false;   // the session may be anywhere in those rows: the next request reads its prompt again
-            why = back.message;
-            return done(false);
-        }
-        if (!r.ok()) {
-            why = r.message;
-            return done(false);
-        }
-        letter = -1;
-        for (const int32_t id : letters)
-            if (id >= 0 && id < n_vocab && (letter < 0 || logits[(size_t) id] > logits[(size_t) letter])) letter = id;
-        if (letter < 0) {
-            why = "no letter of the question is a token of this model";
-            return done(false);
-        }
-        return done(true);
-    }
-
-    /// ASK between requests: the question is read where the last reply ended, and the state goes back there. The rows
-    /// read ahead of the next prompt (after_reply) are dropped first: the question is about the reply, not about them.
-    void ask_after_reply() override {
-        Asked q;
-        const AskWhen when = take_ask(q, runs);
-        const auto fail = [&q](const std::string& why) {
-            std::printf("ASK ERR %lld %s\n", (long long) q.tag, why.c_str());
-            std::fflush(stdout);
-        };
-        if (when == AskWhen::none || when == AskWhen::later) return;   // none waiting, or one whose request is to come
-        if (when == AskWhen::older) return fail("the reply this question was asked of is no longer the session's");
-        if (batch_on()) return fail("a question needs one request at a time");
-        if (ask_pos < 0 || ask_pos > (int64_t) live.size()) return fail("no reply of this conversation has just ended");
-        if (ahead > 0) {
-            live.resize(live.size() - (size_t) ahead);
-            ahead = 0;
-        }
-        std::vector<int32_t> ids;
-        ids.reserve(q.ids.size() + 1);
-        if (ask_tail >= 0 && ask_tail != q.ids[0]) ids.push_back(ask_tail);
-        ids.insert(ids.end(), q.ids.begin(), q.ids.end());
-        int32_t letter = -1;
-        double ms = 0;
-        std::string why;
-        if (!ask_letter(ids, q.letters, ask_pos, letter, ms, why)) return fail(why);
-        std::printf("LETTER %lld %d %.1f\n", (long long) q.tag, (int) letter, ms);
-        std::fflush(stdout);
-    }
-
     /// A checkpoint's or a parked conversation's running state back into the session.
     granite::model::Result restore_running_from(const granite::core::CheckpointBytes& from, int64_t pos) {
         granite::core::RunningState rs;
@@ -441,8 +340,7 @@ public:
         if (o.prompt_cache <= 0) return;
         const size_t bytes = session().running_bytes();
         if (bytes == 0) return;
-        // one block more: the question a reply is asked about itself holds the running state while it is read
-        const size_t keep = (size_t) (o.prompt_cache + 1) * (size_t) std::max(o.batch, 1) + 1;
+        const size_t keep = (size_t) (o.prompt_cache + 1) * (size_t) std::max(o.batch, 1);
         if (!granite::core::CheckpointBytes::allocator_type::reserve(bytes, keep, &granite::core::kCheckpointPin))
             granite::log::warn("granite serve", "checkpoint blocks not reserved: out of host memory");
         if (std::string e; !ckd.reserve(bytes, e)) granite::log::warn("granite serve", "deferred checkpoint copy off: %s", e.c_str());
@@ -485,8 +383,6 @@ private:
         return true;
     }
 
-    granite::core::CheckpointBytes ask_hold_;   // ASK: the running state of the reply a question is asked about
-    std::vector<float> ask_logits_;             // ... and the row the letter is read from
     std::optional<granite::program::grammar::PackVocab> vocab_;
     granite::model::LoadedModel& model_;
     std::vector<std::unique_ptr<granite::model::ModelSession>> sessions_;
@@ -697,32 +593,6 @@ public:
         else rt_.policy->observe(false, T, a, 0, ms);   // the session read the tree's rows as a path
     }
     void shed_low() { rt_.shed_if_low(); }
-    /// ASK, between two windows: `x` is the pick no window has read, `pos` where the state stands.  The reply goes on
-    /// either way; a question that could not be answered says so and nothing else changes.
-    void ask(int32_t x, int64_t pos) {
-        Runtime::Asked q;
-        const Runtime::AskWhen when = rt_.take_ask(q, rt_.runs);
-        if (when == Runtime::AskWhen::none || when == Runtime::AskWhen::later) return;
-        if (when == Runtime::AskWhen::older) {   // it was asked of a reply this request has already replaced
-            std::printf("ASK ERR %lld the reply this question was asked of is no longer the session's\n", (long long) q.tag);
-            std::fflush(stdout);
-            return;
-        }
-        std::vector<int32_t> ids;
-        ids.reserve(q.ids.size() + 1);
-        // the state does not hold this pick yet: without it the model reads its answer one token short. A reply that
-        // ended wrote the mark the question's own rows open with, so that mark is not read twice.
-        if (x != q.ids[0]) ids.push_back(x);
-        ids.insert(ids.end(), q.ids.begin(), q.ids.end());
-        int32_t letter = -1;
-        double ms = 0;
-        std::string why;
-        if (rt_.ask_letter(ids, q.letters, pos, letter, ms, why))
-            std::printf("LETTER %lld %d %.1f\n", (long long) q.tag, (int) letter, ms);
-        else
-            std::printf("ASK ERR %lld %s\n", (long long) q.tag, why.c_str());
-        std::fflush(stdout);
-    }
 
 private:
     Flow prepare_image() override;
@@ -738,15 +608,6 @@ private:
         if (!r.ok()) {
             std::printf("ERR %s\n", r.message.c_str());
             return Flow::next;
-        }
-        return Flow::proceed;
-    }
-    Flow set_edit(bool on) override {
-        if (!runtime_.switches_edit) return Flow::proceed;   // no edit, or one every row takes
-        const granite::model::Result r = rt_.session().set_edit(on);
-        if (!r.ok()) {
-            std::printf("ERR %s\n", r.message.c_str());
-            return Flow::error;
         }
         return Flow::proceed;
     }

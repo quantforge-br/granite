@@ -13,7 +13,6 @@ using granite::program::serve::respell_fits;
 using granite::program::serve::shared_start;
 using granite::program::serve::slot_cover;
 using granite::program::serve::splice_held;
-using granite::program::serve::spliced_at;
 using Ids = std::vector<int32_t>;
 
 namespace {
@@ -99,21 +98,6 @@ int main() {
         check(cover({10, 11, 3}, {10, 11, 3, 4}) == 2, "nor does one holding more of the conversation");
         check(cover({3, 4, 5}, {1, 2}) == 0, "another conversation covers nothing");
         check(cover({10, 11, 1, 6, 5, 4}, {10, 11, 1, 2}, false) == 0, "without a tokenizer table only a whole prefix continues");
-    }
-    {   // a place of the prompt, once the held ids stand for its tokens
-        const Ids held = {10, 11, 1, 2, 7, 6}, prompt = {10, 11, 3, 5, 5, 6, 4, 11};
-        const HeldMeet m = meet(prompt, held);
-        const auto at = [&](int64_t p) { return spliced_at(prompt.data(), held.data(), m, p, bytes); };
-        check(m.held == 6 && m.resume == 6, "a split, a merge and a shared token meet");
-        check(at(0) == 0 && at(2) == 2, "a place in the shared start stays");
-        check(at(3) == 4 && at(5) == 5, "a place where both spellings part a token moves with the bytes");
-        check(at(4) == -1, "a place inside a held token has none");
-        check(at(6) == 6 && at(7) == 7, "a place past the meeting moves with the prompt");
-        const Ids shorter = {10, 11, 3, 4, 11};
-        const HeldMeet grows = meet(shorter, {10, 11, 1, 2});
-        const Ids held2 = {10, 11, 1, 2};
-        check(spliced_at(shorter.data(), held2.data(), grows, 3, bytes) == 4 && spliced_at(shorter.data(), held2.data(), grows, 4, bytes) == 5,
-              "and by the tokens the prompt grew");
     }
     check(respell_fits(7, 6, 16, 8 + 7 + 16), "a longer prompt that leaves max_new room is taken");
     check(!respell_fits(7, 6, 16, 8 + 6 + 16), "a longer prompt that leaves no max_new room is not");

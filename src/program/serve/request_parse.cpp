@@ -2,7 +2,6 @@
 #include "request.hpp"
 #include "../cli/tokens.hpp"
 #include "logprobs.hpp"
-#include "prompt_parts.hpp"
 
 #include "granite/protocol.hpp"
 
@@ -45,8 +44,6 @@ Flow Request::parse() {
     req_clip = 0;   // clip=1 (GENT): max_new is a cap, cut to the room the context leaves after the prompt
     req_opening = -1;   // opening=ID: the reply's likely first token, read ahead in the first window where the model can
     req_ahead.clear();   // ahead=E,U[,C,R]: how the next prompt likely goes on, read after the reply where the model can
-    req_edit.clear();
-    turn_from = -1;
     if (endp != nullptr) {   // GENI takes the same keys (image requests were always greedy); its
                              // embedding file path is the first token without an =
         for (;;) {
@@ -74,8 +71,6 @@ Flow Request::parse() {
             else if (key == "relax") req_relax = fv;
             else if (key == "logprobs") req_logprobs = std::atoi(tok.c_str() + eq + 1);
             else if (key == "clip") req_clip = std::atoi(tok.c_str() + eq + 1);
-            else if (key == "edit") req_edit = tok.substr(eq + 1);
-            else if (key == "turn") turn_from = position_of(std::string_view(tok).substr(eq + 1));
             else if (key == "opening") req_opening = std::atoi(tok.c_str() + eq + 1);
             else if (key == "ahead")
                 for (const char* c = tok.c_str() + eq + 1; *c != '\0'; c += *c == ',') {
@@ -173,23 +168,6 @@ Flow Request::parse() {
     if (std::any_of(ids.begin(), ids.end(), [&](int64_t t) { return t < 0 || t >= runtime_.n_vocab; })) {
         std::printf("ERR a token id is outside the vocabulary\n");
         return Flow::next;
-    }
-
-    if (turn_from < -1 || turn_from >= n) {
-        std::printf("ERR bad request: turn: a position in the prompt\n");
-        return Flow::next;
-    }
-    edit_from = runtime_.edited ? 0 : -1;
-    if (!req_edit.empty()) {
-        if (!runtime_.switches_edit) {
-            std::printf("ERR bad request: edit: this engine has no edit a request can switch\n");
-            return Flow::next;
-        }
-        edit_from = req_edit == "off" ? -1 : req_edit == "turn" ? turn_from : position_of(req_edit);
-        if (req_edit != "off" && (edit_from < 0 || edit_from >= n)) {
-            std::printf("ERR bad request: edit: off, turn (with turn=N) or a position in the prompt\n");
-            return Flow::next;
-        }
     }
 
     if (!req_grammar_text.empty() && runtime_.grammar_vocab) {

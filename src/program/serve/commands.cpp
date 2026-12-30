@@ -106,10 +106,6 @@ Flow Runtime::dispatch() {
         stats_tick(true);
         return Flow::next;
     }
-    if (line == "ASK") {   // a question about the reply just written, read where that reply ended
-        ask_after_reply();
-        return Flow::next;
-    }
     if (line == "STATS") {   // the server's console: XSLOT and XMAP lines from now on (console_stats.hpp)
         stats.on = true;
         stats_tick(true);

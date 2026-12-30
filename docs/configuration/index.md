@@ -115,10 +115,9 @@ Output is exactly plain decoding's (greedy) or matches the target distribution (
 | Setting | Where | Type, values | Default | What it does |
 | --- | --- | --- | --- | --- |
 | `edit` | engine (`mistral5`, `muse_glimmer`, `qwen4exp`) | path | none | An OpenUncensored safetensors residual refusal edit, loaded at start without rewriting the `.granite` pack ([`mistral5`](../models/mistral5.md#residual-refusal-edit), [`muse_glimmer`](../models/muse_glimmer.md#residual-refusal-edit), [`qwen4exp`](../models/qwen4exp.md#residual-edits)). A `mistral5` or `qwen4exp` pack may carry its own `residual_edit` section, read without the flag; `--edit` beside it stops the start. |
-| `edit-strength` | engine (`mistral5`, `muse_glimmer`, `qwen4exp`) | number in `[0, 2]`; for `mistral5` also three comma-separated values, one per basis vector | the edit's own gains | Replaces the edit's gains. `0` applies no edit: the unedited baseline. Requires a residual edit. |
-| `edit-when` | entry | `refusal`, `always` or `never` | `refusal` where the model can switch its edit and `parallel` is 1, else `always` | When the edit is on: once the model refuses, on every token, or off. [guide](../residual-edit.md) |
-| `edit-keep` | entry | `request`, `turn` or `conversation` | `conversation` | How long it stays on after a refusal. |
-| `edit-reach` | entry | `full`, `turn` or `auto` | `full` | What is read again with it: the whole conversation, from the user's last message on, or first the one and then the other. |
+| `edit-strength` | engine (`mistral5`, `muse_glimmer`, `qwen4exp`) | number in `[0, 2]`; for `mistral5` also three comma-separated values, one per basis vector | the edit's own gains | Replaces the edit's gains. `0` applies no edit: the unedited baseline. Requires a residual edit. The loader validates the entire file before applying an override. |
+
+An edit applies to every token read, and no request turns it off.
 
 ## Parallel slots
 

@@ -16,7 +16,7 @@ the request. `Flow::next` returns to command dispatch; `Flow::error` ends servin
 | Prompt checks once its images are placed, and the quality gate's start | `request_image.cpp` |
 | Which source holds the prompt's start, and the model's own pieces for the same bytes | `request_restore.cpp`, `prefix_anchor.hpp` |
 | Prompts held by handle and what each slot holds of them | `prompt_handles.cpp` |
-| Where a prompt's read stops, and where its first window starts | `prompt_parts.hpp` |
+| Where a prompt's read stops for a checkpoint, and where its first window starts | `prompt_parts.hpp` |
 | Sampling setup, turn and root parts | `request_prefill.cpp` |
 | The window's order | `decode_loop.hpp`, `reply_rows.hpp` |
 | How a round's windows share a batch's rows | `batch_plan.hpp` |

@@ -26,7 +26,7 @@ void Runtime::shed_if_low() {
         const size_t freed = conversations->clear();
         size_t to_disk = 0;
         for (auto& sc : conversations->take_spilled())
-            if (disk.enabled() && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints, sc.edit_from) &&
+            if (disk.enabled() && !disk_has(sc.live.ids, sc.live.imgs, sc.checkpoints) &&
                 disk.put(std::move(sc), kDiskQueueCap))
                 ++to_disk;
         if (freed > 0)
@@ -74,10 +74,6 @@ bool Runtime::touch_check(int64_t to, ConvCheckpoint::Source source) {
 void Runtime::keep_check(ConvCheckpoint&& c) {
     c.used = ++check_clock;
     checks.push_back(std::move(c));
-    ConvCheckpoint* before = nullptr;
-    for (ConvCheckpoint& k : checks)
-        if ((int64_t) k.ids.size() <= turn_from && (before == nullptr || k.ids.size() > before->ids.size())) before = &k;
-    if (before != nullptr) before->used = check_clock;
     while ((int) checks.size() > o.prompt_cache) {
         std::vector<uint64_t> stamps;
         stamps.reserve(checks.size());
@@ -118,12 +114,12 @@ int Runtime::run_requests() {
 // --conversation-cache-min-tokens when that is higher), or a stored prefix of it reaches within
 // kDiskStaleTokens of the chain's deepest checkpoint (the point its next turn goes on from; a restore
 // from that copy reads the rest again).  Each turn of a growing conversation is not written again in full.
-bool Runtime::disk_has(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks, int64_t from) {
+bool Runtime::disk_has(const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs, const std::vector<ConvCheckpoint>& cks) {
     if ((int64_t) ids.size() < std::max<int64_t>(disk_min_tokens(), o.conversation_cache_min_tokens)) return true;
     int64_t deepest = 0;
     for (const ConvCheckpoint& c : cks) deepest = std::max<int64_t>(deepest, (int64_t) c.ids.size());
     if (deepest <= 0) deepest = (int64_t) ids.size();
-    const auto m = disk.best(ids.data(), ids.size(), imgs, from);
+    const auto m = disk.best(ids.data(), ids.size(), imgs);
     return m.tokens > 0 && m.tokens + kDiskStaleTokens >= deepest;
 }
 
