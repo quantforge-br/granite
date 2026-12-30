@@ -68,7 +68,7 @@ std::string gbnf_format_literal(const std::string& literal);
 
 class SchemaConverter {
 public:
-    explicit SchemaConverter(bool dotall = false);
+    SchemaConverter();
 
     /// Adds a rule (the name is made safe; an existing rule with other content gets a numeric suffix); returns the name.
     std::string add_rule(const std::string& name, const std::string& rule);

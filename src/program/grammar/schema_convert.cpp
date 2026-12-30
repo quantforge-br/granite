@@ -483,13 +483,12 @@ std::string gbnf_format_literal(const std::string& literal) {
 }
 
 struct SchemaConverter::Impl {
-    bool dotall;
     std::map<std::string, std::string> rules;
     std::unordered_set<std::string> refs_being_resolved;
     std::vector<std::string> errors;
     std::vector<std::string> warnings;
 
-    explicit Impl(bool d) : dotall(d) { rules["space"] = kSpaceRule; }
+    Impl() { rules["space"] = kSpaceRule; }
 
     std::string add_rule(const std::string& name, const std::string& rule) {
         std::string esc_name = sanitize(name);
@@ -566,16 +565,6 @@ struct SchemaConverter::Impl {
         std::function<literal_or_rule()> transform = [&]() -> literal_or_rule {
             std::vector<literal_or_rule> seq;
 
-            auto get_dot = [&]() {
-                std::string rule;
-                if (dotall) {
-                    rule = "[\\U00000000-\\U0010FFFF]";
-                } else {
-                    rule = "[^\\x0A\\x0D]";
-                }
-                return add_rule("dot", rule);
-            };
-
             // Joins the sequence, merging consecutive literals together.
             auto join_seq = [&]() {
                 std::vector<literal_or_rule> ret;
@@ -608,7 +597,7 @@ struct SchemaConverter::Impl {
             while (i < length) {
                 char c = sub_pattern[i];
                 if (c == '.') {
-                    seq.emplace_back(get_dot(), false);
+                    seq.emplace_back(add_rule("dot", "[^\\x0A\\x0D]"), false);
                     i++;
                 } else if (c == '(') {
                     i++;
@@ -1041,7 +1030,7 @@ struct SchemaConverter::Impl {
     }
 };
 
-SchemaConverter::SchemaConverter(bool dotall) : impl_(std::make_shared<Impl>(dotall)) {}
+SchemaConverter::SchemaConverter() : impl_(std::make_shared<Impl>()) {}
 
 std::string SchemaConverter::add_rule(const std::string& name, const std::string& rule) {
     return impl_->add_rule(name, rule);
@@ -1071,7 +1060,7 @@ std::string SchemaConverter::format_grammar() const {
 }
 
 std::string schema_document_to_gbnf(const SchemaDocument& doc) {
-    SchemaConverter converter(false);
+    SchemaConverter converter;
     converter.add_schema("", *doc.root);
     converter.check_errors();
     return converter.format_grammar();
