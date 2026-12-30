@@ -13,7 +13,6 @@ Prints "GREEDY IDENTICAL" (exit 0) or "GREEDY DIFFERS" with the first difference
 from __future__ import annotations
 
 import argparse
-import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -21,67 +20,32 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
+from engine_process import Engine, EngineError, set_args  # noqa: E402
+
 PROMPTS = ("conv", "struct", "prose")
 # flags after `--` replace these
 BASE = ["--max-context", "8192"]
 
 
-def set_args(args: list[str], extra: list[str]) -> list[str]:
-    """`args` with each flag of `extra` replacing the same flag (and its value) in `args`, or added."""
-    out = list(args)
-    i = 0
-    while i < len(extra):
-        flag = extra[i]
-        has_value = i + 1 < len(extra) and not extra[i + 1].startswith("--")
-        value = [extra[i + 1]] if has_value else []
-        if flag in out:
-            j = out.index(flag)
-            old_has_value = j + 1 < len(out) and not out[j + 1].startswith("--")
-            out[j:j + 1 + old_has_value] = [flag, *value]
-        else:
-            out += [flag, *value]
-        i += 1 + has_value
-    return out
-
-
 def run(label: str, engine_bin: str, args: list[str], prompts: list[str], tokens: int, logs: Path) -> list[list[int]] | None:
     """One engine session over the prompts: the generated ids of each, or None when the engine failed."""
-    err = open(logs / f"{label}.err", "w")
-    proc = subprocess.Popen([engine_bin, "--serve", *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err,
-                            text=True, bufsize=1)
     out: list[list[int]] = []
     try:
-        for line in proc.stdout:
-            if line.startswith("READY"):
-                break
-        else:
-            return None
-        for ids in prompts:
-            proc.stdin.write(f"GEN {tokens} temperature=0 {ids}\n")
-            proc.stdin.flush()
-            got: list[int] = []
-            for line in proc.stdout:
-                if line.startswith("T "):
-                    got.append(int(line.split()[1]))
-                elif line.startswith("DONE"):
-                    break
-                elif line.startswith("ERR"):
-                    print(f"{label}: {line.strip()}", file=sys.stderr)
-                    return None
-            else:
-                return None
-            out.append(got)
-        proc.stdin.write("QUIT\n")
-        proc.stdin.flush()
-        proc.wait(timeout=120)
-        return out
-    except (BrokenPipeError, subprocess.TimeoutExpired):
+        with open(logs / f"{label}.err", "w") as err, Engine([engine_bin, "--serve", *args], err) as eng:
+            for ids in prompts:
+                eng.send(f"GEN {tokens} temperature=0 {ids}")
+                got: list[int] = []
+                while not (line := eng.read()).startswith("DONE"):
+                    if line.startswith("T "):
+                        got.append(int(line.split()[1]))
+                    elif line.startswith("ERR"):
+                        print(f"{label}: {line}", file=sys.stderr)
+                        return None
+                out.append(got)
+            eng.quit()
+    except EngineError:
         return None
-    finally:
-        if proc.poll() is None:
-            proc.terminate()
-            proc.wait()
-        err.close()
+    return out
 
 
 def main() -> int:
