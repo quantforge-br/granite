@@ -380,6 +380,32 @@ class OfficeFiles(unittest.TestCase):
         self.assertEqual(self.read(office(parts), name="deck.pptx"),
                          '<document name="deck.pptx" slides="1">\n[slide 1]\nRoadmap\nShip documents\n</document>')
 
+    def sheet(self, rows: str, shared: str = "") -> str:
+        parts = zipped(XLSX)
+        parts["xl/sharedStrings.xml"] = f"<sst {S}>{shared}</sst>"
+        parts["xl/worksheets/sheet1.xml"] = f"<worksheet {S}><sheetData>{rows}</sheetData></worksheet>"
+        return self.read(office(parts)).removeprefix('<document name="f" sheets="1">\n[sheet Sales]\n').removesuffix("\n</document>")
+
+    def test_a_cell_stays_under_its_own_column(self):
+        def rows(*cells: str) -> str:
+            return "".join("<row>" + "".join(f'<c r="{ref}"><v>{v}</v></c>' for ref, v in (c.split("=") for c in row.split())) +
+                           "</row>" for row in cells)
+        for cells, want in ((("A1=name B1=jan C1=feb D1=mar", "A2=1 D2=30", "A3=2 C3=20"),
+                             "name | jan | feb | mar\n1 |  |  | 30\n2 |  | 20"),
+                            (("B1=x D1=y", "B2=1 D2=2"), "x | y\n1 | 2"),              # no row holds A or C
+                            (("Z1=z AA1=aa", "XFD2=far"), "z | aa\n |  | far")):
+            with self.subTest(cells=cells):
+                self.assertEqual(self.sheet(rows(*cells)), want)
+
+    def test_a_cell_without_a_reference_follows_the_one_before(self):
+        self.assertEqual(self.sheet('<row><c r="A1"><v>1</v></c><c r="B1"><v>2</v></c><c r="C1"><v>3</v></c><c r="D1"><v>4</v></c></row>'
+                                    '<row><c><v>5</v></c><c r="C2"><v>6</v></c><c><v>7</v></c></row>'), "1 | 2 | 3 | 4\n5 |  | 6 | 7")
+
+    def test_a_phonetic_guide_is_not_the_cell_s_text(self):
+        guide = '<rPh sb="0" eb="2"><t>トウキョウ</t></rPh>'
+        self.assertEqual(self.sheet(f'<row><c t="s"><v>0</v></c><c t="inlineStr"><is><t>東京</t>{guide}</is></c></row>',
+                                    f"<si><r><t>東</t></r><r><t>京</t></r>{guide}</si>"), "東京 | 東京")
+
     def test_the_text_of_an_excel_file_is_bounded(self):
         parts = zipped(XLSX)
         parts["xl/sharedStrings.xml"] = f"<sst {S}><si><t>{'a' * 1000}</t></si></sst>"

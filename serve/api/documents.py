@@ -408,7 +408,7 @@ def _read_office(data: bytes, name: str, kind: str) -> tuple[str, str]:
                 return body, f'slides="{len(slides)}"'
             sheets = _targets(part, "xl/workbook.xml", "xl/_rels/workbook.xml.rels", "xl/", f"{_PR}Relationship",
                               "sheets")
-            shared = [_text_of_node(si, f"{_S}t") for si in part("xl/sharedStrings.xml").iterfind(f"{_S}si")] \
+            shared = [_string(si) for si in part("xl/sharedStrings.xml").iterfind(f"{_S}si")] \
                 if "xl/sharedStrings.xml" in z.namelist() else []
             room = [MAX_SHEETS_TEXT]
             body = "\n\n".join(f"[sheet {title}]\n" + _sheet(part(path), shared, room) for title, path in sheets)
@@ -445,10 +445,6 @@ def _targets(part, main: str, rels: str, base: str, rel_tag: str, list_tag: str)
     return out
 
 
-def _text_of_node(node, tag: str) -> str:
-    return "".join(t.text or "" for t in node.iter(tag))
-
-
 def _paragraphs(root, p_tag: str, t_tag: str) -> str:
     lines = []
     for node in root.iter():
@@ -483,27 +479,54 @@ def _docx(root) -> str:
     return _clean("\n".join(lines))
 
 
+def _string(node) -> str:
+    """The text of a shared or an inline string, without its phonetic guide."""
+    if node is None:
+        return ""
+    return "".join(t.text or "" for path in (f"{_S}t", f"{_S}r/{_S}t") for t in node.iterfind(path))
+
+
+def _column(cell, following: int) -> int:
+    """A cell's column from its reference ("C7": 2), or `following` when it states none."""
+    stated = re.match(r"([A-Z]{1,3})[0-9]", cell.get("r") or "")
+    if not stated:
+        return following
+    column = 0
+    for letter in stated.group(1):
+        column = column * 26 + ord(letter) - ord("A") + 1
+    return column - 1
+
+
 def _sheet(root, shared: list[str], room: list[int]) -> str:
-    """A sheet's rows as lines of text; `room`: the characters the file's sheets may still give."""
+    """A sheet's rows as lines of text. A file leaves its empty cells out, so each cell goes under its own column; a
+    column that no row holds is not written. `room`: the characters the file's sheets may still give."""
     rows = []
     for row in root.iterfind(f"{_S}sheetData/{_S}row"):
-        cells = []
+        cells, following = {}, 0
         for c in row.iterfind(f"{_S}c"):
             kind, v = c.get("t"), c.find(f"{_S}v")
             if kind == "s" and v is not None and (v.text or "").isdigit() and int(v.text) < len(shared):
-                cells.append(shared[int(v.text)])
+                text = shared[int(v.text)]
             elif kind == "inlineStr":
-                cells.append(_text_of_node(c, f"{_S}t"))
+                text = _string(c.find(f"{_S}is"))
             elif kind == "b" and v is not None:
-                cells.append("TRUE" if v.text == "1" else "FALSE")
+                text = "TRUE" if v.text == "1" else "FALSE"
             else:
-                cells.append((v.text or "") if v is not None else "")
-        if any(cells):
-            room[0] -= sum(map(len, cells)) + 3 * len(cells)
-            if room[0] < 0:
-                raise ValueError(f"an Excel file's sheets hold more than {MAX_SHEETS_TEXT:,} characters")
-            rows.append(" | ".join(cells))
-    return "\n".join(rows)
+                text = (v.text or "") if v is not None else ""
+            column = _column(c, following)
+            cells[column], following = text, column + 1
+        if any(cells.values()):
+            rows.append(cells)
+    columns = sorted(set().union(*rows))
+    place = {column: k for k, column in enumerate(columns, 1)}
+    lines = []
+    for cells in rows:
+        width = place[max(cells)]
+        room[0] -= sum(map(len, cells.values())) + 3 * width
+        if room[0] < 0:
+            raise ValueError(f"an Excel file's sheets hold more than {MAX_SHEETS_TEXT:,} characters")
+        lines.append(" | ".join(cells.get(column, "") for column in columns[:width]))
+    return "\n".join(lines)
 
 
 # ------------------------------------------------------------------------------------------------ text
