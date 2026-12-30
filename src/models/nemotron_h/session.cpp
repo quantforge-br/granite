@@ -651,6 +651,7 @@ public:
         lp = a.c->take<float>(bk::row_logprobs_scratch_floats(kRows, kVocab) + kRows * bk::kLogprobStride);
         picks = a.c->take<int32_t>(kRows);
         history = a.c->take<int32_t>((size_t) kRows * model::kMostHistory);
+        if (!bk::sampler_wide_reserve(kVocab, st)) throw std::runtime_error("no memory for the sampler's long lists");
         check(cudaEventCreateWithFlags(&picked, cudaEventDisableTiming));
         if (m.draft.layers) {
             std::array<Drafter::Lend, kCards> lent;
