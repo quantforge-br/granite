@@ -1537,6 +1537,8 @@ uint64_t conversation_store_hash_file(const std::string& path, uint64_t seed) {
     uint64_t h = seed, size = 0;
     granite::platform::file_size(path, size);
     h = conversation_store_hash(&size, sizeof size, h);
+    const int64_t written = granite::platform::file_time(path);   // a rewrite between the samples
+    h = conversation_store_hash(&written, sizeof written, h);
     const int fd = granite::platform::open_fd_utf8(path);
     std::vector<uint8_t> buf((size_t) 64 << 10);
     const uint64_t n = std::min<uint64_t>(buf.size(), size);

@@ -370,11 +370,27 @@ void queued_branch() {
     store.flush();
     check(store.stats().evicted == 0 && match(store, prompt_after(image(1, n))).tokens == n, "the first conversation is still there");
 }
+
+// a model file rewritten between the samples of its bytes is another file
+void file_identity() {
+    TempDir dir;
+    const fs::path file = dir.path / "pack";
+    std::string bytes(4 << 20, 'a');
+    std::ofstream(file, std::ios::binary) << bytes;
+    const uint64_t before = conversation_store_hash_file(file.string(), 1);
+    check(conversation_store_hash_file(file.string(), 1) == before, "a file left alone keeps its identity");
+    const auto written = fs::last_write_time(file);
+    bytes.replace(100 << 10, 4096, 4096, 'b');
+    std::ofstream(file, std::ios::binary) << bytes;
+    fs::last_write_time(file, written + std::chrono::seconds(1));
+    check(conversation_store_hash_file(file.string(), 1) != before, "one rewritten in part does not");
+}
 }  // namespace
 
 int main() {
     round_trip();
     queued_branch();
+    file_identity();
     bytes_past_the_cells();
     match_of_a_gone_conversation();
     reads_beside_evictions();

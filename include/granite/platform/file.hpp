@@ -117,6 +117,9 @@ bool remove_file(const std::string& path);
 /// Sets a file's last write time to now. False when the file cannot be touched.
 bool touch_file(const std::string& path);
 
+/// A file's last write time in nanoseconds; 0 when it has none to give.
+int64_t file_time(const std::string& path);
+
 /// The present on the clock `list_files` gives write times on, in seconds.
 int64_t file_time_now();
 

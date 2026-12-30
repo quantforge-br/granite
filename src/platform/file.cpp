@@ -160,6 +160,11 @@ bool list_files(const std::string& dir, std::vector<DirFile>& out) {
     return true;
 }
 
+int64_t file_time(const std::string& path) {
+    struct stat st{};
+    return ::stat(path.c_str(), &st) == 0 ? (int64_t) st.st_mtim.tv_sec * 1000000000 + st.st_mtim.tv_nsec : 0;
+}
+
 bool rename_replace(const std::string& from, const std::string& to) {
     std::error_code ec;
     std::filesystem::rename(from, to, ec);
