@@ -576,9 +576,9 @@ class Assembler:
 
 
 def collect(events) -> dict:
-    """The non-streaming answer: the final response object."""
-    last = None
+    """The non-streaming answer: the last response object, which a cancelled one leaves in progress."""
+    response = None
     for e in events:
-        if e is not None:
-            last = e
-    return last["response"]
+        if e is not None and "response" in e:
+            response = e["response"]
+    return response

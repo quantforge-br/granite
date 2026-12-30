@@ -28,6 +28,26 @@ class RecoveryHttp(Server):
             self.assertEqual(response.status, 200)
             self.assertEqual(json.load(response)["status"], "in_progress")
 
+    def test_a_client_that_leaves_in_the_answer_is_no_server_error(self):
+        generate = self.engine.generate
+
+        def wait_in_the_answer(ids, max_new, sampling, cancel, embeddings=None, session=None):
+            tokens = generate(ids, max_new, sampling, cancel, embeddings, session)
+            yield next(tokens)
+            yield next(tokens)
+            cancel.wait(5)
+
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        self.addCleanup(conn.close)
+        body = {"model": "granite", "input": "hi", "max_output_tokens": 64}
+        with patch.object(self.engine, "generate", side_effect=wait_in_the_answer), \
+             patch.object(self.httpd, "handle_error") as error:
+            conn.request("POST", "/v1/responses", json.dumps(body), {"Content-Type": "application/json"})
+            conn.sock.shutdown(socket.SHUT_WR)
+            response = conn.getresponse()
+            self.assertEqual((response.status, json.load(response)["status"]), (200, "in_progress"))
+        error.assert_not_called()
+
     def test_header_disconnect_releases_primed_inference_and_next_request_runs(self):
         self.svc.engine = TextEngine(self.tok, "ok", max_context=4096)
         busy_at_headers = []
