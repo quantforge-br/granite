@@ -519,12 +519,17 @@ class SlotContext(unittest.TestCase):
         self.assertIn("--no-answer-room", cli_words)
 
 
+    def test_edit_settings(self):
+        _, _, _, cli_words = parse(["--edit", "x.safetensors", "--edit-strength", "1.25"])
+        self.assertEqual(cli_words, ["--edit", "x.safetensors", "--edit-strength", "1.25"])       # the engine's own
+
+
 class EveryOption(unittest.TestCase):
     def sample(self, act):
         if act.nargs == 0:
             return True
-        if act.choices:
-            return [c for c in act.choices][-1]
+        if act.choices:                                     # a value of its own, never the default it is compared against
+            return [c for c in act.choices if c != act.default][-1]
         if act.type is int or act.type in (parallel_count, budget_count, tcp_port):
             return 7
         if act.dest == "answer_room":

@@ -9,7 +9,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from serve.api.responses import input_messages  # noqa: E402
-from serve.frontend import ChatTemplate, TemplateRequestError, anthropic_to_messages, openai_to_messages  # noqa: E402
+from serve.frontend import ChatTemplate, TemplateRequestError, anthropic_to_messages, as_sent, openai_to_messages  # noqa: E402
 from serve.models import dialect_for  # noqa: E402
 from serve.models.qwen import QwenTemplate  # noqa: E402
 
@@ -30,17 +30,17 @@ class LateSystem(unittest.TestCase):
         messages = anthropic_to_messages({"system": "Be brief.", "messages": [*HISTORY[1:], {**LATE, "role": "system"}, ASK]})[0]
         for api, got in (("chat", chat), ("responses", responses), ("messages", messages)):
             with self.subTest(api=api):
-                self.assertEqual([m["role"] for m in got], ["system", "user", "assistant", "system", "user"])
+                self.assertEqual([m["role"] for m in as_sent(got)], ["system", "user", "assistant", "system", "user"])
                 self.assertEqual(got[3]["content"], LATE["content"])
 
     def test_one_that_holds_an_image_is_a_user_message(self):
         late = {"role": "developer", "content": [{"type": "text", "text": "The logo:"}, PICTURE]}
         messages = openai_to_messages({"messages": [*HISTORY, late, ASK]})[0]
-        self.assertEqual([m["role"] for m in messages], ["system", "user", "assistant", "user", "user"])
+        self.assertEqual([m["role"] for m in as_sent(messages)], ["system", "user", "assistant", "user", "user"])
 
     def test_the_models_templates_write_a_system_turn(self):
         jinja = lambda name: (FIXTURES / f"{name}_chat_template.jinja").read_text(encoding="utf-8")   # noqa: E731
-        messages = openai_to_messages({"messages": [*HISTORY, ASK, LATE]})[0]
+        messages = as_sent(openai_to_messages({"messages": [*HISTORY, ASK, LATE]})[0])
         for architecture, source, opening in (
                 ("qwen4exp", "", "<|im_start|>system\n"), ("nemotron_h", jinja("nemotron_h"), "<|im_start|>system\n"),
                 ("mistral5", "", "[SYSTEM_PROMPT]"), ("muse_glimmer", jinja("muse_glimmer"), "<|start|>system<|message|>"),
@@ -60,6 +60,7 @@ class LateSystem(unittest.TestCase):
 
     def test_a_template_that_refuses_it_gets_a_user_turn_in_place(self):
         messages, tools, kw = openai_to_messages({"messages": HISTORY + [LATE, ASK]})
+        messages = as_sent(messages)
         with self.assertRaises(TemplateRequestError):
             ChatTemplate.from_file(SOURCE).render(messages)
         before = TEMPLATE.render(openai_to_messages({"messages": HISTORY})[0], add_generation_prompt=False)

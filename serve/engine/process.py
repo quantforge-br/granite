@@ -205,6 +205,14 @@ REPLY_AT_KEY = "_reply_at"   # in a pass that goes on where the last one stopped
 
 def _number(v) -> bool:
     return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def as_number(text: str) -> float | None:
+    """A figure of an engine line as a number, None where it is not one: `_number` asks of a value, not of its text."""
+    try:
+        return float(text)
+    except (TypeError, ValueError):
+        return None
 # Engine lines for an unrecoverable verifier: the process may stay alive and print DONE, but must take no more requests.
 FATAL_PREFIXES = ("ERR verify: timed out at layer ", "ERR verify batch: timed out at layer ",
                   "ERR verify: an earlier window never finished", "ERR verify batch: an earlier window never finished")

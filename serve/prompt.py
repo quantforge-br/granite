@@ -6,6 +6,8 @@ reply segment, engines that take ids), and `+` gives the id list those paths ext
 """
 from __future__ import annotations
 
+import bisect
+
 from serve.engine.errors import split_err
 
 
@@ -49,6 +51,18 @@ class PromptText:
             self._ids = ids
             self.n = len(ids)
         return self._ids
+
+    def turn_byte(self, mark: str, turns: int) -> int | None:
+        """The byte of the text at which the `turns`-th turn from the end opens, `mark` being the control token every
+        turn opens with; None when there are fewer."""
+        spans, at = sorted(self.plain), len(self.body)
+        while turns > 0:
+            at = self.body.rfind(mark, 0, at)
+            if at < 0:
+                return None
+            k = bisect.bisect_right(spans, (at, len(self.body)))
+            turns -= not (k and at < spans[k - 1][1])      # the same characters in a message are text
+        return len(self.body[:at].encode("utf-8")) if at < len(self.body) else None
 
     def __len__(self) -> int:
         if self.n is not None:

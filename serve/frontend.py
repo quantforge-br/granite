@@ -404,11 +404,17 @@ def unmark_think_literals(prompt: str, tags: dict[str, str] = LITERAL_TAGS) -> t
     return "".join(out), spans
 
 
-def late_media_to_user(messages: list[dict]) -> list[dict]:
-    """A system message after the first that holds an image or a video as a user message in its place: a system turn
-    holds none. Any other keeps its role, and the model's template says what it does with it."""
-    return [dict(m, role="user") if i and m["role"] == "system" and _has_image(m["content"]) else m
-            for i, m in enumerate(messages)]
+def late_system(messages: list[dict]) -> list[dict]:
+    """A system message after the first as a user message in its place, which is how the conversation is read. Its
+    `_role` is the one the model's template gets (as_sent), except where it holds an image or a video, which a system
+    turn cannot."""
+    return [m if not i or m["role"] != "system" else dict(m, role="user") if _has_image(m["content"]) else
+            dict(m, role="user", _role="system") for i, m in enumerate(messages)]
+
+
+def as_sent(messages: list[dict]) -> list[dict]:
+    """The messages with the roles their client gave them, for the model's template (late_system)."""
+    return [{**m, "role": m["_role"]} if "_role" in m else m for m in messages]
 
 
 def _object_list(value, name: str) -> list[dict]:
@@ -584,7 +590,7 @@ def openai_to_messages(req: dict) -> tuple[list[dict], list[dict] | None, dict]:
     if kwargs.get("enable_thinking") is False:
         kwargs = {"enable_thinking": False}
     kwargs.update(preserve_kwargs(template_kw.get("preserve_reasoning")))
-    return late_media_to_user(messages), tools, kwargs
+    return late_system(messages), tools, kwargs
 
 
 BILLING_HEADER = "x-anthropic-billing-header:"
@@ -669,7 +675,7 @@ def anthropic_to_messages(req: dict, think_unasked: bool = True) -> tuple[list[d
     elif thinking is None and not (req.get("reasoning_budget_tokens") or req.get("thinking_budget_tokens")) and not think_unasked:
         # opt-in thinking: short helper calls that ask for none would otherwise spend their tokens thinking
         kwargs["enable_thinking"] = False
-    return late_media_to_user(messages), tools, kwargs
+    return late_system(messages), tools, kwargs
 
 
 # ------------------------------------------------------------------------------------------------ output parser
@@ -682,7 +688,7 @@ class ToolCall:
 
 @dataclass
 class Event:
-    kind: str                     # "reasoning" | "content" | "tool_call"
+    kind: str                     # "reasoning" | "content" | "tool_start" | "tool_args" | "tool_call"
     text: str = ""
     call: ToolCall | None = None
 

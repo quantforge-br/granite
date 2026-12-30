@@ -21,7 +21,7 @@ import time
 import uuid
 
 from serve.api.logprobs import MAX_TOP as MAX_TOP_LOGPROBS, REQUEST_KEY as LOGPROBS_KEY
-from serve.frontend import IMAGE_PARTS, VIDEO_PARTS, Event, _parts_of, call_arguments, effort_kwargs, late_media_to_user, one_call, stable_tool_order
+from serve.frontend import IMAGE_PARTS, VIDEO_PARTS, Event, _parts_of, call_arguments, effort_kwargs, late_system, one_call, stable_tool_order
 
 ENCRYPTED_PREFIX = "granite.r1:"                   # our own reasoning replay strings; others' are ignored
 HOSTED_TOOLS = ("web_search", "web_search_preview", "file_search", "computer_use_preview", "computer_use",
@@ -214,7 +214,7 @@ def input_messages(req: dict) -> list[dict]:
         lead += 1
     if lead > 1:
         messages[:lead] = [{"role": "system", "content": "\n\n".join(m["content"] for m in messages[:lead])}]
-    return late_media_to_user(messages)
+    return late_system(messages)
 
 
 def _order_tool_results(messages):

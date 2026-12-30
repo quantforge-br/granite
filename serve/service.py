@@ -18,7 +18,7 @@ from serve.engine.console import engine_facts, hardware_view
 from serve.engine.mock import Engine
 from serve.engine.process import AHEAD_KEY, OPENING_KEY, REPLY_AT_KEY
 from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY
-from serve.frontend import (ChatTemplate, Event, effort_kwargs, images_of, mark_think_literals, media_of, one_call,
+from serve.frontend import (ChatTemplate, Event, as_sent, effort_kwargs, images_of, mark_think_literals, media_of, one_call,
                             unmark_think_literals)
 from serve.util import vram
 from serve.util.logbuf import LogBuffer
@@ -1028,6 +1028,7 @@ class Service:
         """The rendered prompt and the character spans in it where special-token text stays plain text. A template of
         segments (a model's own encoder) says which: its data segments are text. Otherwise think tags and control-token
         text inside messages are text; only the template's own are special."""
+        messages = as_sent(messages)
         segmented = getattr(self.template, "render_spans", None)
         if segmented is not None:
             return segmented(messages, tools=tools, **self.template_args(kwargs))
@@ -1669,10 +1670,10 @@ class Service:
                                 tail = (tail + piece)[-2:]
                                 state0 = parser.state
                                 evs = cut(parser.feed(piece))
+                                items = [("event", ev) for ev in evs]
                                 if lp_channels is not None:
                                     lp = logprob_entry(self.tok, t) if getattr(t, "lp", None) is not None else None
-                                    for item in lp_channels.token(lp, state0, parser.state, evs):
-                                        yield "logprobs", item
+                                    items = [("logprobs", x) for x in lp_channels.token(lp, state0, parser.state, evs)] + items
                                 self._note(n, evs, st, rate)
                                 if st.get("reused") is None:    # the prefix reuse, once the engine reports it
                                     run_last = getattr(self.engine, "last", None)
@@ -1681,9 +1682,8 @@ class Service:
                                         with self.status_lock:
                                             st["reused"] = min(int(run_last["reused"]), len(ids))
                                 last_print = self._progress(last_print, st=st)
-                                for ev in evs:
-                                    yield "event", ev
-                                if evs:
+                                yield from items
+                                if items:
                                     last_out = time.monotonic()
                                 elif time.monotonic() - last_out >= KEEPALIVE_S:
                                     last_out = time.monotonic()
@@ -1776,7 +1776,8 @@ class Service:
                                 wrap = asked = True
                             else:                       # a split tag or character, or the thinking ended meanwhile
                                 resumed = True
-                        if not (wrap or opens or ended_thinking or resumed) or cancel.is_set():
+                        ends = not (wrap or opens or ended_thinking or resumed) or cancel.is_set()
+                        if ends:
                             break
                         # budget reached or turn ended in thinking: close it and continue; the next prompt extends this
                         # one, so the engine keeps its prefix
