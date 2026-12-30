@@ -778,7 +778,7 @@ target_link_libraries(engine_session_test PRIVATE engine_session warnings)
 granite_cpu_test(NAME engine_session_test COMMAND engine_session_test)
 set_tests_properties(engine_session_test PROPERTIES TIMEOUT 60)
 
-# the engine log helper: the line each level renders (CPU only)
+# the model file's reader: what it opens and refuses, a pack's tensor table, a model's sizes from its metadata (CPU only)
 add_executable(model_file_test tests/core/model_file_test.cpp)
 target_link_libraries(model_file_test PRIVATE model_file)
 granite_cpu_test(NAME model_file_test COMMAND model_file_test)

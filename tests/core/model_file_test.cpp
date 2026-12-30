@@ -2,11 +2,14 @@
 // upstream Basalt pack (the same container, magic BASALTMF) is refused with the script that converts it; another
 // magic, another version and a short file are refused as such.  A GGUF opens with its metadata and tensor directory as
 // the meta, its tensor data as the `gguf` section and its tokenizer as the tokenizer files; a cut GGUF, one of a split
-// and a vocabulary that names a token twice are refused.
+// and a vocabulary that names a token twice are refused.  A pack's tensor table gives each tensor's place in the file, and one
+// without a place in its section is refused by name; a model's sizes come from the keys of its architecture.
 #include "gguf_fixture.hpp"
 
 #include "granite/core/model_file.hpp"
 #include "granite/core/model_format.hpp"
+#include "granite/core/pack_tensors.hpp"
+#include "granite/model/meta.hpp"
 #include "granite/platform/file.hpp"
 #include "granite/platform/system.hpp"
 
@@ -63,6 +66,88 @@ void counts() {
               j.get("most")->u64() == UINT64_MAX, "an integer of 0 or more is itself");
     check(j.get("minus")->u64() == UINT64_MAX && j.get("minus")->num() == -5, "a negative integer is no count");
     check(j.get("half")->u64() == UINT64_MAX && j.get("text")->u64() == UINT64_MAX, "nor is a fraction or a text");
+}
+
+/// A pack whose meta holds `tensors` and whose section "data" has kDataBytes bytes, which start at kDataAt.
+constexpr uint64_t kDataAt = 2 * granite::core::kSectionAlign, kDataBytes = 64;
+bool write_pack(const std::string& path, const std::string& tensors) {
+    const std::string meta = tensors.empty() ? "{}" : "{\"tensors\": " + tensors + "}";
+    granite::core::FileHeader h{};
+    h.n_sections = 2;
+    std::memcpy(h.magic, "GRANITMF", sizeof h.magic);
+    h.version = granite::core::kModelVersion;
+    h.file_bytes = kDataAt + kDataBytes;
+    granite::core::SectionEntry e[2] = {};
+    std::strcpy(e[0].name, "meta");
+    e[0].offset = granite::core::kSectionAlign;
+    e[0].bytes = meta.size();
+    std::strcpy(e[1].name, "data");
+    e[1].offset = kDataAt;
+    e[1].bytes = kDataBytes;
+    std::vector<uint8_t> buf((size_t) h.file_bytes, 0);
+    std::memcpy(buf.data(), &h, sizeof h);
+    std::memcpy(buf.data() + sizeof h, e, sizeof e);
+    std::memcpy(buf.data() + e[0].offset, meta.data(), meta.size());
+    std::FILE* f = granite::platform::open_file_utf8(path, "wb");
+    if (!f) return false;
+    const bool ok = std::fwrite(buf.data(), 1, buf.size(), f) == buf.size();
+    return std::fclose(f) == 0 && ok;
+}
+
+void pack_tensor_cases(const std::string& base) {
+    using granite::core::PackTensors;
+    const std::string path = base + "_tensors.granite";
+    // Reads `table` as the tensors of `section`; the error is empty when it passes.
+    const auto read = [&](const std::string& table, const char* section, PackTensors& out) {
+        granite::core::ModelFile m;
+        std::string err;
+        out.clear();
+        if (!write_pack(path, table)) return std::string("cannot write the file");
+        if (!m.open(path, err) || !m.load_meta(err)) return "cannot open the file: " + err;
+        return granite::core::read_pack_tensors(m, section, out, err) ? std::string() : err.empty() ? std::string("no text") : err;
+    };
+    PackTensors t;
+    std::string err = read(R"({"a.weight": {"type_id": 30, "shape": [8, 2], "offset": 32, "bytes": 32},
+                               "b": {"shape": [16], "offset": 0, "bytes": 16}})", "data", t);
+    if (!err.empty()) std::printf("  %s\n", err.c_str());
+    const granite::core::PackTensor *a = t.get("a.weight"), *b = t.get("b");
+    check(err.empty() && t.size() == 2 && a && a->name == "a.weight" && a->type == 30 && a->shape == std::vector<uint64_t>{8, 2} &&
+              a->offset == kDataAt + 32 && a->bytes == 32,
+          "a tensor has its type, shape, bytes and place in the file");
+    check(b && b->type == -1 && !t.get("c"), "one whose table gives no type has -1; one not there is null");
+    const auto no_place = [&](const char* fields) {
+        const std::string e = read(std::string("{\"good\": {\"offset\": 0, \"bytes\": 1}, \"x.bad\": {") + fields + "}}", "data", t);
+        std::printf("  %s\n", e.c_str());
+        return e.find("tensor x.bad has no place in the data section") != std::string::npos;
+    };
+    check(no_place(R"("offset": 48, "bytes": 17)"), "a tensor that ends past its section is refused by name");
+    check(no_place(R"("offset": 65, "bytes": 1)"), "one that starts past it");
+    check(no_place(R"("offset": 48, "bytes": 18446744073709551600)"), "one whose place and bytes add up past 64 bits");
+    check(no_place(R"("offset": 0, "bytes": 0)"), "one of no bytes");
+    check(no_place(R"("bytes": 16)"), "one without a place");
+    check(read("{}", "other", t).find("no other section") != std::string::npos, "a file without the section is refused");
+    check(read("", "data", t).find("no tensors") != std::string::npos, "a file without the table is refused");
+    std::remove(path.c_str());
+}
+
+void geometry_cases(const std::string& base) {
+    using namespace fixture;
+    const std::string path = base + "_sizes.gguf";
+    std::vector<Kv> kv = {str("general.architecture", "toy"), u32("toy.block_count", 2), u32("toy.embedding_length", 64),
+                          u32("toy.context_length", 4096), u32("toy.expert_count", 8), u32("toy.expert_used_count", 3),
+                          u32("toy.expert_feed_forward_length", 128), u32("toy.vocab_size", 100), u32("other.block_count", 7)};
+    const std::vector<Tensor> ts = {{"w", {5}, 0, 9, {}}};
+    write(path, kv, ts);
+    const granite::model::ModelDesc d = granite::model::describe_gguf(granite::GgufFile(path), "toy");
+    check(d.arch == "toy" && d.n_layers == 2 && d.n_embd == 64 && d.context_length == 4096 && d.n_expert == 8 &&
+              d.n_expert_used == 3 && d.n_ff_exp == 128 && d.n_vocab == 100,
+          "a model's sizes are its architecture's keys");
+    const granite::model::ModelDesc o = granite::model::describe_gguf(granite::GgufFile(path), "other");
+    check(o.n_layers == 7 && o.n_expert == 0 && o.n_expert_used == 0 && o.n_ff_exp == 0 && o.n_vocab == 0, "a key the file lacks is 0");
+    kv.push_back(strs("tokenizer.ggml.tokens", {"a", "b", "c"}));
+    write(path, kv, ts);
+    check(granite::model::describe_gguf(granite::GgufFile(path), "toy").n_vocab == 3, "the vocabulary is the tokenizer's when it has one");
+    std::remove(path.c_str());
 }
 
 std::string text(const std::vector<uint8_t>& b) { return std::string((const char*) b.data(), b.size()); }
@@ -187,6 +272,8 @@ int main() {
     for (const std::string& p : {ok, old, bad, ver, cut, twin}) std::remove(p.c_str());
     counts();
     gguf_cases(base);
+    pack_tensor_cases(base);
+    geometry_cases(base);
     std::printf("model_file: %s\n", failures ? "FAILED" : "all passed");
     return failures;
 }
