@@ -201,6 +201,8 @@ static void test_all_of() {
         {R"("type":"array","allOf":[{"$ref":"#/$defs/L"}])", {"[1,2]"}, {R"(["x"])", "{}"}},
         {R"("type":["array","string"],"allOf":[{"$ref":"#/$defs/L"}])", {"[1,2]"}, {R"("x")", R"(["x"])"}},
         {R"("type":["string","integer"],"allOf":[{"enum":["a",null]}])", {R"("a")"}, {"null", "1"}},
+        {R"("type":"boolean","allOf":[{"const":true}])", {"true"}, {"false"}},
+        {R"("enum":["a","b",1],"allOf":[{"enum":["b",1]},{"type":"string"}])", {R"("b")"}, {R"("a")", "1"}},
         // the members of all: through a base of a base, beside the allOf, and once each
         {R"("allOf":[{"$ref":"#/$defs/B"},{"type":"object","properties":{"c":{"type":"integer"}},"required":["c"]}])",
          {R"({"a":1,"b":2,"c":3})"}, {R"({"c":3})", R"({"a":1,"b":2})"}},
@@ -219,6 +221,12 @@ static void test_all_of() {
          {R"({"a":1,"b":null,"x":"yz"})"}, {R"({"x":"xyz"})", R"({"x":1})"}},
         {R"("allOf":[{"$ref":"#/$defs/A"},{"type":"object","properties":{"b":{"type":"null"}},"additionalProperties":false},{"type":"object","additionalProperties":{"type":"string"}}])",
          {R"({"a":1,"b":null})"}, {R"({"a":1,"x":"y"})"}},
+        {R"("allOf":[{"type":"object","additionalProperties":{"type":"string"}},{"type":"object","additionalProperties":{"maxLength":2}}])",
+         {R"({"x":"yz"})", "{}"}, {R"({"x":"xyz"})", R"({"x":1})"}},
+        {R"("allOf":[{"type":"object","additionalProperties":{"type":"string"}},{"type":"object","additionalProperties":{"type":"integer"}}])",
+         {"{}"}, {R"({"x":"y"})", R"({"x":1})"}},
+        {R"("allOf":[{"type":"object","additionalProperties":{"type":"string"}},{"type":"object","additionalProperties":false}])",
+         {"{}"}, {R"({"x":"y"})"}},
     };
     for (const Case& c : cases) {
         const auto g = of(c.schema);

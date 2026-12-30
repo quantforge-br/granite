@@ -1134,7 +1134,7 @@ struct SchemaConverter::Impl {
     }
 
     // The members of every object, a name once; those of a union's alternatives are optional. Any others that an object
-    // names a schema for are of them all, unless one allows none.
+    // names a schema for are of them all, unless one allows none; that one still takes the members the others name.
     std::string visit_objects(const Parts& parts, const std::string& name) {
         std::unordered_set<std::string> required;
         std::vector<std::pair<std::string, const SchemaNode*>> properties;
@@ -1167,8 +1167,10 @@ struct SchemaConverter::Impl {
                 add(prop, schemas.size() == 1 ? schemas[0] : make(SchemaNode::AnyOf, schemas));
             }
         }
-        if (properties.empty()) return visit(object ? *object : *parts[0], name);
+        if (properties.empty() && (others.empty() || (others.size() == 1 && !closed))) return visit(object ? *object : *parts[0], name);
         const SchemaNode* additional = closed || others.empty() ? nullptr : make(SchemaNode::AllOf, others);
+        char type;
+        if (additional && !one_type(branches(*additional), type)) additional = nullptr;   // no value is valid under it
         return add_rule(rule_name_of(name), build_object_rule(properties, required, name, additional));
     }
 

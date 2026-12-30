@@ -316,17 +316,6 @@ class Builder {
             }
             return node;
         }
-        if (const JsonValue* c = schema.get("const")) {
-            auto node = simple(SchemaNode::Const);
-            node->values.push_back(*c);
-            return node;
-        }
-        if (const JsonValue* values = schema.get("enum")) {
-            if (values->type != Type::Array || values->items.empty()) fail(path, "enum must be a non-empty array");
-            auto node = simple(SchemaNode::Enum);
-            for (const auto& value : values->items) node->values.push_back(value);
-            return node;
-        }
         if (type.type != Type::Null && type.type != Type::String) {
             fail(path, "type must be a string or an array of strings");
         }
@@ -335,11 +324,19 @@ class Builder {
         const JsonValue* addl = schema.get("additionalProperties");
         const bool has_properties = schema.contains("properties") || (addl && !addl->is_true());
 
-        if (type_name == "boolean") return simple(SchemaNode::Boolean);
-        if (type_name == "null") return simple(SchemaNode::Null);
-
         const bool has_all_of = schema.contains("allOf");
         const auto build_own = [&]() -> SchemaPtr {
+            if (const JsonValue* c = schema.get("const")) {
+                auto node = simple(SchemaNode::Const);
+                node->values.push_back(*c);
+                return node;
+            }
+            if (const JsonValue* values = schema.get("enum")) {
+                if (values->type != Type::Array || values->items.empty()) fail(path, "enum must be a non-empty array");
+                auto node = simple(SchemaNode::Enum);
+                for (const auto& value : values->items) node->values.push_back(value);
+                return node;
+            }
             if (type_name == "object" || (type_name.empty() && has_properties)) return build_object(schema, path);
             if (type_name.empty()) {
                 // without a type the structural keywords decide, in the same order as the converter
@@ -355,6 +352,8 @@ class Builder {
             if (type_name == "array") return build_array(schema, path);
             if (type_name == "integer") return build_integer(schema, path);
             if (type_name == "number") return simple(SchemaNode::Number);
+            if (type_name == "boolean") return simple(SchemaNode::Boolean);
+            if (type_name == "null") return simple(SchemaNode::Null);
             fail(path, "unrecognized type " + type_name);
         };
         return has_all_of ? build_all_of(schema, path, build_own()) : build_own();
