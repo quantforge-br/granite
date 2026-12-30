@@ -15,10 +15,10 @@
 #include "granite/core/diag.hpp"
 #include "granite/core/graph.hpp"
 #include "granite/core/stage_clock.hpp"
-#include "granite/kernels/logprobs.hpp"
 #include "granite/kernels/sampler.hpp"
 #include "granite/log.hpp"
 #include "granite/model/batch_window.hpp"
+#include "granite/model/window_draws.hpp"
 #include "granite/platform/memory.hpp"
 #include "granite/program/expert_spill.hpp"
 #include "models/hy_v4_flash/cells.hpp"
@@ -181,11 +181,7 @@ class Session final : public model::ModelSession {
     void* basin_host = nullptr;        // owning host allocation, shared by both cards
     size_t basin_layer_bytes = 0;
     int basin_hot = 0;
-    float *bias, *mask, *lp;
-    int32_t* picks;
-    int32_t* history = nullptr;
-    int hist_len = 0;
-    int heads = 0, skipped = 0;        // the last window's rows with logits, and those before them
+    model::WindowDraws draws;
     int row_lists = 0, list_len = 0;   // the lists of a row, both cards'; the entries of the last window's
     int apart = 0;                     // the last window's rows whose second half of the logits is on the second card alone
     cudaEvent_t picked = nullptr;      // a window's picks are in host memory
@@ -194,8 +190,6 @@ class Session final : public model::ModelSession {
     Pictures pictures;                 // among them
     int64_t known = 0;
     int64_t tail_from = 0, tail_top = 0;   // the tails hold the positions from tail_from on, the last kTail before tail_top
-    bk::SamplerParams sampling;
-    bool biased = false;
     // the host's memory that the n-gram layers' rows come through (EngramFeed)
     uint16_t* feed_rows = nullptr;
     int32_t* feed_valid = nullptr;
@@ -444,7 +438,7 @@ class Session final : public model::ModelSession {
         list_len = lists ? bk::sampler_part_entries(*lists, kVocab) : 0;
         if (head) each([&](Lane& l) { gather(l, head, lists); });
         each([&](Lane& l) { check(cudaEventRecord(passed[(size_t) slot][l.c->index], l.st)); });
-        heads = head;
+        draws.heads = head;
         apart = lists ? head : 0;
         text.insert(text.end(), ids, ids + T);
         if (draft) draft->window(at, T);
@@ -489,22 +483,6 @@ class Session final : public model::ModelSession {
         if (words.aborted()) throw std::runtime_error("a wait of the cards timed out");
     }
 
-    // Whether a window's picks can come from the cards' lists (sampler.hpp, sample_part): a greedy request or a narrow list, with
-    // no bias and no penalty, whose caller reads no row of logits with the picks. `sp` is then what the lists are made by.
-    bool lists_ok(const model::DecodeRequest& r, bk::SamplerParams& sp) const {
-        if (biased || r.logits || (r.history && r.history_len > 0)) return false;
-        sp = params(r);
-        return bk::sampler_parts_ok(sp, kVocab);
-    }
-    static bk::SamplerParams params(const model::DecodeRequest& r) {
-        bk::SamplerParams sp = r.sampling ? *r.sampling : bk::SamplerParams{};
-        if (!r.sampling) {
-            sp.greedy = true;
-            sp.temperature = 0;
-        }
-        sp.logit_bias = nullptr;
-        return sp;
-    }
     // The last window's logits whole, for a read of them by row.
     void join_logits() {
         if (!apart) return;
@@ -650,12 +628,7 @@ public:
         shared(feed_rows, (size_t) kFeedSlots * kEngramLayers * kRows * kEngramIn);
         shared(feed_valid, (size_t) kFeedSlots * kRows);
         shared(feed_ready, (size_t) kFeedSlots * 2);
-        bias = a.c->take<float>(kVocab);
-        mask = a.c->take<float>(kVocab);
-        lp = a.c->take<float>(bk::row_logprobs_scratch_floats(kRows, kVocab) + kRows * bk::kLogprobStride);
-        picks = a.c->take<int32_t>(kRows);
-        history = a.c->take<int32_t>((size_t) kRows * model::kMostHistory);
-        if (!bk::sampler_wide_reserve(kVocab, st)) throw std::runtime_error("no memory for the sampler's long lists");
+        draws.init(st, kVocab, kRows, [&](size_t bytes) { return a.c->alloc(bytes); });
         check(cudaEventCreateWithFlags(&picked, cudaEventDisableTiming));
         if (core::diagnostics().profile) {
             std::vector<bool> waits(sStages, false);
@@ -769,69 +742,32 @@ public:
             const int skip = std::clamp(r.forced - i, 0, n - 1);
             const int picked_rows = r.row_tokens ? n - skip : last && (r.next_token || r.logits) ? 1 : 0;
             bk::SamplerParams by;
-            forward(r.tokens + i, n, picked_rows, picked_rows && lists_ok(r, by) ? &by : nullptr);
-            if (!heads) continue;
-            skipped = n - heads;
-            sampling = params(r);
-            sampling.counter += i + skipped;
-            sampling.logit_bias = biased ? bias : nullptr;
-            hist_len = r.history ? r.history_len : 0;
-            if (hist_len > 0) {
-                const size_t bytes = (size_t) hist_len * heads * 4;
-                check(cudaMemcpyAsync(history, r.history + (size_t) (i + skipped) * hist_len, bytes, cudaMemcpyHostToDevice, st));
-            }
-            if (apart) bk::sample_parts(a.lists, row_lists, heads, kVocab, sampling, picks, st);
-            else bk::sample_tokens(a.logits, heads, kVocab, hist_len ? history : nullptr, hist_len, sampling, picks, st);
-            if (r.row_tokens) check(cudaMemcpyAsync(r.row_tokens + i + skipped, picks, heads * 4, cudaMemcpyDeviceToHost, st));
-            if (last && r.next_token) check(cudaMemcpyAsync(r.next_token, picks + heads - 1, 4, cudaMemcpyDeviceToHost, st));
-            if (last && r.logits) check(cudaMemcpyAsync(r.logits, a.logits + (size_t) (heads - 1) * kVocab, kVocab * 4, cudaMemcpyDeviceToHost, st));
+            forward(r.tokens + i, n, picked_rows, picked_rows && draws.lists_ok(r, by) ? &by : nullptr);
+            if (!draws.heads) continue;
+            draws.begin(r, i, n, draws.heads);
+            draws.draw(r, i, last, a.logits, apart ? a.lists : nullptr, row_lists);
             check(cudaEventRecord(picked, st));
             check(cudaEventSynchronize(picked));
             given_up();
-            if (clock.on() || m.tp_check) finished((uint64_t) n | (uint64_t) heads << 8, n);
+            if (clock.on() || m.tp_check) finished((uint64_t) n | (uint64_t) draws.heads << 8, n);
         }
         return {};
     } catch (const std::exception& e) { return {Status::Error, e.what()}; }
 
     Result set_logit_bias(const float* src) override try {
-        biased = src != nullptr;
-        if (!src) return {};
-        check(cudaMemcpyAsync(bias, src, kVocab * 4, cudaMemcpyHostToDevice, st));
-        check(cudaStreamSynchronize(st));
-        return {};
+        return draws.set_bias(src);
     } catch (const std::exception& e) { return {Status::Error, e.what()}; }
     Result resample_row(int row, const float* src, int32_t& token) override try {
-        row -= skipped;
-        if (row < 0 || row >= heads) return {Status::Error, "no logits for row"};
         join_logits();
-        auto sp = sampling;
-        sp.counter += row;
-        if (src) {
-            check(cudaMemcpyAsync(mask, src, kVocab * 4, cudaMemcpyHostToDevice, st));
-            sp.logit_bias = mask;
-        }
-        bk::sample_tokens(a.logits + (size_t) row * kVocab, 1, kVocab, hist_len ? history + row * hist_len : nullptr, hist_len, sp, picks, st);
-        check(cudaMemcpyAsync(&token, picks, 4, cudaMemcpyDeviceToHost, st));
-        check(cudaStreamSynchronize(st));
-        return {};
+        return draws.again(a.logits, row, src, token);
     } catch (const std::exception& e) { return {Status::Error, e.what()}; }
     Result copy_logits(int row, float* out) override try {
-        row -= skipped;
-        if (row < 0 || row >= heads) return {Status::Error, "no logits for row"};
         join_logits();
-        check(cudaMemcpy(out, a.logits + (size_t) row * kVocab, kVocab * 4, cudaMemcpyDeviceToHost));
-        return {};
+        return draws.read(a.logits, row, out);
     } catch (const std::exception& e) { return {Status::Error, e.what()}; }
-    Result row_logprobs(int row, int n, const int32_t* ids, int most, float* out) override try {
-        row -= skipped;
-        if (row < 0 || n < 1 || row + n > heads || most < 0 || most > bk::kLogprobMaxTop) return {Status::Error, "invalid logprob range"};
+    Result row_logprobs(int row, int n, const int32_t* ids, int top, float* out) override try {
         join_logits();
-        check(cudaMemcpyAsync(picks, ids, n * 4, cudaMemcpyHostToDevice, st));
-        float* const dest = lp + bk::row_logprobs_scratch_floats(n, kVocab);
-        bk::row_logprobs(a.logits + (size_t) row * kVocab, n, kVocab, picks, most, dest, lp, st);
-        check(cudaMemcpyAsync(out, dest, n * bk::kLogprobStride * 4, cudaMemcpyDeviceToHost, st));
-        check(cudaStreamSynchronize(st));
-        return {};
+        return draws.logprobs(a.logits, row, n, ids, top, out);
     } catch (const std::exception& e) { return {Status::Error, e.what()}; }
 
     // A checkpoint is the first card's rings and tails: the second card's are the same.
@@ -866,7 +802,7 @@ public:
         pictures.set(h.pictures, h.n_pictures);
         at = p;
         top = h.top, tail_from = h.tail_from, tail_top = h.tail_top;
-        heads = 0;
+        draws.heads = 0;
         if (draft) draft->window(0, 0);
         text.resize((size_t) p);
         for (int i = 1; i < kNgram && i <= p; ++i) text[(size_t) (p - i)] = h.before[i - 1];
