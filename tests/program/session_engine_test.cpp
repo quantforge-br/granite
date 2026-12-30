@@ -1,11 +1,15 @@
 // tests/program/session_engine_test.cpp - the serve loop over a stand-in model whose session parks no conversation (this binary run with
 // --serve): with the conversation cache asked for, a request of another conversation is served and does not end the engine; a STOP ends
-// the request it was sent for and no other; every refused picture is one line. CPU only.
+// the request it was sent for and no other; every refused picture is one line; a question after a cancelled or grammatically dead reply
+// reads its last pick. CPU only.
 #include "program/serve/session_engine.hpp"
 
 #include "granite/core/checkpoint_regions.hpp"
+#include "granite/core/model_format.hpp"
+#include "granite/platform/file.hpp"
 #include "granite/platform/memory.hpp"
 #include "granite/platform/process.hpp"
+#include "granite/platform/system.hpp"
 #include "granite/program/engine_session.hpp"
 #include "granite/program/options.hpp"
 
@@ -40,15 +44,20 @@ class Session final : public model::ModelSession {
 public:
     Result decode_window(const model::DecodeRequest& r) override {
         std::this_thread::sleep_for(kStep);
+        if (r.logits) {   // an ASK draw: the question's first row (the reply's last pick) names the letter
+            for (int i = 0; i < kVocab; ++i) r.logits[i] = i == first_ ? 1.0f : 0.0f;
+            return {};
+        }
         const int step = r.sampling && !r.sampling->greedy ? 2 : 1;
         for (int i = 0; r.row_tokens && i < r.n_tokens; ++i) r.row_tokens[i] = (r.tokens[i] + step) % kVocab;
         if (r.next_token) *r.next_token = (r.tokens[r.n_tokens - 1] + step) % kVocab;
         return {};
     }
     Result prefill_chunk(const model::PrefillRequest& r) override {
+        if (r.n_tokens > 0) first_ = r.tokens[0];
         for (int i = 0; i < r.n_tokens && !(r.stop && r.stop()); ++i) {
             std::this_thread::sleep_for(kStep);
-            r.progress(i + 1);
+            if (r.progress) r.progress(i + 1);
         }
         return {};
     }
@@ -62,6 +71,9 @@ public:
         s.regions.clear();
         return {};
     }
+
+private:
+    int first_ = -1;   ///< the first token of the last prefill, which a question reads
 };
 
 class Model final : public model::LoadedModel {
@@ -86,17 +98,61 @@ public:
     program::grammar::ToolForm tool_form() const override { return {}; }
 };
 
+/// A scratch .granite file holding the stand-in tokenizer tables that `--grammar on` reads.
+std::string write_grammar_model() {
+    const std::string path = (std::filesystem::temp_directory_path() /
+                              ("session_engine_test_" + std::to_string((long long) platform::process_id()) + ".granite")).string();
+    const std::string vocab =
+        R"({"a":0,"{":1,"}":2,"\"":3,":":4,"0":5,"b":6,"1":7,"c":8,"d":9,"e":10,"f":11,"g":12,"h":13,"i":14,"j":15})";
+    const std::string types = "[1,1,1,1,1,1,1,1,1,1,1,1,1,1,1,1]";
+    const std::string names[2] = {"tokenizer/vocab.json", "tokenizer/token_type.json"};
+    const std::string* parts[2] = {&vocab, &types};
+    const uint64_t at[2] = {core::kSectionAlign,
+                           (core::kSectionAlign + vocab.size() + core::kSectionAlign - 1) / core::kSectionAlign * core::kSectionAlign};
+    const uint64_t total = at[1] + types.size();
+    std::vector<uint8_t> bytes((size_t) total, 0);
+    core::FileHeader h{};
+    std::memcpy(h.magic, core::kModelMagic, sizeof h.magic);
+    h.version = core::kModelVersion;
+    h.n_sections = 2;
+    h.file_bytes = total;
+    std::memcpy(bytes.data(), &h, sizeof h);
+    core::SectionEntry entries[2]{};
+    for (size_t i = 0; i < 2; ++i) {
+        std::memcpy(entries[i].name, names[i].data(), names[i].size());
+        entries[i].offset = at[i];
+        entries[i].bytes = parts[i]->size();
+        std::memcpy(bytes.data() + (size_t) at[i], parts[i]->data(), parts[i]->size());
+    }
+    std::memcpy(bytes.data() + sizeof h, entries, sizeof entries);
+    std::FILE* f = platform::open_file_utf8(path, "wb");
+    if (!f) return {};
+    const bool ok = std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
+    if (std::fclose(f) != 0 || !ok) return {};
+    return path;
+}
+
 int serve() {
     platform::set_ram_reserve(0);   // no guard: what else runs here decides nothing
+    const std::string model = write_grammar_model();
+    core::ModelFile file;
+    std::string ferr;
+    if (model.empty() || !file.open(model, ferr)) {
+        std::fprintf(stderr, "session_engine_test: %s\n", ferr.empty() ? "cannot write the scratch model" : ferr.c_str());
+        if (!model.empty()) std::filesystem::remove(model);
+        return 1;
+    }
     program::CommonOptions o;
     o.max_context = 64;
     o.conversation_cache_mib = 64;
     o.conversation_cache_min_free_mib = 0;
+    o.grammar = true;
     model::Started started;
     started.model = std::make_unique<Model>();
     started.sessions.push_back(std::make_unique<Session>());
-    core::ModelFile file;
-    return program::serve::run_session(o, file, Adapter{}, started);
+    const int rc = program::serve::run_session(o, file, Adapter{}, started);
+    std::filesystem::remove(model);
+    return rc;
 }
 
 /// The engine's pipes, line by line.
@@ -156,6 +212,51 @@ void lines(const std::string& self, const std::string& log) {
     const std::vector<std::string> c = e.done();
     check(c.size() == 17 && c[5] == "cancel" && std::stoi(c[14]) > 0 && std::stoi(c[14]) < 39, "a prompt stopped on its way counts the tokens read",
           c.size() == 17 ? c[14] : "");
+
+    // a question asked after a reply that stopped before its limit reads the last pick the reply wrote, not the one
+    // before it; the same for a reply its grammar could not continue
+    for (int kind = 0; kind < 2; ++kind) {
+        int last = -1;
+        std::vector<std::string> d;
+        std::string endline;
+        if (kind == 0) {
+            e.send("GEN 50 temperature=0 5\n");
+            int got = 0;
+            for (;;) {
+                const std::string line = e.next({"T ", "DONE", "ERR"});
+                if (line.rfind("T ", 0) == 0) {
+                    last = std::stoi(line.substr(2));
+                    if (++got == 3) e.send("STOP\n");
+                } else {
+                    endline = line;
+                    d = program::split(line, ' ');
+                    break;
+                }
+            }
+            check(d.size() == 17 && d[5] == "cancel", "a reply stopped while writing ends as cancel", endline);
+        } else {
+            e.send("GEN 10 logit_bias=3:-100 grammar={\"kind\":\"json_schema\",\"schema\":{\"enum\":[\"z\"]}} 5\n");
+            for (;;) {
+                const std::string line = e.next({"T ", "DONE", "ERR"});
+                if (line.rfind("T ", 0) == 0) {
+                    last = std::stoi(line.substr(2));
+                } else {
+                    endline = line;
+                    d = program::split(line, ' ');
+                    break;
+                }
+            }
+            check(d.size() == 17 && d[5] == "error", "a reply its grammar cannot continue ends as error", endline);
+        }
+        std::string letters;
+        for (int i = 0; i < kVocab; ++i) letters += (i ? "," : "") + std::to_string(i);
+        e.send("ASK n=" + std::to_string(kind + 1) + " ids=10,11 letters=" + letters + "\n");
+        const std::string a = e.next({"LETTER", "ASK ERR"});
+        const std::vector<std::string> w = program::split(a, ' ');
+        check(last >= 0 && w.size() >= 3 && w[0] == "LETTER" && std::stoi(w[2]) == last,
+              kind == 0 ? "a question after a cancel reads the last pick" : "a question after a grammar error reads the last pick",
+              a + " (last pick " + std::to_string(last) + ")");
+    }
 
     // a reason that holds bytes of the file is one line, and an empty one is a refusal too
     const std::string image = (std::filesystem::temp_directory_path() / "session_engine_test.image").string();

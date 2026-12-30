@@ -171,11 +171,12 @@ Flow Request::decode_loop(B& b) {
             if (runtime_.ask_req.load(std::memory_order_relaxed)) b.ask(outv[(size_t) keep - 1], p + keep);
             break;
         }
+        // the last pick and where the state stands, before any exit: a question asked after the reply reads them
+        x = outv[(size_t) keep - 1];
+        p += keep;
         if (grammar_dead) { finish = "error"; break; }
         b.shed_low();
         if (runtime_.halted()) { finish = "cancel"; break; }
-        x = outv[(size_t) keep - 1];
-        p += keep;
         if (runtime_.ask_req.load(std::memory_order_relaxed)) b.ask(x, p);
     }
     if (gguard != nullptr)
