@@ -104,10 +104,11 @@ public:
         copy(&token, picks_, 1, cudaMemcpyDeviceToHost);
         return done();
     }
+    /// The row's logits, which are complete: not on the stream, where work on the next window may already wait.
     Result read(const float* logits, int row, float* out) {
         if (!drawn(row, 1)) return {Status::Error, "no logits for row"};
-        copy(out, logits + (size_t) (row - skipped) * vocab_, (size_t) vocab_, cudaMemcpyDeviceToHost);
-        return done();
+        check(cudaMemcpy(out, logits + (size_t) (row - skipped) * vocab_, (size_t) vocab_ * sizeof(float), cudaMemcpyDeviceToHost));
+        return {};
     }
     Result logprobs(const float* logits, int row, int n, const int32_t* ids, int top, float* out) {
         if (!drawn(row, n) || top < 0 || top > kernels::kLogprobMaxTop) return {Status::Error, "invalid logprob range"};

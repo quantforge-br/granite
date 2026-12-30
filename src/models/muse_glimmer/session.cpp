@@ -1323,6 +1323,7 @@ public:
     }
     Result copy_logits(int r, float* out) override try {
         settle();
+        check(cudaStreamSynchronize(st));   // the rows settle() moved
         return draws.read(row(draws.skipped), r, out);
     } catch (const std::exception& e) {
         return {Status::Error, e.what()};
