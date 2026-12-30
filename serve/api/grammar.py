@@ -47,6 +47,9 @@ def grammar_spec(enabled: bool, tools, tool_choice, raw_tools, response_format) 
     if answer and tool_choice_of(tool_choice)[0] == "auto":
         return dict(answer, tools=calls)
     if enabled or _strict(raw_tools):
+        choice, name = tool_choice_of(tool_choice)
+        if choice == "named":                   # by the name its tool is offered under, a namespace's included
+            tool_choice = {"type": "function", "name": name}
         return {"kind": "tools", "tools": calls, "tool_choice": "auto" if tool_choice is None else tool_choice}
     return None
 

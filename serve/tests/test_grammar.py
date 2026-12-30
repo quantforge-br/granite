@@ -174,6 +174,15 @@ class GrammarOn(Fixture, unittest.TestCase):
         self.assertEqual(g["kind"], "tools")
         self.assertEqual(g["tools"], [TOOL])
 
+    def test_a_named_choice_is_the_name_its_tool_is_offered_under(self):
+        tool = {"type": "function", "name": "get_weather", "description": "weather", "parameters": FN["parameters"]}
+        g = self.sent("/v1/responses", {"model": "granite", "input": "hi", "tools": [{"type": "namespace", "name": "mcp", "tools": [tool]}],
+                                        "tool_choice": {"type": "function", "name": "get_weather", "namespace": "mcp"}})
+        self.assertEqual(g["tool_choice"], {"type": "function", "name": "mcp.get_weather"})
+        self.assertEqual([t["function"]["name"] for t in g["tools"]], ["mcp.get_weather"])
+        for choice in ({"type": "function", "function": {"name": "get_weather"}}, {"type": "tool", "name": "get_weather"}):
+            self.assertEqual(self.chat(tools=[TOOL], tool_choice=choice)["tool_choice"], {"type": "function", "name": "get_weather"})
+
     def test_responses_json_object(self):
         self.assertEqual(self.sent("/v1/responses", {"model": "granite", "input": "hi", "text": {"format": {"type": "json_object"}}}),
                          {"kind": "json_object"})
