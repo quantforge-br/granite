@@ -220,9 +220,11 @@ bin/granite --serve \
   --edit-strength 1.0 --gpu 1,0 --spec 0
 ```
 
-The loader accepts the 52-layer, width-6656 F32 format and ignores auxiliary tensors in the safetensors file. Without
-`--edit-strength` the file's own gains apply; a given strength replaces every gain and is limited to `[0, 2]`. Strength
-zero leaves edit pointers disabled and is the baseline control. The source pack remains
+The loader checks the 52-layer, width-6656 F32 edit before applying any override. Each attention and MLP writer
+needs a unit vector (squared norm within `1e-4` of one) and a gain in `[0, 2]`. Auxiliary F32 tensors count toward the
+safetensors layout but do not affect the projection. `--edit-strength` requires `--edit` and replaces every gain
+with a value in `[0, 2]`. A zero gain leaves that writer unedited. If all gains are zero, the model runs the
+unedited baseline without uploading any edit vectors. The source pack remains
 reusable and rollback is a command-line or profile change. Record the edit SHA-256 alongside the pack provenance.
 
 A short comparison of strengths: [precision](../precision/muse_glimmer.md#residual-edit).
