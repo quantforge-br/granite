@@ -32,7 +32,6 @@ import hashlib
 import json
 import random
 import re
-import subprocess
 import sys
 import time
 from pathlib import Path
@@ -40,7 +39,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE), str(HERE.parent)]
 
-from greedy_identity import set_args  # noqa: E402
+from engine_process import Engine, EngineError, set_args  # noqa: E402
 from serve.engine import modelfile  # noqa: E402
 from serve.models import dialect_for  # noqa: E402
 from tokenizer import Tokenizer  # noqa: E402
@@ -50,10 +49,6 @@ DRAWS = 2000
 WORDS = ("amber anchor basin birch canyon cedar cobalt copper delta ember falcon fjord garnet harbor hollow indigo juniper "
          "lantern larch marble meadow mosaic onyx orchard pebble prairie quartz raven ridge saffron thistle tundra violet "
          "walnut willow zephyr").split()
-
-
-class EngineError(Exception):
-    pass
 
 
 # ------------------------------------------------------------------ the passages
@@ -142,13 +137,13 @@ def turn(inputs: modelfile.ModelInputs, tok: Tokenizer) -> tuple[list[int], list
 
 
 # ------------------------------------------------------------------ the engine
-def generate(proc: subprocess.Popen, ids: list[int], tokens: int) -> tuple[list[int], list[float]]:
+def generate(eng: Engine, ids: list[int], tokens: int) -> tuple[list[int], list[float]]:
     """One greedy request: the tokens and their log probabilities."""
-    proc.stdin.write(f"GEN {tokens} temperature=0 logprobs=0 {','.join(map(str, ids))}\n")
-    proc.stdin.flush()
+    eng.send(f"GEN {tokens} temperature=0 logprobs=0 {','.join(map(str, ids))}")
     got: list[int] = []
     lps: list[float] = []
-    for line in proc.stdout:
+    while True:
+        line = eng.read()
         f = line.split()
         if not f:
             continue
@@ -162,7 +157,6 @@ def generate(proc: subprocess.Popen, ids: list[int], tokens: int) -> tuple[list[
             return got, lps
         elif f[0] == "ERR":
             raise EngineError(line.strip())
-    raise EngineError("the engine ended during a request")
 
 
 def run(a: argparse.Namespace, extra: list[str]) -> int:
@@ -181,35 +175,25 @@ def run(a: argparse.Namespace, extra: list[str]) -> int:
     rows = out / "rows.jsonl"
     with open(out / "engine.log", "w") as log, open(rows, "w") as f:
         log.write(f"long_copy: engine={a.engine_bin} args={' '.join(args)}\n")
-        log.flush()
-        proc = subprocess.Popen([a.engine_bin, "--serve", *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log,
-                                text=True, bufsize=1)
         try:
-            if not any(line.startswith("READY") for line in iter(proc.stdout.readline, "")):
-                raise EngineError("the engine ended before READY")
-            for context, ids, asked in prompts:
-                t = time.time()
-                generate(proc, before + ids, 1)   # leaves a checkpoint at the context's end, where every question goes on
-                print(f"context {context}: read in {time.time() - t:.1f} s", file=sys.stderr, flush=True)
-                key = hashlib.sha256(",".join(map(str, before + ids + after)).encode()).hexdigest()[:16]
-                for q in asked:
+            with Engine([a.engine_bin, "--serve", *args], log) as eng:
+                for context, ids, asked in prompts:
                     t = time.time()
-                    got, lps = generate(proc, before + ids + q["question"] + after + q["opening"], a.length)
-                    f.write(json.dumps({"context": context, "text": key, **{k: q[k] for k in ("passage", "kind", "depth", "want")},
-                                        "got": got, "lp": lps}) + "\n")
-                    f.flush()
-                    print(f"  passage {q['passage']} ({q['kind']}, at {q['depth']}): {right(q['want'], got)} of {a.length} "
-                          f"in {time.time() - t:.1f} s", file=sys.stderr, flush=True)
-            proc.stdin.write("QUIT\n")
-            proc.stdin.flush()
-            proc.wait(timeout=120)
-        except (EngineError, BrokenPipeError, subprocess.TimeoutExpired) as e:
-            print(f"long_copy: {e or type(e).__name__}; see {out / 'engine.log'}", file=sys.stderr)
+                    generate(eng, before + ids, 1)   # leaves a checkpoint at the context's end, where every question goes on
+                    print(f"context {context}: read in {time.time() - t:.1f} s", file=sys.stderr, flush=True)
+                    key = hashlib.sha256(",".join(map(str, before + ids + after)).encode()).hexdigest()[:16]
+                    for q in asked:
+                        t = time.time()
+                        got, lps = generate(eng, before + ids + q["question"] + after + q["opening"], a.length)
+                        f.write(json.dumps({"context": context, "text": key, **{k: q[k] for k in ("passage", "kind", "depth", "want")},
+                                            "got": got, "lp": lps}) + "\n")
+                        f.flush()
+                        print(f"  passage {q['passage']} ({q['kind']}, at {q['depth']}): {right(q['want'], got)} of {a.length} "
+                              f"in {time.time() - t:.1f} s", file=sys.stderr, flush=True)
+                eng.quit()
+        except EngineError as e:
+            print(f"long_copy: {e}; see {out / 'engine.log'}", file=sys.stderr)
             return 2
-        finally:
-            if proc.poll() is None:
-                proc.terminate()
-                proc.wait()
     print("\n".join(report(load(rows))))
     return 0
 
