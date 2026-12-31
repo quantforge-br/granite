@@ -211,6 +211,8 @@ class Mistral5Parser:
     can be closed: those of a call that is cut off or malformed are closed there, it gets no "tool_call", and what the
     model wrote after a mistake is text."""
 
+    content_marks = MARK[THINK] + MARK[CALL]
+
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = True):
         self.state = "content"
         self.buf = ""
@@ -298,7 +300,7 @@ class Mistral5Parser:
         if self.state == "reasoning":
             if self._text(out, MARK[THINK_END]):
                 self.state = "content"
-        elif mark := self._text(out, MARK[THINK] + MARK[CALL]):
+        elif mark := self._text(out, self.content_marks):
             self.state = "reasoning" if mark == MARK[THINK] else "call"
         return True
 
@@ -346,6 +348,12 @@ class Mistral5(Dialect):
 
     def parser(self, thinking, tools, stream_tools=True):
         return Mistral5Parser(thinking=thinking, tools=tools, stream_tools=stream_tools)
+
+    def parser_for_request(self, thinking, tools, tool_choice):
+        parser = self.parser(thinking, tools)
+        if frontend.tool_choice_of(tool_choice)[0] == "none":
+            parser.content_marks = MARK[THINK]    # [TOOL_CALLS] and [ARGS] stay in the text
+        return parser
 
     def literal_tags(self, controls):
         return frontend.literal_tags(controls)

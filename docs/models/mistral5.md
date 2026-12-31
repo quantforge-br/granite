@@ -207,8 +207,10 @@ less at the peak. The two write the same greedy text (120 of 120 replies).
 
 The server uses the `mistral5` encoder (`serve/models/mistral5.py`, following the release's v15 instruct tokenizer; there
 is no Jinja template). Reasoning uses `[THINK]` ... `[/THINK]` and calls use `[TOOL_CALLS]NAME[ARGS]{json}`. Only the
-control tokens count: the same text quoted in an answer or in a call's arguments stays text. A call cut off by
-`max_tokens` or with malformed arguments is not a call, but the arguments it streamed are closed into valid JSON.
+control tokens count. The same text quoted in an answer or in a call's arguments stays text. With explicit
+`tool_choice: "none"` or `{"type": "none"}`, the server returns even a call written with control tokens as text,
+including in a stream. For allowed calls, the server closes streamed arguments into valid JSON if `max_tokens`
+cuts off the call or its arguments are malformed. Such a call stays incomplete.
 
 The encoder accepts three `reasoning_effort` settings (`low`, `high` as the release default, and `max`). There is no
 switch to turn reasoning off, so `enable_thinking: false` renders as `low`. Numeric effort values are refused.

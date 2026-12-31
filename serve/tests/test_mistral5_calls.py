@@ -258,6 +258,16 @@ class Replies(Base):
         self.post({"messages": self.MSG, "tools": TOOLS, "tool_choice": "none"})
         self.assertNotIn("[AVAILABLE_TOOLS]", self.prompt())
 
+    def test_none_keeps_calls_and_the_following_answer_as_text(self):
+        reply = TWO + "\nDone."
+        self.serve(reply)
+        body = {"messages": self.MSG, "tools": TOOLS, "tool_choice": "none", "parallel_tool_calls": False}
+        answer = reply.split("[/THINK]")[1]
+        choice = self.post(body)["choices"][0]
+        self.assertFalse(choice["message"].get("tool_calls"))
+        self.assertEqual((choice["message"]["content"], choice["finish_reason"]), (answer, "stop"))
+        self.assertEqual(self.streamed(body), ("The user wants the weather.", answer, [], "stop"))
+
 
 class Opening(Base):
     """The pass that starts a thinking reply names the token it opens with, which the engine reads ahead as a guess."""
