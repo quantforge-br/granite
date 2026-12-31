@@ -117,6 +117,11 @@ they were made with, and checked by hash; a bad file is deleted. The folder is c
 write always leaves 4 GiB of the volume free. After a restart, a prompt that starts with a stored conversation reads it back. Not on
 `qwen4exp`, which parks no conversation.
 
+The disk key includes the applied residual edit. A validated zero edit shares the unedited key. On `mistral5` the
+key also distinguishes INT8 from FP8 and tensor-parallel experts from whole experts. With whole experts, moving an
+expert between cards can change the rounded sum, so the split per layer also matters. BasinKV stores FP8 rows
+in the same format as resident FP8. The first restart after this key change rebuilds old `mistral5` prefixes.
+
 ## Sleep: `--idle-sleep`
 
 After the given seconds without requests, the engine frees its VRAM: the card's copies of the experts planned into RAM go back to

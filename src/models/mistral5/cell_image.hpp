@@ -3,8 +3,22 @@
 #include "granite/models/mistral5/kernels.hpp"
 
 #include <algorithm>
+#include <map>
+#include <string>
 
 namespace granite::models::mistral5 {
+
+// The cards round their local sums before adding them. For whole experts, the primary card's share
+// per layer depends on free memory at load time. The host/device split within one card is immaterial.
+inline std::string cell_variant(KvFmt fmt, bool tp, const auto& primary) {
+    std::string key = "kv " + std::to_string(int(fmt));
+    if (tp) return key + " tp";
+    key += " peer";
+    std::map<int, int> counts;
+    for (const auto& r : primary) counts[r.layer] += r.n;
+    for (const auto& [layer, n] : counts) key += " " + std::to_string(layer) + "=" + std::to_string(n);
+    return key;
+}
 
 // A parked conversation may be cut at any position. Each buffer must have a constant number
 // of bytes per position, including the index tables whose unused tails stay on the device.

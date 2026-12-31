@@ -71,8 +71,9 @@ public:
         conversations.emplace((size_t) o.conversation_cache_mib << 20, (size_t) o.conversation_cache_slots);
         if (o.conversation_cache_disk_mib > 0) {
             const auto t0 = Clock::now();
-            const std::string text = "granite conversation state " + model_.desc().arch + " vision_in_engine " +
-                                     (o.vision_in_engine ? "1" : "0") + " edit " + std::to_string(session().edit_identity());
+            std::string text = "granite conversation state " + model_.desc().arch + " vision_in_engine " +
+                               (o.vision_in_engine ? "1" : "0") + " edit " + std::to_string(session().edit_identity());
+            if (const auto variant = session().conversation_variant(); !variant.empty()) text += " variant " + variant;
             const uint64_t identity = granite::core::conversation_store_hash_file(
                 o.model, granite::core::conversation_store_hash(text.data(), text.size(), 1));
             std::string de;

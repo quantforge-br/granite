@@ -148,6 +148,9 @@ public:
     /// The residual edit the session applies to what it reads, as a number that tells it from another edit (its vectors
     /// and its strength); 0 without one.
     virtual uint64_t edit_identity() const { return 0; }
+    /// Other resolved settings that change the persisted cells or the arithmetic of their prefix.
+    /// Empty for a model whose pack and edit already determine both.
+    virtual std::string conversation_variant() const { return {}; }
     /// Draws the token of row `row` of the last decoded window again under `bias` (n_vocab floats): the grammar's mask.
     virtual Result resample_row(int row, const float* bias, int32_t& token) { (void) row; (void) bias; (void) token; return {Status::NotImplemented, "this model cannot draw again"}; }
     /// The rows a decode window may hold; 1 when the session drafts nothing.

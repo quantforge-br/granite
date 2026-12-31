@@ -4,6 +4,14 @@
 using namespace granite::models::mistral5;
 
 int main() {
+    struct Range { int layer, n; };
+    const std::vector<Range> a{{0, 256}, {1, 240}}, b{{0, 256}, {1, 239}}, pieces{{0, 256}, {1, 230}, {1, 10}};
+    const auto fp8 = cell_variant(KvFmt::Fp8, true, a);
+    const auto peer = cell_variant(KvFmt::Fp8, false, a);
+    if (fp8 == cell_variant(KvFmt::Int8, true, a) || fp8 == peer) return 14;
+    if (peer == cell_variant(KvFmt::Fp8, false, b) || peer != cell_variant(KvFmt::Fp8, false, pieces)) return 15;
+    if (fp8 != cell_variant(KvFmt::Fp8, true, b)) return 16;
+
     constexpr size_t layers=8, ctx=5000, prefix=4099, stride=layers*kv_row_bytes(KvFmt::Fp8);
     std::vector<uint8_t> kv(ctx*stride), idx(ctx*layers*kIdxRowBytes);
     std::vector<SdsaCache> caches(layers);

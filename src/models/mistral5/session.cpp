@@ -974,6 +974,9 @@ public:
         const std::vector<float>& e=m.edit_.data;
         return e.empty()?0:core::conversation_store_hash(e.data(),e.size()*sizeof(float),0);
     }
+    std::string conversation_variant() const override {
+        return cell_variant(m.kv_,m.tp_,m.cards[0].experts);
+    }
     double once_ms() const override{return graphs.once;}
     bool goes_back_to(int64_t p) const override{return p==at||(held_at>=0&&p>=held_at&&p<at);}
     Result begin(const int* ids,int n,int64_t p) {
