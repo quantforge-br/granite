@@ -176,3 +176,15 @@ implementation at every window width, including downstream products at tile boun
 short norm checks. Both tests replay edited graphs with changing exchange counts at widths seven and nine.
 `--edit-bench` times dense and mixed updates on one card with a loopback peer. Verify actual peer traffic and
 session graphs separately on both cards.
+
+The optional `muse_glimmer_run_edit_rx` target also tests a late receive. On a card with mapped host memory
+and an independent copy engine, run the command below with asynchronous launches enabled. The target needs
+the CUDA driver library and GNU `timeout`. Its process limit covers a stalled launch as well as the wait itself.
+
+```bash
+CUDA_VISIBLE_DEVICES=0 cmake --build build --target muse_glimmer_run_edit_rx
+```
+
+An independent stream reads the old count while the graph is running, copies the new share, then signals the
+receiver. The test checks every residual on two replays at each of widths seven and nine. This single-card
+test isolates the receive ordering. Use two cards to check the real transport.
