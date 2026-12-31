@@ -78,6 +78,10 @@ class Dialect:
         """A dialect may need to distinguish an explicit "none" from a request with no tool schemas."""
         return self.parser(thinking, tools, stream_tools=True)
 
+    def replay_after_thinking(self, grammar: dict | None) -> bool:
+        """Whether the grammar needs the reply so far when the server closes the thinking."""
+        return False
+
     def literal_tags(self, controls) -> dict[str, str]:
         """Texts that stay plain text inside a message, with the private-use mark standing for each while the
         prompt is rendered."""

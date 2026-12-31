@@ -1794,7 +1794,10 @@ class Service:
                             break
                         # budget reached or turn ended in thinking: close it and continue; the next prompt extends this
                         # one, so the engine keeps its prefix
-                        reply_at = (reply_at or len(prompt)) if resumed and not (wrap or ended_thinking) else None
+                        replay = resumed
+                        if wrap or ended_thinking:
+                            replay = self.dialect.replay_after_thinking((sampling or {}).get(GRAMMAR_KEY))
+                        reply_at = (reply_at or len(prompt)) if replay else None
                         if ended_thinking:
                             closed_early = True
                             extra = self.tok.encode(self.dialect.reasoning_close + (force or ""), parse_special=True)

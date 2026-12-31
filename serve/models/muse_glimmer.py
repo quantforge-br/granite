@@ -342,6 +342,10 @@ class MuseGlimmer(Dialect):
         parser.allow_calls = frontend.tool_choice_of(tool_choice)[0] != "none"
         return parser
 
+    def replay_after_thinking(self, grammar):
+        # A commentary or a call before this self message may already have ruled out a JSON answer.
+        return bool(grammar and grammar.get("tools") and grammar.get("kind") in ("json_object", "json_schema"))
+
     def literal_tags(self, controls):
         """None: the template itself breaks the `<|` every control token starts with, in all the text of a request."""
         return {}

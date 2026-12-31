@@ -166,6 +166,7 @@ class ToolChoice(Base):
             self.assertEqual(got, (THOUGHT, "", self.CALL, "tool_calls"))
             first, second = self.prompts()
             self.assertEqual(second, first + SELF + THOUGHT + EOM + OPENER + self.OPENING)
+            self.assertNotIn(REPLY_AT_KEY, self.engine.requests[-1][1])
 
     def test_a_reply_that_opens_with_a_call_of_its_own_is_left_alone(self):
         for got in self.both({"messages": self.MSG, "tools": TOOLS, "tool_choice": "required"}, call("time")):
@@ -240,8 +241,38 @@ class ThinkingBudget(Base):
         self.assertEqual(got[1], answer)
         self.assertEqual([s.get(REPLY_AT_KEY) for s in self.engine.samplings], [None, len(self.engine.prompts[0])])
 
+    def test_json_with_tools_keeps_the_commentary_before_a_budget_close(self):
+        body = {"messages": self.MSG, "tools": TOOLS, "response_format": {"type": "json_object"}, "reasoning_budget_tokens": 64}
+        # The last token of the self header counts towards the budget. The server supplies the following NEXT.
+        thought = self.LONG[:63]
+        prefix = COMMENTARY + "Checking." + NEXT + SELF + thought + NEXT
+        for read in (self.whole, self.streamed):
+            with self.subTest(read=read.__name__):
+                self.serve_reply(prefix + call("time"))
+                self.assertEqual(read(body), (thought, "Checking.", [("time", {})], "tool_calls"))
+                first, _, last = self.engine.prompts
+                self.assertEqual(last, first + self.tok.encode(prefix, parse_special=True))
+                self.assertEqual([s.get(REPLY_AT_KEY) for s in self.engine.samplings], [None, len(first), len(first)])
+
 
 class JsonAnswer(Base):
+    def test_a_turn_that_ends_in_thinking_after_a_call_keeps_the_call(self):
+        form = {"type": "json_schema", "json_schema": {"name": "x", "schema": {"type": "object"}}}
+        self.serve(call("time") + NEXT + SELF + THOUGHT, call("get_weather", city="Paris", days=2))
+        got = self.whole({"messages": self.MSG, "response_format": form, "tools": TOOLS})
+        self.assertEqual(got, (THOUGHT, "", [("time", {}), PARIS], "tool_calls"))
+        (first, _), (_, sampling) = self.engine.requests
+        self.assertEqual(sampling.get(REPLY_AT_KEY), len(first))
+
+    def test_a_thinking_close_before_any_note_or_call_still_allows_json(self):
+        body = {"messages": self.MSG, "tools": TOOLS, "response_format": {"type": "json_object"}}
+        for choice in ("auto", "none"):
+            with self.subTest(choice=choice):
+                self.serve(SELF + THOUGHT, USER + '{"n": 4}')
+                self.assertEqual(self.whole({**body, "tool_choice": choice}), (THOUGHT, '{"n": 4}', [], "stop"))
+                (first, _), (_, sampling) = self.engine.requests
+                self.assertEqual(sampling.get(REPLY_AT_KEY), len(first) if choice == "auto" else None)
+
     def test_the_thinking_comes_first(self):
         form = {"type": "json_schema", "json_schema": {"name": "a", "strict": True, "schema": {"type": "object"}}}
         for got in self.both({"messages": self.MSG, "response_format": form}, SELF + "Easy." + NEXT + USER + '{"n": 4}'):

@@ -515,12 +515,13 @@ int main() {
         // thinking off: the answer's recipient only
         Guard off = start(R"({"kind":"json_object","think":false})");
         CHECK(off.scan(reply, 2, 0) == 1);
-        // a JSON answer with tools: the user gets the value alone, a tool its calls, and after a note or a call only calls
+        // a JSON answer with tools: a note or a call rules out the value, even across a thinking message
         ReplyForm form = mv.form;
         set_reply_form(form);
         const std::string tools = R"({"kind":"json_object","tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object","properties":{}}}}]})";
-        Guard value_only = start(tools), noted = start(tools), called = start(tools);
+        Guard value_only = start(tools), noted = start(tools), called = start(tools), thought = start(tools);
         set_reply_form(ReplyForm());
+        CHECK(thought.scan(reply, 17, 0) == -1);          // no note or call before the thinking: the value still passes
         const int32_t to_user[] = {9, 11, 6, 16};
         CHECK(value_only.scan(to_user, 4, 0) == 3);
         const int32_t object[] = {0, 1, 7};
@@ -532,8 +533,12 @@ int main() {
         CHECK(std::isinf(d5.masks[0][8]) && d5.masks[0][14] == 0.0f);
         const int32_t to_user_after[] = {5, 13, 9, 11};
         CHECK(noted.scan(to_user_after, 4, 0) == 3);
+        const int32_t think[] = {10, 6, 14, 7};          // the same header to self, then the server's close
+        CHECK(noted.scan(think, 4, 0) == -1);
+        CHECK(noted.scan(to_user_after, 4, 0) == 3);
         Draws d6{{12}, {}, {}};
         CHECK(noted.redraw({}, d6.draw(), d6.read(), tok) == Redraw::drawn && tok == 12);
+        CHECK(std::isinf(d6.masks[0][11]));
         const int32_t calls[] = {6, 16, 17, 7, 5, 13, 9, 12, 6, 16, 17, 8};
         CHECK(noted.scan(calls, 12, 0) == -1);
         const int32_t not_a_call[] = {9, 12, 6, 0};
