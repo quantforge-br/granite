@@ -1,6 +1,7 @@
 """GET /metrics and GET /api/logs - what the stats page reads - and the telemetry behind /metrics' hardware."""
 import collections
 import ctypes
+import io
 import json
 import os
 import stat
@@ -12,6 +13,7 @@ import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from unittest.mock import patch
 
 from serve.util import telemetry
 from serve.frontend import ChatTemplate
@@ -268,6 +270,32 @@ class SamplerLifetime(unittest.TestCase):
         httpd.shutdown()
         httpd.server_close()
         self.assertTrue(sampler.stopped())
+
+
+class ProcReadings(unittest.TestCase):
+    def test_guest_time_is_already_counted_in_user_and_nice(self):
+        rows = [io.StringIO("cpu  20 20 10 40 10 0 0 0 10 10\n"),
+                io.StringIO("cpu  40 40 20 80 20 0 0 0 20 20\n")]
+        with patch.object(telemetry, "open", side_effect=rows, create=True):
+            sampler = telemetry._CpuRamFallback()
+            self.assertEqual(sampler.cpu(), 50.0)
+        self.assertTrue(all(row.closed for row in rows))
+
+    def test_unavailable_or_truncated_sources(self):
+        for text in ("", "cpu 1 2 3", "cpu0 1 2 3 4 5 6 7 8", "cpu 1 2 3 4 5 z"):
+            with self.subTest(text=text), patch.object(telemetry, "open", return_value=io.StringIO(text), create=True):
+                self.assertIsNone(telemetry._CpuRamFallback().prev)
+        with patch.object(telemetry, "open", side_effect=PermissionError, create=True), \
+                patch.object(telemetry.platform, "processor", return_value="fallback"):
+            self.assertEqual(telemetry._cpu_name(), "fallback")
+            self.assertEqual(telemetry._CpuRamFallback.ram(), (None, None))
+
+    def test_close_on_early_return_and_read_failure(self):
+        name, memory = io.StringIO("model name : Example\n"), io.StringIO("MemTotal:\n")
+        with patch.object(telemetry, "open", side_effect=[name, memory], create=True):
+            self.assertEqual(telemetry._cpu_name(), "Example")
+            self.assertEqual(telemetry._CpuRamFallback.ram(), (None, None))
+        self.assertTrue(name.closed and memory.closed)
 
 
 class PerGpu(unittest.TestCase):

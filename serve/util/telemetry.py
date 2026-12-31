@@ -163,10 +163,14 @@ def gpu_reader(index=0):
 
 # ------------------------------------------------------------------------------------------------ CPU / RAM
 def _cpu_name():
-    if os.path.exists("/proc/cpuinfo"):
-        for line in open("/proc/cpuinfo", encoding="utf-8", errors="replace"):
-            if line.startswith("model name"):
-                return line.split(":", 1)[1].strip()
+    try:
+        with open("/proc/cpuinfo", encoding="utf-8", errors="replace") as info:
+            for line in info:
+                field, _, name = line.partition(":")
+                if field.strip() == "model name" and name.strip():
+                    return name.strip()
+    except OSError:
+        pass
     return platform.processor() or None
 
 
@@ -178,8 +182,13 @@ class _CpuRamFallback:
 
     def _times(self):
         try:
-            f = [int(x) for x in open("/proc/stat").readline().split()[1:]]
-            return f[3] + f[4], sum(f)
+            with open("/proc/stat", encoding="ascii") as stat:
+                fields = stat.readline().split()
+            if len(fields) < 9 or fields[0] != "cpu":
+                return None
+            # user and nice already include guest and guest_nice. Stop after steal.
+            times = [int(x) for x in fields[1:9]]
+            return times[3] + times[4], sum(times)
         except (OSError, ValueError):
             return None
 
@@ -193,11 +202,12 @@ class _CpuRamFallback:
     @staticmethod
     def ram():
         try:
-            info = dict(line.split(":", 1) for line in open("/proc/meminfo"))
+            with open("/proc/meminfo", encoding="ascii") as memory:
+                info = dict(line.split(":", 1) for line in memory)
             total = int(info["MemTotal"].split()[0]) * 1024
             avail = int(info["MemAvailable"].split()[0]) * 1024
             return total - avail, total
-        except (OSError, KeyError, ValueError):
+        except (OSError, KeyError, ValueError, IndexError):
             return None, None
 
 
