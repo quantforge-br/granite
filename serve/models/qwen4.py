@@ -89,9 +89,12 @@ class Qwen4Parser(frontend.OutputParser):
     trim_newlines = False
     call_in_reasoning = True
     by_id = True
+    allow_calls = True
     think_close, call_open, call_close = MARK["</think>"], MARK["<tool_call>"], MARK["</tool_call>"]
 
     def feed(self, delta: str, *, final: bool = False) -> list[frontend.Event]:
+        if not self.allow_calls:    # the opener is ordinary text in both the reasoning and the answer
+            delta = delta.replace(self.call_open, frontend.CALL_START)
         return [_event_text(e) for e in super().feed(delta, final=final)]
 
     def finish(self) -> list[frontend.Event]:
@@ -114,6 +117,11 @@ class Qwen4(Qwen):
 
     def parser(self, thinking, tools, stream_tools=True):
         return Qwen4Parser(thinking=thinking, tools=tools, stream_tools=stream_tools)
+
+    def parser_for_request(self, thinking, tools, tool_choice):
+        parser = self.parser(thinking, tools)
+        parser.allow_calls = frontend.tool_choice_of(tool_choice)[0] != "none"
+        return parser
 
     def video_text(self, times, rows):
         # Qwen4's processor replaces only the marker's pad, so the template's own start and end stay around the groups

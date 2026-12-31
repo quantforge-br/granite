@@ -268,8 +268,9 @@ the effort in the system turn, tool results in a `tool` turn. Thinking is on by 
 | `medium`, `high` | `high` |
 | `xhigh`, `max` | `xhigh` |
 
-Tool calls are `<tool_call><function=NAME><parameter=KEY>...` blocks, Qwen3.5's form; only the control token opens one,
-so markup quoted in a message stays text.
+Qwen4 uses Qwen3.5's `<tool_call><function=NAME><parameter=KEY>...` blocks. Only the control token opens a call,
+so quoted markup stays text. With explicit `tool_choice: "none"` or `{"type": "none"}`, the server also keeps
+the control tokens of a call as text in the reasoning or answer, including in a stream.
 
 ## Images
 

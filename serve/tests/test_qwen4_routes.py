@@ -178,6 +178,14 @@ class RoutesTest(unittest.TestCase):
                         r, c, calls = anthropic_reply(post(svc, "/v1/messages", body), stream)
                     self.assertEqual((r, c, calls), ("hm", prose, []))
 
+    def test_none_keeps_call_tokens_in_reasoning_and_content(self):
+        thought, answer = "Thinking.\n" + CALL, "Example.\n" + CALL + "\nDone."
+        for route, choice in (("openai", "none"), ("anthropic", {"type": "none"})):
+            for stream in (False, True):
+                with self.subTest(route=route, stream=stream):
+                    _, got = self.ask(route, stream, thought + "</think>" + answer, tool_choice=choice)
+                    self.assertEqual(got, (thought, answer, []))
+
     def test_a_required_choice_opens_the_call(self):
         # any tool: the prompt ends with the call's opening only, and the model names the tool
         rest = CALL[len("<tool_call>\n"):]
