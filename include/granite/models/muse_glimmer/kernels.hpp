@@ -144,7 +144,7 @@ struct PeerPart {
     const uint32_t* base = nullptr;   ///< not null: the count is `count` past what the card's memory holds here
 };
 
-/// A window's rows dealt to several blocks each: what residual_norm_quant (with `link`, without `edit`), gate_quant and
+/// A window's rows dealt to several blocks each: what residual_norm_quant (with `link`), gate_quant and
 /// swiglu_quant take as `meet`, where a row's blocks meet: meet_bytes() of the card's memory, zeroed once and then theirs.
 /// The bits are those of a call without it, which a card that cannot hold a call's blocks at once makes instead. The blocks
 /// of a call wait for each other, so no two streams of a card may run such calls at the same time.
@@ -154,6 +154,7 @@ constexpr size_t meet_bytes() { return (size_t) kRows * 512 + 16; }
 /// then the next product's input rms_norm(h[t], eps) * gain rounded to int8 into `act`.
 /// `other` (of rows of the model's width): the update is upd + other, each rounded to FP16, the bits pair_sum_half_local
 /// leaves of two parts on one card. `link`: the same of a part from the other card, for a window (T <= kRows).
+/// A linked edit uses several blocks only when its inputs and residual are aligned to four floats.
 void residual_norm_quant(float* h, const float* upd, const float* post_gain, float post_eps, const float* gain, float eps,
                          int64_t T, int64_t E, const Act& act, void* stream, const float* edit = nullptr, float edit_s = 0,
                          const float* other = nullptr, const PeerPart& link = {}, void* meet = nullptr);

@@ -156,13 +156,15 @@ __device__ __forceinline__ int round8(const float (&x)[8], float scale, uint32_t
 // A launch that has other work for these blocks calls between(stage) on its way: -1 for a token past the window's last, 0 as
 // the block starts to wait for the other card, 1 when it has the part, 2 after the residual's new row, 3 and 4 before and after
 // the scale.
-template <int PARTS, class Between>
+template <int PARTS, bool EDIT = false, class Between>
 __device__ __forceinline__ void norm_quant_split(int block, const Between& between, float* __restrict__ h, const float* __restrict__ upd,
                                                  const float* __restrict__ post_gain, float post_eps, const float* __restrict__ gain,
                                                  float eps, int64_t T, uint32_t* __restrict__ frag, float* __restrict__ sum,
-                                                 float* __restrict__ scales, PeerPart link, uint4* __restrict__ box) {
+                                                 float* __restrict__ scales, PeerPart link, uint4* __restrict__ box,
+                                                 const float* __restrict__ edit = nullptr, float edit_s = 0.0f) {
     constexpr int E = kOwn * kThreads, G = kOwn, R = 8 / PARTS;
     __shared__ __align__(16) float sq[G][32 * R];
+    __shared__ __align__(16) float basis[G][32 * R];
     __shared__ float part_of[16];
     __shared__ int gsum[G];
     const int tid = (int) threadIdx.x, part = block % PARTS;
@@ -189,13 +191,17 @@ __device__ __forceinline__ void norm_quant_split(int block, const Between& betwe
     }
     Meet m = meet_row(box, t, part, PARTS);
     if (tid < G) gsum[tid] = 0;
-    float a[8], u[8], pg[8], g[8];
+    float a[8], u[8], pg[8], g[8], direction[8];
     const size_t at = (size_t) t * E + c;
     if (own) {
         load8(h + at, a);
         load8(upd + at, u);
         load8(post_gain + c, pg);
         load8(gain + c, g);
+        if constexpr (EDIT) {
+            load8(edit + c, direction);
+            store8(&basis[k][8 * j], direction);
+        }
     }
     between(0);
     if (tid == 0) bk::exchange_wait(link.x, link.count);
@@ -211,14 +217,14 @@ __device__ __forceinline__ void norm_quant_split(int block, const Between& betwe
         for (int i = 0; i < 8; ++i)
             u[i] = half_part(u[i]) + __half2float(__ushort_as_half((unsigned short) (w[i] >> (16 * ((int) t & 1)))));
     }
-    // the sum of the row's squares: a column's of its 256 over the groups, a warp's, the row's eight warps'
-    const auto squares = [&](const float (&v)[8]) -> float {
+    // The dot and both sums of squares use the same columns, then the same eight warp totals in order.
+    const auto reduce = [&](const float (&v)[8], bool dot) -> float {
         if (own) store8(&sq[k][8 * j], v);
         __syncthreads();
         if (tid < 32 * R) {
             float s = 0.0f;
 #pragma unroll
-            for (int i = 0; i < G; ++i) s = __fmaf_rn(sq[i][tid], sq[i][tid], s);
+            for (int i = 0; i < G; ++i) s = __fmaf_rn(sq[i][tid], EDIT && dot ? basis[i][tid] : sq[i][tid], s);
             s = warp_sum(s);
             if ((tid & 31) == 0) part_of[tid >> 5] = s;
         }
@@ -235,7 +241,14 @@ __device__ __forceinline__ void norm_quant_split(int block, const Between& betwe
         for (int i = 0; i < 8; ++i) s += part_of[i];
         return s;
     };
-    const float ru = 1.0f / sqrtf(squares(u) / (float) E + post_eps);
+    if constexpr (EDIT) {
+        const float dot = reduce(u, true);
+        if (own)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) u[i] -= edit_s * direction[i] * dot;
+        __syncthreads();
+    }
+    const float ru = 1.0f / sqrtf(reduce(u, false) / (float) E + post_eps);
     if (own) {
 #pragma unroll
         for (int i = 0; i < 8; ++i) a[i] = a[i] + u[i] * ru * pg[i];
@@ -243,7 +256,7 @@ __device__ __forceinline__ void norm_quant_split(int block, const Between& betwe
     }
     between(2);
     __syncthreads();
-    const float r = 1.0f / sqrtf(squares(a) / (float) E + eps);
+    const float r = 1.0f / sqrtf(reduce(a, false) / (float) E + eps);
     float am = 0.0f;
     if (own)
 #pragma unroll

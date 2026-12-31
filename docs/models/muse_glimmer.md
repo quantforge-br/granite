@@ -127,11 +127,9 @@ layer's 2,048 positions: the other blocks end at once. A prompt's piece takes fe
 memory as FP16 rows, which the tensor cores' operands are read from with `ldmatrix`; a global layer's next tile of
 cells arrives while a tile is computed.
 
-Between the products a chunk's row is one block, which holds its values in registers from the first read to the
-rounding. A window has too few rows to fill a card that way, so each of its rows is dealt to four to eight blocks,
-which meet in the card's memory for the row's norm and its largest value. A window's residual norm tells the other card
-that this card's part has crossed, reads its own arrays while it waits for the other's, and adds that part itself. The
-next product is the same launch: its blocks ask for their first weights while a few of them run the norm.
+A chunk normalizes one row per block. An INT4 window can use four or eight blocks per row. They read local inputs
+while waiting for the peer, add both parts and meet for each norm and the largest magnitude. Edited updates meet
+first for the dot in the same order as one block. Only unedited updates can fuse the next product into that launch.
 
 A window's layers are graphs, captured on each card the first time the window's number of rows is seen, once for a path
 and once for a tree, and cut at the layers the drafter reads. The kernels read the window's position from the card's

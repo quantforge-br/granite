@@ -481,6 +481,15 @@ __global__ void __launch_bounds__(1024 / PARTS) norm_quant_split_kernel(float* _
     norm_quant_split<PARTS>((int) blockIdx.x, [](int) {}, h, upd, post_gain, post_eps, gain, eps, T, frag, sum, scales, link, box);
 }
 
+template <int PARTS>
+__global__ void __launch_bounds__(1024 / PARTS) edited_norm_quant_split_kernel(
+    float* __restrict__ h, const float* __restrict__ upd, const float* __restrict__ post_gain, float post_eps,
+    const float* __restrict__ gain, float eps, int64_t T, uint32_t* __restrict__ frag, float* __restrict__ sum,
+    float* __restrict__ scales, PeerPart link, uint4* __restrict__ box, const float* __restrict__ edit, float edit_s) {
+    norm_quant_split<PARTS, true>((int) blockIdx.x, [](int) {}, h, upd, post_gain, post_eps, gain, eps, T, frag, sum, scales, link, box,
+                                  edit, edit_s);
+}
+
 // A block's threads for a call of T rows: a window's rows are few blocks, each row's time its block's own.
 unsigned row_threads(int64_t T) { return T <= kRows ? kWide : kThreads; }
 // The same for a row of n values rounded item by item: of a window's threads only the last warp's may have no item.
@@ -521,13 +530,18 @@ void residual_norm_quant(float* h, const float* upd, const float* post_gain, flo
         kernel<<<(unsigned) act_tokens(T), kThreads, 0, (cudaStream_t) stream>>>(h, upd, other, post_gain, post_eps, gain, eps, T, act.frag,
                                                                                act.sum, act.scale, edit, edit_s, link);
     };
-    const auto split = [&](auto kernel, int parts, int threads) {
+    const auto split = [&](auto kernel, int parts, int threads, auto... args) {
         kernel<<<(unsigned) (act_tokens(T) * parts), threads, 0, (cudaStream_t) stream>>>(
-            h, upd, post_gain, post_eps, gain, eps, T, act.frag, act.sum, act.scale, link, static_cast<uint4*>(meet));
+            h, upd, post_gain, post_eps, gain, eps, T, act.frag, act.sum, act.scale, link, static_cast<uint4*>(meet), args...);
     };
     static_assert(8 * 8 <= kMeetBlocks && kRows * 4 <= kMeetBlocks);
     static std::atomic<signed char> known[kCards];
+    static std::atomic<signed char> edited[kCards];
+    const auto aligned = [](const float* p) { return reinterpret_cast<uintptr_t>(p) % alignof(float4) == 0; };
     if (link.recv && meet && !edit && together(known, norm_quant_split_kernel<8>, 128, norm_quant_split_kernel<4>, 224)) T <= 8 ? split(norm_quant_split_kernel<8>, 8, 128) : split(norm_quant_split_kernel<4>, 4, 224);
+    else if (link.recv && meet && edit && aligned(edit) && aligned(h) && aligned(upd) && aligned(post_gain) && aligned(gain) &&
+             together(edited, edited_norm_quant_split_kernel<8>, 128, edited_norm_quant_split_kernel<4>, 224))
+        T <= 8 ? split(edited_norm_quant_split_kernel<8>, 8, 128, edit, edit_s) : split(edited_norm_quant_split_kernel<4>, 4, 224, edit, edit_s);
     else if (link.recv) own(residual_norm_quant_own_kernel<true>);
     else if (E == kOwn * kThreads) own(residual_norm_quant_own_kernel<false>);
     else

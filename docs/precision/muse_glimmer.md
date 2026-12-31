@@ -170,3 +170,9 @@ The [edit](../models/muse_glimmer.md#residual-refusal-edit) is loaded at run tim
 and MLP updates before the post-residual norm. It leaves the INT4 pack as it is, and strength zero is the baseline. For
 a short comparison, run the `conv`, `struct` and `prose` fixtures with the base, zero, `0.75`, `1.0` and `1.15`, at
 `--spec 0`, seed 42 and a 16k prefill.
+
+For INT4, `muse_glimmer_kernels_parity --edit-full` checks the linked norm against FP64 and the single-block
+implementation at every window width, including downstream products at tile boundaries. `--edit-check` runs the
+short norm checks. Both tests replay edited graphs with changing exchange counts at widths seven and nine.
+`--edit-bench` times dense and mixed updates on one card with a loopback peer. Verify actual peer traffic and
+session graphs separately on both cards.

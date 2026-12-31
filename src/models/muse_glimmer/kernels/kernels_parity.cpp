@@ -46,6 +46,10 @@ namespace bk = granite::kernels;
 
 int g_fail = 0;
 
+void check_cuda(cudaError_t e) {
+    if (e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));
+}
+
 void expect(bool ok, const char* what) {
     if (!ok) {
         std::printf("FAIL %s\n", what);
@@ -78,7 +82,7 @@ T* zeros(size_t n) {
 template <class T>
 std::vector<T> host(const T* p, size_t n) {
     std::vector<T> h(n);
-    cudaMemcpy(h.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost);
+    check_cuda(cudaMemcpy(h.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost));
     return h;
 }
 
@@ -181,6 +185,7 @@ std::vector<uint32_t> frag_scales(const Weights& w) {
 struct DevAct {
     Act a;
     int64_t T = 0, K = 0;
+    DevAct(Act view, int64_t tokens, int64_t width) : a(view), T(tokens), K(width) {}
     DevAct(int64_t tokens, int64_t width, bool wide = false) : T(tokens), K(width) {
         a.frag = zeros<uint32_t>(act_frag_bytes(T, K) / 4);
         a.sum = zeros<float>(act_sum_bytes(T, K) / 4);
@@ -1162,6 +1167,334 @@ void test_row_calls() {
     }
 }
 
+struct EditStorage {
+    std::vector<void*> buffers;
+    cudaStream_t side = nullptr;
+    cudaEvent_t begin = nullptr, end = nullptr;
+    cudaGraph_t graph = nullptr;
+    cudaGraphExec_t exec = nullptr;
+    EditStorage() = default;
+    EditStorage(const EditStorage&) = delete;
+    EditStorage& operator=(const EditStorage&) = delete;
+    ~EditStorage() {
+        if (exec) cudaGraphExecDestroy(exec);
+        if (graph) cudaGraphDestroy(graph);
+        if (side) cudaStreamDestroy(side);
+        if (begin) cudaEventDestroy(begin);
+        if (end) cudaEventDestroy(end);
+        for (auto* p : buffers) cudaFree(p);
+    }
+    template <class T>
+    T* alloc(size_t n) {
+        buffers.push_back(nullptr);
+        check_cuda(cudaMalloc(&buffers.back(), n * sizeof(T)));
+        return static_cast<T*>(buffers.back());
+    }
+    template <class T>
+    T* copy(const std::vector<T>& v) {
+        auto* p = alloc<T>(v.size());
+        check_cuda(cudaMemcpy(p, v.data(), v.size() * sizeof(T), cudaMemcpyHostToDevice));
+        return p;
+    }
+    DevAct act(int rows, int width) {
+        return {{alloc<uint32_t>(act_frag_bytes(rows, width) / 4), alloc<float>(act_sum_bytes(rows, width) / 4),
+                 alloc<float>(act_tokens(rows))}, rows, width};
+    }
+};
+
+// A ready peer makes the same input available to both paths. A real link is checked separately in the engine.
+struct EditRows {
+    static constexpr int E = 6656;
+    static constexpr uint32_t base = 5;
+    static constexpr float eps = 1e-5f, post_eps = 1e-8f;
+    std::vector<float> h, mine, other, pg, gain, basis;
+    EditStorage storage;
+    float *d_pg, *d_gain, *d_basis;
+    uint32_t *meet, *words;
+    PeerPart link;
+
+    EditRows(unsigned seed) : h(rnd(kRows * E, -2, 2, seed)), mine(rnd(kRows * E, -0.004f, 0.004f, seed + 1)),
+                              other(rnd(kRows * E, -0.004f, 0.004f, seed + 2)), pg(rnd(E, 0.5f, 1.5f, seed + 3)),
+                              gain(rnd(E, 0.5f, 1.5f, seed + 4)), basis(rnd(E, -1, 1, seed + 5)) {
+        double norm = 0;
+        for (float v : basis) norm += (double) v * v;
+        for (float& v : basis) v = (float) (v / std::sqrt(norm));
+        d_pg = storage.copy(pg), d_gain = storage.copy(gain), d_basis = storage.copy(basis);
+        meet = storage.copy(std::vector<uint32_t>(meet_bytes() / 4));
+        words = storage.copy(std::vector<uint32_t>{0, 0, 1u << 30, 0, base});
+        link.x.sent = link.sent = words;
+        link.x.peer_box = words + 1;
+        link.x.box = words + 2;
+        link.x.abort = words + 3;
+        link.base = words + 4;
+    }
+    void run(float* residual, const float* update, int rows, const DevAct& a, float strength, bool split) {
+        ++link.count;
+        residual_norm_quant(residual, update, d_pg, post_eps, d_gain, eps, rows, E, a.a, nullptr,
+                            strength ? d_basis : nullptr, strength, nullptr, link, split ? meet : nullptr);
+    }
+
+    // FP16 is the link format. All arithmetic after unpacking the parts is in double precision.
+    void reference(int t, float strength, const RowBits& got, double& abs_max, double& rel_max) const {
+        std::vector<double> u(E), ref(E);
+        double dot = 0, su = 0, ss = 0, am = 0;
+        for (int i = 0; i < E; ++i) {
+            const int at = t * E + i;
+            u[i] = (double) h2f(half_of(mine[at])) + h2f(half_of(other[at]));
+            dot += basis[i] * u[i];
+        }
+        for (int i = 0; i < E; ++i) {
+            u[i] -= (double) strength * basis[i] * dot;
+            su += u[i] * u[i];
+        }
+        const double ru = 1.0 / std::sqrt(su / E + post_eps);
+        for (int i = 0; i < E; ++i) {
+            ref[i] = h[t * E + i] + u[i] * ru * pg[i];
+            ss += ref[i] * ref[i];
+            const double err = std::fabs(ref[i] - got.out[i]);
+            abs_max = std::max(abs_max, err);
+            rel_max = std::max(rel_max, err / std::max(std::fabs(ref[i]), 1e-30));
+        }
+        below(scaled_err(got.out, ref), 2e-6, "edited residual against FP64");
+        const double r = 1.0 / std::sqrt(ss / E + eps);
+        bool quant = true;
+        for (int g = 0; g < E / kWGroup; ++g) {
+            int sum = 0;
+            for (int i = g * kWGroup; i < (g + 1) * kWGroup; ++i) {
+                const double x = ref[i] * r * gain[i];
+                am = std::max(am, std::fabs(x));
+                quant &= std::isfinite(got.out[i]) && std::abs(got.q[i]) <= 127 &&
+                         std::fabs(got.q[i] * (double) got.scale - x) <= 0.501 * got.scale + 1e-5;
+                sum += got.q[i];
+            }
+            quant &= got.sums[g] == (float) sum;
+        }
+        expect(quant && h2f(bk::f16_from_f32(got.scale)) == got.scale && std::fabs(got.scale - am / 127) <= 2e-3 * am / 127,
+               "edited FP16 scale, int8 values and sums against FP64");
+    }
+};
+
+template <class T>
+bool same_bits(const T* a, const T* b, size_t n) {
+    return std::memcmp(host(a, n).data(), host(b, n).data(), n * sizeof(T)) == 0;
+}
+
+bool same_act(const DevAct& a, const DevAct& b) {
+    return a.T == b.T && a.K == b.K && same_bits(a.a.frag, b.a.frag, act_frag_bytes(a.T, a.K) / 4) &&
+           same_bits(a.a.sum, b.a.sum, act_sum_bytes(a.T, a.K) / 4) && same_bits(a.a.scale, b.a.scale, act_tokens(a.T));
+}
+
+void poison_act(const DevAct& a, cudaStream_t stream = nullptr) {
+    check_cuda(cudaMemsetAsync(a.a.frag, 0xff, act_frag_bytes(a.T, a.K), stream));
+    check_cuda(cudaMemsetAsync(a.a.sum, 0xff, act_sum_bytes(a.T, a.K), stream));
+    check_cuda(cudaMemsetAsync(a.a.scale, 0xff, act_tokens(a.T) * sizeof(float), stream));
+}
+
+// As in a session, the graph holds an exchange offset and reads a different base on every replay.
+void check_edit_replay(EditRows& x, const std::vector<float>& h, const float* update, float strength, const float* old_h,
+                       const DevAct& old_a, uint32_t* rounds) {
+    EditStorage batch;
+    const int rows = (int) old_a.T;
+    auto* residual = batch.alloc<float>(h.size());
+    const auto act = batch.act(rows, x.E);
+    auto* base = batch.alloc<uint32_t>(1);
+    PeerPart call = x.link;
+    call.base = base;
+    call.count = 1;
+    check_cuda(cudaStreamCreateWithFlags(&batch.side, cudaStreamNonBlocking));
+    check_cuda(cudaStreamBeginCapture(batch.side, cudaStreamCaptureModeRelaxed));
+    try {
+        residual_norm_quant(residual, update, x.d_pg, x.post_eps, x.d_gain, x.eps, rows, x.E, act.a, batch.side,
+                            x.d_basis, strength, nullptr, call, x.meet);
+    } catch (...) {
+        cudaStreamEndCapture(batch.side, &batch.graph);
+        throw;
+    }
+    check_cuda(cudaStreamEndCapture(batch.side, &batch.graph));
+    check_cuda(cudaGraphInstantiateWithFlags(&batch.exec, batch.graph, 0));
+    for (int i = 0; i < 2; ++i) {
+        const uint32_t before = x.base + x.link.count++;
+        check_cuda(cudaMemcpyAsync(base, &before, sizeof(before), cudaMemcpyHostToDevice, batch.side));
+        check_cuda(cudaMemcpyAsync(residual, h.data(), h.size() * sizeof(float), cudaMemcpyHostToDevice, batch.side));
+        poison_act(act, batch.side);
+        check_cuda(cudaGraphLaunch(batch.exec, batch.side));
+        check_cuda(cudaStreamSynchronize(batch.side));
+        const auto words = host(x.words, 5), box = host(x.meet, meet_bytes() / 4);
+        expect(words[0] == before + 1 && words[1] == words[0] && words[3] == 0, "replayed exchange count and abort");
+        for (int t = 0; t < kRows; ++t) {
+            if (t < rows) rounds[t] += 4;
+            expect(box[t * 128] == rounds[t], "replayed row meetings");
+        }
+        expect(same_bits(old_h, residual, h.size()) && same_act(old_a, act), "replayed edited outputs and padding");
+    }
+}
+
+void test_edit_rows(bool full, bool require_split = true) {
+    constexpr int E = EditRows::E;
+    EditStorage fixtures;
+    std::vector<Fq4> shares;
+    if (full)
+        for (int rows : {4352, 2064, 19968, 8208}) {
+            const auto w = random_weights(rows, E, 104 + rows);
+            shares.push_back({fixtures.copy(frag_codes(w)), fixtures.copy(frag_scales(w)), rows, E});
+        }
+    double abs_max = 0, rel_max = 0;
+    int checked = 0;
+    bool skipped[2] = {};
+    if (full) check_cuda(cudaStreamCreateWithFlags(&fixtures.side, cudaStreamNonBlocking));
+    float* const side_y = full ? fixtures.alloc<float>(kRows * shares.front().rows) : nullptr;
+    for (unsigned seed : {117u, 143u}) {
+        EditRows x(seed);
+        if (seed == 143) x.mine[(kRows - 1) * E + 3] = 70000, x.other[(kRows - 1) * E + 4] = -70000;
+        uint32_t rounds[kRows] = {};
+        for (float strength : {0.75f, 0.0f, 2.0f, 1e-24f}) {
+            if (!full && strength != 0.75f && seed == 143) continue;
+            std::vector<RowBits> anchor;
+            // The same token moves through every position with distinct neighbours. The first call supplies every row.
+            const auto widths = full ? std::vector<int>{16, 1, 9, 8, 7, 15, 2, 14, 3, 13, 4, 12, 5, 11, 6, 10}
+                                     : std::vector<int>{16, 1, 7, 8, 9, 15};
+            for (int rows : widths) {
+                if (!full && strength != 0.75f && rows != 16 && rows != 1) continue;
+                const int first = kRows - rows;
+                std::vector<float> h(x.h.begin() + first * E, x.h.end()), mine(x.mine.begin() + first * E, x.mine.end());
+                std::vector<uint16_t> part(window_bytes(rows, E) / 2);
+                for (int t = 0; t < rows; ++t)
+                    for (int i = 0; i < E; ++i) part[sent_at(t, i, rows)] = half_of(x.other[(first + t) * E + i]);
+                EditStorage batch;
+                float *old_h = batch.copy(h), *new_h = batch.copy(h), *d_mine = batch.copy(mine);
+                x.link.recv = batch.copy(part);
+                DevAct old_a = batch.act(rows, E), new_a = batch.act(rows, E);
+                poison_act(new_a);
+                x.run(old_h, d_mine, rows, old_a, strength, false);
+                if (full) {
+                    check_cuda(cudaDeviceSynchronize());
+                    fq4_rows(shares.front(), old_a.a, rows, side_y, 0, fixtures.side);
+                }
+                x.run(new_h, d_mine, rows, new_a, strength, true);
+                check_cuda(cudaDeviceSynchronize());
+                const auto box = host(x.meet, meet_bytes() / 4);
+                const bool split = box[0] != rounds[0];
+                if (!split) skipped[strength != 0] = true;
+                for (int t = 0; t < kRows; ++t) {
+                    if (split && t < rows) rounds[t] += strength ? 4 : 3;
+                    expect(box[t * 128] == rounds[t], "only live split rows met");
+                }
+                expect(box[kRows * 128] == 0 && box[kRows * 128 + 1] == 0, "norm_rows gate was untouched");
+                const auto words = host(x.words, 5);
+                expect(words[0] == x.link.count + x.base && words[1] == words[0] && words[3] == 0, "exchange count, base and abort");
+                expect(same_act(old_a, new_a), "all rows including padding");
+                if (split && seed == 117 && strength == 0.75f && (rows == 7 || rows == 9))
+                    check_edit_replay(x, h, d_mine, strength, old_h, old_a, rounds);
+                for (int t = 0; t < rows; ++t) {
+                    const auto got = row_bits(new_h, new_a, t, E);
+                    const auto old = row_bits(old_h, old_a, t, E);
+                    if (rows == kRows) anchor.push_back(old);
+                    expect(got == old && got == anchor[first + t], "edited row bits vs one block and another position");
+                    x.reference(first + t, strength, got, abs_max, rel_max);
+                    ++checked;
+                }
+                if (strength == 0.75f && (rows == 1 || rows == 7 || rows == 8 || rows == 9 || rows == 15 || rows == 16))
+                    for (const Fq4& w : shares) {
+                        const size_t n = rows * w.rows;
+                        EditStorage product;
+                        auto* a = product.alloc<float>(n);
+                        auto* b = product.alloc<float>(n);
+                        fq4_rows(w, old_a.a, rows, a, 0, nullptr);
+                        fq4_rows(w, new_a.a, rows, b, 0, nullptr);
+                        check_cuda(cudaDeviceSynchronize());
+                        expect(same_bits(a, b, n) && (&w != &shares.front() || same_bits(side_y, b, n)), "edited product bits");
+                    }
+                if (rows == 1 && strength == 0.75f) {
+                    auto shifted = x.gain;
+                    shifted.insert(shifted.begin(), 0);
+                    auto* const original = x.d_gain;
+                    x.d_gain = batch.copy(shifted) + 1;
+                    float* unaligned = batch.copy(h);
+                    x.run(unaligned, d_mine, rows, new_a, strength, true);
+                    check_cuda(cudaDeviceSynchronize());
+                    expect(host(x.meet, 1)[0] == rounds[0] && row_bits(unaligned, new_a, 0, E) == anchor.back(),
+                           "an unaligned gain uses the scalar path");
+                    x.d_gain = original;
+                }
+            }
+        }
+    }
+    for (int i = 0; i < 2; ++i)
+        if (skipped[i]) {
+            std::printf("linked edit: skipped %s split coverage on fallback\n", i ? "edited" : "unedited");
+            expect(!require_split, "the requested split path must run");
+        }
+    std::printf("linked edit: %d rows, FP64 residual max abs %.8g rel %.8g, %d failures\n", checked, abs_max, rel_max, g_fail);
+}
+
+// Isolated loopback. Input and peer copies are outside the timed spans.
+void bench_edit_rows(bool short_run) {
+    constexpr int E = EditRows::E;
+    EditRows x(121);
+    if (!short_run) x.link.x.box = x.link.x.peer_box;
+    auto& begin = x.storage.begin;
+    auto& end = x.storage.end;
+    check_cuda(cudaEventCreate(&begin));
+    check_cuda(cudaEventCreate(&end));
+    for (int rows : {1, 8, 16}) {
+        std::vector<uint16_t> part(window_bytes(rows, E) / 2);
+        for (int t = 0; t < rows; ++t)
+            for (int i = 0; i < E; ++i) part[sent_at(t, i, rows)] = half_of(x.other[t * E + i]);
+        EditStorage batch;
+        x.link.recv = batch.copy(part);
+        float *h = batch.copy(x.h), *input = batch.copy(x.h), *update = batch.copy(x.mine);
+        DevAct a = batch.act(rows, E);
+        for (int active : {104, 40}) {
+            if (short_run && active != 104) continue;
+            const auto before = host(x.meet, 1)[0];
+            const auto call = [&](bool split, int i) {
+                const float s = i * 40 % 104 < active ? 0.75f : 0.0f;
+                x.run(h, update, rows, a, s, split || s == 0);
+            };
+            if (short_run) {
+                for (bool split : {false, true}) {
+                    check_cuda(cudaMemcpy(h, input, rows * E * sizeof(float), cudaMemcpyDeviceToDevice));
+                    for (int i = 0; i < 20; ++i) call(split, 0);
+                    check_cuda(cudaEventRecord(begin));
+                    for (int i = 0; i < 50; ++i) call(split, 0);
+                    check_cuda(cudaEventRecord(end));
+                    check_cuda(cudaEventSynchronize(end));
+                    float ms = 0;
+                    check_cuda(cudaEventElapsedTime(&ms, begin, end));
+                    std::printf("linked edit T=%d %s%.4f us\n", rows, split ? "split " : "", ms * 1000.0 / 50);
+                }
+                expect(host(x.meet, 1)[0] == before + 70 * 4, "timed edit took the split path");
+                continue;
+            }
+            std::vector<double> samples[2];
+            for (int round = -10; round < 25; ++round)
+                for (bool split : {false, true, true, false}) {
+                    check_cuda(cudaMemcpy(h, input, rows * E * sizeof(float), cudaMemcpyDeviceToDevice));
+                    check_cuda(cudaEventRecord(begin));
+                    for (int i = 0; i < 104; ++i) call(split, i);
+                    check_cuda(cudaEventRecord(end));
+                    check_cuda(cudaEventSynchronize(end));
+                    float ms = 0;
+                    check_cuda(cudaEventElapsedTime(&ms, begin, end));
+                    if (round >= 0) samples[split].push_back(ms * 1000.0 / 104);
+                }
+            expect(host(x.meet, 1)[0] == before + 70u * (active * 4 + (104 - active) * 6), "mixed split dispatch");
+            // Useful bytes once per tensor. The peer stores a word per token pair and the output includes padding.
+            const double bytes = E * (8 + 4.0 * active / 104 + 12 * rows + 4 * ((rows + 1) / 2)) +
+                                 act_frag_bytes(rows, E) + act_sum_bytes(rows, E) + act_tokens(rows) * 4;
+            for (bool split : {false, true}) {
+                auto& v = samples[split];
+                std::sort(v.begin(), v.end());
+                const double median = (v[24] + v[25]) / 2;
+                std::printf("linked edit T=%d active=%d %s%.4f us  IQR %.4f..%.4f  %.2f effective GB/s\n", rows, active,
+                            split ? "split " : "control ", median, v[12], v[37], bytes / median / 1000);
+            }
+        }
+        check_cuda(cudaDeviceSynchronize());
+        expect(host(x.words, 5)[3] == 0 && host(x.meet, 1)[0] != 0, "loopback completion and split dispatch");
+    }
+}
+
 // A row's blocks meet several times a call, each at its own pace: with another stream's reads in the way, one may still
 // look for a meeting that its neighbours have left for the next.
 void test_meetings_beside_a_stream() {
@@ -1646,6 +1979,14 @@ int main(int argc, char** argv) {
         return 1;
     }
     try {
+        if (argc == 2 && (std::strcmp(argv[1], "--edit-check") == 0 || std::strcmp(argv[1], "--edit-full") == 0)) {
+            test_edit_rows(std::strcmp(argv[1], "--edit-full") == 0);
+            return g_fail ? 1 : 0;
+        }
+        if (argc == 2 && (std::strcmp(argv[1], "--edit-cost") == 0 || std::strcmp(argv[1], "--edit-bench") == 0)) {
+            bench_edit_rows(std::strcmp(argv[1], "--edit-cost") == 0);
+            return g_fail ? 1 : 0;
+        }
         if (argc > 1 && std::strcmp(argv[1], "--sustained") == 0) {
             sustained(argc > 2 ? std::atof(argv[2]) : 20.0, argc > 3 ? std::atoll(argv[3]) : 512);
             return 0;
@@ -1671,6 +2012,7 @@ int main(int argc, char** argv) {
         test_block_attention(6, 2, 7, 60, 96);
         test_glue();
         test_row_calls();
+        test_edit_rows(false, false);
         test_meetings_beside_a_stream();
         test_cells_copy();
         test_drafts();
