@@ -70,6 +70,8 @@ class MuseGlimmerParser:
     break (reasoning) or a blank line (text) apart. Text that may still grow into a marker is held back; text outside
     the format is shown as it is."""
 
+    allow_calls = True
+
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = True):
         self.state = "content"
         self.buf = ""
@@ -103,7 +105,8 @@ class MuseGlimmerParser:
         self.buf = self.buf[end + len(_MESSAGE):]
         to = m.group(1)
         self.body = BODIES.get(to, "text")
-        self._enter(self.body if to in BODIES and to not in self.tools else "call")
+        is_tool = self.allow_calls and (to not in BODIES or to in self.tools)
+        self._enter("call" if is_tool else self.body)
         return True
 
     def _between(self, final: bool) -> bool:
@@ -333,6 +336,11 @@ class MuseGlimmer(Dialect):
 
     def parser(self, thinking, tools, stream_tools=True):
         return MuseGlimmerParser(thinking=thinking, tools=tools, stream_tools=stream_tools)
+
+    def parser_for_request(self, thinking, tools, tool_choice):
+        parser = self.parser(thinking, tools)
+        parser.allow_calls = frontend.tool_choice_of(tool_choice)[0] != "none"
+        return parser
 
     def literal_tags(self, controls):
         """None: the template itself breaks the `<|` every control token starts with, in all the text of a request."""

@@ -185,6 +185,23 @@ class ToolChoice(Base):
             self.post({"messages": self.MSG, "tools": TOOLS, "tool_choice": choice})
             self.assertEqual('{"name": "get_weather"' in self.prompts()[0], offered, choice)
 
+    def test_none_keeps_call_bodies_as_text(self):
+        other = call("unlisted")
+        self.serve(ONE + NEXT + other + NEXT + USER + "Done.")
+        text = "\n\n".join(("Checking.", ONE.rsplit(MESSAGE, 1)[1], other.split(MESSAGE)[1], "Done."))
+        for extra in ({"tools": TOOLS, "tool_choice": "none", "parallel_tool_calls": False}, {"tool_choice": {"type": "none"}}):
+            for read in (self.whole, self.streamed):
+                with self.subTest(choice=extra["tool_choice"], read=read.__name__):
+                    got = read({"messages": self.MSG, **extra})
+                    self.assertEqual(got, (THOUGHT, text, [], "stop"))
+
+    def test_undeclared_calls_without_an_explicit_none(self):
+        self.serve(call("unlisted"))
+        for extra in ({}, {"tools": [], "tool_choice": "auto"}, {"tools": TOOLS}):
+            for read in (self.whole, self.streamed):
+                with self.subTest(extra=extra, read=read.__name__):
+                    self.assertEqual(read({"messages": self.MSG, **extra}), ("", "", [("unlisted", {})], "tool_calls"))
+
 
 class ThinkingBudget(Base):
     """The model opens its thinking itself: the budget still caps the engine's passes, so no pass writes past it and the

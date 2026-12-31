@@ -1493,7 +1493,7 @@ class Service:
             sampling = {**self.sampling_defaults, **req_values}
         # the pass that starts a thinking reply tells the engine the token it opens with
         guess_opening = bool(thinking) and self.opening is not None
-        parser = self.dialect.parser(thinking, tools, stream_tools=True)
+        parser = self.dialect.parser_for_request(thinking, tools, (sampling or {}).get("tool_choice"))
         detok, n, finish = Detokenizer(self.tok, self.marks), 0, "length"
         lp_channels = LogprobChannels(thinking) if (sampling or {}).get(LOGPROBS_KEY) is not None else None
         thinking_n = 0                                 # tokens written while thinking

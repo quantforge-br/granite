@@ -74,6 +74,10 @@ class Dialect:
         server where it is."""
         raise NotImplementedError
 
+    def parser_for_request(self, thinking: bool, tools: list[dict] | None, tool_choice):
+        """A dialect may need to distinguish an explicit "none" from a request with no tool schemas."""
+        return self.parser(thinking, tools, stream_tools=True)
+
     def literal_tags(self, controls) -> dict[str, str]:
         """Texts that stay plain text inside a message, with the private-use mark standing for each while the
         prompt is rendered."""

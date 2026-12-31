@@ -185,16 +185,13 @@ next window: a draft changes the speed and never what the text is drawn from. `-
 
 ## Chat, tools and thinking
 
-The server uses the release's chat template. A reply is a list of messages, each addressed to a recipient:
-
-| Recipient | Served as |
-| --- | --- |
-| `to=self` | reasoning |
-| `to=user`, `to=commentary` | text |
-| any other name, or one of these that the request names a tool by | a tool call |
+The release's template addresses each message of a reply to a recipient. `to=self` carries reasoning, and `to=user`
+and `to=commentary` carry text. Any other recipient can carry a tool call, as can a recipient named as a tool in the
+request. With `tool_choice` omitted or set to `auto`, the server recognizes calls even without tool definitions.
+With explicit `tool_choice: "none"` or `{"type": "none"}`, it returns the call block as text, including in a stream.
 
 A call is an `<atem:function_calls>` block with one `<atem:invoke name="...">` and an `<atem:parameter>` per argument.
-The tool grammar starts only where the block opens a message, right after its header: the same tag quoted inside the
+The tool grammar starts only where the block opens a message, right after its header. The same tag quoted inside the
 reasoning is text. So are `<|start|>`, `<|message|>` and `<|eom|>` where the model spells them in ordinary tokens.
 
 The template names four reasoning efforts, `low`, `medium`, `high` and `xhigh`, and has no switch that turns the
