@@ -9,6 +9,15 @@ if(BUILD_TESTING)
   target_include_directories(muse_glimmer_kernels_parity PRIVATE ${_gpu_include_directories})
   target_link_libraries(muse_glimmer_kernels_parity PRIVATE muse_glimmer_kernels kernels_infra ${_gpu_runtime_target})
   granite_gpu_test(NAME muse_glimmer_kernels_parity COMMAND muse_glimmer_kernels_parity)
+  # Manual only. The receive test needs a copy engine that progresses beside a running graph.
+  if(TARGET CUDA::cuda_driver)
+    add_executable(muse_glimmer_edit_rx_parity EXCLUDE_FROM_ALL ${_mg}/kernels/edit_rx_parity.cpp)
+    target_link_libraries(muse_glimmer_edit_rx_parity PRIVATE muse_glimmer_kernels CUDA::cuda_driver ${_gpu_runtime_target})
+    # A blocking CUDA launch can prevent the host polling deadline from running.
+    add_custom_target(muse_glimmer_run_edit_rx
+      COMMAND timeout --kill-after=2s 12s $<TARGET_FILE:muse_glimmer_edit_rx_parity>
+      DEPENDS muse_glimmer_edit_rx_parity VERBATIM)
+  endif()
   add_executable(muse_glimmer_iq_parity ${_mg}/kernels/iq_parity.cpp)
   target_include_directories(muse_glimmer_iq_parity PRIVATE ${_gpu_include_directories} ${CMAKE_CURRENT_SOURCE_DIR}/tests)
   target_link_libraries(muse_glimmer_iq_parity PRIVATE muse_glimmer_kernels ${_gpu_runtime_target})
