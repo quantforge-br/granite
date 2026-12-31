@@ -123,8 +123,8 @@ __device__ __forceinline__ void store8(float* p, const float (&v)[8]) {
     *reinterpret_cast<float4*>(p) = make_float4(v[0], v[1], v[2], v[3]);
     *reinterpret_cast<float4*>(p + 4) = make_float4(v[4], v[5], v[6], v[7]);
 }
-__device__ __forceinline__ uint32_t* words_of(uint32_t* frag, int64_t t, int KS, int c) {
-    return frag + (((size_t) (t >> 3) * KS + (c >> 6)) * 32 + (size_t) (t & 7) * 4 + ((c >> 3) & 3)) * 4 + ((c >> 5) & 1);
+__device__ __forceinline__ size_t word_index(int64_t t, int KS, int c) {
+    return (((size_t) (t >> 3) * KS + (c >> 6)) * 32 + (size_t) (t & 7) * 4 + ((c >> 3) & 3)) * 4 + ((c >> 5) & 1);
 }
 __device__ __forceinline__ uint32_t low_nibbles(uint32_t b) {   // of four bytes, side by side in 16 bits
     b &= 0x0f0f0f0fu;
@@ -169,12 +169,12 @@ __device__ __forceinline__ void norm_quant_split(int block, const Between& betwe
     const int64_t t = block / PARTS;
     const int k = tid / (4 * R), j = tid % (4 * R), c = kWGroup * k + 32 * R * part + 8 * j;
     const bool own = k < G;
-    uint32_t* const to = words_of(frag, t, E / 64, c);
-    float* const sums = sum + ((size_t) (t >> 3) * G + tid) * 8 + (t & 7);   // tid < G
+    const size_t to = word_index(t, E / 64, c);
+    const size_t group = ((size_t) (t >> 3) * G + tid) * 8 + (t & 7);
     if (t >= T) {
         between(-1);
-        if (part == 0 && tid < G) *sums = 0.0f;
-        if (own) to[0] = to[2] = 0u;
+        if (part == 0 && tid < G) sum[group] = 0.0f;
+        if (own) frag[to] = frag[to + 2] = 0u;
         if (part == 0 && tid == 0) scales[t] = 0.0f;
         return;
     }
@@ -184,7 +184,7 @@ __device__ __forceinline__ void norm_quant_split(int block, const Between& betwe
         bk::st_release_sys(link.x.peer_box, link.count);
     }
     if (part == 0 && tid == 0) {   // the zeros, before the blocks that add to them have met this thread
-        for (int i = 0; i < G; ++i) sums[8 * i] = 0.0f;
+        for (int i = 0; i < G; ++i) sum[group + 8 * i] = 0.0f;
         __threadfence();
     }
     Meet m = meet_row(box, t, part, PARTS);
@@ -236,9 +236,11 @@ __device__ __forceinline__ void norm_quant_split(int block, const Between& betwe
         return s;
     };
     const float ru = 1.0f / sqrtf(squares(u) / (float) E + post_eps);
+    if (own) {
 #pragma unroll
-    for (int i = 0; i < 8; ++i) a[i] = a[i] + u[i] * ru * pg[i];
-    if (own) store8(h + at, a);
+        for (int i = 0; i < 8; ++i) a[i] = a[i] + u[i] * ru * pg[i];
+        store8(h + at, a);
+    }
     between(2);
     __syncthreads();
     const float r = 1.0f / sqrtf(squares(a) / (float) E + eps);
@@ -253,9 +255,9 @@ __device__ __forceinline__ void norm_quant_split(int block, const Between& betwe
     __syncthreads();
     const float scale = act_scale(meet_max(m, am, part_of));
     between(4);
-    if (own) atomicAdd(&gsum[k], round8(a, scale, to));
+    if (own) atomicAdd(&gsum[k], round8(a, scale, frag + to));
     __syncthreads();
-    if (tid < G) atomicAdd(sums, (float) gsum[tid]);
+    if (tid < G) atomicAdd(sum + group, (float) gsum[tid]);
     meet_end(m, t, scale, scales);
 }
 

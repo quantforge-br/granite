@@ -412,11 +412,11 @@ __global__ void __launch_bounds__(kWide) value_quant_split_kernel(const float* _
     const int64_t t = blockIdx.x / parts;
     const int g0 = G * part / parts, groups = G * (part + 1) / parts - g0, c = g0 * kWGroup + tid * 8;
     const bool own = tid < 32 * groups;
-    uint32_t* const to = words_of(frag, t, n / 64, c);
-    float* const sums = sum + ((size_t) (t >> 3) * G + g0 + tid) * 8 + (t & 7);   // tid < groups
+    const size_t to = word_index(t, n / 64, c);
+    const size_t group = ((size_t) (t >> 3) * G + g0 + tid) * 8 + (t & 7);
     if (t >= T) {
-        if (own) to[0] = to[2] = 0u;
-        if (tid < groups) *sums = 0.0f;
+        if (own) frag[to] = frag[to + 2] = 0u;
+        if (tid < groups) sum[group] = 0.0f;
         if (part == 0 && tid == 0) scales[t] = 0.0f;
         return;
     }
@@ -436,9 +436,9 @@ __global__ void __launch_bounds__(kWide) value_quant_split_kernel(const float* _
         }
     }
     const float scale = act_scale(meet_max(m, am, peak));
-    if (own) atomicAdd(&gsum[tid >> 5], round8(v, scale, to));
+    if (own) atomicAdd(&gsum[tid >> 5], round8(v, scale, frag + to));
     __syncthreads();
-    if (tid < groups) *sums = (float) gsum[tid];
+    if (tid < groups) sum[group] = (float) gsum[tid];
     meet_end(m, t, scale, scales);
 }
 
@@ -459,7 +459,7 @@ __global__ void __launch_bounds__(kPeakThreads) peak_quant_kernel(const float* _
         const int c = g * kWGroup + 8 * lane;
         float v[8];
         load8(x + (size_t) t * n + c, v);
-        int s = round8(v, scale, words_of(frag, t, n / 64, c));
+        int s = round8(v, scale, frag + word_index(t, n / 64, c));
 #pragma unroll
         for (int o = 16; o; o >>= 1) s += __shfl_xor_sync(0xffffffffu, s, o);
         if (lane == 0) sum[((size_t) (t >> 3) * G + g) * 8 + (t & 7)] = (float) s;
