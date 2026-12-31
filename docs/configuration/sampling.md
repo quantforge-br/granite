@@ -78,6 +78,9 @@ them, and decode speed stays within a few percent.
 - **Tool calls:** the grammar starts where the model opens a call, or at the opening the server writes for a forced one (`tool_choice`), and
   holds the call to the tool's name and parameter schema. Parameters may come in any order, optional ones anywhere; one the tool does not
   declare is refused. `strict: true` asks for the same on a server started with `--no-grammar`. A call written inside the thinking is not held.
+- **Engines without `--grammar` support** return HTTP 400 for JSON response formats and tools that explicitly request
+  `strict: true`. The server checks this before generation or streaming begins. Plain text and non-strict tools still work.
+  With `tool_choice: "none"` the server ignores tool constraints and still checks the requested response format.
 - **One call at a time:** with `parallel_tool_calls: false` (Chat Completions, Responses) or `disable_parallel_tool_use: true` in Messages'
   `tool_choice`, the server ends the reply after its first call, with the grammar on or off. The reply ends as with any call: `tool_calls`,
   `tool_use` or `completed`. The model writes nothing after that call, so a sentence it would have added there is not in the reply either.

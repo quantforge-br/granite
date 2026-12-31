@@ -21,7 +21,7 @@ from serve import ROOT
 from serve.api.anthropic import anthropic_collect, anthropic_events, error_body as anthropic_error_body
 from serve.api.documents import sources as document_sources
 from serve.engine.errors import ClientGone, EngineDied, EngineError, EngineStarting, EngineStuck, GpuBusy, ModelBusy
-from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY
+from serve.api.grammar import REQUEST_KEY as GRAMMAR_KEY, GrammarError
 from serve.api.logit_bias import REQUEST_KEY as BIAS_KEY, checked as checked_bias
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, checked as checked_logprobs
 from serve.config import checked_answer_cap, checked_sampling
@@ -745,7 +745,8 @@ def make_handler(target: Service | Router):
             messages, tools, kw = openai_to_messages(req)
             tools, force = forced_call(req.get("tool_choice"), tools, self.svc.dialect.forced_opening)   # a bad choice is a 400 before streaming
             check_format(req.get("response_format"))
-            self.svc.require_grammar(req.get("response_format"))
+            req[GRAMMAR_KEY] = self.svc.grammar_for(tools, req.get("tool_choice"), req.get("tools"),
+                                                   req.get("response_format"))
             checked_sampling(req)                             # a sampling value out of range is a 400 likewise
             max_new = checked_answer_cap(req, "max_completion_tokens", "max_tokens")
             checked_return_progress(req)                      # and a return_progress that is not a boolean
@@ -756,8 +757,6 @@ def make_handler(target: Service | Router):
             self._take_turn(bool(req.get("stream")))
             self.svc.load()
             req[BIAS_KEY] = checked_bias(req, self.svc.engine)     # a bad logit_bias is a 400 before streaming
-            req[GRAMMAR_KEY] = self.svc.grammar_for(tools, req.get("tool_choice"), req.get("tools"),
-                                               req.get("response_format"))
             messages = self.svc.dialect.with_format(messages, req.get("response_format"), tools)
             ids, thinking, max_new = self.svc.prepare(messages, tools, kw, max_new, force=force,
                                                  image_access=self._image_access())
@@ -886,17 +885,15 @@ def make_handler(target: Service | Router):
             except ValueError as e:
                 raise ResponsesError(str(e), "tool_choice") from None
             kw = responses_api.template_kwargs(req)
+            response_format = responses_api.text_format(req)
             try:
-                check_format(responses_api.text_format(req))
+                check_format(response_format)
+                req[GRAMMAR_KEY] = self.svc.grammar_for(tools, req.get("tool_choice"), req.get("tools"), response_format)
             except ValueError as e:
+                if isinstance(e, GrammarError) and e.param == "tools":
+                    raise ResponsesError(str(e), "tools") from None
                 raise ResponsesError(str(e).replace("response_format", "text.format"), "text.format") from None
-            try:
-                self.svc.require_grammar(responses_api.text_format(req))
-            except ValueError as e:
-                raise ResponsesError(str(e).replace("response_format", "text.format"), "text.format") from None
-            req[GRAMMAR_KEY] = self.svc.grammar_for(tools, req.get("tool_choice"), req.get("tools"),
-                                               responses_api.text_format(req))
-            messages = self.svc.dialect.with_format(messages, responses_api.text_format(req), tools)
+            messages = self.svc.dialect.with_format(messages, response_format, tools)
             noted = self.svc.__dict__.setdefault("hosted_tools_noted", set())   # once per tool
             if set(skipped) - noted:
                 print(f"[server] warning: /v1/responses ignores hosted tools {', '.join(sorted(set(skipped) - noted))}", flush=True)
@@ -966,10 +963,11 @@ def make_handler(target: Service | Router):
             max_new = checked_answer_cap(req, "max_tokens")
             response_format = anthropic_format(req)            # structured outputs
             try:
-                self.svc.require_grammar(response_format)
-            except ValueError as e:
-                raise ValueError(str(e).replace("response_format json_schema and json_object", "output_config.format json_schema")) from None
-            req[GRAMMAR_KEY] = self.svc.grammar_for(tools, req.get("tool_choice"), req.get("tools"), response_format)
+                req[GRAMMAR_KEY] = self.svc.grammar_for(tools, req.get("tool_choice"), req.get("tools"), response_format)
+            except GrammarError as e:
+                config = req.get("output_config")
+                key = "output_config.format" if isinstance(config, dict) and config.get("format") is not None else "output_format"
+                raise ValueError(str(e).replace("response_format json_schema and json_object", key + " json_schema")) from None
             self.svc.reasoning_budget(req)                         # a bad value is a 400 before streaming
             checked_sampling(req)                             # likewise a sampling value out of range
             req[LOGPROBS_KEY] = checked_logprobs(req)         # granite's logprobs, as Chat Completions takes them

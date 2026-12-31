@@ -269,7 +269,7 @@ def build_model(a, cfg: dict, logs, multi: bool, known) -> Service:
             print(tagged("model", "unloaded, the first request loads it"), flush=True)
         has_grammar = known is not None and "--grammar" in known
         if a.grammar and not has_grammar:
-            print(tagged("warning", "grammar is on but this engine has no --grammar; requests go without one"), flush=True)
+            print(tagged("warning", "engine lacks --grammar, JSON formats and strict tools will return HTTP 400"), flush=True)
         gwords = grammar_words(known)
         cdir = flag_value(engine_args(cfg), "--conversation-cache-dir")
         cmib = flag_value(engine_args(cfg), "--conversation-cache-disk-mib") or "0"

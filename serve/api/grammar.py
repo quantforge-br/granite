@@ -13,6 +13,14 @@ from serve.frontend import tool_choice_of
 REQUEST_KEY = "_grammar"        # in the request dict handed to the engine
 
 
+class GrammarError(ValueError):
+    """A request explicitly needs a constraint the engine cannot enforce."""
+
+    def __init__(self, message: str, param: str = "response_format"):
+        super().__init__(message)
+        self.param = param
+
+
 def _strict(value) -> bool:
     """True when a tool list (any API shape, namespaces included) or a schema spec has strict: true."""
     if isinstance(value, dict):
@@ -28,36 +36,39 @@ def _as_function(tool: dict) -> dict:
         else {"type": "function", "function": tool}
 
 
-def grammar_spec(enabled: bool, tools, tool_choice, raw_tools, response_format) -> dict | None:
+def grammar_spec(enabled: bool, tools, tool_choice, raw_tools, response_format, *, supported: bool = True) -> dict | None:
     """The `grammar` value for a request, or None. `tools`: the tools offered (None when there are none or
     tool_choice is none); `raw_tools`: the request's tools as received, for strict; `response_format`: the chat
     path's shape ({"type": "json_schema", "json_schema": {...}} or {"type": "json_object"}), None for text.
     A JSON format with tools under tool_choice auto: the answer is tool calls or the JSON value."""
     answer = None
     kind = response_format.get("type") if isinstance(response_format, dict) else None
+    if not supported:
+        if kind in ("json_schema", "json_object"):
+            raise GrammarError("response_format json_schema and json_object need an engine with --grammar support")
+        if tools and _strict(raw_tools):
+            raise GrammarError("tools with strict: true need an engine with --grammar support", "tools")
+        return None
     if kind == "json_schema":
         spec = response_format.get("json_schema") or {}
         if enabled or spec.get("strict") is True:
             answer = {"kind": "json_schema", "schema": spec["schema"]}
     elif kind == "json_object" and enabled:
         answer = {"kind": "json_object"}
+    if kind in ("json_schema", "json_object") and not answer:
+        raise GrammarError("response_format json_schema and json_object (structured output) need grammar enabled "
+                           "on this server; start it without --no-grammar, or send strict: true")
     if not tools:
         return answer
     calls = [_as_function(t) for t in tools]
     if answer and tool_choice_of(tool_choice)[0] == "auto":
         return dict(answer, tools=calls)
-    if enabled or _strict(raw_tools):
+    if enabled or answer or _strict(raw_tools):
         choice, name = tool_choice_of(tool_choice)
         if choice == "named":                   # by the name its tool is offered under, a namespace's included
             tool_choice = {"type": "function", "name": name}
         return {"kind": "tools", "tools": calls, "tool_choice": "auto" if tool_choice is None else tool_choice}
     return None
-
-
-def unenforced(enabled: bool, response_format) -> bool:
-    """True when response_format asks for JSON output but the request would get no grammar key."""
-    kind = response_format.get("type") if isinstance(response_format, dict) else None
-    return kind in ("json_schema", "json_object") and grammar_spec(enabled, None, None, None, response_format) is None
 
 
 def engine_key(spec: dict | None) -> str:

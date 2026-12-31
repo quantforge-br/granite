@@ -28,7 +28,7 @@ from serve.prompt import CTX_SLACK, PromptText, overflow_error, room_error
 from serve.util.text import Detokenizer, StopMatcher, control_literals, stop_strings
 from serve.engine.image_source import USAGE as IMAGE_USAGE, VIDEO as VIDEO_KIND, ImageRefused, ImageSources
 from serve.engine.vision import IMAGE_WAITING_BYTES, VIDEO_MAX_TOKENS, VIDEO_READS, VIDEO_REQUEST_BYTES, Vision
-from serve.api.grammar import grammar_spec, unenforced
+from serve.api.grammar import grammar_spec
 from serve.api.logprobs import REQUEST_KEY as LOGPROBS_KEY, Channels as LogprobChannels, entry as logprob_entry
 from serve.config import GRAMMAR_DEFAULT
 
@@ -510,17 +510,9 @@ class Service:
             why = f"{e}: {note}" if note else str(e)
         print(f"[server] warning: {why} (the next request restarts it{', log ' + log if log else ''})", flush=True)
 
-    def require_grammar(self, response_format) -> None:
-        """A JSON response format the engine would not enforce is refused rather than silently served as free text."""
-        if unenforced(self.grammar, response_format):
-            raise ValueError("response_format json_schema and json_object (structured output) need grammar enabled "
-                             "on this server; start it without --no-grammar, or send strict: true")
-
     def grammar_for(self, tools, tool_choice, raw_tools, response_format) -> dict | None:
-        """The engine request's `grammar` value (api.grammar.grammar_spec); None when the engine cannot take it."""
-        if not self.grammar_engine:
-            return None
-        return grammar_spec(self.grammar, tools, tool_choice, raw_tools, response_format)
+        """Resolve constraints before queueing. Reject requests that explicitly need an unavailable grammar."""
+        return grammar_spec(self.grammar, tools, tool_choice, raw_tools, response_format, supported=self.grammar_engine)
 
     def load(self):
         """Start the engine if unloaded (POST /load and every generation request); may raise GpuBusy."""

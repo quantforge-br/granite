@@ -29,12 +29,14 @@ SCHEMA = {"type": "object", "properties": {"a": {"type": "integer"}}}
 
 class Fixture:
     grammar = False
+    grammar_engine = True
 
     @classmethod
     def setUpClass(cls):
         tok = ByteTokenizer()
         cls.engine = MockEngine(tok, "</think>\n\n{\"a\": 1}", max_context=4096)
-        cls.svc = Service(cls.engine, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"), grammar=cls.grammar)
+        cls.svc = Service(cls.engine, tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"),
+                          grammar=cls.grammar, grammar_engine=cls.grammar_engine)
         cls.httpd = serve(cls.svc, port=0)
         cls.base = f"http://127.0.0.1:{cls.httpd.server_address[1]}"
 
@@ -130,6 +132,10 @@ class GrammarOff(Fixture, unittest.TestCase):
                                                                    "parameters": FN["parameters"]}]})
         self.assertEqual(g["kind"], "tools")
         self.assertEqual(g["tools"][0]["function"]["name"], "get_weather")
+
+    def test_strict_schema_with_forced_tool_constrains_the_call(self):
+        g = self.chat(tools=[TOOL], tool_choice="required", response_format=self.json_schema(strict=True))
+        self.assertEqual(g, {"kind": "tools", "tools": [TOOL], "tool_choice": "required"})
 
     def test_strict_json_format_with_plain_tools(self):
         g = self.chat(tools=[TOOL], response_format=self.json_schema(strict=True))
@@ -244,12 +250,47 @@ class GrammarOn(Fixture, unittest.TestCase):
         self.assertEqual(json.loads(out[-1]["content"][0]["text"]), {"a": 1})
 
 
-class EngineWithoutTheFlag(unittest.TestCase):
-    def test_no_key_sent(self):
-        tok = ByteTokenizer()
-        svc = Service(MockEngine(tok, "ok"), tok, ChatTemplate.from_file(ROOT / "serve/chat_template.jinja"), grammar=True,
-                      grammar_engine=False)
-        self.assertIsNone(svc.grammar_for([TOOL], None, [STRICT_TOOL], None))
+class EngineWithoutTheFlag(Fixture, unittest.TestCase):
+    grammar = True
+    grammar_engine = False
+
+    def test_no_key_for_plain_or_optional_requests(self):
+        self.assertIsNone(self.chat())
+        self.assertIsNone(self.chat(response_format={"type": "text"}))
+        self.assertIsNone(self.chat(tools=[TOOL]))
+        self.assertIsNone(self.chat(tools=[STRICT_TOOL], tool_choice="none"))
+
+    def test_unsupported_constraints_rejected_before_generation(self):
+        chat = {"model": "granite", "messages": [{"role": "user", "content": "hi"}]}
+        response = {"model": "granite", "input": "hi"}
+        fmt = {"type": "json_schema", "name": "s", "schema": SCHEMA, "strict": True}
+        tool = {"type": "function", **FN, "strict": True}
+        cases = [
+            ("/v1/chat/completions", dict(chat, response_format={"type": "json_object"}), "response_format"),
+            ("/v1/chat/completions", dict(chat, response_format=self.json_schema(strict=True)), "response_format"),
+            ("/v1/chat/completions", dict(chat, tools=[STRICT_TOOL]), "tools"),
+            ("/v1/responses", dict(response, text={"format": fmt}), "text.format"),
+            ("/v1/responses", dict(response, tools=[{"type": "namespace", "name": "n", "tools": [tool]}]), "tools"),
+            ("/v1/messages", dict(chat, max_tokens=32, output_config={"format": fmt}), "output_config.format"),
+            ("/v1/messages", dict(chat, max_tokens=32, output_format=fmt), "output_format"),
+            ("/v1/messages", dict(chat, max_tokens=32, tools=[
+                {"name": "t", "input_schema": FN["parameters"], "strict": True}]), "tools"),
+        ]
+        before = len(self.engine.requests)
+        for path, request, field in cases:
+            for stream in (False, True):
+                with self.subTest(path=path, field=field, stream=stream):
+                    code, error = self.refused(path, dict(request, stream=stream))
+                    self.assertEqual(code, 400)
+                    self.assertIn(field, error["message"])
+                    self.assertIn("--grammar", error["message"])
+                    if path == "/v1/responses":
+                        self.assertEqual(error["param"], field)
+                    self.assertEqual(len(self.engine.requests), before)
+
+
+class EngineAndOptionOff(EngineWithoutTheFlag):
+    grammar = False
 
 
 class Wire(unittest.TestCase):
