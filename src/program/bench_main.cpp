@@ -239,7 +239,7 @@ struct Options {
     std::string spec;                    // --spec N: the engine argument of the same name
     std::string gpu;                     // --gpu: the cards (gpu_select.hpp); one after -- wins
     std::vector<std::string> decode;     // -t: conv, struct, prose
-    std::vector<long long> depths;       // -p: prefill depths in tokens
+    std::vector<long long> depths;       // -p: nominal depths, in units of 1/16384 of the fixture body
     bool sel_decode = false, sel_prefill = false;
     int reps = 1;
     bool quality = false, no_windows = false, print_command = false;
@@ -259,7 +259,8 @@ void usage(const std::string& engine) {
         "what to run (default: -p 16384 -t conv,struct,prose; giving one of -p / -t runs only what is given)\n"
         "  -t LIST            decode fixtures, any of conv,struct,prose; they always run in that order, because\n"
         "                     draft state carries across requests: one fixture alone does not match a full run\n"
-        "  -p LIST            prefill depths in tokens (16384,32768,65536,131072; 32k style also accepted)\n"
+        "  -p LIST            nominal prefill depths (16384,32768,65536,131072 or 32k style)\n"
+        "                     16384 uses one fixture body. See prompt_tokens in JSON for the actual input length.\n"
         "  -r N               repetitions of the whole set (default 1); with N > 1 the table shows mean +- stddev\n"
         "                     and the first repetition is the cold one\n"
         "  --quality [N]      the quality gate on N chunks (default 20): PPL / KLD / top-1 against --kld-base,\n"
@@ -273,7 +274,7 @@ void usage(const std::string& engine) {
         "\n"
         "community row\n"
         "  --community        the fixed preset \"community-1\" for the public benchmark table: the three decode\n"
-        "                     fixtures, a 16384-token prefill and a 65536-token prefill, once each, with int8 KV cache\n"
+        "                     fixtures and prefills at nominal depths 16384 and 65536, once each, with int8 KV cache\n"
         "                     where the model takes it, else the KV format the model's adapter names for community rows, else its own default (the row records the model and the\n"
         "                     KV format used), and the engine's own defaults otherwise (no warm-up, no repetition, drafting at its\n"
         "                     default). The decode fixtures and each prefill run in their own fresh engine process, so\n"
@@ -319,8 +320,8 @@ void usage(const std::string& engine) {
         "  conv.ids struct.ids prose.ids   one line each: the comma-separated token ids of the chat-templated\n"
         "                                  prompt (thinking off, generation prompt added)\n"
         "  prefill.ids                     three lines: the ids before the body, the body, the ids after the body;\n"
-        "                                  the body is the 16384-token depth, cut or repeated to the asked depth,\n"
-        "                                  and 4 random ids are inserted before it so the prompt cache cannot match\n"
+        "                                  the body length scales by depth / 16384, rounded to the nearest token\n"
+        "                                  (one at minimum). Add the prefix, 4 random ids to avoid cache hits, and the suffix.\n"
         "  Prompts: conv  \"Explain how a B-tree differs from an LSM tree, with a worked example of\n"
         "  each. About 600 words.\" (1200 tokens, temperature 0.6); struct  the JSON-array prompt (up to 8192 tokens,\n"
         "  temperature 0); prose  \"Write an essay on the Odyssey.\" (1200 tokens,\n"
@@ -468,7 +469,7 @@ const Fixture kDecode[] = {
     {"struct", "struct.ids", 8192, 0.0},
     {"prose", "prose.ids", 1200, 0.6},
 };
-constexpr long long kPrefillBase = 16384;   // the base body's depth in tokens
+constexpr long long kPrefillBase = 16384;   // nominal depth of one fixture body, whose token count varies by model
 constexpr long long kCommunityPrefillShort = 16384, kCommunityPrefillLong = 65536;   // the community preset's depths
 constexpr long long kPrefillBaseDecode = 32;
 
@@ -542,7 +543,7 @@ WinStats window_stats(const LogBlock& b) {
 struct Result {
     std::string name;   // conv, struct, prose, prefill
     int run = 0;
-    long long depth = 0;   // prefill: requested depth in tokens
+    long long depth = 0;   // nominal prefill depth. d.prompt counts the actual input tokens.
     Done d;
     int sm_mhz = -1, mem_mhz = -1;
     WinStats win;

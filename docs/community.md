@@ -14,6 +14,12 @@ Optional keys are `notes` (at most 200 characters), `cpu` (at most 80 characters
 `accept_*_pct` (0 to 100) and `draft_len_*` fields below. `python3 tools/check_benchmarks.py docs/community/benchmarks.json`
 checks the file and its canonical format.
 
+The names `prefill_16k_tps` and `prefill_64k_tps` refer to one and four copies of the fixture body.
+The tokenizer determines how many tokens each copy contains. The engine also reads the prefix, four random
+token IDs and the suffix. For example, the Muse Glimmer fixture at `-p 16384` has 14,682 input tokens
+(151 + 4 + 14,511 + 16). In regular `granite-bench -o json` output, `depth_tokens` gives the nominal depth
+and `prompt_tokens` gives the length of the entire input.
+
 ## Add your run
 
 1. Stop any running granite server (the GPUs must be free), then run `granite-bench --community --model PACK`. It starts
