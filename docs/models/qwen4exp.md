@@ -121,8 +121,9 @@ folds its FFN output. The converter checks zero-scale layers before omitting the
 the input pack. Choose a separate output file. `--force` can replace a previous output but refuses either input,
 including aliases through hard links or symbolic links.
 
-Both loaders validate zero-scale layers before omitting them from the upload and edit identity. The engine skips full
-pack hashes at startup. Run `python3 tools/model_file.py verify FILE.granite` to check each section's SHA-256.
+Both loaders validate zero-scale layers before omitting them from the upload and edit identity. The engine rejects
+duplicate keys anywhere in the pack's `meta` section, including a repeated layer scale. It skips full pack hashes
+at startup. Run `python3 tools/model_file.py verify FILE.granite` to check each section's SHA-256.
 
 ## Architecture
 

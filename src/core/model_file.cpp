@@ -375,7 +375,11 @@ bool ModelFile::load_meta(std::string& err) {
     if (meta_loaded_) return true;
     std::vector<uint8_t> raw;
     if (!read("meta", raw, err)) return false;
-    if (!parse_json((const char*) raw.data(), raw.size(), meta_, err)) { err = path_ + ": meta: " + err; return false; }
+    // The pack, like a separate edit file, must give one unambiguous value for each field.
+    if (!parse_document((const char*) raw.data(), raw.size(), meta_, err, true)) {
+        err = path_ + ": meta: " + err;
+        return false;
+    }
     if (!meta_.is_object()) { err = path_ + ": meta is not a JSON object"; return false; }
     meta_loaded_ = true;
     return true;

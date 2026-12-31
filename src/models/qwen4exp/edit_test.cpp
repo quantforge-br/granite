@@ -89,7 +89,7 @@ Tensor* find(std::vector<Tensor>& t, const std::string& name) {
 }
 
 // A sparse .granite with just the metadata and, optionally, its edit section.
-bool fixture(Pack& p, const std::string& path, const std::string& meta, const std::vector<float>& data) {
+bool fixture(Pack& p, const std::string& path, const std::string& meta, const std::vector<float>& data, std::string& err) {
     using namespace granite::core;
     FileHeader h{};
     std::memcpy(h.magic, kModelMagic, sizeof h.magic);
@@ -109,10 +109,8 @@ bool fixture(Pack& p, const std::string& path, const std::string& meta, const st
     f.seekp(m.offset).write(meta.data(), m.bytes);
     if (!data.empty()) f.seekp(b.offset).write((const char*) data.data(), b.bytes);
     f.close();
-    std::string err;
-    const bool ok = f.good() && p.file.open(path, err) && p.file.load_meta(err);
-    expect(ok, "read the fixture: " + err);
-    return ok;
+    err.clear();
+    return f.good() && p.file.open(path, err) && p.file.load_meta(err);
 }
 
 void packed(const std::string& path, Pack& pack) {
@@ -127,7 +125,9 @@ void packed(const std::string& path, Pack& pack) {
     };
     std::string err;
     const auto read = [&](const std::string& json, const std::vector<float>& data) {
-        if (!fixture(pack, path + ".granite", json, data)) return false;
+        const bool loaded = fixture(pack, path + ".granite", json, data, err);
+        expect(loaded, "read the fixture: " + err);
+        if (!loaded) return false;
         err.clear();
         const bool ok = read_packed_edit(pack, err);
         expect(ok == err.empty(), "a packed edit error exactly when refused");
@@ -149,6 +149,10 @@ void packed(const std::string& path, Pack& pack) {
     three.insert(three.end(), one.begin(), one.end());
     three[two.size()] = -1.f;
     const std::string first = layer(8, 1.5, 0), zero = layer(8, 0, 0);
+    const std::string ambiguous = R"({"layer":9,"scale":1,"sc\u0061le":0,"offset":)" + std::to_string(stride) + "}";
+    expect(!fixture(pack, path + ".granite", meta(first + "," + ambiguous + "," + layer(10, 0.25, 2 * stride)), three, err)
+               && err.find("duplicate object key") != std::string::npos,
+           "a duplicate scale cannot silently disable a packed layer");
     const auto placed = [&](const Edit& e) {
         return e.layers.size() == 2 && e.layers[0].layer == 8 && e.layers[0].scale == 1.5f && e.layers[0].basis == 0 &&
                e.layers[1].layer == 10 && e.layers[1].scale == 0.25f && e.layers[1].basis == stride;
